@@ -1,0 +1,13 @@
+{
+  "name": "wizard-erasmus",
+  "version": "0.1.0",
+  "description": "Secure AI-powered desktop automation assistant for coding tasks",
+  "dependencies": [
+    "nlohmann-json",
+    "spdlog",
+    "yaml-cpp",
+    "cpp-httplib",
+    "openssl",
+    "gtest"
+  ]
+}

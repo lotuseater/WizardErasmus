@@ -1,0 +1,144 @@
+#include <gtest/gtest.h>
+
+#include "security/governor.h"
+#include "security/allowlist.h"
+#include "security/audit_log.h"
+
+#include <filesystem>
+#include <fstream>
+
+namespace wizard::security {
+namespace {
+
+class GovernorTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        allowlist_ = std::make_shared<Allowlist>();
+        allowlist_->addWorkspace("C:/Users/Test/Projects");
+        allowlist_->addAllowedApp("Visual Studio Code");
+        allowlist_->addAllowedApp("Windows Terminal");
+        allowlist_->addAllowedDomain("localhost");
+        allowlist_->addAllowedDomain("github.com");
+        allowlist_->addAllowedCommand("git");
+        allowlist_->addAllowedCommand("npm");
+
+        // Create a temp audit log
+        audit_path_ = std::filesystem::temp_directory_path() / "wizard_test_audit.log";
+        audit_log_ = std::make_shared<AuditLog>(audit_path_);
+
+        governor_ = std::make_unique<Governor>(allowlist_, audit_log_);
+    }
+
+    void TearDown() override {
+        audit_log_.reset();
+        std::filesystem::remove(audit_path_);
+    }
+
+    std::shared_ptr<Allowlist> allowlist_;
+    std::shared_ptr<AuditLog> audit_log_;
+    std::unique_ptr<Governor> governor_;
+    std::filesystem::path audit_path_;
+};
+
+TEST_F(GovernorTest, AllowsPathInWorkspace) {
+    ToolCall call{
+        .tool_name = "read_file",
+        .target = "C:/Users/Test/Projects/src/main.cpp"
+    };
+    auto result = governor_->check(call);
+    EXPECT_EQ(result.verdict, ActionVerdict::AllowLogged);
+}
+
+TEST_F(GovernorTest, DeniesPathOutsideWorkspace) {
+    ToolCall call{
+        .tool_name = "read_file",
+        .target = "C:/Windows/System32/config.sys"
+    };
+    auto result = governor_->check(call);
+    EXPECT_EQ(result.verdict, ActionVerdict::DenyExplain);
+}
+
+TEST_F(GovernorTest, DeniesMailFileAccess) {
+    ToolCall call{
+        .tool_name = "read_file",
+        .target = "C:/Users/Test/Projects/archive.pst"
+    };
+    auto result = governor_->check(call);
+    EXPECT_EQ(result.verdict, ActionVerdict::DenyExplain);
+    EXPECT_TRUE(result.reason.find("mail") != std::string::npos ||
+                result.reason.find("Mail") != std::string::npos ||
+                result.reason.find(".pst") != std::string::npos);
+}
+
+TEST_F(GovernorTest, DeniesCredentialFileAccess) {
+    ToolCall call{
+        .tool_name = "read_file",
+        .target = "C:/Users/Test/Projects/Login Data"
+    };
+    auto result = governor_->check(call);
+    EXPECT_EQ(result.verdict, ActionVerdict::DenyExplain);
+}
+
+TEST_F(GovernorTest, AllowsIdeWindow) {
+    ToolCall call{
+        .tool_name = "take_screenshot",
+        .target = "main.cpp - Visual Studio Code"
+    };
+    auto result = governor_->check(call);
+    EXPECT_EQ(result.verdict, ActionVerdict::AllowLogged);
+}
+
+TEST_F(GovernorTest, DeniesWhatsAppWindow) {
+    ToolCall call{
+        .tool_name = "take_screenshot",
+        .target = "WhatsApp"
+    };
+    auto result = governor_->check(call);
+    EXPECT_EQ(result.verdict, ActionVerdict::DenyExplain);
+}
+
+TEST_F(GovernorTest, DeniesOutlookWindow) {
+    ToolCall call{
+        .tool_name = "find_window",
+        .target = "Inbox - Outlook"
+    };
+    auto result = governor_->check(call);
+    EXPECT_EQ(result.verdict, ActionVerdict::DenyExplain);
+}
+
+TEST_F(GovernorTest, AllowsGitCommand) {
+    ToolCall call{
+        .tool_name = "run_process",
+        .target = "git"
+    };
+    auto result = governor_->check(call);
+    EXPECT_EQ(result.verdict, ActionVerdict::AllowLogged);
+}
+
+TEST_F(GovernorTest, DeniesUnknownCommand) {
+    ToolCall call{
+        .tool_name = "run_process",
+        .target = "format"
+    };
+    auto result = governor_->check(call);
+    EXPECT_EQ(result.verdict, ActionVerdict::DenyExplain);
+}
+
+TEST_F(GovernorTest, AuditLogWritten) {
+    ToolCall call{
+        .tool_name = "read_file",
+        .target = "C:/Users/Test/Projects/src/main.cpp"
+    };
+    governor_->checkAndLog(call);
+
+    // Flush and check audit log
+    audit_log_.reset();
+    std::ifstream log_file(audit_path_);
+    std::string content((std::istreambuf_iterator<char>(log_file)),
+                         std::istreambuf_iterator<char>());
+    EXPECT_TRUE(content.find("ALLOW") != std::string::npos);
+    EXPECT_TRUE(content.find("read_file") != std::string::npos);
+}
+
+} // anonymous namespace
+} // namespace wizard::security

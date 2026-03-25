@@ -1,0 +1,78 @@
+# Wizard Erasmus — Default Configuration
+
+# Anthropic API
+anthropic:
+  api_key_env: "ANTHROPIC_API_KEY"    # Read API key from this env var
+  model: "claude-sonnet-4-6-20250514"
+  max_tokens: 8192
+
+# Workspace directories the wizard can access
+workspaces:
+  - "C:/Users/Oleh/Documents/GitHub"
+
+# Allowed applications for UI interaction
+allowed_apps:
+  - "Visual Studio Code"
+  - "Code"
+  - "devenv"           # Visual Studio
+  - "Android Studio"
+  - "IntelliJ IDEA"
+  - "Windows Terminal"
+  - "WindowsTerminal"
+  - "cmd"
+  - "powershell"
+  - "mintty"           # Git Bash
+  - "Chrome"           # Only on allowed domains
+  - "Firefox"          # Only on allowed domains
+  - "Edge"             # Only on allowed domains
+
+# Allowed browser domains (when interacting with browser windows)
+allowed_domains:
+  - "localhost"
+  - "127.0.0.1"
+  - "github.com"
+  - "stackoverflow.com"
+  - "docs.microsoft.com"
+  - "learn.microsoft.com"
+  - "developer.android.com"
+  - "developer.apple.com"
+  - "cppreference.com"
+  - "cmake.org"
+
+# Allowed process commands
+allowed_commands:
+  - "npm"
+  - "npx"
+  - "node"
+  - "cargo"
+  - "rustc"
+  - "cmake"
+  - "make"
+  - "ninja"
+  - "python"
+  - "py"
+  - "pip"
+  - "gradle"
+  - "gradlew"
+  - "dotnet"
+  - "git"
+  - "gcc"
+  - "g++"
+  - "cl"
+  - "clang"
+  - "clang++"
+
+# Server settings (for MagicHat connections)
+server:
+  port: 19750
+  bind: "0.0.0.0"
+
+# Audit log
+audit:
+  path: "audit.log"
+  max_size_mb: 100
+
+# DAB (Desktop Automation Bridge)
+dab:
+  python: "python"
+  script: "src/automation/python/dab.py"

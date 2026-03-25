@@ -1,0 +1,27 @@
+# Build
+build/
+out/
+cmake-build-*/
+
+# IDE
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+
+# Dependencies
+vcpkg_installed/
+
+# Logs
+*.log
+audit.log
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Secrets
+.env
+*.key
+*.pem
