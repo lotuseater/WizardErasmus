@@ -32,12 +32,12 @@ std::expected<ClaudeResponse, std::string> ClaudeClient::sendMessages(
 
     if (!res) {
         return std::unexpected(
-            std::string("HTTP request failed: ") + httplib::to_string(res.error()));
+            std::string("HTTP request failed (connection error)"));
     }
 
     if (res->status != 200) {
         return std::unexpected(
-            std::format("API error {}: {}", res->status, res->body));
+            "API error " + std::to_string(res->status) + ": " + res->body);
     }
 
     return parseResponse(res->body);

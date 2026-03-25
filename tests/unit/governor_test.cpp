@@ -6,6 +6,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <process.h>
 
 namespace wizard::security {
 namespace {
@@ -22,16 +23,26 @@ protected:
         allowlist_->addAllowedCommand("git");
         allowlist_->addAllowedCommand("npm");
 
-        // Create a temp audit log
-        audit_path_ = std::filesystem::temp_directory_path() / "wizard_test_audit.log";
+        // Create a unique temp audit log per test instance
+        auto pid = std::to_string(
+#ifdef _WIN32
+            _getpid()
+#else
+            getpid()
+#endif
+        );
+        audit_path_ = std::filesystem::temp_directory_path() /
+                       ("wizard_test_audit_" + pid + ".log");
         audit_log_ = std::make_shared<AuditLog>(audit_path_);
 
         governor_ = std::make_unique<Governor>(allowlist_, audit_log_);
     }
 
     void TearDown() override {
-        audit_log_.reset();
-        std::filesystem::remove(audit_path_);
+        governor_.reset();      // destroy governor first (holds shared_ptr<AuditLog>)
+        audit_log_.reset();     // now audit log file handle is released
+        std::error_code ec;
+        std::filesystem::remove(audit_path_, ec);  // ignore errors
     }
 
     std::shared_ptr<Allowlist> allowlist_;

@@ -1,7 +1,9 @@
 #include "security/audit_log.h"
 
-#include <format>
 #include <chrono>
+#include <ctime>
+#include <sstream>
+#include <iomanip>
 
 namespace wizard::security {
 
@@ -9,7 +11,7 @@ AuditLog::AuditLog(const std::filesystem::path& log_path)
     : file_(log_path, std::ios::app) {
     if (!file_.is_open()) {
         throw std::runtime_error(
-            std::format("Failed to open audit log: {}", log_path.string()));
+            "Failed to open audit log: " + log_path.string());
     }
 }
 
@@ -40,19 +42,29 @@ void AuditLog::write(std::string_view verdict, std::string_view tool_name,
     std::lock_guard lock(mutex_);
     auto ts = timestamp();
 
-    if (extra.empty()) {
-        file_ << std::format("[{}] {:8s} {} target=\"{}\"\n",
-                             ts, verdict, tool_name, target);
-    } else {
-        file_ << std::format("[{}] {:8s} {} target=\"{}\" {}\n",
-                             ts, verdict, tool_name, target, extra);
+    file_ << "[" << ts << "] ";
+    file_.width(8);
+    file_ << std::left << verdict << " " << tool_name
+          << " target=\"" << target << "\"";
+    if (!extra.empty()) {
+        file_ << " " << extra;
     }
+    file_ << "\n";
     file_.flush();
 }
 
 std::string AuditLog::timestamp() const {
     auto now = std::chrono::system_clock::now();
-    return std::format("{:%FT%TZ}", std::chrono::floor<std::chrono::seconds>(now));
+    auto time_t = std::chrono::system_clock::to_time_t(now);
+    std::tm tm_buf{};
+#ifdef _WIN32
+    gmtime_s(&tm_buf, &time_t);
+#else
+    gmtime_r(&time_t, &tm_buf);
+#endif
+    std::ostringstream oss;
+    oss << std::put_time(&tm_buf, "%FT%TZ");
+    return oss.str();
 }
 
 } // namespace wizard::security

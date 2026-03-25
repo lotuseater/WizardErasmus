@@ -17,6 +17,7 @@ public:
     void addToolResult(const std::string& tool_use_id, const std::string& result);
 
     const std::vector<Message>& messages() const { return messages_; }
+    std::vector<Message>& messages() { return messages_; }
 
     void clear();
     size_t size() const { return messages_.size(); }

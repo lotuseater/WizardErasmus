@@ -6,7 +6,10 @@
     "nlohmann-json",
     "spdlog",
     "yaml-cpp",
-    "cpp-httplib",
+    {
+      "name": "cpp-httplib",
+      "features": ["brotli", "openssl"]
+    },
     "openssl",
     "gtest"
   ]
