@@ -118,6 +118,27 @@ except Exception:
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 
+# Determine actual DPI awareness level the process ended up with.
+# SetProcessDpiAwareness can silently fail if already set by runtime/manifest.
+_PROCESS_DPI_AWARENESS = -1  # unknown
+try:
+    _awareness = ctypes.c_int()
+    # GetProcessDpiAwareness(NULL, &awareness) — NULL = current process
+    ctypes.windll.shcore.GetProcessDpiAwareness(None, ctypes.byref(_awareness))
+    _PROCESS_DPI_AWARENESS = _awareness.value
+except Exception:
+    pass
+
+def _get_system_dpi():
+    """Get the system (primary monitor) DPI."""
+    try:
+        hdc = user32.GetDC(0)
+        dpi = ctypes.windll.gdi32.GetDeviceCaps(hdc, 88)  # LOGPIXELSX
+        user32.ReleaseDC(0, hdc)
+        return dpi if dpi > 0 else 96
+    except Exception:
+        return 96
+
 
 class MOUSEINPUT(ctypes.Structure):
     _fields_ = [
@@ -242,8 +263,10 @@ except ImportError:
 
 def j(obj):
     """Print JSON output and flush."""
-    print(json.dumps(obj, ensure_ascii=False, default=str))
-    sys.stdout.flush()
+    text = json.dumps(obj, ensure_ascii=False, default=str)
+    sys.stdout.buffer.write(text.encode("utf-8", errors="replace"))
+    sys.stdout.buffer.write(b"\n")
+    sys.stdout.buffer.flush()
 
 
 def _require_pywinauto():
@@ -264,28 +287,76 @@ def _get_window_rect_raw(hwnd):
     return None
 
 
-def _get_dpi_scale(hwnd):
-    """Get DPI scale factor for the monitor a window is on."""
+def _get_dpi_for_window(hwnd):
+    """Get the raw DPI value for the monitor a window is on."""
     try:
-        # GetDpiForWindow (Win10 1607+)
         dpi = user32.GetDpiForWindow(int(hwnd))
         if dpi > 0:
-            return dpi / 96.0
+            return dpi
     except Exception:
         pass
-    return 1.0
+    return 96
+
+
+def _get_dpi_scale(hwnd):
+    """Get DPI scale factor for the monitor a window is on (e.g. 1.25 for 120 DPI)."""
+    return _get_dpi_for_window(hwnd) / 96.0
 
 
 def _to_abs_coords(hwnd, x, y):
-    """Convert window-relative coords to screen coords.
+    """Convert window-relative coords to absolute screen coords.
 
-    With per-monitor DPI awareness, both screenshot pixels and
-    GetWindowRect are in physical pixels — direct addition works.
+    The caller provides (x, y) in the window's physical pixel space (as seen
+    in a screenshot captured via PrintWindow). We need to produce screen coords
+    suitable for SetCursorPos.
+
+    When the process is truly per-monitor DPI aware (awareness == 2),
+    GetWindowRect returns physical pixels and SetCursorPos expects physical
+    pixels, so simple addition works.
+
+    However, if SetProcessDpiAwareness(2) silently failed (e.g. Python runtime
+    already set a different mode), the process may be system-DPI-aware or
+    DPI-unaware. In that case, GetWindowRect returns coordinates virtualised
+    to the system DPI, but the screenshot still captures at the window's real
+    physical DPI. So we must scale the window-relative offset to match the
+    coordinate space of GetWindowRect/SetCursorPos.
+
+    The scaling factor is: system_dpi / window_dpi
+      - Per-monitor aware (2): both are physical, factor = 1.0 (no-op)
+      - System-DPI aware (1): GetWindowRect is in system-DPI coords;
+        screenshot pixels are physical. Factor = system_dpi / window_dpi
+      - DPI unaware (0): everything is virtualised to 96, factor = 96 / window_dpi
     """
-    rect = _get_window_rect_raw(hwnd)
+    hwnd_int = int(hwnd)
+    rect = _get_window_rect_raw(hwnd_int)
     if not rect:
         raise ValueError(f"Window {hwnd} not found")
-    return rect["left"] + int(x), rect["top"] + int(y)
+
+    x, y = int(x), int(y)
+
+    # If process is per-monitor DPI aware, no correction needed
+    if _PROCESS_DPI_AWARENESS == 2:
+        return rect["left"] + x, rect["top"] + y
+
+    # Determine the DPI of the window's monitor vs the coordinate space DPI
+    window_dpi = _get_dpi_for_window(hwnd_int)
+
+    if _PROCESS_DPI_AWARENESS == 1:
+        # System-DPI aware: coords are in system DPI space
+        coord_space_dpi = _get_system_dpi()
+    elif _PROCESS_DPI_AWARENESS == 0:
+        # DPI unaware: coords are virtualised to 96
+        coord_space_dpi = 96
+    else:
+        # Unknown — try per-monitor aware behaviour (best guess)
+        coord_space_dpi = window_dpi
+
+    if window_dpi > 0 and window_dpi != coord_space_dpi:
+        scale = coord_space_dpi / window_dpi
+        x = round(x * scale)
+        y = round(y * scale)
+
+    return rect["left"] + x, rect["top"] + y
 
 
 def _focus_window(hwnd):
@@ -451,7 +522,10 @@ def cmd_get_window_rect(hwnd):
         rect["width"] = rect["right"] - rect["left"]
         rect["height"] = rect["bottom"] - rect["top"]
         scale = _get_dpi_scale(hwnd)
-        j({"status": "ok", "rect": rect, "dpi_scale": scale})
+        j({"status": "ok", "rect": rect, "dpi_scale": scale,
+           "window_dpi": _get_dpi_for_window(hwnd),
+           "system_dpi": _get_system_dpi(),
+           "process_dpi_awareness": _PROCESS_DPI_AWARENESS})
     else:
         j({"status": "error", "msg": f"Window {hwnd} not found"})
 
@@ -474,16 +548,48 @@ def cmd_restore(hwnd):
     j({"status": "ok"})
 
 
+def _get_physical_window_size(hwnd):
+    """Get the physical pixel dimensions of a window.
+
+    When the process is per-monitor DPI aware, GetWindowRect already returns
+    physical pixels. Otherwise, we must scale from the virtualised coordinate
+    space back to physical pixels using the window's actual DPI.
+    """
+    hwnd = int(hwnd)
+    rect = _get_window_rect_raw(hwnd)
+    if not rect:
+        return None, None, None
+    w = rect["right"] - rect["left"]
+    h = rect["bottom"] - rect["top"]
+
+    if _PROCESS_DPI_AWARENESS == 2:
+        # Already physical pixels
+        return rect, w, h
+
+    window_dpi = _get_dpi_for_window(hwnd)
+    if _PROCESS_DPI_AWARENESS == 1:
+        coord_dpi = _get_system_dpi()
+    elif _PROCESS_DPI_AWARENESS == 0:
+        coord_dpi = 96
+    else:
+        coord_dpi = window_dpi
+
+    if window_dpi > 0 and window_dpi != coord_dpi:
+        scale = window_dpi / coord_dpi
+        w = round(w * scale)
+        h = round(h * scale)
+
+    return rect, w, h
+
+
 def cmd_screenshot(hwnd, path):
     """Capture window to image file using PrintWindow (handles same-process windows)."""
     hwnd = int(hwnd)
     try:
-        rect = _get_window_rect_raw(hwnd)
+        rect, w, h = _get_physical_window_size(hwnd)
         if not rect:
             j({"status": "error", "msg": "Window not found"})
             return
-        w = rect["right"] - rect["left"]
-        h = rect["bottom"] - rect["top"]
 
         gdi32 = ctypes.windll.gdi32
         hdc_win = user32.GetDC(hwnd)
@@ -1343,17 +1449,15 @@ def cmd_wait_idle(hwnd, timeout_s=10):
 
 def cmd_get_pixel(hwnd, x, y):
     """Get pixel color at window-relative position (uses PrintWindow capture).
-    Returns RGB values.
+    Returns RGB values. Coordinates are in physical pixel space (matching screenshots).
     """
     hwnd = int(hwnd)
     x, y = int(x), int(y)
     try:
-        rect = _get_window_rect_raw(hwnd)
+        rect, w, h = _get_physical_window_size(hwnd)
         if not rect:
             j({"status": "error", "msg": "Window not found"})
             return
-        w = rect["right"] - rect["left"]
-        h = rect["bottom"] - rect["top"]
         if x < 0 or x >= w or y < 0 or y >= h:
             j({"status": "error", "msg": f"Coords ({x},{y}) out of bounds ({w}x{h})"})
             return
