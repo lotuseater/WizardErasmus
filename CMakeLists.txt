@@ -39,6 +39,9 @@ add_library(wizard_core STATIC
     src/tools/screenshot_tool.cpp
     src/tools/ui_interaction_tool.cpp
     src/tools/process_tool.cpp
+    src/server/ws_server.cpp
+    src/server/auth.cpp
+    src/server/protocol.cpp
     src/cli/repl.cpp
 )
 
@@ -69,6 +72,7 @@ if(BUILD_TESTS)
         tests/unit/governor_test.cpp
         tests/unit/hard_blocks_test.cpp
         tests/unit/tool_registry_test.cpp
+        tests/integration/dab_bridge_test.cpp
     )
     target_link_libraries(wizard_tests PRIVATE
         wizard_core
