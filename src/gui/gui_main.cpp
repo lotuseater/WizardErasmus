@@ -201,6 +201,14 @@ LRESULT MainWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         return 0;
     }
 
+    case WM_MOUSEWHEEL: {
+        int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+        chat_scroll_offset_ -= delta / 2;  // Scroll speed
+        if (chat_scroll_offset_ < 0) chat_scroll_offset_ = 0;
+        InvalidateRect(hwnd, nullptr, TRUE);
+        return 0;
+    }
+
     case WM_KEYDOWN:
         if (wParam == VK_RETURN && GetFocus() == chat_input_) {
             onSend();
@@ -415,42 +423,92 @@ void MainWindow::paintChat(HDC hdc, RECT rc) {
     SelectObject(hdc, old_pen);
     DeleteObject(pen);
 
-    // Draw chat lines
+    // Clip to chat area
+    HRGN clip = CreateRectRgn(rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1);
+    SelectClipRgn(hdc, clip);
+
     SetBkMode(hdc, TRANSPARENT);
     HFONT old_font = static_cast<HFONT>(SelectObject(hdc, font_mono_));
 
     std::lock_guard lock(chat_mutex_);
 
-    int y = rc.top + 5;
-    int line_height = fonts::CHAT_SIZE + 4;
-    int max_visible = (rc.bottom - rc.top - 10) / line_height;
-    int start = std::max(0, static_cast<int>(chat_lines_.size()) - max_visible);
+    int line_height = fonts::CHAT_SIZE + 6;
+    int content_width = rc.right - rc.left - 20;
+    int prefix_width = 10 * (fonts::CHAT_SIZE * 2 / 3);  // approx width of "Wizard> "
 
-    for (int i = start; i < static_cast<int>(chat_lines_.size()); i++) {
-        const auto& line = chat_lines_[i];
+    // Calculate total height for all messages (for scroll)
+    int total_height = 0;
+    for (const auto& line : chat_lines_) {
+        // Measure text height with word wrap
+        SelectObject(hdc, font_mono_);
+        RECT measure_rc = {0, 0, content_width - prefix_width, 0};
+        int text_h = DrawTextW(hdc, line.text.c_str(), static_cast<int>(line.text.size()),
+                               &measure_rc, DT_CALCRECT | DT_WORDBREAK | DT_LEFT);
+        total_height += std::max(line_height, text_h + 4);
+    }
 
-        if (y > rc.bottom - line_height) break;
+    // Auto-scroll to bottom unless user scrolled up
+    int visible_height = rc.bottom - rc.top - 10;
+    int max_scroll = std::max(0, total_height - visible_height);
+    if (chat_scroll_offset_ < 0) chat_scroll_offset_ = 0;
+    if (chat_scroll_offset_ > max_scroll) chat_scroll_offset_ = max_scroll;
 
-        // Draw sender in bold
+    // If not manually scrolled, auto-scroll to bottom
+    if (total_height > visible_height && chat_scroll_offset_ >= max_scroll - line_height * 2) {
+        chat_scroll_offset_ = max_scroll;
+    }
+
+    int y = rc.top + 5 - chat_scroll_offset_;
+
+    for (const auto& line : chat_lines_) {
+        // Measure text with word wrap
+        SelectObject(hdc, font_mono_);
+        RECT measure_rc = {0, 0, content_width - prefix_width, 0};
+        int text_h = DrawTextW(hdc, line.text.c_str(), static_cast<int>(line.text.size()),
+                               &measure_rc, DT_CALCRECT | DT_WORDBREAK | DT_LEFT);
+        int block_h = std::max(line_height, text_h + 4);
+
+        // Skip if above viewport
+        if (y + block_h < rc.top) {
+            y += block_h;
+            continue;
+        }
+        // Stop if below viewport
+        if (y > rc.bottom) break;
+
+        // Draw sender prefix in bold with color
         SelectObject(hdc, font_mono_bold_);
         SetTextColor(hdc, line.color);
         std::wstring prefix = line.sender + L"> ";
         TextOutW(hdc, rc.left + 8, y, prefix.c_str(), static_cast<int>(prefix.size()));
 
-        // Draw text in regular
+        // Measure prefix width
         SIZE sz;
         GetTextExtentPoint32W(hdc, prefix.c_str(), static_cast<int>(prefix.size()), &sz);
+
+        // Draw text with word wrap
         SelectObject(hdc, font_mono_);
         SetTextColor(hdc, line.is_tool_status ? colors::TOOL_STATUS : colors::TEXT_DEFAULT);
 
-        // Word wrap within chat area
-        RECT text_rc = {rc.left + 8 + sz.cx, y, rc.right - 8, y + line_height};
+        RECT text_rc = {rc.left + 8 + sz.cx, y, rc.right - 8, y + block_h};
         DrawTextW(hdc, line.text.c_str(), static_cast<int>(line.text.size()),
-                  &text_rc, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+                  &text_rc, DT_LEFT | DT_WORDBREAK);
 
-        y += line_height;
+        y += block_h;
     }
 
+    // Typing indicator
+    if (wizard_casting_) {
+        SelectObject(hdc, font_mono_);
+        SetTextColor(hdc, colors::TOOL_STATUS);
+        // Blinking dots
+        const wchar_t* dots[] = {L".", L"..", L"..."};
+        std::wstring indicator = L"Wizard is thinking" + std::wstring(dots[wizard_frame_ % 3]);
+        TextOutW(hdc, rc.left + 8, y, indicator.c_str(), static_cast<int>(indicator.size()));
+    }
+
+    SelectClipRgn(hdc, nullptr);
+    DeleteObject(clip);
     SelectObject(hdc, old_font);
 }
 
