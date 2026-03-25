@@ -3,8 +3,8 @@
 #include <yaml-cpp/yaml.h>
 #include <spdlog/spdlog.h>
 #include <cstdlib>
+#include <fstream>
 #include <stdexcept>
-#include <format>
 
 namespace wizard::core {
 
@@ -75,18 +75,75 @@ AppConfig loadConfig(const std::filesystem::path& config_path) {
     return config;
 }
 
-std::string resolveApiKey(const AnthropicConfig& config) {
-    const char* key = std::getenv(config.api_key_env.c_str());
-    if (!key || std::string(key).empty()) {
-        throw std::runtime_error(
-            "API key not found. Set the " + config.api_key_env + " environment variable.");
+namespace {
+
+// Try to read Claude Code's OAuth token from ~/.claude/.credentials.json
+std::string tryClaudeCodeOAuth() {
+    // Find home directory
+    const char* home = std::getenv("USERPROFILE");
+    if (!home) home = std::getenv("HOME");
+    if (!home) return "";
+
+    auto cred_path = std::filesystem::path(home) / ".claude" / ".credentials.json";
+    if (!std::filesystem::exists(cred_path)) return "";
+
+    try {
+        std::ifstream file(cred_path);
+        if (!file.is_open()) return "";
+
+        // Parse JSON manually with yaml-cpp or read as string
+        std::string content((std::istreambuf_iterator<char>(file)),
+                             std::istreambuf_iterator<char>());
+
+        // Simple JSON extraction — find accessToken value
+        // Format: {"claudeAiOauth":{"accessToken":"sk-ant-oat01-..."},...}
+        auto pos = content.find("\"accessToken\"");
+        if (pos == std::string::npos) return "";
+
+        pos = content.find('\"', pos + 14);  // skip to opening quote of value
+        if (pos == std::string::npos) return "";
+        pos++;  // skip opening quote
+
+        auto end = content.find('\"', pos);
+        if (end == std::string::npos) return "";
+
+        auto token = content.substr(pos, end - pos);
+        if (token.size() > 20 && token.substr(0, 6) == "sk-ant") {
+            spdlog::info("Using Claude Code OAuth token from ~/.claude/.credentials.json");
+            return token;
+        }
+    } catch (...) {
+        // Silently fail — fall through to env var
     }
-    return std::string(key);
+    return "";
+}
+
+} // anonymous namespace
+
+std::string resolveApiKey(const AnthropicConfig& config) {
+    // 1. Try environment variable first
+    const char* key = std::getenv(config.api_key_env.c_str());
+    if (key && std::string(key).length() > 10) {
+        return std::string(key);
+    }
+
+    // 2. Try Claude Code OAuth token
+    auto oauth = tryClaudeCodeOAuth();
+    if (!oauth.empty()) {
+        return oauth;
+    }
+
+    throw std::runtime_error(
+        "API key not found. Set " + config.api_key_env +
+        " or sign in to Claude Code (the OAuth token will be used automatically).");
 }
 
 bool hasApiKey(const AnthropicConfig& config) {
     const char* key = std::getenv(config.api_key_env.c_str());
-    return key && std::string(key).length() > 0;
+    if (key && std::string(key).length() > 10) return true;
+
+    // Also check Claude Code OAuth
+    return !tryClaudeCodeOAuth().empty();
 }
 
 } // namespace wizard::core
