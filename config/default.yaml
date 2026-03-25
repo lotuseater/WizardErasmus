@@ -3,7 +3,7 @@
 # Anthropic API
 anthropic:
   api_key_env: "ANTHROPIC_API_KEY"    # Read API key from this env var
-  model: "claude-sonnet-4-6-20250514"
+  model: "claude-sonnet-4-5-20250514"
   max_tokens: 8192
 
 # Workspace directories the wizard can access

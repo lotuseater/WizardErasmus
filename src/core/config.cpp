@@ -121,28 +121,40 @@ std::string tryClaudeCodeOAuth() {
 } // anonymous namespace
 
 std::string resolveApiKey(const AnthropicConfig& config) {
-    // 1. Try environment variable first
+    // 1. Try environment variable first (standard API key: sk-ant-api03-*)
     const char* key = std::getenv(config.api_key_env.c_str());
     if (key && std::string(key).length() > 10) {
-        return std::string(key);
+        std::string k(key);
+        if (k.find("not-set") != std::string::npos) {
+            // Placeholder from GUI offline mode
+        } else {
+            return k;
+        }
     }
 
-    // 2. Try Claude Code OAuth token
+    // 2. Try Claude Code OAuth token as fallback
+    // NOTE: OAuth tokens (sk-ant-oat01-*) may have limited API access.
+    // A proper API key (sk-ant-api03-*) from console.anthropic.com is preferred.
     auto oauth = tryClaudeCodeOAuth();
     if (!oauth.empty()) {
+        spdlog::warn("Using Claude Code OAuth token. If API calls fail, "
+                     "get an API key from https://console.anthropic.com/settings/keys "
+                     "and set ANTHROPIC_API_KEY.");
         return oauth;
     }
 
     throw std::runtime_error(
-        "API key not found. Set " + config.api_key_env +
-        " or sign in to Claude Code (the OAuth token will be used automatically).");
+        "API key not found. Get one from https://console.anthropic.com/settings/keys "
+        "and run: setx " + config.api_key_env + " \"sk-ant-api03-...\"");
 }
 
 bool hasApiKey(const AnthropicConfig& config) {
     const char* key = std::getenv(config.api_key_env.c_str());
-    if (key && std::string(key).length() > 10) return true;
+    if (key) {
+        std::string k(key);
+        if (k.length() > 10 && k.find("not-set") == std::string::npos) return true;
+    }
 
-    // Also check Claude Code OAuth
     return !tryClaudeCodeOAuth().empty();
 }
 
