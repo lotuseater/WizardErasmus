@@ -72,6 +72,10 @@ private:
     int wizard_frame_ = 0;
     bool wizard_casting_ = false;
 
+    // Edit control subclass for Enter key
+    WNDPROC orig_edit_proc_ = nullptr;
+    static LRESULT CALLBACK editSubclassProc(HWND, UINT, WPARAM, LPARAM);
+
     static constexpr int kWindowWidth = 1000;
     static constexpr int kWindowHeight = 720;
 };

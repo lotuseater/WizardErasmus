@@ -90,13 +90,11 @@ int MainWindow::run(HINSTANCE hInstance, int nCmdShow) {
     ShowWindow(hwnd_, nCmdShow);
     UpdateWindow(hwnd_);
 
-    // Message loop (IsDialogMessage routes Enter to default button)
+    // Simple message loop — Enter is handled by Edit subclass proc
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
-        if (!IsDialogMessageW(hwnd_, &msg)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
     }
 
     return static_cast<int>(msg.wParam);
@@ -117,6 +115,20 @@ LRESULT CALLBACK MainWindow::wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         return self->handleMessage(hwnd, msg, wParam, lParam);
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+// Edit control subclass — intercepts Enter key to trigger Send
+LRESULT CALLBACK MainWindow::editSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* self = reinterpret_cast<MainWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (!self) return DefWindowProcW(hwnd, msg, wParam, lParam);
+
+    if (msg == WM_KEYDOWN && wParam == VK_RETURN) {
+        self->onSend();
+        return 0;  // Consume the Enter key
+    }
+
+    // Pass everything else to the original Edit proc
+    return CallWindowProcW(self->orig_edit_proc_, hwnd, msg, wParam, lParam);
 }
 
 LRESULT MainWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -170,7 +182,6 @@ LRESULT MainWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
     case WM_COMMAND:
         switch (LOWORD(wParam)) {
         case IDC_SEND_BUTTON:
-        case IDOK:  // Default button (Enter key via IsDialogMessage)
             onSend();
             return 0;
         case IDM_FILE_QUIT:
@@ -218,6 +229,19 @@ LRESULT MainWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             return 0;
         }
         break;
+
+    case WM_APP + 1: {
+        // Response from Claude CLI background thread
+        auto* resp = reinterpret_cast<std::wstring*>(wParam);
+        if (resp) {
+            addChatLine(L"Wizard", *resp, colors::WIZARD_MSG);
+            delete resp;
+        }
+        wizard_casting_ = false;
+        SetWindowTextW(status_label_, L"Ready.");
+        InvalidateRect(hwnd, nullptr, TRUE);
+        return 0;
+    }
 
     case WM_TIMER:
         onTimer(wParam);
@@ -290,16 +314,22 @@ void MainWindow::onCreate(HWND hwnd) {
         hwnd, reinterpret_cast<HMENU>(IDC_STATUS_LABEL), hInst, nullptr);
     SendMessageW(status_label_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
 
-    // Chat input (no ES_WANTRETURN — Enter triggers send via IsDialogMessage)
+    // Chat input
     chat_input_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
         10, 610, 780, 28,
         hwnd, reinterpret_cast<HMENU>(IDC_CHAT_INPUT), hInst, nullptr);
     SendMessageW(chat_input_, WM_SETFONT, reinterpret_cast<WPARAM>(font_input_), TRUE);
 
-    // Send button (BS_DEFPUSHBUTTON so Enter triggers it)
+    // Subclass the edit control to intercept Enter key
+    SetWindowLongPtrW(chat_input_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+    orig_edit_proc_ = reinterpret_cast<WNDPROC>(
+        SetWindowLongPtrW(chat_input_, GWLP_WNDPROC,
+                          reinterpret_cast<LONG_PTR>(editSubclassProc)));
+
+    // Send button
     send_button_ = CreateWindowExW(0, L"BUTTON", L"Send",
-        WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
+        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
         800, 610, 80, 28,
         hwnd, reinterpret_cast<HMENU>(IDC_SEND_BUTTON), hInst, nullptr);
     SendMessageW(send_button_, WM_SETFONT, reinterpret_cast<WPARAM>(font_mono_bold_), TRUE);
@@ -599,23 +629,10 @@ void MainWindow::onTimer(UINT_PTR timer_id) {
     if (timer_id == IDT_ANIMATION) {
         wizard_frame_ = (wizard_frame_ + 1) % 4;
 
-        // Check for response from engine (WM_APP+1)
-        MSG msg;
-        while (PeekMessageW(&msg, hwnd_, WM_APP + 1, WM_APP + 1, PM_REMOVE)) {
-            auto* resp = reinterpret_cast<std::wstring*>(msg.wParam);
-            if (resp) {
-                addChatLine(L"Wizard", *resp, colors::WIZARD_MSG);
-                delete resp;
-            }
-            wizard_casting_ = false;
-            SetWindowTextW(status_label_, L"Ready.");
-        }
-
-        // Repaint wizard canvas area only
+        // Repaint wizard canvas + typing indicator
         RECT rc;
         GetClientRect(hwnd_, &rc);
-        RECT wizard_rc = {rc.right - 160, 10, rc.right - 5, rc.bottom - 70};
-        InvalidateRect(hwnd_, &wizard_rc, TRUE);
+        InvalidateRect(hwnd_, nullptr, FALSE);
     }
 }
 
