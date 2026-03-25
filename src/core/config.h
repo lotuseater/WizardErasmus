@@ -41,7 +41,10 @@ struct AppConfig {
 // Load config from YAML file
 AppConfig loadConfig(const std::filesystem::path& config_path);
 
-// Get the API key from environment
+// Get the API key from environment (throws if not set)
 std::string resolveApiKey(const AnthropicConfig& config);
+
+// Check if API key is available without throwing
+bool hasApiKey(const AnthropicConfig& config);
 
 } // namespace wizard::core

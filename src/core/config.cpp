@@ -78,10 +78,15 @@ AppConfig loadConfig(const std::filesystem::path& config_path) {
 std::string resolveApiKey(const AnthropicConfig& config) {
     const char* key = std::getenv(config.api_key_env.c_str());
     if (!key || std::string(key).empty()) {
-        throw std::runtime_error(std::format(
-            "API key not found. Set the {} environment variable.", config.api_key_env));
+        throw std::runtime_error(
+            "API key not found. Set the " + config.api_key_env + " environment variable.");
     }
     return std::string(key);
+}
+
+bool hasApiKey(const AnthropicConfig& config) {
+    const char* key = std::getenv(config.api_key_env.c_str());
+    return key && std::string(key).length() > 0;
 }
 
 } // namespace wizard::core
