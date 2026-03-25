@@ -90,11 +90,13 @@ int MainWindow::run(HINSTANCE hInstance, int nCmdShow) {
     ShowWindow(hwnd_, nCmdShow);
     UpdateWindow(hwnd_);
 
-    // Message loop
+    // Message loop (IsDialogMessage routes Enter to default button)
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+        if (!IsDialogMessageW(hwnd_, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
     }
 
     return static_cast<int>(msg.wParam);
@@ -168,6 +170,7 @@ LRESULT MainWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
     case WM_COMMAND:
         switch (LOWORD(wParam)) {
         case IDC_SEND_BUTTON:
+        case IDOK:  // Default button (Enter key via IsDialogMessage)
             onSend();
             return 0;
         case IDM_FILE_QUIT:
@@ -210,7 +213,7 @@ LRESULT MainWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
     }
 
     case WM_KEYDOWN:
-        if (wParam == VK_RETURN && GetFocus() == chat_input_) {
+        if (wParam == VK_RETURN) {
             onSend();
             return 0;
         }
@@ -287,16 +290,16 @@ void MainWindow::onCreate(HWND hwnd) {
         hwnd, reinterpret_cast<HMENU>(IDC_STATUS_LABEL), hInst, nullptr);
     SendMessageW(status_label_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
 
-    // Chat input
+    // Chat input (no ES_WANTRETURN — Enter triggers send via IsDialogMessage)
     chat_input_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_WANTRETURN,
+        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
         10, 610, 780, 28,
         hwnd, reinterpret_cast<HMENU>(IDC_CHAT_INPUT), hInst, nullptr);
     SendMessageW(chat_input_, WM_SETFONT, reinterpret_cast<WPARAM>(font_input_), TRUE);
 
-    // Send button
+    // Send button (BS_DEFPUSHBUTTON so Enter triggers it)
     send_button_ = CreateWindowExW(0, L"BUTTON", L"Send",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
         800, 610, 80, 28,
         hwnd, reinterpret_cast<HMENU>(IDC_SEND_BUTTON), hInst, nullptr);
     SendMessageW(send_button_, WM_SETFONT, reinterpret_cast<WPARAM>(font_mono_bold_), TRUE);

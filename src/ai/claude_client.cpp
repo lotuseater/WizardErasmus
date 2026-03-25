@@ -49,43 +49,36 @@ std::expected<ClaudeResponse, std::string> ClaudeClient::chat(
 std::expected<ClaudeResponse, std::string> ClaudeClient::sendViaCli(
     const std::string& prompt) const {
 
-    // Build command: claude -p "prompt" --output-format json
-    // We pipe the prompt via stdin to avoid shell escaping issues
-    std::string cmd = config_.claude_cli + " -p --output-format json";
-
-    if (!config_.system_prompt.empty()) {
-        // Use --system-prompt flag if available, otherwise prepend to prompt
-        cmd += " --system-prompt -";
-    }
-
-    spdlog::debug("Claude CLI command: {}", cmd);
-
-    // Create a temp file for the prompt to avoid command-line length limits
+    // Write prompt to temp file, then use cmd /c to pipe it to claude
     auto temp_dir = std::filesystem::temp_directory_path();
     auto prompt_file = temp_dir / "wizard_prompt.txt";
 
     {
         std::ofstream f(prompt_file);
+        if (!f.is_open()) {
+            return std::unexpected("Failed to create temp prompt file");
+        }
         if (!config_.system_prompt.empty()) {
             f << "[System: " << config_.system_prompt << "]\n\n";
         }
         f << prompt;
+        f.close();
     }
 
-    // Read prompt from file via stdin redirection
-    std::string full_cmd = config_.claude_cli +
-        " -p --output-format json < \"" + prompt_file.string() + "\"";
+    // Convert path to Windows backslashes for cmd.exe
+    auto prompt_path = prompt_file.string();
+    std::replace(prompt_path.begin(), prompt_path.end(), '/', '\\');
 
-#ifdef _WIN32
-    // On Windows, use cmd /c for redirection
-    full_cmd = "cmd /c \"" + config_.claude_cli +
-        " -p --output-format json < \\\"" + prompt_file.string() + "\\\"\"";
-    // Simpler approach: use type to pipe
-    full_cmd = "type \"" + prompt_file.string() + "\" | " +
-               config_.claude_cli + " -p --output-format json";
-#endif
+    // Use cmd /c with proper quoting for Windows _popen
+    // --model sonnet for fast responses
+    // --disallowed-tools prevents CLI from using tools (we handle tools ourselves)
+    std::string full_cmd = "cmd /c \"type \"" + prompt_path +
+                           "\" | claude -p --output-format json"
+                           " --model sonnet"
+                           " --disallowed-tools Bash Edit Write Glob Grep Read Agent NotebookEdit\"";
 
     spdlog::info("Sending prompt to Claude CLI ({} chars)", prompt.size());
+    spdlog::debug("CLI command: {}", full_cmd);
 
     // Run subprocess and capture output
     std::array<char, 8192> buffer;
