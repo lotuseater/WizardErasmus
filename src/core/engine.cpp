@@ -48,8 +48,22 @@ Engine::Engine(const AppConfig& config)
 
     spdlog::info("Registered {} tools", tool_registry_.size());
 
-    // Set up Claude client
-    auto api_key = resolveApiKey(config_.anthropic);
+    // Set up Claude client — prefer CLI mode (uses existing Claude Code subscription)
+    std::string api_key;
+    bool use_cli = true;
+
+    // Only use API mode if ANTHROPIC_API_KEY env var is explicitly set
+    // (not the OAuth fallback from Claude Code credentials)
+    const char* env_key = std::getenv("ANTHROPIC_API_KEY");
+    if (env_key && std::string(env_key).size() > 10 &&
+        std::string(env_key).find("not-set") == std::string::npos) {
+        api_key = env_key;
+        use_cli = false;
+        spdlog::info("Using Anthropic API with ANTHROPIC_API_KEY env var");
+    } else {
+        spdlog::info("Using Claude CLI subprocess (no API key needed)");
+    }
+
     claude_ = std::make_unique<ai::ClaudeClient>(ai::ClaudeConfig{
         .api_key = api_key,
         .model = config_.anthropic.model,
@@ -64,7 +78,9 @@ Engine::Engine(const AppConfig& config)
             "- You CAN ONLY access files within configured workspace directories.\n"
             "- All your actions are logged in an audit trail.\n\n"
             "Be helpful, precise, and security-conscious. When a tool call is denied, "
-            "explain to the user what happened and suggest alternatives."
+            "explain to the user what happened and suggest alternatives.",
+        .claude_cli = "claude",
+        .use_cli = use_cli
     });
 }
 

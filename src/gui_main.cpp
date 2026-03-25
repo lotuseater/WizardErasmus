@@ -29,20 +29,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
 
         auto config = wizard::core::loadConfig(config_path);
 
-        // Check API key availability
-        if (!wizard::core::hasApiKey(config.anthropic)) {
-            // Still launch the GUI, but engine will work in offline mode
-            spdlog::warn("ANTHROPIC_API_KEY not set — running in offline mode");
-
-            // Set a placeholder so the engine doesn't crash
-            // The engine will return errors when trying to call Claude
-            #ifdef _WIN32
-            _putenv_s("ANTHROPIC_API_KEY", "not-set");
-            #else
-            setenv("ANTHROPIC_API_KEY", "not-set", 1);
-            #endif
-        }
-
+        // Engine works without API key — uses Claude CLI subprocess
         auto engine = std::make_shared<wizard::core::Engine>(config);
 
         wizard::gui::MainWindow window(engine);
