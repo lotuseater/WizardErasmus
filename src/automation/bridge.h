@@ -38,6 +38,14 @@ public:
     virtual std::expected<bool, std::string> sendKeys(
         const std::string& window_title, int hwnd,
         const std::string& keys) = 0;
+
+    // OCR text from a window (optional region)
+    virtual std::expected<json, std::string> ocrWindow(
+        int hwnd, int x = 0, int y = 0, int w = 0, int h = 0) = 0;
+
+    // Run an arbitrary DAB command (for extensibility)
+    virtual std::expected<json, std::string> runCommand(
+        const std::string& command, const std::vector<std::string>& args) = 0;
 };
 
 } // namespace wizard::automation

@@ -160,4 +160,25 @@ std::expected<bool, std::string> DabSubprocess::sendKeys(
     return true;
 }
 
+std::expected<json, std::string> DabSubprocess::ocrWindow(
+    int hwnd, int x, int y, int w, int h) {
+
+    std::vector<std::string> args = {"ocr", std::to_string(hwnd)};
+    if (w > 0 && h > 0) {
+        args.push_back(std::to_string(x));
+        args.push_back(std::to_string(y));
+        args.push_back(std::to_string(w));
+        args.push_back(std::to_string(h));
+    }
+    return runDab(args, 60000);
+}
+
+std::expected<json, std::string> DabSubprocess::runCommand(
+    const std::string& command, const std::vector<std::string>& args) {
+
+    std::vector<std::string> full_args = {command};
+    full_args.insert(full_args.end(), args.begin(), args.end());
+    return runDab(full_args);
+}
+
 } // namespace wizard::automation

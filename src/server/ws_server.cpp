@@ -385,6 +385,96 @@ void WsServer::handleTextMessage(ClientSession& session, ix::WebSocket& ws,
             }
             sendJson(ws, session, "project_list", {{"projects", projects}});
 
+        } else if (type == "set_instance_config") {
+            // Control instance settings: effort, model, permission_mode
+            std::string instance_id = j.value("instance_id", "");
+            std::string effort = j.value("effort", "");
+            std::string model = j.value("model", "");
+            std::string permission_mode = j.value("permission_mode", "");
+
+            if (instance_id.empty()) {
+                sendJson(ws, session, "error", {{"code", 400}, {"message", "instance_id required"}});
+                return;
+            }
+
+            spdlog::info("Config change for {}: effort={} model={} perm={}",
+                         instance_id, effort, model, permission_mode);
+
+            auto session_copy = session;
+            std::thread([this, session_copy, &ws, instance_id, effort, model, permission_mode]() mutable {
+                bool ok = true;
+                if (!effort.empty()) {
+                    ok = instance_mgr_->setInstanceEffort(instance_id, effort) && ok;
+                    std::this_thread::sleep_for(std::chrono::seconds(2));
+                }
+                if (!model.empty()) {
+                    ok = instance_mgr_->setInstanceModel(instance_id, model) && ok;
+                    std::this_thread::sleep_for(std::chrono::seconds(2));
+                }
+                if (!permission_mode.empty()) {
+                    ok = instance_mgr_->setInstancePermissionMode(instance_id, permission_mode) && ok;
+                }
+
+                try {
+                    sendJson(ws, session_copy, "instance_config_updated", {
+                        {"instance_id", instance_id},
+                        {"success", ok},
+                        {"effort", effort},
+                        {"model", model},
+                        {"permission_mode", permission_mode}
+                    });
+                } catch (...) {}
+
+                {
+                    std::lock_guard lock(sessions_mutex_);
+                    auto it = sessions_.find(session_copy.id);
+                    if (it != sessions_.end()) it->second.next_sequence = session_copy.next_sequence;
+                }
+            }).detach();
+
+        } else if (type == "configure_all_instances") {
+            // Apply settings to ALL active instances
+            std::string effort = j.value("effort", "");
+            std::string model = j.value("model", "");
+            std::string permission_mode = j.value("permission_mode", "");
+
+            spdlog::info("Configure all instances: effort={} model={} perm={}",
+                         effort, model, permission_mode);
+
+            auto session_copy = session;
+            std::thread([this, session_copy, &ws, effort, model, permission_mode]() mutable {
+                auto instances = instance_mgr_->listInstances();
+                for (const auto& inst : instances) {
+                    if (!effort.empty()) {
+                        instance_mgr_->setInstanceEffort(inst.id, effort);
+                        std::this_thread::sleep_for(std::chrono::seconds(2));
+                    }
+                    if (!model.empty()) {
+                        instance_mgr_->setInstanceModel(inst.id, model);
+                        std::this_thread::sleep_for(std::chrono::seconds(2));
+                    }
+                    if (!permission_mode.empty()) {
+                        instance_mgr_->setInstancePermissionMode(inst.id, permission_mode);
+                        std::this_thread::sleep_for(std::chrono::seconds(1));
+                    }
+                }
+
+                try {
+                    sendJson(ws, session_copy, "all_instances_configured", {
+                        {"count", (int)instances.size()},
+                        {"effort", effort},
+                        {"model", model},
+                        {"permission_mode", permission_mode}
+                    });
+                } catch (...) {}
+
+                {
+                    std::lock_guard lock(sessions_mutex_);
+                    auto it = sessions_.find(session_copy.id);
+                    if (it != sessions_.end()) it->second.next_sequence = session_copy.next_sequence;
+                }
+            }).detach();
+
         } else if (type == "text_message" || type == "text") {
             // Legacy text message: route to wizard instance terminal via DAB
             // Also queue in DB for the MCP server to pick up

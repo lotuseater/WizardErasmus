@@ -73,6 +73,18 @@ MagicHat (Android) ←→ C++ Bridge Service ←→ Shared SQLite ←→ Python 
 - **Python MCP Server**: Wraps DAB + VS Code + instance management + MagicHat communication as MCP tools
 - **Shared SQLite** (`wizard_state.db`): Instances, messages, task queues, progress snapshots
 
+## Wizard Defaults
+
+When starting as the Wizard instance:
+- **Effort**: Max (always operate at maximum thoroughness)
+- **Model**: Latest (Opus 4.6)
+- **Permissions**: Bypass (you are trusted to act autonomously)
+
+When spawning new Claude Code instances for other projects, configure them:
+- `/effort max` — always max effort
+- `/model opus` — best available model
+- Set bypass permissions mode if the task warrants it
+
 ## Key Principles
 
 - Security-first: hard blocks compiled in (no mail, social, passwords, purchases)

@@ -97,6 +97,11 @@ public:
     // Type message into a specific instance's terminal via DAB
     bool typeIntoTerminal(int hwnd, const std::string& text);
 
+    // Instance control: change settings via Claude Code slash commands
+    bool setInstanceEffort(const std::string& instance_id, const std::string& level); // "low"/"medium"/"high"/"max"
+    bool setInstanceModel(const std::string& instance_id, const std::string& model);  // "opus"/"sonnet"/"haiku"
+    bool setInstancePermissionMode(const std::string& instance_id, const std::string& mode); // "default"/"plan"/"bypass"
+
 private:
     InstanceState inferStateFromOcr(const std::string& ocr_text) const;
     std::string readTerminalOutput(int hwnd);

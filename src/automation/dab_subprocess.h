@@ -37,6 +37,12 @@ public:
         const std::string& window_title, int hwnd,
         const std::string& keys) override;
 
+    std::expected<json, std::string> ocrWindow(
+        int hwnd, int x, int y, int w, int h) override;
+
+    std::expected<json, std::string> runCommand(
+        const std::string& command, const std::vector<std::string>& args) override;
+
 private:
     // Run a DAB command and parse JSON output
     std::expected<json, std::string> runDab(

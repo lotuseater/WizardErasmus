@@ -557,8 +557,26 @@ void InstanceManager::pollInstance(const std::string& id) {
     }
     if (hwnd == 0) return;
 
-    auto ocr = runDabVscode("ocr_terminal", {std::to_string(hwnd)});
-    std::string text = ocr.value("text", ocr.value("raw_output", ""));
+    // Use bridge OCR directly (more reliable than dab_vscode subprocess)
+    // OCR the bottom portion of the window (terminal area, ~300px from bottom)
+    auto rect_result = bridge_->runCommand("get_window_rect", {std::to_string(hwnd)});
+    int win_h = 1000;
+    if (rect_result) {
+        auto r = rect_result->value("rect", json::object());
+        win_h = r.value("height", 1000);
+    }
+    int ocr_y = std::max(0, win_h - 350);  // bottom 350px = terminal area
+
+    auto ocr = bridge_->ocrWindow(hwnd, 0, ocr_y, 0, 0);  // full width, from y to bottom
+    std::string text;
+    if (ocr) {
+        text = ocr->value("text", "");
+    } else {
+        // Fallback: try full window OCR
+        auto full_ocr = bridge_->ocrWindow(hwnd);
+        if (full_ocr) text = full_ocr->value("text", "");
+    }
+
     auto new_state = inferStateFromOcr(text);
 
     {
@@ -753,8 +771,51 @@ std::optional<ClaudeInstance> InstanceManager::wizardInstance() const {
 }
 
 std::string InstanceManager::readTerminalOutput(int hwnd) {
-    auto result = runDabVscode("ocr_terminal", {std::to_string(hwnd)});
-    return result.value("text", result.value("raw_output", ""));
+    auto ocr = bridge_->ocrWindow(hwnd);
+    if (ocr) return ocr->value("text", "");
+    return "";
+}
+
+// ── Instance control ─────────────────────────────────────────────────
+
+bool InstanceManager::setInstanceEffort(const std::string& instance_id, const std::string& level) {
+    // Claude Code: type /effort <level> in the prompt
+    auto inst = getInstance(instance_id);
+    if (!inst || inst->vscode_hwnd == 0) return false;
+
+    // Type the slash command
+    return typeIntoTerminal(inst->vscode_hwnd, "/effort " + level);
+}
+
+bool InstanceManager::setInstanceModel(const std::string& instance_id, const std::string& model) {
+    // Claude Code: type /model <name> to change model
+    auto inst = getInstance(instance_id);
+    if (!inst || inst->vscode_hwnd == 0) return false;
+
+    return typeIntoTerminal(inst->vscode_hwnd, "/model " + model);
+}
+
+bool InstanceManager::setInstancePermissionMode(const std::string& instance_id, const std::string& mode) {
+    auto inst = getInstance(instance_id);
+    if (!inst || inst->vscode_hwnd == 0) return false;
+
+    int hwnd = inst->vscode_hwnd;
+
+    if (mode == "bypass" || mode == "auto") {
+        // Use Shift+Tab to toggle permission mode, or type the command
+        // Shift+Tab cycles through modes in Claude Code
+        (void)bridge_->sendKeys("", hwnd, "+{TAB}");
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        // May need multiple presses to reach bypass mode
+        (void)bridge_->sendKeys("", hwnd, "+{TAB}");
+        return true;
+    } else if (mode == "plan") {
+        return typeIntoTerminal(hwnd, "/plan");
+    } else {
+        // Default mode -- toggle back
+        (void)bridge_->sendKeys("", hwnd, "+{TAB}");
+        return true;
+    }
 }
 
 } // namespace wizard::core
