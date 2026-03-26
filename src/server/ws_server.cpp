@@ -708,6 +708,88 @@ void WsServer::handleTextMessage(ClientSession& session, ix::WebSocket& ws,
                     std::chrono::system_clock::now().time_since_epoch()).count()}
             });
 
+        } else if (type == "tool_call") {
+            // Direct tool execution via Python MCP subprocess
+            // Allows VS Code extension to call cognitive tools (save_memory, recall_memories, etc.)
+            std::string tool_name = j.value("tool", "");
+            json tool_input = j.value("input", json::object());
+
+            if (tool_name.empty()) {
+                sendJson(ws, session, "tool_error", {
+                    {"tool", tool_name}, {"error", "tool name required"}
+                });
+                return;
+            }
+
+            spdlog::info("Tool call from {}: {}", session.id, tool_name);
+
+            // Execute via Python subprocess on background thread
+            auto session_copy = session;
+            std::thread([this, session_copy, &ws, tool_name, tool_input]() mutable {
+                try {
+                    auto script = std::filesystem::current_path() / "src" / "mcp" / "call_tool.py";
+
+                    // Write args to temp file (avoids shell quoting issues)
+                    auto tmp_path = std::filesystem::temp_directory_path() / "wizard_tool_args.json";
+                    {
+                        std::ofstream f(tmp_path);
+                        f << tool_input.dump();
+                    }
+
+                    std::string cmd = std::format(
+                        "python \"{}\" \"{}\" < \"{}\"",
+                        script.string(), tool_name, tmp_path.string()
+                    );
+
+                    auto pipe = _popen(cmd.c_str(), "r");
+                    if (!pipe) {
+                        sendJson(ws, session_copy, "tool_error", {
+                            {"tool", tool_name}, {"error", "Failed to spawn Python"}
+                        });
+                        return;
+                    }
+
+                    std::string output;
+                    char buf[4096];
+                    while (fgets(buf, sizeof(buf), pipe)) {
+                        output += buf;
+                    }
+                    int exit_code = _pclose(pipe);
+
+                    if (exit_code == 0 && !output.empty()) {
+                        auto result = json::parse(output, nullptr, false);
+                        if (result.is_discarded()) {
+                            sendJson(ws, session_copy, "tool_result", {
+                                {"tool", tool_name},
+                                {"success", true},
+                                {"data", {{"raw", output}}}
+                            });
+                        } else {
+                            sendJson(ws, session_copy, "tool_result", {
+                                {"tool", tool_name},
+                                {"success", !result.contains("error")},
+                                {"data", result}
+                            });
+                        }
+                    } else {
+                        sendJson(ws, session_copy, "tool_error", {
+                            {"tool", tool_name},
+                            {"error", output.empty() ? "Tool execution failed" : output}
+                        });
+                    }
+                } catch (const std::exception& e) {
+                    sendJson(ws, session_copy, "tool_error", {
+                        {"tool", tool_name}, {"error", e.what()}
+                    });
+                }
+
+                {
+                    std::lock_guard lock(sessions_mutex_);
+                    auto it = sessions_.find(session_copy.id);
+                    if (it != sessions_.end()) it->second.next_sequence = session_copy.next_sequence;
+                }
+            }).detach();
+
         } else if (type == "ping") {
             sendJson(ws, session, "pong", {{"timestamp",
                 std::chrono::duration_cast<std::chrono::milliseconds>(

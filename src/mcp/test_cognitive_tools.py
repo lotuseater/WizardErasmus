@@ -29,13 +29,12 @@ import wizard_mcp_server as mcp
 
 @pytest.fixture(autouse=True)
 def clean_db():
-    """Reset DB between tests."""
-    if os.path.exists(TEST_DB):
-        os.remove(TEST_DB)
+    """Reset DB between tests by truncating structured_memory."""
     db.init_db()
+    # Clear all structured memory rows (don't delete DB to avoid import issues)
+    with db.get_db() as conn:
+        conn.execute("DELETE FROM structured_memory")
     yield
-    if os.path.exists(TEST_DB):
-        os.remove(TEST_DB)
 
 
 # ═══════════════════════════════════════════════════════════════════════
