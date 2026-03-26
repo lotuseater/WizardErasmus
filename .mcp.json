@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "wizard": {
+      "command": "python",
+      "args": ["src/mcp/wizard_mcp_server.py"],
+      "cwd": ".",
+      "env": {
+        "WIZARD_DB": "wizard_state.db",
+        "DAB_SCRIPT": "src/automation/python/dab.py",
+        "DAB_VSCODE_SCRIPT": "src/automation/python/dab_vscode.py"
+      }
+    }
+  }
+}

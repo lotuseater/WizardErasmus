@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Tests for wizard_db.py - shared SQLite database layer."""
+
+import os
+import sys
+import tempfile
+import time
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import wizard_db
+
+
+class TestWizardDb(unittest.TestCase):
+    """Unit tests for the shared wizard database."""
+
+    def setUp(self):
+        """Create a temp database for each test."""
+        self.tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        self.db_path = self.tmp.name
+        self.tmp.close()
+        wizard_db.init_db(self.db_path)
+
+    def tearDown(self):
+        """Clean up temp database."""
+        try:
+            os.unlink(self.db_path)
+        except OSError:
+            pass
+
+    # ── Instance tests ───────────────────────────────────────────────
+
+    def test_create_instance(self):
+        """Creating an instance returns a non-empty ID."""
+        iid = wizard_db.create_instance("C:/projects/test", db_path=self.db_path)
+        self.assertIsInstance(iid, str)
+        self.assertTrue(len(iid) > 0)
+
+    def test_create_instance_auto_name(self):
+        """Instance auto-derives project_name from path."""
+        iid = wizard_db.create_instance("C:/projects/my-app", db_path=self.db_path)
+        inst = wizard_db.get_instance(iid, db_path=self.db_path)
+        self.assertEqual(inst["project_name"], "my-app")
+        self.assertEqual(inst["project_path"], "C:/projects/my-app")
+        self.assertEqual(inst["state"], "starting")
+
+    def test_create_instance_custom_name(self):
+        """Instance can have a custom name."""
+        iid = wizard_db.create_instance("C:/x", project_name="Custom", db_path=self.db_path)
+        inst = wizard_db.get_instance(iid, db_path=self.db_path)
+        self.assertEqual(inst["project_name"], "Custom")
+
+    def test_update_instance(self):
+        """Updating instance fields works."""
+        iid = wizard_db.create_instance("C:/x", db_path=self.db_path)
+        wizard_db.update_instance(iid, db_path=self.db_path,
+                                  state="working", current_task="Fix bugs", vscode_hwnd=12345)
+        inst = wizard_db.get_instance(iid, db_path=self.db_path)
+        self.assertEqual(inst["state"], "working")
+        self.assertEqual(inst["current_task"], "Fix bugs")
+        self.assertEqual(inst["vscode_hwnd"], 12345)
+
+    def test_list_instances_excludes_stopped(self):
+        """list_instances excludes stopped instances."""
+        id1 = wizard_db.create_instance("C:/a", db_path=self.db_path)
+        id2 = wizard_db.create_instance("C:/b", db_path=self.db_path)
+        wizard_db.update_instance(id1, db_path=self.db_path, state="stopped")
+        instances = wizard_db.list_instances(db_path=self.db_path)
+        ids = [i["id"] for i in instances]
+        self.assertNotIn(id1, ids)
+        self.assertIn(id2, ids)
+
+    def test_get_instance_not_found(self):
+        """Getting a non-existent instance returns None."""
+        result = wizard_db.get_instance("nonexistent", db_path=self.db_path)
+        self.assertIsNone(result)
+
+    def test_delete_instance(self):
+        """Deleting an instance removes it."""
+        iid = wizard_db.create_instance("C:/x", db_path=self.db_path)
+        wizard_db.delete_instance(iid, db_path=self.db_path)
+        self.assertIsNone(wizard_db.get_instance(iid, db_path=self.db_path))
+
+    # ── MagicHat message tests ───────────────────────────────────────
+
+    def test_queue_and_read_messages(self):
+        """Queue incoming messages and read them as unread."""
+        wizard_db.queue_magichat_message("incoming", "Hello from phone",
+                                         sender="user", db_path=self.db_path)
+        wizard_db.queue_magichat_message("incoming", "Do task X",
+                                         sender="user", db_path=self.db_path)
+        msgs = wizard_db.get_unread_messages("incoming", db_path=self.db_path)
+        self.assertEqual(len(msgs), 2)
+        self.assertEqual(msgs[0]["content"], "Hello from phone")
+        self.assertEqual(msgs[1]["content"], "Do task X")
+
+    def test_mark_messages_read(self):
+        """Marking messages as read removes them from unread list."""
+        mid1 = wizard_db.queue_magichat_message("incoming", "msg1",
+                                                 sender="user", db_path=self.db_path)
+        mid2 = wizard_db.queue_magichat_message("incoming", "msg2",
+                                                 sender="user", db_path=self.db_path)
+        wizard_db.mark_messages_read([mid1], db_path=self.db_path)
+        msgs = wizard_db.get_unread_messages("incoming", db_path=self.db_path)
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual(msgs[0]["id"], mid2)
+
+    def test_outgoing_messages_separate(self):
+        """Incoming and outgoing messages don't mix."""
+        wizard_db.queue_magichat_message("incoming", "from user",
+                                         sender="user", db_path=self.db_path)
+        wizard_db.queue_magichat_message("outgoing", "from wizard",
+                                         sender="wizard", db_path=self.db_path)
+        incoming = wizard_db.get_unread_messages("incoming", db_path=self.db_path)
+        outgoing = wizard_db.get_unread_messages("outgoing", db_path=self.db_path)
+        self.assertEqual(len(incoming), 1)
+        self.assertEqual(len(outgoing), 1)
+        self.assertEqual(incoming[0]["content"], "from user")
+        self.assertEqual(outgoing[0]["content"], "from wizard")
+
+    # ── Task queue tests ─────────────────────────────────────────────
+
+    def test_queue_and_get_tasks(self):
+        """Queue tasks for an instance and retrieve them."""
+        iid = wizard_db.create_instance("C:/x", db_path=self.db_path)
+        wizard_db.queue_task(iid, "Add feature A", db_path=self.db_path)
+        wizard_db.queue_task(iid, "Fix bug B", db_path=self.db_path)
+        tasks = wizard_db.get_queued_tasks(iid, db_path=self.db_path)
+        self.assertEqual(len(tasks), 2)
+        self.assertEqual(tasks[0]["instruction"], "Add feature A")
+        self.assertEqual(tasks[1]["instruction"], "Fix bug B")
+
+    def test_update_task_status(self):
+        """Updating task status works and sets completed_at for 'completed'."""
+        iid = wizard_db.create_instance("C:/x", db_path=self.db_path)
+        tid = wizard_db.queue_task(iid, "Do stuff", db_path=self.db_path)
+        wizard_db.update_task_status(tid, "sent", db_path=self.db_path)
+        tasks = wizard_db.get_queued_tasks(iid, db_path=self.db_path)
+        self.assertEqual(len(tasks), 0)  # 'sent' is no longer 'queued'
+
+        wizard_db.update_task_status(tid, "completed", db_path=self.db_path)
+        # Verify completed_at was set
+        with wizard_db.get_db(self.db_path) as conn:
+            row = conn.execute("SELECT * FROM instance_tasks WHERE id = ?", (tid,)).fetchone()
+            self.assertEqual(row["status"], "completed")
+            self.assertIsNotNone(row["completed_at"])
+
+    def test_get_queued_tasks_all(self):
+        """get_queued_tasks with no instance_id returns all queued tasks."""
+        id1 = wizard_db.create_instance("C:/a", db_path=self.db_path)
+        id2 = wizard_db.create_instance("C:/b", db_path=self.db_path)
+        wizard_db.queue_task(id1, "task1", db_path=self.db_path)
+        wizard_db.queue_task(id2, "task2", db_path=self.db_path)
+        tasks = wizard_db.get_queued_tasks(db_path=self.db_path)
+        self.assertEqual(len(tasks), 2)
+
+    # ── Snapshot tests ───────────────────────────────────────────────
+
+    def test_save_and_get_snapshot(self):
+        """Save a snapshot and retrieve the latest one."""
+        iid = wizard_db.create_instance("C:/x", db_path=self.db_path)
+        wizard_db.save_snapshot(iid, "terminal output 1", "working", db_path=self.db_path)
+        wizard_db.save_snapshot(iid, "terminal output 2", "idle", db_path=self.db_path)
+        snap = wizard_db.get_latest_snapshot(iid, db_path=self.db_path)
+        self.assertIsNotNone(snap)
+        self.assertEqual(snap["terminal_text"], "terminal output 2")
+        self.assertEqual(snap["state"], "idle")
+
+    def test_snapshot_cleanup(self):
+        """Only last 50 snapshots per instance are kept."""
+        iid = wizard_db.create_instance("C:/x", db_path=self.db_path)
+        for i in range(60):
+            wizard_db.save_snapshot(iid, f"output {i}", "working", db_path=self.db_path)
+        with wizard_db.get_db(self.db_path) as conn:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM progress_snapshots WHERE instance_id = ?", (iid,)
+            ).fetchone()[0]
+            self.assertLessEqual(count, 50)
+
+    def test_snapshot_not_found(self):
+        """Getting snapshot for non-existent instance returns None."""
+        snap = wizard_db.get_latest_snapshot("nonexistent", db_path=self.db_path)
+        self.assertIsNone(snap)
+
+    # ── Concurrent access test ───────────────────────────────────────
+
+    def test_wal_mode(self):
+        """Database uses WAL mode for concurrent access."""
+        with wizard_db.get_db(self.db_path) as conn:
+            mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+            self.assertEqual(mode, "wal")
+
+
+if __name__ == "__main__":
+    unittest.main()
