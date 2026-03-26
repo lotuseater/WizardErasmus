@@ -477,8 +477,34 @@ void WsServer::handleTextMessage(ClientSession& session, ix::WebSocket& ws,
 
         } else if (type == "get_session_history") {
             // Read recent conversation from Claude Code session files
+            // Helper: strip invalid UTF-8 bytes to prevent json::dump() crash
+            auto sanitize_utf8 = [](const std::string& s) -> std::string {
+                std::string out;
+                out.reserve(s.size());
+                size_t i = 0;
+                while (i < s.size()) {
+                    unsigned char c = s[i];
+                    int len = 0;
+                    if (c < 0x80) len = 1;
+                    else if ((c & 0xE0) == 0xC0) len = 2;
+                    else if ((c & 0xF0) == 0xE0) len = 3;
+                    else if ((c & 0xF8) == 0xF0) len = 4;
+                    else { i++; continue; }  // invalid lead byte, skip
+                    if (i + len > s.size()) break;  // truncated
+                    bool valid = true;
+                    for (int j = 1; j < len; j++) {
+                        if ((s[i+j] & 0xC0) != 0x80) { valid = false; break; }
+                    }
+                    if (valid) out.append(s, i, len);
+                    i += valid ? len : 1;
+                }
+                return out;
+            };
+
             std::string instance_id = j.value("instance_id", "");
             int max_lines = j.value("max_lines", 200);
+            spdlog::info("get_session_history from client {}: instance={}, max_lines={}",
+                         session.id, instance_id, max_lines);
 
             auto inst = instance_mgr_->getInstance(instance_id);
             if (!inst) {
@@ -521,12 +547,11 @@ void WsServer::handleTextMessage(ClientSession& session, ix::WebSocket& ws,
                             if (norm_dir.find(norm_proj) == std::string::npos) continue;
                         }
 
-                        // Look for session files
-                        auto sessions_dir = proj_dir.path() / "sessions";
-                        if (!std::filesystem::exists(sessions_dir)) continue;
-
-                        for (const auto& sf : std::filesystem::directory_iterator(sessions_dir)) {
-                            if (sf.path().extension() == ".json" &&
+                        // Look for session JSONL files directly in the project dir
+                        // Claude Code stores them as <project-dir>/<uuid>.jsonl
+                        for (const auto& sf : std::filesystem::directory_iterator(proj_dir.path())) {
+                            if (sf.is_regular_file() &&
+                                sf.path().extension() == ".jsonl" &&
                                 sf.last_write_time() > latest_time) {
                                 latest_time = sf.last_write_time();
                                 latest_session = sf.path();
@@ -535,46 +560,73 @@ void WsServer::handleTextMessage(ClientSession& session, ix::WebSocket& ws,
                     }
 
                     if (!latest_session.empty()) {
-                        // Session files are JSONL (one JSON object per line)
-                        std::ifstream f(latest_session);
+                        // Read last portion of file (tail) to avoid parsing huge files
+                        // Most conversation messages are near the end
+                        std::ifstream f(latest_session, std::ios::ate | std::ios::binary);
                         if (f.is_open()) {
-                            // Read all lines, keep last N that are user/assistant messages
-                            std::vector<std::pair<std::string, std::string>> all_msgs;  // role, text
+                            auto file_size = f.tellg();
+                            // Read last 512KB max — enough for ~50 messages
+                            const std::streamoff tail_size = (std::min)((std::streamoff)file_size,
+                                                                        (std::streamoff)(512 * 1024));
+                            f.seekg(-tail_size, std::ios::end);
+
+                            // Skip partial first line
+                            if (f.tellg() > 0) {
+                                std::string skip;
+                                std::getline(f, skip);
+                            }
+
+                            std::vector<std::pair<std::string, std::string>> all_msgs;
                             std::string line;
                             while (std::getline(f, line)) {
                                 if (line.empty()) continue;
                                 try {
                                     auto obj = json::parse(line);
-                                    auto type = obj.value("type", "");
-                                    // Only extract user and assistant messages
-                                    if (type != "user" && type != "assistant") continue;
+                                    auto ltype = obj.value("type", "");
+                                    if (ltype != "user" && ltype != "assistant") continue;
                                     if (!obj.contains("message")) continue;
 
                                     auto& msg = obj["message"];
-                                    std::string role = msg.value("role", type);
+                                    std::string role = msg.value("role", ltype);
                                     std::string text;
+                                    std::string tool_summary;
 
+                                    bool has_user_text = false;
+                                    bool has_tool_result = false;
+                                    int tool_count = 0;
                                     if (msg.contains("content")) {
                                         if (msg["content"].is_string()) {
                                             text = msg["content"].get<std::string>();
+                                            if (role == "user") has_user_text = true;
                                         } else if (msg["content"].is_array()) {
                                             for (auto& block : msg["content"]) {
                                                 auto btype = block.value("type", "");
                                                 if (btype == "text") {
-                                                    text += block.value("text", "");
+                                                    auto t = block.value("text", "");
+                                                    if (!t.empty()) {
+                                                        text += t;
+                                                        if (role == "user") has_user_text = true;
+                                                    }
                                                 } else if (btype == "tool_use") {
-                                                    text += "\n[Tool: " + block.value("name", "?") + "]";
+                                                    tool_count++;
                                                 } else if (btype == "tool_result") {
-                                                    auto rt = block.value("content", "");
-                                                    if (rt.size() > 150) rt = rt.substr(0, 150) + "...";
-                                                    text += "\n[Result: " + rt + "]";
+                                                    has_tool_result = true;
                                                 }
                                             }
                                         }
                                     }
+                                    // Tool results come as "user" role but aren't user messages
+                                    // Skip them entirely — they're noisy in the UI
+                                    if (role == "user" && has_tool_result && !has_user_text) {
+                                        continue;
+                                    }
+                                    // For assistant msgs with only tool calls and no text, show brief summary
+                                    if (text.empty() && tool_count > 0) {
+                                        text = "Working... (" + std::to_string(tool_count) + " tool call" + (tool_count > 1 ? "s" : "") + ")";
+                                    }
 
                                     if (!text.empty()) {
-                                        // Truncate very long messages
+                                        text = sanitize_utf8(text);
                                         if (text.size() > 800) text = text.substr(0, 800) + "...";
                                         all_msgs.emplace_back(role, text);
                                     }
@@ -601,13 +653,24 @@ void WsServer::handleTextMessage(ClientSession& session, ix::WebSocket& ws,
                 spdlog::error("Error reading session history: {}", e.what());
             }
 
-            sendJson(ws, session, "session_history", {
-                {"instance_id", instance_id},
-                {"project_name", project_name},
-                {"messages", history},
-                {"raw_content", session_content.substr(0, 10000)},  // Cap at 10KB
-                {"count", (int)history.size()}
-            });
+            try {
+                json response = {
+                    {"instance_id", instance_id},
+                    {"project_name", project_name},
+                    {"messages", history},
+                    {"count", (int)history.size()}
+                };
+                // Verify it can be serialized before sending
+                auto dumped = response.dump();
+                spdlog::info("Session history response: {} bytes", dumped.size());
+                sendJson(ws, session, "session_history", response);
+            } catch (const std::exception& e) {
+                spdlog::error("Failed to serialize session history: {}", e.what());
+                sendJson(ws, session, "error", {
+                    {"code", 500},
+                    {"message", std::string("Session history serialization error: ") + e.what()}
+                });
+            }
 
         } else if (type == "text_message" || type == "text") {
             // Legacy text message: route to wizard instance terminal via DAB

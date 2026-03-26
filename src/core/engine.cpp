@@ -1,4 +1,5 @@
 #include "core/engine.h"
+#include <set>
 #include "automation/dab_subprocess.h"
 #include "tools/filesystem_tool.h"
 #include "tools/screenshot_tool.h"
@@ -233,34 +234,94 @@ std::string Engine::handleToolLoop(const ai::ClaudeResponse& response) {
             else if (tu.input.contains("url")) target = tu.input["url"].get<std::string>();
             else if (!tu.input.empty()) target = tu.input.dump().substr(0, 120);
 
-            auto result = tool_registry_.execute(tu.name, tu.input);
+            // Check Governor for approval
+            auto verdict = governor_->checkAndLog({
+                .tool_name = tu.name,
+                .target = target,
+                .raw_json = tu.input.dump()
+            });
+
+            // Read-only tools that don't need approval even in remote mode
+            static const std::set<std::string> auto_approve_tools = {
+                "browse_directory", "read_file", "find_files", "search_code",
+                "list_directory_tree", "git_status", "git_diff", "git_log",
+                "git_blame", "extract_symbols", "analyze_includes",
+                "suggest_context", "smart_context", "kb_status",
+                "recall_lessons", "get_project_notes", "search_knowledge",
+                "search_symbols", "query_includes", "index_project",
+                "take_screenshot", "get_ui_tree", "get_hover",
+                "go_to_definition", "find_references", "get_diagnostics",
+                "lsp_workspace_symbols", "parse_build_errors",
+            };
+
+            // In remote mode, promote Allow → AskUser for non-read-only tools
+            if (require_all_approvals_ && user_approval_cb_ &&
+                (verdict.verdict == security::ActionVerdict::Allow ||
+                 verdict.verdict == security::ActionVerdict::AllowLogged) &&
+                auto_approve_tools.find(tu.name) == auto_approve_tools.end()) {
+                verdict.verdict = security::ActionVerdict::AskUser;
+                verdict.reason = "Remote approval required";
+            }
+
             std::string result_text;
-            if (result) {
-                result_text = result->content;
-                if (!result->structured_data.is_null()) {
-                    result_text += "\n" + result->structured_data.dump(2);
+            bool should_execute = true;
+
+            if (verdict.verdict == security::ActionVerdict::DenySilent ||
+                verdict.verdict == security::ActionVerdict::DenyExplain) {
+                result_text = "Tool blocked by security policy: " + verdict.reason;
+                should_execute = false;
+                emitToolEvent({
+                    .tool_name = tu.name, .target = target,
+                    .verdict = "DENY", .reason = verdict.reason,
+                    .result = "", .success = false
+                });
+            } else if (verdict.verdict == security::ActionVerdict::AskUser) {
+                // Request user approval (via MagicHat or REPL)
+                emitToolEvent({
+                    .tool_name = tu.name, .target = target,
+                    .verdict = "ASK", .reason = verdict.reason,
+                    .result = "", .success = false
+                });
+
+                if (user_approval_cb_) {
+                    bool approved = user_approval_cb_(tu.name, target, verdict.reason);
+                    if (!approved) {
+                        result_text = "Tool execution denied by user.";
+                        should_execute = false;
+                        emitToolEvent({
+                            .tool_name = tu.name, .target = target,
+                            .verdict = "DENY_USER", .reason = "User denied",
+                            .result = "", .success = false
+                        });
+                    }
                 }
-                emitToolEvent({
-                    .tool_name = tu.name,
-                    .target = target,
-                    .verdict = "ALLOW",
-                    .reason = "",
-                    .result = result_text.substr(0, 200),
-                    .success = result->success
-                });
-            } else {
-                result_text = "Tool error: " + result.error();
-                // Determine if it was a security denial
-                bool is_deny = result_text.find("denied") != std::string::npos ||
-                               result_text.find("blocked") != std::string::npos;
-                emitToolEvent({
-                    .tool_name = tu.name,
-                    .target = target,
-                    .verdict = is_deny ? "DENY" : "ERROR",
-                    .reason = result.error(),
-                    .result = "",
-                    .success = false
-                });
+                // If no callback, allow (backwards compatible with REPL mode)
+            }
+
+            if (should_execute) {
+                auto result = tool_registry_.execute(tu.name, tu.input);
+                if (result) {
+                    result_text = result->content;
+                    if (!result->structured_data.is_null()) {
+                        result_text += "\n" + result->structured_data.dump(2);
+                    }
+                    emitToolEvent({
+                        .tool_name = tu.name, .target = target,
+                        .verdict = "ALLOW", .reason = "",
+                        .result = result_text.substr(0, 200),
+                        .success = result->success
+                    });
+                } else {
+                    result_text = "Tool error: " + result.error();
+                    bool is_deny = result_text.find("denied") != std::string::npos ||
+                                   result_text.find("blocked") != std::string::npos;
+                    emitToolEvent({
+                        .tool_name = tu.name, .target = target,
+                        .verdict = is_deny ? "DENY" : "ERROR",
+                        .reason = result.error(),
+                        .result = "", .success = false
+                    });
+                }
             }
 
             tool_results.push_back({

@@ -61,6 +61,9 @@ public:
         user_approval_cb_ = std::move(cb);
     }
 
+    // When true, ALL tool calls require user approval (for remote MagicHat clients)
+    void setRequireAllApprovals(bool require) { require_all_approvals_ = require; }
+
     // Access the audit log path for GUI display
     std::string auditLogPath() const { return config_.audit.path; }
 
@@ -91,6 +94,7 @@ private:
     int next_listener_id_ = 1;
 
     UserApprovalCallback user_approval_cb_;
+    bool require_all_approvals_ = false;
 
     static constexpr int kMaxToolLoops = 10;
 };

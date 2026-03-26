@@ -68,8 +68,9 @@ static json runPythonScript(const std::string& python_cmd,
                              const std::string& script,
                              const std::vector<std::string>& args,
                              int timeout_ms = 30000) {
-    // Build command line
-    std::string cmd = "\"" + python_cmd + "\" \"" + script + "\"";
+    // Build command line — avoid double-quoting the executable on Windows,
+    // as _popen goes through cmd.exe which misparses "exe" "arg" sequences.
+    std::string cmd = python_cmd + " \"" + script + "\"";
     for (const auto& a : args) {
         cmd += " \"" + a + "\"";
     }
@@ -380,23 +381,54 @@ bool InstanceManager::sendInstruction(const std::string& instance_id,
     return ok;
 }
 
-// ── Type into terminal via DAB ───────────────────────────────────────
+// ── Type into Claude Code input via DAB ──────────────────────────────
 
 bool InstanceManager::typeIntoTerminal(int hwnd, const std::string& text) {
-    // Focus the window via DAB
-    (void)bridge_->sendKeys("", hwnd, "");
+    auto dab_path = std::filesystem::path(dab_vscode_script_).parent_path() / "dab.py";
+    // Use generic_string (forward slashes) to avoid _popen/cmd.exe path issues on Windows
+    auto dab_script = dab_path.generic_string();
+    auto hwnd_str = std::to_string(hwnd);
+
+    spdlog::info("typeIntoTerminal hwnd={} dab='{}' text='{}'", hwnd, dab_script, text.substr(0, 80));
+
+    // Focus the VS Code window
+    auto r = runPythonScript("python", dab_script, {"focus", hwnd_str});
+    if (r.value("status", "") != "ok") {
+        spdlog::error("Failed to focus window {}: {}", hwnd, r.dump());
+        return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+
+    // Close any open menus/popups first
+    runPythonScript("python", dab_script,
+                    {"send_keys", hwnd_str, "{ESC}", "--force"});
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    // Focus Claude Code input (Ctrl+Esc)
+    r = runPythonScript("python", dab_script,
+                    {"send_keys", hwnd_str, "^{ESC}", "--force"});
+    spdlog::debug("Ctrl+Esc result: {}", r.dump().substr(0, 100));
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+
+    // Set clipboard and paste the instruction
+    r = runPythonScript("python", dab_script, {"clipboard_set", text});
+    if (r.value("status", "") != "ok") {
+        spdlog::error("Failed to set clipboard: {}", r.dump());
+        return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    r = runPythonScript("python", dab_script,
+                    {"send_keys", hwnd_str, "^v", "--force"});
+    spdlog::debug("Paste result: {}", r.dump().substr(0, 100));
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
 
-    // Set clipboard via DAB
-    auto dab_script = std::filesystem::path(dab_vscode_script_).parent_path() / "dab.py";
-    runPythonScript("python", dab_script.string(),
-                    {"clipboard_set", text});
+    // Submit with Enter
+    r = runPythonScript("python", dab_script,
+                    {"send_keys", hwnd_str, "{ENTER}", "--force"});
+    spdlog::debug("Enter result: {}", r.dump().substr(0, 100));
 
-    // Paste (Ctrl+V) then Enter
-    (void)bridge_->sendKeys("", hwnd, "^v");
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    (void)bridge_->sendKeys("", hwnd, "{ENTER}");
-
+    spdlog::info("Instruction sent to hwnd={}", hwnd);
     return true;
 }
 

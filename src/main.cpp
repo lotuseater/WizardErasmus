@@ -21,6 +21,43 @@
 #include <memory>
 #include <mutex>
 #include <condition_variable>
+#include <atomic>
+#include <csignal>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+// Global shutdown flag for signal handlers
+static std::atomic<bool> g_shutdown_requested{false};
+static std::condition_variable g_shutdown_cv;
+static std::mutex g_shutdown_mutex;
+
+static void request_shutdown() {
+    g_shutdown_requested.store(true);
+    g_shutdown_cv.notify_all();
+}
+
+#ifdef _WIN32
+static BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
+    switch (ctrl_type) {
+    case CTRL_C_EVENT:
+    case CTRL_BREAK_EVENT:
+    case CTRL_CLOSE_EVENT:
+    case CTRL_LOGOFF_EVENT:
+    case CTRL_SHUTDOWN_EVENT:
+        spdlog::info("Shutdown signal received (type={})", ctrl_type);
+        request_shutdown();
+        return TRUE;
+    }
+    return FALSE;
+}
+#else
+static void signal_handler(int sig) {
+    spdlog::info("Shutdown signal received (sig={})", sig);
+    request_shutdown();
+}
+#endif
 
 // Detect public IP via a simple HTTP GET
 static std::string detectPublicIp() {
@@ -381,10 +418,23 @@ int main(int argc, char* argv[]) {
 
         if (server_only) {
             spdlog::info("Running in server-only mode. Press Ctrl+C to stop.");
-            std::mutex m;
-            std::unique_lock lock(m);
-            std::condition_variable cv;
-            cv.wait(lock, []{ return false; });
+#ifdef _WIN32
+            SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+#else
+            std::signal(SIGINT, signal_handler);
+            std::signal(SIGTERM, signal_handler);
+#endif
+            // Block until shutdown is requested
+            {
+                std::unique_lock lock(g_shutdown_mutex);
+                g_shutdown_cv.wait(lock, []{ return g_shutdown_requested.load(); });
+            }
+            spdlog::info("Shutting down gracefully...");
+            instance_mgr->stopPolling();
+            if (ws_server) ws_server->stop();
+            if (upnp_mapping.active)
+                wizard::server::upnpRemovePortMapping(upnp_mapping.external_port);
+            return 0;
         }
 
         // Fallback: run REPL with Engine for interactive use
