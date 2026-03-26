@@ -475,6 +475,140 @@ void WsServer::handleTextMessage(ClientSession& session, ix::WebSocket& ws,
                 }
             }).detach();
 
+        } else if (type == "get_session_history") {
+            // Read recent conversation from Claude Code session files
+            std::string instance_id = j.value("instance_id", "");
+            int max_lines = j.value("max_lines", 200);
+
+            auto inst = instance_mgr_->getInstance(instance_id);
+            if (!inst) {
+                sendJson(ws, session, "error", {{"code", 404}, {"message", "Instance not found"}});
+                return;
+            }
+
+            // Find session files for this project
+            std::string project_name = inst->project_name;
+            json history = json::array();
+            std::string session_content;
+
+            try {
+                // Claude Code stores sessions in ~/.claude/projects/<project-path-hash>/sessions/
+                auto claude_dir = std::filesystem::path(std::getenv("USERPROFILE") ?
+                    std::getenv("USERPROFILE") : "C:/Users/Oleh") / ".claude" / "projects";
+
+                if (std::filesystem::exists(claude_dir)) {
+                    // Find the most recent session file across project dirs
+                    std::filesystem::path latest_session;
+                    std::filesystem::file_time_type latest_time;
+
+                    for (const auto& proj_dir : std::filesystem::directory_iterator(claude_dir)) {
+                        if (!proj_dir.is_directory()) continue;
+                        // Check if dir name contains project name
+                        auto dir_name = proj_dir.path().filename().string();
+                        // Project dirs are encoded, check for partial match
+                        auto lower_dir = dir_name;
+                        std::transform(lower_dir.begin(), lower_dir.end(), lower_dir.begin(), ::tolower);
+                        auto lower_proj = project_name;
+                        std::transform(lower_proj.begin(), lower_proj.end(), lower_proj.begin(), ::tolower);
+
+                        if (lower_dir.find(lower_proj) == std::string::npos &&
+                            lower_proj.find(lower_dir) == std::string::npos) {
+                            // Also try with hyphens/underscores normalized
+                            auto norm_dir = lower_dir;
+                            auto norm_proj = lower_proj;
+                            std::replace(norm_dir.begin(), norm_dir.end(), '_', '-');
+                            std::replace(norm_proj.begin(), norm_proj.end(), '_', '-');
+                            if (norm_dir.find(norm_proj) == std::string::npos) continue;
+                        }
+
+                        // Look for session files
+                        auto sessions_dir = proj_dir.path() / "sessions";
+                        if (!std::filesystem::exists(sessions_dir)) continue;
+
+                        for (const auto& sf : std::filesystem::directory_iterator(sessions_dir)) {
+                            if (sf.path().extension() == ".json" &&
+                                sf.last_write_time() > latest_time) {
+                                latest_time = sf.last_write_time();
+                                latest_session = sf.path();
+                            }
+                        }
+                    }
+
+                    if (!latest_session.empty()) {
+                        // Session files are JSONL (one JSON object per line)
+                        std::ifstream f(latest_session);
+                        if (f.is_open()) {
+                            // Read all lines, keep last N that are user/assistant messages
+                            std::vector<std::pair<std::string, std::string>> all_msgs;  // role, text
+                            std::string line;
+                            while (std::getline(f, line)) {
+                                if (line.empty()) continue;
+                                try {
+                                    auto obj = json::parse(line);
+                                    auto type = obj.value("type", "");
+                                    // Only extract user and assistant messages
+                                    if (type != "user" && type != "assistant") continue;
+                                    if (!obj.contains("message")) continue;
+
+                                    auto& msg = obj["message"];
+                                    std::string role = msg.value("role", type);
+                                    std::string text;
+
+                                    if (msg.contains("content")) {
+                                        if (msg["content"].is_string()) {
+                                            text = msg["content"].get<std::string>();
+                                        } else if (msg["content"].is_array()) {
+                                            for (auto& block : msg["content"]) {
+                                                auto btype = block.value("type", "");
+                                                if (btype == "text") {
+                                                    text += block.value("text", "");
+                                                } else if (btype == "tool_use") {
+                                                    text += "\n[Tool: " + block.value("name", "?") + "]";
+                                                } else if (btype == "tool_result") {
+                                                    auto rt = block.value("content", "");
+                                                    if (rt.size() > 150) rt = rt.substr(0, 150) + "...";
+                                                    text += "\n[Result: " + rt + "]";
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if (!text.empty()) {
+                                        // Truncate very long messages
+                                        if (text.size() > 800) text = text.substr(0, 800) + "...";
+                                        all_msgs.emplace_back(role, text);
+                                    }
+                                } catch (...) {
+                                    // Skip unparseable lines
+                                }
+                            }
+                            f.close();
+
+                            // Take last max_lines messages
+                            int start = (std::max)(0, (int)all_msgs.size() - max_lines);
+                            for (size_t i = start; i < all_msgs.size(); i++) {
+                                history.push_back({
+                                    {"role", all_msgs[i].first},
+                                    {"text", all_msgs[i].second}
+                                });
+                            }
+                        }
+                        spdlog::info("Read session history: {} msgs from {}",
+                                     history.size(), latest_session.filename().string());
+                    }
+                }
+            } catch (const std::exception& e) {
+                spdlog::error("Error reading session history: {}", e.what());
+            }
+
+            sendJson(ws, session, "session_history", {
+                {"instance_id", instance_id},
+                {"project_name", project_name},
+                {"messages", history},
+                {"raw_content", session_content.substr(0, 10000)},  // Cap at 10KB
+                {"count", (int)history.size()}
+            });
+
         } else if (type == "text_message" || type == "text") {
             // Legacy text message: route to wizard instance terminal via DAB
             // Also queue in DB for the MCP server to pick up
