@@ -35,6 +35,16 @@ struct DabConfig {
     std::string script = "src/automation/python/dab.py";
 };
 
+struct InstanceConfig {
+    int poll_interval_seconds = 10;
+    int max_instances = 5;
+    std::string claude_code_cmd = "claude";
+    std::string wizard_project_path;
+    std::string shared_db_path = "wizard_state.db";
+    bool auto_start_wizard = true;
+    bool start_wizard_in_vscode = true;
+};
+
 struct AppConfig {
     AnthropicConfig anthropic;
     std::vector<std::filesystem::path> workspaces;
@@ -44,6 +54,7 @@ struct AppConfig {
     ServerConfig server;
     AuditConfig audit;
     DabConfig dab;
+    InstanceConfig instances;
 };
 
 // Load config from YAML file

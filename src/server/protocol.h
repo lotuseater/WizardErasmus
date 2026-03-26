@@ -19,7 +19,17 @@ enum class MhpMessageType : uint8_t {
     Ping            = 0x08,
     Pong            = 0x09,
     SessionSync     = 0x0A,
-    Error           = 0x0B
+    Error           = 0x0B,
+
+    // Instance management (v2)
+    InstanceList    = 0x10,
+    InstanceUpdate  = 0x11,
+    CreateInstance  = 0x12,
+    StopInstance    = 0x13,
+    SendInstruction = 0x14,
+    InstanceCreated = 0x15,
+    InstanceStopped = 0x16,
+    TaskProgress    = 0x17
 };
 
 // MHP envelope — wire format matches MagicHat core:

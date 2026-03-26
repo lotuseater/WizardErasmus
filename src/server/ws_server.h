@@ -1,10 +1,11 @@
 #pragma once
 
-#include "core/engine.h"
+#include "core/instance_manager.h"
 #include "server/auth.h"
 #include "server/protocol.h"
 
 #include <ixwebsocket/IXWebSocketServer.h>
+#include <ixwebsocket/IXWebSocketMessage.h>
 
 #include <string>
 #include <memory>
@@ -26,7 +27,6 @@ struct ServerConfig {
 };
 
 // Generate a self-signed TLS certificate + private key using OpenSSL.
-// Returns true on success. Creates cert_path and key_path files.
 bool generateSelfSignedCert(const std::string& cert_path, const std::string& key_path);
 
 // Per-connection session state
@@ -37,11 +37,11 @@ struct ClientSession {
 };
 
 // WebSocket server implementing MHP (MagicHat Protocol).
-// Accepts MagicHat client connections, authenticates via PSK,
-// routes messages to the Wizard Erasmus engine, and sends responses back.
+// Routes messages between MagicHat clients and the InstanceManager.
+// Handles instance creation, stopping, instruction routing, and progress updates.
 class WsServer {
 public:
-    WsServer(ServerConfig config, std::shared_ptr<core::Engine> engine);
+    WsServer(ServerConfig config, std::shared_ptr<core::InstanceManager> instance_mgr);
     ~WsServer();
 
     void start();
@@ -50,6 +50,12 @@ public:
 
     std::string pairingCode() const;
     size_t clientCount() const;
+
+    // Broadcast instance update to all connected clients
+    void broadcastInstanceUpdate(const core::ClaudeInstance& instance);
+
+    // Broadcast outgoing MagicHat messages to all clients
+    void broadcastOutgoingMessages();
 
 private:
     void handleConnection(std::shared_ptr<ix::ConnectionState> state,
@@ -71,8 +77,10 @@ private:
     void sendMhp(ix::WebSocket& ws, ClientSession& session,
                  MhpMessageType type, const std::vector<uint8_t>& payload);
 
+    void sendInstanceList(ix::WebSocket& ws, ClientSession& session);
+
     ServerConfig config_;
-    std::shared_ptr<core::Engine> engine_;
+    std::shared_ptr<core::InstanceManager> instance_mgr_;
     Auth auth_;
 
     std::unique_ptr<ix::WebSocketServer> server_;
@@ -80,6 +88,10 @@ private:
 
     mutable std::mutex sessions_mutex_;
     std::unordered_map<std::string, ClientSession> sessions_;
+
+    // Keep track of WebSocket pointers for broadcasting
+    mutable std::mutex ws_mutex_;
+    std::unordered_map<std::string, ix::WebSocket*> ws_ptrs_;
 };
 
 } // namespace wizard::server
