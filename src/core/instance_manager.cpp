@@ -5,9 +5,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <filesystem>
 #include <format>
+#include <fstream>
 #include <random>
-#include <subprocess.h>
+#include <sstream>
 #include <thread>
 
 namespace wizard::core {
@@ -58,6 +61,51 @@ json ClaudeInstance::toJson() const {
     };
 }
 
+// ── Subprocess helper ────────────────────────────────────────────────
+
+static json runPythonScript(const std::string& python_cmd,
+                             const std::string& script,
+                             const std::vector<std::string>& args,
+                             int timeout_ms = 30000) {
+    // Build command line
+    std::string cmd = "\"" + python_cmd + "\" \"" + script + "\"";
+    for (const auto& a : args) {
+        cmd += " \"" + a + "\"";
+    }
+
+    // Use _popen on Windows to capture output
+#ifdef _WIN32
+    FILE* pipe = _popen(cmd.c_str(), "r");
+#else
+    FILE* pipe = popen(cmd.c_str(), "r");
+#endif
+    if (!pipe) {
+        return {{"status", "error"}, {"msg", "Failed to run command"}};
+    }
+
+    std::string output;
+    char buf[4096];
+    while (fgets(buf, sizeof(buf), pipe)) {
+        output += buf;
+    }
+
+#ifdef _WIN32
+    int rc = _pclose(pipe);
+#else
+    int rc = pclose(pipe);
+#endif
+
+    // Parse JSON output
+    if (!output.empty()) {
+        try {
+            return json::parse(output);
+        } catch (...) {
+            return {{"status", "ok"}, {"raw_output", output}};
+        }
+    }
+    return {{"status", rc == 0 ? "ok" : "error"}};
+}
+
 // ── InstanceManager ──────────────────────────────────────────────────
 
 InstanceManager::InstanceManager(InstanceConfig config,
@@ -71,6 +119,15 @@ InstanceManager::InstanceManager(InstanceConfig config,
 
     spdlog::info("InstanceManager initialized (max_instances={}, poll={}s)",
                  config_.max_instances, config_.poll_interval_seconds);
+
+    // Auto-detect dab_vscode script path if not provided
+    if (dab_vscode_script_.empty() && !config_.wizard_project_path.empty()) {
+        auto candidate = std::filesystem::path(config_.wizard_project_path)
+            / "src" / "automation" / "python" / "dab_vscode.py";
+        if (std::filesystem::exists(candidate)) {
+            dab_vscode_script_ = candidate.string();
+        }
+    }
 
     initDb();
 }
@@ -90,11 +147,9 @@ void InstanceManager::initDb() {
         return;
     }
 
-    // Enable WAL mode for concurrent access with Python MCP server
     sqlite3_exec(db_, "PRAGMA journal_mode=WAL", nullptr, nullptr, nullptr);
     sqlite3_exec(db_, "PRAGMA busy_timeout=5000", nullptr, nullptr, nullptr);
 
-    // Create tables (same schema as wizard_db.py)
     const char* schema = R"SQL(
         CREATE TABLE IF NOT EXISTS instances (
             id TEXT PRIMARY KEY,
@@ -154,38 +209,14 @@ void InstanceManager::closeDb() {
 
 json InstanceManager::runDabVscode(const std::string& cmd,
                                     const std::vector<std::string>& args) {
-    std::vector<std::string> full_args = {"python", dab_vscode_script_, cmd};
+    if (dab_vscode_script_.empty()) {
+        return {{"status", "error"}, {"msg", "dab_vscode script not configured"}};
+    }
+
+    std::vector<std::string> full_args = {cmd};
     full_args.insert(full_args.end(), args.begin(), args.end());
 
-    try {
-        // Use bridge's underlying DAB to run dab_vscode command
-        // For now, use subprocess directly
-        std::string command = "python \"" + dab_vscode_script_ + "\" " + cmd;
-        for (const auto& a : args) {
-            command += " \"" + a + "\"";
-        }
-
-        // Simple subprocess execution
-        auto result = std::system(("cd /d \"" + config_.wizard_project_path + "\" && " +
-                                   command + " > __dab_vscode_out.json 2>&1").c_str());
-
-        // Read output file
-        std::ifstream f(config_.wizard_project_path + "/__dab_vscode_out.json");
-        if (f) {
-            std::string content((std::istreambuf_iterator<char>(f)),
-                                 std::istreambuf_iterator<char>());
-            f.close();
-            std::filesystem::remove(config_.wizard_project_path + "/__dab_vscode_out.json");
-            try {
-                return json::parse(content);
-            } catch (...) {
-                return {{"status", "ok"}, {"raw_output", content}};
-            }
-        }
-        return {{"status", "error"}, {"msg", "No output"}};
-    } catch (const std::exception& e) {
-        return {{"status", "error"}, {"msg", e.what()}};
-    }
+    return runPythonScript("python", dab_vscode_script_, full_args);
 }
 
 // ── Instance lifecycle ───────────────────────────────────────────────
@@ -202,7 +233,6 @@ static std::string generateId() {
 
 std::string InstanceManager::createInstance(const std::string& project_path,
                                              const std::string& initial_instruction) {
-    // Check capacity
     {
         std::lock_guard lock(instances_mutex_);
         int active = 0;
@@ -219,14 +249,13 @@ std::string InstanceManager::createInstance(const std::string& project_path,
     auto project_name = std::filesystem::path(project_path).filename().string();
     auto now = std::chrono::system_clock::now();
 
-    ClaudeInstance inst{
-        .id = id,
-        .project_path = project_path,
-        .project_name = project_name,
-        .state = InstanceState::Starting,
-        .created_at = now,
-        .last_checked = now
-    };
+    ClaudeInstance inst;
+    inst.id = id;
+    inst.project_path = project_path;
+    inst.project_name = project_name;
+    inst.state = InstanceState::Starting;
+    inst.created_at = now;
+    inst.last_checked = now;
 
     {
         std::lock_guard lock(instances_mutex_);
@@ -235,45 +264,35 @@ std::string InstanceManager::createInstance(const std::string& project_path,
 
     spdlog::info("Creating instance {} for {}", id, project_name);
 
-    // Open VS Code window for the project
+    // Open VS Code window
     auto result = runDabVscode("open_project", {project_path});
-    if (result.contains("error")) {
+    if (result.contains("error") && result["error"].is_string()) {
         spdlog::error("Failed to open VS Code: {}", result.dump());
         std::lock_guard lock(instances_mutex_);
         instances_[id].state = InstanceState::Error;
         return id;
     }
 
-    // Wait for window to appear
     std::this_thread::sleep_for(std::chrono::seconds(3));
 
-    // Find the VS Code window
+    // Find VS Code window
     auto find_result = runDabVscode("find_vscode", {project_name});
-    auto windows = find_result.value("windows", json::array());
-    if (windows.empty()) {
-        windows = find_result.value("matches", json::array());
-    }
-
     int hwnd = 0;
-    if (!windows.empty()) {
-        hwnd = windows[0].value("hwnd", 0);
-    }
+    auto windows = find_result.value("windows", json::array());
+    if (windows.empty()) windows = find_result.value("matches", json::array());
+    if (!windows.empty()) hwnd = windows[0].value("hwnd", 0);
 
     {
         std::lock_guard lock(instances_mutex_);
         instances_[id].vscode_hwnd = hwnd;
     }
 
-    if (hwnd == 0) {
-        spdlog::warn("Could not find VS Code window for {}", project_name);
+    if (hwnd != 0) {
+        runDabVscode("launch_claude", {std::to_string(hwnd)});
+        std::this_thread::sleep_for(std::chrono::seconds(5));
     } else {
-        // Launch Claude Code in the terminal
-        auto launch = runDabVscode("launch_claude", {std::to_string(hwnd)});
-        spdlog::info("Claude Code launch result: {}", launch.dump().substr(0, 200));
+        spdlog::warn("Could not find VS Code window for {}", project_name);
     }
-
-    // Wait for Claude Code to initialize
-    std::this_thread::sleep_for(std::chrono::seconds(5));
 
     {
         std::lock_guard lock(instances_mutex_);
@@ -285,73 +304,91 @@ std::string InstanceManager::createInstance(const std::string& project_path,
         }
     }
 
-    // Send initial instruction if provided
     if (!initial_instruction.empty() && hwnd != 0) {
         typeIntoTerminal(hwnd, initial_instruction);
     }
 
     syncToDb();
-    emitStateChange(instances_[id]);
+
+    ClaudeInstance updated;
+    {
+        std::lock_guard lock(instances_mutex_);
+        updated = instances_[id];
+    }
+    emitStateChange(updated);
 
     return id;
 }
 
 bool InstanceManager::stopInstance(const std::string& instance_id) {
-    std::lock_guard lock(instances_mutex_);
-    auto it = instances_.find(instance_id);
-    if (it == instances_.end()) return false;
+    int hwnd = 0;
+    {
+        std::lock_guard lock(instances_mutex_);
+        auto it = instances_.find(instance_id);
+        if (it == instances_.end()) return false;
+        hwnd = it->second.vscode_hwnd;
+        it->second.state = InstanceState::Stopped;
+    }
 
-    int hwnd = it->second.vscode_hwnd;
     if (hwnd != 0) {
-        // Send /exit to Claude Code
         typeIntoTerminal(hwnd, "/exit");
     }
 
-    it->second.state = InstanceState::Stopped;
     spdlog::info("Stopped instance {}", instance_id);
-    emitStateChange(it->second);
+
+    ClaudeInstance updated;
+    {
+        std::lock_guard lock(instances_mutex_);
+        updated = instances_[instance_id];
+    }
+    emitStateChange(updated);
     syncToDb();
     return true;
 }
 
 bool InstanceManager::sendInstruction(const std::string& instance_id,
                                        const std::string& instruction) {
-    std::lock_guard lock(instances_mutex_);
-    auto it = instances_.find(instance_id);
-    if (it == instances_.end()) return false;
-
-    int hwnd = it->second.vscode_hwnd;
-    if (hwnd == 0) return false;
-
-    if (typeIntoTerminal(hwnd, instruction)) {
+    int hwnd = 0;
+    {
+        std::lock_guard lock(instances_mutex_);
+        auto it = instances_.find(instance_id);
+        if (it == instances_.end()) return false;
+        hwnd = it->second.vscode_hwnd;
+        if (hwnd == 0) return false;
         it->second.current_task = instruction;
         it->second.state = InstanceState::Working;
         it->second.last_checked = std::chrono::system_clock::now();
-        emitStateChange(it->second);
-        syncToDb();
-        return true;
     }
-    return false;
+
+    bool ok = typeIntoTerminal(hwnd, instruction);
+    if (ok) {
+        ClaudeInstance updated;
+        {
+            std::lock_guard lock(instances_mutex_);
+            updated = instances_[instance_id];
+        }
+        emitStateChange(updated);
+        syncToDb();
+    }
+    return ok;
 }
 
 // ── Type into terminal via DAB ───────────────────────────────────────
 
 bool InstanceManager::typeIntoTerminal(int hwnd, const std::string& text) {
-    // Focus window
-    bridge_->sendKeys("", hwnd, "");  // Just focus via dab
+    // Focus the window via DAB
+    (void)bridge_->sendKeys("", hwnd, "");
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
 
-    // Use clipboard paste for reliability
-    auto clip_result = bridge_->typeText("clipboard", 0, text);  // Set clipboard
-    if (!clip_result) {
-        spdlog::error("Failed to set clipboard: {}", clip_result.error());
-        return false;
-    }
+    // Set clipboard via DAB
+    auto dab_script = std::filesystem::path(dab_vscode_script_).parent_path() / "dab.py";
+    runPythonScript("python", dab_script.string(),
+                    {"clipboard_set", text});
 
-    // Ctrl+V to paste, then Enter
-    bridge_->sendKeys("", hwnd, "^v");
+    // Paste (Ctrl+V) then Enter
+    (void)bridge_->sendKeys("", hwnd, "^v");
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    bridge_->sendKeys("", hwnd, "{ENTER}");
+    (void)bridge_->sendKeys("", hwnd, "{ENTER}");
 
     return true;
 }
@@ -381,58 +418,47 @@ void InstanceManager::discoverExistingInstances() {
 
     auto result = runDabVscode("find_vscode");
     auto windows = result.value("windows", json::array());
-    if (windows.empty()) {
-        windows = result.value("matches", json::array());
-    }
+    if (windows.empty()) windows = result.value("matches", json::array());
 
     for (const auto& w : windows) {
         int hwnd = w.value("hwnd", 0);
         std::string title = w.value("title", "");
 
-        // Check if we already track this window
         bool found = false;
         {
             std::lock_guard lock(instances_mutex_);
             for (const auto& [_, inst] : instances_) {
-                if (inst.vscode_hwnd == hwnd) {
-                    found = true;
-                    break;
-                }
+                if (inst.vscode_hwnd == hwnd) { found = true; break; }
             }
         }
         if (found) continue;
 
-        // OCR the terminal to check if Claude Code is running
+        // OCR terminal to check for Claude Code
         auto ocr = runDabVscode("ocr_terminal", {std::to_string(hwnd)});
         std::string terminal_text = ocr.value("text", ocr.value("raw_output", ""));
 
-        // Look for Claude Code signatures
         bool has_claude = terminal_text.find(">") != std::string::npos ||
                           terminal_text.find("claude") != std::string::npos ||
                           terminal_text.find("Claude") != std::string::npos;
 
         if (has_claude) {
             auto id = generateId();
-            // Extract project name from title (format: "folder - Visual Studio Code")
             auto dash_pos = title.find(" - ");
             std::string name = dash_pos != std::string::npos ? title.substr(0, dash_pos) : title;
 
-            ClaudeInstance inst{
-                .id = id,
-                .project_path = "",  // Unknown for discovered instances
-                .project_name = name,
-                .vscode_hwnd = hwnd,
-                .state = inferStateFromOcr(terminal_text),
-                .last_output = terminal_text,
-                .created_at = std::chrono::system_clock::now(),
-                .last_checked = std::chrono::system_clock::now()
-            };
+            ClaudeInstance inst;
+            inst.id = id;
+            inst.project_name = name;
+            inst.vscode_hwnd = hwnd;
+            inst.state = inferStateFromOcr(terminal_text);
+            inst.last_output = terminal_text;
+            inst.created_at = std::chrono::system_clock::now();
+            inst.last_checked = std::chrono::system_clock::now();
 
             {
                 std::lock_guard lock(instances_mutex_);
                 instances_[id] = inst;
             }
-
             spdlog::info("Discovered instance: {} (hwnd={}, state={})",
                          name, hwnd, instanceStateToString(inst.state));
         }
@@ -455,7 +481,6 @@ void InstanceManager::startPolling() {
                 spdlog::error("Polling error: {}", e.what());
             }
 
-            // Sleep in small increments so we can stop quickly
             for (int i = 0; i < config_.poll_interval_seconds * 10; ++i) {
                 if (token.stop_requested() || !polling_) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -500,25 +525,20 @@ void InstanceManager::pollInstance(const std::string& id) {
         if (it == instances_.end()) return;
         hwnd = it->second.vscode_hwnd;
     }
-
     if (hwnd == 0) return;
 
-    // OCR the terminal
     auto ocr = runDabVscode("ocr_terminal", {std::to_string(hwnd)});
     std::string text = ocr.value("text", ocr.value("raw_output", ""));
-
     auto new_state = inferStateFromOcr(text);
 
     {
         std::lock_guard lock(instances_mutex_);
         auto it = instances_.find(id);
         if (it == instances_.end()) return;
-
         auto old_state = it->second.state;
         it->second.last_output = text;
         it->second.state = new_state;
         it->second.last_checked = std::chrono::system_clock::now();
-
         if (old_state != new_state) {
             spdlog::info("Instance {} state: {} -> {}", id,
                          instanceStateToString(old_state),
@@ -528,13 +548,12 @@ void InstanceManager::pollInstance(const std::string& id) {
     }
 }
 
-// ── State inference from OCR ─────────────────────────────────────────
+// ── State inference ──────────────────────────────────────────────────
 
 InstanceState InstanceManager::inferStateFromOcr(const std::string& ocr_text) const {
     if (ocr_text.empty()) return InstanceState::Starting;
 
-    // Get last few lines
-    auto lines = std::vector<std::string>{};
+    std::vector<std::string> lines;
     std::istringstream iss(ocr_text);
     std::string line;
     while (std::getline(iss, line)) lines.push_back(line);
@@ -544,36 +563,25 @@ InstanceState InstanceManager::inferStateFromOcr(const std::string& ocr_text) co
         last_lines += lines[i] + "\n";
     }
 
-    // Convert to lowercase for matching
     auto lower = last_lines;
     std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
 
-    // Check for idle prompt (> at end)
+    // Idle: ends with >
     if (!lines.empty()) {
-        auto& last = lines.back();
-        auto trimmed = last;
+        auto trimmed = lines.back();
         while (!trimmed.empty() && (trimmed.back() == ' ' || trimmed.back() == '\r'))
             trimmed.pop_back();
-        if (trimmed.ends_with(">") || trimmed.ends_with("> ")) {
-            return InstanceState::Idle;
-        }
+        if (!trimmed.empty() && trimmed.back() == '>') return InstanceState::Idle;
     }
 
-    // Check for permission/approval prompts
     if (lower.find("allow") != std::string::npos ||
-        lower.find("deny") != std::string::npos ||
         lower.find("yes/no") != std::string::npos ||
-        lower.find("do you want") != std::string::npos ||
-        lower.find("permission") != std::string::npos) {
+        lower.find("do you want") != std::string::npos)
         return InstanceState::WaitingInput;
-    }
 
-    // Check for errors
     if (lower.find("error:") != std::string::npos ||
-        lower.find("traceback") != std::string::npos ||
-        lower.find("failed") != std::string::npos) {
+        lower.find("traceback") != std::string::npos)
         return InstanceState::Error;
-    }
 
     return InstanceState::Working;
 }
@@ -583,7 +591,6 @@ InstanceState InstanceManager::inferStateFromOcr(const std::string& ocr_text) co
 void InstanceManager::queueIncomingMessage(const std::string& content,
                                             const std::string& target_instance_id) {
     if (!db_) return;
-
     auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
 
@@ -592,7 +599,7 @@ void InstanceManager::queueIncomingMessage(const std::string& content,
     sqlite3_stmt* stmt = nullptr;
     sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr);
     sqlite3_bind_text(stmt, 1, content.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 2, target_instance_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, target_instance_id.empty() ? nullptr : target_instance_id.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_int64(stmt, 3, now_ms);
     sqlite3_step(stmt);
     sqlite3_finalize(stmt);
@@ -602,27 +609,26 @@ json InstanceManager::getOutgoingMessages() {
     if (!db_) return json::array();
 
     json messages = json::array();
-    const char* sql = "SELECT * FROM magichat_messages WHERE direction = 'outgoing' AND read = 0 ORDER BY timestamp ASC";
+    const char* sql = "SELECT id, content, target_instance_id, timestamp FROM magichat_messages "
+                      "WHERE direction = 'outgoing' AND read = 0 ORDER BY timestamp ASC";
     sqlite3_stmt* stmt = nullptr;
     sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr);
 
     while (sqlite3_step(stmt) == SQLITE_ROW) {
         json msg;
         msg["id"] = sqlite3_column_int(stmt, 0);
-        msg["content"] = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
-        msg["target_instance_id"] = sqlite3_column_text(stmt, 3) ?
-            reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3)) : "";
-        msg["timestamp"] = sqlite3_column_int64(stmt, 5);
+        msg["content"] = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+        auto target = sqlite3_column_text(stmt, 2);
+        msg["target_instance_id"] = target ? reinterpret_cast<const char*>(target) : "";
+        msg["timestamp"] = sqlite3_column_int64(stmt, 3);
         messages.push_back(msg);
     }
     sqlite3_finalize(stmt);
 
-    // Mark as read
     if (!messages.empty()) {
         sqlite3_exec(db_, "UPDATE magichat_messages SET read = 1 WHERE direction = 'outgoing' AND read = 0",
                      nullptr, nullptr, nullptr);
     }
-
     return messages;
 }
 
@@ -660,26 +666,26 @@ void InstanceManager::syncToDb() {
 void InstanceManager::processDbQueue() {
     if (!db_) return;
 
-    // Check for queued tasks from the MCP server
     const char* sql = "SELECT id, instance_id, instruction FROM instance_tasks WHERE status = 'queued' ORDER BY created_at ASC";
     sqlite3_stmt* stmt = nullptr;
     sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr);
 
+    std::vector<std::tuple<int, std::string, std::string>> tasks;
     while (sqlite3_step(stmt) == SQLITE_ROW) {
-        int task_id = sqlite3_column_int(stmt, 0);
-        std::string instance_id = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
-        std::string instruction = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
+        tasks.emplace_back(
+            sqlite3_column_int(stmt, 0),
+            reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1)),
+            reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2))
+        );
+    }
+    sqlite3_finalize(stmt);
 
+    for (const auto& [task_id, instance_id, instruction] : tasks) {
         spdlog::info("Processing queued task {} for instance {}", task_id, instance_id);
-
-        // Send instruction to instance
         sendInstruction(instance_id, instruction);
-
-        // Mark task as sent
         std::string update = "UPDATE instance_tasks SET status = 'sent' WHERE id = " + std::to_string(task_id);
         sqlite3_exec(db_, update.c_str(), nullptr, nullptr, nullptr);
     }
-    sqlite3_finalize(stmt);
 }
 
 // ── State change listeners ───────────────────────────────────────────
@@ -699,9 +705,8 @@ void InstanceManager::removeStateChangeListener(int id) {
 void InstanceManager::emitStateChange(const ClaudeInstance& instance) {
     std::lock_guard lock(listeners_mutex_);
     for (auto& [id, cb] : listeners_) {
-        try {
-            cb(instance);
-        } catch (const std::exception& e) {
+        try { cb(instance); }
+        catch (const std::exception& e) {
             spdlog::warn("State change listener {} threw: {}", id, e.what());
         }
     }

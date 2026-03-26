@@ -25,6 +25,7 @@ find_package(miniupnpc CONFIG REQUIRED)
 # Core library (shared between engine and tests)
 add_library(wizard_core STATIC
     src/core/engine.cpp
+    src/core/instance_manager.cpp
     src/core/session.cpp
     src/core/config.cpp
     src/ai/claude_client.cpp
