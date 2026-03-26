@@ -26,3 +26,18 @@ Thumbs.db
 .env
 *.key
 *.pem
+
+# SQLite databases (runtime data)
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+*.db-shm
+*.db-wal
+
+# Screenshots (debug/testing)
+screenshots/
+
+# Python cache
+__pycache__/
+*.pyc
