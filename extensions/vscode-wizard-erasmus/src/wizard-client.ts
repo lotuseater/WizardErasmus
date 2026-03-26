@@ -1,27 +1,41 @@
 import WebSocket from 'ws';
 import * as vscode from 'vscode';
 
-export interface WizardMessage {
+export interface ClaudeInstance {
+    id: string;
+    project_name: string;
+    project_path: string;
+    state: string;
+    current_task: string;
+    last_output: string;
+    vscode_hwnd: number;
+    created_at: number;
+    last_checked: number;
+}
+
+export interface BridgeMessage {
     type: string;
+    sequence?: number;
+    // auth
+    authenticated?: boolean;
+    session_id?: string;
+    server?: string;
+    version?: string;
+    // instance data
+    instances?: ClaudeInstance[];
+    instance?: ClaudeInstance;
+    instance_id?: string;
+    // text
     text?: string;
     sender?: string;
     timestamp?: number;
-    sequence?: number;
-    tool_name?: string;
-    target?: string;
-    verdict?: string;
-    result?: string;
-    success?: boolean;
-    authenticated?: boolean;
-    session_id?: string;
-    error?: string;
+    // error
     code?: number;
     message?: string;
 }
 
-export type MessageHandler = (msg: WizardMessage) => void;
+export type MessageHandler = (msg: BridgeMessage) => void;
 
-// Output channel for debugging
 const log = vscode.window.createOutputChannel('Wizard Erasmus');
 
 export class WizardClient {
@@ -32,13 +46,11 @@ export class WizardClient {
     private reconnectTimer: NodeJS.Timeout | null = null;
     private _connected = false;
     private _authenticated = false;
-    private _sessionId = '';
     private sequence = 1;
     private connecting = false;
 
     get connected(): boolean { return this._connected; }
     get authenticated(): boolean { return this._authenticated; }
-    get sessionId(): string { return this._sessionId; }
 
     onMessage(handler: MessageHandler) {
         this.handlers.push(handler);
@@ -47,12 +59,11 @@ export class WizardClient {
     connect(url: string, psk: string = '') {
         this.url = url;
         this.psk = psk;
-        log.appendLine(`[connect] url=${url} psk=${psk ? 'set(' + psk.length + ' chars)' : 'none'}`);
+        log.appendLine(`[connect] url=${url}`);
         this.doConnect();
     }
 
     disconnect() {
-        log.appendLine('[disconnect] Closing');
         if (this.reconnectTimer) {
             clearTimeout(this.reconnectTimer);
             this.reconnectTimer = null;
@@ -66,51 +77,59 @@ export class WizardClient {
         this.connecting = false;
     }
 
-    sendText(text: string): boolean {
-        log.appendLine(`[sendText] connected=${this._connected} readyState=${this.ws?.readyState} text="${text.substring(0, 50)}"`);
+    // ── Instance management messages ─────────────────────────────────
 
-        if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-            log.appendLine('[sendText] FAILED: WebSocket not open');
-            return false;
-        }
-
-        const msg = {
-            type: 'text',
-            text: text,
-            sequence: this.sequence++
-        };
-        const json = JSON.stringify(msg);
-        log.appendLine(`[sendText] Sending ${json.length} bytes`);
-        this.ws.send(json);
-        return true;
+    sendCreateInstance(projectPath: string, initialInstruction?: string): boolean {
+        return this.sendMsg({
+            type: 'create_instance',
+            project_path: projectPath,
+            initial_instruction: initialInstruction || ''
+        });
     }
 
-    // Execute a tool directly (no Claude round-trip)
-    callTool(tool: string, input: Record<string, any> = {}): boolean {
-        log.appendLine(`[callTool] ${tool} input=${JSON.stringify(input).substring(0, 80)}`);
+    sendInstruction(instanceId: string, instruction: string): boolean {
+        return this.sendMsg({
+            type: 'send_instruction',
+            instance_id: instanceId,
+            instruction: instruction
+        });
+    }
 
+    sendStopInstance(instanceId: string): boolean {
+        return this.sendMsg({
+            type: 'stop_instance',
+            instance_id: instanceId
+        });
+    }
+
+    requestInstanceList(): boolean {
+        return this.sendMsg({ type: 'request_instance_list' });
+    }
+
+    sendTextMessage(text: string, instanceId?: string): boolean {
+        return this.sendMsg({
+            type: 'text_message',
+            text: text,
+            instance_id: instanceId || ''
+        });
+    }
+
+    // ── Internal ─────────────────────────────────────────────────────
+
+    private sendMsg(payload: Record<string, any>): boolean {
         if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+            log.appendLine(`[send] FAILED: not connected (type=${payload.type})`);
             return false;
         }
-
-        const msg = {
-            type: 'tool_call',
-            tool: tool,
-            input: input,
-            sequence: this.sequence++
-        };
-        this.ws.send(JSON.stringify(msg));
+        payload.sequence = this.sequence++;
+        this.ws.send(JSON.stringify(payload));
         return true;
     }
 
     private doConnect() {
-        if (this.connecting) {
-            log.appendLine('[doConnect] Already connecting, skip');
-            return;
-        }
+        if (this.connecting) return;
         this.connecting = true;
 
-        // Close any existing connection
         if (this.ws) {
             try { this.ws.close(); } catch {}
             this.ws = null;
@@ -122,21 +141,18 @@ export class WizardClient {
                 options.headers = { 'X-MHP-Auth': this.psk };
             }
 
-            log.appendLine(`[doConnect] Opening WebSocket to ${this.url}`);
             this.ws = new WebSocket(this.url, options);
 
             this.ws.on('open', () => {
                 this._connected = true;
                 this.connecting = false;
-                log.appendLine('[ws:open] Connected!');
-                vscode.window.setStatusBarMessage('$(wand) Wizard Erasmus: Connected', 3000);
+                log.appendLine('[ws:open] Connected to bridge');
+                vscode.window.setStatusBarMessage('$(wand) Wizard: Connected', 3000);
             });
 
             this.ws.on('message', (data: WebSocket.Data) => {
                 try {
-                    const raw = data.toString();
-                    log.appendLine(`[ws:message] ${raw.substring(0, 200)}`);
-                    const msg = JSON.parse(raw) as WizardMessage;
+                    const msg = JSON.parse(data.toString()) as BridgeMessage;
                     this.handleMessage(msg);
                 } catch (e: any) {
                     log.appendLine(`[ws:message] Parse error: ${e.message}`);
@@ -144,22 +160,18 @@ export class WizardClient {
             });
 
             this.ws.on('close', (code: number) => {
-                log.appendLine(`[ws:close] code=${code}`);
                 this._connected = false;
                 this._authenticated = false;
                 this.connecting = false;
                 this.ws = null;
 
-                // Notify handlers about disconnect
                 for (const handler of this.handlers) {
                     handler({ type: 'disconnected' });
                 }
 
-                // Auto-reconnect after 5 seconds
                 if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
                 this.reconnectTimer = setTimeout(() => {
                     if (!this._connected && !this.connecting) {
-                        log.appendLine('[reconnect] Attempting reconnect...');
                         this.doConnect();
                     }
                 }, 5000);
@@ -176,17 +188,14 @@ export class WizardClient {
         }
     }
 
-    private handleMessage(msg: WizardMessage) {
+    private handleMessage(msg: BridgeMessage) {
         if (msg.type === 'auth_status') {
             this._authenticated = msg.authenticated ?? false;
-            this._sessionId = msg.session_id ?? '';
-            log.appendLine(`[auth] authenticated=${this._authenticated} session=${this._sessionId}`);
             if (this._authenticated) {
-                vscode.window.setStatusBarMessage('$(wand) Wizard Erasmus: Ready', 5000);
+                vscode.window.setStatusBarMessage('$(wand) Wizard: Ready', 5000);
             }
         }
 
-        // Forward to all handlers
         for (const handler of this.handlers) {
             try {
                 handler(msg);

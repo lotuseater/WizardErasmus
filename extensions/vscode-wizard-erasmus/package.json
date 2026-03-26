@@ -1,15 +1,14 @@
 {
   "name": "wizard-erasmus",
-  "displayName": "Wizard Erasmus",
-  "description": "Secure AI coding assistant — chat with Wizard Erasmus directly in VS Code. Uses the Wizard Erasmus MHP server for tool execution, knowledge base, and desktop automation.",
-  "version": "0.1.0",
+  "displayName": "Wizard Erasmus — Claude Code Orchestrator",
+  "description": "Manage Claude Code instances across VS Code windows. Monitor tasks, send instructions, and communicate via MagicHat.",
+  "version": "2.0.0",
   "publisher": "wizard-erasmus",
   "engines": {
     "vscode": "^1.85.0"
   },
   "categories": [
     "AI",
-    "Programming Languages",
     "Other"
   ],
   "activationEvents": [
@@ -31,62 +30,36 @@
       "wizard-erasmus": [
         {
           "type": "webview",
-          "id": "wizard-erasmus.chat",
-          "name": "Chat"
+          "id": "wizard-erasmus.dashboard",
+          "name": "Instances"
         }
       ]
     },
     "commands": [
       {
-        "command": "wizard-erasmus.sendMessage",
-        "title": "Wizard Erasmus: Send Message"
+        "command": "wizard-erasmus.newInstance",
+        "title": "Wizard: New Claude Code Instance"
       },
       {
-        "command": "wizard-erasmus.indexProject",
-        "title": "Wizard Erasmus: Index Project"
+        "command": "wizard-erasmus.sendInstruction",
+        "title": "Wizard: Send Instruction to Instance"
       },
       {
-        "command": "wizard-erasmus.searchSymbols",
-        "title": "Wizard Erasmus: Search Symbols"
-      },
-      {
-        "command": "wizard-erasmus.explainSelection",
-        "title": "Wizard Erasmus: Explain Selection"
-      },
-      {
-        "command": "wizard-erasmus.fixSelection",
-        "title": "Wizard Erasmus: Fix This Code"
-      },
-      {
-        "command": "wizard-erasmus.suggestContext",
-        "title": "Wizard Erasmus: Suggest Relevant Files"
+        "command": "wizard-erasmus.stopInstance",
+        "title": "Wizard: Stop Instance"
       },
       {
         "command": "wizard-erasmus.reconnect",
-        "title": "Wizard Erasmus: Reconnect to Server"
+        "title": "Wizard: Reconnect to Bridge"
       }
     ],
-    "menus": {
-      "editor/context": [
-        {
-          "command": "wizard-erasmus.explainSelection",
-          "when": "editorHasSelection",
-          "group": "wizard@1"
-        },
-        {
-          "command": "wizard-erasmus.fixSelection",
-          "when": "editorHasSelection",
-          "group": "wizard@2"
-        }
-      ]
-    },
     "configuration": {
       "title": "Wizard Erasmus",
       "properties": {
         "wizardErasmus.serverUrl": {
           "type": "string",
           "default": "ws://localhost:19750",
-          "description": "Wizard Erasmus MHP server URL"
+          "description": "Wizard Erasmus bridge server URL"
         },
         "wizardErasmus.psk": {
           "type": "string",
@@ -96,7 +69,7 @@
         "wizardErasmus.autoConnect": {
           "type": "boolean",
           "default": true,
-          "description": "Automatically connect to the Wizard Erasmus server on startup"
+          "description": "Automatically connect to the bridge on startup"
         }
       }
     }
