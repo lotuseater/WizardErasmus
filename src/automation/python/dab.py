@@ -61,6 +61,29 @@ Webview/Chromium Helpers:
     child_windows <hwnd>            — List all child windows
     find_child <hwnd> <class_regex> — Find child by class (e.g. "Chrome_Render")
 
+Background Text:
+    post_text <hwnd> <text>         — Type text in background via WM_CHAR (no focus steal)
+
+Tooltip:
+    get_tooltip                     — Read currently visible tooltip text
+
+OCR (requires winrt-Windows.Media.Ocr):
+    ocr <hwnd> [x y w h]           — OCR text from window (optional region)
+    ocr_click <hwnd> <text>        — Find text via OCR and click it
+
+Image Matching (requires Pillow):
+    find_image <hwnd> <template>   — Find template image in window screenshot
+    click_image <hwnd> <template>  — Find template image and click its center
+
+Element Waiting:
+    wait_element <hwnd> <name> [timeout] — Wait for UI element to appear
+
+CDP (Chrome DevTools Protocol — for Electron/Chromium):
+    cdp_list [port]                 — List CDP debug targets
+    cdp_eval <port> <expr>          — Evaluate JavaScript in browser tab
+    cdp_click <port> <selector>     — Click DOM element by CSS selector
+    cdp_text <port> <selector>      — Get text of DOM element
+
 Window Inspection:
     window_at <x> <y>              — Identify window at screen coords (debug clicks)
     wait_idle <hwnd> [timeout_s]    — Wait until window stops processing
@@ -106,14 +129,25 @@ GWL_STYLE = -16
 WS_MINIMIZE = 0x20000000
 GA_ROOT = 2
 
-# Make process per-monitor DPI aware for correct coordinates on multi-monitor
+# DPI awareness context constants (handle values)
+DPI_AWARENESS_CONTEXT_UNAWARE = ctypes.c_void_p(-1)
+DPI_AWARENESS_CONTEXT_SYSTEM_AWARE = ctypes.c_void_p(-2)
+DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE = ctypes.c_void_p(-3)
+DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ctypes.c_void_p(-4)
+
+# Make process per-monitor DPI aware V2 for correct coordinates on multi-monitor
+_HAS_THREAD_DPI_CONTEXT = False
 try:
-    ctypes.windll.shcore.SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_DPI_AWARE
+    ctypes.windll.user32.SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+    _HAS_THREAD_DPI_CONTEXT = True
 except Exception:
     try:
-        ctypes.windll.user32.SetProcessDPIAware()  # Fallback
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_DPI_AWARE
     except Exception:
-        pass
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()  # Fallback
+        except Exception:
+            pass
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
@@ -205,9 +239,39 @@ def _send_mouse_button(flags, data=0):
     user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(inp))
 
 
+def _ensure_dpi_context():
+    """Ensure current thread has per-monitor DPI V2 awareness context.
+    Returns the old context to restore, or None if not needed.
+    This fixes multi-monitor DPI issues where GetWindowRect and SetCursorPos
+    must use the same DPI context to produce correct coordinates.
+    """
+    if not _HAS_THREAD_DPI_CONTEXT:
+        return None
+    try:
+        old = user32.SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+        return old
+    except Exception:
+        return None
+
+
+def _restore_dpi_context(old):
+    """Restore a previously saved thread DPI awareness context."""
+    if old is not None:
+        try:
+            user32.SetThreadDpiAwarenessContext(old)
+        except Exception:
+            pass
+
+
 def _move_cursor(screen_x, screen_y):
-    """Move cursor to screen coordinates using SetCursorPos (DPI-aware, multi-monitor safe)."""
-    user32.SetCursorPos(int(screen_x), int(screen_y))
+    """Move cursor to screen coordinates using SetCursorPos (DPI-aware, multi-monitor safe).
+    Ensures the thread DPI context matches the context used for GetWindowRect.
+    """
+    old_ctx = _ensure_dpi_context()
+    try:
+        user32.SetCursorPos(int(screen_x), int(screen_y))
+    finally:
+        _restore_dpi_context(old_ctx)
 
 
 def _left_click(screen_x, screen_y):
@@ -310,45 +374,43 @@ def _to_abs_coords(hwnd, x, y):
     in a screenshot captured via PrintWindow). We need to produce screen coords
     suitable for SetCursorPos.
 
-    When the process is truly per-monitor DPI aware (awareness == 2),
-    GetWindowRect returns physical pixels and SetCursorPos expects physical
-    pixels, so simple addition works.
+    Strategy: Force the thread into per-monitor DPI V2 context so that
+    GetWindowRect and SetCursorPos share the same coordinate system (physical
+    pixels). This avoids all the DPI-awareness-level guesswork.
 
-    However, if SetProcessDpiAwareness(2) silently failed (e.g. Python runtime
-    already set a different mode), the process may be system-DPI-aware or
-    DPI-unaware. In that case, GetWindowRect returns coordinates virtualised
-    to the system DPI, but the screenshot still captures at the window's real
-    physical DPI. So we must scale the window-relative offset to match the
-    coordinate space of GetWindowRect/SetCursorPos.
-
-    The scaling factor is: system_dpi / window_dpi
-      - Per-monitor aware (2): both are physical, factor = 1.0 (no-op)
-      - System-DPI aware (1): GetWindowRect is in system-DPI coords;
-        screenshot pixels are physical. Factor = system_dpi / window_dpi
-      - DPI unaware (0): everything is virtualised to 96, factor = 96 / window_dpi
+    Fallback: if SetThreadDpiAwarenessContext is unavailable (pre-Win10 1703),
+    use the legacy approach based on detected process DPI awareness.
     """
     hwnd_int = int(hwnd)
+    x, y = int(x), int(y)
+
+    # Preferred: use per-monitor V2 context for both GetWindowRect and SetCursorPos
+    old_ctx = _ensure_dpi_context()
+    try:
+        rect = _get_window_rect_raw(hwnd_int)
+        if not rect:
+            raise ValueError(f"Window {hwnd} not found")
+
+        if old_ctx is not None or _PROCESS_DPI_AWARENESS == 2:
+            # In per-monitor context: GetWindowRect returns physical pixels,
+            # screenshot coords are physical pixels, simple addition works.
+            return rect["left"] + x, rect["top"] + y
+    finally:
+        _restore_dpi_context(old_ctx)
+
+    # Legacy fallback: GetWindowRect may return virtualised coordinates.
+    # Scale the screenshot pixel offset to match the coordinate space.
     rect = _get_window_rect_raw(hwnd_int)
     if not rect:
         raise ValueError(f"Window {hwnd} not found")
 
-    x, y = int(x), int(y)
-
-    # If process is per-monitor DPI aware, no correction needed
-    if _PROCESS_DPI_AWARENESS == 2:
-        return rect["left"] + x, rect["top"] + y
-
-    # Determine the DPI of the window's monitor vs the coordinate space DPI
     window_dpi = _get_dpi_for_window(hwnd_int)
 
     if _PROCESS_DPI_AWARENESS == 1:
-        # System-DPI aware: coords are in system DPI space
         coord_space_dpi = _get_system_dpi()
     elif _PROCESS_DPI_AWARENESS == 0:
-        # DPI unaware: coords are virtualised to 96
         coord_space_dpi = 96
     else:
-        # Unknown — try per-monitor aware behaviour (best guess)
         coord_space_dpi = window_dpi
 
     if window_dpi > 0 and window_dpi != coord_space_dpi:
@@ -766,12 +828,82 @@ def cmd_abs_move(x, y):
 
 # ── Keyboard ─────────────────────────────────────────────────────────────────
 
+def _get_own_console_hwnd():
+    """Get the hwnd of the console/terminal window running this process, if any."""
+    try:
+        # Walk up the process tree to find a window belonging to our parent
+        our_pid = os.getpid()
+        # Check if our parent's window is the target
+        import ctypes.wintypes
+        ppid = ctypes.wintypes.DWORD()
+        snapshot = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+        if snapshot == -1:
+            return None
+
+        class PROCESSENTRY32(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", ctypes.wintypes.DWORD),
+                ("cntUsage", ctypes.wintypes.DWORD),
+                ("th32ProcessID", ctypes.wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+                ("th32ModuleID", ctypes.wintypes.DWORD),
+                ("cntThreads", ctypes.wintypes.DWORD),
+                ("th32ParentProcessID", ctypes.wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", ctypes.wintypes.DWORD),
+                ("szExeFile", ctypes.c_char * 260),
+            ]
+
+        pe = PROCESSENTRY32()
+        pe.dwSize = ctypes.sizeof(PROCESSENTRY32)
+        if kernel32.Process32First(snapshot, ctypes.byref(pe)):
+            while True:
+                if pe.th32ProcessID == our_pid:
+                    parent_pid = pe.th32ParentProcessID
+                    kernel32.CloseHandle(snapshot)
+                    return parent_pid
+                if not kernel32.Process32Next(snapshot, ctypes.byref(pe)):
+                    break
+        kernel32.CloseHandle(snapshot)
+    except Exception:
+        pass
+    return None
+
+
+def _is_own_window(hwnd):
+    """Check if hwnd belongs to our process or our parent process (e.g. VS Code terminal)."""
+    hwnd = int(hwnd)
+    try:
+        target_pid = ctypes.wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(target_pid))
+        our_pid = os.getpid()
+        if target_pid.value == our_pid:
+            return True
+        parent_pid = _get_own_console_hwnd()
+        if parent_pid and target_pid.value == parent_pid:
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def cmd_send_keys(hwnd, keys):
     """Send keystrokes to a window. Uses pywinauto key syntax.
     Examples: '{ENTER}', '^c' (Ctrl+C), '%{F4}' (Alt+F4), 'hello'
+
+    WARNING: Sending keys (especially {ESC}) to the window running this process
+    (e.g. VS Code terminal) can interrupt execution. Use --force to override.
     """
     _require_pywinauto()
     try:
+        # Safety check: warn if targeting own process window
+        if _is_own_window(hwnd) and "--force" not in sys.argv:
+            j({"status": "warning",
+               "msg": "Target window belongs to this process or its parent (e.g. VS Code). "
+                      "Sending keys here may interrupt execution. "
+                      "Add --force after the keys argument to proceed anyway.",
+               "hwnd": int(hwnd)})
+            return
         _focus_window(hwnd)
         time.sleep(0.1)
         pw_send_keys(keys)
@@ -898,13 +1030,37 @@ def _element_info(el, depth=0, max_depth=3):
         return None
 
 
+def _is_chromium_window(hwnd):
+    """Check if a window is Chromium/Electron-based by looking for Chrome child classes."""
+    hwnd = int(hwnd)
+    found = [False]
+    def enum_callback(child_hwnd, _):
+        cls_buf = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(child_hwnd, cls_buf, 256)
+        if "Chrome_RenderWidgetHostHWND" in cls_buf.value:
+            found[0] = True
+            return False  # stop enumeration
+        return True
+    WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.wintypes.HWND, ctypes.wintypes.LPARAM)
+    user32.EnumChildWindows(hwnd, WNDENUMPROC(enum_callback), 0)
+    return found[0]
+
+
 def cmd_tree(hwnd, max_depth=3):
     """Dump the UI element tree of a window."""
     _require_pywinauto()
     try:
         w = _get_window(hwnd)
         tree = _element_info(w, 0, int(max_depth))
-        j({"tree": tree})
+        result = {"tree": tree}
+        # Warn if Chromium-based — UI tree will be empty/shallow
+        if _is_chromium_window(hwnd):
+            result["warning"] = (
+                "This is a Chromium/Electron window (Chrome_RenderWidgetHostHWND detected). "
+                "The Win32 UI accessibility tree will be empty or very shallow. "
+                "Use screenshot + visual inspection, or child_windows/bg_click for interaction."
+            )
+        j(result)
     except Exception as e:
         j({"status": "error", "msg": str(e)})
 
@@ -1485,6 +1641,820 @@ def cmd_get_pixel(hwnd, x, y):
         j({"status": "error", "msg": str(e)})
 
 
+# ── Tooltip ──────────────────────────────────────────────────────────────────
+
+def cmd_get_tooltip():
+    """Find and read any currently visible tooltip window text.
+    Call this after moving the cursor over a UI element (via 'move' command)
+    and waiting briefly for the tooltip to appear.
+    Searches all top-level and child windows for tooltips_class32.
+    """
+    tooltips = []
+
+    def enum_callback(hwnd, _):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        cls_buf = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(hwnd, cls_buf, 256)
+        cls_name = cls_buf.value
+        # Check for standard tooltip class and common tooltip-like classes
+        if cls_name in ("tooltips_class32", "tooltips_class", "#32774"):
+            length = user32.GetWindowTextLengthW(hwnd)
+            text = ""
+            if length > 0:
+                text_buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, text_buf, length + 1)
+                text = text_buf.value
+            rect = ctypes.wintypes.RECT()
+            user32.GetWindowRect(hwnd, ctypes.byref(rect))
+            if text or (rect.right - rect.left > 0 and rect.bottom - rect.top > 0):
+                tooltips.append({
+                    "hwnd": hwnd,
+                    "class": cls_name,
+                    "text": text,
+                    "rect": {"left": rect.left, "top": rect.top,
+                             "right": rect.right, "bottom": rect.bottom},
+                })
+        return True
+
+    WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.wintypes.HWND, ctypes.wintypes.LPARAM)
+    user32.EnumWindows(WNDENUMPROC(enum_callback), 0)
+
+    # Also try UIA approach if pywinauto is available — catches modern tooltips
+    if HAS_PYWINAUTO and not tooltips:
+        try:
+            from pywinauto import Desktop
+            desktop = Desktop(backend="uia")
+            for win in desktop.windows():
+                try:
+                    if "ToolTip" in win.friendly_class_name():
+                        text = win.window_text()
+                        if text:
+                            r = win.rectangle()
+                            tooltips.append({
+                                "hwnd": win.handle,
+                                "class": win.friendly_class_name(),
+                                "text": text,
+                                "rect": {"left": r.left, "top": r.top,
+                                         "right": r.right, "bottom": r.bottom},
+                                "source": "uia",
+                            })
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    if tooltips:
+        j({"status": "ok", "tooltips": tooltips})
+    else:
+        j({"status": "ok", "tooltips": [],
+           "msg": "No visible tooltip found. Ensure cursor is hovering over an element with a tooltip."})
+
+
+# ── Background text input ────────────────────────────────────────────────────
+
+def cmd_post_text(hwnd, text):
+    """Type text in background via WM_CHAR PostMessage — no focus stealing.
+    More reliable than post_keys for plain text entry.
+    Auto-finds the deepest child window at the center of the target.
+    """
+    hwnd = int(hwnd)
+    try:
+        # Find deepest child at window center (likely the text input area)
+        rect = _get_window_rect_raw(hwnd)
+        if rect:
+            cx = (rect["right"] - rect["left"]) // 2
+            cy = (rect["bottom"] - rect["top"]) // 2
+            child, _, _ = _find_child_at(hwnd, cx, cy)
+        else:
+            child = hwnd
+
+        for ch in text:
+            user32.PostMessageW(child, WM_CHAR, ord(ch), 0)
+            time.sleep(0.005)
+
+        j({"status": "ok", "hwnd": hwnd, "child_hwnd": child, "chars": len(text)})
+    except Exception as e:
+        j({"status": "error", "msg": str(e)})
+
+
+# ── Element waiting ─────────────────────────────────────────────────────────
+
+def cmd_wait_element(hwnd, name_regex, timeout_s=10):
+    """Wait for a UI element matching name_regex to appear in the window.
+    Polls every 0.5s until found or timeout. Returns matched element info.
+    """
+    _require_pywinauto()
+    try:
+        pattern = re.compile(name_regex, re.IGNORECASE)
+        deadline = time.time() + float(timeout_s)
+
+        while time.time() < deadline:
+            try:
+                w = _get_window(hwnd)
+
+                def search(el, depth=0):
+                    if depth > 10:
+                        return None
+                    try:
+                        text = el.window_text() or ""
+                        if pattern.search(text):
+                            r = el.rectangle()
+                            return {
+                                "name": text,
+                                "type": el.friendly_class_name(),
+                                "rect": {"left": r.left, "top": r.top,
+                                          "right": r.right, "bottom": r.bottom},
+                            }
+                    except Exception:
+                        pass
+                    try:
+                        for child in el.children():
+                            found = search(child, depth + 1)
+                            if found:
+                                return found
+                    except Exception:
+                        pass
+                    return None
+
+                match = search(w)
+                if match:
+                    j({"status": "ok", "found": True, **match})
+                    return
+            except Exception:
+                pass
+            time.sleep(0.5)
+
+        j({"status": "ok", "found": False,
+           "error": f"Element '{name_regex}' not found after {timeout_s}s"})
+    except Exception as e:
+        j({"status": "error", "msg": str(e)})
+
+
+# ── OCR (Windows built-in via WinRT) ────────────────────────────────────────
+
+HAS_WINRT_OCR = False
+try:
+    from winrt.windows.media.ocr import OcrEngine
+    from winrt.windows.graphics.imaging import SoftwareBitmap, BitmapPixelFormat, BitmapAlphaMode
+    from winrt.windows.storage.streams import DataWriter, InMemoryRandomAccessStream
+    HAS_WINRT_OCR = True
+except ImportError:
+    pass
+
+
+def _capture_window_pixels(hwnd, region=None):
+    """Capture window pixels as (width, height, BGRA_bytes). Optional region=(x,y,w,h)."""
+    hwnd = int(hwnd)
+    rect, w, h = _get_physical_window_size(hwnd)
+    if not rect:
+        return None, None, None
+
+    gdi32 = ctypes.windll.gdi32
+    hdc_win = user32.GetDC(hwnd)
+    hdc_mem = gdi32.CreateCompatibleDC(hdc_win)
+    hbm = gdi32.CreateCompatibleBitmap(hdc_win, w, h)
+    gdi32.SelectObject(hdc_mem, hbm)
+    user32.PrintWindow(hwnd, hdc_mem, 2)
+
+    class BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [
+            ('biSize', ctypes.c_uint32), ('biWidth', ctypes.c_int32),
+            ('biHeight', ctypes.c_int32), ('biPlanes', ctypes.c_uint16),
+            ('biBitCount', ctypes.c_uint16), ('biCompression', ctypes.c_uint32),
+            ('biSizeImage', ctypes.c_uint32), ('biXPelsPerMeter', ctypes.c_int32),
+            ('biYPelsPerMeter', ctypes.c_int32), ('biClrUsed', ctypes.c_uint32),
+            ('biClrImportant', ctypes.c_uint32),
+        ]
+    bih = BITMAPINFOHEADER()
+    bih.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+    bih.biWidth = w
+    bih.biHeight = -h  # top-down
+    bih.biPlanes = 1
+    bih.biBitCount = 32
+    bih.biCompression = 0
+    buf = ctypes.create_string_buffer(w * h * 4)
+    gdi32.GetDIBits(hdc_mem, hbm, 0, h, buf, ctypes.byref(bih), 0)
+    gdi32.DeleteObject(hbm)
+    gdi32.DeleteDC(hdc_mem)
+    user32.ReleaseDC(hwnd, hdc_win)
+
+    if region:
+        rx, ry, rw, rh = int(region[0]), int(region[1]), int(region[2]), int(region[3])
+        # Crop the buffer
+        if HAS_PIL:
+            from PIL import Image
+            img = Image.frombuffer('RGBA', (w, h), buf.raw, 'raw', 'BGRA', 0, 1)
+            img = img.crop((rx, ry, rx + rw, ry + rh))
+            # Convert back to BGRA bytes
+            import io
+            pixels = img.tobytes('raw', 'BGRA')
+            return rw, rh, pixels
+        return w, h, buf.raw  # fallback: return full image
+
+    return w, h, buf.raw
+
+
+async def _ocr_from_bgra(width, height, bgra_bytes):
+    """Run OCR on BGRA pixel data using WinRT OcrEngine."""
+    # WinRT OCR expects BGRA8 SoftwareBitmap
+    bitmap = SoftwareBitmap(BitmapPixelFormat.BGRA8, width, height, BitmapAlphaMode.PREMULTIPLIED)
+
+    # Copy pixel data into the bitmap
+    from winrt.windows.storage.streams import Buffer
+    buf = Buffer(len(bgra_bytes))
+    # Use copy_to_buffer / copy_from_buffer
+    bitmap.copy_from_buffer(buf)
+    # Actually, we need to fill the buffer with our data first
+    # Alternative approach: write to buffer via DataWriter
+    stream = InMemoryRandomAccessStream()
+    writer = DataWriter(stream)
+    writer.write_bytes(bgra_bytes)
+    await writer.store_async()
+    stream.seek(0)
+
+    from winrt.windows.graphics.imaging import BitmapDecoder
+    decoder = await BitmapDecoder.create_async(stream)
+    bitmap = await decoder.get_software_bitmap_async()
+
+    # Create OCR engine
+    engine = OcrEngine.try_create_from_user_profile_languages()
+    if not engine:
+        from winrt.windows.globalization import Language
+        engine = OcrEngine.try_create_from_language(Language("en-US"))
+    if not engine:
+        return None
+
+    result = await engine.recognize_async(bitmap)
+    return result
+
+
+def cmd_ocr(hwnd, *region_args):
+    """OCR text from a window screenshot using Windows built-in OCR.
+    Optional region: ocr <hwnd> <x> <y> <w> <h>
+    Requires: pip install winrt-Windows.Media.Ocr winrt-Windows.Graphics.Imaging winrt-Windows.Storage.Streams
+    """
+    if not HAS_WINRT_OCR:
+        j({"status": "error", "msg": "WinRT OCR not available. Install: pip install winrt-Windows.Media.Ocr winrt-Windows.Graphics.Imaging winrt-Windows.Storage.Streams winrt-runtime"})
+        return
+    if not HAS_PIL:
+        j({"status": "error", "msg": "Pillow required for OCR. Install: pip install Pillow"})
+        return
+
+    try:
+        import asyncio
+        from PIL import Image
+        import io
+
+        region = None
+        if len(region_args) == 4:
+            region = [int(a) for a in region_args]
+
+        w, h, pixels = _capture_window_pixels(hwnd, region)
+        if not pixels:
+            j({"status": "error", "msg": "Failed to capture window"})
+            return
+
+        # Convert BGRA to PNG for WinRT (it needs an image stream)
+        img = Image.frombuffer('RGBA', (w, h), pixels, 'raw', 'BGRA', 0, 1)
+        png_buf = io.BytesIO()
+        img.save(png_buf, format='PNG')
+        png_bytes = png_buf.getvalue()
+
+        async def do_ocr():
+            stream = InMemoryRandomAccessStream()
+            writer = DataWriter(stream)
+            writer.write_bytes(png_bytes)
+            await writer.store_async()
+            stream.seek(0)
+
+            from winrt.windows.graphics.imaging import BitmapDecoder
+            decoder = await BitmapDecoder.create_async(stream)
+            bitmap = await decoder.get_software_bitmap_async()
+
+            engine = OcrEngine.try_create_from_user_profile_languages()
+            if not engine:
+                try:
+                    from winrt.windows.globalization import Language
+                    engine = OcrEngine.try_create_from_language(Language("en-US"))
+                except Exception:
+                    pass
+            if not engine:
+                return None
+            return await engine.recognize_async(bitmap)
+
+        result = asyncio.run(do_ocr())
+        if result is None:
+            j({"status": "error", "msg": "OCR engine unavailable. Install language pack."})
+            return
+
+        lines = []
+        for line in result.lines:
+            words = []
+            for word in line.words:
+                r = word.bounding_rect
+                words.append({
+                    "text": word.text,
+                    "rect": {"left": int(r.x), "top": int(r.y),
+                             "right": int(r.x + r.width), "bottom": int(r.y + r.height)},
+                })
+            line_text = " ".join(w["text"] for w in words)
+            lines.append({"text": line_text, "words": words})
+
+        full_text = result.text if hasattr(result, 'text') else "\n".join(l["text"] for l in lines)
+        offset_x = int(region[0]) if region else 0
+        offset_y = int(region[1]) if region else 0
+        j({"status": "ok", "text": full_text, "lines": lines,
+           "size": [w, h], "offset": [offset_x, offset_y]})
+    except Exception as e:
+        j({"status": "error", "msg": str(e)})
+
+
+def cmd_ocr_click(hwnd, text_pattern):
+    """Find text via OCR and click its center.
+    Uses regex matching on OCR results.
+    """
+    if not HAS_WINRT_OCR or not HAS_PIL:
+        j({"status": "error", "msg": "OCR requires: pip install winrt-Windows.Media.Ocr winrt-Windows.Graphics.Imaging winrt-Windows.Storage.Streams Pillow"})
+        return
+
+    try:
+        import asyncio
+        from PIL import Image
+        import io
+
+        w, h, pixels = _capture_window_pixels(hwnd)
+        if not pixels:
+            j({"status": "error", "msg": "Failed to capture window"})
+            return
+
+        img = Image.frombuffer('RGBA', (w, h), pixels, 'raw', 'BGRA', 0, 1)
+        png_buf = io.BytesIO()
+        img.save(png_buf, format='PNG')
+        png_bytes = png_buf.getvalue()
+
+        async def do_ocr():
+            stream = InMemoryRandomAccessStream()
+            writer = DataWriter(stream)
+            writer.write_bytes(png_bytes)
+            await writer.store_async()
+            stream.seek(0)
+            from winrt.windows.graphics.imaging import BitmapDecoder
+            decoder = await BitmapDecoder.create_async(stream)
+            bitmap = await decoder.get_software_bitmap_async()
+            engine = OcrEngine.try_create_from_user_profile_languages()
+            if not engine:
+                return None
+            return await engine.recognize_async(bitmap)
+
+        result = asyncio.run(do_ocr())
+        if result is None:
+            j({"status": "error", "msg": "OCR engine unavailable"})
+            return
+
+        pattern = re.compile(text_pattern, re.IGNORECASE)
+        for line in result.lines:
+            for word in line.words:
+                if pattern.search(word.text):
+                    r = word.bounding_rect
+                    cx = int(r.x + r.width / 2)
+                    cy = int(r.y + r.height / 2)
+                    # Click at the word center (window-relative coords)
+                    _focus_window(hwnd)
+                    abs_x, abs_y = _to_abs_coords(hwnd, cx, cy)
+                    time.sleep(0.05)
+                    _left_click(abs_x, abs_y)
+                    j({"status": "ok", "clicked_text": word.text,
+                       "window_coords": [cx, cy], "abs_coords": [abs_x, abs_y]})
+                    return
+
+            # Also check full line text
+            line_text = " ".join(word.text for word in line.words)
+            if pattern.search(line_text):
+                # Click center of the line's first matching word span
+                r = line.words[0].bounding_rect
+                last_r = line.words[-1].bounding_rect
+                cx = int((r.x + last_r.x + last_r.width) / 2)
+                cy = int(r.y + r.height / 2)
+                _focus_window(hwnd)
+                abs_x, abs_y = _to_abs_coords(hwnd, cx, cy)
+                time.sleep(0.05)
+                _left_click(abs_x, abs_y)
+                j({"status": "ok", "clicked_text": line_text,
+                   "window_coords": [cx, cy], "abs_coords": [abs_x, abs_y]})
+                return
+
+        j({"status": "error", "msg": f"Text '{text_pattern}' not found via OCR"})
+    except Exception as e:
+        j({"status": "error", "msg": str(e)})
+
+
+# ── Image template matching ─────────────────────────────────────────────────
+
+def cmd_find_image(hwnd, template_path, threshold="0.9"):
+    """Find a template image within a window screenshot.
+    Returns the position of the best match. Uses PIL for pixel comparison.
+    threshold: 0.0-1.0, higher = stricter match (default 0.9).
+    """
+    if not HAS_PIL:
+        j({"status": "error", "msg": "Pillow required. Install: pip install Pillow"})
+        return
+
+    try:
+        from PIL import Image
+        import math
+
+        threshold = float(threshold)
+        w, h, pixels = _capture_window_pixels(hwnd)
+        if not pixels:
+            j({"status": "error", "msg": "Failed to capture window"})
+            return
+
+        screenshot = Image.frombuffer('RGBA', (w, h), pixels, 'raw', 'BGRA', 0, 1).convert('RGB')
+        template = Image.open(template_path).convert('RGB')
+        tw, th = template.size
+
+        if tw > w or th > h:
+            j({"status": "error", "msg": f"Template ({tw}x{th}) larger than window ({w}x{h})"})
+            return
+
+        # Convert to pixel arrays for fast comparison
+        ss_pixels = screenshot.load()
+        tpl_pixels = template.load()
+        total_pixels = tw * th
+
+        best_score = 0.0
+        best_x, best_y = 0, 0
+
+        # Sliding window search with early termination
+        # Step size for coarse search (speeds up large images)
+        step = max(1, min(tw, th) // 4) if w * h > 500000 else 1
+
+        for sy in range(0, h - th + 1, step):
+            for sx in range(0, w - tw + 1, step):
+                # Quick check: compare a few sample pixels first
+                matches = 0
+                samples = min(20, total_pixels)
+                for i in range(samples):
+                    tx = (i * 7) % tw  # pseudo-random sampling
+                    ty = (i * 13) % th
+                    sr, sg, sb = ss_pixels[sx + tx, sy + ty]
+                    tr, tg, tb = tpl_pixels[tx, ty]
+                    if abs(sr - tr) < 30 and abs(sg - tg) < 30 and abs(sb - tb) < 30:
+                        matches += 1
+
+                if matches / samples < threshold * 0.8:
+                    continue
+
+                # Full comparison
+                match_count = 0
+                for ty in range(th):
+                    for tx in range(tw):
+                        sr, sg, sb = ss_pixels[sx + tx, sy + ty]
+                        tr, tg, tb = tpl_pixels[tx, ty]
+                        if abs(sr - tr) < 30 and abs(sg - tg) < 30 and abs(sb - tb) < 30:
+                            match_count += 1
+
+                score = match_count / total_pixels
+                if score > best_score:
+                    best_score = score
+                    best_x, best_y = sx, sy
+
+        # If coarse search found something promising, refine around it
+        if step > 1 and best_score >= threshold * 0.9:
+            for sy in range(max(0, best_y - step), min(h - th + 1, best_y + step + 1)):
+                for sx in range(max(0, best_x - step), min(w - tw + 1, best_x + step + 1)):
+                    match_count = 0
+                    for ty in range(th):
+                        for tx in range(tw):
+                            sr, sg, sb = ss_pixels[sx + tx, sy + ty]
+                            tr, tg, tb = tpl_pixels[tx, ty]
+                            if abs(sr - tr) < 30 and abs(sg - tg) < 30 and abs(sb - tb) < 30:
+                                match_count += 1
+                    score = match_count / total_pixels
+                    if score > best_score:
+                        best_score = score
+                        best_x, best_y = sx, sy
+
+        if best_score >= threshold:
+            cx = best_x + tw // 2
+            cy = best_y + th // 2
+            j({"status": "ok", "found": True, "score": round(best_score, 4),
+               "x": best_x, "y": best_y, "center": [cx, cy],
+               "template_size": [tw, th]})
+        else:
+            j({"status": "ok", "found": False, "best_score": round(best_score, 4),
+               "msg": f"Best match {best_score:.2%} below threshold {threshold:.0%}"})
+    except Exception as e:
+        j({"status": "error", "msg": str(e)})
+
+
+def cmd_click_image(hwnd, template_path, threshold="0.9"):
+    """Find a template image and click its center."""
+    if not HAS_PIL:
+        j({"status": "error", "msg": "Pillow required. Install: pip install Pillow"})
+        return
+
+    try:
+        from PIL import Image
+
+        threshold = float(threshold)
+        w, h, pixels = _capture_window_pixels(hwnd)
+        if not pixels:
+            j({"status": "error", "msg": "Failed to capture window"})
+            return
+
+        screenshot = Image.frombuffer('RGBA', (w, h), pixels, 'raw', 'BGRA', 0, 1).convert('RGB')
+        template = Image.open(template_path).convert('RGB')
+        tw, th = template.size
+
+        ss_pixels = screenshot.load()
+        tpl_pixels = template.load()
+        total_pixels = tw * th
+
+        best_score = 0.0
+        best_x, best_y = 0, 0
+
+        for sy in range(0, h - th + 1):
+            for sx in range(0, w - tw + 1):
+                # Quick sample check
+                matches = 0
+                samples = min(20, total_pixels)
+                for i in range(samples):
+                    tx = (i * 7) % tw
+                    ty = (i * 13) % th
+                    sr, sg, sb = ss_pixels[sx + tx, sy + ty]
+                    tr, tg, tb = tpl_pixels[tx, ty]
+                    if abs(sr - tr) < 30 and abs(sg - tg) < 30 and abs(sb - tb) < 30:
+                        matches += 1
+                if matches / samples < threshold * 0.8:
+                    continue
+
+                match_count = 0
+                for ty in range(th):
+                    for tx in range(tw):
+                        sr, sg, sb = ss_pixels[sx + tx, sy + ty]
+                        tr, tg, tb = tpl_pixels[tx, ty]
+                        if abs(sr - tr) < 30 and abs(sg - tg) < 30 and abs(sb - tb) < 30:
+                            match_count += 1
+                score = match_count / total_pixels
+                if score > best_score:
+                    best_score = score
+                    best_x, best_y = sx, sy
+
+        if best_score >= threshold:
+            cx = best_x + tw // 2
+            cy = best_y + th // 2
+            _focus_window(hwnd)
+            abs_x, abs_y = _to_abs_coords(hwnd, cx, cy)
+            time.sleep(0.05)
+            _left_click(abs_x, abs_y)
+            j({"status": "ok", "clicked": True, "score": round(best_score, 4),
+               "window_coords": [cx, cy], "abs_coords": [abs_x, abs_y]})
+        else:
+            j({"status": "ok", "clicked": False, "best_score": round(best_score, 4),
+               "msg": f"Template not found (best {best_score:.2%} < {threshold:.0%})"})
+    except Exception as e:
+        j({"status": "error", "msg": str(e)})
+
+
+# ── Chrome DevTools Protocol ────────────────────────────────────────────────
+
+def _cdp_get_targets(port=9222):
+    """Get list of CDP debug targets from http://localhost:{port}/json."""
+    import urllib.request
+    try:
+        url = f"http://localhost:{port}/json"
+        with urllib.request.urlopen(url, timeout=3) as resp:
+            return json.loads(resp.read().decode())
+    except Exception:
+        return None
+
+
+def _cdp_send(ws_url, method, params=None, timeout=5):
+    """Send a CDP command via WebSocket and return the result.
+    Uses a simple raw-socket WebSocket implementation (no external deps).
+    """
+    import socket
+    import hashlib
+    import base64
+    from urllib.parse import urlparse
+
+    parsed = urlparse(ws_url)
+    host = parsed.hostname or "localhost"
+    port = parsed.port or 80
+    path = parsed.path or "/"
+
+    sock = socket.create_connection((host, port), timeout=timeout)
+    # WebSocket handshake
+    key = base64.b64encode(os.urandom(16)).decode()
+    handshake = (
+        f"GET {path} HTTP/1.1\r\n"
+        f"Host: {host}:{port}\r\n"
+        f"Upgrade: websocket\r\n"
+        f"Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Key: {key}\r\n"
+        f"Sec-WebSocket-Version: 13\r\n"
+        f"\r\n"
+    )
+    sock.sendall(handshake.encode())
+
+    # Read handshake response
+    response = b""
+    while b"\r\n\r\n" not in response:
+        response += sock.recv(4096)
+
+    # Send CDP command as WebSocket text frame
+    msg = json.dumps({"id": 1, "method": method, "params": params or {}})
+    msg_bytes = msg.encode()
+    mask_key = os.urandom(4)
+
+    # Build WebSocket frame
+    frame = bytearray()
+    frame.append(0x81)  # FIN + text opcode
+    length = len(msg_bytes)
+    if length < 126:
+        frame.append(0x80 | length)  # MASK bit + length
+    elif length < 65536:
+        frame.append(0x80 | 126)
+        frame.extend(struct.pack(">H", length))
+    else:
+        frame.append(0x80 | 127)
+        frame.extend(struct.pack(">Q", length))
+    frame.extend(mask_key)
+    frame.extend(bytes(b ^ mask_key[i % 4] for i, b in enumerate(msg_bytes)))
+    sock.sendall(frame)
+
+    # Read response frame
+    sock.settimeout(timeout)
+    data = b""
+    while True:
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+        # Try to parse WebSocket frame
+        if len(data) >= 2:
+            payload_len = data[1] & 0x7F
+            offset = 2
+            if payload_len == 126:
+                if len(data) < 4:
+                    continue
+                payload_len = struct.unpack(">H", data[2:4])[0]
+                offset = 4
+            elif payload_len == 127:
+                if len(data) < 10:
+                    continue
+                payload_len = struct.unpack(">Q", data[2:10])[0]
+                offset = 10
+            if len(data) >= offset + payload_len:
+                payload = data[offset:offset + payload_len]
+                sock.close()
+                return json.loads(payload.decode())
+    sock.close()
+    return None
+
+
+def cmd_cdp_list(port="9222"):
+    """List Chrome DevTools Protocol debug targets.
+    Requires the app to be launched with --remote-debugging-port=<port>.
+    """
+    try:
+        targets = _cdp_get_targets(int(port))
+        if targets is None:
+            j({"status": "error",
+               "msg": f"Cannot connect to CDP at localhost:{port}. "
+                      f"Launch the app with --remote-debugging-port={port}"})
+            return
+        pages = [{"title": t.get("title", ""), "url": t.get("url", ""),
+                  "type": t.get("type", ""), "id": t.get("id", ""),
+                  "ws_url": t.get("webSocketDebuggerUrl", "")}
+                 for t in targets]
+        j({"status": "ok", "targets": pages, "count": len(pages)})
+    except Exception as e:
+        j({"status": "error", "msg": str(e)})
+
+
+def cmd_cdp_eval(port, expr):
+    """Evaluate a JavaScript expression in the first browser page via CDP.
+    Returns the result value.
+    """
+    try:
+        targets = _cdp_get_targets(int(port))
+        if not targets:
+            j({"status": "error", "msg": f"No CDP targets at localhost:{port}"})
+            return
+        # Find first page target
+        ws_url = None
+        for t in targets:
+            if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
+                ws_url = t["webSocketDebuggerUrl"]
+                break
+        if not ws_url:
+            ws_url = targets[0].get("webSocketDebuggerUrl")
+        if not ws_url:
+            j({"status": "error", "msg": "No WebSocket URL found in targets"})
+            return
+
+        result = _cdp_send(ws_url, "Runtime.evaluate", {
+            "expression": expr,
+            "returnByValue": True,
+        })
+        if result and "result" in result:
+            val = result["result"].get("result", {})
+            j({"status": "ok", "value": val.get("value"),
+               "type": val.get("type"), "description": val.get("description")})
+        else:
+            j({"status": "error", "msg": "No result from CDP", "raw": result})
+    except Exception as e:
+        j({"status": "error", "msg": str(e)})
+
+
+def cmd_cdp_click(port, selector):
+    """Click a DOM element by CSS selector via CDP.
+    Finds the element's bounding box and dispatches mouse events.
+    """
+    try:
+        targets = _cdp_get_targets(int(port))
+        if not targets:
+            j({"status": "error", "msg": f"No CDP targets at localhost:{port}"})
+            return
+        ws_url = None
+        for t in targets:
+            if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
+                ws_url = t["webSocketDebuggerUrl"]
+                break
+        if not ws_url:
+            j({"status": "error", "msg": "No WebSocket URL"})
+            return
+
+        # Get element box model
+        js = f"""
+        (function() {{
+            var el = document.querySelector({json.dumps(selector)});
+            if (!el) return null;
+            var r = el.getBoundingClientRect();
+            return {{x: r.x + r.width/2, y: r.y + r.height/2, w: r.width, h: r.height}};
+        }})()
+        """
+        result = _cdp_send(ws_url, "Runtime.evaluate", {
+            "expression": js, "returnByValue": True,
+        })
+        if not result or "result" not in result:
+            j({"status": "error", "msg": "CDP eval failed"})
+            return
+
+        val = result["result"].get("result", {}).get("value")
+        if not val:
+            j({"status": "error", "msg": f"Element '{selector}' not found in DOM"})
+            return
+
+        cx, cy = val["x"], val["y"]
+        # Dispatch click events
+        for event_type in ["mousePressed", "mouseReleased"]:
+            _cdp_send(ws_url, "Input.dispatchMouseEvent", {
+                "type": event_type,
+                "x": cx, "y": cy,
+                "button": "left",
+                "clickCount": 1,
+            })
+            time.sleep(0.02)
+
+        j({"status": "ok", "selector": selector,
+           "coords": [round(cx), round(cy)]})
+    except Exception as e:
+        j({"status": "error", "msg": str(e)})
+
+
+def cmd_cdp_text(port, selector):
+    """Get text content of a DOM element via CDP."""
+    try:
+        targets = _cdp_get_targets(int(port))
+        if not targets:
+            j({"status": "error", "msg": f"No CDP targets at localhost:{port}"})
+            return
+        ws_url = None
+        for t in targets:
+            if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
+                ws_url = t["webSocketDebuggerUrl"]
+                break
+        if not ws_url:
+            j({"status": "error", "msg": "No WebSocket URL"})
+            return
+
+        js = f"document.querySelector({json.dumps(selector)})?.innerText || ''"
+        result = _cdp_send(ws_url, "Runtime.evaluate", {
+            "expression": js, "returnByValue": True,
+        })
+        if result and "result" in result:
+            text = result["result"].get("result", {}).get("value", "")
+            j({"status": "ok", "selector": selector, "text": text})
+        else:
+            j({"status": "error", "msg": "CDP eval failed"})
+    except Exception as e:
+        j({"status": "error", "msg": str(e)})
+
+
 # ── Process launch ───────────────────────────────────────────────────────────
 
 def cmd_run(command):
@@ -1554,10 +2524,27 @@ def main():
         # Webview/Chromium helpers
         "child_windows":   (cmd_child_windows, 1),
         "find_child":      (cmd_find_child, 2),
+        # Tooltip
+        "get_tooltip":     (cmd_get_tooltip, 0),
         # Window inspection
         "window_at":       (cmd_window_at, 2),
         "wait_idle":       (cmd_wait_idle, [1, 2]),
         "get_pixel":       (cmd_get_pixel, 3),
+        # Background text
+        "post_text":       (cmd_post_text, 2),
+        # Element waiting
+        "wait_element":    (cmd_wait_element, [2, 3]),
+        # OCR
+        "ocr":             (cmd_ocr, [1, 5]),
+        "ocr_click":       (cmd_ocr_click, 2),
+        # Image matching
+        "find_image":      (cmd_find_image, [2, 3]),
+        "click_image":     (cmd_click_image, [2, 3]),
+        # Chrome DevTools Protocol
+        "cdp_list":        (cmd_cdp_list, [0, 1]),
+        "cdp_eval":        (cmd_cdp_eval, 2),
+        "cdp_click":       (cmd_cdp_click, 2),
+        "cdp_text":        (cmd_cdp_text, 2),
         # Menu & process
         "menu":            (cmd_menu, 2),
         "run":             (cmd_run, 1),

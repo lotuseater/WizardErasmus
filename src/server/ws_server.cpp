@@ -33,6 +33,10 @@ void WsServer::start() {
     server_ = std::make_unique<ix::WebSocketServer>(
         config_.port, config_.bind_address);
 
+    // Disable per-message deflate compression.
+    // OkHttp (Android) rejects ixwebsocket's extension negotiation (code 1010).
+    server_->disablePerMessageDeflate();
+
     // Configure TLS if enabled
     if (config_.tls && !config_.tls_cert.empty() && !config_.tls_key.empty()) {
         ix::SocketTLSOptions tlsOptions;
