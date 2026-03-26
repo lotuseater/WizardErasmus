@@ -56,6 +56,7 @@ json ClaudeInstance::toJson() const {
         {"state", instanceStateToString(state)},
         {"current_task", current_task},
         {"last_output", last_output},
+        {"screenshot_path", screenshot_path},
         {"created_at", created_ms},
         {"last_checked", now_ms}
     };
@@ -557,24 +558,70 @@ void InstanceManager::pollInstance(const std::string& id) {
     }
     if (hwnd == 0) return;
 
-    // Use bridge OCR directly (more reliable than dab_vscode subprocess)
-    // OCR the bottom portion of the window (terminal area, ~300px from bottom)
+    // Get window dimensions for region OCR
     auto rect_result = bridge_->runCommand("get_window_rect", {std::to_string(hwnd)});
-    int win_h = 1000;
+    int win_w = 1920, win_h = 1000;
     if (rect_result) {
         auto r = rect_result->value("rect", json::object());
+        win_w = r.value("width", 1920);
         win_h = r.value("height", 1000);
     }
-    int ocr_y = std::max(0, win_h - 350);  // bottom 350px = terminal area
 
-    auto ocr = bridge_->ocrWindow(hwnd, 0, ocr_y, 0, 0);  // full width, from y to bottom
+    // OCR the bottom half of the window (terminal area in VS Code)
+    // VS Code: top ~40% is editor, bottom ~60% often has terminal
+    int ocr_y = win_h / 2;       // Start from middle
+    int ocr_h = win_h - ocr_y;   // To the bottom
+    int ocr_w = win_w;            // Full width
+
+    // 1. Take a screenshot for visual reference
+    auto screenshot_dir = std::filesystem::path(config_.shared_db_path).parent_path() / "screenshots";
+    std::filesystem::create_directories(screenshot_dir);
+    auto ss_path = screenshot_dir / (id + "_terminal.png");
+    bridge_->screenshot("", ss_path.string());
+    {
+        std::lock_guard lock(instances_mutex_);
+        auto it = instances_.find(id);
+        if (it != instances_.end()) it->second.screenshot_path = ss_path.string();
+    }
+
+    // 2. OCR the full window for text content
     std::string text;
-    if (ocr) {
-        text = ocr->value("text", "");
-    } else {
-        // Fallback: try full window OCR
-        auto full_ocr = bridge_->ocrWindow(hwnd);
-        if (full_ocr) text = full_ocr->value("text", "");
+    auto full_ocr = bridge_->ocrWindow(hwnd);
+    if (full_ocr) {
+        text = full_ocr->value("text", "");
+    }
+
+    // 3. Update current_task from the VS Code window title
+    //    Claude Code shows the active task in the title bar
+    auto find_result = bridge_->findWindow("Visual Studio Code");
+    if (find_result) {
+        for (const auto& w : find_result->value("matches", json::array())) {
+            if (w.value("hwnd", 0) == hwnd) {
+                std::string title = w.value("title", "");
+                // Title format: "task description… - project_name - Visual Studio Code"
+                auto vscode_pos = title.rfind(" - Visual Studio Code");
+                if (vscode_pos != std::string::npos) {
+                    auto task_part = title.substr(0, vscode_pos);
+                    auto proj_dash = task_part.rfind(" - ");
+                    if (proj_dash != std::string::npos) {
+                        auto task_desc = task_part.substr(0, proj_dash);
+                        // Clean up UTF-8 truncation markers (ellipsis)
+                        while (!task_desc.empty() && (unsigned char)task_desc.back() > 127)
+                            task_desc.pop_back();
+                        while (!task_desc.empty() && task_desc.back() == ' ')
+                            task_desc.pop_back();
+                        if (!task_desc.empty()) {
+                            std::lock_guard lock(instances_mutex_);
+                            auto it = instances_.find(id);
+                            if (it != instances_.end()) {
+                                it->second.current_task = task_desc;
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+        }
     }
 
     auto new_state = inferStateFromOcr(text);

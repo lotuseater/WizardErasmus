@@ -40,6 +40,7 @@ struct ClaudeInstance {
     InstanceState state = InstanceState::Starting;
     std::string current_task;
     std::string last_output;
+    std::string screenshot_path;  // Path to latest terminal screenshot
     std::chrono::system_clock::time_point created_at;
     std::chrono::system_clock::time_point last_checked;
 
