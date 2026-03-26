@@ -1,6 +1,7 @@
 #include "security/governor.h"
 
 #include <spdlog/spdlog.h>
+#include <set>
 
 namespace wizard::security {
 
@@ -81,6 +82,23 @@ VerdictResult Governor::checkAndLog(const ToolCall& call) {
 VerdictResult Governor::checkFilesystem(const ToolCall& call) const {
     namespace fs = std::filesystem;
 
+    // Tools that don't operate on specific files — always allowed
+    static const std::set<std::string> always_allowed = {
+        "kb_status", "recall_lessons", "save_lesson", "get_project_notes",
+        "save_project_note", "save_knowledge", "search_knowledge",
+        "search_symbols", "query_includes", "smart_context",
+        "parse_build_errors", "start_lsp", "go_to_definition",
+        "find_references", "get_hover", "get_diagnostics", "lsp_workspace_symbols"
+    };
+    if (always_allowed.contains(call.tool_name)) {
+        return {ActionVerdict::AllowLogged, "", "filesystem"};
+    }
+
+    // Empty target — allow for tools that derive path from their own logic
+    if (call.target.empty()) {
+        return {ActionVerdict::AllowLogged, "", "filesystem"};
+    }
+
     if (!allowlist_->isPathAllowed(fs::path(call.target))) {
         return {ActionVerdict::DenyExplain,
                 "Path is outside allowed workspaces",
@@ -147,9 +165,39 @@ VerdictResult Governor::checkUrl(const ToolCall& call) const {
 }
 
 std::string Governor::categorize(const std::string& tool_name) const {
-    // Filesystem tools
+    // Filesystem tools (read/write files within workspace)
     if (tool_name == "browse_directory" || tool_name == "read_file" ||
-        tool_name == "write_file" || tool_name == "copy_file") {
+        tool_name == "write_file" || tool_name == "copy_file" ||
+        tool_name == "edit_file" || tool_name == "find_files" ||
+        tool_name == "search_code" || tool_name == "list_directory_tree") {
+        return "filesystem";
+    }
+
+    // Code analysis tools (read-only, operate on workspace files)
+    if (tool_name == "extract_symbols" || tool_name == "analyze_includes" ||
+        tool_name == "parse_build_errors" || tool_name == "suggest_context" ||
+        tool_name == "index_project" || tool_name == "search_symbols" ||
+        tool_name == "query_includes" || tool_name == "smart_context" ||
+        tool_name == "kb_status") {
+        return "filesystem";
+    }
+
+    // Git tools (operate on workspace repos — treat as filesystem)
+    if (tool_name.starts_with("git_")) {
+        return "filesystem";
+    }
+
+    // Memory tools (read/write to local SQLite — always allowed)
+    if (tool_name == "save_lesson" || tool_name == "recall_lessons" ||
+        tool_name == "save_project_note" || tool_name == "get_project_notes" ||
+        tool_name == "save_knowledge" || tool_name == "search_knowledge") {
+        return "filesystem";
+    }
+
+    // LSP tools (analysis, read-only)
+    if (tool_name == "start_lsp" || tool_name == "go_to_definition" ||
+        tool_name == "find_references" || tool_name == "get_hover" ||
+        tool_name == "get_diagnostics" || tool_name == "lsp_workspace_symbols") {
         return "filesystem";
     }
 

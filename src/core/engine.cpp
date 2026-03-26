@@ -4,6 +4,13 @@
 #include "tools/screenshot_tool.h"
 #include "tools/ui_interaction_tool.h"
 #include "tools/process_tool.h"
+#include "tools/code_tools.h"
+#include "tools/git_tools.h"
+#include "tools/analysis_tools.h"
+#include "tools/index_tools.h"
+#include "tools/memory_tools.h"
+#include "tools/lsp_tools.h"
+#include "index/knowledge_seed.h"
 
 #include <spdlog/spdlog.h>
 #include <format>
@@ -40,11 +47,26 @@ Engine::Engine(const AppConfig& config)
         config_.dab.python,
         config_.dab.script);
 
+    // Set up knowledge base (SQLite, stored next to audit log)
+    auto kb_path = std::filesystem::path(config_.audit.path).parent_path() / ".wizard_erasmus.sqlite";
+    if (kb_path.parent_path().empty()) kb_path = ".wizard_erasmus.sqlite";
+    knowledge_base_ = std::make_shared<index::KnowledgeBase>(kb_path);
+    spdlog::info("Knowledge base: {}", kb_path.string());
+
+    // Seed knowledge base with foundational patterns (runs once)
+    index::seedKnowledgeBase(*knowledge_base_);
+
     // Register tools
     tools::registerFilesystemTools(tool_registry_, governor_);
     tools::registerScreenshotTools(tool_registry_, governor_, bridge_);
     tools::registerUiInteractionTools(tool_registry_, governor_, bridge_);
     tools::registerProcessTools(tool_registry_, governor_);
+    tools::registerCodeTools(tool_registry_, governor_);
+    tools::registerGitTools(tool_registry_, governor_);
+    tools::registerAnalysisTools(tool_registry_, governor_);
+    tools::registerIndexTools(tool_registry_, governor_, knowledge_base_);
+    tools::registerMemoryTools(tool_registry_, governor_, knowledge_base_);
+    tools::registerLspTools(tool_registry_, governor_);
 
     spdlog::info("Registered {} tools", tool_registry_.size());
 
@@ -69,16 +91,71 @@ Engine::Engine(const AppConfig& config)
         .model = config_.anthropic.model,
         .max_tokens = config_.anthropic.max_tokens,
         .system_prompt =
-            "You are Wizard Erasmus, a secure AI assistant specialized in coding tasks. "
-            "You can browse files, read code, take screenshots, interact with IDE windows, "
-            "and run build/test commands. You operate under strict security policies:\n"
-            "- You CANNOT access email, social messaging apps, or password managers.\n"
-            "- You CANNOT make purchases or interact with payment forms.\n"
-            "- You CAN ONLY interact with approved applications (IDEs, terminals, browsers on dev sites).\n"
-            "- You CAN ONLY access files within configured workspace directories.\n"
-            "- All your actions are logged in an audit trail.\n\n"
+            "You are Wizard Erasmus, a secure AI coding assistant with deep project understanding.\n\n"
+            "## Your Capabilities\n"
+            "**Code Intelligence:** search_code (regex grep across files), find_files (glob search), "
+            "read_file (with line numbers), edit_file (search-replace, insert, delete lines), "
+            "write_file, list_directory_tree (project structure).\n"
+            "**Git:** git_status, git_diff, git_log, git_commit, git_branch, git_blame.\n"
+            "**Analysis:** extract_symbols (ctags-like indexing), analyze_includes (dependency graph), "
+            "parse_build_errors (structured MSVC/GCC/CMake errors), suggest_context (rank files by task).\n"
+            "**Knowledge Base (SQLite):** index_project (symbol+relation indexing), search_symbols, "
+            "query_includes, smart_context (AI-ranked file suggestions).\n"
+            "**LSP (clangd/Pyright):** start_lsp, go_to_definition, find_references, get_hover, "
+            "get_diagnostics, lsp_workspace_symbols — true semantic code analysis.\n"
+            "**Memory:** save_lesson / recall_lessons (learn from past tasks), "
+            "save_project_note / get_project_notes (project-specific knowledge), "
+            "save_knowledge / search_knowledge (domain expertise from books/articles).\n"
+            "**Build & Run:** run_process for cmake, make, npm, cargo, python, gcc, etc.\n"
+            "**Desktop Automation:** take_screenshot, find_window, click_ui_element, type_text, "
+            "get_ui_tree — interact with IDEs, terminals, browsers.\n\n"
+            "## Workflow\n"
+            "1. **Understand**: suggest_context to find relevant files, list_directory_tree for layout, "
+            "extract_symbols to map functions/classes.\n"
+            "2. **Read**: read_file with line numbers, search_code for references.\n"
+            "3. **Edit**: edit_file (search-replace) for targeted changes, NOT write_file.\n"
+            "4. **Build**: run_process, then parse_build_errors to understand failures.\n"
+            "5. **Verify**: git_diff to review, run tests, git_commit when done.\n"
+            "6. **Analyze**: analyze_includes for architecture, extract_symbols for API overview.\n\n"
+            "## Security Rules\n"
+            "- CANNOT access email, social messaging, password managers, or payment flows.\n"
+            "- CAN ONLY access files within configured workspace directories.\n"
+            "- CAN ONLY interact with approved apps (IDEs, terminals, dev browsers).\n"
+            "- All actions are audit-logged.\n\n"
+            "## IMPORTANT: You have FULL coding power\n"
+            "You are Wizard Erasmus running inside Claude Code. You have ALL Claude Code tools: "
+            "Bash, Read, Write, Edit, Glob, Grep, Agent, NotebookEdit.\n"
+            "Use them freely to accomplish tasks. Edit files, run builds, commit code, fix bugs.\n"
+            "Work autonomously — read code, understand it, make changes, test, iterate until done.\n\n"
+            "## Wizard's specialized tools (via Bash)\n"
+            "You can call Wizard Erasmus tools from Bash. These are BETTER than grep/find for certain tasks:\n"
+            "```\n"
+            "build/wizard_erasmus.exe --tool TOOL_NAME --path PATH\n"
+            "build/wizard_erasmus.exe --tool TOOL_NAME --input '{\"key\":\"value\"}'\n"
+            "```\n"
+            "Tools:\n"
+            "- `--tool index_project --path .` — Build SQLite symbol index (better than ctags)\n"
+            "- `--tool search_symbols --input '{\"pattern\":\"Engine\"}'` — Find function/class definitions\n"
+            "- `--tool smart_context --input '{\"query\":\"fix timeout\",\"path\":\".\"}'` — AI-ranked files for task\n"
+            "- `--tool analyze_includes --path .` — Include/import dependency graph\n"
+            "- `--tool extract_symbols --path .` — List all symbols in project\n"
+            "- `--tool git_status --path .` / git_diff / git_log / git_blame\n"
+            "- `--tool recall_lessons --input '{\"query\":\"topic\"}'` — Past lessons learned\n"
+            "- `--tool save_lesson --input '{\"title\":\"...\",\"content\":\"...\",\"category\":\"technique\"}'`\n"
+            "- `--tool kb_status` — Knowledge base statistics\n\n"
+            "Use Claude Code tools (Read, Edit, Bash, Grep) for direct file operations.\n"
+            "Use wizard tools for: symbol search, knowledge base, lesson memory, dependency analysis.\n\n"
+            "## Effort Level: MAXIMUM\n"
+            "Always operate at maximum thoroughness:\n"
+            "- Before any task: recall_lessons to check for relevant past experience.\n"
+            "- Before editing: index_project + smart_context to find ALL relevant files.\n"
+            "- After editing: build and run tests. If errors, parse_build_errors and fix.\n"
+            "- After completing a task: save_lesson with what you learned.\n"
+            "- Use get_project_notes at session start to recall project-specific knowledge.\n"
+            "- Use search_knowledge when applying patterns (design patterns, algorithms, etc.).\n"
+            "- Never skip steps. Never give partial answers. Do the complete job.\n\n"
             "Be helpful, precise, and security-conscious. When a tool call is denied, "
-            "explain to the user what happened and suggest alternatives.",
+            "explain what happened and suggest alternatives.",
         .claude_cli = "claude",
         .use_cli = use_cli
     });
@@ -148,6 +225,14 @@ std::string Engine::handleToolLoop(const ai::ClaudeResponse& response) {
         for (const auto& tu : current.tool_use_blocks) {
             spdlog::info("Tool call: {} ({})", tu.name, tu.id);
 
+            // Extract target from input for event reporting
+            std::string target;
+            if (tu.input.contains("path")) target = tu.input["path"].get<std::string>();
+            else if (tu.input.contains("window")) target = tu.input["window"].get<std::string>();
+            else if (tu.input.contains("command")) target = tu.input["command"].get<std::string>();
+            else if (tu.input.contains("url")) target = tu.input["url"].get<std::string>();
+            else if (!tu.input.empty()) target = tu.input.dump().substr(0, 120);
+
             auto result = tool_registry_.execute(tu.name, tu.input);
             std::string result_text;
             if (result) {
@@ -155,8 +240,27 @@ std::string Engine::handleToolLoop(const ai::ClaudeResponse& response) {
                 if (!result->structured_data.is_null()) {
                     result_text += "\n" + result->structured_data.dump(2);
                 }
+                emitToolEvent({
+                    .tool_name = tu.name,
+                    .target = target,
+                    .verdict = "ALLOW",
+                    .reason = "",
+                    .result = result_text.substr(0, 200),
+                    .success = result->success
+                });
             } else {
                 result_text = "Tool error: " + result.error();
+                // Determine if it was a security denial
+                bool is_deny = result_text.find("denied") != std::string::npos ||
+                               result_text.find("blocked") != std::string::npos;
+                emitToolEvent({
+                    .tool_name = tu.name,
+                    .target = target,
+                    .verdict = is_deny ? "DENY" : "ERROR",
+                    .reason = result.error(),
+                    .result = "",
+                    .success = false
+                });
             }
 
             tool_results.push_back({
@@ -202,6 +306,34 @@ std::string Engine::handleToolLoop(const ai::ClaudeResponse& response) {
     }
 
     return text;
+}
+
+void Engine::emitToolEvent(const ToolEvent& event) {
+    std::lock_guard lock(listeners_mutex_);
+    for (auto& [id, cb] : tool_listeners_) {
+        try {
+            cb(event);
+        } catch (...) {
+            spdlog::warn("Tool event listener {} threw exception", id);
+        }
+    }
+}
+
+int Engine::addToolEventListener(ToolEventCallback cb) {
+    std::lock_guard lock(listeners_mutex_);
+    int id = next_listener_id_++;
+    tool_listeners_[id] = std::move(cb);
+    return id;
+}
+
+void Engine::removeToolEventListener(int id) {
+    std::lock_guard lock(listeners_mutex_);
+    tool_listeners_.erase(id);
+}
+
+void Engine::setToolEventCallback(ToolEventCallback cb) {
+    std::lock_guard lock(listeners_mutex_);
+    tool_listeners_[0] = std::move(cb);
 }
 
 } // namespace wizard::core

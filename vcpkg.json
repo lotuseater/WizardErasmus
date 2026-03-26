@@ -11,6 +11,13 @@
       "features": ["brotli", "openssl"]
     },
     "openssl",
-    "gtest"
+    {
+      "name": "ixwebsocket",
+      "default-features": false,
+      "features": ["openssl"]
+    },
+    "gtest",
+    "sqlite3",
+    "miniupnpc"
   ]
 }

@@ -58,6 +58,11 @@ AppConfig loadConfig(const std::filesystem::path& config_path) {
     if (auto node = yaml["server"]) {
         config.server.port = node["port"].as<int>(config.server.port);
         config.server.bind = node["bind"].as<std::string>(config.server.bind);
+        config.server.psk_hex = node["psk_hex"].as<std::string>(config.server.psk_hex);
+        config.server.tls = node["tls"].as<bool>(config.server.tls);
+        config.server.tls_cert = node["tls_cert"].as<std::string>(config.server.tls_cert);
+        config.server.tls_key = node["tls_key"].as<std::string>(config.server.tls_key);
+        config.server.tls_auto_cert = node["tls_auto_cert"].as<bool>(config.server.tls_auto_cert);
     }
 
     // Audit
@@ -72,7 +77,57 @@ AppConfig loadConfig(const std::filesystem::path& config_path) {
         config.dab.script = node["script"].as<std::string>(config.dab.script);
     }
 
+    validateConfig(config);
     return config;
+}
+
+void validateConfig(const AppConfig& config) {
+    // Check workspaces exist
+    if (config.workspaces.empty()) {
+        spdlog::warn("No workspaces configured — filesystem tools will deny all access");
+    }
+    for (const auto& ws : config.workspaces) {
+        if (!std::filesystem::exists(ws)) {
+            spdlog::warn("Workspace path does not exist: {}", ws.string());
+        }
+    }
+
+    // Check DAB python
+    std::string py_check = config.dab.python + " --version";
+#ifdef _WIN32
+    FILE* pipe = _popen(py_check.c_str(), "r");
+#else
+    FILE* pipe = popen(py_check.c_str(), "r");
+#endif
+    if (pipe) {
+        char buf[128];
+        std::string ver;
+        if (fgets(buf, sizeof(buf), pipe)) ver = buf;
+#ifdef _WIN32
+        int rc = _pclose(pipe);
+#else
+        int rc = pclose(pipe);
+#endif
+        if (rc != 0 || ver.empty()) {
+            spdlog::warn("Python not found at '{}' — DAB automation will not work", config.dab.python);
+        }
+    } else {
+        spdlog::warn("Could not verify Python availability at '{}'", config.dab.python);
+    }
+
+    // Check DAB script exists
+    if (!std::filesystem::exists(config.dab.script)) {
+        spdlog::warn("DAB script not found: {} — desktop automation unavailable", config.dab.script);
+    }
+
+    // Check server port
+    if (config.server.port < 1 || config.server.port > 65535) {
+        spdlog::warn("Invalid server port: {} — using default 19750", config.server.port);
+    }
+
+    if (config.server.psk_hex.empty()) {
+        spdlog::info("No PSK configured — MagicHat connections will not require authentication");
+    }
 }
 
 namespace {

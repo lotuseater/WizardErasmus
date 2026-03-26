@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <expected>
 
 namespace wizard::server {
 
@@ -21,7 +22,17 @@ enum class MhpMessageType : uint8_t {
     Error           = 0x0B
 };
 
-// Phase 3: Full MHP message handling
-// For now, defines the protocol constants
+// MHP envelope — wire format matches MagicHat core:
+// [1 version][1 type][4 sequence_BE][4 payload_len_BE][N payload][M auth_tag]
+struct MhpEnvelope {
+    uint8_t version = 1;
+    MhpMessageType type;
+    uint32_t sequence = 0;
+    std::vector<uint8_t> payload;
+    std::vector<uint8_t> auth_tag;  // 16 bytes for AES-GCM (empty if unencrypted)
+
+    std::vector<uint8_t> serialize() const;
+    static std::expected<MhpEnvelope, std::string> deserialize(const std::vector<uint8_t>& data);
+};
 
 } // namespace wizard::server

@@ -23,10 +23,18 @@
 #define IDC_TOOL_STATUS_LABEL   2007
 #define IDC_TOOL_LOG            2008
 #define IDC_CONFIG_LIST         2009
+#define IDC_AUDIT_LOG           2010
 
 // Timers
 #define IDT_ANIMATION           3001
 #define IDT_BLINK_CURSOR        3002
+#define IDT_AUDIT_REFRESH       3003
+#define IDT_STATUS_UPDATE       3004
 
 // Animation canvas
 #define IDC_WIZARD_CANVAS       4001
+
+// System tray
+#define WM_TRAYICON             (WM_USER + 100)
+#define IDM_TRAY_RESTORE        5001
+#define IDM_TRAY_QUIT           5002

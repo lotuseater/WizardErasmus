@@ -8,13 +8,21 @@ namespace wizard::core {
 
 struct AnthropicConfig {
     std::string api_key_env = "ANTHROPIC_API_KEY";
-    std::string model = "claude-sonnet-4-6-20250514";
-    int max_tokens = 8192;
+    std::string model = "claude-opus-4-6-20250514";  // Use best available model
+    int max_tokens = 16384;
+    std::string effort = "max";  // "min", "normal", "max" — controls analysis thoroughness
 };
 
 struct ServerConfig {
     int port = 19750;
     std::string bind = "0.0.0.0";
+    std::string psk_hex;  // Pre-shared key for MagicHat authentication (hex string)
+
+    // TLS settings
+    bool tls = false;            // Enable TLS (wss://)
+    std::string tls_cert;        // Path to PEM certificate file
+    std::string tls_key;         // Path to PEM private key file
+    bool tls_auto_cert = true;   // Auto-generate self-signed cert if cert/key missing
 };
 
 struct AuditConfig {
@@ -40,6 +48,9 @@ struct AppConfig {
 
 // Load config from YAML file
 AppConfig loadConfig(const std::filesystem::path& config_path);
+
+// Validate config and log warnings for missing/invalid settings
+void validateConfig(const AppConfig& config);
 
 // Get the API key from environment (throws if not set)
 std::string resolveApiKey(const AnthropicConfig& config);

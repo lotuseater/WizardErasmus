@@ -53,29 +53,40 @@ std::expected<ClaudeResponse, std::string> ClaudeClient::sendViaCli(
     auto temp_dir = std::filesystem::temp_directory_path();
     auto prompt_file = temp_dir / "wizard_prompt.txt";
 
+    // Write system prompt to a separate temp file
+    auto sys_prompt_file = temp_dir / "wizard_system.txt";
+    {
+        std::ofstream sf(sys_prompt_file);
+        if (sf.is_open() && !config_.system_prompt.empty()) {
+            sf << config_.system_prompt;
+            sf.close();
+        }
+    }
+
     {
         std::ofstream f(prompt_file);
         if (!f.is_open()) {
             return std::unexpected("Failed to create temp prompt file");
         }
-        if (!config_.system_prompt.empty()) {
-            f << "[System: " << config_.system_prompt << "]\n\n";
-        }
         f << prompt;
         f.close();
     }
 
-    // Convert path to Windows backslashes for cmd.exe
+    // Convert paths to Windows backslashes for cmd.exe
     auto prompt_path = prompt_file.string();
     std::replace(prompt_path.begin(), prompt_path.end(), '/', '\\');
+    auto sys_path = sys_prompt_file.string();
+    std::replace(sys_path.begin(), sys_path.end(), '/', '\\');
 
-    // Use cmd /c with proper quoting for Windows _popen
-    // --model sonnet for fast responses
-    // --disallowed-tools prevents CLI from using tools (we handle tools ourselves)
+    // Use Claude Code CLI with FULL tool access (Option B):
+    // - --append-system-prompt-file adds wizard identity ON TOP of Claude Code's tools
+    // - Claude Code keeps Bash, Read, Write, Edit, Glob, Grep, Agent — full power
+    // - The wizard personality guides how those tools are used
+    // - Security governor still logs all actions via audit trail
     std::string full_cmd = "cmd /c \"type \"" + prompt_path +
                            "\" | claude -p --output-format json"
-                           " --model sonnet"
-                           " --disallowed-tools Bash Edit Write Glob Grep Read Agent NotebookEdit\"";
+                           " --append-system-prompt-file \"" + sys_path + "\""
+                           " --model opus\"";
 
     spdlog::info("Sending prompt to Claude CLI ({} chars)", prompt.size());
     spdlog::debug("CLI command: {}", full_cmd);
@@ -107,8 +118,9 @@ std::expected<ClaudeResponse, std::string> ClaudeClient::sendViaCli(
     int status = pclose(pipe);
 #endif
 
-    // Clean up temp file
+    // Clean up temp files
     std::filesystem::remove(prompt_file);
+    std::filesystem::remove(sys_prompt_file);
 
     if (output.empty()) {
         return std::unexpected("Claude CLI returned empty output (exit code: " +
@@ -172,15 +184,24 @@ std::string ClaudeClient::flattenMessages(
             if (msg.role == "user") {
                 prompt += msg.content.get<std::string>() + "\n";
             } else if (msg.role == "assistant") {
-                prompt += "[Previous assistant response: " +
+                prompt += "[Assistant: " +
                           msg.content.get<std::string>() + "]\n";
             }
         } else if (msg.content.is_array()) {
-            // Handle content blocks (tool results, etc.)
+            // Handle content blocks (tool results, tool_use, etc.)
             for (const auto& block : msg.content) {
                 auto type = block.value("type", "");
                 if (type == "text") {
-                    prompt += block.value("text", "") + "\n";
+                    auto text = block.value("text", "");
+                    if (msg.role == "assistant") {
+                        prompt += "[Assistant: " + text + "]\n";
+                    } else {
+                        prompt += text + "\n";
+                    }
+                } else if (type == "tool_use") {
+                    // Preserve tool calls so Claude can see what it previously requested
+                    prompt += "[Tool call: " + block.value("name", "?") +
+                              "(" + block.value("input", json::object()).dump() + ")]\n";
                 } else if (type == "tool_result") {
                     prompt += "[Tool result for " +
                               block.value("tool_use_id", "?") + ": " +

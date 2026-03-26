@@ -66,6 +66,15 @@ allowed_commands:
 server:
   port: 19750
   bind: "0.0.0.0"
+  # psk_hex: ""  # Pre-shared key for MagicHat auth (64 hex chars = 32 bytes)
+  # Generate with: python -c "import secrets; print(secrets.token_hex(32))"
+  # Leave empty or commented out for dev mode (no auth required)
+
+  # TLS settings (for internet access — use: wizard_erasmus --tls)
+  tls: false               # Enable wss:// (set true or use --tls flag)
+  # tls_cert: "config/tls/cert.pem"   # Auto-generated if missing
+  # tls_key: "config/tls/key.pem"     # Auto-generated if missing
+  tls_auto_cert: true      # Auto-generate self-signed cert when TLS enabled
 
 # Audit log
 audit:

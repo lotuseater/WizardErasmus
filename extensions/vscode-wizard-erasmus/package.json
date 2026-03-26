@@ -1,0 +1,117 @@
+{
+  "name": "wizard-erasmus",
+  "displayName": "Wizard Erasmus",
+  "description": "Secure AI coding assistant — chat with Wizard Erasmus directly in VS Code. Uses the Wizard Erasmus MHP server for tool execution, knowledge base, and desktop automation.",
+  "version": "0.1.0",
+  "publisher": "wizard-erasmus",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "AI",
+    "Programming Languages",
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension.js",
+  "icon": "media/wizard-icon.png",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "wizard-erasmus",
+          "title": "Wizard Erasmus",
+          "icon": "media/wizard.svg"
+        }
+      ]
+    },
+    "views": {
+      "wizard-erasmus": [
+        {
+          "type": "webview",
+          "id": "wizard-erasmus.chat",
+          "name": "Chat"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "wizard-erasmus.sendMessage",
+        "title": "Wizard Erasmus: Send Message"
+      },
+      {
+        "command": "wizard-erasmus.indexProject",
+        "title": "Wizard Erasmus: Index Project"
+      },
+      {
+        "command": "wizard-erasmus.searchSymbols",
+        "title": "Wizard Erasmus: Search Symbols"
+      },
+      {
+        "command": "wizard-erasmus.explainSelection",
+        "title": "Wizard Erasmus: Explain Selection"
+      },
+      {
+        "command": "wizard-erasmus.fixSelection",
+        "title": "Wizard Erasmus: Fix This Code"
+      },
+      {
+        "command": "wizard-erasmus.suggestContext",
+        "title": "Wizard Erasmus: Suggest Relevant Files"
+      },
+      {
+        "command": "wizard-erasmus.reconnect",
+        "title": "Wizard Erasmus: Reconnect to Server"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "wizard-erasmus.explainSelection",
+          "when": "editorHasSelection",
+          "group": "wizard@1"
+        },
+        {
+          "command": "wizard-erasmus.fixSelection",
+          "when": "editorHasSelection",
+          "group": "wizard@2"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Wizard Erasmus",
+      "properties": {
+        "wizardErasmus.serverUrl": {
+          "type": "string",
+          "default": "ws://localhost:19750",
+          "description": "Wizard Erasmus MHP server URL"
+        },
+        "wizardErasmus.psk": {
+          "type": "string",
+          "default": "",
+          "description": "Pre-shared key for authentication (leave empty for local dev mode)"
+        },
+        "wizardErasmus.autoConnect": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically connect to the Wizard Erasmus server on startup"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./"
+  },
+  "devDependencies": {
+    "@types/vscode": "^1.85.0",
+    "@types/ws": "^8.5.10",
+    "typescript": "^5.3.0"
+  },
+  "dependencies": {
+    "ws": "^8.16.0"
+  }
+}

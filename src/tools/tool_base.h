@@ -4,6 +4,7 @@
 #include "security/governor.h"
 
 #include <memory>
+#include <functional>
 
 namespace wizard::tools {
 
@@ -11,20 +12,30 @@ using ai::ToolDefinition;
 using ai::ToolResult;
 using ai::json;
 
-// Helper to create a tool that checks the governor before executing
+// Approval callback type — returns true to allow, false to deny.
+// Called from background thread. GUI implementations should use
+// SendMessage to show a MessageBox on the UI thread.
+using ApprovalFunc = std::function<bool(const std::string& tool,
+                                         const std::string& target,
+                                         const std::string& reason)>;
+
+// Helper to create a tool that checks the governor before executing.
+// If approval_fn is provided, AskUser verdicts will prompt the user.
 inline ToolDefinition makeGovernedTool(
     std::string name,
     std::string description,
     json input_schema,
     std::shared_ptr<security::Governor> governor,
-    std::function<ToolResult(const json& input)> raw_execute) {
+    std::function<ToolResult(const json& input)> raw_execute,
+    std::shared_ptr<ApprovalFunc> approval_fn = nullptr) {
 
     return ToolDefinition{
         .name = name,
         .description = description,
         .input_schema = std::move(input_schema),
         .execute = [name, gov = std::move(governor),
-                    exec = std::move(raw_execute)](const json& input) -> ToolResult {
+                    exec = std::move(raw_execute),
+                    afn = std::move(approval_fn)](const json& input) -> ToolResult {
             // Build a ToolCall for the governor
             security::ToolCall call{
                 .tool_name = name,
@@ -50,11 +61,18 @@ inline ToolDefinition makeGovernedTool(
                             "Action blocked by security policy: " + verdict.reason,
                             {}};
 
-                case security::ActionVerdict::AskUser:
-                    // For now, deny with explanation. Later: prompt user via MagicHat.
+                case security::ActionVerdict::AskUser: {
+                    // Prompt user for approval if callback is available
+                    if (afn && *afn) {
+                        bool approved = (*afn)(name, call.target, verdict.reason);
+                        if (approved) {
+                            return exec(input);
+                        }
+                    }
                     return {false,
-                            "Action requires user approval: " + verdict.reason,
+                            "Action denied by user: " + verdict.reason,
                             {}};
+                }
             }
             return {false, "Unknown verdict", {}};
         }

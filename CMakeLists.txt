@@ -18,6 +18,9 @@ find_package(spdlog CONFIG REQUIRED)
 find_package(yaml-cpp CONFIG REQUIRED)
 find_package(httplib CONFIG REQUIRED)
 find_package(OpenSSL REQUIRED)
+find_package(ixwebsocket CONFIG REQUIRED)
+find_package(unofficial-sqlite3 CONFIG REQUIRED)
+find_package(miniupnpc CONFIG REQUIRED)
 
 # Core library (shared between engine and tests)
 add_library(wizard_core STATIC
@@ -39,9 +42,20 @@ add_library(wizard_core STATIC
     src/tools/screenshot_tool.cpp
     src/tools/ui_interaction_tool.cpp
     src/tools/process_tool.cpp
+    src/tools/code_tools.cpp
+    src/tools/git_tools.cpp
+    src/tools/analysis_tools.cpp
+    src/tools/index_tools.cpp
+    src/tools/memory_tools.cpp
+    src/tools/lsp_tools.cpp
+    src/index/knowledge_base.cpp
+    src/index/knowledge_seed.cpp
+    src/lsp/lsp_client.cpp
     src/server/ws_server.cpp
     src/server/auth.cpp
     src/server/protocol.cpp
+    src/server/upnp.cpp
+    src/server/qrcodegen.cpp
     src/cli/repl.cpp
 )
 
@@ -56,6 +70,9 @@ target_link_libraries(wizard_core PUBLIC
     httplib::httplib
     OpenSSL::SSL
     OpenSSL::Crypto
+    ixwebsocket::ixwebsocket
+    unofficial::sqlite3::sqlite3
+    miniupnpc::miniupnpc
 )
 
 # CLI executable
@@ -88,6 +105,8 @@ if(BUILD_TESTS)
         tests/unit/governor_test.cpp
         tests/unit/hard_blocks_test.cpp
         tests/unit/tool_registry_test.cpp
+        tests/unit/protocol_test.cpp
+        tests/unit/conversation_test.cpp
         tests/integration/dab_bridge_test.cpp
     )
     target_link_libraries(wizard_tests PRIVATE
