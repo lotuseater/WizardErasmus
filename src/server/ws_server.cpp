@@ -345,6 +345,46 @@ void WsServer::handleTextMessage(ClientSession& session, ix::WebSocket& ws,
         } else if (type == "request_instance_list") {
             sendInstanceList(ws, session);
 
+        } else if (type == "discover_instances") {
+            // Re-run instance discovery and return updated list
+            spdlog::info("Discover instances requested by {}", session.id);
+            auto session_copy = session;
+            std::thread([this, session_copy, &ws]() mutable {
+                instance_mgr_->discoverExistingInstances();
+                sendInstanceList(ws, session_copy);
+                {
+                    std::lock_guard lock(sessions_mutex_);
+                    auto it = sessions_.find(session_copy.id);
+                    if (it != sessions_.end()) it->second.next_sequence = session_copy.next_sequence;
+                }
+            }).detach();
+
+        } else if (type == "list_projects") {
+            // List all project folders in the workspace directory
+            json projects = json::array();
+            try {
+                std::string workspace = "C:/Users/Oleh/Documents/GitHub";
+                for (const auto& entry : std::filesystem::directory_iterator(workspace)) {
+                    if (entry.is_directory()) {
+                        auto name = entry.path().filename().string();
+                        // Skip hidden dirs and common non-project dirs
+                        if (name.empty() || name[0] == '.') continue;
+                        projects.push_back({
+                            {"name", name},
+                            {"path", entry.path().string()}
+                        });
+                    }
+                }
+                // Sort alphabetically
+                std::sort(projects.begin(), projects.end(),
+                    [](const json& a, const json& b) {
+                        return a["name"].get<std::string>() < b["name"].get<std::string>();
+                    });
+            } catch (const std::exception& e) {
+                spdlog::error("list_projects error: {}", e.what());
+            }
+            sendJson(ws, session, "project_list", {{"projects", projects}});
+
         } else if (type == "text_message" || type == "text") {
             // Legacy text message: route to wizard instance terminal via DAB
             // Also queue in DB for the MCP server to pick up

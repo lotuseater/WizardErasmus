@@ -210,13 +210,19 @@ void InstanceManager::closeDb() {
 json InstanceManager::runDabVscode(const std::string& cmd,
                                     const std::vector<std::string>& args) {
     if (dab_vscode_script_.empty()) {
+        spdlog::warn("dab_vscode script not configured");
         return {{"status", "error"}, {"msg", "dab_vscode script not configured"}};
     }
+
+    spdlog::debug("runDabVscode: {} script={}", cmd, dab_vscode_script_);
 
     std::vector<std::string> full_args = {cmd};
     full_args.insert(full_args.end(), args.begin(), args.end());
 
-    return runPythonScript("python", dab_vscode_script_, full_args);
+    // Use the same Python from DabConfig (or fallback to "python")
+    auto result = runPythonScript("python", dab_vscode_script_, full_args);
+    spdlog::debug("runDabVscode result: {}", result.dump().substr(0, 200));
+    return result;
 }
 
 // ── Instance lifecycle ───────────────────────────────────────────────
@@ -416,9 +422,23 @@ std::optional<ClaudeInstance> InstanceManager::getInstance(const std::string& id
 void InstanceManager::discoverExistingInstances() {
     spdlog::info("Discovering existing Claude Code instances...");
 
-    auto result = runDabVscode("find_vscode");
-    auto windows = result.value("windows", json::array());
-    if (windows.empty()) windows = result.value("matches", json::array());
+    // Use the C++ AutomationBridge to find VS Code windows (more reliable than subprocess)
+    auto result = bridge_->findWindow("Visual Studio Code");
+    if (!result) {
+        spdlog::warn("findWindow failed: {}", result.error());
+        // Fallback: try dab_vscode subprocess
+        auto fallback = runDabVscode("find_vscode");
+        auto windows_fb = fallback.value("matches", fallback.value("windows", json::array()));
+        spdlog::info("dab_vscode fallback found {} windows", windows_fb.size());
+    }
+
+    json windows;
+    if (result) {
+        windows = result->value("matches", result->value("windows", json::array()));
+    } else {
+        auto fallback = runDabVscode("find_vscode");
+        windows = fallback.value("matches", fallback.value("windows", json::array()));
+    }
 
     for (const auto& w : windows) {
         int hwnd = w.value("hwnd", 0);
@@ -433,35 +453,41 @@ void InstanceManager::discoverExistingInstances() {
         }
         if (found) continue;
 
-        // OCR terminal to check for Claude Code
-        auto ocr = runDabVscode("ocr_terminal", {std::to_string(hwnd)});
-        std::string terminal_text = ocr.value("text", ocr.value("raw_output", ""));
+        // Register any VS Code window as a potential Claude Code instance.
+        // We skip OCR at discovery time (it may not be available).
+        // Polling will later determine the actual state.
+        auto id = generateId();
 
-        bool has_claude = terminal_text.find(">") != std::string::npos ||
-                          terminal_text.find("claude") != std::string::npos ||
-                          terminal_text.find("Claude") != std::string::npos;
-
-        if (has_claude) {
-            auto id = generateId();
-            auto dash_pos = title.find(" - ");
-            std::string name = dash_pos != std::string::npos ? title.substr(0, dash_pos) : title;
-
-            ClaudeInstance inst;
-            inst.id = id;
-            inst.project_name = name;
-            inst.vscode_hwnd = hwnd;
-            inst.state = inferStateFromOcr(terminal_text);
-            inst.last_output = terminal_text;
-            inst.created_at = std::chrono::system_clock::now();
-            inst.last_checked = std::chrono::system_clock::now();
-
-            {
-                std::lock_guard lock(instances_mutex_);
-                instances_[id] = inst;
+        // Extract project name from title: "task... - project_name - Visual Studio Code"
+        std::string name = title;
+        auto vscode_suffix = title.rfind(" - Visual Studio Code");
+        if (vscode_suffix != std::string::npos) {
+            name = title.substr(0, vscode_suffix);
+            auto last_dash = name.rfind(" - ");
+            if (last_dash != std::string::npos) {
+                name = name.substr(last_dash + 3);
             }
-            spdlog::info("Discovered instance: {} (hwnd={}, state={})",
-                         name, hwnd, instanceStateToString(inst.state));
         }
+        // Trim any truncation markers
+        while (!name.empty() && (name.back() == '\xe2' || name.back() == '\x80'
+                || name.back() == '\xa6' || name.back() == ' '))
+            name.pop_back();
+
+        ClaudeInstance inst;
+        inst.id = id;
+        inst.project_name = name;
+        inst.vscode_hwnd = hwnd;
+        inst.state = InstanceState::Working;  // Assume working until proven otherwise
+        inst.current_task = "Discovered running session";
+        inst.created_at = std::chrono::system_clock::now();
+        inst.last_checked = std::chrono::system_clock::now();
+
+        {
+            std::lock_guard lock(instances_mutex_);
+            instances_[id] = inst;
+        }
+        spdlog::info("Discovered instance: {} (hwnd={})", name, hwnd);
+        emitStateChange(inst);
     }
 }
 

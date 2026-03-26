@@ -106,6 +106,14 @@ export class WizardClient {
         return this.sendMsg({ type: 'request_instance_list' });
     }
 
+    discoverInstances(): boolean {
+        return this.sendMsg({ type: 'discover_instances' });
+    }
+
+    requestProjectList(): boolean {
+        return this.sendMsg({ type: 'list_projects' });
+    }
+
     sendTextMessage(text: string, instanceId?: string): boolean {
         return this.sendMsg({
             type: 'text_message',
