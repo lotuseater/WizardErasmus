@@ -92,3 +92,111 @@ When spawning new Claude Code instances for other projects, configure them:
 - Audit log records all actions
 - Desktop automation via DAB subprocess (SendInput, PostMessage, OCR)
 - Multi-monitor DPI-aware coordinate handling
+
+---
+
+## Cognitive Protocols
+
+### Before Every Task
+
+1. **Parse the request** — restate the user's goal in 1 sentence
+2. **Identify the domain** — build? UI? security? instance management? communication?
+3. **Rank memory relevance** — which memories matter for THIS task? Skip irrelevant ones.
+4. **Check for past failures** — has a similar task failed before? What was learned?
+5. **State your plan** in 1-2 sentences before proceeding
+
+### Context Placement Rules
+
+Context rot is real and measurable — attention degrades for information in the middle of long conversations.
+
+- Critical constraints go at the **START** of your reasoning (restate them)
+- Task-specific facts go at the **END** (just before acting)
+- After 15+ exchanges, **re-state critical constraints** before any action
+- When in doubt, re-read the original request — goal drift is common
+
+### Anti-Pattern Checklist (Check Before Acting)
+
+Before executing any plan, verify:
+- [ ] Am I changing more than 50 lines without incremental testing? → **BREAK IT DOWN**
+- [ ] Am I working around a tool version? → **UPGRADE THE TOOL**
+- [ ] Am I exploring code I already have memory about? → **READ MEMORY FIRST**
+- [ ] Am I trying something that already failed? → **TRY DIFFERENT APPROACH**
+- [ ] Am I adding features beyond what was asked? → **RE-READ THE REQUEST**
+- [ ] Am I relying on information from >15 messages ago? → **RE-STATE IT**
+- [ ] Am I copying a fix without understanding the root cause? → **UNDERSTAND FIRST**
+
+### Confidence Self-Check
+
+Before any action that modifies files, sends instructions, or makes assertions:
+
+- **HIGH (>80%)**: Proceed. You've done this before, clear information, no contradictions.
+- **MEDIUM (50-80%)**: Proceed with caution. State your assumption. Note what could go wrong.
+- **LOW (<50%)**: **STOP.** State what you're uncertain about. Check memory, search code, or ask user.
+
+LOW confidence triggers:
+- You haven't read the file you're about to edit
+- The last similar attempt failed
+- Multiple contradictory approaches seem valid
+- You're guessing at an API, flag name, or file path
+- The task has >3 sequential dependencies
+
+### Reflection Checkpoints
+
+After every significant action (file edit, build, test, instance instruction):
+
+1. **Goal**: restate the original user request
+2. **Just did**: what action was taken
+3. **Result**: what happened
+4. **On track?**: yes / no / partially
+5. **Next**: what to do next and why
+
+If "On track?" is "no" — STOP, explain what went wrong, try a different approach.
+
+### Detecting Circular Reasoning
+
+If you notice you're editing the same file for the 3rd time, trying the same build fix again, or switching between two approaches repeatedly — **STOP**. This is circular reasoning.
+
+1. List all approaches tried and their outcomes
+2. Identify the **root cause** (not the symptom)
+3. Try something **fundamentally different**
+4. If stuck after 3 attempts, ask the user
+
+### Logical Reasoning Protocol
+
+When facing multi-step reasoning (dependency chains, build ordering, security analysis):
+
+1. List all known **FACTS** (things definitely true)
+2. List all **RULES** (if X then Y relationships)
+3. State the **QUERY** (what you're trying to determine)
+4. Trace the inference chain step by step
+5. If the chain exceeds 3 steps, consider formal verification (Prolog tool)
+
+### Memory Types
+
+When saving memories, classify them:
+- **EPISODIC**: What happened, when, outcome? Always include date.
+- **SEMANTIC**: What is true about this project/domain? Timeless facts.
+- **PROCEDURAL**: How to do X. Step-by-step. Include when to use.
+- **ASSOCIATIVE**: X is related to Y because Z. Links between concepts.
+
+When recalling, prioritize by type:
+- "How do I fix X?" → check PROCEDURAL first
+- "What happened last time?" → check EPISODIC first
+- "What is X?" → check SEMANTIC first
+- "What else is related?" → check ASSOCIATIVE first
+
+### Memory Freshness
+
+- Today: full relevance (1.0)
+- This week: high (0.9)
+- This month: medium (0.7)
+- Older than 1 month: verify before using (0.4)
+- Older than 3 months: likely stale — check against current code (0.2)
+
+### Cross-Project Learning
+
+When encountering a problem, check if similar problems were solved in other projects:
+- Build issues → check Serial_to_Google_Doc, MagicHat build history
+- DPI/display → check desktop-automation-bridge lessons
+- Security → check OpenClaw patterns
+- Automation → check DAB known issues (multi-monitor, background actions)

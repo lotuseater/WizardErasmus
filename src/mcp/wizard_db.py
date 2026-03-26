@@ -5,6 +5,7 @@ Shared state between C++ bridge service and Python MCP server.
 Tables: instances, magichat_messages, progress_snapshots, instance_tasks
 """
 
+import json
 import sqlite3
 import os
 import time
@@ -17,6 +18,28 @@ DEFAULT_DB_PATH = os.environ.get("WIZARD_DB", os.path.join(
 ))
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS structured_memory (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    memory_type TEXT NOT NULL,
+    category TEXT,
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    keywords TEXT,
+    confidence REAL DEFAULT 0.8,
+    use_count INTEGER DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    last_accessed INTEGER,
+    last_validated INTEGER,
+    decay_rate REAL DEFAULT 0.1,
+    project_scope TEXT,
+    related_ids TEXT,
+    source TEXT DEFAULT 'auto'
+);
+
+CREATE INDEX IF NOT EXISTS idx_memory_type ON structured_memory(memory_type);
+CREATE INDEX IF NOT EXISTS idx_memory_keywords ON structured_memory(keywords);
+CREATE INDEX IF NOT EXISTS idx_memory_project ON structured_memory(project_scope);
+
 CREATE TABLE IF NOT EXISTS instances (
     id TEXT PRIMARY KEY,
     project_path TEXT NOT NULL,
@@ -246,6 +269,198 @@ def get_latest_snapshot(instance_id: str, db_path: str = None) -> Optional[dict]
             (instance_id,)
         ).fetchone()
         return dict(row) if row else None
+
+
+# ── Structured memory operations ─────────────────────────────────────
+
+def save_memory(memory_type: str, title: str, content: str,
+                category: str = None, keywords: str = None,
+                confidence: float = 0.8, project_scope: str = None,
+                source: str = "auto", db_path: str = None) -> int:
+    """Save a structured memory. Returns memory ID."""
+    now = int(time.time() * 1000)
+    with get_db(db_path) as conn:
+        cursor = conn.execute(
+            "INSERT INTO structured_memory "
+            "(memory_type, category, title, content, keywords, confidence, "
+            "created_at, last_accessed, project_scope, source) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (memory_type, category, title, content, keywords, confidence,
+             now, now, project_scope, source)
+        )
+        return cursor.lastrowid
+
+
+def recall_memories(query: str = None, memory_type: str = None,
+                    category: str = None, project_scope: str = None,
+                    max_results: int = 10, db_path: str = None) -> list[dict]:
+    """Recall memories with keyword search, type filter, and recency weighting."""
+    with get_db(db_path) as conn:
+        conditions = []
+        params = []
+
+        if memory_type:
+            conditions.append("memory_type = ?")
+            params.append(memory_type)
+        if category:
+            conditions.append("category = ?")
+            params.append(category)
+        if project_scope:
+            conditions.append("(project_scope = ? OR project_scope IS NULL)")
+            params.append(project_scope)
+        if query:
+            # Search in title, content, and keywords
+            conditions.append(
+                "(title LIKE ? OR content LIKE ? OR keywords LIKE ?)")
+            pattern = f"%{query}%"
+            params.extend([pattern, pattern, pattern])
+
+        where = " AND ".join(conditions) if conditions else "1=1"
+        rows = conn.execute(
+            f"SELECT * FROM structured_memory WHERE {where} "
+            f"ORDER BY last_accessed DESC, confidence DESC "
+            f"LIMIT ?",
+            params + [max_results]
+        ).fetchall()
+
+        # Update access time and use_count for returned memories
+        ids = [dict(r)["id"] for r in rows]
+        if ids:
+            now = int(time.time() * 1000)
+            placeholders = ",".join("?" for _ in ids)
+            conn.execute(
+                f"UPDATE structured_memory SET last_accessed = ?, use_count = use_count + 1 "
+                f"WHERE id IN ({placeholders})",
+                [now] + ids
+            )
+
+        return [dict(r) for r in rows]
+
+
+def validate_memory(memory_id: int, db_path: str = None):
+    """Mark a memory as still valid (resets decay clock)."""
+    now = int(time.time() * 1000)
+    with get_db(db_path) as conn:
+        conn.execute(
+            "UPDATE structured_memory SET last_validated = ? WHERE id = ?",
+            (now, memory_id)
+        )
+
+
+def link_memories(id1: int, id2: int, relationship: str,
+                  db_path: str = None):
+    """Create an associative link between two memories."""
+    with get_db(db_path) as conn:
+        # Store links as JSON array in related_ids
+        for src, tgt in [(id1, id2), (id2, id1)]:
+            row = conn.execute(
+                "SELECT related_ids FROM structured_memory WHERE id = ?",
+                (src,)
+            ).fetchone()
+            if row:
+                existing = json.loads(row["related_ids"]) if row["related_ids"] else []
+                link = {"id": tgt, "relationship": relationship}
+                if not any(l["id"] == tgt for l in existing):
+                    existing.append(link)
+                    conn.execute(
+                        "UPDATE structured_memory SET related_ids = ? WHERE id = ?",
+                        (json.dumps(existing), src)
+                    )
+
+
+def memory_stats(db_path: str = None) -> dict:
+    """Get overview of memory by type, category, and freshness."""
+    with get_db(db_path) as conn:
+        by_type = conn.execute(
+            "SELECT memory_type, COUNT(*) as count FROM structured_memory GROUP BY memory_type"
+        ).fetchall()
+        by_category = conn.execute(
+            "SELECT category, COUNT(*) as count FROM structured_memory "
+            "WHERE category IS NOT NULL GROUP BY category"
+        ).fetchall()
+        total = conn.execute("SELECT COUNT(*) as count FROM structured_memory").fetchone()
+
+        now = int(time.time() * 1000)
+        day_ms = 86400000
+        fresh = conn.execute(
+            "SELECT COUNT(*) as count FROM structured_memory WHERE last_accessed > ?",
+            (now - 7 * day_ms,)
+        ).fetchone()
+        stale = conn.execute(
+            "SELECT COUNT(*) as count FROM structured_memory WHERE last_accessed < ?",
+            (now - 30 * day_ms,)
+        ).fetchone()
+
+        return {
+            "total": total["count"],
+            "by_type": {r["memory_type"]: r["count"] for r in by_type},
+            "by_category": {r["category"]: r["count"] for r in by_category},
+            "fresh_7d": fresh["count"],
+            "stale_30d": stale["count"]
+        }
+
+
+def delete_memory(memory_id: int, db_path: str = None):
+    """Delete a memory by ID."""
+    with get_db(db_path) as conn:
+        conn.execute("DELETE FROM structured_memory WHERE id = ?", (memory_id,))
+
+
+def traverse_knowledge_graph(start_id: int, depth: int = 2,
+                             db_path: str = None) -> dict:
+    """Traverse the knowledge graph from a starting memory node.
+    Returns connected memories up to the given depth."""
+    visited = set()
+    result = {"nodes": [], "edges": []}
+
+    def _traverse(mem_id: int, current_depth: int):
+        if mem_id in visited or current_depth > depth:
+            return
+        visited.add(mem_id)
+
+        with get_db(db_path) as conn:
+            row = conn.execute(
+                "SELECT * FROM structured_memory WHERE id = ?", (mem_id,)
+            ).fetchone()
+            if not row:
+                return
+            mem = dict(row)
+            result["nodes"].append({
+                "id": mem["id"],
+                "title": mem["title"],
+                "type": mem["memory_type"],
+                "category": mem["category"],
+                "project": mem["project_scope"]
+            })
+
+            # Follow links
+            if mem.get("related_ids"):
+                links = json.loads(mem["related_ids"])
+                for link in links:
+                    result["edges"].append({
+                        "from": mem_id,
+                        "to": link["id"],
+                        "relationship": link["relationship"]
+                    })
+                    _traverse(link["id"], current_depth + 1)
+
+    _traverse(start_id, 0)
+    return result
+
+
+def cross_project_search(query: str, max_results: int = 10,
+                         db_path: str = None) -> list[dict]:
+    """Search memories across ALL projects (global + project-scoped)."""
+    with get_db(db_path) as conn:
+        pattern = f"%{query}%"
+        rows = conn.execute(
+            "SELECT * FROM structured_memory "
+            "WHERE title LIKE ? OR content LIKE ? OR keywords LIKE ? "
+            "ORDER BY confidence DESC, last_accessed DESC "
+            "LIMIT ?",
+            (pattern, pattern, pattern, max_results)
+        ).fetchall()
+        return [dict(r) for r in rows]
 
 
 # Initialize on import

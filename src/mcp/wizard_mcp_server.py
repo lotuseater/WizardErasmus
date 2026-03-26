@@ -886,6 +886,433 @@ def tool_mark_messages_read(args):
 
 
 # ═══════════════════════════════════════════════════════════════════════
+#  PROLOG REASONING ENGINE
+# ═══════════════════════════════════════════════════════════════════════
+
+try:
+    import pytholog as pl
+    _prolog_available = True
+except ImportError:
+    _prolog_available = False
+
+_prolog_kbs = {}  # name -> KnowledgeBase
+
+
+@tool("prolog_create_kb",
+      "Create a Prolog knowledge base with facts and rules for logical reasoning. "
+      "Use for: dependency analysis, security policy validation, task scheduling, "
+      "build ordering, or any multi-step logical inference.",
+      {"name": {"type": "string", "description": "Knowledge base name (e.g., 'build_deps', 'security_rules')"},
+       "rules": {"type": "array", "items": {"type": "string"},
+                 "description": "Prolog facts/rules. Examples: 'parent(tom,bob)', 'ancestor(X,Y) :- parent(X,Y)'"}},
+      ["name", "rules"])
+def tool_prolog_create_kb(args):
+    if not _prolog_available:
+        return {"error": "pytholog not installed. Run: pip install pytholog"}
+    name = args["name"]
+    rules = args["rules"]
+    kb = pl.KnowledgeBase(name)
+    kb(rules)
+    _prolog_kbs[name] = kb
+    return {"status": "ok", "name": name, "facts_loaded": len(rules)}
+
+
+@tool("prolog_query",
+      "Query a Prolog knowledge base for logical inference. "
+      "Returns variable bindings that satisfy the query.",
+      {"name": {"type": "string", "description": "Knowledge base name"},
+       "query": {"type": "string", "description": "Prolog query, e.g. 'ancestor(tom, X)'"}},
+      ["name", "query"])
+def tool_prolog_query(args):
+    if not _prolog_available:
+        return {"error": "pytholog not installed. Run: pip install pytholog"}
+    name = args["name"]
+    kb = _prolog_kbs.get(name)
+    if not kb:
+        return {"error": f"Knowledge base '{name}' not found. Create it first with prolog_create_kb."}
+    try:
+        result = kb.query(pl.Expr(args["query"]))
+        # Filter pytholog quirks
+        if isinstance(result, list):
+            result = [r for r in result if r != 'No']
+            if not result:
+                result = [{"answer": "No (no matching facts/rules)"}]
+        return {"status": "ok", "query": args["query"], "results": result}
+    except Exception as e:
+        return {"error": f"Query failed: {str(e)}"}
+
+
+@tool("prolog_add_facts",
+      "Add facts or rules to an existing Prolog knowledge base.",
+      {"name": {"type": "string", "description": "Knowledge base name"},
+       "rules": {"type": "array", "items": {"type": "string"},
+                 "description": "Additional facts/rules to add"}},
+      ["name", "rules"])
+def tool_prolog_add_facts(args):
+    if not _prolog_available:
+        return {"error": "pytholog not installed. Run: pip install pytholog"}
+    name = args["name"]
+    kb = _prolog_kbs.get(name)
+    if not kb:
+        return {"error": f"Knowledge base '{name}' not found."}
+    kb(args["rules"])
+    return {"status": "ok", "added": len(args["rules"])}
+
+
+@tool("prolog_list_kbs",
+      "List all active Prolog knowledge bases.",
+      {})
+def tool_prolog_list_kbs(args):
+    return {"status": "ok", "knowledge_bases": list(_prolog_kbs.keys()),
+            "count": len(_prolog_kbs)}
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  COGNITIVE TOOLS — Memory, Context, Anti-Patterns, Reflection
+# ═══════════════════════════════════════════════════════════════════════
+
+@tool("save_memory",
+      "Save a structured memory (episodic/semantic/procedural/associative). "
+      "Use after fixing bugs, learning patterns, or discovering important facts.",
+      {"memory_type": {"type": "string", "enum": ["episodic", "semantic", "procedural", "associative"],
+                       "description": "Type: episodic (what happened), semantic (facts), procedural (how-to), associative (links)"},
+       "title": {"type": "string", "description": "Short title for the memory"},
+       "content": {"type": "string", "description": "Full content of the memory"},
+       "category": {"type": "string", "description": "Domain: build, security, ui, instance, communication, debugging"},
+       "keywords": {"type": "string", "description": "Comma-separated keywords for search"},
+       "confidence": {"type": "number", "description": "Confidence 0.0-1.0 (default 0.8)"},
+       "project_scope": {"type": "string", "description": "Project name or null for global"}},
+      ["memory_type", "title", "content"])
+def tool_save_memory(args):
+    mem_id = db().save_memory(
+        memory_type=args["memory_type"],
+        title=args["title"],
+        content=args["content"],
+        category=args.get("category"),
+        keywords=args.get("keywords"),
+        confidence=args.get("confidence", 0.8),
+        project_scope=args.get("project_scope")
+    )
+    return {"status": "ok", "memory_id": mem_id}
+
+
+@tool("recall_memories",
+      "Search structured memories by query, type, and category. "
+      "Returns ranked results with recency weighting.",
+      {"query": {"type": "string", "description": "Search query (searches title, content, keywords)"},
+       "memory_type": {"type": "string", "enum": ["episodic", "semantic", "procedural", "associative"],
+                       "description": "Filter by memory type"},
+       "category": {"type": "string", "description": "Filter by category"},
+       "max_results": {"type": "number", "description": "Max results (default 10)"}},
+      [])
+def tool_recall_memories(args):
+    memories = db().recall_memories(
+        query=args.get("query"),
+        memory_type=args.get("memory_type"),
+        category=args.get("category"),
+        max_results=int(args.get("max_results", 10))
+    )
+    return {"status": "ok", "memories": memories, "count": len(memories)}
+
+
+@tool("validate_memory",
+      "Mark a memory as still valid (resets decay clock). "
+      "Use when you confirm a memory is still accurate.",
+      {"memory_id": {"type": "number", "description": "ID of the memory to validate"}},
+      ["memory_id"])
+def tool_validate_memory(args):
+    db().validate_memory(int(args["memory_id"]))
+    return {"status": "ok"}
+
+
+@tool("link_memories",
+      "Create an associative link between two memories. "
+      "Relationships: caused_by, fixed_with, similar_to, depends_on, applies_to",
+      {"id1": {"type": "number", "description": "First memory ID"},
+       "id2": {"type": "number", "description": "Second memory ID"},
+       "relationship": {"type": "string", "description": "Relationship type"}},
+      ["id1", "id2", "relationship"])
+def tool_link_memories(args):
+    db().link_memories(int(args["id1"]), int(args["id2"]), args["relationship"])
+    return {"status": "ok"}
+
+
+@tool("memory_stats",
+      "Get overview of structured memory: counts by type, category, and freshness.",
+      {})
+def tool_memory_stats(args):
+    stats = db().memory_stats()
+    return {"status": "ok", **stats}
+
+
+@tool("prepare_context",
+      "Prepare ranked context for a task. Scores memories by relevance to the task description. "
+      "Call this at the start of complex tasks to get a focused briefing.",
+      {"task_description": {"type": "string", "description": "What you're about to do"},
+       "domain": {"type": "string", "description": "Domain: build, security, ui, instance, communication, debugging"}},
+      ["task_description"])
+def tool_prepare_context(args):
+    task = args["task_description"]
+    domain = args.get("domain")
+
+    # 1. Recall relevant memories
+    memories = db().recall_memories(query=task, max_results=5)
+    if domain:
+        domain_memories = db().recall_memories(category=domain, max_results=3)
+        # Deduplicate
+        seen_ids = {m["id"] for m in memories}
+        for m in domain_memories:
+            if m["id"] not in seen_ids:
+                memories.append(m)
+
+    # 2. Recall procedural memories (how-to patterns)
+    procedures = db().recall_memories(
+        query=task, memory_type="procedural", max_results=3)
+
+    # 3. Recall episodic memories (past similar situations)
+    episodes = db().recall_memories(
+        query=task, memory_type="episodic", max_results=3)
+
+    # 4. Check for anti-patterns
+    antipatterns = db().recall_memories(
+        category="antipattern", max_results=5)
+
+    # 5. Build briefing
+    briefing = {
+        "relevant_memories": [{"title": m["title"], "content": m["content"][:200],
+                               "type": m["memory_type"], "confidence": m["confidence"]}
+                              for m in memories],
+        "procedures": [{"title": m["title"], "content": m["content"][:200]}
+                       for m in procedures],
+        "past_episodes": [{"title": m["title"], "content": m["content"][:200]}
+                          for m in episodes],
+        "warnings": [{"title": m["title"], "content": m["content"][:200]}
+                     for m in antipatterns],
+        "total_memories_searched": len(memories) + len(procedures) + len(episodes),
+    }
+
+    return {"status": "ok", "briefing": briefing}
+
+
+@tool("check_antipatterns",
+      "Check a proposed action against known anti-patterns. "
+      "Returns warnings if the action matches known-bad patterns.",
+      {"proposed_action": {"type": "string", "description": "What you plan to do"},
+       "lines_changed": {"type": "number", "description": "Approximate lines being changed"},
+       "is_retry": {"type": "boolean", "description": "Is this a retry of a previous attempt?"},
+       "modifies_config": {"type": "boolean", "description": "Does this modify build/tool config?"}},
+      ["proposed_action"])
+def tool_check_antipatterns(args):
+    warnings = []
+    action = args["proposed_action"].lower()
+    lines = args.get("lines_changed", 0)
+    is_retry = args.get("is_retry", False)
+    modifies_config = args.get("modifies_config", False)
+
+    # Check large rewrite
+    if lines and lines > 50:
+        warnings.append({
+            "pattern": "large_rewrite",
+            "severity": "high",
+            "message": f"Changing {lines} lines at once. Break into incremental steps and verify each.",
+            "suggestion": "Use bridge approach: change <50 lines, test, then proceed."
+        })
+
+    # Check retry same fix
+    if is_retry:
+        warnings.append({
+            "pattern": "retry_same_fix",
+            "severity": "high",
+            "message": "This is a retry of a previous attempt. Try a fundamentally different approach.",
+            "suggestion": "List all approaches tried, identify root cause, try something new."
+        })
+
+    # Check tool workaround
+    if modifies_config and any(word in action for word in
+                               ["workaround", "hack", "override", "force", "skip"]):
+        warnings.append({
+            "pattern": "tool_workaround",
+            "severity": "medium",
+            "message": "This looks like a tool workaround. Consider upgrading the tool instead.",
+            "suggestion": "Try: pip install X --upgrade, or update the tool version directly."
+        })
+
+    # Check scope creep keywords
+    if any(phrase in action for phrase in
+           ["while we're at it", "also refactor", "clean up", "improve",
+            "add comments", "add docstrings", "add type hints"]):
+        warnings.append({
+            "pattern": "scope_creep",
+            "severity": "medium",
+            "message": "This may be scope creep. Re-read the original request.",
+            "suggestion": "Only do what was asked. Save improvements for a separate task."
+        })
+
+    # Check for re-research
+    if any(word in action for word in ["explore", "search", "investigate", "understand"]):
+        # Check if we have memories about this topic
+        memories = db().recall_memories(query=args["proposed_action"], max_results=1)
+        if memories:
+            warnings.append({
+                "pattern": "re_research",
+                "severity": "low",
+                "message": f"Memory already exists about this: '{memories[0]['title']}'. Read it first.",
+                "suggestion": "Check recall_memories before exploring."
+            })
+
+    safe = len(warnings) == 0
+    return {
+        "status": "ok",
+        "safe_to_proceed": safe,
+        "warnings": warnings,
+        "warning_count": len(warnings)
+    }
+
+
+@tool("reflect",
+      "Reflect on progress toward a goal. Detects drift, circular reasoning, and stalled progress. "
+      "Call this after significant actions to stay on track.",
+      {"goal": {"type": "string", "description": "The original user request / goal"},
+       "actions_taken": {"type": "string", "description": "Summary of actions taken so far"},
+       "current_state": {"type": "string", "description": "Current state / what just happened"},
+       "attempts_on_current_step": {"type": "number", "description": "How many times you've tried the current step"}},
+      ["goal", "current_state"])
+def tool_reflect(args):
+    goal = args["goal"]
+    current = args["current_state"]
+    attempts = args.get("attempts_on_current_step", 1)
+
+    result = {
+        "on_track": True,
+        "circular_detected": False,
+        "recommendations": []
+    }
+
+    # Check for circular reasoning
+    if attempts >= 3:
+        result["circular_detected"] = True
+        result["on_track"] = False
+        result["recommendations"].append(
+            "CIRCULAR REASONING DETECTED: You've tried this step 3+ times. "
+            "List all approaches, identify root cause, try fundamentally different approach. "
+            "If stuck, ask the user."
+        )
+
+    # Check for keywords suggesting problems
+    problem_keywords = ["error", "failed", "broken", "crash", "bug", "wrong"]
+    if any(kw in current.lower() for kw in problem_keywords):
+        result["recommendations"].append(
+            "Problems detected in current state. Before retrying, ensure you understand the root cause."
+        )
+
+    # Check if current state matches goal
+    # (Simple heuristic: if goal words don't appear in current state, might be drifting)
+    goal_words = set(goal.lower().split()) - {"the", "a", "an", "is", "to", "and", "or", "in", "for"}
+    current_words = set(current.lower().split())
+    overlap = goal_words & current_words
+    if len(overlap) < len(goal_words) * 0.2 and len(goal_words) > 3:
+        result["recommendations"].append(
+            f"Possible GOAL DRIFT: Original request mentioned concepts not in current state. "
+            f"Re-read the original request and verify you're still working toward it."
+        )
+
+    # Save this reflection as episodic memory if there are issues
+    if not result["on_track"] or result["circular_detected"]:
+        db().save_memory(
+            memory_type="episodic",
+            title=f"Reflection: issues detected while working on '{goal[:50]}'",
+            content=f"Goal: {goal}\nState: {current}\nIssues: {'; '.join(result['recommendations'])}",
+            category="debugging",
+            keywords="reflection,stuck,circular",
+            confidence=0.7,
+            source="auto"
+        )
+
+    return {"status": "ok", **result}
+
+
+@tool("confidence_check",
+      "Rate confidence before a risky action. Returns confidence level and concerns.",
+      {"action": {"type": "string", "description": "The action you're about to take"},
+       "have_read_target": {"type": "boolean", "description": "Have you read the file/resource you're modifying?"},
+       "similar_failed_before": {"type": "boolean", "description": "Has a similar action failed before?"},
+       "dependencies_clear": {"type": "boolean", "description": "Are all dependencies/prerequisites clear?"}},
+      ["action"])
+def tool_confidence_check(args):
+    score = 0.8  # Base confidence
+    concerns = []
+
+    if not args.get("have_read_target", True):
+        score -= 0.3
+        concerns.append("Haven't read the target file — read it first")
+
+    if args.get("similar_failed_before", False):
+        score -= 0.25
+        concerns.append("Similar action failed before — try different approach")
+
+    if not args.get("dependencies_clear", True):
+        score -= 0.2
+        concerns.append("Dependencies unclear — verify prerequisites")
+
+    # Check memory for past failures on this topic
+    memories = db().recall_memories(
+        query=args["action"], memory_type="episodic", max_results=2)
+    for m in memories:
+        if any(kw in m.get("content", "").lower()
+               for kw in ["failed", "error", "wrong", "broke"]):
+            score -= 0.15
+            concerns.append(f"Past issue found: {m['title']}")
+
+    score = max(0.0, min(1.0, score))
+    level = "HIGH" if score >= 0.8 else "MEDIUM" if score >= 0.5 else "LOW"
+
+    result = {
+        "confidence": round(score, 2),
+        "level": level,
+        "concerns": concerns,
+        "recommendation": (
+            "Proceed normally" if level == "HIGH"
+            else "Proceed with caution, state assumptions" if level == "MEDIUM"
+            else "STOP — address concerns before proceeding"
+        )
+    }
+
+    return {"status": "ok", **result}
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  KNOWLEDGE GRAPH TOOLS
+# ═══════════════════════════════════════════════════════════════════════
+
+@tool("traverse_knowledge_graph",
+      "Traverse the knowledge graph from a memory node, following associative links. "
+      "Returns connected nodes and edges up to a given depth. Use to discover related knowledge.",
+      {"start_id": {"type": "number", "description": "Starting memory ID"},
+       "depth": {"type": "number", "description": "Max traversal depth (default 2)"}},
+      ["start_id"])
+def tool_traverse_graph(args):
+    result = db().traverse_knowledge_graph(
+        int(args["start_id"]),
+        int(args.get("depth", 2))
+    )
+    return {"status": "ok", **result}
+
+
+@tool("cross_project_search",
+      "Search memories across ALL projects — both global and project-scoped. "
+      "Use when a problem might have been solved in another project.",
+      {"query": {"type": "string", "description": "Search query"},
+       "max_results": {"type": "number", "description": "Max results (default 10)"}},
+      ["query"])
+def tool_cross_project_search(args):
+    results = db().cross_project_search(
+        args["query"],
+        int(args.get("max_results", 10))
+    )
+    return {"status": "ok", "results": results, "count": len(results)}
+
+
+# ═══════════════════════════════════════════════════════════════════════
 #  MCP PROTOCOL HANDLER
 # ═══════════════════════════════════════════════════════════════════════
 
