@@ -526,6 +526,10 @@ void InstanceManager::stopPolling() {
 }
 
 void InstanceManager::pollAll() {
+    // First, check for NEW VS Code windows that appeared since last poll
+    discoverExistingInstances();
+
+    // Then poll known instances
     std::vector<std::pair<std::string, int>> to_poll;
     {
         std::lock_guard lock(instances_mutex_);
