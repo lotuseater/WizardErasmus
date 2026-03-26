@@ -163,6 +163,33 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
                 });
                 break;
 
+            case 'tool_result':
+                if (this.thinkingTimer) {
+                    clearTimeout(this.thinkingTimer);
+                    this.thinkingTimer = null;
+                }
+                this.postToWebview({ type: 'thinking', show: false });
+                this.postToWebview({
+                    type: 'tool_result',
+                    tool: msg.tool,
+                    success: msg.success,
+                    data: msg.data
+                });
+                break;
+
+            case 'tool_error':
+                if (this.thinkingTimer) {
+                    clearTimeout(this.thinkingTimer);
+                    this.thinkingTimer = null;
+                }
+                this.postToWebview({ type: 'thinking', show: false });
+                this.postToWebview({
+                    type: 'wizard_message',
+                    text: `Tool error (${msg.tool}): ${msg.error}`,
+                    isError: true
+                });
+                break;
+
             case 'error':
                 this.postToWebview({
                     type: 'wizard_message',
@@ -336,10 +363,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     </div>
     <div id="thinking">Wizard is thinking...</div>
     <div class="quick-actions">
-        <button class="quick-btn" onclick="callToolWithPath('index_project')">Index Project</button>
-        <button class="quick-btn" onclick="callToolWithPath('git_status')">Git Status</button>
-        <button class="quick-btn" onclick="callTool('kb_status', {path: workspacePath})">KB Status</button>
-        <button class="quick-btn" onclick="callTool('recall_lessons', {query: 'recent', path: workspacePath})">Recall</button>
+        <button class="quick-btn" onclick="callTool('memory_stats', {})">Memory</button>
+        <button class="quick-btn" onclick="callTool('recall_memories', {max_results: 5})">Recall</button>
+        <button class="quick-btn" onclick="callTool('prepare_context', {task_description: 'general overview'})">Context</button>
+        <button class="quick-btn" onclick="callTool('check_antipatterns', {proposed_action: lastUserMessage()})">Check Plan</button>
+        <button class="quick-btn" onclick="callTool('prolog_list_kbs', {})">Prolog KBs</button>
+        <button class="quick-btn" onclick="callToolWithPath('index_project')">Index</button>
+        <button class="quick-btn" onclick="callToolWithPath('git_status')">Git</button>
     </div>
     <div id="input-area">
         <input id="input" type="text" placeholder="Ask the wizard..." />
@@ -364,6 +394,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         const text = input.value.trim();
         if (!text) return;
         input.value = '';
+        lastMsg = text;
         vscode.postMessage({ type: 'send', text });
     }
 
@@ -372,6 +403,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
 
     var workspacePath = '';
+    var lastMsg = '';
+
+    function lastUserMessage() { return lastMsg || 'no action specified'; }
 
     function callTool(tool, input) {
         addMessage('You', '[tool: ' + tool + ']', 'user');

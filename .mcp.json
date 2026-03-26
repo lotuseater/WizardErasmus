@@ -2,12 +2,11 @@
   "mcpServers": {
     "wizard": {
       "command": "python",
-      "args": ["src/mcp/wizard_mcp_server.py"],
-      "cwd": ".",
+      "args": ["C:/Users/Oleh/Documents/GitHub/Wizard_Erasmus/src/mcp/wizard_mcp_server.py"],
       "env": {
-        "WIZARD_DB": "wizard_state.db",
-        "DAB_SCRIPT": "src/automation/python/dab.py",
-        "DAB_VSCODE_SCRIPT": "src/automation/python/dab_vscode.py"
+        "WIZARD_DB": "C:/Users/Oleh/Documents/GitHub/Wizard_Erasmus/wizard_state.db",
+        "DAB_SCRIPT": "C:/Users/Oleh/Documents/GitHub/Wizard_Erasmus/src/automation/python/dab.py",
+        "DAB_VSCODE_SCRIPT": "C:/Users/Oleh/Documents/GitHub/Wizard_Erasmus/src/automation/python/dab_vscode.py"
       }
     }
   }
