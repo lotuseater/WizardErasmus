@@ -309,11 +309,18 @@ def recall_memories(query: str = None, memory_type: str = None,
             conditions.append("(project_scope = ? OR project_scope IS NULL)")
             params.append(project_scope)
         if query:
-            # Search in title, content, and keywords
-            conditions.append(
-                "(title LIKE ? OR content LIKE ? OR keywords LIKE ?)")
-            pattern = f"%{query}%"
-            params.extend([pattern, pattern, pattern])
+            # Split query into words, match ANY word (OR) for broader recall
+            words = query.strip().split()
+            word_conditions = []
+            for word in words:
+                if len(word) < 2:
+                    continue
+                pattern = f"%{word}%"
+                word_conditions.append(
+                    "(title LIKE ? OR content LIKE ? OR keywords LIKE ?)")
+                params.extend([pattern, pattern, pattern])
+            if word_conditions:
+                conditions.append("(" + " OR ".join(word_conditions) + ")")
 
         where = " AND ".join(conditions) if conditions else "1=1"
         rows = conn.execute(
@@ -452,13 +459,21 @@ def cross_project_search(query: str, max_results: int = 10,
                          db_path: str = None) -> list[dict]:
     """Search memories across ALL projects (global + project-scoped)."""
     with get_db(db_path) as conn:
-        pattern = f"%{query}%"
+        words = query.strip().split()
+        conditions = []
+        params = []
+        for word in words:
+            pattern = f"%{word}%"
+            conditions.append(
+                "(title LIKE ? OR content LIKE ? OR keywords LIKE ?)")
+            params.extend([pattern, pattern, pattern])
+        where = " AND ".join(conditions) if conditions else "1=1"
         rows = conn.execute(
-            "SELECT * FROM structured_memory "
-            "WHERE title LIKE ? OR content LIKE ? OR keywords LIKE ? "
-            "ORDER BY confidence DESC, last_accessed DESC "
-            "LIMIT ?",
-            (pattern, pattern, pattern, max_results)
+            f"SELECT * FROM structured_memory "
+            f"WHERE {where} "
+            f"ORDER BY confidence DESC, last_accessed DESC "
+            f"LIMIT ?",
+            params + [max_results]
         ).fetchall()
         return [dict(r) for r in rows]
 

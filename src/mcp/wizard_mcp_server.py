@@ -1150,8 +1150,13 @@ def tool_check_antipatterns(args):
 
     # Check for re-research
     if any(word in action for word in ["explore", "search", "investigate", "understand"]):
-        # Check if we have memories about this topic
-        memories = db().recall_memories(query=args["proposed_action"], max_results=1)
+        # Extract content words (skip stop words and action verbs)
+        stop_words = {"the", "a", "an", "is", "to", "and", "or", "in", "for", "of",
+                      "investigate", "explore", "search", "understand", "check", "look",
+                      "find", "about", "how", "what", "why", "issues", "problems"}
+        content_words = [w for w in action.split() if w.lower() not in stop_words]
+        search_query = " ".join(content_words) if content_words else args["proposed_action"]
+        memories = db().recall_memories(query=search_query, max_results=1)
         if memories:
             warnings.append({
                 "pattern": "re_research",
@@ -1255,8 +1260,13 @@ def tool_confidence_check(args):
         concerns.append("Dependencies unclear — verify prerequisites")
 
     # Check memory for past failures on this topic
+    # Extract content words for better matching
+    stop_words = {"the", "a", "an", "is", "to", "and", "or", "in", "for", "of",
+                  "edit", "modify", "change", "update", "add", "remove", "fix"}
+    action_words = [w for w in args["action"].lower().split() if w not in stop_words]
+    search_query = " ".join(action_words) if action_words else args["action"]
     memories = db().recall_memories(
-        query=args["action"], memory_type="episodic", max_results=2)
+        query=search_query, memory_type="episodic", max_results=2)
     for m in memories:
         if any(kw in m.get("content", "").lower()
                for kw in ["failed", "error", "wrong", "broke"]):
