@@ -19,11 +19,43 @@ import sys
 import time
 from typing import Any
 
+# ── Debug logging (writes to file, never stdout/stderr) ─────────────
+_DEBUG_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mcp_debug.log")
+def _log(msg):
+    try:
+        with open(_DEBUG_LOG, "a") as f:
+            f.write(f"[{time.strftime('%H:%M:%S')}] {msg}\n")
+    except Exception:
+        pass
+
+_log(f"=== MCP server starting === python={sys.executable} cwd={os.getcwd()}")
+_log(f"env WIZARD_DB={os.environ.get('WIZARD_DB','(not set)')}")
+
 # ── MCP protocol implementation (stdio JSON-RPC) ────────────────────
 
 def read_message() -> dict:
-    """Read a JSON-RPC message from stdin (Content-Length framing)."""
+    """Read a JSON-RPC message from stdin.
+    Supports both Content-Length framing and bare JSON lines."""
+    first_line = sys.stdin.buffer.readline()
+    if not first_line:
+        sys.exit(0)
+    first_str = first_line.decode("utf-8").strip()
+    if not first_str:
+        return {}
+
+    # Try bare JSON first (what Claude Code actually sends)
+    if first_str.startswith("{"):
+        try:
+            return json.loads(first_str)
+        except json.JSONDecodeError:
+            pass
+
+    # Fall back to Content-Length framing
     headers = {}
+    if ":" in first_str and not first_str.startswith("{"):
+        key, value = first_str.split(":", 1)
+        headers[key.strip().lower()] = value.strip()
+
     while True:
         line = sys.stdin.buffer.readline()
         if not line:
@@ -43,10 +75,9 @@ def read_message() -> dict:
 
 
 def write_message(msg: dict):
-    """Write a JSON-RPC message to stdout (Content-Length framing)."""
-    body = json.dumps(msg).encode("utf-8")
-    header = f"Content-Length: {len(body)}\r\n\r\n".encode("utf-8")
-    sys.stdout.buffer.write(header + body)
+    """Write a JSON-RPC message to stdout as a JSON line."""
+    line = json.dumps(msg) + "\n"
+    sys.stdout.buffer.write(line.encode("utf-8"))
     sys.stdout.buffer.flush()
 
 
@@ -123,8 +154,14 @@ _db = None
 def db():
     global _db
     if _db is None:
-        import wizard_db as _db_module
-        _db = _db_module
+        _log("Importing wizard_db...")
+        try:
+            import wizard_db as _db_module
+            _db = _db_module
+            _log(f"wizard_db imported OK, DB={_db_module.DEFAULT_DB_PATH}")
+        except Exception as e:
+            _log(f"wizard_db import FAILED: {e}")
+            raise
     return _db
 
 
@@ -1385,37 +1422,53 @@ def handle_tools_call(request_id, params):
 
 def main():
     """Main MCP server loop."""
+    _log("main() called")
     # Ensure DB is initialized
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    db()
+    _log(f"sys.path[0]={sys.path[0]}")
+    try:
+        db()
+        _log(f"DB initialized, {len(TOOLS)} tools registered")
+    except Exception as e:
+        _log(f"DB init FAILED: {e}")
+        raise
 
+    _log("Entering message loop, waiting for stdin...")
     while True:
         try:
             msg = read_message()
             if not msg:
+                _log("Empty message, continuing")
                 continue
 
             method = msg.get("method", "")
             request_id = msg.get("id")
             params = msg.get("params", {})
+            _log(f"Got method={method} id={request_id}")
 
             if method == "initialize":
                 handle_initialize(request_id, params)
+                _log("Sent initialize response")
             elif method == "notifications/initialized":
-                pass  # No response needed for notifications
+                _log("Got initialized notification")
             elif method == "tools/list":
                 handle_tools_list(request_id, params)
+                _log(f"Sent tools/list with {len(TOOLS)} tools")
             elif method == "tools/call":
                 handle_tools_call(request_id, params)
             elif method == "ping":
                 respond(request_id, {})
+                _log("Sent pong")
             else:
+                _log(f"Unknown method: {method}")
                 if request_id is not None:
                     respond_error(request_id, -32601, f"Method not found: {method}")
 
         except KeyboardInterrupt:
+            _log("KeyboardInterrupt, exiting")
             break
         except Exception as e:
+            _log(f"ERROR in loop: {e}")
             sys.stderr.write(f"MCP server error: {e}\n")
             sys.stderr.flush()
 
