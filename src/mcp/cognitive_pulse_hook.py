@@ -140,7 +140,19 @@ def run_pulse(user_input: str, cwd: str = "") -> dict:
         except Exception:
             pass
 
-        # 8. Log tool usage
+        # 8. Visual context injection (auto-scan when relevant)
+        visual_triggers = ["check", "verify", "look", "see", "screen", "window",
+                           "instance", "running", "monitor", "progress", "status",
+                           "what happened", "did it work", "screenshot"]
+        if any(w in input_lower for w in visual_triggers) or action in ("debug", "review"):
+            try:
+                visual = _quick_visual_scan()
+                if visual:
+                    result["visual_context"] = visual
+            except Exception:
+                pass
+
+        # 9. Log tool usage
         try:
             db.log_tool_usage("cognitive_pulse_hook", action, True, None)
         except Exception:
@@ -152,6 +164,77 @@ def run_pulse(user_input: str, cwd: str = "") -> dict:
 
     except Exception as e:
         return {"error": str(e), "signals": [], "actions": []}
+
+
+def _quick_visual_scan() -> dict | None:
+    """Quick visual scan of the active VS Code window. Returns structured summary."""
+    import subprocess
+    DAB_SCRIPT = os.path.join(WIZARD_DIR, "..", "automation", "python", "dab.py")
+
+    try:
+        # Find VS Code windows
+        result = subprocess.run(
+            [sys.executable, DAB_SCRIPT, "list_windows"],
+            capture_output=True, timeout=5
+        )
+        raw = json.loads(result.stdout.decode("utf-8", errors="replace").strip())
+        windows = raw.get("windows", raw) if isinstance(raw, dict) else raw
+        if not isinstance(windows, list):
+            return None
+
+        # Find first VS Code window (not our own)
+        vscode_hwnd = None
+        vscode_title = ""
+        vscode_rect = None
+        for w in windows:
+            title = w.get("title", "")
+            if "visual studio code" in title.lower() and "wizard_erasmus" not in title.lower():
+                vscode_hwnd = w.get("hwnd")
+                vscode_title = title
+                vscode_rect = w.get("rect", {})
+                break
+
+        if not vscode_hwnd or not vscode_rect:
+            return None
+
+        w_width = max(vscode_rect.get("right", 1920) - vscode_rect.get("left", 0), 800)
+        w_height = max(vscode_rect.get("bottom", 1080) - vscode_rect.get("top", 0), 600)
+
+        # Scan bottom 40% (terminal area)
+        ocr_result = subprocess.run(
+            [sys.executable, DAB_SCRIPT, "ocr", str(vscode_hwnd),
+             "0", str(int(w_height * 0.6)), str(w_width), str(int(w_height * 0.4))],
+            capture_output=True, timeout=10
+        )
+        ocr_data = json.loads(ocr_result.stdout.decode("utf-8", errors="replace").strip())
+        ocr_text = ocr_data.get("text", "") if isinstance(ocr_data, dict) else ""
+
+        if not ocr_text or len(ocr_text) < 10:
+            return None
+
+        # Extract key patterns
+        text_lower = ocr_text.lower()
+        patterns = []
+        if any(kw in text_lower for kw in ["error", "fail", "exception"]):
+            patterns.append("ERRORS_VISIBLE")
+        if any(kw in text_lower for kw in ["passed", "success", "ok"]):
+            patterns.append("SUCCESS_VISIBLE")
+        if "bypass" in text_lower or "claude" in text_lower:
+            patterns.append("CLAUDE_INSTANCE")
+        if any(kw in text_lower for kw in ["pending", "progress", "running"]):
+            patterns.append("TASK_IN_PROGRESS")
+
+        # Get last few meaningful lines
+        lines = [l.strip() for l in ocr_text.split("\n") if l.strip() and len(l.strip()) > 5]
+
+        return {
+            "window": vscode_title[:60],
+            "patterns": patterns,
+            "terminal_lines": lines[-8:],
+        }
+
+    except Exception:
+        return None
 
 
 def format_context(pulse_result: dict) -> str:
@@ -182,7 +265,17 @@ def format_context(pulse_result: dict) -> str:
         parts.append(f"RECOMMENDED TOOLS: {', '.join(pulse_result['actions'])}")
         parts.append("Call these wizard MCP tools proactively. Don't wait to be asked.")
 
-    if not pulse_result.get("relevant_memories") and not pulse_result.get("signals"):
+    if pulse_result.get("visual_context"):
+        vc = pulse_result["visual_context"]
+        parts.append(f"VISUAL CONTEXT ({vc.get('window', 'unknown')}):")
+        if vc.get("patterns"):
+            parts.append(f"  Patterns: {', '.join(vc['patterns'])}")
+        if vc.get("terminal_lines"):
+            parts.append("  Terminal:")
+            for line in vc["terminal_lines"]:
+                parts.append(f"    {line}")
+
+    if not pulse_result.get("relevant_memories") and not pulse_result.get("signals") and not pulse_result.get("visual_context"):
         parts.append("No cognitive signals. Proceed normally.")
 
     parts.append("</cognitive-pulse-hook>")
