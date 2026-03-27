@@ -456,27 +456,107 @@ cognitive_pulse on every user interaction and injects results as `additionalCont
 interaction, use a hook, not an instruction. This applies to cognitive_pulse, but the principle
 extends to any mandatory tool invocation pattern.
 
+### Visual Preprocessor & Structured Scene Analysis
+
+Built `dab_visual_scan` — replaces the slow screenshot → read image → analyze cycle with
+a single structured call. OCR → scene graph with:
+- **UI zones** (top/middle/bottom) with grouped text elements
+- **Pattern detection**: terminal, Claude, prompts, errors, tasks, bypass
+- **Clickable element map**: every word with center coordinates for clicking
+- **Diff with previous scan**: new/removed text, pattern changes, zone shifts
+- Caches per window handle for change detection between scans
+
+### Visual Verification Hooks (PostToolUse)
+
+Created `visual_verify_hook.py` — auto-scans VS Code windows after:
+- Bash commands containing build/test/run keywords (50 missed opportunities found)
+- DAB interaction tools: click, type_text, send_keys (11 missed)
+- smart_build / smart_test completions
+- Any tool output containing error keywords
+
+Detects **tool-vs-visual discrepancies** — e.g., tool reports success but screen shows errors.
+Installed globally in `~/.claude/settings.json` under `hooks.PostToolUse`.
+
+Enhanced `cognitive_pulse_hook.py` to auto-scan when prompt mentions visual triggers:
+"check", "verify", "look", "instance", "running", "monitor", "progress", "screenshot".
+Injects VISUAL CONTEXT section with window title, patterns, and terminal lines.
+
+### DAB Conversation Mining (112 Missed Opportunities)
+
+Analyzed 604+ JSONL conversation files across 3 projects. Key findings:
+
+| Pattern | Missed Count | Fix |
+|---------|-------------|-----|
+| After Bash: no visual check | 50 | `visual_verify_hook` (PostToolUse) |
+| Verification claims without looking | 21 | Enhanced `cognitive_pulse_hook` |
+| Instance monitoring without visual | 14 | Auto-scan on "check/running/progress" |
+| GUI interactions without confirm | 11 | `visual_verify_hook` (PostToolUse) |
+| Error investigation without visual | 10 | Auto-scan on error keywords |
+
+**DAB Interaction Maturity: 4.4/10 → improved with:**
+
+### Smart DAB Tools (Mouse + Keyboard Enhancement)
+
+**`dab_smart_click(hwnd, text)`** — Click elements by text label, not coordinates:
+- Scans window via OCR, builds element map, finds matching text, clicks center
+- Exact match → contains match → fuzzy fallback
+- Returns available elements if target not found (no more blind guessing)
+
+**`dab_element_map(hwnd)`** — Full clickable element map:
+- Every visible text element with click coordinates
+- Categorized: `ui_controls` (menus, buttons, tabs) vs `interactive` (prompts, checkboxes)
+- Compact row-based format: `y≈30: File(101,39) Edit(165,39) View(353,39)`
+
+**`dab_navigate(hwnd, target)`** — Keyboard shortcuts for 20+ VS Code targets:
+- terminal, editor, sidebar, problems, output, explorer, search, git, extensions
+- command_palette, quick_open, next/prev tab, find, replace, goto_line
+- Optional `then_type` to chain typing after navigation
+
+**`dab_window_check(hwnd)`** — Pre-flight window validation + recovery:
+- Validates window handle still alive before any interaction
+- Optional `recover_title` regex to auto-find replacement if window is gone
+
+**`validate_window()` / `safe_dab()`** — Internal infrastructure:
+- `validate_window(hwnd)` — pre-flight check, returns validity + title + rect
+- `safe_dab(hwnd, action, ...)` — validates + auto-focuses + optional title-based recovery
+- Used by `dab_smart_click` and `dab_navigate` for reliable interactions
+
+### Past Conversation DAB Analysis Results
+
+From 67 DAB calls analyzed in Wizard_Erasmus project:
+
+| Aspect | Before | After |
+|--------|--------|-------|
+| Element location | 80% hardcoded coords (3/10) | Smart click by text label |
+| Visual verification | 35% with screenshot (4/10) | Auto via PostToolUse hook |
+| Window validation | No pre-flight checks (2/10) | validate_window + safe_dab |
+| Error recovery | No recovery on window loss (2/10) | dab_window_check with recover_title |
+| Keyboard navigation | Manual send_keys (5/10) | dab_navigate with 20+ targets |
+| Sync mechanism | sleep(1) only (5/10) | focus + validate + timed delays |
+
 ---
 
 ## Cumulative Stats (All Sessions)
 
 | Metric | Session 1 | Session 3 | Session 5 | Session 6b | Session 7 |
 |--------|-----------|-----------|-----------|------------|-----------|
-| MCP tools | 91 | 102 | 130 | 138 | **142** |
+| MCP tools | 91 | 102 | 130 | 138 | **148** |
 | Tests passing | 37 | 234 | 335 | 383 | **405** |
 | DB tables | 5 | 9 | 11 | 13 | **14** |
 | Cognitive workflows | 0 | 4 | 9 | 9 | **9** |
 | Research papers cited | 8 | 30+ | 30+ | 55+ | **70+** |
+| Hooks installed | 0 | 0 | 0 | 0 | **2** |
 
 ## Key Files (Current)
 
 | File | Size | Purpose |
 |------|------|---------|
 | `CLAUDE.md` | ~450 lines | Cognitive protocols, trigger tables, mandatory pulse rule |
-| `src/mcp/wizard_mcp_server.py` | ~5400 lines | MCP server with 142 tools |
+| `src/mcp/wizard_mcp_server.py` | ~5800 lines | MCP server with 148 tools |
 | `src/mcp/wizard_db.py` | ~2200 lines | SQLite DAL with 14 tables |
 | `src/mcp/test_cognitive_tools.py` | ~3700 lines | 266 cognitive tool tests |
-| `src/mcp/cognitive_pulse_hook.py` | ~220 lines | **Enforced** cognitive pulse via UserPromptSubmit hook |
+| `src/mcp/cognitive_pulse_hook.py` | ~280 lines | **Enforced** cognitive pulse + visual context (UserPromptSubmit) |
+| `src/mcp/visual_verify_hook.py` | ~220 lines | **Auto** visual verification after tools (PostToolUse) |
 | `research/cognitive_v7_research.md` | | Argumentation, tool routing, CISC, context mgmt research |
 | `research/cognitive_v6_research.md` | | Metacognition + spaced repetition + counterfactual research |
 | `research/cognitive_architecture_research.md` | 650 lines | Jaynes + LLM reasoning + memory research |
@@ -488,3 +568,4 @@ extends to any mandatory tool invocation pattern.
 - Branch: `claude-code-orchestrator`
 - Date: 2026-03-26/27
 - Model: Claude Opus 4.6 (1M context)
+- Commits this session: 10 (v7 research → hooks → visual preprocessor → DAB overhaul)
