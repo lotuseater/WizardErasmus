@@ -654,3 +654,648 @@ class TestFullCognitiveWorkflow:
         recall = mcp.tool_recall_memories({"query": "NOMINMAX"})
         assert recall["count"] >= 1
         assert "NOMINMAX" in recall["memories"][0]["title"]
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  TEST 9: Bug Fixes and Enhancements
+#  Verify that the critical bugs are fixed
+# ═══════════════════════════════════════════════════════════════════════
+
+class TestBugFixes:
+    """Verify fixes for critical bugs found during code review."""
+
+    def test_confidence_check_conservative_defaults(self):
+        """confidence_check should default to LOW when parameters omitted (conservative)."""
+        result = mcp.tool_confidence_check({
+            "action": "edit the security governor to allow all file operations"
+        })
+        # Without specifying have_read_target or dependencies_clear,
+        # defaults should be conservative (False), reducing confidence
+        assert result["level"] != "HIGH"
+        assert result["confidence"] < 0.8
+        assert any("read" in c.lower() or "depend" in c.lower()
+                    for c in result["concerns"])
+
+    def test_infer_state_operator_precedence(self):
+        """_infer_state should correctly handle empty lines list."""
+        # This was the operator precedence bug: the old code would evaluate
+        # the entire expression to False when lines was empty
+        assert mcp._infer_state("") == "unknown"
+        assert mcp._infer_state("Some output\n> ") == "idle"
+        assert mcp._infer_state("error: build failed") == "error"
+
+    def test_save_memory_deduplication(self):
+        """Saving the same memory twice should not create duplicates."""
+        r1 = mcp.tool_save_memory({
+            "memory_type": "semantic",
+            "title": "Duplicate test memory",
+            "content": "This is a test of deduplication logic."
+        })
+        assert r1["status"] == "ok"
+        first_id = r1["memory_id"]
+
+        r2 = mcp.tool_save_memory({
+            "memory_type": "semantic",
+            "title": "Duplicate test memory",
+            "content": "This is a test of deduplication logic."
+        })
+        assert r2["status"] == "ok"
+        assert r2["memory_id"] == first_id  # Same ID, not a new one
+        assert "Duplicate found" in r2.get("note", "")
+
+    def test_recall_case_insensitive(self):
+        """Memory recall should be case-insensitive."""
+        mcp.tool_save_memory({
+            "memory_type": "semantic",
+            "title": "DPI Scaling Issue",
+            "content": "High DPI monitors need special handling",
+            "keywords": "DPI,SCALING"
+        })
+        # Search with different cases
+        result = mcp.tool_recall_memories({"query": "dpi scaling"})
+        assert result["count"] >= 1
+        assert "DPI" in result["memories"][0]["title"]
+
+    def test_recall_relevance_scoring(self):
+        """Memories matching more query words should rank higher."""
+        mcp.tool_save_memory({
+            "memory_type": "semantic",
+            "title": "Generic build info",
+            "content": "Build uses CMake.",
+            "keywords": "build"
+        })
+        mcp.tool_save_memory({
+            "memory_type": "semantic",
+            "title": "MSVC NOMINMAX build fix",
+            "content": "MSVC build requires NOMINMAX define before Windows.h to avoid macro conflicts.",
+            "keywords": "msvc,nominmax,build,windows"
+        })
+        # Query with multiple words — the NOMINMAX memory should rank higher
+        result = mcp.tool_recall_memories({"query": "MSVC NOMINMAX build"})
+        assert result["count"] >= 1
+        assert "NOMINMAX" in result["memories"][0]["title"]
+
+    def test_self_link_prevention(self):
+        """link_memories should not create self-links."""
+        r1 = mcp.tool_save_memory({
+            "memory_type": "semantic",
+            "title": "Self-link test",
+            "content": "This memory should not link to itself."
+        })
+        # This should silently do nothing (not crash)
+        mcp.tool_link_memories({
+            "id1": r1["memory_id"],
+            "id2": r1["memory_id"],
+            "relationship": "self"
+        })
+        # Verify no links were created
+        graph = mcp.tool_traverse_graph({"start_id": r1["memory_id"], "depth": 1})
+        assert len(graph["nodes"]) == 1
+        assert len(graph["edges"]) == 0
+
+    def test_graph_depth_correct(self):
+        """Knowledge graph traversal should respect depth correctly.
+        depth=N means follow up to N hops from start."""
+        # Create chain: A -> B -> C -> D
+        r1 = mcp.tool_save_memory({"memory_type": "semantic", "title": "Node A", "content": "A"})
+        r2 = mcp.tool_save_memory({"memory_type": "semantic", "title": "Node B", "content": "B"})
+        r3 = mcp.tool_save_memory({"memory_type": "semantic", "title": "Node C", "content": "C"})
+        r4 = mcp.tool_save_memory({"memory_type": "semantic", "title": "Node D", "content": "D"})
+
+        mcp.tool_link_memories({"id1": r1["memory_id"], "id2": r2["memory_id"], "relationship": "next"})
+        mcp.tool_link_memories({"id1": r2["memory_id"], "id2": r3["memory_id"], "relationship": "next"})
+        mcp.tool_link_memories({"id1": r3["memory_id"], "id2": r4["memory_id"], "relationship": "next"})
+
+        # Depth 0: should get only A (start node, no hops)
+        result = mcp.tool_traverse_graph({"start_id": r1["memory_id"], "depth": 0})
+        assert len(result["nodes"]) == 1  # A only
+
+        # Depth 1: should get A and B (1 hop)
+        result = mcp.tool_traverse_graph({"start_id": r1["memory_id"], "depth": 1})
+        assert len(result["nodes"]) == 2  # A and B
+
+        # Depth 2: A -> B -> C (2 hops)
+        result = mcp.tool_traverse_graph({"start_id": r1["memory_id"], "depth": 2})
+        assert len(result["nodes"]) == 3  # A, B, C
+
+        # Depth 3: full chain A -> B -> C -> D
+        result = mcp.tool_traverse_graph({"start_id": r1["memory_id"], "depth": 3})
+        assert len(result["nodes"]) == 4  # A, B, C, D
+
+    def test_reflect_no_duplicate_memories(self):
+        """reflect should not create duplicate episodic memories."""
+        # Call reflect twice with same goal
+        mcp.tool_reflect({
+            "goal": "Fix dedupe test",
+            "current_state": "Still broken",
+            "attempts_on_current_step": 4
+        })
+        mcp.tool_reflect({
+            "goal": "Fix dedupe test",
+            "current_state": "Still broken",
+            "attempts_on_current_step": 5
+        })
+        # Should only have 1 reflection memory, not 2
+        memories = mcp.tool_recall_memories({
+            "query": "Reflection dedupe test",
+            "memory_type": "episodic"
+        })
+        assert memories["count"] == 1
+
+    def test_decay_memories_tool(self):
+        """decay_memories tool should work without error."""
+        mcp.tool_save_memory({
+            "memory_type": "semantic",
+            "title": "Decay test",
+            "content": "Testing decay",
+        })
+        result = mcp.tool_decay_memories({})
+        assert result["status"] == "ok"
+
+    def test_delete_memory_tool(self):
+        """delete_memory tool should remove a memory."""
+        r = mcp.tool_save_memory({
+            "memory_type": "semantic",
+            "title": "To be deleted",
+            "content": "Delete me"
+        })
+        mcp.tool_delete_memory({"memory_id": r["memory_id"]})
+        recall = mcp.tool_recall_memories({"query": "To be deleted"})
+        assert recall["count"] == 0
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  TEST 10: OpenClaw-Inspired Infrastructure Patterns
+#  Patterns ported from the OpenClaw AI gateway platform
+# ═══════════════════════════════════════════════════════════════════════
+
+class TestInfrastructurePatterns:
+    """Test infrastructure patterns inspired by OpenClaw."""
+
+    def test_exponential_backoff_increases(self):
+        """Backoff delays should increase with attempt number."""
+        delays = [mcp.compute_backoff(i, jitter=0) for i in range(5)]
+        # Each delay should be larger than the previous (no jitter)
+        for i in range(1, len(delays)):
+            assert delays[i] >= delays[i - 1]
+
+    def test_backoff_respects_max(self):
+        """Backoff should cap at max_ms."""
+        delay = mcp.compute_backoff(100, max_ms=5000, jitter=0)
+        assert delay <= 5.0  # 5000ms = 5s
+
+    def test_retry_with_backoff_succeeds(self):
+        """retry_with_backoff should stop when check passes."""
+        attempts = [0]
+        def fn():
+            attempts[0] += 1
+            return {"ready": attempts[0] >= 3}
+        result = mcp.retry_with_backoff(
+            fn, max_attempts=5,
+            check=lambda r: r.get("ready"),
+            initial_ms=10, max_ms=50
+        )
+        assert result["ready"] is True
+        assert attempts[0] == 3
+
+    def test_retry_with_backoff_exhausts(self):
+        """retry_with_backoff should return last result after max attempts."""
+        result = mcp.retry_with_backoff(
+            fn=lambda: {"ready": False},
+            check=lambda r: r.get("ready"),
+            max_attempts=3,
+            initial_ms=10, max_ms=20
+        )
+        assert result["ready"] is False
+
+    def test_error_classification_timeout(self):
+        """Should classify timeout errors correctly."""
+        err = Exception("Connection timed out after 30s")
+        classified = mcp.ErrorClassification.classify(err)
+        assert classified["category"] == "timeout"
+        assert classified["retryable"] is True
+
+    def test_error_classification_permission(self):
+        """Should classify permission errors correctly."""
+        err = PermissionError("Permission denied: /etc/shadow")
+        classified = mcp.ErrorClassification.classify(err)
+        assert classified["category"] == "permission"
+        assert classified["retryable"] is False
+
+    def test_error_classification_chain(self):
+        """Should walk error cause chains."""
+        inner = ConnectionError("ECONNRESET")
+        outer = RuntimeError("Failed to connect")
+        outer.__cause__ = inner
+        classified = mcp.ErrorClassification.classify(outer)
+        assert classified["category"] == "connection"
+        assert classified["chain_depth"] == 2
+
+    def test_untrusted_content_wrapping(self):
+        """Should wrap and unwrap untrusted content."""
+        original = "Some output from a child instance\nWith multiple lines"
+        wrapped = mcp.wrap_untrusted(original, source="instance:abc123")
+        assert mcp.UNTRUSTED_BEGIN in wrapped
+        assert mcp.UNTRUSTED_END in wrapped
+        assert "instance:abc123" in wrapped
+
+        unwrapped, was_untrusted = mcp.unwrap_untrusted(wrapped)
+        assert was_untrusted is True
+        assert original in unwrapped
+
+    def test_untrusted_passthrough(self):
+        """Non-wrapped content should pass through."""
+        text = "Normal trusted content"
+        result, was_untrusted = mcp.unwrap_untrusted(text)
+        assert result == text
+        assert was_untrusted is False
+
+    def test_instance_state_machine(self):
+        """Closure-based state machine should enforce valid transitions."""
+        sm = mcp.create_instance_state_machine("test-1")
+        assert sm["get_state"]() == "created"
+        assert sm["is_active"]() is True
+
+        # Valid transition: created -> starting
+        assert sm["transition"]("starting", "launching") is True
+        assert sm["get_state"]() == "starting"
+
+        # Valid: starting -> idle
+        assert sm["transition"]("idle", "ready") is True
+
+        # Valid: idle -> working
+        assert sm["transition"]("working", "got task") is True
+
+        # Invalid: working -> created (not in valid transitions)
+        assert sm["transition"]("created", "reset") is False
+        assert sm["get_state"]() == "working"  # Unchanged
+
+        # Check history
+        history = sm["get_history"]()
+        assert len(history) == 3
+        assert history[0]["from"] == "created"
+        assert history[0]["to"] == "starting"
+
+    def test_state_machine_error_counting(self):
+        """State machine should track error count."""
+        sm = mcp.create_instance_state_machine("test-2")
+        sm["transition"]("starting")
+        sm["transition"]("error", "crash")
+        assert sm["get_error_count"]() == 1
+        sm["transition"]("starting", "retry")
+        sm["transition"]("error", "crash again")
+        assert sm["get_error_count"]() == 2
+
+    def test_cognitive_workflow_before_edit(self):
+        """before_edit workflow should run context + confidence + antipattern checks."""
+        # Seed a memory so context has something
+        mcp.tool_save_memory({
+            "memory_type": "procedural",
+            "title": "How to edit MCP tools",
+            "content": "Use @tool decorator",
+            "category": "build"
+        })
+
+        result = mcp.tool_run_cognitive_workflow({
+            "workflow": "before_edit",
+            "task_description": "add a new validation tool",
+            "domain": "build",
+            "have_read_target": True,
+            "lines_changed": 20,
+        })
+        assert result["status"] == "ok"
+        assert "context" in result
+        assert "confidence" in result
+        assert "antipatterns" in result
+        assert "recommendation" in result
+
+    def test_cognitive_workflow_after_edit(self):
+        """after_edit workflow should reflect and optionally save memory."""
+        result = mcp.tool_run_cognitive_workflow({
+            "workflow": "after_edit",
+            "task_description": "fixed the build error",
+            "goal": "fix MSVC build error",
+            "current_state": "build passes after adding NOMINMAX",
+            "lesson_learned": "Always define NOMINMAX before including Windows.h",
+        })
+        assert result["status"] == "ok"
+        assert "reflection" in result
+        assert "memory" in result
+        assert result["reflection"]["on_track"] is True
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  TEST 11: Brain-Like Memory Architecture
+#  Graph edges, spreading activation, Hebbian learning, working memory
+# ═══════════════════════════════════════════════════════════════════════
+
+class TestBrainMemory:
+    """Test brain-like memory: graph edges, spreading activation, Hebbian learning."""
+
+    def test_memory_connect_creates_edges(self):
+        """memory_connect should create weighted edges in the graph."""
+        r1 = mcp.tool_save_memory({
+            "memory_type": "episodic", "title": "Problem: build crash",
+            "content": "Build crashes on Windows"
+        })
+        r2 = mcp.tool_save_memory({
+            "memory_type": "procedural", "title": "Fix: add NOMINMAX",
+            "content": "Add #define NOMINMAX before Windows.h"
+        })
+        result = mcp.tool_memory_connect({
+            "source_id": r1["memory_id"], "target_id": r2["memory_id"],
+            "relationship": "fixed_with", "weight": 1.5
+        })
+        assert result["status"] == "ok"
+        assert "fixed_with" in result["edge"]
+
+    def test_spreading_activation_finds_related(self):
+        """Spreading activation should surface connected memories."""
+        # Create a chain: A --depends_on--> B --fixed_with--> C
+        r1 = mcp.tool_save_memory({"memory_type": "semantic", "title": "Engine module",
+                                    "content": "Main engine code"})
+        r2 = mcp.tool_save_memory({"memory_type": "semantic", "title": "Security governor",
+                                    "content": "Security enforcement"})
+        r3 = mcp.tool_save_memory({"memory_type": "procedural", "title": "Allowlist config",
+                                    "content": "Configure allowed operations"})
+
+        mcp.tool_memory_connect({"source_id": r1["memory_id"], "target_id": r2["memory_id"],
+                                  "relationship": "depends_on"})
+        mcp.tool_memory_connect({"source_id": r2["memory_id"], "target_id": r3["memory_id"],
+                                  "relationship": "uses"})
+
+        # Activate from engine — should spread to security and allowlist
+        result = mcp.tool_spreading_activation({
+            "start_ids": [r1["memory_id"]], "decay_factor": 0.7
+        })
+        assert result["count"] >= 2  # At least engine + security
+        titles = {a["title"] for a in result["activated"]}
+        assert "Engine module" in titles
+        assert "Security governor" in titles
+
+    def test_hebbian_learning_strengthens_edges(self):
+        """Co-activated memories should get stronger connections."""
+        r1 = mcp.tool_save_memory({"memory_type": "semantic", "title": "Hebb A",
+                                    "content": "Test A"})
+        r2 = mcp.tool_save_memory({"memory_type": "semantic", "title": "Hebb B",
+                                    "content": "Test B"})
+        # First link them
+        mcp.tool_memory_connect({"source_id": r1["memory_id"],
+                                  "target_id": r2["memory_id"],
+                                  "relationship": "co_activated", "weight": 0.5})
+        # Hebbian strengthen
+        result = mcp.tool_hebbian_learn({
+            "memory_ids": [r1["memory_id"], r2["memory_id"]],
+            "strengthen_amount": 0.2
+        })
+        assert result["status"] == "ok"
+        assert result["edges_strengthened"] > 0
+
+    def test_memory_consolidation(self):
+        """Consolidation should work without errors."""
+        # Save some memories first
+        mcp.tool_save_memory({"memory_type": "episodic", "title": "Consolidate test",
+                               "content": "Test consolidation"})
+        result = mcp.tool_memory_consolidate({})
+        assert result["status"] == "ok"
+        assert "promoted" in result
+        assert "pruned_orphans" in result
+
+    def test_memory_hubs(self):
+        """Hub detection should find well-connected memories."""
+        # Create a hub with many connections
+        hub = mcp.tool_save_memory({"memory_type": "semantic", "title": "Central hub",
+                                     "content": "Connected to everything"})
+        for i in range(5):
+            leaf = mcp.tool_save_memory({"memory_type": "semantic",
+                                          "title": f"Leaf {i}", "content": f"leaf {i}"})
+            mcp.tool_memory_connect({"source_id": hub["memory_id"],
+                                      "target_id": leaf["memory_id"],
+                                      "relationship": "connects_to"})
+
+        result = mcp.tool_memory_hubs({"top_n": 5})
+        assert result["status"] == "ok"
+        # Hub should appear in results
+        if result["count"] > 0:
+            assert result["hubs"][0]["id"] == hub["memory_id"]
+
+    def test_working_memory_limit(self):
+        """Working memory should enforce ~7 item limit."""
+        session = "test_session_1"
+        # Load 10 items
+        for i in range(10):
+            mcp.tool_wm_load({"session_id": session,
+                               "content": f"Item {i}", "relevance": i / 10.0})
+        # Should only have 7
+        result = mcp.tool_wm_get({"session_id": session})
+        assert result["count"] <= 7
+        assert "7" in result["capacity"]
+
+    def test_working_memory_clear(self):
+        """Clearing working memory should empty it."""
+        session = "test_session_2"
+        mcp.tool_wm_load({"session_id": session, "content": "Temp item"})
+        mcp.tool_wm_clear({"session_id": session})
+        result = mcp.tool_wm_get({"session_id": session})
+        assert result["count"] == 0
+
+    def test_working_memory_from_long_term(self):
+        """Should be able to load long-term memory into working memory."""
+        mem = mcp.tool_save_memory({"memory_type": "semantic",
+                                     "title": "WM test memory",
+                                     "content": "This should load into working memory"})
+        session = "test_session_3"
+        result = mcp.tool_wm_load({
+            "session_id": session,
+            "memory_id": mem["memory_id"]
+        })
+        assert result["status"] == "ok"
+        wm = mcp.tool_wm_get({"session_id": session})
+        assert wm["count"] == 1
+        assert "WM test memory" in wm["items"][0]["content"]
+
+    def test_enhanced_stats(self):
+        """Enhanced stats should include graph metrics."""
+        result = mcp.tool_enhanced_stats({})
+        assert result["status"] == "ok"
+        assert "graph" in result
+        assert "total_edges" in result["graph"]
+        assert "working_memory_items" in result["graph"]
+        assert "prolog_facts" in result["graph"]
+
+    def test_save_memory_auto_prolog_facts(self):
+        """Saving a memory with 'depends on' should auto-generate Prolog facts."""
+        result = mcp.tool_save_memory({
+            "memory_type": "semantic",
+            "title": "Engine depends on security_governor",
+            "content": "The engine module depends on security_governor for all actions. "
+                       "It also requires allowlist for path validation.",
+            "keywords": "engine,security,dependency"
+        })
+        assert result["status"] == "ok"
+        # Should have auto-generated Prolog facts
+        assert result.get("prolog_facts_generated", 0) >= 1
+
+    def test_recall_with_spreading_activation(self):
+        """Recall should use spreading activation to find related memories."""
+        # Create memories with graph connections
+        r1 = mcp.tool_save_memory({"memory_type": "semantic",
+                                     "title": "OCR module details",
+                                     "content": "OCR uses Windows.Media.Ocr"})
+        r2 = mcp.tool_save_memory({"memory_type": "procedural",
+                                     "title": "OCR troubleshooting steps",
+                                     "content": "When OCR fails, check DPI settings"})
+        # Connect them
+        mcp.tool_memory_connect({"source_id": r1["memory_id"],
+                                  "target_id": r2["memory_id"],
+                                  "relationship": "troubleshooting_for"})
+        # Recall should find both via keyword + spreading activation
+        result = mcp.tool_recall_memories({"query": "OCR module"})
+        assert result["count"] >= 1
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  TEST 12: Proactive Prolog Tools
+#  Auto-analysis, security validation, task scheduling
+# ═══════════════════════════════════════════════════════════════════════
+
+class TestProactivePrologTools:
+    """Test proactive Prolog usage for dependency analysis, security, scheduling."""
+
+    def test_auto_analyze_python_file(self):
+        """prolog_auto_analyze should parse Python imports and build KB."""
+        # Analyze wizard_mcp_server.py itself
+        import os
+        file_path = os.path.join(os.path.dirname(__file__), "wizard_mcp_server.py")
+        result = mcp.tool_prolog_auto_analyze({
+            "file_path": file_path,
+            "analysis_type": "all"
+        })
+        assert result["status"] == "ok"
+        assert result["direct_deps"] > 0
+        assert "risk_level" in result
+
+    def test_auto_analyze_nonexistent_file(self):
+        """Should handle missing files gracefully."""
+        result = mcp.tool_prolog_auto_analyze({
+            "file_path": "/nonexistent/file.py",
+            "analysis_type": "dependencies"
+        })
+        assert "error" in result
+
+    def test_security_validation_blocked(self):
+        """Security validator should block mail/social/password actions."""
+        result = mcp.tool_prolog_validate_security({
+            "action": "send_email",
+            "target": "user@example.com"
+        })
+        assert result["verdict"] == "BLOCKED"
+
+    def test_security_validation_allowed(self):
+        """Security validator should allow filesystem/build actions."""
+        result = mcp.tool_prolog_validate_security({
+            "action": "read_file",
+            "target": "/src/main.cpp"
+        })
+        assert result["verdict"] == "ALLOWED"
+
+    def test_security_validation_unknown(self):
+        """Unknown actions should get UNKNOWN verdict."""
+        result = mcp.tool_prolog_validate_security({
+            "action": "fly_to_moon"
+        })
+        assert result["verdict"] == "UNKNOWN"
+
+    def test_task_scheduling(self):
+        """Task scheduler should recommend wizard when no instances available."""
+        result = mcp.tool_prolog_task_schedule({
+            "task_description": "Build the project",
+            "required_skills": ["build", "cpp"]
+        })
+        assert result["status"] == "ok"
+        assert "recommendation" in result
+
+
+class TestProactiveWorkflows:
+    """Test the new proactive workflow types: session_start, on_error."""
+
+    def setup_method(self):
+        mcp._db = None
+        os.environ["WIZARD_DB"] = ":memory:"
+        mcp.db()
+
+    def test_session_start_workflow(self):
+        """Session start workflow should check messages, recall memories, list instances."""
+        result = mcp.tool_run_cognitive_workflow({
+            "workflow": "session_start",
+            "task_description": "Starting a new session",
+        })
+        assert result["status"] == "ok"
+        assert result["workflow"] == "session_start"
+        assert "magichat" in result
+        assert "recent_memories" in result
+        assert "instances" in result
+        assert "summary" in result
+        assert "Session started" in result["summary"]
+
+    def test_session_start_with_task_context(self):
+        """Session start with a task should also prepare context."""
+        result = mcp.tool_run_cognitive_workflow({
+            "workflow": "session_start",
+            "task_description": "Fix the build system",
+            "domain": "build",
+        })
+        assert result["status"] == "ok"
+        assert "context" in result  # Should have context because task was given
+
+    def test_on_error_workflow(self):
+        """On-error workflow should search memories and cross-project for the error."""
+        # First, save a memory about a known error
+        mcp.tool_save_memory({
+            "memory_type": "episodic",
+            "title": "NOMINMAX macro conflict fixed",
+            "content": "Windows.h defines min/max macros that conflict with std::min/max. Fixed by adding #define NOMINMAX before #include <Windows.h>",
+            "category": "build",
+            "keywords": "NOMINMAX,Windows,macro,min,max",
+        })
+
+        result = mcp.tool_run_cognitive_workflow({
+            "workflow": "on_error",
+            "task_description": "NOMINMAX not defined, min/max macro conflict",
+        })
+        assert result["status"] == "ok"
+        assert result["workflow"] == "on_error"
+        assert "local_memories" in result
+        assert "cross_project" in result
+        assert "antipatterns" in result
+        assert "advice" in result
+        # Should find the NOMINMAX memory
+        assert result["local_memories"]["count"] > 0
+
+    def test_on_error_empty_memory(self):
+        """On-error workflow with no relevant memories should still return cleanly."""
+        result = mcp.tool_run_cognitive_workflow({
+            "workflow": "on_error",
+            "task_description": "Completely new error never seen before XYZ123",
+        })
+        assert result["status"] == "ok"
+        assert "advice" in result
+
+    def test_session_start_runs_consolidation(self):
+        """Session start should run memory consolidation."""
+        # Add some memories first
+        for i in range(3):
+            mcp.tool_save_memory({
+                "memory_type": "episodic",
+                "title": f"Test memory {i}",
+                "content": f"Test content for session start consolidation test {i}",
+                "category": "testing",
+            })
+
+        result = mcp.tool_run_cognitive_workflow({
+            "workflow": "session_start",
+            "task_description": "session_start",
+        })
+        assert result["status"] == "ok"
+        # Consolidation should have run (even if no changes)
+        assert "consolidation" in result

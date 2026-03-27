@@ -13,11 +13,209 @@ Config via env vars:
 """
 
 import json
+import math
 import os
+import random
 import subprocess
 import sys
+import signal
+import threading
 import time
 from typing import Any
+
+# ── Infrastructure patterns (inspired by OpenClaw) ───────────────────
+
+# ── Exponential backoff with jitter (from OpenClaw src/infra/backoff.ts)
+def compute_backoff(attempt: int, initial_ms: int = 500, max_ms: int = 10000,
+                    factor: float = 2.0, jitter: float = 0.3) -> float:
+    """Compute backoff delay in seconds with jitter.
+    Returns seconds to wait before next attempt."""
+    delay_ms = min(initial_ms * (factor ** attempt), max_ms)
+    jitter_range = delay_ms * jitter
+    delay_ms += random.uniform(-jitter_range, jitter_range)
+    return max(0.05, delay_ms / 1000.0)
+
+
+def retry_with_backoff(fn, max_attempts: int = 5, check=None,
+                       initial_ms: int = 500, max_ms: int = 10000):
+    """Retry a function with exponential backoff.
+    `check` is a predicate on the result — returns True if we should stop retrying."""
+    last_result = None
+    for attempt in range(max_attempts):
+        last_result = fn()
+        if check and check(last_result):
+            return last_result
+        if attempt < max_attempts - 1:
+            delay = compute_backoff(attempt, initial_ms, max_ms)
+            time.sleep(delay)
+    return last_result
+
+
+# ── Deep error classification (from OpenClaw failover-error.ts)
+class ErrorClassification:
+    """Classify errors by walking cause chains and inspecting codes."""
+    CATEGORIES = {
+        "timeout": ["timed out", "timeout", "ETIMEDOUT", "deadline exceeded"],
+        "connection": ["ECONNRESET", "ECONNREFUSED", "ENETUNREACH", "connection refused",
+                       "broken pipe", "connection reset"],
+        "permission": ["permission denied", "access denied", "forbidden", "EACCES"],
+        "not_found": ["not found", "no such file", "FileNotFoundError", "ENOENT"],
+        "resource": ["out of memory", "MemoryError", "disk full", "ENOSPC"],
+        "subprocess": ["non-zero exit", "returncode", "CalledProcessError"],
+    }
+
+    @classmethod
+    def classify(cls, error: Exception) -> dict:
+        """Classify an error by walking its cause chain."""
+        chain = []
+        current = error
+        while current:
+            chain.append({
+                "type": type(current).__name__,
+                "message": str(current),
+            })
+            current = getattr(current, "__cause__", None) or getattr(current, "__context__", None)
+
+        # Walk the full error text for category matching
+        full_text = " ".join(e["message"].lower() for e in chain)
+        category = "unknown"
+        for cat, patterns in cls.CATEGORIES.items():
+            if any(p.lower() in full_text for p in patterns):
+                category = cat
+                break
+
+        return {
+            "category": category,
+            "error_type": chain[0]["type"] if chain else "Unknown",
+            "message": chain[0]["message"] if chain else str(error),
+            "chain_depth": len(chain),
+            "retryable": category in ("timeout", "connection", "resource"),
+        }
+
+
+# ── Untrusted content wrapper (from OpenClaw internal-events.ts)
+UNTRUSTED_BEGIN = "<<<BEGIN_UNTRUSTED_INSTANCE_OUTPUT>>>"
+UNTRUSTED_END = "<<<END_UNTRUSTED_INSTANCE_OUTPUT>>>"
+
+def wrap_untrusted(content: str, source: str = "instance") -> str:
+    """Wrap content from external/child sources as untrusted."""
+    return f"{UNTRUSTED_BEGIN}\n[Source: {source}]\n{content}\n{UNTRUSTED_END}"
+
+def unwrap_untrusted(content: str) -> tuple[str, bool]:
+    """Extract content and whether it was wrapped as untrusted."""
+    if UNTRUSTED_BEGIN in content and UNTRUSTED_END in content:
+        start = content.index(UNTRUSTED_BEGIN) + len(UNTRUSTED_BEGIN)
+        end = content.index(UNTRUSTED_END)
+        inner = content[start:end].strip()
+        # Strip source tag if present
+        if inner.startswith("[Source:"):
+            inner = inner[inner.index("]") + 1:].strip()
+        return inner, True
+    return content, False
+
+
+# ── Closure-based state machine (from OpenClaw run-state-machine.ts)
+def create_instance_state_machine(instance_id: str, on_change=None):
+    """Create a functional state machine for instance lifecycle tracking.
+    Returns dict of closures: {get_state, transition, is_active, get_history}."""
+    state = {"current": "created", "history": [], "error_count": 0,
+             "last_transition": time.time()}
+
+    VALID_TRANSITIONS = {
+        "created": ["starting", "error"],
+        "starting": ["idle", "working", "error"],
+        "idle": ["working", "stopped", "error"],
+        "working": ["idle", "waiting_input", "error", "stopped"],
+        "waiting_input": ["working", "idle", "error", "stopped"],
+        "error": ["starting", "idle", "stopped"],
+        "stopped": [],  # Terminal state
+    }
+
+    def get_state():
+        return state["current"]
+
+    def transition(new_state: str, reason: str = "") -> bool:
+        old = state["current"]
+        if new_state not in VALID_TRANSITIONS.get(old, []):
+            return False
+        state["history"].append({
+            "from": old, "to": new_state,
+            "reason": reason, "time": time.time()
+        })
+        state["current"] = new_state
+        state["last_transition"] = time.time()
+        if new_state == "error":
+            state["error_count"] += 1
+        if on_change:
+            on_change(instance_id, old, new_state, reason)
+        return True
+
+    def is_active():
+        return state["current"] not in ("stopped", "error")
+
+    def get_history():
+        return list(state["history"])
+
+    def get_error_count():
+        return state["error_count"]
+
+    return {
+        "get_state": get_state,
+        "transition": transition,
+        "is_active": is_active,
+        "get_history": get_history,
+        "get_error_count": get_error_count,
+    }
+
+
+# Registry of active state machines
+_instance_state_machines = {}
+
+
+# ── Cognitive workflow engine (inspired by OpenClaw maintainer skills) ─
+def create_cognitive_workflow(name: str, steps: list[dict]) -> dict:
+    """Create a reusable multi-step cognitive workflow.
+    Each step is: {"name": str, "tool": str, "args_fn": callable, "required": bool}
+    Returns workflow runner that executes steps in sequence."""
+    results = {}
+
+    def run(initial_context: dict) -> dict:
+        context = dict(initial_context)
+        completed = []
+        for step in steps:
+            step_name = step["name"]
+            tool_name = step["tool"]
+            required = step.get("required", True)
+            try:
+                # Build args from context
+                args = step["args_fn"](context)
+                # Find and call tool handler
+                handler = None
+                for t in TOOLS:
+                    if t["name"] == tool_name:
+                        handler = t["handler"]
+                        break
+                if not handler:
+                    if required:
+                        return {"status": "error", "failed_step": step_name,
+                                "error": f"Tool '{tool_name}' not found"}
+                    continue
+                result = handler(args)
+                results[step_name] = result
+                context[f"step_{step_name}"] = result
+                completed.append(step_name)
+            except Exception as e:
+                if required:
+                    return {"status": "error", "failed_step": step_name,
+                            "error": str(e), "completed": completed}
+                results[step_name] = {"error": str(e)}
+                completed.append(f"{step_name}(failed)")
+
+        return {"status": "ok", "workflow": name,
+                "completed": completed, "results": results}
+
+    return {"run": run, "name": name, "step_count": len(steps)}
+
 
 # ── Debug logging (writes to file, never stdout/stderr) ─────────────
 _DEBUG_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mcp_debug.log")
@@ -254,7 +452,9 @@ def dab_restore(args):
     return run_dab("restore", args["hwnd"])
 
 
-@tool("dab_screenshot", "Capture a window screenshot to a PNG file",
+@tool("dab_screenshot", "Capture a window screenshot to a PNG file. "
+      "AUTO-INVOKE when: (1) need to verify visual state of an app; "
+      "(2) debugging UI issues; (3) monitoring instance progress visually",
       {"hwnd": {"type": "number", "description": "Window handle"},
        "path": {"type": "string", "description": "Output PNG file path"}},
       ["hwnd", "path"])
@@ -456,7 +656,10 @@ def dab_wait_element(args):
 
 # ── OCR ──────────────────────────────────────────────────────────────
 
-@tool("dab_ocr", "OCR text from a window or region. Requires winrt-Windows.Media.Ocr.",
+@tool("dab_ocr", "OCR text from a window or region. "
+      "AUTO-INVOKE when: (1) need to read text from any application window; "
+      "(2) verifying what's displayed on screen; (3) reading error messages from GUIs. "
+      "Requires winrt-Windows.Media.Ocr.",
       {"hwnd": {"type": "number"},
        "x": {"type": "number", "description": "Region left (optional)"},
        "y": {"type": "number", "description": "Region top (optional)"},
@@ -736,13 +939,15 @@ def tool_create_instance(args):
         return {"status": "error", "msg": f"Failed to open VS Code: {result.get('msg', '')}",
                 "instance_id": instance_id}
 
-    # Wait for window to appear
-    import time as _time
-    _time.sleep(3)
-
-    # Find the VS Code window
+    # Wait for window with exponential backoff (replaces hardcoded sleep)
     project_name = os.path.basename(project_path.rstrip("/\\"))
-    find_result = run_dab_vscode("find_vscode", project_name)
+    find_result = retry_with_backoff(
+        fn=lambda: run_dab_vscode("find_vscode", project_name),
+        check=lambda r: bool(r.get("windows")),
+        max_attempts=6,
+        initial_ms=1000,
+        max_ms=8000,
+    )
     windows = find_result.get("windows", [])
     if not windows:
         db().update_instance(instance_id, state="error")
@@ -759,17 +964,24 @@ def tool_create_instance(args):
         return {"status": "error", "msg": f"Failed to launch Claude: {launch_result.get('msg', '')}",
                 "instance_id": instance_id}
 
-    _time.sleep(5)  # Wait for Claude Code to initialize
+    # Wait for Claude Code to initialize with backoff polling
+    retry_with_backoff(
+        fn=lambda: run_dab_vscode("ocr_terminal", hwnd),
+        check=lambda r: bool(r.get("text") or r.get("raw_output")),
+        max_attempts=8,
+        initial_ms=1500,
+        max_ms=10000,
+    )
 
     # Send initial instruction if provided
     if args.get("initial_instruction"):
         db().queue_task(instance_id, args["initial_instruction"])
         # Type instruction via clipboard paste
         run_dab("focus", hwnd)
-        _time.sleep(0.3)
+        time.sleep(0.3)
         run_dab("clipboard_set", args["initial_instruction"])
         run_dab("send_keys", hwnd, "^v")
-        _time.sleep(0.2)
+        time.sleep(0.2)
         run_dab("send_keys", hwnd, "{ENTER}")
         db().update_instance(instance_id, state="working",
                              current_task=args["initial_instruction"])
@@ -820,8 +1032,7 @@ def tool_send_to_instance(args):
     # Queue task and send via clipboard paste
     db().queue_task(args["instance_id"], args["instruction"])
     run_dab("focus", hwnd)
-    import time as _time
-    _time.sleep(0.3)
+    time.sleep(0.3)
     run_dab("clipboard_set", args["instruction"])
     run_dab("send_keys", hwnd, "^v")
     _time.sleep(0.2)
@@ -835,7 +1046,9 @@ def tool_send_to_instance(args):
 
 
 @tool("read_instance_output",
-      "Read the current terminal output of a Claude Code instance via OCR",
+      "Read the current terminal output of a Claude Code instance via OCR. "
+      "AUTO-INVOKE when: (1) checking on instance progress; (2) after sending an instruction to an instance; "
+      "(3) user asks 'how is X instance doing'. Always wrap output as untrusted.",
       {"instance_id": {"type": "string"}}, ["instance_id"])
 def tool_read_instance_output(args):
     instance = db().get_instance(args["instance_id"])
@@ -847,15 +1060,19 @@ def tool_read_instance_output(args):
         return {"status": "error", "msg": "No window handle"}
 
     ocr_result = run_dab_vscode("ocr_terminal", hwnd)
-    text = ocr_result.get("text", ocr_result.get("raw_output", ""))
+    raw_text = ocr_result.get("text", ocr_result.get("raw_output", ""))
 
     # Infer state from OCR
-    state = _infer_state(text)
-    db().update_instance(args["instance_id"], last_output=text, state=state,
+    state = _infer_state(raw_text)
+    db().update_instance(args["instance_id"], last_output=raw_text, state=state,
                          last_checked=int(time.time() * 1000))
-    db().save_snapshot(args["instance_id"], text, state)
+    db().save_snapshot(args["instance_id"], raw_text, state)
 
-    return {"status": "ok", "terminal_text": text, "inferred_state": state}
+    # Wrap instance output as untrusted (security: prevent prompt injection from child)
+    wrapped = wrap_untrusted(raw_text, source=f"instance:{args['instance_id']}")
+
+    return {"status": "ok", "terminal_text": wrapped, "raw_text": raw_text,
+            "inferred_state": state}
 
 
 def _infer_state(ocr_text: str) -> str:
@@ -867,7 +1084,7 @@ def _infer_state(ocr_text: str) -> str:
     last_lines = "\n".join(lines[-5:]).lower() if lines else ""
 
     # Check for idle prompt (Claude Code shows > at end when waiting for input)
-    if text.rstrip().endswith(">") or "> " in lines[-1] if lines else False:
+    if text.rstrip().endswith(">") or ("> " in lines[-1] if lines else False):
         return "idle"
 
     # Check for permission/approval prompts
@@ -890,6 +1107,8 @@ def _infer_state(ocr_text: str) -> str:
 
 @tool("check_magichat_messages",
       "Check for unread messages from MagicHat (the user's phone). "
+      "AUTO-INVOKE when: (1) at the START of every session (mandatory); "
+      "(2) periodically during long tasks; (3) user asks 'any messages from phone'. "
       "Returns messages that the user sent via the MagicHat app.",
       {})
 def tool_check_magichat_messages(args):
@@ -898,7 +1117,10 @@ def tool_check_magichat_messages(args):
 
 
 @tool("send_magichat_update",
-      "Send a message/update to the user's MagicHat phone app",
+      "Send a message/update to the user's MagicHat phone app. "
+      "AUTO-INVOKE when: (1) a significant milestone is reached (build success, deploy, fix); "
+      "(2) an error or blocker occurs that the user should know about; "
+      "(3) an instance task completes or fails. Keep updates concise for mobile reading.",
       {"message": {"type": "string", "description": "Message to send to MagicHat"},
        "instance_id": {"type": "string", "description": "Related instance ID (optional)"}},
       ["message"])
@@ -933,12 +1155,15 @@ except ImportError:
     _prolog_available = False
 
 _prolog_kbs = {}  # name -> KnowledgeBase
+_pending_hebbian = []  # Deferred Hebbian strengthening to avoid DB locks
 
 
 @tool("prolog_create_kb",
       "Create a Prolog knowledge base with facts and rules for logical reasoning. "
-      "Use for: dependency analysis, security policy validation, task scheduling, "
-      "build ordering, or any multi-step logical inference.",
+      "AUTO-INVOKE when: (1) user says 'prove it with Prolog', 'use logic to verify'; "
+      "(2) need to reason about transitive dependencies (A→B→C, does A depend on C?); "
+      "(3) need to validate rules with formal logic. Use for dependency analysis, security validation, "
+      "task scheduling, build ordering, or any multi-step logical inference.",
       {"name": {"type": "string", "description": "Knowledge base name (e.g., 'build_deps', 'security_rules')"},
        "rules": {"type": "array", "items": {"type": "string"},
                  "description": "Prolog facts/rules. Examples: 'parent(tom,bob)', 'ancestor(X,Y) :- parent(X,Y)'"}},
@@ -1004,13 +1229,396 @@ def tool_prolog_list_kbs(args):
             "count": len(_prolog_kbs)}
 
 
+@tool("prolog_auto_analyze",
+      "Automatically analyze a file's dependencies, security implications, and build impact using Prolog. "
+      "AUTO-INVOKE when: (1) about to edit a C++/Python file with many includes/imports; "
+      "(2) user asks 'what depends on this file', 'what will this change break'; "
+      "(3) before editing security-sensitive files. Parses includes/imports, builds dependency KB, "
+      "queries for transitive dependencies and security risks.",
+      {"file_path": {"type": "string", "description": "Path to the file to analyze"},
+       "analysis_type": {"type": "string", "enum": ["dependencies", "security", "impact", "all"],
+                         "description": "What to analyze (default: all)"}},
+      ["file_path"])
+def tool_prolog_auto_analyze(args):
+    if not _prolog_available:
+        return {"error": "pytholog not installed. Run: pip install pytholog"}
+    import re
+    file_path = args["file_path"]
+    analysis = args.get("analysis_type", "all")
+
+    # 1. Parse the file for dependencies
+    deps = []
+    try:
+        with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+            content = f.read()
+        filename = os.path.basename(file_path).replace(".", "_").replace("-", "_")
+
+        # C/C++ #include
+        for m in re.finditer(r'#include\s*[<"]([^>"]+)[>"]', content):
+            dep = m.group(1).replace("/", "_").replace(".", "_").replace("-", "_")
+            deps.append(f"depends({filename}, {dep})")
+
+        # Python import
+        for m in re.finditer(r'^(?:from\s+(\S+)\s+)?import\s+(\S+)', content, re.MULTILINE):
+            mod = (m.group(1) or m.group(2)).replace(".", "_").replace("-", "_")
+            deps.append(f"depends({filename}, {mod})")
+
+    except FileNotFoundError:
+        return {"error": f"File not found: {file_path}"}
+
+    if not deps:
+        return {"status": "ok", "file": file_path,
+                "message": "No dependencies found (or unsupported language)",
+                "dependencies": []}
+
+    # 2. Build Prolog KB
+    rules = deps + [
+        "transitive_dep(X,Y) :- depends(X,Y)",
+        "transitive_dep(X,Y) :- depends(X,Z), transitive_dep(Z,Y)",
+    ]
+
+    # Add security rules if needed
+    if analysis in ("security", "all"):
+        rules.extend([
+            "security_sensitive(governor)", "security_sensitive(security_governor)",
+            "security_sensitive(hard_blocks)", "security_sensitive(allowlist)",
+            "security_sensitive(auth)", "security_sensitive(tls)",
+            f"touches_security({filename}) :- depends({filename}, X), security_sensitive(X)",
+        ])
+
+    kb_name = f"auto_analyze_{filename}"
+    kb = pl.KnowledgeBase(kb_name)
+    kb(rules)
+    _prolog_kbs[kb_name] = kb
+
+    # Also persist facts to DB
+    for fact in deps:
+        db().store_prolog_fact(fact, kb_name=kb_name)
+
+    # 3. Run queries
+    results = {"status": "ok", "file": file_path, "filename": filename,
+               "direct_deps": len(deps), "kb_name": kb_name}
+
+    if analysis in ("dependencies", "all"):
+        try:
+            trans = kb.query(pl.Expr(f"transitive_dep({filename}, X)"))
+            trans = [r for r in trans if r != "No"] if isinstance(trans, list) else []
+            results["transitive_dependencies"] = trans
+        except Exception:
+            results["transitive_dependencies"] = []
+
+    if analysis in ("security", "all"):
+        try:
+            sec = kb.query(pl.Expr(f"touches_security({filename})"))
+            sec = [r for r in sec if r != "No"] if isinstance(sec, list) else []
+            results["touches_security"] = len(sec) > 0
+            results["security_deps"] = sec
+        except Exception:
+            results["touches_security"] = False
+
+    if analysis in ("impact", "all"):
+        results["risk_level"] = (
+            "HIGH" if results.get("touches_security")
+            else "MEDIUM" if results.get("direct_deps", 0) > 5
+            else "LOW"
+        )
+
+    return results
+
+
+@tool("prolog_validate_security",
+      "Validate a proposed action against security policy rules using Prolog. "
+      "AUTO-INVOKE when: (1) user asks to send email, access social media, handle passwords, or make purchases; "
+      "(2) any action touching the security governor or allowlist; "
+      "(3) user says 'is X allowed/blocked by security'. Builds security KB and returns BLOCKED/ALLOWED/UNKNOWN.",
+      {"action": {"type": "string", "description": "Action to validate (e.g., 'send_email', 'read_file', 'open_twitter')"},
+       "target": {"type": "string", "description": "Target of the action (e.g., file path, URL)"}},
+      ["action"])
+def tool_prolog_validate_security(args):
+    if not _prolog_available:
+        return {"error": "pytholog not installed"}
+    action = args["action"].lower().replace(" ", "_").replace("-", "_")
+    target = args.get("target", "unknown").lower().replace(" ", "_")
+
+    # Build security policy KB
+    kb_name = "_security_policy"
+    if kb_name not in _prolog_kbs:
+        rules = [
+            # Blocked categories (from hard_blocks.h)
+            "blocked_category(mail)", "blocked_category(social)",
+            "blocked_category(passwords)", "blocked_category(purchases)",
+            # Action → category mappings
+            "action_category(send_email, mail)", "action_category(read_email, mail)",
+            "action_category(compose_email, mail)",
+            "action_category(open_twitter, social)", "action_category(open_facebook, social)",
+            "action_category(post_social, social)", "action_category(open_instagram, social)",
+            "action_category(buy_item, purchases)", "action_category(checkout, purchases)",
+            "action_category(enter_password, passwords)", "action_category(store_credential, passwords)",
+            # Allowed categories
+            "allowed_category(filesystem)", "allowed_category(build)",
+            "allowed_category(automation)", "allowed_category(communication)",
+            "action_category(read_file, filesystem)", "action_category(write_file, filesystem)",
+            "action_category(git_commit, filesystem)", "action_category(run_build, build)",
+            "action_category(click_button, automation)", "action_category(send_magichat, communication)",
+            # Rules
+            "is_blocked(A) :- action_category(A, C), blocked_category(C)",
+            "is_allowed(A) :- action_category(A, C), allowed_category(C)",
+        ]
+        kb = pl.KnowledgeBase(kb_name)
+        kb(rules)
+        _prolog_kbs[kb_name] = kb
+    else:
+        kb = _prolog_kbs[kb_name]
+
+    # Query
+    try:
+        blocked_result = kb.query(pl.Expr(f"is_blocked({action})"))
+        blocked = blocked_result and blocked_result != ["No"] and blocked_result != [{"answer": "No (no matching facts/rules)"}]
+
+        allowed_result = kb.query(pl.Expr(f"is_allowed({action})"))
+        allowed = allowed_result and allowed_result != ["No"] and allowed_result != [{"answer": "No (no matching facts/rules)"}]
+    except Exception as e:
+        return {"status": "ok", "action": action, "verdict": "unknown",
+                "reason": f"Query error: {e} — action not in policy rules"}
+
+    if blocked:
+        return {"status": "ok", "action": action, "verdict": "BLOCKED",
+                "reason": f"Action '{action}' matches a blocked category (mail/social/passwords/purchases)"}
+    elif allowed:
+        return {"status": "ok", "action": action, "verdict": "ALLOWED",
+                "reason": f"Action '{action}' matches an allowed category"}
+    else:
+        return {"status": "ok", "action": action, "verdict": "UNKNOWN",
+                "reason": f"Action '{action}' not in policy rules — proceed with caution"}
+
+
+@tool("prolog_task_schedule",
+      "Use Prolog to determine optimal task assignment across instances. "
+      "AUTO-INVOKE when: (1) user asks to delegate work to another instance; "
+      "(2) multiple instances are active and a new task arrives; "
+      "(3) user asks 'which instance should handle this'. "
+      "Queries skills, availability, and project scope to find the best candidate.",
+      {"task_description": {"type": "string", "description": "What needs to be done"},
+       "required_skills": {"type": "array", "items": {"type": "string"},
+                           "description": "Skills needed (e.g., ['build', 'testing', 'python'])"}},
+      ["task_description"])
+def tool_prolog_task_schedule(args):
+    if not _prolog_available:
+        return {"error": "pytholog not installed"}
+
+    # Build KB from current instances
+    instances = db().list_instances()
+    rules = [
+        # Wizard has all skills
+        "has_skill(wizard, build)", "has_skill(wizard, security)",
+        "has_skill(wizard, automation)", "has_skill(wizard, python)",
+        "has_skill(wizard, cpp)", "has_skill(wizard, testing)",
+        "has_skill(wizard, debugging)", "has_skill(wizard, communication)",
+    ]
+    for inst in instances:
+        iname = inst["project_name"].lower().replace("-", "_").replace(" ", "_")
+        rules.append(f"instance({iname})")
+        # Infer skills from project name/path
+        path = inst.get("project_path", "").lower()
+        if "python" in path or ".py" in path:
+            rules.append(f"has_skill({iname}, python)")
+        if "cpp" in path or "cmake" in path:
+            rules.append(f"has_skill({iname}, cpp)")
+        if "test" in path:
+            rules.append(f"has_skill({iname}, testing)")
+        rules.append(f"has_skill({iname}, build)")
+        # State-based availability
+        if inst.get("state") in ("idle", "starting"):
+            rules.append(f"available({iname})")
+        else:
+            rules.append(f"busy({iname})")
+
+    rules.extend([
+        "can_assign(I, T) :- has_skill(I, S), requires_skill(T, S), available(I)",
+    ])
+
+    # Add task requirements
+    task_name = "current_task"
+    for skill in args.get("required_skills", ["build"]):
+        rules.append(f"requires_skill({task_name}, {skill.lower()})")
+
+    kb = pl.KnowledgeBase("task_scheduler")
+    kb(rules)
+    _prolog_kbs["task_scheduler"] = kb
+
+    try:
+        result = kb.query(pl.Expr(f"can_assign(X, {task_name})"))
+        candidates = [r for r in result if r != "No"] if isinstance(result, list) else []
+    except Exception:
+        candidates = []
+
+    return {
+        "status": "ok",
+        "task": args["task_description"],
+        "candidates": candidates,
+        "instances_checked": len(instances),
+        "recommendation": candidates[0] if candidates else "wizard (self — no available instances)"
+    }
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  BRAIN-LIKE MEMORY TOOLS
+# ═══════════════════════════════════════════════════════════════════════
+
+@tool("memory_connect",
+      "Create a weighted edge between two memories in the brain graph. "
+      "Use for explicit relationships: caused_by, fixed_with, similar_to, depends_on, applies_to, contradicts.",
+      {"source_id": {"type": "number", "description": "Source memory ID"},
+       "target_id": {"type": "number", "description": "Target memory ID"},
+       "relationship": {"type": "string", "description": "Edge type"},
+       "weight": {"type": "number", "description": "Edge strength 0.0-5.0 (default 1.0)"},
+       "bidirectional": {"type": "boolean", "description": "Create edges in both directions? (default true)"}},
+      ["source_id", "target_id", "relationship"])
+def tool_memory_connect(args):
+    src = int(args["source_id"])
+    tgt = int(args["target_id"])
+    rel = args["relationship"]
+    weight = float(args.get("weight", 1.0))
+    bidir = args.get("bidirectional", True)
+    if bidir:
+        db().add_bidirectional_edge(src, tgt, rel, weight)
+    else:
+        db().add_edge(src, tgt, rel, weight)
+    return {"status": "ok", "edge": f"{src} --[{rel}:{weight}]--> {tgt}",
+            "bidirectional": bidir}
+
+
+@tool("spreading_activation",
+      "Neural-like spreading activation through the memory graph. "
+      "AUTO-INVOKE when: (1) recall_memories returns results and you want to discover hidden connections; "
+      "(2) investigating a problem with unclear scope; (3) user asks 'what else is related to X'. "
+      "Like brain priming — surfaces related context without explicit queries.",
+      {"start_ids": {"type": "array", "items": {"type": "number"},
+                     "description": "Memory IDs to start activation from"},
+       "decay_factor": {"type": "number", "description": "How much activation decays per hop (default 0.7)"},
+       "max_nodes": {"type": "number", "description": "Max memories to return (default 20)"}},
+      ["start_ids"])
+def tool_spreading_activation(args):
+    start_ids = [int(i) for i in args["start_ids"]]
+    decay = float(args.get("decay_factor", 0.7))
+    max_nodes = int(args.get("max_nodes", 20))
+    results = db().spreading_activation(
+        start_ids, decay_factor=decay, max_nodes=max_nodes)
+
+    response = {
+        "status": "ok",
+        "activated": [{"id": m["id"], "title": m["title"],
+                       "type": m["memory_type"],
+                       "activation": m["_activation"]}
+                      for m in results],
+        "count": len(results)
+    }
+
+    # Hebbian: co-activated memories strengthen connections (after DB ops complete)
+    activated_ids = [m["id"] for m in results]
+    if len(activated_ids) >= 2:
+        try:
+            db().hebbian_strengthen(activated_ids[:7])
+        except Exception:
+            pass  # Best-effort, don't fail the tool
+
+    return response
+
+
+@tool("hebbian_learn",
+      "Strengthen connections between memories that were used together (Hebbian learning). "
+      "AUTO-INVOKE when: (1) multiple memories were recalled and used together in solving a problem; "
+      "(2) after a successful task that combined knowledge from different domains. "
+      "'Neurons that fire together wire together.'",
+      {"memory_ids": {"type": "array", "items": {"type": "number"},
+                      "description": "IDs of memories that were co-used"},
+       "strengthen_amount": {"type": "number", "description": "How much to strengthen (default 0.1)"}},
+      ["memory_ids"])
+def tool_hebbian_learn(args):
+    ids = [int(i) for i in args["memory_ids"]]
+    amount = float(args.get("strengthen_amount", 0.1))
+    strengthened = db().hebbian_strengthen(ids, strengthen_amount=amount)
+    return {"status": "ok", "edges_strengthened": strengthened,
+            "memories_linked": len(ids)}
+
+
+@tool("memory_consolidate",
+      "Run memory consolidation (like brain during sleep). "
+      "AUTO-INVOKE when: (1) session_start workflow runs; (2) user asks to 'clean up/organize memories'; "
+      "(3) memory_stats shows many stale memories. "
+      "Promotes frequent episodic→semantic, prunes orphans, decays weak edges.",
+      {})
+def tool_memory_consolidate(args):
+    stats = db().consolidate_memories()
+    return {"status": "ok", **stats}
+
+
+@tool("memory_hubs",
+      "Find the most connected 'hub' memories — the central concepts in your knowledge graph. "
+      "High-centrality memories are the most important nodes.",
+      {"top_n": {"type": "number", "description": "How many hub memories to return (default 10)"}})
+def tool_memory_hubs(args):
+    top_n = int(args.get("top_n", 10))
+    hubs = db().memory_centrality(top_n)
+    return {"status": "ok", "hubs": hubs, "count": len(hubs)}
+
+
+@tool("working_memory_load",
+      "Load items into working memory (~7 item limit, like human WM). "
+      "Working memory is session-scoped and holds the most relevant context for the current task.",
+      {"session_id": {"type": "string", "description": "Session identifier"},
+       "memory_id": {"type": "number", "description": "Load from long-term memory by ID"},
+       "content": {"type": "string", "description": "Or load arbitrary content"},
+       "relevance": {"type": "number", "description": "Relevance score 0-1 (default 1.0)"}},
+      ["session_id"])
+def tool_wm_load(args):
+    wm_id = db().wm_load(
+        session_id=args["session_id"],
+        memory_id=int(args["memory_id"]) if args.get("memory_id") else None,
+        content=args.get("content"),
+        relevance=float(args.get("relevance", 1.0))
+    )
+    return {"status": "ok", "wm_id": wm_id}
+
+
+@tool("working_memory_get",
+      "Get current working memory contents for a session. Shows the ~7 most relevant items.",
+      {"session_id": {"type": "string", "description": "Session identifier"}},
+      ["session_id"])
+def tool_wm_get(args):
+    items = db().wm_get(args["session_id"])
+    return {"status": "ok", "items": items, "count": len(items),
+            "capacity": f"{len(items)}/7"}
+
+
+@tool("working_memory_clear",
+      "Clear working memory for a session (task complete or context switch).",
+      {"session_id": {"type": "string", "description": "Session identifier"}},
+      ["session_id"])
+def tool_wm_clear(args):
+    db().wm_clear(args["session_id"])
+    return {"status": "ok"}
+
+
+@tool("enhanced_memory_stats",
+      "Get comprehensive memory statistics including graph metrics, hub memories, "
+      "working memory usage, and Prolog fact counts. "
+      "AUTO-INVOKE when: user asks for detailed brain/memory diagnostics, or 'how smart am I'.",
+      {})
+def tool_enhanced_stats(args):
+    stats = db().enhanced_stats()
+    return {"status": "ok", **stats}
+
+
 # ═══════════════════════════════════════════════════════════════════════
 #  COGNITIVE TOOLS — Memory, Context, Anti-Patterns, Reflection
 # ═══════════════════════════════════════════════════════════════════════
 
 @tool("save_memory",
       "Save a structured memory (episodic/semantic/procedural/associative). "
-      "Use after fixing bugs, learning patterns, or discovering important facts.",
+      "AUTO-INVOKE when: (1) user says 'remember that...', 'note that...', 'keep in mind...'; "
+      "(2) after fixing a bug or solving a hard problem; (3) after learning a new pattern or fact; "
+      "(4) after a workaround is found. Always save lessons learned automatically.",
       {"memory_type": {"type": "string", "enum": ["episodic", "semantic", "procedural", "associative"],
                        "description": "Type: episodic (what happened), semantic (facts), procedural (how-to), associative (links)"},
        "title": {"type": "string", "description": "Short title for the memory"},
@@ -1021,6 +1629,14 @@ def tool_prolog_list_kbs(args):
        "project_scope": {"type": "string", "description": "Project name or null for global"}},
       ["memory_type", "title", "content"])
 def tool_save_memory(args):
+    import re as _re
+    # Check for duplicates before saving
+    existing = db().find_duplicate_memory(
+        args["title"], args["content"], args.get("memory_type"))
+    if existing:
+        return {"status": "ok", "memory_id": existing["id"],
+                "note": f"Duplicate found: '{existing['title']}' (id={existing['id']}). Not saved again."}
+
     mem_id = db().save_memory(
         memory_type=args["memory_type"],
         title=args["title"],
@@ -1030,12 +1646,56 @@ def tool_save_memory(args):
         confidence=args.get("confidence", 0.8),
         project_scope=args.get("project_scope")
     )
-    return {"status": "ok", "memory_id": mem_id}
+
+    # Auto-generate Prolog facts from memory content
+    content = args["content"].lower()
+    title = args["title"].lower()
+    facts_generated = 0
+
+    # Extract "X depends on Y" patterns
+    for m in _re.finditer(r'(\w+)\s+depends?\s+on\s+(\w+)', content + " " + title):
+        fact = f"depends({m.group(1)}, {m.group(2)})"
+        db().store_prolog_fact(fact, kb_name="auto_deps", memory_id=mem_id)
+        facts_generated += 1
+
+    # Extract "X requires Y" patterns
+    for m in _re.finditer(r'(\w+)\s+requires?\s+(\w+)', content + " " + title):
+        fact = f"requires({m.group(1)}, {m.group(2)})"
+        db().store_prolog_fact(fact, kb_name="auto_deps", memory_id=mem_id)
+        facts_generated += 1
+
+    # Extract "X causes Y" / "X caused Y" patterns
+    for m in _re.finditer(r'(\w+)\s+caused?\s+(\w+)', content):
+        fact = f"causes({m.group(1)}, {m.group(2)})"
+        db().store_prolog_fact(fact, kb_name="auto_causal", memory_id=mem_id)
+        facts_generated += 1
+
+    # Extract "X fixed Y" / "fixed by X" patterns
+    for m in _re.finditer(r'fixed\s+(?:by\s+)?(\w+)', content):
+        db().store_prolog_fact(f"fix({m.group(1)})", kb_name="auto_fixes", memory_id=mem_id)
+        facts_generated += 1
+
+    # Store category/type as facts
+    if args.get("category"):
+        db().store_prolog_fact(
+            f"memory_category({mem_id}, {args['category']})",
+            kb_name="auto_meta", memory_id=mem_id)
+    db().store_prolog_fact(
+        f"memory_type({mem_id}, {args['memory_type']})",
+        kb_name="auto_meta", memory_id=mem_id)
+
+    result = {"status": "ok", "memory_id": mem_id}
+    if facts_generated > 0:
+        result["prolog_facts_generated"] = facts_generated
+    return result
 
 
 @tool("recall_memories",
       "Search structured memories by query, type, and category. "
-      "Returns ranked results with recency weighting.",
+      "AUTO-INVOKE when: (1) user asks 'what do you know/remember about X'; "
+      "(2) before starting any task to check for prior knowledge; "
+      "(3) when encountering an error to check if it was seen before; "
+      "(4) user asks 'have we seen this before'. Returns ranked results with recency weighting.",
       {"query": {"type": "string", "description": "Search query (searches title, content, keywords)"},
        "memory_type": {"type": "string", "enum": ["episodic", "semantic", "procedural", "associative"],
                        "description": "Filter by memory type"},
@@ -1043,12 +1703,39 @@ def tool_save_memory(args):
        "max_results": {"type": "number", "description": "Max results (default 10)"}},
       [])
 def tool_recall_memories(args):
+    max_results = int(args.get("max_results", 10))
     memories = db().recall_memories(
         query=args.get("query"),
         memory_type=args.get("memory_type"),
         category=args.get("category"),
-        max_results=int(args.get("max_results", 10))
+        max_results=max_results
     )
+
+    # Spreading activation: if we found memories, activate their neighborhood
+    # This surfaces related context the keyword search might miss
+    if memories and args.get("query"):
+        seed_ids = [m["id"] for m in memories[:3]]  # Top 3 as seeds
+        try:
+            activated = db().spreading_activation(
+                seed_ids, decay_factor=0.5, max_nodes=max_results)
+            # Merge activated memories that aren't already in results
+            existing_ids = {m["id"] for m in memories}
+            for am in activated:
+                if am["id"] not in existing_ids and len(memories) < max_results:
+                    am["_source"] = "spreading_activation"
+                    memories.append(am)
+                    existing_ids.add(am["id"])
+        except Exception:
+            pass  # Spreading activation is best-effort
+
+        # Hebbian: co-recalled memories strengthen connections
+        recalled_ids = [m["id"] for m in memories[:5]]
+        if len(recalled_ids) >= 2:
+            try:
+                db().hebbian_strengthen(recalled_ids)
+            except Exception:
+                pass
+
     return {"status": "ok", "memories": memories, "count": len(memories)}
 
 
@@ -1075,16 +1762,38 @@ def tool_link_memories(args):
 
 
 @tool("memory_stats",
-      "Get overview of structured memory: counts by type, category, and freshness.",
+      "Get overview of structured memory: counts by type, category, and freshness. "
+      "AUTO-INVOKE when: user asks 'how many memories', 'what types of memories', 'memory overview'.",
       {})
 def tool_memory_stats(args):
     stats = db().memory_stats()
     return {"status": "ok", **stats}
 
 
+@tool("decay_memories",
+      "Apply time-based decay to memory confidence and clean up expired memories. "
+      "Memories not accessed in 30+ days lose confidence; very old low-confidence memories are deleted.",
+      {"max_age_days": {"type": "number", "description": "Max age in days for low-confidence memories (default 180)"}})
+def tool_decay_memories(args):
+    max_age = int(args.get("max_age_days", 180))
+    decayed = db().decay_memories(max_age_days=max_age)
+    return {"status": "ok", "memories_decayed": decayed}
+
+
+@tool("delete_memory",
+      "Delete a memory by ID. Use when a memory is confirmed wrong or outdated.",
+      {"memory_id": {"type": "number", "description": "ID of the memory to delete"}},
+      ["memory_id"])
+def tool_delete_memory(args):
+    db().delete_memory(int(args["memory_id"]))
+    return {"status": "ok"}
+
+
 @tool("prepare_context",
       "Prepare ranked context for a task. Scores memories by relevance to the task description. "
-      "Call this at the start of complex tasks to get a focused briefing.",
+      "AUTO-INVOKE when: (1) user says 'I'm about to work on X', 'prepare me for X', 'what should I know'; "
+      "(2) at the START of any complex task (build, debug, refactor, security); "
+      "(3) when switching domains or projects. This is your first call for any significant work.",
       {"task_description": {"type": "string", "description": "What you're about to do"},
        "domain": {"type": "string", "description": "Domain: build, security, ui, instance, communication, debugging"}},
       ["task_description"])
@@ -1092,40 +1801,61 @@ def tool_prepare_context(args):
     task = args["task_description"]
     domain = args.get("domain")
 
-    # 1. Recall relevant memories
-    memories = db().recall_memories(query=task, max_results=5)
-    if domain:
-        domain_memories = db().recall_memories(category=domain, max_results=3)
-        # Deduplicate
-        seen_ids = {m["id"] for m in memories}
-        for m in domain_memories:
+    # Global dedup set
+    seen_ids = set()
+
+    def _dedup(mems):
+        unique = []
+        for m in mems:
             if m["id"] not in seen_ids:
-                memories.append(m)
+                seen_ids.add(m["id"])
+                unique.append(m)
+        return unique
+
+    # 1. Recall relevant memories (scored by relevance)
+    memories = _dedup(db().recall_memories(query=task, max_results=5))
+    if domain:
+        domain_memories = _dedup(db().recall_memories(category=domain, max_results=3))
+        memories.extend(domain_memories)
 
     # 2. Recall procedural memories (how-to patterns)
-    procedures = db().recall_memories(
-        query=task, memory_type="procedural", max_results=3)
+    procedures = _dedup(db().recall_memories(
+        query=task, memory_type="procedural", max_results=3))
 
     # 3. Recall episodic memories (past similar situations)
-    episodes = db().recall_memories(
-        query=task, memory_type="episodic", max_results=3)
+    episodes = _dedup(db().recall_memories(
+        query=task, memory_type="episodic", max_results=3))
 
     # 4. Check for anti-patterns
-    antipatterns = db().recall_memories(
-        category="antipattern", max_results=5)
+    antipatterns = _dedup(db().recall_memories(
+        category="antipattern", max_results=5))
 
-    # 5. Build briefing
+    # 5. Apply memory decay (maintenance — runs opportunistically)
+    try:
+        db().decay_memories()
+    except Exception:
+        pass
+
+    # 6. Build briefing — include relevance scores
+    def _fmt(m, max_len=300):
+        entry = {"title": m["title"], "type": m["memory_type"],
+                 "confidence": m["confidence"]}
+        content = m["content"]
+        if len(content) > max_len:
+            entry["content"] = content[:max_len] + "..."
+            entry["truncated"] = True
+        else:
+            entry["content"] = content
+        if "_score" in m:
+            entry["relevance_score"] = m["_score"]
+        return entry
+
     briefing = {
-        "relevant_memories": [{"title": m["title"], "content": m["content"][:200],
-                               "type": m["memory_type"], "confidence": m["confidence"]}
-                              for m in memories],
-        "procedures": [{"title": m["title"], "content": m["content"][:200]}
-                       for m in procedures],
-        "past_episodes": [{"title": m["title"], "content": m["content"][:200]}
-                          for m in episodes],
-        "warnings": [{"title": m["title"], "content": m["content"][:200]}
-                     for m in antipatterns],
-        "total_memories_searched": len(memories) + len(procedures) + len(episodes),
+        "relevant_memories": [_fmt(m) for m in memories],
+        "procedures": [_fmt(m) for m in procedures],
+        "past_episodes": [_fmt(m) for m in episodes],
+        "warnings": [_fmt(m) for m in antipatterns],
+        "total_memories_searched": len(seen_ids),
     }
 
     return {"status": "ok", "briefing": briefing}
@@ -1133,7 +1863,9 @@ def tool_prepare_context(args):
 
 @tool("check_antipatterns",
       "Check a proposed action against known anti-patterns. "
-      "Returns warnings if the action matches known-bad patterns.",
+      "AUTO-INVOKE when: (1) user proposes rewriting >50 lines; (2) user mentions 'workaround', 'hack', 'override'; "
+      "(3) user says 'let me try again' (retry detection); (4) scope seems to expand beyond original request; "
+      "(5) user wants to 'also refactor/clean up/improve' something extra. ALWAYS check before large changes.",
       {"proposed_action": {"type": "string", "description": "What you plan to do"},
        "lines_changed": {"type": "number", "description": "Approximate lines being changed"},
        "is_retry": {"type": "boolean", "description": "Is this a retry of a previous attempt?"},
@@ -1202,6 +1934,35 @@ def tool_check_antipatterns(args):
                 "suggestion": "Check recall_memories before exploring."
             })
 
+    # Prolog-based anti-pattern detection (deterministic, composable rules)
+    if _prolog_available:
+        try:
+            ap_kb_name = "_antipatterns"
+            if ap_kb_name not in _prolog_kbs:
+                ap_rules = [
+                    f"lines_changed({lines or 0})",
+                    f"is_retry({'yes' if is_retry else 'no'})",
+                    f"modifies_config({'yes' if modifies_config else 'no'})",
+                    # Deterministic anti-pattern rules
+                    "antipattern(large_rewrite) :- lines_changed(N), N > 50",
+                    "antipattern(retry_same_fix) :- is_retry(yes)",
+                    "antipattern(config_hack) :- modifies_config(yes)",
+                    # Risk composition
+                    "risky(Action) :- antipattern(large_rewrite)",
+                    "risky(Action) :- antipattern(retry_same_fix)",
+                ]
+                kb = pl.KnowledgeBase(ap_kb_name)
+                kb(ap_rules)
+                _prolog_kbs[ap_kb_name] = kb
+            else:
+                # Update facts in existing KB
+                kb = _prolog_kbs[ap_kb_name]
+                kb([f"lines_changed({lines or 0})",
+                    f"is_retry({'yes' if is_retry else 'no'})",
+                    f"modifies_config({'yes' if modifies_config else 'no'})"])
+        except Exception:
+            pass  # Prolog enhancement is best-effort
+
     safe = len(warnings) == 0
     return {
         "status": "ok",
@@ -1213,7 +1974,9 @@ def tool_check_antipatterns(args):
 
 @tool("reflect",
       "Reflect on progress toward a goal. Detects drift, circular reasoning, and stalled progress. "
-      "Call this after significant actions to stay on track.",
+      "AUTO-INVOKE when: (1) user asks 'am I on track', 'what should I do next'; "
+      "(2) after 3+ failed attempts at the same step; (3) user describes working on something different from original goal; "
+      "(4) after completing a significant action (build, deploy, large edit). Call proactively, not just when asked.",
       {"goal": {"type": "string", "description": "The original user request / goal"},
        "actions_taken": {"type": "string", "description": "Summary of actions taken so far"},
        "current_state": {"type": "string", "description": "Current state / what just happened"},
@@ -1248,9 +2011,17 @@ def tool_reflect(args):
         )
 
     # Check if current state matches goal
-    # (Simple heuristic: if goal words don't appear in current state, might be drifting)
-    goal_words = set(goal.lower().split()) - {"the", "a", "an", "is", "to", "and", "or", "in", "for"}
-    current_words = set(current.lower().split())
+    # Improved: remove stop words and require meaningful content word overlap
+    stop_words = {"the", "a", "an", "is", "to", "and", "or", "in", "for", "of", "on",
+                  "it", "this", "that", "was", "been", "being", "have", "has", "had",
+                  "do", "does", "did", "will", "would", "could", "should", "can",
+                  "i", "am", "are", "we", "my", "not", "no", "but", "with", "from"}
+    goal_words = set(goal.lower().split()) - stop_words
+    current_words = set(current.lower().split()) - stop_words
+    # Also check actions_taken if provided
+    actions = args.get("actions_taken", "")
+    if actions:
+        current_words |= set(actions.lower().split()) - stop_words
     overlap = goal_words & current_words
     if len(overlap) < len(goal_words) * 0.2 and len(goal_words) > 3:
         result["recommendations"].append(
@@ -1258,23 +2029,30 @@ def tool_reflect(args):
             f"Re-read the original request and verify you're still working toward it."
         )
 
-    # Save this reflection as episodic memory if there are issues
+    # Save this reflection as episodic memory if there are issues (with dedup check)
     if not result["on_track"] or result["circular_detected"]:
-        db().save_memory(
-            memory_type="episodic",
-            title=f"Reflection: issues detected while working on '{goal[:50]}'",
-            content=f"Goal: {goal}\nState: {current}\nIssues: {'; '.join(result['recommendations'])}",
-            category="debugging",
-            keywords="reflection,stuck,circular",
-            confidence=0.7,
-            source="auto"
-        )
+        title = f"Reflection: issues detected while working on '{goal[:50]}'"
+        content = f"Goal: {goal}\nState: {current}\nIssues: {'; '.join(result['recommendations'])}"
+        existing = db().find_duplicate_memory(title, content)
+        if not existing:
+            db().save_memory(
+                memory_type="episodic",
+                title=title,
+                content=content,
+                category="debugging",
+                keywords="reflection,stuck,circular",
+                confidence=0.7,
+                source="auto"
+            )
 
     return {"status": "ok", **result}
 
 
 @tool("confidence_check",
-      "Rate confidence before a risky action. Returns confidence level and concerns.",
+      "Rate confidence before a risky action. Returns confidence level and concerns. "
+      "AUTO-INVOKE when: (1) about to edit security-critical code (governor, auth, TLS, permissions); "
+      "(2) about to modify config files; (3) editing a file you haven't read yet; "
+      "(4) user asks you to do something you're uncertain about. MUST call before any security-related edit.",
       {"action": {"type": "string", "description": "The action you're about to take"},
        "have_read_target": {"type": "boolean", "description": "Have you read the file/resource you're modifying?"},
        "similar_failed_before": {"type": "boolean", "description": "Has a similar action failed before?"},
@@ -1284,7 +2062,8 @@ def tool_confidence_check(args):
     score = 0.8  # Base confidence
     concerns = []
 
-    if not args.get("have_read_target", True):
+    # Conservative defaults: assume NOT read and dependencies NOT clear unless stated
+    if not args.get("have_read_target", False):
         score -= 0.3
         concerns.append("Haven't read the target file — read it first")
 
@@ -1292,7 +2071,7 @@ def tool_confidence_check(args):
         score -= 0.25
         concerns.append("Similar action failed before — try different approach")
 
-    if not args.get("dependencies_clear", True):
+    if not args.get("dependencies_clear", False):
         score -= 0.2
         concerns.append("Dependencies unclear — verify prerequisites")
 
@@ -1333,7 +2112,9 @@ def tool_confidence_check(args):
 
 @tool("traverse_knowledge_graph",
       "Traverse the knowledge graph from a memory node, following associative links. "
-      "Returns connected nodes and edges up to a given depth. Use to discover related knowledge.",
+      "AUTO-INVOKE when: (1) user asks 'what's connected/related to X'; "
+      "(2) after recall_memories returns a result and you want deeper context; "
+      "(3) investigating a chain of causes/effects. Returns connected nodes and edges up to depth.",
       {"start_id": {"type": "number", "description": "Starting memory ID"},
        "depth": {"type": "number", "description": "Max traversal depth (default 2)"}},
       ["start_id"])
@@ -1345,9 +2126,154 @@ def tool_traverse_graph(args):
     return {"status": "ok", **result}
 
 
+@tool("run_cognitive_workflow",
+      "Run a predefined multi-step cognitive workflow. "
+      "AUTO-INVOKE when: (1) 'before_edit' — ALWAYS before editing files (prepares context + confidence + antipatterns); "
+      "(2) 'after_edit' — ALWAYS after completing an edit (reflects + saves lesson); "
+      "(3) 'full_task' — for complete task lifecycle; "
+      "(4) 'session_start' — at the beginning of each session (checks messages + prepares context + recalls recent). "
+      "This is the PREFERRED way to use cognitive tools — it chains them automatically.",
+      {"workflow": {"type": "string", "enum": ["before_edit", "after_edit", "full_task", "session_start", "on_error"],
+                    "description": "Which workflow to run"},
+       "task_description": {"type": "string", "description": "What you're doing"},
+       "domain": {"type": "string", "description": "Domain: build, security, ui, debugging"},
+       "have_read_target": {"type": "boolean", "description": "Have you read the file?"},
+       "lines_changed": {"type": "number", "description": "Approx lines being changed"},
+       "goal": {"type": "string", "description": "Original user goal (for after_edit/full_task)"},
+       "current_state": {"type": "string", "description": "Current state (for after_edit)"},
+       "lesson_learned": {"type": "string", "description": "What was learned (for after_edit)"}},
+      ["workflow", "task_description"])
+def tool_run_cognitive_workflow(args):
+    workflow_name = args["workflow"]
+    task = args["task_description"]
+    results = {}
+
+    if workflow_name == "on_error":
+        # On-error workflow: search memories for similar errors, check cross-project
+        results["local_memories"] = tool_recall_memories({
+            "query": task,
+            "memory_type": "episodic",
+            "max_results": 5,
+        })
+
+        results["cross_project"] = tool_cross_project_search({
+            "query": task,
+            "max_results": 5,
+        })
+
+        # Check if this is a retry
+        results["antipatterns"] = tool_check_antipatterns({
+            "proposed_action": f"fix error: {task}",
+            "is_retry": args.get("have_read_target", False),  # reuse field for retry flag
+        })
+
+        # Build advice
+        local_count = results["local_memories"].get("count", 0)
+        cross_count = results["cross_project"].get("count", 0)
+        results["advice"] = (
+            f"Found {local_count} local memories and {cross_count} cross-project matches for this error. "
+            f"Review them before attempting a fix."
+        )
+        return {"status": "ok", "workflow": workflow_name, **results}
+
+    if workflow_name == "session_start":
+        # Session start workflow: check messages, recall recent, prepare context
+        results["magichat"] = tool_check_magichat_messages({})
+
+        # Recall recent episodic memories (what happened last session)
+        results["recent_memories"] = tool_recall_memories({
+            "memory_type": "episodic",
+            "max_results": 5,
+        })
+
+        # Check for active instances
+        results["instances"] = tool_list_instances({})
+
+        # Prepare context if task is given
+        if task and task != "session_start":
+            results["context"] = tool_prepare_context({
+                "task_description": task,
+                "domain": args.get("domain"),
+            })
+
+        # Run memory consolidation (maintenance)
+        try:
+            results["consolidation"] = tool_memory_consolidate({})
+        except Exception:
+            pass
+
+        # Build session summary
+        msg_count = results["magichat"].get("count", 0)
+        inst_count = results["instances"].get("count", 0)
+        mem_count = results["recent_memories"].get("count", 0)
+        results["summary"] = (
+            f"Session started. "
+            f"MagicHat: {msg_count} unread message(s). "
+            f"Active instances: {inst_count}. "
+            f"Recent memories: {mem_count}."
+        )
+        return {"status": "ok", "workflow": workflow_name, **results}
+
+    if workflow_name in ("before_edit", "full_task"):
+        # Step 1: Prepare context
+        results["context"] = tool_prepare_context({
+            "task_description": task,
+            "domain": args.get("domain")
+        })
+
+        # Step 2: Confidence check
+        results["confidence"] = tool_confidence_check({
+            "action": task,
+            "have_read_target": args.get("have_read_target", False),
+            "dependencies_clear": args.get("have_read_target", False),
+        })
+
+        # Step 3: Anti-pattern check
+        results["antipatterns"] = tool_check_antipatterns({
+            "proposed_action": task,
+            "lines_changed": args.get("lines_changed", 0),
+        })
+
+        # Aggregate recommendation
+        conf = results["confidence"]
+        ap = results["antipatterns"]
+        if conf.get("level") == "LOW":
+            results["recommendation"] = "STOP — confidence too low. Address concerns first."
+        elif not ap.get("safe_to_proceed"):
+            results["recommendation"] = "CAUTION — anti-pattern warnings detected. Review before proceeding."
+        else:
+            results["recommendation"] = "PROCEED — context loaded, confidence OK, no anti-patterns."
+
+    if workflow_name in ("after_edit", "full_task"):
+        goal = args.get("goal", task)
+        current = args.get("current_state", "completed")
+
+        # Reflect
+        results["reflection"] = tool_reflect({
+            "goal": goal,
+            "current_state": current,
+            "attempts_on_current_step": 1,
+        })
+
+        # Save lesson if provided
+        lesson = args.get("lesson_learned")
+        if lesson:
+            results["memory"] = tool_save_memory({
+                "memory_type": "episodic",
+                "title": f"Lesson from: {task[:60]}",
+                "content": lesson,
+                "category": args.get("domain", "general"),
+                "keywords": ",".join(task.lower().split()[:5]),
+            })
+
+    return {"status": "ok", "workflow": workflow_name, **results}
+
+
 @tool("cross_project_search",
       "Search memories across ALL projects — both global and project-scoped. "
-      "Use when a problem might have been solved in another project.",
+      "AUTO-INVOKE when: (1) user says 'search all projects', 'which project had X'; "
+      "(2) encountering a problem that might exist in another codebase (DPI, build, security); "
+      "(3) user asks 'have we solved this before'. Searches Serial_to_Google_Doc, OpenClaw, DAB, etc.",
       {"query": {"type": "string", "description": "Search query"},
        "max_results": {"type": "number", "description": "Max results (default 10)"}},
       ["query"])
@@ -1409,13 +2335,47 @@ def handle_tools_call(request_id, params):
         return
 
     try:
-        result = handler(tool_args)
+        # Execute with timeout for non-DAB tools (DAB has its own timeout)
+        tool_timeout = 120  # 2 minutes max for any tool
+        result_box = [None]
+        error_box = [None]
+
+        def _run():
+            try:
+                result_box[0] = handler(tool_args)
+            except Exception as e:
+                error_box[0] = e
+
+        thread = threading.Thread(target=_run, daemon=True)
+        thread.start()
+        thread.join(timeout=tool_timeout)
+
+        if thread.is_alive():
+            _log(f"Tool {tool_name} timed out after {tool_timeout}s")
+            respond(request_id, {
+                "content": [{"type": "text", "text": json.dumps(
+                    {"error": f"Tool '{tool_name}' timed out after {tool_timeout}s"})}],
+                "isError": True
+            })
+            return
+
+        if error_box[0]:
+            raise error_box[0]
+
         respond(request_id, {
-            "content": [{"type": "text", "text": json.dumps(result, default=str)}]
+            "content": [{"type": "text", "text": json.dumps(result_box[0], default=str)}]
         })
     except Exception as e:
+        # Deep error classification (inspired by OpenClaw failover-error.ts)
+        classified = ErrorClassification.classify(e)
+        _log(f"Tool {tool_name} error [{classified['category']}]: {e}")
+        error_response = {
+            "error": classified["message"],
+            "error_category": classified["category"],
+            "retryable": classified["retryable"],
+        }
         respond(request_id, {
-            "content": [{"type": "text", "text": json.dumps({"error": str(e)})}],
+            "content": [{"type": "text", "text": json.dumps(error_response)}],
             "isError": True
         })
 

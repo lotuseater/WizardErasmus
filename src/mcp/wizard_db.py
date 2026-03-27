@@ -40,6 +40,50 @@ CREATE INDEX IF NOT EXISTS idx_memory_type ON structured_memory(memory_type);
 CREATE INDEX IF NOT EXISTS idx_memory_keywords ON structured_memory(keywords);
 CREATE INDEX IF NOT EXISTS idx_memory_project ON structured_memory(project_scope);
 
+-- ── Brain-like graph: proper edges table (replaces related_ids JSON) ──
+CREATE TABLE IF NOT EXISTS memory_edges (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_id INTEGER NOT NULL,
+    target_id INTEGER NOT NULL,
+    relationship TEXT NOT NULL,
+    weight REAL DEFAULT 1.0,
+    created_at INTEGER NOT NULL,
+    last_activated INTEGER,
+    co_activation_count INTEGER DEFAULT 0,
+    FOREIGN KEY (source_id) REFERENCES structured_memory(id) ON DELETE CASCADE,
+    FOREIGN KEY (target_id) REFERENCES structured_memory(id) ON DELETE CASCADE,
+    UNIQUE(source_id, target_id, relationship)
+);
+
+CREATE INDEX IF NOT EXISTS idx_edges_source ON memory_edges(source_id);
+CREATE INDEX IF NOT EXISTS idx_edges_target ON memory_edges(target_id);
+CREATE INDEX IF NOT EXISTS idx_edges_weight ON memory_edges(weight DESC);
+
+-- ── Working memory: session-scoped, ~7 items like human WM ──────────
+CREATE TABLE IF NOT EXISTS working_memory (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    memory_id INTEGER,
+    content TEXT NOT NULL,
+    relevance REAL DEFAULT 1.0,
+    added_at INTEGER NOT NULL,
+    FOREIGN KEY (memory_id) REFERENCES structured_memory(id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_wm_session ON working_memory(session_id);
+
+-- ── Prolog fact store: auto-derived facts from memories ──────────────
+CREATE TABLE IF NOT EXISTS prolog_facts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    memory_id INTEGER,
+    fact TEXT NOT NULL,
+    kb_name TEXT DEFAULT 'auto',
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY (memory_id) REFERENCES structured_memory(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_prolog_kb ON prolog_facts(kb_name);
+
 CREATE TABLE IF NOT EXISTS instances (
     id TEXT PRIMARY KEY,
     project_path TEXT NOT NULL,
@@ -91,10 +135,10 @@ def _resolve_path(db_path: Optional[str]) -> str:
 @contextmanager
 def get_db(db_path: str = None):
     """Context manager for database connections with WAL mode."""
-    conn = sqlite3.connect(_resolve_path(db_path), timeout=10)
+    conn = sqlite3.connect(_resolve_path(db_path), timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA busy_timeout=10000")
     try:
         yield conn
         conn.commit()
@@ -294,10 +338,11 @@ def save_memory(memory_type: str, title: str, content: str,
 def recall_memories(query: str = None, memory_type: str = None,
                     category: str = None, project_scope: str = None,
                     max_results: int = 10, db_path: str = None) -> list[dict]:
-    """Recall memories with keyword search, type filter, and recency weighting."""
+    """Recall memories with keyword search, type filter, relevance scoring, and freshness decay."""
     with get_db(db_path) as conn:
         conditions = []
         params = []
+        query_words = []
 
         if memory_type:
             conditions.append("memory_type = ?")
@@ -309,31 +354,69 @@ def recall_memories(query: str = None, memory_type: str = None,
             conditions.append("(project_scope = ? OR project_scope IS NULL)")
             params.append(project_scope)
         if query:
-            # Split query into words, match ANY word (OR) for broader recall
-            words = query.strip().split()
+            # Split query into words, case-insensitive match ANY word (OR)
+            query_words = [w.lower() for w in query.strip().split() if len(w) >= 2]
             word_conditions = []
-            for word in words:
-                if len(word) < 2:
-                    continue
+            for word in query_words:
                 pattern = f"%{word}%"
                 word_conditions.append(
-                    "(title LIKE ? OR content LIKE ? OR keywords LIKE ?)")
+                    "(LOWER(title) LIKE ? OR LOWER(content) LIKE ? OR LOWER(keywords) LIKE ?)")
                 params.extend([pattern, pattern, pattern])
             if word_conditions:
                 conditions.append("(" + " OR ".join(word_conditions) + ")")
 
         where = " AND ".join(conditions) if conditions else "1=1"
+        # Fetch more than needed for scoring
+        fetch_limit = max_results * 3
         rows = conn.execute(
             f"SELECT * FROM structured_memory WHERE {where} "
             f"ORDER BY last_accessed DESC, confidence DESC "
             f"LIMIT ?",
-            params + [max_results]
+            params + [fetch_limit]
         ).fetchall()
 
+        # Score results by relevance + freshness
+        now = int(time.time() * 1000)
+        day_ms = 86400000
+        scored = []
+        for row in rows:
+            m = dict(row)
+            score = m.get("confidence", 0.5)
+
+            # Relevance: count how many query words match
+            if query_words:
+                searchable = f"{m.get('title', '')} {m.get('content', '')} {m.get('keywords', '')}".lower()
+                matches = sum(1 for w in query_words if w in searchable)
+                relevance = matches / len(query_words) if query_words else 0
+                score += relevance * 0.5  # Up to 0.5 bonus for full match
+
+            # Freshness decay: reduce score for stale memories
+            age_days = (now - (m.get("last_accessed") or m.get("created_at") or now)) / day_ms
+            if age_days <= 7:
+                freshness = 1.0
+            elif age_days <= 30:
+                freshness = 0.8
+            elif age_days <= 90:
+                freshness = 0.5
+            else:
+                freshness = 0.2
+            score *= freshness
+
+            # Boost frequently used memories
+            use_count = m.get("use_count", 0)
+            if use_count > 5:
+                score += 0.1
+
+            m["_score"] = round(score, 3)
+            scored.append(m)
+
+        # Sort by computed score descending, take top N
+        scored.sort(key=lambda m: m["_score"], reverse=True)
+        results = scored[:max_results]
+
         # Update access time and use_count for returned memories
-        ids = [dict(r)["id"] for r in rows]
+        ids = [m["id"] for m in results]
         if ids:
-            now = int(time.time() * 1000)
             placeholders = ",".join("?" for _ in ids)
             conn.execute(
                 f"UPDATE structured_memory SET last_accessed = ?, use_count = use_count + 1 "
@@ -341,7 +424,7 @@ def recall_memories(query: str = None, memory_type: str = None,
                 [now] + ids
             )
 
-        return [dict(r) for r in rows]
+        return results
 
 
 def validate_memory(memory_id: int, db_path: str = None):
@@ -357,6 +440,8 @@ def validate_memory(memory_id: int, db_path: str = None):
 def link_memories(id1: int, id2: int, relationship: str,
                   db_path: str = None):
     """Create an associative link between two memories."""
+    if id1 == id2:
+        return  # Prevent self-links
     with get_db(db_path) as conn:
         # Store links as JSON array in related_ids
         for src, tgt in [(id1, id2), (id2, id1)]:
@@ -455,27 +540,469 @@ def traverse_knowledge_graph(start_id: int, depth: int = 2,
     return result
 
 
+def find_duplicate_memory(title: str, content: str, memory_type: str = None,
+                         db_path: str = None) -> Optional[dict]:
+    """Check if a similar memory already exists. Returns the match or None."""
+    with get_db(db_path) as conn:
+        # Check for exact title match first
+        row = conn.execute(
+            "SELECT * FROM structured_memory WHERE LOWER(title) = LOWER(?)",
+            (title,)
+        ).fetchone()
+        if row:
+            return dict(row)
+        # Check for high content overlap (first 100 chars)
+        snippet = content[:100].lower()
+        if len(snippet) > 20:
+            row = conn.execute(
+                "SELECT * FROM structured_memory WHERE LOWER(SUBSTR(content, 1, 100)) = ?",
+                (snippet,)
+            ).fetchone()
+            if row:
+                return dict(row)
+    return None
+
+
+def decay_memories(max_age_days: int = 180, min_confidence: float = 0.1,
+                   db_path: str = None) -> int:
+    """Apply time-based decay to memory confidence. Returns number of memories decayed."""
+    now = int(time.time() * 1000)
+    day_ms = 86400000
+    with get_db(db_path) as conn:
+        # Decay memories not accessed in 30+ days
+        stale_threshold = now - 30 * day_ms
+        result = conn.execute(
+            "UPDATE structured_memory "
+            "SET confidence = MAX(?, confidence * (1.0 - decay_rate)) "
+            "WHERE last_accessed < ? AND confidence > ?",
+            (min_confidence, stale_threshold, min_confidence)
+        )
+        decayed = result.rowcount
+        # Delete very old memories below minimum confidence
+        expiry = now - max_age_days * day_ms
+        conn.execute(
+            "DELETE FROM structured_memory WHERE last_accessed < ? AND confidence <= ?",
+            (expiry, min_confidence)
+        )
+        return decayed
+
+
 def cross_project_search(query: str, max_results: int = 10,
                          db_path: str = None) -> list[dict]:
-    """Search memories across ALL projects (global + project-scoped)."""
+    """Search memories across ALL projects with case-insensitive matching and relevance scoring."""
     with get_db(db_path) as conn:
-        words = query.strip().split()
+        words = [w.lower() for w in query.strip().split() if len(w) >= 2]
+        if not words:
+            return []
+        # Use OR matching for broader recall
         conditions = []
         params = []
         for word in words:
             pattern = f"%{word}%"
             conditions.append(
-                "(title LIKE ? OR content LIKE ? OR keywords LIKE ?)")
+                "(LOWER(title) LIKE ? OR LOWER(content) LIKE ? OR LOWER(keywords) LIKE ?)")
             params.extend([pattern, pattern, pattern])
-        where = " AND ".join(conditions) if conditions else "1=1"
+        where = " OR ".join(conditions)
         rows = conn.execute(
-            f"SELECT * FROM structured_memory "
-            f"WHERE {where} "
+            f"SELECT * FROM structured_memory WHERE {where} "
             f"ORDER BY confidence DESC, last_accessed DESC "
             f"LIMIT ?",
-            params + [max_results]
+            params + [max_results * 2]
+        ).fetchall()
+        # Score by match quality
+        results = []
+        for row in rows:
+            m = dict(row)
+            searchable = f"{m.get('title', '')} {m.get('content', '')} {m.get('keywords', '')}".lower()
+            m["_score"] = sum(1 for w in words if w in searchable) / len(words)
+            results.append(m)
+        results.sort(key=lambda m: m["_score"], reverse=True)
+        return results[:max_results]
+
+
+# ── Brain-like graph operations (memory_edges table) ─────────────────
+
+def add_edge(source_id: int, target_id: int, relationship: str,
+             weight: float = 1.0, db_path: str = None) -> bool:
+    """Add a directed edge between two memories. Returns True if created, False if exists."""
+    if source_id == target_id:
+        return False
+    now = int(time.time() * 1000)
+    with get_db(db_path) as conn:
+        try:
+            conn.execute(
+                "INSERT INTO memory_edges (source_id, target_id, relationship, weight, created_at, last_activated) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (source_id, target_id, relationship, weight, now, now)
+            )
+            return True
+        except sqlite3.IntegrityError:
+            # Edge already exists — update weight instead
+            conn.execute(
+                "UPDATE memory_edges SET weight = MAX(weight, ?), last_activated = ? "
+                "WHERE source_id = ? AND target_id = ? AND relationship = ?",
+                (weight, now, source_id, target_id, relationship)
+            )
+            return False
+
+
+def add_bidirectional_edge(id1: int, id2: int, relationship: str,
+                           weight: float = 1.0, db_path: str = None):
+    """Add edges in both directions (symmetric relationship)."""
+    add_edge(id1, id2, relationship, weight, db_path)
+    add_edge(id2, id1, relationship, weight, db_path)
+
+
+def get_neighbors(memory_id: int, direction: str = "both",
+                  min_weight: float = 0.0, db_path: str = None) -> list[dict]:
+    """Get connected memories. direction: 'outgoing', 'incoming', or 'both'."""
+    with get_db(db_path) as conn:
+        results = []
+        if direction in ("outgoing", "both"):
+            rows = conn.execute(
+                "SELECT e.*, m.title, m.memory_type, m.category, m.confidence "
+                "FROM memory_edges e JOIN structured_memory m ON e.target_id = m.id "
+                "WHERE e.source_id = ? AND e.weight >= ? ORDER BY e.weight DESC",
+                (memory_id, min_weight)
+            ).fetchall()
+            results.extend([{**dict(r), "direction": "outgoing"} for r in rows])
+        if direction in ("incoming", "both"):
+            rows = conn.execute(
+                "SELECT e.*, m.title, m.memory_type, m.category, m.confidence "
+                "FROM memory_edges e JOIN structured_memory m ON e.source_id = m.id "
+                "WHERE e.target_id = ? AND e.weight >= ? ORDER BY e.weight DESC",
+                (memory_id, min_weight)
+            ).fetchall()
+            results.extend([{**dict(r), "direction": "incoming"} for r in rows])
+        return results
+
+
+def spreading_activation(start_ids: list[int], initial_activation: float = 1.0,
+                         decay_factor: float = 0.7, min_activation: float = 0.05,
+                         max_nodes: int = 20, db_path: str = None) -> list[dict]:
+    """Spreading activation through the memory graph.
+    Like neural priming: activating memory A spreads energy to connected memories,
+    which then spread weaker energy to their neighbors, and so on.
+    Returns memories sorted by activation strength."""
+    activations = {}  # memory_id -> activation level
+    to_process = []
+
+    # Seed initial nodes
+    for mid in start_ids:
+        activations[mid] = initial_activation
+        to_process.append((mid, initial_activation))
+
+    # Spread activation (BFS with decay)
+    visited_edges = set()
+    while to_process and len(activations) < max_nodes:
+        current_id, current_activation = to_process.pop(0)
+        if current_activation < min_activation:
+            continue
+        neighbors = get_neighbors(current_id, db_path=db_path)
+        for n in neighbors:
+            target = n["target_id"] if n["direction"] == "outgoing" else n["source_id"]
+            edge_key = (current_id, target)
+            if edge_key in visited_edges:
+                continue
+            visited_edges.add(edge_key)
+            # Activation spreads with decay * edge weight
+            spread = current_activation * decay_factor * n.get("weight", 1.0)
+            if spread < min_activation:
+                continue
+            if target in activations:
+                activations[target] = max(activations[target], spread)  # Max, not sum
+            else:
+                activations[target] = spread
+                to_process.append((target, spread))
+
+    # Fetch full memory data for activated nodes
+    if not activations:
+        return []
+    with get_db(db_path) as conn:
+        placeholders = ",".join("?" for _ in activations)
+        rows = conn.execute(
+            f"SELECT * FROM structured_memory WHERE id IN ({placeholders})",
+            list(activations.keys())
+        ).fetchall()
+        results = []
+        for row in rows:
+            m = dict(row)
+            m["_activation"] = round(activations[m["id"]], 4)
+            results.append(m)
+        results.sort(key=lambda m: m["_activation"], reverse=True)
+        return results
+
+
+def hebbian_strengthen(memory_ids: list[int], session_id: str = None,
+                       strengthen_amount: float = 0.1, db_path: str = None) -> int:
+    """Hebbian learning: strengthen edges between co-activated memories.
+    'Neurons that fire together wire together.'
+    When multiple memories are recalled in the same context, strengthen their connections."""
+    if len(memory_ids) < 2:
+        return 0
+    now = int(time.time() * 1000)
+    strengthened = 0
+    with get_db(db_path) as conn:
+        for i in range(len(memory_ids)):
+            for j in range(i + 1, len(memory_ids)):
+                id1, id2 = memory_ids[i], memory_ids[j]
+                # Try to update existing edge
+                result = conn.execute(
+                    "UPDATE memory_edges SET weight = MIN(weight + ?, 5.0), "
+                    "co_activation_count = co_activation_count + 1, last_activated = ? "
+                    "WHERE (source_id = ? AND target_id = ?) OR (source_id = ? AND target_id = ?)",
+                    (strengthen_amount, now, id1, id2, id2, id1)
+                )
+                if result.rowcount > 0:
+                    strengthened += result.rowcount
+                else:
+                    # Create new edge from co-activation
+                    add_bidirectional_edge(id1, id2, "co_activated",
+                                          weight=strengthen_amount, db_path=db_path)
+                    strengthened += 2
+    return strengthened
+
+
+def memory_centrality(top_n: int = 10, db_path: str = None) -> list[dict]:
+    """Find the most connected memories (highest degree centrality).
+    These are the 'hub' memories that connect many concepts."""
+    with get_db(db_path) as conn:
+        rows = conn.execute(
+            "SELECT m.id, m.title, m.memory_type, m.category, m.confidence, "
+            "COUNT(DISTINCT e1.id) + COUNT(DISTINCT e2.id) as degree, "
+            "COALESCE(SUM(e1.weight), 0) + COALESCE(SUM(e2.weight), 0) as total_weight "
+            "FROM structured_memory m "
+            "LEFT JOIN memory_edges e1 ON m.id = e1.source_id "
+            "LEFT JOIN memory_edges e2 ON m.id = e2.target_id "
+            "GROUP BY m.id "
+            "HAVING degree > 0 "
+            "ORDER BY total_weight DESC "
+            "LIMIT ?",
+            (top_n,)
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+def consolidate_memories(db_path: str = None) -> dict:
+    """Memory consolidation (like sleep).
+    1. Strengthen frequently co-activated edges
+    2. Promote high-use episodic → semantic
+    3. Prune orphan low-confidence nodes
+    4. Decay weak edges"""
+    stats = {"promoted": 0, "pruned_orphans": 0, "decayed_edges": 0, "merged": 0}
+    now = int(time.time() * 1000)
+    day_ms = 86400000
+
+    with get_db(db_path) as conn:
+        # 1. Promote frequently-accessed episodic memories to semantic
+        # (Facts extracted from repeated experiences)
+        rows = conn.execute(
+            "SELECT id, title, content, keywords, category FROM structured_memory "
+            "WHERE memory_type = 'episodic' AND use_count >= 5 AND confidence >= 0.7"
+        ).fetchall()
+        for row in rows:
+            m = dict(row)
+            conn.execute(
+                "UPDATE structured_memory SET memory_type = 'semantic', "
+                "source = 'consolidated' WHERE id = ?",
+                (m["id"],)
+            )
+            stats["promoted"] += 1
+
+        # 2. Prune orphan low-confidence memories (no edges, low confidence, old)
+        stale_threshold = now - 60 * day_ms
+        conn.execute(
+            "DELETE FROM structured_memory WHERE confidence < 0.2 "
+            "AND last_accessed < ? "
+            "AND id NOT IN (SELECT DISTINCT source_id FROM memory_edges) "
+            "AND id NOT IN (SELECT DISTINCT target_id FROM memory_edges)",
+            (stale_threshold,)
+        )
+        stats["pruned_orphans"] = conn.execute(
+            "SELECT changes()").fetchone()[0]
+
+        # 3. Decay weak edges not activated recently
+        edge_stale = now - 30 * day_ms
+        conn.execute(
+            "UPDATE memory_edges SET weight = weight * 0.9 "
+            "WHERE last_activated < ? AND weight > 0.1",
+            (edge_stale,)
+        )
+        stats["decayed_edges"] = conn.execute(
+            "SELECT changes()").fetchone()[0]
+
+        # 4. Delete very weak edges
+        conn.execute("DELETE FROM memory_edges WHERE weight < 0.05")
+
+    return stats
+
+
+# ── Working memory operations ────────────────────────────────────────
+
+def wm_load(session_id: str, memory_id: int = None, content: str = None,
+            relevance: float = 1.0, db_path: str = None) -> int:
+    """Load an item into working memory. Enforces ~7 item limit."""
+    now = int(time.time() * 1000)
+    if not content and memory_id:
+        with get_db(db_path) as conn:
+            row = conn.execute(
+                "SELECT title, content FROM structured_memory WHERE id = ?",
+                (memory_id,)
+            ).fetchone()
+            if row:
+                content = f"{row['title']}: {row['content'][:300]}"
+    if not content:
+        return -1
+
+    with get_db(db_path) as conn:
+        cursor = conn.execute(
+            "INSERT INTO working_memory (session_id, memory_id, content, relevance, added_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (session_id, memory_id, content, relevance, now)
+        )
+        wm_id = cursor.lastrowid
+        # Enforce ~7 item limit (evict least relevant)
+        conn.execute(
+            "DELETE FROM working_memory WHERE session_id = ? AND id NOT IN "
+            "(SELECT id FROM working_memory WHERE session_id = ? "
+            "ORDER BY relevance DESC, added_at DESC LIMIT 7)",
+            (session_id, session_id)
+        )
+        return wm_id
+
+
+def wm_get(session_id: str, db_path: str = None) -> list[dict]:
+    """Get current working memory contents for a session."""
+    with get_db(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM working_memory WHERE session_id = ? "
+            "ORDER BY relevance DESC, added_at DESC",
+            (session_id,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def wm_clear(session_id: str, db_path: str = None):
+    """Clear working memory for a session."""
+    with get_db(db_path) as conn:
+        conn.execute("DELETE FROM working_memory WHERE session_id = ?",
+                     (session_id,))
+
+
+def wm_update_relevance(wm_id: int, relevance: float, db_path: str = None):
+    """Update relevance of a working memory item."""
+    with get_db(db_path) as conn:
+        conn.execute("UPDATE working_memory SET relevance = ? WHERE id = ?",
+                     (relevance, wm_id))
+
+
+# ── Prolog fact store operations ────────────────────────────────────
+
+def store_prolog_fact(fact: str, kb_name: str = "auto",
+                      memory_id: int = None, db_path: str = None) -> int:
+    """Store an auto-derived Prolog fact linked to a memory."""
+    now = int(time.time() * 1000)
+    with get_db(db_path) as conn:
+        # Check for duplicate fact
+        existing = conn.execute(
+            "SELECT id FROM prolog_facts WHERE fact = ? AND kb_name = ?",
+            (fact, kb_name)
+        ).fetchone()
+        if existing:
+            return existing["id"]
+        cursor = conn.execute(
+            "INSERT INTO prolog_facts (memory_id, fact, kb_name, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (memory_id, fact, kb_name, now)
+        )
+        return cursor.lastrowid
+
+
+def get_prolog_facts(kb_name: str = "auto", db_path: str = None) -> list[dict]:
+    """Get all Prolog facts for a knowledge base."""
+    with get_db(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM prolog_facts WHERE kb_name = ? ORDER BY created_at",
+            (kb_name,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_all_prolog_facts(db_path: str = None) -> list[str]:
+    """Get all Prolog facts as a flat list of strings."""
+    with get_db(db_path) as conn:
+        rows = conn.execute(
+            "SELECT DISTINCT fact FROM prolog_facts ORDER BY kb_name, created_at"
+        ).fetchall()
+        return [r["fact"] for r in rows]
+
+
+# ── Graph-based recall (uses memory_edges instead of related_ids) ────
+
+def traverse_graph(start_id: int, depth: int = 2,
+                   min_weight: float = 0.0, db_path: str = None) -> dict:
+    """Traverse the memory graph using the edges table.
+    More efficient and feature-rich than the old related_ids JSON traversal."""
+    visited = set()
+    result = {"nodes": [], "edges": []}
+
+    def _traverse(mem_id: int, current_depth: int):
+        if mem_id in visited or current_depth > depth:
+            return
+        visited.add(mem_id)
+
+        with get_db(db_path) as conn:
+            row = conn.execute(
+                "SELECT * FROM structured_memory WHERE id = ?", (mem_id,)
+            ).fetchone()
+            if not row:
+                return
+            mem = dict(row)
+            result["nodes"].append({
+                "id": mem["id"], "title": mem["title"],
+                "type": mem["memory_type"], "category": mem["category"],
+                "confidence": mem["confidence"], "project": mem["project_scope"]
+            })
+            # Follow edges (both directions)
+            edges = conn.execute(
+                "SELECT * FROM memory_edges WHERE source_id = ? AND weight >= ?",
+                (mem_id, min_weight)
+            ).fetchall()
+            for e in edges:
+                result["edges"].append({
+                    "from": e["source_id"], "to": e["target_id"],
+                    "relationship": e["relationship"],
+                    "weight": e["weight"]
+                })
+                _traverse(e["target_id"], current_depth + 1)
+
+    _traverse(start_id, 0)
+    return result
+
+
+# ── Enhanced memory stats with graph metrics ─────────────────────────
+
+def enhanced_stats(db_path: str = None) -> dict:
+    """Memory stats including graph metrics."""
+    base = memory_stats(db_path)
+    with get_db(db_path) as conn:
+        edge_count = conn.execute("SELECT COUNT(*) as c FROM memory_edges").fetchone()["c"]
+        avg_weight = conn.execute(
+            "SELECT AVG(weight) as w FROM memory_edges"
+        ).fetchone()["w"]
+        wm_count = conn.execute("SELECT COUNT(*) as c FROM working_memory").fetchone()["c"]
+        fact_count = conn.execute("SELECT COUNT(*) as c FROM prolog_facts").fetchone()["c"]
+        hub_nodes = memory_centrality(top_n=5, db_path=db_path)
+
+    base["graph"] = {
+        "total_edges": edge_count,
+        "avg_edge_weight": round(avg_weight or 0, 3),
+        "working_memory_items": wm_count,
+        "prolog_facts": fact_count,
+        "hub_memories": [{"id": h["id"], "title": h["title"],
+                          "degree": h["degree"]} for h in hub_nodes]
+    }
+    return base
 
 
 # Initialize on import
