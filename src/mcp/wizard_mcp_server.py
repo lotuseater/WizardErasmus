@@ -5036,6 +5036,168 @@ def tool_analogical_transfer(args):
 
 
 # ═══════════════════════════════════════════════════════════════════════
+#  DAB: VISUAL PREPROCESSOR (structured scene analysis + diff)
+# ═══════════════════════════════════════════════════════════════════════
+
+# Cache for previous scan results (per hwnd)
+_visual_scan_cache = {}
+
+def _build_scene_graph(ocr_result: dict, window_size: tuple = None) -> dict:
+    """Build a structured scene graph from OCR results.
+    Groups text elements into UI regions (top/middle/bottom thirds),
+    extracts key UI patterns (buttons, labels, prompts, status bars)."""
+    lines = ocr_result.get("lines", [])
+    full_text = ocr_result.get("text", "")
+    h = (window_size[1] if window_size else
+         max((w["rect"]["bottom"] for l in lines for w in l.get("words", [])
+              if w.get("rect")), default=1000))
+
+    # Divide into vertical zones
+    zones = {"top": [], "middle": [], "bottom": []}
+    for line in lines:
+        words = line.get("words", [])
+        if not words:
+            continue
+        avg_y = sum(w["rect"]["top"] for w in words) / len(words)
+        text = line.get("text", "")
+        entry = {"text": text, "y": int(avg_y),
+                 "x": words[0]["rect"]["left"] if words else 0,
+                 "width": (words[-1]["rect"]["right"] - words[0]["rect"]["left"]) if len(words) > 1 else 0}
+        if avg_y < h * 0.25:
+            zones["top"].append(entry)
+        elif avg_y < h * 0.7:
+            zones["middle"].append(entry)
+        else:
+            zones["bottom"].append(entry)
+
+    # Detect UI patterns
+    patterns = {
+        "has_terminal": any("terminal" in l["text"].lower() for z in zones.values() for l in z),
+        "has_claude": any("claude" in l["text"].lower() for z in zones.values() for l in z),
+        "has_prompt": any(l["text"].strip().startswith(">") or "PS " in l["text"] for z in zones.values() for l in z),
+        "has_error": any(kw in full_text.lower() for kw in ["error", "failed", "exception", "traceback"]),
+        "has_tasks": any(kw in full_text.lower() for kw in ["pending", "in_progress", "completed", "✓", "□"]),
+        "has_bypass": "bypass" in full_text.lower(),
+    }
+
+    # Extract key text snippets
+    key_texts = []
+    for line in lines:
+        text = line.get("text", "").strip()
+        if len(text) > 5 and not text.startswith("//"):
+            key_texts.append(text)
+
+    return {
+        "zones": {k: [l["text"] for l in v] for k, v in zones.items()},
+        "zone_counts": {k: len(v) for k, v in zones.items()},
+        "patterns": patterns,
+        "line_count": len(lines),
+        "key_texts": key_texts[-15:],  # Last 15 meaningful lines
+        "full_text_length": len(full_text),
+    }
+
+
+def _diff_scenes(prev: dict, curr: dict) -> dict:
+    """Compare two scene graphs and report changes."""
+    if not prev:
+        return {"is_first_scan": True, "changes": ["Initial scan — no previous state to compare"]}
+
+    changes = []
+
+    # Pattern changes
+    for pattern, value in curr.get("patterns", {}).items():
+        prev_value = prev.get("patterns", {}).get(pattern, False)
+        if value != prev_value:
+            label = pattern.replace("has_", "").replace("_", " ")
+            changes.append(f"{label}: {'appeared' if value else 'disappeared'}")
+
+    # New text lines
+    prev_texts = set(prev.get("key_texts", []))
+    curr_texts = set(curr.get("key_texts", []))
+    new_texts = curr_texts - prev_texts
+    gone_texts = prev_texts - curr_texts
+
+    if new_texts:
+        changes.append(f"New text ({len(new_texts)} lines): " +
+                       "; ".join(list(new_texts)[:5]))
+    if gone_texts:
+        changes.append(f"Removed text ({len(gone_texts)} lines)")
+
+    # Zone size changes
+    for zone in ["top", "middle", "bottom"]:
+        prev_count = prev.get("zone_counts", {}).get(zone, 0)
+        curr_count = curr.get("zone_counts", {}).get(zone, 0)
+        if abs(curr_count - prev_count) > 2:
+            changes.append(f"{zone} zone: {prev_count} → {curr_count} lines")
+
+    return {
+        "is_first_scan": False,
+        "has_changes": len(changes) > 0,
+        "changes": changes if changes else ["No significant changes detected"],
+        "new_line_count": len(new_texts),
+        "removed_line_count": len(gone_texts),
+    }
+
+
+@tool("dab_visual_scan",
+      "Structured visual analysis of a window: OCR + element grouping + diff with previous scan. "
+      "Returns a scene graph with UI zones (top/middle/bottom), detected patterns (terminal, "
+      "Claude, prompts, errors, tasks), key text lines, and changes since last scan. "
+      "Much faster than screenshot+read+analyze cycle. "
+      "AUTO-INVOKE when: monitoring an instance; checking if Claude responded; "
+      "verifying UI state; tracking progress of another window.",
+      {"hwnd": {"type": "number", "description": "Window handle"},
+       "region": {"type": "object", "description": "Optional region {x, y, w, h} to scan",
+                  "properties": {"x": {"type": "number"}, "y": {"type": "number"},
+                                 "w": {"type": "number"}, "h": {"type": "number"}}}},
+      ["hwnd"])
+def tool_dab_visual_scan(args):
+    hwnd = args["hwnd"]
+    region = args.get("region")
+
+    # Run OCR
+    ocr_cmd = ["ocr", str(hwnd)]
+    if region and all(k in region for k in ("x", "y", "w", "h")):
+        ocr_cmd.extend([str(region["x"]), str(region["y"]),
+                        str(region["w"]), str(region["h"])])
+    ocr_result = run_dab(*ocr_cmd, timeout=60)
+
+    if isinstance(ocr_result, dict) and ocr_result.get("status") == "error":
+        return ocr_result
+
+    # Get window size for zone calculation
+    size = ocr_result.get("size", [1920, 1080])
+
+    # Build scene graph
+    scene = _build_scene_graph(ocr_result, tuple(size) if size else None)
+
+    # Diff with previous scan
+    prev_scene = _visual_scan_cache.get(hwnd)
+    diff = _diff_scenes(prev_scene, scene)
+
+    # Cache current scene
+    _visual_scan_cache[hwnd] = scene
+
+    # Build compact summary
+    active_patterns = [k.replace("has_", "") for k, v in scene["patterns"].items() if v]
+    summary_parts = []
+    if active_patterns:
+        summary_parts.append(f"Detected: {', '.join(active_patterns)}")
+    summary_parts.append(f"{scene['line_count']} text lines across {sum(scene['zone_counts'].values())} elements")
+    if diff.get("has_changes"):
+        summary_parts.append(f"{len(diff['changes'])} changes since last scan")
+    elif diff.get("is_first_scan"):
+        summary_parts.append("First scan")
+
+    return {
+        "status": "ok",
+        "scene": scene,
+        "diff": diff,
+        "summary": ". ".join(summary_parts),
+    }
+
+
+# ═══════════════════════════════════════════════════════════════════════
 #  DAB: QUICK CLAUDE INSTANCE TESTING
 # ═══════════════════════════════════════════════════════════════════════
 
