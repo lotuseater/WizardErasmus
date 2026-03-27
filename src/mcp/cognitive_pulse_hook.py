@@ -40,7 +40,8 @@ def run_pulse(user_input: str, cwd: str = "") -> dict:
             action = "test"
         elif any(w in input_lower for w in ["commit", "push", "merge"]):
             action = "commit"
-        elif any(w in input_lower for w in ["debug", "fix", "error", "bug", "fail"]):
+        elif any(w in input_lower for w in ["debug", "fix", "error", "bug", "fail", "crash", "segfault",
+                                             "traceback", "exception", "delete", "broken"]):
             action = "debug"
         elif any(w in input_lower for w in ["edit", "change", "update", "add", "remove", "port", "convert"]):
             action = "edit"
