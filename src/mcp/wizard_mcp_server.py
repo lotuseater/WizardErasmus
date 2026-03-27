@@ -5045,7 +5045,7 @@ _visual_scan_cache = {}
 def _build_scene_graph(ocr_result: dict, window_size: tuple = None) -> dict:
     """Build a structured scene graph from OCR results.
     Groups text elements into UI regions (top/middle/bottom thirds),
-    extracts key UI patterns (buttons, labels, prompts, status bars)."""
+    extracts key UI patterns, and builds a clickable element map."""
     lines = ocr_result.get("lines", [])
     full_text = ocr_result.get("text", "")
     h = (window_size[1] if window_size else
@@ -5080,6 +5080,36 @@ def _build_scene_graph(ocr_result: dict, window_size: tuple = None) -> dict:
         "has_bypass": "bypass" in full_text.lower(),
     }
 
+    # Build clickable element map — every word with its click coordinates
+    element_map = []
+    for line in lines:
+        for word in line.get("words", []):
+            rect = word.get("rect", {})
+            if not rect or not word.get("text", "").strip():
+                continue
+            cx = (rect["left"] + rect["right"]) // 2
+            cy = (rect["top"] + rect["bottom"]) // 2
+            element_map.append({
+                "text": word["text"],
+                "click": [cx, cy],
+                "rect": [rect["left"], rect["top"], rect["right"], rect["bottom"]],
+            })
+
+    # Identify interactive UI elements (buttons, tabs, links)
+    ui_elements = []
+    ui_keywords = {"file", "edit", "view", "selection", "go", "terminal", "help",
+                   "problems", "output", "debug", "console", "ports", "gitlens",
+                   "commit", "push", "pull", "close", "save", "run", "build",
+                   "ok", "cancel", "yes", "no", "apply", "browse", "search",
+                   "explorer", "extensions", "source"}
+    for elem in element_map:
+        if elem["text"].lower().strip(".:()") in ui_keywords:
+            elem["type"] = "ui_control"
+            ui_elements.append(elem)
+        elif elem["text"].startswith(">") or elem["text"] in ("▶", "■", "●", "○"):
+            elem["type"] = "interactive"
+            ui_elements.append(elem)
+
     # Extract key text snippets
     key_texts = []
     for line in lines:
@@ -5091,8 +5121,10 @@ def _build_scene_graph(ocr_result: dict, window_size: tuple = None) -> dict:
         "zones": {k: [l["text"] for l in v] for k, v in zones.items()},
         "zone_counts": {k: len(v) for k, v in zones.items()},
         "patterns": patterns,
+        "element_map": element_map,
+        "ui_elements": ui_elements,
         "line_count": len(lines),
-        "key_texts": key_texts[-15:],  # Last 15 meaningful lines
+        "key_texts": key_texts[-15:],
         "full_text_length": len(full_text),
     }
 
@@ -5194,6 +5226,222 @@ def tool_dab_visual_scan(args):
         "scene": scene,
         "diff": diff,
         "summary": ". ".join(summary_parts),
+    }
+
+
+@tool("dab_smart_click",
+      "Click on a UI element by its text label. Uses the visual element map from OCR — "
+      "no need to guess coordinates. First scans the window, finds the text, clicks its center. "
+      "Much more reliable than dab_click with manual coordinates or dab_ocr_click. "
+      "Falls back to fuzzy matching if exact text not found. "
+      "AUTO-INVOKE when: need to click a button, tab, menu item, or any labeled UI element.",
+      {"hwnd": {"type": "number", "description": "Window handle"},
+       "text": {"type": "string", "description": "Text to find and click (case-insensitive, fuzzy)"},
+       "occurrence": {"type": "integer",
+                      "description": "Which occurrence to click if multiple matches (default 1, first)"}},
+      ["hwnd", "text"])
+def tool_dab_smart_click(args):
+    hwnd = args["hwnd"]
+    target = args["text"].lower().strip()
+    occurrence = args.get("occurrence", 1)
+
+    # Scan the window to get element map
+    ocr_result = run_dab("ocr", str(hwnd))
+    if isinstance(ocr_result, dict) and ocr_result.get("status") == "error":
+        return ocr_result
+
+    size = ocr_result.get("size", [1920, 1080])
+    scene = _build_scene_graph(ocr_result, tuple(size) if size else None)
+    elements = scene.get("element_map", [])
+
+    if not elements:
+        return {"status": "error", "msg": "No elements found in window"}
+
+    # Find matching elements — exact first, then fuzzy
+    matches = []
+
+    # Pass 1: exact match
+    for elem in elements:
+        if elem["text"].lower().strip() == target:
+            matches.append(elem)
+
+    # Pass 2: contains match
+    if not matches:
+        for elem in elements:
+            if target in elem["text"].lower():
+                matches.append(elem)
+
+    # Pass 3: fuzzy — any word in target matches
+    if not matches:
+        target_words = target.split()
+        for elem in elements:
+            if any(tw in elem["text"].lower() for tw in target_words if len(tw) >= 3):
+                matches.append(elem)
+
+    if not matches:
+        # Return the available elements so user can pick
+        available = [{"text": e["text"], "click": e["click"]}
+                     for e in scene.get("ui_elements", elements[:30])]
+        return {"status": "not_found",
+                "msg": f"Text '{args['text']}' not found. Available elements:",
+                "available_elements": available[:20]}
+
+    # Pick the right occurrence
+    idx = min(occurrence - 1, len(matches) - 1)
+    target_elem = matches[idx]
+    cx, cy = target_elem["click"]
+
+    # Click it
+    click_result = run_dab("click", str(hwnd), str(cx), str(cy))
+
+    return {
+        "status": "ok",
+        "clicked": target_elem["text"],
+        "coordinates": [cx, cy],
+        "rect": target_elem.get("rect"),
+        "total_matches": len(matches),
+        "click_result": click_result,
+    }
+
+
+@tool("dab_element_map",
+      "Get a structured map of all visible UI elements with click coordinates. "
+      "Returns categorized elements: ui_controls (menus, buttons, tabs), "
+      "interactive (prompts, checkboxes), and all text with coordinates. "
+      "Use this to plan multi-step UI interactions without guessing coordinates. "
+      "AUTO-INVOKE when: planning a sequence of clicks; need to find a specific element; "
+      "building a UI automation workflow.",
+      {"hwnd": {"type": "number", "description": "Window handle"},
+       "filter": {"type": "string",
+                  "description": "Optional filter text — only return elements matching this (case-insensitive)"},
+       "category": {"type": "string", "enum": ["all", "ui_controls", "interactive"],
+                    "description": "Filter by element category (default: all)"}},
+      ["hwnd"])
+def tool_dab_element_map(args):
+    hwnd = args["hwnd"]
+    filter_text = args.get("filter", "").lower()
+    category = args.get("category", "all")
+
+    # Scan window
+    ocr_result = run_dab("ocr", str(hwnd))
+    if isinstance(ocr_result, dict) and ocr_result.get("status") == "error":
+        return ocr_result
+
+    size = ocr_result.get("size", [1920, 1080])
+    scene = _build_scene_graph(ocr_result, tuple(size) if size else None)
+
+    if category == "ui_controls":
+        elements = scene.get("ui_elements", [])
+    elif category == "interactive":
+        elements = [e for e in scene.get("ui_elements", []) if e.get("type") == "interactive"]
+    else:
+        elements = scene.get("element_map", [])
+
+    # Apply text filter
+    if filter_text:
+        elements = [e for e in elements if filter_text in e["text"].lower()]
+
+    # Group by vertical position for readability
+    rows = {}
+    for elem in elements:
+        row_y = elem["click"][1] // 30 * 30  # Group into 30px rows
+        if row_y not in rows:
+            rows[row_y] = []
+        rows[row_y].append({"text": elem["text"], "x": elem["click"][0], "y": elem["click"][1]})
+
+    # Compact format: "y=120: File(101) Edit(165) View(230)"
+    compact = []
+    for y in sorted(rows.keys()):
+        items = sorted(rows[y], key=lambda e: e["x"])
+        line = f"y≈{y}: " + "  ".join(f"{e['text']}({e['x']},{e['y']})" for e in items)
+        compact.append(line)
+
+    return {
+        "status": "ok",
+        "total_elements": len(elements),
+        "ui_controls": len(scene.get("ui_elements", [])),
+        "compact_map": compact,
+        "elements": elements[:50],  # Cap at 50 for context size
+        "patterns": scene.get("patterns", {}),
+        "tip": "Use dab_smart_click(hwnd, 'text') to click any element by name. "
+               "Or dab_click(hwnd, x, y) with coordinates from this map.",
+    }
+
+
+@tool("dab_navigate",
+      "Navigate to a UI element using keyboard shortcuts. Faster than mouse for "
+      "known VS Code / Windows UI patterns. Supports: Tab cycling, Ctrl+shortcuts, "
+      "menu navigation (Alt+key), and focus management. "
+      "AUTO-INVOKE when: need to reach a specific panel, tab, or input field quickly.",
+      {"hwnd": {"type": "number", "description": "Window handle"},
+       "target": {"type": "string",
+                  "description": "Where to navigate: 'terminal', 'editor', 'sidebar', 'problems', "
+                                 "'output', 'explorer', 'search', 'git', 'extensions', "
+                                 "'command_palette', 'quick_open', 'next_tab', 'prev_tab', "
+                                 "'split', 'close_tab', 'new_terminal', 'save', 'save_all'"},
+       "then_type": {"type": "string",
+                     "description": "Optional text to type after navigating (e.g., a command for palette)"}},
+      ["hwnd", "target"])
+def tool_dab_navigate(args):
+    hwnd = args["hwnd"]
+    target = args["target"].lower().strip()
+    then_type = args.get("then_type", "")
+
+    # VS Code keyboard shortcuts map
+    nav_keys = {
+        "terminal": "^`",             # Ctrl+`
+        "editor": "^1",               # Ctrl+1 (first editor group)
+        "sidebar": "^b",              # Ctrl+B toggle
+        "problems": "^+m",            # Ctrl+Shift+M
+        "output": "^+u",              # Ctrl+Shift+U
+        "explorer": "^+e",            # Ctrl+Shift+E
+        "search": "^+f",              # Ctrl+Shift+F
+        "git": "^+g",                 # Ctrl+Shift+G
+        "extensions": "^+x",          # Ctrl+Shift+X
+        "command_palette": "^+p",     # Ctrl+Shift+P
+        "quick_open": "^p",           # Ctrl+P
+        "next_tab": "^{TAB}",         # Ctrl+Tab
+        "prev_tab": "^+{TAB}",        # Ctrl+Shift+Tab
+        "split": "^\\",               # Ctrl+\
+        "close_tab": "^w",            # Ctrl+W
+        "new_terminal": "^+`",        # Ctrl+Shift+`
+        "save": "^s",                 # Ctrl+S
+        "save_all": "^k ^s",          # Ctrl+K Ctrl+S (two-step)
+        "goto_line": "^g",            # Ctrl+G
+        "find": "^f",                 # Ctrl+F
+        "replace": "^h",              # Ctrl+H
+    }
+
+    keys = nav_keys.get(target)
+    if not keys:
+        return {"status": "error",
+                "msg": f"Unknown target '{target}'. Available: {', '.join(sorted(nav_keys.keys()))}"}
+
+    # Focus window first
+    run_dab("focus", str(hwnd))
+    time.sleep(0.3)
+
+    # Send navigation keys
+    if " " in keys:
+        # Multi-step shortcut (e.g., Ctrl+K Ctrl+S)
+        for part in keys.split(" "):
+            run_dab("send_keys", str(hwnd), part)
+            time.sleep(0.2)
+    else:
+        run_dab("send_keys", str(hwnd), keys)
+
+    time.sleep(0.5)
+
+    # Optionally type text after navigating (e.g., command palette search)
+    if then_type:
+        time.sleep(0.3)
+        run_dab("type_text", str(hwnd), then_type)
+
+    return {
+        "status": "ok",
+        "navigated_to": target,
+        "keys_sent": keys,
+        "typed": then_type if then_type else None,
     }
 
 
