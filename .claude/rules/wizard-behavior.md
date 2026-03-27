@@ -26,6 +26,18 @@ paths: ["**/*"]
 - Use `dab_send_keys` for keyboard shortcuts, `dab_type_text` for literal text
 - For long text input, use clipboard: `dab_clipboard_set` then `dab_send_keys ^v`
 
+## Coding Workflow Automation
+- After editing .cpp/.h/.rs files → call `smart_build` to verify compilation
+- After editing .py test files → call `smart_test` to verify tests pass
+- After fixing any bug → call `smart_test` to confirm the fix
+- When any build/test fails → call `error_diagnosis` with the error text
+- Before committing → call `analyze_git_diff` to check for security/quality issues
+- When starting work on an unfamiliar project → call `project_detect` first
+- After successful multi-step fix → call `record_procedure` to save the pattern
+- When build errors repeat → call `recall_procedure` to check for known fixes
+- After completing a coding task → call `generate_commit_msg` for commit message suggestion
+- On error, ALWAYS search past memories first (`error_diagnosis` does this automatically)
+
 ## Safety
 - Never send keys to your own VS Code window (self-targeting causes issues)
 - Verify window handles are valid before interacting

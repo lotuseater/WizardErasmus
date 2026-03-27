@@ -3576,6 +3576,618 @@ def tool_belief_revision_history(args):
 
 
 # ═══════════════════════════════════════════════════════════════════════
+#  CODING WORKFLOW AUTOMATION
+# ═══════════════════════════════════════════════════════════════════════
+
+def _detect_project_type(project_path: str) -> dict:
+    """Detect project type, build system, and test framework from directory contents."""
+    info = {"path": project_path, "types": [], "build_cmd": None, "test_cmd": None}
+    if not os.path.isdir(project_path):
+        return info
+
+    files = set()
+    try:
+        files = set(os.listdir(project_path))
+    except OSError:
+        return info
+
+    # C++ / CMake
+    if "CMakeLists.txt" in files:
+        info["types"].append("cmake")
+        build_dir = "build"
+        for d in ["build", "out", "_build"]:
+            if os.path.isdir(os.path.join(project_path, d)):
+                build_dir = d
+                break
+        info["build_cmd"] = f"cmake --build {build_dir}"
+        info["test_cmd"] = f"ctest --test-dir {build_dir} --output-on-failure"
+
+    # Python
+    if any(f in files for f in ["setup.py", "pyproject.toml", "setup.cfg"]):
+        info["types"].append("python")
+    if os.path.isdir(os.path.join(project_path, "src", "mcp")):
+        info["types"].append("python")
+        if not info["test_cmd"]:
+            info["test_cmd"] = "python -m pytest -v"
+
+    # Node / TypeScript
+    if "package.json" in files:
+        info["types"].append("node")
+        lock = "pnpm-lock.yaml" if "pnpm-lock.yaml" in files else (
+            "yarn.lock" if "yarn.lock" in files else "package-lock.json")
+        pm = "pnpm" if "pnpm" in lock else ("yarn" if "yarn" in lock else "npm")
+        info["build_cmd"] = info["build_cmd"] or f"{pm} run build"
+        info["test_cmd"] = info["test_cmd"] or f"{pm} test"
+
+    # Rust
+    if "Cargo.toml" in files:
+        info["types"].append("rust")
+        info["build_cmd"] = info["build_cmd"] or "cargo build"
+        info["test_cmd"] = info["test_cmd"] or "cargo test"
+
+    return info
+
+
+def _run_shell(cmd: str, cwd: str = None, timeout: int = 120) -> dict:
+    """Run a shell command and return structured result."""
+    try:
+        result = subprocess.run(
+            cmd, shell=True, capture_output=True, timeout=timeout,
+            cwd=cwd or os.getcwd()
+        )
+        stdout = result.stdout.decode("utf-8", errors="replace").strip()
+        stderr = result.stderr.decode("utf-8", errors="replace").strip()
+        return {
+            "exit_code": result.returncode,
+            "stdout": stdout[-8000:] if len(stdout) > 8000 else stdout,
+            "stderr": stderr[-4000:] if len(stderr) > 4000 else stderr,
+            "success": result.returncode == 0,
+        }
+    except subprocess.TimeoutExpired:
+        return {"exit_code": -1, "stdout": "", "stderr": f"Timed out after {timeout}s", "success": False}
+    except Exception as e:
+        return {"exit_code": -1, "stdout": "", "stderr": str(e), "success": False}
+
+
+def _parse_errors_from_output(output: str, project_type: str = "") -> list[dict]:
+    """Extract structured error/warning entries from build or test output."""
+    import re
+    errors = []
+
+    # MSVC: file(line): error Cxxxx: message
+    for m in re.finditer(r'([^\s(]+)\((\d+)\)\s*:\s*(error|warning)\s+(\w+)\s*:\s*(.+)', output):
+        errors.append({"file": m.group(1), "line": int(m.group(2)),
+                        "severity": m.group(3), "code": m.group(4),
+                        "message": m.group(5).strip()})
+
+    # GCC/Clang: file:line:col: error: message
+    for m in re.finditer(r'([^\s:]+):(\d+):(\d+):\s*(error|warning):\s*(.+)', output):
+        errors.append({"file": m.group(1), "line": int(m.group(2)),
+                        "col": int(m.group(3)), "severity": m.group(4),
+                        "message": m.group(5).strip()})
+
+    # Python traceback: File "xxx", line N
+    for m in re.finditer(r'File "([^"]+)", line (\d+)', output):
+        errors.append({"file": m.group(1), "line": int(m.group(2)),
+                        "severity": "error", "message": "Python traceback"})
+
+    # pytest: FAILED tests/test_foo.py::test_name
+    for m in re.finditer(r'FAILED\s+([^\s:]+)::(\w+)', output):
+        errors.append({"file": m.group(1), "severity": "error",
+                        "message": f"Test failed: {m.group(2)}"})
+
+    # CMake error
+    for m in re.finditer(r'CMake Error at ([^\s:]+):(\d+)', output):
+        errors.append({"file": m.group(1), "line": int(m.group(2)),
+                        "severity": "error", "message": "CMake error"})
+
+    # Linker: undefined reference / unresolved external
+    for m in re.finditer(r'(?:undefined reference to|unresolved external symbol)\s+[`"]?(\S+)', output):
+        errors.append({"severity": "error", "code": "LINK",
+                        "message": f"Undefined symbol: {m.group(1)}"})
+
+    # Rust: error[Exxxx]: message
+    for m in re.finditer(r'error\[(E\d+)\]:\s*(.+)', output):
+        errors.append({"severity": "error", "code": m.group(1),
+                        "message": m.group(2).strip()})
+
+    # Deduplicate
+    seen = set()
+    unique = []
+    for e in errors:
+        key = (e.get("file"), e.get("line"), e.get("message", "")[:50])
+        if key not in seen:
+            seen.add(key)
+            unique.append(e)
+
+    return unique
+
+
+@tool("smart_build",
+      "Detect project type and run the build. Parses output for structured errors/warnings. "
+      "AUTO-INVOKE when: user says 'build', 'compile', 'make'; after editing C++/Rust source; "
+      "before running tests on compiled projects.",
+      {"project_path": {"type": "string",
+                        "description": "Path to project root (default: cwd)"},
+       "build_cmd": {"type": "string",
+                     "description": "Override build command (auto-detected if omitted)"},
+       "config": {"type": "string",
+                  "description": "Build configuration: Debug, Release, etc."},
+       "timeout": {"type": "number",
+                   "description": "Timeout in seconds (default 120)"}},
+      [])
+def tool_smart_build(args):
+    project_path = args.get("project_path", os.getcwd())
+    info = _detect_project_type(project_path)
+
+    cmd = args.get("build_cmd") or info.get("build_cmd")
+    if not cmd:
+        return {"status": "error",
+                "message": f"Cannot detect build system in {project_path}. "
+                           f"Provide build_cmd explicitly.",
+                "detected_types": info["types"]}
+
+    config = args.get("config")
+    if config and "cmake" in (info.get("types") or []):
+        cmd += f" --config {config}"
+
+    timeout = int(args.get("timeout", 120))
+    result = _run_shell(cmd, cwd=project_path, timeout=timeout)
+
+    # Parse errors from combined output
+    combined = result["stdout"] + "\n" + result["stderr"]
+    parsed_errors = _parse_errors_from_output(combined, ",".join(info.get("types", [])))
+
+    error_count = sum(1 for e in parsed_errors if e["severity"] == "error")
+    warning_count = sum(1 for e in parsed_errors if e["severity"] == "warning")
+
+    # Save build result to memory if it failed (for learning)
+    if not result["success"] and parsed_errors:
+        try:
+            db().save_memory(
+                memory_type="episodic",
+                title=f"Build failed: {error_count} errors in {os.path.basename(project_path)}",
+                content=f"Command: {cmd}\nErrors: {json.dumps(parsed_errors[:5])}",
+                category="build_failure",
+                keywords=",".join(e.get("code", "") for e in parsed_errors[:5] if e.get("code")),
+                confidence=1.0, source="smart_build"
+            )
+        except Exception:
+            pass
+
+    return {
+        "status": "ok" if result["success"] else "build_failed",
+        "command": cmd,
+        "project_types": info["types"],
+        "exit_code": result["exit_code"],
+        "errors": parsed_errors[:20],
+        "error_count": error_count,
+        "warning_count": warning_count,
+        "stdout_tail": result["stdout"][-2000:] if not result["success"] else "",
+        "stderr_tail": result["stderr"][-2000:] if not result["success"] else "",
+    }
+
+
+@tool("smart_test",
+      "Detect test framework and run tests. Parses results into structured pass/fail. "
+      "AUTO-INVOKE when: user says 'test', 'run tests'; after fixing a bug; "
+      "after editing test files; before committing.",
+      {"project_path": {"type": "string",
+                        "description": "Path to project root (default: cwd)"},
+       "test_cmd": {"type": "string",
+                    "description": "Override test command (auto-detected if omitted)"},
+       "pattern": {"type": "string",
+                   "description": "Test name pattern/filter (e.g. 'test_build' or '-k auth')"},
+       "timeout": {"type": "number",
+                   "description": "Timeout in seconds (default 120)"},
+       "coverage": {"type": "boolean",
+                    "description": "Enable coverage collection (Python only, default false)"}},
+      [])
+def tool_smart_test(args):
+    import re
+    project_path = args.get("project_path", os.getcwd())
+    info = _detect_project_type(project_path)
+
+    cmd = args.get("test_cmd") or info.get("test_cmd")
+    if not cmd:
+        return {"status": "error",
+                "message": f"Cannot detect test framework in {project_path}. "
+                           f"Provide test_cmd explicitly.",
+                "detected_types": info["types"]}
+
+    pattern = args.get("pattern")
+    if pattern:
+        if "pytest" in cmd:
+            cmd += f" -k '{pattern}'"
+        elif "ctest" in cmd:
+            cmd += f" -R '{pattern}'"
+        elif "cargo" in cmd:
+            cmd += f" {pattern}"
+
+    if args.get("coverage") and "pytest" in cmd:
+        cmd += " --cov --cov-report=term-missing"
+
+    timeout = int(args.get("timeout", 120))
+    result = _run_shell(cmd, cwd=project_path, timeout=timeout)
+
+    combined = result["stdout"] + "\n" + result["stderr"]
+
+    # Parse test results
+    passed = failed = skipped = 0
+
+    # pytest summary: "X passed, Y failed, Z skipped"
+    m = re.search(r'(\d+) passed', combined)
+    if m: passed = int(m.group(1))
+    m = re.search(r'(\d+) failed', combined)
+    if m: failed = int(m.group(1))
+    m = re.search(r'(\d+) skipped', combined)
+    if m: skipped = int(m.group(1))
+
+    # ctest summary: "X tests passed, Y tests failed"
+    m = re.search(r'(\d+) tests? passed', combined)
+    if m: passed = max(passed, int(m.group(1)))
+    m = re.search(r'(\d+) tests? failed', combined)
+    if m: failed = max(failed, int(m.group(1)))
+
+    parsed_errors = _parse_errors_from_output(combined) if failed > 0 else []
+
+    # Save failures for learning
+    if failed > 0:
+        try:
+            db().save_memory(
+                memory_type="episodic",
+                title=f"Test failure: {failed} failed in {os.path.basename(project_path)}",
+                content=f"Command: {cmd}\nFailed tests: {json.dumps(parsed_errors[:5])}",
+                category="test_failure",
+                keywords="test,failure," + os.path.basename(project_path),
+                confidence=1.0, source="smart_test"
+            )
+        except Exception:
+            pass
+
+    return {
+        "status": "ok" if result["success"] else "tests_failed",
+        "command": cmd,
+        "project_types": info["types"],
+        "passed": passed,
+        "failed": failed,
+        "skipped": skipped,
+        "total": passed + failed + skipped,
+        "errors": parsed_errors[:20],
+        "stdout_tail": result["stdout"][-3000:] if failed > 0 else result["stdout"][-500:],
+    }
+
+
+@tool("parse_build_errors",
+      "Parse raw build/test output into structured error list with file, line, severity, message. "
+      "Supports MSVC, GCC, Clang, Python traceback, pytest, CMake, Rust, and linker errors. "
+      "AUTO-INVOKE when: build or test fails and you need to identify specific errors.",
+      {"output": {"type": "string", "description": "Raw build or test output to parse"},
+       "project_type": {"type": "string",
+                        "description": "Hint: cmake, python, node, rust (auto-detected if omitted)"}},
+      ["output"])
+def tool_parse_build_errors(args):
+    output = args["output"]
+    project_type = args.get("project_type", "")
+    errors = _parse_errors_from_output(output, project_type)
+
+    error_count = sum(1 for e in errors if e["severity"] == "error")
+    warning_count = sum(1 for e in errors if e["severity"] == "warning")
+
+    # Check memory for known fixes
+    known_fixes = []
+    if errors:
+        for e in errors[:3]:
+            try:
+                procedures = db().recall_procedure(
+                    query=e.get("message", "")[:80])
+                if procedures:
+                    known_fixes.append({
+                        "error": e.get("message", "")[:80],
+                        "procedure": procedures[0]["pattern_name"],
+                        "steps": procedures[0].get("steps"),
+                    })
+            except Exception:
+                pass
+
+    return {
+        "status": "ok",
+        "errors": errors[:30],
+        "error_count": error_count,
+        "warning_count": warning_count,
+        "known_fixes": known_fixes,
+    }
+
+
+@tool("analyze_git_diff",
+      "Analyze uncommitted git changes for quality, security, and scope issues. "
+      "AUTO-INVOKE when: before committing; during code review; user says 'review changes'. "
+      "Checks for: secrets, large changes, missing tests, security patterns, scope creep.",
+      {"project_path": {"type": "string",
+                        "description": "Path to git repo (default: cwd)"},
+       "staged_only": {"type": "boolean",
+                       "description": "Only analyze staged changes (default: false)"}},
+      [])
+def tool_analyze_git_diff(args):
+    import re
+    project_path = args.get("project_path", os.getcwd())
+    staged = args.get("staged_only", False)
+
+    diff_cmd = "git diff --cached" if staged else "git diff"
+    stat_cmd = f"{diff_cmd} --stat"
+
+    stat_result = _run_shell(stat_cmd, cwd=project_path, timeout=15)
+    diff_result = _run_shell(diff_cmd, cwd=project_path, timeout=30)
+
+    if not stat_result["success"] and not diff_result["success"]:
+        return {"status": "error", "message": "Not a git repository or git error"}
+
+    diff_text = diff_result["stdout"]
+    stat_text = stat_result["stdout"]
+
+    # Count changes
+    insertions = deletions = 0
+    m = re.search(r'(\d+) insertions?\(\+\)', stat_text)
+    if m: insertions = int(m.group(1))
+    m = re.search(r'(\d+) deletions?\(-\)', stat_text)
+    if m: deletions = int(m.group(1))
+
+    files_changed = []
+    for line in stat_text.strip().split('\n')[:-1]:  # Skip summary line
+        parts = line.strip().split('|')
+        if len(parts) >= 1:
+            files_changed.append(parts[0].strip())
+
+    # Security scan
+    security_issues = []
+    secret_patterns = [
+        (r'(?:password|passwd|secret|token|api_key|apikey)\s*[=:]\s*["\'][^"\']{8,}', "Possible hardcoded secret"),
+        (r'(?:AKIA|AGPA|AIDA|AROA|AIPA)[A-Z0-9]{16}', "AWS access key"),
+        (r'-----BEGIN (?:RSA |EC )?PRIVATE KEY', "Private key"),
+        (r'(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{36,}', "GitHub token"),
+    ]
+    for pattern, desc in secret_patterns:
+        if re.search(pattern, diff_text, re.IGNORECASE):
+            security_issues.append({"severity": "CRITICAL", "issue": desc})
+
+    # Injection patterns in added lines
+    added_lines = [l[1:] for l in diff_text.split('\n') if l.startswith('+') and not l.startswith('+++')]
+    added_text = '\n'.join(added_lines)
+
+    injection_patterns = [
+        (r'f["\'].*\{.*\}.*(?:SELECT|INSERT|UPDATE|DELETE)', "Possible SQL injection via f-string"),
+        (r'subprocess\.(?:call|run|Popen)\([^)]*shell\s*=\s*True', "Shell injection risk"),
+        (r'eval\s*\(', "eval() usage — code injection risk"),
+        (r'__import__\s*\(', "Dynamic import — potential code injection"),
+        (r'innerHTML\s*=', "innerHTML assignment — XSS risk"),
+    ]
+    for pattern, desc in injection_patterns:
+        if re.search(pattern, added_text):
+            security_issues.append({"severity": "HIGH", "issue": desc})
+
+    # Scope analysis
+    warnings = []
+    if insertions + deletions > 500:
+        warnings.append(f"Large changeset ({insertions}+/{deletions}-). Consider splitting.")
+    if insertions > 200 and deletions > 100:
+        warnings.append("Both many insertions and deletions — is this a rewrite?")
+
+    # Check for test coverage
+    code_files = [f for f in files_changed
+                  if re.search(r'\.(py|cpp|ts|js|rs|go|java)$', f)
+                  and not re.search(r'test|spec', f, re.I)]
+    test_files = [f for f in files_changed
+                  if re.search(r'test|spec', f, re.I)]
+
+    if code_files and not test_files:
+        warnings.append(f"Code changed ({len(code_files)} files) but no test files modified.")
+
+    return {
+        "status": "ok",
+        "files_changed": files_changed,
+        "insertions": insertions,
+        "deletions": deletions,
+        "total_changes": insertions + deletions,
+        "security_issues": security_issues,
+        "warnings": warnings,
+        "has_tests": len(test_files) > 0,
+        "code_files": code_files,
+        "test_files": test_files,
+    }
+
+
+@tool("generate_commit_msg",
+      "Generate a conventional commit message from staged or unstaged git changes. "
+      "AUTO-INVOKE when: user says 'commit'; after completing a coding task. "
+      "Analyzes diff to produce type(scope): description format.",
+      {"project_path": {"type": "string",
+                        "description": "Path to git repo (default: cwd)"},
+       "staged_only": {"type": "boolean",
+                       "description": "Only look at staged changes (default: true)"}},
+      [])
+def tool_generate_commit_msg(args):
+    import re
+    project_path = args.get("project_path", os.getcwd())
+    staged = args.get("staged_only", True)
+
+    diff_cmd = "git diff --cached --stat" if staged else "git diff --stat"
+    result = _run_shell(diff_cmd, cwd=project_path, timeout=15)
+    if not result["stdout"].strip():
+        return {"status": "error", "message": "No changes to describe"}
+
+    stat_text = result["stdout"]
+
+    # Get full diff for content analysis
+    full_diff_cmd = "git diff --cached" if staged else "git diff"
+    diff_result = _run_shell(full_diff_cmd, cwd=project_path, timeout=30)
+    diff_text = diff_result["stdout"]
+
+    # Detect change type
+    files = []
+    for line in stat_text.strip().split('\n')[:-1]:
+        parts = line.strip().split('|')
+        if parts:
+            files.append(parts[0].strip())
+
+    # Classify commit type
+    commit_type = "chore"
+    has_test = any(re.search(r'test|spec', f, re.I) for f in files)
+    has_docs = any(re.search(r'\.md$|README|CHANGELOG|docs/', f, re.I) for f in files)
+    has_fix = bool(re.search(r'fix|bug|patch|repair|resolve', diff_text[:2000], re.I))
+    has_feat = bool(re.search(r'add|new|feature|implement|create', diff_text[:2000], re.I))
+    has_refactor = bool(re.search(r'refactor|rename|move|reorganize|extract', diff_text[:2000], re.I))
+
+    if has_fix: commit_type = "fix"
+    elif has_feat: commit_type = "feat"
+    elif has_refactor: commit_type = "refactor"
+    elif has_test and not has_feat: commit_type = "test"
+    elif has_docs and len(files) <= 2: commit_type = "docs"
+
+    # Detect scope from common file paths
+    scope = ""
+    if files:
+        common = os.path.commonpath([f.replace('\\', '/') for f in files if '/' in f.replace('\\', '/')]) if any('/' in f.replace('\\', '/') for f in files) else ""
+        if common:
+            scope = common.split('/')[-1] if '/' in common else common
+
+    # Count changes
+    insertions = deletions = 0
+    m = re.search(r'(\d+) insertions?', stat_text)
+    if m: insertions = int(m.group(1))
+    m = re.search(r'(\d+) deletions?', stat_text)
+    if m: deletions = int(m.group(1))
+
+    scope_part = f"({scope})" if scope else ""
+
+    return {
+        "status": "ok",
+        "suggested_type": commit_type,
+        "scope": scope,
+        "files_changed": len(files),
+        "insertions": insertions,
+        "deletions": deletions,
+        "files": files[:15],
+        "prefix": f"{commit_type}{scope_part}",
+        "hint": f"Suggested prefix: {commit_type}{scope_part}: <describe what and why>",
+    }
+
+
+@tool("error_diagnosis",
+      "Diagnose an error by searching past memories, compiled procedures, and generating hypotheses. "
+      "Combines recall_memories + recall_procedure + abductive_explain in one call. "
+      "AUTO-INVOKE when: any error occurs; build fails; test fails; runtime exception.",
+      {"error_text": {"type": "string", "description": "The error message or traceback"},
+       "context": {"type": "string",
+                   "description": "What you were doing when the error occurred"},
+       "domain": {"type": "string",
+                  "description": "Domain: build, test, runtime, security, config"}},
+      ["error_text"])
+def tool_error_diagnosis(args):
+    error_text = args["error_text"][:500]
+    context = args.get("context", "")
+    domain = args.get("domain", "debugging")
+
+    results = {}
+
+    # Step 1: Search memory for this error
+    try:
+        memories = db().recall_memories(query=error_text[:200], max_results=5)
+        results["past_occurrences"] = [{
+            "id": m["id"], "title": m["title"],
+            "content": m.get("content", "")[:200],
+            "memory_type": m.get("memory_type"),
+        } for m in memories]
+    except Exception:
+        results["past_occurrences"] = []
+
+    # Step 2: Check compiled procedures for known fixes
+    try:
+        procedures = db().recall_procedure(query=error_text[:100])
+        results["known_fixes"] = [{
+            "pattern": p["pattern_name"],
+            "steps": p.get("steps"),
+            "success_count": p.get("success_count", 0),
+        } for p in procedures[:3]]
+    except Exception:
+        results["known_fixes"] = []
+
+    # Step 3: Check past impasses
+    try:
+        impasses = db().find_similar_impasse(error_text[:200])
+        results["past_impasses"] = [{
+            "goal": i.get("original_goal", "")[:100],
+            "resolution": i.get("resolution", "")[:200],
+        } for i in impasses[:3]]
+    except Exception:
+        results["past_impasses"] = []
+
+    # Step 4: Run abductive reasoning
+    try:
+        abductive = tool_abductive_explain({
+            "observations": [error_text[:200]],
+            "context": context,
+            "domain": domain,
+            "max_hypotheses": 3,
+        })
+        results["hypotheses"] = abductive.get("hypotheses", [])[:3]
+    except Exception:
+        results["hypotheses"] = []
+
+    # Compile recommendation
+    if results["known_fixes"]:
+        rec = f"Known fix found: {results['known_fixes'][0]['pattern']}. Follow the compiled procedure."
+    elif results["past_impasses"] and results["past_impasses"][0].get("resolution"):
+        rec = f"Similar impasse resolved before: {results['past_impasses'][0]['resolution'][:150]}"
+    elif results["hypotheses"]:
+        top = results["hypotheses"][0]
+        rec = f"Most likely: {top.get('name', 'unknown')} — {top.get('test_suggestion', 'investigate further')}"
+    elif results["past_occurrences"]:
+        rec = f"Seen before: {results['past_occurrences'][0]['title']}. Check if the same fix applies."
+    else:
+        rec = "No prior knowledge found. Start with the error message and work backwards."
+
+    return {
+        "status": "ok",
+        "recommendation": rec,
+        **results,
+    }
+
+
+@tool("project_detect",
+      "Detect project type, build system, and test framework for a directory. "
+      "AUTO-INVOKE when: starting work on a new project; unsure what build/test commands to use.",
+      {"project_path": {"type": "string",
+                        "description": "Path to project root (default: cwd)"}},
+      [])
+def tool_project_detect(args):
+    project_path = args.get("project_path", os.getcwd())
+    info = _detect_project_type(project_path)
+
+    # Also check for common config files
+    extras = {}
+    for name, desc in [(".clang-format", "C++ formatting"),
+                       (".clang-tidy", "C++ linting"),
+                       ("pyproject.toml", "Python project config"),
+                       (".eslintrc.json", "JS/TS linting"),
+                       (".prettierrc", "JS/TS formatting"),
+                       ("rustfmt.toml", "Rust formatting"),
+                       ("vcpkg.json", "C++ package manager"),
+                       (".github/workflows", "GitHub Actions CI")]:
+        path = os.path.join(project_path, name)
+        if os.path.exists(path):
+            extras[desc] = name
+
+    return {
+        "status": "ok",
+        "project_path": project_path,
+        "types": info["types"],
+        "build_cmd": info["build_cmd"],
+        "test_cmd": info["test_cmd"],
+        "config_files": extras,
+    }
+
+
+# ═══════════════════════════════════════════════════════════════════════
 #  MCP PROTOCOL HANDLER
 # ═══════════════════════════════════════════════════════════════════════
 

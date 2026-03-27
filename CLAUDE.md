@@ -103,6 +103,24 @@ automation, instance management, and mobile communication.
 | "How accurate are you?", calibration | `calibration_stats` |
 | After discovering actual cause/result | `resolve_hypothesis` + `record_outcome` |
 
+### Coding Workflow Triggers → Tool Mapping
+
+| Situation | Auto-invoke |
+|---|---|
+| "Build", "compile", "make" | `smart_build(project_path)` |
+| "Test", "run tests", "check tests" | `smart_test(project_path)` |
+| After editing .cpp/.h/.rs source files | `smart_build` to verify compilation |
+| After editing .py test files | `smart_test` to verify tests pass |
+| After fixing a bug | `smart_test` to confirm fix works |
+| Build or test failure output | `parse_build_errors(output)` for structured analysis |
+| Any error/exception encountered | `error_diagnosis(error_text, context, domain)` |
+| Before `git commit` or `git push` | `analyze_git_diff` for security/quality review |
+| "Commit", "commit this" | `generate_commit_msg` → `analyze_git_diff` → commit |
+| Starting work on unfamiliar project | `project_detect(project_path)` |
+| "Review changes", "check my diff" | `analyze_git_diff(project_path)` |
+| Repeated build errors (3+) | `error_diagnosis` → `detect_impasse` if still stuck |
+| Successful multi-step fix | `record_procedure` to compile the pattern |
+
 ### DAB Proactive Use Cases
 
 | Situation | Auto-invoke |
@@ -138,7 +156,7 @@ automation, instance management, and mobile communication.
 
 ## Available MCP Tools
 
-You have the `wizard` MCP server providing 80+ tools organized into:
+You have the `wizard` MCP server providing 90+ tools organized into:
 
 - **DAB tools** (`dab_*`): Window discovery, mouse, keyboard, screenshots, OCR, UI tree, clipboard, image matching, CDP
 - **VS Code tools** (`vscode_*`): Find windows, open projects, command palette, terminal commands, OCR terminal
@@ -153,6 +171,7 @@ You have the `wizard` MCP server providing 80+ tools organized into:
 - **Belief revision** (v4): `memory_revise` — AGM contraction+expansion for contradictions, `validate_memory` — Know vs Believe
 - **Defeasible reasoning** (v4): `add_defeater`, `get_defeaters` — Pollock's rebutting/undercutting defeaters
 - **Revision audit** (v4): `belief_revision_history` — audit trail of all belief changes
+- **Coding workflow** (v5): `smart_build`, `smart_test`, `parse_build_errors`, `analyze_git_diff`, `generate_commit_msg`, `error_diagnosis`, `project_detect` — automated build/test/review
 
 ## Build (C++ Bridge Service)
 

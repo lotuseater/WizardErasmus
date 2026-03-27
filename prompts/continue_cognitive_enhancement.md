@@ -81,19 +81,20 @@ Added graph-based memory, proactive triggers, cognitive workflows:
 - **Key finding**: LLMs cannot internally sample distributions (~100% failure without code interpreters)
 
 ## Current Stats
-- **305 tests passing** (166 cognitive + 139 dispatch/db/mcp), 0 failures
-- **80+ MCP tools**: DAB, VS Code, instance mgmt, MagicHat, cognitive (26), Bayesian (3), procedures (2), impasse (2), chunking (1), calibration (2), Prolog (6), graph (5), abduction (1), belief revision (3), defeaters (2), audit (1)
+- **335 tests passing** (196 cognitive + 139 dispatch/db/mcp), 0 failures
+- **90+ MCP tools**: DAB, VS Code, instance mgmt, MagicHat, cognitive (26), Bayesian (3), procedures (2), impasse (2), chunking (1), calibration (2), Prolog (6), graph (5), abduction (1), belief revision (3), defeaters (2), audit (1), coding workflow (7)
 - **6 DB tables added**: bayesian_hypotheses, calibration_log, production_patterns, impasse_log, defeaters, belief_revision_log
 - **2 new columns**: epistemic_status, verification_method on structured_memory
 - **9 workflow types** in run_cognitive_workflow (debugging enhanced with abduction)
+- **Coding workflow automation** (v5): smart_build, smart_test, parse_build_errors, analyze_git_diff, generate_commit_msg, error_diagnosis, project_detect
 
 ## Key Files
 - Research v3: `research/cognitive_architecture_research.md` (comprehensive with 30+ references)
 - Research v4: `research/logic_and_reasoning_research.md` (logic, belief revision, abduction, 20 references)
-- MCP server: `src/mcp/wizard_mcp_server.py` (~3500 lines, 80+ tools)
+- MCP server: `src/mcp/wizard_mcp_server.py` (~3900 lines, 90+ tools)
 - DB: `src/mcp/wizard_db.py` (~1700 lines, 12 tables)
-- Tests: `src/mcp/test_cognitive_tools.py` (166 tests)
-- CLAUDE.md: cognitive protocols, trigger table, 9 workflow descriptions
+- Tests: `src/mcp/test_cognitive_tools.py` (196 tests)
+- CLAUDE.md: cognitive protocols, trigger table (cognitive + coding workflow), 9 workflows
 
 ### Session 4: Logic & Formal Reasoning (7 new tools, 2 new DB tables)
 **Research-driven.** Studied 10 Wikipedia articles on Logic, Logic Programming, Mathematical Logic,
