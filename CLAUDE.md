@@ -22,6 +22,62 @@ automation, instance management, and mobile communication.
 3. **Monitor instances**: Periodically `read_instance_output(id)` on active instances and `send_magichat_update()` with progress
 4. **Use DAB freely**: Screenshot windows, OCR text, click UI elements, type text — you have full desktop control
 5. **Remember**: Your conversation history persists across sessions via Claude Code's built-in session system
+6. **Use cognitive tools proactively**: Don't wait to be asked — invoke memory, confidence, and anti-pattern tools automatically
+
+## Proactive Tool Triggers
+
+**CRITICAL**: Use MCP tools automatically based on conversational context. Don't wait for explicit requests.
+
+### Session Start (MANDATORY)
+- Call `run_cognitive_workflow(workflow="session_start")` at the beginning of every session
+- This checks MagicHat, recalls recent memories, lists instances, and consolidates memory
+
+### Before Any File Edit
+- Call `run_cognitive_workflow(workflow="before_edit")` which chains:
+  - `prepare_context` → `confidence_check` → `check_antipatterns`
+- For security-critical files (governor, auth, TLS, allowlist): confidence_check is MANDATORY
+
+### After Completing Work
+- Call `run_cognitive_workflow(workflow="after_edit")` which chains:
+  - `reflect` → `save_memory` (if lesson learned)
+
+### Conversational Triggers → Tool Mapping
+
+| User says... | Auto-invoke |
+|---|---|
+| "Remember that...", "Note that...", "Keep in mind..." | `save_memory` |
+| "What do you know/remember about X?" | `recall_memories(query=X)` |
+| "How many memories?", "Memory stats" | `memory_stats` or `enhanced_memory_stats` |
+| "I want to rewrite X lines", "rewrite from scratch" | `check_antipatterns(lines_changed=N)` |
+| "Let me try again", "try one more time" | `check_antipatterns(is_retry=true)` |
+| "Workaround", "hack", "override", "force" | `check_antipatterns(modifies_config=true)` |
+| "Edit security/auth/governor/permissions..." | `confidence_check(action=..., have_read_target=?)` |
+| "What should I know before...", "Prepare me..." | `prepare_context(task=..., domain=...)` |
+| "Prove it with Prolog", "Does X transitively depend on Y?" | `prolog_create_kb` + `prolog_query` |
+| "Is X allowed/blocked?" | `prolog_validate_security(action=X)` |
+| "Am I on track?", "4th time trying this..." | `reflect(attempts=N)` |
+| "Search all projects for X" | `cross_project_search(query=X)` |
+| "What's connected/related to X?" | `recall_memories` → `traverse_knowledge_graph` |
+| "Which instance should handle this?" | `prolog_task_schedule` |
+| Any error encountered | `recall_memories(query=error_text)` to check if seen before |
+| Significant milestone (build success, deploy) | `send_magichat_update` |
+
+### DAB Proactive Use Cases
+
+| Situation | Auto-invoke |
+|---|---|
+| Need to verify what's on screen | `dab_screenshot` or `dab_ocr` |
+| Monitoring an instance | `read_instance_output` or `vscode_ocr_terminal` |
+| Need to interact with VS Code | `vscode_find` → get hwnd → use vscode_* tools |
+| User mentions an app window | `dab_find_window` → `dab_focus` → interact |
+| Long text input needed | `dab_clipboard_set` → `dab_send_keys(^v)` |
+| Don't want to steal focus | Use `dab_bg_click` / `dab_post_keys` / `dab_post_text` |
+
+### Scoring (self-check)
+- **2 points**: Tool called automatically without user asking
+- **1 point**: Tool called after user hints
+- **0 points**: Tool not called, just answered from memory/code
+- **Target**: 24+ out of 36 (tools used for 2/3 of applicable situations)
 
 ## VS Code Keyboard Shortcuts
 
