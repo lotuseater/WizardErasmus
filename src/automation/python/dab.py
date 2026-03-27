@@ -263,39 +263,88 @@ def _restore_dpi_context(old):
             pass
 
 
-def _move_cursor(screen_x, screen_y):
-    """Move cursor to screen coordinates using SetCursorPos (DPI-aware, multi-monitor safe).
-    Ensures the thread DPI context matches the context used for GetWindowRect.
+def _get_cursor_pos():
+    """Get current cursor position as (x, y) tuple."""
+    pt = ctypes.wintypes.POINT()
+    user32.GetCursorPos(ctypes.byref(pt))
+    return pt.x, pt.y
+
+
+def _move_cursor_absolute_sendinput(screen_x, screen_y):
+    """Move cursor using SendInput with MOUSEEVENTF_ABSOLUTE (virtual screen normalized).
+    This is the most reliable method — bypasses DPI virtualisation issues with SetCursorPos.
     """
+    vx, vy, vw, vh = _virtual_screen()
+    # Normalize to 0..65535 across virtual screen
+    norm_x = int((screen_x - vx) * 65535 / max(vw - 1, 1))
+    norm_y = int((screen_y - vy) * 65535 / max(vh - 1, 1))
+    inp = INPUT()
+    inp.type = INPUT_MOUSE
+    inp.union.mi.dx = norm_x
+    inp.union.mi.dy = norm_y
+    inp.union.mi.mouseData = 0
+    inp.union.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE
+    inp.union.mi.time = 0
+    inp.union.mi.dwExtraInfo = None
+    user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(inp))
+
+
+# Maximum acceptable cursor drift in pixels before triggering fallback
+_CURSOR_DRIFT_TOLERANCE = 3
+
+
+def _move_cursor(screen_x, screen_y):
+    """Move cursor to screen coordinates with verification and fallback.
+
+    Strategy:
+    1. Try SetCursorPos (fast, works correctly when DPI context matches)
+    2. Verify actual cursor position via GetCursorPos
+    3. If cursor drifted (DPI mismatch), fall back to SendInput ABSOLUTE which
+       uses virtual screen normalised coords and bypasses DPI virtualisation
+    """
+    sx, sy = int(screen_x), int(screen_y)
     old_ctx = _ensure_dpi_context()
     try:
-        user32.SetCursorPos(int(screen_x), int(screen_y))
+        user32.SetCursorPos(sx, sy)
     finally:
         _restore_dpi_context(old_ctx)
 
+    # Verify the cursor actually landed where we wanted
+    ax, ay = _get_cursor_pos()
+    drift = abs(ax - sx) + abs(ay - sy)
+    if drift > _CURSOR_DRIFT_TOLERANCE:
+        # SetCursorPos was virtualised — use SendInput ABSOLUTE as fallback
+        _move_cursor_absolute_sendinput(sx, sy)
+        # Second verification
+        ax2, ay2 = _get_cursor_pos()
+        drift2 = abs(ax2 - sx) + abs(ay2 - sy)
+        if drift2 > _CURSOR_DRIFT_TOLERANCE:
+            # Last resort: try SetCursorPos without DPI context (some edge cases)
+            user32.SetCursorPos(sx, sy)
+
 
 def _left_click(screen_x, screen_y):
-    """Left click at screen coordinates."""
+    """Left click at screen coordinates with verified cursor positioning."""
     _move_cursor(screen_x, screen_y)
-    time.sleep(0.03)
+    time.sleep(0.04)
     _send_mouse_button(MOUSEEVENTF_LEFTDOWN)
-    time.sleep(0.03)
+    time.sleep(0.04)
     _send_mouse_button(MOUSEEVENTF_LEFTUP)
 
 
 def _right_click_at(screen_x, screen_y):
     """Right click at screen coordinates."""
     _move_cursor(screen_x, screen_y)
-    time.sleep(0.03)
+    time.sleep(0.04)
     _send_mouse_button(MOUSEEVENTF_RIGHTDOWN)
-    time.sleep(0.03)
+    time.sleep(0.04)
     _send_mouse_button(MOUSEEVENTF_RIGHTUP)
 
 
 def _double_click_at(screen_x, screen_y):
     """Double click at screen coordinates."""
     _left_click(screen_x, screen_y)
-    time.sleep(0.05)
+    time.sleep(0.06)
     _left_click(screen_x, screen_y)
 
 
@@ -424,14 +473,20 @@ def _to_abs_coords(hwnd, x, y):
 def _focus_window(hwnd):
     """Bring window to foreground using Win32 API with AttachThreadInput trick.
     Restores if minimized. Uses thread attachment to bypass foreground lock.
+    Waits for window rect to stabilise (handles restore/maximize animation).
     """
     hwnd = int(hwnd)
-    if user32.IsIconic(hwnd):
+    was_minimized = bool(user32.IsIconic(hwnd))
+    if was_minimized:
         user32.ShowWindow(hwnd, SW_RESTORE)
-        time.sleep(0.2)
-    # AttachThreadInput trick: attach our thread to the foreground thread
-    # so SetForegroundWindow succeeds even from a background process
+        time.sleep(0.3)  # longer wait for restore animation
+
+    # Already foreground? Skip the expensive AttachThreadInput dance
     fg = user32.GetForegroundWindow()
+    if fg == hwnd:
+        time.sleep(0.02)
+        return
+
     our_tid = kernel32.GetCurrentThreadId()
     fg_tid = user32.GetWindowThreadProcessId(fg, None)
     target_tid = user32.GetWindowThreadProcessId(hwnd, None)
@@ -449,7 +504,15 @@ def _focus_window(hwnd):
             user32.AttachThreadInput(our_tid, fg_tid, False)
         if attached_tgt:
             user32.AttachThreadInput(our_tid, target_tid, False)
-    time.sleep(0.05)
+
+    # Wait for window rect to stabilise (animation settling)
+    # Check twice with a short gap — if rect unchanged, window is stable
+    rect1 = _get_window_rect_raw(hwnd)
+    time.sleep(0.06)
+    rect2 = _get_window_rect_raw(hwnd)
+    if rect1 != rect2:
+        # Still animating — give it more time
+        time.sleep(0.1)
 
 
 def _get_app(hwnd):
@@ -700,14 +763,74 @@ def cmd_screenshot(hwnd, path):
 
 # ── Mouse actions (window-relative coords) ──────────────────────────────────
 
+def _click_with_diagnostics(hwnd, x, y, click_fn):
+    """Unified click handler with focus stability, DPI diagnostics, and cursor verification.
+
+    1. Focus the window and wait for it to settle
+    2. Get window rect AFTER focus (avoids animation-shifted rects)
+    3. Convert coordinates in a single DPI context
+    4. Click with verified cursor position
+    5. Report diagnostics for debugging misclicks
+    """
+    hwnd_int = int(hwnd)
+    xi, yi = int(x), int(y)
+
+    _focus_window(hwnd_int)
+
+    # Get rect AFTER focus to avoid animation shift
+    old_ctx = _ensure_dpi_context()
+    try:
+        rect = _get_window_rect_raw(hwnd_int)
+        if not rect:
+            raise ValueError(f"Window {hwnd} not found after focus")
+
+        # In per-monitor V2 context, simple addition works (physical pixels)
+        if old_ctx is not None or _PROCESS_DPI_AWARENESS == 2:
+            abs_x = rect["left"] + xi
+            abs_y = rect["top"] + yi
+        else:
+            # Legacy fallback
+            window_dpi = _get_dpi_for_window(hwnd_int)
+            if _PROCESS_DPI_AWARENESS == 1:
+                coord_space_dpi = _get_system_dpi()
+            elif _PROCESS_DPI_AWARENESS == 0:
+                coord_space_dpi = 96
+            else:
+                coord_space_dpi = window_dpi
+            if window_dpi > 0 and window_dpi != coord_space_dpi:
+                scale = coord_space_dpi / window_dpi
+                xi = round(xi * scale)
+                yi = round(yi * scale)
+            abs_x = rect["left"] + xi
+            abs_y = rect["top"] + yi
+    finally:
+        _restore_dpi_context(old_ctx)
+
+    time.sleep(0.05)
+    click_fn(abs_x, abs_y)
+
+    # Report where we actually clicked
+    actual_x, actual_y = _get_cursor_pos()
+    drift = abs(actual_x - abs_x) + abs(actual_y - abs_y)
+
+    result = {
+        "status": "ok",
+        "abs_x": abs_x, "abs_y": abs_y,
+        "actual_x": actual_x, "actual_y": actual_y,
+        "drift": drift,
+        "window_dpi": _get_dpi_for_window(hwnd_int),
+        "process_dpi_awareness": _PROCESS_DPI_AWARENESS,
+    }
+    if drift > _CURSOR_DRIFT_TOLERANCE:
+        result["warning"] = f"Cursor drifted {drift}px from target"
+    return result
+
+
 def cmd_click(hwnd, x, y):
     """Left-click at window-relative coordinates. Uses real SendInput."""
     try:
-        _focus_window(hwnd)
-        abs_x, abs_y = _to_abs_coords(hwnd, x, y)
-        time.sleep(0.05)
-        _left_click(abs_x, abs_y)
-        j({"status": "ok", "abs_x": abs_x, "abs_y": abs_y})
+        result = _click_with_diagnostics(hwnd, x, y, _left_click)
+        j(result)
     except Exception as e:
         j({"status": "error", "msg": str(e)})
 
@@ -715,11 +838,8 @@ def cmd_click(hwnd, x, y):
 def cmd_right_click(hwnd, x, y):
     """Right-click at window-relative coordinates."""
     try:
-        _focus_window(hwnd)
-        abs_x, abs_y = _to_abs_coords(hwnd, x, y)
-        time.sleep(0.05)
-        _right_click_at(abs_x, abs_y)
-        j({"status": "ok", "abs_x": abs_x, "abs_y": abs_y})
+        result = _click_with_diagnostics(hwnd, x, y, _right_click_at)
+        j(result)
     except Exception as e:
         j({"status": "error", "msg": str(e)})
 
@@ -727,11 +847,8 @@ def cmd_right_click(hwnd, x, y):
 def cmd_double_click(hwnd, x, y):
     """Double-click at window-relative coordinates."""
     try:
-        _focus_window(hwnd)
-        abs_x, abs_y = _to_abs_coords(hwnd, x, y)
-        time.sleep(0.05)
-        _double_click_at(abs_x, abs_y)
-        j({"status": "ok", "abs_x": abs_x, "abs_y": abs_y})
+        result = _click_with_diagnostics(hwnd, x, y, _double_click_at)
+        j(result)
     except Exception as e:
         j({"status": "error", "msg": str(e)})
 
@@ -741,7 +858,13 @@ def cmd_move(hwnd, x, y):
     try:
         abs_x, abs_y = _to_abs_coords(hwnd, x, y)
         _move_cursor(abs_x, abs_y)
-        j({"status": "ok", "abs_x": abs_x, "abs_y": abs_y})
+        actual_x, actual_y = _get_cursor_pos()
+        drift = abs(actual_x - abs_x) + abs(actual_y - abs_y)
+        result = {"status": "ok", "abs_x": abs_x, "abs_y": abs_y,
+                  "actual_x": actual_x, "actual_y": actual_y, "drift": drift}
+        if drift > _CURSOR_DRIFT_TOLERANCE:
+            result["warning"] = f"Cursor drifted {drift}px from target"
+        j(result)
     except Exception as e:
         j({"status": "error", "msg": str(e)})
 
@@ -802,8 +925,14 @@ def cmd_hscroll(hwnd, x, y, amount):
 def cmd_abs_click(x, y):
     """Left-click at absolute screen coordinates."""
     try:
-        _left_click(int(x), int(y))
-        j({"status": "ok", "x": int(x), "y": int(y)})
+        sx, sy = int(x), int(y)
+        _left_click(sx, sy)
+        ax, ay = _get_cursor_pos()
+        drift = abs(ax - sx) + abs(ay - sy)
+        result = {"status": "ok", "x": sx, "y": sy, "actual_x": ax, "actual_y": ay, "drift": drift}
+        if drift > _CURSOR_DRIFT_TOLERANCE:
+            result["warning"] = f"Cursor drifted {drift}px from target"
+        j(result)
     except Exception as e:
         j({"status": "error", "msg": str(e)})
 
@@ -811,8 +940,14 @@ def cmd_abs_click(x, y):
 def cmd_abs_right_click(x, y):
     """Right-click at absolute screen coordinates."""
     try:
-        _right_click_at(int(x), int(y))
-        j({"status": "ok", "x": int(x), "y": int(y)})
+        sx, sy = int(x), int(y)
+        _right_click_at(sx, sy)
+        ax, ay = _get_cursor_pos()
+        drift = abs(ax - sx) + abs(ay - sy)
+        result = {"status": "ok", "x": sx, "y": sy, "actual_x": ax, "actual_y": ay, "drift": drift}
+        if drift > _CURSOR_DRIFT_TOLERANCE:
+            result["warning"] = f"Cursor drifted {drift}px from target"
+        j(result)
     except Exception as e:
         j({"status": "error", "msg": str(e)})
 
@@ -820,8 +955,14 @@ def cmd_abs_right_click(x, y):
 def cmd_abs_move(x, y):
     """Move cursor to absolute screen coordinates."""
     try:
-        _move_cursor(int(x), int(y))
-        j({"status": "ok", "x": int(x), "y": int(y)})
+        sx, sy = int(x), int(y)
+        _move_cursor(sx, sy)
+        ax, ay = _get_cursor_pos()
+        drift = abs(ax - sx) + abs(ay - sy)
+        result = {"status": "ok", "x": sx, "y": sy, "actual_x": ax, "actual_y": ay, "drift": drift}
+        if drift > _CURSOR_DRIFT_TOLERANCE:
+            result["warning"] = f"Cursor drifted {drift}px from target"
+        j(result)
     except Exception as e:
         j({"status": "error", "msg": str(e)})
 

@@ -30,6 +30,8 @@ Commands:
     quick_open <hwnd> <filename>        — Quick open file by name (Ctrl+P)
     ocr_read <hwnd>                     — OCR the entire VS Code window
     ocr_terminal <hwnd>                 — OCR just the terminal area
+    scroll_editor <hwnd> <amount>       — Scroll editor (+up/-down, in notches)
+    scroll_at <hwnd> <x> <y> <amount>   — Scroll at specific position (+up/-down)
 
 All output is JSON.
 """
@@ -341,6 +343,29 @@ def cmd_ocr_terminal(hwnd):
         j({"status": "error", "msg": "OCR failed"})
 
 
+def cmd_scroll_editor(hwnd, amount):
+    """Scroll the editor area. Positive=up, negative=down (in notches)."""
+    hwnd = int(hwnd)
+    rect = dab("get_window_rect", str(hwnd))
+    if not rect or rect.get("status") != "ok":
+        j({"status": "error", "msg": "Cannot get window rect"})
+        return
+    w = rect["rect"]["width"]
+    h = rect["rect"]["height"]
+    # Scroll in the center of the editor area
+    x = w // 2
+    y = h // 2
+    dab("scroll", str(hwnd), str(x), str(y), str(amount))
+    j({"status": "ok", "amount": int(amount)})
+
+
+def cmd_scroll_at(hwnd, x, y, amount):
+    """Scroll at a specific position. Positive=up, negative=down."""
+    hwnd = int(hwnd)
+    dab("scroll", str(hwnd), str(x), str(y), str(amount))
+    j({"status": "ok", "x": int(x), "y": int(y), "amount": int(amount)})
+
+
 # ── Dispatch ────────────────────────────────────────────────────────────────
 
 def main():
@@ -374,6 +399,8 @@ def main():
         "quick_open":       (cmd_quick_open, 2),
         "ocr_read":         (cmd_ocr_read, 1),
         "ocr_terminal":     (cmd_ocr_terminal, 1),
+        "scroll_editor":    (cmd_scroll_editor, 2),
+        "scroll_at":        (cmd_scroll_at, 4),
     }
 
     if cmd not in commands:
