@@ -84,6 +84,68 @@ CREATE TABLE IF NOT EXISTS prolog_facts (
 
 CREATE INDEX IF NOT EXISTS idx_prolog_kb ON prolog_facts(kb_name);
 
+-- ── Bayesian confidence: track hypotheses with evidence in decibels ──
+CREATE TABLE IF NOT EXISTS bayesian_hypotheses (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    task_context TEXT NOT NULL,
+    hypothesis TEXT NOT NULL,
+    prior_db REAL DEFAULT 0.0,
+    current_db REAL DEFAULT 0.0,
+    evidence_log TEXT DEFAULT '[]',
+    status TEXT DEFAULT 'active',
+    outcome TEXT,
+    created_at INTEGER NOT NULL,
+    resolved_at INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_bayes_session ON bayesian_hypotheses(session_id);
+CREATE INDEX IF NOT EXISTS idx_bayes_status ON bayesian_hypotheses(status);
+
+-- ── Calibration log: track prediction accuracy over time ─────────────
+CREATE TABLE IF NOT EXISTS calibration_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    predicted_db REAL NOT NULL,
+    predicted_level TEXT NOT NULL,
+    actual_outcome TEXT,
+    action_description TEXT,
+    domain TEXT,
+    created_at INTEGER NOT NULL,
+    resolved_at INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_calibration_domain ON calibration_log(domain);
+
+-- ── Production patterns: compiled multi-step procedures (ACT-R) ──────
+CREATE TABLE IF NOT EXISTS production_patterns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pattern_name TEXT NOT NULL UNIQUE,
+    steps TEXT NOT NULL,
+    success_count INTEGER DEFAULT 0,
+    fail_count INTEGER DEFAULT 0,
+    avg_duration_ms INTEGER,
+    last_used INTEGER,
+    compiled_from TEXT,
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_patterns_name ON production_patterns(pattern_name);
+
+-- ── Impasse log: track stuck states and resolutions (SOAR) ───────────
+CREATE TABLE IF NOT EXISTS impasse_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    original_goal TEXT NOT NULL,
+    stuck_description TEXT NOT NULL,
+    attempts INTEGER DEFAULT 0,
+    subgoal TEXT,
+    resolution TEXT,
+    status TEXT DEFAULT 'open',
+    created_at INTEGER NOT NULL,
+    resolved_at INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_impasse_status ON impasse_log(status);
+
 CREATE TABLE IF NOT EXISTS instances (
     id TEXT PRIMARY KEY,
     project_path TEXT NOT NULL,
@@ -983,7 +1045,7 @@ def traverse_graph(start_id: int, depth: int = 2,
 # ── Enhanced memory stats with graph metrics ─────────────────────────
 
 def enhanced_stats(db_path: str = None) -> dict:
-    """Memory stats including graph metrics."""
+    """Memory stats including graph metrics, Bayesian tracking, and cognitive stats."""
     base = memory_stats(db_path)
     with get_db(db_path) as conn:
         edge_count = conn.execute("SELECT COUNT(*) as c FROM memory_edges").fetchone()["c"]
@@ -994,6 +1056,43 @@ def enhanced_stats(db_path: str = None) -> dict:
         fact_count = conn.execute("SELECT COUNT(*) as c FROM prolog_facts").fetchone()["c"]
         hub_nodes = memory_centrality(top_n=5, db_path=db_path)
 
+        # Bayesian hypothesis stats
+        active_hypotheses = conn.execute(
+            "SELECT COUNT(*) as c FROM bayesian_hypotheses WHERE status = 'active'"
+        ).fetchone()["c"]
+        resolved_hypotheses = conn.execute(
+            "SELECT COUNT(*) as c FROM bayesian_hypotheses WHERE status = 'resolved'"
+        ).fetchone()["c"]
+
+        # Calibration stats
+        calibration_total = conn.execute(
+            "SELECT COUNT(*) as c FROM calibration_log"
+        ).fetchone()["c"]
+        calibration_resolved = conn.execute(
+            "SELECT COUNT(*) as c FROM calibration_log WHERE actual_outcome IS NOT NULL"
+        ).fetchone()["c"]
+
+        # Production patterns
+        compiled_count = conn.execute(
+            "SELECT COUNT(*) as c FROM production_patterns WHERE success_count >= 3"
+        ).fetchone()["c"]
+        total_patterns = conn.execute(
+            "SELECT COUNT(*) as c FROM production_patterns"
+        ).fetchone()["c"]
+
+        # Impasse stats
+        open_impasses = conn.execute(
+            "SELECT COUNT(*) as c FROM impasse_log WHERE status != 'resolved'"
+        ).fetchone()["c"]
+        resolved_impasses = conn.execute(
+            "SELECT COUNT(*) as c FROM impasse_log WHERE status = 'resolved'"
+        ).fetchone()["c"]
+
+        # Chunkable memories
+        chunkable = conn.execute(
+            "SELECT COUNT(*) as c FROM memory_edges WHERE weight >= 3.5 AND co_activation_count >= 5"
+        ).fetchone()["c"]
+
     base["graph"] = {
         "total_edges": edge_count,
         "avg_edge_weight": round(avg_weight or 0, 3),
@@ -1002,7 +1101,389 @@ def enhanced_stats(db_path: str = None) -> dict:
         "hub_memories": [{"id": h["id"], "title": h["title"],
                           "degree": h["degree"]} for h in hub_nodes]
     }
+    base["bayesian"] = {
+        "active_hypotheses": active_hypotheses,
+        "resolved_hypotheses": resolved_hypotheses,
+    }
+    base["calibration"] = {
+        "total_predictions": calibration_total,
+        "resolved": calibration_resolved,
+    }
+    base["production_compilation"] = {
+        "total_patterns": total_patterns,
+        "compiled_procedures": compiled_count,
+    }
+    base["impasses"] = {
+        "open": open_impasses,
+        "resolved": resolved_impasses,
+    }
+    base["chunking"] = {
+        "chunkable_pairs": chunkable,
+    }
     return base
+
+
+# ── Bayesian confidence operations ───────────────────────────────────
+
+def create_hypothesis_set(session_id: str, task_context: str,
+                          hypotheses: list[dict],
+                          db_path: str = None) -> list[int]:
+    """Create a set of competing hypotheses for Bayesian evaluation.
+    Each hypothesis dict: {"name": str, "prior_db": float}.
+    Returns list of hypothesis IDs."""
+    now = int(time.time() * 1000)
+    ids = []
+    with get_db(db_path) as conn:
+        for h in hypotheses:
+            cursor = conn.execute(
+                "INSERT INTO bayesian_hypotheses "
+                "(session_id, task_context, hypothesis, prior_db, current_db, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (session_id, task_context, h["name"],
+                 h.get("prior_db", 0.0), h.get("prior_db", 0.0), now)
+            )
+            ids.append(cursor.lastrowid)
+    return ids
+
+
+def update_hypothesis_evidence(hypothesis_id: int, evidence_desc: str,
+                                likelihood_db: float,
+                                db_path: str = None) -> dict:
+    """Update a hypothesis with new evidence (in decibels).
+    likelihood_db = 10 * log10(P(evidence|H) / P(evidence|not-H))
+    Positive = supports hypothesis, negative = undermines it."""
+    now = int(time.time() * 1000)
+    with get_db(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM bayesian_hypotheses WHERE id = ?",
+            (hypothesis_id,)
+        ).fetchone()
+        if not row:
+            return {"error": "hypothesis not found"}
+        h = dict(row)
+        evidence_log = json.loads(h["evidence_log"])
+        evidence_log.append({
+            "description": evidence_desc,
+            "db": likelihood_db,
+            "timestamp": now
+        })
+        new_db = h["current_db"] + likelihood_db
+        conn.execute(
+            "UPDATE bayesian_hypotheses SET current_db = ?, evidence_log = ? WHERE id = ?",
+            (new_db, json.dumps(evidence_log), hypothesis_id)
+        )
+        return {
+            "hypothesis": h["hypothesis"],
+            "prior_db": h["prior_db"],
+            "current_db": round(new_db, 2),
+            "evidence_count": len(evidence_log),
+            "level": "HIGH" if new_db > 10 else "MEDIUM" if new_db > 0 else "LOW"
+        }
+
+
+def get_hypotheses(session_id: str = None, task_context: str = None,
+                   status: str = "active", db_path: str = None) -> list[dict]:
+    """Get hypotheses, optionally filtered by session/task/status."""
+    with get_db(db_path) as conn:
+        conditions = []
+        params = []
+        if session_id:
+            conditions.append("session_id = ?")
+            params.append(session_id)
+        if task_context:
+            conditions.append("task_context LIKE ?")
+            params.append(f"%{task_context}%")
+        if status:
+            conditions.append("status = ?")
+            params.append(status)
+        where = " AND ".join(conditions) if conditions else "1=1"
+        rows = conn.execute(
+            f"SELECT * FROM bayesian_hypotheses WHERE {where} ORDER BY current_db DESC",
+            params
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def resolve_hypothesis(hypothesis_id: int, outcome: str,
+                        db_path: str = None):
+    """Resolve a hypothesis (correct/incorrect/partial)."""
+    now = int(time.time() * 1000)
+    with get_db(db_path) as conn:
+        conn.execute(
+            "UPDATE bayesian_hypotheses SET status = 'resolved', outcome = ?, resolved_at = ? "
+            "WHERE id = ?",
+            (outcome, now, hypothesis_id)
+        )
+
+
+# ── Calibration log operations ──────────────────────────────────────
+
+def log_calibration(predicted_db: float, predicted_level: str,
+                    action_description: str, domain: str = None,
+                    db_path: str = None) -> int:
+    """Log a confidence prediction for later calibration tracking."""
+    now = int(time.time() * 1000)
+    with get_db(db_path) as conn:
+        cursor = conn.execute(
+            "INSERT INTO calibration_log "
+            "(predicted_db, predicted_level, action_description, domain, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (predicted_db, predicted_level, action_description, domain, now)
+        )
+        return cursor.lastrowid
+
+
+def resolve_calibration(cal_id: int, actual_outcome: str,
+                         db_path: str = None):
+    """Record the actual outcome for a calibration entry."""
+    now = int(time.time() * 1000)
+    with get_db(db_path) as conn:
+        conn.execute(
+            "UPDATE calibration_log SET actual_outcome = ?, resolved_at = ? WHERE id = ?",
+            (actual_outcome, now, cal_id)
+        )
+
+
+def get_calibration_stats(domain: str = None, db_path: str = None) -> dict:
+    """Compute calibration statistics: how accurate are our confidence predictions?"""
+    with get_db(db_path) as conn:
+        conditions = ["actual_outcome IS NOT NULL"]
+        params = []
+        if domain:
+            conditions.append("domain = ?")
+            params.append(domain)
+        where = " AND ".join(conditions)
+        rows = conn.execute(
+            f"SELECT predicted_level, actual_outcome FROM calibration_log WHERE {where}",
+            params
+        ).fetchall()
+
+        if not rows:
+            return {"total": 0, "message": "No resolved calibration entries yet"}
+
+        # Count accuracy per predicted level
+        stats = {"HIGH": {"total": 0, "correct": 0},
+                 "MEDIUM": {"total": 0, "correct": 0},
+                 "LOW": {"total": 0, "correct": 0}}
+        for r in rows:
+            level = r["predicted_level"]
+            if level in stats:
+                stats[level]["total"] += 1
+                if r["actual_outcome"] == "success":
+                    stats[level]["correct"] += 1
+
+        # Compute accuracy rates
+        result = {"total": len(rows), "by_level": {}}
+        for level, data in stats.items():
+            if data["total"] > 0:
+                result["by_level"][level] = {
+                    "total": data["total"],
+                    "correct": data["correct"],
+                    "accuracy": round(data["correct"] / data["total"], 3)
+                }
+        return result
+
+
+# ── Production pattern operations (ACT-R compilation) ────────────────
+
+def record_pattern_step(pattern_name: str, steps: list[str],
+                         duration_ms: int = None,
+                         db_path: str = None) -> dict:
+    """Record a completed multi-step pattern. If seen 3+ times, mark as compiled."""
+    now = int(time.time() * 1000)
+    steps_json = json.dumps(steps)
+    with get_db(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM production_patterns WHERE pattern_name = ?",
+            (pattern_name,)
+        ).fetchone()
+        if row:
+            existing = dict(row)
+            new_count = existing["success_count"] + 1
+            # Update running average duration
+            if duration_ms and existing["avg_duration_ms"]:
+                avg = (existing["avg_duration_ms"] * existing["success_count"] + duration_ms) / new_count
+            else:
+                avg = duration_ms or existing["avg_duration_ms"]
+            conn.execute(
+                "UPDATE production_patterns SET success_count = ?, avg_duration_ms = ?, "
+                "last_used = ? WHERE id = ?",
+                (new_count, avg, now, existing["id"])
+            )
+            compiled = new_count >= 3
+            return {
+                "pattern": pattern_name, "count": new_count,
+                "compiled": compiled,
+                "message": f"Pattern '{pattern_name}' seen {new_count} times" +
+                           (" — COMPILED as procedure" if compiled else "")
+            }
+        else:
+            conn.execute(
+                "INSERT INTO production_patterns "
+                "(pattern_name, steps, success_count, avg_duration_ms, last_used, created_at) "
+                "VALUES (?, ?, 1, ?, ?, ?)",
+                (pattern_name, steps_json, duration_ms, now, now)
+            )
+            return {"pattern": pattern_name, "count": 1, "compiled": False,
+                    "message": f"New pattern '{pattern_name}' recorded (1/3 for compilation)"}
+
+
+def record_pattern_failure(pattern_name: str, db_path: str = None):
+    """Record a pattern failure (decompile if too many failures)."""
+    with get_db(db_path) as conn:
+        conn.execute(
+            "UPDATE production_patterns SET fail_count = fail_count + 1 WHERE pattern_name = ?",
+            (pattern_name,)
+        )
+
+
+def get_compiled_patterns(min_count: int = 3, db_path: str = None) -> list[dict]:
+    """Get all compiled (frequently successful) patterns."""
+    with get_db(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM production_patterns WHERE success_count >= ? "
+            "AND (fail_count * 2) < success_count "
+            "ORDER BY success_count DESC",
+            (min_count,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def find_matching_pattern(step_prefix: str, db_path: str = None) -> list[dict]:
+    """Find compiled patterns that start with a given step (for auto-completion)."""
+    with get_db(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM production_patterns WHERE success_count >= 3 "
+            "AND steps LIKE ? ORDER BY success_count DESC LIMIT 5",
+            (f'["{step_prefix}%',)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+# ── Impasse operations (SOAR-style) ─────────────────────────────────
+
+def create_impasse(original_goal: str, stuck_description: str,
+                   attempts: int = 0, db_path: str = None) -> int:
+    """Record an impasse (stuck state) for a goal."""
+    now = int(time.time() * 1000)
+    with get_db(db_path) as conn:
+        cursor = conn.execute(
+            "INSERT INTO impasse_log "
+            "(original_goal, stuck_description, attempts, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (original_goal, stuck_description, attempts, now)
+        )
+        return cursor.lastrowid
+
+
+def set_impasse_subgoal(impasse_id: int, subgoal: str,
+                         db_path: str = None):
+    """Set the subgoal to resolve an impasse."""
+    with get_db(db_path) as conn:
+        conn.execute(
+            "UPDATE impasse_log SET subgoal = ?, status = 'investigating' WHERE id = ?",
+            (subgoal, impasse_id)
+        )
+
+
+def resolve_impasse(impasse_id: int, resolution: str,
+                     db_path: str = None):
+    """Resolve an impasse with the solution found."""
+    now = int(time.time() * 1000)
+    with get_db(db_path) as conn:
+        conn.execute(
+            "UPDATE impasse_log SET resolution = ?, status = 'resolved', resolved_at = ? "
+            "WHERE id = ?",
+            (resolution, now, impasse_id)
+        )
+
+
+def find_similar_impasse(goal: str, db_path: str = None) -> list[dict]:
+    """Find past impasses similar to current goal (for learning from past resolutions)."""
+    words = [w.lower() for w in goal.strip().split() if len(w) >= 3]
+    if not words:
+        return []
+    with get_db(db_path) as conn:
+        conditions = []
+        params = []
+        for word in words:
+            conditions.append("(LOWER(original_goal) LIKE ? OR LOWER(stuck_description) LIKE ?)")
+            params.extend([f"%{word}%", f"%{word}%"])
+        where = " OR ".join(conditions)
+        rows = conn.execute(
+            f"SELECT * FROM impasse_log WHERE status = 'resolved' AND ({where}) "
+            f"ORDER BY resolved_at DESC LIMIT 5",
+            params
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_open_impasses(db_path: str = None) -> list[dict]:
+    """Get all open (unresolved) impasses."""
+    with get_db(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM impasse_log WHERE status != 'resolved' ORDER BY created_at DESC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+# ── Memory chunking operations ──────────────────────────────────────
+
+def find_chunkable_memories(weight_threshold: float = 3.5,
+                             min_coactivations: int = 5,
+                             db_path: str = None) -> list[dict]:
+    """Find pairs of memories that should be chunked (merged).
+    Returns pairs with strong edges (high weight + many co-activations)."""
+    with get_db(db_path) as conn:
+        rows = conn.execute(
+            "SELECT e.source_id, e.target_id, e.weight, e.co_activation_count, "
+            "m1.title as source_title, m1.memory_type as source_type, "
+            "m2.title as target_title, m2.memory_type as target_type "
+            "FROM memory_edges e "
+            "JOIN structured_memory m1 ON e.source_id = m1.id "
+            "JOIN structured_memory m2 ON e.target_id = m2.id "
+            "WHERE e.weight >= ? AND e.co_activation_count >= ? "
+            "ORDER BY e.weight DESC, e.co_activation_count DESC",
+            (weight_threshold, min_coactivations)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def chunk_memories(source_id: int, target_id: int, chunk_title: str,
+                   chunk_content: str, db_path: str = None) -> int:
+    """Merge two memories into a chunk. Creates new semantic memory,
+    links it to originals, and marks originals as chunked."""
+    now = int(time.time() * 1000)
+
+    # Step 1: Create chunk memory and read edges (single connection)
+    edges_to_copy = []
+    with get_db(db_path) as conn:
+        cursor = conn.execute(
+            "INSERT INTO structured_memory "
+            "(memory_type, category, title, content, keywords, confidence, "
+            "created_at, last_accessed, source) "
+            "VALUES ('semantic', 'chunk', ?, ?, ?, 0.9, ?, ?, 'chunked')",
+            (chunk_title, chunk_content, f"chunk,merged,{source_id},{target_id}", now, now)
+        )
+        chunk_id = cursor.lastrowid
+
+        # Read edges to copy (while we have the connection)
+        for orig_id in (source_id, target_id):
+            edges = conn.execute(
+                "SELECT target_id, relationship, weight FROM memory_edges "
+                "WHERE source_id = ? AND target_id NOT IN (?, ?)",
+                (orig_id, source_id, target_id)
+            ).fetchall()
+            for e in edges:
+                edges_to_copy.append((e["target_id"], e["relationship"], e["weight"]))
+
+    # Step 2: Add edges (separate connections to avoid lock)
+    add_edge(chunk_id, source_id, "chunked_from", weight=2.0, db_path=db_path)
+    add_edge(chunk_id, target_id, "chunked_from", weight=2.0, db_path=db_path)
+    for target, rel, weight in edges_to_copy:
+        add_edge(chunk_id, target, rel, weight * 0.8, db_path=db_path)
+
+    return chunk_id
 
 
 # Initialize on import

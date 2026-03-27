@@ -1550,6 +1550,14 @@ def tool_hebbian_learn(args):
       {})
 def tool_memory_consolidate(args):
     stats = db().consolidate_memories()
+    # Also run memory chunking (SOAR pattern) during consolidation
+    chunkable = db().find_chunkable_memories()
+    stats["chunkable_pairs"] = len(chunkable)
+    if chunkable:
+        stats["chunk_hint"] = (
+            f"Found {len(chunkable)} memory pairs ready for chunking. "
+            f"Use chunk_memories tool with auto_chunk=true to merge them."
+        )
     return {"status": "ok", **stats}
 
 
@@ -1607,6 +1615,13 @@ def tool_wm_clear(args):
       {})
 def tool_enhanced_stats(args):
     stats = db().enhanced_stats()
+    # Add calibration accuracy breakdown
+    try:
+        cal = db().get_calibration_stats()
+        if cal.get("total", 0) > 0:
+            stats["calibration_accuracy"] = cal
+    except Exception:
+        pass
     return {"status": "ok", **stats}
 
 
@@ -1812,6 +1827,22 @@ def tool_prepare_context(args):
                 unique.append(m)
         return unique
 
+    # 0. Check for compiled procedures FIRST (ACT-R: compiled = instant recall)
+    compiled_procedure = None
+    compiled_patterns = db().get_compiled_patterns()
+    # Search by keyword overlap with task
+    task_words = set(task.lower().split())
+    for p in compiled_patterns:
+        name_words = set(p["pattern_name"].replace("_", " ").lower().split())
+        if task_words & name_words:
+            compiled_procedure = {
+                "pattern": p["pattern_name"],
+                "steps": json.loads(p["steps"]),
+                "success_count": p["success_count"],
+                "message": f"Compiled procedure found ({p['success_count']} successes). Follow these steps."
+            }
+            break
+
     # 1. Recall relevant memories (scored by relevance)
     memories = _dedup(db().recall_memories(query=task, max_results=5))
     if domain:
@@ -1830,13 +1861,24 @@ def tool_prepare_context(args):
     antipatterns = _dedup(db().recall_memories(
         category="antipattern", max_results=5))
 
-    # 5. Apply memory decay (maintenance — runs opportunistically)
+    # 5. Check for past impasses on similar tasks (SOAR: learn from stuck states)
+    past_impasses = db().find_similar_impasse(task)
+    impasse_warnings = []
+    for imp in past_impasses[:2]:
+        if imp.get("resolution"):
+            impasse_warnings.append({
+                "past_problem": imp["stuck_description"][:100],
+                "resolution": imp["resolution"][:200],
+                "message": "Past impasse on similar task — solution is known"
+            })
+
+    # 6. Apply memory decay (maintenance — runs opportunistically)
     try:
         db().decay_memories()
     except Exception:
         pass
 
-    # 6. Build briefing — include relevance scores
+    # 7. Build briefing — include relevance scores
     def _fmt(m, max_len=300):
         entry = {"title": m["title"], "type": m["memory_type"],
                  "confidence": m["confidence"]}
@@ -1857,6 +1899,12 @@ def tool_prepare_context(args):
         "warnings": [_fmt(m) for m in antipatterns],
         "total_memories_searched": len(seen_ids),
     }
+
+    # Add compiled procedure if found (ACT-R: shortcut the whole process)
+    if compiled_procedure:
+        briefing["compiled_procedure"] = compiled_procedure
+    if impasse_warnings:
+        briefing["past_impasse_resolutions"] = impasse_warnings
 
     return {"status": "ok", "briefing": briefing}
 
@@ -1993,15 +2041,24 @@ def tool_reflect(args):
         "recommendations": []
     }
 
-    # Check for circular reasoning
+    # Check for circular reasoning → trigger impasse detection (SOAR)
     if attempts >= 3:
         result["circular_detected"] = True
         result["on_track"] = False
         result["recommendations"].append(
-            "CIRCULAR REASONING DETECTED: You've tried this step 3+ times. "
-            "List all approaches, identify root cause, try fundamentally different approach. "
-            "If stuck, ask the user."
+            "IMPASSE DETECTED (SOAR pattern): You've tried this step 3+ times. "
+            "STOP RETRYING. Use detect_impasse tool to create a subgoal. "
+            "Decompose the blocking issue and resolve it independently."
         )
+        # Auto-check for past impasse resolutions
+        past_impasses = db().find_similar_impasse(goal)
+        if past_impasses:
+            for p in past_impasses[:2]:
+                if p.get("resolution"):
+                    result["recommendations"].append(
+                        f"PAST RESOLUTION: '{p['resolution']}' "
+                        f"(for: '{p['stuck_description'][:60]}')"
+                    )
 
     # Check for keywords suggesting problems
     problem_keywords = ["error", "failed", "broken", "crash", "bug", "wrong"]
@@ -2059,49 +2116,77 @@ def tool_reflect(args):
        "dependencies_clear": {"type": "boolean", "description": "Are all dependencies/prerequisites clear?"}},
       ["action"])
 def tool_confidence_check(args):
-    score = 0.8  # Base confidence
+    # ── Bayesian-enhanced confidence (Jaynes Ch. 4) ──
+    # Start with prior evidence in decibels (0 db = 50/50)
+    evidence_db = 0.0  # Prior: no evidence either way
     concerns = []
 
-    # Conservative defaults: assume NOT read and dependencies NOT clear unless stated
-    if not args.get("have_read_target", False):
-        score -= 0.3
-        concerns.append("Haven't read the target file — read it first")
+    # Evidence from reading the target: +6 db if read, -10 db if not
+    if args.get("have_read_target", False):
+        evidence_db += 6.0  # 4:1 odds improvement from having read the file
+    else:
+        evidence_db -= 10.0  # 10:1 odds against — major risk
+        concerns.append("Haven't read the target file — read it first (-10 db)")
 
+    # Evidence from past failures: -6 db per relevant failure
     if args.get("similar_failed_before", False):
-        score -= 0.25
-        concerns.append("Similar action failed before — try different approach")
+        evidence_db -= 6.0
+        concerns.append("Similar action failed before — try different approach (-6 db)")
 
-    if not args.get("dependencies_clear", False):
-        score -= 0.2
-        concerns.append("Dependencies unclear — verify prerequisites")
+    # Evidence from dependency clarity: +3 db if clear, -6 db if not
+    if args.get("dependencies_clear", False):
+        evidence_db += 3.0
+    else:
+        evidence_db -= 6.0
+        concerns.append("Dependencies unclear — verify prerequisites (-6 db)")
 
-    # Check memory for past failures on this topic
-    # Extract content words for better matching
+    # Evidence from memory: search for past episodes
     stop_words = {"the", "a", "an", "is", "to", "and", "or", "in", "for", "of",
                   "edit", "modify", "change", "update", "add", "remove", "fix"}
     action_words = [w for w in args["action"].lower().split() if w not in stop_words]
     search_query = " ".join(action_words) if action_words else args["action"]
     memories = db().recall_memories(
-        query=search_query, memory_type="episodic", max_results=2)
+        query=search_query, memory_type="episodic", max_results=3)
     for m in memories:
-        if any(kw in m.get("content", "").lower()
-               for kw in ["failed", "error", "wrong", "broke"]):
-            score -= 0.15
-            concerns.append(f"Past issue found: {m['title']}")
+        content = m.get("content", "").lower()
+        if any(kw in content for kw in ["failed", "error", "wrong", "broke"]):
+            evidence_db -= 3.0  # Each past failure is weak negative evidence
+            concerns.append(f"Past issue: {m['title']} (-3 db)")
+        elif any(kw in content for kw in ["success", "fixed", "worked", "resolved"]):
+            evidence_db += 3.0  # Each past success is weak positive evidence
 
-    score = max(0.0, min(1.0, score))
-    level = "HIGH" if score >= 0.8 else "MEDIUM" if score >= 0.5 else "LOW"
+    # Check for compiled procedures (ACT-R: familiar = confident)
+    procedures = db().recall_memories(
+        query=search_query, memory_type="procedural", max_results=1)
+    if procedures:
+        evidence_db += 6.0  # Known procedure: 4:1 odds improvement
+
+    # Check for past impasse resolutions
+    past_impasses = db().find_similar_impasse(args["action"])
+    if past_impasses:
+        evidence_db += 3.0  # We've resolved something similar before
+
+    # Convert db to 0-1 scale for backwards compatibility
+    odds = 10 ** (evidence_db / 10.0)
+    probability = odds / (1.0 + odds) if odds < 1e15 else 1.0
+    score = max(0.0, min(1.0, probability))
+
+    level = "HIGH" if evidence_db > 6 else "MEDIUM" if evidence_db > -3 else "LOW"
 
     result = {
         "confidence": round(score, 2),
+        "evidence_db": round(evidence_db, 1),
         "level": level,
         "concerns": concerns,
         "recommendation": (
-            "Proceed normally" if level == "HIGH"
-            else "Proceed with caution, state assumptions" if level == "MEDIUM"
-            else "STOP — address concerns before proceeding"
+            f"Proceed normally ({evidence_db:+.0f} db)" if level == "HIGH"
+            else f"Proceed with caution, state assumptions ({evidence_db:+.0f} db)" if level == "MEDIUM"
+            else f"STOP — address concerns before proceeding ({evidence_db:+.0f} db)"
         )
     }
+
+    # Log for calibration tracking
+    db().log_calibration(evidence_db, level, args["action"])
 
     return {"status": "ok", **result}
 
@@ -2128,12 +2213,18 @@ def tool_traverse_graph(args):
 
 @tool("run_cognitive_workflow",
       "Run a predefined multi-step cognitive workflow. "
-      "AUTO-INVOKE when: (1) 'before_edit' — ALWAYS before editing files (prepares context + confidence + antipatterns); "
-      "(2) 'after_edit' — ALWAYS after completing an edit (reflects + saves lesson); "
-      "(3) 'full_task' — for complete task lifecycle; "
-      "(4) 'session_start' — at the beginning of each session (checks messages + prepares context + recalls recent). "
+      "AUTO-INVOKE when: (1) 'before_edit' — ALWAYS before editing files; "
+      "(2) 'after_edit' — ALWAYS after completing an edit; "
+      "(3) 'session_start' — at the beginning of each session; "
+      "(4) 'on_error' — when an error occurs (searches + hypothesizes + checks impasse); "
+      "(5) 'debugging' — when debugging with unclear cause (multi-hypothesis + memory); "
+      "(6) 'test_failure' — when tests fail (hypothesis + impasse if repeated); "
+      "(7) 'code_review' — before merging/reviewing code changes; "
+      "(8) 'after_success' — after successful completion (compile procedure + celebrate). "
       "This is the PREFERRED way to use cognitive tools — it chains them automatically.",
-      {"workflow": {"type": "string", "enum": ["before_edit", "after_edit", "full_task", "session_start", "on_error"],
+      {"workflow": {"type": "string",
+                    "enum": ["before_edit", "after_edit", "full_task", "session_start",
+                             "on_error", "debugging", "test_failure", "code_review", "after_success"],
                     "description": "Which workflow to run"},
        "task_description": {"type": "string", "description": "What you're doing"},
        "domain": {"type": "string", "description": "Domain: build, security, ui, debugging"},
@@ -2141,100 +2232,303 @@ def tool_traverse_graph(args):
        "lines_changed": {"type": "number", "description": "Approx lines being changed"},
        "goal": {"type": "string", "description": "Original user goal (for after_edit/full_task)"},
        "current_state": {"type": "string", "description": "Current state (for after_edit)"},
-       "lesson_learned": {"type": "string", "description": "What was learned (for after_edit)"}},
+       "lesson_learned": {"type": "string", "description": "What was learned (for after_edit)"},
+       "attempts": {"type": "number", "description": "Number of attempts (for on_error/test_failure)"},
+       "hypotheses": {"type": "array", "items": {"type": "object"},
+                      "description": "Pre-formed hypotheses for debugging workflow"},
+       "steps_taken": {"type": "array", "items": {"type": "string"},
+                       "description": "Steps taken (for after_success procedure recording)"}},
       ["workflow", "task_description"])
 def tool_run_cognitive_workflow(args):
     workflow_name = args["workflow"]
     task = args["task_description"]
     results = {}
 
+    # ── on_error: search + hypothesize + check impasse ────────────────
     if workflow_name == "on_error":
-        # On-error workflow: search memories for similar errors, check cross-project
         results["local_memories"] = tool_recall_memories({
-            "query": task,
-            "memory_type": "episodic",
-            "max_results": 5,
+            "query": task, "memory_type": "episodic", "max_results": 5,
         })
-
         results["cross_project"] = tool_cross_project_search({
-            "query": task,
-            "max_results": 5,
+            "query": task, "max_results": 5,
         })
 
-        # Check if this is a retry
+        attempts = int(args.get("attempts", 1))
+        is_retry = attempts > 1
+
         results["antipatterns"] = tool_check_antipatterns({
             "proposed_action": f"fix error: {task}",
-            "is_retry": args.get("have_read_target", False),  # reuse field for retry flag
+            "is_retry": is_retry,
         })
 
-        # Build advice
+        # NEW: Auto-generate hypotheses about the error cause
         local_count = results["local_memories"].get("count", 0)
         cross_count = results["cross_project"].get("count", 0)
-        results["advice"] = (
-            f"Found {local_count} local memories and {cross_count} cross-project matches for this error. "
-            f"Review them before attempting a fix."
-        )
+
+        if local_count == 0 and cross_count == 0:
+            # No past context → generate hypotheses
+            results["hypothesis_hint"] = (
+                "No past memories match this error. Use multi_hypothesis to "
+                "enumerate possible causes before attempting a fix."
+            )
+
+        # NEW: If 3+ attempts, trigger impasse detection
+        if attempts >= 3:
+            results["impasse"] = tool_detect_impasse({
+                "original_goal": args.get("goal", task),
+                "stuck_on": task,
+                "attempts": attempts,
+                "approaches_tried": args.get("steps_taken", []),
+            })
+            results["advice"] = (
+                f"IMPASSE after {attempts} attempts. "
+                f"Found {local_count} local + {cross_count} cross-project memories. "
+                f"Decompose the problem using the subgoal suggestions."
+            )
+        else:
+            results["advice"] = (
+                f"Found {local_count} local + {cross_count} cross-project memories. "
+                f"Review them before attempting a fix."
+            )
         return {"status": "ok", "workflow": workflow_name, **results}
 
-    if workflow_name == "session_start":
-        # Session start workflow: check messages, recall recent, prepare context
-        results["magichat"] = tool_check_magichat_messages({})
-
-        # Recall recent episodic memories (what happened last session)
-        results["recent_memories"] = tool_recall_memories({
-            "memory_type": "episodic",
-            "max_results": 5,
+    # ── debugging: multi-hypothesis + memory + impasse check ──────────
+    if workflow_name == "debugging":
+        # Step 1: Prepare context
+        results["context"] = tool_prepare_context({
+            "task_description": task, "domain": "debugging",
         })
 
-        # Check for active instances
+        # Step 2: Multi-hypothesis reasoning (MUST have 2+ hypotheses)
+        hypotheses = args.get("hypotheses", [])
+        if len(hypotheses) >= 2:
+            results["hypotheses"] = tool_multi_hypothesis({
+                "problem": task,
+                "hypotheses": hypotheses,
+                "context": args.get("current_state", ""),
+            })
+        else:
+            results["hypothesis_hint"] = (
+                "Debugging workflow requires 2+ hypotheses. "
+                "Use multi_hypothesis(problem, hypotheses=[{name, reasoning, prior_db, "
+                "evidence_for, evidence_against}, ...]) to generate them."
+            )
+
+        # Step 3: Check for impasse
+        attempts = int(args.get("attempts", 1))
+        if attempts >= 3:
+            results["impasse"] = tool_detect_impasse({
+                "original_goal": task,
+                "stuck_on": args.get("current_state", task),
+                "attempts": attempts,
+            })
+
+        return {"status": "ok", "workflow": workflow_name, **results}
+
+    # ── test_failure: hypothesis about why + impasse if repeated ──────
+    if workflow_name == "test_failure":
+        # Step 1: Search for past test failures
+        results["past_failures"] = tool_recall_memories({
+            "query": f"test failure {task}",
+            "memory_type": "episodic",
+            "max_results": 3,
+        })
+
+        # Step 2: Check for compiled fix procedures
+        results["known_fixes"] = tool_recall_procedure({"query": f"fix test {task}"})
+
+        # Step 3: Reflect on progress
+        attempts = int(args.get("attempts", 1))
+        results["reflection"] = tool_reflect({
+            "goal": f"Fix failing test: {task}",
+            "current_state": args.get("current_state", "test still failing"),
+            "attempts_on_current_step": attempts,
+        })
+
+        # Step 4: If repeated failure, trigger impasse
+        if attempts >= 3:
+            results["impasse"] = tool_detect_impasse({
+                "original_goal": f"Fix test: {task}",
+                "stuck_on": args.get("current_state", "test keeps failing"),
+                "attempts": attempts,
+                "approaches_tried": args.get("steps_taken", []),
+            })
+            results["action"] = "IMPASSE — use subgoal suggestions to decompose the test failure."
+        elif results["known_fixes"].get("found"):
+            results["action"] = "Compiled fix procedure found — follow the steps."
+        else:
+            results["action"] = (
+                "Use multi_hypothesis to enumerate possible causes of the test failure "
+                "before attempting another fix."
+            )
+        return {"status": "ok", "workflow": workflow_name, **results}
+
+    # ── code_review: security + dependencies + confidence ─────────────
+    if workflow_name == "code_review":
+        # Step 1: Prepare context with security focus
+        results["context"] = tool_prepare_context({
+            "task_description": task,
+            "domain": args.get("domain", "security"),
+        })
+
+        # Step 2: Anti-pattern check
+        results["antipatterns"] = tool_check_antipatterns({
+            "proposed_action": task,
+            "lines_changed": args.get("lines_changed", 0),
+            "modifies_config": any(w in task.lower() for w in
+                                   ["config", "settings", "env", "permissions"]),
+        })
+
+        # Step 3: Bayesian confidence check
+        results["confidence"] = tool_confidence_check({
+            "action": task,
+            "have_read_target": args.get("have_read_target", True),
+            "dependencies_clear": True,
+        })
+
+        # Step 4: Security check via Prolog if available
+        if _prolog_available:
+            try:
+                results["security"] = tool_prolog_validate_security({
+                    "action": task,
+                })
+            except Exception:
+                pass
+
+        # Aggregate
+        conf = results["confidence"]
+        ap = results["antipatterns"]
+        if conf.get("level") == "LOW":
+            results["verdict"] = "BLOCK — low confidence, do not merge without addressing concerns."
+        elif not ap.get("safe_to_proceed"):
+            results["verdict"] = "REVIEW NEEDED — anti-pattern warnings require attention."
+        else:
+            results["verdict"] = f"APPROVE — confidence {conf.get('evidence_db', 0):+.0f} db, no anti-patterns."
+
+        return {"status": "ok", "workflow": workflow_name, **results}
+
+    # ── after_success: record procedure + save lesson + celebrate ─────
+    if workflow_name == "after_success":
+        goal = args.get("goal", task)
+        steps = args.get("steps_taken", [])
+
+        # Step 1: Record procedure for compilation (ACT-R)
+        if steps:
+            # Create a pattern name from the task
+            pattern_name = "_".join(task.lower().split()[:3]).replace("/", "_")
+            results["procedure"] = tool_record_procedure({
+                "pattern_name": pattern_name,
+                "steps": steps,
+                "success": True,
+            })
+
+        # Step 2: Save lesson
+        lesson = args.get("lesson_learned", "")
+        if lesson:
+            results["memory"] = tool_save_memory({
+                "memory_type": "episodic",
+                "title": f"Success: {task[:60]}",
+                "content": f"Goal: {goal}\nSteps: {', '.join(steps) if steps else 'N/A'}\nLesson: {lesson}",
+                "category": args.get("domain", "general"),
+                "keywords": ",".join(task.lower().split()[:5]),
+            })
+
+        # Step 3: Reflect (should be on-track)
+        results["reflection"] = tool_reflect({
+            "goal": goal,
+            "current_state": "completed successfully",
+            "attempts_on_current_step": 1,
+        })
+
+        # Step 4: Resolve any open calibration entries as success
+        results["calibration_note"] = (
+            "If you had a confidence prediction for this task, "
+            "call record_outcome with outcome='success' to improve calibration."
+        )
+
+        return {"status": "ok", "workflow": workflow_name, **results}
+
+    # ── session_start: messages + recall + context + consolidation ─────
+    if workflow_name == "session_start":
+        results["magichat"] = tool_check_magichat_messages({})
+
+        results["recent_memories"] = tool_recall_memories({
+            "memory_type": "episodic", "max_results": 5,
+        })
+
         results["instances"] = tool_list_instances({})
 
-        # Prepare context if task is given
+        # NEW: Check for open impasses from previous sessions
+        open_impasses = db().get_open_impasses()
+        if open_impasses:
+            results["open_impasses"] = [{
+                "id": i["id"],
+                "goal": i["original_goal"][:80],
+                "stuck": i["stuck_description"][:80],
+                "attempts": i["attempts"],
+            } for i in open_impasses[:3]]
+
+        # NEW: Report compiled procedures count
+        compiled = db().get_compiled_patterns()
+        results["compiled_procedures"] = len(compiled)
+
         if task and task != "session_start":
             results["context"] = tool_prepare_context({
                 "task_description": task,
                 "domain": args.get("domain"),
             })
 
-        # Run memory consolidation (maintenance)
         try:
             results["consolidation"] = tool_memory_consolidate({})
         except Exception:
             pass
 
-        # Build session summary
+        # NEW: Report calibration stats if available
+        try:
+            cal = db().get_calibration_stats()
+            if cal.get("total", 0) > 0:
+                results["calibration"] = cal
+        except Exception:
+            pass
+
         msg_count = results["magichat"].get("count", 0)
         inst_count = results["instances"].get("count", 0)
         mem_count = results["recent_memories"].get("count", 0)
+        imp_count = len(results.get("open_impasses", []))
         results["summary"] = (
             f"Session started. "
-            f"MagicHat: {msg_count} unread message(s). "
-            f"Active instances: {inst_count}. "
-            f"Recent memories: {mem_count}."
+            f"MagicHat: {msg_count} unread. "
+            f"Instances: {inst_count} active. "
+            f"Memories: {mem_count} recent. "
+            f"Compiled procedures: {results['compiled_procedures']}."
+            + (f" Open impasses: {imp_count} — resolve before starting new work." if imp_count else "")
         )
         return {"status": "ok", "workflow": workflow_name, **results}
 
+    # ── before_edit: context + confidence + antipatterns ───────────────
     if workflow_name in ("before_edit", "full_task"):
-        # Step 1: Prepare context
         results["context"] = tool_prepare_context({
             "task_description": task,
             "domain": args.get("domain")
         })
 
-        # Step 2: Confidence check
         results["confidence"] = tool_confidence_check({
             "action": task,
             "have_read_target": args.get("have_read_target", False),
             "dependencies_clear": args.get("have_read_target", False),
         })
 
-        # Step 3: Anti-pattern check
         results["antipatterns"] = tool_check_antipatterns({
             "proposed_action": task,
             "lines_changed": args.get("lines_changed", 0),
         })
 
-        # Aggregate recommendation
+        # NEW: If context has compiled procedure, highlight it
+        ctx = results.get("context", {})
+        briefing = ctx.get("briefing", {})
+        if briefing.get("compiled_procedure"):
+            results["compiled_procedure"] = briefing["compiled_procedure"]
+
         conf = results["confidence"]
         ap = results["antipatterns"]
         if conf.get("level") == "LOW":
@@ -2244,15 +2538,15 @@ def tool_run_cognitive_workflow(args):
         else:
             results["recommendation"] = "PROCEED — context loaded, confidence OK, no anti-patterns."
 
+    # ── after_edit: reflect + save lesson + record procedure ──────────
     if workflow_name in ("after_edit", "full_task"):
         goal = args.get("goal", task)
         current = args.get("current_state", "completed")
 
-        # Reflect
         results["reflection"] = tool_reflect({
             "goal": goal,
             "current_state": current,
-            "attempts_on_current_step": 1,
+            "attempts_on_current_step": int(args.get("attempts", 1)),
         })
 
         # Save lesson if provided
@@ -2264,6 +2558,16 @@ def tool_run_cognitive_workflow(args):
                 "content": lesson,
                 "category": args.get("domain", "general"),
                 "keywords": ",".join(task.lower().split()[:5]),
+            })
+
+        # NEW: Record procedure on success (ACT-R compilation)
+        steps = args.get("steps_taken", [])
+        if steps and "success" in current.lower():
+            pattern_name = "_".join(task.lower().split()[:3]).replace("/", "_")
+            results["procedure"] = tool_record_procedure({
+                "pattern_name": pattern_name,
+                "steps": steps,
+                "success": True,
             })
 
     return {"status": "ok", "workflow": workflow_name, **results}
@@ -2283,6 +2587,547 @@ def tool_cross_project_search(args):
         int(args.get("max_results", 10))
     )
     return {"status": "ok", "results": results, "count": len(results)}
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  BAYESIAN CONFIDENCE ENGINE (Jaynes-inspired)
+# ═══════════════════════════════════════════════════════════════════════
+
+@tool("bayesian_confidence",
+      "Bayesian confidence assessment using evidence in decibels (Jaynes Ch. 4). "
+      "Replaces heuristic confidence_check with principled reasoning. "
+      "Creates competing hypotheses, updates with evidence, recommends action based on posterior odds. "
+      "AUTO-INVOKE when: (1) multiple possible approaches to a problem; (2) debugging with unclear cause; "
+      "(3) before any security-critical decision; (4) when confidence_check returns MEDIUM.",
+      {"task": {"type": "string", "description": "What you're trying to decide"},
+       "hypotheses": {"type": "array", "items": {"type": "object"},
+                      "description": "List of {name, prior_db} hypotheses. prior_db: 0=50/50, +10=10:1 likely, -10=10:1 unlikely"},
+       "evidence": {"type": "array", "items": {"type": "object"},
+                    "description": "List of {description, supports_hypothesis, strength_db} evidence items. "
+                                   "strength_db: 3=2:1, 6=4:1, 10=10:1, 20=100:1"},
+       "session_id": {"type": "string", "description": "Session ID for tracking (optional)"}},
+      ["task", "hypotheses"])
+def tool_bayesian_confidence(args):
+    task = args["task"]
+    hypotheses = args["hypotheses"]
+    evidence_items = args.get("evidence", [])
+    session_id = args.get("session_id", "default")
+
+    # Validate: must have at least 2 hypotheses (Jaynes: always enumerate alternatives)
+    if len(hypotheses) < 2:
+        # Auto-add the complement hypothesis
+        h_name = hypotheses[0]["name"] if hypotheses else task
+        hypotheses = [
+            {"name": h_name, "prior_db": hypotheses[0].get("prior_db", 0.0) if hypotheses else 0.0},
+            {"name": f"Not: {h_name}", "prior_db": -(hypotheses[0].get('prior_db', 0.0) if hypotheses else 0.0)}
+        ]
+
+    # Create hypothesis set in DB
+    h_ids = db().create_hypothesis_set(session_id, task, hypotheses)
+
+    # Apply evidence to each hypothesis
+    results = []
+    for i, (h, h_id) in enumerate(zip(hypotheses, h_ids)):
+        current_db = h.get("prior_db", 0.0)
+        for ev in evidence_items:
+            # Evidence supports a specific hypothesis by name
+            target = ev.get("supports_hypothesis", hypotheses[0]["name"])
+            strength = ev.get("strength_db", 3.0)
+            if target == h["name"]:
+                likelihood_db = strength  # Supports this hypothesis
+            else:
+                likelihood_db = -strength / max(len(hypotheses) - 1, 1)  # Spreads against others
+            result = db().update_hypothesis_evidence(h_id, ev["description"], likelihood_db)
+            if "current_db" in result:
+                current_db = result["current_db"]
+
+        results.append({
+            "hypothesis": h["name"],
+            "prior_db": round(h.get("prior_db", 0.0), 1),
+            "posterior_db": round(current_db, 1),
+            "level": "HIGH" if current_db > 10 else "MEDIUM" if current_db > 0 else "LOW",
+            "id": h_id,
+        })
+
+    # Sort by posterior
+    results.sort(key=lambda r: r["posterior_db"], reverse=True)
+
+    # Recommendation based on separation between top hypotheses
+    best = results[0]
+    second = results[1] if len(results) > 1 else {"posterior_db": -999}
+    separation = best["posterior_db"] - second["posterior_db"]
+
+    if best["posterior_db"] < 0:
+        recommendation = "STOP — no hypothesis has positive evidence. Gather more information."
+    elif separation < 6:  # Less than 4:1 odds between top two
+        recommendation = (f"UNCERTAIN — top hypotheses within {separation:.0f} db. "
+                         f"Seek evidence to distinguish '{best['hypothesis']}' from '{second.get('hypothesis', '?')}'.")
+    elif best["posterior_db"] > 10:
+        recommendation = f"PROCEED — '{best['hypothesis']}' strongly supported ({best['posterior_db']:.0f} db)."
+    else:
+        recommendation = f"CAUTION — '{best['hypothesis']}' moderately supported ({best['posterior_db']:.0f} db)."
+
+    # Log for calibration
+    db().log_calibration(
+        best["posterior_db"], best["level"], task,
+        domain=None
+    )
+
+    return {
+        "status": "ok",
+        "hypotheses": results,
+        "best": best["hypothesis"],
+        "separation_db": round(separation, 1),
+        "recommendation": recommendation,
+        "jaynes_note": "Evidence in decibels: +10db=10:1 odds, +20db=100:1, +30db=1000:1"
+    }
+
+
+@tool("update_evidence",
+      "Update a running Bayesian hypothesis with new evidence. "
+      "Use after bayesian_confidence to incorporate new findings. "
+      "AUTO-INVOKE when: new information relevant to an active hypothesis set arrives.",
+      {"hypothesis_id": {"type": "number", "description": "ID of hypothesis to update"},
+       "evidence": {"type": "string", "description": "What was observed"},
+       "strength_db": {"type": "number", "description": "Evidence strength in db: 3=weak, 6=moderate, 10=strong, 20=decisive"}},
+      ["hypothesis_id", "evidence", "strength_db"])
+def tool_update_evidence(args):
+    result = db().update_hypothesis_evidence(
+        int(args["hypothesis_id"]),
+        args["evidence"],
+        float(args["strength_db"])
+    )
+    return {"status": "ok", **result}
+
+
+@tool("resolve_hypothesis",
+      "Mark a hypothesis as resolved with its actual outcome. "
+      "CRITICAL for calibration: always resolve hypotheses after discovering the truth. "
+      "AUTO-INVOKE when: the actual cause/solution is discovered.",
+      {"hypothesis_id": {"type": "number", "description": "ID of hypothesis to resolve"},
+       "outcome": {"type": "string", "enum": ["correct", "incorrect", "partial"],
+                   "description": "Was the hypothesis correct?"}},
+      ["hypothesis_id", "outcome"])
+def tool_resolve_hypothesis(args):
+    db().resolve_hypothesis(int(args["hypothesis_id"]), args["outcome"])
+    # Also update calibration log
+    return {"status": "ok", "message": f"Hypothesis {args['hypothesis_id']} resolved as {args['outcome']}"}
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  MULTI-HYPOTHESIS REASONING (GoT + Jaynes)
+# ═══════════════════════════════════════════════════════════════════════
+
+@tool("multi_hypothesis",
+      "Generate and evaluate multiple hypotheses for a problem. Based on Graph-of-Thought + "
+      "Jaynes alternative hypothesis principle. NEVER commit to a single explanation without this. "
+      "AUTO-INVOKE when: (1) debugging with unclear cause; (2) test failures; (3) surprising results; "
+      "(4) choosing between approaches; (5) any time you'd normally guess.",
+      {"problem": {"type": "string", "description": "The problem or decision to reason about"},
+       "hypotheses": {"type": "array", "items": {"type": "object"},
+                      "description": "List of {name, reasoning, prior_db, evidence_for, evidence_against}"},
+       "context": {"type": "string", "description": "Relevant context (error messages, code snippets, etc.)"}},
+      ["problem", "hypotheses"])
+def tool_multi_hypothesis(args):
+    problem = args["problem"]
+    hypotheses = args["hypotheses"]
+    context = args.get("context", "")
+
+    if len(hypotheses) < 2:
+        return {"status": "error",
+                "message": "Jaynes principle: ALWAYS enumerate at least 2 hypotheses. "
+                           "What alternative explanations exist?"}
+
+    # Score each hypothesis
+    scored = []
+    for h in hypotheses:
+        prior = h.get("prior_db", 0.0)
+        evidence_for = h.get("evidence_for", [])
+        evidence_against = h.get("evidence_against", [])
+
+        # Accumulate evidence in db
+        total_db = prior
+        evidence_log = []
+        for e in (evidence_for if isinstance(evidence_for, list) else [evidence_for]):
+            if isinstance(e, dict):
+                total_db += e.get("strength_db", 3.0)
+                evidence_log.append(f"+{e.get('strength_db', 3.0)}db: {e.get('description', e)}")
+            elif isinstance(e, str) and e:
+                total_db += 3.0  # Default weak evidence
+                evidence_log.append(f"+3db: {e}")
+        for e in (evidence_against if isinstance(evidence_against, list) else [evidence_against]):
+            if isinstance(e, dict):
+                total_db -= e.get("strength_db", 3.0)
+                evidence_log.append(f"-{e.get('strength_db', 3.0)}db: {e.get('description', e)}")
+            elif isinstance(e, str) and e:
+                total_db -= 3.0
+                evidence_log.append(f"-3db: {e}")
+
+        # Check memory for past similar situations
+        past = db().recall_memories(query=h.get("name", ""), memory_type="episodic", max_results=1)
+        memory_bonus = 0
+        if past:
+            content = past[0].get("content", "").lower()
+            if "success" in content or "fixed" in content or "worked" in content:
+                memory_bonus = 3.0
+                evidence_log.append(f"+3db: past success found in memory")
+            elif "failed" in content or "error" in content or "wrong" in content:
+                memory_bonus = -3.0
+                evidence_log.append(f"-3db: past failure found in memory")
+        total_db += memory_bonus
+
+        # Convert db to probability for display
+        odds = 10 ** (total_db / 10.0)
+        probability = odds / (1.0 + odds) if odds < 1e15 else 1.0
+
+        scored.append({
+            "hypothesis": h.get("name", "unnamed"),
+            "reasoning": h.get("reasoning", ""),
+            "prior_db": round(prior, 1),
+            "posterior_db": round(total_db, 1),
+            "probability": round(probability, 3),
+            "evidence_log": evidence_log,
+            "level": "HIGH" if total_db > 10 else "MEDIUM" if total_db > 0 else "LOW",
+        })
+
+    # Sort by posterior
+    scored.sort(key=lambda h: h["posterior_db"], reverse=True)
+    best = scored[0]
+    second = scored[1] if len(scored) > 1 else None
+
+    # Determine action
+    separation = best["posterior_db"] - (second["posterior_db"] if second else -999)
+    if separation < 3:
+        action = "INVESTIGATE — hypotheses too close. Find distinguishing evidence."
+        distinguishing_question = (
+            f"What test would distinguish '{best['hypothesis']}' "
+            f"from '{second['hypothesis'] if second else '?'}'?"
+        )
+    elif separation < 10:
+        action = f"LEAN TOWARD '{best['hypothesis']}' but verify before committing."
+        distinguishing_question = None
+    else:
+        action = f"COMMIT to '{best['hypothesis']}' — strong separation ({separation:.0f} db)."
+        distinguishing_question = None
+
+    # Check for Jaynes deception analogy: are ALL hypotheses unlikely?
+    if all(h["posterior_db"] < -3 for h in scored):
+        action = ("ALL hypotheses unlikely (< -3 db). You may be missing the real explanation. "
+                  "Step back and reconsider the problem from scratch.")
+
+    result = {
+        "status": "ok",
+        "problem": problem,
+        "hypotheses": scored,
+        "best": best["hypothesis"],
+        "separation_db": round(separation, 1),
+        "action": action,
+    }
+    if distinguishing_question:
+        result["distinguishing_question"] = distinguishing_question
+    return result
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  PRODUCTION COMPILATION (ACT-R pattern)
+# ═══════════════════════════════════════════════════════════════════════
+
+@tool("record_procedure",
+      "Record a successful multi-step procedure for production compilation (ACT-R). "
+      "After 3+ successful executions of the same pattern, it becomes a compiled procedure "
+      "that can be recalled instantly. AUTO-INVOKE when: completing a multi-step task that "
+      "might recur (build fix, deploy sequence, test pattern, debugging workflow).",
+      {"pattern_name": {"type": "string", "description": "Short name for this procedure (e.g., 'fix_cmake_build', 'deploy_mcp')"},
+       "steps": {"type": "array", "items": {"type": "string"},
+                 "description": "Ordered list of steps taken"},
+       "success": {"type": "boolean", "description": "Did the procedure succeed?"},
+       "duration_ms": {"type": "number", "description": "How long it took (optional)"}},
+      ["pattern_name", "steps"])
+def tool_record_procedure(args):
+    if args.get("success", True):
+        result = db().record_pattern_step(
+            args["pattern_name"],
+            args["steps"],
+            args.get("duration_ms")
+        )
+        # If newly compiled, also save as procedural memory
+        if result.get("compiled") and result.get("count") == 3:
+            steps_text = "\n".join(f"{i+1}. {s}" for i, s in enumerate(args["steps"]))
+            db().save_memory(
+                memory_type="procedural",
+                title=f"Compiled procedure: {args['pattern_name']}",
+                content=f"Steps:\n{steps_text}",
+                category="procedure",
+                keywords=args["pattern_name"].replace("_", ","),
+                confidence=0.9,
+                source="compiled"
+            )
+    else:
+        db().record_pattern_failure(args["pattern_name"])
+        result = {"pattern": args["pattern_name"], "recorded": "failure"}
+    return {"status": "ok", **result}
+
+
+@tool("recall_procedure",
+      "Look up a compiled procedure by name or step prefix. "
+      "AUTO-INVOKE when: starting a task that might have a known procedure "
+      "(build, deploy, test, common fix patterns).",
+      {"query": {"type": "string", "description": "Pattern name or first step to search for"}},
+      ["query"])
+def tool_recall_procedure(args):
+    query = args["query"]
+    # Try exact name match first
+    patterns = db().get_compiled_patterns()
+    exact = [p for p in patterns if p["pattern_name"] == query]
+    if exact:
+        p = exact[0]
+        return {
+            "status": "ok",
+            "found": True,
+            "pattern": p["pattern_name"],
+            "steps": json.loads(p["steps"]),
+            "success_count": p["success_count"],
+            "fail_count": p["fail_count"],
+            "message": f"Compiled procedure found ({p['success_count']} successes). Follow these steps."
+        }
+
+    # Try prefix match
+    prefix_matches = db().find_matching_pattern(query)
+    if prefix_matches:
+        return {
+            "status": "ok",
+            "found": True,
+            "matches": [{
+                "pattern": p["pattern_name"],
+                "steps": json.loads(p["steps"]),
+                "success_count": p["success_count"]
+            } for p in prefix_matches]
+        }
+
+    # Try memory search
+    memories = db().recall_memories(query=query, memory_type="procedural", max_results=3)
+    if memories:
+        return {
+            "status": "ok",
+            "found": True,
+            "from_memory": [{
+                "title": m["title"],
+                "content": m["content"][:500],
+                "confidence": m["confidence"]
+            } for m in memories]
+        }
+
+    return {"status": "ok", "found": False,
+            "message": f"No compiled procedure found for '{query}'. Proceed manually and record the steps."}
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  IMPASSE-DRIVEN LEARNING (SOAR pattern)
+# ═══════════════════════════════════════════════════════════════════════
+
+@tool("detect_impasse",
+      "Detect and manage an impasse (stuck state). When stuck 3+ times on the same problem, "
+      "STOP retrying and decompose into a solvable subgoal. "
+      "AUTO-INVOKE when: (1) reflect() detects circular reasoning; (2) 3+ failed attempts; "
+      "(3) user says 'I'm stuck', 'tried everything', 'keeps failing'.",
+      {"original_goal": {"type": "string", "description": "What you were trying to achieve"},
+       "stuck_on": {"type": "string", "description": "What specifically is blocking progress"},
+       "attempts": {"type": "number", "description": "How many times you've tried"},
+       "approaches_tried": {"type": "array", "items": {"type": "string"},
+                            "description": "List of approaches already attempted"}},
+      ["original_goal", "stuck_on", "attempts"])
+def tool_detect_impasse(args):
+    goal = args["original_goal"]
+    stuck = args["stuck_on"]
+    attempts = int(args.get("attempts", 3))
+    approaches = args.get("approaches_tried", [])
+
+    # Check for similar past impasses (learning from history)
+    past = db().find_similar_impasse(goal)
+    past_resolutions = []
+    for p in past:
+        if p.get("resolution"):
+            past_resolutions.append({
+                "past_goal": p["original_goal"],
+                "past_stuck": p["stuck_description"],
+                "resolution": p["resolution"]
+            })
+
+    # Create the impasse record
+    impasse_id = db().create_impasse(goal, stuck, attempts)
+
+    # Generate subgoal suggestions based on the stuck description
+    subgoal_suggestions = []
+    stuck_lower = stuck.lower()
+
+    if any(w in stuck_lower for w in ["compile", "build", "link", "cmake"]):
+        subgoal_suggestions = [
+            "Isolate the exact error: which file, which line?",
+            "Check if dependencies are installed and correct version",
+            "Try building with verbose output to see full error chain",
+            "Search project memories for similar build issues"
+        ]
+    elif any(w in stuck_lower for w in ["test", "assert", "fail", "expect"]):
+        subgoal_suggestions = [
+            "Run the single failing test in isolation with verbose output",
+            "Check what the test actually expects vs what it gets",
+            "Verify test fixtures/setup are correct",
+            "Check if the test worked before and what changed"
+        ]
+    elif any(w in stuck_lower for w in ["crash", "segfault", "exception", "error"]):
+        subgoal_suggestions = [
+            "Get the exact error message and stack trace",
+            "Reproduce with minimal input",
+            "Check if the error is in our code or a dependency",
+            "Search memories for this exact error"
+        ]
+    else:
+        subgoal_suggestions = [
+            f"Break '{stuck}' into smaller testable steps",
+            "Identify the FIRST step that fails and focus only on that",
+            "Search for similar solved problems in memories",
+            "Try the simplest possible version of the solution"
+        ]
+
+    # If past resolutions exist, prioritize those
+    if past_resolutions:
+        subgoal_suggestions.insert(0,
+            f"PAST RESOLUTION FOUND: '{past_resolutions[0]['resolution']}' "
+            f"(for similar problem: '{past_resolutions[0]['past_stuck']}')")
+
+    result = {
+        "status": "ok",
+        "impasse_id": impasse_id,
+        "attempts": attempts,
+        "approaches_tried": approaches,
+        "past_resolutions": past_resolutions,
+        "subgoal_suggestions": subgoal_suggestions,
+        "action": (
+            f"STOP RETRYING after {attempts} attempts. "
+            f"Create a subgoal to investigate WHY '{stuck}' is happening. "
+            f"Resolve the subgoal first, then return to the original goal."
+        ),
+    }
+    return result
+
+
+@tool("resolve_impasse",
+      "Record the resolution of an impasse. Saves the solution as procedural memory "
+      "so it can be recalled if the same problem recurs. "
+      "AUTO-INVOKE when: a previously-stuck problem is solved.",
+      {"impasse_id": {"type": "number", "description": "ID from detect_impasse"},
+       "resolution": {"type": "string", "description": "How the impasse was resolved"},
+       "subgoal_used": {"type": "string", "description": "What subgoal led to the resolution"}},
+      ["impasse_id", "resolution"])
+def tool_resolve_impasse(args):
+    impasse_id = int(args["impasse_id"])
+    resolution = args["resolution"]
+    subgoal = args.get("subgoal_used", "")
+
+    # Resolve in DB
+    if subgoal:
+        db().set_impasse_subgoal(impasse_id, subgoal)
+    db().resolve_impasse(impasse_id, resolution)
+
+    # Save as procedural memory for future reference
+    db().save_memory(
+        memory_type="procedural",
+        title=f"Impasse resolution: {resolution[:60]}",
+        content=f"Problem: stuck on a task\nSubgoal: {subgoal}\nResolution: {resolution}",
+        category="debugging",
+        keywords="impasse,stuck,resolution",
+        confidence=0.85,
+        source="impasse_resolution"
+    )
+
+    return {"status": "ok",
+            "message": f"Impasse #{impasse_id} resolved. Solution saved as procedural memory."}
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  MEMORY CHUNKING (SOAR pattern)
+# ═══════════════════════════════════════════════════════════════════════
+
+@tool("chunk_memories",
+      "Find and merge frequently co-activated memories into chunks (SOAR pattern). "
+      "When two memories are always recalled together, merge them into a single richer memory. "
+      "AUTO-INVOKE during: memory_consolidate, or when enhanced_memory_stats shows high co-activation edges.",
+      {"weight_threshold": {"type": "number", "description": "Min edge weight to consider (default 3.5)"},
+       "min_coactivations": {"type": "number", "description": "Min co-activation count (default 5)"},
+       "auto_chunk": {"type": "boolean", "description": "Auto-create chunks (true) or just report candidates (false)"}},
+      [])
+def tool_chunk_memories(args):
+    threshold = float(args.get("weight_threshold", 3.5))
+    min_coact = int(args.get("min_coactivations", 5))
+    auto = args.get("auto_chunk", False)
+
+    candidates = db().find_chunkable_memories(threshold, min_coact)
+
+    if not candidates:
+        return {"status": "ok", "candidates": 0,
+                "message": "No memories ready for chunking yet. Co-activation needs more time."}
+
+    chunks_created = []
+    for c in candidates[:5]:  # Max 5 chunks at a time
+        if auto:
+            title = f"Chunk: {c['source_title'][:30]} + {c['target_title'][:30]}"
+            content = (
+                f"Merged from frequently co-activated memories:\n"
+                f"1. {c['source_title']} ({c['source_type']})\n"
+                f"2. {c['target_title']} ({c['target_type']})\n"
+                f"Co-activated {c['co_activation_count']} times, edge weight {c['weight']:.1f}"
+            )
+            chunk_id = db().chunk_memories(
+                c["source_id"], c["target_id"], title, content
+            )
+            chunks_created.append({
+                "chunk_id": chunk_id,
+                "merged": [c["source_title"], c["target_title"]],
+                "weight": c["weight"],
+                "coactivations": c["co_activation_count"]
+            })
+
+    return {
+        "status": "ok",
+        "candidates": len(candidates),
+        "chunks_created": chunks_created if auto else [],
+        "candidate_pairs": [{
+            "source": c["source_title"],
+            "target": c["target_title"],
+            "weight": c["weight"],
+            "coactivations": c["co_activation_count"]
+        } for c in candidates[:10]],
+        "message": (f"Created {len(chunks_created)} chunks" if auto
+                    else f"Found {len(candidates)} candidate pairs for chunking. "
+                         f"Set auto_chunk=true to merge them.")
+    }
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  CALIBRATION TRACKING
+# ═══════════════════════════════════════════════════════════════════════
+
+@tool("calibration_stats",
+      "Get calibration statistics: how accurate are our confidence predictions? "
+      "Shows accuracy broken down by predicted confidence level. "
+      "AUTO-INVOKE when: user asks 'how accurate are you', 'calibration', or during enhanced_memory_stats.",
+      {"domain": {"type": "string", "description": "Filter by domain (optional)"}},
+      [])
+def tool_calibration_stats(args):
+    stats = db().get_calibration_stats(args.get("domain"))
+    return {"status": "ok", **stats}
+
+
+@tool("record_outcome",
+      "Record the actual outcome of a past confidence prediction for calibration. "
+      "AUTO-INVOKE when: discovering whether a previous prediction was right or wrong.",
+      {"calibration_id": {"type": "number", "description": "ID from calibration log"},
+       "outcome": {"type": "string", "enum": ["success", "failure", "partial"],
+                   "description": "What actually happened"}},
+      ["calibration_id", "outcome"])
+def tool_record_outcome(args):
+    db().resolve_calibration(int(args["calibration_id"]), args["outcome"])
+    return {"status": "ok", "message": "Outcome recorded for calibration"}
 
 
 # ═══════════════════════════════════════════════════════════════════════
