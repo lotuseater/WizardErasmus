@@ -108,6 +108,8 @@ if(BUILD_TESTS)
         tests/unit/tool_registry_test.cpp
         tests/unit/protocol_test.cpp
         tests/unit/conversation_test.cpp
+        tests/unit/filesystem_tool_test.cpp
+        tests/unit/process_tool_test.cpp
         tests/integration/dab_bridge_test.cpp
     )
     target_link_libraries(wizard_tests PRIVATE

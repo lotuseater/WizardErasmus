@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Minimal MCP server for testing Claude Code connection."""
+"""Minimal MCP server for testing Claude Code connection.
+
+Uses bare JSON lines protocol (not Content-Length framing),
+matching what Claude Code actually sends/receives.
+"""
 import json
 import sys
 import os
@@ -18,18 +22,40 @@ log(f"Args: {sys.argv}")
 log(f"CWD: {os.getcwd()}")
 
 def read_message():
+    """Read a JSON-RPC message from stdin as a bare JSON line.
+    Also supports Content-Length framing as fallback."""
+    line = sys.stdin.buffer.readline()
+    if not line:
+        log("EOF on stdin")
+        sys.exit(0)
+    text = line.decode("utf-8").strip()
+    log(f"Received: {repr(text[:200])}")
+    if not text:
+        return {}
+
+    # Try bare JSON first (what Claude Code actually sends)
+    if text.startswith("{"):
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            pass
+
+    # Fall back to Content-Length framing
     headers = {}
+    if ":" in text and not text.startswith("{"):
+        key, value = text.split(":", 1)
+        headers[key.strip().lower()] = value.strip()
+
     while True:
-        line = sys.stdin.buffer.readline()
-        if not line:
-            log("EOF on stdin")
+        hdr_line = sys.stdin.buffer.readline()
+        if not hdr_line:
+            log("EOF on stdin during headers")
             sys.exit(0)
-        line = line.decode("utf-8").strip()
-        log(f"Header line: {repr(line)}")
-        if not line:
+        hdr_text = hdr_line.decode("utf-8").strip()
+        if not hdr_text:
             break
-        if ":" in line:
-            key, value = line.split(":", 1)
+        if ":" in hdr_text:
+            key, value = hdr_text.split(":", 1)
             headers[key.strip().lower()] = value.strip()
 
     content_length = int(headers.get("content-length", 0))
@@ -40,9 +66,9 @@ def read_message():
     return json.loads(body.decode("utf-8"))
 
 def write_message(msg):
-    body = json.dumps(msg).encode("utf-8")
-    header = f"Content-Length: {len(body)}\r\n\r\n".encode("utf-8")
-    sys.stdout.buffer.write(header + body)
+    """Write a JSON-RPC message to stdout as a bare JSON line."""
+    line = json.dumps(msg) + "\n"
+    sys.stdout.buffer.write(line.encode("utf-8"))
     sys.stdout.buffer.flush()
     log(f"Sent: {json.dumps(msg)[:200]}")
 
