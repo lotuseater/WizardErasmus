@@ -5036,6 +5036,204 @@ def tool_analogical_transfer(args):
 
 
 # ═══════════════════════════════════════════════════════════════════════
+#  DAB: QUICK CLAUDE INSTANCE TESTING
+# ═══════════════════════════════════════════════════════════════════════
+
+@tool("quick_claude_test",
+      "Launch Claude Code in a project, send a prompt, and capture the response. "
+      "Automates: open VS Code → toggle terminal → type command → wait → send prompt → "
+      "screenshot → OCR result. Returns the OCR'd response text. "
+      "Use for quick cross-project testing of cognitive tools and hooks.",
+      {"project_path": {"type": "string",
+                        "description": "Path to the project to open"},
+       "prompt": {"type": "string",
+                  "description": "Prompt to send to Claude (optional — just launches if empty)"},
+       "timeout": {"type": "integer",
+                   "description": "Seconds to wait for response (default 30)"}},
+      ["project_path"])
+def tool_quick_claude_test(args):
+    project_path = args["project_path"]
+    prompt = args.get("prompt", "")
+    wait_secs = args.get("timeout", 30)
+
+    steps = []
+    hwnd = None
+
+    # Step 1: Open VS Code
+    try:
+        result = run_dab("find_window", f".*{os.path.basename(project_path)}.*Visual Studio Code")
+        matches = json.loads(result) if isinstance(result, str) else result
+        if isinstance(matches, dict) and matches.get("matches"):
+            hwnd = matches["matches"][0]["hwnd"]
+            steps.append(f"Found existing VS Code window: {hwnd}")
+        else:
+            raise Exception("No existing window")
+    except Exception:
+        try:
+            vscode_result = vscode_open_project({"path": project_path})
+            if isinstance(vscode_result, dict) and vscode_result.get("hwnd"):
+                hwnd = vscode_result["hwnd"]
+                steps.append(f"Opened new VS Code window: {hwnd}")
+                time.sleep(3)
+            else:
+                return {"status": "error", "msg": "Could not open VS Code", "steps": steps}
+        except Exception as e:
+            return {"status": "error", "msg": str(e), "steps": steps}
+
+    # Step 2: Focus and toggle terminal
+    try:
+        run_dab("focus", str(hwnd))
+        time.sleep(0.5)
+        run_dab("send_keys", str(hwnd), "^`")
+        time.sleep(1)
+        steps.append("Terminal toggled")
+    except Exception as e:
+        steps.append(f"Terminal toggle error: {e}")
+
+    # Step 3: Launch Claude if no prompt (just setup) or if prompt given
+    if prompt:
+        # Check if Claude is already running by looking for the > prompt
+        try:
+            ocr = run_dab("ocr", str(hwnd))
+            ocr_text = ""
+            if isinstance(ocr, dict):
+                ocr_text = ocr.get("text", "")
+            elif isinstance(ocr, str):
+                ocr_text = ocr
+
+            if "bypass permissions" not in ocr_text.lower() and "claude code" not in ocr_text.lower():
+                # Need to launch Claude first
+                run_dab("type_text", str(hwnd), "claude --dangerously-skip-permissions")
+                run_dab("send_keys", str(hwnd), "{ENTER}")
+                steps.append("Launching Claude Code...")
+                time.sleep(12)
+            else:
+                steps.append("Claude already running")
+        except Exception:
+            # Try launching anyway
+            run_dab("type_text", str(hwnd), "claude --dangerously-skip-permissions")
+            run_dab("send_keys", str(hwnd), "{ENTER}")
+            steps.append("Launched Claude Code")
+            time.sleep(12)
+
+        # Send the prompt
+        try:
+            run_dab("type_text", str(hwnd), prompt)
+            time.sleep(0.5)
+            run_dab("send_keys", str(hwnd), "{ENTER}")
+            steps.append(f"Sent prompt: {prompt[:80]}...")
+        except Exception as e:
+            steps.append(f"Prompt send error: {e}")
+            return {"status": "error", "msg": str(e), "steps": steps}
+
+        # Wait for response
+        time.sleep(wait_secs)
+        steps.append(f"Waited {wait_secs}s for response")
+
+    # Step 4: Screenshot + OCR
+    screenshot_path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "..",
+        f"screenshot_quicktest_{int(time.time())}.png"
+    )
+    try:
+        run_dab("screenshot", str(hwnd), screenshot_path)
+        steps.append(f"Screenshot: {screenshot_path}")
+    except Exception as e:
+        steps.append(f"Screenshot error: {e}")
+
+    # OCR the terminal area
+    response_text = ""
+    try:
+        ocr = run_dab("ocr", str(hwnd))
+        if isinstance(ocr, dict):
+            response_text = ocr.get("text", "")
+        elif isinstance(ocr, str):
+            try:
+                response_text = json.loads(ocr).get("text", ocr)
+            except Exception:
+                response_text = ocr
+        steps.append(f"OCR captured {len(response_text)} chars")
+    except Exception as e:
+        steps.append(f"OCR error: {e}")
+
+    # Check hook log
+    hook_fired = False
+    try:
+        with db().get_db() as conn:
+            db()._ensure_tool_usage_table()
+            recent = conn.execute(
+                "SELECT * FROM tool_usage_log "
+                "WHERE tool_name = 'cognitive_pulse_hook' "
+                "ORDER BY timestamp DESC LIMIT 1"
+            ).fetchone()
+            if recent:
+                age_sec = (time.time() * 1000 - recent["timestamp"]) / 1000
+                if age_sec < wait_secs + 30:
+                    hook_fired = True
+                    steps.append(f"Hook fired {age_sec:.0f}s ago, ctx={recent['context_type']}")
+    except Exception:
+        pass
+
+    return {
+        "status": "ok",
+        "hwnd": hwnd,
+        "project": project_path,
+        "hook_fired": hook_fired,
+        "response_preview": response_text[:500] if response_text else "(no OCR)",
+        "screenshot": screenshot_path,
+        "steps": steps,
+    }
+
+
+@tool("check_hook_log",
+      "Check recent cognitive_pulse_hook invocations across all projects. "
+      "Shows when hooks fired, from which context, and action types detected. "
+      "Use to verify hooks are working cross-project.",
+      {"minutes": {"type": "integer",
+                   "description": "Look back N minutes (default 60)"}},
+      [])
+def tool_check_hook_log(args):
+    minutes = args.get("minutes", 60)
+    cutoff = int((time.time() - minutes * 60) * 1000)
+    try:
+        db()._ensure_tool_usage_table()
+        with db().get_db() as conn:
+            rows = conn.execute(
+                "SELECT * FROM tool_usage_log "
+                "WHERE timestamp > ? ORDER BY timestamp DESC",
+                (cutoff,)
+            ).fetchall()
+
+        entries = []
+        for r in rows:
+            import datetime
+            ts = datetime.datetime.fromtimestamp(r["timestamp"] / 1000).strftime("%H:%M:%S")
+            entries.append({
+                "time": ts,
+                "tool": r["tool_name"],
+                "context": r["context_type"],
+                "success": bool(r["success"]),
+                "prev_tool": r["prev_tool"],
+            })
+
+        hook_count = sum(1 for e in entries if e["tool"] == "cognitive_pulse_hook")
+        manual_count = sum(1 for e in entries if e["tool"] == "cognitive_pulse")
+
+        return {
+            "status": "ok",
+            "entries": entries,
+            "total": len(entries),
+            "hook_invocations": hook_count,
+            "manual_invocations": manual_count,
+            "period_minutes": minutes,
+            "summary": f"{hook_count} hook + {manual_count} manual pulse calls "
+                       f"in last {minutes} min ({len(entries)} total tool events)",
+        }
+    except Exception as e:
+        return {"status": "error", "msg": str(e)}
+
+
+# ═══════════════════════════════════════════════════════════════════════
 #  COGNITIVE v7: ARGUMENTATION, TOOL ROUTING, SELF-CONSISTENCY
 # ═══════════════════════════════════════════════════════════════════════
 
