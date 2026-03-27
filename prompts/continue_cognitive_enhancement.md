@@ -292,24 +292,59 @@ consolidation), analogical transfer (Gentner's structure mapping), and self-impr
 - 14 new tests (all passing)
 - Integrated into before_edit and session_start workflows
 
-## Current Stats (after Session 6)
-- **383 tests passing** (244 cognitive + 139 dispatch/db/mcp), 0 failures
-- **138 MCP tools**: DAB (54), VS Code (20), Instance (5), MagicHat (3), Prolog (7),
-  Brain (9), Cognitive (12), Confidence (5), Advanced Reasoning (15), Coding Workflow (7)
-- **7 DB tables added** across sessions: bayesian_hypotheses, calibration_log,
-  production_patterns, impasse_log, defeaters, belief_revision_log, metacognitive_log
+### Session 7: Argumentation, Tool Routing, Self-Consistency, Cross-Project Scaling
+**Research-driven.** Studied 15+ papers from 2025-2026 on argumentation frameworks (Dung,
+ScienceDirect 2025), tool routing (AutoTool arXiv 2511.14650, Self-Healing Router arXiv
+2603.01548), self-consistency (CISC ACL 2025), context management (JetBrains 2025, Anthropic
+2026), retrieval fusion (SimpleMem 2026, BMX 2025).
+
+#### New DB Functions (wizard_db.py)
+- `compute_grounded_extension()` — Dung's (1995) AF: IN/OUT/UNDEC from contradicts + defeaters
+- `log_tool_usage()`, `get_tool_transitions()`, `get_tool_usage_stats()` — AutoTool transition graph
+- `tfidf_score_memories()` — TF-IDF scoring for better memory retrieval relevance
+
+#### New MCP Tools (2)
+- `compute_grounded_extension` — Which memories survive all attacks (Dung's grounded semantics)
+- `tool_usage_stats` — Tool transition graph statistics
+
+#### Enhanced Existing Tools
+- `cognitive_pulse` — tool transition predictions (AutoTool), context staleness detection (15+ exchanges), logs tool usage
+- `multi_hypothesis` — CISC confidence-weighted voting, agreement ratio, cisc_weight per hypothesis
+- `recall_memories` — TF-IDF reranking after keyword + spreading activation retrieval
+
+#### New DB Table
+- `tool_usage_log` — tracks tool invocations and transitions
+
+#### Cross-Project Scaling
+- Added wizard MCP to global `~/.mcp.json` so all projects can access cognitive tools
+- Created `prompts/cognitive_protocol_snippet.md` — reusable CLAUDE.md section
+- Added cognitive protocol to: MagicHat, Serial_to_Google_Doc_topdown, openclaw, desktop-automation-bridge, Serial_to_Google_Doc, claude-workflow-scripts
+
+#### Test Results
+- **22 new tests** across 5 new test classes (TestGroundedExtension 7, TestToolUsageTracking 6, TestTFIDFScoring 4, TestCISCMultiHypothesis 4, TestCognitivePulse +1)
+- **266 cognitive tests passing**, 0 failures
+
+## Current Stats (after Session 7)
+- **405 tests passing** (266 cognitive + 139 dispatch/db/mcp), 0 failures
+- **140 MCP tools**: DAB (54), VS Code (20), Instance (5), MagicHat (3), Prolog (7),
+  Brain (9), Cognitive (12), Confidence (5), Advanced Reasoning (17), Coding Workflow (7)
+- **8 DB tables added** across sessions: bayesian_hypotheses, calibration_log,
+  production_patterns, impasse_log, defeaters, belief_revision_log, metacognitive_log, tool_usage_log
 - **6 new columns**: epistemic_status, verification_method, strength, ease_factor,
   review_interval, next_review on structured_memory
 - **9 workflow types** in run_cognitive_workflow
-- **Research**: `research/cognitive_v6_research.md` (25+ papers, 7 domains)
+- **Research**: 70+ papers cited across 4 research docs
+- **Cross-project**: cognitive protocol deployed to 6 additional projects
 
 ## Key Files
+- Research v7: `research/cognitive_v7_research.md` (argumentation, tool routing, CISC)
 - Research v6: `research/cognitive_v6_research.md`
 - Research v3: `research/cognitive_architecture_research.md`
 - Research v4: `research/logic_and_reasoning_research.md`
-- MCP server: `src/mcp/wizard_mcp_server.py` (~4700 lines, 137 tools)
-- DB: `src/mcp/wizard_db.py` (~2000 lines, 13 tables)
-- Tests: `src/mcp/test_cognitive_tools.py` (230 tests)
+- MCP server: `src/mcp/wizard_mcp_server.py` (~5200 lines, 140 tools)
+- DB: `src/mcp/wizard_db.py` (~2200 lines, 14 tables)
+- Tests: `src/mcp/test_cognitive_tools.py` (266 tests)
+- Cross-project snippet: `prompts/cognitive_protocol_snippet.md`
 - CLAUDE.md: cognitive protocols, trigger tables, 9 workflows
 
 ## What To Do Next
@@ -353,9 +388,13 @@ consolidation), analogical transfer (Gentner's structure mapping), and self-impr
 - Resolve hypotheses and record outcomes to build calibration data
 
 ### Priority 2: Further Improvements
+- ~~Implement Dung's argumentation framework on memory_edges (grounded extensions)~~ DONE v7
+- ~~Tool transition graph (AutoTool pattern)~~ DONE v7
+- ~~CISC confidence-weighted hypothesis voting~~ DONE v7
+- ~~TF-IDF memory scoring~~ DONE v7
+- ~~Cross-project cognitive tool deployment~~ DONE v7
 - Add ASP (Answer Set Programming via clingo) alongside Prolog for constraint satisfaction
 - Implement embedding-based memory search alongside keyword search (GraphRAG pattern)
-- Implement Dung's argumentation framework on memory_edges (grounded extensions)
 - Add entropy-based uncertainty detection (from token-level entropy)
 - Cross-instance memory sharing (multi-agent memory frontier)
 - Automatic production compilation from episodic memory patterns
@@ -363,6 +402,7 @@ consolidation), analogical transfer (Gentner's structure mapping), and self-impr
 - Add `test_coverage` tool wrapping coverage.py / gcov
 - Add `dependency_check` tool for vulnerability scanning
 - Implement HTN planning for complex multi-step task decomposition (ChatHTN)
+- Self-healing tool routing (arXiv 2603.01548 pattern — Dijkstra on tool graph with failure reweighting)
 
 ### Priority 3: C++ Integration
 - Port Bayesian confidence to C++ engine
