@@ -345,6 +345,55 @@ def run_dab_vscode(*args, timeout=30) -> dict:
         return {"status": "error", "msg": str(e)}
 
 
+# ── Window validation & safe interaction ─────────────────────────────
+
+def validate_window(hwnd: int) -> dict:
+    """Check if a window handle is still valid. Returns status + title if found."""
+    try:
+        result = run_dab("find_window", f".*")
+        raw = result.get("matches", result) if isinstance(result, dict) else result
+        if isinstance(raw, list):
+            for w in raw:
+                if w.get("hwnd") == hwnd:
+                    return {"valid": True, "title": w.get("title", ""), "rect": w.get("rect")}
+        # Also try get_window_rect as a lightweight check
+        rect_result = run_dab("get_window_rect", str(hwnd))
+        if isinstance(rect_result, dict) and "left" in rect_result:
+            return {"valid": True, "rect": rect_result}
+    except Exception:
+        pass
+    return {"valid": False}
+
+
+def safe_dab(hwnd: int, action: str, *args, recover_title: str = None) -> dict:
+    """Run a DAB action with pre-flight window validation and recovery.
+    If window is gone and recover_title is provided, tries to find a replacement."""
+    # Pre-flight: validate window exists
+    check = validate_window(hwnd)
+    if not check["valid"]:
+        if recover_title:
+            # Try to find window by title
+            find_result = run_dab("find_window", recover_title)
+            matches = find_result.get("matches", []) if isinstance(find_result, dict) else []
+            if matches:
+                new_hwnd = matches[0]["hwnd"]
+                result = run_dab(action, str(new_hwnd), *[str(a) for a in args])
+                if isinstance(result, dict):
+                    result["recovered_hwnd"] = new_hwnd
+                    result["original_hwnd"] = hwnd
+                return result
+        return {"status": "error", "msg": f"Window {hwnd} no longer exists",
+                "recovery": "Use dab_find_window to locate it"}
+
+    # Focus before interaction (prevents wrong-window clicks)
+    if action in ("click", "type_text", "send_keys", "right_click",
+                   "double_click", "ocr_click"):
+        run_dab("focus", str(hwnd))
+        time.sleep(0.15)
+
+    return run_dab(action, str(hwnd), *[str(a) for a in args])
+
+
 # ── Lazy import wizard_db (avoid import error if DB path not ready) ──
 
 _db = None
@@ -5229,6 +5278,53 @@ def tool_dab_visual_scan(args):
     }
 
 
+@tool("dab_window_check",
+      "Validate that a window handle is still alive and get its current state. "
+      "Returns title, rect, and whether it's still valid. "
+      "AUTO-INVOKE when: about to interact with a window after any delay; "
+      "recovering from a failed DAB operation; before multi-step workflows.",
+      {"hwnd": {"type": "number", "description": "Window handle to check"},
+       "recover_title": {"type": "string",
+                         "description": "If window is gone, search for this title regex to find replacement"}},
+      ["hwnd"])
+def tool_dab_window_check(args):
+    hwnd = args["hwnd"]
+    check = validate_window(hwnd)
+
+    if check["valid"]:
+        return {
+            "status": "ok",
+            "valid": True,
+            "hwnd": hwnd,
+            "title": check.get("title", ""),
+            "rect": check.get("rect"),
+        }
+
+    # Window is gone — try recovery
+    recover = args.get("recover_title")
+    if recover:
+        find_result = run_dab("find_window", recover)
+        matches = find_result.get("matches", []) if isinstance(find_result, dict) else []
+        if matches:
+            new = matches[0]
+            return {
+                "status": "recovered",
+                "valid": True,
+                "hwnd": new["hwnd"],
+                "title": new.get("title", ""),
+                "rect": new.get("rect"),
+                "original_hwnd": hwnd,
+                "msg": f"Original window {hwnd} gone. Found replacement: {new['hwnd']}",
+            }
+
+    return {
+        "status": "error",
+        "valid": False,
+        "hwnd": hwnd,
+        "msg": f"Window {hwnd} no longer exists. Use dab_find_window to locate it.",
+    }
+
+
 @tool("dab_smart_click",
       "Click on a UI element by its text label. Uses the visual element map from OCR — "
       "no need to guess coordinates. First scans the window, finds the text, clicks its center. "
@@ -5291,8 +5387,8 @@ def tool_dab_smart_click(args):
     target_elem = matches[idx]
     cx, cy = target_elem["click"]
 
-    # Click it
-    click_result = run_dab("click", str(hwnd), str(cx), str(cy))
+    # Click it (with pre-flight validation + auto-focus)
+    click_result = safe_dab(hwnd, "click", cx, cy)
 
     return {
         "status": "ok",
@@ -5417,7 +5513,11 @@ def tool_dab_navigate(args):
         return {"status": "error",
                 "msg": f"Unknown target '{target}'. Available: {', '.join(sorted(nav_keys.keys()))}"}
 
-    # Focus window first
+    # Validate window + focus before sending keys
+    check = validate_window(hwnd)
+    if not check["valid"]:
+        return {"status": "error", "msg": f"Window {hwnd} no longer exists"}
+
     run_dab("focus", str(hwnd))
     time.sleep(0.3)
 
