@@ -24,7 +24,25 @@ automation, instance management, and mobile communication.
 5. **Remember**: Your conversation history persists across sessions via Claude Code's built-in session system
 6. **Use cognitive tools proactively**: Don't wait to be asked — invoke memory, confidence, and anti-pattern tools automatically
 
-## Proactive Tool Triggers
+## The Cognitive Pulse Rule
+
+**MANDATORY**: Call `cognitive_pulse` on EVERY user interaction. No exceptions.
+
+```
+cognitive_pulse(user_input="<first 300 chars of user message>",
+                action_type="<edit|build|test|debug|commit|research|create|review>",
+                files_involved="<comma-separated filenames if known>")
+```
+
+This replaces the need to remember individual tool triggers. `cognitive_pulse` does a fast
+(<200ms) micro-workflow: memory scan, compiled procedure lookup, anti-pattern check,
+confidence signal, and action-specific recommendations. Follow its signals.
+
+**Evidence**: Analysis of 604 past conversations found a **99% miss rate** — 1,495 trigger
+opportunities where cognitive tools should have fired but didn't. `cognitive_pulse` fixes
+this by being a single, always-called entry point.
+
+## Additional Proactive Tool Triggers
 
 **CRITICAL**: Use MCP tools automatically based on conversational context. Don't wait for explicit requests.
 
@@ -102,6 +120,20 @@ automation, instance management, and mobile communication.
 | Starting a familiar task | `recall_procedure(query=...)` to check for compiled procedures |
 | "How accurate are you?", calibration | `calibration_stats` |
 | After discovering actual cause/result | `resolve_hypothesis` + `record_outcome` |
+| Starting any significant task | `metacognitive_route` (fast/slow decision) |
+| "What if X?", "Would Y still happen?" | `counterfactual_reason` |
+| End of work session, "consolidate" | `experience_replay` (sleep-like pattern discovery) |
+| "This is similar to...", cross-project | `analogical_transfer` |
+| "Review my memories", "what's due?" | `spaced_review` (SM-2 scheduling) |
+| After using a recalled memory | `schedule_review(memory_id, quality)` |
+| Task completed, log routing outcome | `resolve_metacognitive(decision_id, outcome)` |
+| Debugging with unclear root cause | `counterfactual_reason(observed, what_if)` |
+| "Why did this break?", root cause | `counterfactual_reason` + `abductive_explain` |
+| Same type of work done before | `analogical_transfer` before starting |
+| DPI/scaling/build fix across projects | `analogical_transfer` to avoid cargo-cult |
+| Routine task (DAB, memory, git) | `metacognitive_route` → compiled procedure first |
+| Re-researching documented knowledge | `spaced_review` + `recall_procedure` first |
+| Long session (15+ exchanges) | `experience_replay` mid-session for consolidation |
 
 ### Coding Workflow Triggers → Tool Mapping
 

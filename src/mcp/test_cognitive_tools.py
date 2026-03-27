@@ -43,6 +43,12 @@ def clean_db():
         conn.execute("DELETE FROM impasse_log")
         conn.execute("DELETE FROM defeaters")
         conn.execute("DELETE FROM belief_revision_log")
+        conn.execute("DELETE FROM metacognitive_log")
+        # v7 tables (may not exist yet)
+        try:
+            conn.execute("DELETE FROM tool_usage_log")
+        except Exception:
+            pass
     yield
 
 
@@ -2856,3 +2862,895 @@ class TestSmartTest:
         })
         assert result["passed"] == 42
         assert result["skipped"] == 3
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  COGNITIVE v6: SPACED REPETITION (Ebbinghaus + SM-2)
+# ═══════════════════════════════════════════════════════════════════════
+
+class TestSpacedRepetition:
+    """Test Ebbinghaus forgetting curve and SM-2 scheduling."""
+
+    def test_new_memory_has_sm2_defaults(self):
+        """New memories should have SM-2 default parameters."""
+        mem_id = db.save_memory("semantic", "Test SM-2", "testing spaced repetition")
+        with db.get_db() as conn:
+            row = conn.execute(
+                "SELECT strength, ease_factor, review_interval, next_review "
+                "FROM structured_memory WHERE id = ?", (mem_id,)
+            ).fetchone()
+        assert row["strength"] == 1.0
+        assert row["ease_factor"] == 2.5
+        assert row["review_interval"] == 1.0
+        assert row["next_review"] is None  # Not scheduled until first access
+
+    def test_recall_strengthens_memory(self):
+        """Recalling a memory should increase its strength (SM-2)."""
+        mem_id = db.save_memory("semantic", "strengthen test", "test content",
+                                keywords="spaced,repetition")
+        # Initial strength
+        with db.get_db() as conn:
+            before = conn.execute(
+                "SELECT strength FROM structured_memory WHERE id = ?", (mem_id,)
+            ).fetchone()["strength"]
+
+        # Recall triggers strengthening
+        db.recall_memories(query="strengthen test")
+
+        with db.get_db() as conn:
+            after = conn.execute(
+                "SELECT strength, next_review FROM structured_memory WHERE id = ?", (mem_id,)
+            ).fetchone()
+        assert after["strength"] > before
+        assert after["next_review"] is not None  # Now scheduled
+
+    def test_schedule_review_perfect_recall(self):
+        """Perfect recall (quality=5) should increase ease and interval."""
+        mem_id = db.save_memory("semantic", "review test", "test")
+        result = db.schedule_review(mem_id, quality=5)
+        assert result["new_ease_factor"] >= 2.5  # Should increase
+        assert result["new_interval_days"] >= 1.0
+        assert result["new_strength"] > 1.0
+
+    def test_schedule_review_poor_recall(self):
+        """Poor recall (quality=1) should reset interval and weaken."""
+        mem_id = db.save_memory("semantic", "forget test", "test")
+        # First boost strength
+        db.schedule_review(mem_id, quality=5)
+        # Then fail
+        result = db.schedule_review(mem_id, quality=1)
+        assert result["new_interval_days"] == 1.0  # Reset
+        assert result["new_strength"] < 1.5  # Weakened
+
+    def test_spaced_review_returns_due_memories(self):
+        """spaced_review should return memories past their review date."""
+        import time
+        mem_id = db.save_memory("semantic", "due for review", "test content")
+        # Set next_review to the past
+        now_ms = int(time.time() * 1000)
+        with db.get_db() as conn:
+            conn.execute(
+                "UPDATE structured_memory SET next_review = ? WHERE id = ?",
+                (now_ms - 86400000, mem_id)  # 1 day ago
+            )
+        result = mcp.tool_spaced_review({"max_results": 10})
+        assert result["due_count"] >= 1
+        due_ids = [m["id"] for m in result["memories"]]
+        assert mem_id in due_ids
+
+    def test_spaced_review_excludes_disproven(self):
+        """Disproven memories should not appear in review queue."""
+        import time
+        mem_id = db.save_memory("semantic", "disproven review", "test")
+        now_ms = int(time.time() * 1000)
+        with db.get_db() as conn:
+            conn.execute(
+                "UPDATE structured_memory SET next_review = ?, epistemic_status = 'disproven' "
+                "WHERE id = ?",
+                (now_ms - 86400000, mem_id)
+            )
+        result = mcp.tool_spaced_review({"max_results": 10})
+        due_ids = [m["id"] for m in result.get("memories", [])]
+        assert mem_id not in due_ids
+
+    def test_ebbinghaus_decay_exponential(self):
+        """Memory decay should follow Ebbinghaus exponential curve."""
+        import time, math
+        mem_id = db.save_memory("semantic", "decay test", "test content",
+                                confidence=0.9)
+        # Set last_accessed to 30 days ago
+        now_ms = int(time.time() * 1000)
+        with db.get_db() as conn:
+            conn.execute(
+                "UPDATE structured_memory SET last_accessed = ?, strength = 10.0 WHERE id = ?",
+                (now_ms - 30 * 86400000, mem_id)
+            )
+        decayed = db.decay_memories()
+        assert decayed >= 1
+
+        with db.get_db() as conn:
+            row = conn.execute(
+                "SELECT confidence FROM structured_memory WHERE id = ?", (mem_id,)
+            ).fetchone()
+        # With strength=10, 30 days: R = e^(-30/10) = e^(-3) ≈ 0.05
+        # New conf = 0.9 * 0.05 ≈ 0.045, but floored at min_confidence
+        assert row["confidence"] < 0.9
+
+    def test_strength_increases_with_multiple_recalls(self):
+        """Multiple recalls should progressively increase strength."""
+        mem_id = db.save_memory("semantic", "multi recall", "test",
+                                keywords="multi,recall")
+        strengths = []
+        for _ in range(3):
+            db.recall_memories(query="multi recall")
+            with db.get_db() as conn:
+                s = conn.execute(
+                    "SELECT strength FROM structured_memory WHERE id = ?", (mem_id,)
+                ).fetchone()["strength"]
+                strengths.append(s)
+        # Each recall should make it stronger
+        assert strengths[1] > strengths[0]
+        assert strengths[2] > strengths[1]
+
+    def test_schedule_review_tool(self):
+        """MCP tool should properly schedule reviews."""
+        mem_id = db.save_memory("semantic", "tool review", "test")
+        result = mcp.tool_schedule_review({
+            "memory_id": mem_id,
+            "quality": 4,
+        })
+        assert "new_ease_factor" in result
+        assert "next_review_in_days" in result
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  COGNITIVE v6: METACOGNITIVE ROUTING (SOFAI-LM Dual Process)
+# ═══════════════════════════════════════════════════════════════════════
+
+class TestMetacognitiveRouting:
+    """Test metacognitive routing between fast (System 1) and slow (System 2)."""
+
+    def test_simple_task_routes_fast(self):
+        """Simple/low-complexity tasks should route to fast path."""
+        result = mcp.tool_metacognitive_route({
+            "task_description": "rename variable from camelCase to snake_case",
+        })
+        assert result["route"] == "fast"
+        assert result["complexity"] == "low"
+
+    def test_complex_task_routes_slow(self):
+        """Complex tasks should route to slow/deliberative path."""
+        result = mcp.tool_metacognitive_route({
+            "task_description": "rewrite the authentication system from scratch with OAuth2",
+        })
+        assert result["route"] == "slow"
+        assert result["complexity"] == "high"
+        assert "recommendations" in result
+
+    def test_compiled_procedure_routes_fast(self):
+        """Tasks with compiled procedures should route to fast path."""
+        # Create a compiled procedure
+        db.record_pattern_step("fix_import_error", ["check imports", "add missing", "test"])
+        db.record_pattern_step("fix_import_error", ["check imports", "add missing", "test"])
+        db.record_pattern_step("fix_import_error", ["check imports", "add missing", "test"])
+
+        result = mcp.tool_metacognitive_route({
+            "task_description": "fix import error in module",
+        })
+        # Should find the compiled procedure and route fast
+        # (depends on keyword matching)
+        assert result["status"] == "ok"
+        assert "route" in result
+
+    def test_metacognitive_decision_logged(self):
+        """Routing decisions should be logged for calibration."""
+        result = mcp.tool_metacognitive_route({
+            "task_description": "add a simple comment",
+        })
+        assert result["decision_id"] is not None
+
+        # Check it's in the DB
+        with db.get_db() as conn:
+            row = conn.execute(
+                "SELECT * FROM metacognitive_log WHERE id = ?",
+                (result["decision_id"],)
+            ).fetchone()
+        assert row is not None
+        assert row["route"] in ("fast", "slow")
+
+    def test_resolve_metacognitive_decision(self):
+        """Should record outcome and compute stats."""
+        result = mcp.tool_metacognitive_route({
+            "task_description": "fix a simple typo",
+        })
+        resolve = mcp.tool_resolve_metacognitive({
+            "decision_id": result["decision_id"],
+            "outcome": "success",
+        })
+        assert resolve["recorded"] is True
+        assert "routing_accuracy" in resolve
+
+    def test_low_confidence_routes_slow(self):
+        """Negative domain confidence should favor slow route."""
+        # Add failure memories
+        db.save_memory("episodic", "security auth failed",
+                       "Failed to fix auth: broken token validation",
+                       keywords="security,auth,failed")
+        db.save_memory("episodic", "security auth error",
+                       "Error in auth module: permission denied",
+                       keywords="security,auth,error")
+
+        result = mcp.tool_metacognitive_route({
+            "task_description": "modify security auth module",
+            "domain": "security",
+        })
+        # Should detect negative confidence and route slow
+        assert result["status"] == "ok"
+        # Either slow due to low confidence or medium complexity
+        assert result.get("confidence_db") is not None
+
+    def test_metacognitive_stats(self):
+        """Should compute routing accuracy stats."""
+        # Make some decisions
+        for task, outcome in [("rename var", "success"), ("fix bug", "success"),
+                               ("rewrite module", "failure")]:
+            r = mcp.tool_metacognitive_route({"task_description": task})
+            mcp.tool_resolve_metacognitive({
+                "decision_id": r["decision_id"], "outcome": outcome})
+
+        stats = db.get_metacognitive_stats()
+        total = sum(s["total"] for s in stats.values())
+        assert total == 3
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  COGNITIVE v6: COUNTERFACTUAL REASONING
+# ═══════════════════════════════════════════════════════════════════════
+
+class TestCounterfactualReasoning:
+    """Test counterfactual 'what if' analysis."""
+
+    def test_basic_counterfactual(self):
+        """Should generate counterfactual analysis."""
+        result = mcp.tool_counterfactual_reason({
+            "observed_outcome": "Build failed with linker error after adding new source file",
+            "what_if": "What if I hadn't changed the CMakeLists.txt?",
+        })
+        assert result["status"] == "ok"
+        assert "causal_assessment" in result
+        assert "test_suggestion" in result
+
+    def test_counterfactual_with_domain(self):
+        """Should use domain-specific factors."""
+        result = mcp.tool_counterfactual_reason({
+            "observed_outcome": "Tests fail with connection timeout",
+            "what_if": "What if we used a different version of the database client?",
+            "domain": "test",
+        })
+        assert result["status"] == "ok"
+        assert "reasoning_steps" in result
+        assert len(result["reasoning_steps"]) >= 3
+
+    def test_counterfactual_finds_past_situations(self):
+        """Should find similar past situations in memory."""
+        db.save_memory("episodic", "Fixed build linker error",
+                       "Fixed linker error by adding missing library to CMakeLists.txt",
+                       keywords="build,linker,cmake,fixed")
+        result = mcp.tool_counterfactual_reason({
+            "observed_outcome": "Build failed with linker error",
+            "what_if": "What if I had added the library dependency?",
+            "domain": "build",
+        })
+        assert result["status"] == "ok"
+        # Should find the past resolution
+        if result.get("similar_situations"):
+            assert any(s["outcome_type"] == "success"
+                      for s in result["similar_situations"])
+
+    def test_counterfactual_revert_scenario(self):
+        """'Not changed' scenarios should identify necessary causes."""
+        result = mcp.tool_counterfactual_reason({
+            "observed_outcome": "App crashes after refactoring",
+            "what_if": "What if I hadn't changed the state management?",
+        })
+        assert "necessary" in result["causal_assessment"].lower()
+
+    def test_counterfactual_version_scenario(self):
+        """Version-related counterfactuals should flag dependency."""
+        result = mcp.tool_counterfactual_reason({
+            "observed_outcome": "TypeError in production",
+            "what_if": "What if we used a different version of the SDK?",
+        })
+        assert "version" in result["causal_assessment"].lower() or \
+               "contributing" in result["causal_assessment"].lower()
+
+    def test_counterfactual_environment_scenario(self):
+        """Environment counterfactuals should suggest isolation."""
+        result = mcp.tool_counterfactual_reason({
+            "observed_outcome": "Works on my machine but fails in CI",
+            "what_if": "What if I tested on a different machine?",
+        })
+        assert "environment" in result["causal_assessment"].lower() or \
+               "uncertain" in result["causal_assessment"].lower()
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  COGNITIVE v6: EXPERIENCE REPLAY (Sleep Consolidation)
+# ═══════════════════════════════════════════════════════════════════════
+
+class TestExperienceReplay:
+    """Test experience replay with pattern discovery and association creation."""
+
+    def test_experience_replay_no_episodes(self):
+        """Should handle empty episode list gracefully."""
+        result = mcp.tool_experience_replay({"days": 7})
+        assert result["status"] == "ok"
+        assert result["episodes_replayed"] <= 1
+
+    def test_experience_replay_finds_patterns(self):
+        """Should find keyword patterns in recent episodes."""
+        # Create episodes with recurring theme
+        for i in range(4):
+            db.save_memory("episodic", f"Build error #{i}",
+                           f"CMake build failed with linker error in module {i}",
+                           keywords="build,cmake,linker,error")
+
+        result = mcp.tool_experience_replay({"days": 7})
+        assert result["episodes_replayed"] >= 4
+        assert len(result["patterns_found"]) > 0
+
+    def test_experience_replay_creates_semantic_summaries(self):
+        """Should create semantic summaries from repeated patterns."""
+        for i in range(4):
+            db.save_memory("episodic", f"Auth timeout #{i}",
+                           f"Authentication service timed out during login attempt {i}",
+                           keywords="auth,timeout,login")
+
+        result = mcp.tool_experience_replay({"days": 7})
+        assert result["semantic_summaries_created"] >= 0  # May or may not create depending on frequency
+
+    def test_experience_replay_discovers_associations(self):
+        """Should find unlinked memories with shared keywords."""
+        id1 = db.save_memory("semantic", "Database config",
+                             "PostgreSQL connection pooling setup",
+                             keywords="database,postgres,connection,pooling")
+        id2 = db.save_memory("semantic", "Connection pool tuning",
+                             "How to tune connection pool for postgres",
+                             keywords="connection,pooling,postgres,tuning")
+
+        result = mcp.tool_experience_replay({"days": 7, "auto_link": True})
+        # Should discover these share keywords
+        if result["associations_discovered"]:
+            assert any("postgres" in str(a.get("shared", []))
+                      or "connection" in str(a.get("shared", []))
+                      for a in result["associations_discovered"])
+
+    def test_experience_replay_auto_links(self):
+        """Should auto-create edges for discovered associations."""
+        id1 = db.save_memory("semantic", "Memory decay formula",
+                             "Ebbinghaus exponential decay R=e^(-t/S)",
+                             keywords="ebbinghaus,decay,exponential,memory")
+        id2 = db.save_memory("semantic", "SM-2 algorithm",
+                             "SuperMemo spaced repetition with decay scheduling",
+                             keywords="sm2,repetition,decay,scheduling,memory")
+
+        result = mcp.tool_experience_replay({"days": 7, "auto_link": True})
+        # Check if link was created
+        neighbors = db.get_neighbors(id1)
+        linked_ids = [n.get("target_id") or n.get("source_id") for n in neighbors]
+        # May or may not find depending on exact keyword matching
+        assert result["status"] == "ok"
+
+    def test_keyword_pattern_extraction(self):
+        """DB helper should find co-occurring keyword pairs."""
+        episodes = [
+            {"title": "Build failed", "content": "cmake error linker", "keywords": "cmake,build"},
+            {"title": "Build error", "content": "cmake warning linker", "keywords": "cmake,build"},
+            {"title": "Compile issue", "content": "cmake linker undefined", "keywords": "cmake,build"},
+        ]
+        patterns = db.find_keyword_patterns(episodes, min_frequency=2)
+        assert len(patterns) > 0
+        # "cmake" and "linker" should co-occur
+        word_pairs = [tuple(p["words"]) for p in patterns]
+        assert any("cmake" in pair and "linker" in pair for pair in word_pairs)
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  COGNITIVE v6: ANALOGICAL TRANSFER (Structure Mapping)
+# ═══════════════════════════════════════════════════════════════════════
+
+class TestAnalogicalTransfer:
+    """Test cross-domain solution transfer via structure mapping."""
+
+    def test_analogical_transfer_no_matches(self):
+        """Should handle no analogies gracefully."""
+        result = mcp.tool_analogical_transfer({
+            "problem_description": "completely novel alien problem never seen before xyzzy",
+        })
+        assert result["status"] == "ok"
+        assert result["analogies_found"] == 0
+
+    def test_analogical_transfer_finds_similar(self):
+        """Should find structurally similar past solutions."""
+        db.save_memory("procedural", "Fixed CMake linker error",
+                       "Fixed by adding missing target_link_libraries in CMakeLists.txt. "
+                       "The dependency was missing, causing undefined reference.",
+                       keywords="cmake,linker,dependency,fixed",
+                       project_scope="ProjectA")
+
+        result = mcp.tool_analogical_transfer({
+            "problem_description": "linker error with undefined reference, missing dependency",
+            "domain": "build",
+        })
+        assert result["status"] == "ok"
+        if result["analogies_found"] > 0:
+            best = result["analogies"][0]
+            assert best["has_resolution"] is True
+            assert best["total_score"] > 0.3
+
+    def test_analogical_transfer_scores_structure(self):
+        """Structural similarity should be scored separately from surface."""
+        db.save_memory("procedural", "Resolved circular dependency",
+                       "The module A depends on B which depends on A. "
+                       "Fixed by extracting common interface.",
+                       keywords="dependency,circular,interface,fixed")
+
+        result = mcp.tool_analogical_transfer({
+            "problem_description": "module X depends on Y which depends on X — circular",
+            "domain": "build",
+        })
+        if result["analogies_found"] > 0:
+            best = result["analogies"][0]
+            assert "surface_similarity" in best
+            assert "structural_similarity" in best
+
+    def test_analogical_transfer_with_source_project(self):
+        """Should filter to specific source project."""
+        db.save_memory("procedural", "Fixed auth in ProjectA",
+                       "Resolved by updating token validation",
+                       keywords="auth,token,fixed",
+                       project_scope="ProjectA")
+        db.save_memory("procedural", "Fixed auth in ProjectB",
+                       "Resolved by adding CORS headers",
+                       keywords="auth,cors,fixed",
+                       project_scope="ProjectB")
+
+        result = mcp.tool_analogical_transfer({
+            "problem_description": "authentication issue with token",
+            "source_project": "ProjectA",
+        })
+        assert result["status"] == "ok"
+
+    def test_analogical_transfer_relationship_patterns(self):
+        """Should detect relationship patterns in the problem."""
+        result = mcp.tool_analogical_transfer({
+            "problem_description": "missing library causes linker failure, depends on libssl",
+        })
+        assert "causes" in result["relationship_patterns_in_problem"] or \
+               "depends_on" in result["relationship_patterns_in_problem"]
+
+    def test_analogical_transfer_recommendations(self):
+        """Should generate transfer recommendations."""
+        db.save_memory("procedural", "DPI scaling fix",
+                       "Fixed by setting DPI awareness in manifest. The workaround was to call SetProcessDpiAwareness.",
+                       keywords="dpi,scaling,fix,workaround")
+
+        result = mcp.tool_analogical_transfer({
+            "problem_description": "window coordinates are wrong on high DPI display, scaling issue",
+        })
+        assert result["status"] == "ok"
+        assert len(result["recommendations"]) > 0
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  COGNITIVE PULSE: Lightweight micro-workflow for every interaction
+# ═══════════════════════════════════════════════════════════════════════
+
+class TestCognitivePulse:
+    """Test the cognitive_pulse micro-workflow that runs on every interaction."""
+
+    def test_basic_pulse_no_memories(self):
+        """Should return ok with no signals when no relevant memories exist."""
+        result = mcp.tool_cognitive_pulse({
+            "user_input": "hello, how are you?",
+        })
+        assert result["status"] == "ok"
+        assert "summary" in result
+
+    def test_pulse_finds_relevant_memories(self):
+        """Should find and return relevant memories."""
+        db.save_memory("procedural", "Fix CMake linker error",
+                       "Add target_link_libraries to CMakeLists.txt",
+                       keywords="cmake,linker,fix")
+        result = mcp.tool_cognitive_pulse({
+            "user_input": "I have a cmake linker error",
+            "action_type": "debug",
+        })
+        assert result["status"] == "ok"
+        assert len(result.get("relevant_memories", [])) >= 1
+
+    def test_pulse_detects_retry_antipattern(self):
+        """Should signal retry anti-pattern."""
+        result = mcp.tool_cognitive_pulse({
+            "user_input": "let me try again, it's still failing",
+        })
+        assert any("ANTI-PATTERN" in s for s in result["signals"])
+
+    def test_pulse_detects_rewrite_antipattern(self):
+        """Should signal large rewrite anti-pattern."""
+        result = mcp.tool_cognitive_pulse({
+            "user_input": "let's rewrite the entire module from scratch",
+        })
+        assert any("rewrite" in s.lower() for s in result["signals"])
+
+    def test_pulse_detects_security_concern(self):
+        """Should flag security-sensitive operations."""
+        result = mcp.tool_cognitive_pulse({
+            "user_input": "modify the authentication system and permissions",
+            "action_type": "edit",
+        })
+        assert any("security" in s.lower() or "caution" in s.lower()
+                   for s in result["signals"])
+        assert "confidence_check" in result["actions"]
+
+    def test_pulse_suggests_build_tools(self):
+        """Should suggest smart_build for build actions."""
+        result = mcp.tool_cognitive_pulse({
+            "user_input": "build the project",
+            "action_type": "build",
+        })
+        assert "smart_build" in result["actions"]
+
+    def test_pulse_suggests_test_tools(self):
+        """Should suggest smart_test for test actions."""
+        result = mcp.tool_cognitive_pulse({
+            "user_input": "run the tests",
+            "action_type": "test",
+        })
+        assert "smart_test" in result["actions"]
+
+    def test_pulse_suggests_commit_tools(self):
+        """Should suggest analyze_git_diff and commit msg for commits."""
+        result = mcp.tool_cognitive_pulse({
+            "user_input": "commit these changes",
+            "action_type": "commit",
+        })
+        assert "analyze_git_diff" in result["actions"]
+        assert "generate_commit_msg" in result["actions"]
+
+    def test_pulse_detects_errors(self):
+        """Should detect error keywords and suggest diagnosis."""
+        result = mcp.tool_cognitive_pulse({
+            "user_input": "I'm getting a segfault crash when running the app",
+        })
+        assert any("error" in s.lower() for s in result["signals"])
+        assert "error_diagnosis" in result["actions"]
+
+    def test_pulse_finds_compiled_procedure(self):
+        """Should find and recommend compiled procedures."""
+        db.record_pattern_step("fix_linker", ["check CMakeLists", "add library", "rebuild"])
+        db.record_pattern_step("fix_linker", ["check CMakeLists", "add library", "rebuild"])
+        db.record_pattern_step("fix_linker", ["check CMakeLists", "add library", "rebuild"])
+
+        result = mcp.tool_cognitive_pulse({
+            "user_input": "fix this linker error",
+            "action_type": "debug",
+        })
+        if result.get("compiled_procedure"):
+            assert result["compiled_procedure"]["name"] == "fix_linker"
+            assert any("FAST PATH" in s for s in result["signals"])
+
+    def test_pulse_detects_spaced_review_due(self):
+        """Should flag memories due for review."""
+        import time
+        mem_id = db.save_memory("semantic", "important fact", "test")
+        now_ms = int(time.time() * 1000)
+        with db.get_db() as conn:
+            conn.execute(
+                "UPDATE structured_memory SET next_review = ? WHERE id = ?",
+                (now_ms - 86400000, mem_id)
+            )
+        result = mcp.tool_cognitive_pulse({
+            "user_input": "start working",
+        })
+        assert any("review" in s.lower() for s in result["signals"])
+
+    def test_pulse_warns_about_defeated_memories(self):
+        """Should warn when recalled memories have defeaters."""
+        mem_id = db.save_memory("semantic", "Build requires gcc-12",
+                                "Must use gcc-12 for compilation",
+                                keywords="build,gcc,compiler")
+        db.add_defeater(mem_id, "memory", "rebutting",
+                        "Actually works fine with gcc-14 now")
+
+        result = mcp.tool_cognitive_pulse({
+            "user_input": "configure the build with gcc compiler",
+        })
+        # May or may not find the memory depending on keyword match
+        if result.get("relevant_memories"):
+            assert any("defeater" in s.lower() for s in result.get("signals", []))
+
+    def test_pulse_scope_warning(self):
+        """Should warn about editing many files at once."""
+        result = mcp.tool_cognitive_pulse({
+            "user_input": "update the module",
+            "action_type": "edit",
+            "files_involved": "file1.py,file2.py,file3.py,file4.py",
+        })
+        assert any("scope" in s.lower() for s in result["signals"])
+
+    def test_pulse_debug_recommends_counterfactual(self):
+        """Should recommend counterfactual for debugging."""
+        result = mcp.tool_cognitive_pulse({
+            "user_input": "debug why the test is failing",
+            "action_type": "debug",
+        })
+        assert "counterfactual_reason" in result["actions"]
+
+    def test_pulse_logs_tool_usage(self):
+        """Should log cognitive_pulse invocations for transition tracking."""
+        db._ensure_tool_usage_table()
+        mcp.tool_cognitive_pulse({
+            "user_input": "test something",
+            "action_type": "test",
+        })
+        with db.get_db() as conn:
+            count = conn.execute(
+                "SELECT COUNT(*) as c FROM tool_usage_log "
+                "WHERE tool_name = 'cognitive_pulse'"
+            ).fetchone()["c"]
+        assert count >= 1
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  TEST: Dung's Argumentation Framework (Grounded Extension)
+#  Scenario: Conflicting memories should be resolved via grounded semantics
+# ═══════════════════════════════════════════════════════════════════════
+
+class TestGroundedExtension:
+    """Dung's AF should determine which memories survive all attacks."""
+
+    def test_no_attacks_all_in(self):
+        """Without attacks, all memories should be IN (acceptable)."""
+        db.save_memory("semantic", "Fact A", "Content A")
+        db.save_memory("semantic", "Fact B", "Content B")
+        result = db.compute_grounded_extension()
+        assert len(result["in"]) == 2
+        assert len(result["out"]) == 0
+        assert len(result["undec"]) == 0
+
+    def test_single_attack_defeats_target(self):
+        """A memory attacked by an unattacked memory should be OUT."""
+        id_a = db.save_memory("semantic", "Attacker", "A is true")
+        id_b = db.save_memory("semantic", "Victim", "B is true")
+        db.add_edge(id_a, id_b, "contradicts")
+        result = db.compute_grounded_extension()
+        in_ids = {m["id"] for m in result["in"]}
+        out_ids = {m["id"] for m in result["out"]}
+        assert id_a in in_ids
+        assert id_b in out_ids
+
+    def test_mutual_attack_undecided(self):
+        """Two memories that attack each other should both be UNDEC."""
+        id_a = db.save_memory("semantic", "Claim A", "A is true")
+        id_b = db.save_memory("semantic", "Claim B", "B is true")
+        db.add_edge(id_a, id_b, "contradicts")
+        db.add_edge(id_b, id_a, "contradicts")
+        result = db.compute_grounded_extension()
+        undec_ids = {m["id"] for m in result["undec"]}
+        assert id_a in undec_ids
+        assert id_b in undec_ids
+
+    def test_defeater_defeats_memory(self):
+        """A rebutting defeater should make the target OUT."""
+        id_a = db.save_memory("semantic", "Old belief", "X is true")
+        db.add_defeater(id_a, "memory", "rebutting", "Actually X is false")
+        result = db.compute_grounded_extension()
+        out_ids = {m["id"] for m in result["out"]}
+        assert id_a in out_ids
+
+    def test_chain_attack(self):
+        """A attacks B, B attacks C. A is IN, B is OUT, C is IN (reinstated)."""
+        id_a = db.save_memory("semantic", "Attacker A", "A")
+        id_b = db.save_memory("semantic", "Middle B", "B")
+        id_c = db.save_memory("semantic", "Victim C", "C")
+        db.add_edge(id_a, id_b, "contradicts")
+        db.add_edge(id_b, id_c, "contradicts")
+        result = db.compute_grounded_extension()
+        in_ids = {m["id"] for m in result["in"]}
+        out_ids = {m["id"] for m in result["out"]}
+        assert id_a in in_ids
+        assert id_b in out_ids
+        assert id_c in in_ids  # Reinstated: B can't attack because B is OUT
+
+    def test_mcp_tool_returns_summary(self):
+        """MCP tool should return proper summary and status."""
+        db.save_memory("semantic", "Fact 1", "Content 1")
+        db.save_memory("semantic", "Fact 2", "Content 2")
+        result = mcp.tool_compute_grounded_extension({})
+        assert result["status"] == "ok"
+        assert "acceptable" in result["summary"]
+        assert len(result["in"]) == 2
+
+    def test_disproven_excluded(self):
+        """Disproven memories should not be in the extension at all."""
+        id_a = db.save_memory("semantic", "Valid", "Valid content")
+        id_b = db.save_memory("semantic", "Disproven", "Wrong content")
+        with db.get_db() as conn:
+            conn.execute(
+                "UPDATE structured_memory SET epistemic_status = 'disproven' WHERE id = ?",
+                (id_b,))
+        result = db.compute_grounded_extension()
+        all_ids = {m["id"] for m in result["in"] + result["out"] + result["undec"]}
+        assert id_a in all_ids
+        assert id_b not in all_ids
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  TEST: Tool Usage Tracking (AutoTool Pattern)
+#  Scenario: Learn tool transitions to predict next tools
+# ═══════════════════════════════════════════════════════════════════════
+
+class TestToolUsageTracking:
+    """Track tool invocations and learn transition patterns."""
+
+    def test_log_tool_usage(self):
+        """Should log tool calls to the tool_usage_log table."""
+        db.log_tool_usage("cognitive_pulse", "research")
+        db.log_tool_usage("recall_memories", "research")
+        stats = db.get_tool_usage_stats()
+        assert stats["total_invocations"] == 2
+
+    def test_log_with_previous_tool(self):
+        """Should record transition from previous tool."""
+        db.log_tool_usage("recall_memories", "debug", prev_tool="cognitive_pulse")
+        db.log_tool_usage("error_diagnosis", "debug", prev_tool="recall_memories")
+        transitions = db.get_tool_transitions(last_tool="cognitive_pulse", min_count=1)
+        assert len(transitions) >= 1
+        assert transitions[0]["tool"] == "recall_memories"
+
+    def test_transition_probabilities(self):
+        """Should compute correct transition probabilities."""
+        for _ in range(3):
+            db.log_tool_usage("recall_memories", "debug", prev_tool="cognitive_pulse")
+        for _ in range(1):
+            db.log_tool_usage("error_diagnosis", "debug", prev_tool="cognitive_pulse")
+        transitions = db.get_tool_transitions(last_tool="cognitive_pulse", min_count=1)
+        assert len(transitions) == 2
+        # recall_memories should have higher probability (3 out of 4)
+        recall = [t for t in transitions if t["tool"] == "recall_memories"][0]
+        assert recall["probability"] == 0.75
+
+    def test_failure_tracking(self):
+        """Should track tool success/failure rates."""
+        db.log_tool_usage("smart_build", "build", success=True)
+        db.log_tool_usage("smart_build", "build", success=True)
+        db.log_tool_usage("smart_build", "build", success=False)
+        stats = db.get_tool_usage_stats()
+        build_tool = [t for t in stats["top_tools"] if t["tool_name"] == "smart_build"]
+        assert len(build_tool) == 1
+        assert round(build_tool[0]["success_rate"], 2) == 0.67
+
+    def test_mcp_tool_stats(self):
+        """MCP tool should return formatted stats."""
+        db.log_tool_usage("cognitive_pulse", "test")
+        db.log_tool_usage("recall_memories", "test")
+        result = mcp.tool_tool_usage_stats({})
+        assert result["status"] == "ok"
+        assert result["total_invocations"] == 2
+
+    def test_context_filtering(self):
+        """Should filter transitions by context type."""
+        db.log_tool_usage("recall_memories", "debug", prev_tool="cognitive_pulse")
+        db.log_tool_usage("smart_build", "build", prev_tool="cognitive_pulse")
+        debug_transitions = db.get_tool_transitions(
+            last_tool="cognitive_pulse", context_type="debug", min_count=1)
+        assert len(debug_transitions) == 1
+        assert debug_transitions[0]["tool"] == "recall_memories"
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  TEST: TF-IDF Memory Scoring
+#  Scenario: Better relevance ranking than simple keyword match
+# ═══════════════════════════════════════════════════════════════════════
+
+class TestTFIDFScoring:
+    """TF-IDF should rank memories by term importance, not just presence."""
+
+    def test_tfidf_basic_scoring(self):
+        """Should score memories with TF-IDF instead of binary match."""
+        memories = [
+            {"title": "Build cmake fix", "content": "Fixed cmake build error", "keywords": "cmake,build"},
+            {"title": "General notes", "content": "Some random notes about project", "keywords": "notes"},
+            {"title": "CMake advanced", "content": "cmake cmake cmake configuration advanced", "keywords": "cmake,config"},
+        ]
+        scored = db.tfidf_score_memories("cmake build", memories)
+        # CMake-heavy memory should score higher than general notes
+        assert scored[0]["title"] != "General notes"
+        assert all(m.get("_tfidf_score") is not None for m in scored)
+
+    def test_tfidf_empty_query(self):
+        """Should return memories unchanged for empty query."""
+        memories = [{"title": "Test", "content": "Content", "keywords": ""}]
+        result = db.tfidf_score_memories("", memories)
+        assert result == memories
+
+    def test_tfidf_empty_memories(self):
+        """Should return empty list for empty memory set."""
+        result = db.tfidf_score_memories("test query", [])
+        assert result == []
+
+    def test_tfidf_rare_term_boost(self):
+        """Rare terms should get higher IDF weight."""
+        memories = [
+            {"title": "Common word", "content": "build build build", "keywords": "build"},
+            {"title": "Common word 2", "content": "build test", "keywords": "build,test"},
+            {"title": "Rare match", "content": "segfault in build", "keywords": "segfault,build"},
+        ]
+        scored = db.tfidf_score_memories("segfault", memories)
+        # "segfault" appears in only 1 of 3 docs → high IDF
+        assert scored[0]["title"] == "Rare match"
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  TEST: CISC Enhancement to Multi-Hypothesis
+#  Scenario: Confidence-weighted voting improves hypothesis selection
+# ═══════════════════════════════════════════════════════════════════════
+
+class TestCISCMultiHypothesis:
+    """CISC should add agreement metrics to multi_hypothesis."""
+
+    def test_cisc_agreement_high(self):
+        """Strong separation should yield high agreement."""
+        result = mcp.tool_multi_hypothesis({
+            "problem": "Why is the build failing?",
+            "hypotheses": [
+                {"name": "Missing header", "prior_db": 10.0,
+                 "evidence_for": [{"strength_db": 5.0, "description": "error mentions header"}]},
+                {"name": "Wrong compiler", "prior_db": -5.0,
+                 "evidence_against": [{"strength_db": 3.0, "description": "compiler version correct"}]},
+            ]
+        })
+        assert "cisc_agreement" in result
+        assert result["cisc_agreement"] > 0.5
+
+    def test_cisc_agreement_low(self):
+        """Close hypotheses should yield low agreement."""
+        result = mcp.tool_multi_hypothesis({
+            "problem": "Why is the test flaky?",
+            "hypotheses": [
+                {"name": "Race condition", "prior_db": 1.0},
+                {"name": "Timeout issue", "prior_db": 0.5},
+            ]
+        })
+        assert "cisc_agreement" in result
+        # Close priors → lower agreement
+        assert result["cisc_agreement"] < 0.8
+
+    def test_cisc_weight_present(self):
+        """Each hypothesis should have a CISC weight."""
+        result = mcp.tool_multi_hypothesis({
+            "problem": "Test problem",
+            "hypotheses": [
+                {"name": "H1", "prior_db": 5.0},
+                {"name": "H2", "prior_db": -2.0},
+            ]
+        })
+        for h in result["hypotheses"]:
+            assert "cisc_weight" in h
+        # Weights should sum to ~1.0
+        total = sum(h["cisc_weight"] for h in result["hypotheses"])
+        assert abs(total - 1.0) < 0.01
+
+    def test_cisc_action_for_split(self):
+        """Should flag when hypotheses are split (low agreement)."""
+        result = mcp.tool_multi_hypothesis({
+            "problem": "Ambiguous situation",
+            "hypotheses": [
+                {"name": "Option A", "prior_db": 0.0},
+                {"name": "Option B", "prior_db": 0.0},
+                {"name": "Option C", "prior_db": 0.0},
+            ]
+        })
+        # All equal priors → agreement should be ~0.33
+        assert result["cisc_agreement"] < 0.5

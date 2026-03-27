@@ -1769,6 +1769,13 @@ def tool_recall_memories(args):
             except Exception:
                 pass
 
+    # TF-IDF reranking (v7: better relevance scoring than simple keyword match)
+    if memories and args.get("query"):
+        try:
+            memories = db().tfidf_score_memories(args["query"], memories)
+        except Exception:
+            pass
+
     # Enhance results with epistemic status and defeater warnings
     defeated_memories = []
     for m in memories:
@@ -2561,22 +2568,61 @@ def tool_run_cognitive_workflow(args):
         except Exception:
             pass
 
+        # NEW v6: Spaced repetition review queue
+        try:
+            due_for_review = tool_spaced_review({"max_results": 5})
+            due_count = due_for_review.get("due_count", 0)
+            if due_count > 0:
+                results["spaced_review"] = due_for_review
+        except Exception:
+            due_count = 0
+
+        # NEW v6: Experience replay (sleep consolidation)
+        try:
+            replay = tool_experience_replay({"days": 7, "auto_link": True})
+            results["experience_replay"] = {
+                "episodes": replay.get("episodes_replayed", 0),
+                "patterns": len(replay.get("patterns_found", [])),
+                "new_links": replay.get("links_created", 0),
+            }
+        except Exception:
+            pass
+
+        # NEW v6: Metacognitive routing stats
+        try:
+            meta_stats = db().get_metacognitive_stats()
+            if any(v["total"] > 0 for v in meta_stats.values()):
+                results["metacognitive_stats"] = meta_stats
+        except Exception:
+            pass
+
         msg_count = results["magichat"].get("count", 0)
         inst_count = results["instances"].get("count", 0)
         mem_count = results["recent_memories"].get("count", 0)
         imp_count = len(results.get("open_impasses", []))
+        review_msg = f" Reviews due: {due_count}." if due_count else ""
         results["summary"] = (
             f"Session started. "
             f"MagicHat: {msg_count} unread. "
             f"Instances: {inst_count} active. "
             f"Memories: {mem_count} recent. "
             f"Compiled procedures: {results['compiled_procedures']}."
+            + review_msg
             + (f" Open impasses: {imp_count} — resolve before starting new work." if imp_count else "")
         )
         return {"status": "ok", "workflow": workflow_name, **results}
 
-    # ── before_edit: context + confidence + antipatterns ───────────────
+    # ── before_edit: metacognitive route + context + confidence + antipatterns
     if workflow_name in ("before_edit", "full_task"):
+        # NEW v6: Metacognitive routing — decide fast or slow approach
+        try:
+            results["metacognitive"] = tool_metacognitive_route({
+                "task_description": task,
+                "domain": args.get("domain", "general"),
+            })
+        except Exception:
+            pass
+
         results["context"] = tool_prepare_context({
             "task_description": task,
             "domain": args.get("domain")
@@ -2593,20 +2639,28 @@ def tool_run_cognitive_workflow(args):
             "lines_changed": args.get("lines_changed", 0),
         })
 
-        # NEW: If context has compiled procedure, highlight it
+        # If context has compiled procedure, highlight it
         ctx = results.get("context", {})
         briefing = ctx.get("briefing", {})
         if briefing.get("compiled_procedure"):
             results["compiled_procedure"] = briefing["compiled_procedure"]
 
-        conf = results["confidence"]
-        ap = results["antipatterns"]
-        if conf.get("level") == "LOW":
-            results["recommendation"] = "STOP — confidence too low. Address concerns first."
-        elif not ap.get("safe_to_proceed"):
-            results["recommendation"] = "CAUTION — anti-pattern warnings detected. Review before proceeding."
+        # Check metacognitive recommendation
+        meta = results.get("metacognitive", {})
+        if meta.get("route") == "fast" and meta.get("procedure"):
+            results["recommendation"] = (
+                f"FAST PATH — Follow compiled procedure: {meta['procedure']['name']}. "
+                f"({meta['procedure'].get('success_count', 0)} past successes)"
+            )
         else:
-            results["recommendation"] = "PROCEED — context loaded, confidence OK, no anti-patterns."
+            conf = results["confidence"]
+            ap = results["antipatterns"]
+            if conf.get("level") == "LOW":
+                results["recommendation"] = "STOP — confidence too low. Address concerns first."
+            elif not ap.get("safe_to_proceed"):
+                results["recommendation"] = "CAUTION — anti-pattern warnings detected. Review before proceeding."
+            else:
+                results["recommendation"] = "PROCEED — context loaded, confidence OK, no anti-patterns."
 
     # ── after_edit: reflect + save lesson + record procedure ──────────
     if workflow_name in ("after_edit", "full_task"):
@@ -2865,6 +2919,20 @@ def tool_multi_hypothesis(args):
     best = scored[0]
     second = scored[1] if len(scored) > 1 else None
 
+    # ── CISC: Confidence-Informed Self-Consistency (ACL 2025) ──────
+    # Weight each hypothesis by its confidence (probability) for voting
+    total_weight = sum(h["probability"] for h in scored)
+    if total_weight > 0:
+        for h in scored:
+            h["cisc_weight"] = round(h["probability"] / total_weight, 3)
+    # Agreement ratio: how much do hypotheses agree on the best answer?
+    agreement = best["probability"] / total_weight if total_weight > 0 else 0
+    cisc_action = None
+    if agreement < 0.4:
+        cisc_action = "LOW AGREEMENT — hypotheses are split. Need more evidence."
+    elif agreement > 0.7:
+        cisc_action = "HIGH AGREEMENT — strong consensus on best hypothesis."
+
     # Determine action
     separation = best["posterior_db"] - (second["posterior_db"] if second else -999)
     if separation < 3:
@@ -2892,7 +2960,10 @@ def tool_multi_hypothesis(args):
         "best": best["hypothesis"],
         "separation_db": round(separation, 1),
         "action": action,
+        "cisc_agreement": round(agreement, 3),
     }
+    if cisc_action:
+        result["cisc_action"] = cisc_action
     if distinguishing_question:
         result["distinguishing_question"] = distinguishing_question
     return result
@@ -4184,6 +4255,847 @@ def tool_project_detect(args):
         "build_cmd": info["build_cmd"],
         "test_cmd": info["test_cmd"],
         "config_files": extras,
+    }
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  COGNITIVE PULSE: Lightweight micro-workflow for EVERY interaction
+# ═══════════════════════════════════════════════════════════════════════
+
+@tool("cognitive_pulse",
+      "**CALL THIS ON EVERY INTERACTION.** Lightweight micro-workflow that runs fast cognitive "
+      "checks: scans for relevant memories, detects anti-patterns, checks confidence, "
+      "and routes to compiled procedures. Returns actionable cognitive context in <200ms. "
+      "This is the MOST IMPORTANT tool — it replaces the need to remember to call "
+      "individual cognitive tools. Just call cognitive_pulse with what the user said.",
+      {"user_input": {"type": "string",
+                      "description": "The user's message or request (first 300 chars)"},
+       "action_type": {"type": "string",
+                       "description": "What you plan to do: edit, build, test, debug, commit, research, create, review"},
+       "files_involved": {"type": "string",
+                          "description": "Comma-separated file names you plan to touch (optional)"}},
+      ["user_input"])
+def tool_cognitive_pulse(args):
+    """Fast micro-workflow: memory scan + anti-pattern + confidence + route.
+    Designed to be called on EVERY interaction."""
+    user_input = args.get("user_input", "")[:300]
+    action = args.get("action_type", "")
+    files = args.get("files_involved", "")
+
+    result = {"status": "ok", "signals": [], "actions": []}
+
+    # ── 1. Quick memory scan (fast: just keyword match, no scoring) ────
+    try:
+        query = user_input[:100]
+        if files:
+            query += " " + files
+        memories = db().recall_memories(query=query, max_results=3)
+        if memories:
+            result["relevant_memories"] = [{
+                "id": m["id"],
+                "title": m["title"],
+                "type": m.get("memory_type"),
+                "confidence": m.get("confidence"),
+                "epistemic": m.get("epistemic_status", "believed"),
+                "preview": (m.get("content") or "")[:100],
+            } for m in memories]
+            # Check for defeated memories
+            for m in memories:
+                defeaters = db().get_defeaters(m["id"], "memory")
+                if defeaters:
+                    result["signals"].append(
+                        f"WARNING: Memory '{m['title']}' has {len(defeaters)} active defeater(s)")
+    except Exception:
+        pass
+
+    # ── 2. Check compiled procedures (fast: single DB query) ──────────
+    try:
+        if action or user_input:
+            search = action if action else user_input[:50]
+            patterns = db().get_compiled_patterns()
+            matching = [p for p in patterns
+                       if any(w in p["pattern_name"].lower()
+                             for w in search.lower().split() if len(w) >= 3)]
+            if matching:
+                best = matching[0]
+                steps = best.get("steps", "[]")
+                if isinstance(steps, str):
+                    try:
+                        steps = json.loads(steps)
+                    except Exception:
+                        pass
+                result["compiled_procedure"] = {
+                    "name": best["pattern_name"],
+                    "success_count": best.get("success_count", 0),
+                    "steps": steps,
+                }
+                result["signals"].append(
+                    f"FAST PATH: Compiled procedure '{best['pattern_name']}' "
+                    f"({best.get('success_count', 0)} successes)")
+    except Exception:
+        pass
+
+    # ── 3. Anti-pattern quick check ───────────────────────────────────
+    input_lower = user_input.lower()
+    if any(w in input_lower for w in ["try again", "retry", "one more time", "still failing"]):
+        result["signals"].append("ANTI-PATTERN: Retry detected — consider different approach")
+        result["actions"].append("check_antipatterns")
+
+    if any(w in input_lower for w in ["rewrite", "from scratch", "redo everything"]):
+        result["signals"].append("ANTI-PATTERN: Large rewrite — break into incremental steps")
+        result["actions"].append("check_antipatterns")
+
+    if any(w in input_lower for w in ["workaround", "hack", "force", "override"]):
+        result["signals"].append("ANTI-PATTERN: Workaround — find root cause instead")
+
+    # ── 4. Confidence quick check ─────────────────────────────────────
+    if any(w in input_lower for w in ["security", "auth", "permission", "delete", "password"]):
+        result["signals"].append("CAUTION: Security-sensitive operation — use confidence_check")
+        result["actions"].append("confidence_check")
+
+    # ── 5. Action-specific recommendations ────────────────────────────
+    if action == "edit" and files:
+        file_list = [f.strip() for f in files.split(",")]
+        if len(file_list) > 3:
+            result["signals"].append(f"SCOPE: Editing {len(file_list)} files — consider breaking down")
+        result["actions"].append("prepare_context")
+
+    if action == "build":
+        result["actions"].append("smart_build")
+    elif action == "test":
+        result["actions"].append("smart_test")
+    elif action == "commit":
+        result["actions"].append("analyze_git_diff")
+        result["actions"].append("generate_commit_msg")
+    elif action == "debug":
+        result["actions"].append("error_diagnosis")
+        result["actions"].append("counterfactual_reason")
+
+    # ── 6. Check for error keywords → suggest error_diagnosis ─────────
+    if any(w in input_lower for w in ["error", "failed", "broken", "crash", "exception",
+                                       "traceback", "undefined", "segfault"]):
+        result["signals"].append("ERROR DETECTED: Use error_diagnosis for structured analysis")
+        result["actions"].append("error_diagnosis")
+
+    # ── 7. Check for spaced review due ────────────────────────────────
+    try:
+        import time
+        now = int(time.time() * 1000)
+        with db().get_db() as conn:
+            due_count = conn.execute(
+                "SELECT COUNT(*) as c FROM structured_memory "
+                "WHERE next_review IS NOT NULL AND next_review <= ? "
+                "AND epistemic_status NOT IN ('disproven', 'superseded')",
+                (now,)
+            ).fetchone()["c"]
+        if due_count > 0:
+            result["signals"].append(f"REVIEW: {due_count} memories due for spaced review")
+    except Exception:
+        pass
+
+    # ── 8. Tool transition predictions (AutoTool pattern) ────────────
+    try:
+        # Log this pulse invocation and get transition predictions
+        last_action = action if action else "research"
+        transitions = db().get_tool_transitions(last_tool=last_action, min_count=1)
+        if transitions:
+            # Add top predicted tools that aren't already in actions
+            for t in transitions[:3]:
+                if t["tool"] not in result["actions"] and t["probability"] > 0.15:
+                    result["actions"].append(t["tool"])
+            result["tool_predictions"] = transitions[:5]
+    except Exception:
+        pass
+
+    # ── 9. Context staleness detection ─────────────────────────────
+    # Track exchange count via tool_usage_log entries in this session
+    try:
+        one_hour_ago = int(time.time() * 1000) - 3600000
+        db()._ensure_tool_usage_table()
+        with db().get_db() as conn:
+            exchange_count = conn.execute(
+                "SELECT COUNT(*) as c FROM tool_usage_log "
+                "WHERE tool_name = 'cognitive_pulse' AND timestamp > ?",
+                (one_hour_ago,)
+            ).fetchone()["c"]
+        if exchange_count >= 15:
+            result["signals"].append(
+                f"CONTEXT_STALE: {exchange_count} exchanges this session — "
+                "re-read critical files and re-state constraints")
+    except Exception:
+        pass
+
+    # ── 10. Log this pulse for transition tracking ─────────────────
+    try:
+        db().log_tool_usage("cognitive_pulse", action or "general", True, action)
+    except Exception:
+        pass
+
+    # ── 11. Summary ────────────────────────────────────────────────
+    mem_count = len(result.get("relevant_memories", []))
+    sig_count = len(result.get("signals", []))
+    act_count = len(result.get("actions", []))
+
+    if not result["signals"] and not result.get("relevant_memories"):
+        result["summary"] = "No cognitive signals. Proceed normally."
+    else:
+        parts = []
+        if mem_count:
+            parts.append(f"{mem_count} relevant memories")
+        if result.get("compiled_procedure"):
+            parts.append("compiled procedure available")
+        if sig_count:
+            parts.append(f"{sig_count} signals")
+        result["summary"] = "Cognitive pulse: " + ", ".join(parts) + "."
+
+    return result
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  COGNITIVE v6: METACOGNITION, SPACED REPETITION, COUNTERFACTUAL
+# ═══════════════════════════════════════════════════════════════════════
+
+@tool("spaced_review",
+      "Get memories due for spaced repetition review (Ebbinghaus + SM-2 scheduling). "
+      "AUTO-INVOKE when: session start; preparing context; memory refresh. "
+      "Returns memories whose review interval has elapsed, sorted by urgency.",
+      {"max_results": {"type": "integer",
+                       "description": "Maximum memories to return (default: 10)"}},
+      [])
+def tool_spaced_review(args):
+    max_results = args.get("max_results", 10)
+    due = db().get_memories_due_for_review(max_results=max_results)
+    if not due:
+        return {"status": "ok", "due_count": 0, "memories": [],
+                "message": "No memories due for review. Memory retention is strong."}
+
+    memories = []
+    for m in due:
+        memories.append({
+            "id": m["id"], "title": m["title"],
+            "type": m.get("memory_type"), "category": m.get("category"),
+            "confidence": m.get("confidence"),
+            "strength": m.get("strength"),
+            "overdue_days": m.get("overdue_days", 0),
+            "content_preview": (m.get("content") or "")[:150],
+        })
+
+    return {
+        "status": "ok",
+        "due_count": len(memories),
+        "memories": memories,
+        "action": "Review each memory. Call schedule_review(memory_id, quality) "
+                  "with quality 0-5 (0=forgot, 5=perfect recall) to update scheduling.",
+    }
+
+
+@tool("schedule_review",
+      "Record the outcome of reviewing a memory (SM-2 spaced repetition). "
+      "Updates ease factor, interval, and strength based on recall quality. "
+      "AUTO-INVOKE when: after reviewing a memory from spaced_review.",
+      {"memory_id": {"type": "integer", "description": "Memory ID to review"},
+       "quality": {"type": "integer",
+                   "description": "Recall quality 0-5 (0=blackout, 3=hard recall, 5=perfect)"}},
+      ["memory_id", "quality"])
+def tool_schedule_review(args):
+    return db().schedule_review(
+        memory_id=args["memory_id"],
+        quality=args["quality"],
+    )
+
+
+@tool("metacognitive_route",
+      "Decide whether to use fast (compiled procedure, System 1) or slow "
+      "(deliberative reasoning, System 2) approach for a task. "
+      "Inspired by SOFAI-LM dual-process architecture. "
+      "AUTO-INVOKE when: starting any significant task; before_edit workflow.",
+      {"task_description": {"type": "string",
+                            "description": "Brief description of the task"},
+       "domain": {"type": "string",
+                  "description": "Domain: build, test, security, debug, feature, refactor"}},
+      ["task_description"])
+def tool_metacognitive_route(args):
+    task = args["task_description"]
+    domain = args.get("domain", "general")
+
+    # Step 1: Check for compiled procedure (ACT-R fast path)
+    procedure_match = None
+    try:
+        patterns = db().find_matching_pattern(task[:50])
+        if not patterns:
+            # Try keyword search in pattern names
+            words = [w.lower() for w in task.split() if len(w) >= 3]
+            for word in words[:3]:
+                patterns = db().find_matching_pattern(word)
+                if patterns:
+                    break
+        if patterns:
+            best = patterns[0]
+            if best.get("success_count", 0) >= 3:
+                procedure_match = best
+    except Exception:
+        pass
+
+    # Step 2: Assess task complexity
+    complexity_indicators = {
+        "high": ["rewrite", "redesign", "migrate", "architect", "security",
+                 "multi-step", "complex", "refactor major", "from scratch"],
+        "medium": ["fix", "debug", "add feature", "modify", "update",
+                   "configure", "integrate", "test"],
+        "low": ["rename", "format", "typo", "comment", "move file",
+                "bump version", "simple", "trivial"],
+    }
+    task_lower = task.lower()
+    complexity = "medium"
+    for level, keywords in complexity_indicators.items():
+        if any(kw in task_lower for kw in keywords):
+            complexity = level
+            break
+
+    complexity_scores = {"low": 0.2, "medium": 0.5, "high": 0.8}
+    complexity_score = complexity_scores[complexity]
+
+    # Step 3: Check domain confidence
+    confidence_db = 0.0
+    try:
+        memories = db().recall_memories(query=task[:100], max_results=3)
+        success_count = sum(1 for m in memories
+                          if any(w in (m.get("content") or "").lower()
+                                for w in ("fixed", "resolved", "success", "working")))
+        failure_count = sum(1 for m in memories
+                          if any(w in (m.get("content") or "").lower()
+                                for w in ("failed", "broken", "error", "bug")))
+        confidence_db = (success_count - failure_count) * 3.0  # 3 dB per experience
+    except Exception:
+        pass
+
+    # Step 4: Make routing decision
+    if procedure_match and complexity != "high":
+        route = "fast"
+        reason = (f"Compiled procedure '{procedure_match['pattern_name']}' found "
+                  f"({procedure_match.get('success_count', 0)} successes). "
+                  f"Follow the procedure steps.")
+        steps = procedure_match.get("steps")
+        if isinstance(steps, str):
+            try:
+                steps = json.loads(steps)
+            except Exception:
+                pass
+    elif complexity == "low" and confidence_db >= 0:
+        route = "fast"
+        reason = "Low complexity task with positive confidence. Proceed directly."
+        steps = None
+    else:
+        route = "slow"
+        if complexity == "high":
+            reason = "High complexity task — use deliberative reasoning with checkpoints."
+        elif confidence_db < -3:
+            reason = f"Low domain confidence ({confidence_db:.1f} dB). Proceed carefully with validation."
+        else:
+            reason = "No compiled procedure found. Use deliberative reasoning."
+        steps = None
+
+    # Log the decision
+    decision_id = None
+    try:
+        decision_id = db().log_metacognitive_decision(
+            task_description=task[:200], route=route, reason=reason,
+            procedure_name=procedure_match["pattern_name"] if procedure_match else None,
+            confidence_db=confidence_db, complexity_score=complexity_score,
+        )
+    except Exception:
+        pass
+
+    result = {
+        "status": "ok",
+        "route": route,
+        "reason": reason,
+        "complexity": complexity,
+        "complexity_score": complexity_score,
+        "confidence_db": round(confidence_db, 1),
+        "decision_id": decision_id,
+    }
+    if procedure_match:
+        result["procedure"] = {
+            "name": procedure_match["pattern_name"],
+            "success_count": procedure_match.get("success_count", 0),
+            "steps": steps,
+        }
+    if route == "slow":
+        result["recommendations"] = [
+            "Break the task into smaller steps",
+            "Use confidence_check before editing",
+            "Set up validation checkpoints",
+            "Consider using multi_hypothesis if debugging",
+        ]
+
+    return result
+
+
+@tool("resolve_metacognitive",
+      "Record the outcome of a metacognitive routing decision for calibration. "
+      "AUTO-INVOKE when: after completing a task that was routed by metacognitive_route.",
+      {"decision_id": {"type": "integer",
+                       "description": "Decision ID from metacognitive_route"},
+       "outcome": {"type": "string",
+                   "description": "Outcome: success, failure, or partial"}},
+      ["decision_id", "outcome"])
+def tool_resolve_metacognitive(args):
+    db().resolve_metacognitive_decision(args["decision_id"], args["outcome"])
+    stats = db().get_metacognitive_stats()
+    return {
+        "status": "ok",
+        "recorded": True,
+        "routing_accuracy": stats,
+    }
+
+
+@tool("counterfactual_reason",
+      "Analyze 'what if' scenarios for debugging and root cause analysis. "
+      "Generates alternative outcomes by examining what would change if a condition were different. "
+      "AUTO-INVOKE when: debugging unclear causes; root cause analysis; evaluating decisions.",
+      {"observed_outcome": {"type": "string",
+                            "description": "What actually happened (the problem/result)"},
+       "what_if": {"type": "string",
+                   "description": "The counterfactual condition: 'What if X had been different?'"},
+       "context": {"type": "string",
+                   "description": "Additional context about the situation"},
+       "domain": {"type": "string",
+                  "description": "Domain: build, test, runtime, security, config"}},
+      ["observed_outcome", "what_if"])
+def tool_counterfactual_reason(args):
+    observed = args["observed_outcome"]
+    what_if = args["what_if"]
+    context = args.get("context", "")
+    domain = args.get("domain", "debugging")
+
+    # Step 1: Search memory for similar situations with different conditions
+    similar_situations = []
+    try:
+        # Search for the observed outcome pattern
+        memories = db().recall_memories(query=observed[:150], max_results=5)
+        for m in memories:
+            content = (m.get("content") or "").lower()
+            # Check if memory describes a different outcome
+            if any(w in content for w in ("fixed", "resolved", "worked", "succeeded", "passed")):
+                similar_situations.append({
+                    "id": m["id"],
+                    "title": m["title"],
+                    "outcome_type": "success",
+                    "content_preview": (m.get("content") or "")[:200],
+                })
+            elif any(w in content for w in ("failed", "broken", "error", "crashed")):
+                similar_situations.append({
+                    "id": m["id"],
+                    "title": m["title"],
+                    "outcome_type": "failure",
+                    "content_preview": (m.get("content") or "")[:200],
+                })
+    except Exception:
+        pass
+
+    # Step 2: Analyze causal factors
+    what_if_lower = what_if.lower()
+    observed_lower = observed.lower()
+
+    # Identify the changed variable
+    causal_keywords = {
+        "necessary": ["required", "must", "essential", "depends on", "needed"],
+        "contributing": ["helps", "improves", "affects", "influences"],
+        "coincidental": ["unrelated", "coincidence", "happened to", "at the same time"],
+    }
+
+    # Domain-specific counterfactual templates
+    templates = {
+        "build": {
+            "factors": ["compiler version", "include order", "macro definitions",
+                       "library versions", "build flags", "platform"],
+            "typical_causes": ["missing dependency", "version mismatch",
+                             "wrong compiler flag", "header conflict"],
+        },
+        "test": {
+            "factors": ["test data", "environment", "test order", "mocking",
+                       "timing/async", "database state"],
+            "typical_causes": ["flaky test", "state pollution", "race condition",
+                             "incorrect mock"],
+        },
+        "runtime": {
+            "factors": ["input data", "configuration", "memory", "network",
+                       "file permissions", "concurrency"],
+            "typical_causes": ["null pointer", "buffer overflow", "deadlock",
+                             "resource exhaustion"],
+        },
+        "security": {
+            "factors": ["permissions", "authentication", "input validation",
+                       "encryption", "token expiry"],
+            "typical_causes": ["missing validation", "privilege escalation",
+                             "injection", "TOCTOU"],
+        },
+    }
+    domain_info = templates.get(domain, templates.get("runtime", {}))
+
+    # Step 3: Generate counterfactual analysis
+    analysis = {
+        "scenario": f"Observed: {observed[:200]}",
+        "counterfactual": f"What if: {what_if[:200]}",
+        "causal_assessment": "unknown",
+        "alternative_outcomes": [],
+    }
+
+    # Assess whether the changed condition is likely causal
+    if any(w in what_if_lower for w in ["not changed", "hadn't modified", "left alone",
+                                         "didn't touch", "reverted", "hadn't changed",
+                                         "didn't change", "not modified", "didn't modify"]):
+        analysis["causal_assessment"] = "The change is likely a NECESSARY cause"
+        analysis["test_suggestion"] = "Revert the change and verify the problem disappears"
+    elif any(w in what_if_lower for w in ["different version", "updated", "upgraded"]):
+        analysis["causal_assessment"] = "Version dependency — likely a CONTRIBUTING cause"
+        analysis["test_suggestion"] = "Pin the version and test, or check changelog for breaking changes"
+    elif any(w in what_if_lower for w in ["different machine", "different env", "clean"]):
+        analysis["causal_assessment"] = "Environment dependency — could be NECESSARY or COINCIDENTAL"
+        analysis["test_suggestion"] = "Reproduce in a clean environment to isolate"
+    else:
+        analysis["causal_assessment"] = "Uncertain — needs distinguishing evidence"
+        analysis["test_suggestion"] = "Design an experiment that changes ONLY the counterfactual variable"
+
+    # Generate alternative outcomes based on domain
+    for factor in domain_info.get("factors", [])[:4]:
+        if factor.lower() in what_if_lower or factor.lower() in context.lower():
+            analysis["alternative_outcomes"].append({
+                "changed_factor": factor,
+                "likely_outcome": f"If {factor} were different, the outcome would likely change",
+                "confidence": "medium",
+            })
+
+    # Add past evidence
+    if similar_situations:
+        success_count = sum(1 for s in similar_situations if s["outcome_type"] == "success")
+        failure_count = sum(1 for s in similar_situations if s["outcome_type"] == "failure")
+        analysis["historical_evidence"] = {
+            "similar_successes": success_count,
+            "similar_failures": failure_count,
+            "suggests": "likely fixable" if success_count > failure_count else "may need different approach",
+        }
+        analysis["similar_situations"] = similar_situations[:3]
+
+    return {
+        "status": "ok",
+        **analysis,
+        "reasoning_steps": [
+            "1. Identified the counterfactual variable",
+            f"2. Assessed causal role: {analysis['causal_assessment']}",
+            f"3. Found {len(similar_situations)} similar past situations",
+            f"4. Suggested test: {analysis['test_suggestion']}",
+        ],
+    }
+
+
+@tool("experience_replay",
+      "Enhanced memory consolidation with 'sleep-like' experience replay. "
+      "Finds patterns in recent episodic memories, creates semantic summaries, "
+      "and discovers implicit associations between unlinked memories. "
+      "AUTO-INVOKE when: session start; memory consolidation; end of work session.",
+      {"days": {"type": "integer",
+                "description": "How many days back to replay (default: 7)"},
+       "auto_link": {"type": "boolean",
+                     "description": "Automatically create discovered associations (default: true)"}},
+      [])
+def tool_experience_replay(args):
+    days = args.get("days", 7)
+    auto_link = args.get("auto_link", True)
+
+    results = {
+        "episodes_replayed": 0,
+        "patterns_found": [],
+        "associations_discovered": [],
+        "semantic_summaries_created": 0,
+        "links_created": 0,
+    }
+
+    # Step 1: Get recent episodes
+    episodes = db().find_recent_episodes(days=days)
+    results["episodes_replayed"] = len(episodes)
+
+    if len(episodes) < 2:
+        results["message"] = "Too few recent episodes for meaningful replay."
+        return {"status": "ok", **results}
+
+    # Step 2: Find keyword patterns
+    patterns = db().find_keyword_patterns(episodes, min_frequency=2)
+    results["patterns_found"] = patterns[:10]
+
+    # Step 3: Create semantic summaries from high-frequency patterns
+    for pattern in patterns[:3]:
+        if pattern["co_occurrences"] >= 3:
+            words = pattern["words"]
+            # Find episodes containing both words
+            relevant = [e for e in episodes
+                       if all(w in f"{e.get('title', '')} {e.get('content', '')}".lower()
+                             for w in words)]
+            if len(relevant) >= 2:
+                summary_title = f"Pattern: {' + '.join(words)} (from {len(relevant)} episodes)"
+                summary_content = (
+                    f"Recurring pattern across {len(relevant)} recent episodes involving "
+                    f"{', '.join(words)}. "
+                    f"Episodes: {'; '.join(e.get('title', '')[:50] for e in relevant[:5])}"
+                )
+                try:
+                    mem_id = db().save_memory(
+                        memory_type="semantic", title=summary_title,
+                        content=summary_content,
+                        category="pattern_replay",
+                        keywords=",".join(words),
+                        confidence=0.7, source="experience_replay",
+                    )
+                    results["semantic_summaries_created"] += 1
+                    # Link to source episodes
+                    for ep in relevant[:5]:
+                        try:
+                            db().add_edge(mem_id, ep["id"], "derived_from", weight=1.5)
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+
+    # Step 4: Discover implicit associations
+    candidates = db().discover_implicit_associations()
+    results["associations_discovered"] = [
+        {"m1": c["memory_1"]["title"][:60],
+         "m2": c["memory_2"]["title"][:60],
+         "shared": c["shared_keywords"][:5],
+         "score": round(c["overlap_score"], 3)}
+        for c in candidates[:10]
+    ]
+
+    if auto_link and candidates:
+        for c in candidates[:5]:  # Auto-link top 5
+            try:
+                db().add_bidirectional_edge(
+                    c["memory_1"]["id"], c["memory_2"]["id"],
+                    "discovered_association",
+                    weight=max(0.5, c["overlap_score"] * 2.0),
+                )
+                results["links_created"] += 1
+            except Exception:
+                pass
+
+    # Step 5: Also run standard consolidation
+    try:
+        consolidation = db().consolidate_memories()
+        results["consolidation"] = consolidation
+    except Exception:
+        pass
+
+    links = results['links_created']
+    link_msg = f", auto-linked {links}" if links else ""
+    results["message"] = (
+        f"Replayed {results['episodes_replayed']} episodes. "
+        f"Found {len(results['patterns_found'])} patterns, "
+        f"created {results['semantic_summaries_created']} semantic summaries, "
+        f"discovered {len(results['associations_discovered'])} implicit associations"
+        f"{link_msg}."
+    )
+    return {"status": "ok", **results}
+
+
+@tool("analogical_transfer",
+      "Find structurally similar problems across projects and transfer solutions. "
+      "Uses Gentner's structure mapping: matches relationships, not just surface features. "
+      "AUTO-INVOKE when: encountering a problem that seems familiar; cross-project learning.",
+      {"problem_description": {"type": "string",
+                               "description": "Description of the current problem"},
+       "domain": {"type": "string",
+                  "description": "Problem domain: build, test, security, automation, ui, data"},
+       "source_project": {"type": "string",
+                          "description": "Specific project to search (optional, searches all if empty)"}},
+      ["problem_description"])
+def tool_analogical_transfer(args):
+    problem = args["problem_description"]
+    domain = args.get("domain", "")
+    source_project = args.get("source_project", "")
+
+    # Step 1: Extract structural features (relationships, not surface)
+    structural_keywords = {
+        "build": ["dependency", "order", "link", "compile", "include", "missing"],
+        "test": ["mock", "assert", "fixture", "coverage", "flaky", "isolation"],
+        "security": ["validate", "sanitize", "permission", "inject", "escape", "trust"],
+        "automation": ["window", "focus", "click", "wait", "poll", "timeout"],
+        "ui": ["layout", "render", "event", "state", "component", "style"],
+        "data": ["schema", "migration", "query", "index", "join", "transform"],
+    }
+
+    # Combine problem words with domain structural keywords
+    search_words = [w.lower() for w in problem.split() if len(w) >= 3]
+    if domain and domain in structural_keywords:
+        search_words.extend(structural_keywords[domain])
+
+    # Step 2: Search across all projects
+    try:
+        if source_project:
+            cross_results = db().recall_memories(
+                query=" ".join(search_words[:8]),
+                project_scope=source_project, max_results=10)
+        else:
+            cross_results = db().cross_project_search(
+                query=" ".join(search_words[:8]), max_results=15)
+    except Exception:
+        cross_results = []
+
+    # Step 3: Score by structural similarity (relationship matching)
+    analogies = []
+    problem_lower = problem.lower()
+
+    # Extract relationship patterns from problem
+    relationship_patterns = []
+    rel_markers = [
+        ("causes", ["causes", "leads to", "results in", "breaks"]),
+        ("depends_on", ["depends on", "requires", "needs", "uses"]),
+        ("fixed_by", ["fixed by", "solved by", "resolved with", "workaround"]),
+        ("similar_to", ["similar to", "like", "same as", "analogous"]),
+    ]
+    for rel_name, markers in rel_markers:
+        if any(m in problem_lower for m in markers):
+            relationship_patterns.append(rel_name)
+
+    for m in cross_results:
+        content = (m.get("content") or "").lower()
+        title = (m.get("title") or "").lower()
+        combined = f"{title} {content}"
+
+        # Surface similarity (keyword overlap)
+        surface_score = m.get("_score", 0)
+
+        # Structural similarity (relationship overlap)
+        structural_score = 0
+        for rel_name, markers in rel_markers:
+            if any(marker in combined for marker in markers):
+                if rel_name in relationship_patterns:
+                    structural_score += 0.3  # Same relationship type
+                else:
+                    structural_score += 0.1  # Different but relevant relationship
+
+        # Domain match bonus
+        domain_score = 0.2 if domain and domain.lower() in combined else 0
+
+        # Resolution indicator (has a solution to transfer)
+        has_resolution = any(w in combined for w in
+                           ["fixed", "resolved", "solution", "workaround", "works"])
+        resolution_bonus = 0.3 if has_resolution else 0
+
+        total_score = surface_score + structural_score + domain_score + resolution_bonus
+
+        if total_score > 0.3:
+            analogy = {
+                "source_memory_id": m["id"],
+                "source_title": m.get("title", ""),
+                "source_project": m.get("project_scope", "unknown"),
+                "content_preview": (m.get("content") or "")[:200],
+                "surface_similarity": round(surface_score, 3),
+                "structural_similarity": round(structural_score, 3),
+                "total_score": round(total_score, 3),
+                "has_resolution": has_resolution,
+                "memory_type": m.get("memory_type"),
+            }
+            if has_resolution:
+                # Extract the solution part
+                for marker in ["fixed by", "solution:", "workaround:", "resolved with",
+                              "the fix was", "solved by"]:
+                    idx = content.find(marker)
+                    if idx >= 0:
+                        analogy["transferred_solution"] = content[idx:idx+200].strip()
+                        break
+            analogies.append(analogy)
+
+    analogies.sort(key=lambda a: a["total_score"], reverse=True)
+    top_analogies = analogies[:5]
+
+    # Step 4: Generate transfer recommendations
+    recommendations = []
+    if top_analogies:
+        best = top_analogies[0]
+        if best.get("has_resolution"):
+            recommendations.append(
+                f"Strongest analogy from {best['source_project']}: "
+                f"'{best['source_title']}' — try adapting this solution."
+            )
+        if best["structural_similarity"] > best["surface_similarity"]:
+            recommendations.append(
+                "Structural similarity is high — the underlying pattern may be the same "
+                "even if surface details differ."
+            )
+    if not top_analogies:
+        recommendations.append("No strong analogies found. This may be a novel problem.")
+
+    return {
+        "status": "ok",
+        "analogies_found": len(top_analogies),
+        "analogies": top_analogies,
+        "relationship_patterns_in_problem": relationship_patterns,
+        "recommendations": recommendations,
+    }
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  COGNITIVE v7: ARGUMENTATION, TOOL ROUTING, SELF-CONSISTENCY
+# ═══════════════════════════════════════════════════════════════════════
+
+@tool("compute_grounded_extension",
+      "Compute which memories are 'acceptable' using Dung's (1995) argumentation framework. "
+      "Builds attack graph from contradicts edges + active defeaters, then computes the "
+      "grounded extension via iterative labelling. Returns IN (acceptable), OUT (defeated), "
+      "UNDEC (undecided) labels for all memories. "
+      "AUTO-INVOKE when: resolving conflicting memories; validating belief state; "
+      "debugging contradictory information; 'which memories can I trust?'",
+      {"include_details": {"type": "boolean",
+                           "description": "Include attacker lists in output (default true)"}},
+      [])
+def tool_compute_grounded_extension(args):
+    include_details = args.get("include_details", True)
+    result = db().compute_grounded_extension()
+
+    # Summarize
+    in_count = len(result["in"])
+    out_count = len(result["out"])
+    undec_count = len(result["undec"])
+
+    # Compact output if details not requested
+    if not include_details:
+        for label in ["in", "out", "undec"]:
+            result[label] = [{"id": m["id"], "title": m["title"]} for m in result[label]]
+
+    result["status"] = "ok"
+    result["summary"] = (
+        f"Grounded extension: {in_count} acceptable (IN), "
+        f"{out_count} defeated (OUT), {undec_count} undecided (UNDEC)"
+    )
+    if out_count > 0:
+        result["action"] = (
+            "Defeated memories should not inform decisions. "
+            "Consider using memory_revise to update or validate_memory to re-check."
+        )
+    if undec_count > 0:
+        result["action"] = result.get("action", "") + (
+            " Undecided memories are in mutual conflict — "
+            "seek additional evidence to resolve."
+        )
+    return result
+
+
+@tool("tool_usage_stats",
+      "View tool usage statistics and transition graph. Shows which tools are used most, "
+      "which tools typically follow which, and success rates. Based on AutoTool (arXiv "
+      "2511.14650) pattern of learning tool usage inertia. "
+      "AUTO-INVOKE when: 'how are tools being used?', 'tool statistics', optimizing workflows.",
+      {},
+      [])
+def tool_tool_usage_stats(args):
+    stats = db().get_tool_usage_stats()
+    return {
+        "status": "ok",
+        **stats,
+        "summary": f"{stats['total_invocations']} total tool invocations tracked, "
+                   f"{len(stats['top_tools'])} unique tools, "
+                   f"{len(stats['top_transitions'])} transition patterns.",
     }
 
 

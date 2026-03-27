@@ -174,6 +174,22 @@ CREATE TABLE IF NOT EXISTS belief_revision_log (
 
 CREATE INDEX IF NOT EXISTS idx_revision_memory ON belief_revision_log(memory_id);
 
+-- ── Metacognitive routing log: track fast/slow decisions ─────────────
+CREATE TABLE IF NOT EXISTS metacognitive_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_description TEXT NOT NULL,
+    route TEXT NOT NULL,
+    reason TEXT,
+    procedure_name TEXT,
+    confidence_db REAL,
+    complexity_score REAL,
+    outcome TEXT,
+    created_at INTEGER NOT NULL,
+    resolved_at INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_metacog_route ON metacognitive_log(route);
+
 CREATE TABLE IF NOT EXISTS instances (
     id TEXT PRIMARY KEY,
     project_path TEXT NOT NULL,
@@ -244,6 +260,10 @@ def init_db(db_path: str = None):
         for col, typ, default in [
             ("epistemic_status", "TEXT", "'believed'"),
             ("verification_method", "TEXT", "NULL"),
+            ("strength", "REAL", "1.0"),
+            ("ease_factor", "REAL", "2.5"),
+            ("review_interval", "REAL", "1.0"),
+            ("next_review", "INTEGER", "NULL"),
         ]:
             try:
                 conn.execute(
@@ -491,17 +511,15 @@ def recall_memories(query: str = None, memory_type: str = None,
                 relevance = matches / len(query_words) if query_words else 0
                 score += relevance * 0.5  # Up to 0.5 bonus for full match
 
-            # Freshness decay: reduce score for stale memories
+            # Ebbinghaus forgetting curve: R = e^(-t/S) where S = strength
             age_days = (now - (m.get("last_accessed") or m.get("created_at") or now)) / day_ms
-            if age_days <= 7:
+            strength = m.get("strength") or 1.0
+            if age_days <= 0:
                 freshness = 1.0
-            elif age_days <= 30:
-                freshness = 0.8
-            elif age_days <= 90:
-                freshness = 0.5
             else:
-                freshness = 0.2
-            score *= freshness
+                import math
+                freshness = math.exp(-age_days / max(strength, 0.1))
+            score *= max(freshness, 0.05)  # Floor to avoid zero scores
 
             # Boost frequently used memories
             use_count = m.get("use_count", 0)
@@ -515,14 +533,18 @@ def recall_memories(query: str = None, memory_type: str = None,
         scored.sort(key=lambda m: m["_score"], reverse=True)
         results = scored[:max_results]
 
-        # Update access time and use_count for returned memories
+        # Update access time, use_count, and SM-2 strength for returned memories
         ids = [m["id"] for m in results]
         if ids:
             placeholders = ",".join("?" for _ in ids)
+            # Strengthen on access (SM-2 pattern: strength grows with each review)
             conn.execute(
-                f"UPDATE structured_memory SET last_accessed = ?, use_count = use_count + 1 "
+                f"UPDATE structured_memory SET last_accessed = ?, use_count = use_count + 1, "
+                f"strength = MIN(strength * (1.0 + 0.1 * COALESCE(ease_factor, 2.5)), 365.0), "
+                f"review_interval = COALESCE(review_interval, 1.0) * COALESCE(ease_factor, 2.5), "
+                f"next_review = ? + CAST(COALESCE(review_interval, 1.0) * COALESCE(ease_factor, 2.5) * 86400000 AS INTEGER) "
                 f"WHERE id IN ({placeholders})",
-                [now] + ids
+                [now, now] + ids
             )
 
         return results
@@ -666,19 +688,35 @@ def find_duplicate_memory(title: str, content: str, memory_type: str = None,
 
 def decay_memories(max_age_days: int = 180, min_confidence: float = 0.1,
                    db_path: str = None) -> int:
-    """Apply time-based decay to memory confidence. Returns number of memories decayed."""
+    """Apply Ebbinghaus-style decay to memory confidence.
+    Uses strength-based exponential decay: R = e^(-t/S).
+    Returns number of memories decayed."""
+    import math
     now = int(time.time() * 1000)
     day_ms = 86400000
     with get_db(db_path) as conn:
-        # Decay memories not accessed in 30+ days
-        stale_threshold = now - 30 * day_ms
-        result = conn.execute(
-            "UPDATE structured_memory "
-            "SET confidence = MAX(?, confidence * (1.0 - decay_rate)) "
-            "WHERE last_accessed < ? AND confidence > ?",
-            (min_confidence, stale_threshold, min_confidence)
-        )
-        decayed = result.rowcount
+        # Get memories that haven't been accessed recently
+        stale_threshold = now - 7 * day_ms  # Check anything older than 7 days
+        rows = conn.execute(
+            "SELECT id, confidence, strength, last_accessed, created_at "
+            "FROM structured_memory WHERE last_accessed < ? AND confidence > ?",
+            (stale_threshold, min_confidence)
+        ).fetchall()
+
+        decayed = 0
+        for row in rows:
+            age_days = (now - (row["last_accessed"] or row["created_at"] or now)) / day_ms
+            strength = row["strength"] or 1.0
+            # Ebbinghaus: R = e^(-t/S)
+            retention = math.exp(-age_days / max(strength, 0.1))
+            new_conf = max(min_confidence, row["confidence"] * retention)
+            if new_conf < row["confidence"]:
+                conn.execute(
+                    "UPDATE structured_memory SET confidence = ? WHERE id = ?",
+                    (round(new_conf, 4), row["id"])
+                )
+                decayed += 1
+
         # Delete very old memories below minimum confidence
         expiry = now - max_age_days * day_ms
         conn.execute(
@@ -1737,6 +1775,474 @@ def get_revision_history(memory_id: int = None, limit: int = 20,
                 (limit,)
             ).fetchall()
         return [dict(r) for r in rows]
+
+
+# ── Spaced repetition operations (SM-2 scheduling) ──────────────────
+
+def get_memories_due_for_review(max_results: int = 10,
+                                 db_path: str = None) -> list[dict]:
+    """Get memories due for spaced repetition review (next_review <= now).
+    Returns memories sorted by overdue urgency."""
+    now = int(time.time() * 1000)
+    with get_db(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM structured_memory "
+            "WHERE next_review IS NOT NULL AND next_review <= ? "
+            "AND epistemic_status NOT IN ('disproven', 'superseded') "
+            "ORDER BY next_review ASC LIMIT ?",
+            (now, max_results)
+        ).fetchall()
+        results = []
+        for row in rows:
+            m = dict(row)
+            m["overdue_days"] = round((now - (m["next_review"] or now)) / 86400000, 1)
+            results.append(m)
+        return results
+
+
+def schedule_review(memory_id: int, quality: int = 4,
+                    db_path: str = None) -> dict:
+    """Update SM-2 parameters after reviewing a memory.
+    quality: 0-5 (0=complete blackout, 5=perfect recall).
+    Returns updated scheduling parameters."""
+    import math
+    now = int(time.time() * 1000)
+    day_ms = 86400000
+    with get_db(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM structured_memory WHERE id = ?",
+            (memory_id,)
+        ).fetchone()
+        if not row:
+            return {"error": "memory not found"}
+
+        m = dict(row)
+        ease = m.get("ease_factor") or 2.5
+        interval = m.get("review_interval") or 1.0
+        strength = m.get("strength") or 1.0
+        use_count = m.get("use_count") or 0
+
+        # SM-2 ease factor adjustment
+        # EF' = EF + (0.1 - (5-q) * (0.08 + (5-q) * 0.02))
+        ease = max(1.3, ease + (0.1 - (5 - quality) * (0.08 + (5 - quality) * 0.02)))
+
+        if quality >= 3:
+            # Successful recall: extend interval
+            if use_count <= 1:
+                interval = 1.0
+            elif use_count == 2:
+                interval = 6.0
+            else:
+                interval = interval * ease
+            # Strengthen memory
+            strength = min(365.0, strength * (1.0 + 0.1 * ease))
+        else:
+            # Failed recall: reset interval, weaken
+            interval = 1.0
+            strength = max(0.5, strength * 0.8)
+
+        next_review = now + int(interval * day_ms)
+
+        conn.execute(
+            "UPDATE structured_memory SET ease_factor = ?, review_interval = ?, "
+            "strength = ?, next_review = ?, last_accessed = ?, use_count = use_count + 1 "
+            "WHERE id = ?",
+            (round(ease, 3), round(interval, 2), round(strength, 3),
+             next_review, now, memory_id)
+        )
+
+        return {
+            "memory_id": memory_id,
+            "quality": quality,
+            "new_ease_factor": round(ease, 3),
+            "new_interval_days": round(interval, 2),
+            "new_strength": round(strength, 3),
+            "next_review_in_days": round(interval, 1),
+        }
+
+
+# ── Metacognitive routing operations ─────────────────────────────────
+
+def log_metacognitive_decision(task_description: str, route: str,
+                                reason: str = None, procedure_name: str = None,
+                                confidence_db: float = None,
+                                complexity_score: float = None,
+                                db_path: str = None) -> int:
+    """Log a metacognitive routing decision (fast/slow)."""
+    now = int(time.time() * 1000)
+    with get_db(db_path) as conn:
+        cursor = conn.execute(
+            "INSERT INTO metacognitive_log "
+            "(task_description, route, reason, procedure_name, "
+            "confidence_db, complexity_score, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (task_description, route, reason, procedure_name,
+             confidence_db, complexity_score, now)
+        )
+        return cursor.lastrowid
+
+
+def resolve_metacognitive_decision(decision_id: int, outcome: str,
+                                    db_path: str = None):
+    """Record the outcome of a metacognitive decision (success/failure/partial)."""
+    now = int(time.time() * 1000)
+    with get_db(db_path) as conn:
+        conn.execute(
+            "UPDATE metacognitive_log SET outcome = ?, resolved_at = ? WHERE id = ?",
+            (outcome, now, decision_id)
+        )
+
+
+def get_metacognitive_stats(db_path: str = None) -> dict:
+    """Get accuracy stats for metacognitive routing decisions."""
+    with get_db(db_path) as conn:
+        rows = conn.execute(
+            "SELECT route, outcome, COUNT(*) as count FROM metacognitive_log "
+            "WHERE outcome IS NOT NULL GROUP BY route, outcome"
+        ).fetchall()
+        stats = {"fast": {"total": 0, "success": 0},
+                 "slow": {"total": 0, "success": 0}}
+        for r in rows:
+            route = r["route"]
+            if route in stats:
+                stats[route]["total"] += r["count"]
+                if r["outcome"] == "success":
+                    stats[route]["success"] += r["count"]
+        for route in stats:
+            total = stats[route]["total"]
+            stats[route]["accuracy"] = round(
+                stats[route]["success"] / total, 3) if total > 0 else None
+        return stats
+
+
+# ── Experience replay operations ─────────────────────────────────────
+
+def find_recent_episodes(days: int = 7, min_count: int = 3,
+                          db_path: str = None) -> list[dict]:
+    """Find recent episodic memories for experience replay."""
+    now = int(time.time() * 1000)
+    cutoff = now - days * 86400000
+    with get_db(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM structured_memory "
+            "WHERE memory_type = 'episodic' AND created_at > ? "
+            "ORDER BY created_at DESC",
+            (cutoff,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def find_keyword_patterns(memories: list[dict], min_frequency: int = 2) -> list[dict]:
+    """Find frequently co-occurring keywords across a set of memories.
+    Returns keyword pairs with their co-occurrence count."""
+    from collections import Counter
+    word_pairs = Counter()
+    word_counts = Counter()
+
+    for m in memories:
+        words = set()
+        for field in ("title", "content", "keywords"):
+            text = m.get(field, "") or ""
+            words.update(w.lower() for w in text.split() if len(w) >= 3)
+        word_list = sorted(words)
+        for w in word_list:
+            word_counts[w] += 1
+        for i, w1 in enumerate(word_list):
+            for w2 in word_list[i+1:]:
+                word_pairs[(w1, w2)] += 1
+
+    # Filter by frequency
+    patterns = []
+    for (w1, w2), count in word_pairs.most_common(20):
+        if count >= min_frequency:
+            patterns.append({
+                "words": [w1, w2],
+                "co_occurrences": count,
+                "individual_counts": [word_counts[w1], word_counts[w2]],
+            })
+    return patterns
+
+
+def discover_implicit_associations(db_path: str = None) -> list[dict]:
+    """Find pairs of memories that share keywords but aren't linked.
+    These are candidates for new associative edges."""
+    with get_db(db_path) as conn:
+        # Get memories with keywords
+        rows = conn.execute(
+            "SELECT id, title, keywords, memory_type FROM structured_memory "
+            "WHERE keywords IS NOT NULL AND keywords != '' "
+            "AND epistemic_status NOT IN ('disproven', 'superseded') "
+            "ORDER BY last_accessed DESC LIMIT 100"
+        ).fetchall()
+
+        # Find keyword overlap between unlinked pairs
+        memories = [dict(r) for r in rows]
+        candidates = []
+        seen_pairs = set()
+
+        for i, m1 in enumerate(memories):
+            kw1 = set(w.lower() for w in (m1.get("keywords") or "").split(",") if w.strip())
+            for m2 in memories[i+1:]:
+                pair = (min(m1["id"], m2["id"]), max(m1["id"], m2["id"]))
+                if pair in seen_pairs:
+                    continue
+                seen_pairs.add(pair)
+
+                kw2 = set(w.lower() for w in (m2.get("keywords") or "").split(",") if w.strip())
+                shared = kw1 & kw2
+                if len(shared) >= 2:
+                    # Check if already linked
+                    existing = conn.execute(
+                        "SELECT COUNT(*) as c FROM memory_edges "
+                        "WHERE (source_id = ? AND target_id = ?) "
+                        "OR (source_id = ? AND target_id = ?)",
+                        (m1["id"], m2["id"], m2["id"], m1["id"])
+                    ).fetchone()["c"]
+                    if existing == 0:
+                        candidates.append({
+                            "memory_1": {"id": m1["id"], "title": m1["title"]},
+                            "memory_2": {"id": m2["id"], "title": m2["title"]},
+                            "shared_keywords": list(shared),
+                            "overlap_score": len(shared) / max(len(kw1 | kw2), 1),
+                        })
+
+        candidates.sort(key=lambda c: c["overlap_score"], reverse=True)
+        return candidates[:15]
+
+
+# ── Dung's Argumentation Framework (grounded extension) ──────────────
+
+def compute_grounded_extension(db_path: str = None) -> dict:
+    """Compute the grounded extension of the memory attack graph.
+    Uses Dung's (1995) iterative labelling algorithm:
+    - IN: memory defends itself against all attacks (acceptable)
+    - OUT: memory is defeated by an IN-labelled attacker
+    - UNDEC: cannot be determined (mutual attacks, cycles)
+
+    Attack sources: memory_edges with relationship='contradicts' + active defeaters.
+    Returns {in: [...], out: [...], undec: [...]} with memory IDs and titles."""
+    with get_db(db_path) as conn:
+        # Get all non-disproven memories
+        memories = conn.execute(
+            "SELECT id, title, memory_type, confidence, epistemic_status "
+            "FROM structured_memory "
+            "WHERE epistemic_status NOT IN ('disproven', 'superseded')"
+        ).fetchall()
+        mem_ids = {m["id"] for m in memories}
+        mem_map = {m["id"]: dict(m) for m in memories}
+
+        if not mem_ids:
+            return {"in": [], "out": [], "undec": []}
+
+        # Build attack graph from contradicts edges
+        attacks = {}  # target_id -> set of attacker_ids
+        for mid in mem_ids:
+            attacks[mid] = set()
+
+        edges = conn.execute(
+            "SELECT source_id, target_id FROM memory_edges "
+            "WHERE relationship = 'contradicts'"
+        ).fetchall()
+        for e in edges:
+            s, t = e["source_id"], e["target_id"]
+            if t in mem_ids and s in mem_ids:
+                attacks[t].add(s)
+
+        # Also add attacks from active rebutting defeaters
+        defeater_rows = conn.execute(
+            "SELECT target_id, description FROM defeaters "
+            "WHERE target_type = 'memory' AND defeater_type = 'rebutting' "
+            "AND is_active = 1"
+        ).fetchall()
+        # Rebutting defeaters are virtual attackers — we track them by target
+        defeated_by_defeater = {d["target_id"] for d in defeater_rows if d["target_id"] in mem_ids}
+
+        # Iterative labelling (grounded semantics)
+        labels = {}  # id -> 'IN' | 'OUT' | 'UNDEC'
+
+        # Phase 1: Mark memories with no attackers as IN
+        changed = True
+        while changed:
+            changed = False
+            for mid in mem_ids:
+                if mid in labels:
+                    continue
+                attackers = attacks.get(mid, set())
+                live_attackers = {a for a in attackers if a not in labels or labels[a] != 'OUT'}
+
+                # Also check if defeated by a rebutting defeater
+                has_defeater = mid in defeated_by_defeater
+
+                if not live_attackers and not has_defeater:
+                    # No live attackers — mark as IN
+                    labels[mid] = 'IN'
+                    changed = True
+                elif has_defeater or any(labels.get(a) == 'IN' for a in attackers):
+                    # Attacked by an IN-labelled memory or active defeater — mark as OUT
+                    labels[mid] = 'OUT'
+                    changed = True
+
+        # Phase 2: Everything unlabelled is UNDEC
+        for mid in mem_ids:
+            if mid not in labels:
+                labels[mid] = 'UNDEC'
+
+        # Build result
+        result = {"in": [], "out": [], "undec": []}
+        for mid, label in labels.items():
+            info = mem_map.get(mid, {})
+            entry = {
+                "id": mid,
+                "title": info.get("title", ""),
+                "memory_type": info.get("memory_type", ""),
+                "confidence": info.get("confidence", 0),
+                "epistemic_status": info.get("epistemic_status", ""),
+                "attackers": list(attacks.get(mid, set())),
+                "has_defeater": mid in defeated_by_defeater,
+            }
+            result[label.lower()].append(entry)
+
+        return result
+
+
+# ── Tool Usage Tracking (AutoTool transition graph) ──────────────────
+
+def _ensure_tool_usage_table(db_path: str = None):
+    """Create tool_usage_log table if it doesn't exist."""
+    with get_db(db_path) as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS tool_usage_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tool_name TEXT NOT NULL,
+                context_type TEXT DEFAULT 'general',
+                success INTEGER DEFAULT 1,
+                prev_tool TEXT,
+                timestamp INTEGER NOT NULL
+            )
+        """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tool_usage_tool "
+            "ON tool_usage_log(tool_name)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tool_usage_prev "
+            "ON tool_usage_log(prev_tool)")
+
+
+def log_tool_usage(tool_name: str, context_type: str = "general",
+                   success: bool = True, prev_tool: str = None,
+                   db_path: str = None):
+    """Record a tool invocation for transition graph learning."""
+    _ensure_tool_usage_table(db_path)
+    now = int(time.time() * 1000)
+    with get_db(db_path) as conn:
+        conn.execute(
+            "INSERT INTO tool_usage_log (tool_name, context_type, success, prev_tool, timestamp) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (tool_name, context_type, 1 if success else 0, prev_tool, now)
+        )
+
+
+def get_tool_transitions(last_tool: str = None, context_type: str = None,
+                          min_count: int = 2, db_path: str = None) -> list[dict]:
+    """Get tool transition probabilities from usage history.
+    If last_tool given, returns tools that typically follow it.
+    Returns sorted by transition probability."""
+    _ensure_tool_usage_table(db_path)
+    with get_db(db_path) as conn:
+        conditions = []
+        params = []
+
+        if last_tool:
+            conditions.append("prev_tool = ?")
+            params.append(last_tool)
+        if context_type:
+            conditions.append("context_type = ?")
+            params.append(context_type)
+
+        where = "WHERE " + " AND ".join(conditions) if conditions else ""
+
+        rows = conn.execute(
+            f"SELECT tool_name, COUNT(*) as count, "
+            f"AVG(success) as success_rate "
+            f"FROM tool_usage_log {where} "
+            f"GROUP BY tool_name HAVING count >= ? "
+            f"ORDER BY count DESC",
+            params + [min_count]
+        ).fetchall()
+
+        total = sum(r["count"] for r in rows)
+        results = []
+        for r in rows:
+            results.append({
+                "tool": r["tool_name"],
+                "count": r["count"],
+                "probability": round(r["count"] / total, 3) if total > 0 else 0,
+                "success_rate": round(r["success_rate"], 3),
+            })
+        return results
+
+
+def get_tool_usage_stats(db_path: str = None) -> dict:
+    """Get overall tool usage statistics and top transitions."""
+    _ensure_tool_usage_table(db_path)
+    with get_db(db_path) as conn:
+        total = conn.execute("SELECT COUNT(*) as c FROM tool_usage_log").fetchone()["c"]
+        top_tools = conn.execute(
+            "SELECT tool_name, COUNT(*) as count, AVG(success) as success_rate "
+            "FROM tool_usage_log GROUP BY tool_name ORDER BY count DESC LIMIT 20"
+        ).fetchall()
+        top_transitions = conn.execute(
+            "SELECT prev_tool, tool_name, COUNT(*) as count "
+            "FROM tool_usage_log WHERE prev_tool IS NOT NULL "
+            "GROUP BY prev_tool, tool_name ORDER BY count DESC LIMIT 20"
+        ).fetchall()
+        return {
+            "total_invocations": total,
+            "top_tools": [dict(r) for r in top_tools],
+            "top_transitions": [dict(r) for r in top_transitions],
+        }
+
+
+# ── TF-IDF Memory Scoring ────────────────────────────────────────────
+
+def tfidf_score_memories(query: str, memories: list[dict]) -> list[dict]:
+    """Score memories using TF-IDF-like weighting instead of simple keyword match.
+    Term frequency = count of query terms in memory text.
+    Inverse document frequency = log(N / docs_containing_term).
+    Returns memories with _tfidf_score added, sorted by score."""
+    if not memories or not query:
+        return memories
+
+    words = [w.lower() for w in query.strip().split() if len(w) >= 2]
+    if not words:
+        return memories
+
+    N = len(memories)
+
+    # Compute document frequency for each term
+    doc_freq = {}
+    for word in words:
+        doc_freq[word] = sum(
+            1 for m in memories
+            if word in f"{m.get('title', '')} {m.get('content', '')} {m.get('keywords', '')}".lower()
+        )
+
+    # Score each memory
+    for m in memories:
+        text = f"{m.get('title', '')} {m.get('content', '')} {m.get('keywords', '')}".lower()
+        score = 0.0
+        for word in words:
+            tf = text.count(word)
+            df = doc_freq.get(word, 0)
+            if tf > 0 and df > 0:
+                # TF-IDF: log(1+tf) * log(N/df)
+                import math
+                idf = math.log(N / df) if df < N else 0.1
+                score += math.log(1 + tf) * idf
+        m["_tfidf_score"] = round(score, 4)
+
+    memories.sort(key=lambda m: m.get("_tfidf_score", 0), reverse=True)
+    return memories
 
 
 # Initialize on import

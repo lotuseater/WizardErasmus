@@ -2,7 +2,7 @@
 
 ## Summary
 
-This conversation explored how to improve Wizard Erasmus's thinking, reasoning, and memory capabilities. It involved deep analysis of all Claude Code usage on this PC, cutting-edge research into LLM cognition, and **full implementation of all 7 cognitive enhancements**.
+This conversation (spanning 6+ sessions) explored how to improve Wizard Erasmus's thinking, reasoning, and memory capabilities. It involved deep analysis of all Claude Code usage on this PC, cutting-edge research into LLM cognition (55+ papers), and implementation of a full cognitive architecture: **138 MCP tools, 383 tests, 13 DB tables, Bayesian reasoning, SOAR impasse learning, ACT-R production compilation, abductive/counterfactual reasoning, spaced repetition memory, and metacognitive dual-process routing.**
 
 ## What Was Analyzed
 
@@ -141,6 +141,260 @@ After each completed item: spawn enhanced Wizard Erasmus instance to continue
 - Full CRUD + graph traversal + cross-project search
 
 **Tests:** All 37 existing tests pass, no regressions.
+
+---
+
+## Session 2: Bug Fixes + Brain Architecture (2026-03-27)
+
+### Bug Fixes (v2)
+Static analysis of 11,387 LOC C++ and ~1,500 LOC Python found:
+- **Operator precedence** in `_infer_state` — missing parentheses around ternary
+- **Confidence check defaults** — `have_read_target` defaulted to `True` (gave false HIGH confidence)
+- **Reflect auto-save duplicates** — added `find_duplicate_memory()` check
+- **Self-link prevention** — `link_memories()` now ignores `id1 == id2`
+
+### Enhancements
+- Relevance scoring in `recall_memories` (keyword match + freshness + frequency)
+- Case-insensitive search (LOWER() on all LIKE queries)
+- Memory deduplication before insert
+- Memory decay function + `decay_memories` tool
+- `delete_memory` tool exposed via MCP
+- Tool execution timeout (120s via threading)
+
+### Brain Architecture
+Added graph-based memory inspired by neuroscience:
+- **memory_edges table** — typed relationships (caused_by, fixed_with, similar_to, depends_on, contradicts) with weights
+- **Spreading activation** — BFS through graph with decay factor per hop
+- **Hebbian learning** — "neurons that fire together wire together" — co-recalled memories strengthen connections
+- **Working memory** — 7-item limit (Miller's Law), explicit load/get/clear
+- **Memory consolidation** — episodic → semantic promotion for high-use memories, orphan pruning, edge decay
+
+**Tests:** 75 passing.
+
+---
+
+## Session 3: Proactive Workflows + Bayesian + SOAR + ACT-R (2026-03-27)
+
+### Proactive Tools
+Key insight: **Tools existed but weren't being used automatically.** Fix: added "AUTO-INVOKE when:" clauses to tool descriptions and created `run_cognitive_workflow` with 4 initial workflows:
+- `session_start`: MagicHat → recall recent → list instances → consolidate
+- `before_edit`: prepare_context → confidence_check → check_antipatterns
+- `after_edit`: reflect → save_memory
+- `on_error`: search memories → cross-project search → antipattern check
+
+Added 24 conversational trigger patterns mapping natural language to auto-invocations.
+
+### Bayesian Confidence (Jaynes Ch. 4)
+- `bayesian_confidence` — evidence in decibels: +10 dB = 10:1 odds
+- `update_evidence` — accumulate evidence for hypotheses
+- `resolve_hypothesis` — mark correct/incorrect for calibration
+- `multi_hypothesis` — Graph-of-Thought: score 2+ hypotheses, detect when ALL are unlikely
+- Upgraded `confidence_check` from heuristic 0-1 to Bayesian evidence in dB
+
+### Production Compilation (ACT-R)
+- `record_procedure` — tracks multi-step patterns, compiles after 3 successes
+- `recall_procedure` — instant recall of compiled procedures
+- `prepare_context` upgraded to check compiled procedures FIRST
+
+### Impasse-Driven Learning (SOAR)
+- `detect_impasse` — when stuck 3+ times, STOP retrying, create subgoal
+- `resolve_impasse` — save resolution as procedural memory
+- `reflect` upgraded to auto-trigger impasse at 3+ attempts
+
+### Memory Chunking + Calibration
+- `chunk_memories` — merge frequently co-activated memory pairs (SOAR pattern)
+- `calibration_stats` + `record_outcome` — track prediction accuracy over time
+
+**New DB tables:** bayesian_hypotheses, calibration_log, production_patterns, impasse_log.
+**New workflows:** debugging, test_failure, code_review, after_success.
+**Tests:** 234 passing.
+
+---
+
+## Session 4: Logic & Formal Reasoning (2026-03-27)
+
+### Research
+Studied 10+ topics: Abductive Reasoning, Non-monotonic Logic, ASP, Epistemic Modal Logic,
+Defeasible Reasoning, Belief Revision (AGM), Paraconsistent Logic, Curry-Howard Correspondence.
+
+### Abductive Reasoning (Peirce)
+- `abductive_explain` — generates hypotheses from surprising observations (unlike multi_hypothesis which evaluates)
+- Scores by: explanatory power, simplicity, plausibility (memory), testability, cost
+- Domain-specific templates: build, test, security, debugging
+
+### AGM Belief Revision
+- `memory_revise` — Levi identity: Revise = Contract(¬new) + Expand(new)
+- Finds contradicting memories via negation polarity detection
+- Marks conflicting memories as superseded, creates `contradicts` edges
+- Full audit trail in `belief_revision_log` table
+
+### Epistemic Status (Know vs Believe)
+- `validate_memory` enhanced — promotes believed→known (Axiom T: K(p)→p), demotes to suspected/disproven
+- New columns: `epistemic_status` (known|believed|suspected|disproven|superseded), `verification_method`
+
+### Defeasible Reasoning (Pollock)
+- `add_defeater` / `get_defeaters` — rebutting (attacks conclusion) vs undercutting (attacks inference)
+- `recall_memories` now warns about defeated memories
+- `belief_revision_history` — full audit trail
+
+### Enhanced Existing Tools
+- `save_memory` — auto-detects contradictions (paraconsistent: flags, doesn't crash)
+- `confidence_check` — supports CWA/OWA (`world_assumption` parameter), weighs epistemic status
+
+**New DB tables:** defeaters, belief_revision_log.
+**Tests:** 305 passing.
+
+---
+
+## Session 5: Coding Workflow Automation (2026-03-27)
+
+### Gap Analysis
+Analyzed 507 conversations: 123 existing tools were cognitive/memory/DAB — **none automated the actual coding cycle** (edit → build → test → commit). This was the biggest automation gap.
+
+### New Tools (7)
+- `smart_build` — auto-detect project (CMake/npm/Cargo/pip), build, parse errors
+- `smart_test` — auto-detect test framework (pytest/ctest/jest/cargo), run tests, parse results
+- `parse_build_errors` — 7 parsers: MSVC, GCC/Clang, Python traceback, pytest, CMake, linker, Rust
+- `analyze_git_diff` — security scan (secrets, injection, XSS) + quality review (scope, test coverage)
+- `generate_commit_msg` — auto-classify commit type from diff (feat/fix/refactor/test/docs)
+- `error_diagnosis` — combo: recall_memories + recall_procedure + abductive_explain in one call
+- `project_detect` — identify build system, test framework, config files
+
+### Hookify Rules
+- `coding-workflow.local.md` — warns if no tests run before session stop
+- `security-scan.local.md` — warns if code committed without `analyze_git_diff`
+
+### Critical C++ Bugs Found
+Full code review revealed security-critical issues:
+1. **Command injection** in DAB subprocess — string concat without escaping
+2. **Dangling WebSocket refs** — lambda captures `&ws` by reference in detached threads
+3. **Hardcoded user path** — falls back to `"C:/Users/Oleh"`
+
+**Tests:** 335 passing (196 cognitive + 139 dispatch/db/mcp).
+
+---
+
+## Session 6: Metacognition, Spaced Repetition, Counterfactual Reasoning (2026-03-27)
+
+### What Was Researched
+Searched 25+ scientific papers from 2025-2026 across 7 domains:
+
+| Domain | Key Paper | Key Finding |
+|--------|-----------|-------------|
+| Metacognition | SOFAI-LM (IBM AAAI 2026) | Fast LLM + slow LRM coordinated through metacognition; matches LRM accuracy at lower cost |
+| Spaced Repetition | Ebbinghaus (1885), SM-2 (1987) | Exponential decay R=e^(-t/S); strength grows with reviews |
+| Counterfactual | Abstract Counterfactuals (arXiv 2025) | "What if" reasoning without white-box access; semantic consistency improvement |
+| Experience Replay | Language Models Need Sleep (ICLR 2026) | Memory consolidation + dreaming phases; replay reduces catastrophic forgetting |
+| Analogical Transfer | Gentner Structure Mapping (Springer 2025) | Structural similarity > surface similarity for solution transfer |
+| HTN Planning | ChatHTN (ICML 2025) | Symbolic HTN + LLM hybrid; provably sound plans |
+| Self-Improvement | EvolveR (2025), SPELL (2025) | Experience-driven self-evolution; self-play RL for long-context |
+
+### What Was Implemented
+
+**7 new MCP tools**:
+1. `spaced_review` — Get memories due for SM-2 review
+2. `schedule_review` — Record review quality and update scheduling
+3. `metacognitive_route` — Decide System 1 (fast/procedure) vs System 2 (slow/deliberative)
+4. `resolve_metacognitive` — Record routing outcome for calibration
+5. `counterfactual_reason` — "What if X had been different?" causal analysis
+6. `experience_replay` — Sleep-like consolidation with pattern discovery
+7. `analogical_transfer` — Cross-domain solution transfer via structure mapping
+
+**Core memory system upgrade**: Ebbinghaus exponential decay replaces step function.
+SM-2 parameters (strength, ease_factor, review_interval, next_review) added.
+Memories now get stronger each time they're recalled.
+
+**Workflow integration**: `session_start` now includes spaced review + experience replay.
+`before_edit` now includes metacognitive routing (fast/slow decision).
+
+**New DB table**: `metacognitive_log` for tracking fast/slow decisions and outcomes.
+**4 new columns** on `structured_memory`: strength, ease_factor, review_interval, next_review.
+
+### Test Results
+- **34 new tests** added across 5 new test classes
+- **369 total tests passing** (230 cognitive + 139 other), 0 failures
+
+### Key Gaps Identified (Not Yet Implemented)
+- ASP (Answer Set Programming via clingo)
+- Embedding-based memory search (GraphRAG pattern)
+- Dung's argumentation framework
+- HTN planning (ChatHTN pattern)
+- Cross-instance memory sharing
+- Entropy-based uncertainty detection
+
+---
+
+## Session 6b: Cognitive Pulse + Usage Analysis (2026-03-27)
+
+### The 99% Miss Rate Discovery
+Analyzed 604 JSONL conversation files across all projects for actual MCP tool usage:
+
+| Metric | Value |
+|--------|-------|
+| Trigger opportunities found | 1,495 |
+| Actual wizard tool calls | 15 |
+| **Miss rate** | **99.0%** |
+| Cognitive tools never called | 35 of 36 |
+| Top missed: commit-related | 482 |
+| Top missed: build-related | 256 |
+| Top missed: test-related | 231 |
+| Top missed: error diagnosis | 187 |
+| Worst anti-pattern: analysis_engine.py | 399 edits to same file |
+| Git commits without review | 179 |
+
+**Root cause**: The trigger table in CLAUDE.md is guidance text, not enforcement. Claude reads it but doesn't consistently follow it. Tools exist, tests pass, but they're never invoked in real work.
+
+### Fix: cognitive_pulse Tool
+Created a single always-called entry point replacing 36+ individual trigger rules:
+- **Memory scan**: finds relevant memories from past work
+- **Compiled procedure lookup**: fast path if known solution exists (ACT-R)
+- **Anti-pattern detection**: retry, rewrite, workaround, scope creep
+- **Confidence signals**: security-sensitive operations flagged
+- **Error detection**: error/crash/traceback keywords trigger error_diagnosis
+- **Spaced review**: flags memories due for SM-2 review
+- **Action routing**: suggests specific tools for build/test/commit/debug
+
+Made **MANDATORY** in CLAUDE.md — call on every user interaction.
+
+### Proactive Usage Patterns (from analyzing real conversations)
+| New Tool | Fixes This Anti-Pattern | Evidence |
+|----------|------------------------|----------|
+| `spaced_review` | Re-research (knowledge forgotten between sessions) | "Avoid re-research" feedback in 3 projects |
+| `metacognitive_route` | Over-analysis of routine tasks | Compiled procedures exist but never used |
+| `counterfactual_reason` | Retry same fix | 399 edits to one file, no root cause analysis |
+| `experience_replay` | Context rot in long sessions | 20MB+ JSONL sessions = worst outcomes |
+| `analogical_transfer` | Cargo cult fixes across projects | DPI scaling applied wrong in 2+ projects |
+
+### Live Testing
+- Tested via direct Python invocation: all signals fire correctly
+- Tested via MCP protocol round-trip (stdin JSON-RPC): works end-to-end
+- Tested via live MCP tools: `run_cognitive_workflow`, `save_memory`, `abductive_explain`, `reflect` all working
+- 14 new tests added (383 total, 0 failures)
+
+---
+
+## Cumulative Stats (All Sessions)
+
+| Metric | Session 1 | Session 3 | Session 5 | Session 6b |
+|--------|-----------|-----------|-----------|------------|
+| MCP tools | 91 | 102 | 130 | **138** |
+| Tests passing | 37 | 234 | 335 | **383** |
+| DB tables | 5 | 9 | 11 | **13** |
+| Cognitive workflows | 0 | 4 | 9 | **9** |
+| Research papers cited | 8 | 30+ | 30+ | **55+** |
+
+## Key Files (Current)
+
+| File | Size | Purpose |
+|------|------|---------|
+| `CLAUDE.md` | ~450 lines | Cognitive protocols, trigger tables, mandatory pulse rule |
+| `src/mcp/wizard_mcp_server.py` | ~4900 lines | MCP server with 138 tools |
+| `src/mcp/wizard_db.py` | ~2000 lines | SQLite DAL with 13 tables |
+| `src/mcp/test_cognitive_tools.py` | ~3200 lines | 244 cognitive tool tests |
+| `research/cognitive_v6_research.md` | | Metacognition + spaced repetition + counterfactual research |
+| `research/cognitive_architecture_research.md` | 650 lines | Jaynes + LLM reasoning + memory research |
+| `research/logic_and_reasoning_research.md` | 547 lines | Logic, AGM, Peirce, Pollock research |
+| `prompts/continue_cognitive_enhancement.md` | | Continuation prompt (all sessions) |
 
 ## Session Info
 - Branch: `claude-code-orchestrator`

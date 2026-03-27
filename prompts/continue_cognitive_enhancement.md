@@ -146,13 +146,210 @@ Belief Revision (AGM), Paraconsistent Logic, Curry-Howard Correspondence.
 - **CWA vs OWA**: Local state = closed world; external systems = open world
 - **Gödel**: Our formal reasoning will ALWAYS have limits — external verification fills the gap
 
+### Session 5: Coding Workflow Automation (7 new tools, 2 hookify rules)
+**Motivation-driven.** Analyzed 507 conversations across 13 projects to identify the biggest
+automation gaps. Found that 123 existing tools were almost entirely cognitive/memory/DAB — none
+automated the actual coding cycle (build, test, review, commit). The most common developer loop
+(edit → build → parse errors → fix → test → commit) had zero tool support.
+
+#### Gap Analysis Findings (from conversation history)
+- **507 conversations** across 13 projects analyzed
+- **Top pain points**: context rot, repeated mistakes, re-research, scope creep, cargo cult fixes
+- **Key gap**: cognitive tools plentiful but coding workflow tools absent
+- Missing: build automation, test running, error parsing, git diff analysis, commit generation
+
+#### New Tools
+- **`smart_build`**: Auto-detect project type (CMake/npm/Cargo/pip), run build, parse errors
+  - Parses MSVC, GCC, Clang, Rust, CMake error formats
+  - Saves build failures to memory for future `error_diagnosis` lookups
+- **`smart_test`**: Auto-detect test framework (pytest/ctest/jest/cargo), run tests, parse results
+  - Extracts pass/fail/skip counts from pytest and ctest output
+  - Saves test failures to memory
+- **`parse_build_errors`**: Structured error extraction from any compiler/test output
+  - 7 parsers: MSVC, GCC/Clang, Python traceback, pytest FAILED, CMake, linker, Rust
+  - Deduplicates errors, cross-references with `recall_procedure` for known fixes
+- **`analyze_git_diff`**: Security + quality review of uncommitted changes
+  - Detects: hardcoded secrets (AWS keys, GitHub tokens, private keys), SQL injection,
+    shell injection, eval(), innerHTML XSS
+  - Warns: large changesets, code changes without corresponding test changes
+- **`generate_commit_msg`**: Auto-classify commit type from diff analysis
+  - Detects: feat, fix, refactor, test, docs, chore from diff content
+  - Extracts scope from common file paths
+- **`error_diagnosis`**: One-call combo of memory + procedure + abduction
+  - Searches past memories for similar errors
+  - Checks compiled procedures for known fixes
+  - Checks past impasses for similar stuck states
+  - Runs abductive reasoning to generate hypotheses
+  - Returns single recommendation: known fix > past impasse > hypothesis > memory
+- **`project_detect`**: Identify build system, test framework, and config files
+  - Detects: CMake, Python, Node (npm/pnpm/yarn), Rust, plus config files
+
+#### Hookify Rules Added
+- `coding-workflow.local.md` — warns on session stop if no tests were run
+- `security-scan.local.md` — warns if code was committed without `analyze_git_diff`
+
+#### Behavior Rules Updated
+- `wizard-behavior.md` — added "Coding Workflow Automation" section with 10 auto-invoke rules
+
+#### Coding Workflow Triggers (added to CLAUDE.md)
+| Situation | Auto-invoke |
+|---|---|
+| "Build", "compile" | `smart_build` |
+| After editing .cpp/.h/.rs | `smart_build` to verify |
+| "Test", "run tests" | `smart_test` |
+| After fixing a bug | `smart_test` to confirm |
+| Build/test failure | `parse_build_errors` + `error_diagnosis` |
+| Before commit/push | `analyze_git_diff` |
+| "Commit this" | `generate_commit_msg` → `analyze_git_diff` |
+| Starting new project | `project_detect` |
+| Repeated errors (3+) | `error_diagnosis` → `detect_impasse` |
+
+#### Test Results
+- **30 new tests** added (196 total cognitive tests, 335 total including dispatch/db)
+- All 196 passing, 0 failures
+- Tests cover: project detection (6), error parsing (10), git analysis (2), commit msg (2),
+  error diagnosis (4), smart build (3), smart test (3)
+
+### Session 6: Metacognition, Spaced Repetition, Counterfactual Reasoning (7 new tools, 1 new DB table)
+**Research-driven.** Studied 25+ papers from 2025-2026 on metacognition (SOFAI-LM), spaced
+repetition (Ebbinghaus/SM-2), counterfactual reasoning (Pearl), experience replay (sleep
+consolidation), analogical transfer (Gentner's structure mapping), and self-improvement (EvolveR).
+
+#### New Tools
+- **Spaced repetition** (Ebbinghaus + SM-2): `spaced_review`, `schedule_review`
+  - Ebbinghaus exponential decay: R = e^(-t/S) replaces crude step function
+  - SM-2 parameters: strength, ease_factor, review_interval, next_review
+  - Memories get stronger each time they're recalled (strength *= 1 + 0.1 * ease_factor)
+  - `spaced_review` returns memories due for review; `schedule_review` updates scheduling
+- **Metacognitive routing** (SOFAI-LM): `metacognitive_route`, `resolve_metacognitive`
+  - Dual-process: System 1 (compiled procedure/fast) vs System 2 (deliberative/slow)
+  - Checks: compiled procedures, task complexity, domain confidence
+  - Logs decisions for calibration; computes routing accuracy stats
+  - Integrated into `before_edit` workflow
+- **Counterfactual reasoning** (Pearl/Lewis): `counterfactual_reason`
+  - "What if X had been different?" — identifies necessary vs. contributing vs. coincidental causes
+  - Domain templates: build, test, runtime, security with relevant factors
+  - Searches memory for similar past situations with different outcomes
+  - Returns causal assessment, test suggestions, and alternative outcomes
+- **Experience replay** (sleep consolidation): `experience_replay`
+  - Replays recent episodes, finds keyword co-occurrence patterns
+  - Creates semantic summaries from recurring patterns (3+ co-occurrences)
+  - Discovers implicit associations (shared keywords, no existing link)
+  - Auto-links top candidates; runs standard consolidation
+  - Integrated into `session_start` workflow
+- **Analogical transfer** (Gentner): `analogical_transfer`
+  - Cross-domain solution transfer via structure mapping
+  - Scores both surface similarity (keyword) and structural similarity (relationship patterns)
+  - Detects resolution presence for transferable solutions
+  - Extracts transferred solutions from source memories
+
+#### Enhanced Existing Systems
+- `recall_memories` — Ebbinghaus exponential decay replaces step function; SM-2 strengthening on access
+- `decay_memories` — per-memory Ebbinghaus R=e^(-t/S) instead of uniform linear decay
+- `run_cognitive_workflow("session_start")` — adds spaced review, experience replay, metacognitive stats
+- `run_cognitive_workflow("before_edit")` — adds metacognitive routing (fast/slow decision)
+
+#### New DB Table
+- `metacognitive_log` — tracks fast/slow routing decisions and outcomes
+
+#### New DB Columns (structured_memory)
+- `strength` REAL DEFAULT 1.0 — Ebbinghaus S parameter (grows with each recall)
+- `ease_factor` REAL DEFAULT 2.5 — SM-2 ease factor (adjusts based on recall quality)
+- `review_interval` REAL DEFAULT 1.0 — days between reviews
+- `next_review` INTEGER — timestamp when review is due
+
+#### Key Research References
+- SOFAI-LM (IBM, AAAI 2026): Fast+slow dual-process with metacognition
+- Ebbinghaus (1885): Exponential forgetting R=e^(-t/S)
+- SM-2 (Wozniak 1987): Spaced repetition ease_factor/interval/repetitions
+- ChatHTN (ICML 2025): HTN + LLM hybrid planning
+- EvolveR (2025): Self-evolving agents via experience lifecycle
+- Language Models Need Sleep (ICLR 2026): Memory consolidation + dreaming
+- Abstract Counterfactuals for Language Model Agents (2025)
+
+#### Test Results
+- **34 new tests** added (230 cognitive tests, 369 total)
+- All 369 passing, 0 failures
+- New test classes: TestSpacedRepetition (9), TestMetacognitiveRouting (7),
+  TestCounterfactualReasoning (6), TestExperienceReplay (6), TestAnalogicalTransfer (6)
+
+### Session 6b: Cognitive Pulse + Usage Analysis
+**Data-driven.** Analyzed 604 JSONL conversation files across all projects.
+
+#### Discovery: 99% Cognitive Tool Miss Rate
+- **1,495 trigger opportunities** where cognitive tools should have fired
+- **Only 15 actual wizard MCP tool calls** ever made (99.0% miss rate)
+- **35 of 36 cognitive tools never called** (only `save_memory` once)
+- **analysis_engine.py edited 399 times** — massive retry-same-fix anti-pattern
+- **179 git commits** with zero `analyze_git_diff` calls
+- Root cause: CLAUDE.md trigger table is guidance, not enforcement
+
+#### Fix: cognitive_pulse Tool
+- **Single always-called entry point** replacing 36+ individual trigger rules
+- Runs in <200ms: memory scan, compiled procedure lookup, anti-pattern detection, action routing
+- Returns: `relevant_memories`, `compiled_procedure`, `signals`, `actions`
+- Made MANDATORY in CLAUDE.md — call on EVERY user interaction
+- 14 new tests (all passing)
+- Integrated into before_edit and session_start workflows
+
+## Current Stats (after Session 6)
+- **383 tests passing** (244 cognitive + 139 dispatch/db/mcp), 0 failures
+- **138 MCP tools**: DAB (54), VS Code (20), Instance (5), MagicHat (3), Prolog (7),
+  Brain (9), Cognitive (12), Confidence (5), Advanced Reasoning (15), Coding Workflow (7)
+- **7 DB tables added** across sessions: bayesian_hypotheses, calibration_log,
+  production_patterns, impasse_log, defeaters, belief_revision_log, metacognitive_log
+- **6 new columns**: epistemic_status, verification_method, strength, ease_factor,
+  review_interval, next_review on structured_memory
+- **9 workflow types** in run_cognitive_workflow
+- **Research**: `research/cognitive_v6_research.md` (25+ papers, 7 domains)
+
+## Key Files
+- Research v6: `research/cognitive_v6_research.md`
+- Research v3: `research/cognitive_architecture_research.md`
+- Research v4: `research/logic_and_reasoning_research.md`
+- MCP server: `src/mcp/wizard_mcp_server.py` (~4700 lines, 137 tools)
+- DB: `src/mcp/wizard_db.py` (~2000 lines, 13 tables)
+- Tests: `src/mcp/test_cognitive_tools.py` (230 tests)
+- CLAUDE.md: cognitive protocols, trigger tables, 9 workflows
+
 ## What To Do Next
 
-### Priority 1: Use in Real Work
+### Priority 1: Use v6 Tools Proactively (Based on Real Past Patterns)
+
+**Spaced Repetition** (fixes "re-research" anti-pattern — seen in every project):
+- `session_start` now auto-runs `spaced_review` — review any due memories immediately
+- After recalling a useful memory, call `schedule_review(memory_id, quality=4)` to strengthen it
+- When a memory was wrong/stale, call `schedule_review(memory_id, quality=1)` to weaken it
+- This prevents the #1 frustration: re-discovering knowledge that was already documented
+
+**Metacognitive Routing** (fixes "over-analysis of routine tasks"):
+- `before_edit` now auto-runs `metacognitive_route` — if compiled procedure exists, follow it
+- For routine tasks (DAB setup, memory read, git log), System 1 should dominate
+- For complex tasks (security, rewrite, migration), System 2 should deliberate
+- After completing, call `resolve_metacognitive(decision_id, outcome)` to calibrate
+
+**Counterfactual Reasoning** (fixes "retry same fix" anti-pattern):
+- When debugging unclear root causes, ask: "What if I hadn't changed X?"
+- When a fix doesn't work, use `counterfactual_reason` to evaluate causal factors
+- Example from past: NOMINMAX bug — "What if NOMINMAX was already defined elsewhere?"
+- Prevents cargo-cult fixes (DPI scaling applied without understanding)
+
+**Experience Replay** (fixes "context rot" in long sessions):
+- `session_start` now auto-runs `experience_replay(days=7)` — finds patterns in recent work
+- Mid-session (15+ exchanges): run `experience_replay` to consolidate and prevent drift
+- End of session: run `experience_replay` before stopping to save patterns
+
+**Analogical Transfer** (fixes "cargo cult" and "re-research" across projects):
+- When encountering a familiar-seeming problem, use `analogical_transfer` first
+- Especially for: DPI scaling, build configs, state machines, error handling patterns
+- Check OpenClaw, Serial_to_Google_Doc, desktop-automation-bridge for transferred solutions
+- Scores by structural similarity, not just keyword match — catches deeper analogies
+
+### Priority 1b: Continue Using All Existing Tools
 - Start every session with `session_start` workflow
 - Use `debugging` workflow with observations for abductive reasoning
 - Use `memory_revise` when correcting wrong assumptions
-- Use `validate_memory` before acting on old memories
+- Use `smart_build` / `smart_test` proactively after code edits
 - Resolve hypotheses and record outcomes to build calibration data
 
 ### Priority 2: Further Improvements
@@ -162,6 +359,10 @@ Belief Revision (AGM), Paraconsistent Logic, Curry-Howard Correspondence.
 - Add entropy-based uncertainty detection (from token-level entropy)
 - Cross-instance memory sharing (multi-agent memory frontier)
 - Automatic production compilation from episodic memory patterns
+- Add `smart_lint` / `smart_format` tools for code style automation
+- Add `test_coverage` tool wrapping coverage.py / gcov
+- Add `dependency_check` tool for vulnerability scanning
+- Implement HTN planning for complex multi-step task decomposition (ChatHTN)
 
 ### Priority 3: C++ Integration
 - Port Bayesian confidence to C++ engine
