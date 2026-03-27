@@ -1699,9 +1699,27 @@ def tool_save_memory(args):
         f"memory_type({mem_id}, {args['memory_type']})",
         kb_name="auto_meta", memory_id=mem_id)
 
+    # Auto-detect contradictions (paraconsistent: flag, don't crash)
+    contradictions = []
+    try:
+        contradictions = db().find_contradicting_memories(
+            args["content"], args.get("keywords"))
+        if contradictions:
+            for c in contradictions[:3]:
+                db().add_edge(mem_id, c["id"], "contradicts", weight=1.5)
+    except Exception:
+        pass  # Don't fail save_memory due to contradiction detection
+
     result = {"status": "ok", "memory_id": mem_id}
     if facts_generated > 0:
         result["prolog_facts_generated"] = facts_generated
+    if contradictions:
+        result["contradictions_detected"] = len(contradictions)
+        result["contradiction_warning"] = (
+            f"New memory may contradict {len(contradictions)} existing memories. "
+            f"Consider using memory_revise for formal belief revision."
+        )
+        result["conflicting_titles"] = [c["title"] for c in contradictions[:3]]
     return result
 
 
@@ -1751,15 +1769,37 @@ def tool_recall_memories(args):
             except Exception:
                 pass
 
-    return {"status": "ok", "memories": memories, "count": len(memories)}
+    # Enhance results with epistemic status and defeater warnings
+    defeated_memories = []
+    for m in memories:
+        m["epistemic_status"] = m.get("epistemic_status", "believed")
+        try:
+            defeaters = db().get_defeaters(m["id"], "memory")
+            if defeaters:
+                m["active_defeaters"] = len(defeaters)
+                m["defeater_warning"] = (
+                    f"Has {len(defeaters)} active defeater(s) — verify before acting"
+                )
+                defeated_memories.append(m["id"])
+        except Exception:
+            pass
+
+    result = {"status": "ok", "memories": memories, "count": len(memories)}
+    if defeated_memories:
+        result["defeated_memory_ids"] = defeated_memories
+        result["warning"] = (
+            f"{len(defeated_memories)} returned memories have active defeaters. "
+            f"Use get_defeaters to inspect, or validate_memory to re-verify."
+        )
+    return result
 
 
-@tool("validate_memory",
+@tool("validate_memory_simple",
       "Mark a memory as still valid (resets decay clock). "
       "Use when you confirm a memory is still accurate.",
       {"memory_id": {"type": "number", "description": "ID of the memory to validate"}},
       ["memory_id"])
-def tool_validate_memory(args):
+def tool_validate_memory_simple(args):
     db().validate_memory(int(args["memory_id"]))
     return {"status": "ok"}
 
@@ -2113,7 +2153,10 @@ def tool_reflect(args):
       {"action": {"type": "string", "description": "The action you're about to take"},
        "have_read_target": {"type": "boolean", "description": "Have you read the file/resource you're modifying?"},
        "similar_failed_before": {"type": "boolean", "description": "Has a similar action failed before?"},
-       "dependencies_clear": {"type": "boolean", "description": "Are all dependencies/prerequisites clear?"}},
+       "dependencies_clear": {"type": "boolean", "description": "Are all dependencies/prerequisites clear?"},
+       "world_assumption": {"type": "string", "enum": ["closed", "open"],
+                            "description": "Closed world: what's not known is false (local state). "
+                                           "Open world: what's not known is unknown (external systems). Default: closed"}},
       ["action"])
 def tool_confidence_check(args):
     # ── Bayesian-enhanced confidence (Jaynes Ch. 4) ──
@@ -2165,6 +2208,24 @@ def tool_confidence_check(args):
     past_impasses = db().find_similar_impasse(args["action"])
     if past_impasses:
         evidence_db += 3.0  # We've resolved something similar before
+
+    # Open World Assumption penalty: uncertainty about unknown territory
+    world = args.get("world_assumption", "closed")
+    if world == "open" and not memories:
+        evidence_db -= 3.0  # No memory in open world = more uncertain
+        concerns.append("Open world assumption + no prior knowledge → extra uncertainty (-3 db)")
+
+    # Epistemic status of recalled memories affects confidence
+    for m in memories:
+        status = m.get("epistemic_status", "believed")
+        if status == "known":
+            evidence_db += 1.0  # Verified knowledge is stronger
+        elif status == "suspected":
+            evidence_db -= 1.0
+            concerns.append(f"Memory '{m['title'][:30]}' has status 'suspected' (-1 db)")
+        elif status == "disproven":
+            evidence_db -= 2.0
+            concerns.append(f"Memory '{m['title'][:30]}' is DISPROVEN — ignore it (-2 db)")
 
     # Convert db to 0-1 scale for backwards compatibility
     odds = 10 ** (evidence_db / 10.0)
@@ -2292,12 +2353,21 @@ def tool_run_cognitive_workflow(args):
             )
         return {"status": "ok", "workflow": workflow_name, **results}
 
-    # ── debugging: multi-hypothesis + memory + impasse check ──────────
+    # ── debugging: abduction → hypothesis → impasse ─────────────────
     if workflow_name == "debugging":
         # Step 1: Prepare context
         results["context"] = tool_prepare_context({
             "task_description": task, "domain": "debugging",
         })
+
+        # Step 1.5 (NEW): Abductive reasoning — generate hypotheses from observations
+        observations = args.get("observations", [])
+        if observations:
+            results["abductive"] = tool_abductive_explain({
+                "observations": observations,
+                "context": args.get("current_state", task),
+                "domain": "debugging",
+            })
 
         # Step 2: Multi-hypothesis reasoning (MUST have 2+ hypotheses)
         hypotheses = args.get("hypotheses", [])
@@ -2307,11 +2377,11 @@ def tool_run_cognitive_workflow(args):
                 "hypotheses": hypotheses,
                 "context": args.get("current_state", ""),
             })
-        else:
+        elif not observations:
             results["hypothesis_hint"] = (
-                "Debugging workflow requires 2+ hypotheses. "
-                "Use multi_hypothesis(problem, hypotheses=[{name, reasoning, prior_db, "
-                "evidence_for, evidence_against}, ...]) to generate them."
+                "Debugging workflow works best with observations (for abduction) "
+                "or hypotheses (for Bayesian evaluation). Provide 'observations' "
+                "(surprising facts) or 'hypotheses' (candidate explanations)."
             )
 
         # Step 3: Check for impasse
@@ -3128,6 +3198,381 @@ def tool_calibration_stats(args):
 def tool_record_outcome(args):
     db().resolve_calibration(int(args["calibration_id"]), args["outcome"])
     return {"status": "ok", "message": "Outcome recorded for calibration"}
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  ABDUCTIVE REASONING (Peirce — hypothesis generation)
+# ═══════════════════════════════════════════════════════════════════════
+
+@tool("abductive_explain",
+      "Generate and rank explanatory hypotheses for surprising observations (Peirce's abduction). "
+      "Unlike multi_hypothesis which EVALUATES hypotheses, this GENERATES them from observations. "
+      "Scores by: explanatory power, simplicity, plausibility (memory), testability, cost. "
+      "AUTO-INVOKE when: encountering unexpected behavior, surprising test result, or unclear bug. "
+      "Use BEFORE multi_hypothesis — abduction generates, Bayesian evaluates.",
+      {"observations": {"type": "array", "items": {"type": "string"},
+                        "description": "Surprising facts observed (what happened that was unexpected)"},
+       "context": {"type": "string", "description": "What were you doing when the surprise occurred"},
+       "domain": {"type": "string", "description": "Domain: build, test, security, ui, debugging"},
+       "max_hypotheses": {"type": "number", "description": "Max hypotheses to generate (default 5)"}},
+      ["observations"])
+def tool_abductive_explain(args):
+    observations = args["observations"]
+    context = args.get("context", "")
+    domain = args.get("domain", "general")
+    max_h = int(args.get("max_hypotheses", 5))
+
+    if not observations:
+        return {"status": "error", "message": "At least one observation required"}
+
+    # Step 1: Search memory for past similar observations
+    search_query = " ".join(observations[:3])
+    past_memories = db().recall_memories(query=search_query, max_results=5)
+    past_impasses = db().find_similar_impasse(search_query)
+
+    # Step 2: Generate hypotheses using domain-specific templates
+    hypotheses = []
+
+    # Template-based hypothesis generation by domain
+    templates = {
+        "build": [
+            ("Dependency version mismatch", "A library version changed or is incompatible", 3),
+            ("Missing or wrong include/import", "A required header or module is not available", 3),
+            ("Platform-specific behavior", "Code behaves differently on this OS/compiler", 2),
+            ("Build cache stale", "Cached objects are from a different configuration", 2),
+            ("Environment variable misconfigured", "A required env var is missing or wrong", 1),
+        ],
+        "test": [
+            ("Test environment differs from production", "Setup/fixtures don't match real conditions", 3),
+            ("Race condition or timing issue", "Non-deterministic behavior from concurrency", 2),
+            ("Stale test data or fixtures", "Test data doesn't reflect current schema/API", 3),
+            ("Mock/stub divergence", "Mocked behavior doesn't match real implementation", 3),
+            ("Assertion on wrong value", "The test checks the wrong thing, not the code", 1),
+        ],
+        "security": [
+            ("Input not sanitized at boundary", "User input reaches internal code unvalidated", 3),
+            ("Permission check missing", "An operation lacks authorization verification", 3),
+            ("Credential exposure", "Sensitive data leaks through logs, errors, or responses", 2),
+            ("TOCTOU race", "Check and use happen at different times, state can change between", 1),
+        ],
+        "debugging": [
+            ("State corruption from earlier operation", "A previous step left bad state", 3),
+            ("Error in assumption about input format", "Input doesn't match expected shape", 3),
+            ("Off-by-one or boundary condition", "Edge case at array/string/integer boundary", 2),
+            ("Uninitialized or null reference", "A variable was used before proper setup", 2),
+            ("Wrong function called (similar name)", "A similarly-named function was used instead", 1),
+        ],
+        "general": [
+            ("Configuration issue", "A setting or config file is wrong", 2),
+            ("Version mismatch", "Different versions of components interacting", 2),
+            ("Missing prerequisite", "A required step was skipped", 2),
+            ("Incorrect assumption", "Our mental model doesn't match reality", 3),
+            ("External system changed", "Something outside our control changed", 1),
+        ],
+    }
+
+    domain_templates = templates.get(domain, templates["general"])
+
+    # Score each template hypothesis against observations
+    for name, reasoning, base_plausibility in domain_templates:
+        # Explanatory power: how many observations does this explain?
+        obs_lower = [o.lower() for o in observations]
+        name_words = set(name.lower().split())
+        reasoning_words = set(reasoning.lower().split())
+        all_h_words = name_words | reasoning_words
+
+        explained = 0
+        for obs in obs_lower:
+            obs_words = set(obs.split())
+            if obs_words & all_h_words:
+                explained += 1
+        explanatory_power = explained / len(observations) if observations else 0
+
+        # Simplicity: fewer assumptions = simpler (inverse of reasoning length)
+        simplicity = max(0.1, 1.0 - len(reasoning.split()) / 30)
+
+        # Plausibility from memory: have we seen this before?
+        memory_boost = 0
+        for m in past_memories:
+            m_content = f"{m.get('title', '')} {m.get('content', '')}".lower()
+            if any(w in m_content for w in name.lower().split() if len(w) >= 4):
+                memory_boost += 0.5
+        # Past impasse resolution boost
+        for imp in past_impasses:
+            res = (imp.get("resolution") or "").lower()
+            if any(w in res for w in name.lower().split() if len(w) >= 4):
+                memory_boost += 1.0
+
+        plausibility = min(1.0, (base_plausibility / 3) + memory_boost * 0.3)
+
+        # Testability: all our hypotheses are testable (they're concrete)
+        testability = 0.8
+
+        # Economic cost: how hard to verify?
+        cost_efficiency = simplicity  # Simple = cheap to test
+
+        # Composite score (weighted)
+        score = (
+            explanatory_power * 0.30 +
+            simplicity * 0.15 +
+            plausibility * 0.30 +
+            testability * 0.10 +
+            cost_efficiency * 0.15
+        )
+
+        # Convert to evidence decibels for Bayesian compatibility
+        # score 0.5 = 0 db, 0.8 = ~6 db, 0.2 = ~-6 db
+        odds = max(0.01, score) / max(0.01, 1 - score)
+        import math
+        score_db = round(10 * math.log10(max(0.001, odds)), 1)
+
+        hypotheses.append({
+            "name": name,
+            "reasoning": reasoning,
+            "score": round(score, 3),
+            "score_db": score_db,
+            "breakdown": {
+                "explanatory_power": round(explanatory_power, 2),
+                "simplicity": round(simplicity, 2),
+                "plausibility": round(plausibility, 2),
+                "testability": round(testability, 2),
+                "cost_efficiency": round(cost_efficiency, 2),
+            },
+            "memory_evidence": memory_boost > 0,
+            "verification_steps": [
+                f"Check if '{name.lower()}' matches observations",
+                f"Look for evidence in: {domain} context",
+            ]
+        })
+
+    # Sort by score descending, take top N
+    hypotheses.sort(key=lambda h: h["score"], reverse=True)
+    hypotheses = hypotheses[:max_h]
+
+    # Determine recommendation
+    if hypotheses:
+        top = hypotheses[0]
+        if len(hypotheses) >= 2:
+            separation = top["score_db"] - hypotheses[1]["score_db"]
+        else:
+            separation = 0
+
+        if separation >= 6:
+            recommendation = f"Strong lead: {top['name']}. Investigate this first."
+        elif separation >= 3:
+            recommendation = f"Lean toward: {top['name']}, but also check {hypotheses[1]['name']}."
+        else:
+            recommendation = (
+                f"Multiple plausible explanations. Top 2: {top['name']} "
+                f"and {hypotheses[1]['name'] if len(hypotheses) > 1 else 'N/A'}. "
+                f"Seek distinguishing evidence."
+            )
+    else:
+        recommendation = "Could not generate hypotheses. Check observations."
+
+    return {
+        "status": "ok",
+        "hypotheses": hypotheses,
+        "observation_count": len(observations),
+        "memory_hits": len(past_memories),
+        "past_impasse_matches": len(past_impasses),
+        "recommendation": recommendation,
+        "next_step": "Use multi_hypothesis or bayesian_confidence to evaluate these with evidence"
+    }
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  BELIEF REVISION (AGM framework — non-monotonic memory)
+# ═══════════════════════════════════════════════════════════════════════
+
+@tool("memory_revise",
+      "AGM belief revision: add new belief while formally handling contradictions. "
+      "Implements Levi identity: Revise = Contract(negation) + Expand(new). "
+      "Unlike save_memory which just adds, this CHECKS for contradictions first, "
+      "marks conflicting memories as superseded, creates audit trail. "
+      "AUTO-INVOKE when: new information contradicts what you remember, "
+      "fixing a wrong assumption, or correcting an error in understanding.",
+      {"title": {"type": "string", "description": "Short title for the new belief"},
+       "content": {"type": "string", "description": "Full content of the new belief"},
+       "memory_type": {"type": "string", "enum": ["episodic", "semantic", "procedural", "associative"],
+                       "description": "Type of memory (default: semantic)"},
+       "category": {"type": "string", "description": "Domain category"},
+       "keywords": {"type": "string", "description": "Comma-separated keywords"},
+       "confidence": {"type": "number", "description": "Confidence 0-1 (default 0.8)"},
+       "reason": {"type": "string", "description": "Why this revision is being made"},
+       "epistemic_status": {"type": "string", "enum": ["known", "believed", "suspected"],
+                            "description": "Epistemic status: known (verified), believed (inferred), suspected (low confidence)"}},
+      ["title", "content"])
+def tool_memory_revise(args):
+    result = db().revise_belief(
+        new_content=args["content"],
+        new_title=args["title"],
+        memory_type=args.get("memory_type", "semantic"),
+        category=args.get("category"),
+        keywords=args.get("keywords"),
+        confidence=float(args.get("confidence", 0.8)),
+        reason=args.get("reason"),
+        epistemic_status=args.get("epistemic_status", "believed"),
+    )
+
+    msg_parts = [f"New memory #{result['new_memory_id']} saved"]
+    if result["contracted_ids"]:
+        msg_parts.append(
+            f"{len(result['contracted_ids'])} conflicting memories superseded "
+            f"(IDs: {result['contracted_ids']})"
+        )
+    if result["contradictions_found"] > len(result["contracted_ids"]):
+        msg_parts.append(
+            f"{result['contradictions_found'] - len(result['contracted_ids'])} "
+            f"contradictions found but kept (higher epistemic status)"
+        )
+
+    return {
+        "status": "ok",
+        **result,
+        "message": ". ".join(msg_parts)
+    }
+
+
+@tool("validate_memory",
+      "Verify whether a believed memory is still correct. "
+      "Promotes belief→known (if verified) or demotes to suspected/disproven. "
+      "Implements epistemic Axiom T: K(p) → p (knowledge requires truth). "
+      "AUTO-INVOKE when: about to act on an old memory, memory older than 30 days, "
+      "or confidence_check recommends verification.",
+      {"memory_id": {"type": "number", "description": "ID of the memory to validate"},
+       "verification_result": {"type": "string", "enum": ["confirmed", "contradicted", "uncertain"],
+                               "description": "Result of your verification"},
+       "verification_method": {"type": "string",
+                               "description": "How you verified: file_read, test_run, build_check, etc."},
+       "evidence": {"type": "string", "description": "What evidence supports the verification"}},
+      ["memory_id", "verification_result"])
+def tool_validate_memory(args):
+    memory_id = int(args["memory_id"])
+    result = args["verification_result"]
+    method = args.get("verification_method", "manual_check")
+    evidence = args.get("evidence", "")
+
+    if result == "confirmed":
+        db().set_epistemic_status(memory_id, "known", method)
+        msg = f"Memory #{memory_id} promoted to KNOWN (verified by {method})"
+    elif result == "contradicted":
+        db().set_epistemic_status(memory_id, "disproven", method)
+        # Add rebutting defeater
+        db().add_defeater(
+            target_id=memory_id, target_type="memory",
+            defeater_type="rebutting",
+            description=f"Contradicted by verification: {evidence[:200]}",
+            source_evidence=method
+        )
+        msg = f"Memory #{memory_id} demoted to DISPROVEN (rebutting defeater added)"
+    elif result == "uncertain":
+        db().set_epistemic_status(memory_id, "suspected", method)
+        msg = f"Memory #{memory_id} marked as SUSPECTED (verification inconclusive)"
+    else:
+        return {"status": "error", "message": f"Unknown result: {result}"}
+
+    # Log the revision
+    now = int(time.time() * 1000)
+    with db().get_db() as conn:
+        conn.execute(
+            "INSERT INTO belief_revision_log "
+            "(operation, memory_id, new_content, reason, created_at) "
+            "VALUES ('validate', ?, ?, ?, ?)",
+            (memory_id, evidence[:500], f"Validation via {method}: {result}", now)
+        )
+
+    return {"status": "ok", "message": msg, "new_status": result}
+
+
+@tool("add_defeater",
+      "Record a defeater for a memory or hypothesis (Pollock's defeasible reasoning). "
+      "Rebutting defeater: directly contradicts the conclusion. "
+      "Undercutting defeater: attacks the inference/evidence, not the conclusion. "
+      "AUTO-INVOKE when: discovering that evidence for a belief is flawed, "
+      "or finding a direct counterexample.",
+      {"target_id": {"type": "number", "description": "ID of the memory or hypothesis being defeated"},
+       "target_type": {"type": "string", "enum": ["memory", "hypothesis"],
+                       "description": "What type of thing is being defeated (default: memory)"},
+       "defeater_type": {"type": "string", "enum": ["rebutting", "undercutting"],
+                         "description": "Rebutting: attacks conclusion. Undercutting: attacks the reasoning."},
+       "description": {"type": "string", "description": "What the defeater is"},
+       "source_evidence": {"type": "string", "description": "Where this defeating info came from"}},
+      ["target_id", "defeater_type", "description"])
+def tool_add_defeater(args):
+    defeater_id = db().add_defeater(
+        target_id=int(args["target_id"]),
+        target_type=args.get("target_type", "memory"),
+        defeater_type=args["defeater_type"],
+        description=args["description"],
+        source_evidence=args.get("source_evidence")
+    )
+
+    return {
+        "status": "ok",
+        "defeater_id": defeater_id,
+        "message": f"{args['defeater_type'].capitalize()} defeater #{defeater_id} recorded. "
+                   f"Memory/hypothesis #{args['target_id']} now has an active defeater."
+    }
+
+
+@tool("get_defeaters",
+      "Get all active defeaters for a memory or hypothesis. "
+      "Shows what evidence might invalidate a belief. "
+      "AUTO-INVOKE when: recall_memories returns a result you plan to act on.",
+      {"target_id": {"type": "number", "description": "ID of the memory or hypothesis"},
+       "target_type": {"type": "string", "enum": ["memory", "hypothesis"],
+                       "description": "Type of target (default: memory)"}},
+      ["target_id"])
+def tool_get_defeaters(args):
+    defeaters = db().get_defeaters(
+        target_id=int(args["target_id"]),
+        target_type=args.get("target_type", "memory")
+    )
+
+    if not defeaters:
+        return {"status": "ok", "defeaters": [], "count": 0,
+                "message": "No active defeaters. Belief is undefeated."}
+
+    return {
+        "status": "ok",
+        "defeaters": [{
+            "id": d["id"],
+            "type": d["defeater_type"],
+            "description": d["description"],
+            "source": d.get("source_evidence"),
+        } for d in defeaters],
+        "count": len(defeaters),
+        "warning": f"This belief has {len(defeaters)} active defeater(s). "
+                   f"Confidence may be lower than stored value."
+    }
+
+
+@tool("belief_revision_history",
+      "View the audit trail of belief changes (AGM revision log). "
+      "Shows what beliefs were contracted, expanded, or validated and why. "
+      "AUTO-INVOKE when: understanding how knowledge evolved, debugging wrong beliefs.",
+      {"memory_id": {"type": "number", "description": "Filter by specific memory (optional)"},
+       "limit": {"type": "number", "description": "Max entries to return (default 20)"}},
+      [])
+def tool_belief_revision_history(args):
+    history = db().get_revision_history(
+        memory_id=int(args["memory_id"]) if "memory_id" in args else None,
+        limit=int(args.get("limit", 20))
+    )
+
+    return {
+        "status": "ok",
+        "entries": [{
+            "id": h["id"],
+            "operation": h["operation"],
+            "memory_id": h.get("memory_id"),
+            "reason": h.get("reason"),
+            "contradicting_ids": h.get("contradicting_ids"),
+            "created_at": h.get("created_at"),
+        } for h in history],
+        "count": len(history)
+    }
 
 
 # ═══════════════════════════════════════════════════════════════════════

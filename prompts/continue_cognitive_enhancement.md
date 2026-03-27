@@ -81,30 +81,83 @@ Added graph-based memory, proactive triggers, cognitive workflows:
 - **Key finding**: LLMs cannot internally sample distributions (~100% failure without code interpreters)
 
 ## Current Stats
-- **252 tests passing** (133 cognitive + 119 dispatch/db), 0 failures
-- **70+ MCP tools**: DAB, VS Code, instance management, MagicHat, cognitive (26), Bayesian (3), procedures (2), impasse (2), chunking (1), calibration (2), Prolog (6), graph (5)
-- **4 DB tables added**: bayesian_hypotheses, calibration_log, production_patterns, impasse_log
-- **9 workflow types** in run_cognitive_workflow
+- **305 tests passing** (166 cognitive + 139 dispatch/db/mcp), 0 failures
+- **80+ MCP tools**: DAB, VS Code, instance mgmt, MagicHat, cognitive (26), Bayesian (3), procedures (2), impasse (2), chunking (1), calibration (2), Prolog (6), graph (5), abduction (1), belief revision (3), defeaters (2), audit (1)
+- **6 DB tables added**: bayesian_hypotheses, calibration_log, production_patterns, impasse_log, defeaters, belief_revision_log
+- **2 new columns**: epistemic_status, verification_method on structured_memory
+- **9 workflow types** in run_cognitive_workflow (debugging enhanced with abduction)
 
 ## Key Files
-- Research: `research/cognitive_architecture_research.md` (comprehensive with 30+ references)
-- MCP server: `src/mcp/wizard_mcp_server.py` (~3200 lines, 70+ tools)
-- DB: `src/mcp/wizard_db.py` (~1500 lines, 10 tables)
-- Tests: `src/mcp/test_cognitive_tools.py` (133 tests)
+- Research v3: `research/cognitive_architecture_research.md` (comprehensive with 30+ references)
+- Research v4: `research/logic_and_reasoning_research.md` (logic, belief revision, abduction, 20 references)
+- MCP server: `src/mcp/wizard_mcp_server.py` (~3500 lines, 80+ tools)
+- DB: `src/mcp/wizard_db.py` (~1700 lines, 12 tables)
+- Tests: `src/mcp/test_cognitive_tools.py` (166 tests)
 - CLAUDE.md: cognitive protocols, trigger table, 9 workflow descriptions
+
+### Session 4: Logic & Formal Reasoning (7 new tools, 2 new DB tables)
+**Research-driven.** Studied 10 Wikipedia articles on Logic, Logic Programming, Mathematical Logic,
+Abductive Reasoning, Non-monotonic Logic, ASP, Epistemic Modal Logic, Defeasible Reasoning,
+Belief Revision (AGM), Paraconsistent Logic, Curry-Howard Correspondence.
+
+#### New Tools
+- **Abductive reasoning** (Peirce): `abductive_explain`
+  - Generates hypotheses from surprising observations (unlike multi_hypothesis which evaluates)
+  - Scores by: explanatory power, simplicity, plausibility (memory), testability, economic cost
+  - Domain-specific templates: build, test, security, debugging, general
+  - Feeds into multi_hypothesis as prior beliefs
+- **AGM belief revision**: `memory_revise`
+  - Implements Levi identity: Revise = Contract(¬new) + Expand(new)
+  - Finds contradicting memories via negation polarity detection
+  - Marks conflicting memories as superseded, creates contradicts edges
+  - Full audit trail in belief_revision_log table
+- **Epistemic verification**: `validate_memory` (enhanced)
+  - Promotes belief→known (Axiom T: knowledge implies truth)
+  - Demotes to suspected/disproven with defeater auto-creation
+- **Defeasible reasoning** (Pollock): `add_defeater`, `get_defeaters`
+  - Rebutting defeaters: attack the conclusion directly
+  - Undercutting defeaters: attack the inference/evidence
+  - recall_memories now warns when returned memories have active defeaters
+- **Revision audit**: `belief_revision_history`
+  - Full audit trail of all contraction, expansion, validation operations
+
+#### Enhanced Existing Tools
+- `save_memory` — auto-detects contradictions (paraconsistent: flags, doesn't crash)
+- `recall_memories` — shows epistemic status, warns about defeated memories
+- `confidence_check` — supports CWA/OWA (world_assumption parameter), weighs epistemic status
+- `run_cognitive_workflow("debugging")` — runs abductive_explain when observations provided
+
+#### New DB Tables
+- `defeaters` — tracks rebutting/undercutting defeaters for memories and hypotheses
+- `belief_revision_log` — audit trail of AGM revision operations
+
+#### New Columns
+- `structured_memory.epistemic_status` — known|believed|suspected|disproven|superseded
+- `structured_memory.verification_method` — how a memory was verified
+
+#### Key Research Insights (Logic v4)
+- **Peirce**: Abduction generates hypotheses; Bayes evaluates; deduction verifies
+- **AGM**: Belief revision via 3 operators (expand, contract, revise) + 8 rationality postulates
+- **Pollock**: Defeaters come in 2 kinds: rebutting (attacks conclusion) and undercutting (attacks inference)
+- **Epistemic logic**: K(p)→p (knowledge implies truth) but B(p)↛p (belief doesn't)
+- **Non-monotonic**: New evidence CAN retract old conclusions — memory system now supports this
+- **Paraconsistent**: Contradictions should be flagged, not crash the system
+- **CWA vs OWA**: Local state = closed world; external systems = open world
+- **Gödel**: Our formal reasoning will ALWAYS have limits — external verification fills the gap
 
 ## What To Do Next
 
 ### Priority 1: Use in Real Work
 - Start every session with `session_start` workflow
-- Use `debugging` workflow with multi-hypothesis for any unclear bug
-- Use `after_success` to compile procedures after completing tasks
-- Use `test_failure` when tests break
+- Use `debugging` workflow with observations for abductive reasoning
+- Use `memory_revise` when correcting wrong assumptions
+- Use `validate_memory` before acting on old memories
 - Resolve hypotheses and record outcomes to build calibration data
 
 ### Priority 2: Further Improvements
 - Add ASP (Answer Set Programming via clingo) alongside Prolog for constraint satisfaction
 - Implement embedding-based memory search alongside keyword search (GraphRAG pattern)
+- Implement Dung's argumentation framework on memory_edges (grounded extensions)
 - Add entropy-based uncertainty detection (from token-level entropy)
 - Cross-instance memory sharing (multi-agent memory frontier)
 - Automatic production compilation from episodic memory patterns

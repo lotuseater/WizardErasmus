@@ -54,8 +54,8 @@ automation, instance management, and mobile communication.
   - If attempts >= 3: auto-triggers `detect_impasse` (SOAR decomposition)
 
 ### Debugging with Unclear Cause
-- Call `run_cognitive_workflow(workflow="debugging", hypotheses=[...])` which chains:
-  - `prepare_context` → `multi_hypothesis` (MUST have 2+ hypotheses) → impasse check
+- Call `run_cognitive_workflow(workflow="debugging", observations=[...])` which chains:
+  - `prepare_context` → `abductive_explain` (if observations given) → `multi_hypothesis` (if hypotheses given) → impasse check
 - **Jaynes principle**: NEVER commit to a single explanation — always enumerate alternatives
 
 ### Test Failure
@@ -87,7 +87,15 @@ automation, instance management, and mobile communication.
 | Any error encountered | `recall_memories(query=error_text)` to check if seen before |
 | Significant milestone (build success, deploy) | `send_magichat_update` |
 | Multiple possible causes/approaches | `multi_hypothesis` or `bayesian_confidence` |
-| Debugging with unclear cause | `multi_hypothesis(problem=..., hypotheses=[...])` |
+| Debugging with unclear cause | `abductive_explain(observations=[...])` then `multi_hypothesis` |
+| "Why did X happen?", "What could explain..." | `abductive_explain(observations, domain)` |
+| "Actually X is wrong", "turns out X was incorrect" | `memory_revise` (AGM belief revision) |
+| "Verify that memory", "Is that still true?" | `validate_memory(memory_id, result)` |
+| "What evidence is against X?" | `get_defeaters(target_id)` |
+| "That test/evidence is invalid" | `add_defeater(target_id, undercutting, description)` |
+| "That conclusion is wrong" | `add_defeater(target_id, rebutting, description)` |
+| "How did our understanding change?" | `belief_revision_history()` |
+| Working with external APIs (not local code) | `confidence_check(world_assumption="open")` |
 | 3+ failed attempts, "still failing" | `detect_impasse` → create subgoal |
 | Impasse resolved, problem solved | `resolve_impasse` + `record_procedure` |
 | Completed multi-step task successfully | `record_procedure(pattern_name=..., steps=[...])` |
@@ -130,17 +138,21 @@ automation, instance management, and mobile communication.
 
 ## Available MCP Tools
 
-You have the `wizard` MCP server providing 70+ tools organized into:
+You have the `wizard` MCP server providing 80+ tools organized into:
 
 - **DAB tools** (`dab_*`): Window discovery, mouse, keyboard, screenshots, OCR, UI tree, clipboard, image matching, CDP
 - **VS Code tools** (`vscode_*`): Find windows, open projects, command palette, terminal commands, OCR terminal
 - **Instance tools**: `list_instances`, `create_instance`, `stop_instance`, `send_to_instance`, `read_instance_output`
 - **MagicHat tools**: `check_magichat_messages`, `send_magichat_update`, `mark_messages_read`
-- **Bayesian reasoning** (NEW): `bayesian_confidence`, `update_evidence`, `resolve_hypothesis`, `multi_hypothesis`
-- **Production compilation** (NEW): `record_procedure`, `recall_procedure` — learns from repeated patterns (ACT-R)
-- **Impasse learning** (NEW): `detect_impasse`, `resolve_impasse` — decomposes stuck states into subgoals (SOAR)
-- **Memory chunking** (NEW): `chunk_memories` — merges frequently co-activated memories (SOAR)
-- **Calibration** (NEW): `calibration_stats`, `record_outcome` — tracks prediction accuracy over time
+- **Bayesian reasoning**: `bayesian_confidence`, `update_evidence`, `resolve_hypothesis`, `multi_hypothesis`
+- **Production compilation**: `record_procedure`, `recall_procedure` — learns from repeated patterns (ACT-R)
+- **Impasse learning**: `detect_impasse`, `resolve_impasse` — decomposes stuck states into subgoals (SOAR)
+- **Memory chunking**: `chunk_memories` — merges frequently co-activated memories (SOAR)
+- **Calibration**: `calibration_stats`, `record_outcome` — tracks prediction accuracy over time
+- **Abductive reasoning** (v4): `abductive_explain` — Peirce's hypothesis generation from surprising observations
+- **Belief revision** (v4): `memory_revise` — AGM contraction+expansion for contradictions, `validate_memory` — Know vs Believe
+- **Defeasible reasoning** (v4): `add_defeater`, `get_defeaters` — Pollock's rebutting/undercutting defeaters
+- **Revision audit** (v4): `belief_revision_history` — audit trail of all belief changes
 
 ## Build (C++ Bridge Service)
 
@@ -271,6 +283,54 @@ When facing multi-step reasoning (dependency chains, build ordering, security an
 3. State the **QUERY** (what you're trying to determine)
 4. Trace the inference chain step by step
 5. If the chain exceeds 3 steps, consider formal verification (Prolog tool)
+
+### Three Modes of Inference
+
+Use all three, in the right order:
+1. **ABDUCTION** (hypothesis generation): "Something surprising happened → generate explanations"
+   - Use `abductive_explain(observations, domain)` FIRST when debugging
+   - Scores by: explanatory power, simplicity, plausibility (memory), testability, cost
+2. **BAYESIAN** (hypothesis evaluation): "Given evidence, which hypothesis is most likely?"
+   - Use `multi_hypothesis` or `bayesian_confidence` to evaluate generated hypotheses
+3. **DEDUCTION** (verification): "Given these premises, what necessarily follows?"
+   - Use `prolog_query` to formally verify conclusions
+
+### Epistemic Status Protocol (Know vs. Believe)
+
+Memories have epistemic status: `known`, `believed`, `suspected`, `disproven`, `superseded`.
+
+- **known**: Verified by direct evidence (file read, test pass). Axiom T: K(p) → p.
+  - ONLY mark as known when you have CURRENT verification.
+  - Known memories cannot be overridden by mere beliefs.
+- **believed**: Inferred or recalled. Default status. May be stale.
+  - Use `validate_memory` to promote to known or demote.
+- **suspected**: Low confidence or partially contradicted. Investigate before acting.
+- **disproven**: Explicitly contradicted. Kept for learning, not for decisions.
+
+### Belief Revision Protocol (AGM Framework)
+
+When new evidence contradicts a stored memory:
+1. **Don't just overwrite** — use `memory_revise` for formal revision
+2. Levi identity: Revise = Contract(¬new) + Expand(new)
+3. Old conflicting memories get marked `superseded`, not deleted
+4. `contradicts` edges created for audit trail
+5. Use `belief_revision_history` to review how understanding evolved
+
+### Defeasible Reasoning Protocol (Pollock's Defeaters)
+
+Before acting on a recalled memory, check for defeaters:
+- **Rebutting defeater**: Directly contradicts the conclusion ("tests actually fail")
+- **Undercutting defeater**: Attacks the inference, not conclusion ("tests mock the DB, so they don't prove real behavior")
+
+Use `get_defeaters(target_id)` when `recall_memories` flags active defeaters.
+Use `add_defeater` when you discover that evidence for a belief is flawed.
+
+### World Assumption Selection
+
+- **Closed World (CWA)**: What's not in memory IS false. Use for local state (project files, DB, compiled procedures).
+- **Open World (OWA)**: What's not in memory is UNKNOWN. Use for external systems (APIs, other teams, unfamiliar code).
+
+Pass `world_assumption="open"` to `confidence_check` for external/unfamiliar targets.
 
 ### Memory Types
 

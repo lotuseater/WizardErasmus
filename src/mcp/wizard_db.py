@@ -146,6 +146,34 @@ CREATE TABLE IF NOT EXISTS impasse_log (
 
 CREATE INDEX IF NOT EXISTS idx_impasse_status ON impasse_log(status);
 
+-- ── Defeaters: rebutting/undercutting defeaters for memories & hypotheses ─
+CREATE TABLE IF NOT EXISTS defeaters (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    target_id INTEGER NOT NULL,
+    target_type TEXT NOT NULL DEFAULT 'memory',
+    defeater_type TEXT NOT NULL DEFAULT 'rebutting',
+    description TEXT NOT NULL,
+    source_evidence TEXT,
+    is_active INTEGER DEFAULT 1,
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_defeaters_target ON defeaters(target_id, target_type);
+
+-- ── Belief revision log: audit trail of AGM belief changes ───────────
+CREATE TABLE IF NOT EXISTS belief_revision_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    operation TEXT NOT NULL,
+    memory_id INTEGER,
+    old_content TEXT,
+    new_content TEXT,
+    reason TEXT,
+    contradicting_ids TEXT,
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_revision_memory ON belief_revision_log(memory_id);
+
 CREATE TABLE IF NOT EXISTS instances (
     id TEXT PRIMARY KEY,
     project_path TEXT NOT NULL,
@@ -212,6 +240,17 @@ def init_db(db_path: str = None):
     """Initialize the database schema."""
     with get_db(db_path) as conn:
         conn.executescript(SCHEMA)
+        # Migrations: add columns that didn't exist in earlier schema versions
+        for col, typ, default in [
+            ("epistemic_status", "TEXT", "'believed'"),
+            ("verification_method", "TEXT", "NULL"),
+        ]:
+            try:
+                conn.execute(
+                    f"ALTER TABLE structured_memory ADD COLUMN {col} {typ} DEFAULT {default}"
+                )
+            except sqlite3.OperationalError:
+                pass  # Column already exists
 
 
 # ── Instance operations ──────────────────────────────────────────────
@@ -1484,6 +1523,220 @@ def chunk_memories(source_id: int, target_id: int, chunk_title: str,
         add_edge(chunk_id, target, rel, weight * 0.8, db_path=db_path)
 
     return chunk_id
+
+
+# ── Belief revision operations (AGM framework) ─────────────────────
+
+def find_contradicting_memories(content: str, keywords: str = None,
+                                 db_path: str = None) -> list[dict]:
+    """Find memories that may contradict the given content.
+    Uses keyword overlap + negation patterns to detect potential conflicts."""
+    words = [w.lower() for w in content.strip().split() if len(w) >= 3]
+    if not words:
+        return []
+
+    # Negation indicators that flip meaning
+    negations = {"not", "no", "never", "without", "removed", "deleted",
+                 "wrong", "incorrect", "false", "broken", "failed",
+                 "unnecessary", "deprecated", "obsolete", "replaced"}
+
+    content_lower = content.lower()
+    content_has_negation = any(neg in content_lower for neg in negations)
+
+    with get_db(db_path) as conn:
+        # Find memories with high keyword overlap
+        conditions = []
+        params = []
+        for word in words[:10]:  # Limit to avoid huge queries
+            if word not in negations:
+                pattern = f"%{word}%"
+                conditions.append(
+                    "(LOWER(title) LIKE ? OR LOWER(content) LIKE ?)")
+                params.extend([pattern, pattern])
+        if not conditions:
+            return []
+        where = " OR ".join(conditions)
+        rows = conn.execute(
+            f"SELECT * FROM structured_memory WHERE ({where}) "
+            f"AND epistemic_status != 'disproven' "
+            f"ORDER BY confidence DESC LIMIT 20",
+            params
+        ).fetchall()
+
+        contradictions = []
+        for row in rows:
+            m = dict(row)
+            m_content = m.get("content", "").lower()
+            m_has_negation = any(neg in m_content for neg in negations)
+
+            # Opposing negation polarity suggests contradiction
+            if content_has_negation != m_has_negation:
+                # Count shared topic words (excluding negation words)
+                topic_words = [w for w in words if w not in negations]
+                shared = sum(1 for w in topic_words if w in m_content)
+                if shared >= 2 or (shared >= 1 and len(topic_words) <= 3):
+                    m["_contradiction_score"] = shared / max(len(topic_words), 1)
+                    contradictions.append(m)
+
+        contradictions.sort(key=lambda m: m["_contradiction_score"], reverse=True)
+        return contradictions[:5]
+
+
+def revise_belief(new_content: str, new_title: str, memory_type: str = "semantic",
+                  category: str = None, keywords: str = None,
+                  confidence: float = 0.8, reason: str = None,
+                  epistemic_status: str = "believed",
+                  db_path: str = None) -> dict:
+    """AGM belief revision: add new belief while handling contradictions.
+    Implements Levi identity: Revise = Contract(¬new) + Expand(new).
+
+    Returns dict with new_memory_id, contracted_ids, contradictions_found."""
+    now = int(time.time() * 1000)
+
+    # Step 1: Find contradicting memories (contraction candidates)
+    contradictions = find_contradicting_memories(new_content, keywords, db_path)
+    contracted_ids = []
+
+    # Step 2: Contract — mark contradicting beliefs as superseded
+    if contradictions:
+        with get_db(db_path) as conn:
+            for m in contradictions:
+                old_status = m.get("epistemic_status", "believed")
+                if epistemic_status == "known" or old_status != "known":
+                    # New known fact overrides believed; believed overrides believed
+                    conn.execute(
+                        "UPDATE structured_memory SET epistemic_status = 'superseded', "
+                        "confidence = MIN(confidence, 0.3) WHERE id = ?",
+                        (m["id"],)
+                    )
+                    contracted_ids.append(m["id"])
+                    # Log the revision
+                    conn.execute(
+                        "INSERT INTO belief_revision_log "
+                        "(operation, memory_id, old_content, new_content, reason, "
+                        "contradicting_ids, created_at) "
+                        "VALUES ('contract', ?, ?, ?, ?, ?, ?)",
+                        (m["id"], m.get("content", "")[:500], new_content[:500],
+                         reason or "Contradicted by new evidence",
+                         json.dumps(contracted_ids), now)
+                    )
+
+    # Step 3: Expand — save the new memory
+    new_id = save_memory(
+        memory_type=memory_type, title=new_title, content=new_content,
+        category=category, keywords=keywords, confidence=confidence,
+        source="revision", db_path=db_path
+    )
+
+    # Set epistemic status on the new memory
+    with get_db(db_path) as conn:
+        conn.execute(
+            "UPDATE structured_memory SET epistemic_status = ? WHERE id = ?",
+            (epistemic_status, new_id)
+        )
+
+    # Step 4: Create 'contradicts' edges for audit trail
+    for cid in contracted_ids:
+        add_edge(new_id, cid, "contradicts", weight=2.0, db_path=db_path)
+
+    # Log the expansion
+    with get_db(db_path) as conn:
+        conn.execute(
+            "INSERT INTO belief_revision_log "
+            "(operation, memory_id, new_content, reason, contradicting_ids, created_at) "
+            "VALUES ('expand', ?, ?, ?, ?, ?)",
+            (new_id, new_content[:500], reason or "New belief added",
+             json.dumps(contracted_ids), now)
+        )
+
+    return {
+        "new_memory_id": new_id,
+        "contracted_ids": contracted_ids,
+        "contradictions_found": len(contradictions),
+        "epistemic_status": epistemic_status,
+    }
+
+
+def set_epistemic_status(memory_id: int, status: str,
+                          verification_method: str = None,
+                          db_path: str = None):
+    """Set the epistemic status of a memory (known/believed/suspected/disproven/superseded)."""
+    now = int(time.time() * 1000)
+    with get_db(db_path) as conn:
+        updates = {"epistemic_status": status}
+        if verification_method:
+            updates["verification_method"] = verification_method
+        if status == "known":
+            updates["last_validated"] = now
+            updates["confidence"] = max(0.9, 0.9)  # Floor for known facts
+        elif status == "disproven":
+            updates["confidence"] = 0.1
+        elif status == "suspected":
+            pass  # Keep existing confidence
+        set_clause = ", ".join(f"{k} = ?" for k in updates)
+        values = list(updates.values()) + [memory_id]
+        conn.execute(
+            f"UPDATE structured_memory SET {set_clause} WHERE id = ?", values
+        )
+
+
+# ── Defeater operations ─────────────────────────────────────────────
+
+def add_defeater(target_id: int, target_type: str, defeater_type: str,
+                 description: str, source_evidence: str = None,
+                 db_path: str = None) -> int:
+    """Add a defeater for a memory or hypothesis.
+    defeater_type: 'rebutting' (attacks conclusion) or 'undercutting' (attacks inference)."""
+    now = int(time.time() * 1000)
+    with get_db(db_path) as conn:
+        cursor = conn.execute(
+            "INSERT INTO defeaters "
+            "(target_id, target_type, defeater_type, description, source_evidence, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (target_id, target_type, defeater_type, description, source_evidence, now)
+        )
+        return cursor.lastrowid
+
+
+def get_defeaters(target_id: int, target_type: str = "memory",
+                  active_only: bool = True, db_path: str = None) -> list[dict]:
+    """Get all defeaters for a memory or hypothesis."""
+    with get_db(db_path) as conn:
+        conditions = ["target_id = ?", "target_type = ?"]
+        params = [target_id, target_type]
+        if active_only:
+            conditions.append("is_active = 1")
+        where = " AND ".join(conditions)
+        rows = conn.execute(
+            f"SELECT * FROM defeaters WHERE {where} ORDER BY created_at DESC",
+            params
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def deactivate_defeater(defeater_id: int, db_path: str = None):
+    """Deactivate a defeater (evidence no longer relevant)."""
+    with get_db(db_path) as conn:
+        conn.execute("UPDATE defeaters SET is_active = 0 WHERE id = ?",
+                     (defeater_id,))
+
+
+def get_revision_history(memory_id: int = None, limit: int = 20,
+                          db_path: str = None) -> list[dict]:
+    """Get belief revision history, optionally filtered by memory."""
+    with get_db(db_path) as conn:
+        if memory_id:
+            rows = conn.execute(
+                "SELECT * FROM belief_revision_log WHERE memory_id = ? "
+                "ORDER BY created_at DESC LIMIT ?",
+                (memory_id, limit)
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM belief_revision_log ORDER BY created_at DESC LIMIT ?",
+                (limit,)
+            ).fetchall()
+        return [dict(r) for r in rows]
 
 
 # Initialize on import
