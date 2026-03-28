@@ -6,13 +6,13 @@
   ├───────────────────────────────┼──────────────────────────────────────────────────────┤
   │ Embedding-based memory search │ ✅ DONE: embedding_utils.py + hybrid recall, 13 tests  │
   ├───────────────────────────────┼──────────────────────────────────────────────────────┤
-  │ Cross-instance memory sharing │ Потрібен distributed DB design                       │
+  │ Cross-instance memory sharing │ ✅ DONE: instance DBs + visibility + broadcasts, 32 tests │
   ├───────────────────────────────┼──────────────────────────────────────────────────────┤
   │ HTN planning (ChatHTN)        │ ✅ DONE: htn_planner.h/cpp + tools, 27 tests          │
   ├───────────────────────────────┼──────────────────────────────────────────────────────┤
   │ Entropy-based uncertainty     │ Потрібен доступ до token probabilities від LLM       │
   ├───────────────────────────────┼──────────────────────────────────────────────────────┤
-  │ dab_inline.py                 │ OCR cache вже вирішує проблему, inline — оптимізація │
+  │ dab_inline.py                 │ ✅ DONE: inline DAB execution, ~300-700ms/call saved    │
   ├───────────────────────────────┼──────────────────────────────────────────────────────┤
   │ C++ unit tests (15 модулів)   │ Потрібен працюючий C++ build + тест інфраструктура   │
   ├───────────────────────────────┼──────────────────────────────────────────────────────┤

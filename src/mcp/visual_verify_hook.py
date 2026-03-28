@@ -337,6 +337,21 @@ def main():
             element_count=len(terminal_lines),
         )
 
+        # Visual regression detection: compare with previous screen state
+        try:
+            prev_states = get_screen_history(last_n=2)
+            if len(prev_states) >= 2:
+                prev_patterns = set(json.loads(prev_states[-2].get("patterns", "[]")))
+                curr_patterns = set(patterns_for_cache)
+                # New error appeared that wasn't there before
+                if "ERRORS_VISIBLE" in curr_patterns and "ERRORS_VISIBLE" not in prev_patterns:
+                    context += "\n\nREGRESSION: Errors appeared that weren't visible before!"
+                # Success disappeared
+                if "SUCCESS_VISIBLE" in prev_patterns and "SUCCESS_VISIBLE" not in curr_patterns:
+                    context += "\n\nREGRESSION: Previous success is now gone!"
+        except Exception:
+            pass
+
         # Send inter-hook message if errors detected
         if "ERRORS_VISIBLE" in patterns_for_cache:
             hook_send("visual_verify", "error_detected",

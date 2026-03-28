@@ -897,4 +897,361 @@ bool InstanceManager::setInstancePermissionMode(const std::string& instance_id, 
     }
 }
 
+// ═══════════════════════════════════════════════════════════════════════
+//  Agent Team Management
+// ═══════════════════════════════════════════════════════════════════════
+
+nlohmann::json TeamInfo::toJson() const {
+    json j;
+    j["id"] = id;
+    j["name"] = name;
+    j["task"] = task;
+    j["status"] = status;
+    j["overseer_instance_id"] = overseer_instance_id;
+    j["created_at"] = created_at;
+    j["started_at"] = started_at;
+    j["completed_at"] = completed_at;
+    j["result_summary"] = result_summary;
+
+    j["members"] = json::array();
+    for (const auto& m : members) {
+        j["members"].push_back({
+            {"instance_id", m.instance_id},
+            {"role", m.role},
+            {"subtask", m.subtask},
+            {"status", m.status},
+            {"progress", m.progress},
+            {"last_checked", m.last_checked}
+        });
+    }
+
+    j["context"] = json::array();
+    for (const auto& c : context) {
+        j["context"].push_back({
+            {"key", c.key},
+            {"value", c.value},
+            {"priority", c.priority},
+            {"source_instance_id", c.source_instance_id},
+            {"updated_at", c.updated_at}
+        });
+    }
+
+    return j;
+}
+
+std::string InstanceManager::createTeam(const std::string& name,
+                                         const std::string& task,
+                                         const std::string& overseer) {
+    if (!db_) return "";
+
+    // Generate short ID
+    auto now = std::chrono::system_clock::now().time_since_epoch();
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
+    std::string team_id = std::format("t{:x}", ms & 0xFFFFFFFF);
+
+    const char* sql =
+        "INSERT INTO agent_teams (id, name, task, status, overseer_instance_id, created_at) "
+        "VALUES (?, ?, ?, 'forming', ?, ?)";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, team_id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, name.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 3, task.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 4, overseer.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(stmt, 5, ms);
+        sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+    }
+
+    spdlog::info("Created team {} '{}' with overseer {}", team_id, name, overseer);
+    return team_id;
+}
+
+void InstanceManager::addTeamMember(const std::string& team_id,
+                                     const std::string& instance_id,
+                                     const std::string& role,
+                                     const std::string& subtask) {
+    if (!db_) return;
+
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+
+    const char* sql =
+        "INSERT OR REPLACE INTO team_members "
+        "(team_id, instance_id, role, subtask, status, last_checked) "
+        "VALUES (?, ?, ?, ?, 'assigned', ?)";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, team_id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, instance_id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 3, role.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 4, subtask.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(stmt, 5, ms);
+        sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+    }
+}
+
+void InstanceManager::updateTeamMember(const std::string& team_id,
+                                        const std::string& instance_id,
+                                        const std::string& status,
+                                        const std::string& progress) {
+    if (!db_) return;
+
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+
+    const char* sql =
+        "UPDATE team_members SET status = ?, progress = ?, last_checked = ? "
+        "WHERE team_id = ? AND instance_id = ?";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, status.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, progress.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(stmt, 3, ms);
+        sqlite3_bind_text(stmt, 4, team_id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 5, instance_id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+    }
+}
+
+TeamInfo InstanceManager::getTeam(const std::string& team_id) {
+    TeamInfo team;
+    if (!db_) return team;
+
+    // Load team record
+    const char* sql = "SELECT * FROM agent_teams WHERE id = ?";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, team_id.c_str(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            team.id = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+            team.name = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+            team.task = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
+            team.status = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3));
+            auto overseer = sqlite3_column_text(stmt, 4);
+            team.overseer_instance_id = overseer ? reinterpret_cast<const char*>(overseer) : "";
+            team.created_at = sqlite3_column_int64(stmt, 5);
+            team.started_at = sqlite3_column_int64(stmt, 6);
+            team.completed_at = sqlite3_column_int64(stmt, 7);
+            auto summary = sqlite3_column_text(stmt, 8);
+            team.result_summary = summary ? reinterpret_cast<const char*>(summary) : "";
+        }
+        sqlite3_finalize(stmt);
+    }
+
+    if (team.id.empty()) return team;
+
+    // Load members
+    const char* msql = "SELECT * FROM team_members WHERE team_id = ? ORDER BY role, instance_id";
+    if (sqlite3_prepare_v2(db_, msql, -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, team_id.c_str(), -1, SQLITE_TRANSIENT);
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            TeamMember m;
+            m.instance_id = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
+            m.role = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3));
+            auto sub = sqlite3_column_text(stmt, 4);
+            m.subtask = sub ? reinterpret_cast<const char*>(sub) : "";
+            m.status = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 5));
+            auto prog = sqlite3_column_text(stmt, 6);
+            m.progress = prog ? reinterpret_cast<const char*>(prog) : "";
+            m.last_checked = sqlite3_column_int64(stmt, 7);
+            team.members.push_back(std::move(m));
+        }
+        sqlite3_finalize(stmt);
+    }
+
+    // Load context
+    const char* csql =
+        "SELECT * FROM team_context WHERE team_id = ? "
+        "ORDER BY CASE priority WHEN 'critical' THEN 0 WHEN 'high' THEN 1 "
+        "WHEN 'normal' THEN 2 WHEN 'low' THEN 3 END, updated_at DESC";
+    if (sqlite3_prepare_v2(db_, csql, -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, team_id.c_str(), -1, SQLITE_TRANSIENT);
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            TeamContextItem c;
+            c.key = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
+            c.value = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3));
+            c.priority = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 4));
+            auto src = sqlite3_column_text(stmt, 5);
+            c.source_instance_id = src ? reinterpret_cast<const char*>(src) : "";
+            c.updated_at = sqlite3_column_int64(stmt, 6);
+            team.context.push_back(std::move(c));
+        }
+        sqlite3_finalize(stmt);
+    }
+
+    return team;
+}
+
+std::vector<TeamInfo> InstanceManager::listActiveTeams() {
+    std::vector<TeamInfo> result;
+    if (!db_) return result;
+
+    const char* sql =
+        "SELECT id, name, task, status, overseer_instance_id, created_at "
+        "FROM agent_teams WHERE status NOT IN ('completed', 'cancelled') "
+        "ORDER BY created_at DESC";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) == SQLITE_OK) {
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            TeamInfo t;
+            t.id = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+            t.name = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+            t.task = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
+            t.status = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3));
+            auto overseer = sqlite3_column_text(stmt, 4);
+            t.overseer_instance_id = overseer ? reinterpret_cast<const char*>(overseer) : "";
+            t.created_at = sqlite3_column_int64(stmt, 5);
+            result.push_back(std::move(t));
+        }
+        sqlite3_finalize(stmt);
+    }
+    return result;
+}
+
+void InstanceManager::updateTeamStatus(const std::string& team_id,
+                                        const std::string& status,
+                                        const std::string& result_summary) {
+    if (!db_) return;
+
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+
+    std::string sql = "UPDATE agent_teams SET status = ?";
+    if (status == "active") sql += ", started_at = ?";
+    else if (status == "completed" || status == "cancelled") sql += ", completed_at = ?";
+    if (!result_summary.empty()) sql += ", result_summary = ?";
+    sql += " WHERE id = ?";
+
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK) {
+        int idx = 1;
+        sqlite3_bind_text(stmt, idx++, status.c_str(), -1, SQLITE_TRANSIENT);
+        if (status == "active" || status == "completed" || status == "cancelled")
+            sqlite3_bind_int64(stmt, idx++, ms);
+        if (!result_summary.empty())
+            sqlite3_bind_text(stmt, idx++, result_summary.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, idx, team_id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+    }
+}
+
+void InstanceManager::setTeamContext(const std::string& team_id,
+                                      const std::string& key,
+                                      const std::string& value,
+                                      const std::string& priority) {
+    if (!db_) return;
+
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+
+    const char* sql =
+        "INSERT INTO team_context (team_id, key, value, priority, source_instance_id, updated_at) "
+        "VALUES (?, ?, ?, ?, 'bridge', ?) "
+        "ON CONFLICT(team_id, key) DO UPDATE SET value=excluded.value, "
+        "priority=excluded.priority, updated_at=excluded.updated_at";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, team_id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, key.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 3, value.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 4, priority.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(stmt, 5, ms);
+        sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+    }
+}
+
+std::vector<TeamContextItem> InstanceManager::getTeamContext(const std::string& team_id) {
+    std::vector<TeamContextItem> result;
+    if (!db_) return result;
+
+    const char* sql =
+        "SELECT key, value, priority, source_instance_id, updated_at "
+        "FROM team_context WHERE team_id = ? "
+        "ORDER BY CASE priority WHEN 'critical' THEN 0 WHEN 'high' THEN 1 "
+        "WHEN 'normal' THEN 2 WHEN 'low' THEN 3 END";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, team_id.c_str(), -1, SQLITE_TRANSIENT);
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            TeamContextItem c;
+            c.key = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+            c.value = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+            c.priority = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
+            auto src = sqlite3_column_text(stmt, 3);
+            c.source_instance_id = src ? reinterpret_cast<const char*>(src) : "";
+            c.updated_at = sqlite3_column_int64(stmt, 4);
+            result.push_back(std::move(c));
+        }
+        sqlite3_finalize(stmt);
+    }
+    return result;
+}
+
+int InstanceManager::teamRemindAll(const std::string& team_id,
+                                    const std::string& message) {
+    if (!db_) return 0;
+
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+
+    // Get worker members
+    std::vector<std::string> workers;
+    const char* msql =
+        "SELECT instance_id FROM team_members WHERE team_id = ? AND role = 'worker'";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, msql, -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, team_id.c_str(), -1, SQLITE_TRANSIENT);
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            workers.push_back(reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0)));
+        }
+        sqlite3_finalize(stmt);
+    }
+
+    // Save reminder as shared memory
+    std::string title = "Team reminder: " + message.substr(0, 60);
+    const char* isql =
+        "INSERT INTO structured_memory "
+        "(memory_type, category, title, content, keywords, confidence, "
+        "created_at, last_accessed, project_scope, source, visibility) "
+        "VALUES ('episodic', 'team', ?, ?, 'team,reminder', 0.9, ?, ?, ?, 'team_remind:bridge', 'global')";
+    int64_t mem_id = 0;
+    if (sqlite3_prepare_v2(db_, isql, -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, title.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, message.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(stmt, 3, ms);
+        sqlite3_bind_int64(stmt, 4, ms);
+        sqlite3_bind_text(stmt, 5, team_id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_step(stmt);
+        mem_id = sqlite3_last_insert_rowid(db_);
+        sqlite3_finalize(stmt);
+    }
+
+    // Broadcast to each worker
+    int count = 0;
+    for (const auto& worker : workers) {
+        const char* bsql =
+            "INSERT INTO memory_broadcasts "
+            "(memory_id, source_instance_id, target_instance_id, "
+            "broadcast_type, message, status, created_at) "
+            "VALUES (?, 'bridge', ?, 'reminder', ?, 'pending', ?)";
+        if (sqlite3_prepare_v2(db_, bsql, -1, &stmt, nullptr) == SQLITE_OK) {
+            sqlite3_bind_int64(stmt, 1, mem_id);
+            sqlite3_bind_text(stmt, 2, worker.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 3, message.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(stmt, 4, ms);
+            sqlite3_step(stmt);
+            sqlite3_finalize(stmt);
+            count++;
+        }
+    }
+
+    spdlog::info("Team {} reminder sent to {} workers", team_id, count);
+    return count;
+}
+
 } // namespace wizard::core

@@ -36,6 +36,12 @@ TRACKED_TOOLS = {
     "mcp__wizard__record_procedure",
 }
 
+# Tools that produce shareable knowledge → auto-broadcast
+BROADCAST_TOOLS = {
+    "mcp__wizard__record_procedure",  # Compiled fix pattern
+    "mcp__wizard__resolve_impasse",   # Impasse resolution
+}
+
 # Bash commands that count as "manual test"
 TEST_COMMANDS = ["pytest", "ctest", "jest", "cargo test", "go test", "npm test", "yarn test"]
 BUILD_COMMANDS = ["cmake --build", "make", "ninja", "cargo build", "msbuild", "dotnet build"]
@@ -100,6 +106,11 @@ def main():
             db.log_tool_usage(tool_name, state.get("last_action", "general"), True, prev)
         except Exception:
             pass
+
+        # Auto-broadcast shareable knowledge to peer instances
+        if tool_name in BROADCAST_TOOLS:
+            _auto_broadcast_knowledge(tool_name, tool_input, event)
+
         state["last_tool"] = tool_name
         save_state(state)
         sys.exit(0)
@@ -119,7 +130,24 @@ def main():
                 state["edited_extensions"] = list(extensions)
                 state["edits_count"] = state.get("edits_count", 0) + 1
                 state["last_tool"] = tool_name
+
+                # File churn tracking: count edits per file
+                file_edits = state.get("file_edits", {})
+                basename = os.path.basename(file_path)
+                file_edits[basename] = file_edits.get(basename, 0) + 1
+                state["file_edits"] = file_edits
                 save_state(state)
+
+                # File churn warning at 10+ edits
+                if file_edits[basename] >= 10 and file_edits[basename] % 5 == 0:
+                    warning = (
+                        f"<file-churn>\n"
+                        f"CHURN ALERT: {basename} edited {file_edits[basename]} times this session.\n"
+                        f"Consider: (1) Is the design flawed? (2) Would Write from scratch be better?\n"
+                        f"(3) Break this file into smaller pieces.\n"
+                        f"</file-churn>"
+                    )
+                    print(json.dumps({"additionalContext": warning}))
 
             # Memory contradiction check: search for memories that contradict this edit
             if new_content and ext in (".py", ".cpp", ".h", ".rs", ".js", ".ts"):
@@ -149,6 +177,32 @@ def main():
                 state["manual_build"] = now
                 save_state(state)
                 break
+
+        # Build death spiral detection: track consecutive build failures
+        tool_output = str(event.get("tool_output", ""))[:1000].lower()
+        is_build = any(b in cmd_lower for b in BUILD_COMMANDS)
+        if is_build:
+            if any(kw in tool_output for kw in ["error", "fail", "fatal", "undefined"]):
+                consec = state.get("consecutive_build_failures", 0) + 1
+                state["consecutive_build_failures"] = consec
+                save_state(state)
+                if consec >= 3 and consec % 3 == 0:
+                    spiral_msg = (
+                        f"<build-death-spiral>\n"
+                        f"IMPASSE: {consec} consecutive build failures.\n"
+                        f"STOP fixing symptoms. Steps:\n"
+                        f"  1. Read the FULL error output (not just first error)\n"
+                        f"  2. List ALL errors, not just the first\n"
+                        f"  3. Is your approach fundamentally wrong?\n"
+                        f"  4. Use detect_impasse for subgoal decomposition\n"
+                        f"</build-death-spiral>"
+                    )
+                    print(json.dumps({"additionalContext": spiral_msg}))
+            else:
+                # Build succeeded — reset counter
+                if state.get("consecutive_build_failures", 0) > 0:
+                    state["consecutive_build_failures"] = 0
+                    save_state(state)
 
     sys.exit(0)
 
@@ -213,6 +267,67 @@ def _check_memory_contradiction(edit_content: str, file_path: str) -> str | None
         return None
     except Exception:
         return None
+
+
+def _auto_broadcast_knowledge(tool_name: str, tool_input: dict, event: dict):
+    """Auto-broadcast shareable knowledge from record_procedure/resolve_impasse.
+
+    Use cases:
+    - record_procedure: a compiled fix pattern other instances should learn
+    - resolve_impasse: an impasse resolution that prevents other instances from
+      getting stuck on the same issue
+    """
+    try:
+        WIZARD_DIR = os.path.dirname(os.path.abspath(__file__))
+        if WIZARD_DIR not in sys.path:
+            sys.path.insert(0, WIZARD_DIR)
+        import wizard_db as db
+        from hook_utils import get_instance_id
+
+        inst_id = get_instance_id()
+        tool_output = str(event.get("tool_output", ""))
+        short = tool_name.replace("mcp__wizard__", "")
+
+        if short == "record_procedure":
+            pattern = tool_input.get("pattern_name", "unknown")
+            # Save a shareable memory about this procedure
+            mem_id = db.save_memory(
+                memory_type="procedural",
+                title=f"Compiled procedure: {pattern}",
+                content=f"Procedure '{pattern}' compiled by instance {inst_id}. "
+                        f"Steps: {tool_input.get('steps', '[]')[:300]}",
+                keywords=f"procedure,compiled,{pattern}",
+                instance_id=inst_id,
+                visibility="global",
+                source="auto_broadcast",
+            )
+            db.broadcast_memory(
+                source_instance_id=inst_id,
+                memory_id=mem_id,
+                broadcast_type="update",
+                message=f"New compiled procedure: {pattern}",
+            )
+
+        elif short == "resolve_impasse":
+            goal = tool_input.get("original_goal", "unknown")[:80]
+            resolution = tool_input.get("resolution", "")[:200]
+            mem_id = db.save_memory(
+                memory_type="procedural",
+                title=f"Impasse resolution: {goal}",
+                content=f"Impasse on '{goal}' resolved: {resolution}",
+                keywords="impasse,resolution,fix",
+                instance_id=inst_id,
+                visibility="global",
+                source="auto_broadcast",
+            )
+            db.broadcast_memory(
+                source_instance_id=inst_id,
+                memory_id=mem_id,
+                broadcast_type="alert",
+                message=f"Impasse resolved: {goal}",
+            )
+    except Exception:
+        pass  # Never fail the hook
 
 
 if __name__ == "__main__":

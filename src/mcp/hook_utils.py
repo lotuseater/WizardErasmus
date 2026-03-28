@@ -18,6 +18,9 @@ import json
 import os
 import time
 
+# All hooks must disable heavy embedding model (60s load per subprocess)
+os.environ["WIZARD_HOOK"] = "1"
+
 TEMP = os.environ.get("TEMP", "/tmp")
 WIZARD_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -82,10 +85,20 @@ def load_session_state() -> dict:
 
 
 def save_session_state(state: dict):
-    """Save session state to temp file."""
+    """Save session state atomically (temp file + rename to prevent race conditions)."""
     try:
-        with open(SESSION_STATE_FILE, "w") as f:
-            json.dump(state, f)
+        import tempfile
+        fd, temp_path = tempfile.mkstemp(
+            dir=os.path.dirname(SESSION_STATE_FILE), suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(state, f)
+            os.replace(temp_path, SESSION_STATE_FILE)
+        except Exception:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
     except Exception:
         pass
 
@@ -109,6 +122,19 @@ def get_session_id() -> str:
     """Derive a session ID from the state file creation timestamp."""
     state = load_session_state()
     return f"session_{int(state.get('created', time.time()))}"
+
+
+def get_instance_id() -> str:
+    """Get this instance's ID for cross-instance memory sharing.
+
+    Uses WIZARD_INSTANCE_ID env var if set (for spawned instances),
+    otherwise derives from session state creation timestamp.
+    The Wizard Erasmus orchestrator always uses 'wizard-main'."""
+    env_id = os.environ.get("WIZARD_INSTANCE_ID")
+    if env_id:
+        return env_id
+    state = load_session_state()
+    return state.get("instance_id", "wizard-main")
 
 
 # --- Conversation Context ---
@@ -149,14 +175,18 @@ def _get_conv_db():
         timestamp REAL NOT NULL,
         consumed INTEGER DEFAULT 0
     )""")
+    # Indexes for fast lookups
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_conv_session ON conversation_turns(session_id, turn_index DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_screen_time ON screen_states(timestamp DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_bus_target ON hook_bus(target_hook, consumed, timestamp)")
     return conn
 
 
 def log_conversation_turn(role: str, content: str, session_id: str = ""):
     """Log a conversation turn. Called by UserPromptSubmit (user) and PostToolUse (assistant actions)."""
+    conn = None
     try:
         conn = _get_conv_db()
-        # Get next turn index
         row = conn.execute(
             "SELECT MAX(turn_index) as mx FROM conversation_turns WHERE session_id = ?",
             (session_id,)
@@ -168,13 +198,16 @@ def log_conversation_turn(role: str, content: str, session_id: str = ""):
             (role, content[:5000], time.time(), session_id, idx)
         )
         conn.commit()
-        conn.close()
     except Exception:
         pass
+    finally:
+        if conn:
+            conn.close()
 
 
 def get_recent_turns(n: int = 10, session_id: str = "") -> list[dict]:
     """Get last N conversation turns. Hooks use this for context."""
+    conn = None
     try:
         conn = _get_conv_db()
         if session_id:
@@ -188,10 +221,12 @@ def get_recent_turns(n: int = 10, session_id: str = "") -> list[dict]:
                 "SELECT role, content, timestamp, turn_index FROM conversation_turns "
                 "ORDER BY id DESC LIMIT ?", (n,)
             ).fetchall()
-        conn.close()
         return [dict(r) for r in reversed(rows)]
     except Exception:
         return []
+    finally:
+        if conn:
+            conn.close()
 
 
 def get_conversation_summary(n: int = 20) -> str:
@@ -220,18 +255,26 @@ def find_session_jsonl(cwd: str) -> str | None:
         if not os.path.exists(projects_dir):
             return None
 
-        # Claude Code encodes project path by replacing separators and colons
-        # e.g., C:\Users\Oleh\Documents\GitHub\Wizard_Erasmus
-        # → c--Users-Oleh-Documents-GitHub-Wizard-Erasmus (lowercase, -- for drive, - for sep)
+        # Claude Code encodes: C:\Users\Oleh\...\Wizard_Erasmus
+        # → c--Users-Oleh-Documents-GitHub-Wizard-Erasmus
+        # Rules: lowercase drive, C: → c--, \ and / → -, _ → - (all special → dash)
         cwd_norm = cwd.replace("\\", "/").rstrip("/")
-        # Try to find matching project dir
+        if len(cwd_norm) >= 2 and cwd_norm[1] == ":":
+            drive = cwd_norm[0].lower()
+            rest = cwd_norm[2:].lstrip("/")
+            # Replace both / and _ with dashes (Claude Code's encoding)
+            rest_encoded = rest.replace("/", "-").replace("_", "-")
+            cwd_encoded = f"{drive}--{rest_encoded}"
+        else:
+            cwd_encoded = cwd_norm.lstrip("/").replace("/", "-").replace("_", "-")
+
         for entry in os.scandir(projects_dir):
             if not entry.is_dir():
                 continue
-            # Check if this project dir matches our cwd
-            dir_name = entry.name.lower()
-            cwd_parts = cwd_norm.lower().replace(":", "").replace("/", "-")
-            if cwd_parts in dir_name or dir_name in cwd_parts:
+            dir_name = entry.name
+            # Match case-insensitively (Claude Code uses mixed case)
+            if (dir_name.lower() == cwd_encoded.lower()
+                    or cwd_encoded.lower() in dir_name.lower()):
                 # Find most recent JSONL in this dir
                 best_path = None
                 best_mtime = 0
@@ -284,6 +327,7 @@ def load_jsonl_turns(jsonl_path: str, last_n: int = 20) -> list[dict]:
 def log_screen_state(hwnd: int, window_title: str, ocr_text: str,
                      patterns: list, element_count: int = 0):
     """Log a screen state snapshot. Called by visual_verify_hook."""
+    conn = None
     try:
         conn = _get_conv_db()
         conn.execute(
@@ -292,19 +336,21 @@ def log_screen_state(hwnd: int, window_title: str, ocr_text: str,
             (time.time(), hwnd, window_title[:100], ocr_text[:3000],
              json.dumps(patterns), element_count)
         )
-        # Keep only last 100 screen states
         conn.execute(
             "DELETE FROM screen_states WHERE id NOT IN "
             "(SELECT id FROM screen_states ORDER BY id DESC LIMIT 100)"
         )
         conn.commit()
-        conn.close()
     except Exception:
         pass
+    finally:
+        if conn:
+            conn.close()
 
 
 def get_screen_history(last_n: int = 5) -> list[dict]:
     """Get recent screen states for temporal visual context."""
+    conn = None
     try:
         conn = _get_conv_db()
         rows = conn.execute(
@@ -312,16 +358,19 @@ def get_screen_history(last_n: int = 5) -> list[dict]:
             "SUBSTR(ocr_text, 1, 200) as ocr_preview "
             "FROM screen_states ORDER BY id DESC LIMIT ?", (last_n,)
         ).fetchall()
-        conn.close()
         return [dict(r) for r in reversed(rows)]
     except Exception:
         return []
+    finally:
+        if conn:
+            conn.close()
 
 
 # --- Inter-Hook Communication Bus ---
 
 def hook_send(source: str, message_type: str, payload: dict, target: str = ""):
     """Send a message on the hook bus. Other hooks can read it."""
+    conn = None
     try:
         conn = _get_conv_db()
         conn.execute(
@@ -330,9 +379,11 @@ def hook_send(source: str, message_type: str, payload: dict, target: str = ""):
             (source, target, message_type, json.dumps(payload), time.time())
         )
         conn.commit()
-        conn.close()
     except Exception:
         pass
+    finally:
+        if conn:
+            conn.close()
 
 
 def hook_receive(target: str = "", message_type: str = "",
@@ -374,13 +425,14 @@ def hook_receive(target: str = "", message_type: str = "",
             )
             conn.commit()
 
-        # Cleanup old messages (>5 minutes)
         conn.execute(f"DELETE FROM hook_bus WHERE timestamp < {time.time() - 300}")
         conn.commit()
-        conn.close()
         return results
     except Exception:
         return []
+    finally:
+        if conn:
+            conn.close()
 
 
 # --- wizard_db Lazy Loader ---

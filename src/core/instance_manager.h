@@ -50,6 +50,41 @@ struct ClaudeInstance {
 // Callback for instance state changes (pushed to MagicHat clients)
 using InstanceStateCallback = std::function<void(const ClaudeInstance&)>;
 
+// ── Agent team structures ──────────────────────────────────────────────
+
+struct TeamMember {
+    std::string instance_id;
+    std::string role;       // "worker", "reviewer", "tester", "overseer"
+    std::string subtask;
+    std::string status;     // "assigned", "working", "stuck", "reviewing", "done"
+    std::string progress;
+    int64_t last_checked = 0;
+};
+
+struct TeamContextItem {
+    std::string key;
+    std::string value;
+    std::string priority;   // "critical", "high", "normal", "low"
+    std::string source_instance_id;
+    int64_t updated_at = 0;
+};
+
+struct TeamInfo {
+    std::string id;
+    std::string name;
+    std::string task;
+    std::string status;     // "forming", "active", "merging", "completed", "cancelled"
+    std::string overseer_instance_id;
+    int64_t created_at = 0;
+    int64_t started_at = 0;
+    int64_t completed_at = 0;
+    std::string result_summary;
+    std::vector<TeamMember> members;
+    std::vector<TeamContextItem> context;
+
+    nlohmann::json toJson() const;
+};
+
 // InstanceConfig is defined in config.h
 
 class InstanceManager {
@@ -102,6 +137,22 @@ public:
     bool setInstanceEffort(const std::string& instance_id, const std::string& level); // "low"/"medium"/"high"/"max"
     bool setInstanceModel(const std::string& instance_id, const std::string& model);  // "opus"/"sonnet"/"haiku"
     bool setInstancePermissionMode(const std::string& instance_id, const std::string& mode); // "default"/"plan"/"bypass"
+
+    // ── Agent team management ──────────────────────────────────────
+    std::string createTeam(const std::string& name, const std::string& task,
+                           const std::string& overseer = "wizard-main");
+    void addTeamMember(const std::string& team_id, const std::string& instance_id,
+                       const std::string& role = "worker", const std::string& subtask = "");
+    void updateTeamMember(const std::string& team_id, const std::string& instance_id,
+                          const std::string& status, const std::string& progress = "");
+    TeamInfo getTeam(const std::string& team_id);
+    std::vector<TeamInfo> listActiveTeams();
+    void updateTeamStatus(const std::string& team_id, const std::string& status,
+                          const std::string& result_summary = "");
+    void setTeamContext(const std::string& team_id, const std::string& key,
+                        const std::string& value, const std::string& priority = "normal");
+    std::vector<TeamContextItem> getTeamContext(const std::string& team_id);
+    int teamRemindAll(const std::string& team_id, const std::string& message);
 
 private:
     InstanceState inferStateFromOcr(const std::string& ocr_text) const;

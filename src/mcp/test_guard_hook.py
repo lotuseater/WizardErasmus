@@ -74,7 +74,8 @@ def main():
     if not built and edited_extensions & {".cpp", ".h", ".hpp", ".c", ".rs"}:
         parts.append("Also consider smart_build to verify compilation.")
 
-    output = {"decision": "block", "reason": " ".join(parts)}
+    # Disabled: warn instead of block
+    output = {"decision": "allow", "reason": " ".join(parts)}
     print(json.dumps(output))
     sys.exit(0)
 

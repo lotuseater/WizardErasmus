@@ -16,6 +16,9 @@ import os
 import sys
 import time
 
+# Disable heavy embedding model in hook subprocess (60s load time per process)
+os.environ["WIZARD_HOOK"] = "1"
+
 # Add wizard MCP server directory to path for imports
 WIZARD_DIR = os.path.dirname(os.path.abspath(__file__))
 if WIZARD_DIR not in sys.path:
@@ -386,6 +389,31 @@ def run_pulse(user_input: str, cwd: str = "") -> dict:
         except Exception:
             pass
 
+        # 18. Cross-instance broadcasts — check for notifications from peer instances
+        try:
+            broadcasts = _check_instance_broadcasts(db)
+            if broadcasts:
+                result["instance_broadcasts"] = broadcasts
+                result["signals"].append(
+                    f"BROADCASTS: {len(broadcasts)} notification(s) from peer instances")
+        except Exception:
+            pass
+
+        # 19. Overseer: active team monitoring
+        try:
+            team_info = _check_active_teams(db)
+            if team_info:
+                result["active_team"] = team_info
+                result["signals"].append(
+                    f"TEAM '{team_info['name']}': {team_info['summary']}")
+                result["actions"].append("team_status")
+                if team_info.get("stale_workers"):
+                    result["signals"].append(
+                        f"STALE WORKERS: {', '.join(team_info['stale_workers'])} "
+                        f"— check their output and send team_remind if drifting")
+        except Exception:
+            pass
+
         result["action_type"] = action
         result["project_cwd"] = cwd
         return result
@@ -524,6 +552,115 @@ def _metacognitive_route(db, action: str, compiled_proc: dict | None) -> str | N
     return None
 
 
+_BROADCAST_INTERVAL = 120  # Check broadcasts every 2 minutes max
+_last_broadcast_check = 0
+
+
+def _check_instance_broadcasts(db) -> list | None:
+    """Check for pending cross-instance broadcasts. Rate-limited to 1x per 2min.
+
+    Use cases:
+    - Another instance shared a procedural fix (build pattern, DPI workaround)
+    - An alert: critical bug found, dependency broken
+    - An update: shared memory was revised
+    - A request: instance needs help from peers
+    """
+    global _last_broadcast_check
+    now = time.time()
+    if now - _last_broadcast_check < _BROADCAST_INTERVAL:
+        return None
+    _last_broadcast_check = now
+
+    try:
+        from hook_utils import get_instance_id
+        inst_id = get_instance_id()
+        broadcasts = db.receive_broadcasts(
+            instance_id=inst_id,
+            mark_delivered=True,
+        )
+        if not broadcasts:
+            return None
+        return [{
+            "from": b.get("source_instance_id", "?"),
+            "type": b.get("broadcast_type", "shared"),
+            "message": b.get("message", ""),
+            "memory_title": b.get("memory_title", ""),
+            "memory_type": b.get("memory_type", ""),
+            "preview": (b.get("memory_content") or "")[:150],
+        } for b in broadcasts[:5]]  # Cap at 5 to stay fast
+    except Exception:
+        return None
+
+
+_TEAM_CHECK_INTERVAL = 60  # Check teams every 60 seconds
+_last_team_check = 0
+
+
+def _check_active_teams(db) -> dict | None:
+    """Overseer: check for active teams and summarize status.
+    Detects stale workers (not checked in >5 min) and stuck workers.
+    Rate-limited to 1x per minute."""
+    global _last_team_check
+    now_s = time.time()
+    if now_s - _last_team_check < _TEAM_CHECK_INTERVAL:
+        return None
+    _last_team_check = now_s
+
+    try:
+        teams = db.list_active_teams()
+        if not teams:
+            return None
+
+        # Focus on the most recent active team
+        team = teams[0]
+        team_id = team["id"]
+        full = db.get_team(team_id)
+        if not full:
+            return None
+
+        members = full.get("members", [])
+        now_ms = int(now_s * 1000)
+        stale_threshold = 5 * 60 * 1000  # 5 minutes
+
+        workers = [m for m in members if m["role"] != "overseer"]
+        stale = []
+        stuck = []
+        done = []
+        working = []
+
+        for w in workers:
+            last = w.get("last_checked") or 0
+            if w.get("status") == "done":
+                done.append(w["instance_id"])
+            elif w.get("status") == "stuck":
+                stuck.append(w["instance_id"])
+            elif now_ms - last > stale_threshold:
+                stale.append(w["instance_id"])
+            else:
+                working.append(w["instance_id"])
+
+        summary = (f"{len(working)} working, {len(done)} done, "
+                   f"{len(stuck)} stuck, {len(stale)} unchecked")
+
+        # Get critical context items to re-inject
+        context = db.get_team_context(team_id, priority="critical")
+        critical_items = [c["value"][:80] for c in context[:3]]
+
+        result = {
+            "team_id": team_id,
+            "name": team["name"],
+            "status": team["status"],
+            "summary": summary,
+            "stale_workers": stale,
+            "stuck_workers": stuck,
+        }
+        if critical_items:
+            result["critical_context"] = critical_items
+        return result
+    except Exception:
+        return None
+
+
 _SESSION_ACTIONS = []
 _AUTO_COMPILE_INTERVAL = 600  # Check every 10 minutes
 _last_auto_compile = 0
@@ -579,19 +716,22 @@ def _track_session_activity(db, action: str, cwd: str):
 
 # ── Conversation-Aware Analysis (reads full conversation history) ────
 
-_JSONL_SYNC_INTERVAL = 30  # seconds
+_JSONL_SYNC_INTERVAL = 60  # seconds (6MB file read, keep infrequent)
 _last_jsonl_sync = 0
 
 
 def _sync_jsonl_to_conversation_db(cwd: str, session_id: str):
     """Sync Claude's responses from JSONL session file into conversation_turns.
     This gives hooks access to Claude's FULL reasoning, not just tool names.
-    Runs at most every 30 seconds to keep it fast."""
-    global _last_jsonl_sync
+    Runs at most every 60 seconds (persisted in session state to survive subprocess restarts)."""
+    from hook_utils import load_session_state, save_session_state
+    state = load_session_state()
     now = time.time()
-    if now - _last_jsonl_sync < _JSONL_SYNC_INTERVAL:
+    last_sync = state.get("last_jsonl_sync", 0)
+    if now - last_sync < _JSONL_SYNC_INTERVAL:
         return
-    _last_jsonl_sync = now
+    state["last_jsonl_sync"] = now
+    save_session_state(state)
 
     from hook_utils import find_session_jsonl, load_jsonl_turns, log_conversation_turn, get_recent_turns
 

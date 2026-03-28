@@ -798,6 +798,100 @@ void WsServer::handleTextMessage(ClientSession& session, ix::WebSocket& ws,
                 }
             }).detach();
 
+        // ── Agent Team Management ────────────────────────────────────
+        } else if (type == "create_team") {
+            std::string name = j.value("name", "");
+            std::string task = j.value("task", "");
+            if (name.empty() || task.empty()) {
+                sendJson(ws, session, "error", {{"code", 400}, {"message", "name and task required"}});
+                return;
+            }
+            auto subtasks = j.value("subtasks", json::array());
+            auto team_id = instance_mgr_->createTeam(name, task);
+
+            // Add overseer
+            instance_mgr_->addTeamMember(team_id, "wizard-main", "overseer", "Monitor and coordinate");
+
+            // Store subtasks as context
+            for (size_t i = 0; i < subtasks.size(); i++) {
+                instance_mgr_->setTeamContext(team_id,
+                    std::format("subtask_{}", i), subtasks[i].get<std::string>(), "high");
+            }
+
+            auto team = instance_mgr_->getTeam(team_id);
+            sendJson(ws, session, "team_created", team.toJson());
+
+        } else if (type == "list_teams") {
+            auto teams = instance_mgr_->listActiveTeams();
+            json arr = json::array();
+            for (const auto& t : teams) arr.push_back(t.toJson());
+            sendJson(ws, session, "team_list", {{"teams", arr}});
+
+        } else if (type == "team_status") {
+            std::string team_id = j.value("team_id", "");
+            if (team_id.empty()) {
+                sendJson(ws, session, "error", {{"code", 400}, {"message", "team_id required"}});
+                return;
+            }
+            auto team = instance_mgr_->getTeam(team_id);
+            if (team.id.empty()) {
+                sendJson(ws, session, "error", {{"code", 404}, {"message", "Team not found"}});
+                return;
+            }
+            sendJson(ws, session, "team_status", team.toJson());
+
+        } else if (type == "add_team_member") {
+            std::string team_id = j.value("team_id", "");
+            std::string instance_id = j.value("instance_id", "");
+            if (team_id.empty() || instance_id.empty()) {
+                sendJson(ws, session, "error", {{"code", 400}, {"message", "team_id and instance_id required"}});
+                return;
+            }
+            instance_mgr_->addTeamMember(team_id, instance_id,
+                j.value("role", "worker"), j.value("subtask", ""));
+            sendJson(ws, session, "team_member_added", {{"team_id", team_id}, {"instance_id", instance_id}});
+
+        } else if (type == "update_team_member") {
+            std::string team_id = j.value("team_id", "");
+            std::string instance_id = j.value("instance_id", "");
+            instance_mgr_->updateTeamMember(team_id, instance_id,
+                j.value("status", "working"), j.value("progress", ""));
+            sendJson(ws, session, "team_member_updated", {{"team_id", team_id}, {"instance_id", instance_id}});
+
+        } else if (type == "start_team") {
+            std::string team_id = j.value("team_id", "");
+            instance_mgr_->updateTeamStatus(team_id, "active");
+            auto team = instance_mgr_->getTeam(team_id);
+            sendJson(ws, session, "team_started", team.toJson());
+
+        } else if (type == "complete_team") {
+            std::string team_id = j.value("team_id", "");
+            instance_mgr_->updateTeamStatus(team_id, "completed", j.value("result_summary", ""));
+            sendJson(ws, session, "team_completed", {{"team_id", team_id}});
+
+        } else if (type == "team_context_update") {
+            std::string team_id = j.value("team_id", "");
+            std::string key = j.value("key", "");
+            std::string value = j.value("value", "");
+            instance_mgr_->setTeamContext(team_id, key, value, j.value("priority", "normal"));
+            sendJson(ws, session, "team_context_updated", {{"team_id", team_id}, {"key", key}});
+
+        } else if (type == "team_context_get") {
+            std::string team_id = j.value("team_id", "");
+            auto ctx = instance_mgr_->getTeamContext(team_id);
+            json arr = json::array();
+            for (const auto& c : ctx) {
+                arr.push_back({{"key", c.key}, {"value", c.value},
+                               {"priority", c.priority}, {"updated_at", c.updated_at}});
+            }
+            sendJson(ws, session, "team_context", {{"team_id", team_id}, {"context", arr}});
+
+        } else if (type == "team_remind") {
+            std::string team_id = j.value("team_id", "");
+            std::string message = j.value("message", "");
+            int count = instance_mgr_->teamRemindAll(team_id, message);
+            sendJson(ws, session, "team_reminded", {{"team_id", team_id}, {"workers_notified", count}});
+
         } else if (type == "ping") {
             sendJson(ws, session, "pong", {{"timestamp",
                 std::chrono::duration_cast<std::chrono::milliseconds>(

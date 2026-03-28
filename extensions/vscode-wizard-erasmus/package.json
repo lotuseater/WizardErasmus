@@ -1,8 +1,8 @@
 {
   "name": "wizard-erasmus",
-  "displayName": "Wizard Erasmus — Claude Code Orchestrator",
-  "description": "Manage Claude Code instances across VS Code windows. Monitor tasks, send instructions, and communicate via MagicHat.",
-  "version": "2.0.0",
+  "displayName": "Wizard Erasmus — Agent Teams",
+  "description": "View and manage hierarchical agent teams. Click an agent to focus their window.",
+  "version": "3.0.0",
   "publisher": "wizard-erasmus",
   "engines": {
     "vscode": "^1.85.0"
@@ -29,62 +29,49 @@
     "views": {
       "wizard-erasmus": [
         {
-          "type": "webview",
-          "id": "wizard-erasmus.dashboard",
-          "name": "Instances"
+          "id": "wizard-erasmus.teams",
+          "name": "Agents"
         }
       ]
     },
     "commands": [
       {
-        "command": "wizard-erasmus.newInstance",
-        "title": "Wizard: New Claude Code Instance"
+        "command": "wizard-erasmus.createTeam",
+        "title": "Wizard: Create Agent Team",
+        "icon": "$(add)"
       },
       {
-        "command": "wizard-erasmus.sendInstruction",
-        "title": "Wizard: Send Instruction to Instance"
+        "command": "wizard-erasmus.refreshTeams",
+        "title": "Wizard: Refresh",
+        "icon": "$(refresh)"
       },
       {
-        "command": "wizard-erasmus.stopInstance",
-        "title": "Wizard: Stop Instance"
-      },
-      {
-        "command": "wizard-erasmus.reconnect",
-        "title": "Wizard: Reconnect to Bridge"
+        "command": "wizard-erasmus.focusAgent",
+        "title": "Wizard: Focus Agent Window"
       }
     ],
-    "configuration": {
-      "title": "Wizard Erasmus",
-      "properties": {
-        "wizardErasmus.serverUrl": {
-          "type": "string",
-          "default": "ws://localhost:19750",
-          "description": "Wizard Erasmus bridge server URL"
+    "menus": {
+      "view/title": [
+        {
+          "command": "wizard-erasmus.createTeam",
+          "when": "view == wizard-erasmus.teams",
+          "group": "navigation"
         },
-        "wizardErasmus.psk": {
-          "type": "string",
-          "default": "",
-          "description": "Pre-shared key for authentication (leave empty for local dev mode)"
-        },
-        "wizardErasmus.autoConnect": {
-          "type": "boolean",
-          "default": true,
-          "description": "Automatically connect to the bridge on startup"
+        {
+          "command": "wizard-erasmus.refreshTeams",
+          "when": "view == wizard-erasmus.teams",
+          "group": "navigation"
         }
-      }
+      ]
     }
   },
   "scripts": {
     "vscode:prepublish": "npm run compile",
-    "compile": "tsc -p ./",
-    "watch": "tsc -watch -p ./"
+    "compile": "tsc -p ./"
   },
   "devDependencies": {
+    "@types/node": "^20.0.0",
     "@types/vscode": "^1.85.0",
-    "@types/ws": "^8.5.10",
     "typescript": "^5.3.0"
-  },
-  "dependencies": {
-    "ws": "^8.16.0"
   }
 }

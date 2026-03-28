@@ -289,7 +289,7 @@ def respond_error(request_id, code, message):
     write_message({"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}})
 
 
-# ── DAB subprocess runner ────────────────────────────────────────────
+# ── DAB runner (inline with subprocess fallback) ──────────────────────
 
 DAB_SCRIPT = os.environ.get("DAB_SCRIPT", os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "automation", "python", "dab.py"
@@ -298,9 +298,20 @@ DAB_VSCODE_SCRIPT = os.environ.get("DAB_VSCODE_SCRIPT", os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "automation", "python", "dab_vscode.py"
 ))
 
+# Inline DAB: import dab.py as module, call cmd_* directly.
+# Eliminates ~300-700ms subprocess overhead per call.
+try:
+    from dab_inline import run_dab_inline, run_dab_vscode_inline
+    _HAS_DAB_INLINE = True
+except ImportError:
+    _HAS_DAB_INLINE = False
+
 
 def run_dab(*args, timeout=30) -> dict:
-    """Run a dab.py command and return parsed JSON result."""
+    """Run a dab.py command and return parsed JSON result.
+    Uses inline execution when available, falls back to subprocess."""
+    if _HAS_DAB_INLINE:
+        return run_dab_inline(*args, timeout=timeout)
     try:
         result = subprocess.run(
             [sys.executable, DAB_SCRIPT, *[str(a) for a in args]],
@@ -323,7 +334,10 @@ def run_dab(*args, timeout=30) -> dict:
 
 
 def run_dab_vscode(*args, timeout=30) -> dict:
-    """Run a dab_vscode.py command and return parsed JSON result."""
+    """Run a dab_vscode.py command and return parsed JSON result.
+    Uses inline execution when available, falls back to subprocess."""
+    if _HAS_DAB_INLINE:
+        return run_dab_vscode_inline(*args, timeout=timeout)
     try:
         result = subprocess.run(
             [sys.executable, DAB_VSCODE_SCRIPT, *[str(a) for a in args]],
@@ -1690,11 +1704,33 @@ def tool_enhanced_stats(args):
        "category": {"type": "string", "description": "Domain: build, security, ui, instance, communication, debugging"},
        "keywords": {"type": "string", "description": "Comma-separated keywords for search"},
        "confidence": {"type": "number", "description": "Confidence 0.0-1.0 (default 0.8)"},
-       "project_scope": {"type": "string", "description": "Project name or null for global"}},
+       "project_scope": {"type": "string", "description": "Project name or null for global"},
+       "instance_id": {"type": "string", "description": "Instance ID for provenance tracking (optional)"},
+       "visibility": {"type": "string", "enum": ["global", "project", "private"],
+                      "description": "Visibility: global (all), project (same project), private (owner only). "
+                                     "Use 'private' with instance_id to save to instance-scoped DB."}},
       ["memory_type", "title", "content"])
 def tool_save_memory(args):
     import re as _re
-    # Check for duplicates before saving
+    visibility = args.get("visibility", "global")
+    inst_id = args.get("instance_id")
+
+    # Private memories go to instance-scoped DB
+    if visibility == "private" and inst_id:
+        mem_id = db().save_memory_private(
+            instance_id=inst_id,
+            memory_type=args["memory_type"],
+            title=args["title"],
+            content=args["content"],
+            category=args.get("category"),
+            keywords=args.get("keywords"),
+            confidence=args.get("confidence", 0.8),
+            project_scope=args.get("project_scope")
+        )
+        return {"status": "ok", "memory_id": mem_id,
+                "storage": f"instance:{inst_id}", "visibility": "private"}
+
+    # Check for duplicates before saving to shared DB
     existing = db().find_duplicate_memory(
         args["title"], args["content"], args.get("memory_type"))
     if existing:
@@ -1708,7 +1744,9 @@ def tool_save_memory(args):
         category=args.get("category"),
         keywords=args.get("keywords"),
         confidence=args.get("confidence", 0.8),
-        project_scope=args.get("project_scope")
+        project_scope=args.get("project_scope"),
+        instance_id=inst_id,
+        visibility=visibility,
     )
 
     # Auto-generate Prolog facts from memory content
@@ -1782,16 +1820,30 @@ def tool_save_memory(args):
        "memory_type": {"type": "string", "enum": ["episodic", "semantic", "procedural", "associative"],
                        "description": "Filter by memory type"},
        "category": {"type": "string", "description": "Filter by category"},
-       "max_results": {"type": "number", "description": "Max results (default 10)"}},
+       "max_results": {"type": "number", "description": "Max results (default 10)"},
+       "instance_id": {"type": "string",
+                       "description": "Instance ID — if given, also searches instance's private DB and merges results"}},
       [])
 def tool_recall_memories(args):
     max_results = int(args.get("max_results", 10))
-    memories = db().recall_memories(
-        query=args.get("query"),
-        memory_type=args.get("memory_type"),
-        category=args.get("category"),
-        max_results=max_results
-    )
+    inst_id = args.get("instance_id")
+
+    # If instance_id given, use scoped recall (private + shared merged)
+    if inst_id:
+        memories = db().recall_memories_scoped(
+            instance_id=inst_id,
+            query=args.get("query"),
+            memory_type=args.get("memory_type"),
+            category=args.get("category"),
+            max_results=max_results
+        )
+    else:
+        memories = db().recall_memories(
+            query=args.get("query"),
+            memory_type=args.get("memory_type"),
+            category=args.get("category"),
+            max_results=max_results
+        )
 
     # Spreading activation: if we found memories, activate their neighborhood
     # This surfaces related context the keyword search might miss
@@ -1887,7 +1939,7 @@ def tool_memory_stats(args):
       "Also embeds new memories automatically on save.",
       {"batch_size": {"type": "number", "description": "Memories per batch (default 50)"}})
 def tool_embed_memories(args):
-    batch_size = int(args.get("batch_size", 50))
+    batch_size = max(1, int(args.get("batch_size", 50)))
     return db().embed_all_memories(batch_size=batch_size)
 
 
@@ -2767,9 +2819,419 @@ def tool_run_cognitive_workflow(args):
 def tool_cross_project_search(args):
     results = db().cross_project_search(
         args["query"],
-        int(args.get("max_results", 10))
+        int(args.get("max_results", 10)),
+        instance_id=args.get("instance_id"),
     )
     return {"status": "ok", "results": results, "count": len(results)}
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  CROSS-INSTANCE MEMORY SHARING (v9)
+# ═══════════════════════════════════════════════════════════════════════
+
+@tool("share_memory",
+      "Share a private memory from an instance's local DB to the global shared DB. "
+      "AUTO-INVOKE when: (1) instance discovers a solution useful to others; "
+      "(2) user says 'share this with other instances'; "
+      "(3) a procedural memory should be available project-wide.",
+      {"instance_id": {"type": "string", "description": "Source instance ID"},
+       "memory_id": {"type": "number", "description": "Memory ID in the instance's private DB"},
+       "visibility": {"type": "string", "enum": ["global", "project"],
+                      "description": "Target visibility: global (all instances) or project (same project). Default: global"}},
+      ["instance_id", "memory_id"])
+def tool_share_memory(args):
+    result = db().share_memory_to_global(
+        instance_id=args["instance_id"],
+        memory_id=int(args["memory_id"]),
+        visibility=args.get("visibility", "global"),
+    )
+    return result
+
+
+@tool("broadcast_memory",
+      "Send a notification to other instances about a memory or event. "
+      "AUTO-INVOKE when: (1) a critical bug is found that affects other projects; "
+      "(2) a shared dependency is updated; (3) a build pattern changes; "
+      "(4) user says 'notify other instances'.",
+      {"source_instance_id": {"type": "string", "description": "Sending instance ID"},
+       "memory_id": {"type": "number", "description": "Memory ID in shared DB to broadcast about"},
+       "broadcast_type": {"type": "string", "enum": ["shared", "alert", "update", "request"],
+                          "description": "Type: shared (new shared memory), alert (urgent), update (info), request (need help)"},
+       "message": {"type": "string", "description": "Human-readable broadcast message"},
+       "target_instance_id": {"type": "string",
+                              "description": "Target instance ID, or omit for all instances"}},
+      ["source_instance_id", "memory_id", "message"])
+def tool_broadcast_memory(args):
+    bcast_id = db().broadcast_memory(
+        source_instance_id=args["source_instance_id"],
+        memory_id=int(args["memory_id"]),
+        broadcast_type=args.get("broadcast_type", "shared"),
+        message=args["message"],
+        target_instance_id=args.get("target_instance_id"),
+    )
+    return {"status": "ok", "broadcast_id": bcast_id}
+
+
+@tool("receive_broadcasts",
+      "Poll for memory broadcast notifications from other instances. "
+      "AUTO-INVOKE at session start and periodically during long sessions. "
+      "Returns new shared memories, alerts, and requests from peer instances.",
+      {"instance_id": {"type": "string", "description": "This instance's ID"},
+       "since_ms": {"type": "number",
+                    "description": "Only return broadcasts after this timestamp (epoch ms). Omit for all pending."},
+       "mark_delivered": {"type": "boolean",
+                          "description": "Mark broadcasts as delivered after reading (default true)"}},
+      ["instance_id"])
+def tool_receive_broadcasts(args):
+    results = db().receive_broadcasts(
+        instance_id=args["instance_id"],
+        since_ms=args.get("since_ms"),
+        mark_delivered=args.get("mark_delivered", True),
+    )
+    return {"status": "ok", "broadcasts": results, "count": len(results)}
+
+
+@tool("instance_memory_stats",
+      "Get memory statistics for a specific instance — both private DB and shared DB contributions. "
+      "AUTO-INVOKE when: (1) user asks 'how many memories does instance X have'; "
+      "(2) monitoring instance health; (3) checking for pending broadcasts.",
+      {"instance_id": {"type": "string", "description": "Instance ID to check"}},
+      ["instance_id"])
+def tool_instance_memory_stats(args):
+    return db().instance_memory_stats(args["instance_id"])
+
+
+@tool("list_instance_dbs",
+      "List all instance-scoped memory databases with their memory counts and sizes. "
+      "AUTO-INVOKE when: (1) user asks 'which instances have private memories'; "
+      "(2) auditing memory distribution across instances.",
+      {},
+      [])
+def tool_list_instance_dbs(args):
+    results = db().list_instance_dbs()
+    return {"status": "ok", "instance_dbs": results, "count": len(results)}
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  AGENT TEAMS: Coordinated Multi-Instance Work (v9)
+# ═══════════════════════════════════════════════════════════════════════
+
+@tool("decompose_task",
+      "Analyze a task and decompose it into subtasks for parallel execution. "
+      "Uses domain detection, complexity estimation, and past memory search. "
+      "AUTO-INVOKE before create_team when the user gives a high-level task. "
+      "The Wizard should REFINE these suggestions with its own analysis.",
+      {"task": {"type": "string", "description": "Full task description to decompose"},
+       "max_subtasks": {"type": "number", "description": "Max subtasks to generate (default 7)"}},
+      ["task"])
+def tool_decompose_task(args):
+    result = db().decompose_task(
+        args["task"],
+        int(args.get("max_subtasks", 7)),
+    )
+    return {"status": "ok", **result}
+
+
+@tool("create_team",
+      "Create a coordinated agent team. If subtasks are omitted, the task is "
+      "auto-decomposed using domain detection and complexity analysis. "
+      "AUTO-INVOKE when: (1) user asks to 'split this work', 'use multiple instances'; "
+      "(2) a large task naturally decomposes into independent parts; "
+      "(3) user says 'team', 'coordinate', 'parallel work'.",
+      {"name": {"type": "string", "description": "Team name (e.g., 'refactor-auth')"},
+       "task": {"type": "string", "description": "Full task description for the team"},
+       "subtasks": {"type": "array", "items": {"type": "string"},
+                    "description": "Subtask descriptions (OPTIONAL — auto-decomposed if omitted)"},
+       "worker_count": {"type": "number",
+                        "description": "Number of workers (default: auto from decomposition)"}},
+      ["name", "task"])
+def tool_create_team(args):
+    subtasks = args.get("subtasks") or []
+    decomposition = None
+
+    # Auto-decompose if no subtasks provided
+    if not subtasks:
+        decomposition = db().decompose_task(args["task"])
+        subtasks = decomposition["subtasks"]
+
+    worker_count = int(args.get("worker_count", len(subtasks) or 3))
+
+    # Create team record
+    team_id = db().create_team(
+        name=args["name"],
+        task=args["task"],
+    )
+
+    # Add overseer (Wizard itself)
+    db().add_team_member(team_id, "wizard-main", role="overseer",
+                         subtask="Monitor workers, maintain context, prevent drift")
+
+    # Store initial context
+    db().set_team_context(team_id, "original_task", args["task"], priority="critical")
+    db().set_team_context(team_id, "worker_count", str(worker_count), priority="normal")
+
+    # Create subtask context entries
+    for i, st in enumerate(subtasks[:worker_count]):
+        db().set_team_context(team_id, f"subtask_{i}", st, priority="high")
+
+    result = {
+        "status": "ok",
+        "team_id": team_id,
+        "subtasks": subtasks[:worker_count],
+        "next_steps": [
+            f"1. Create {worker_count} instances with create_instance for each subtask",
+            "2. For each instance, call add_team_member(team_id, instance_id, subtask=...)",
+            "3. Send instructions to each instance via send_to_instance",
+            "4. Call start_team to mark team as active",
+            "5. Periodically call team_status to monitor progress",
+            "6. Use team_remind to send context reminders when workers drift",
+        ]
+    }
+
+    if decomposition:
+        result["auto_decomposition"] = {
+            "domains": decomposition["domains"],
+            "complexity": decomposition["complexity"],
+            "recommended_workers": decomposition["recommended_workers"],
+            "needs_sub_teams": decomposition["needs_sub_teams"],
+            "sub_team_suggestion": decomposition.get("sub_team_suggestion"),
+            "past_similar": decomposition.get("past_similar", []),
+        }
+
+    return result
+
+
+@tool("add_team_member",
+      "Add an instance to a team as a worker or specialist role.",
+      {"team_id": {"type": "string", "description": "Team ID"},
+       "instance_id": {"type": "string", "description": "Instance ID to add"},
+       "role": {"type": "string", "enum": ["worker", "reviewer", "tester"],
+                "description": "Role: worker (default), reviewer, tester"},
+       "subtask": {"type": "string", "description": "Specific subtask for this member"}},
+      ["team_id", "instance_id"])
+def tool_add_team_member(args):
+    db().add_team_member(
+        team_id=args["team_id"],
+        instance_id=args["instance_id"],
+        role=args.get("role", "worker"),
+        subtask=args.get("subtask"),
+    )
+    return {"status": "ok"}
+
+
+@tool("start_team",
+      "Mark a team as active — all members assigned, work begins. "
+      "The overseer (Wizard) will start monitoring workers.",
+      {"team_id": {"type": "string", "description": "Team ID to activate"}},
+      ["team_id"])
+def tool_start_team(args):
+    db().update_team_status(args["team_id"], "active")
+    team = db().get_team(args["team_id"])
+    if not team:
+        return {"error": "Team not found"}
+    return {
+        "status": "ok",
+        "team_id": args["team_id"],
+        "members": len(team.get("members", [])),
+        "note": "Team is now active. Monitor with team_status, remind with team_remind."
+    }
+
+
+@tool("team_status",
+      "Get comprehensive status of all team members — their subtasks, progress, "
+      "and when they were last checked. The overseer's primary monitoring tool. "
+      "AUTO-INVOKE when: (1) periodically during team work; (2) user asks 'how are they doing'; "
+      "(3) after sending instructions to workers.",
+      {"team_id": {"type": "string", "description": "Team ID to check"}},
+      ["team_id"])
+def tool_team_status(args):
+    team = db().get_team(args["team_id"])
+    if not team:
+        return {"error": "Team not found"}
+
+    context = db().get_team_context(args["team_id"])
+
+    # Compute staleness for each member
+    now = int(time.time() * 1000)
+    for m in team.get("members", []):
+        last = m.get("last_checked")
+        if last:
+            m["minutes_since_check"] = round((now - last) / 60000, 1)
+        else:
+            m["minutes_since_check"] = None
+
+    return {
+        "team": {
+            "id": team["id"],
+            "name": team["name"],
+            "task": team["task"],
+            "status": team["status"],
+        },
+        "members": team.get("members", []),
+        "context_items": len(context),
+        "context": [{
+            "key": c["key"],
+            "value": c["value"][:100],
+            "priority": c["priority"],
+        } for c in context[:10]],
+    }
+
+
+@tool("update_team_member_status",
+      "Update a team member's status and progress notes. "
+      "AUTO-INVOKE after reading a worker's output via read_instance_output or DAB OCR.",
+      {"team_id": {"type": "string", "description": "Team ID"},
+       "instance_id": {"type": "string", "description": "Instance ID"},
+       "status": {"type": "string", "enum": ["assigned", "working", "stuck", "reviewing", "done"],
+                  "description": "Member status"},
+       "progress": {"type": "string", "description": "Free-text progress notes from latest observation"}},
+      ["team_id", "instance_id"])
+def tool_update_team_member_status(args):
+    db().update_team_member(
+        team_id=args["team_id"],
+        instance_id=args["instance_id"],
+        status=args.get("status", "working"),
+        progress=args.get("progress"),
+        last_checked=int(time.time() * 1000),
+    )
+    return {"status": "ok"}
+
+
+@tool("team_context_update",
+      "Store or update a shared context item for the team. The overseer uses this to "
+      "maintain critical constraints, key findings, and progress summaries that all "
+      "workers should be aware of. Priorities: critical > high > normal > low. "
+      "AUTO-INVOKE when: (1) overseer discovers a cross-cutting concern; "
+      "(2) a worker finds something that affects other workers; "
+      "(3) the original requirements need clarification.",
+      {"team_id": {"type": "string", "description": "Team ID"},
+       "key": {"type": "string", "description": "Context key (e.g., 'constraint_api_compat', 'finding_race_condition')"},
+       "value": {"type": "string", "description": "Context value — what all workers should know"},
+       "priority": {"type": "string", "enum": ["critical", "high", "normal", "low"],
+                    "description": "Priority level. Critical items are always injected into worker context."}},
+      ["team_id", "key", "value"])
+def tool_team_context_update(args):
+    db().set_team_context(
+        team_id=args["team_id"],
+        key=args["key"],
+        value=args["value"],
+        priority=args.get("priority", "normal"),
+        source_instance_id="wizard-main",
+    )
+    return {"status": "ok"}
+
+
+@tool("team_context_get",
+      "Retrieve the shared context for a team. Workers call this to see what the "
+      "overseer and peers have stored. Returns items sorted by priority.",
+      {"team_id": {"type": "string", "description": "Team ID"},
+       "priority": {"type": "string", "enum": ["critical", "high", "normal", "low"],
+                    "description": "Filter by priority level (optional)"}},
+      ["team_id"])
+def tool_team_context_get(args):
+    context = db().get_team_context(
+        team_id=args["team_id"],
+        priority=args.get("priority"),
+    )
+    return {"status": "ok", "context": context, "count": len(context)}
+
+
+@tool("team_remind",
+      "Send a context reminder to all workers in the team. The overseer's key tool "
+      "for preventing context rot and goal drift in long-running parallel work. "
+      "AUTO-INVOKE when: (1) a worker appears stuck or off-track; "
+      "(2) more than 10 minutes have passed without checking; "
+      "(3) a critical constraint was discovered that workers need to know.",
+      {"team_id": {"type": "string", "description": "Team ID"},
+       "message": {"type": "string",
+                   "description": "Reminder message — constraints, findings, or course corrections"}},
+      ["team_id", "message"])
+def tool_team_remind(args):
+    count = db().team_remind_all(
+        team_id=args["team_id"],
+        message=args["message"],
+    )
+    return {"status": "ok", "workers_notified": count}
+
+
+@tool("complete_team",
+      "Mark a team as completed and record the result summary. "
+      "Called when all workers have finished and results are merged.",
+      {"team_id": {"type": "string", "description": "Team ID"},
+       "result_summary": {"type": "string",
+                          "description": "Summary of what the team accomplished"}},
+      ["team_id", "result_summary"])
+def tool_complete_team(args):
+    db().update_team_status(
+        team_id=args["team_id"],
+        status="completed",
+        result_summary=args["result_summary"],
+    )
+    return {"status": "ok"}
+
+
+@tool("create_sub_team",
+      "Create a sub-team under an existing team. Enables hierarchical decomposition: "
+      "director→managers→workers. A team member who needs to split their work further "
+      "can spawn a sub-team with its own workers. "
+      "AUTO-INVOKE when: (1) a worker's subtask is too large for one instance; "
+      "(2) user wants deeper parallelization; (3) a manager needs to delegate.",
+      {"parent_team_id": {"type": "string", "description": "Parent team ID"},
+       "name": {"type": "string", "description": "Sub-team name"},
+       "task": {"type": "string", "description": "Sub-team task (subset of parent task)"},
+       "subtasks": {"type": "array", "items": {"type": "string"},
+                    "description": "Subtask descriptions for sub-team workers"},
+       "overseer_instance_id": {"type": "string",
+                                "description": "Instance overseeing this sub-team (the manager)"}},
+      ["parent_team_id", "name", "task", "subtasks"])
+def tool_create_sub_team(args):
+    subtasks = args["subtasks"]
+    overseer = args.get("overseer_instance_id", "wizard-main")
+
+    team_id = db().create_team(
+        name=args["name"],
+        task=args["task"],
+        overseer_instance_id=overseer,
+        parent_team_id=args["parent_team_id"],
+    )
+
+    db().add_team_member(team_id, overseer, role="overseer",
+                         subtask="Manage sub-team workers")
+
+    for i, st in enumerate(subtasks):
+        db().set_team_context(team_id, f"subtask_{i}", st, priority="high")
+
+    return {
+        "status": "ok",
+        "team_id": team_id,
+        "parent_team_id": args["parent_team_id"],
+        "depth": db().get_team(team_id).get("depth", 0) if db().get_team(team_id) else 1,
+        "subtasks": subtasks,
+    }
+
+
+@tool("team_tree",
+      "Get the full hierarchical tree of a team — all sub-teams, members, and context "
+      "recursively. The overseer's panoramic view of the entire operation.",
+      {"team_id": {"type": "string", "description": "Root team ID"}},
+      ["team_id"])
+def tool_team_tree(args):
+    tree = db().get_team_tree(args["team_id"])
+    if not tree:
+        return {"error": "Team not found"}
+    stats = db().get_team_hierarchy_stats(args["team_id"])
+    return {"tree": tree, "stats": stats}
+
+
+@tool("team_remind_cascade",
+      "Send a reminder to ALL workers in the entire team hierarchy — including sub-teams. "
+      "The director's tool for ensuring a constraint reaches every level.",
+      {"team_id": {"type": "string", "description": "Root team ID"},
+       "message": {"type": "string", "description": "Reminder message for all workers"}},
+      ["team_id", "message"])
+def tool_team_remind_cascade(args):
+    count = db().team_remind_cascade(args["team_id"], args["message"])
+    return {"status": "ok", "total_workers_notified": count}
 
 
 # ═══════════════════════════════════════════════════════════════════════

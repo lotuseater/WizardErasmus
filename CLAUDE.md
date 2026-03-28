@@ -134,6 +134,16 @@ this by being a single, always-called entry point.
 | Routine task (DAB, memory, git) | `metacognitive_route` → compiled procedure first |
 | Re-researching documented knowledge | `spaced_review` + `recall_procedure` first |
 | Long session (15+ exchanges) | `experience_replay` mid-session for consolidation |
+| "Share this with other instances" | `share_memory(instance_id, memory_id)` |
+| "Notify other instances" | `broadcast_memory(source_instance_id, memory_id, message)` |
+| "Check for updates from instances" | `receive_broadcasts(instance_id)` |
+| "How many memories does instance X have?" | `instance_memory_stats(instance_id)` |
+| "Which instances have private memories?" | `list_instance_dbs()` |
+| Saving private memory for this instance | `save_memory(visibility="private", instance_id=...)` |
+| Recalling with instance context | `recall_memories(instance_id=...)` — merges private + shared |
+| Session start (orchestrator) | `receive_broadcasts` to check for peer notifications |
+| After record_procedure (auto-hook) | Session tracker auto-broadcasts to peers |
+| After resolve_impasse (auto-hook) | Session tracker auto-broadcasts resolution |
 
 ### Coding Workflow Triggers → Tool Mapping
 

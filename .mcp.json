@@ -1,6 +1,9 @@
 {
   "serena": {
     "command": "serena",
-    "args": ["start-mcp-server"]
+    "args": ["start-mcp-server"],
+    "env": {
+      "PYTHONWARNINGS": "ignore::UserWarning"
+    }
   }
 }

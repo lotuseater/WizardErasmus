@@ -17,6 +17,46 @@ DEFAULT_DB_PATH = os.environ.get("WIZARD_DB", os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "..", "wizard_state.db"
 ))
 
+# ── Cross-instance memory: per-instance DB directory ──
+INSTANCE_DB_DIR = os.environ.get("WIZARD_INSTANCE_DB_DIR", os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..", "instance_dbs"
+))
+
+# Extension availability flags (set once at first connection)
+_sqlite_vec_available: Optional[bool] = None
+_fts5_available: Optional[bool] = None
+
+# ── Embedding import helper ──
+# embedding_utils.py lives alongside this file. Bare `from embedding_utils`
+# only works if src/mcp is on sys.path (set by MCP server main()). This
+# helper resolves relative to __file__ so imports work from any context.
+_embedding_mod = None
+_embedding_import_attempted = False
+
+def _get_embedding_mod():
+    """Return the embedding_utils module, or None if unavailable."""
+    global _embedding_mod, _embedding_import_attempted
+    if _embedding_import_attempted:
+        return _embedding_mod
+    _embedding_import_attempted = True
+    try:
+        import embedding_utils
+        _embedding_mod = embedding_utils
+    except ImportError:
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location(
+                "embedding_utils",
+                os.path.join(os.path.dirname(os.path.abspath(__file__)), "embedding_utils.py")
+            )
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                _embedding_mod = mod
+        except Exception:
+            pass
+    return _embedding_mod
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS structured_memory (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -232,6 +272,73 @@ CREATE TABLE IF NOT EXISTS instance_tasks (
     completed_at INTEGER,
     FOREIGN KEY (instance_id) REFERENCES instances(id)
 );
+
+-- ── Cross-instance memory broadcasts (pub/sub notifications) ────────
+CREATE TABLE IF NOT EXISTS memory_broadcasts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    memory_id INTEGER NOT NULL,
+    source_instance_id TEXT NOT NULL,
+    target_instance_id TEXT,
+    broadcast_type TEXT NOT NULL DEFAULT 'shared',
+    message TEXT,
+    status TEXT DEFAULT 'pending',
+    created_at INTEGER NOT NULL,
+    delivered_at INTEGER,
+    FOREIGN KEY (memory_id) REFERENCES structured_memory(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_broadcast_target ON memory_broadcasts(target_instance_id, status);
+CREATE INDEX IF NOT EXISTS idx_broadcast_source ON memory_broadcasts(source_instance_id);
+CREATE INDEX IF NOT EXISTS idx_broadcast_status ON memory_broadcasts(status);
+
+-- ── Agent Teams: coordinated multi-instance work ────────────────────
+CREATE TABLE IF NOT EXISTS agent_teams (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    task TEXT NOT NULL,
+    status TEXT DEFAULT 'forming',
+    overseer_instance_id TEXT,
+    parent_team_id TEXT,
+    depth INTEGER DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    started_at INTEGER,
+    completed_at INTEGER,
+    result_summary TEXT,
+    FOREIGN KEY (parent_team_id) REFERENCES agent_teams(id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_team_status ON agent_teams(status);
+
+CREATE TABLE IF NOT EXISTS team_members (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    team_id TEXT NOT NULL,
+    instance_id TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'worker',
+    subtask TEXT,
+    status TEXT DEFAULT 'assigned',
+    progress TEXT,
+    last_checked INTEGER,
+    FOREIGN KEY (team_id) REFERENCES agent_teams(id) ON DELETE CASCADE,
+    UNIQUE(team_id, instance_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_member_team ON team_members(team_id);
+CREATE INDEX IF NOT EXISTS idx_member_instance ON team_members(instance_id);
+
+CREATE TABLE IF NOT EXISTS team_context (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    team_id TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    priority TEXT DEFAULT 'normal',
+    source_instance_id TEXT,
+    updated_at INTEGER NOT NULL,
+    FOREIGN KEY (team_id) REFERENCES agent_teams(id) ON DELETE CASCADE,
+    UNIQUE(team_id, key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_context_team ON team_context(team_id);
+CREATE INDEX IF NOT EXISTS idx_context_priority ON team_context(priority);
 """
 
 
@@ -242,11 +349,33 @@ def _resolve_path(db_path: Optional[str]) -> str:
 
 @contextmanager
 def get_db(db_path: str = None):
-    """Context manager for database connections with WAL mode."""
+    """Context manager for database connections with WAL mode.
+    Loads sqlite-vec extension for native vector KNN search if available."""
+    global _sqlite_vec_available
     conn = sqlite3.connect(_resolve_path(db_path), timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=10000")
+
+    # Load sqlite-vec for native vector search (probe once, cache result)
+    if _sqlite_vec_available is None:
+        try:
+            import sqlite_vec
+            conn.enable_load_extension(True)
+            sqlite_vec.load(conn)
+            conn.enable_load_extension(False)
+            _sqlite_vec_available = True
+        except (ImportError, OSError, sqlite3.OperationalError):
+            _sqlite_vec_available = False
+    elif _sqlite_vec_available:
+        try:
+            import sqlite_vec
+            conn.enable_load_extension(True)
+            sqlite_vec.load(conn)
+            conn.enable_load_extension(False)
+        except Exception:
+            pass
+
     try:
         yield conn
         conn.commit()
@@ -267,6 +396,9 @@ def init_db(db_path: str = None):
             ("review_interval", "REAL", "1.0"),
             ("next_review", "INTEGER", "NULL"),
             ("embedding", "BLOB", "NULL"),
+            # v9: cross-instance memory sharing
+            ("instance_id", "TEXT", "NULL"),
+            ("visibility", "TEXT", "'global'"),
         ]:
             try:
                 conn.execute(
@@ -274,6 +406,38 @@ def init_db(db_path: str = None):
                 )
             except sqlite3.OperationalError:
                 pass  # Column already exists
+
+        # Index for cross-instance queries
+        try:
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memory_instance "
+                "ON structured_memory(instance_id)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memory_visibility "
+                "ON structured_memory(visibility)"
+            )
+        except sqlite3.OperationalError:
+            pass
+
+        # Migrations for agent_teams hierarchical support
+        for col, typ, default in [
+            ("parent_team_id", "TEXT", "NULL"),
+            ("depth", "INTEGER", "0"),
+        ]:
+            try:
+                conn.execute(
+                    f"ALTER TABLE agent_teams ADD COLUMN {col} {typ} DEFAULT {default}"
+                )
+            except sqlite3.OperationalError:
+                pass
+        try:
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_team_parent "
+                "ON agent_teams(parent_team_id)"
+            )
+        except sqlite3.OperationalError:
+            pass
 
         # Migrations for production_patterns table
         for col, typ, default in [
@@ -286,6 +450,46 @@ def init_db(db_path: str = None):
                 )
             except sqlite3.OperationalError:
                 pass
+
+        # ── sqlite-vec: native vector KNN search ──
+        # Creates vec0 virtual table for 384-dim cosine similarity search.
+        # Replaces Python-side brute-force cosine loop with C-native KNN.
+        global _sqlite_vec_available
+        if _sqlite_vec_available:
+            try:
+                conn.execute(
+                    "CREATE VIRTUAL TABLE IF NOT EXISTS vec_memory USING vec0("
+                    "  embedding float[384] distance_metric=cosine"
+                    ")"
+                )
+                # Backfill: insert any existing embeddings not yet in vec_memory
+                conn.execute(
+                    "INSERT OR IGNORE INTO vec_memory(rowid, embedding) "
+                    "SELECT id, embedding FROM structured_memory "
+                    "WHERE embedding IS NOT NULL"
+                )
+            except sqlite3.OperationalError:
+                pass  # Table may already exist or extension not loaded
+
+        # ── FTS5: full-text search replacing LIKE '%word%' patterns ──
+        # Ranked results with bm25() scoring, stemming, phrase matching.
+        global _fts5_available
+        if _fts5_available is None:
+            try:
+                conn.execute(
+                    "CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5("
+                    "  title, content, keywords, "
+                    "  content='structured_memory', content_rowid='id'"
+                    ")"
+                )
+                _fts5_available = True
+                # Backfill: rebuild from structured_memory
+                try:
+                    conn.execute("INSERT INTO memory_fts(memory_fts) VALUES('rebuild')")
+                except sqlite3.OperationalError:
+                    pass
+            except sqlite3.OperationalError:
+                _fts5_available = False
 
 
 # ── Instance operations ──────────────────────────────────────────────
@@ -456,141 +660,289 @@ def get_latest_snapshot(instance_id: str, db_path: str = None) -> Optional[dict]
 def save_memory(memory_type: str, title: str, content: str,
                 category: str = None, keywords: str = None,
                 confidence: float = 0.8, project_scope: str = None,
-                source: str = "auto", db_path: str = None) -> int:
-    """Save a structured memory. Returns memory ID."""
+                source: str = "auto", instance_id: str = None,
+                visibility: str = "global", db_path: str = None) -> int:
+    """Save a structured memory. Returns memory ID.
+
+    instance_id: which instance created this memory (provenance tracking).
+    visibility: 'global' (all instances), 'project' (same project), 'private' (owner only).
+    """
     now = int(time.time() * 1000)
+
+    # Compute embedding OUTSIDE the transaction to avoid holding the DB lock
+    # during model loading (which can take seconds on first call).
+    emb = None
+    mod = _get_embedding_mod()
+    if mod is not None:
+        try:
+            emb = mod.embed_text(f"{title}. {content}")
+        except Exception:
+            pass  # Graceful degradation if embeddings unavailable
+
     with get_db(db_path) as conn:
         cursor = conn.execute(
             "INSERT INTO structured_memory "
             "(memory_type, category, title, content, keywords, confidence, "
-            "created_at, last_accessed, project_scope, source) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "created_at, last_accessed, project_scope, source, embedding, "
+            "instance_id, visibility) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (memory_type, category, title, content, keywords, confidence,
-             now, now, project_scope, source)
+             now, now, project_scope, source, emb, instance_id, visibility)
         )
-        new_id = cursor.lastrowid
+        rowid = cursor.lastrowid
 
-        # Compute and store embedding for semantic search
-        try:
-            from embedding_utils import embed_text
-            emb = embed_text(f"{title}. {content}")
-            if emb is not None:
+        # Sync FTS5 index
+        if _fts5_available:
+            try:
                 conn.execute(
-                    "UPDATE structured_memory SET embedding = ? WHERE id = ?",
-                    (emb, new_id)
+                    "INSERT INTO memory_fts(rowid, title, content, keywords) "
+                    "VALUES (?, ?, ?, ?)",
+                    (rowid, title, content, keywords)
                 )
-        except Exception:
-            pass  # Graceful degradation if embeddings unavailable
+            except sqlite3.OperationalError:
+                pass
 
-        return new_id
+        # Sync vec_memory index
+        if _sqlite_vec_available and emb is not None:
+            try:
+                conn.execute(
+                    "INSERT INTO vec_memory(rowid, embedding) VALUES (?, ?)",
+                    (rowid, emb)
+                )
+            except sqlite3.OperationalError:
+                pass
+
+        return rowid
+
+
+def _freshness_score(m: dict, now: int, day_ms: int) -> float:
+    """Ebbinghaus retention: R = e^(-t/S). Shared by all search paths."""
+    import math
+    age_days = (now - (m.get("last_accessed") or m.get("created_at") or now)) / day_ms
+    strength = m.get("strength") or 1.0
+    return math.exp(-age_days / max(strength, 0.1)) if age_days > 0 else 1.0
+
+
+def _build_filter_clause(memory_type, category, project_scope):
+    """Build WHERE conditions for type/category/scope filtering."""
+    conditions = ["epistemic_status NOT IN ('disproven', 'superseded')"]
+    params = []
+    if memory_type:
+        conditions.append("memory_type = ?")
+        params.append(memory_type)
+    if category:
+        conditions.append("category = ?")
+        params.append(category)
+    if project_scope:
+        conditions.append("(project_scope = ? OR project_scope IS NULL)")
+        params.append(project_scope)
+    return conditions, params
 
 
 def recall_memories(query: str = None, memory_type: str = None,
                     category: str = None, project_scope: str = None,
                     max_results: int = 10, db_path: str = None) -> list[dict]:
-    """Recall memories with hybrid semantic + keyword search, type filter, and freshness decay.
-    Uses embedding cosine similarity when available, falls back to keyword LIKE matching."""
+    """Recall memories with hybrid search, type filter, and freshness decay.
+
+    Three-tier search strategy (best available wins):
+    1. sqlite-vec KNN + FTS5 bm25 + Reciprocal Rank Fusion (fastest, best quality)
+    2. Batch numpy cosine + FTS5 bm25 (fast, good quality)
+    3. Keyword LIKE fallback (always available)
+
+    All tiers apply Ebbinghaus freshness decay and confidence weighting."""
     import math
 
     # Try embedding search path first
     query_embedding = None
     if query:
-        try:
-            from embedding_utils import embed_text
-            query_embedding = embed_text(query)
-        except Exception:
-            pass
+        mod = _get_embedding_mod()
+        if mod is not None:
+            try:
+                query_embedding = mod.embed_text(query)
+            except Exception:
+                pass
 
     with get_db(db_path) as conn:
         now = int(time.time() * 1000)
         day_ms = 86400000
         query_words = [w.lower() for w in query.strip().split() if len(w) >= 2] if query else []
+        filter_conds, filter_params = _build_filter_clause(memory_type, category, project_scope)
 
+        # ── Tier 1: sqlite-vec KNN + FTS5 bm25 + RRF ──
+        if query_embedding is not None and _sqlite_vec_available:
+            # Vec KNN: single C-native query returns top candidates by cosine distance
+            vec_k = max(max_results * 5, 50)  # Over-fetch for RRF blending
+            try:
+                vec_rows = conn.execute(
+                    "SELECT v.rowid, v.distance, m.* FROM vec_memory v "
+                    "JOIN structured_memory m ON v.rowid = m.id "
+                    "WHERE v.embedding MATCH ? AND k = ?",
+                    (query_embedding, vec_k)
+                ).fetchall()
+            except sqlite3.OperationalError:
+                vec_rows = []
+
+            # Build vec rank: rowid -> rank position (1-based)
+            vec_rank = {}
+            for rank, row in enumerate(vec_rows, 1):
+                m = dict(row)
+                mid = m["id"]
+                # Filter by type/category/scope in Python (vec0 can't filter in SQL)
+                if memory_type and m.get("memory_type") != memory_type:
+                    continue
+                if category and m.get("category") != category:
+                    continue
+                if project_scope and m.get("project_scope") not in (project_scope, None):
+                    continue
+                if m.get("epistemic_status") in ("disproven", "superseded"):
+                    continue
+                vec_rank[mid] = rank
+
+            # FTS5 bm25: ranked full-text search
+            fts_rank = {}
+            if _fts5_available and query_words:
+                fts_query = " OR ".join(query_words)
+                try:
+                    fts_rows = conn.execute(
+                        "SELECT rowid, rank FROM memory_fts WHERE memory_fts MATCH ? "
+                        "ORDER BY rank LIMIT ?",
+                        (fts_query, vec_k)
+                    ).fetchall()
+                    for rank, row in enumerate(fts_rows, 1):
+                        fts_rank[row["rowid"]] = rank
+                except sqlite3.OperationalError:
+                    pass
+
+            # Reciprocal Rank Fusion: RRF(d) = sum(1 / (k + rank_i))
+            # k=60 is standard constant from Cormack et al. (2009)
+            RRF_K = 60
+            all_ids = set(vec_rank.keys()) | set(fts_rank.keys())
+            rrf_scores = {}
+            for mid in all_ids:
+                score = 0.0
+                if mid in vec_rank:
+                    score += 1.0 / (RRF_K + vec_rank[mid])
+                if mid in fts_rank:
+                    score += 1.0 / (RRF_K + fts_rank[mid])
+                rrf_scores[mid] = score
+
+            # Fetch full memory data for top candidates
+            top_ids = sorted(rrf_scores, key=rrf_scores.get, reverse=True)[:max_results * 3]
+            if not top_ids:
+                # Fall through to keyword fallback below
+                pass
+            else:
+                placeholders = ",".join("?" for _ in top_ids)
+                mem_rows = conn.execute(
+                    f"SELECT * FROM structured_memory WHERE id IN ({placeholders})",
+                    top_ids
+                ).fetchall()
+                mem_map = {}
+                for row in mem_rows:
+                    m = dict(row)
+                    m.pop("embedding", None)
+                    mem_map[m["id"]] = m
+
+                scored = []
+                for mid in top_ids:
+                    m = mem_map.get(mid)
+                    if not m:
+                        continue
+                    rrf = rrf_scores[mid]
+                    freshness = _freshness_score(m, now, day_ms)
+                    # Blend RRF with freshness and confidence
+                    score = (rrf * 0.7 + m.get("confidence", 0.5) * 0.01) * max(freshness, 0.05)
+                    if m.get("use_count", 0) > 5:
+                        score += 0.001
+                    m["_score"] = round(score, 6)
+                    m["_semantic_sim"] = round(1.0 - (vec_rows[vec_rank[mid] - 1]["distance"]
+                                                      if mid in vec_rank else 1.0), 3)
+                    scored.append(m)
+
+                scored.sort(key=lambda m: m["_score"], reverse=True)
+                results = scored[:max_results]
+                _update_access(conn, results, now)
+                return results
+
+        # ── Tier 2: Batch numpy cosine + FTS5 bm25 ──
         if query_embedding is not None:
-            # ── Semantic search path ──
-            # Fetch candidates with embeddings (filtered by type/category/scope)
-            conditions = ["embedding IS NOT NULL",
-                          "epistemic_status NOT IN ('disproven', 'superseded')"]
-            params = []
-            if memory_type:
-                conditions.append("memory_type = ?")
-                params.append(memory_type)
-            if category:
-                conditions.append("category = ?")
-                params.append(category)
-            if project_scope:
-                conditions.append("(project_scope = ? OR project_scope IS NULL)")
-                params.append(project_scope)
+            mod = _get_embedding_mod()
 
-            where = " AND ".join(conditions)
+            # Vector candidates: fetch embeddings and compute batch cosine
+            vec_conds = ["embedding IS NOT NULL"] + filter_conds
+            vec_where = " AND ".join(vec_conds)
             rows = conn.execute(
-                f"SELECT * FROM structured_memory WHERE {where}",
-                params
+                f"SELECT * FROM structured_memory WHERE {vec_where} "
+                f"ORDER BY last_accessed DESC LIMIT 500",
+                filter_params
             ).fetchall()
 
-            # Also fetch keyword-matched rows WITHOUT embeddings (fallback for un-embedded)
-            kw_conditions = ["embedding IS NULL",
-                             "epistemic_status NOT IN ('disproven', 'superseded')"]
-            kw_params = []
-            if memory_type:
-                kw_conditions.append("memory_type = ?")
-                kw_params.append(memory_type)
-            if category:
-                kw_conditions.append("category = ?")
-                kw_params.append(category)
-            if project_scope:
-                kw_conditions.append("(project_scope = ? OR project_scope IS NULL)")
-                kw_params.append(project_scope)
+            mem_dicts = []
+            emb_bytes_list = []
+            for row in rows:
+                m = dict(row)
+                emb_bytes = m.pop("embedding", None)
+                if emb_bytes:
+                    emb_bytes_list.append(emb_bytes)
+                    mem_dicts.append(m)
+
+            # Batch cosine: single BLAS matmul
+            if emb_bytes_list and mod:
+                sims = mod.batch_cosine_similarity(query_embedding, emb_bytes_list)
+                for m, sim in zip(mem_dicts, sims):
+                    m["_semantic_sim"] = float(sim)
+
+            # FTS5 candidates (if available)
+            fts_ids = set()
+            if _fts5_available and query_words:
+                fts_query = " OR ".join(query_words)
+                try:
+                    fts_rows = conn.execute(
+                        "SELECT rowid FROM memory_fts WHERE memory_fts MATCH ? LIMIT ?",
+                        (fts_query, max_results * 5)
+                    ).fetchall()
+                    fts_ids = {r["rowid"] for r in fts_rows}
+                except sqlite3.OperationalError:
+                    pass
+
+            # Also fetch keyword-matched un-embedded memories
+            kw_conds = ["embedding IS NULL"] + filter_conds
             if query_words:
                 word_conds = []
+                kw_params = list(filter_params)
                 for word in query_words:
                     pattern = f"%{word}%"
                     word_conds.append(
                         "(LOWER(title) LIKE ? OR LOWER(content) LIKE ? OR LOWER(keywords) LIKE ?)")
                     kw_params.extend([pattern, pattern, pattern])
-                kw_conditions.append("(" + " OR ".join(word_conds) + ")")
-
-            kw_where = " AND ".join(kw_conditions)
+                kw_conds.append("(" + " OR ".join(word_conds) + ")")
+            else:
+                kw_params = list(filter_params)
+            kw_where = " AND ".join(kw_conds)
             kw_rows = conn.execute(
                 f"SELECT * FROM structured_memory WHERE {kw_where} LIMIT ?",
                 kw_params + [max_results * 3]
             ).fetchall()
 
-            from embedding_utils import cosine_similarity
-
             scored = []
-            for row in rows:
-                m = dict(row)
-                emb_bytes = m.pop("embedding", None)
-                if emb_bytes:
-                    semantic_sim = cosine_similarity(query_embedding, emb_bytes)
-                else:
-                    semantic_sim = 0.0
-
-                # Keyword score for blending
+            for m in mem_dicts:
+                semantic_sim = m.pop("_semantic_sim", 0.0)
                 keyword_score = 0.0
                 if query_words:
                     searchable = f"{m.get('title', '')} {m.get('content', '')} {m.get('keywords', '')}".lower()
                     matches = sum(1 for w in query_words if w in searchable)
-                    keyword_score = matches / len(query_words) if query_words else 0
-
-                # Hybrid: 70% semantic + 30% keyword
-                relevance = semantic_sim * 0.7 + keyword_score * 0.3
-
-                # Freshness (Ebbinghaus)
-                age_days = (now - (m.get("last_accessed") or m.get("created_at") or now)) / day_ms
-                strength = m.get("strength") or 1.0
-                freshness = math.exp(-age_days / max(strength, 0.1)) if age_days > 0 else 1.0
-
+                    keyword_score = matches / len(query_words)
+                # Boost if also found by FTS5
+                fts_boost = 0.1 if m["id"] in fts_ids else 0.0
+                relevance = semantic_sim * 0.7 + keyword_score * 0.3 + fts_boost
+                freshness = _freshness_score(m, now, day_ms)
                 score = (relevance * 0.8 + m.get("confidence", 0.5) * 0.2) * max(freshness, 0.05)
                 if m.get("use_count", 0) > 5:
                     score += 0.05
-
                 m["_score"] = round(score, 3)
                 m["_semantic_sim"] = round(semantic_sim, 3)
                 scored.append(m)
 
-            # Add keyword-only fallback rows (un-embedded memories)
             for row in kw_rows:
                 m = dict(row)
                 m.pop("embedding", None)
@@ -598,94 +950,106 @@ def recall_memories(query: str = None, memory_type: str = None,
                 if query_words:
                     searchable = f"{m.get('title', '')} {m.get('content', '')} {m.get('keywords', '')}".lower()
                     matches = sum(1 for w in query_words if w in searchable)
-                    keyword_score = matches / len(query_words) if query_words else 0
-
-                age_days = (now - (m.get("last_accessed") or m.get("created_at") or now)) / day_ms
-                strength = m.get("strength") or 1.0
-                freshness = math.exp(-age_days / max(strength, 0.1)) if age_days > 0 else 1.0
-
-                score = (keyword_score * 0.8 + m.get("confidence", 0.5) * 0.2) * max(freshness, 0.05)
+                    keyword_score = matches / len(query_words)
+                fts_boost = 0.1 if m["id"] in fts_ids else 0.0
+                freshness = _freshness_score(m, now, day_ms)
+                score = ((keyword_score + fts_boost) * 0.8 + m.get("confidence", 0.5) * 0.2) * max(freshness, 0.05)
                 if m.get("use_count", 0) > 5:
                     score += 0.05
-
                 m["_score"] = round(score, 3)
                 m["_semantic_sim"] = 0.0
                 scored.append(m)
 
         else:
-            # ── Keyword-only fallback (original path) ──
-            conditions = []
-            params = []
+            # ── Tier 3: Keyword-only fallback ──
+            # Use FTS5 if available, otherwise fall back to LIKE patterns
+            scored = []
+            if _fts5_available and query_words:
+                fts_query = " OR ".join(query_words)
+                try:
+                    fts_rows = conn.execute(
+                        "SELECT rowid, rank FROM memory_fts WHERE memory_fts MATCH ? "
+                        "ORDER BY rank LIMIT ?",
+                        (fts_query, max_results * 5)
+                    ).fetchall()
+                    fts_ids = [r["rowid"] for r in fts_rows]
+                    if fts_ids:
+                        placeholders = ",".join("?" for _ in fts_ids)
+                        filt = " AND ".join(filter_conds) if filter_conds else "1=1"
+                        mem_rows = conn.execute(
+                            f"SELECT * FROM structured_memory "
+                            f"WHERE id IN ({placeholders}) AND {filt}",
+                            fts_ids + filter_params
+                        ).fetchall()
+                        # bm25 rank is negative (lower = better), convert to score
+                        rank_map = {r["rowid"]: -r["rank"] for r in fts_rows}
+                        for row in mem_rows:
+                            m = dict(row)
+                            m.pop("embedding", None)
+                            bm25 = rank_map.get(m["id"], 0.0)
+                            freshness = _freshness_score(m, now, day_ms)
+                            score = (bm25 * 0.5 + m.get("confidence", 0.5) * 0.2) * max(freshness, 0.05)
+                            if m.get("use_count", 0) > 5:
+                                score += 0.1
+                            m["_score"] = round(score, 3)
+                            scored.append(m)
+                except sqlite3.OperationalError:
+                    pass  # Fall through to LIKE
 
-            if memory_type:
-                conditions.append("memory_type = ?")
-                params.append(memory_type)
-            if category:
-                conditions.append("category = ?")
-                params.append(category)
-            if project_scope:
-                conditions.append("(project_scope = ? OR project_scope IS NULL)")
-                params.append(project_scope)
-            if query_words:
-                word_conditions = []
-                for word in query_words:
-                    pattern = f"%{word}%"
-                    word_conditions.append(
-                        "(LOWER(title) LIKE ? OR LOWER(content) LIKE ? OR LOWER(keywords) LIKE ?)")
-                    params.extend([pattern, pattern, pattern])
-                if word_conditions:
+            if not scored:
+                # LIKE fallback (always works, no extensions needed)
+                conditions = list(filter_conds)
+                params = list(filter_params)
+                if query_words:
+                    word_conditions = []
+                    for word in query_words:
+                        pattern = f"%{word}%"
+                        word_conditions.append(
+                            "(LOWER(title) LIKE ? OR LOWER(content) LIKE ? OR LOWER(keywords) LIKE ?)")
+                        params.extend([pattern, pattern, pattern])
                     conditions.append("(" + " OR ".join(word_conditions) + ")")
 
-            where = " AND ".join(conditions) if conditions else "1=1"
-            fetch_limit = max_results * 3
-            rows = conn.execute(
-                f"SELECT * FROM structured_memory WHERE {where} "
-                f"ORDER BY last_accessed DESC, confidence DESC "
-                f"LIMIT ?",
-                params + [fetch_limit]
-            ).fetchall()
-
-            scored = []
-            for row in rows:
-                m = dict(row)
-                m.pop("embedding", None)
-                score = m.get("confidence", 0.5)
-
-                if query_words:
-                    searchable = f"{m.get('title', '')} {m.get('content', '')} {m.get('keywords', '')}".lower()
-                    matches = sum(1 for w in query_words if w in searchable)
-                    relevance = matches / len(query_words) if query_words else 0
-                    score += relevance * 0.5
-
-                age_days = (now - (m.get("last_accessed") or m.get("created_at") or now)) / day_ms
-                strength = m.get("strength") or 1.0
-                freshness = math.exp(-age_days / max(strength, 0.1)) if age_days > 0 else 1.0
-                score *= max(freshness, 0.05)
-
-                if m.get("use_count", 0) > 5:
-                    score += 0.1
-
-                m["_score"] = round(score, 3)
-                scored.append(m)
+                where = " AND ".join(conditions) if conditions else "1=1"
+                rows = conn.execute(
+                    f"SELECT * FROM structured_memory WHERE {where} "
+                    f"ORDER BY last_accessed DESC, confidence DESC LIMIT ?",
+                    params + [max_results * 3]
+                ).fetchall()
+                for row in rows:
+                    m = dict(row)
+                    m.pop("embedding", None)
+                    score = m.get("confidence", 0.5)
+                    if query_words:
+                        searchable = f"{m.get('title', '')} {m.get('content', '')} {m.get('keywords', '')}".lower()
+                        matches = sum(1 for w in query_words if w in searchable)
+                        score += (matches / len(query_words)) * 0.5
+                    freshness = _freshness_score(m, now, day_ms)
+                    score *= max(freshness, 0.05)
+                    if m.get("use_count", 0) > 5:
+                        score += 0.1
+                    m["_score"] = round(score, 3)
+                    scored.append(m)
 
         # Sort by computed score descending, take top N
         scored.sort(key=lambda m: m["_score"], reverse=True)
         results = scored[:max_results]
-
-        # Update access time, use_count, and SM-2 strength for returned memories
-        ids = [m["id"] for m in results]
-        if ids:
-            placeholders = ",".join("?" for _ in ids)
-            conn.execute(
-                f"UPDATE structured_memory SET last_accessed = ?, use_count = use_count + 1, "
-                f"strength = MIN(strength * (1.0 + 0.1 * COALESCE(ease_factor, 2.5)), 365.0), "
-                f"review_interval = COALESCE(review_interval, 1.0) * COALESCE(ease_factor, 2.5), "
-                f"next_review = ? + CAST(COALESCE(review_interval, 1.0) * COALESCE(ease_factor, 2.5) * 86400000 AS INTEGER) "
-                f"WHERE id IN ({placeholders})",
-                [now, now] + ids
-            )
-
+        _update_access(conn, results, now)
         return results
+
+
+def _update_access(conn, results: list[dict], now: int):
+    """Update access time, use_count, and SM-2 strength for returned memories."""
+    ids = [m["id"] for m in results]
+    if ids:
+        placeholders = ",".join("?" for _ in ids)
+        conn.execute(
+            f"UPDATE structured_memory SET last_accessed = ?, use_count = use_count + 1, "
+            f"strength = MIN(strength * (1.0 + 0.1 * COALESCE(ease_factor, 2.5)), 365.0), "
+            f"review_interval = COALESCE(review_interval, 1.0) * COALESCE(ease_factor, 2.5), "
+            f"next_review = ? + CAST(COALESCE(review_interval, 1.0) * COALESCE(ease_factor, 2.5) * 86400000 AS INTEGER) "
+            f"WHERE id IN ({placeholders})",
+            [now, now] + ids
+        )
 
 
 def validate_memory(memory_id: int, db_path: str = None):
@@ -825,35 +1189,41 @@ def find_duplicate_memory(title: str, content: str, memory_type: str = None,
 
 
 def decay_memories(max_age_days: int = 180, min_confidence: float = 0.1,
-                   db_path: str = None) -> int:
+                   decay_rate: float = None, db_path: str = None) -> int:
     """Apply Ebbinghaus-style decay to memory confidence.
     Uses strength-based exponential decay: R = e^(-t/S).
-    Returns number of memories decayed."""
+    Returns number of memories decayed.
+
+    Optimized: computes decay in Python but batches all UPDATEs via executemany
+    (1 round-trip instead of N individual UPDATEs)."""
     import math
     now = int(time.time() * 1000)
     day_ms = 86400000
     with get_db(db_path) as conn:
         # Get memories that haven't been accessed recently
-        stale_threshold = now - 7 * day_ms  # Check anything older than 7 days
+        stale_threshold = now - 7 * day_ms
         rows = conn.execute(
             "SELECT id, confidence, strength, last_accessed, created_at "
             "FROM structured_memory WHERE last_accessed < ? AND confidence > ?",
             (stale_threshold, min_confidence)
         ).fetchall()
 
-        decayed = 0
+        # Compute all new confidence values in Python (EXP not native in SQLite)
+        updates = []
         for row in rows:
             age_days = (now - (row["last_accessed"] or row["created_at"] or now)) / day_ms
             strength = row["strength"] or 1.0
-            # Ebbinghaus: R = e^(-t/S)
             retention = math.exp(-age_days / max(strength, 0.1))
             new_conf = max(min_confidence, row["confidence"] * retention)
             if new_conf < row["confidence"]:
-                conn.execute(
-                    "UPDATE structured_memory SET confidence = ? WHERE id = ?",
-                    (round(new_conf, 4), row["id"])
-                )
-                decayed += 1
+                updates.append((round(new_conf, 4), row["id"]))
+
+        # Batch UPDATE — single executemany instead of N individual UPDATEs
+        if updates:
+            conn.executemany(
+                "UPDATE structured_memory SET confidence = ? WHERE id = ?",
+                updates
+            )
 
         # Delete very old memories below minimum confidence
         expiry = now - max_age_days * day_ms
@@ -861,12 +1231,14 @@ def decay_memories(max_age_days: int = 180, min_confidence: float = 0.1,
             "DELETE FROM structured_memory WHERE last_accessed < ? AND confidence <= ?",
             (expiry, min_confidence)
         )
-        return decayed
+        return len(updates)
 
 
 def cross_project_search(query: str, max_results: int = 10,
+                         instance_id: str = None,
                          db_path: str = None) -> list[dict]:
-    """Search memories across ALL projects with case-insensitive matching and relevance scoring."""
+    """Search memories across ALL projects with case-insensitive matching and relevance scoring.
+    Respects visibility: private memories only visible to owning instance."""
     with get_db(db_path) as conn:
         words = [w.lower() for w in query.strip().split() if len(w) >= 2]
         if not words:
@@ -879,7 +1251,12 @@ def cross_project_search(query: str, max_results: int = 10,
             conditions.append(
                 "(LOWER(title) LIKE ? OR LOWER(content) LIKE ? OR LOWER(keywords) LIKE ?)")
             params.extend([pattern, pattern, pattern])
-        where = " OR ".join(conditions)
+        keyword_clause = " OR ".join(conditions)
+
+        # Visibility filter: skip private memories from other instances
+        vis_clause = _visibility_filter(instance_id)
+        where = f"({keyword_clause}) AND {vis_clause}"
+
         rows = conn.execute(
             f"SELECT * FROM structured_memory WHERE {where} "
             f"ORDER BY confidence DESC, last_accessed DESC "
@@ -890,6 +1267,7 @@ def cross_project_search(query: str, max_results: int = 10,
         results = []
         for row in rows:
             m = dict(row)
+            m.pop("embedding", None)
             searchable = f"{m.get('title', '')} {m.get('content', '')} {m.get('keywords', '')}".lower()
             m["_score"] = sum(1 for w in words if w in searchable) / len(words)
             results.append(m)
@@ -960,42 +1338,60 @@ def spreading_activation(start_ids: list[int], initial_activation: float = 1.0,
     """Spreading activation through the memory graph.
     Like neural priming: activating memory A spreads energy to connected memories,
     which then spread weaker energy to their neighbors, and so on.
-    Returns memories sorted by activation strength."""
+    Returns memories sorted by activation strength.
+
+    Optimized: prefetches adjacency list in 1 query (not N+1), uses deque for O(1) popleft."""
+    from collections import deque, defaultdict
+
+    if not start_ids:
+        return []
+
     activations = {}  # memory_id -> activation level
-    to_process = []
+    to_process = deque()
 
     # Seed initial nodes
     for mid in start_ids:
         activations[mid] = initial_activation
         to_process.append((mid, initial_activation))
 
-    # Spread activation (BFS with decay)
-    visited_edges = set()
-    while to_process and len(activations) < max_nodes:
-        current_id, current_activation = to_process.pop(0)
-        if current_activation < min_activation:
-            continue
-        neighbors = get_neighbors(current_id, db_path=db_path)
-        for n in neighbors:
-            target = n["target_id"] if n["direction"] == "outgoing" else n["source_id"]
-            edge_key = (current_id, target)
-            if edge_key in visited_edges:
-                continue
-            visited_edges.add(edge_key)
-            # Activation spreads with decay * edge weight
-            spread = current_activation * decay_factor * n.get("weight", 1.0)
-            if spread < min_activation:
-                continue
-            if target in activations:
-                activations[target] = max(activations[target], spread)  # Max, not sum
-            else:
-                activations[target] = spread
-                to_process.append((target, spread))
-
-    # Fetch full memory data for activated nodes
-    if not activations:
-        return []
     with get_db(db_path) as conn:
+        # Prefetch ALL edges into in-memory adjacency list (1 query, not N)
+        # We fetch edges where either endpoint is in our start set, plus 1-hop neighbors.
+        # For max_nodes=20 this is at most a few hundred edges — trivial for SQLite.
+        all_edges = conn.execute(
+            "SELECT source_id, target_id, weight FROM memory_edges "
+            "WHERE weight >= ?",
+            (min_activation,)
+        ).fetchall()
+
+        adj = defaultdict(list)  # node -> [(neighbor, weight), ...]
+        for e in all_edges:
+            adj[e["source_id"]].append((e["target_id"], e["weight"] or 1.0))
+            adj[e["target_id"]].append((e["source_id"], e["weight"] or 1.0))
+
+        # Spread activation (BFS with decay) — pure in-memory, zero DB queries
+        visited_edges = set()
+        while to_process and len(activations) < max_nodes:
+            current_id, current_activation = to_process.popleft()  # O(1) vs list.pop(0) O(n)
+            if current_activation < min_activation:
+                continue
+            for target, weight in adj.get(current_id, []):
+                edge_key = (current_id, target)
+                if edge_key in visited_edges:
+                    continue
+                visited_edges.add(edge_key)
+                spread = current_activation * decay_factor * weight
+                if spread < min_activation:
+                    continue
+                if target in activations:
+                    activations[target] = max(activations[target], spread)
+                else:
+                    activations[target] = spread
+                    to_process.append((target, spread))
+
+        # Fetch full memory data for activated nodes (1 query)
+        if not activations:
+            return []
         placeholders = ",".join("?" for _ in activations)
         rows = conn.execute(
             f"SELECT * FROM structured_memory WHERE id IN ({placeholders})",
@@ -1004,6 +1400,7 @@ def spreading_activation(start_ids: list[int], initial_activation: float = 1.0,
         results = []
         for row in rows:
             m = dict(row)
+            m.pop("embedding", None)
             m["_activation"] = round(activations[m["id"]], 4)
             results.append(m)
         results.sort(key=lambda m: m["_activation"], reverse=True)
@@ -1016,52 +1413,37 @@ def hebbian_strengthen(memory_ids: list[int], session_id: str = None,
     'Neurons that fire together wire together.'
     When multiple memories are recalled in the same context, strengthen their connections.
 
-    Uses a single DB connection for all operations to avoid nested connection
-    lock conflicts (SQLite only allows one writer at a time)."""
+    Optimized: batch upsert via INSERT ... ON CONFLICT instead of O(n^2) individual queries.
+    Uses UNIQUE(source_id, target_id, relationship) constraint on memory_edges."""
     if len(memory_ids) < 2:
         return 0
     now = int(time.time() * 1000)
-    strengthened = 0
+
+    # Build all pairs (bidirectional)
+    pairs = []
+    for i in range(len(memory_ids)):
+        for j in range(i + 1, len(memory_ids)):
+            id1, id2 = memory_ids[i], memory_ids[j]
+            if id1 != id2:
+                pairs.append((id1, id2))
+                pairs.append((id2, id1))
+
+    if not pairs:
+        return 0
+
     with get_db(db_path) as conn:
-        for i in range(len(memory_ids)):
-            for j in range(i + 1, len(memory_ids)):
-                id1, id2 = memory_ids[i], memory_ids[j]
-                if id1 == id2:
-                    continue
-                # Try to update existing edge
-                result = conn.execute(
-                    "UPDATE memory_edges SET weight = MIN(weight + ?, 5.0), "
-                    "co_activation_count = co_activation_count + 1, last_activated = ? "
-                    "WHERE (source_id = ? AND target_id = ?) OR (source_id = ? AND target_id = ?)",
-                    (strengthen_amount, now, id1, id2, id2, id1)
-                )
-                if result.rowcount > 0:
-                    strengthened += result.rowcount
-                else:
-                    # Create new edges inline (avoid nested get_db connection)
-                    try:
-                        conn.execute(
-                            "INSERT INTO memory_edges "
-                            "(source_id, target_id, relationship, weight, created_at, last_activated) "
-                            "VALUES (?, ?, 'co_activated', ?, ?, ?)",
-                            (id1, id2, strengthen_amount, now, now)
-                        )
-                        conn.execute(
-                            "INSERT INTO memory_edges "
-                            "(source_id, target_id, relationship, weight, created_at, last_activated) "
-                            "VALUES (?, ?, 'co_activated', ?, ?, ?)",
-                            (id2, id1, strengthen_amount, now, now)
-                        )
-                        strengthened += 2
-                    except sqlite3.IntegrityError:
-                        # Edge already exists (race condition), just update
-                        conn.execute(
-                            "UPDATE memory_edges SET weight = MAX(weight, ?), last_activated = ? "
-                            "WHERE source_id = ? AND target_id = ?",
-                            (strengthen_amount, now, id1, id2)
-                        )
-                        strengthened += 1
-    return strengthened
+        # Single executemany with ON CONFLICT — 1 round-trip instead of O(n^2)
+        conn.executemany(
+            "INSERT INTO memory_edges "
+            "(source_id, target_id, relationship, weight, created_at, last_activated, co_activation_count) "
+            "VALUES (?, ?, 'co_activated', ?, ?, ?, 1) "
+            "ON CONFLICT(source_id, target_id, relationship) DO UPDATE SET "
+            "weight = MIN(weight + ?, 5.0), "
+            "co_activation_count = co_activation_count + 1, "
+            "last_activated = ?",
+            [(s, t, strengthen_amount, now, now, strengthen_amount, now) for s, t in pairs]
+        )
+    return len(pairs)
 
 
 def memory_centrality(top_n: int = 10, db_path: str = None) -> list[dict]:
@@ -1667,11 +2049,13 @@ def find_similar_impasse(goal: str, db_path: str = None) -> list[dict]:
     """Find past impasses similar to current goal (for learning from past resolutions).
     Uses embedding similarity when available, falls back to keyword matching."""
     # Try embedding search
-    try:
-        from embedding_utils import embed_text, cosine_similarity
-        goal_emb = embed_text(goal)
-    except Exception:
-        goal_emb = None
+    mod = _get_embedding_mod()
+    goal_emb = None
+    if mod is not None:
+        try:
+            goal_emb = mod.embed_text(goal)
+        except Exception:
+            pass
 
     words = [w.lower() for w in goal.strip().split() if len(w) >= 3]
 
@@ -1684,20 +2068,32 @@ def find_similar_impasse(goal: str, db_path: str = None) -> list[dict]:
         if not rows:
             return []
 
+        # Batch-embed all row texts once instead of per-row (avoids N model calls)
         scored = []
+        if goal_emb is not None and mod is not None:
+            texts = []
+            for row in rows:
+                m = dict(row)
+                texts.append(f"{m.get('original_goal', '')} {m.get('stuck_description', '')}")
+            try:
+                model = mod.get_model()
+                if model is not None:
+                    import numpy as np
+                    vecs = model.encode(texts, normalize_embeddings=True)
+                    goal_vec = np.frombuffer(goal_emb, dtype=np.float32)
+                    sims = vecs @ goal_vec
+                    for i, row in enumerate(rows):
+                        m = dict(row)
+                        m["_score"] = float(sims[i])
+                        scored.append(m)
+                    scored.sort(key=lambda m: m["_score"], reverse=True)
+                    return scored[:5]
+            except Exception:
+                pass  # Fall through to keyword matching
+
         for row in rows:
             m = dict(row)
             text = f"{m.get('original_goal', '')} {m.get('stuck_description', '')}"
-
-            if goal_emb is not None:
-                try:
-                    row_emb = embed_text(text)
-                    if row_emb:
-                        m["_score"] = cosine_similarity(goal_emb, row_emb)
-                        scored.append(m)
-                        continue
-                except Exception:
-                    pass
 
             # Keyword fallback
             if words:
@@ -1801,32 +2197,60 @@ def find_contradicting_memories(content: str, keywords: str = None,
 
     # Try embedding-based candidate retrieval
     content_emb = None
-    try:
-        from embedding_utils import embed_text, cosine_similarity
-        content_emb = embed_text(content)
-    except Exception:
-        pass
+    mod = _get_embedding_mod()
+    if mod is not None:
+        try:
+            content_emb = mod.embed_text(content)
+        except Exception:
+            pass
 
     with get_db(db_path) as conn:
         if content_emb is not None:
-            # Semantic: fetch all non-disproven memories with embeddings
-            rows = conn.execute(
-                "SELECT * FROM structured_memory "
-                "WHERE embedding IS NOT NULL AND epistemic_status != 'disproven' "
-            ).fetchall()
-
-            # Score by cosine similarity, keep top candidates
             candidates = []
-            for row in rows:
-                m = dict(row)
-                emb = m.pop("embedding", None)
-                if emb:
-                    sim = cosine_similarity(content_emb, emb)
-                    if sim > 0.3:  # Only consider reasonably similar memories
-                        m["_semantic_sim"] = sim
-                        candidates.append(m)
-            candidates.sort(key=lambda m: m["_semantic_sim"], reverse=True)
-            candidates = candidates[:20]
+
+            # Tier 1: sqlite-vec KNN (single C-native query)
+            if _sqlite_vec_available:
+                try:
+                    vec_rows = conn.execute(
+                        "SELECT v.rowid, v.distance, m.* FROM vec_memory v "
+                        "JOIN structured_memory m ON v.rowid = m.id "
+                        "WHERE v.embedding MATCH ? AND k = 50",
+                        (content_emb,)
+                    ).fetchall()
+                    for row in vec_rows:
+                        m = dict(row)
+                        m.pop("embedding", None)
+                        sim = 1.0 - m.pop("distance", 1.0)
+                        if sim > 0.3 and m.get("epistemic_status") != "disproven":
+                            m["_semantic_sim"] = round(sim, 4)
+                            candidates.append(m)
+                    candidates = candidates[:20]
+                except sqlite3.OperationalError:
+                    candidates = []  # Fall through to batch cosine
+
+            # Tier 2: Batch numpy cosine
+            if not candidates:
+                rows = conn.execute(
+                    "SELECT * FROM structured_memory "
+                    "WHERE embedding IS NOT NULL AND epistemic_status != 'disproven' "
+                    "ORDER BY last_accessed DESC LIMIT 500"
+                ).fetchall()
+                mem_dicts = []
+                emb_bytes_list = []
+                for row in rows:
+                    m = dict(row)
+                    emb = m.pop("embedding", None)
+                    if emb:
+                        mem_dicts.append(m)
+                        emb_bytes_list.append(emb)
+                if emb_bytes_list:
+                    sims = mod.batch_cosine_similarity(content_emb, emb_bytes_list)
+                    for m, sim in zip(mem_dicts, sims):
+                        if sim > 0.3:
+                            m["_semantic_sim"] = float(sim)
+                            candidates.append(m)
+                    candidates.sort(key=lambda m: m["_semantic_sim"], reverse=True)
+                candidates = candidates[:20]
         else:
             # Keyword fallback
             conditions = []
@@ -1872,12 +2296,13 @@ def find_contradicting_memories(content: str, keywords: str = None,
 def embed_all_memories(batch_size: int = 50, db_path: str = None) -> dict:
     """Backfill embeddings for all memories that don't have one yet.
     Run once after installing sentence-transformers to enable semantic search."""
-    try:
-        from embedding_utils import embed_text, embedding_available
-        if not embedding_available():
-            return {"error": "sentence-transformers not installed. Run: pip install sentence-transformers numpy"}
-    except ImportError:
+    if batch_size is None or batch_size < 1:
+        batch_size = 50
+    mod = _get_embedding_mod()
+    if mod is None:
         return {"error": "embedding_utils module not found"}
+    if not mod.embedding_available():
+        return {"error": "sentence-transformers not installed. Run: pip install sentence-transformers numpy"}
 
     with get_db(db_path) as conn:
         rows = conn.execute(
@@ -1894,12 +2319,22 @@ def embed_all_memories(batch_size: int = 50, db_path: str = None) -> dict:
             for row in batch:
                 text = f"{row['title']}. {row['content']}"
                 try:
-                    emb = embed_text(text)
+                    emb = mod.embed_text(text)
                     if emb is not None:
                         conn.execute(
                             "UPDATE structured_memory SET embedding = ? WHERE id = ?",
                             (emb, row["id"])
                         )
+                        # Sync vec_memory index
+                        if _sqlite_vec_available:
+                            try:
+                                conn.execute(
+                                    "INSERT OR REPLACE INTO vec_memory(rowid, embedding) "
+                                    "VALUES (?, ?)",
+                                    (row["id"], emb)
+                                )
+                            except sqlite3.OperationalError:
+                                pass
                         embedded += 1
                 except Exception:
                     errors += 1
@@ -2253,7 +2688,10 @@ def find_keyword_patterns(memories: list[dict], min_frequency: int = 2) -> list[
 
 def discover_implicit_associations(db_path: str = None) -> list[dict]:
     """Find pairs of memories that share keywords but aren't linked.
-    These are candidates for new associative edges."""
+    These are candidates for new associative edges.
+
+    Optimized: precomputes keyword sets once, batch-fetches existing edges
+    into a set (1 query instead of O(n^2) queries)."""
     with get_db(db_path) as conn:
         # Get memories with keywords
         rows = conn.execute(
@@ -2263,30 +2701,44 @@ def discover_implicit_associations(db_path: str = None) -> list[dict]:
             "ORDER BY last_accessed DESC LIMIT 100"
         ).fetchall()
 
-        # Find keyword overlap between unlinked pairs
         memories = [dict(r) for r in rows]
+        if len(memories) < 2:
+            return []
+
+        # Precompute keyword sets ONCE per memory (was recomputed O(n) times per memory)
+        kw_map = {}
+        for m in memories:
+            kw_map[m["id"]] = set(
+                w.lower().strip() for w in (m.get("keywords") or "").split(",") if w.strip()
+            )
+
+        # Batch-fetch ALL existing edges into a set (1 query instead of O(n^2))
+        mem_id_list = [m["id"] for m in memories]
+        placeholders = ",".join("?" for _ in mem_id_list)
+        edge_rows = conn.execute(
+            f"SELECT source_id, target_id FROM memory_edges "
+            f"WHERE source_id IN ({placeholders}) AND target_id IN ({placeholders})",
+            mem_id_list + mem_id_list
+        ).fetchall()
+        existing_edges = set()
+        for e in edge_rows:
+            existing_edges.add((min(e["source_id"], e["target_id"]),
+                                max(e["source_id"], e["target_id"])))
+
+        # Find keyword overlap — pure in-memory, zero DB queries
         candidates = []
-        seen_pairs = set()
-
         for i, m1 in enumerate(memories):
-            kw1 = set(w.lower() for w in (m1.get("keywords") or "").split(",") if w.strip())
+            kw1 = kw_map[m1["id"]]
+            if not kw1:
+                continue
             for m2 in memories[i+1:]:
-                pair = (min(m1["id"], m2["id"]), max(m1["id"], m2["id"]))
-                if pair in seen_pairs:
+                kw2 = kw_map[m2["id"]]
+                if not kw2:
                     continue
-                seen_pairs.add(pair)
-
-                kw2 = set(w.lower() for w in (m2.get("keywords") or "").split(",") if w.strip())
                 shared = kw1 & kw2
                 if len(shared) >= 2:
-                    # Check if already linked
-                    existing = conn.execute(
-                        "SELECT COUNT(*) as c FROM memory_edges "
-                        "WHERE (source_id = ? AND target_id = ?) "
-                        "OR (source_id = ? AND target_id = ?)",
-                        (m1["id"], m2["id"], m2["id"], m1["id"])
-                    ).fetchone()["c"]
-                    if existing == 0:
+                    pair = (min(m1["id"], m2["id"]), max(m1["id"], m2["id"]))
+                    if pair not in existing_edges:
                         candidates.append({
                             "memory_1": {"id": m1["id"], "title": m1["title"]},
                             "memory_2": {"id": m2["id"], "title": m2["title"]},
@@ -2556,13 +3008,926 @@ def get_alternative_tools(failed_tool: str, context_type: str = None,
         return results[:5]
 
 
+# ── Cross-Instance Memory Sharing ──────────────────────────────────────
+
+# Instance DB schema: lightweight version of structured_memory + edges
+INSTANCE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS structured_memory (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    memory_type TEXT NOT NULL,
+    category TEXT,
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    keywords TEXT,
+    confidence REAL DEFAULT 0.8,
+    use_count INTEGER DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    last_accessed INTEGER,
+    last_validated INTEGER,
+    decay_rate REAL DEFAULT 0.1,
+    project_scope TEXT,
+    related_ids TEXT,
+    source TEXT DEFAULT 'auto',
+    visibility TEXT DEFAULT 'private',
+    shared_global_id INTEGER,
+    epistemic_status TEXT DEFAULT 'believed',
+    strength REAL DEFAULT 1.0,
+    embedding BLOB
+);
+CREATE INDEX IF NOT EXISTS idx_memory_type ON structured_memory(memory_type);
+CREATE INDEX IF NOT EXISTS idx_memory_keywords ON structured_memory(keywords);
+CREATE INDEX IF NOT EXISTS idx_memory_project ON structured_memory(project_scope);
+
+CREATE TABLE IF NOT EXISTS memory_edges (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_id INTEGER NOT NULL,
+    target_id INTEGER NOT NULL,
+    relationship TEXT NOT NULL,
+    weight REAL DEFAULT 1.0,
+    created_at INTEGER NOT NULL,
+    last_activated INTEGER,
+    co_activation_count INTEGER DEFAULT 0,
+    FOREIGN KEY (source_id) REFERENCES structured_memory(id) ON DELETE CASCADE,
+    FOREIGN KEY (target_id) REFERENCES structured_memory(id) ON DELETE CASCADE,
+    UNIQUE(source_id, target_id, relationship)
+);
+CREATE INDEX IF NOT EXISTS idx_edges_source ON memory_edges(source_id);
+CREATE INDEX IF NOT EXISTS idx_edges_target ON memory_edges(target_id);
+"""
+
+
+def _visibility_filter(instance_id: str = None) -> str:
+    """Build SQL WHERE clause for visibility-based access control.
+    Private memories visible only to their owning instance."""
+    if instance_id:
+        return (f"(visibility IS NULL OR visibility != 'private' "
+                f"OR instance_id = '{instance_id}' OR instance_id IS NULL)")
+    return "(visibility IS NULL OR visibility != 'private' OR instance_id IS NULL)"
+
+
+def get_instance_db_path(instance_id: str) -> str:
+    """Get the database path for a specific instance's private memories."""
+    os.makedirs(INSTANCE_DB_DIR, exist_ok=True)
+    # Sanitize instance_id for filename safety
+    safe_id = "".join(c for c in instance_id if c.isalnum() or c in "-_")
+    return os.path.join(INSTANCE_DB_DIR, f"wizard_instance_{safe_id}.db")
+
+
+@contextmanager
+def get_instance_db(instance_id: str):
+    """Context manager for instance-scoped database connections."""
+    db_path = get_instance_db_path(instance_id)
+    conn = sqlite3.connect(db_path, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=10000")
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def init_instance_db(instance_id: str):
+    """Initialize an instance's private memory database."""
+    with get_instance_db(instance_id) as conn:
+        conn.executescript(INSTANCE_SCHEMA)
+
+
+def save_memory_private(instance_id: str, memory_type: str, title: str,
+                        content: str, category: str = None,
+                        keywords: str = None, confidence: float = 0.8,
+                        project_scope: str = None,
+                        source: str = "auto") -> int:
+    """Save a memory to an instance's private database. Returns memory ID."""
+    init_instance_db(instance_id)
+    now = int(time.time() * 1000)
+
+    emb = None
+    mod = _get_embedding_mod()
+    if mod is not None:
+        try:
+            emb = mod.embed_text(f"{title}. {content}")
+        except Exception:
+            pass
+
+    with get_instance_db(instance_id) as conn:
+        cursor = conn.execute(
+            "INSERT INTO structured_memory "
+            "(memory_type, category, title, content, keywords, confidence, "
+            "created_at, last_accessed, project_scope, source, visibility, embedding) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'private', ?)",
+            (memory_type, category, title, content, keywords, confidence,
+             now, now, project_scope, source, emb)
+        )
+        return cursor.lastrowid
+
+
+def recall_instance_memories(instance_id: str, query: str = None,
+                             memory_type: str = None, category: str = None,
+                             project_scope: str = None,
+                             max_results: int = 10) -> list[dict]:
+    """Recall memories from an instance's private database only."""
+    import math
+    instance_db_path = get_instance_db_path(instance_id)
+    if not os.path.exists(instance_db_path):
+        return []
+
+    with get_instance_db(instance_id) as conn:
+        now = int(time.time() * 1000)
+        day_ms = 86400000
+        conditions = ["epistemic_status NOT IN ('disproven', 'superseded')"]
+        params = []
+
+        if memory_type:
+            conditions.append("memory_type = ?")
+            params.append(memory_type)
+        if category:
+            conditions.append("category = ?")
+            params.append(category)
+        if project_scope:
+            conditions.append("(project_scope = ? OR project_scope IS NULL)")
+            params.append(project_scope)
+
+        if query:
+            words = [w.lower() for w in query.strip().split() if len(w) >= 2]
+            if words:
+                word_conds = []
+                for word in words:
+                    pattern = f"%{word}%"
+                    word_conds.append(
+                        "(LOWER(title) LIKE ? OR LOWER(content) LIKE ? "
+                        "OR LOWER(keywords) LIKE ?)")
+                    params.extend([pattern, pattern, pattern])
+                conditions.append(f"({' OR '.join(word_conds)})")
+
+        where = " AND ".join(conditions) if conditions else "1=1"
+        rows = conn.execute(
+            f"SELECT * FROM structured_memory WHERE {where} "
+            f"ORDER BY last_accessed DESC LIMIT ?",
+            params + [max_results * 3]
+        ).fetchall()
+
+        results = []
+        query_words = ([w.lower() for w in query.strip().split() if len(w) >= 2]
+                       if query else [])
+        for row in rows:
+            m = dict(row)
+            m.pop("embedding", None)
+            freshness = _freshness_score(m, now, day_ms)
+            if query_words:
+                searchable = (f"{m.get('title', '')} {m.get('content', '')} "
+                              f"{m.get('keywords', '')}").lower()
+                kw_score = sum(1 for w in query_words if w in searchable) / max(len(query_words), 1)
+            else:
+                kw_score = 0.5
+            m["_score"] = round(
+                kw_score * 0.6 + m.get("confidence", 0.5) * 0.2 + freshness * 0.2, 4)
+            m["_source"] = f"instance:{instance_id}"
+            m["_visibility"] = "private"
+            results.append(m)
+
+        results.sort(key=lambda m: m["_score"], reverse=True)
+        return results[:max_results]
+
+
+def recall_memories_scoped(instance_id: str = None, query: str = None,
+                           memory_type: str = None, category: str = None,
+                           project_scope: str = None, max_results: int = 10,
+                           db_path: str = None) -> list[dict]:
+    """Recall memories with cross-instance visibility scoping.
+
+    Merges results from:
+    1. Instance's private DB (if instance_id given)
+    2. Shared DB (global + project-scoped memories, respecting visibility)
+
+    Returns combined results sorted by relevance."""
+    results = []
+    seen_titles = set()
+
+    # 1. Query instance's private memories
+    if instance_id:
+        private_results = recall_instance_memories(
+            instance_id, query, memory_type, category,
+            project_scope, max_results)
+        for m in private_results:
+            seen_titles.add(m.get("title", "").lower())
+            results.append(m)
+
+    # 2. Query shared DB (global + project memories)
+    shared_results = recall_memories(
+        query=query, memory_type=memory_type, category=category,
+        project_scope=project_scope, max_results=max_results,
+        db_path=db_path)
+
+    for m in shared_results:
+        # Skip private memories belonging to OTHER instances
+        vis = m.get("visibility", "global")
+        owner = m.get("instance_id")
+        if vis == "private" and owner and owner != instance_id:
+            continue
+        m["_source"] = "shared"
+        m["_visibility"] = vis or "global"
+        # Deduplicate by title
+        title_lower = m.get("title", "").lower()
+        if title_lower not in seen_titles:
+            seen_titles.add(title_lower)
+            results.append(m)
+
+    results.sort(key=lambda m: m.get("_score", m.get("confidence", 0.5)),
+                 reverse=True)
+    return results[:max_results]
+
+
+def share_memory_to_global(instance_id: str, memory_id: int,
+                           visibility: str = "global",
+                           db_path: str = None) -> dict:
+    """Copy a private memory from an instance DB to the shared global DB.
+    Returns the new global memory ID and broadcast info."""
+    instance_db_path = get_instance_db_path(instance_id)
+    if not os.path.exists(instance_db_path):
+        return {"error": f"No instance DB found for {instance_id}"}
+
+    # Read from instance DB
+    with get_instance_db(instance_id) as conn:
+        row = conn.execute(
+            "SELECT * FROM structured_memory WHERE id = ?", (memory_id,)
+        ).fetchone()
+        if not row:
+            return {"error": f"Memory {memory_id} not found in instance {instance_id}"}
+        mem = dict(row)
+
+    # Check if already shared
+    if mem.get("shared_global_id"):
+        return {"status": "already_shared",
+                "global_memory_id": mem["shared_global_id"]}
+
+    # Save to shared DB with provenance
+    global_id = save_memory(
+        memory_type=mem["memory_type"],
+        title=mem["title"],
+        content=mem["content"],
+        category=mem.get("category"),
+        keywords=mem.get("keywords"),
+        confidence=mem.get("confidence", 0.8),
+        project_scope=mem.get("project_scope"),
+        source=f"shared_from:{instance_id}",
+        instance_id=instance_id,
+        visibility=visibility,
+        db_path=db_path
+    )
+
+    # Mark as shared in instance DB
+    with get_instance_db(instance_id) as conn:
+        conn.execute(
+            "UPDATE structured_memory SET shared_global_id = ? WHERE id = ?",
+            (global_id, memory_id)
+        )
+
+    # Auto-broadcast to other instances
+    bcast_id = broadcast_memory(
+        source_instance_id=instance_id,
+        memory_id=global_id,
+        broadcast_type="shared",
+        message=f"Memory '{mem['title']}' shared as {visibility}",
+        db_path=db_path
+    )
+
+    return {
+        "status": "ok",
+        "instance_memory_id": memory_id,
+        "global_memory_id": global_id,
+        "visibility": visibility,
+        "broadcast_id": bcast_id,
+    }
+
+
+def broadcast_memory(source_instance_id: str, memory_id: int,
+                     broadcast_type: str = "shared",
+                     message: str = "", target_instance_id: str = None,
+                     db_path: str = None) -> int:
+    """Create a broadcast notification for other instances.
+    target_instance_id=None means broadcast to ALL instances."""
+    now = int(time.time() * 1000)
+    with get_db(db_path) as conn:
+        cursor = conn.execute(
+            "INSERT INTO memory_broadcasts "
+            "(memory_id, source_instance_id, target_instance_id, "
+            "broadcast_type, message, status, created_at) "
+            "VALUES (?, ?, ?, ?, ?, 'pending', ?)",
+            (memory_id, source_instance_id, target_instance_id,
+             broadcast_type, message, now)
+        )
+        return cursor.lastrowid
+
+
+def receive_broadcasts(instance_id: str, since_ms: int = None,
+                       mark_delivered: bool = True,
+                       db_path: str = None) -> list[dict]:
+    """Poll for broadcast notifications targeted at this instance.
+    Returns unread broadcasts (global or specifically targeted)."""
+    with get_db(db_path) as conn:
+        conditions = [
+            "b.status = 'pending'",
+            "(b.target_instance_id IS NULL OR b.target_instance_id = ?)",
+            "b.source_instance_id != ?",
+        ]
+        params = [instance_id, instance_id]
+
+        if since_ms:
+            conditions.append("b.created_at > ?")
+            params.append(since_ms)
+
+        where = " AND ".join(conditions)
+        rows = conn.execute(
+            f"SELECT b.*, m.title AS memory_title, m.memory_type, "
+            f"m.content AS memory_content, m.project_scope "
+            f"FROM memory_broadcasts b "
+            f"LEFT JOIN structured_memory m ON b.memory_id = m.id "
+            f"WHERE {where} ORDER BY b.created_at ASC",
+            params
+        ).fetchall()
+
+        results = [dict(r) for r in rows]
+
+        if mark_delivered and results:
+            now = int(time.time() * 1000)
+            ids = [r["id"] for r in results]
+            placeholders = ",".join("?" for _ in ids)
+            conn.execute(
+                f"UPDATE memory_broadcasts SET status = 'delivered', "
+                f"delivered_at = ? WHERE id IN ({placeholders})",
+                [now] + ids
+            )
+
+        return results
+
+
+def instance_memory_stats(instance_id: str, db_path: str = None) -> dict:
+    """Get memory statistics for a specific instance (private + shared)."""
+    stats = {"instance_id": instance_id, "private": {}, "shared": {}}
+
+    # Private DB stats
+    instance_db_path = get_instance_db_path(instance_id)
+    if os.path.exists(instance_db_path):
+        with get_instance_db(instance_id) as conn:
+            total = conn.execute(
+                "SELECT COUNT(*) AS count FROM structured_memory"
+            ).fetchone()
+            by_type = conn.execute(
+                "SELECT memory_type, COUNT(*) AS count "
+                "FROM structured_memory GROUP BY memory_type"
+            ).fetchall()
+            shared_count = conn.execute(
+                "SELECT COUNT(*) AS count FROM structured_memory "
+                "WHERE shared_global_id IS NOT NULL"
+            ).fetchone()
+            stats["private"] = {
+                "total": total["count"],
+                "by_type": {r["memory_type"]: r["count"] for r in by_type},
+                "already_shared": shared_count["count"],
+            }
+    else:
+        stats["private"] = {"total": 0, "note": "No instance DB exists yet"}
+
+    # Shared DB stats (memories owned by this instance)
+    with get_db(db_path) as conn:
+        owned = conn.execute(
+            "SELECT COUNT(*) AS count FROM structured_memory "
+            "WHERE instance_id = ?",
+            (instance_id,)
+        ).fetchone()
+        by_vis = conn.execute(
+            "SELECT visibility, COUNT(*) AS count FROM structured_memory "
+            "WHERE instance_id = ? GROUP BY visibility",
+            (instance_id,)
+        ).fetchall()
+        pending = conn.execute(
+            "SELECT COUNT(*) AS count FROM memory_broadcasts "
+            "WHERE (target_instance_id IS NULL OR target_instance_id = ?) "
+            "AND source_instance_id != ? AND status = 'pending'",
+            (instance_id, instance_id)
+        ).fetchone()
+        stats["shared"] = {
+            "owned_in_global": owned["count"],
+            "by_visibility": {(r["visibility"] or "global"): r["count"]
+                              for r in by_vis},
+            "pending_broadcasts": pending["count"],
+        }
+
+    return stats
+
+
+def list_instance_dbs() -> list[dict]:
+    """List all instance databases and their memory counts."""
+    if not os.path.exists(INSTANCE_DB_DIR):
+        return []
+    results = []
+    for fname in os.listdir(INSTANCE_DB_DIR):
+        if fname.startswith("wizard_instance_") and fname.endswith(".db"):
+            inst_id = fname[len("wizard_instance_"):-len(".db")]
+            db_path = os.path.join(INSTANCE_DB_DIR, fname)
+            try:
+                conn = sqlite3.connect(db_path, timeout=5)
+                conn.row_factory = sqlite3.Row
+                total = conn.execute(
+                    "SELECT COUNT(*) AS count FROM structured_memory"
+                ).fetchone()
+                conn.close()
+                results.append({
+                    "instance_id": inst_id,
+                    "db_path": db_path,
+                    "memory_count": total["count"],
+                    "size_kb": round(os.path.getsize(db_path) / 1024, 1),
+                })
+            except Exception:
+                results.append({
+                    "instance_id": inst_id,
+                    "db_path": db_path,
+                    "error": "Could not read DB",
+                })
+    return results
+
+
+# ── Agent Teams: Coordinated Multi-Instance Work ───────────────────────
+
+def create_team(name: str, task: str, overseer_instance_id: str = "wizard-main",
+                parent_team_id: str = None, db_path: str = None) -> str:
+    """Create a new agent team. Returns team ID.
+    parent_team_id: for sub-teams (manager→workers), set to the parent team's ID."""
+    team_id = str(uuid.uuid4())[:8]
+    now = int(time.time() * 1000)
+
+    # Calculate depth from parent
+    depth = 0
+    if parent_team_id:
+        with get_db(db_path) as conn:
+            row = conn.execute(
+                "SELECT depth FROM agent_teams WHERE id = ?", (parent_team_id,)
+            ).fetchone()
+            if row:
+                depth = (row["depth"] or 0) + 1
+
+    with get_db(db_path) as conn:
+        conn.execute(
+            "INSERT INTO agent_teams "
+            "(id, name, task, status, overseer_instance_id, parent_team_id, depth, created_at) "
+            "VALUES (?, ?, ?, 'forming', ?, ?, ?, ?)",
+            (team_id, name, task, overseer_instance_id, parent_team_id, depth, now)
+        )
+    return team_id
+
+
+def add_team_member(team_id: str, instance_id: str, role: str = "worker",
+                    subtask: str = None, db_path: str = None):
+    """Add a member to a team."""
+    with get_db(db_path) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO team_members "
+            "(team_id, instance_id, role, subtask, status, last_checked) "
+            "VALUES (?, ?, ?, ?, 'assigned', ?)",
+            (team_id, instance_id, role, subtask, int(time.time() * 1000))
+        )
+
+
+def update_team_member(team_id: str, instance_id: str,
+                       db_path: str = None, **kwargs):
+    """Update a team member's status, progress, subtask, or last_checked."""
+    allowed = {"status", "progress", "subtask", "last_checked"}
+    updates = {k: v for k, v in kwargs.items() if k in allowed}
+    if not updates:
+        return
+    set_clause = ", ".join(f"{k} = ?" for k in updates)
+    values = list(updates.values()) + [team_id, instance_id]
+    with get_db(db_path) as conn:
+        conn.execute(
+            f"UPDATE team_members SET {set_clause} "
+            f"WHERE team_id = ? AND instance_id = ?", values)
+
+
+def get_team(team_id: str, db_path: str = None) -> Optional[dict]:
+    """Get team with all members."""
+    with get_db(db_path) as conn:
+        team = conn.execute(
+            "SELECT * FROM agent_teams WHERE id = ?", (team_id,)
+        ).fetchone()
+        if not team:
+            return None
+        result = dict(team)
+        members = conn.execute(
+            "SELECT * FROM team_members WHERE team_id = ? ORDER BY role, instance_id",
+            (team_id,)
+        ).fetchall()
+        result["members"] = [dict(m) for m in members]
+        return result
+
+
+def list_active_teams(db_path: str = None) -> list[dict]:
+    """List all non-completed teams."""
+    with get_db(db_path) as conn:
+        rows = conn.execute(
+            "SELECT t.*, COUNT(m.id) AS member_count "
+            "FROM agent_teams t LEFT JOIN team_members m ON t.id = m.team_id "
+            "WHERE t.status NOT IN ('completed', 'cancelled') "
+            "GROUP BY t.id ORDER BY t.created_at DESC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def update_team_status(team_id: str, status: str, result_summary: str = None,
+                       db_path: str = None):
+    """Update team status. Valid: forming, active, merging, completed, cancelled."""
+    now = int(time.time() * 1000)
+    with get_db(db_path) as conn:
+        updates = {"status": status}
+        if status == "active":
+            updates["started_at"] = now
+        elif status in ("completed", "cancelled"):
+            updates["completed_at"] = now
+        if result_summary is not None:
+            updates["result_summary"] = result_summary
+        set_clause = ", ".join(f"{k} = ?" for k in updates)
+        values = list(updates.values()) + [team_id]
+        conn.execute(f"UPDATE agent_teams SET {set_clause} WHERE id = ?", values)
+
+
+def set_team_context(team_id: str, key: str, value: str,
+                     priority: str = "normal", source_instance_id: str = None,
+                     db_path: str = None):
+    """Set or update a team context entry (overseer's shared state)."""
+    now = int(time.time() * 1000)
+    with get_db(db_path) as conn:
+        conn.execute(
+            "INSERT INTO team_context (team_id, key, value, priority, "
+            "source_instance_id, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(team_id, key) DO UPDATE SET "
+            "value=excluded.value, priority=excluded.priority, "
+            "source_instance_id=excluded.source_instance_id, updated_at=excluded.updated_at",
+            (team_id, key, value, priority, source_instance_id, now)
+        )
+
+
+def get_team_context(team_id: str, priority: str = None,
+                     db_path: str = None) -> list[dict]:
+    """Get all context entries for a team, optionally filtered by priority."""
+    with get_db(db_path) as conn:
+        if priority:
+            rows = conn.execute(
+                "SELECT * FROM team_context WHERE team_id = ? AND priority = ? "
+                "ORDER BY updated_at DESC",
+                (team_id, priority)
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM team_context WHERE team_id = ? "
+                "ORDER BY CASE priority "
+                "  WHEN 'critical' THEN 0 WHEN 'high' THEN 1 "
+                "  WHEN 'normal' THEN 2 WHEN 'low' THEN 3 END, "
+                "updated_at DESC",
+                (team_id,)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def delete_team_context(team_id: str, key: str, db_path: str = None):
+    """Remove a context entry."""
+    with get_db(db_path) as conn:
+        conn.execute(
+            "DELETE FROM team_context WHERE team_id = ? AND key = ?",
+            (team_id, key)
+        )
+
+
+def get_team_for_instance(instance_id: str, db_path: str = None) -> Optional[dict]:
+    """Find the active team an instance belongs to (if any)."""
+    with get_db(db_path) as conn:
+        row = conn.execute(
+            "SELECT t.* FROM agent_teams t "
+            "JOIN team_members m ON t.id = m.team_id "
+            "WHERE m.instance_id = ? AND t.status IN ('forming', 'active', 'merging') "
+            "ORDER BY t.created_at DESC LIMIT 1",
+            (instance_id,)
+        ).fetchone()
+        if not row:
+            return None
+        team = dict(row)
+        members = conn.execute(
+            "SELECT * FROM team_members WHERE team_id = ?", (team["id"],)
+        ).fetchall()
+        team["members"] = [dict(m) for m in members]
+        return team
+
+
+def team_remind_all(team_id: str, message: str, source: str = "overseer",
+                    db_path: str = None) -> int:
+    """Broadcast a context reminder to all team members via memory_broadcasts.
+    Returns number of broadcasts created."""
+    with get_db(db_path) as conn:
+        members = conn.execute(
+            "SELECT instance_id FROM team_members WHERE team_id = ? AND role = 'worker'",
+            (team_id,)
+        ).fetchall()
+        now = int(time.time() * 1000)
+        # Save reminder as shared memory for persistence
+        cursor = conn.execute(
+            "INSERT INTO structured_memory "
+            "(memory_type, category, title, content, keywords, confidence, "
+            "created_at, last_accessed, project_scope, source, visibility) "
+            "VALUES ('episodic', 'team', ?, ?, 'team,reminder', 0.9, ?, ?, ?, ?, 'global')",
+            (f"Team reminder: {message[:60]}",
+             message, now, now, team_id, f"team_remind:{source}")
+        )
+        mem_id = cursor.lastrowid
+        count = 0
+        for member in members:
+            conn.execute(
+                "INSERT INTO memory_broadcasts "
+                "(memory_id, source_instance_id, target_instance_id, "
+                "broadcast_type, message, status, created_at) "
+                "VALUES (?, ?, ?, 'reminder', ?, 'pending', ?)",
+                (mem_id, source, member["instance_id"], message, now)
+            )
+            count += 1
+        return count
+
+
+def get_sub_teams(parent_team_id: str, db_path: str = None) -> list[dict]:
+    """Get all direct child teams of a parent team."""
+    with get_db(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM agent_teams WHERE parent_team_id = ? "
+            "ORDER BY created_at",
+            (parent_team_id,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_team_tree(team_id: str, db_path: str = None) -> dict:
+    """Recursively build the full team hierarchy from a root team.
+    Returns nested dict: {team, members, sub_teams: [{team, members, sub_teams}]}."""
+    team = get_team(team_id, db_path)
+    if not team:
+        return {}
+
+    result = {
+        "id": team["id"],
+        "name": team["name"],
+        "task": team["task"],
+        "status": team["status"],
+        "depth": team.get("depth", 0),
+        "parent_team_id": team.get("parent_team_id"),
+        "members": team.get("members", []),
+        "context": [],
+        "sub_teams": [],
+    }
+
+    # Load context
+    result["context"] = get_team_context(team_id, db_path=db_path)
+
+    # Recurse into sub-teams
+    subs = get_sub_teams(team_id, db_path)
+    for sub in subs:
+        sub_tree = get_team_tree(sub["id"], db_path)
+        if sub_tree:
+            result["sub_teams"].append(sub_tree)
+
+    return result
+
+
+def team_remind_cascade(team_id: str, message: str, source: str = "overseer",
+                        db_path: str = None) -> int:
+    """Broadcast a reminder to ALL workers in the hierarchy (including sub-teams).
+    Returns total workers notified."""
+    count = team_remind_all(team_id, message, source, db_path)
+
+    # Recurse into sub-teams
+    subs = get_sub_teams(team_id, db_path)
+    for sub in subs:
+        count += team_remind_cascade(sub["id"], message, source, db_path)
+
+    return count
+
+
+def complete_team_cascade(team_id: str, result_summary: str = "",
+                          db_path: str = None):
+    """Complete a team and all its sub-teams recursively."""
+    # Complete sub-teams first (bottom-up)
+    subs = get_sub_teams(team_id, db_path)
+    for sub in subs:
+        complete_team_cascade(sub["id"], f"Parent completed: {result_summary[:80]}", db_path)
+
+    update_team_status(team_id, "completed", result_summary, db_path)
+
+
+def get_team_hierarchy_stats(team_id: str, db_path: str = None) -> dict:
+    """Get aggregate statistics for the full team hierarchy."""
+    tree = get_team_tree(team_id, db_path)
+    if not tree:
+        return {}
+
+    stats = {"total_teams": 0, "total_workers": 0, "max_depth": 0,
+             "by_status": {}, "stuck_workers": [], "unchecked_workers": []}
+    now = int(time.time() * 1000)
+    stale_threshold = 5 * 60 * 1000
+
+    def _walk(node, depth=0):
+        stats["total_teams"] += 1
+        stats["max_depth"] = max(stats["max_depth"], depth)
+        for m in node.get("members", []):
+            if m.get("role") != "overseer":
+                stats["total_workers"] += 1
+                s = m.get("status", "assigned")
+                stats["by_status"][s] = stats["by_status"].get(s, 0) + 1
+                if s == "stuck":
+                    stats["stuck_workers"].append(m["instance_id"])
+                last = m.get("last_checked") or 0
+                if now - last > stale_threshold and s not in ("done", "assigned"):
+                    stats["unchecked_workers"].append(m["instance_id"])
+        for sub in node.get("sub_teams", []):
+            _walk(sub, depth + 1)
+
+    _walk(tree)
+    return stats
+
+
+def decompose_task(task: str, max_subtasks: int = 7,
+                   db_path: str = None) -> dict:
+    """Analyze a task description and suggest decomposition into subtasks.
+
+    Uses keyword domain detection, complexity estimation, and past memory
+    search to recommend subtasks and team size. The Wizard (LLM) should
+    refine these suggestions — this provides the structural framework.
+
+    Returns: {subtasks, domains, complexity, recommended_workers,
+              needs_sub_teams, past_similar}
+    """
+    task_lower = task.lower()
+
+    # ── Domain detection ────────────────────────────────────────────
+    DOMAIN_KEYWORDS = {
+        "auth": ["auth", "login", "jwt", "oauth", "session", "token", "password",
+                 "permission", "rbac", "acl", "sso", "mfa"],
+        "api": ["api", "endpoint", "rest", "graphql", "route", "handler",
+                "middleware", "request", "response", "controller"],
+        "database": ["database", "db", "model", "migration", "schema", "query",
+                     "sql", "orm", "table", "column", "index"],
+        "frontend": ["ui", "frontend", "component", "react", "vue", "css",
+                     "html", "template", "page", "layout", "widget"],
+        "testing": ["test", "spec", "fixture", "mock", "assert", "coverage",
+                    "integration", "e2e", "unit test"],
+        "infrastructure": ["deploy", "ci", "cd", "docker", "k8s", "terraform",
+                          "config", "env", "pipeline", "build"],
+        "documentation": ["doc", "readme", "comment", "api doc", "swagger",
+                         "changelog"],
+        "security": ["security", "vulnerability", "audit", "scan", "encrypt",
+                    "sanitize", "xss", "injection", "cors"],
+        "performance": ["performance", "optimize", "cache", "latency", "profile",
+                       "benchmark", "memory", "cpu"],
+        "refactor": ["refactor", "restructure", "split", "extract", "reorganize",
+                    "clean", "decouple", "modularize"],
+    }
+
+    detected_domains = []
+    domain_scores = {}
+    for domain, keywords in DOMAIN_KEYWORDS.items():
+        score = sum(1 for kw in keywords if kw in task_lower)
+        if score > 0:
+            domain_scores[domain] = score
+            detected_domains.append(domain)
+
+    # Sort by relevance
+    detected_domains.sort(key=lambda d: domain_scores.get(d, 0), reverse=True)
+
+    # ── Generate subtask suggestions per domain ─────────────────────
+    DOMAIN_SUBTASKS = {
+        "auth": [
+            "Extract/implement authentication logic",
+            "Extract/implement authorization and permissions",
+            "Write auth unit and integration tests",
+        ],
+        "api": [
+            "Implement/refactor API endpoints and routing",
+            "Implement/refactor request validation and middleware",
+            "Write API tests and documentation",
+        ],
+        "database": [
+            "Design/refactor data models and schema",
+            "Write database migrations",
+            "Optimize queries and add indexes",
+        ],
+        "frontend": [
+            "Implement/refactor UI components",
+            "Implement styling and responsive layout",
+            "Write frontend tests",
+        ],
+        "testing": [
+            "Write unit tests for core logic",
+            "Write integration tests",
+            "Set up test infrastructure and fixtures",
+        ],
+        "infrastructure": [
+            "Set up CI/CD pipeline",
+            "Configure deployment and environments",
+            "Write infrastructure-as-code",
+        ],
+        "security": [
+            "Audit and fix security vulnerabilities",
+            "Implement input validation and sanitization",
+            "Set up security scanning and monitoring",
+        ],
+        "performance": [
+            "Profile and identify bottlenecks",
+            "Implement caching and optimization",
+            "Write performance benchmarks",
+        ],
+        "refactor": [
+            "Extract modules and define interfaces",
+            "Update imports and wire new structure",
+            "Update and expand test coverage",
+        ],
+    }
+
+    subtasks = []
+    for domain in detected_domains[:4]:  # Top 4 domains
+        domain_subs = DOMAIN_SUBTASKS.get(domain, [])
+        for sub in domain_subs:
+            if len(subtasks) < max_subtasks:
+                # Customize subtask with task context
+                subtasks.append(f"[{domain}] {sub}")
+
+    # If no domains detected, create generic subtasks
+    if not subtasks:
+        subtasks = [
+            "Analyze requirements and plan implementation",
+            "Implement core functionality",
+            "Write tests and verify correctness",
+        ]
+
+    # ── Complexity estimation ───────────────────────────────────────
+    complexity_signals = 0
+    if len(detected_domains) >= 3:
+        complexity_signals += 2  # Cross-cutting
+    if any(w in task_lower for w in ["entire", "full", "complete", "all", "whole"]):
+        complexity_signals += 1  # Broad scope
+    if any(w in task_lower for w in ["and", "plus", "also", "both"]):
+        complexity_signals += 1  # Multiple concerns
+    if len(task) > 200:
+        complexity_signals += 1  # Verbose description
+
+    complexity = ("high" if complexity_signals >= 3 else
+                  "medium" if complexity_signals >= 1 else "low")
+
+    # ── Recommend team size ─────────────────────────────────────────
+    if complexity == "high":
+        recommended_workers = min(len(subtasks), max_subtasks)
+        needs_sub_teams = len(detected_domains) >= 3
+    elif complexity == "medium":
+        recommended_workers = min(len(subtasks), 5)
+        needs_sub_teams = False
+    else:
+        recommended_workers = min(len(subtasks), 3)
+        needs_sub_teams = False
+
+    # ── Search past memories for similar tasks ──────────────────────
+    past_similar = []
+    try:
+        query = " ".join(detected_domains[:3]) if detected_domains else task[:50]
+        memories = recall_memories(query=query, memory_type="procedural",
+                                   max_results=3, db_path=db_path)
+        for m in memories:
+            past_similar.append({
+                "title": m.get("title", ""),
+                "content": (m.get("content") or "")[:100],
+            })
+    except Exception:
+        pass
+
+    return {
+        "subtasks": subtasks[:recommended_workers],
+        "all_subtasks": subtasks,
+        "domains": detected_domains,
+        "complexity": complexity,
+        "recommended_workers": recommended_workers,
+        "needs_sub_teams": needs_sub_teams,
+        "sub_team_suggestion": (
+            f"Split into {len(detected_domains)} sub-teams by domain: "
+            + ", ".join(detected_domains[:4])
+        ) if needs_sub_teams else None,
+        "past_similar": past_similar,
+    }
+
+
 # ── TF-IDF Memory Scoring ────────────────────────────────────────────
 
 def tfidf_score_memories(query: str, memories: list[dict]) -> list[dict]:
     """Score memories using TF-IDF-like weighting instead of simple keyword match.
     Term frequency = count of query terms in memory text.
     Inverse document frequency = log(N / docs_containing_term).
-    Returns memories with _tfidf_score added, sorted by score."""
+    Returns memories with _tfidf_score added, sorted by score.
+
+    Optimized: precomputes searchable text once per memory (not m*n times),
+    hoisted math import outside loops."""
     if not memories or not query:
         return memories
 
@@ -2570,26 +3935,23 @@ def tfidf_score_memories(query: str, memories: list[dict]) -> list[dict]:
     if not words:
         return memories
 
+    import math
     N = len(memories)
 
-    # Compute document frequency for each term
-    doc_freq = {}
-    for word in words:
-        doc_freq[word] = sum(
-            1 for m in memories
-            if word in f"{m.get('title', '')} {m.get('content', '')} {m.get('keywords', '')}".lower()
-        )
+    # Precompute searchable text ONCE per memory (was rebuilt m*(n+1) times)
+    texts = [f"{m.get('title', '')} {m.get('content', '')} {m.get('keywords', '')}".lower()
+             for m in memories]
 
-    # Score each memory
-    for m in memories:
-        text = f"{m.get('title', '')} {m.get('content', '')} {m.get('keywords', '')}".lower()
+    # Compute document frequency in single pass over precomputed texts
+    doc_freq = {w: sum(1 for t in texts if w in t) for w in words}
+
+    # Score each memory using precomputed text
+    for m, text in zip(memories, texts):
         score = 0.0
         for word in words:
             tf = text.count(word)
             df = doc_freq.get(word, 0)
             if tf > 0 and df > 0:
-                # TF-IDF: log(1+tf) * log(N/df)
-                import math
                 idf = math.log(N / df) if df < N else 0.1
                 score += math.log(1 + tf) * idf
         m["_tfidf_score"] = round(score, 4)
