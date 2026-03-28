@@ -1881,6 +1881,16 @@ def tool_memory_stats(args):
     return {"status": "ok", **stats}
 
 
+@tool("embed_memories",
+      "Backfill embeddings for all memories. Run once after installing sentence-transformers. "
+      "Enables semantic search: find 'DPI issue' when memory says 'display scaling problem'. "
+      "Also embeds new memories automatically on save.",
+      {"batch_size": {"type": "number", "description": "Memories per batch (default 50)"}})
+def tool_embed_memories(args):
+    batch_size = int(args.get("batch_size", 50))
+    return db().embed_all_memories(batch_size=batch_size)
+
+
 @tool("decay_memories",
       "Apply time-based decay to memory confidence and clean up expired memories. "
       "Memories not accessed in 30+ days lose confidence; very old low-confidence memories are deleted.",

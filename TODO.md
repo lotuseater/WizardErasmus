@@ -4,7 +4,7 @@
   ├───────────────────────────────┼──────────────────────────────────────────────────────┤
   │ ASP (clingo) integration      │ Потрібен clingo Python binding + дизайн інтеграції   │
   ├───────────────────────────────┼──────────────────────────────────────────────────────┤
-  │ Embedding-based memory search │ Потрібен embedding model (sentence-transformers)     │
+  │ Embedding-based memory search │ ✅ DONE: embedding_utils.py + hybrid recall, 13 tests  │
   ├───────────────────────────────┼──────────────────────────────────────────────────────┤
   │ Cross-instance memory sharing │ Потрібен distributed DB design                       │
   ├───────────────────────────────┼──────────────────────────────────────────────────────┤

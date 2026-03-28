@@ -3754,3 +3754,250 @@ class TestCISCMultiHypothesis:
         })
         # All equal priors → agreement should be ~0.33
         assert result["cisc_agreement"] < 0.5
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  TEST: Embedding-Based Semantic Memory Search
+#  Scenario: "DPI scaling issue" should find memory about "high-DPI display problem"
+# ═══════════════════════════════════════════════════════════════════════
+
+class TestEmbeddingUtils:
+    """Test the embedding_utils module independently."""
+
+    def test_embed_text_returns_correct_size(self):
+        """Embedding should be 384 dims * 4 bytes = 1536 bytes."""
+        try:
+            from embedding_utils import embed_text, EMBEDDING_BYTES
+            result = embed_text("test sentence")
+            if result is None:
+                pytest.skip("sentence-transformers not installed")
+            assert len(result) == EMBEDDING_BYTES
+        except ImportError:
+            pytest.skip("sentence-transformers not installed")
+
+    def test_cosine_similarity_identical(self):
+        """Identical texts should have similarity ~1.0."""
+        try:
+            from embedding_utils import embed_text, cosine_similarity
+            a = embed_text("the cat sat on the mat")
+            if a is None:
+                pytest.skip("sentence-transformers not installed")
+            b = embed_text("the cat sat on the mat")
+            sim = cosine_similarity(a, b)
+            assert sim > 0.99
+        except ImportError:
+            pytest.skip("sentence-transformers not installed")
+
+    def test_cosine_similarity_similar(self):
+        """Semantically similar texts should have high similarity."""
+        try:
+            from embedding_utils import embed_text, cosine_similarity
+            a = embed_text("DPI scaling issue on Windows")
+            if a is None:
+                pytest.skip("sentence-transformers not installed")
+            b = embed_text("high-DPI display problem on desktop")
+            sim = cosine_similarity(a, b)
+            assert sim > 0.5  # Similar concepts
+        except ImportError:
+            pytest.skip("sentence-transformers not installed")
+
+    def test_cosine_similarity_dissimilar(self):
+        """Unrelated texts should have low similarity."""
+        try:
+            from embedding_utils import embed_text, cosine_similarity
+            a = embed_text("DPI scaling issue on Windows")
+            if a is None:
+                pytest.skip("sentence-transformers not installed")
+            b = embed_text("chocolate cake recipe ingredients")
+            sim = cosine_similarity(a, b)
+            assert sim < 0.3  # Unrelated topics
+        except ImportError:
+            pytest.skip("sentence-transformers not installed")
+
+    def test_embedding_available_check(self):
+        """embedding_available() should return bool without crashing."""
+        try:
+            from embedding_utils import embedding_available
+            result = embedding_available()
+            assert isinstance(result, bool)
+        except ImportError:
+            pytest.skip("embedding_utils not importable")
+
+    def test_cosine_similarity_with_numpy_vectors(self):
+        """Test cosine_similarity with known byte vectors (no model needed)."""
+        import numpy as np
+        a = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        b = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+        c = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        from embedding_utils import cosine_similarity
+        assert cosine_similarity(a.tobytes(), c.tobytes()) == pytest.approx(1.0)
+        assert cosine_similarity(a.tobytes(), b.tobytes()) == pytest.approx(0.0)
+
+
+class TestEmbeddingMemoryIntegration:
+    """Test embedding integration with memory save/recall."""
+
+    def test_save_memory_stores_embedding(self):
+        """save_memory should compute and store embedding when model available."""
+        try:
+            from embedding_utils import embedding_available
+            if not embedding_available():
+                pytest.skip("sentence-transformers not installed")
+        except ImportError:
+            pytest.skip("embedding_utils not importable")
+
+        mem_id = db.save_memory(
+            memory_type="semantic",
+            title="DPI scaling fix for multi-monitor",
+            content="High-DPI displays need per-monitor awareness. "
+                    "Set DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2.",
+            keywords="dpi,scaling,monitor,display"
+        )
+        with db.get_db() as conn:
+            row = conn.execute(
+                "SELECT embedding FROM structured_memory WHERE id = ?",
+                (mem_id,)
+            ).fetchone()
+            assert row["embedding"] is not None
+            assert len(row["embedding"]) == 1536  # 384 * 4
+
+    def test_recall_memories_semantic_match(self):
+        """recall_memories should find semantically related memories."""
+        try:
+            from embedding_utils import embedding_available
+            if not embedding_available():
+                pytest.skip("sentence-transformers not installed")
+        except ImportError:
+            pytest.skip("embedding_utils not importable")
+
+        # Save memories with specific terminology
+        db.save_memory(
+            memory_type="semantic",
+            title="NOMINMAX macro conflict",
+            content="Windows.h defines min/max macros that conflict with std::min/std::max. "
+                    "Fix: #define NOMINMAX before including Windows.h",
+            keywords="windows,macro,nominmax"
+        )
+        db.save_memory(
+            memory_type="episodic",
+            title="Display scaling problem in DAB",
+            content="Desktop automation bridge had wrong coordinates on high-DPI "
+                    "monitors. Fixed by converting to per-monitor DPI awareness.",
+            keywords="dpi,dab,coordinates"
+        )
+        db.save_memory(
+            memory_type="semantic",
+            title="Chocolate cake recipe",
+            content="Mix flour, sugar, cocoa, eggs, butter. Bake at 180C for 30 minutes.",
+            keywords="cooking,baking"
+        )
+
+        # Search with different phrasing — should find DPI memory
+        results = db.recall_memories(query="screen resolution scaling issue")
+        titles = [m["title"] for m in results]
+        # The DPI-related memory should rank higher than unrelated ones
+        assert any("scaling" in t.lower() or "dpi" in t.lower() for t in titles)
+
+    def test_recall_memories_keyword_fallback(self):
+        """recall_memories should still work without embeddings (keyword fallback)."""
+        # Save a memory — embedding may or may not be computed
+        db.save_memory(
+            memory_type="semantic",
+            title="SQLite WAL mode for concurrent access",
+            content="Use PRAGMA journal_mode=WAL for concurrent read/write access.",
+            keywords="sqlite,wal,concurrent"
+        )
+        # Should find it by keyword even without embeddings
+        results = db.recall_memories(query="sqlite WAL")
+        assert len(results) >= 1
+        assert "WAL" in results[0]["title"]
+
+    def test_recall_memories_returns_semantic_sim_score(self):
+        """When embedding search is used, results should include _semantic_sim."""
+        try:
+            from embedding_utils import embedding_available
+            if not embedding_available():
+                pytest.skip("sentence-transformers not installed")
+        except ImportError:
+            pytest.skip("embedding_utils not importable")
+
+        db.save_memory(
+            memory_type="semantic",
+            title="Build system uses CMake presets",
+            content="Configure with cmake --preset default, build with cmake --build build",
+            keywords="cmake,build"
+        )
+        results = db.recall_memories(query="how to compile the project")
+        assert len(results) >= 1
+        assert "_semantic_sim" in results[0]
+        assert results[0]["_semantic_sim"] >= 0.0
+
+    def test_embedding_column_not_in_results(self):
+        """The raw embedding blob should not appear in recall results."""
+        db.save_memory(
+            memory_type="semantic",
+            title="Test memory",
+            content="Some content",
+        )
+        results = db.recall_memories(query="test")
+        for r in results:
+            assert "embedding" not in r
+
+
+class TestEmbedAllMemories:
+    """Test the backfill function."""
+
+    def test_embed_all_memories_backfill(self):
+        """embed_all_memories should backfill embeddings for existing memories."""
+        try:
+            from embedding_utils import embedding_available
+            if not embedding_available():
+                pytest.skip("sentence-transformers not installed")
+        except ImportError:
+            pytest.skip("embedding_utils not importable")
+
+        # Save memories without embeddings (simulate pre-upgrade data)
+        for i in range(5):
+            with db.get_db() as conn:
+                conn.execute(
+                    "INSERT INTO structured_memory "
+                    "(memory_type, title, content, created_at, last_accessed) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    ("semantic", f"Memory {i}", f"Content for memory {i}",
+                     int(time.time() * 1000), int(time.time() * 1000))
+                )
+
+        # Verify they have no embeddings
+        with db.get_db() as conn:
+            count = conn.execute(
+                "SELECT COUNT(*) as c FROM structured_memory WHERE embedding IS NULL"
+            ).fetchone()["c"]
+            assert count >= 5
+
+        # Run backfill
+        result = db.embed_all_memories(batch_size=3)
+        assert result["embedded"] >= 5
+        assert result["errors"] == 0
+
+        # Verify embeddings were stored
+        with db.get_db() as conn:
+            count = conn.execute(
+                "SELECT COUNT(*) as c FROM structured_memory WHERE embedding IS NOT NULL"
+            ).fetchone()["c"]
+            assert count >= 5
+
+    def test_embed_all_memories_without_model(self):
+        """Should return error message when model not installed."""
+        import embedding_utils
+        # Temporarily pretend model is unavailable
+        orig = embedding_utils._model_available
+        embedding_utils._model_available = False
+        try:
+            result = db.embed_all_memories()
+            assert "error" in result
+        finally:
+            embedding_utils._model_available = orig
+
+
+# Need time for TestEmbedAllMemories
+import time

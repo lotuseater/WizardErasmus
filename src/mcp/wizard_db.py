@@ -266,6 +266,7 @@ def init_db(db_path: str = None):
             ("ease_factor", "REAL", "2.5"),
             ("review_interval", "REAL", "1.0"),
             ("next_review", "INTEGER", "NULL"),
+            ("embedding", "BLOB", "NULL"),
         ]:
             try:
                 conn.execute(
@@ -467,81 +468,205 @@ def save_memory(memory_type: str, title: str, content: str,
             (memory_type, category, title, content, keywords, confidence,
              now, now, project_scope, source)
         )
-        return cursor.lastrowid
+        new_id = cursor.lastrowid
+
+        # Compute and store embedding for semantic search
+        try:
+            from embedding_utils import embed_text
+            emb = embed_text(f"{title}. {content}")
+            if emb is not None:
+                conn.execute(
+                    "UPDATE structured_memory SET embedding = ? WHERE id = ?",
+                    (emb, new_id)
+                )
+        except Exception:
+            pass  # Graceful degradation if embeddings unavailable
+
+        return new_id
 
 
 def recall_memories(query: str = None, memory_type: str = None,
                     category: str = None, project_scope: str = None,
                     max_results: int = 10, db_path: str = None) -> list[dict]:
-    """Recall memories with keyword search, type filter, relevance scoring, and freshness decay."""
+    """Recall memories with hybrid semantic + keyword search, type filter, and freshness decay.
+    Uses embedding cosine similarity when available, falls back to keyword LIKE matching."""
+    import math
+
+    # Try embedding search path first
+    query_embedding = None
+    if query:
+        try:
+            from embedding_utils import embed_text
+            query_embedding = embed_text(query)
+        except Exception:
+            pass
+
     with get_db(db_path) as conn:
-        conditions = []
-        params = []
-        query_words = []
-
-        if memory_type:
-            conditions.append("memory_type = ?")
-            params.append(memory_type)
-        if category:
-            conditions.append("category = ?")
-            params.append(category)
-        if project_scope:
-            conditions.append("(project_scope = ? OR project_scope IS NULL)")
-            params.append(project_scope)
-        if query:
-            # Split query into words, case-insensitive match ANY word (OR)
-            query_words = [w.lower() for w in query.strip().split() if len(w) >= 2]
-            word_conditions = []
-            for word in query_words:
-                pattern = f"%{word}%"
-                word_conditions.append(
-                    "(LOWER(title) LIKE ? OR LOWER(content) LIKE ? OR LOWER(keywords) LIKE ?)")
-                params.extend([pattern, pattern, pattern])
-            if word_conditions:
-                conditions.append("(" + " OR ".join(word_conditions) + ")")
-
-        where = " AND ".join(conditions) if conditions else "1=1"
-        # Fetch more than needed for scoring
-        fetch_limit = max_results * 3
-        rows = conn.execute(
-            f"SELECT * FROM structured_memory WHERE {where} "
-            f"ORDER BY last_accessed DESC, confidence DESC "
-            f"LIMIT ?",
-            params + [fetch_limit]
-        ).fetchall()
-
-        # Score results by relevance + freshness
         now = int(time.time() * 1000)
         day_ms = 86400000
-        scored = []
-        for row in rows:
-            m = dict(row)
-            score = m.get("confidence", 0.5)
+        query_words = [w.lower() for w in query.strip().split() if len(w) >= 2] if query else []
 
-            # Relevance: count how many query words match
+        if query_embedding is not None:
+            # ── Semantic search path ──
+            # Fetch candidates with embeddings (filtered by type/category/scope)
+            conditions = ["embedding IS NOT NULL",
+                          "epistemic_status NOT IN ('disproven', 'superseded')"]
+            params = []
+            if memory_type:
+                conditions.append("memory_type = ?")
+                params.append(memory_type)
+            if category:
+                conditions.append("category = ?")
+                params.append(category)
+            if project_scope:
+                conditions.append("(project_scope = ? OR project_scope IS NULL)")
+                params.append(project_scope)
+
+            where = " AND ".join(conditions)
+            rows = conn.execute(
+                f"SELECT * FROM structured_memory WHERE {where}",
+                params
+            ).fetchall()
+
+            # Also fetch keyword-matched rows WITHOUT embeddings (fallback for un-embedded)
+            kw_conditions = ["embedding IS NULL",
+                             "epistemic_status NOT IN ('disproven', 'superseded')"]
+            kw_params = []
+            if memory_type:
+                kw_conditions.append("memory_type = ?")
+                kw_params.append(memory_type)
+            if category:
+                kw_conditions.append("category = ?")
+                kw_params.append(category)
+            if project_scope:
+                kw_conditions.append("(project_scope = ? OR project_scope IS NULL)")
+                kw_params.append(project_scope)
             if query_words:
-                searchable = f"{m.get('title', '')} {m.get('content', '')} {m.get('keywords', '')}".lower()
-                matches = sum(1 for w in query_words if w in searchable)
-                relevance = matches / len(query_words) if query_words else 0
-                score += relevance * 0.5  # Up to 0.5 bonus for full match
+                word_conds = []
+                for word in query_words:
+                    pattern = f"%{word}%"
+                    word_conds.append(
+                        "(LOWER(title) LIKE ? OR LOWER(content) LIKE ? OR LOWER(keywords) LIKE ?)")
+                    kw_params.extend([pattern, pattern, pattern])
+                kw_conditions.append("(" + " OR ".join(word_conds) + ")")
 
-            # Ebbinghaus forgetting curve: R = e^(-t/S) where S = strength
-            age_days = (now - (m.get("last_accessed") or m.get("created_at") or now)) / day_ms
-            strength = m.get("strength") or 1.0
-            if age_days <= 0:
-                freshness = 1.0
-            else:
-                import math
-                freshness = math.exp(-age_days / max(strength, 0.1))
-            score *= max(freshness, 0.05)  # Floor to avoid zero scores
+            kw_where = " AND ".join(kw_conditions)
+            kw_rows = conn.execute(
+                f"SELECT * FROM structured_memory WHERE {kw_where} LIMIT ?",
+                kw_params + [max_results * 3]
+            ).fetchall()
 
-            # Boost frequently used memories
-            use_count = m.get("use_count", 0)
-            if use_count > 5:
-                score += 0.1
+            from embedding_utils import cosine_similarity
 
-            m["_score"] = round(score, 3)
-            scored.append(m)
+            scored = []
+            for row in rows:
+                m = dict(row)
+                emb_bytes = m.pop("embedding", None)
+                if emb_bytes:
+                    semantic_sim = cosine_similarity(query_embedding, emb_bytes)
+                else:
+                    semantic_sim = 0.0
+
+                # Keyword score for blending
+                keyword_score = 0.0
+                if query_words:
+                    searchable = f"{m.get('title', '')} {m.get('content', '')} {m.get('keywords', '')}".lower()
+                    matches = sum(1 for w in query_words if w in searchable)
+                    keyword_score = matches / len(query_words) if query_words else 0
+
+                # Hybrid: 70% semantic + 30% keyword
+                relevance = semantic_sim * 0.7 + keyword_score * 0.3
+
+                # Freshness (Ebbinghaus)
+                age_days = (now - (m.get("last_accessed") or m.get("created_at") or now)) / day_ms
+                strength = m.get("strength") or 1.0
+                freshness = math.exp(-age_days / max(strength, 0.1)) if age_days > 0 else 1.0
+
+                score = (relevance * 0.8 + m.get("confidence", 0.5) * 0.2) * max(freshness, 0.05)
+                if m.get("use_count", 0) > 5:
+                    score += 0.05
+
+                m["_score"] = round(score, 3)
+                m["_semantic_sim"] = round(semantic_sim, 3)
+                scored.append(m)
+
+            # Add keyword-only fallback rows (un-embedded memories)
+            for row in kw_rows:
+                m = dict(row)
+                m.pop("embedding", None)
+                keyword_score = 0.0
+                if query_words:
+                    searchable = f"{m.get('title', '')} {m.get('content', '')} {m.get('keywords', '')}".lower()
+                    matches = sum(1 for w in query_words if w in searchable)
+                    keyword_score = matches / len(query_words) if query_words else 0
+
+                age_days = (now - (m.get("last_accessed") or m.get("created_at") or now)) / day_ms
+                strength = m.get("strength") or 1.0
+                freshness = math.exp(-age_days / max(strength, 0.1)) if age_days > 0 else 1.0
+
+                score = (keyword_score * 0.8 + m.get("confidence", 0.5) * 0.2) * max(freshness, 0.05)
+                if m.get("use_count", 0) > 5:
+                    score += 0.05
+
+                m["_score"] = round(score, 3)
+                m["_semantic_sim"] = 0.0
+                scored.append(m)
+
+        else:
+            # ── Keyword-only fallback (original path) ──
+            conditions = []
+            params = []
+
+            if memory_type:
+                conditions.append("memory_type = ?")
+                params.append(memory_type)
+            if category:
+                conditions.append("category = ?")
+                params.append(category)
+            if project_scope:
+                conditions.append("(project_scope = ? OR project_scope IS NULL)")
+                params.append(project_scope)
+            if query_words:
+                word_conditions = []
+                for word in query_words:
+                    pattern = f"%{word}%"
+                    word_conditions.append(
+                        "(LOWER(title) LIKE ? OR LOWER(content) LIKE ? OR LOWER(keywords) LIKE ?)")
+                    params.extend([pattern, pattern, pattern])
+                if word_conditions:
+                    conditions.append("(" + " OR ".join(word_conditions) + ")")
+
+            where = " AND ".join(conditions) if conditions else "1=1"
+            fetch_limit = max_results * 3
+            rows = conn.execute(
+                f"SELECT * FROM structured_memory WHERE {where} "
+                f"ORDER BY last_accessed DESC, confidence DESC "
+                f"LIMIT ?",
+                params + [fetch_limit]
+            ).fetchall()
+
+            scored = []
+            for row in rows:
+                m = dict(row)
+                m.pop("embedding", None)
+                score = m.get("confidence", 0.5)
+
+                if query_words:
+                    searchable = f"{m.get('title', '')} {m.get('content', '')} {m.get('keywords', '')}".lower()
+                    matches = sum(1 for w in query_words if w in searchable)
+                    relevance = matches / len(query_words) if query_words else 0
+                    score += relevance * 0.5
+
+                age_days = (now - (m.get("last_accessed") or m.get("created_at") or now)) / day_ms
+                strength = m.get("strength") or 1.0
+                freshness = math.exp(-age_days / max(strength, 0.1)) if age_days > 0 else 1.0
+                score *= max(freshness, 0.05)
+
+                if m.get("use_count", 0) > 5:
+                    score += 0.1
+
+                m["_score"] = round(score, 3)
+                scored.append(m)
 
         # Sort by computed score descending, take top N
         scored.sort(key=lambda m: m["_score"], reverse=True)
@@ -551,7 +676,6 @@ def recall_memories(query: str = None, memory_type: str = None,
         ids = [m["id"] for m in results]
         if ids:
             placeholders = ",".join("?" for _ in ids)
-            # Strengthen on access (SM-2 pattern: strength grows with each review)
             conn.execute(
                 f"UPDATE structured_memory SET last_accessed = ?, use_count = use_count + 1, "
                 f"strength = MIN(strength * (1.0 + 0.1 * COALESCE(ease_factor, 2.5)), 365.0), "
@@ -1540,23 +1664,51 @@ def resolve_impasse(impasse_id: int, resolution: str,
 
 
 def find_similar_impasse(goal: str, db_path: str = None) -> list[dict]:
-    """Find past impasses similar to current goal (for learning from past resolutions)."""
+    """Find past impasses similar to current goal (for learning from past resolutions).
+    Uses embedding similarity when available, falls back to keyword matching."""
+    # Try embedding search
+    try:
+        from embedding_utils import embed_text, cosine_similarity
+        goal_emb = embed_text(goal)
+    except Exception:
+        goal_emb = None
+
     words = [w.lower() for w in goal.strip().split() if len(w) >= 3]
-    if not words:
-        return []
+
     with get_db(db_path) as conn:
-        conditions = []
-        params = []
-        for word in words:
-            conditions.append("(LOWER(original_goal) LIKE ? OR LOWER(stuck_description) LIKE ?)")
-            params.extend([f"%{word}%", f"%{word}%"])
-        where = " OR ".join(conditions)
         rows = conn.execute(
-            f"SELECT * FROM impasse_log WHERE status = 'resolved' AND ({where}) "
-            f"ORDER BY resolved_at DESC LIMIT 5",
-            params
+            "SELECT * FROM impasse_log WHERE status = 'resolved' "
+            "ORDER BY resolved_at DESC LIMIT 50"
         ).fetchall()
-        return [dict(r) for r in rows]
+
+        if not rows:
+            return []
+
+        scored = []
+        for row in rows:
+            m = dict(row)
+            text = f"{m.get('original_goal', '')} {m.get('stuck_description', '')}"
+
+            if goal_emb is not None:
+                try:
+                    row_emb = embed_text(text)
+                    if row_emb:
+                        m["_score"] = cosine_similarity(goal_emb, row_emb)
+                        scored.append(m)
+                        continue
+                except Exception:
+                    pass
+
+            # Keyword fallback
+            if words:
+                text_lower = text.lower()
+                matches = sum(1 for w in words if w in text_lower)
+                if matches > 0:
+                    m["_score"] = matches / len(words)
+                    scored.append(m)
+
+        scored.sort(key=lambda m: m["_score"], reverse=True)
+        return scored[:5]
 
 
 def get_open_impasses(db_path: str = None) -> list[dict]:
@@ -1632,7 +1784,9 @@ def chunk_memories(source_id: int, target_id: int, chunk_title: str,
 def find_contradicting_memories(content: str, keywords: str = None,
                                  db_path: str = None) -> list[dict]:
     """Find memories that may contradict the given content.
-    Uses keyword overlap + negation patterns to detect potential conflicts."""
+    Uses embedding similarity to find semantically related memories,
+    then negation-polarity analysis to detect contradictions.
+    Falls back to keyword overlap if embeddings unavailable."""
     words = [w.lower() for w in content.strip().split() if len(w) >= 3]
     if not words:
         return []
@@ -1645,43 +1799,113 @@ def find_contradicting_memories(content: str, keywords: str = None,
     content_lower = content.lower()
     content_has_negation = any(neg in content_lower for neg in negations)
 
-    with get_db(db_path) as conn:
-        # Find memories with high keyword overlap
-        conditions = []
-        params = []
-        for word in words[:10]:  # Limit to avoid huge queries
-            if word not in negations:
-                pattern = f"%{word}%"
-                conditions.append(
-                    "(LOWER(title) LIKE ? OR LOWER(content) LIKE ?)")
-                params.extend([pattern, pattern])
-        if not conditions:
-            return []
-        where = " OR ".join(conditions)
-        rows = conn.execute(
-            f"SELECT * FROM structured_memory WHERE ({where}) "
-            f"AND epistemic_status != 'disproven' "
-            f"ORDER BY confidence DESC LIMIT 20",
-            params
-        ).fetchall()
+    # Try embedding-based candidate retrieval
+    content_emb = None
+    try:
+        from embedding_utils import embed_text, cosine_similarity
+        content_emb = embed_text(content)
+    except Exception:
+        pass
 
+    with get_db(db_path) as conn:
+        if content_emb is not None:
+            # Semantic: fetch all non-disproven memories with embeddings
+            rows = conn.execute(
+                "SELECT * FROM structured_memory "
+                "WHERE embedding IS NOT NULL AND epistemic_status != 'disproven' "
+            ).fetchall()
+
+            # Score by cosine similarity, keep top candidates
+            candidates = []
+            for row in rows:
+                m = dict(row)
+                emb = m.pop("embedding", None)
+                if emb:
+                    sim = cosine_similarity(content_emb, emb)
+                    if sim > 0.3:  # Only consider reasonably similar memories
+                        m["_semantic_sim"] = sim
+                        candidates.append(m)
+            candidates.sort(key=lambda m: m["_semantic_sim"], reverse=True)
+            candidates = candidates[:20]
+        else:
+            # Keyword fallback
+            conditions = []
+            params = []
+            for word in words[:10]:
+                if word not in negations:
+                    pattern = f"%{word}%"
+                    conditions.append(
+                        "(LOWER(title) LIKE ? OR LOWER(content) LIKE ?)")
+                    params.extend([pattern, pattern])
+            if not conditions:
+                return []
+            where = " OR ".join(conditions)
+            rows = conn.execute(
+                f"SELECT * FROM structured_memory WHERE ({where}) "
+                f"AND epistemic_status != 'disproven' "
+                f"ORDER BY confidence DESC LIMIT 20",
+                params
+            ).fetchall()
+            candidates = [dict(r) for r in rows]
+            for c in candidates:
+                c.pop("embedding", None)
+
+        # Negation polarity analysis on candidates
         contradictions = []
-        for row in rows:
-            m = dict(row)
+        for m in candidates:
             m_content = m.get("content", "").lower()
             m_has_negation = any(neg in m_content for neg in negations)
 
-            # Opposing negation polarity suggests contradiction
             if content_has_negation != m_has_negation:
-                # Count shared topic words (excluding negation words)
                 topic_words = [w for w in words if w not in negations]
                 shared = sum(1 for w in topic_words if w in m_content)
                 if shared >= 2 or (shared >= 1 and len(topic_words) <= 3):
                     m["_contradiction_score"] = shared / max(len(topic_words), 1)
+                    if "_semantic_sim" in m:
+                        m["_contradiction_score"] += m["_semantic_sim"] * 0.3
                     contradictions.append(m)
 
         contradictions.sort(key=lambda m: m["_contradiction_score"], reverse=True)
         return contradictions[:5]
+
+
+def embed_all_memories(batch_size: int = 50, db_path: str = None) -> dict:
+    """Backfill embeddings for all memories that don't have one yet.
+    Run once after installing sentence-transformers to enable semantic search."""
+    try:
+        from embedding_utils import embed_text, embedding_available
+        if not embedding_available():
+            return {"error": "sentence-transformers not installed. Run: pip install sentence-transformers numpy"}
+    except ImportError:
+        return {"error": "embedding_utils module not found"}
+
+    with get_db(db_path) as conn:
+        rows = conn.execute(
+            "SELECT id, title, content FROM structured_memory WHERE embedding IS NULL"
+        ).fetchall()
+
+    total = len(rows)
+    embedded = 0
+    errors = 0
+
+    for i in range(0, total, batch_size):
+        batch = rows[i:i + batch_size]
+        with get_db(db_path) as conn:
+            for row in batch:
+                text = f"{row['title']}. {row['content']}"
+                try:
+                    emb = embed_text(text)
+                    if emb is not None:
+                        conn.execute(
+                            "UPDATE structured_memory SET embedding = ? WHERE id = ?",
+                            (emb, row["id"])
+                        )
+                        embedded += 1
+                except Exception:
+                    errors += 1
+
+    return {"embedded": embedded, "total": total, "errors": errors,
+            "remaining": total - embedded - errors}
 
 
 def revise_belief(new_content: str, new_title: str, memory_type: str = "semantic",
