@@ -1,0 +1,6 @@
+{
+  "serena": {
+    "command": "serena",
+    "args": ["start-mcp-server"]
+  }
+}

@@ -152,6 +152,11 @@ this by being a single, always-called entry point.
 | "Review changes", "check my diff" | `analyze_git_diff(project_path)` |
 | Repeated build errors (3+) | `error_diagnosis` → `detect_impasse` if still stuck |
 | Successful multi-step fix | `record_procedure` to compile the pattern |
+| "Lint", "check style", "code quality" | `smart_lint(project_path)` |
+| "Format", "reformat", "fix style" | `smart_format(project_path)` |
+| "Security", "vulnerabilities", "audit deps" | `dependency_check(project_path)` |
+| "Coverage", "what's tested", "uncovered" | `test_coverage(project_path)` |
+| Tool failed, need alternative | `get_alternative_tools(failed_tool)` (self-healing) |
 
 ### DAB Proactive Use Cases
 
@@ -204,6 +209,8 @@ You have the `wizard` MCP server providing 90+ tools organized into:
 - **Defeasible reasoning** (v4): `add_defeater`, `get_defeaters` — Pollock's rebutting/undercutting defeaters
 - **Revision audit** (v4): `belief_revision_history` — audit trail of all belief changes
 - **Coding workflow** (v5): `smart_build`, `smart_test`, `parse_build_errors`, `analyze_git_diff`, `generate_commit_msg`, `error_diagnosis`, `project_detect` — automated build/test/review
+- **Code quality** (v8): `smart_lint`, `smart_format`, `dependency_check`, `test_coverage` — linting, formatting, vulnerability scanning, coverage
+- **Self-healing routing** (v8): `get_alternative_tools` — when a tool fails, suggests alternatives from transition graph
 
 ## Build (C++ Bridge Service)
 

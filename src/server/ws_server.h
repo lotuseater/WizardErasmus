@@ -79,6 +79,11 @@ private:
 
     void sendInstanceList(ix::WebSocket& ws, ClientSession& session);
 
+    // Thread-safe send: looks up WS by conn_id, no-op if connection closed
+    void safeSend(const std::string& conn_id, ClientSession& session,
+                  const std::string& type, const nlohmann::json& payload);
+    void safeSendInstanceList(const std::string& conn_id, ClientSession& session);
+
     ServerConfig config_;
     std::shared_ptr<core::InstanceManager> instance_mgr_;
     Auth auth_;

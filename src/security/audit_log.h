@@ -21,6 +21,12 @@ public:
     void logAskUser(std::string_view tool_name, std::string_view target,
                     bool user_approved);
 
+    // Calibration tracking: log predicted confidence vs actual outcome
+    void logPrediction(std::string_view action, double confidence_db,
+                       std::string_view domain = "");
+    void logOutcome(std::string_view action, bool success,
+                    std::string_view details = "");
+
 private:
     void write(std::string_view verdict, std::string_view tool_name,
                std::string_view target, std::string_view extra);

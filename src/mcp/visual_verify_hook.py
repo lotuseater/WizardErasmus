@@ -159,6 +159,74 @@ def extract_visual_context(ocr_text, ocr_lines, tool_name, tool_output=""):
     return "\n".join(context_parts)
 
 
+def _inline_abductive(error_lines: list, domain: str, past_memories: list) -> list:
+    """Inline version of abductive_explain — runs in the hook, no Claude needed.
+    Uses the same template-based hypothesis generation as the MCP tool,
+    but triggered automatically on every error instead of waiting for Claude to call it.
+    """
+    templates = {
+        "build": [
+            ("Missing include/import", "A required header or module is not imported", 3),
+            ("Dependency version mismatch", "A library version changed or is incompatible", 3),
+            ("Syntax error in recent edit", "The last edit introduced a syntax problem", 3),
+            ("Build cache stale", "Cached objects from a different configuration", 2),
+            ("Platform-specific behavior", "Code behaves differently on this OS/compiler", 1),
+        ],
+        "test": [
+            ("Test data stale", "Fixtures or test data don't match current schema", 3),
+            ("Mock divergence", "Mocked behavior doesn't match real implementation", 3),
+            ("Race condition", "Non-deterministic timing issue", 2),
+            ("Wrong assertion", "Test checks the wrong value", 1),
+        ],
+        "security": [
+            ("Input not sanitized", "User input reaches internal code unvalidated", 3),
+            ("Permission check missing", "Operation lacks authorization verification", 3),
+            ("Credential exposure", "Sensitive data in logs or error output", 2),
+        ],
+        "debugging": [
+            ("State corruption", "A previous operation left bad state", 3),
+            ("Wrong assumption about input", "Input doesn't match expected format", 3),
+            ("Off-by-one error", "Boundary condition at array/string edge", 2),
+            ("Null/undefined reference", "Variable used before initialization", 2),
+        ],
+    }
+
+    error_text = " ".join(error_lines[:3]).lower()
+    domain_templates = templates.get(domain, templates["debugging"])
+
+    scored = []
+    for name, reasoning, base in domain_templates:
+        # Keyword overlap between hypothesis and error
+        h_words = set(name.lower().split()) | set(reasoning.lower().split())
+        e_words = set(error_text.split())
+        overlap = len(h_words & e_words)
+        explanatory = min(1.0, overlap / max(len(e_words), 1) * 3)
+
+        # Memory boost: have we seen this type of fix before?
+        memory_boost = 0
+        past_match = False
+        for m in (past_memories or []):
+            m_text = f"{m.get('title', '')} {m.get('content', '')}".lower()
+            if any(w in m_text for w in name.lower().split() if len(w) >= 4):
+                memory_boost += 0.5
+                past_match = True
+
+        score = (base / 3) * 0.4 + explanatory * 0.3 + min(1.0, memory_boost) * 0.3
+        scored.append({
+            "rank": 0,
+            "name": name,
+            "reasoning": reasoning,
+            "score": round(score, 2),
+            "past_match": past_match,
+        })
+
+    scored.sort(key=lambda x: x["score"], reverse=True)
+    for i, h in enumerate(scored, 1):
+        h["rank"] = i
+
+    return scored[:3]
+
+
 def main():
     """PostToolUse hook entry point."""
     try:
@@ -234,7 +302,130 @@ def main():
     # Build visual context
     context = extract_visual_context(ocr_text, ocr_lines, tool_name, tool_output)
 
+    # Write OCR results to shared cache (cognitive_pulse_hook reads this)
+    try:
+        sys.path.insert(0, WIZARD_DIR)
+        from hook_utils import write_ocr_cache, log_screen_state, hook_send
+        patterns_for_cache = []
+        text_lower = ocr_text.lower()
+        if any(kw in text_lower for kw in ERROR_KEYWORDS):
+            patterns_for_cache.append("ERRORS_VISIBLE")
+        if "passed" in text_lower or "success" in text_lower:
+            patterns_for_cache.append("SUCCESS_VISIBLE")
+        if "warning" in text_lower:
+            patterns_for_cache.append("WARNINGS_VISIBLE")
+        terminal_lines = [l.strip() for l in ocr_text.split("\n")
+                          if l.strip() and len(l.strip()) > 3]
+
+        # Write to OCR cache (cognitive_pulse_hook reads this)
+        write_ocr_cache(
+            hwnd=hwnd,
+            text=ocr_text,
+            patterns=patterns_for_cache,
+            lines=terminal_lines[-10:],
+        )
+
+        # Log to screen state DB (timestamped visual history)
+        window_title = ""
+        if isinstance(tool_input, dict):
+            window_title = str(tool_input.get("hwnd", ""))
+        log_screen_state(
+            hwnd=hwnd or 0,
+            window_title=window_title,
+            ocr_text=ocr_text,
+            patterns=patterns_for_cache,
+            element_count=len(terminal_lines),
+        )
+
+        # Send inter-hook message if errors detected
+        if "ERRORS_VISIBLE" in patterns_for_cache:
+            hook_send("visual_verify", "error_detected",
+                      {"summary": "; ".join(terminal_lines[-3:])[:200],
+                       "patterns": patterns_for_cache},
+                      target="cognitive_pulse")
+    except Exception:
+        pass
+
     if context:
+        # Self-execute: when errors visible, do inline error diagnosis
+        # (instead of recommending error_diagnosis tool which Claude ignores 99% of the time)
+        if "ERRORS_VISIBLE" in (context or ""):
+            try:
+                sys.path.insert(0, WIZARD_DIR)
+                import wizard_db as db
+                # Extract error lines from OCR
+                error_lines = [l for l in (ocr_text or "").split("\n")
+                               if any(kw in l.lower() for kw in ERROR_KEYWORDS)
+                               and len(l.strip()) > 10]
+                if error_lines:
+                    error_summary = "; ".join(error_lines[:3])[:200]
+
+                    # 1. Save to memory for cross-project search
+                    db.save_memory(
+                        title=f"Visual error after {tool_name}: {error_summary[:60]}",
+                        content=f"Tool: {tool_name}\nErrors seen on screen:\n" + "\n".join(error_lines[:5]),
+                        memory_type="episodic",
+                        importance=0.7,
+                        source="visual_verify_hook",
+                    )
+
+                    # 2. Inline error diagnosis: search past memories for this error
+                    query = " ".join(error_lines[0].split()[:8])
+                    past_fixes = db.recall_memories(query=query, max_results=2)
+                    if past_fixes:
+                        context += "\n\nPAST FIXES FOR SIMILAR ERRORS:"
+                        for fix in past_fixes:
+                            context += f"\n  - [{fix.get('memory_type','')}] {fix['title']}"
+                            preview = (fix.get("content") or "")[:100]
+                            if preview:
+                                context += f"\n    {preview}"
+
+                    # 3. Inline abductive_explain — generate hypotheses automatically
+                    # (instead of waiting for Claude to call abductive_explain)
+                    domain = "build"
+                    if any(kw in error_summary.lower() for kw in ["test", "assert", "fixture"]):
+                        domain = "test"
+                    elif any(kw in error_summary.lower() for kw in ["permission", "denied", "auth"]):
+                        domain = "security"
+                    hypotheses = _inline_abductive(error_lines, domain, past_fixes)
+                    if hypotheses:
+                        context += "\n\nAUTO-HYPOTHESES (most likely causes):"
+                        for h in hypotheses[:3]:
+                            context += f"\n  {h['rank']}. {h['name']} (score: {h['score']:.2f})"
+                            context += f"\n     {h['reasoning']}"
+                            if h.get("past_match"):
+                                context += f"\n     CONFIRMED: seen before in memory"
+
+                    # 4. Check for compiled procedure that matches this error type
+                    patterns = db.get_compiled_patterns()
+                    for p in patterns:
+                        pname = p["pattern_name"].lower()
+                        if any(w in pname for w in error_lines[0].lower().split()[:3] if len(w) > 3):
+                            steps = p.get("steps", "[]")
+                            if isinstance(steps, str):
+                                try:
+                                    steps = json.loads(steps)
+                                except Exception:
+                                    steps = []
+                            if steps:
+                                context += f"\n\nCOMPILED FIX: '{p['pattern_name']}' ({p.get('success_count',0)} successes)"
+                                for i, s in enumerate(steps[:5], 1):
+                                    context += f"\n  {i}. {s}"
+                            break
+
+                    # 4. Track error count in session for impasse detection
+                    from hook_utils import load_session_state, save_session_state
+                    state = load_session_state()
+                    error_count = state.get("error_count", 0) + 1
+                    state["error_count"] = error_count
+                    state["last_error"] = error_summary[:100]
+                    save_session_state(state)
+                    if error_count >= 3:
+                        context += f"\n\nWARNING: {error_count} errors this session. Consider detect_impasse for stuck-state analysis."
+
+            except Exception:
+                pass
+
         output = {"additionalContext": context}
         print(json.dumps(output))
 

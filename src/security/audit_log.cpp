@@ -37,6 +37,26 @@ void AuditLog::logAskUser(std::string_view tool_name, std::string_view target,
           user_approved ? "user_approved=true" : "user_approved=false");
 }
 
+void AuditLog::logPrediction(std::string_view action, double confidence_db,
+                             std::string_view domain) {
+    std::string detail = "confidence_db=" + std::to_string(confidence_db);
+    if (!domain.empty()) {
+        detail += " domain=";
+        detail += domain;
+    }
+    write("PREDICT", action, "", detail);
+}
+
+void AuditLog::logOutcome(std::string_view action, bool success,
+                          std::string_view details) {
+    std::string detail = success ? "outcome=success" : "outcome=failure";
+    if (!details.empty()) {
+        detail += " ";
+        detail += details;
+    }
+    write("OUTCOME", action, "", detail);
+}
+
 void AuditLog::write(std::string_view verdict, std::string_view tool_name,
                      std::string_view target, std::string_view extra) {
     std::lock_guard lock(mutex_);

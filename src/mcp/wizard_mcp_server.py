@@ -1084,7 +1084,7 @@ def tool_send_to_instance(args):
     time.sleep(0.3)
     run_dab("clipboard_set", args["instruction"])
     run_dab("send_keys", hwnd, "^v")
-    _time.sleep(0.2)
+    time.sleep(0.2)
     run_dab("send_keys", hwnd, "{ENTER}")
 
     db().update_instance(args["instance_id"], state="working",
@@ -3031,14 +3031,20 @@ def tool_multi_hypothesis(args):
        "steps": {"type": "array", "items": {"type": "string"},
                  "description": "Ordered list of steps taken"},
        "success": {"type": "boolean", "description": "Did the procedure succeed?"},
-       "duration_ms": {"type": "number", "description": "How long it took (optional)"}},
+       "duration_ms": {"type": "number", "description": "How long it took (optional)"},
+       "preconditions": {"type": "array", "items": {"type": "string"},
+                         "description": "What must be true for this procedure to work (Curry-Howard)"},
+       "postconditions": {"type": "array", "items": {"type": "string"},
+                          "description": "What is true after successful execution"}},
       ["pattern_name", "steps"])
 def tool_record_procedure(args):
     if args.get("success", True):
         result = db().record_pattern_step(
             args["pattern_name"],
             args["steps"],
-            args.get("duration_ms")
+            args.get("duration_ms"),
+            preconditions=args.get("preconditions"),
+            postconditions=args.get("postconditions"),
         )
         # If newly compiled, also save as procedural memory
         if result.get("compiled") and result.get("count") == 3:
@@ -4305,6 +4311,229 @@ def tool_project_detect(args):
         "test_cmd": info["test_cmd"],
         "config_files": extras,
     }
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  CODING WORKFLOW: Lint, Format, Coverage, Dependency Check
+# ═══════════════════════════════════════════════════════════════════════
+
+@tool("smart_lint",
+      "Run linter on project files. Auto-detects: ruff/flake8 for Python, "
+      "eslint for JS/TS, clang-tidy for C++. Returns structured warnings. "
+      "AUTO-INVOKE when: reviewing code quality; before committing.",
+      {"project_path": {"type": "string", "description": "Project root (default: cwd)"},
+       "files": {"type": "array", "items": {"type": "string"},
+                 "description": "Specific files to lint (optional, default: all)"}},
+      [])
+def tool_smart_lint(args):
+    project_path = args.get("project_path", os.getcwd())
+    files = args.get("files", [])
+    info = _detect_project_type(project_path)
+    results = []
+
+    if "python" in info.get("types", []):
+        # Try ruff first (fast), fallback to flake8
+        for linter, cmd_fmt in [("ruff", "ruff check --output-format=json {}"),
+                                ("flake8", "flake8 --format=json {}")]:
+            target = " ".join(files) if files else "."
+            cmd = cmd_fmt.format(target)
+            try:
+                r = subprocess.run(cmd.split(), capture_output=True, timeout=60,
+                                   cwd=project_path)
+                output = r.stdout.decode("utf-8", errors="replace")
+                if output.strip():
+                    try:
+                        issues = json.loads(output)
+                        results.append({"linter": linter, "issues": issues[:20],
+                                        "total": len(issues) if isinstance(issues, list) else "?"})
+                    except json.JSONDecodeError:
+                        results.append({"linter": linter, "raw": output[:500]})
+                    break
+            except (FileNotFoundError, subprocess.TimeoutExpired):
+                continue
+
+    if "javascript" in info.get("types", []) or "typescript" in info.get("types", []):
+        target = " ".join(files) if files else "."
+        try:
+            r = subprocess.run(["npx", "eslint", "--format=json", target],
+                               capture_output=True, timeout=60, cwd=project_path)
+            output = r.stdout.decode("utf-8", errors="replace")
+            if output.strip():
+                try:
+                    issues = json.loads(output)
+                    total = sum(len(f.get("messages", [])) for f in issues) if isinstance(issues, list) else "?"
+                    results.append({"linter": "eslint", "total": total})
+                except json.JSONDecodeError:
+                    results.append({"linter": "eslint", "raw": output[:500]})
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            pass
+
+    if not results:
+        return {"status": "no_linter", "message": "No supported linter found. Install ruff (pip install ruff) or eslint."}
+
+    return {"status": "ok", "results": results}
+
+
+@tool("smart_format",
+      "Run code formatter. Auto-detects: ruff format/black for Python, "
+      "prettier for JS/TS, clang-format for C++. "
+      "AUTO-INVOKE when: user asks to format code; before committing.",
+      {"project_path": {"type": "string", "description": "Project root (default: cwd)"},
+       "files": {"type": "array", "items": {"type": "string"},
+                 "description": "Specific files to format (optional)"},
+       "check_only": {"type": "boolean", "description": "Only check, don't modify (default: true)"}},
+      [])
+def tool_smart_format(args):
+    project_path = args.get("project_path", os.getcwd())
+    files = args.get("files", [])
+    check_only = args.get("check_only", True)
+    info = _detect_project_type(project_path)
+    results = []
+
+    if "python" in info.get("types", []):
+        target = " ".join(files) if files else "."
+        check_flag = "--check" if check_only else ""
+        for fmt, cmd_parts in [("ruff format", ["ruff", "format"]),
+                                ("black", ["black"])]:
+            try:
+                cmd = cmd_parts + ([check_flag] if check_flag else []) + [target]
+                r = subprocess.run(cmd, capture_output=True, timeout=60, cwd=project_path)
+                output = (r.stdout.decode("utf-8", errors="replace") +
+                          r.stderr.decode("utf-8", errors="replace"))
+                results.append({"formatter": fmt, "exit_code": r.returncode,
+                                "output": output[:500]})
+                break
+            except (FileNotFoundError, subprocess.TimeoutExpired):
+                continue
+
+    if not results:
+        return {"status": "no_formatter", "message": "No supported formatter found. Install ruff (pip install ruff)."}
+
+    return {"status": "ok", "results": results}
+
+
+@tool("dependency_check",
+      "Scan project dependencies for known vulnerabilities. "
+      "Uses pip-audit for Python, npm audit for Node.js. "
+      "AUTO-INVOKE when: reviewing security; before deploy; new dependencies added.",
+      {"project_path": {"type": "string", "description": "Project root (default: cwd)"}},
+      [])
+def tool_dependency_check(args):
+    project_path = args.get("project_path", os.getcwd())
+    info = _detect_project_type(project_path)
+    results = []
+
+    if "python" in info.get("types", []):
+        # Try pip-audit first, then safety
+        for tool_name, cmd in [("pip-audit", ["pip-audit", "--format=json"]),
+                                ("safety", ["safety", "check", "--json"])]:
+            try:
+                r = subprocess.run(cmd, capture_output=True, timeout=120, cwd=project_path)
+                output = r.stdout.decode("utf-8", errors="replace")
+                if output.strip():
+                    try:
+                        vulns = json.loads(output)
+                        results.append({"tool": tool_name, "vulnerabilities": vulns[:20] if isinstance(vulns, list) else vulns})
+                    except json.JSONDecodeError:
+                        results.append({"tool": tool_name, "raw": output[:500]})
+                else:
+                    results.append({"tool": tool_name, "vulnerabilities": [], "message": "No vulnerabilities found"})
+                break
+            except (FileNotFoundError, subprocess.TimeoutExpired):
+                continue
+
+    if "javascript" in info.get("types", []) or "typescript" in info.get("types", []):
+        try:
+            r = subprocess.run(["npm", "audit", "--json"], capture_output=True,
+                               timeout=120, cwd=project_path)
+            output = r.stdout.decode("utf-8", errors="replace")
+            if output.strip():
+                try:
+                    audit = json.loads(output)
+                    results.append({"tool": "npm-audit", "vulnerabilities": audit.get("vulnerabilities", {})})
+                except json.JSONDecodeError:
+                    results.append({"tool": "npm-audit", "raw": output[:500]})
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            pass
+
+    if not results:
+        return {"status": "no_scanner", "message": "No vulnerability scanner found. Install pip-audit (pip install pip-audit)."}
+
+    return {"status": "ok", "results": results}
+
+
+@tool("test_coverage",
+      "Run tests with coverage analysis. Returns uncovered lines. "
+      "Uses coverage.py for Python, gcov for C++. "
+      "AUTO-INVOKE when: checking test quality; after adding tests.",
+      {"project_path": {"type": "string", "description": "Project root (default: cwd)"},
+       "test_cmd": {"type": "string", "description": "Custom test command (optional)"}},
+      [])
+def tool_test_coverage(args):
+    project_path = args.get("project_path", os.getcwd())
+    info = _detect_project_type(project_path)
+
+    if "python" in info.get("types", []):
+        test_cmd = args.get("test_cmd") or info.get("test_cmd", "pytest")
+        try:
+            # Run with coverage
+            r = subprocess.run(
+                ["python", "-m", "coverage", "run", "-m"] + test_cmd.split(),
+                capture_output=True, timeout=120, cwd=project_path
+            )
+            test_output = r.stdout.decode("utf-8", errors="replace")
+
+            # Generate JSON report
+            r2 = subprocess.run(
+                ["python", "-m", "coverage", "json", "-o", "-"],
+                capture_output=True, timeout=30, cwd=project_path
+            )
+            report_output = r2.stdout.decode("utf-8", errors="replace")
+
+            try:
+                report = json.loads(report_output)
+                totals = report.get("totals", {})
+                files = {}
+                for fname, fdata in report.get("files", {}).items():
+                    missing = fdata.get("missing_lines", [])
+                    if missing:
+                        files[fname] = {"coverage": fdata.get("summary", {}).get("percent_covered", 0),
+                                        "missing_lines": missing[:20]}
+                return {
+                    "status": "ok",
+                    "total_coverage": totals.get("percent_covered", 0),
+                    "total_statements": totals.get("num_statements", 0),
+                    "uncovered_files": files,
+                    "test_output_tail": test_output[-500:],
+                }
+            except json.JSONDecodeError:
+                return {"status": "ok", "test_output": test_output[:1000],
+                        "coverage_raw": report_output[:500]}
+
+        except FileNotFoundError:
+            return {"status": "error", "message": "coverage not installed. Run: pip install coverage"}
+        except subprocess.TimeoutExpired:
+            return {"status": "error", "message": "Tests timed out (120s)"}
+
+    return {"status": "unsupported", "message": f"Coverage not supported for project types: {info.get('types', [])}"}
+
+
+@tool("get_alternative_tools",
+      "Self-healing tool routing: when a tool fails, suggests alternatives from "
+      "the transition graph. Reweights failed path and finds next best tool. "
+      "Based on arXiv 2603.01548 pattern. "
+      "AUTO-INVOKE when: a tool call fails; need fallback approach.",
+      {"failed_tool": {"type": "string", "description": "Name of the tool that failed"},
+       "context_type": {"type": "string", "description": "Action context: build/test/debug/edit/commit"}},
+      ["failed_tool"])
+def tool_get_alternative_tools(args):
+    alternatives = db().get_alternative_tools(
+        args["failed_tool"],
+        args.get("context_type")
+    )
+    if not alternatives:
+        return {"status": "no_alternatives", "message": "No alternative tools found in history"}
+    return {"status": "ok", "failed_tool": args["failed_tool"], "alternatives": alternatives}
 
 
 # ═══════════════════════════════════════════════════════════════════════

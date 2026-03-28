@@ -21,15 +21,23 @@ std::expected<json, std::string> DabSubprocess::runDab(
     const std::vector<std::string>& args,
     int timeout_ms) const {
 
-    // Build command line
-    std::string cmd = std::format("{} \"{}\"", python_cmd_, dab_script_.string());
-    for (const auto& arg : args) {
-        // Quote args that contain spaces
-        if (arg.find(' ') != std::string::npos) {
-            cmd += std::format(" \"{}\"", arg);
-        } else {
-            cmd += " " + arg;
+    // Build command line with proper shell-escaping to prevent injection.
+    // Every argument is quoted and internal quotes/backslashes are escaped.
+    auto shell_escape = [](const std::string& s) -> std::string {
+        std::string escaped;
+        escaped.reserve(s.size() + 4);
+        escaped += '"';
+        for (char c : s) {
+            if (c == '"' || c == '\\') escaped += '\\';
+            escaped += c;
         }
+        escaped += '"';
+        return escaped;
+    };
+
+    std::string cmd = std::format("{} {}", python_cmd_, shell_escape(dab_script_.string()));
+    for (const auto& arg : args) {
+        cmd += " " + shell_escape(arg);
     }
 
     spdlog::debug("DAB command: {}", cmd);
@@ -57,9 +65,9 @@ std::expected<json, std::string> DabSubprocess::runDab(
     }
 
 #ifdef _WIN32
-    int status = _pclose(pipe);
+    [[maybe_unused]] int status = _pclose(pipe);
 #else
-    int status = pclose(pipe);
+    [[maybe_unused]] int status = pclose(pipe);
 #endif
 
     if (output.empty()) {

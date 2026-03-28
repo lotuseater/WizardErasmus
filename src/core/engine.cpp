@@ -10,6 +10,8 @@
 #include "tools/analysis_tools.h"
 #include "tools/index_tools.h"
 #include "tools/memory_tools.h"
+#include "tools/cognitive_tools.h"
+#include "tools/htn_tools.h"
 #include "tools/lsp_tools.h"
 #include "index/knowledge_seed.h"
 
@@ -57,6 +59,16 @@ Engine::Engine(const AppConfig& config)
     // Seed knowledge base with foundational patterns (runs once)
     index::seedKnowledgeBase(*knowledge_base_);
 
+    // Set up cognitive engine (Bayesian, SOAR impasse, ACT-R compilation)
+    auto cog_path = kb_path.parent_path() / "wizard_state.db";
+    cognitive_engine_ = std::make_shared<index::CognitiveEngine>(cog_path);
+    spdlog::info("Cognitive engine: {}", cog_path.string());
+
+    // Set up HTN planner (ChatHTN-inspired hierarchical task decomposition)
+    htn_planner_ = std::make_shared<index::HtnPlanner>(cog_path);
+    htn_planner_->seedDevelopmentDomain();
+    spdlog::info("HTN planner: seeded with development domain methods");
+
     // Register tools
     tools::registerFilesystemTools(tool_registry_, governor_);
     tools::registerScreenshotTools(tool_registry_, governor_, bridge_);
@@ -67,6 +79,8 @@ Engine::Engine(const AppConfig& config)
     tools::registerAnalysisTools(tool_registry_, governor_);
     tools::registerIndexTools(tool_registry_, governor_, knowledge_base_);
     tools::registerMemoryTools(tool_registry_, governor_, knowledge_base_);
+    tools::registerCognitiveTools(tool_registry_, governor_, cognitive_engine_);
+    tools::registerHtnTools(tool_registry_, governor_, htn_planner_);
     tools::registerLspTools(tool_registry_, governor_);
 
     spdlog::info("Registered {} tools", tool_registry_.size());
@@ -107,6 +121,12 @@ Engine::Engine(const AppConfig& config)
             "**Memory:** save_lesson / recall_lessons (learn from past tasks), "
             "save_project_note / get_project_notes (project-specific knowledge), "
             "save_knowledge / search_knowledge (domain expertise from books/articles).\n"
+            "**Cognitive:** bayesian_confidence / update_evidence / resolve_hypothesis (Jaynes Ch. 4), "
+            "multi_hypothesis (GoT + CISC), record_procedure / recall_procedure (ACT-R compilation), "
+            "detect_impasse / resolve_impasse (SOAR learning), calibration_stats.\n"
+            "**HTN Planning:** htn_plan (decompose goals into executable plans), "
+            "htn_register_method (learn new decomposition methods), htn_execute_step, "
+            "htn_check_preconditions, htn_verify_plan, htn_list_methods.\n"
             "**Build & Run:** run_process for cmake, make, npm, cargo, python, gcc, etc.\n"
             "**Desktop Automation:** take_screenshot, find_window, click_ui_element, type_text, "
             "get_ui_tree — interact with IDEs, terminals, browsers.\n\n"

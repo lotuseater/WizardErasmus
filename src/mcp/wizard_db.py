@@ -121,6 +121,8 @@ CREATE TABLE IF NOT EXISTS production_patterns (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     pattern_name TEXT NOT NULL UNIQUE,
     steps TEXT NOT NULL,
+    preconditions TEXT,
+    postconditions TEXT,
     success_count INTEGER DEFAULT 0,
     fail_count INTEGER DEFAULT 0,
     avg_duration_ms INTEGER,
@@ -271,6 +273,18 @@ def init_db(db_path: str = None):
                 )
             except sqlite3.OperationalError:
                 pass  # Column already exists
+
+        # Migrations for production_patterns table
+        for col, typ, default in [
+            ("preconditions", "TEXT", "NULL"),
+            ("postconditions", "TEXT", "NULL"),
+        ]:
+            try:
+                conn.execute(
+                    f"ALTER TABLE production_patterns ADD COLUMN {col} {typ} DEFAULT {default}"
+                )
+            except sqlite3.OperationalError:
+                pass
 
 
 # ── Instance operations ──────────────────────────────────────────────
@@ -876,7 +890,10 @@ def hebbian_strengthen(memory_ids: list[int], session_id: str = None,
                        strengthen_amount: float = 0.1, db_path: str = None) -> int:
     """Hebbian learning: strengthen edges between co-activated memories.
     'Neurons that fire together wire together.'
-    When multiple memories are recalled in the same context, strengthen their connections."""
+    When multiple memories are recalled in the same context, strengthen their connections.
+
+    Uses a single DB connection for all operations to avoid nested connection
+    lock conflicts (SQLite only allows one writer at a time)."""
     if len(memory_ids) < 2:
         return 0
     now = int(time.time() * 1000)
@@ -885,6 +902,8 @@ def hebbian_strengthen(memory_ids: list[int], session_id: str = None,
         for i in range(len(memory_ids)):
             for j in range(i + 1, len(memory_ids)):
                 id1, id2 = memory_ids[i], memory_ids[j]
+                if id1 == id2:
+                    continue
                 # Try to update existing edge
                 result = conn.execute(
                     "UPDATE memory_edges SET weight = MIN(weight + ?, 5.0), "
@@ -895,10 +914,29 @@ def hebbian_strengthen(memory_ids: list[int], session_id: str = None,
                 if result.rowcount > 0:
                     strengthened += result.rowcount
                 else:
-                    # Create new edge from co-activation
-                    add_bidirectional_edge(id1, id2, "co_activated",
-                                          weight=strengthen_amount, db_path=db_path)
-                    strengthened += 2
+                    # Create new edges inline (avoid nested get_db connection)
+                    try:
+                        conn.execute(
+                            "INSERT INTO memory_edges "
+                            "(source_id, target_id, relationship, weight, created_at, last_activated) "
+                            "VALUES (?, ?, 'co_activated', ?, ?, ?)",
+                            (id1, id2, strengthen_amount, now, now)
+                        )
+                        conn.execute(
+                            "INSERT INTO memory_edges "
+                            "(source_id, target_id, relationship, weight, created_at, last_activated) "
+                            "VALUES (?, ?, 'co_activated', ?, ?, ?)",
+                            (id2, id1, strengthen_amount, now, now)
+                        )
+                        strengthened += 2
+                    except sqlite3.IntegrityError:
+                        # Edge already exists (race condition), just update
+                        conn.execute(
+                            "UPDATE memory_edges SET weight = MAX(weight, ?), last_activated = ? "
+                            "WHERE source_id = ? AND target_id = ?",
+                            (strengthen_amount, now, id1, id2)
+                        )
+                        strengthened += 1
     return strengthened
 
 
@@ -1365,10 +1403,18 @@ def get_calibration_stats(domain: str = None, db_path: str = None) -> dict:
 
 def record_pattern_step(pattern_name: str, steps: list[str],
                          duration_ms: int = None,
+                         preconditions: list[str] = None,
+                         postconditions: list[str] = None,
                          db_path: str = None) -> dict:
-    """Record a completed multi-step pattern. If seen 3+ times, mark as compiled."""
+    """Record a completed multi-step pattern. If seen 3+ times, mark as compiled.
+
+    Preconditions: what must be true for this pattern to work (e.g., "file exists", "tests pass")
+    Postconditions: what is true after the pattern succeeds (e.g., "build succeeds", "bug fixed")
+    Inspired by Curry-Howard correspondence: procedures as typed functions with signatures."""
     now = int(time.time() * 1000)
     steps_json = json.dumps(steps)
+    pre_json = json.dumps(preconditions) if preconditions else None
+    post_json = json.dumps(postconditions) if postconditions else None
     with get_db(db_path) as conn:
         row = conn.execute(
             "SELECT * FROM production_patterns WHERE pattern_name = ?",
@@ -1382,27 +1428,45 @@ def record_pattern_step(pattern_name: str, steps: list[str],
                 avg = (existing["avg_duration_ms"] * existing["success_count"] + duration_ms) / new_count
             else:
                 avg = duration_ms or existing["avg_duration_ms"]
+            # Merge preconditions/postconditions (accumulate from multiple invocations)
+            update_pre = pre_json or existing.get("preconditions")
+            update_post = post_json or existing.get("postconditions")
             conn.execute(
                 "UPDATE production_patterns SET success_count = ?, avg_duration_ms = ?, "
+                "preconditions = COALESCE(?, preconditions), "
+                "postconditions = COALESCE(?, postconditions), "
                 "last_used = ? WHERE id = ?",
-                (new_count, avg, now, existing["id"])
+                (new_count, avg, update_pre, update_post, now, existing["id"])
             )
             compiled = new_count >= 3
             return {
                 "pattern": pattern_name, "count": new_count,
                 "compiled": compiled,
+                "preconditions": preconditions or _parse_json(existing.get("preconditions")),
+                "postconditions": postconditions or _parse_json(existing.get("postconditions")),
                 "message": f"Pattern '{pattern_name}' seen {new_count} times" +
                            (" — COMPILED as procedure" if compiled else "")
             }
         else:
             conn.execute(
                 "INSERT INTO production_patterns "
-                "(pattern_name, steps, success_count, avg_duration_ms, last_used, created_at) "
-                "VALUES (?, ?, 1, ?, ?, ?)",
-                (pattern_name, steps_json, duration_ms, now, now)
+                "(pattern_name, steps, preconditions, postconditions, "
+                "success_count, avg_duration_ms, last_used, created_at) "
+                "VALUES (?, ?, ?, ?, 1, ?, ?, ?)",
+                (pattern_name, steps_json, pre_json, post_json, duration_ms, now, now)
             )
             return {"pattern": pattern_name, "count": 1, "compiled": False,
                     "message": f"New pattern '{pattern_name}' recorded (1/3 for compilation)"}
+
+
+def _parse_json(s):
+    """Safe JSON parse, returns None on failure."""
+    if not s:
+        return None
+    try:
+        return json.loads(s)
+    except Exception:
+        return None
 
 
 def record_pattern_failure(pattern_name: str, db_path: str = None):
@@ -2201,6 +2265,71 @@ def get_tool_usage_stats(db_path: str = None) -> dict:
             "top_tools": [dict(r) for r in top_tools],
             "top_transitions": [dict(r) for r in top_transitions],
         }
+
+
+# ── Self-Healing Tool Routing ─────────────────────────────────────────
+
+def get_alternative_tools(failed_tool: str, context_type: str = None,
+                           db_path: str = None) -> list[dict]:
+    """When a tool fails, suggest alternative tools based on the transition graph.
+    Implements self-healing routing: reweight failed tool path to infinity,
+    find next best tool. Based on arXiv 2603.01548 pattern.
+
+    Returns tools sorted by expected success (probability * success_rate)."""
+    _ensure_tool_usage_table(db_path)
+    with get_db(db_path) as conn:
+        # Find what tools are typically used in the same context
+        conditions = ["tool_name != ?"]
+        params = [failed_tool]
+        if context_type:
+            conditions.append("context_type = ?")
+            params.append(context_type)
+
+        where = "WHERE " + " AND ".join(conditions)
+        rows = conn.execute(
+            f"SELECT tool_name, COUNT(*) as count, AVG(success) as success_rate "
+            f"FROM tool_usage_log {where} "
+            f"GROUP BY tool_name HAVING count >= 2 "
+            f"ORDER BY (COUNT(*) * AVG(success)) DESC LIMIT 5",
+            params
+        ).fetchall()
+
+        # Also check what tools follow the same predecessor as the failed tool
+        pred_rows = conn.execute(
+            "SELECT DISTINCT prev_tool FROM tool_usage_log WHERE tool_name = ? AND prev_tool IS NOT NULL",
+            (failed_tool,)
+        ).fetchall()
+        predecessors = [r["prev_tool"] for r in pred_rows]
+
+        alt_from_pred = []
+        for pred in predecessors[:3]:
+            alt_rows = conn.execute(
+                "SELECT tool_name, COUNT(*) as count, AVG(success) as success_rate "
+                "FROM tool_usage_log WHERE prev_tool = ? AND tool_name != ? "
+                "GROUP BY tool_name HAVING count >= 1 "
+                "ORDER BY (COUNT(*) * AVG(success)) DESC LIMIT 3",
+                (pred, failed_tool)
+            ).fetchall()
+            alt_from_pred.extend([dict(r) for r in alt_rows])
+
+        results = []
+        seen = set()
+        for r in list(rows) + alt_from_pred:
+            name = r["tool_name"] if isinstance(r, dict) else r[0]
+            if name in seen:
+                continue
+            seen.add(name)
+            count = r["count"] if isinstance(r, dict) else r[1]
+            sr = r["success_rate"] if isinstance(r, dict) else r[2]
+            results.append({
+                "tool": name,
+                "count": count,
+                "success_rate": round(float(sr), 3),
+                "expected_value": round(float(count) * float(sr), 2),
+            })
+
+        results.sort(key=lambda x: x["expected_value"], reverse=True)
+        return results[:5]
 
 
 # ── TF-IDF Memory Scoring ────────────────────────────────────────────

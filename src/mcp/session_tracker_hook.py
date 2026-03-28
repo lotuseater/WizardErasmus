@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""
+Session Tracker Hook — PostToolUse
+=====================================
+Records when prerequisite tools are called and when code is edited.
+Maintains a session state file that guard hooks (commit_guard, test_guard) read.
+
+Tracks:
+- analyze_git_diff calls (needed before commit)
+- smart_test / manual test calls (needed before stop)
+- smart_build calls (needed for compiled languages)
+- Edit/Write calls with file extensions (to know if code was changed)
+- error_diagnosis, confidence_check (general tracking)
+
+Install: Add to ~/.claude/settings.json under hooks.PostToolUse
+Matcher: "mcp__wizard__|Edit|Write|Bash"
+"""
+
+import json
+import os
+import sys
+import time
+
+STATE_FILE = os.path.join(
+    os.environ.get("TEMP", "/tmp"), "claude_cognitive_session.json"
+)
+
+# MCP tools we track as prerequisites
+TRACKED_TOOLS = {
+    "mcp__wizard__analyze_git_diff",
+    "mcp__wizard__smart_test",
+    "mcp__wizard__smart_build",
+    "mcp__wizard__error_diagnosis",
+    "mcp__wizard__confidence_check",
+    "mcp__wizard__prepare_context",
+    "mcp__wizard__record_procedure",
+}
+
+# Bash commands that count as "manual test"
+TEST_COMMANDS = ["pytest", "ctest", "jest", "cargo test", "go test", "npm test", "yarn test"]
+BUILD_COMMANDS = ["cmake --build", "make", "ninja", "cargo build", "msbuild", "dotnet build"]
+
+
+def load_state() -> dict:
+    try:
+        with open(STATE_FILE, "r") as f:
+            return json.load(f)
+    except Exception:
+        return {"created": time.time(), "edits_count": 0, "edited_extensions": []}
+
+
+def save_state(state: dict):
+    try:
+        with open(STATE_FILE, "w") as f:
+            json.dump(state, f)
+    except Exception:
+        pass
+
+
+def main():
+    try:
+        event = json.load(sys.stdin)
+    except Exception:
+        sys.exit(0)
+
+    tool_name = event.get("tool_name", "")
+    tool_input = event.get("tool_input", {})
+    now = time.time()
+
+    state = load_state()
+
+    # Reset state if it's older than 2 hours (new session)
+    if now - state.get("created", 0) > 7200:
+        state = {"created": now, "edits_count": 0, "edited_extensions": []}
+
+    # Track ALL tool calls to conversation DB (hooks get full context)
+    try:
+        WIZARD_DIR = os.path.dirname(os.path.abspath(__file__))
+        if WIZARD_DIR not in sys.path:
+            sys.path.insert(0, WIZARD_DIR)
+        from hook_utils import log_conversation_turn, get_session_id
+        # Log tool call as assistant action (so hooks can see what Claude did)
+        tool_summary = f"[TOOL] {tool_name}"
+        if isinstance(tool_input, dict):
+            # Compact summary of tool input
+            keys = list(tool_input.keys())[:3]
+            tool_summary += f"({', '.join(keys)})"
+        log_conversation_turn("assistant", tool_summary, get_session_id())
+    except Exception:
+        pass
+
+    # Track MCP prerequisite tools
+    if tool_name in TRACKED_TOOLS:
+        short_name = tool_name.replace("mcp__wizard__", "")
+        state[short_name] = now
+        # Self-execute: log to wizard_db tool_usage for transition graph
+        try:
+            import wizard_db as db
+            prev = state.get("last_tool")
+            db.log_tool_usage(tool_name, state.get("last_action", "general"), True, prev)
+        except Exception:
+            pass
+        state["last_tool"] = tool_name
+        save_state(state)
+        sys.exit(0)
+
+    # Track file edits + memory contradiction check
+    if tool_name in ("Edit", "Write"):
+        file_path = ""
+        new_content = ""
+        if isinstance(tool_input, dict):
+            file_path = tool_input.get("file_path", "")
+            new_content = tool_input.get("new_string", "") or tool_input.get("content", "")
+        if file_path:
+            ext = os.path.splitext(file_path)[1].lower()
+            if ext:
+                extensions = set(state.get("edited_extensions", []))
+                extensions.add(ext)
+                state["edited_extensions"] = list(extensions)
+                state["edits_count"] = state.get("edits_count", 0) + 1
+                state["last_tool"] = tool_name
+                save_state(state)
+
+            # Memory contradiction check: search for memories that contradict this edit
+            if new_content and ext in (".py", ".cpp", ".h", ".rs", ".js", ".ts"):
+                contradiction = _check_memory_contradiction(new_content[:200], file_path)
+                if contradiction:
+                    output = {"additionalContext": contradiction}
+                    print(json.dumps(output))
+        sys.exit(0)
+
+    # Track Bash commands for manual test/build detection
+    if tool_name == "Bash":
+        command = ""
+        if isinstance(tool_input, dict):
+            command = tool_input.get("command", "")
+        elif isinstance(tool_input, str):
+            command = tool_input
+        cmd_lower = command.lower()
+
+        for test_cmd in TEST_COMMANDS:
+            if test_cmd in cmd_lower:
+                state["manual_test"] = now
+                save_state(state)
+                break
+
+        for build_cmd in BUILD_COMMANDS:
+            if build_cmd in cmd_lower:
+                state["manual_build"] = now
+                save_state(state)
+                break
+
+    sys.exit(0)
+
+
+def _check_memory_contradiction(edit_content: str, file_path: str) -> str | None:
+    """Check if the edit contradicts any stored memory.
+    Returns additionalContext string if contradiction found, None otherwise."""
+    try:
+        WIZARD_DIR = os.path.dirname(os.path.abspath(__file__))
+        if WIZARD_DIR not in sys.path:
+            sys.path.insert(0, WIZARD_DIR)
+        import wizard_db as db
+
+        # Search for memories related to the edited content
+        query = f"{os.path.basename(file_path)} {edit_content[:80]}"
+        memories = db.recall_memories(query=query, max_results=3)
+        if not memories:
+            return None
+
+        # Check for keyword-level contradictions
+        edit_lower = edit_content.lower()
+        warnings = []
+        for m in memories:
+            content = (m.get("content") or "").lower()
+            title = (m.get("title") or "").lower()
+            combined = content + " " + title
+
+            # Detect "never/must not/don't" contradictions
+            if any(neg in combined for neg in ["never ", "must not ", "don't ", "do not ", "avoid "]):
+                # Check if the forbidden thing appears in the edit
+                for neg_phrase in ["never ", "must not ", "don't ", "do not ", "avoid "]:
+                    idx = combined.find(neg_phrase)
+                    if idx >= 0:
+                        forbidden = combined[idx + len(neg_phrase):idx + len(neg_phrase) + 30].split(".")[0].strip()
+                        if forbidden and any(w in edit_lower for w in forbidden.split()[:3] if len(w) > 3):
+                            warnings.append(
+                                f"Memory '{m['title']}' warns: ...{neg_phrase}{forbidden}...")
+                            # Create defeater record (Pollock's undercutting defeater)
+                            try:
+                                db.add_defeater(
+                                    target_id=m["id"],
+                                    target_type="memory",
+                                    defeater_type="undercutting",
+                                    description=f"Edit contradicts rule: {neg_phrase}{forbidden}",
+                                    source_evidence=edit_content[:200],
+                                )
+                            except Exception:
+                                pass
+
+            # Detect "must/always/required" contradictions (edit removes something required)
+            if any(req in combined for req in ["must ", "always ", "required "]):
+                pass  # Too complex for keyword matching, skip
+
+        if warnings:
+            msg = "\n".join(f"  - {w}" for w in warnings[:3])
+            return (
+                f"<memory-contradiction>\n"
+                f"Edit may contradict stored knowledge:\n{msg}\n"
+                f"Verify before proceeding.\n"
+                f"</memory-contradiction>"
+            )
+        return None
+    except Exception:
+        return None
+
+
+if __name__ == "__main__":
+    main()

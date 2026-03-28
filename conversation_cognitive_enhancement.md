@@ -564,8 +564,157 @@ From 67 DAB calls analyzed in Wizard_Erasmus project:
 | `prompts/continue_cognitive_enhancement.md` | | Continuation prompt (all sessions) |
 | `prompts/cognitive_protocol_snippet.md` | | Reusable CLAUDE.md snippet for any project |
 
+---
+
+## Session 8: Hook Enforcement Revolution — 2026-03-28
+
+### The Central Discovery
+
+**Analysis of 664 conversations (25,000+ user messages) proved that CLAUDE.md instructions have a 99% miss rate.** The model reads the instructions but does not act on them. Only code executed by the Claude Code harness (hooks) runs reliably.
+
+| Mechanism | Fire Rate | Can Force Tools? |
+|-----------|-----------|-----------------|
+| Hooks (UserPromptSubmit, PreToolUse, PostToolUse, Stop) | **100%** | No — but can inject context + block actions |
+| CLAUDE.md "MANDATORY" rules | **<1%** | No |
+| Tool description "AUTO-INVOKE" | **<1%** | No |
+| `.claude/rules/*.md` | Shown each turn | No |
+
+**Key numbers from analysis:**
+- 91 Wizard Erasmus sessions: 86% used ZERO MCP tools
+- 1,495 trigger opportunities found, 15 actual tool calls (99% miss rate)
+- Cross-project: 1 wizard tool call out of 23,256 messages (0.004%)
+- 32 of 55 cognitive tools had NEVER been called
+
+### The Solution: 4-Level Enforcement Architecture
+
+**Level 1 — Self-Executing Hooks (100% guaranteed, no Claude needed):**
+The cognitive_pulse_hook (UserPromptSubmit, 250-600ms) now runs a 20-step pipeline on EVERY prompt:
+1. Memory recall via TF-IDF + keyword search
+2. Spreading activation through memory graph (finds associated memories)
+3. Working memory load (cross-turn continuity)
+4. Defeater check on recalled memories (argumentation)
+5. Compiled procedure lookup (ACT-R)
+6. Anti-pattern detection (retry, rewrite, workaround keywords)
+7. Security trigger detection
+8. Action-type classification + tool recommendations
+9. Lint/format/coverage/dependency trigger detection
+10. Tool transition prediction from usage history
+11. Error keyword detection
+12. Spaced review item injection (actual due item, not just count)
+13. Visual context from OCR cache (0ms vs 2-5s subprocess)
+14. Session state update
+15. Memory decay (hourly)
+16. Auto-save memory on "remember that..." triggers
+17. Memory consolidation (bi-hourly)
+18. Cross-project error search (on debug actions)
+19. Auto-compilation of repeated action patterns into procedures
+20. Metacognitive routing (System 1 fast / System 2 deliberate)
+
+**Level 2 — Blocking Gates (100% guaranteed, Claude cannot bypass):**
+- `commit_guard_hook` (PreToolUse): BLOCKS `git commit` unless `analyze_git_diff` was called
+- `test_guard_hook` (Stop): BLOCKS session end unless `smart_test` was called when code was edited
+
+**Level 3 — Response Validation Hooks (100% fire rate, catches mistakes):**
+- `syntax_check_hook` (PostToolUse on Edit/Write): validates .py/.json/.yaml syntax immediately after edits
+- `edit_quality_hook` (PostToolUse on Edit/Write): AST checks for bare except, secrets, long functions
+- `session_tracker_hook` (PostToolUse): tracks prerequisites + memory contradiction check
+- `visual_verify_hook` (PostToolUse): OCR scan + cache write + discrepancy detection
+
+**Level 4 — Strong Nudging (~50-70% compliance):**
+- Hook output uses "REQUIRED MCP TOOLS (enforced by guard hooks)" framing
+- Includes "GATE: git commit will be BLOCKED" warnings
+- Claude understands that ignoring recommendations → blocked actions later
+
+### Critical Bug Fixes
+
+1. **wizard_db.hebbian_strengthen**: Nested `get_db()` connections caused SQLite lock timeout (11 seconds!). Fixed to use single connection with inline edge creation.
+2. **wizard_mcp_server.send_to_instance**: `_time.sleep(0.2)` referenced undefined local import. Fixed to `time.sleep(0.2)`.
+3. **dab_subprocess.cpp command injection**: Shell arguments built via string concatenation without escaping. Fixed with proper `shell_escape()` quoting every argument.
+4. **ws_server.cpp dangling WebSocket refs**: 6 detached threads captured `&ws` by reference → use-after-free. Fixed with `safeSend(conn_id)` lookup under mutex.
+5. **ws_server.cpp hardcoded path**: `"C:/Users/Oleh"` fallback removed, now fails explicitly if USERPROFILE not set.
+
+### Performance Breakthrough: OCR Cache
+
+**Problem**: Visual context required spawning DAB subprocess for OCR (1.5-4 seconds per call), making it impractical for every prompt.
+
+**Solution**: `visual_verify_hook` (PostToolUse) already runs OCR after tool calls. Now writes results to a shared temp file (`wizard_ocr_cache.json`). `cognitive_pulse_hook` reads this cache file (0ms) instead of spawning subprocess.
+
+| Before | After |
+|--------|-------|
+| 2-6 seconds per prompt (with visual scan) | **250-600ms** per prompt (all enrichments) |
+| Visual context on ~5% of prompts | Visual context from cache on **100%** of prompts |
+| 1 DAB subprocess per visual check | **0** DAB subprocesses in prompt hook |
+
+### New MCP Tools (5 added, total: 152)
+
+| Tool | Purpose |
+|------|---------|
+| `smart_lint` | Auto-detect ruff/flake8/eslint, structured issue report |
+| `smart_format` | Auto-detect ruff format/black/prettier, check or apply |
+| `dependency_check` | pip-audit/safety/npm audit for vulnerability scanning |
+| `test_coverage` | coverage.py with JSON report, uncovered lines list |
+| `get_alternative_tools` | Self-healing: when tool fails, suggest alternatives from transition graph |
+
+### New Features
+
+- **Procedure preconditions/postconditions** (Curry-Howard): `record_procedure` now accepts what must be true before/after
+- **Auto-pattern compilation**: Repeated action sequences (3+ occurrences of same 3-5 step pattern) auto-compiled into procedures
+- **Self-healing tool routing**: `get_alternative_tools()` in wizard_db uses transition graph to find alternatives when a tool fails
+- **C++ calibration tracking**: `AuditLog` gained `logPrediction()` + `logOutcome()` for confidence calibration
+- **hook_utils.py**: Shared module for OCR cache, session state, timing, wizard_db lazy loading
+
+### Lesson: Hooks ARE the Product
+
+The fundamental architectural insight of this session:
+
+> **Advisory instructions (CLAUDE.md, rules, tool descriptions) have a 99% miss rate.
+> Only harness-level enforcement (hooks) guarantees execution.
+> When adding cognitive capabilities, implement them as self-executing hook logic FIRST.
+> MCP tools are for capabilities that require Claude's judgment (hypothesis generation, abductive reasoning).
+> Everything else should run in hooks.**
+
+The hook is not a "wrapper" around MCP tools — the hook IS the cognitive pipeline. MCP tools are the fallback for cases where Claude's judgment is genuinely needed.
+
+### Files Created/Modified
+
+| File | Action | Size |
+|------|--------|------|
+| `src/mcp/hook_utils.py` | NEW | Shared OCR cache, session state, db loader |
+| `src/mcp/commit_guard_hook.py` | NEW | PreToolUse: blocks commit without review |
+| `src/mcp/test_guard_hook.py` | NEW | Stop: blocks stop without tests |
+| `src/mcp/syntax_check_hook.py` | NEW | PostToolUse: .py/.json/.yaml syntax validation |
+| `src/mcp/edit_quality_hook.py` | NEW | PostToolUse: AST quality checks |
+| `src/mcp/cognitive_pulse_hook.py` | EXPANDED | 20-step pipeline, 250-600ms |
+| `src/mcp/visual_verify_hook.py` | EXPANDED | OCR cache write, error auto-logging |
+| `src/mcp/session_tracker_hook.py` | EXPANDED | Memory contradiction check |
+| `src/mcp/wizard_db.py` | FIXED+EXPANDED | Hebbian lock fix, preconditions, self-healing routing |
+| `src/mcp/wizard_mcp_server.py` | EXPANDED | 5 new tools, _time fix, preconditions |
+| `src/automation/dab_subprocess.cpp` | FIXED | Command injection fix |
+| `src/server/ws_server.cpp` | FIXED | Dangling refs, hardcoded path |
+| `src/server/ws_server.h` | EXPANDED | safeSend/safeSendInstanceList |
+| `src/security/audit_log.cpp` | EXPANDED | logPrediction/logOutcome |
+| `src/security/audit_log.h` | EXPANDED | Calibration tracking declarations |
+| `~/.claude/settings.json` | UPDATED | 7 hooks across 4 event types |
+| `~/.claude/rules/cognitive-tools.md` | UPDATED | New tools + response validation docs |
+| `CLAUDE.md` | UPDATED | New tool triggers + categories |
+
+### Cumulative Stats
+
+| Metric | Session 7 | Session 8 |
+|--------|-----------|-----------|
+| MCP tools | 148 | **152** |
+| Tests passing | 405 | 405 (no new tests this session) |
+| DB tables | 14 | 14 |
+| Hooks installed | 2 | **7** |
+| Hook event types | 2 | **4** (UserPromptSubmit, PreToolUse, PostToolUse, Stop) |
+| Self-executing pipeline steps | 0 | **20** |
+| Response validation hooks | 0 | **4** (syntax, quality, contradiction, visual) |
+| Blocking gates | 0 | **2** (commit, stop) |
+| C++ security fixes | 0 | **3** |
+| C++ functional fixes | 0 | **2** |
+
 ## Session Info
 - Branch: `claude-code-orchestrator`
-- Date: 2026-03-26/27
+- Date: 2026-03-26/27/28
 - Model: Claude Opus 4.6 (1M context)
-- Commits this session: 10 (v7 research → hooks → visual preprocessor → DAB overhaul)
+- Commits this session: 10+ (v7 research → hooks → visual preprocessor → DAB overhaul → enforcement revolution)

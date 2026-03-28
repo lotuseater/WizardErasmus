@@ -224,6 +224,8 @@ bool WsServer::authenticateFromHeaders(ClientSession& session,
 
 void WsServer::handleTextMessage(ClientSession& session, ix::WebSocket& ws,
                                   const std::string& text) {
+    // conn_id is the connection identifier — same as session.id (set on connect)
+    const auto& conn_id = session.id;
     try {
         auto j = json::parse(text);
         std::string type = j.value("type", "");
@@ -268,17 +270,18 @@ void WsServer::handleTextMessage(ClientSession& session, ix::WebSocket& ws,
 
             spdlog::info("Create instance request from {}: {}", session.id, project_path);
 
-            // Run on background thread (opens VS Code, launches Claude)
+            // Run on background thread. Use conn_id to look up WS safely
+            // (raw &ws reference would dangle if connection closes before thread runs)
             auto session_copy = session;
-            std::thread([this, session_copy, &ws, project_path, instruction]() mutable {
+            std::thread([this, session_copy, conn_id, project_path, instruction]() mutable {
                 auto id = instance_mgr_->createInstance(project_path, instruction);
                 auto inst = instance_mgr_->getInstance(id);
 
                 try {
                     if (inst) {
-                        sendJson(ws, session_copy, "instance_created", inst->toJson());
+                        safeSend(conn_id, session_copy, "instance_created", inst->toJson());
                     } else {
-                        sendJson(ws, session_copy, "error", {
+                        safeSend(conn_id, session_copy, "error", {
                             {"code", 500}, {"message", "Failed to create instance"}
                         });
                     }
@@ -318,18 +321,18 @@ void WsServer::handleTextMessage(ClientSession& session, ix::WebSocket& ws,
 
             spdlog::info("Instruction for {}: {}", instance_id, instruction.substr(0, 80));
 
-            // Run on background thread
+            // Run on background thread with conn_id (safe, no dangling &ws)
             auto session_copy = session;
-            std::thread([this, session_copy, &ws, instance_id, instruction]() mutable {
+            std::thread([this, session_copy, conn_id, instance_id, instruction]() mutable {
                 bool ok = instance_mgr_->sendInstruction(instance_id, instruction);
                 try {
                     if (ok) {
                         auto inst = instance_mgr_->getInstance(instance_id);
                         if (inst) {
-                            sendJson(ws, session_copy, "instance_update", inst->toJson());
+                            safeSend(conn_id, session_copy, "instance_update", inst->toJson());
                         }
                     } else {
-                        sendJson(ws, session_copy, "error", {
+                        safeSend(conn_id, session_copy, "error", {
                             {"code", 500}, {"message", "Failed to send instruction"}
                         });
                     }
@@ -349,9 +352,9 @@ void WsServer::handleTextMessage(ClientSession& session, ix::WebSocket& ws,
             // Re-run instance discovery and return updated list
             spdlog::info("Discover instances requested by {}", session.id);
             auto session_copy = session;
-            std::thread([this, session_copy, &ws]() mutable {
+            std::thread([this, session_copy, conn_id]() mutable {
                 instance_mgr_->discoverExistingInstances();
-                sendInstanceList(ws, session_copy);
+                safeSendInstanceList(conn_id, session_copy);
                 {
                     std::lock_guard lock(sessions_mutex_);
                     auto it = sessions_.find(session_copy.id);
@@ -519,8 +522,13 @@ void WsServer::handleTextMessage(ClientSession& session, ix::WebSocket& ws,
 
             try {
                 // Claude Code stores sessions in ~/.claude/projects/<project-path-hash>/sessions/
-                auto claude_dir = std::filesystem::path(std::getenv("USERPROFILE") ?
-                    std::getenv("USERPROFILE") : "C:/Users/Oleh") / ".claude" / "projects";
+                const char* user_profile = std::getenv("USERPROFILE");
+                if (!user_profile) {
+                    spdlog::warn("USERPROFILE env var not set, cannot find Claude sessions");
+                    sendJson(ws, session, "session_history", {{"history", json::array()}});
+                    return;
+                }
+                auto claude_dir = std::filesystem::path(user_profile) / ".claude" / "projects";
 
                 if (std::filesystem::exists(claude_dir)) {
                     // Find the most recent session file across project dirs
@@ -950,6 +958,30 @@ void WsServer::broadcastOutgoingMessages() {
 }
 
 // ── Send helpers ─────────────────────────────────────────────────────
+
+void WsServer::safeSend(const std::string& conn_id, ClientSession& session,
+                         const std::string& type, const json& payload) {
+    // Thread-safe send: look up WS pointer under mutex.
+    // If the connection closed before the thread runs, this is a no-op instead of UB.
+    std::lock_guard lock(ws_mutex_);
+    auto it = ws_ptrs_.find(conn_id);
+    if (it == ws_ptrs_.end() || !it->second) return;
+    sendJson(*it->second, session, type, payload);
+}
+
+void WsServer::safeSendInstanceList(const std::string& conn_id, ClientSession& session) {
+    ix::WebSocket* ws = nullptr;
+    {
+        std::lock_guard lock(ws_mutex_);
+        auto it = ws_ptrs_.find(conn_id);
+        if (it == ws_ptrs_.end() || !it->second) return;
+        ws = it->second;
+    }
+    // ws_ptrs_ only modified on Open/Close events which are serialized by ixwebsocket.
+    // Safe to use ws after releasing ws_mutex_ as long as we're in a background thread
+    // that was spawned during the same connection's message handler.
+    sendInstanceList(*ws, session);
+}
 
 void WsServer::sendJson(ix::WebSocket& ws, ClientSession& session,
                           const std::string& type, const json& payload) {

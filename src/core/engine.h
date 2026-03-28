@@ -8,6 +8,8 @@
 #include "security/governor.h"
 #include "automation/bridge.h"
 #include "index/knowledge_base.h"
+#include "index/cognitive_engine.h"
+#include "index/htn_planner.h"
 
 #include <memory>
 #include <string>
@@ -88,6 +90,8 @@ private:
     std::shared_ptr<security::Governor> governor_;
     std::shared_ptr<automation::AutomationBridge> bridge_;
     std::shared_ptr<index::KnowledgeBase> knowledge_base_;
+    std::shared_ptr<index::CognitiveEngine> cognitive_engine_;
+    std::shared_ptr<index::HtnPlanner> htn_planner_;
 
     std::mutex listeners_mutex_;
     std::unordered_map<int, ToolEventCallback> tool_listeners_;

@@ -51,6 +51,10 @@ add_library(wizard_core STATIC
     src/tools/lsp_tools.cpp
     src/index/knowledge_base.cpp
     src/index/knowledge_seed.cpp
+    src/index/cognitive_engine.cpp
+    src/index/htn_planner.cpp
+    src/tools/cognitive_tools.cpp
+    src/tools/htn_tools.cpp
     src/lsp/lsp_client.cpp
     src/server/ws_server.cpp
     src/server/auth.cpp
@@ -110,6 +114,8 @@ if(BUILD_TESTS)
         tests/unit/conversation_test.cpp
         tests/unit/filesystem_tool_test.cpp
         tests/unit/process_tool_test.cpp
+        tests/unit/cognitive_engine_test.cpp
+        tests/unit/htn_planner_test.cpp
         tests/integration/dab_bridge_test.cpp
     )
     target_link_libraries(wizard_tests PRIVATE
