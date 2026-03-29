@@ -27,7 +27,9 @@ Sources: Microsoft OpenClaw safety blog, OWASP AI Agent Security Cheat Sheet, No
 - MagicHat: Consider Briar-like LAN/mesh fallback for offline scenarios
 
 ## 2026-03-29: Fenrus standing role in agent teams
-- Fenrus is treated as Wizard's standing second-in-command for team planning and oversight when the CLI is available
+- Wizard Erasmus and Fenrus are treated as the two directors of each team when the CLI is available
+- Wizard keeps the lead voice, about 60%, and remains the primary subtask allocator
 - Default behavior is to auto-provision Fenrus on team creation, while preserving graceful fallback when the launcher is missing
 - Plan approval is intentionally a short Wizard↔Fenrus exchange with strict round and bullet limits
 - Fenrus has explicit authority to challenge weak plans, redirect or stop workers, require stronger verification, or take over a fix and then report the correction back to the worker
+- Wizard and Fenrus are expected to audit each other periodically and say directly when one of them is missing a risk or pushing the wrong approach
