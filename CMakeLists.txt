@@ -49,6 +49,8 @@ add_library(wizard_core STATIC
     src/tools/analysis_tools.cpp
     src/tools/index_tools.cpp
     src/tools/memory_tools.cpp
+    src/tools/codex_profile.cpp
+    src/tools/python_proxy_tools.cpp
     src/tools/lsp_tools.cpp
     src/index/knowledge_base.cpp
     src/index/knowledge_seed.cpp
@@ -116,6 +118,7 @@ if(BUILD_TESTS)
         tests/unit/conversation_test.cpp
         tests/unit/filesystem_tool_test.cpp
         tests/unit/process_tool_test.cpp
+        tests/unit/python_proxy_tools_test.cpp
         tests/unit/tool_dispatch_temp_test.cpp
         tests/unit/cognitive_engine_test.cpp
         tests/unit/htn_planner_test.cpp

@@ -13,6 +13,10 @@
 #include <mutex>
 #include <unordered_map>
 
+namespace wizard::core {
+class Engine;
+}
+
 namespace wizard::server {
 
 struct ServerConfig {
@@ -41,7 +45,9 @@ struct ClientSession {
 // Handles instance creation, stopping, instruction routing, and progress updates.
 class WsServer {
 public:
-    WsServer(ServerConfig config, std::shared_ptr<core::InstanceManager> instance_mgr);
+    WsServer(ServerConfig config,
+             std::shared_ptr<core::InstanceManager> instance_mgr,
+             std::shared_ptr<core::Engine> tool_engine = nullptr);
     ~WsServer();
 
     void start();
@@ -86,6 +92,7 @@ private:
 
     ServerConfig config_;
     std::shared_ptr<core::InstanceManager> instance_mgr_;
+    std::shared_ptr<core::Engine> tool_engine_;
     Auth auth_;
 
     std::unique_ptr<ix::WebSocketServer> server_;

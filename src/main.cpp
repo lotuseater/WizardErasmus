@@ -6,6 +6,7 @@
 #include "server/upnp.h"
 #include "server/qrcodegen.hpp"
 #include "automation/dab_subprocess.h"
+#include "tools/codex_profile.h"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -207,13 +208,22 @@ int main(int argc, char* argv[]) {
     bool enable_tls = false;
     bool internet_mode = false;
     bool server_only = false;
+    bool list_tools = false;
+    bool json_output = false;
     std::string tool_name;
     std::string tool_input_json = "{}";
+    std::string tool_profile;
 
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
         if (arg == "--tool" || arg == "-t") {
             if (i + 1 < argc) tool_name = argv[++i];
+        } else if (arg == "--list-tools") {
+            list_tools = true;
+        } else if (arg == "--tool-profile") {
+            if (i + 1 < argc) tool_profile = argv[++i];
+        } else if (arg == "--json-output") {
+            json_output = true;
         } else if (arg == "--input") {
             if (i + 1 < argc) tool_input_json = argv[++i];
         } else if (arg == "--path") {
@@ -248,13 +258,16 @@ int main(int argc, char* argv[]) {
                       << "  --internet           Enable TLS + auto-generate PSK\n"
                       << "  --generate-cert      Generate TLS certificate and exit\n"
                       << "  --tool <name>        Execute a tool and exit\n"
+                      << "  --list-tools         Print tool definitions as JSON and exit\n"
+                      << "  --tool-profile NAME  Filter --list-tools to a named profile (e.g. codex)\n"
+                      << "  --json-output        Print machine-readable JSON for --tool\n"
                       << "  -h, --help           Show this help\n";
             return 0;
         }
     }
 
     if (verbose) spdlog::set_level(spdlog::level::debug);
-    if (!tool_name.empty() && !verbose) spdlog::set_level(spdlog::level::off);
+    if ((!tool_name.empty() || list_tools) && !verbose) spdlog::set_level(spdlog::level::off);
 
     try {
         auto config = wizard::core::loadConfig(config_path);
@@ -296,20 +309,73 @@ int main(int argc, char* argv[]) {
             savePskToConfig(config_path, config.server.psk_hex);
         }
 
-        // --tool mode: create Engine for backward compat, execute tool, exit
-        if (!tool_name.empty()) {
+        // --tool / --list-tools modes: create Engine, execute, exit
+        if (list_tools || !tool_name.empty()) {
             auto engine = std::make_shared<wizard::core::Engine>(config);
+
+            if (list_tools) {
+                auto tools_json = engine->toolRegistry().toClaudeToolsJson();
+
+                if (!tool_profile.empty()) {
+                    if (tool_profile != "codex") {
+                        auto error = nlohmann::json{
+                            {"success", false},
+                            {"error", std::format("Unknown tool profile: {}", tool_profile)}
+                        };
+                        std::cout << error.dump(2) << std::endl;
+                        return 1;
+                    }
+
+                    nlohmann::json filtered = nlohmann::json::array();
+                    for (const auto& tool : tools_json) {
+                        auto name = tool.value("name", "");
+                        if (wizard::tools::isCodexApprovedTool(name)) {
+                            filtered.push_back(tool);
+                        }
+                    }
+                    tools_json = std::move(filtered);
+                }
+
+                nlohmann::json output{
+                    {"success", true},
+                    {"profile", tool_profile.empty() ? "all" : tool_profile},
+                    {"count", tools_json.size()},
+                    {"tools", tools_json}
+                };
+                std::cout << output.dump(2) << std::endl;
+                return 0;
+            }
+
             auto input = nlohmann::json::parse(tool_input_json);
             auto result = engine->toolRegistry().execute(tool_name, input);
+            if (json_output) {
+                if (result) {
+                    nlohmann::json output{
+                        {"success", result->success},
+                        {"content", result->content},
+                        {"structured_data", result->structured_data}
+                    };
+                    std::cout << output.dump(2) << std::endl;
+                    return result->success ? 0 : 1;
+                }
+
+                nlohmann::json output{
+                    {"success", false},
+                    {"error", result.error()}
+                };
+                std::cout << output.dump(2) << std::endl;
+                return 1;
+            }
+
             if (result) {
                 std::cout << result->content << std::endl;
                 if (!result->structured_data.is_null())
                     std::cout << result->structured_data.dump(2) << std::endl;
-                return 0;
-            } else {
-                std::cerr << "Error: " << result.error() << std::endl;
-                return 1;
+                return result->success ? 0 : 1;
             }
+
+            std::cerr << "Error: " << result.error() << std::endl;
+            return 1;
         }
 
         // Create automation bridge (shared)
@@ -335,6 +401,7 @@ int main(int argc, char* argv[]) {
         auto dab_vscode_path = std::filesystem::path(cwd) / "src" / "automation" / "python" / "dab_vscode.py";
         auto instance_mgr = std::make_shared<wizard::core::InstanceManager>(
             inst_config, bridge, audit_log, dab_vscode_path.string());
+        auto engine = std::make_shared<wizard::core::Engine>(config);
 
         // Start MHP WebSocket server
         std::unique_ptr<wizard::server::WsServer> ws_server;
@@ -348,7 +415,7 @@ int main(int argc, char* argv[]) {
                 .tls_cert = config.server.tls_cert,
                 .tls_key = config.server.tls_key,
             };
-            ws_server = std::make_unique<wizard::server::WsServer>(srv_config, instance_mgr);
+            ws_server = std::make_unique<wizard::server::WsServer>(srv_config, instance_mgr, engine);
             ws_server->start();
 
             if (!ws_server->pairingCode().empty())
@@ -438,7 +505,6 @@ int main(int argc, char* argv[]) {
         }
 
         // Fallback: run REPL with Engine for interactive use
-        auto engine = std::make_shared<wizard::core::Engine>(config);
         wizard::cli::runRepl(*engine);
 
         // Clean shutdown

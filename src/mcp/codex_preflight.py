@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""
+Codex preflight middleware wrapper.
+
+This runs outside the model:
+1. always execute governed cognitive_pulse
+2. only if pulse says richer context is needed, fetch prepare_context plus
+   native lessons/project notes
+3. emit a compact <codex-preflight> block
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pulse_core
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def resolve_binary_path() -> Path:
+    env_path = os.environ.get("WIZARD_CODEX_BINARY")
+    if env_path:
+        return Path(env_path)
+    return _repo_root() / "build" / "wizard_erasmus.exe"
+
+
+def _import_hook_utils():
+    try:
+        import hook_utils
+        return hook_utils
+    except Exception:
+        return None
+
+
+def _run_governed_tool(binary: Path, tool_name: str, arguments: dict[str, Any]) -> Any:
+    proc = subprocess.run(
+        [str(binary), "--tool", tool_name, "--input", json.dumps(arguments), "--json-output"],
+        capture_output=True,
+        text=True,
+        cwd=str(_repo_root()),
+        timeout=120,
+        check=False,
+    )
+    payload = json.loads(proc.stdout or "{}")
+    if proc.returncode != 0 or not payload.get("success", False):
+        message = payload.get("error") or payload.get("content") or proc.stderr.strip() or proc.stdout.strip()
+        raise RuntimeError(f"{tool_name} failed: {message}")
+    if "structured_data" in payload and payload.get("structured_data") is not None:
+        return payload.get("structured_data")
+    return payload
+
+
+def _project_name_from_cwd(cwd: str) -> str:
+    if not cwd:
+        return ""
+    return Path(cwd).name
+
+
+def _load_session_state(hook_utils: Any, cwd: str, session_id: str) -> dict[str, Any]:
+    if not hook_utils:
+        return {}
+    try:
+        return hook_utils.load_session_state(cwd, session_id) or {}
+    except Exception:
+        return {}
+
+
+def _save_session_state(hook_utils: Any, state: dict[str, Any], cwd: str, session_id: str):
+    if not hook_utils:
+        return
+    try:
+        hook_utils.save_session_state(state, cwd, session_id)
+    except Exception:
+        pass
+
+
+def _cache_key(prompt: str, cwd: str, session_id: str, file_hints: list[str], session_state: dict[str, Any]) -> dict[str, Any]:
+    git_state = pulse_core._git_snapshot(cwd)
+    return {
+        "session_id": session_id or "",
+        "cwd": cwd or "",
+        "intent": pulse_core.normalize_intent(prompt),
+        "file_hints": ",".join(file_hints),
+        "branch": git_state.get("branch", ""),
+        "dirty": bool(git_state.get("dirty")),
+        "edits_count": session_state.get("edits_count", 0),
+        "build_failures": session_state.get("consecutive_build_failures", 0),
+        "error_count": session_state.get("error_count", 0),
+    }
+
+
+def _compact_memories(pulse: dict[str, Any], prepare_context: dict[str, Any]) -> list[str]:
+    items: list[str] = []
+    for memory in pulse.get("relevant_memories", [])[:3]:
+        items.append(f"[{memory.get('type', '?')}] {memory.get('title', '')}: {memory.get('preview', '')}")
+    briefing = prepare_context.get("briefing", {}) if isinstance(prepare_context, dict) else {}
+    for memory in briefing.get("relevant_memories", [])[:3]:
+        title = memory.get("title", "")
+        content = memory.get("content", "")[:100]
+        entry = f"[{memory.get('type', '?')}] {title}: {content}"
+        if entry not in items:
+            items.append(entry)
+    return items[:3]
+
+
+def _compact_procedures(pulse: dict[str, Any], prepare_context: dict[str, Any]) -> list[str]:
+    procedures: list[str] = []
+    compiled = pulse.get("compiled_procedure")
+    if compiled:
+        procedures.append(
+            f"compiled:{compiled.get('name', '')} ({compiled.get('success_count', 0)} successes)")
+    briefing = prepare_context.get("briefing", {}) if isinstance(prepare_context, dict) else {}
+    for proc in briefing.get("procedures", [])[:2]:
+        procedures.append(f"procedure:{proc.get('title', '')}")
+    for impasse in briefing.get("past_impasse_resolutions", [])[:2]:
+        procedures.append(f"impasse:{impasse.get('resolution', '')[:90]}")
+    return procedures[:2]
+
+
+def _compact_notes(lessons: Any, notes: Any) -> list[str]:
+    compact: list[str] = []
+    if isinstance(lessons, list):
+        for lesson in lessons[:2]:
+            compact.append(f"lesson:{lesson.get('title', '')} - {(lesson.get('content') or '')[:90]}")
+    if isinstance(notes, list):
+        for note in notes[:2]:
+            compact.append(f"project-note:{note.get('topic', '')} - {(note.get('content') or '')[:90]}")
+    return compact[:3]
+
+
+def format_preflight_block(prompt: str,
+                           pulse: dict[str, Any],
+                           prepare_context: dict[str, Any] | None,
+                           lessons: Any,
+                           notes: Any) -> str:
+    lines = ["<codex-preflight>"]
+    lines.append(f"Pulse: {pulse.get('summary', 'no summary')}")
+    lines.append(
+        f"Decision: prepare_context={'yes' if pulse.get('needs_prepare_context') else 'no'} "
+        f"({pulse.get('prepare_reason', 'n/a')})"
+    )
+
+    warnings = pulse.get("signals", [])[:3]
+    if warnings:
+        lines.append("Warnings:")
+        for warning in warnings:
+            lines.append(f"- {warning}")
+
+    memories = _compact_memories(pulse, prepare_context or {})
+    if memories:
+        lines.append("Relevant Memory:")
+        for memory in memories:
+            lines.append(f"- {memory}")
+
+    procedures = _compact_procedures(pulse, prepare_context or {})
+    if procedures:
+        lines.append("Procedures/Impasses:")
+        for procedure in procedures:
+            lines.append(f"- {procedure}")
+
+    notes_block = _compact_notes(lessons, notes)
+    if notes_block:
+        lines.append("Native Notes:")
+        for item in notes_block:
+            lines.append(f"- {item}")
+
+    actions = pulse.get("actions", [])[:2]
+    if actions:
+        lines.append(f"Suggested next tool chain: {' -> '.join(actions)}")
+
+    lines.append(f"Task: {(pulse.get('suggested_task_description') or prompt)[:200]}")
+    lines.append(f"Domain: {pulse.get('suggested_domain', 'general')}")
+    lines.append("</codex-preflight>")
+    return "\n".join(lines)
+
+
+def codex_preflight(prompt: str,
+                    cwd: str = "",
+                    session_id: str = "",
+                    file_hints: list[str] | None = None,
+                    binary_path: str | None = None) -> dict[str, Any]:
+    file_hints = file_hints or []
+    binary = Path(binary_path) if binary_path else resolve_binary_path()
+    if not binary.exists():
+        raise FileNotFoundError(f"Wizard binary not found: {binary}")
+
+    hook_utils = _import_hook_utils()
+    session_state = _load_session_state(hook_utils, cwd, session_id)
+    key = _cache_key(prompt, cwd, session_id, file_hints, session_state)
+
+    cache = session_state.get("codex_preflight_cache")
+    if isinstance(cache, dict) and cache.get("key") == key and isinstance(cache.get("result"), dict):
+        cached = dict(cache["result"])
+        cached["cache_hit"] = True
+        return cached
+
+    pulse = _run_governed_tool(binary, "cognitive_pulse", {
+        "user_input": prompt[:300],
+        "action_type": pulse_core.infer_action_type(prompt),
+        "files_involved": ",".join(file_hints),
+        "cwd": cwd,
+        "session_id": session_id,
+    })
+
+    prepare_context = None
+    lessons: Any = []
+    notes: Any = []
+
+    if pulse.get("needs_prepare_context"):
+        prepare_context = _run_governed_tool(binary, "prepare_context", {
+            "task_description": pulse.get("suggested_task_description") or prompt[:220],
+            "domain": pulse.get("suggested_domain") or "general",
+        })
+        try:
+            lessons = _run_governed_tool(binary, "recall_lessons", {
+                "query": prompt[:120],
+                "limit": 3,
+            })
+        except Exception:
+            lessons = []
+        project_name = _project_name_from_cwd(cwd)
+        if project_name:
+            try:
+                notes = _run_governed_tool(binary, "get_project_notes", {
+                    "project": project_name,
+                })
+            except Exception:
+                notes = []
+
+    block = format_preflight_block(prompt, pulse, prepare_context, lessons, notes)
+    result = {
+        "status": "ok",
+        "cache_hit": False,
+        "pulse": pulse,
+        "prepare_context_ran": bool(prepare_context),
+        "prepare_context": prepare_context,
+        "lessons": lessons,
+        "project_notes": notes,
+        "preflight_block": block,
+    }
+
+    session_state["codex_preflight_cache"] = {"key": key, "result": result}
+    _save_session_state(hook_utils, session_state, cwd, session_id)
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Run Codex preflight middleware")
+    parser.add_argument("--prompt", help="Prompt text")
+    parser.add_argument("--cwd", default="")
+    parser.add_argument("--session-id", default="")
+    parser.add_argument("--file-hints", default="")
+    parser.add_argument("--json", action="store_true", help="Print full JSON result")
+    args = parser.parse_args()
+
+    prompt = args.prompt
+    if not prompt and not sys.stdin.isatty():
+        try:
+            payload = json.load(sys.stdin)
+            prompt = payload.get("prompt", "")
+            args.cwd = payload.get("cwd", args.cwd)
+            args.session_id = payload.get("session_id", args.session_id)
+            args.file_hints = ",".join(payload.get("file_hints", [])) if isinstance(payload.get("file_hints"), list) else payload.get("file_hints", args.file_hints)
+        except Exception:
+            prompt = prompt or ""
+
+    if not prompt:
+        print(json.dumps({"status": "error", "error": "prompt is required"}))
+        sys.exit(1)
+
+    try:
+        result = codex_preflight(
+            prompt=prompt,
+            cwd=args.cwd,
+            session_id=args.session_id,
+            file_hints=[hint.strip() for hint in args.file_hints.split(",") if hint.strip()],
+        )
+    except Exception as exc:
+        print(json.dumps({"status": "error", "error": str(exc)}))
+        sys.exit(1)
+
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(json.dumps({"additionalContext": result["preflight_block"]}))
+
+
+if __name__ == "__main__":
+    main()

@@ -24,6 +24,9 @@ import threading
 import time
 from typing import Any
 
+import codex_preflight as codex_preflight_module
+import pulse_core
+
 # ── Infrastructure patterns (inspired by OpenClaw) ───────────────────
 
 # ── Exponential backoff with jitter (from OpenClaw src/infra/backoff.ts)
@@ -6190,182 +6193,59 @@ def tool_get_alternative_tools(args):
        "action_type": {"type": "string",
                        "description": "What you plan to do: edit, build, test, debug, commit, research, create, review"},
        "files_involved": {"type": "string",
-                          "description": "Comma-separated file names you plan to touch (optional)"}},
+                          "description": "Comma-separated file names you plan to touch (optional)"},
+       "cwd": {"type": "string",
+               "description": "Working directory for git/session context (optional)"},
+       "session_id": {"type": "string",
+                      "description": "Stable session identifier for retry/context tracking (optional)"}},
       ["user_input"])
 def tool_cognitive_pulse(args):
-    """Fast micro-workflow: memory scan + anti-pattern + confidence + route.
-    Designed to be called on EVERY interaction."""
-    user_input = args.get("user_input", "")[:300]
-    action = args.get("action_type", "")
-    files = args.get("files_involved", "")
+    return pulse_core.run_cognitive_pulse(
+        user_input=args.get("user_input", "")[:300],
+        action_type=args.get("action_type", ""),
+        files_involved=args.get("files_involved", ""),
+        cwd=args.get("cwd", ""),
+        session_id=args.get("session_id", ""),
+        db_module=db(),
+    )
 
-    result = {"status": "ok", "signals": [], "actions": []}
 
-    # ── 1. Quick memory scan (fast: just keyword match, no scoring) ────
-    try:
-        query = user_input[:100]
-        if files:
-            query += " " + files
-        memories = db().recall_memories(query=query, max_results=3)
-        if memories:
-            result["relevant_memories"] = [{
-                "id": m["id"],
-                "title": m["title"],
-                "type": m.get("memory_type"),
-                "confidence": m.get("confidence"),
-                "epistemic": m.get("epistemic_status", "believed"),
-                "preview": (m.get("content") or "")[:100],
-            } for m in memories]
-            # Check for defeated memories
-            for m in memories:
-                defeaters = db().get_defeaters(m["id"], "memory")
-                if defeaters:
-                    result["signals"].append(
-                        f"WARNING: Memory '{m['title']}' has {len(defeaters)} active defeater(s)")
-    except Exception:
-        pass
+@tool("codex_preflight",
+      "Internal middleware entrypoint for Codex. Always runs cognitive_pulse and only expands "
+      "with prepare_context when the pulse decision engine says richer context is needed. "
+      "Returns a compact <codex-preflight> block for prompt injection.",
+      {"prompt": {"type": "string", "description": "Incoming Codex prompt"},
+       "cwd": {"type": "string", "description": "Working directory"},
+       "session_id": {"type": "string", "description": "Stable session identifier"},
+       "file_hints": {"type": "string",
+                      "description": "Comma-separated file hints (optional)"}} ,
+      ["prompt"])
+def tool_codex_preflight(args):
+    prompt = args["prompt"][:400]
+    pulse = tool_cognitive_pulse({
+        "user_input": prompt[:300],
+        "action_type": pulse_core.infer_action_type(prompt),
+        "files_involved": args.get("file_hints", ""),
+        "cwd": args.get("cwd", ""),
+        "session_id": args.get("session_id", ""),
+    })
 
-    # ── 2. Check compiled procedures (fast: single DB query) ──────────
-    try:
-        if action or user_input:
-            search = action if action else user_input[:50]
-            patterns = db().get_compiled_patterns()
-            matching = [p for p in patterns
-                       if any(w in p["pattern_name"].lower()
-                             for w in search.lower().split() if len(w) >= 3)]
-            if matching:
-                best = matching[0]
-                steps = best.get("steps", "[]")
-                if isinstance(steps, str):
-                    try:
-                        steps = json.loads(steps)
-                    except Exception:
-                        pass
-                result["compiled_procedure"] = {
-                    "name": best["pattern_name"],
-                    "success_count": best.get("success_count", 0),
-                    "steps": steps,
-                }
-                result["signals"].append(
-                    f"FAST PATH: Compiled procedure '{best['pattern_name']}' "
-                    f"({best.get('success_count', 0)} successes)")
-    except Exception:
-        pass
+    prepare_context_result = None
+    if pulse.get("needs_prepare_context"):
+        prepare_context_result = tool_prepare_context({
+            "task_description": pulse.get("suggested_task_description") or prompt[:220],
+            "domain": pulse.get("suggested_domain") or "general",
+        })
 
-    # ── 3. Anti-pattern quick check ───────────────────────────────────
-    input_lower = user_input.lower()
-    if any(w in input_lower for w in ["try again", "retry", "one more time", "still failing"]):
-        result["signals"].append("ANTI-PATTERN: Retry detected — consider different approach")
-        result["actions"].append("check_antipatterns")
-
-    if any(w in input_lower for w in ["rewrite", "from scratch", "redo everything"]):
-        result["signals"].append("ANTI-PATTERN: Large rewrite — break into incremental steps")
-        result["actions"].append("check_antipatterns")
-
-    if any(w in input_lower for w in ["workaround", "hack", "force", "override"]):
-        result["signals"].append("ANTI-PATTERN: Workaround — find root cause instead")
-
-    # ── 4. Confidence quick check ─────────────────────────────────────
-    if any(w in input_lower for w in ["security", "auth", "permission", "delete", "password"]):
-        result["signals"].append("CAUTION: Security-sensitive operation — use confidence_check")
-        result["actions"].append("confidence_check")
-
-    # ── 5. Action-specific recommendations ────────────────────────────
-    if action == "edit" and files:
-        file_list = [f.strip() for f in files.split(",")]
-        if len(file_list) > 3:
-            result["signals"].append(f"SCOPE: Editing {len(file_list)} files — consider breaking down")
-        result["actions"].append("prepare_context")
-
-    if action == "build":
-        result["actions"].append("smart_build")
-    elif action == "test":
-        result["actions"].append("smart_test")
-    elif action == "commit":
-        result["actions"].append("analyze_git_diff")
-        result["actions"].append("generate_commit_msg")
-    elif action == "debug":
-        result["actions"].append("error_diagnosis")
-        result["actions"].append("counterfactual_reason")
-
-    # ── 6. Check for error keywords → suggest error_diagnosis ─────────
-    if any(w in input_lower for w in ["error", "failed", "broken", "crash", "exception",
-                                       "traceback", "undefined", "segfault"]):
-        result["signals"].append("ERROR DETECTED: Use error_diagnosis for structured analysis")
-        result["actions"].append("error_diagnosis")
-
-    # ── 7. Check for spaced review due ────────────────────────────────
-    try:
-        import time
-        now = int(time.time() * 1000)
-        with db().get_db() as conn:
-            due_count = conn.execute(
-                "SELECT COUNT(*) as c FROM structured_memory "
-                "WHERE next_review IS NOT NULL AND next_review <= ? "
-                "AND epistemic_status NOT IN ('disproven', 'superseded')",
-                (now,)
-            ).fetchone()["c"]
-        if due_count > 0:
-            result["signals"].append(f"REVIEW: {due_count} memories due for spaced review")
-    except Exception:
-        pass
-
-    # ── 8. Tool transition predictions (AutoTool pattern) ────────────
-    try:
-        # Log this pulse invocation and get transition predictions
-        last_action = action if action else "research"
-        transitions = db().get_tool_transitions(last_tool=last_action, min_count=1)
-        if transitions:
-            # Add top predicted tools that aren't already in actions
-            for t in transitions[:3]:
-                if t["tool"] not in result["actions"] and t["probability"] > 0.15:
-                    result["actions"].append(t["tool"])
-            result["tool_predictions"] = transitions[:5]
-    except Exception:
-        pass
-
-    # ── 9. Context staleness detection ─────────────────────────────
-    # Track exchange count via tool_usage_log entries in this session
-    try:
-        one_hour_ago = int(time.time() * 1000) - 3600000
-        db()._ensure_tool_usage_table()
-        with db().get_db() as conn:
-            exchange_count = conn.execute(
-                "SELECT COUNT(*) as c FROM tool_usage_log "
-                "WHERE tool_name = 'cognitive_pulse' AND timestamp > ?",
-                (one_hour_ago,)
-            ).fetchone()["c"]
-        if exchange_count >= 15:
-            result["signals"].append(
-                f"CONTEXT_STALE: {exchange_count} exchanges this session — "
-                "re-read critical files and re-state constraints")
-    except Exception:
-        pass
-
-    # ── 10. Log this pulse for transition tracking ─────────────────
-    try:
-        db().log_tool_usage("cognitive_pulse", action or "general", True, action)
-    except Exception:
-        pass
-
-    # ── 11. Summary ────────────────────────────────────────────────
-    mem_count = len(result.get("relevant_memories", []))
-    sig_count = len(result.get("signals", []))
-    act_count = len(result.get("actions", []))
-
-    if not result["signals"] and not result.get("relevant_memories"):
-        result["summary"] = "No cognitive signals. Proceed normally."
-    else:
-        parts = []
-        if mem_count:
-            parts.append(f"{mem_count} relevant memories")
-        if result.get("compiled_procedure"):
-            parts.append("compiled procedure available")
-        if sig_count:
-            parts.append(f"{sig_count} signals")
-        result["summary"] = "Cognitive pulse: " + ", ".join(parts) + "."
-
-    return result
+    return {
+        "status": "ok",
+        "pulse": pulse,
+        "prepare_context_ran": bool(prepare_context_result),
+        "prepare_context": prepare_context_result,
+        "preflight_block": codex_preflight_module.format_preflight_block(
+            prompt, pulse, prepare_context_result, [], []
+        ),
+    }
 
 
 # ═══════════════════════════════════════════════════════════════════════

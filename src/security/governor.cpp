@@ -148,7 +148,10 @@ VerdictResult Governor::checkFilesystem(const ToolCall& call) const {
         "multi_hypothesis", "record_procedure", "recall_procedure",
         "detect_impasse", "resolve_impasse", "calibration_stats",
         "htn_plan", "htn_register_method", "htn_execute_step",
-        "htn_check_preconditions", "htn_verify_plan", "htn_list_methods"
+        "htn_check_preconditions", "htn_verify_plan", "htn_list_methods",
+        "cognitive_pulse", "prepare_context", "save_memory",
+        "recall_memories", "error_diagnosis", "run_cognitive_workflow",
+        "tool_usage_stats", "codex_preflight"
     };
     if (always_allowed.contains(call.tool_name)) {
         return {ActionVerdict::AllowLogged, "", "filesystem"};
@@ -309,6 +312,10 @@ std::string Governor::categorize(const std::string& tool_name) const {
         tool_name == "index_project" || tool_name == "search_symbols" ||
         tool_name == "query_includes" || tool_name == "smart_context" ||
         tool_name == "kb_status" ||
+        tool_name == "cognitive_pulse" || tool_name == "prepare_context" ||
+        tool_name == "save_memory" || tool_name == "recall_memories" ||
+        tool_name == "error_diagnosis" || tool_name == "run_cognitive_workflow" ||
+        tool_name == "tool_usage_stats" || tool_name == "codex_preflight" ||
         tool_name == "bayesian_confidence" || tool_name == "update_evidence" ||
         tool_name == "resolve_hypothesis" || tool_name == "multi_hypothesis" ||
         tool_name == "record_procedure" || tool_name == "recall_procedure" ||

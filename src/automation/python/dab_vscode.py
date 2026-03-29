@@ -14,6 +14,7 @@ Commands:
     command_palette <hwnd> <command>    — Run a command palette command (Ctrl+Shift+P)
     terminal_run <hwnd> <command>       — Type and run a command in the terminal
     launch_claude <hwnd>                — Launch Claude Code in VS Code terminal
+    launch_agent <hwnd> <command>       — Launch any CLI agent command in VS Code terminal
     find_vscode [title_pattern]         — Find VS Code windows
     close_window <hwnd>                 — Close a VS Code window
     new_terminal <hwnd>                 — Open a new terminal in VS Code
@@ -148,7 +149,7 @@ def cmd_command_palette(hwnd, command):
     j({"status": "ok", "hwnd": hwnd, "command": command})
 
 
-def cmd_terminal_run(hwnd, command):
+def _terminal_run(hwnd, command):
     """Find the terminal in VS Code and run a command.
     Uses OCR to find the terminal prompt position.
     """
@@ -189,22 +190,62 @@ def cmd_terminal_run(hwnd, command):
     _type(hwnd, command)
     time.sleep(0.1)
     _send(hwnd, "{ENTER}")
-    j({"status": "ok", "hwnd": hwnd, "command": command})
+    return {"status": "ok", "hwnd": hwnd, "command": command}
+
+
+def cmd_terminal_run(hwnd, command):
+    result = _terminal_run(hwnd, command)
+    j(result)
+
+
+def _new_terminal(hwnd):
+    """Open a new terminal via command palette (backtick is unreliable via SendInput)."""
+    hwnd = int(hwnd)
+    dab("focus", str(hwnd))
+    time.sleep(0.2)
+    _send(hwnd, "^+p")  # Ctrl+Shift+P
+    time.sleep(0.5)
+    _type(hwnd, "Terminal: Create New")
+    time.sleep(0.5)
+    _send(hwnd, "{ENTER}")
+    time.sleep(0.5)
+    return {"status": "ok", "hwnd": hwnd}
+
+
+def cmd_new_terminal(hwnd):
+    result = _new_terminal(hwnd)
+    j(result)
+
+
+def _launch_agent(hwnd, command):
+    hwnd = int(hwnd)
+    result = _new_terminal(hwnd)
+    if result.get("status") != "ok":
+        return result
+
+    time.sleep(1)
+    result = _terminal_run(hwnd, command)
+    if result.get("status") != "ok":
+        return result
+
+    time.sleep(3)
+    return {"status": "ok", "hwnd": hwnd, "command": command}
 
 
 def cmd_launch_claude(hwnd):
     """Launch Claude Code in VS Code terminal."""
-    hwnd = int(hwnd)
+    result = _launch_agent(hwnd, "claude")
+    if result.get("status") == "ok":
+        result["msg"] = "Claude Code launched in terminal"
+    j(result)
 
-    # Open a new terminal via command palette
-    cmd_new_terminal(hwnd)
-    time.sleep(1)
 
-    # Type claude in the new terminal
-    cmd_terminal_run(hwnd, "claude")
-    time.sleep(3)
-
-    j({"status": "ok", "hwnd": hwnd, "msg": "Claude Code launched in terminal"})
+def cmd_launch_agent(hwnd, command):
+    """Launch an arbitrary CLI command in VS Code terminal."""
+    result = _launch_agent(hwnd, command)
+    if result.get("status") == "ok":
+        result["msg"] = f"Agent launched: {command}"
+    j(result)
 
 
 def cmd_find_vscode(pattern=None):
@@ -216,20 +257,6 @@ def cmd_find_vscode(pattern=None):
 def cmd_close_window(hwnd):
     """Close a VS Code window."""
     _send(int(hwnd), "%{F4}")
-    j({"status": "ok"})
-
-
-def cmd_new_terminal(hwnd):
-    """Open a new terminal via command palette (backtick is unreliable via SendInput)."""
-    hwnd = int(hwnd)
-    dab("focus", str(hwnd))
-    time.sleep(0.2)
-    _send(hwnd, "^+p")  # Ctrl+Shift+P
-    time.sleep(0.5)
-    _type(hwnd, "Terminal: Create New")
-    time.sleep(0.5)
-    _send(hwnd, "{ENTER}")
-    time.sleep(0.5)
     j({"status": "ok"})
 
 
@@ -383,6 +410,7 @@ def main():
         "command_palette":  (cmd_command_palette, 2),
         "terminal_run":     (cmd_terminal_run, 2),
         "launch_claude":    (cmd_launch_claude, 1),
+        "launch_agent":     (cmd_launch_agent, 2),
         "find_vscode":      (cmd_find_vscode, [0, 1]),
         "close_window":     (cmd_close_window, 1),
         "new_terminal":     (cmd_new_terminal, 1),

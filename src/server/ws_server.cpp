@@ -1,5 +1,6 @@
 #include "server/ws_server.h"
-#include "server/tool_dispatch_temp.h"
+#include "core/engine.h"
+#include "tools/codex_profile.h"
 
 #include <ixwebsocket/IXSocketTLSOptions.h>
 #include <spdlog/spdlog.h>
@@ -21,9 +22,12 @@ namespace wizard::server {
 
 using json = nlohmann::json;
 
-WsServer::WsServer(ServerConfig config, std::shared_ptr<core::InstanceManager> instance_mgr)
+WsServer::WsServer(ServerConfig config,
+                   std::shared_ptr<core::InstanceManager> instance_mgr,
+                   std::shared_ptr<core::Engine> tool_engine)
     : config_(std::move(config))
     , instance_mgr_(std::move(instance_mgr))
+    , tool_engine_(std::move(tool_engine))
     , auth_(config_.psk_hex) {
 
     // Register as state change listener to push updates to all clients
@@ -718,8 +722,7 @@ void WsServer::handleTextMessage(ClientSession& session, ix::WebSocket& ws,
             });
 
         } else if (type == "tool_call") {
-            // Direct tool execution via Python MCP subprocess
-            // Allows VS Code extension to call cognitive tools (save_memory, recall_memories, etc.)
+            // Governed tool execution for the fixed Codex-facing subset.
             std::string tool_name = j.value("tool", "");
             json tool_input = j.value("input", json::object());
 
@@ -730,64 +733,49 @@ void WsServer::handleTextMessage(ClientSession& session, ix::WebSocket& ws,
                 return;
             }
 
+            if (!tool_engine_) {
+                sendJson(ws, session, "tool_error", {
+                    {"tool", tool_name},
+                    {"error", "Governed tool engine not available"}
+                });
+                return;
+            }
+
+            if (!wizard::tools::isCodexApprovedTool(tool_name)) {
+                sendJson(ws, session, "tool_error", {
+                    {"tool", tool_name},
+                    {"error", "Tool is not in the governed Codex subset"}
+                });
+                return;
+            }
+
             spdlog::info("Tool call from {}: {}", session.id, tool_name);
 
-            // Execute via Python subprocess on background thread
             auto session_copy = session;
-            std::thread([this, session_copy, &ws, tool_name, tool_input]() mutable {
+            std::thread([this, session_copy, conn_id, tool_name, tool_input]() mutable {
                 try {
-                    auto script = std::filesystem::current_path() / "src" / "mcp" / "call_tool.py";
-                    ScopedTempJsonFile tmp_args;
-                    if (!tmp_args.write(tool_input.dump())) {
-                        sendJson(ws, session_copy, "tool_error", {
-                            {"tool", tool_name}, {"error", "Failed to write temp tool arguments"}
-                        });
-                        return;
-                    }
-
-                    std::string cmd = std::format(
-                        "python \"{}\" \"{}\" < \"{}\"",
-                        script.string(), tool_name, tmp_args.path().string()
-                    );
-
-                    auto pipe = _popen(cmd.c_str(), "r");
-                    if (!pipe) {
-                        sendJson(ws, session_copy, "tool_error", {
-                            {"tool", tool_name}, {"error", "Failed to spawn Python"}
-                        });
-                        return;
-                    }
-
-                    std::string output;
-                    char buf[4096];
-                    while (fgets(buf, sizeof(buf), pipe)) {
-                        output += buf;
-                    }
-                    int exit_code = _pclose(pipe);
-
-                    if (exit_code == 0 && !output.empty()) {
-                        auto result = json::parse(output, nullptr, false);
-                        if (result.is_discarded()) {
-                            sendJson(ws, session_copy, "tool_result", {
-                                {"tool", tool_name},
-                                {"success", true},
-                                {"data", {{"raw", output}}}
-                            });
-                        } else {
-                            sendJson(ws, session_copy, "tool_result", {
-                                {"tool", tool_name},
-                                {"success", !result.contains("error")},
-                                {"data", result}
-                            });
-                        }
-                    } else {
-                        sendJson(ws, session_copy, "tool_error", {
+                    auto result = tool_engine_->toolRegistry().execute(tool_name, tool_input);
+                    if (!result) {
+                        safeSend(conn_id, session_copy, "tool_error", {
                             {"tool", tool_name},
-                            {"error", output.empty() ? "Tool execution failed" : output}
+                            {"error", result.error()}
                         });
+                        return;
                     }
+
+                    json data = result->structured_data;
+                    if (data.is_null() || data.empty()) {
+                        data = json{{"content", result->content}};
+                    }
+
+                    safeSend(conn_id, session_copy, "tool_result", {
+                        {"tool", tool_name},
+                        {"success", result->success},
+                        {"content", result->content},
+                        {"data", data}
+                    });
                 } catch (const std::exception& e) {
-                    sendJson(ws, session_copy, "tool_error", {
+                    safeSend(conn_id, session_copy, "tool_error", {
                         {"tool", tool_name}, {"error", e.what()}
                     });
                 }

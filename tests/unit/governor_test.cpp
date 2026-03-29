@@ -189,6 +189,15 @@ TEST_F(GovernorTest, AllowsHtnListMethodsWithoutApproval) {
     EXPECT_EQ(result.verdict, ActionVerdict::AllowLogged);
 }
 
+TEST_F(GovernorTest, AllowsGovernedCodexProxyToolsWithoutApproval) {
+    ToolCall call{
+        .tool_name = "cognitive_pulse",
+        .raw_json = R"({"user_input":"fix the build error","action_type":"debug"})"
+    };
+    auto result = governor_->check(call);
+    EXPECT_EQ(result.verdict, ActionVerdict::AllowLogged);
+}
+
 TEST_F(GovernorTest, AuditLogWritten) {
     ToolCall call{
         .tool_name = "read_file",

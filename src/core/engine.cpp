@@ -13,6 +13,7 @@
 #include "tools/cognitive_tools.h"
 #include "tools/htn_tools.h"
 #include "tools/lsp_tools.h"
+#include "tools/python_proxy_tools.h"
 #include "index/knowledge_seed.h"
 
 #include <spdlog/spdlog.h>
@@ -82,6 +83,7 @@ Engine::Engine(const AppConfig& config)
     tools::registerCognitiveTools(tool_registry_, governor_, cognitive_engine_);
     tools::registerHtnTools(tool_registry_, governor_, htn_planner_);
     tools::registerLspTools(tool_registry_, governor_);
+    tools::registerPythonProxyTools(tool_registry_, governor_, config_.dab.python);
 
     spdlog::info("Registered {} tools", tool_registry_.size());
 

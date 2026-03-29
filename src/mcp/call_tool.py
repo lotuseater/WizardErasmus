@@ -3,8 +3,8 @@
 Direct tool caller for the Wizard Erasmus MCP server.
 Called by the C++ bridge to execute cognitive tools from the VS Code extension.
 
-Usage: python call_tool.py <tool_name>
-       JSON args are read from stdin to avoid shell quoting issues.
+Usage: python call_tool.py <tool_name> [args_json_file]
+       JSON args are read from stdin by default or from the optional file path.
 Output: JSON result on stdout
 """
 import json
@@ -24,12 +24,19 @@ def main():
 
     tool_name = sys.argv[1]
 
-    # Read JSON args from stdin (avoids shell quoting issues)
+    # Read JSON args from an optional temp file or stdin.
     try:
-        input_data = sys.stdin.read().strip()
+        if len(sys.argv) >= 3:
+            with open(sys.argv[2], "r", encoding="utf-8") as handle:
+                input_data = handle.read().strip()
+        else:
+            input_data = sys.stdin.read().strip()
         tool_args = json.loads(input_data) if input_data else {}
     except json.JSONDecodeError:
         tool_args = {}
+    except OSError as e:
+        print(json.dumps({"error": f"Failed to read input: {e}"}))
+        sys.exit(1)
 
     # Find the tool handler
     handler = None

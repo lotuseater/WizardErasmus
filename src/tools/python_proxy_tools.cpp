@@ -1,0 +1,303 @@
+#include "tools/python_proxy_tools.h"
+
+#include "tools/tool_base.h"
+#include "tools/subprocess_runner.h"
+
+#include <nlohmann/json.hpp>
+
+#include <array>
+#include <chrono>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <random>
+#include <string>
+#include <unordered_set>
+
+namespace wizard::tools {
+
+using ai::ToolResult;
+using ai::json;
+
+namespace {
+
+constexpr std::array<std::string_view, 8> kAllowedProxyTools{{
+    "cognitive_pulse",
+    "prepare_context",
+    "save_memory",
+    "recall_memories",
+    "error_diagnosis",
+    "run_cognitive_workflow",
+    "tool_usage_stats",
+    "codex_preflight",
+}};
+
+std::string summarizePayload(const json& payload) {
+    if (payload.contains("summary") && payload["summary"].is_string()) {
+        return payload["summary"].get<std::string>();
+    }
+    if (payload.contains("message") && payload["message"].is_string()) {
+        return payload["message"].get<std::string>();
+    }
+    if (payload.contains("status") && payload["status"].is_string()) {
+        return std::format("status={}", payload["status"].get<std::string>());
+    }
+    return payload.dump(2);
+}
+
+class ScopedJsonTempFile {
+public:
+    ScopedJsonTempFile() {
+        thread_local std::mt19937_64 rng(std::random_device{}());
+        const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+        const auto nonce = rng();
+        path_ = std::filesystem::temp_directory_path() /
+            std::format("wizard_python_proxy_{}_{}.json",
+                        static_cast<unsigned long long>(now),
+                        static_cast<unsigned long long>(nonce));
+    }
+
+    ~ScopedJsonTempFile() {
+        if (path_.empty()) return;
+        std::error_code ec;
+        std::filesystem::remove(path_, ec);
+    }
+
+    bool write(const std::string& content) const {
+        std::ofstream out(path_, std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) return false;
+        out << content;
+        return out.good();
+    }
+
+    const std::filesystem::path& path() const { return path_; }
+
+private:
+    std::filesystem::path path_;
+};
+
+ToolResult callPythonTool(const std::string& python_executable,
+                          std::string tool_name,
+                          const json& input) {
+    if (!isPythonProxyToolAllowed(tool_name)) {
+        return {false,
+                std::format("Python proxy denylist hit: '{}'", tool_name),
+                {{"error", "tool_not_allowlisted"}, {"tool", tool_name}}};
+    }
+
+    auto script = std::filesystem::current_path() / "src" / "mcp" / "call_tool.py";
+    if (!std::filesystem::exists(script)) {
+        return {false,
+                std::format("Proxy script not found: {}", script.string()),
+                {{"error", "missing_proxy_script"}, {"path", script.string()}}};
+    }
+
+    ScopedJsonTempFile temp_file;
+    if (!temp_file.write(input.dump())) {
+        return {false, "Failed to write proxy tool arguments", {}};
+    }
+
+    auto proc = runSubprocess(
+        python_executable.empty() ? "python" : python_executable,
+        {script.string(), tool_name, temp_file.path().string()},
+        std::filesystem::current_path(),
+        120);
+
+    if (!proc) {
+        return {false, proc.error(), {{"error", "proxy_spawn_failed"}}};
+    }
+
+    if (proc->timed_out) {
+        return {false,
+                std::format("Python tool '{}' timed out", tool_name),
+                {{"error", "timeout"}, {"tool", tool_name}}};
+    }
+
+    auto payload = json::parse(proc->output, nullptr, false);
+    if (payload.is_discarded()) {
+        return {false,
+                std::format("Python tool '{}' returned invalid JSON", tool_name),
+                {{"error", "invalid_json"}, {"raw_output", proc->output}}};
+    }
+
+    if (proc->exit_code != 0 || (payload.is_object() && payload.contains("error"))) {
+        std::string message;
+        if (payload.is_object() && payload.contains("error")) {
+            if (payload["error"].is_string()) {
+                message = payload["error"].get<std::string>();
+            } else {
+                message = payload["error"].dump();
+            }
+        } else {
+            message = proc->output.empty()
+                ? std::format("Python tool '{}' failed", tool_name)
+                : proc->output;
+        }
+        return {false, message, payload};
+    }
+
+    return {true, summarizePayload(payload), payload};
+}
+
+json schemaCognitivePulse() {
+    return {
+        {"type", "object"},
+        {"properties", {
+            {"user_input", {{"type", "string"}, {"description", "The user request or prompt"}}},
+            {"action_type", {{"type", "string"}, {"description", "Task type: edit/build/test/debug/commit/research/review"}}},
+            {"files_involved", {{"type", "string"}, {"description", "Comma-separated file hints"}}},
+            {"cwd", {{"type", "string"}, {"description", "Working directory for project/session signals"}}},
+            {"session_id", {{"type", "string"}, {"description", "Stable session identifier"}}}
+        }},
+        {"required", json::array({"user_input"})}
+    };
+}
+
+json schemaPrepareContext() {
+    return {
+        {"type", "object"},
+        {"properties", {
+            {"task_description", {{"type", "string"}}},
+            {"domain", {{"type", "string"}}}
+        }},
+        {"required", json::array({"task_description"})}
+    };
+}
+
+json schemaSaveMemory() {
+    return {
+        {"type", "object"},
+        {"properties", {
+            {"memory_type", {{"type", "string"}}},
+            {"title", {{"type", "string"}}},
+            {"content", {{"type", "string"}}},
+            {"category", {{"type", "string"}}},
+            {"keywords", {{"type", "string"}}},
+            {"project_scope", {{"type", "string"}}}
+        }},
+        {"required", json::array({"memory_type", "title", "content"})}
+    };
+}
+
+json schemaRecallMemories() {
+    return {
+        {"type", "object"},
+        {"properties", {
+            {"query", {{"type", "string"}}},
+            {"memory_type", {{"type", "string"}}},
+            {"category", {{"type", "string"}}},
+            {"max_results", {{"type", "integer"}}},
+            {"project_scope", {{"type", "string"}}}
+        }},
+        {"required", json::array({"query"})}
+    };
+}
+
+json schemaErrorDiagnosis() {
+    return {
+        {"type", "object"},
+        {"properties", {
+            {"error_text", {{"type", "string"}}},
+            {"context", {{"type", "string"}}},
+            {"domain", {{"type", "string"}}}
+        }},
+        {"required", json::array({"error_text"})}
+    };
+}
+
+json schemaRunWorkflow() {
+    return {
+        {"type", "object"},
+        {"properties", {
+            {"workflow", {{"type", "string"}, {"description", "Workflow name"}}}
+        }},
+        {"required", json::array({"workflow"})},
+        {"additionalProperties", true}
+    };
+}
+
+json schemaToolUsageStats() {
+    return {
+        {"type", "object"},
+        {"properties", json::object()}
+    };
+}
+
+json schemaCodexPreflight() {
+    return {
+        {"type", "object"},
+        {"properties", {
+            {"prompt", {{"type", "string"}}},
+            {"cwd", {{"type", "string"}}},
+            {"session_id", {{"type", "string"}}},
+            {"file_hints", {{"type", "string"}, {"description", "Comma-separated file hints"}}}
+        }},
+        {"required", json::array({"prompt"})}
+    };
+}
+
+} // anonymous namespace
+
+bool isPythonProxyToolAllowed(std::string_view tool_name) {
+    for (auto allowed : kAllowedProxyTools) {
+        if (allowed == tool_name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void registerPythonProxyTools(
+    ai::ToolRegistry& registry,
+    std::shared_ptr<security::Governor> governor,
+    const std::string& python_executable) {
+
+    auto register_proxy = [&](std::string name,
+                              std::string description,
+                              json input_schema) {
+        registry.registerTool(makeGovernedTool(
+            name,
+            std::move(description),
+            std::move(input_schema),
+            governor,
+            [python_executable, name](const json& input) {
+                return callPythonTool(python_executable, name, input);
+            }
+        ));
+    };
+
+    register_proxy(
+        "cognitive_pulse",
+        "Deterministic cognitive preflight for every prompt. Scores risk, complexity, retry signals, and decides whether richer context is needed.",
+        schemaCognitivePulse());
+    register_proxy(
+        "prepare_context",
+        "Prepare ranked context from structured memory for a task when cognitive_pulse decides expansion is worth the cost.",
+        schemaPrepareContext());
+    register_proxy(
+        "save_memory",
+        "Persist structured memory for future recall across sessions and related projects.",
+        schemaSaveMemory());
+    register_proxy(
+        "recall_memories",
+        "Recall structured memories relevant to the current task or error.",
+        schemaRecallMemories());
+    register_proxy(
+        "error_diagnosis",
+        "Perform structured root-cause analysis for an error by combining memories, procedures, and prior failures.",
+        schemaErrorDiagnosis());
+    register_proxy(
+        "run_cognitive_workflow",
+        "Run a multi-step cognitive workflow such as session_start, before_edit, after_edit, or on_error.",
+        schemaRunWorkflow());
+    register_proxy(
+        "tool_usage_stats",
+        "Inspect tool usage patterns and transition statistics learned from prior sessions.",
+        schemaToolUsageStats());
+    register_proxy(
+        "codex_preflight",
+        "Internal preflight wrapper entrypoint used by Codex middleware to build compact pre-task context.",
+        schemaCodexPreflight());
+}
+
+} // namespace wizard::tools
