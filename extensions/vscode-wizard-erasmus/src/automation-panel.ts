@@ -10,11 +10,17 @@ interface PanelMessage {
     teamId?: string;
     name?: string;
     task?: string;
+    visible?: boolean;
 }
 
-export class AutomationPanelController implements vscode.Disposable {
-    private panel: vscode.WebviewPanel | undefined;
-    private lastMessage: string | undefined;
+export const AUTOMATION_VIEW_ID = 'wizard-erasmus.automation';
+export const WIZARD_CONTAINER_COMMAND = 'workbench.view.extension.wizard-erasmus';
+
+export class AutomationPanelController implements vscode.Disposable, vscode.WebviewViewProvider {
+    private view: vscode.WebviewView | undefined;
+    private viewDisposables: vscode.Disposable[] = [];
+    private pendingReveal = false;
+    private lastMessage = 'Ready. Use the docked automation view for fast OCR-safe actions.';
 
     constructor(
         private readonly service: WizardService,
@@ -22,45 +28,77 @@ export class AutomationPanelController implements vscode.Disposable {
     ) {}
 
     dispose(): void {
-        this.panel?.dispose();
+        this.disposeViewBindings();
+    }
+
+    async resolveWebviewView(webviewView: vscode.WebviewView): Promise<void> {
+        this.disposeViewBindings();
+        this.view = webviewView;
+        webviewView.webview.options = {
+            enableScripts: true,
+        };
+        this.viewDisposables = [
+            webviewView.onDidDispose(() => {
+                if (this.view === webviewView) {
+                    this.view = undefined;
+                }
+                this.disposeViewBindings();
+            }),
+            webviewView.onDidChangeVisibility(() => {
+                if (webviewView.visible) {
+                    void this.refresh(false);
+                }
+            }),
+            webviewView.webview.onDidReceiveMessage((message) => {
+                void this.handleMessage(message as PanelMessage);
+            }),
+        ];
+
+        await this.refresh(false);
+        if (this.pendingReveal) {
+            this.pendingReveal = false;
+            webviewView.show(false);
+        }
     }
 
     async open(): Promise<void> {
-        if (this.panel) {
-            this.panel.reveal(vscode.ViewColumn.One);
-            await this.refresh(true);
-            return;
+        this.pendingReveal = true;
+        await vscode.commands.executeCommand(WIZARD_CONTAINER_COMMAND);
+        if (this.view) {
+            this.pendingReveal = false;
+            this.view.show(false);
+            await this.refresh(false);
         }
-
-        this.panel = vscode.window.createWebviewPanel(
-            'wizard-erasmus.automationPanel',
-            'Wizard Automation Panel',
-            vscode.ViewColumn.One,
-            {
-                enableScripts: true,
-                retainContextWhenHidden: true,
-            },
-        );
-        this.panel.onDidDispose(() => {
-            this.panel = undefined;
-        });
-        this.panel.webview.onDidReceiveMessage((message) => {
-            void this.handleMessage(message as PanelMessage);
-        });
-        await this.refresh(true);
     }
 
     async refresh(forceReload = false): Promise<void> {
-        if (!this.panel) {
+        if (!this.view) {
             return;
         }
 
         const snapshot = await this.treeProvider.getSnapshot(forceReload);
-        this.panel.webview.html = renderAutomationPanel(this.buildState(snapshot));
+        this.view.webview.html = renderAutomationPanel(this.buildState(snapshot));
+    }
+
+    async seedDemoTeam(): Promise<void> {
+        const seeded = await this.service.seedAutomationDemoTeam();
+        this.lastMessage = `Seeded demo team "${seeded.name}" with ${seeded.workerCount} workers.`;
+        await this.treeProvider.refresh();
+        await this.refresh(false);
+    }
+
+    async toggleHints(visible?: boolean): Promise<boolean> {
+        const next = typeof visible === 'boolean'
+            ? (await this.service.setAutomationHintsVisible(visible), visible)
+            : await this.service.toggleAutomationHintsVisible();
+        this.lastMessage = `Automation hints ${next ? 'enabled' : 'hidden'}.`;
+        await this.refresh(false);
+        return next;
     }
 
     private buildState(snapshot: TeamSnapshot): AutomationPanelState {
         const runtime = snapshot.runtime;
+        const config = this.service.getRuntimeConfig();
         const flattenTeams = (teams: TeamData[]): TeamData[] => {
             const result: TeamData[] = [];
             for (const team of teams) {
@@ -79,6 +117,9 @@ export class AutomationPanelController implements vscode.Disposable {
             workerCount,
             fenrusAvailable: Boolean(runtime?.fenrusAvailable),
             recoveryEnabled: Boolean(runtime?.recoveryEnabled),
+            overlayEnabled: config.automation.overlayEnabled,
+            hintsVisible: config.automation.hintsVisible,
+            extensionVersion: this.service.getExtensionVersion(),
             lastMessage: this.lastMessage,
             teams: teams.map((team) => ({
                 id: team.id,
@@ -87,7 +128,7 @@ export class AutomationPanelController implements vscode.Disposable {
                 status: team.status,
                 memberCount: team.members?.length || 0,
                 workerCount: team.members?.filter((member) => member.instance_id !== 'wizard-main' && !isFenrusAgent(member)).length || 0,
-                fenrusAttached: team.members?.some((member) => isFenrusAgent(member, this.service.getRuntimeConfig().fenrus.projectName)) || false,
+                fenrusAttached: team.members?.some((member) => isFenrusAgent(member, config.fenrus.projectName)) || false,
             })),
         };
     }
@@ -96,12 +137,11 @@ export class AutomationPanelController implements vscode.Disposable {
         const action = message.action || '';
         try {
             switch (action) {
-                case 'seedDemoTeam': {
-                    const seeded = await this.service.seedAutomationDemoTeam();
-                    this.lastMessage = `Seeded demo team "${seeded.name}" with ${seeded.workerCount} workers.`;
-                    break;
-                }
+                case 'seedDemoTeam':
+                    await this.seedDemoTeam();
+                    return;
                 case 'refresh':
+                    await this.treeProvider.refresh();
                     this.lastMessage = 'Snapshot refreshed.';
                     break;
                 case 'runHealthCheck': {
@@ -158,6 +198,9 @@ export class AutomationPanelController implements vscode.Disposable {
                     this.lastMessage = `Applied ${count} protocol entries to "${team.name}".`;
                     break;
                 }
+                case 'toggleHints':
+                    await this.toggleHints(message.visible);
+                    return;
                 default:
                     this.lastMessage = `Unknown panel action: ${action}`;
                     break;
@@ -189,5 +232,16 @@ export class AutomationPanelController implements vscode.Disposable {
             queue.push(...(current.sub_teams || []));
         }
         return undefined;
+    }
+
+    private disposeViewBindings(): void {
+        for (const disposable of this.viewDisposables) {
+            try {
+                disposable.dispose();
+            } catch {
+                // Ignore disposal errors for transient webview bindings.
+            }
+        }
+        this.viewDisposables = [];
     }
 }

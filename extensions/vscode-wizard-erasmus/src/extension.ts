@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 
-import { AutomationPanelController } from './automation-panel';
+import { AutomationPanelController, AUTOMATION_VIEW_ID } from './automation-panel';
 import { buildClaudeInsightsMarkdown } from './claude-conversation-insights';
 import { AgentInfo, TeamData } from './team-model';
 import { promptCreateTeam, TeamTreeProvider, TreeNode } from './team-tree-view';
@@ -12,18 +12,40 @@ export function activate(context: vscode.ExtensionContext) {
     const service = new WizardService(context);
     treeProvider = new TeamTreeProvider(service);
     const automationPanel = new AutomationPanelController(service, treeProvider);
+    const automationStatusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
+    automationStatusItem.name = 'Wizard Automation';
+    automationStatusItem.text = '$(hubot) Wizard Automation';
+    automationStatusItem.tooltip = 'Reveal the docked Wizard Erasmus automation view';
+    automationStatusItem.command = 'wizard-erasmus.openAutomationPanel';
+
+    const syncAutomationStatusItem = () => {
+        if (service.getRuntimeConfig().automation.statusBarEnabled) {
+            automationStatusItem.show();
+        } else {
+            automationStatusItem.hide();
+        }
+    };
+    syncAutomationStatusItem();
 
     context.subscriptions.push(
         treeProvider,
         automationPanel,
+        automationStatusItem,
         vscode.window.createTreeView('wizard-erasmus.teams', {
             treeDataProvider: treeProvider,
             showCollapseAll: true,
+        }),
+        vscode.window.registerWebviewViewProvider(AUTOMATION_VIEW_ID, automationPanel, {
+            webviewOptions: {
+                retainContextWhenHidden: true,
+            },
         }),
         vscode.workspace.onDidChangeConfiguration((event) => {
             if (event.affectsConfiguration('wizard-erasmus') || event.affectsConfiguration('python.defaultInterpreterPath')) {
                 service.clearRuntimeCaches();
                 treeProvider?.resetRefreshLoop();
+                syncAutomationStatusItem();
+                void automationPanel.refresh(false);
             }
         }),
         vscode.commands.registerCommand('wizard-erasmus.createTeam', async () => {
@@ -42,6 +64,30 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.commands.registerCommand('wizard-erasmus.openAutomationPanel', async () => {
             await automationPanel.open();
             return true;
+        }),
+        vscode.commands.registerCommand('wizard-erasmus.seedDemoTeam', async () => {
+            try {
+                await automationPanel.open();
+                await automationPanel.seedDemoTeam();
+                await vscode.window.showInformationMessage('Seeded the automation demo team in the docked automation view.');
+                return true;
+            } catch (error) {
+                const message = error instanceof Error ? error.message : String(error);
+                await vscode.window.showErrorMessage(`Failed to seed the demo team: ${message}`);
+                return undefined;
+            }
+        }),
+        vscode.commands.registerCommand('wizard-erasmus.toggleAutomationHints', async () => {
+            try {
+                const visible = await automationPanel.toggleHints();
+                await automationPanel.open();
+                await vscode.window.showInformationMessage(`Automation hints ${visible ? 'enabled' : 'hidden'}.`);
+                return visible;
+            } catch (error) {
+                const message = error instanceof Error ? error.message : String(error);
+                await vscode.window.showErrorMessage(`Failed to toggle automation hints: ${message}`);
+                return undefined;
+            }
         }),
         vscode.commands.registerCommand('wizard-erasmus.focusAgent', async (agent: AgentInfo) => {
             try {

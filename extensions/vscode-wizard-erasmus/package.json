@@ -12,7 +12,9 @@
     "Other"
   ],
   "activationEvents": [
-    "onStartupFinished"
+    "onStartupFinished",
+    "onCommand:wizard-erasmus.openAutomationPanel",
+    "onView:wizard-erasmus.automation"
   ],
   "main": "./out/extension.js",
   "icon": "media/wizard-icon.png",
@@ -31,6 +33,12 @@
         {
           "id": "wizard-erasmus.teams",
           "name": "Agents"
+        },
+        {
+          "id": "wizard-erasmus.automation",
+          "name": "Automation",
+          "type": "webview",
+          "visibility": "visible"
         }
       ]
     },
@@ -48,6 +56,16 @@
       {
         "command": "wizard-erasmus.openAutomationPanel",
         "title": "Wizard: Open Automation Panel"
+      },
+      {
+        "command": "wizard-erasmus.seedDemoTeam",
+        "title": "Wizard: Seed Demo Team",
+        "icon": "$(beaker)"
+      },
+      {
+        "command": "wizard-erasmus.toggleAutomationHints",
+        "title": "Wizard: Toggle Automation Hints",
+        "icon": "$(eye)"
       },
       {
         "command": "wizard-erasmus.focusAgent",
@@ -144,6 +162,26 @@
         {
           "command": "wizard-erasmus.sendReminder",
           "when": "view == wizard-erasmus.teams",
+          "group": "navigation"
+        },
+        {
+          "command": "wizard-erasmus.refreshTeams",
+          "when": "view == wizard-erasmus.automation",
+          "group": "navigation"
+        },
+        {
+          "command": "wizard-erasmus.seedDemoTeam",
+          "when": "view == wizard-erasmus.automation",
+          "group": "navigation"
+        },
+        {
+          "command": "wizard-erasmus.toggleAutomationHints",
+          "when": "view == wizard-erasmus.automation",
+          "group": "navigation"
+        },
+        {
+          "command": "wizard-erasmus.runHealthCheck",
+          "when": "view == wizard-erasmus.automation",
           "group": "navigation"
         }
       ],
@@ -305,6 +343,21 @@
           "default": true,
           "description": "Send the approved plan and worker-launch summary to Fenrus after workers are bootstrapped."
         },
+        "wizard-erasmus.automation.overlayEnabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the invisible automation hotspot overlay inside the docked automation webview."
+        },
+        "wizard-erasmus.automation.hintsVisible": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show visible automation hotspot outlines and labels for DAB/debugging."
+        },
+        "wizard-erasmus.automation.statusBarEnabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a status bar shortcut that reveals the docked automation view."
+        },
         "wizard-erasmus.recovery.enabled": {
           "type": "boolean",
           "default": true,
@@ -349,7 +402,7 @@
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
     "compile:test": "tsc -p ./tsconfig.test.json",
-    "test": "npm run compile:test && node --test out-test/test/paths.test.js out-test/test/team-model.test.js out-test/test/fenrus.test.js out-test/test/teamwork-protocol.test.js out-test/test/claude-conversation-insights.test.js out-test/test/recovery.test.js out-test/test/automation-panel-render.test.js"
+    "test": "npm run compile:test && node --test out-test/test/paths.test.js out-test/test/team-model.test.js out-test/test/fenrus.test.js out-test/test/teamwork-protocol.test.js out-test/test/claude-conversation-insights.test.js out-test/test/recovery.test.js out-test/test/automation-panel-render.test.js out-test/test/automation-panel-controller.test.js"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",

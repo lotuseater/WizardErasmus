@@ -98,6 +98,7 @@ export interface WizardRuntimeConfig {
         logsPath: string;
     };
     team: TeamBootstrapSettings;
+    automation: AutomationSettings;
     recovery: RecoverySettings;
 }
 
@@ -111,6 +112,12 @@ export interface TeamBootstrapSettings {
     autoLaunchWorkersOnCreate: boolean;
     workerLaunchCommand: string;
     notifyFenrusOnBootstrap: boolean;
+}
+
+export interface AutomationSettings {
+    overlayEnabled: boolean;
+    hintsVisible: boolean;
+    statusBarEnabled: boolean;
 }
 
 export interface HealthCheckResult {
@@ -131,6 +138,7 @@ export interface HealthCheckResult {
         insights: ClaudeConversationInsights;
     };
     team: TeamBootstrapSettings;
+    automation: AutomationSettings;
     recovery: RecoverySettings;
     snapshot: TeamSnapshot;
 }
@@ -248,6 +256,11 @@ export class WizardService {
             workerLaunchCommand: config.get<string>('team.workerLaunchCommand', 'claude').trim() || 'claude',
             notifyFenrusOnBootstrap: config.get<boolean>('team.notifyFenrusOnBootstrap', true),
         };
+        const automation: AutomationSettings = {
+            overlayEnabled: config.get<boolean>('automation.overlayEnabled', true),
+            hintsVisible: config.get<boolean>('automation.hintsVisible', false),
+            statusBarEnabled: config.get<boolean>('automation.statusBarEnabled', true),
+        };
         const recovery: RecoverySettings = {
             enabled: config.get<boolean>('recovery.enabled', true),
             mode: config.get<RecoveryMode>('recovery.mode', 'autonomous'),
@@ -265,8 +278,25 @@ export class WizardService {
             fenrus,
             claude,
             team,
+            automation,
             recovery,
         };
+    }
+
+    getExtensionVersion(): string {
+        const metadata = this.context.extension.packageJSON as { version?: string };
+        return metadata.version || 'dev';
+    }
+
+    async setAutomationHintsVisible(visible: boolean): Promise<void> {
+        const config = vscode.workspace.getConfiguration(CONFIG_SECTION);
+        await config.update('automation.hintsVisible', visible, vscode.ConfigurationTarget.Global);
+    }
+
+    async toggleAutomationHintsVisible(): Promise<boolean> {
+        const next = !this.getRuntimeConfig().automation.hintsVisible;
+        await this.setAutomationHintsVisible(next);
+        return next;
     }
 
     async loadSnapshot(): Promise<TeamSnapshot> {
@@ -424,6 +454,7 @@ export class WizardService {
                 insights: claudeInsights,
             },
             team: runtime.team,
+            automation: runtime.automation,
             recovery: runtime.recovery,
             snapshot,
         };
