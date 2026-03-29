@@ -1507,6 +1507,27 @@ class TestMultiHypothesis:
         font = next(h for h in result["hypotheses"] if h["hypothesis"] == "Font rendering")
         assert dpi["posterior_db"] > font["posterior_db"]
 
+    def test_irrelevant_memory_does_not_bias_hypothesis(self):
+        """Unrelated episodic memories should not boost non-matching hypotheses."""
+        mcp.tool_save_memory({
+            "memory_type": "episodic",
+            "title": "SQLite WAL cleanup",
+            "content": "Fixed WAL checkpoint issue after schema migration. Success.",
+            "keywords": "sqlite,wal,migration",
+        })
+        result = mcp.tool_multi_hypothesis({
+            "problem": "Windows DPI rendering wrong",
+            "hypotheses": [
+                {"name": "DPI scaling", "prior_db": 0},
+                {"name": "Font rendering", "prior_db": 0},
+            ],
+        })
+
+        dpi = next(h for h in result["hypotheses"] if h["hypothesis"] == "DPI scaling")
+        font = next(h for h in result["hypotheses"] if h["hypothesis"] == "Font rendering")
+        assert dpi["posterior_db"] == 0
+        assert font["posterior_db"] == 0
+
 
 # ═══════════════════════════════════════════════════════════════════════
 #  NEW: Production Compilation Tests (ACT-R)
