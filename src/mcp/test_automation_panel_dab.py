@@ -98,6 +98,8 @@ def launch_dev_host(base_dir: str) -> tuple[subprocess.Popen[Any], str, str, str
         handle.write("# Wizard automation smoke workspace\n")
 
     db_path = os.path.join(base_dir, "wizard-automation-smoke.db")
+    wizard_db.init_db(db_path)
+    cleanup_demo_teams(db_path)
     env = os.environ.copy()
     env["WIZARD_DB"] = db_path
     env["WIZARD_ERASMUS_ROOT"] = REPO_ROOT
@@ -173,8 +175,6 @@ def main() -> int:
     try:
         print("=== Wizard Docked Automation DAB Smoke Test ===")
         process, workspace_name, workspace_dir, db_path = launch_dev_host(temp_root)
-        wizard_db.init_db(db_path)
-        cleanup_demo_teams(db_path)
 
         print(f"Workspace: {workspace_dir}")
         print("Waiting for dedicated Extension Development Host window...")
