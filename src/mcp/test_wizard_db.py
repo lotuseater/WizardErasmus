@@ -244,6 +244,31 @@ class TestWizardDb(unittest.TestCase):
         )
         wizard_db.save_snapshot(iid, "pytest tests/auth -q", "working", db_path=self.db_path)
         wizard_db.set_team_context(team_id, "constraint", "Keep governor checks intact.", "critical", db_path=self.db_path)
+        wizard_db.update_team_member(
+            team_id,
+            iid,
+            waiting_on_type="verification",
+            waiting_on_target="review approval",
+            dependency_note="Need reviewer sign-off before merge.",
+            db_path=self.db_path,
+        )
+        wizard_db.set_team_belief(
+            team_id,
+            iid,
+            "Worker is waiting on reviewer sign-off.",
+            blocker="Need reviewer sign-off before merge.",
+            next_step="Wait for review and then merge.",
+            source="manual:test",
+            db_path=self.db_path,
+        )
+        wizard_db.set_team_dependency(
+            team_id,
+            iid,
+            dependency_label="Need reviewer sign-off before merge.",
+            dependency_kind="verification",
+            source="manual:test",
+            db_path=self.db_path,
+        )
         wizard_db.append_team_event(
             team_id=team_id,
             instance_id=iid,
@@ -262,7 +287,10 @@ class TestWizardDb(unittest.TestCase):
         self.assertGreaterEqual(len(packet["recent_snapshots"]), 1)
         self.assertEqual(packet["recent_events"][0]["event_type"], "remind")
         self.assertEqual(packet["context"][0]["key"], "constraint")
+        self.assertEqual(packet["belief_card"]["belief_summary"], "Worker is waiting on reviewer sign-off.")
+        self.assertEqual(packet["dependencies"][0]["dependency_kind"], "verification")
         self.assertIn("First reply with:", packet["instruction"])
+        self.assertIn("Current dependency: Need reviewer sign-off before merge.", packet["instruction"])
 
     def test_remove_team_member_deletes_only_membership(self):
         """Removing a team member keeps the instance record intact."""
@@ -275,6 +303,36 @@ class TestWizardDb(unittest.TestCase):
         team = wizard_db.get_team(team_id, db_path=self.db_path)
         self.assertEqual(team["members"], [])
         self.assertIsNotNone(wizard_db.get_instance(iid, db_path=self.db_path))
+
+    def test_team_coordination_records_are_listed_in_team_snapshot(self):
+        """Belief cards and dependency edges are included with the team tree."""
+        iid1 = wizard_db.create_instance("C:/repo", db_path=self.db_path)
+        iid2 = wizard_db.create_instance("C:/repo", project_name="Reviewer", db_path=self.db_path)
+        team_id = wizard_db.create_team("auth", "Refactor auth", db_path=self.db_path)
+        wizard_db.add_team_member(team_id, iid1, role="worker", subtask="Split JWT verification", db_path=self.db_path)
+        wizard_db.add_team_member(team_id, iid2, role="reviewer", subtask="Review auth changes", db_path=self.db_path)
+        wizard_db.set_team_belief(
+            team_id,
+            iid1,
+            "worker-1 is blocked on reviewer feedback.",
+            current_focus="Waiting for auth review",
+            source="manual:test",
+            db_path=self.db_path,
+        )
+        wizard_db.set_team_dependency(
+            team_id,
+            iid1,
+            dependency_label="Need reviewer feedback",
+            dependency_kind="worker",
+            target_instance_id=iid2,
+            source="manual:test",
+            db_path=self.db_path,
+        )
+
+        tree = wizard_db.get_team_tree(team_id, db_path=self.db_path)
+
+        self.assertEqual(tree["beliefs"][0]["instance_id"], iid1)
+        self.assertEqual(tree["dependencies"][0]["target_instance_id"], iid2)
 
 
 if __name__ == "__main__":

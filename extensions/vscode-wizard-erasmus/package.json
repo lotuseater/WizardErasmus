@@ -96,6 +96,14 @@
       {
         "command": "wizard-erasmus.escalateToFenrus",
         "title": "Wizard: Escalate to Fenrus"
+      },
+      {
+        "command": "wizard-erasmus.updateBeliefCard",
+        "title": "Wizard: Update Belief Card"
+      },
+      {
+        "command": "wizard-erasmus.setDependency",
+        "title": "Wizard: Set Dependency"
       }
     ],
     "menus": {
@@ -171,6 +179,16 @@
           "command": "wizard-erasmus.reassignSubtask",
           "when": "view == wizard-erasmus.teams && viewItem == wizard-member",
           "group": "worker@4"
+        },
+        {
+          "command": "wizard-erasmus.updateBeliefCard",
+          "when": "view == wizard-erasmus.teams && viewItem == wizard-member",
+          "group": "worker@4.5"
+        },
+        {
+          "command": "wizard-erasmus.setDependency",
+          "when": "view == wizard-erasmus.teams && viewItem == wizard-member",
+          "group": "worker@4.6"
         },
         {
           "command": "wizard-erasmus.pauseRecovery",

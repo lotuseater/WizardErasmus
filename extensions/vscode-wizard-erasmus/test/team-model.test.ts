@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { buildTeamSnapshot, formatAgentLabel, TeamData, withRuntimeStatus } from '../src/team-model';
+import { buildTeamSnapshot, formatAgentLabel, getTeamBelief, getTeamDependencies, summarizeCriticalPath, TeamData, withRuntimeStatus } from '../src/team-model';
 
 describe('team-model', () => {
     it('formats agent labels with project names', () => {
@@ -116,5 +116,61 @@ describe('team-model', () => {
 
         assert.equal(snapshot.events.length, 1);
         assert.equal(snapshot.events[0].event_type, 'restart');
+    });
+
+    it('preserves belief cards and dependency edges and derives a critical path', () => {
+        const teams: TeamData[] = [{
+            id: 'team-1',
+            name: 'build',
+            task: 'Fix build',
+            status: 'active',
+            depth: 0,
+            parent_team_id: null,
+            members: [
+                { instance_id: 'worker-1', role: 'worker', status: 'blocked', waiting_on_type: 'worker', waiting_on_target: 'worker-2' },
+                { instance_id: 'worker-2', role: 'worker', status: 'working' },
+                { instance_id: 'worker-3', role: 'worker', status: 'working' },
+            ],
+            beliefs: [{
+                id: 1,
+                team_id: 'team-1',
+                instance_id: 'worker-1',
+                belief_summary: 'worker-1 is blocked on worker-2.',
+                blocker: 'Waiting on worker-2.',
+                updated_at: Date.now(),
+            }],
+            dependencies: [
+                {
+                    id: 1,
+                    team_id: 'team-1',
+                    source_instance_id: 'worker-1',
+                    target_instance_id: 'worker-2',
+                    dependency_kind: 'worker',
+                    dependency_label: 'Need review feedback',
+                    status: 'active',
+                    updated_at: Date.now(),
+                },
+                {
+                    id: 2,
+                    team_id: 'team-1',
+                    source_instance_id: 'worker-2',
+                    target_instance_id: 'worker-3',
+                    dependency_kind: 'worker',
+                    dependency_label: 'Needs test results',
+                    status: 'active',
+                    updated_at: Date.now(),
+                },
+            ],
+            context: [],
+            sub_teams: [],
+        }];
+
+        const snapshot = buildTeamSnapshot(teams, []);
+        const team = snapshot.teams[0];
+        const criticalPath = summarizeCriticalPath(team);
+
+        assert.equal(getTeamBelief(team, 'worker-1')?.belief_summary, 'worker-1 is blocked on worker-2.');
+        assert.equal(getTeamDependencies(team, 'worker-1').length, 1);
+        assert.deepEqual(criticalPath, ['worker-1', 'worker-2', 'worker-3']);
     });
 });

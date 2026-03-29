@@ -334,6 +334,73 @@ class TestInstanceToolsWithDb(unittest.TestCase):
         self.assertEqual(events[0]["event_type"], "replace")
         self.assertIn("resume_packet", events[0]["details"])
 
+    def test_sync_team_coordination_creates_belief_cards_and_dependencies(self):
+        """Coordination sync should derive belief cards and dependency edges from team state."""
+        team_id, instance_id = self._create_worker_team()
+        reviewer_id = wizard_db.create_instance("C:/repo", project_name="Reviewer", db_path=self.db_path)
+        wizard_db.add_team_member(team_id, reviewer_id, role="reviewer", subtask="Review CI fix", db_path=self.db_path)
+        wizard_db.update_team_member(
+            team_id,
+            instance_id,
+            status="blocked",
+            progress="Waiting for review",
+            waiting_on_type="worker",
+            waiting_on_target=reviewer_id,
+            dependency_note="Need reviewer sign-off",
+            db_path=self.db_path,
+        )
+        wizard_db.update_instance(instance_id, current_task="Fix CI", last_output="Blocked pending review", db_path=self.db_path)
+
+        result = wizard_mcp_server.tool_sync_team_coordination({"team_id": team_id})
+
+        self.assertEqual(result["status"], "ok")
+        beliefs = wizard_db.list_team_beliefs(team_id, instance_id=instance_id, db_path=self.db_path)
+        deps = wizard_db.list_team_dependencies(team_id, source_instance_id=instance_id, db_path=self.db_path)
+        self.assertEqual(len(beliefs), 1)
+        self.assertIn("blocked", beliefs[0]["belief_summary"])
+        self.assertEqual(len(deps), 1)
+        self.assertEqual(deps[0]["target_instance_id"], reviewer_id)
+        self.assertEqual(deps[0]["dependency_kind"], "worker")
+
+    def test_update_team_member_status_records_dependency_note_for_reviewing(self):
+        """Review/done status updates should preserve an explicit dependency note."""
+        team_id, instance_id = self._create_worker_team()
+
+        result = wizard_mcp_server.tool_update_team_member_status({
+            "team_id": team_id,
+            "instance_id": instance_id,
+            "status": "reviewing",
+            "progress": "Patch is ready for review",
+        })
+
+        self.assertEqual(result["status"], "ok")
+        member = wizard_db.get_team(team_id, db_path=self.db_path)["members"][0]
+        self.assertEqual(member["dependency_note"], "No unresolved dependencies declared.")
+        beliefs = wizard_db.list_team_beliefs(team_id, instance_id=instance_id, db_path=self.db_path)
+        self.assertEqual(len(beliefs), 1)
+        self.assertIn("review", (beliefs[0]["believed_state"] or "").lower())
+
+    def test_set_team_dependency_updates_waiting_fields_and_manual_edge(self):
+        """Explicit dependency declarations should update both member waiting state and dependency graph."""
+        team_id, instance_id = self._create_worker_team()
+
+        result = wizard_mcp_server.tool_set_team_dependency({
+            "team_id": team_id,
+            "source_instance_id": instance_id,
+            "dependency_kind": "tool",
+            "dependency_label": "Waiting on codex CLI access",
+            "blocking": True,
+            "status": "active",
+        })
+
+        self.assertEqual(result["status"], "ok")
+        member = wizard_db.get_team(team_id, db_path=self.db_path)["members"][0]
+        self.assertEqual(member["waiting_on_type"], "tool")
+        self.assertEqual(member["dependency_note"], "Waiting on codex CLI access")
+        deps = wizard_db.list_team_dependencies(team_id, source_instance_id=instance_id, include_resolved=True, db_path=self.db_path)
+        self.assertEqual(len(deps), 1)
+        self.assertEqual(deps[0]["source"], "manual:plugin")
+
 
 if __name__ == "__main__":
     unittest.main()

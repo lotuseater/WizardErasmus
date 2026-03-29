@@ -280,13 +280,154 @@ export function activate(context: vscode.ExtensionContext) {
                     return undefined;
                 }
 
-                await service.reassignWorker(target.team, target.member, subtask.trim(), instruction.trim() || undefined);
+                const dependencyKind = await promptDependencyKind('Optional dependency type for this reassignment');
+                if (dependencyKind === undefined) {
+                    return undefined;
+                }
+
+                const dependencyTarget = dependencyKind
+                    ? await promptDependencyTarget(treeProvider, target.team, target.member, dependencyKind)
+                    : undefined;
+                if (dependencyKind && dependencyTarget === undefined) {
+                    return undefined;
+                }
+
+                const dependencyNote = dependencyKind ? await vscode.window.showInputBox({
+                    prompt: 'Optional dependency note or handoff note',
+                    placeHolder: 'Blocked on reviewer feedback, tool access, or another worker deliverable',
+                    value: target.member.dependency_note || '',
+                    ignoreFocusOut: true,
+                }) : '';
+                if (dependencyNote === undefined) {
+                    return undefined;
+                }
+
+                await service.reassignWorker(target.team, target.member, subtask.trim(), {
+                    instruction: instruction.trim() || undefined,
+                    waitingOnType: dependencyKind || undefined,
+                    waitingOnTarget: dependencyTarget,
+                    dependencyNote: dependencyNote.trim() || undefined,
+                });
                 await vscode.window.showInformationMessage(`Reassigned ${formatWorkerName(target.member)}.`);
                 await treeProvider?.refresh();
                 return { status: 'ok' };
             } catch (error) {
                 const message = error instanceof Error ? error.message : String(error);
                 await vscode.window.showErrorMessage(`Failed to reassign worker: ${message}`);
+                return undefined;
+            }
+        }),
+        vscode.commands.registerCommand('wizard-erasmus.updateBeliefCard', async (node?: TreeNode) => {
+            try {
+                const target = await pickWorkerTarget(treeProvider, node);
+                if (!target) {
+                    return undefined;
+                }
+
+                const summary = await vscode.window.showInputBox({
+                    prompt: 'Belief summary for this worker',
+                    value: target.member.progress
+                        ? `${formatWorkerName(target.member)} is ${target.member.status || target.member.state || 'working'} on ${target.member.progress}.`
+                        : `${formatWorkerName(target.member)} is ${(target.member.status || target.member.state || 'working')}.`,
+                    ignoreFocusOut: true,
+                });
+                if (!summary?.trim()) {
+                    return undefined;
+                }
+
+                const currentFocus = await vscode.window.showInputBox({
+                    prompt: 'Current focus',
+                    value: target.member.current_task || target.member.subtask || '',
+                    ignoreFocusOut: true,
+                });
+                if (currentFocus === undefined) {
+                    return undefined;
+                }
+
+                const believedState = await vscode.window.showInputBox({
+                    prompt: 'What does the worker likely believe right now?',
+                    placeHolder: 'Believes the task is blocked on tool access.',
+                    ignoreFocusOut: true,
+                });
+                if (believedState === undefined) {
+                    return undefined;
+                }
+
+                const blocker = await vscode.window.showInputBox({
+                    prompt: 'Optional blocker',
+                    value: target.member.dependency_note || '',
+                    ignoreFocusOut: true,
+                });
+                if (blocker === undefined) {
+                    return undefined;
+                }
+
+                const nextStep = await vscode.window.showInputBox({
+                    prompt: 'Expected next step',
+                    placeHolder: 'Run tests, wait for reviewer feedback, or continue implementation',
+                    ignoreFocusOut: true,
+                });
+                if (nextStep === undefined) {
+                    return undefined;
+                }
+
+                await service.updateBeliefCard(target.team, target.member, {
+                    beliefSummary: summary.trim(),
+                    currentFocus: currentFocus.trim() || undefined,
+                    believedState: believedState.trim() || undefined,
+                    blocker: blocker.trim() || undefined,
+                    nextStep: nextStep.trim() || undefined,
+                    confidence: 0.85,
+                });
+                await vscode.window.showInformationMessage(`Updated belief card for ${formatWorkerName(target.member)}.`);
+                await treeProvider?.refresh();
+                return { status: 'ok' };
+            } catch (error) {
+                const message = error instanceof Error ? error.message : String(error);
+                await vscode.window.showErrorMessage(`Failed to update belief card: ${message}`);
+                return undefined;
+            }
+        }),
+        vscode.commands.registerCommand('wizard-erasmus.setDependency', async (node?: TreeNode) => {
+            try {
+                const target = await pickWorkerTarget(treeProvider, node);
+                if (!target) {
+                    return undefined;
+                }
+
+                const dependencyKind = await promptDependencyKind('Choose a dependency type');
+                if (!dependencyKind) {
+                    return undefined;
+                }
+
+                const dependencyTarget = await promptDependencyTarget(treeProvider, target.team, target.member, dependencyKind);
+                if (dependencyTarget === undefined) {
+                    return undefined;
+                }
+
+                const dependencyLabel = await vscode.window.showInputBox({
+                    prompt: 'Dependency label',
+                    placeHolder: 'Waiting on auth reviewer evidence card',
+                    value: target.member.dependency_note || target.member.waiting_on_target || '',
+                    ignoreFocusOut: true,
+                });
+                if (!dependencyLabel?.trim()) {
+                    return undefined;
+                }
+
+                await service.setWorkerDependency(target.team, target.member, {
+                    dependencyKind,
+                    dependencyLabel: dependencyLabel.trim(),
+                    targetInstanceId: dependencyKind === 'worker' ? dependencyTarget : undefined,
+                    blocking: true,
+                    status: 'active',
+                });
+                await vscode.window.showInformationMessage(`Dependency recorded for ${formatWorkerName(target.member)}.`);
+                await treeProvider?.refresh();
+                return { status: 'ok' };
+            } catch (error) {
+                const message = error instanceof Error ? error.message : String(error);
+                await vscode.window.showErrorMessage(`Failed to set dependency: ${message}`);
                 return undefined;
             }
         }),
@@ -408,6 +549,62 @@ async function openRecoveryOutput(member: AgentInfo, result: RecoveryActionResul
         content: rawText,
     });
     await vscode.window.showTextDocument(document, { preview: false, preserveFocus: true });
+}
+
+type DependencyKindOption = 'worker' | 'tool' | 'verification' | 'context' | 'external' | null;
+
+async function promptDependencyKind(placeHolder: string): Promise<'worker' | 'tool' | 'verification' | 'context' | 'external' | undefined | null> {
+    const items: Array<vscode.QuickPickItem & { dependencyKind: DependencyKindOption }> = [
+        { label: 'No dependency', dependencyKind: null, detail: 'Clear or omit dependency metadata for this action.' },
+        { label: 'Worker dependency', dependencyKind: 'worker', detail: 'Blocked on another worker or reviewer.' },
+        { label: 'Tool dependency', dependencyKind: 'tool', detail: 'Blocked on CLI, environment, or automation access.' },
+        { label: 'Verification dependency', dependencyKind: 'verification', detail: 'Waiting on tests, review, or evidence.' },
+        { label: 'Context dependency', dependencyKind: 'context', detail: 'Needs clarification or team context update.' },
+        { label: 'External dependency', dependencyKind: 'external', detail: 'Blocked on something outside the team.' },
+    ];
+    const choice = await vscode.window.showQuickPick(items, {
+        placeHolder,
+    });
+    return choice?.dependencyKind;
+}
+
+async function promptDependencyTarget(
+    provider: TeamTreeProvider | undefined,
+    team: TeamData,
+    member: AgentInfo,
+    dependencyKind: 'worker' | 'tool' | 'verification' | 'context' | 'external',
+): Promise<string | undefined> {
+    if (dependencyKind === 'worker') {
+        const options = collectWorkerTargets(team).filter((candidate) => (candidate.member.instance_id || candidate.member.id) !== (member.instance_id || member.id));
+        if (options.length === 0) {
+            await vscode.window.showInformationMessage(`Team "${team.name}" has no other workers available as dependency targets.`);
+            return undefined;
+        }
+
+        const selected = await vscode.window.showQuickPick(
+            options.map((candidate) => ({
+                label: formatWorkerName(candidate.member),
+                description: candidate.member.role || 'member',
+                detail: candidate.member.subtask || candidate.team.task,
+                instanceId: candidate.member.instance_id || candidate.member.id || '',
+            })),
+            { placeHolder: 'Choose the worker this task depends on' },
+        );
+        return selected?.instanceId;
+    }
+
+    const target = await vscode.window.showInputBox({
+        prompt: `Dependency target for ${dependencyKind}`,
+        placeHolder: dependencyKind === 'tool'
+            ? 'codex CLI, pytest, VS Code, DAB'
+            : dependencyKind === 'verification'
+                ? 'review approval, evidence card, test run'
+                : dependencyKind === 'context'
+                    ? 'requirements clarification, design decision'
+                    : 'external system, stakeholder, or dependency',
+        ignoreFocusOut: true,
+    });
+    return target?.trim() || '';
 }
 
 async function pickTeam(provider?: TeamTreeProvider): Promise<TeamData | undefined> {

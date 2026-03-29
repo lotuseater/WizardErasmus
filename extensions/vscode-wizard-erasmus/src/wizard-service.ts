@@ -12,7 +12,7 @@ import {
 } from './fenrus';
 import { defaultWizardSearchRoots, findWizardRoot } from './paths';
 import { runPythonFunction } from './python-bridge';
-import { AgentInfo, buildTeamSnapshot, TeamData, TeamEvent, TeamSnapshot, withRuntimeStatus } from './team-model';
+import { AgentInfo, buildTeamSnapshot, TeamBelief, TeamData, TeamEvent, TeamSnapshot, withRuntimeStatus } from './team-model';
 import { buildTeamworkProtocolEntries } from './teamwork-protocol';
 
 interface ExtensionSnapshotPayload {
@@ -227,6 +227,14 @@ export class WizardService {
     async loadSnapshot(): Promise<TeamSnapshot> {
         const runtime = this.getRuntimeConfig();
         const fenrusAvailable = await this.isFenrusAvailable(runtime);
+        await runPythonFunction<Record<string, unknown>>({
+            pythonPath: runtime.pythonPath,
+            modulePath: runtime.mcpDir,
+            moduleName: 'wizard_mcp_server',
+            functionName: 'tool_sync_team_coordination',
+            kwargs: {},
+            timeoutMs: 20000,
+        });
         const payload = await runPythonFunction<ExtensionSnapshotPayload>({
             pythonPath: runtime.pythonPath,
             modulePath: runtime.mcpDir,
@@ -439,7 +447,12 @@ export class WizardService {
         return await this.applyRecoveryAction(team.id, member, 'request_evidence', { autoApplied });
     }
 
-    async reassignWorker(team: TeamData, member: AgentInfo, subtask: string, instruction?: string): Promise<void> {
+    async reassignWorker(team: TeamData, member: AgentInfo, subtask: string, options: {
+        instruction?: string;
+        waitingOnType?: 'worker' | 'tool' | 'verification' | 'context' | 'external';
+        waitingOnTarget?: string;
+        dependencyNote?: string;
+    } = {}): Promise<void> {
         const runtime = this.getRuntimeConfig();
         await runPythonFunction<void>({
             pythonPath: runtime.pythonPath,
@@ -450,7 +463,10 @@ export class WizardService {
                 team_id: team.id,
                 instance_id: member.instance_id || member.id,
                 subtask,
-                instruction,
+                instruction: options.instruction,
+                waiting_on_type: options.waitingOnType,
+                waiting_on_target: options.waitingOnTarget,
+                dependency_note: options.dependencyNote,
             },
             timeoutMs: 15000,
         });
@@ -502,6 +518,60 @@ export class WizardService {
         });
 
         return response.events || [];
+    }
+
+    async updateBeliefCard(team: TeamData, member: AgentInfo, belief: {
+        beliefSummary: string;
+        currentFocus?: string;
+        believedState?: string;
+        blocker?: string;
+        nextStep?: string;
+        confidence?: number;
+    }): Promise<void> {
+        const runtime = this.getRuntimeConfig();
+        await runPythonFunction<void>({
+            pythonPath: runtime.pythonPath,
+            modulePath: runtime.mcpDir,
+            moduleName: 'wizard_mcp_server',
+            functionName: 'tool_update_team_belief',
+            kwargs: {
+                team_id: team.id,
+                instance_id: member.instance_id || member.id,
+                belief_summary: belief.beliefSummary,
+                current_focus: belief.currentFocus,
+                believed_state: belief.believedState,
+                blocker: belief.blocker,
+                next_step: belief.nextStep,
+                confidence: belief.confidence,
+            },
+            timeoutMs: 15000,
+        });
+    }
+
+    async setWorkerDependency(team: TeamData, member: AgentInfo, dependency: {
+        dependencyKind: 'worker' | 'tool' | 'verification' | 'context' | 'external';
+        dependencyLabel: string;
+        targetInstanceId?: string;
+        blocking?: boolean;
+        status?: 'active' | 'resolved';
+    }): Promise<void> {
+        const runtime = this.getRuntimeConfig();
+        await runPythonFunction<void>({
+            pythonPath: runtime.pythonPath,
+            modulePath: runtime.mcpDir,
+            moduleName: 'wizard_mcp_server',
+            functionName: 'tool_set_team_dependency',
+            kwargs: {
+                team_id: team.id,
+                source_instance_id: member.instance_id || member.id,
+                target_instance_id: dependency.targetInstanceId,
+                dependency_kind: dependency.dependencyKind,
+                dependency_label: dependency.dependencyLabel,
+                blocking: dependency.blocking,
+                status: dependency.status,
+            },
+            timeoutMs: 15000,
+        });
     }
 
     private async setFenrusProtocol(teamId: string): Promise<void> {

@@ -1300,6 +1300,137 @@ def _build_escalation_message(team: dict, member: dict, reason: str) -> str:
     ])
 
 
+def _dependency_label(member: dict) -> str | None:
+    return (member.get("dependency_note")
+            or member.get("waiting_on_target")
+            or member.get("waiting_on_type"))
+
+
+def _derive_belief_card(team: dict, member: dict, instance: dict) -> dict:
+    status = member.get("status") or instance.get("state") or "assigned"
+    focus = (instance.get("current_task")
+             or member.get("subtask")
+             or member.get("progress")
+             or team.get("task"))
+    output = instance.get("last_output") or ""
+    markers = _output_markers(output)
+    waiting_on = _dependency_label(member)
+
+    believed_state_map = {
+        "assigned": "Believes the task is ready to begin.",
+        "working": "Believes the current approach is still viable.",
+        "stuck": "Believes the current approach is blocked and needs intervention.",
+        "blocked": "Believes progress depends on an external dependency.",
+        "reviewing": "Believes the task is ready for review but still needs evidence.",
+        "done": "Believes the assigned work is complete.",
+        "recovering": "Believes the task is being resumed after recovery.",
+        "paused": "Believes the overseer paused automation for this worker.",
+        "replaced": "Believes ownership moved to a replacement worker.",
+    }
+    believed_state = believed_state_map.get(status, "Believes work is still in progress.")
+
+    blocker = None
+    if status in ("blocked", "stuck") and waiting_on:
+        blocker = f"Waiting on {waiting_on}."
+    elif markers["manual_fallback"] and markers["capability_chatter"]:
+        blocker = "Recent output suggests a manual-fallback and tool-access loop."
+    elif status == "stuck":
+        blocker = member.get("progress") or "No clear blocker recorded."
+
+    next_step = None
+    if waiting_on:
+        next_step = f"Resolve dependency: {waiting_on}."
+    elif status == "reviewing":
+        next_step = "Provide an evidence card with changed files, commands run, outcome, and remaining risks."
+    elif focus:
+        next_step = f"Continue: {_truncate_text(str(focus), 140)}"
+
+    belief_summary = f"{member.get('instance_id')} is {status} on {_truncate_text(str(focus or team.get('task') or 'the assigned task'), 90)}."
+    confidence = 0.9 if output or instance.get("current_task") else 0.7
+    if status in ("assigned", "blocked"):
+        confidence = min(confidence, 0.75)
+
+    return {
+        "belief_summary": belief_summary,
+        "current_focus": focus,
+        "believed_state": believed_state,
+        "blocker": blocker,
+        "next_step": next_step,
+        "confidence": confidence,
+    }
+
+
+def _sync_team_coordination(team_id: str) -> dict:
+    team = db().get_team(team_id)
+    if not team:
+        return {"status": "error", "msg": "Team not found"}
+
+    members = team.get("members", [])
+    valid_instance_ids = [member["instance_id"] for member in members if member.get("instance_id")]
+    db().prune_team_coordination(team_id, valid_instance_ids)
+    member_ids = set(valid_instance_ids)
+    beliefs_updated = 0
+    dependencies_updated = 0
+
+    for member in members:
+        instance_id = member.get("instance_id")
+        if not instance_id or member.get("role") == "overseer":
+            continue
+
+        instance = db().get_instance(instance_id) or {}
+        belief = _derive_belief_card(team, member, instance)
+        db().set_team_belief(
+            team_id=team_id,
+            instance_id=instance_id,
+            belief_summary=belief["belief_summary"],
+            current_focus=belief.get("current_focus"),
+            believed_state=belief.get("believed_state"),
+            blocker=belief.get("blocker"),
+            next_step=belief.get("next_step"),
+            confidence=belief.get("confidence", 0.7),
+            source="wizard-sync",
+            preserve_manual=True,
+        )
+        beliefs_updated += 1
+
+        manual_dependencies = [
+            dep for dep in db().list_team_dependencies(
+                team_id, source_instance_id=instance_id, include_resolved=True
+            )
+            if (dep.get("source") or "").startswith("manual")
+        ]
+        if manual_dependencies:
+            db().replace_team_dependencies(team_id, instance_id, [], source="wizard-sync")
+            dependencies_updated += len(manual_dependencies)
+            continue
+
+        deps = []
+        if member.get("waiting_on_type") or member.get("waiting_on_target") or member.get("dependency_note"):
+            target_instance_id = None
+            if member.get("waiting_on_type") == "worker" and member.get("waiting_on_target") in member_ids:
+                target_instance_id = member.get("waiting_on_target")
+            dep_status = "resolved" if member.get("status") == "done" else "active"
+            deps.append({
+                "target_instance_id": target_instance_id,
+                "dependency_kind": member.get("waiting_on_type") or ("verification" if member.get("status") in ("reviewing", "done") else "external"),
+                "dependency_label": member.get("dependency_note")
+                    or member.get("waiting_on_target")
+                    or member.get("waiting_on_type")
+                    or "Dependency declared",
+                "blocking": member.get("status") in ("blocked", "reviewing"),
+                "status": dep_status,
+            })
+        db().replace_team_dependencies(team_id, instance_id, deps, source="wizard-sync")
+        dependencies_updated += len(deps)
+
+    return {
+        "status": "ok",
+        "team_id": team_id,
+        "beliefs_updated": beliefs_updated,
+        "dependencies_updated": dependencies_updated,
+    }
+
+
 def _suggest_recovery(team_id: str, instance_id: str, observation: dict | None = None) -> dict:
     observation = observation or {}
     team = db().get_team(team_id)
@@ -3295,6 +3426,8 @@ def tool_team_status(args):
             "status": team["status"],
         },
         "members": team.get("members", []),
+        "beliefs": team.get("beliefs", []),
+        "dependencies": team.get("dependencies", []),
         "context_items": len(context),
         "context": [{
             "key": c["key"],
@@ -3304,6 +3437,100 @@ def tool_team_status(args):
     }
 
 
+@tool("sync_team_coordination",
+      "Refresh belief cards and dependency edges for one team or all active teams. "
+      "Use this before reading plugin state when you want the overseer's coordination view to be current.",
+      {"team_id": {"type": "string", "description": "Optional team ID. If omitted, all active teams are synced."}},
+      [])
+def tool_sync_team_coordination(args):
+    if args.get("team_id"):
+        return _sync_team_coordination(args["team_id"])
+
+    results = []
+    for team in db().list_active_teams():
+        results.append(_sync_team_coordination(team["id"]))
+    return {
+        "status": "ok",
+        "teams_synced": len(results),
+        "results": results,
+    }
+
+
+@tool("update_team_belief",
+      "Write or override the overseer's belief card for a worker. Manual belief cards are preserved across automatic syncs.",
+      {"team_id": {"type": "string", "description": "Team ID"},
+       "instance_id": {"type": "string", "description": "Worker instance ID"},
+       "belief_summary": {"type": "string", "description": "One-line summary of what the overseer believes about this worker"},
+       "current_focus": {"type": "string", "description": "Current focus or task"},
+       "believed_state": {"type": "string", "description": "What the worker likely believes about the task"},
+       "blocker": {"type": "string", "description": "Current blocker, if any"},
+       "next_step": {"type": "string", "description": "Expected next step"},
+       "confidence": {"type": "number", "description": "Belief confidence from 0 to 1"}} ,
+      ["team_id", "instance_id", "belief_summary"])
+def tool_update_team_belief(args):
+    team = db().get_team(args["team_id"])
+    if not team:
+        return {"status": "error", "msg": "Team not found"}
+    member = next((item for item in team.get("members", []) if item["instance_id"] == args["instance_id"]), None)
+    if not member:
+        return {"status": "error", "msg": "Team member not found"}
+
+    db().set_team_belief(
+        team_id=args["team_id"],
+        instance_id=args["instance_id"],
+        belief_summary=args["belief_summary"],
+        current_focus=args.get("current_focus"),
+        believed_state=args.get("believed_state"),
+        blocker=args.get("blocker"),
+        next_step=args.get("next_step"),
+        confidence=float(args.get("confidence", 0.8)),
+        source="manual:plugin",
+    )
+    return {"status": "ok"}
+
+
+@tool("set_team_dependency",
+      "Declare a worker dependency explicitly. Use for blocked-on-worker, blocked-on-tool, or verification dependencies.",
+      {"team_id": {"type": "string", "description": "Team ID"},
+       "source_instance_id": {"type": "string", "description": "Worker that owns the dependency"},
+       "target_instance_id": {"type": "string", "description": "Target worker instance when dependency_kind is worker"},
+       "dependency_kind": {"type": "string", "enum": ["worker", "tool", "verification", "context", "external"],
+                           "description": "Dependency type"},
+       "dependency_label": {"type": "string", "description": "Human-readable dependency label"},
+       "blocking": {"type": "boolean", "description": "Whether this dependency currently blocks progress"},
+       "status": {"type": "string", "enum": ["active", "resolved"], "description": "Dependency status"}} ,
+      ["team_id", "source_instance_id", "dependency_kind", "dependency_label"])
+def tool_set_team_dependency(args):
+    team = db().get_team(args["team_id"])
+    if not team:
+        return {"status": "error", "msg": "Team not found"}
+    member = next((item for item in team.get("members", []) if item["instance_id"] == args["source_instance_id"]), None)
+    if not member:
+        return {"status": "error", "msg": "Source team member not found"}
+
+    waiting_on_target = args.get("target_instance_id") or args.get("dependency_label")
+    db().update_team_member(
+        args["team_id"],
+        args["source_instance_id"],
+        waiting_on_type=args.get("dependency_kind", "worker"),
+        waiting_on_target=waiting_on_target,
+        dependency_note=args["dependency_label"],
+        last_checked=int(time.time() * 1000),
+    )
+    db().replace_team_dependencies(args["team_id"], args["source_instance_id"], [], source="manual:plugin")
+    db().set_team_dependency(
+        team_id=args["team_id"],
+        source_instance_id=args["source_instance_id"],
+        target_instance_id=args.get("target_instance_id"),
+        dependency_kind=args.get("dependency_kind", "worker"),
+        dependency_label=args["dependency_label"],
+        blocking=bool(args.get("blocking", True)),
+        status=args.get("status", "active"),
+        source="manual:plugin",
+    )
+    return {"status": "ok"}
+
+
 @tool("update_team_member_status",
       "Update a team member's status and progress notes. "
       "AUTO-INVOKE after reading a worker's output via read_instance_output or DAB OCR.",
@@ -3311,16 +3538,62 @@ def tool_team_status(args):
        "instance_id": {"type": "string", "description": "Instance ID"},
        "status": {"type": "string", "enum": ["assigned", "working", "stuck", "reviewing", "done", "blocked", "recovering", "paused", "replaced"],
                   "description": "Member status"},
-       "progress": {"type": "string", "description": "Free-text progress notes from latest observation"}},
+       "progress": {"type": "string", "description": "Free-text progress notes from latest observation"},
+       "waiting_on_type": {"type": "string", "enum": ["worker", "tool", "verification", "context", "external"],
+                           "description": "Optional dependency type"},
+       "waiting_on_target": {"type": "string", "description": "Optional dependency target"},
+       "dependency_note": {"type": "string", "description": "Explicit dependency or handoff note"},
+       "belief_summary": {"type": "string", "description": "Optional explicit belief summary"},
+       "blocker": {"type": "string", "description": "Optional blocker summary"},
+       "next_step": {"type": "string", "description": "Optional next step summary"}},
       ["team_id", "instance_id"])
 def tool_update_team_member_status(args):
+    status = args.get("status", "working")
+    dependency_note = args.get("dependency_note")
+    if status in ("done", "reviewing") and not dependency_note:
+        dependency_note = "No unresolved dependencies declared."
+
     db().update_team_member(
         team_id=args["team_id"],
         instance_id=args["instance_id"],
-        status=args.get("status", "working"),
+        status=status,
         progress=args.get("progress"),
+        waiting_on_type=args.get("waiting_on_type"),
+        waiting_on_target=args.get("waiting_on_target"),
+        dependency_note=dependency_note,
         last_checked=int(time.time() * 1000),
     )
+
+    team = db().get_team(args["team_id"])
+    member = next((item for item in (team or {}).get("members", []) if item["instance_id"] == args["instance_id"]), None)
+    instance = db().get_instance(args["instance_id"]) or {}
+    if team and member:
+        belief = _derive_belief_card(team, member, instance)
+        db().set_team_belief(
+            team_id=args["team_id"],
+            instance_id=args["instance_id"],
+            belief_summary=args.get("belief_summary") or belief["belief_summary"],
+            current_focus=belief.get("current_focus"),
+            believed_state=belief.get("believed_state"),
+            blocker=args.get("blocker") or belief.get("blocker"),
+            next_step=args.get("next_step") or belief.get("next_step"),
+            confidence=belief.get("confidence", 0.7),
+            source="manual:status_update",
+        )
+
+    manual_dependencies = []
+    if args.get("waiting_on_type") or args.get("waiting_on_target") or dependency_note:
+        manual_dependencies.append({
+            "target_instance_id": args.get("waiting_on_target") if args.get("waiting_on_type") == "worker" else None,
+            "dependency_kind": args.get("waiting_on_type") or ("verification" if status in ("reviewing", "done") else "external"),
+            "dependency_label": dependency_note
+                or args.get("waiting_on_target")
+                or args.get("waiting_on_type")
+                or "Dependency declared",
+            "blocking": status in ("blocked", "reviewing"),
+            "status": "resolved" if status == "done" else "active",
+        })
+    db().replace_team_dependencies(args["team_id"], args["instance_id"], manual_dependencies, source="manual:status_update")
     return {"status": "ok"}
 
 
@@ -3396,6 +3669,10 @@ def tool_remove_team_member(args):
        "instance_id": {"type": "string", "description": "Worker instance ID"},
        "subtask": {"type": "string", "description": "New subtask"},
        "instruction": {"type": "string", "description": "Optional immediate instruction"},
+       "waiting_on_type": {"type": "string", "enum": ["worker", "tool", "verification", "context", "external"],
+                           "description": "Optional dependency type"},
+       "waiting_on_target": {"type": "string", "description": "Optional dependency target"},
+       "dependency_note": {"type": "string", "description": "Explicit dependency or handoff note"},
        "status": {"type": "string", "enum": ["assigned", "working", "stuck", "reviewing", "done", "blocked", "recovering", "paused", "replaced"],
                    "description": "Optional new member status"}} ,
       ["team_id", "instance_id", "subtask"])
@@ -3410,6 +3687,9 @@ def tool_reassign_team_member(args):
 
     update_kwargs = {
         "subtask": args["subtask"],
+        "waiting_on_type": args.get("waiting_on_type"),
+        "waiting_on_target": args.get("waiting_on_target"),
+        "dependency_note": args.get("dependency_note"),
         "last_checked": int(time.time() * 1000),
     }
     if args.get("status"):
@@ -3417,12 +3697,26 @@ def tool_reassign_team_member(args):
     db().update_team_member(args["team_id"], args["instance_id"], **update_kwargs)
 
     if args.get("instruction"):
+        instruction = args["instruction"]
+        if args.get("dependency_note"):
+            instruction = f"{instruction}\nDependency note: {args['dependency_note']}"
         send_result = tool_send_to_instance({
             "instance_id": args["instance_id"],
-            "instruction": args["instruction"],
+            "instruction": instruction,
         })
         if send_result.get("status") != "ok":
             return send_result
+
+    manual_dependencies = []
+    if args.get("waiting_on_type") or args.get("waiting_on_target") or args.get("dependency_note"):
+        manual_dependencies.append({
+            "target_instance_id": args.get("waiting_on_target") if args.get("waiting_on_type") == "worker" else None,
+            "dependency_kind": args.get("waiting_on_type") or "external",
+            "dependency_label": args.get("dependency_note") or args.get("waiting_on_target") or args.get("waiting_on_type") or "Dependency declared",
+            "blocking": (args.get("status") or member.get("status")) == "blocked",
+            "status": "active",
+        })
+    db().replace_team_dependencies(args["team_id"], args["instance_id"], manual_dependencies, source="manual:plugin")
 
     db().append_team_event(
         team_id=args["team_id"],
@@ -3430,7 +3724,13 @@ def tool_reassign_team_member(args):
         event_type="reassign",
         severity="info",
         summary=f"Reassigned {args['instance_id']} in team {team['name']}.",
-        details_json={"subtask": args["subtask"], "instruction_sent": bool(args.get("instruction"))},
+        details_json={
+            "subtask": args["subtask"],
+            "instruction_sent": bool(args.get("instruction")),
+            "dependency_note": args.get("dependency_note"),
+            "waiting_on_type": args.get("waiting_on_type"),
+            "waiting_on_target": args.get("waiting_on_target"),
+        },
         confidence=0.85,
     )
     return {"status": "ok"}
@@ -3627,6 +3927,9 @@ def tool_apply_team_recovery(args):
             status="recovering",
             progress=f"Restarted from {args['instance_id']}",
             subtask=member.get("subtask"),
+            waiting_on_type=member.get("waiting_on_type"),
+            waiting_on_target=member.get("waiting_on_target"),
+            dependency_note=member.get("dependency_note"),
             last_checked=now,
         )
         db().append_team_event(
@@ -3681,6 +3984,9 @@ def tool_apply_team_recovery(args):
             create_result["instance_id"],
             status="recovering",
             progress=f"Replacement for {args['instance_id']}",
+            waiting_on_type=member.get("waiting_on_type"),
+            waiting_on_target=member.get("waiting_on_target"),
+            dependency_note=member.get("dependency_note"),
             last_checked=now,
         )
         if args.get("stop_old_instance", False):

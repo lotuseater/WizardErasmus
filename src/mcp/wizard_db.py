@@ -318,6 +318,9 @@ CREATE TABLE IF NOT EXISTS team_members (
     subtask TEXT,
     status TEXT DEFAULT 'assigned',
     progress TEXT,
+    waiting_on_type TEXT,
+    waiting_on_target TEXT,
+    dependency_note TEXT,
     last_checked INTEGER,
     FOREIGN KEY (team_id) REFERENCES agent_teams(id) ON DELETE CASCADE,
     UNIQUE(team_id, instance_id)
@@ -325,6 +328,43 @@ CREATE TABLE IF NOT EXISTS team_members (
 
 CREATE INDEX IF NOT EXISTS idx_member_team ON team_members(team_id);
 CREATE INDEX IF NOT EXISTS idx_member_instance ON team_members(instance_id);
+
+CREATE TABLE IF NOT EXISTS team_beliefs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    team_id TEXT NOT NULL,
+    instance_id TEXT NOT NULL,
+    belief_summary TEXT NOT NULL,
+    current_focus TEXT,
+    believed_state TEXT,
+    blocker TEXT,
+    next_step TEXT,
+    confidence REAL DEFAULT 0.5,
+    source TEXT DEFAULT 'wizard-sync',
+    updated_at INTEGER NOT NULL,
+    FOREIGN KEY (team_id) REFERENCES agent_teams(id) ON DELETE CASCADE,
+    UNIQUE(team_id, instance_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_team_beliefs_team ON team_beliefs(team_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_team_beliefs_instance ON team_beliefs(instance_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS team_dependencies (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    team_id TEXT NOT NULL,
+    source_instance_id TEXT NOT NULL,
+    target_instance_id TEXT,
+    dependency_kind TEXT NOT NULL DEFAULT 'worker',
+    dependency_label TEXT NOT NULL,
+    blocking INTEGER DEFAULT 1,
+    status TEXT DEFAULT 'active',
+    source TEXT DEFAULT 'wizard-sync',
+    updated_at INTEGER NOT NULL,
+    FOREIGN KEY (team_id) REFERENCES agent_teams(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_team_dependencies_team ON team_dependencies(team_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_team_dependencies_source ON team_dependencies(source_instance_id, status);
+CREATE INDEX IF NOT EXISTS idx_team_dependencies_target ON team_dependencies(target_instance_id, status);
 
 CREATE TABLE IF NOT EXISTS team_context (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -464,6 +504,18 @@ def init_db(db_path: str = None):
             try:
                 conn.execute(
                     f"ALTER TABLE instances ADD COLUMN {col} {typ} DEFAULT {default}"
+                )
+            except sqlite3.OperationalError:
+                pass
+
+        for col, typ, default in [
+            ("waiting_on_type", "TEXT", "NULL"),
+            ("waiting_on_target", "TEXT", "NULL"),
+            ("dependency_note", "TEXT", "NULL"),
+        ]:
+            try:
+                conn.execute(
+                    f"ALTER TABLE team_members ADD COLUMN {col} {typ} DEFAULT {default}"
                 )
             except sqlite3.OperationalError:
                 pass
@@ -3528,8 +3580,8 @@ def add_team_member(team_id: str, instance_id: str, role: str = "worker",
     with get_db(db_path) as conn:
         conn.execute(
             "INSERT OR REPLACE INTO team_members "
-            "(team_id, instance_id, role, subtask, status, last_checked) "
-            "VALUES (?, ?, ?, ?, 'assigned', ?)",
+            "(team_id, instance_id, role, subtask, status, last_checked, waiting_on_type, waiting_on_target, dependency_note) "
+            "VALUES (?, ?, ?, ?, 'assigned', ?, NULL, NULL, NULL)",
             (team_id, instance_id, role, subtask, int(time.time() * 1000))
         )
 
@@ -3541,12 +3593,23 @@ def remove_team_member(team_id: str, instance_id: str, db_path: str = None):
             "DELETE FROM team_members WHERE team_id = ? AND instance_id = ?",
             (team_id, instance_id)
         )
+        conn.execute(
+            "DELETE FROM team_beliefs WHERE team_id = ? AND instance_id = ?",
+            (team_id, instance_id)
+        )
+        conn.execute(
+            "DELETE FROM team_dependencies WHERE team_id = ? AND (source_instance_id = ? OR target_instance_id = ?)",
+            (team_id, instance_id, instance_id)
+        )
 
 
 def update_team_member(team_id: str, instance_id: str,
                        db_path: str = None, **kwargs):
     """Update a team member's status, progress, subtask, or last_checked."""
-    allowed = {"status", "progress", "subtask", "last_checked"}
+    allowed = {
+        "status", "progress", "subtask", "last_checked",
+        "waiting_on_type", "waiting_on_target", "dependency_note",
+    }
     updates = {k: v for k, v in kwargs.items() if k in allowed}
     if not updates:
         return
@@ -3562,7 +3625,10 @@ def replace_team_member_instance(team_id: str, old_instance_id: str,
                                  new_instance_id: str, db_path: str = None,
                                  **kwargs):
     """Move a member row to a new instance after restart."""
-    allowed = {"status", "progress", "subtask", "last_checked"}
+    allowed = {
+        "status", "progress", "subtask", "last_checked",
+        "waiting_on_type", "waiting_on_target", "dependency_note",
+    }
     updates = {k: v for k, v in kwargs.items() if k in allowed}
     updates["instance_id"] = new_instance_id
     set_clause = ", ".join(f"{k} = ?" for k in updates)
@@ -3572,6 +3638,177 @@ def replace_team_member_instance(team_id: str, old_instance_id: str,
             f"UPDATE team_members SET {set_clause} "
             f"WHERE team_id = ? AND instance_id = ?",
             values
+        )
+        conn.execute(
+            "UPDATE team_beliefs SET instance_id = ?, updated_at = ? "
+            "WHERE team_id = ? AND instance_id = ?",
+            (new_instance_id, int(time.time() * 1000), team_id, old_instance_id)
+        )
+        conn.execute(
+            "UPDATE team_dependencies SET source_instance_id = ?, updated_at = ? "
+            "WHERE team_id = ? AND source_instance_id = ?",
+            (new_instance_id, int(time.time() * 1000), team_id, old_instance_id)
+        )
+        conn.execute(
+            "UPDATE team_dependencies SET target_instance_id = ?, updated_at = ? "
+            "WHERE team_id = ? AND target_instance_id = ?",
+            (new_instance_id, int(time.time() * 1000), team_id, old_instance_id)
+        )
+
+
+def set_team_belief(team_id: str, instance_id: str, belief_summary: str,
+                    current_focus: str = None, believed_state: str = None,
+                    blocker: str = None, next_step: str = None,
+                    confidence: float = 0.5, source: str = "wizard-sync",
+                    preserve_manual: bool = False,
+                    db_path: str = None):
+    """Insert or update a worker belief card for a team."""
+    now = int(time.time() * 1000)
+    with get_db(db_path) as conn:
+        existing = conn.execute(
+            "SELECT * FROM team_beliefs WHERE team_id = ? AND instance_id = ?",
+            (team_id, instance_id)
+        ).fetchone()
+        if existing and preserve_manual and (existing["source"] or "").startswith("manual"):
+            return
+        conn.execute(
+            "INSERT INTO team_beliefs "
+            "(team_id, instance_id, belief_summary, current_focus, believed_state, blocker, next_step, confidence, source, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(team_id, instance_id) DO UPDATE SET "
+            "belief_summary=excluded.belief_summary, current_focus=excluded.current_focus, "
+            "believed_state=excluded.believed_state, blocker=excluded.blocker, next_step=excluded.next_step, "
+            "confidence=excluded.confidence, source=excluded.source, updated_at=excluded.updated_at",
+            (
+                team_id,
+                instance_id,
+                belief_summary,
+                current_focus,
+                believed_state,
+                blocker,
+                next_step,
+                float(confidence),
+                source,
+                now,
+            )
+        )
+
+
+def list_team_beliefs(team_id: str, instance_id: str = None,
+                      db_path: str = None) -> list[dict]:
+    """List belief cards for a team."""
+    values = [team_id]
+    where = "WHERE team_id = ?"
+    if instance_id:
+        where += " AND instance_id = ?"
+        values.append(instance_id)
+    with get_db(db_path) as conn:
+        rows = conn.execute(
+            f"SELECT * FROM team_beliefs {where} ORDER BY updated_at DESC",
+            values
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+
+def replace_team_dependencies(team_id: str, source_instance_id: str,
+                              dependencies: list[dict], source: str = "wizard-sync",
+                              db_path: str = None):
+    """Replace derived dependencies for a worker while preserving other sources."""
+    now = int(time.time() * 1000)
+    with get_db(db_path) as conn:
+        conn.execute(
+            "DELETE FROM team_dependencies WHERE team_id = ? AND source_instance_id = ? AND source = ?",
+            (team_id, source_instance_id, source)
+        )
+        for dep in dependencies:
+            conn.execute(
+                "INSERT INTO team_dependencies "
+                "(team_id, source_instance_id, target_instance_id, dependency_kind, dependency_label, blocking, status, source, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    team_id,
+                    source_instance_id,
+                    dep.get("target_instance_id"),
+                    dep.get("dependency_kind", "worker"),
+                    dep.get("dependency_label") or dep.get("target_instance_id") or dep.get("dependency_kind", "worker"),
+                    1 if dep.get("blocking", True) else 0,
+                    dep.get("status", "active"),
+                    source,
+                    now,
+                )
+            )
+
+
+def set_team_dependency(team_id: str, source_instance_id: str,
+                        dependency_label: str, dependency_kind: str = "worker",
+                        target_instance_id: str = None, blocking: bool = True,
+                        status: str = "active", source: str = "manual",
+                        db_path: str = None):
+    """Append a single dependency edge for a team member."""
+    now = int(time.time() * 1000)
+    with get_db(db_path) as conn:
+        conn.execute(
+            "INSERT INTO team_dependencies "
+            "(team_id, source_instance_id, target_instance_id, dependency_kind, dependency_label, blocking, status, source, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                team_id,
+                source_instance_id,
+                target_instance_id,
+                dependency_kind,
+                dependency_label,
+                1 if blocking else 0,
+                status,
+                source,
+                now,
+            )
+        )
+
+
+def list_team_dependencies(team_id: str, source_instance_id: str = None,
+                           target_instance_id: str = None,
+                           include_resolved: bool = False,
+                           db_path: str = None) -> list[dict]:
+    """List dependency edges for a team."""
+    clauses = ["team_id = ?"]
+    values = [team_id]
+    if source_instance_id:
+        clauses.append("source_instance_id = ?")
+        values.append(source_instance_id)
+    if target_instance_id:
+        clauses.append("target_instance_id = ?")
+        values.append(target_instance_id)
+    if not include_resolved:
+        clauses.append("status != 'resolved'")
+    with get_db(db_path) as conn:
+        rows = conn.execute(
+            f"SELECT * FROM team_dependencies WHERE {' AND '.join(clauses)} ORDER BY updated_at DESC, id DESC",
+            values
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+
+def prune_team_coordination(team_id: str, valid_instance_ids: list[str],
+                            db_path: str = None):
+    """Delete belief/dependency rows that no longer belong to active team members."""
+    if not valid_instance_ids:
+        with get_db(db_path) as conn:
+            conn.execute("DELETE FROM team_beliefs WHERE team_id = ?", (team_id,))
+            conn.execute("DELETE FROM team_dependencies WHERE team_id = ?", (team_id,))
+        return
+
+    placeholders = ",".join("?" for _ in valid_instance_ids)
+    values = [team_id] + valid_instance_ids
+    with get_db(db_path) as conn:
+        conn.execute(
+            f"DELETE FROM team_beliefs WHERE team_id = ? AND instance_id NOT IN ({placeholders})",
+            values
+        )
+        conn.execute(
+            f"DELETE FROM team_dependencies WHERE team_id = ? "
+            f"AND source_instance_id NOT IN ({placeholders}) "
+            f"AND (target_instance_id IS NULL OR target_instance_id NOT IN ({placeholders}))",
+            values + valid_instance_ids
         )
 
 
@@ -3589,6 +3826,8 @@ def get_team(team_id: str, db_path: str = None) -> Optional[dict]:
             (team_id,)
         ).fetchall()
         result["members"] = [dict(m) for m in members]
+        result["beliefs"] = list_team_beliefs(team_id, db_path=db_path)
+        result["dependencies"] = list_team_dependencies(team_id, db_path=db_path)
         return result
 
 
@@ -3774,6 +4013,8 @@ def get_team_for_instance(instance_id: str, db_path: str = None) -> Optional[dic
             "SELECT * FROM team_members WHERE team_id = ?", (team["id"],)
         ).fetchall()
         team["members"] = [dict(m) for m in members]
+        team["beliefs"] = list_team_beliefs(team["id"], db_path=db_path)
+        team["dependencies"] = list_team_dependencies(team["id"], db_path=db_path)
         return team
 
 
@@ -3792,6 +4033,8 @@ def build_resume_packet(team_id: str, instance_id: str, db_path: str = None) -> 
     recent_snapshots = list_recent_snapshots(instance_id, limit=3, db_path=db_path)
     context = get_team_context(team_id, db_path=db_path)
     events = list_team_events(team_id=team_id, instance_id=instance_id, limit=5, db_path=db_path)
+    beliefs = list_team_beliefs(team_id, instance_id=instance_id, db_path=db_path)
+    dependencies = list_team_dependencies(team_id, source_instance_id=instance_id, db_path=db_path)
 
     packet = {
         "team_id": team_id,
@@ -3816,6 +4059,8 @@ def build_resume_packet(team_id: str, instance_id: str, db_path: str = None) -> 
         "recent_snapshots": recent_snapshots,
         "context": context[:12],
         "recent_events": events,
+        "belief_card": beliefs[0] if beliefs else None,
+        "dependencies": dependencies,
     }
 
     critical_context = [item["value"] for item in context if item.get("priority") == "critical"][:4]
@@ -3834,8 +4079,20 @@ def build_resume_packet(team_id: str, instance_id: str, db_path: str = None) -> 
         next_steps.extend(f"- {value}" for value in high_context)
     if member.get("progress"):
         next_steps.append(f"Previous progress: {member['progress']}")
+    if member.get("waiting_on_type") or member.get("waiting_on_target"):
+        waiting_on = member.get("dependency_note") or member.get("waiting_on_target") or member.get("waiting_on_type")
+        next_steps.append(f"Current dependency: {waiting_on}")
     if instance.get("last_output"):
         next_steps.append(f"Last observed terminal output: {(instance['last_output'] or '')[:800]}")
+    if dependencies:
+        next_steps.append("Current dependencies:")
+        next_steps.extend(
+            f"- {dep.get('dependency_kind', 'worker')}: {dep.get('dependency_label')}"
+            for dep in dependencies[:5]
+        )
+    if beliefs:
+        belief = beliefs[0]
+        next_steps.append(f"Overseer belief card: {belief.get('belief_summary')}")
     next_steps.append("First reply with: current state, blockers, next step, and verification command.")
 
     packet["instruction"] = "\n".join(next_steps)
@@ -3901,6 +4158,8 @@ def get_team_tree(team_id: str, db_path: str = None) -> dict:
         "depth": team.get("depth", 0),
         "parent_team_id": team.get("parent_team_id"),
         "members": team.get("members", []),
+        "beliefs": team.get("beliefs", []),
+        "dependencies": team.get("dependencies", []),
         "context": [],
         "sub_teams": [],
     }

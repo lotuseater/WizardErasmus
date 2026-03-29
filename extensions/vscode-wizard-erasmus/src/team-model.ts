@@ -10,6 +10,9 @@ export interface AgentInfo {
     subtask?: string;
     status?: string;
     progress?: string;
+    waiting_on_type?: string;
+    waiting_on_target?: string;
+    dependency_note?: string;
     current_task?: string;
     last_output?: string;
     created_at?: number;
@@ -32,8 +35,37 @@ export interface TeamData {
     depth: number;
     parent_team_id: string | null;
     members: AgentInfo[];
+    beliefs?: TeamBelief[];
+    dependencies?: TeamDependency[];
     context: TeamContextItem[];
     sub_teams: TeamData[];
+}
+
+export interface TeamBelief {
+    id: number;
+    team_id: string;
+    instance_id: string;
+    belief_summary: string;
+    current_focus?: string;
+    believed_state?: string;
+    blocker?: string;
+    next_step?: string;
+    confidence?: number;
+    source?: string;
+    updated_at: number;
+}
+
+export interface TeamDependency {
+    id: number;
+    team_id: string;
+    source_instance_id: string;
+    target_instance_id?: string | null;
+    dependency_kind: string;
+    dependency_label: string;
+    blocking?: number | boolean;
+    status?: string;
+    source?: string;
+    updated_at: number;
 }
 
 export interface TeamAlert {
@@ -161,6 +193,8 @@ function enrichTeam(team: TeamData, instanceMap: Map<string, AgentInfo>): TeamDa
     return {
         ...team,
         members: (team.members || []).map((member) => mergeAgentData(member, instanceMap)),
+        beliefs: [...(team.beliefs || [])],
+        dependencies: [...(team.dependencies || [])],
         context: [...(team.context || [])],
         sub_teams: (team.sub_teams || []).map((child) => enrichTeam(child, instanceMap)),
     };
@@ -230,6 +264,73 @@ export function summarizeTeam(team: TeamData, options: TeamSnapshotOptions = {})
     }
 
     return metrics;
+}
+
+export function getTeamBelief(team: TeamData, instanceId: string): TeamBelief | undefined {
+    return (team.beliefs || []).find((belief) => belief.instance_id === instanceId);
+}
+
+export function getTeamDependencies(team: TeamData, sourceInstanceId: string): TeamDependency[] {
+    return (team.dependencies || []).filter((dependency) => dependency.source_instance_id === sourceInstanceId && dependency.status !== 'resolved');
+}
+
+function dependencyGraphMembers(team: TeamData): string[] {
+    return (team.members || [])
+        .filter((member) => member.role !== 'overseer')
+        .map((member) => getAgentId(member));
+}
+
+export function summarizeCriticalPath(team: TeamData): string[] {
+    const members = dependencyGraphMembers(team);
+    if (members.length === 0) {
+        return [];
+    }
+
+    const adjacency = new Map<string, string[]>();
+    for (const memberId of members) {
+        adjacency.set(memberId, []);
+    }
+
+    for (const dependency of team.dependencies || []) {
+        if (dependency.status === 'resolved' || !dependency.target_instance_id) {
+            continue;
+        }
+        if (!adjacency.has(dependency.source_instance_id) || !adjacency.has(dependency.target_instance_id)) {
+            continue;
+        }
+        adjacency.get(dependency.source_instance_id)?.push(dependency.target_instance_id);
+    }
+
+    const memo = new Map<string, string[]>();
+    const visiting = new Set<string>();
+    const dfs = (node: string): string[] => {
+        if (memo.has(node)) {
+            return memo.get(node)!;
+        }
+        if (visiting.has(node)) {
+            return [node];
+        }
+        visiting.add(node);
+        let best = [node];
+        for (const next of adjacency.get(node) || []) {
+            const path = [node, ...dfs(next)];
+            if (path.length > best.length) {
+                best = path;
+            }
+        }
+        visiting.delete(node);
+        memo.set(node, best);
+        return best;
+    };
+
+    let longest: string[] = [];
+    for (const memberId of members) {
+        const path = dfs(memberId);
+        if (path.length > longest.length) {
+            longest = path;
+        }
+    }
+    return longest.length > 1 ? longest : [];
 }
 
 export function buildTeamAlerts(team: TeamData, options: TeamSnapshotOptions = {}): TeamAlert[] {

@@ -2,10 +2,10 @@ import * as vscode from 'vscode';
 
 import { collectTeamSubtasks } from './fenrus';
 import { RecoveryTracker, describeRecoveryAction, fallbackActionForSuggestion, RecoveryObservationTarget, timeoutForSuggestion } from './recovery';
-import { AgentInfo, formatAgentLabel, getAgentId, isFenrusAgent, isStaleAgent, summarizeTeam, TeamAlert, TeamData, TeamEvent, TeamSnapshot } from './team-model';
+import { AgentInfo, formatAgentLabel, getAgentId, getTeamBelief, getTeamDependencies, isFenrusAgent, isStaleAgent, summarizeCriticalPath, summarizeTeam, TeamAlert, TeamData, TeamDependency, TeamEvent, TeamSnapshot } from './team-model';
 import { RecoverySuggestion, WizardService } from './wizard-service';
 
-type NodeKind = 'overview' | 'alert' | 'team' | 'member' | 'context-header' | 'context-item' | 'instance' | 'error';
+type NodeKind = 'overview' | 'alert' | 'team' | 'member' | 'belief' | 'dependency' | 'context-header' | 'context-item' | 'instance' | 'error';
 
 export interface TreeNode {
     kind: NodeKind;
@@ -17,6 +17,7 @@ export interface TreeNode {
     instance?: AgentInfo;
     alert?: TeamAlert;
     contextItem?: { key: string; value: string; priority: string };
+    dependency?: TeamDependency;
     children?: TreeNode[];
 }
 
@@ -74,6 +75,17 @@ function formatEventLine(event: TeamEvent | undefined): string | undefined {
         : event.details as Record<string, unknown> | undefined;
     const resumeReady = details && typeof details === 'object' && details.resume_packet ? ' · resume packet ready' : '';
     return `Recovery: ${action} (${mode})${resumeReady} - ${event.summary}`;
+}
+
+function formatDependencyLine(team: TeamData, dependency: TeamDependency): string {
+    const targetMember = dependency.target_instance_id
+        ? (team.members || []).find((member) => getAgentId(member) === dependency.target_instance_id)
+        : undefined;
+    const targetLabel = targetMember ? formatAgentLabel(targetMember) : dependency.target_instance_id;
+    if (dependency.dependency_kind === 'worker' && targetLabel) {
+        return `Depends on ${targetLabel}: ${dependency.dependency_label}`;
+    }
+    return `${dependency.dependency_kind}: ${dependency.dependency_label}`;
 }
 
 export class TeamTreeProvider implements vscode.TreeDataProvider<TreeNode>, vscode.Disposable {
@@ -354,13 +366,50 @@ export class TeamTreeProvider implements vscode.TreeDataProvider<TreeNode>, vsco
         const latestEvent = latestTeamEvent(this.snapshot, team.id);
         const pausedMembers = (team.members || []).filter((member) => member.status === 'paused').length;
         const recoveringMembers = (team.members || []).filter((member) => member.status === 'recovering').length;
+        const criticalPathIds = summarizeCriticalPath(team);
+        const criticalPathLabels = criticalPathIds.map((instanceId) => {
+            const member = (team.members || []).find((item) => getAgentId(item) === instanceId);
+            return member ? formatAgentLabel(member) : instanceId;
+        });
 
         for (const member of team.members || []) {
+            const memberId = getAgentId(member);
+            const belief = getTeamBelief(team, memberId);
+            const dependencies = getTeamDependencies(team, memberId);
+            const memberChildren: TreeNode[] = [];
+            if (belief) {
+                memberChildren.push({
+                    kind: 'belief',
+                    label: belief.belief_summary,
+                    description: belief.believed_state || belief.current_focus,
+                    tooltip: [
+                        belief.current_focus ? `Current focus: ${belief.current_focus}` : '',
+                        belief.believed_state ? `Believed state: ${belief.believed_state}` : '',
+                        belief.blocker ? `Blocker: ${belief.blocker}` : '',
+                        belief.next_step ? `Next step: ${belief.next_step}` : '',
+                        belief.confidence !== undefined ? `Confidence: ${belief.confidence}` : '',
+                    ].filter(Boolean).join('\n'),
+                });
+            }
+            for (const dependency of dependencies) {
+                memberChildren.push({
+                    kind: 'dependency',
+                    label: formatDependencyLine(team, dependency),
+                    description: dependency.status || (dependency.blocking ? 'blocking' : 'non-blocking'),
+                    tooltip: [
+                        `Type: ${dependency.dependency_kind}`,
+                        dependency.target_instance_id ? `Target: ${dependency.target_instance_id}` : '',
+                        dependency.source ? `Source: ${dependency.source}` : '',
+                    ].filter(Boolean).join('\n'),
+                    dependency,
+                });
+            }
             children.push({
                 kind: 'member',
                 label: formatAgentLabel(member),
                 team,
                 member,
+                children: memberChildren,
             });
         }
 
@@ -398,12 +447,20 @@ export class TeamTreeProvider implements vscode.TreeDataProvider<TreeNode>, vsco
         if (recoveringMembers > 0) {
             detailParts.push(`${recoveringMembers} recovering`);
         }
+        if (criticalPathLabels.length > 1) {
+            detailParts.push(`critical path ${criticalPathLabels.length}`);
+        }
 
         return {
             kind: 'team',
             label: team.name,
             description: detailParts.join(' · '),
-            tooltip: [team.task, buildFenrusTooltip(team), formatEventLine(latestEvent)].filter(Boolean).join('\n\n'),
+            tooltip: [
+                team.task,
+                criticalPathLabels.length > 1 ? `Critical path: ${criticalPathLabels.join(' -> ')}` : '',
+                buildFenrusTooltip(team),
+                formatEventLine(latestEvent),
+            ].filter(Boolean).join('\n\n'),
             team,
             children,
         };
@@ -442,6 +499,8 @@ export class TeamTreeProvider implements vscode.TreeDataProvider<TreeNode>, vsco
                 const pendingRecovery = this.pendingRecoveries.get(memberKey);
                 const memberEvent = node.team ? latestTeamEvent(this.snapshot, node.team.id, getAgentId(member)) : undefined;
                 const stale = isStaleAgent(member, Date.now(), runtime.recovery.staleMinutes * 60 * 1000);
+                const belief = node.team ? getTeamBelief(node.team, getAgentId(member)) : undefined;
+                const dependencies = node.team ? getTeamDependencies(node.team, getAgentId(member)) : [];
                 item.collapsibleState = vscode.TreeItemCollapsibleState.None;
                 item.iconPath = new vscode.ThemeIcon(
                     isFenrusAgent(member, runtime.fenrus.projectName) ? 'hubot' :
@@ -456,17 +515,23 @@ export class TeamTreeProvider implements vscode.TreeDataProvider<TreeNode>, vsco
                     member.status === 'done' ? 'pass-filled' :
                     member.status === 'working' ? 'sync~spin' : 'circle-outline'
                 );
-                item.description = `${member.role || 'member'} · ${member.status || member.state || 'assigned'}${stale ? ' · stale' : ''}${pendingRecovery ? ` · pending ${describeRecoveryAction(pendingRecovery.action as RecoverySuggestion['action']).toLowerCase()}` : ''}`;
+                item.description = `${member.role || 'member'} · ${member.status || member.state || 'assigned'}${member.waiting_on_target ? ` · waiting on ${member.waiting_on_target}` : ''}${stale ? ' · stale' : ''}${pendingRecovery ? ` · pending ${describeRecoveryAction(pendingRecovery.action as RecoverySuggestion['action']).toLowerCase()}` : ''}`;
                 item.tooltip = [
                     member.subtask ? `Task: ${member.subtask}` : '',
                     member.progress ? `Progress: ${member.progress}` : '',
                     member.project_path ? `Path: ${member.project_path}` : '',
                     member.current_task ? `Current task: ${member.current_task}` : '',
+                    belief?.belief_summary ? `Belief: ${belief.belief_summary}` : '',
+                    belief?.blocker ? `Belief blocker: ${belief.blocker}` : '',
+                    dependencies.length > 0 ? `Dependencies:\n${dependencies.map((dependency) => `- ${formatDependencyLine(node.team!, dependency)}`).join('\n')}` : '',
                     member.status === 'paused' ? 'Recovery paused' : '',
                     formatEventLine(memberEvent),
                     pendingRecovery ? `Pending recovery: ${describeRecoveryAction(pendingRecovery.action as RecoverySuggestion['action'])}` : '',
                 ].filter(Boolean).join('\n');
                 item.contextValue = 'wizard-member';
+                item.collapsibleState = (node.children && node.children.length > 0)
+                    ? vscode.TreeItemCollapsibleState.Collapsed
+                    : vscode.TreeItemCollapsibleState.None;
                 item.command = {
                     command: 'wizard-erasmus.focusAgent',
                     title: 'Focus Agent',
@@ -474,6 +539,16 @@ export class TeamTreeProvider implements vscode.TreeDataProvider<TreeNode>, vsco
                 };
                 break;
             }
+            case 'belief':
+                item.collapsibleState = vscode.TreeItemCollapsibleState.None;
+                item.iconPath = new vscode.ThemeIcon('comment-discussion');
+                item.contextValue = 'wizard-belief';
+                break;
+            case 'dependency':
+                item.collapsibleState = vscode.TreeItemCollapsibleState.None;
+                item.iconPath = new vscode.ThemeIcon('link');
+                item.contextValue = 'wizard-dependency';
+                break;
             case 'instance': {
                 const instance = node.instance!;
                 const runtime = this.service.getRuntimeConfig();
