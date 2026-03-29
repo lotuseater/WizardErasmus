@@ -50,6 +50,12 @@ class TestWizardDb(unittest.TestCase):
         inst = wizard_db.get_instance(iid, db_path=self.db_path)
         self.assertEqual(inst["project_name"], "Custom")
 
+    def test_create_instance_stores_launch_command(self):
+        """Instance launch command is persisted for restart/replace flows."""
+        iid = wizard_db.create_instance("C:/x", launch_command="codex", db_path=self.db_path)
+        inst = wizard_db.get_instance(iid, db_path=self.db_path)
+        self.assertEqual(inst["launch_command"], "codex")
+
     def test_update_instance(self):
         """Updating instance fields works."""
         iid = wizard_db.create_instance("C:/x", db_path=self.db_path)
@@ -189,6 +195,86 @@ class TestWizardDb(unittest.TestCase):
         with wizard_db.get_db(self.db_path) as conn:
             mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
             self.assertEqual(mode, "wal")
+
+    # ── Team recovery tests ──────────────────────────────────────────
+
+    def test_extension_snapshot_includes_team_events(self):
+        """Extension snapshot includes recent recovery events."""
+        iid = wizard_db.create_instance("C:/repo", db_path=self.db_path)
+        team_id = wizard_db.create_team("build", "Fix the build", db_path=self.db_path)
+        wizard_db.add_team_member(team_id, iid, role="worker", subtask="Repair CI", db_path=self.db_path)
+        wizard_db.append_team_event(
+            team_id=team_id,
+            instance_id=iid,
+            event_type="restart",
+            severity="warning",
+            summary="Restarted the worker.",
+            details_json={"resume_packet": {"instruction": "Resume"}},
+            db_path=self.db_path,
+        )
+
+        snapshot = wizard_db.get_extension_snapshot(db_path=self.db_path)
+
+        self.assertEqual(len(snapshot["events"]), 1)
+        self.assertEqual(snapshot["events"][0]["event_type"], "restart")
+        self.assertIn("resume_packet", snapshot["events"][0]["details"])
+
+    def test_build_resume_packet_captures_context_snapshots_and_events(self):
+        """Resume packets include the state needed to relaunch a worker safely."""
+        iid = wizard_db.create_instance(
+            "C:/repo",
+            project_name="Worker",
+            launch_command="codex",
+            db_path=self.db_path,
+        )
+        team_id = wizard_db.create_team("auth", "Refactor auth", db_path=self.db_path)
+        wizard_db.add_team_member(team_id, iid, role="worker", subtask="Split JWT verification", db_path=self.db_path)
+        wizard_db.update_team_member(
+            team_id,
+            iid,
+            status="working",
+            progress="Tracing auth middleware",
+            db_path=self.db_path,
+        )
+        wizard_db.update_instance(
+            iid,
+            current_task="Run auth tests",
+            last_output="pytest tests/auth -q",
+            db_path=self.db_path,
+        )
+        wizard_db.save_snapshot(iid, "pytest tests/auth -q", "working", db_path=self.db_path)
+        wizard_db.set_team_context(team_id, "constraint", "Keep governor checks intact.", "critical", db_path=self.db_path)
+        wizard_db.append_team_event(
+            team_id=team_id,
+            instance_id=iid,
+            event_type="remind",
+            summary="Sent a reminder.",
+            details_json={"message": "Status update requested"},
+            db_path=self.db_path,
+        )
+
+        packet = wizard_db.build_resume_packet(team_id, iid, db_path=self.db_path)
+
+        self.assertIsNotNone(packet)
+        self.assertEqual(packet["member"]["subtask"], "Split JWT verification")
+        self.assertEqual(packet["instance"]["launch_command"], "codex")
+        self.assertEqual(packet["latest_snapshot"]["terminal_text"], "pytest tests/auth -q")
+        self.assertGreaterEqual(len(packet["recent_snapshots"]), 1)
+        self.assertEqual(packet["recent_events"][0]["event_type"], "remind")
+        self.assertEqual(packet["context"][0]["key"], "constraint")
+        self.assertIn("First reply with:", packet["instruction"])
+
+    def test_remove_team_member_deletes_only_membership(self):
+        """Removing a team member keeps the instance record intact."""
+        iid = wizard_db.create_instance("C:/repo", db_path=self.db_path)
+        team_id = wizard_db.create_team("docs", "Refresh docs", db_path=self.db_path)
+        wizard_db.add_team_member(team_id, iid, role="worker", db_path=self.db_path)
+
+        wizard_db.remove_team_member(team_id, iid, db_path=self.db_path)
+
+        team = wizard_db.get_team(team_id, db_path=self.db_path)
+        self.assertEqual(team["members"], [])
+        self.assertIsNotNone(wizard_db.get_instance(iid, db_path=self.db_path))
 
 
 if __name__ == "__main__":

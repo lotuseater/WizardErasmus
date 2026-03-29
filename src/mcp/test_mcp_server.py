@@ -78,7 +78,8 @@ class TestToolRegistry(unittest.TestCase):
         names = {t["name"] for t in wizard_mcp_server.TOOLS}
         expected = {
             "vscode_find", "vscode_open_project", "vscode_command_palette",
-            "vscode_terminal_run", "vscode_launch_claude", "vscode_ocr_terminal",
+            "vscode_terminal_run", "vscode_launch_claude", "vscode_launch_agent",
+            "vscode_ocr_terminal",
         }
         for name in expected:
             self.assertIn(name, names, f"Missing tool: {name}")
@@ -174,6 +175,17 @@ class TestInstanceToolsWithDb(unittest.TestCase):
         except OSError:
             pass
 
+    def _create_worker_team(self):
+        instance_id = wizard_db.create_instance(
+            "C:/repo",
+            project_name="Worker",
+            launch_command="codex",
+            db_path=self.db_path,
+        )
+        team_id = wizard_db.create_team("build", "Fix build failures", db_path=self.db_path)
+        wizard_db.add_team_member(team_id, instance_id, role="worker", subtask="Repair CI", db_path=self.db_path)
+        return team_id, instance_id
+
     def test_list_instances_empty(self):
         """list_instances returns empty list initially."""
         result = wizard_mcp_server.tool_list_instances({})
@@ -212,6 +224,115 @@ class TestInstanceToolsWithDb(unittest.TestCase):
         self.assertEqual(result["status"], "ok")
         msgs = wizard_db.get_unread_messages("incoming", db_path=self.db_path)
         self.assertEqual(len(msgs), 0)
+
+    def test_suggest_team_recovery_reads_output_before_reminding(self):
+        """Stale workers should be inspected before stronger recovery is applied."""
+        team_id, instance_id = self._create_worker_team()
+        wizard_db.update_instance(instance_id, last_output="Still analyzing the failing tests", db_path=self.db_path)
+
+        result = wizard_mcp_server.tool_suggest_team_recovery({
+            "team_id": team_id,
+            "instance_id": instance_id,
+            "stale_refreshes": 2,
+            "no_progress_refreshes": 1,
+            "minutes_since_change": 9,
+        })
+
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["suggestion"]["action"], "read_output")
+        self.assertTrue(result["suggestion"]["auto_apply"])
+
+    def test_suggest_team_recovery_nudges_after_recent_inspection(self):
+        """A stale worker that was already inspected should be reminded next."""
+        team_id, instance_id = self._create_worker_team()
+        wizard_db.append_team_event(
+            team_id=team_id,
+            instance_id=instance_id,
+            event_type="read_output",
+            severity="info",
+            summary="Inspected output.",
+            db_path=self.db_path,
+        )
+
+        result = wizard_mcp_server.tool_suggest_team_recovery({
+            "team_id": team_id,
+            "instance_id": instance_id,
+            "stale_refreshes": 3,
+            "minutes_since_change": 10,
+        })
+
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["suggestion"]["action"], "remind")
+        self.assertEqual(result["suggestion"]["reason"], "stale_after_observation")
+
+    def test_apply_team_recovery_pause_updates_member_and_log(self):
+        """Pause recovery marks the worker paused and logs the event."""
+        team_id, instance_id = self._create_worker_team()
+
+        result = wizard_mcp_server.tool_apply_team_recovery({
+            "team_id": team_id,
+            "instance_id": instance_id,
+            "action": "pause",
+        })
+
+        self.assertEqual(result["status"], "ok")
+        member = wizard_db.get_team(team_id, db_path=self.db_path)["members"][0]
+        self.assertEqual(member["status"], "paused")
+        events = wizard_db.list_team_events(team_id=team_id, instance_id=instance_id, db_path=self.db_path)
+        self.assertEqual(events[0]["event_type"], "pause")
+
+    def test_apply_team_recovery_replace_creates_replacement_worker(self):
+        """Replacement flow keeps the team moving with a new worker and a logged resume packet."""
+        team_id, instance_id = self._create_worker_team()
+        wizard_db.update_team_member(
+            team_id,
+            instance_id,
+            status="stuck",
+            progress="Still failing after restart",
+            db_path=self.db_path,
+        )
+        wizard_db.update_instance(
+            instance_id,
+            current_task="Repair CI",
+            last_output="manual approach due to tool access confusion",
+            db_path=self.db_path,
+        )
+        wizard_db.save_snapshot(
+            instance_id,
+            "manual approach due to tool access confusion",
+            "working",
+            db_path=self.db_path,
+        )
+
+        def fake_create_instance(args):
+            new_id = wizard_db.create_instance(
+                args["project_path"] or "C:/repo",
+                project_name=args.get("project_name") or "Worker",
+                launch_command=args.get("launch_command") or "codex",
+                db_path=self.db_path,
+            )
+            return {"status": "ok", "instance_id": new_id}
+
+        with patch.object(wizard_mcp_server, "tool_create_instance", side_effect=fake_create_instance), \
+                patch.object(wizard_mcp_server, "tool_stop_instance", return_value={"status": "ok"}):
+            result = wizard_mcp_server.tool_apply_team_recovery({
+                "team_id": team_id,
+                "instance_id": instance_id,
+                "action": "replace",
+                "auto_applied": True,
+                "stop_old_instance": True,
+            })
+
+        self.assertEqual(result["status"], "ok")
+        self.assertIn("new_instance_id", result)
+        team = wizard_db.get_team(team_id, db_path=self.db_path)
+        old_member = next(member for member in team["members"] if member["instance_id"] == instance_id)
+        new_member = next(member for member in team["members"] if member["instance_id"] == result["new_instance_id"])
+        self.assertEqual(old_member["status"], "replaced")
+        self.assertEqual(new_member["status"], "recovering")
+        events = wizard_db.list_team_events(team_id=team_id, instance_id=result["new_instance_id"], db_path=self.db_path)
+        self.assertEqual(events[0]["event_type"], "replace")
+        self.assertIn("resume_packet", events[0]["details"])
 
 
 if __name__ == "__main__":
