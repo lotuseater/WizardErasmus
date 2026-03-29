@@ -70,6 +70,10 @@
         "title": "Wizard: Add Fenrus Helper"
       },
       {
+        "command": "wizard-erasmus.bootstrapTeam",
+        "title": "Wizard: Bootstrap Team"
+      },
+      {
         "command": "wizard-erasmus.readWorkerOutput",
         "title": "Wizard: Read Output"
       },
@@ -142,6 +146,11 @@
         },
         {
           "command": "wizard-erasmus.addFenrusHelper",
+          "when": "view == wizard-erasmus.teams && viewItem == wizard-team",
+          "group": "inline"
+        },
+        {
+          "command": "wizard-erasmus.bootstrapTeam",
           "when": "view == wizard-erasmus.teams && viewItem == wizard-team",
           "group": "inline"
         },
@@ -271,6 +280,21 @@
           "type": "string",
           "default": "",
           "description": "Optional path to the Claude project conversation folder (~/.claude/projects/<project-slug>). Leave empty for auto-detection."
+        },
+        "wizard-erasmus.team.autoLaunchWorkersOnCreate": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically bootstrap workers and dispatch subtasks after a new team is created."
+        },
+        "wizard-erasmus.team.workerLaunchCommand": {
+          "type": "string",
+          "default": "claude",
+          "description": "CLI command used to launch worker instances when a team is bootstrapped."
+        },
+        "wizard-erasmus.team.notifyFenrusOnBootstrap": {
+          "type": "boolean",
+          "default": true,
+          "description": "Send the approved plan and worker-launch summary to Fenrus after workers are bootstrapped."
         },
         "wizard-erasmus.recovery.enabled": {
           "type": "boolean",

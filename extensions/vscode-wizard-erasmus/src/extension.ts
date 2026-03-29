@@ -123,6 +123,29 @@ export function activate(context: vscode.ExtensionContext) {
                 return undefined;
             }
         }),
+        vscode.commands.registerCommand('wizard-erasmus.bootstrapTeam', async (node?: TreeNode) => {
+            try {
+                const team = node?.team || await pickTeam(treeProvider);
+                if (!team) {
+                    return undefined;
+                }
+
+                const result = await service.bootstrapTeam(team);
+                const launched = result.workers?.length || 0;
+                const failures = result.failures?.length || 0;
+                const suffix = failures > 0 ? ` ${failures} launch failures.` : '';
+                const message = result.already_bootstrapped
+                    ? `Team "${team.name}" already has active workers.`
+                    : `Bootstrapped ${launched} workers for "${team.name}".${suffix}`;
+                await vscode.window.showInformationMessage(message.trim());
+                await treeProvider?.refresh();
+                return result;
+            } catch (error) {
+                const message = error instanceof Error ? error.message : String(error);
+                await vscode.window.showErrorMessage(`Failed to bootstrap team: ${message}`);
+                return undefined;
+            }
+        }),
         vscode.commands.registerCommand('wizard-erasmus.readWorkerOutput', async (node?: TreeNode) => {
             try {
                 const target = await pickWorkerTarget(treeProvider, node);

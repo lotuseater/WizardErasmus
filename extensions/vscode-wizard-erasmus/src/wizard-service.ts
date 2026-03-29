@@ -46,6 +46,29 @@ interface InstanceCreateResult {
     msg?: string;
 }
 
+export interface TeamBootstrapWorker {
+    instance_id: string;
+    project_name?: string;
+    subtask?: string;
+    role?: string;
+    launch_command?: string;
+    status?: string;
+}
+
+export interface TeamBootstrapResult {
+    status: string;
+    team_id: string;
+    already_bootstrapped?: boolean;
+    approved_plan?: string;
+    approved_by?: string[];
+    workers?: TeamBootstrapWorker[];
+    failures?: Array<{ subtask?: string; msg?: string }>;
+    fenrus_notified?: boolean;
+    team_started?: boolean;
+    message?: string;
+    msg?: string;
+}
+
 export interface FenrusSettings {
     enabled: boolean;
     autoProvisionOnTeamCreate: boolean;
@@ -66,6 +89,7 @@ export interface WizardRuntimeConfig {
         enabled: boolean;
         logsPath: string;
     };
+    team: TeamBootstrapSettings;
     recovery: RecoverySettings;
 }
 
@@ -73,6 +97,12 @@ export interface FenrusAttachResult {
     attached: boolean;
     instanceId?: string;
     message: string;
+}
+
+export interface TeamBootstrapSettings {
+    autoLaunchWorkersOnCreate: boolean;
+    workerLaunchCommand: string;
+    notifyFenrusOnBootstrap: boolean;
 }
 
 export interface HealthCheckResult {
@@ -92,6 +122,7 @@ export interface HealthCheckResult {
         logsPath: string;
         insights: ClaudeConversationInsights;
     };
+    team: TeamBootstrapSettings;
     recovery: RecoverySettings;
     snapshot: TeamSnapshot;
 }
@@ -204,6 +235,11 @@ export class WizardService {
             enabled: config.get<boolean>('claude.enabled', true),
             logsPath: config.get<string>('claude.logsPath', '').trim(),
         };
+        const team: TeamBootstrapSettings = {
+            autoLaunchWorkersOnCreate: config.get<boolean>('team.autoLaunchWorkersOnCreate', true),
+            workerLaunchCommand: config.get<string>('team.workerLaunchCommand', 'claude').trim() || 'claude',
+            notifyFenrusOnBootstrap: config.get<boolean>('team.notifyFenrusOnBootstrap', true),
+        };
         const recovery: RecoverySettings = {
             enabled: config.get<boolean>('recovery.enabled', true),
             mode: config.get<RecoveryMode>('recovery.mode', 'autonomous'),
@@ -220,6 +256,7 @@ export class WizardService {
             refreshIntervalMs,
             fenrus,
             claude,
+            team,
             recovery,
         };
     }
@@ -258,7 +295,10 @@ export class WizardService {
         });
     }
 
-    async createTeam(name: string, task: string): Promise<TeamCreateResult & { fenrus?: FenrusAttachResult }> {
+    async createTeam(name: string, task: string): Promise<TeamCreateResult & {
+        fenrus?: FenrusAttachResult;
+        bootstrap?: TeamBootstrapResult;
+    }> {
         const runtime = this.getRuntimeConfig();
         const result = await runPythonFunction<TeamCreateResult>({
             pythonPath: runtime.pythonPath,
@@ -281,7 +321,16 @@ export class WizardService {
             });
         }
 
-        return { ...result, fenrus };
+        let bootstrap: TeamBootstrapResult | undefined;
+        if (runtime.team.autoLaunchWorkersOnCreate) {
+            bootstrap = await this.bootstrapTeam({
+                id: result.team_id,
+                name,
+                task,
+            });
+        }
+
+        return { ...result, fenrus, bootstrap };
     }
 
     async focusAgent(agent: AgentInfo): Promise<void> {
@@ -366,6 +415,7 @@ export class WizardService {
                 logsPath: runtime.claude.logsPath,
                 insights: claudeInsights,
             },
+            team: runtime.team,
             recovery: runtime.recovery,
             snapshot,
         };
@@ -392,6 +442,29 @@ export class WizardService {
             task: team.task,
             subtasks: collectTeamSubtasks(team),
         });
+    }
+
+    async bootstrapTeam(team: Pick<TeamData, 'id' | 'name' | 'task'>): Promise<TeamBootstrapResult> {
+        const runtime = this.getRuntimeConfig();
+        const result = await runPythonFunction<TeamBootstrapResult>({
+            pythonPath: runtime.pythonPath,
+            modulePath: runtime.mcpDir,
+            moduleName: 'wizard_mcp_server',
+            functionName: 'tool_bootstrap_team',
+            kwargs: {
+                team_id: team.id,
+                project_path: firstWorkspaceFolder() || runtime.projectRoot,
+                worker_launch_command: runtime.team.workerLaunchCommand,
+                notify_fenrus: runtime.team.notifyFenrusOnBootstrap,
+            },
+            timeoutMs: 120000,
+        });
+
+        if (result.status !== 'ok') {
+            throw new Error(result.msg || result.message || `Failed to bootstrap team "${team.name}".`);
+        }
+
+        return result;
     }
 
     async suggestRecovery(team: TeamData, member: AgentInfo, observation: RecoveryObservation): Promise<RecoverySuggestion | undefined> {

@@ -632,6 +632,17 @@ export async function promptCreateTeam(service: WizardService): Promise<string |
         if (created.fenrus) {
             summaryParts.push(created.fenrus.attached ? created.fenrus.message : `Fenrus skipped: ${created.fenrus.message}`);
         }
+        if (created.bootstrap) {
+            const launched = created.bootstrap.workers?.length || 0;
+            const failures = created.bootstrap.failures?.length || 0;
+            const approvers = created.bootstrap.approved_by?.join(' + ');
+            summaryParts.push(created.bootstrap.already_bootstrapped
+                ? 'Workers were already running for this team'
+                : `${launched} workers launched${approvers ? ` after ${approvers} approved the plan` : ''}`);
+            if (failures > 0) {
+                summaryParts.push(`${failures} worker launches failed`);
+            }
+        }
         await vscode.window.showInformationMessage(
             `${summaryParts.join('. ')}.`
         );
