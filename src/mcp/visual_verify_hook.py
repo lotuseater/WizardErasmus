@@ -237,6 +237,8 @@ def main():
     tool_name = input_data.get("tool_name", "")
     tool_input = input_data.get("tool_input", {})
     tool_output = str(input_data.get("tool_output", ""))[:500]
+    cwd = input_data.get("cwd", "")
+    session_id = input_data.get("session_id", "") or input_data.get("sessionId", "")
 
     # Decide if visual verification is needed
     should_verify = False
@@ -430,11 +432,13 @@ def main():
 
                     # 4. Track error count in session for impasse detection
                     from hook_utils import load_session_state, save_session_state
-                    state = load_session_state()
+                    state = load_session_state(cwd, session_id)
                     error_count = state.get("error_count", 0) + 1
                     state["error_count"] = error_count
                     state["last_error"] = error_summary[:100]
-                    save_session_state(state)
+                    if cwd:
+                        state["cwd"] = cwd
+                    save_session_state(state, cwd, session_id)
                     if error_count >= 3:
                         context += f"\n\nWARNING: {error_count} errors this session. Consider detect_impasse for stuck-state analysis."
 

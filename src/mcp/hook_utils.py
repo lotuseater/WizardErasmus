@@ -17,6 +17,7 @@ All functions are designed to be FAST (<10ms) and SAFE (no exceptions leak).
 import json
 import os
 import time
+import hashlib
 
 # All hooks must disable heavy embedding model (60s load per subprocess)
 os.environ["WIZARD_HOOK"] = "1"
@@ -26,7 +27,7 @@ WIZARD_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # Shared file paths
 OCR_CACHE_FILE = os.path.join(TEMP, "wizard_ocr_cache.json")
-SESSION_STATE_FILE = os.path.join(TEMP, "claude_cognitive_session.json")
+LEGACY_SESSION_STATE_FILE = os.path.join(TEMP, "claude_cognitive_session.json")
 
 # Session reset threshold (2 hours)
 SESSION_MAX_AGE = 7200
@@ -71,10 +72,36 @@ def read_ocr_cache(max_age: float = 30.0) -> dict | None:
 
 # --- Session State ---
 
-def load_session_state() -> dict:
+def _derive_session_key(cwd: str = "", session_id: str = "") -> str:
+    """Derive a stable key for the current Claude session/project."""
+    env_session_id = os.environ.get("CLAUDE_SESSION_ID") or os.environ.get("SESSION_ID")
+    if env_session_id:
+        return env_session_id
+    if session_id:
+        return session_id
+    if cwd:
+        jsonl_path = find_session_jsonl(cwd)
+        if jsonl_path:
+            return os.path.splitext(os.path.basename(jsonl_path))[0]
+        normalized = os.path.normcase(os.path.abspath(cwd))
+        return hashlib.sha1(normalized.encode("utf-8", errors="ignore")).hexdigest()[:16]
+    return ""
+
+
+def session_state_path(cwd: str = "", session_id: str = "") -> str:
+    """Return the temp-file path for the current session state."""
+    key = _derive_session_key(cwd, session_id)
+    if not key:
+        return LEGACY_SESSION_STATE_FILE
+    safe_key = "".join(ch if ch.isalnum() else "_" for ch in key)[:80]
+    return os.path.join(TEMP, f"claude_cognitive_session_{safe_key}.json")
+
+
+def load_session_state(cwd: str = "", session_id: str = "") -> dict:
     """Load session state. Returns empty defaults if missing/stale."""
+    state_file = session_state_path(cwd, session_id)
     try:
-        with open(SESSION_STATE_FILE, "r") as f:
+        with open(state_file, "r") as f:
             state = json.load(f)
         # Reset if stale
         if time.time() - state.get("created", 0) > SESSION_MAX_AGE:
@@ -84,16 +111,17 @@ def load_session_state() -> dict:
         return _default_state()
 
 
-def save_session_state(state: dict):
+def save_session_state(state: dict, cwd: str = "", session_id: str = ""):
     """Save session state atomically (temp file + rename to prevent race conditions)."""
+    state_file = session_state_path(cwd, session_id)
     try:
         import tempfile
         fd, temp_path = tempfile.mkstemp(
-            dir=os.path.dirname(SESSION_STATE_FILE), suffix=".tmp")
+            dir=os.path.dirname(state_file), suffix=".tmp")
         try:
             with os.fdopen(fd, "w") as f:
                 json.dump(state, f)
-            os.replace(temp_path, SESSION_STATE_FILE)
+            os.replace(temp_path, state_file)
         except Exception:
             try:
                 os.unlink(temp_path)
@@ -103,11 +131,19 @@ def save_session_state(state: dict):
         pass
 
 
-def update_session_state(**kwargs):
+def clear_session_state(cwd: str = "", session_id: str = ""):
+    """Delete session state after a clean session end."""
+    try:
+        os.unlink(session_state_path(cwd, session_id))
+    except OSError:
+        pass
+
+
+def update_session_state(cwd: str = "", session_id: str = "", **kwargs):
     """Update specific keys in session state."""
-    state = load_session_state()
+    state = load_session_state(cwd, session_id)
     state.update(kwargs)
-    save_session_state(state)
+    save_session_state(state, cwd, session_id)
 
 
 def _default_state() -> dict:
@@ -118,13 +154,16 @@ def _default_state() -> dict:
     }
 
 
-def get_session_id() -> str:
-    """Derive a session ID from the state file creation timestamp."""
-    state = load_session_state()
+def get_session_id(cwd: str = "", session_id: str = "") -> str:
+    """Get a stable session ID from the Claude JSONL file when possible."""
+    derived = _derive_session_key(cwd, session_id)
+    if derived:
+        return derived
+    state = load_session_state(cwd, session_id)
     return f"session_{int(state.get('created', time.time()))}"
 
 
-def get_instance_id() -> str:
+def get_instance_id(cwd: str = "", session_id: str = "") -> str:
     """Get this instance's ID for cross-instance memory sharing.
 
     Uses WIZARD_INSTANCE_ID env var if set (for spawned instances),
@@ -133,8 +172,37 @@ def get_instance_id() -> str:
     env_id = os.environ.get("WIZARD_INSTANCE_ID")
     if env_id:
         return env_id
-    state = load_session_state()
+    state = load_session_state(cwd, session_id)
     return state.get("instance_id", "wizard-main")
+
+
+def get_event_cwd(event: dict | None) -> str:
+    """Extract cwd from a hook event when present."""
+    if not isinstance(event, dict):
+        return ""
+
+    cwd = event.get("cwd")
+    if isinstance(cwd, str):
+        return cwd
+
+    tool_input = event.get("tool_input")
+    if isinstance(tool_input, dict):
+        for key in ("cwd", "workdir", "working_directory"):
+            value = tool_input.get(key)
+            if isinstance(value, str):
+                return value
+    return ""
+
+
+def get_event_session_id(event: dict | None) -> str:
+    """Extract a stable hook-session identifier from an event when present."""
+    if not isinstance(event, dict):
+        return ""
+    for key in ("session_id", "sessionId"):
+        value = event.get(key)
+        if isinstance(value, str):
+            return value
+    return ""
 
 
 # --- Conversation Context ---

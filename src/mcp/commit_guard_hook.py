@@ -16,23 +16,34 @@ Matcher: "Bash"
 
 import json
 import os
+import re
 import sys
 import time
-
-STATE_FILE = os.path.join(
-    os.environ.get("TEMP", "/tmp"), "claude_cognitive_session.json"
-)
 
 # How recently must analyze_git_diff have been called (seconds)
 MAX_AGE = 1800  # 30 minutes
 
 
-def load_state() -> dict:
-    try:
-        with open(STATE_FILE, "r") as f:
-            return json.load(f)
-    except Exception:
-        return {}
+WRAPPER_PREFIXES = ("echo ", "python", "py ", "printf", "cat ", "type ")
+
+
+def _command_segments(command: str) -> list[str]:
+    return [seg.strip() for seg in re.split(r"\|\||&&|[|;]", command.lower()) if seg.strip()]
+
+
+def _is_commit_command(command: str) -> bool:
+    """Match real git commit/push invocations, not echoed strings."""
+    for segment in _command_segments(command):
+        if segment.startswith(WRAPPER_PREFIXES):
+            continue
+        if segment.startswith(("git commit", "git -c commit", "git push")):
+            return True
+    return False
+
+
+def _has_recent_review(state: dict, now: float) -> bool:
+    last_review = max(state.get("analyze_git_diff", 0), state.get("git_review", 0))
+    return last_review > 0 and (now - last_review) < MAX_AGE
 
 
 def main():
@@ -55,37 +66,20 @@ def main():
         command = tool_input
 
     cmd_lower = command.lower().strip()
-
-    # Only gate on actual git commit commands (not strings containing "git commit")
-    # Skip if "git commit" appears only inside quotes (echo, python, etc.)
-    is_commit = False
-    for pattern in ["git commit", "git -c commit", "git push"]:
-        if pattern not in cmd_lower:
-            continue
-        # Check it's the primary command, not inside a string/echo/python
-        # Split on pipes and check each segment
-        for segment in cmd_lower.split("|"):
-            seg = segment.strip()
-            # Skip segments that are clearly wrappers (echo, python, printf)
-            if seg.startswith(("echo ", "python", "printf", "cat ")):
-                continue
-            if pattern in seg:
-                is_commit = True
-                break
-        if is_commit:
-            break
-
-    if not is_commit:
+    if not _is_commit_command(command):
         sys.exit(0)
 
-    # Check if analyze_git_diff was called recently
-    state = load_state()
-    last_review = state.get("analyze_git_diff", 0)
-    now = time.time()
-    age = now - last_review
+    WIZARD_DIR = os.path.dirname(os.path.abspath(__file__))
+    if WIZARD_DIR not in sys.path:
+        sys.path.insert(0, WIZARD_DIR)
+    from hook_utils import get_event_cwd, get_event_session_id, load_session_state
 
-    if last_review > 0 and age < MAX_AGE:
-        # Review was done recently — allow
+    cwd = get_event_cwd(event)
+    session_id = get_event_session_id(event)
+    state = load_session_state(cwd, session_id)
+    now = time.time()
+
+    if _has_recent_review(state, now):
         sys.exit(0)
 
     # Also allow if this is an amend/fixup (user already reviewed the original)
@@ -94,9 +88,9 @@ def main():
 
     # Block the commit
     reason = (
-        "BLOCKED: Call analyze_git_diff before committing. "
-        "No security/quality review found in this session. "
-        "Use: mcp__wizard__analyze_git_diff(project_path=<cwd>)"
+        "BLOCKED: Review changes before committing or pushing. "
+        "No recent analyze_git_diff call or manual git review was found in this session. "
+        "Use mcp__wizard__analyze_git_diff(project_path=<cwd>) or run git diff/status/show."
     )
     output = {"decision": "block", "reason": reason}
     print(json.dumps(output))

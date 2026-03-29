@@ -16,18 +16,6 @@ import os
 import sys
 import time
 
-STATE_FILE = os.path.join(
-    os.environ.get("TEMP", "/tmp"), "claude_cognitive_session.json"
-)
-
-
-def load_state() -> dict:
-    try:
-        with open(STATE_FILE, "r") as f:
-            return json.load(f)
-    except Exception:
-        return {}
-
 
 def main():
     try:
@@ -35,12 +23,20 @@ def main():
     except Exception:
         sys.exit(0)
 
-    state = load_state()
+    WIZARD_DIR = os.path.dirname(os.path.abspath(__file__))
+    if WIZARD_DIR not in sys.path:
+        sys.path.insert(0, WIZARD_DIR)
+    from hook_utils import clear_session_state, get_event_cwd, get_event_session_id, load_session_state
+
+    cwd = get_event_cwd(event)
+    session_id = get_event_session_id(event)
+    state = load_session_state(cwd, session_id)
 
     # Check if code was edited in this session
     edits = state.get("edits_count", 0)
     if edits == 0:
         _session_end_housekeeping(state)
+        clear_session_state(cwd, session_id)
         sys.exit(0)
 
     # Check what was edited
@@ -50,6 +46,7 @@ def main():
 
     if not has_code_edits:
         _session_end_housekeeping(state)
+        clear_session_state(cwd, session_id)
         sys.exit(0)
 
     # Check if smart_test or manual test was run
@@ -63,6 +60,7 @@ def main():
     if tested:
         # Tests were run — allow stop, but first do session-end housekeeping
         _session_end_housekeeping(state)
+        clear_session_state(cwd, session_id)
         sys.exit(0)
 
     # Build a helpful message
@@ -77,6 +75,7 @@ def main():
     # Disabled: warn instead of block
     output = {"decision": "allow", "reason": " ".join(parts)}
     print(json.dumps(output))
+    clear_session_state(cwd, session_id)
     sys.exit(0)
 
 

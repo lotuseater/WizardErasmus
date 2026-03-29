@@ -18,12 +18,9 @@ Matcher: "mcp__wizard__|Edit|Write|Bash"
 
 import json
 import os
+import re
 import sys
 import time
-
-STATE_FILE = os.path.join(
-    os.environ.get("TEMP", "/tmp"), "claude_cognitive_session.json"
-)
 
 # MCP tools we track as prerequisites
 TRACKED_TOOLS = {
@@ -45,22 +42,28 @@ BROADCAST_TOOLS = {
 # Bash commands that count as "manual test"
 TEST_COMMANDS = ["pytest", "ctest", "jest", "cargo test", "go test", "npm test", "yarn test"]
 BUILD_COMMANDS = ["cmake --build", "make", "ninja", "cargo build", "msbuild", "dotnet build"]
+WRAPPER_PREFIXES = ("echo ", "python", "py ", "printf", "cat ", "type ")
 
 
-def load_state() -> dict:
-    try:
-        with open(STATE_FILE, "r") as f:
-            return json.load(f)
-    except Exception:
-        return {"created": time.time(), "edits_count": 0, "edited_extensions": []}
+def _default_state(now: float) -> dict:
+    return {"created": now, "edits_count": 0, "edited_extensions": []}
 
 
-def save_state(state: dict):
-    try:
-        with open(STATE_FILE, "w") as f:
-            json.dump(state, f)
-    except Exception:
-        pass
+def _command_segments(command: str) -> list[str]:
+    return [seg.strip() for seg in re.split(r"\|\||&&|[|;]", command.lower()) if seg.strip()]
+
+
+def _is_manual_git_review_command(command: str) -> bool:
+    """Treat direct git review commands as commit-guard prerequisites."""
+    for segment in _command_segments(command):
+        if segment.startswith(WRAPPER_PREFIXES):
+            continue
+        if segment.startswith(("git diff", "git status", "git show")):
+            return True
+        if segment.startswith("git log") and any(
+                flag in segment for flag in (" -p", " --patch", " --stat", " --name-only", " --name-status")):
+            return True
+    return False
 
 
 def main():
@@ -73,25 +76,40 @@ def main():
     tool_input = event.get("tool_input", {})
     now = time.time()
 
-    state = load_state()
+    WIZARD_DIR = os.path.dirname(os.path.abspath(__file__))
+    if WIZARD_DIR not in sys.path:
+        sys.path.insert(0, WIZARD_DIR)
+    from hook_utils import (
+        get_event_cwd,
+        get_event_session_id,
+        get_instance_id,
+        get_session_id,
+        load_session_state,
+        log_conversation_turn,
+        save_session_state,
+    )
+
+    cwd = get_event_cwd(event)
+    session_id = get_event_session_id(event)
+    resolved_session_id = get_session_id(cwd, session_id)
+
+    state = load_session_state(cwd, session_id)
 
     # Reset state if it's older than 2 hours (new session)
     if now - state.get("created", 0) > 7200:
-        state = {"created": now, "edits_count": 0, "edited_extensions": []}
+        state = _default_state(now)
+    if cwd:
+        state["cwd"] = cwd
 
     # Track ALL tool calls to conversation DB (hooks get full context)
     try:
-        WIZARD_DIR = os.path.dirname(os.path.abspath(__file__))
-        if WIZARD_DIR not in sys.path:
-            sys.path.insert(0, WIZARD_DIR)
-        from hook_utils import log_conversation_turn, get_session_id
         # Log tool call as assistant action (so hooks can see what Claude did)
         tool_summary = f"[TOOL] {tool_name}"
         if isinstance(tool_input, dict):
             # Compact summary of tool input
             keys = list(tool_input.keys())[:3]
             tool_summary += f"({', '.join(keys)})"
-        log_conversation_turn("assistant", tool_summary, get_session_id())
+        log_conversation_turn("assistant", tool_summary, resolved_session_id)
     except Exception:
         pass
 
@@ -109,10 +127,10 @@ def main():
 
         # Auto-broadcast shareable knowledge to peer instances
         if tool_name in BROADCAST_TOOLS:
-            _auto_broadcast_knowledge(tool_name, tool_input, event)
+            _auto_broadcast_knowledge(tool_name, tool_input, event, cwd, session_id)
 
         state["last_tool"] = tool_name
-        save_state(state)
+        save_session_state(state, cwd, session_id)
         sys.exit(0)
 
     # Track file edits + memory contradiction check
@@ -136,7 +154,7 @@ def main():
                 basename = os.path.basename(file_path)
                 file_edits[basename] = file_edits.get(basename, 0) + 1
                 state["file_edits"] = file_edits
-                save_state(state)
+                save_session_state(state, cwd, session_id)
 
                 # File churn warning at 10+ edits
                 if file_edits[basename] >= 10 and file_edits[basename] % 5 == 0:
@@ -169,14 +187,19 @@ def main():
         for test_cmd in TEST_COMMANDS:
             if test_cmd in cmd_lower:
                 state["manual_test"] = now
-                save_state(state)
+                save_session_state(state, cwd, session_id)
                 break
 
         for build_cmd in BUILD_COMMANDS:
             if build_cmd in cmd_lower:
                 state["manual_build"] = now
-                save_state(state)
+                save_session_state(state, cwd, session_id)
                 break
+
+        if _is_manual_git_review_command(command):
+            state["git_review"] = now
+            state["last_git_review_command"] = command[:200]
+            save_session_state(state, cwd, session_id)
 
         # Build death spiral detection: track consecutive build failures
         tool_output = str(event.get("tool_output", ""))[:1000].lower()
@@ -185,7 +208,7 @@ def main():
             if any(kw in tool_output for kw in ["error", "fail", "fatal", "undefined"]):
                 consec = state.get("consecutive_build_failures", 0) + 1
                 state["consecutive_build_failures"] = consec
-                save_state(state)
+                save_session_state(state, cwd, session_id)
                 if consec >= 3 and consec % 3 == 0:
                     spiral_msg = (
                         f"<build-death-spiral>\n"
@@ -202,7 +225,7 @@ def main():
                 # Build succeeded — reset counter
                 if state.get("consecutive_build_failures", 0) > 0:
                     state["consecutive_build_failures"] = 0
-                    save_state(state)
+                    save_session_state(state, cwd, session_id)
 
     sys.exit(0)
 
@@ -269,7 +292,8 @@ def _check_memory_contradiction(edit_content: str, file_path: str) -> str | None
         return None
 
 
-def _auto_broadcast_knowledge(tool_name: str, tool_input: dict, event: dict):
+def _auto_broadcast_knowledge(tool_name: str, tool_input: dict, event: dict,
+                              cwd: str = "", session_id: str = ""):
     """Auto-broadcast shareable knowledge from record_procedure/resolve_impasse.
 
     Use cases:
@@ -282,9 +306,8 @@ def _auto_broadcast_knowledge(tool_name: str, tool_input: dict, event: dict):
         if WIZARD_DIR not in sys.path:
             sys.path.insert(0, WIZARD_DIR)
         import wizard_db as db
-        from hook_utils import get_instance_id
 
-        inst_id = get_instance_id()
+        inst_id = get_instance_id(cwd, session_id)
         tool_output = str(event.get("tool_output", ""))
         short = tool_name.replace("mcp__wizard__", "")
 

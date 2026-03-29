@@ -24,7 +24,17 @@ WIZARD_DIR = os.path.dirname(os.path.abspath(__file__))
 if WIZARD_DIR not in sys.path:
     sys.path.insert(0, WIZARD_DIR)
 
-def run_pulse(user_input: str, cwd: str = "") -> dict:
+_CURRENT_CWD = ""
+_CURRENT_SESSION_ID = ""
+
+
+def _set_hook_context(cwd: str = "", session_id: str = ""):
+    global _CURRENT_CWD, _CURRENT_SESSION_ID
+    _CURRENT_CWD = cwd or ""
+    _CURRENT_SESSION_ID = session_id or ""
+
+
+def run_pulse(user_input: str, cwd: str = "", session_id: str = "") -> dict:
     """Run cognitive_pulse directly by importing wizard_db."""
     try:
         import wizard_db as db
@@ -32,11 +42,12 @@ def run_pulse(user_input: str, cwd: str = "") -> dict:
                                 get_screen_history, hook_receive, get_session_id)
 
         result = {"signals": [], "actions": []}
+        _set_hook_context(cwd, session_id)
 
         # Truncate input
         user_input = (user_input or "")[:300]
 
-        session_id = get_session_id()
+        session_id = get_session_id(cwd, session_id)
 
         # Log this user turn to conversation DB (hooks can see full history)
         try:
@@ -117,8 +128,7 @@ def run_pulse(user_input: str, cwd: str = "") -> dict:
 
         # 1c. Working memory — cross-turn continuity
         try:
-            from hook_utils import get_session_id
-            wm_items = db.wm_get(get_session_id())
+            wm_items = db.wm_get(session_id)
             if wm_items:
                 result["working_memory"] = [{
                     "content": (w.get("content") or "")[:80],
@@ -194,7 +204,7 @@ def run_pulse(user_input: str, cwd: str = "") -> dict:
         # 5b. Tool transition prediction — suggest next tool from history
         try:
             from hook_utils import load_session_state
-            state = load_session_state()
+            state = load_session_state(cwd, session_id)
             last_tool = state.get("last_tool")
             if last_tool:
                 transitions = db.get_tool_transitions(
@@ -273,7 +283,7 @@ def run_pulse(user_input: str, cwd: str = "") -> dict:
 
         # 8b. Conversation context — inject recent turns for hooks that process history
         try:
-            recent_turns = get_recent_turns(n=5, session_id=get_session_id())
+            recent_turns = get_recent_turns(n=5, session_id=session_id)
             if len(recent_turns) >= 2:
                 # Check for repeated user messages (sign of frustration/impasse)
                 user_msgs = [t["content"][:50] for t in recent_turns if t["role"] == "user"]
@@ -328,7 +338,7 @@ def run_pulse(user_input: str, cwd: str = "") -> dict:
         # 12. Inline impasse detection (when error_count >= 3)
         try:
             from hook_utils import load_session_state as _load_state
-            sess = _load_state()
+            sess = _load_state(cwd, session_id)
             err_count = sess.get("error_count", 0)
             if err_count >= 3 and action == "debug":
                 last_error = sess.get("last_error", "")
@@ -428,8 +438,13 @@ _last_decay_time = 0
 
 def _update_session_state(action: str, cwd: str):
     """Update session state via hook_utils."""
-    from hook_utils import update_session_state
-    update_session_state(last_action=action, last_pulse=time.time(), cwd=cwd)
+    from hook_utils import load_session_state, save_session_state
+    state = load_session_state(cwd, _CURRENT_SESSION_ID)
+    state["last_action"] = action
+    state["last_pulse"] = time.time()
+    if cwd:
+        state["cwd"] = cwd
+    save_session_state(state, cwd, _CURRENT_SESSION_ID)
 
 
 def _maybe_decay_memories(db):
@@ -531,7 +546,7 @@ def _maybe_hebbian(db, memory_ids: list[int]):
     Max 2 IDs to keep under 1s. add_bidirectional_edge is expensive.
     """
     from hook_utils import load_session_state, save_session_state
-    state = load_session_state()
+    state = load_session_state(_CURRENT_CWD, _CURRENT_SESSION_ID)
     now = time.time()
     last_hebbian = state.get("last_hebbian", 0)
     if now - last_hebbian < _HEBBIAN_INTERVAL:
@@ -539,7 +554,7 @@ def _maybe_hebbian(db, memory_ids: list[int]):
     # Only use top 2 memories (1 pair = 2 edge ops max)
     ids = memory_ids[:2]
     state["last_hebbian"] = now
-    save_session_state(state)
+    save_session_state(state, _CURRENT_CWD, _CURRENT_SESSION_ID)
     db.hebbian_strengthen(ids)
 
 
@@ -573,7 +588,7 @@ def _check_instance_broadcasts(db) -> list | None:
 
     try:
         from hook_utils import get_instance_id
-        inst_id = get_instance_id()
+        inst_id = get_instance_id(_CURRENT_CWD, _CURRENT_SESSION_ID)
         broadcasts = db.receive_broadcasts(
             instance_id=inst_id,
             mark_delivered=True,
@@ -725,13 +740,13 @@ def _sync_jsonl_to_conversation_db(cwd: str, session_id: str):
     This gives hooks access to Claude's FULL reasoning, not just tool names.
     Runs at most every 60 seconds (persisted in session state to survive subprocess restarts)."""
     from hook_utils import load_session_state, save_session_state
-    state = load_session_state()
+    state = load_session_state(cwd, session_id)
     now = time.time()
     last_sync = state.get("last_jsonl_sync", 0)
     if now - last_sync < _JSONL_SYNC_INTERVAL:
         return
     state["last_jsonl_sync"] = now
-    save_session_state(state)
+    save_session_state(state, cwd, session_id)
 
     from hook_utils import find_session_jsonl, load_jsonl_turns, log_conversation_turn, get_recent_turns
 
@@ -992,6 +1007,7 @@ def main():
 
     user_prompt = input_data.get("prompt", "")
     cwd = input_data.get("cwd", "")
+    session_id = input_data.get("session_id", "") or input_data.get("sessionId", "")
 
     if not user_prompt or len(user_prompt.strip()) < 3:
         sys.exit(0)
@@ -1000,7 +1016,7 @@ def main():
     if user_prompt.strip().startswith("/"):
         sys.exit(0)
 
-    pulse_result = run_pulse(user_prompt, cwd)
+    pulse_result = run_pulse(user_prompt, cwd, session_id)
     context = format_context(pulse_result)
 
     # Output as additionalContext — Claude sees this as hook feedback
