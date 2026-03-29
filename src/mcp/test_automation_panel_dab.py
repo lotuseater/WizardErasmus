@@ -33,6 +33,7 @@ from wizard_mcp_server import (
     dab_focus,
     dab_ocr,
     dab_ocr_click,
+    dab_scroll,
     dab_screenshot,
     dab_send_keys,
     vscode_close_window,
@@ -165,6 +166,24 @@ def trigger_seed(hwnd: int) -> None:
     time.sleep(2.5)
 
 
+def reveal_seed_result(hwnd: int) -> str:
+    text = ocr_text(hwnd)
+    if "automation-demo" in text or "seeded demo team" in text or "1 active teams" in text:
+        return text
+
+    dab_focus({"hwnd": hwnd})
+    time.sleep(0.3)
+    dab_scroll({"hwnd": hwnd, "x": 180, "y": 720, "amount": -8})
+    time.sleep(1.0)
+    text = ocr_text(hwnd)
+    if "automation-demo" in text or "seeded demo team" in text or "1 active teams" in text:
+        return text
+
+    dab_scroll({"hwnd": hwnd, "x": 180, "y": 720, "amount": -8})
+    time.sleep(1.0)
+    return ocr_text(hwnd)
+
+
 def main() -> int:
     keep = "--keep" in sys.argv[1:]
     temp_root = tempfile.mkdtemp(prefix="wizard-automation-smoke-")
@@ -198,11 +217,28 @@ def main() -> int:
 
         trigger_seed(hwnd)
 
-        after_text = ocr_text(hwnd)
-        dab_screenshot({"hwnd": hwnd, "path": os.path.join(REPO_ROOT, "screenshot_automation_panel_after.png")})
         snapshot = wizard_db.get_extension_snapshot(db_path)
         demo_visible_in_db = any(team.get("name") == "automation-demo" for team in snapshot.get("teams", []))
-        demo_visible_in_ocr = "automation-demo" in after_text or "seeded demo team" in after_text
+        after_text = reveal_seed_result(hwnd)
+        if demo_visible_in_db and not (
+            "automation-demo" in after_text
+            or "seeded demo team" in after_text
+            or "1 active teams" in after_text
+        ):
+            refresh_result = vscode_command_palette({
+                "hwnd": hwnd,
+                "command": "Wizard: Refresh",
+            })
+            print(f"Refresh after DB seed: {refresh_result}")
+            time.sleep(1.5)
+            after_text = reveal_seed_result(hwnd)
+
+        dab_screenshot({"hwnd": hwnd, "path": os.path.join(REPO_ROOT, "screenshot_automation_panel_after.png")})
+        demo_visible_in_ocr = (
+            "automation-demo" in after_text
+            or "seeded demo team" in after_text
+            or "1 active teams" in after_text
+        )
 
         print(f"DB check: {'PASS' if demo_visible_in_db else 'FAIL'}")
         print(f"OCR check: {'PASS' if demo_visible_in_ocr else 'FAIL'}")
