@@ -103,6 +103,15 @@ class TestToolRegistry(unittest.TestCase):
         for name in expected:
             self.assertIn(name, names, f"Missing tool: {name}")
 
+    def test_team_tools_present(self):
+        """Core team orchestration tools should be registered."""
+        names = {t["name"] for t in wizard_mcp_server.TOOLS}
+        expected = {
+            "create_team", "bootstrap_team", "add_team_member", "start_team", "team_status",
+        }
+        for name in expected:
+            self.assertIn(name, names, f"Missing tool: {name}")
+
 
 class TestMCPProtocol(unittest.TestCase):
     """Test MCP JSON-RPC message handling."""
@@ -185,6 +194,29 @@ class TestInstanceToolsWithDb(unittest.TestCase):
         team_id = wizard_db.create_team("build", "Fix build failures", db_path=self.db_path)
         wizard_db.add_team_member(team_id, instance_id, role="worker", subtask="Repair CI", db_path=self.db_path)
         return team_id, instance_id
+
+    def _create_bootstrap_team(self, with_fenrus=False):
+        result = wizard_mcp_server.tool_create_team({
+            "name": "auth-refactor",
+            "task": "Refactor auth, tests, and documentation",
+            "subtasks": [
+                "Refactor auth module",
+                "Add verification and tests",
+                "Update developer documentation",
+            ],
+        })
+        team_id = result["team_id"]
+        fenrus_id = None
+        if with_fenrus:
+            fenrus_id = wizard_db.create_instance(
+                "C:/repo",
+                project_name="Fenrus",
+                launch_command="codex",
+                db_path=self.db_path,
+            )
+            wizard_db.add_team_member(team_id, fenrus_id, role="reviewer", subtask="Challenge the plan and oversee execution", db_path=self.db_path)
+            wizard_db.set_team_context(team_id, "fenrus_instance_id", fenrus_id, priority="high", db_path=self.db_path)
+        return team_id, fenrus_id
 
     def test_list_instances_empty(self):
         """list_instances returns empty list initially."""
@@ -333,6 +365,80 @@ class TestInstanceToolsWithDb(unittest.TestCase):
         events = wizard_db.list_team_events(team_id=team_id, instance_id=result["new_instance_id"], db_path=self.db_path)
         self.assertEqual(events[0]["event_type"], "replace")
         self.assertIn("resume_packet", events[0]["details"])
+
+    def test_bootstrap_team_launches_workers_records_plan_and_notifies_fenrus(self):
+        """Bootstrapping should launch workers, store the approved plan, and ping Fenrus when attached."""
+        team_id, fenrus_id = self._create_bootstrap_team(with_fenrus=True)
+        launched = []
+        fenrus_messages = []
+
+        def fake_create_instance(args):
+            new_id = wizard_db.create_instance(
+                args["project_path"],
+                project_name=args.get("project_name"),
+                launch_command=args.get("launch_command") or "claude",
+                db_path=self.db_path,
+            )
+            launched.append(args)
+            return {"status": "ok", "instance_id": new_id}
+
+        def fake_send_to_instance(args):
+            fenrus_messages.append(args)
+            return {"status": "ok", "msg": "sent"}
+
+        with patch.object(wizard_mcp_server, "tool_create_instance", side_effect=fake_create_instance), \
+                patch.object(wizard_mcp_server, "tool_send_to_instance", side_effect=fake_send_to_instance):
+            result = wizard_mcp_server.tool_bootstrap_team({
+                "team_id": team_id,
+                "project_path": "C:/repo",
+                "worker_launch_command": "claude",
+                "notify_fenrus": True,
+            })
+
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(len(result["workers"]), 3)
+        self.assertTrue(result["fenrus_notified"])
+        self.assertEqual(len(launched), 3)
+        self.assertEqual(fenrus_messages[0]["instance_id"], fenrus_id)
+        self.assertIn("Approved team plan", result["approved_plan"])
+        self.assertIn("Fenrus", result["approved_by"])
+        self.assertIn("assigned subtask: Refactor auth module", launched[0]["initial_instruction"])
+
+        team = wizard_db.get_team(team_id, db_path=self.db_path)
+        self.assertEqual(team["status"], "active")
+        members = [member for member in team["members"] if member["instance_id"] not in {"wizard-main", fenrus_id}]
+        self.assertEqual(len(members), 3)
+        plan_context = next(item for item in wizard_db.get_team_context(team_id, db_path=self.db_path) if item["key"] == "approved_plan")
+        self.assertIn("Wizard Erasmus and Fenrus", plan_context["value"])
+        events = wizard_db.list_team_events(team_id=team_id, db_path=self.db_path)
+        self.assertEqual(events[0]["event_type"], "bootstrap_worker")
+
+    def test_bootstrap_team_is_idempotent_after_workers_exist(self):
+        """A second bootstrap call should not relaunch workers for the same team."""
+        team_id, _ = self._create_bootstrap_team(with_fenrus=False)
+
+        def fake_create_instance(args):
+            new_id = wizard_db.create_instance(
+                args["project_path"],
+                project_name=args.get("project_name"),
+                launch_command=args.get("launch_command") or "claude",
+                db_path=self.db_path,
+            )
+            return {"status": "ok", "instance_id": new_id}
+
+        with patch.object(wizard_mcp_server, "tool_create_instance", side_effect=fake_create_instance):
+            first = wizard_mcp_server.tool_bootstrap_team({
+                "team_id": team_id,
+                "project_path": "C:/repo",
+            })
+            second = wizard_mcp_server.tool_bootstrap_team({
+                "team_id": team_id,
+                "project_path": "C:/repo",
+            })
+
+        self.assertEqual(first["status"], "ok")
+        self.assertTrue(second["already_bootstrapped"])
+        self.assertEqual(len(second["workers"]), 3)
 
     def test_sync_team_coordination_creates_belief_cards_and_dependencies(self):
         """Coordination sync should derive belief cards and dependency edges from team state."""

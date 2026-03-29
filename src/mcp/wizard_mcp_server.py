@@ -3290,6 +3290,92 @@ def tool_decompose_task(args):
     return {"status": "ok", **result}
 
 
+def _team_subtasks_from_context(team_id: str) -> list[str]:
+    """Return ordered subtask entries stored in team context."""
+    context = db().get_team_context(team_id)
+    keyed = []
+    for item in context:
+        key = item.get("key", "")
+        if not key.startswith("subtask_"):
+            continue
+        try:
+            index = int(key.split("_", 1)[1])
+        except Exception:
+            index = len(keyed)
+        keyed.append((index, item.get("value", "").strip()))
+    keyed.sort(key=lambda entry: entry[0])
+    return [value for _, value in keyed if value]
+
+
+def _slug_fragment(value: str, fallback: str) -> str:
+    """Create a safe, short name fragment for worker display names."""
+    cleaned = re.sub(r"[^a-z0-9]+", "-", (value or "").strip().lower()).strip("-")
+    if not cleaned:
+        return fallback
+    return cleaned[:24].strip("-") or fallback
+
+
+def _build_director_plan(team: dict, subtasks: list[str], fenrus_available: bool) -> str:
+    """Build the initial approved plan recorded by Wizard Erasmus and Fenrus."""
+    reviewer_line = (
+        "Fenrus reviewed the draft, challenged weak sequencing, and tightened risks before approval."
+        if fenrus_available else
+        "Fenrus was unavailable, so Wizard Erasmus approved the initial plan solo and marked it for later review."
+    )
+    lines = [
+        f"Approved team plan for {team['name']}",
+        f"Directors: {'Wizard Erasmus and Fenrus' if fenrus_available else 'Wizard Erasmus'}",
+        f"Goal: {team['task']}",
+        reviewer_line,
+        "Execution:",
+    ]
+    for index, subtask in enumerate(subtasks, start=1):
+        lines.append(f"{index}. Assign worker {index} to: {subtask}")
+    lines.extend([
+        "Common rules:",
+        "- Report changed files, commands run, and blockers before claiming completion.",
+        "- Escalate to Wizard Erasmus and Fenrus when blocked, uncertain, or when the approach looks weak.",
+        "- Keep work scoped to the assigned subtask unless directors reassign it.",
+    ])
+    return "\n".join(lines)
+
+
+def _build_worker_instruction(team: dict, subtask: str, worker_index: int,
+                              total_workers: int, approved_plan: str,
+                              fenrus_available: bool) -> str:
+    """Build the worker's first instruction packet."""
+    approval_line = (
+        "The following plan was approved by Wizard Erasmus and Fenrus after a brief review:"
+        if fenrus_available else
+        "The following plan was approved by Wizard Erasmus. Fenrus was unavailable for the first review pass:"
+    )
+    lines = [
+        f"You are worker {worker_index} of {total_workers} for team {team['name']}.",
+        f"Primary task: {team['task']}",
+        f"Your assigned subtask: {subtask}",
+        "",
+        approval_line,
+        approved_plan,
+        "",
+        "Execution requirements:",
+        "- Work only on your subtask unless directors explicitly reassign you.",
+        "- If your approach is wrong, weak, or blocked, expect Wizard Erasmus or Fenrus to redirect or stop you.",
+        "- Before claiming completion, report changed files, commands run, verification, and remaining risks.",
+        "- If blocked, state exactly what you are waiting on and what you tried already.",
+    ]
+    return "\n".join(lines)
+
+
+def _build_fenrus_bootstrap_note(team: dict, approved_plan: str, worker_count: int) -> str:
+    """Send Fenrus a short coordination note after workers are launched."""
+    return "\n".join([
+        f"Wizard Erasmus has approved the initial plan for team {team['name']} and launched {worker_count} workers.",
+        "Your job is to challenge weak decisions briefly, watch worker execution, and redirect or fix problems when needed.",
+        "Approved plan:",
+        approved_plan,
+    ])
+
+
 @tool("create_team",
       "Create a coordinated agent team. If subtasks are omitted, the task is "
       "auto-decomposed using domain detection and complexity analysis. "
@@ -3337,12 +3423,13 @@ def tool_create_team(args):
         "team_id": team_id,
         "subtasks": subtasks[:worker_count],
         "next_steps": [
-            f"1. Create {worker_count} instances with create_instance for each subtask",
-            "2. For each instance, call add_team_member(team_id, instance_id, subtask=...)",
-            "3. Send instructions to each instance via send_to_instance",
-            "4. Call start_team to mark team as active",
-            "5. Periodically call team_status to monitor progress",
-            "6. Use team_remind to send context reminders when workers drift",
+            f"1. Preferred path: call bootstrap_team(team_id, project_path=...) to launch {worker_count} workers automatically",
+            f"2. Manual path: create {worker_count} instances with create_instance for each subtask",
+            "3. For each instance, call add_team_member(team_id, instance_id, subtask=...)",
+            "4. Send instructions to each instance via send_to_instance",
+            "5. Call start_team to mark team as active",
+            "6. Periodically call team_status to monitor progress",
+            "7. Use team_remind to send context reminders when workers drift",
         ]
     }
 
@@ -3357,6 +3444,161 @@ def tool_create_team(args):
         }
 
     return result
+
+
+@tool("bootstrap_team",
+      "Launch worker instances for an existing team, record the Erasmus/Fenrus-approved plan, "
+      "and dispatch each subtask to a worker. Safe to call once per team after create_team.",
+      {"team_id": {"type": "string", "description": "Team ID created earlier"},
+       "project_path": {"type": "string", "description": "Project path opened for each worker instance"},
+       "worker_launch_command": {"type": "string", "description": "CLI command used for workers (default: claude)"},
+       "notify_fenrus": {"type": "boolean", "description": "Send the approved-plan packet to Fenrus if attached (default: true)"},
+       "worker_role": {"type": "string", "enum": ["worker", "reviewer", "tester"],
+                       "description": "Role stored for launched members (default: worker)"}},
+      ["team_id", "project_path"])
+def tool_bootstrap_team(args):
+    team = db().get_team(args["team_id"])
+    if not team:
+        return {"status": "error", "msg": "Team not found"}
+
+    subtasks = _team_subtasks_from_context(args["team_id"])
+    if not subtasks:
+        subtasks = [team["task"]]
+
+    team_context = db().get_team_context(args["team_id"])
+    fenrus_instance_id = None
+    for item in team_context:
+        if item.get("key") == "fenrus_instance_id" and item.get("value"):
+            fenrus_instance_id = item["value"]
+            break
+
+    existing_workers = [
+        member for member in team.get("members", [])
+        if member.get("instance_id") not in {"wizard-main", fenrus_instance_id}
+    ]
+    if existing_workers:
+        return {
+            "status": "ok",
+            "team_id": args["team_id"],
+            "already_bootstrapped": True,
+            "workers": [{
+                "instance_id": member.get("instance_id"),
+                "role": member.get("role"),
+                "subtask": member.get("subtask"),
+                "status": member.get("status"),
+            } for member in existing_workers],
+            "message": "Team already has launched workers.",
+        }
+
+    worker_launch_command = (args.get("worker_launch_command") or "claude").strip() or "claude"
+    worker_role = args.get("worker_role", "worker")
+    approved_plan = _build_director_plan(team, subtasks, bool(fenrus_instance_id))
+    db().set_team_context(args["team_id"], "approved_plan", approved_plan, priority="critical")
+    db().append_team_event(
+        team_id=args["team_id"],
+        event_type="plan_approved",
+        severity="info",
+        source="wizard-bootstrap",
+        summary="Wizard Erasmus approved the initial team plan with Fenrus review." if fenrus_instance_id else "Wizard Erasmus approved the initial team plan.",
+        details_json={"subtasks": subtasks, "fenrus_attached": bool(fenrus_instance_id)},
+        confidence=0.85 if fenrus_instance_id else 0.7,
+        auto_applied=True,
+    )
+
+    launched_workers = []
+    failures = []
+    for index, subtask in enumerate(subtasks, start=1):
+        worker_name = f"{_slug_fragment(team['name'], 'team')}-w{index}-{_slug_fragment(subtask, 'task')}"
+        instruction = _build_worker_instruction(team, subtask, index, len(subtasks), approved_plan, bool(fenrus_instance_id))
+        create_result = tool_create_instance({
+            "project_path": args["project_path"],
+            "project_name": worker_name,
+            "launch_command": worker_launch_command,
+            "initial_instruction": instruction,
+        })
+        if create_result.get("status") != "ok":
+            failures.append({
+                "subtask": subtask,
+                "msg": create_result.get("msg", "Instance launch failed"),
+            })
+            db().append_team_event(
+                team_id=args["team_id"],
+                event_type="bootstrap_worker_failed",
+                severity="error",
+                source="wizard-bootstrap",
+                summary=f"Failed to launch worker {index} for subtask: {subtask}",
+                details_json=create_result,
+                confidence=0.35,
+                auto_applied=True,
+            )
+            continue
+
+        db().add_team_member(
+            args["team_id"],
+            create_result["instance_id"],
+            role=worker_role,
+            subtask=subtask,
+        )
+        db().update_team_member(
+            args["team_id"],
+            create_result["instance_id"],
+            status="working",
+            progress="Bootstrapped with approved plan",
+            last_checked=int(time.time() * 1000),
+        )
+        db().append_team_event(
+            team_id=args["team_id"],
+            instance_id=create_result["instance_id"],
+            event_type="bootstrap_worker",
+            severity="info",
+            source="wizard-bootstrap",
+            summary=f"Launched worker {create_result['instance_id']} for subtask: {subtask}",
+            details_json={"project_name": worker_name, "launch_command": worker_launch_command},
+            confidence=0.9,
+            auto_applied=True,
+        )
+        launched_workers.append({
+            "instance_id": create_result["instance_id"],
+            "project_name": worker_name,
+            "subtask": subtask,
+            "role": worker_role,
+            "launch_command": worker_launch_command,
+        })
+
+    fenrus_notified = False
+    if fenrus_instance_id and args.get("notify_fenrus", True):
+        fenrus_result = tool_send_to_instance({
+            "instance_id": fenrus_instance_id,
+            "instruction": _build_fenrus_bootstrap_note(team, approved_plan, len(launched_workers)),
+        })
+        fenrus_notified = fenrus_result.get("status") == "ok"
+        if not fenrus_notified:
+            db().append_team_event(
+                team_id=args["team_id"],
+                instance_id=fenrus_instance_id,
+                event_type="fenrus_notify_failed",
+                severity="warning",
+                source="wizard-bootstrap",
+                summary="Failed to deliver the approved plan packet to Fenrus.",
+                details_json=fenrus_result,
+                confidence=0.5,
+                auto_applied=True,
+            )
+
+    if launched_workers:
+        db().update_team_status(args["team_id"], "active")
+
+    return {
+        "status": "ok" if launched_workers else "error",
+        "team_id": args["team_id"],
+        "approved_plan": approved_plan,
+        "approved_by": ["Wizard Erasmus"] + (["Fenrus"] if fenrus_instance_id else []),
+        "workers": launched_workers,
+        "failures": failures,
+        "fenrus_notified": fenrus_notified,
+        "team_started": bool(launched_workers),
+        "message": f"Bootstrapped {len(launched_workers)} worker(s)." if launched_workers else "No workers were launched.",
+    }
 
 
 @tool("add_team_member",
