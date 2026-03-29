@@ -1,0 +1,28 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+
+import { buildFenrusInitialInstruction, buildFenrusProtocolText } from '../src/fenrus';
+
+describe('fenrus', () => {
+    it('builds a brief structured protocol', () => {
+        const protocol = buildFenrusProtocolText(2, 3);
+        assert.match(protocol, /Wizard draft/);
+        assert.match(protocol, /Fenrus reply/);
+        assert.match(protocol, /Wizard resolution/);
+        assert.match(protocol, /2 rounds total/);
+    });
+
+    it('injects team metadata into the initial instruction', () => {
+        const prompt = buildFenrusInitialInstruction({
+            teamId: 'team-42',
+            teamName: 'auth-refactor',
+            task: 'Refactor authentication and tests',
+            subtasks: ['Split auth service', 'Add regression tests'],
+        });
+
+        assert.match(prompt, /team-42/);
+        assert.match(prompt, /auth-refactor/);
+        assert.match(prompt, /Split auth service/);
+        assert.match(prompt, /Output style: brief headings/);
+    });
+});
