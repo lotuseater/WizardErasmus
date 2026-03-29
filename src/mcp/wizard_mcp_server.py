@@ -16,6 +16,7 @@ import json
 import math
 import os
 import random
+import re
 import subprocess
 import sys
 import signal
@@ -300,10 +301,14 @@ DAB_VSCODE_SCRIPT = os.environ.get("DAB_VSCODE_SCRIPT", os.path.join(
 
 # Inline DAB: import dab.py as module, call cmd_* directly.
 # Eliminates ~300-700ms subprocess overhead per call.
-try:
-    from dab_inline import run_dab_inline, run_dab_vscode_inline
-    _HAS_DAB_INLINE = True
-except ImportError:
+_DISABLE_DAB_INLINE = os.environ.get("WIZARD_DISABLE_DAB_INLINE", "").lower() in ("1", "true", "yes")
+if not _DISABLE_DAB_INLINE:
+    try:
+        from dab_inline import run_dab_inline, run_dab_vscode_inline
+        _HAS_DAB_INLINE = True
+    except ImportError:
+        _HAS_DAB_INLINE = False
+else:
     _HAS_DAB_INLINE = False
 
 
@@ -870,6 +875,14 @@ def vscode_launch_claude(args):
     return run_dab_vscode("launch_claude", args["hwnd"])
 
 
+@tool("vscode_launch_agent", "Launch an arbitrary CLI agent in a VS Code terminal",
+      {"hwnd": {"type": "number", "description": "VS Code window handle"},
+       "command": {"type": "string", "description": "CLI command to run in the terminal"}},
+      ["hwnd", "command"])
+def vscode_launch_agent(args):
+    return run_dab_vscode("launch_agent", args["hwnd"], args["command"])
+
+
 @tool("vscode_close_window", "Close a VS Code window",
       {"hwnd": {"type": "number"}}, ["hwnd"])
 def vscode_close_window(args):
@@ -985,15 +998,21 @@ def tool_get_instance(args):
 
 
 @tool("create_instance",
-      "Create a new Claude Code instance: opens VS Code for the project and launches Claude Code in its terminal. "
-      "Optionally sends an initial instruction.",
+      "Create a new AI CLI instance: opens VS Code for the project and launches the requested terminal command. "
+      "Defaults to Claude Code when launch_command is omitted. Optionally sends an initial instruction.",
       {"project_path": {"type": "string", "description": "Full path to the project folder"},
+       "project_name": {"type": "string", "description": "Optional display name stored in the shared DB"},
+       "launch_command": {"type": "string", "description": "CLI command to launch in the terminal (default: claude)"},
        "initial_instruction": {"type": "string", "description": "Optional first instruction to send"}},
       ["project_path"])
 def tool_create_instance(args):
     project_path = args["project_path"]
+    window_pattern = os.path.basename(project_path.rstrip("/\\"))
+    project_name = args.get("project_name") or window_pattern
+    launch_command = (args.get("launch_command") or "claude").strip() or "claude"
     # Create DB record
-    instance_id = db().create_instance(project_path)
+    instance_id = db().create_instance(project_path, project_name=project_name,
+                                       launch_command=launch_command)
 
     # Open VS Code window
     result = run_dab_vscode("open_project", project_path)
@@ -1003,15 +1022,14 @@ def tool_create_instance(args):
                 "instance_id": instance_id}
 
     # Wait for window with exponential backoff (replaces hardcoded sleep)
-    project_name = os.path.basename(project_path.rstrip("/\\"))
     find_result = retry_with_backoff(
-        fn=lambda: run_dab_vscode("find_vscode", project_name),
-        check=lambda r: bool(r.get("windows")),
+        fn=lambda: run_dab_vscode("find_vscode", window_pattern),
+        check=lambda r: bool(r.get("windows") or r.get("matches")),
         max_attempts=6,
         initial_ms=1000,
         max_ms=8000,
     )
-    windows = find_result.get("windows", [])
+    windows = find_result.get("windows") or find_result.get("matches") or []
     if not windows:
         db().update_instance(instance_id, state="error")
         return {"status": "error", "msg": "VS Code window not found after opening project",
@@ -1020,11 +1038,14 @@ def tool_create_instance(args):
     hwnd = windows[0].get("hwnd", 0)
     db().update_instance(instance_id, vscode_hwnd=hwnd, state="starting")
 
-    # Launch Claude Code
-    launch_result = run_dab_vscode("launch_claude", hwnd)
+    # Launch the requested CLI
+    if launch_command == "claude":
+        launch_result = run_dab_vscode("launch_claude", hwnd)
+    else:
+        launch_result = run_dab_vscode("launch_agent", hwnd, launch_command)
     if launch_result.get("status") == "error":
         db().update_instance(instance_id, state="error")
-        return {"status": "error", "msg": f"Failed to launch Claude: {launch_result.get('msg', '')}",
+        return {"status": "error", "msg": f"Failed to launch {launch_command}: {launch_result.get('msg', '')}",
                 "instance_id": instance_id}
 
     # Wait for Claude Code to initialize with backoff polling
@@ -1053,7 +1074,7 @@ def tool_create_instance(args):
         db().update_instance(instance_id, state="idle")
 
     return {"status": "ok", "instance_id": instance_id, "hwnd": hwnd,
-            "project_name": project_name}
+            "project_name": project_name, "launch_command": launch_command}
 
 
 @tool("stop_instance", "Stop a Claude Code instance (sends /exit command)",
@@ -1076,6 +1097,40 @@ def tool_stop_instance(args):
 
     db().update_instance(args["instance_id"], state="stopped")
     return {"status": "ok", "msg": f"Instance {args['instance_id']} stopped"}
+
+
+@tool("restart_instance",
+      "Restart an instance by launching a fresh terminal session for the same project. "
+      "Preserves project name, launch command, and the current task unless an override is provided.",
+      {"instance_id": {"type": "string"},
+       "initial_instruction": {"type": "string", "description": "Optional replacement startup instruction"},
+       "stop_old_instance": {"type": "boolean", "description": "Stop the old instance after the new one launches (default: true)"}},
+      ["instance_id"])
+def tool_restart_instance(args):
+    instance = db().get_instance(args["instance_id"])
+    if not instance:
+        return {"status": "error", "msg": "Instance not found"}
+
+    initial_instruction = args.get("initial_instruction") or instance.get("current_task") or ""
+    create_result = tool_create_instance({
+        "project_path": instance["project_path"],
+        "project_name": instance.get("project_name"),
+        "launch_command": instance.get("launch_command", "claude"),
+        "initial_instruction": initial_instruction,
+    })
+    if create_result.get("status") != "ok":
+        return create_result
+
+    if args.get("stop_old_instance", True):
+        tool_stop_instance({"instance_id": args["instance_id"]})
+
+    return {
+        "status": "ok",
+        "old_instance_id": args["instance_id"],
+        "new_instance_id": create_result["instance_id"],
+        "hwnd": create_result.get("hwnd"),
+        "launch_command": instance.get("launch_command", "claude"),
+    }
 
 
 @tool("send_to_instance",
@@ -1162,6 +1217,178 @@ def _infer_state(ocr_text: str) -> str:
 
     # If there's recent text being generated, it's working
     return "working"
+
+
+def _truncate_text(text: str, limit: int = 300) -> str:
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text
+    return text[:limit - 1] + "…"
+
+
+def _confidence_level(score: float) -> str:
+    if score >= 0.85:
+        return "high"
+    if score >= 0.55:
+        return "medium"
+    return "low"
+
+
+def _auto_apply_allowed(action: str, confidence: float) -> bool:
+    if action in ("replace", "pause"):
+        return False
+    return confidence >= 0.85
+
+
+def _recent_team_event(team_id: str, instance_id: str, event_type: str,
+                       window_ms: int = 10 * 60 * 1000) -> bool:
+    now = int(time.time() * 1000)
+    for event in db().list_team_events(team_id=team_id, instance_id=instance_id, limit=10):
+        if event.get("event_type") != event_type:
+            continue
+        if (now - int(event.get("created_at") or 0)) <= window_ms:
+            return True
+    return False
+
+
+def _recent_recovery_events(team_id: str, instance_id: str) -> list[dict]:
+    return db().list_team_events(team_id=team_id, instance_id=instance_id, limit=10)
+
+
+def _output_markers(text: str) -> dict:
+    lowered = (text or "").lower()
+    return {
+        "manual_fallback": sum(1 for pattern in [
+            r"manual approach", r"manual reconnect", r"please run", r"open a terminal", r"guide you"
+        ] if re.search(pattern, lowered)),
+        "capability_chatter": sum(1 for pattern in [
+            r"tool access", r"capabilities", r"deferred tool", r"memory", r"context window", r"agent"
+        ] if re.search(pattern, lowered)),
+        "completion_claim": bool(re.search(r"\b(done|completed|implemented|fixed|updated|finished)\b", lowered)),
+        "verification": bool(re.search(r"\b(pytest|npm test|ctest|verified|verification|build passed|tests passed)\b", lowered)),
+    }
+
+
+def _build_reminder_message(team: dict, member: dict) -> str:
+    parts = [
+        f"Resume team '{team['name']}' work.",
+        f"Your subtask: {member.get('subtask') or 'Continue the assigned task.'}",
+    ]
+    context = db().get_team_context(team["id"], priority="critical")
+    if context:
+        parts.append("Critical context:")
+        parts.extend(f"- {item['value']}" for item in context[:3])
+    parts.append("Reply with current state, blocker if any, next step, and verification command.")
+    return "\n".join(parts)
+
+
+def _build_evidence_request(team: dict, member: dict) -> str:
+    return "\n".join([
+        f"Before '{team['name']}' can mark your work done, provide an evidence card.",
+        f"Subtask: {member.get('subtask') or team['task']}",
+        "Reply with: changed files, commands/tests run, outcome, remaining risks, and whether more review is needed.",
+    ])
+
+
+def _build_escalation_message(team: dict, member: dict, reason: str) -> str:
+    return "\n".join([
+        f"Escalation for team '{team['name']}'.",
+        f"Worker: {member.get('instance_id')}",
+        f"Subtask: {member.get('subtask') or team['task']}",
+        f"Reason: {reason}",
+        "Decide whether to re-plan, redirect the worker, or take over the fix.",
+    ])
+
+
+def _suggest_recovery(team_id: str, instance_id: str, observation: dict | None = None) -> dict:
+    observation = observation or {}
+    team = db().get_team(team_id)
+    if not team:
+        return {"status": "error", "msg": "Team not found"}
+
+    member = next((item for item in team.get("members", []) if item["instance_id"] == instance_id), None)
+    if not member:
+        return {"status": "error", "msg": "Team member not found"}
+
+    if member.get("role") == "overseer" or member.get("status") in ("paused", "replaced", "done"):
+        return {"status": "ok", "suggestion": None}
+
+    instance = db().get_instance(instance_id) or {}
+    output = instance.get("last_output") or ""
+    markers = _output_markers(output)
+    stale_refreshes = int(observation.get("stale_refreshes") or 0)
+    no_progress_refreshes = int(observation.get("no_progress_refreshes") or observation.get("unchanged_output_refreshes") or 0)
+    minutes_since_change = float(observation.get("minutes_since_change") or 0.0)
+
+    recent_events = _recent_recovery_events(team_id, instance_id)
+    restarted_recently = any(event.get("event_type") in ("restart", "restart_failed") for event in recent_events[:4])
+    read_recently = _recent_team_event(team_id, instance_id, "read_output")
+    reminded_recently = _recent_team_event(team_id, instance_id, "remind")
+
+    suggestion = None
+    if markers["completion_claim"] and not markers["verification"] and member.get("status") != "reviewing":
+        suggestion = {
+            "action": "request_evidence",
+            "confidence": 0.7,
+            "severity": "warning",
+            "summary": "Worker claimed completion without verification evidence.",
+            "reason": "completion_without_evidence",
+        }
+    elif restarted_recently and (stale_refreshes >= 2 or minutes_since_change >= 15):
+        suggestion = {
+            "action": "replace",
+            "confidence": 0.45,
+            "severity": "error",
+            "summary": "Restart did not recover the worker.",
+            "reason": "restart_failed_or_no_progress",
+        }
+    elif markers["manual_fallback"] >= 1 and markers["capability_chatter"] >= 1:
+        suggestion = {
+            "action": "replace",
+            "confidence": 0.45,
+            "severity": "error",
+            "summary": "Recent output suggests tool-access confusion and manual fallback loops.",
+            "reason": "manual_fallback_capability_loop",
+        }
+    elif no_progress_refreshes >= 4 or minutes_since_change >= 15:
+        suggestion = {
+            "action": "restart",
+            "confidence": 0.9,
+            "severity": "warning",
+            "summary": "Worker shows no progress for the configured recovery window.",
+            "reason": "no_progress_window",
+        }
+    elif stale_refreshes >= 2 or minutes_since_change >= 8:
+        if not read_recently:
+            suggestion = {
+                "action": "read_output",
+                "confidence": 0.95,
+                "severity": "warning",
+                "summary": "Worker is stale and should be inspected before stronger recovery.",
+                "reason": "stale_needs_observation",
+            }
+        elif not reminded_recently:
+            suggestion = {
+                "action": "remind",
+                "confidence": 0.9,
+                "severity": "warning",
+                "summary": "Worker remained stale after inspection and should be nudged.",
+                "reason": "stale_after_observation",
+            }
+
+    if not suggestion:
+        return {"status": "ok", "suggestion": None}
+
+    suggestion["confidence_level"] = _confidence_level(float(suggestion["confidence"]))
+    suggestion["auto_apply"] = _auto_apply_allowed(suggestion["action"], float(suggestion["confidence"]))
+    suggestion["member_status"] = member.get("status", "assigned")
+    suggestion["observation"] = {
+        "stale_refreshes": stale_refreshes,
+        "no_progress_refreshes": no_progress_refreshes,
+        "minutes_since_change": minutes_since_change,
+        "markers": markers,
+    }
+    return {"status": "ok", "suggestion": suggestion}
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -3082,7 +3309,7 @@ def tool_team_status(args):
       "AUTO-INVOKE after reading a worker's output via read_instance_output or DAB OCR.",
       {"team_id": {"type": "string", "description": "Team ID"},
        "instance_id": {"type": "string", "description": "Instance ID"},
-       "status": {"type": "string", "enum": ["assigned", "working", "stuck", "reviewing", "done"],
+       "status": {"type": "string", "enum": ["assigned", "working", "stuck", "reviewing", "done", "blocked", "recovering", "paused", "replaced"],
                   "description": "Member status"},
        "progress": {"type": "string", "description": "Free-text progress notes from latest observation"}},
       ["team_id", "instance_id"])
@@ -3134,6 +3361,343 @@ def tool_team_context_get(args):
         priority=args.get("priority"),
     )
     return {"status": "ok", "context": context, "count": len(context)}
+
+
+@tool("remove_team_member",
+      "Remove a worker from a team without deleting the underlying instance record.",
+      {"team_id": {"type": "string", "description": "Team ID"},
+       "instance_id": {"type": "string", "description": "Instance ID to remove"}},
+      ["team_id", "instance_id"])
+def tool_remove_team_member(args):
+    team = db().get_team(args["team_id"])
+    if not team:
+        return {"status": "error", "msg": "Team not found"}
+
+    member = next((item for item in team.get("members", []) if item["instance_id"] == args["instance_id"]), None)
+    if not member:
+        return {"status": "error", "msg": "Team member not found"}
+
+    db().remove_team_member(args["team_id"], args["instance_id"])
+    db().append_team_event(
+        team_id=args["team_id"],
+        instance_id=args["instance_id"],
+        event_type="remove_member",
+        severity="warning",
+        summary=f"Removed {args['instance_id']} from team {team['name']}.",
+        details_json={"role": member.get("role"), "subtask": member.get("subtask")},
+        confidence=0.8,
+    )
+    return {"status": "ok"}
+
+
+@tool("reassign_team_member",
+      "Change a worker's subtask and optionally send the updated instruction immediately.",
+      {"team_id": {"type": "string", "description": "Team ID"},
+       "instance_id": {"type": "string", "description": "Worker instance ID"},
+       "subtask": {"type": "string", "description": "New subtask"},
+       "instruction": {"type": "string", "description": "Optional immediate instruction"},
+       "status": {"type": "string", "enum": ["assigned", "working", "stuck", "reviewing", "done", "blocked", "recovering", "paused", "replaced"],
+                   "description": "Optional new member status"}} ,
+      ["team_id", "instance_id", "subtask"])
+def tool_reassign_team_member(args):
+    team = db().get_team(args["team_id"])
+    if not team:
+        return {"status": "error", "msg": "Team not found"}
+
+    member = next((item for item in team.get("members", []) if item["instance_id"] == args["instance_id"]), None)
+    if not member:
+        return {"status": "error", "msg": "Team member not found"}
+
+    update_kwargs = {
+        "subtask": args["subtask"],
+        "last_checked": int(time.time() * 1000),
+    }
+    if args.get("status"):
+        update_kwargs["status"] = args["status"]
+    db().update_team_member(args["team_id"], args["instance_id"], **update_kwargs)
+
+    if args.get("instruction"):
+        send_result = tool_send_to_instance({
+            "instance_id": args["instance_id"],
+            "instruction": args["instruction"],
+        })
+        if send_result.get("status") != "ok":
+            return send_result
+
+    db().append_team_event(
+        team_id=args["team_id"],
+        instance_id=args["instance_id"],
+        event_type="reassign",
+        severity="info",
+        summary=f"Reassigned {args['instance_id']} in team {team['name']}.",
+        details_json={"subtask": args["subtask"], "instruction_sent": bool(args.get("instruction"))},
+        confidence=0.85,
+    )
+    return {"status": "ok"}
+
+
+@tool("team_event_log",
+      "Return recent recovery and coordination events for a team.",
+      {"team_id": {"type": "string", "description": "Team ID"},
+       "instance_id": {"type": "string", "description": "Optional worker instance filter"},
+       "limit": {"type": "number", "description": "Maximum rows to return (default 25)"}} ,
+      ["team_id"])
+def tool_team_event_log(args):
+    events = db().list_team_events(
+        team_id=args["team_id"],
+        instance_id=args.get("instance_id"),
+        limit=int(args.get("limit", 25)),
+    )
+    return {"status": "ok", "events": events, "count": len(events)}
+
+
+@tool("suggest_team_recovery",
+      "Suggest the next recovery action for a team member based on extension observations and recent output.",
+      {"team_id": {"type": "string", "description": "Team ID"},
+       "instance_id": {"type": "string", "description": "Worker instance ID"},
+       "stale_refreshes": {"type": "number", "description": "Consecutive refreshes where the worker was stale"},
+       "no_progress_refreshes": {"type": "number", "description": "Consecutive refreshes with unchanged output or no progress"},
+       "minutes_since_change": {"type": "number", "description": "Minutes since output or progress materially changed"}} ,
+      ["team_id", "instance_id"])
+def tool_suggest_team_recovery(args):
+    return _suggest_recovery(
+        team_id=args["team_id"],
+        instance_id=args["instance_id"],
+        observation={
+            "stale_refreshes": args.get("stale_refreshes", 0),
+            "no_progress_refreshes": args.get("no_progress_refreshes", 0),
+            "minutes_since_change": args.get("minutes_since_change", 0),
+        },
+    )
+
+
+@tool("apply_team_recovery",
+      "Apply a recovery action for a team member. Supports inspection, reminder, escalation, restart, replacement, pause, and evidence request flows.",
+      {"team_id": {"type": "string", "description": "Team ID"},
+       "instance_id": {"type": "string", "description": "Worker instance ID"},
+       "action": {"type": "string", "enum": ["read_output", "remind", "restart", "replace", "request_evidence", "pause", "escalate"],
+                  "description": "Recovery action to apply"},
+       "message": {"type": "string", "description": "Optional custom reminder/escalation message"},
+       "subtask": {"type": "string", "description": "Optional replacement subtask override"},
+       "auto_applied": {"type": "boolean", "description": "Whether the extension applied this automatically"},
+       "stop_old_instance": {"type": "boolean", "description": "Stop the old instance after replace/restart (default varies by action)"}} ,
+      ["team_id", "instance_id", "action"])
+def tool_apply_team_recovery(args):
+    team = db().get_team(args["team_id"])
+    if not team:
+        return {"status": "error", "msg": "Team not found"}
+
+    member = next((item for item in team.get("members", []) if item["instance_id"] == args["instance_id"]), None)
+    if not member:
+        return {"status": "error", "msg": "Team member not found"}
+
+    instance = db().get_instance(args["instance_id"]) or {}
+    action = args["action"]
+    auto_applied = bool(args.get("auto_applied", False))
+    now = int(time.time() * 1000)
+
+    if action == "pause":
+        db().update_team_member(args["team_id"], args["instance_id"],
+                                status="paused", last_checked=now)
+        db().append_team_event(
+            team_id=args["team_id"],
+            instance_id=args["instance_id"],
+            event_type="pause",
+            severity="info",
+            summary=f"Paused automated recovery for {args['instance_id']}.",
+            confidence=0.6,
+            auto_applied=auto_applied,
+        )
+        return {"status": "ok", "action": action}
+
+    if action == "read_output":
+        result = tool_read_instance_output({"instance_id": args["instance_id"]})
+        if result.get("status") != "ok":
+            db().append_team_event(
+                team_id=args["team_id"],
+                instance_id=args["instance_id"],
+                event_type="read_output_failed",
+                severity="error",
+                summary=f"Failed to inspect {args['instance_id']}.",
+                details_json={"msg": result.get("msg")},
+                confidence=0.85,
+                auto_applied=auto_applied,
+            )
+            return result
+        db().append_team_event(
+            team_id=args["team_id"],
+            instance_id=args["instance_id"],
+            event_type="read_output",
+            severity="info",
+            summary=f"Inspected terminal output for {args['instance_id']}.",
+            details_json={"state": result.get("inferred_state"), "excerpt": _truncate_text(result.get("raw_text", ""), 400)},
+            confidence=0.95,
+            auto_applied=auto_applied,
+        )
+        return {"status": "ok", "action": action, "result": result}
+
+    if action == "remind":
+        message = args.get("message") or _build_reminder_message(team, member)
+        result = tool_send_to_instance({"instance_id": args["instance_id"], "instruction": message})
+        if result.get("status") != "ok":
+            return result
+        db().append_team_event(
+            team_id=args["team_id"],
+            instance_id=args["instance_id"],
+            event_type="remind",
+            severity="warning",
+            summary=f"Sent a recovery reminder to {args['instance_id']}.",
+            details_json={"message": _truncate_text(message, 500)},
+            confidence=0.9,
+            auto_applied=auto_applied,
+        )
+        return {"status": "ok", "action": action, "message": message}
+
+    if action == "request_evidence":
+        message = args.get("message") or _build_evidence_request(team, member)
+        result = tool_send_to_instance({"instance_id": args["instance_id"], "instruction": message})
+        if result.get("status") != "ok":
+            return result
+        db().update_team_member(args["team_id"], args["instance_id"],
+                                status="reviewing", last_checked=now)
+        db().append_team_event(
+            team_id=args["team_id"],
+            instance_id=args["instance_id"],
+            event_type="request_evidence",
+            severity="warning",
+            summary=f"Requested completion evidence from {args['instance_id']}.",
+            details_json={"message": _truncate_text(message, 500)},
+            confidence=0.7,
+            auto_applied=auto_applied,
+        )
+        return {"status": "ok", "action": action}
+
+    if action == "escalate":
+        reason = args.get("message") or "Worker needs oversight due to recovery policy."
+        escalation_message = _build_escalation_message(team, member, reason)
+        db().set_team_context(
+            team_id=args["team_id"],
+            key=f"recovery_escalation_{int(time.time())}",
+            value=escalation_message,
+            priority="high",
+            source_instance_id="wizard-main",
+        )
+        fenrus_context = next((item for item in db().get_team_context(args["team_id"]) if item["key"] == "fenrus_instance_id"), None)
+        delivered_to = None
+        if fenrus_context and fenrus_context.get("value"):
+            delivered_to = fenrus_context["value"]
+            tool_send_to_instance({"instance_id": delivered_to, "instruction": escalation_message})
+        db().append_team_event(
+            team_id=args["team_id"],
+            instance_id=args["instance_id"],
+            event_type="escalate",
+            severity="error",
+            summary=f"Escalated recovery for {args['instance_id']}.",
+            details_json={"delivered_to": delivered_to, "message": _truncate_text(escalation_message, 500)},
+            confidence=0.85,
+            auto_applied=auto_applied,
+        )
+        return {"status": "ok", "action": action, "delivered_to": delivered_to}
+
+    if action == "restart":
+        packet = db().build_resume_packet(args["team_id"], args["instance_id"])
+        if not packet:
+            return {"status": "error", "msg": "Could not build resume packet"}
+        result = tool_restart_instance({
+            "instance_id": args["instance_id"],
+            "initial_instruction": packet["instruction"],
+            "stop_old_instance": args.get("stop_old_instance", True),
+        })
+        if result.get("status") != "ok":
+            db().append_team_event(
+                team_id=args["team_id"],
+                instance_id=args["instance_id"],
+                event_type="restart_failed",
+                severity="error",
+                summary=f"Restart failed for {args['instance_id']}.",
+                details_json={"msg": result.get("msg"), "resume_packet": packet},
+                confidence=0.9,
+                auto_applied=auto_applied,
+            )
+            return result
+        db().replace_team_member_instance(
+            args["team_id"],
+            args["instance_id"],
+            result["new_instance_id"],
+            status="recovering",
+            progress=f"Restarted from {args['instance_id']}",
+            subtask=member.get("subtask"),
+            last_checked=now,
+        )
+        db().append_team_event(
+            team_id=args["team_id"],
+            instance_id=result["new_instance_id"],
+            event_type="restart",
+            severity="warning",
+            summary=f"Restarted worker {args['instance_id']} as {result['new_instance_id']}.",
+            details_json={"old_instance_id": args["instance_id"], "new_instance_id": result["new_instance_id"], "resume_packet": packet},
+            confidence=0.9,
+            auto_applied=auto_applied,
+        )
+        return {"status": "ok", "action": action, "new_instance_id": result["new_instance_id"], "resume_packet": packet}
+
+    if action == "replace":
+        packet = db().build_resume_packet(args["team_id"], args["instance_id"])
+        if not packet:
+            return {"status": "error", "msg": "Could not build resume packet"}
+        create_result = tool_create_instance({
+            "project_path": instance.get("project_path"),
+            "project_name": instance.get("project_name"),
+            "launch_command": instance.get("launch_command", "claude"),
+            "initial_instruction": packet["instruction"],
+        })
+        if create_result.get("status") != "ok":
+            db().append_team_event(
+                team_id=args["team_id"],
+                instance_id=args["instance_id"],
+                event_type="replace_failed",
+                severity="error",
+                summary=f"Replacement launch failed for {args['instance_id']}.",
+                details_json={"msg": create_result.get("msg"), "resume_packet": packet},
+                confidence=0.45,
+                auto_applied=auto_applied,
+            )
+            return create_result
+        db().update_team_member(
+            args["team_id"],
+            args["instance_id"],
+            status="replaced",
+            progress=f"Superseded by {create_result['instance_id']}",
+            last_checked=now,
+        )
+        db().add_team_member(
+            args["team_id"],
+            create_result["instance_id"],
+            role=member.get("role", "worker"),
+            subtask=args.get("subtask") or member.get("subtask"),
+        )
+        db().update_team_member(
+            args["team_id"],
+            create_result["instance_id"],
+            status="recovering",
+            progress=f"Replacement for {args['instance_id']}",
+            last_checked=now,
+        )
+        if args.get("stop_old_instance", False):
+            tool_stop_instance({"instance_id": args["instance_id"]})
+        db().append_team_event(
+            team_id=args["team_id"],
+            instance_id=create_result["instance_id"],
+            event_type="replace",
+            severity="error",
+            summary=f"Replaced worker {args['instance_id']} with {create_result['instance_id']}.",
+            details_json={"old_instance_id": args["instance_id"], "new_instance_id": create_result["instance_id"], "resume_packet": packet},
+            confidence=0.45,
+            auto_applied=auto_applied,
+        )
+        return {"status": "ok", "action": action, "new_instance_id": create_result["instance_id"], "resume_packet": packet}
+
+    return {"status": "error", "msg": f"Unsupported recovery action: {action}"}
 
 
 @tool("team_remind",
@@ -3378,6 +3942,65 @@ def tool_multi_hypothesis(args):
     hypotheses = args["hypotheses"]
     context = args.get("context", "")
 
+    def _terms(text: str) -> set[str]:
+        stopwords = {
+            "the", "and", "for", "with", "from", "into", "that", "this",
+            "issue", "issues", "problem", "bug", "bugs", "wrong",
+            "success", "failed", "failure", "worked", "working", "fixed",
+            "error", "errors",
+        }
+        return {
+            token for token in re.findall(r"[a-z0-9]+", (text or "").lower())
+            if len(token) >= 3 and token not in stopwords
+        }
+
+    def _memory_bonus(hypothesis: dict[str, Any]) -> tuple[float, str | None]:
+        name = hypothesis.get("name", "")
+        search_query = f"{problem} {name}".strip()
+        memories = db().recall_memories(
+            query=search_query,
+            memory_type="episodic",
+            max_results=3,
+        )
+        if not memories:
+            return 0.0, None
+
+        hypothesis_terms = _terms(name)
+        problem_terms = _terms(problem)
+        best_match = None
+        best_overlap = 0
+
+        for memory in memories:
+            memory_text = " ".join([
+                memory.get("title", ""),
+                memory.get("content", ""),
+                memory.get("keywords", ""),
+            ])
+            memory_terms = _terms(memory_text)
+            hypothesis_overlap = hypothesis_terms & memory_terms
+            total_overlap = (hypothesis_terms | problem_terms) & memory_terms
+
+            if not hypothesis_overlap:
+                continue
+
+            overlap_score = len(total_overlap) + len(hypothesis_overlap)
+            if overlap_score > best_overlap:
+                best_overlap = overlap_score
+                best_match = memory
+
+        if not best_match or best_overlap < 2:
+            return 0.0, None
+
+        content = " ".join([
+            best_match.get("title", ""),
+            best_match.get("content", ""),
+        ]).lower()
+        if any(word in content for word in ("success", "fixed", "worked")):
+            return 3.0, "past success found in relevant memory"
+        if any(word in content for word in ("failed", "error", "wrong")):
+            return -3.0, "past failure found in relevant memory"
+        return 0.0, None
+
     if len(hypotheses) < 2:
         return {"status": "error",
                 "message": "Jaynes principle: ALWAYS enumerate at least 2 hypotheses. "
@@ -3408,17 +4031,13 @@ def tool_multi_hypothesis(args):
                 total_db -= 3.0
                 evidence_log.append(f"-3db: {e}")
 
-        # Check memory for past similar situations
-        past = db().recall_memories(query=h.get("name", ""), memory_type="episodic", max_results=1)
-        memory_bonus = 0
-        if past:
-            content = past[0].get("content", "").lower()
-            if "success" in content or "fixed" in content or "worked" in content:
-                memory_bonus = 3.0
-                evidence_log.append(f"+3db: past success found in memory")
-            elif "failed" in content or "error" in content or "wrong" in content:
-                memory_bonus = -3.0
-                evidence_log.append(f"-3db: past failure found in memory")
+        # Check memory for past similar situations, but only if the recalled
+        # memory actually overlaps the hypothesis terms and the problem context.
+        memory_bonus, memory_reason = _memory_bonus(h)
+        if memory_bonus > 0:
+            evidence_log.append(f"+{memory_bonus:.0f}db: {memory_reason}")
+        elif memory_bonus < 0:
+            evidence_log.append(f"{memory_bonus:.0f}db: {memory_reason}")
         total_db += memory_bonus
 
         # Convert db to probability for display

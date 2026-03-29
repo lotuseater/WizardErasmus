@@ -236,6 +236,7 @@ CREATE TABLE IF NOT EXISTS instances (
     id TEXT PRIMARY KEY,
     project_path TEXT NOT NULL,
     project_name TEXT NOT NULL,
+    launch_command TEXT DEFAULT 'claude',
     vscode_hwnd INTEGER,
     state TEXT DEFAULT 'starting',
     current_task TEXT,
@@ -339,6 +340,24 @@ CREATE TABLE IF NOT EXISTS team_context (
 
 CREATE INDEX IF NOT EXISTS idx_context_team ON team_context(team_id);
 CREATE INDEX IF NOT EXISTS idx_context_priority ON team_context(priority);
+
+CREATE TABLE IF NOT EXISTS team_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    team_id TEXT NOT NULL,
+    instance_id TEXT,
+    event_type TEXT NOT NULL,
+    severity TEXT DEFAULT 'info',
+    source TEXT DEFAULT 'wizard-recovery',
+    summary TEXT NOT NULL,
+    details_json TEXT,
+    confidence REAL DEFAULT 0.5,
+    auto_applied INTEGER DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY (team_id) REFERENCES agent_teams(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_team_events_team ON team_events(team_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_team_events_instance ON team_events(instance_id, created_at DESC);
 """
 
 
@@ -439,6 +458,16 @@ def init_db(db_path: str = None):
         except sqlite3.OperationalError:
             pass
 
+        for col, typ, default in [
+            ("launch_command", "TEXT", "'claude'"),
+        ]:
+            try:
+                conn.execute(
+                    f"ALTER TABLE instances ADD COLUMN {col} {typ} DEFAULT {default}"
+                )
+            except sqlite3.OperationalError:
+                pass
+
         # Migrations for production_patterns table
         for col, typ, default in [
             ("preconditions", "TEXT", "NULL"),
@@ -495,24 +524,26 @@ def init_db(db_path: str = None):
 # ── Instance operations ──────────────────────────────────────────────
 
 def create_instance(project_path: str, project_name: Optional[str] = None,
+                    launch_command: str = "claude",
                     db_path: str = None) -> str:
     """Create a new instance record. Returns instance ID."""
     instance_id = str(uuid.uuid4())[:8]
     if not project_name:
         project_name = os.path.basename(project_path.rstrip("/\\"))
+    launch_command = (launch_command or "claude").strip() or "claude"
     now = int(time.time() * 1000)
     with get_db(db_path) as conn:
         conn.execute(
-            "INSERT INTO instances (id, project_path, project_name, state, created_at, last_checked) "
-            "VALUES (?, ?, ?, 'starting', ?, ?)",
-            (instance_id, project_path, project_name, now, now)
+            "INSERT INTO instances (id, project_path, project_name, launch_command, state, created_at, last_checked) "
+            "VALUES (?, ?, ?, ?, 'starting', ?, ?)",
+            (instance_id, project_path, project_name, launch_command, now, now)
         )
     return instance_id
 
 
 def update_instance(instance_id: str, db_path: str = None, **kwargs):
     """Update instance fields."""
-    allowed = {"vscode_hwnd", "state", "current_task", "last_output", "last_checked"}
+    allowed = {"vscode_hwnd", "state", "current_task", "last_output", "last_checked", "launch_command", "project_name"}
     updates = {k: v for k, v in kwargs.items() if k in allowed}
     if not updates:
         return
@@ -653,6 +684,19 @@ def get_latest_snapshot(instance_id: str, db_path: str = None) -> Optional[dict]
             (instance_id,)
         ).fetchone()
         return dict(row) if row else None
+
+
+def list_recent_snapshots(instance_id: str, limit: int = 5,
+                          db_path: str = None) -> list[dict]:
+    """Get recent snapshots for an instance, newest first."""
+    safe_limit = max(1, int(limit))
+    with get_db(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM progress_snapshots WHERE instance_id = ? "
+            "ORDER BY timestamp DESC LIMIT ?",
+            (instance_id, safe_limit)
+        ).fetchall()
+        return [dict(r) for r in rows]
 
 
 # ── Structured memory operations ─────────────────────────────────────
@@ -3490,6 +3534,15 @@ def add_team_member(team_id: str, instance_id: str, role: str = "worker",
         )
 
 
+def remove_team_member(team_id: str, instance_id: str, db_path: str = None):
+    """Remove a member from a team."""
+    with get_db(db_path) as conn:
+        conn.execute(
+            "DELETE FROM team_members WHERE team_id = ? AND instance_id = ?",
+            (team_id, instance_id)
+        )
+
+
 def update_team_member(team_id: str, instance_id: str,
                        db_path: str = None, **kwargs):
     """Update a team member's status, progress, subtask, or last_checked."""
@@ -3503,6 +3556,23 @@ def update_team_member(team_id: str, instance_id: str,
         conn.execute(
             f"UPDATE team_members SET {set_clause} "
             f"WHERE team_id = ? AND instance_id = ?", values)
+
+
+def replace_team_member_instance(team_id: str, old_instance_id: str,
+                                 new_instance_id: str, db_path: str = None,
+                                 **kwargs):
+    """Move a member row to a new instance after restart."""
+    allowed = {"status", "progress", "subtask", "last_checked"}
+    updates = {k: v for k, v in kwargs.items() if k in allowed}
+    updates["instance_id"] = new_instance_id
+    set_clause = ", ".join(f"{k} = ?" for k in updates)
+    values = list(updates.values()) + [team_id, old_instance_id]
+    with get_db(db_path) as conn:
+        conn.execute(
+            f"UPDATE team_members SET {set_clause} "
+            f"WHERE team_id = ? AND instance_id = ?",
+            values
+        )
 
 
 def get_team(team_id: str, db_path: str = None) -> Optional[dict]:
@@ -3532,6 +3602,27 @@ def list_active_teams(db_path: str = None) -> list[dict]:
             "GROUP BY t.id ORDER BY t.created_at DESC"
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+def get_active_team_trees(db_path: str = None) -> list[dict]:
+    """Return full trees for active root teams."""
+    result = []
+    for team in list_active_teams(db_path):
+        if team.get("parent_team_id"):
+            continue
+        tree = get_team_tree(team["id"], db_path)
+        if tree:
+            result.append(tree)
+    return result
+
+
+def get_extension_snapshot(db_path: str = None) -> dict:
+    """Return a compact snapshot for the VS Code extension."""
+    return {
+        "teams": get_active_team_trees(db_path),
+        "instances": list_instances(db_path),
+        "events": list_team_events(limit=100, db_path=db_path),
+    }
 
 
 def update_team_status(team_id: str, status: str, result_summary: str = None,
@@ -3599,6 +3690,73 @@ def delete_team_context(team_id: str, key: str, db_path: str = None):
         )
 
 
+def append_team_event(team_id: str, event_type: str, summary: str,
+                      severity: str = "info", source: str = "wizard-recovery",
+                      details_json=None, confidence: float = 0.5,
+                      auto_applied: bool = False,
+                      instance_id: str = None, db_path: str = None) -> int:
+    """Append a recovery/coordination event for a team."""
+    now = int(time.time() * 1000)
+    if details_json is None:
+        details_text = None
+    elif isinstance(details_json, str):
+        details_text = details_json
+    else:
+        details_text = json.dumps(details_json, ensure_ascii=True)
+    with get_db(db_path) as conn:
+        cursor = conn.execute(
+            "INSERT INTO team_events "
+            "(team_id, instance_id, event_type, severity, source, summary, details_json, confidence, auto_applied, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                team_id,
+                instance_id,
+                event_type,
+                severity,
+                source,
+                summary,
+                details_text,
+                float(confidence),
+                1 if auto_applied else 0,
+                now,
+            )
+        )
+        return cursor.lastrowid
+
+
+def list_team_events(team_id: str = None, instance_id: str = None,
+                     limit: int = 50, db_path: str = None) -> list[dict]:
+    """List team events, newest first."""
+    safe_limit = max(1, int(limit))
+    clauses = []
+    values = []
+    if team_id:
+        clauses.append("team_id = ?")
+        values.append(team_id)
+    if instance_id:
+        clauses.append("instance_id = ?")
+        values.append(instance_id)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    values.append(safe_limit)
+    with get_db(db_path) as conn:
+        rows = conn.execute(
+            f"SELECT * FROM team_events {where} ORDER BY created_at DESC LIMIT ?",
+            values
+        ).fetchall()
+        result = []
+        for row in rows:
+            event = dict(row)
+            if event.get("details_json"):
+                try:
+                    event["details"] = json.loads(event["details_json"])
+                except (TypeError, json.JSONDecodeError):
+                    event["details"] = event["details_json"]
+            else:
+                event["details"] = None
+            result.append(event)
+        return result
+
+
 def get_team_for_instance(instance_id: str, db_path: str = None) -> Optional[dict]:
     """Find the active team an instance belongs to (if any)."""
     with get_db(db_path) as conn:
@@ -3617,6 +3775,71 @@ def get_team_for_instance(instance_id: str, db_path: str = None) -> Optional[dic
         ).fetchall()
         team["members"] = [dict(m) for m in members]
         return team
+
+
+def build_resume_packet(team_id: str, instance_id: str, db_path: str = None) -> Optional[dict]:
+    """Build a compact resume packet for restart/replacement workers."""
+    team = get_team(team_id, db_path)
+    if not team:
+        return None
+
+    member = next((m for m in team.get("members", []) if m["instance_id"] == instance_id), None)
+    if not member:
+        return None
+
+    instance = get_instance(instance_id, db_path) or {}
+    latest_snapshot = get_latest_snapshot(instance_id, db_path)
+    recent_snapshots = list_recent_snapshots(instance_id, limit=3, db_path=db_path)
+    context = get_team_context(team_id, db_path=db_path)
+    events = list_team_events(team_id=team_id, instance_id=instance_id, limit=5, db_path=db_path)
+
+    packet = {
+        "team_id": team_id,
+        "team_name": team["name"],
+        "team_task": team["task"],
+        "member": {
+            "instance_id": instance_id,
+            "role": member.get("role", "worker"),
+            "subtask": member.get("subtask"),
+            "status": member.get("status", "assigned"),
+            "progress": member.get("progress"),
+        },
+        "instance": {
+            "project_path": instance.get("project_path"),
+            "project_name": instance.get("project_name"),
+            "launch_command": instance.get("launch_command", "claude"),
+            "current_task": instance.get("current_task"),
+            "last_output": (instance.get("last_output") or "")[:2000],
+            "last_checked": instance.get("last_checked"),
+        },
+        "latest_snapshot": latest_snapshot,
+        "recent_snapshots": recent_snapshots,
+        "context": context[:12],
+        "recent_events": events,
+    }
+
+    critical_context = [item["value"] for item in context if item.get("priority") == "critical"][:4]
+    high_context = [item["value"] for item in context if item.get("priority") == "high"][:4]
+    next_steps = [
+        f"Team: {team['name']} ({team_id})",
+        f"Task: {team['task']}",
+        f"Your role: {member.get('role', 'worker')}",
+        f"Your subtask: {member.get('subtask') or instance.get('current_task') or 'Continue the assigned work.'}",
+    ]
+    if critical_context:
+        next_steps.append("Critical context:")
+        next_steps.extend(f"- {value}" for value in critical_context)
+    if high_context:
+        next_steps.append("High-priority context:")
+        next_steps.extend(f"- {value}" for value in high_context)
+    if member.get("progress"):
+        next_steps.append(f"Previous progress: {member['progress']}")
+    if instance.get("last_output"):
+        next_steps.append(f"Last observed terminal output: {(instance['last_output'] or '')[:800]}")
+    next_steps.append("First reply with: current state, blockers, next step, and verification command.")
+
+    packet["instruction"] = "\n".join(next_steps)
+    return packet
 
 
 def team_remind_all(team_id: str, message: str, source: str = "overseer",
