@@ -1,9 +1,8 @@
 #include "tools/process_tool.h"
+#include "tools/subprocess_runner.h"
 #include "tools/tool_base.h"
 
-#include <cstdio>
-#include <array>
-#include <format>
+#include <filesystem>
 
 namespace wizard::tools {
 
@@ -22,53 +21,16 @@ ToolResult runProcess(const json& input) {
         return {false, "command is required", {}};
     }
 
-    // Build full command line
-    std::string cmd_line = command;
-    for (const auto& arg : args) {
-        if (arg.find(' ') != std::string::npos) {
-            cmd_line += std::format(" \"{}\"", arg);
-        } else {
-            cmd_line += " " + arg;
-        }
+    auto result = runSubprocess(command, args, std::filesystem::path(working_dir), timeout);
+    if (!result) {
+        return {false, result.error(), {}};
     }
 
-    // Change to working directory if specified
-    if (!working_dir.empty()) {
-        cmd_line = std::format("cd \"{}\" && {}", working_dir, cmd_line);
-    }
-
-    // Redirect stderr to stdout
-    cmd_line += " 2>&1";
-
-    std::array<char, 4096> buffer;
-    std::string output;
-
-#ifdef _WIN32
-    FILE* pipe = _popen(cmd_line.c_str(), "r");
-#else
-    FILE* pipe = popen(cmd_line.c_str(), "r");
-#endif
-
-    if (!pipe) {
-        return {false, "Failed to run process", {}};
-    }
-
-    while (fgets(buffer.data(), static_cast<int>(buffer.size()), pipe) != nullptr) {
-        output += buffer.data();
-        if (output.size() > 1'048'576) {  // 1MB limit
-            output += "\n... [output truncated at 1MB]";
-            break;
-        }
-    }
-
-#ifdef _WIN32
-    int status = _pclose(pipe);
-#else
-    int status = pclose(pipe);
-#endif
-
-    return {status == 0, output,
-            {{"exit_code", status}, {"command", cmd_line}}};
+    return {result->exit_code == 0 && !result->timed_out,
+            result->timed_out ? result->output + "\n[process timed out]" : result->output,
+            {{"exit_code", result->exit_code},
+             {"command", result->command_line},
+             {"timed_out", result->timed_out}}};
 }
 
 } // anonymous namespace

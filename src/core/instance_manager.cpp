@@ -609,7 +609,10 @@ void InstanceManager::pollInstance(const std::string& id) {
     auto screenshot_dir = std::filesystem::path(config_.shared_db_path).parent_path() / "screenshots";
     std::filesystem::create_directories(screenshot_dir);
     auto ss_path = screenshot_dir / (id + "_terminal.png");
-    bridge_->screenshot("", ss_path.string());
+    auto screenshot_result = bridge_->screenshot("", hwnd, ss_path.string());
+    if (!screenshot_result) {
+        spdlog::debug("pollInstance screenshot failed for hwnd {}: {}", hwnd, screenshot_result.error());
+    }
     {
         std::lock_guard lock(instances_mutex_);
         auto it = instances_.find(id);

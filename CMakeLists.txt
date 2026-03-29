@@ -43,6 +43,7 @@ add_library(wizard_core STATIC
     src/tools/screenshot_tool.cpp
     src/tools/ui_interaction_tool.cpp
     src/tools/process_tool.cpp
+    src/tools/subprocess_runner.cpp
     src/tools/code_tools.cpp
     src/tools/git_tools.cpp
     src/tools/analysis_tools.cpp
@@ -57,6 +58,7 @@ add_library(wizard_core STATIC
     src/tools/htn_tools.cpp
     src/lsp/lsp_client.cpp
     src/server/ws_server.cpp
+    src/server/tool_dispatch_temp.cpp
     src/server/auth.cpp
     src/server/protocol.cpp
     src/server/upnp.cpp
@@ -114,6 +116,7 @@ if(BUILD_TESTS)
         tests/unit/conversation_test.cpp
         tests/unit/filesystem_tool_test.cpp
         tests/unit/process_tool_test.cpp
+        tests/unit/tool_dispatch_temp_test.cpp
         tests/unit/cognitive_engine_test.cpp
         tests/unit/htn_planner_test.cpp
         tests/integration/dab_bridge_test.cpp

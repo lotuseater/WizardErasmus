@@ -19,7 +19,8 @@ public:
     std::expected<json, std::string> listWindows() override;
 
     std::expected<bool, std::string> screenshot(
-        const std::string& window_title, const std::string& output_path) override;
+        const std::string& window_title, int hwnd,
+        const std::string& output_path) override;
 
     std::expected<bool, std::string> click(
         const std::string& window_title, int hwnd,

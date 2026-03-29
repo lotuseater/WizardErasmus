@@ -19,6 +19,46 @@ using ApprovalFunc = std::function<bool(const std::string& tool,
                                          const std::string& target,
                                          const std::string& reason)>;
 
+inline std::string governorTargetFromInput(const json& input) {
+    if (input.contains("window_title") && input["window_title"].is_string()) {
+        auto value = input["window_title"].get<std::string>();
+        if (!value.empty()) return value;
+    }
+    if (input.contains("hwnd") && input["hwnd"].is_number_integer()) {
+        auto hwnd = input["hwnd"].get<int>();
+        if (hwnd != 0) return std::to_string(hwnd);
+    }
+    if (input.contains("command") && input["command"].is_string()) {
+        auto value = input["command"].get<std::string>();
+        if (!value.empty()) return value;
+    }
+    if (input.contains("url") && input["url"].is_string()) {
+        auto value = input["url"].get<std::string>();
+        if (!value.empty()) return value;
+    }
+    if (input.contains("path") && input["path"].is_string()) {
+        auto value = input["path"].get<std::string>();
+        if (!value.empty()) return value;
+    }
+    if (input.contains("source") && input["source"].is_string()) {
+        auto value = input["source"].get<std::string>();
+        if (!value.empty()) return value;
+    }
+    if (input.contains("destination") && input["destination"].is_string()) {
+        auto value = input["destination"].get<std::string>();
+        if (!value.empty()) return value;
+    }
+    if (input.contains("working_directory") && input["working_directory"].is_string()) {
+        auto value = input["working_directory"].get<std::string>();
+        if (!value.empty()) return value;
+    }
+    if (input.contains("output_path") && input["output_path"].is_string()) {
+        auto value = input["output_path"].get<std::string>();
+        if (!value.empty()) return value;
+    }
+    return {};
+}
+
 // Helper to create a tool that checks the governor before executing.
 // If approval_fn is provided, AskUser verdicts will prompt the user.
 inline ToolDefinition makeGovernedTool(
@@ -39,10 +79,7 @@ inline ToolDefinition makeGovernedTool(
             // Build a ToolCall for the governor
             security::ToolCall call{
                 .tool_name = name,
-                .target = input.value("path",
-                          input.value("window_title",
-                          input.value("command",
-                          input.value("url", "")))),
+                .target = governorTargetFromInput(input),
                 .raw_json = input.dump()
             };
 

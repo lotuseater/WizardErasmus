@@ -1,9 +1,62 @@
 #include "security/governor.h"
 
+#include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
+
 #include <set>
+#include <vector>
 
 namespace wizard::security {
+
+namespace {
+
+using json = nlohmann::json;
+
+json parseInput(const ToolCall& call) {
+    if (call.raw_json.empty()) return json::object();
+
+    auto parsed = json::parse(call.raw_json, nullptr, false);
+    if (!parsed.is_object()) return json::object();
+    return parsed;
+}
+
+std::string getString(const json& input, const char* key) {
+    if (input.contains(key) && input.at(key).is_string()) {
+        return input.at(key).get<std::string>();
+    }
+    return {};
+}
+
+int getInt(const json& input, const char* key) {
+    if (input.contains(key) && input.at(key).is_number_integer()) {
+        return input.at(key).get<int>();
+    }
+    return 0;
+}
+
+std::vector<std::string> collectFilesystemTargets(const ToolCall& call, const json& input) {
+    std::vector<std::string> targets;
+    auto push = [&targets](std::string value) {
+        if (!value.empty()) targets.push_back(std::move(value));
+    };
+
+    push(call.target);
+    push(getString(input, "path"));
+    push(getString(input, "source"));
+    push(getString(input, "destination"));
+    push(getString(input, "working_directory"));
+    push(getString(input, "output_path"));
+    return targets;
+}
+
+std::string firstNonEmpty(std::initializer_list<std::string> values) {
+    for (const auto& value : values) {
+        if (!value.empty()) return value;
+    }
+    return {};
+}
+
+} // anonymous namespace
 
 Governor::Governor(std::shared_ptr<Allowlist> allowlist,
                    std::shared_ptr<AuditLog> audit_log)
@@ -82,32 +135,53 @@ VerdictResult Governor::checkAndLog(const ToolCall& call) {
 VerdictResult Governor::checkFilesystem(const ToolCall& call) const {
     namespace fs = std::filesystem;
 
+    auto input = parseInput(call);
+
     // Tools that don't operate on specific files — always allowed
     static const std::set<std::string> always_allowed = {
         "kb_status", "recall_lessons", "save_lesson", "get_project_notes",
         "save_project_note", "save_knowledge", "search_knowledge",
         "search_symbols", "query_includes", "smart_context",
         "parse_build_errors", "start_lsp", "go_to_definition",
-        "find_references", "get_hover", "get_diagnostics", "lsp_workspace_symbols"
+        "find_references", "get_hover", "get_diagnostics", "lsp_workspace_symbols",
+        "bayesian_confidence", "update_evidence", "resolve_hypothesis",
+        "multi_hypothesis", "record_procedure", "recall_procedure",
+        "detect_impasse", "resolve_impasse", "calibration_stats",
+        "htn_plan", "htn_register_method", "htn_execute_step",
+        "htn_check_preconditions", "htn_verify_plan", "htn_list_methods"
     };
     if (always_allowed.contains(call.tool_name)) {
         return {ActionVerdict::AllowLogged, "", "filesystem"};
     }
 
-    // Empty target — allow for tools that derive path from their own logic
-    if (call.target.empty()) {
+    auto targets = collectFilesystemTargets(call, input);
+    if (targets.empty()) {
         return {ActionVerdict::AllowLogged, "", "filesystem"};
     }
 
-    if (!allowlist_->isPathAllowed(fs::path(call.target))) {
-        return {ActionVerdict::DenyExplain,
-                "Path is outside allowed workspaces",
-                "filesystem"};
+    for (const auto& target : targets) {
+        auto block = hard_blocks_.checkPath(target);
+        if (block) {
+            return {ActionVerdict::DenyExplain, block.reason,
+                    std::string(HardBlocks::categoryName(block.category))};
+        }
+        if (!allowlist_->isPathAllowed(fs::path(target))) {
+            return {ActionVerdict::DenyExplain,
+                    "Path is outside allowed workspaces",
+                    "filesystem"};
+        }
     }
 
     // For write operations, also check file extension
-    if (call.tool_name == "write_file" || call.tool_name == "copy_file") {
-        auto ext = fs::path(call.target).extension().string();
+    if (call.tool_name == "write_file" || call.tool_name == "copy_file" ||
+        call.tool_name == "take_screenshot") {
+        auto write_target = firstNonEmpty({
+            getString(input, "destination"),
+            getString(input, "output_path"),
+            getString(input, "path"),
+            call.target
+        });
+        auto ext = fs::path(write_target).extension().string();
         if (!ext.empty() && !allowlist_->isFileExtensionAllowed(ext)) {
             return {ActionVerdict::AskUser,
                     "File extension not in default code file list",
@@ -119,7 +193,40 @@ VerdictResult Governor::checkFilesystem(const ToolCall& call) const {
 }
 
 VerdictResult Governor::checkWindow(const ToolCall& call) const {
-    auto win_cat = window_classifier_.classify(call.target);
+    auto input = parseInput(call);
+    auto window_title = firstNonEmpty({getString(input, "window_title"), call.target});
+    auto output_path = getString(input, "output_path");
+    int hwnd = getInt(input, "hwnd");
+
+    if (!output_path.empty()) {
+        auto block = hard_blocks_.checkPath(output_path);
+        if (block) {
+            return {ActionVerdict::DenyExplain, block.reason,
+                    std::string(HardBlocks::categoryName(block.category))};
+        }
+        if (!allowlist_->isPathAllowed(output_path)) {
+            return {ActionVerdict::DenyExplain,
+                    "Path is outside allowed workspaces",
+                    "filesystem"};
+        }
+    }
+
+    if (window_title.empty()) {
+        if (hwnd != 0) {
+            return {ActionVerdict::AllowLogged, "", "window"};
+        }
+        return {ActionVerdict::AskUser,
+                "Window title or hwnd required",
+                "window"};
+    }
+
+    auto block = hard_blocks_.checkWindowTitle(window_title);
+    if (block) {
+        return {ActionVerdict::DenyExplain, block.reason,
+                std::string(HardBlocks::categoryName(block.category))};
+    }
+
+    auto win_cat = window_classifier_.classify(window_title);
 
     if (win_cat == WindowCategory::IDE || win_cat == WindowCategory::Terminal) {
         return {ActionVerdict::AllowLogged, "", "window"};
@@ -133,7 +240,7 @@ VerdictResult Governor::checkWindow(const ToolCall& call) const {
                 "window"};
     }
 
-    if (!allowlist_->isAppAllowed(call.target)) {
+    if (!allowlist_->isAppAllowed(window_title)) {
         return {ActionVerdict::AskUser,
                 "Application not in allowed list",
                 "window"};
@@ -143,10 +250,33 @@ VerdictResult Governor::checkWindow(const ToolCall& call) const {
 }
 
 VerdictResult Governor::checkProcess(const ToolCall& call) const {
-    if (!allowlist_->isCommandAllowed(call.target)) {
+    auto input = parseInput(call);
+    auto command = firstNonEmpty({getString(input, "command"), call.target});
+    auto working_directory = getString(input, "working_directory");
+
+    auto block = hard_blocks_.checkProcess(command);
+    if (block) {
+        return {ActionVerdict::DenyExplain, block.reason,
+                std::string(HardBlocks::categoryName(block.category))};
+    }
+
+    if (!allowlist_->isCommandAllowed(command)) {
         return {ActionVerdict::DenyExplain,
                 "Command not in allowed list",
                 "process"};
+    }
+
+    if (!working_directory.empty()) {
+        block = hard_blocks_.checkPath(working_directory);
+        if (block) {
+            return {ActionVerdict::DenyExplain, block.reason,
+                    std::string(HardBlocks::categoryName(block.category))};
+        }
+        if (!allowlist_->isPathAllowed(working_directory)) {
+            return {ActionVerdict::DenyExplain,
+                    "Path is outside allowed workspaces",
+                    "filesystem"};
+        }
     }
 
     return {ActionVerdict::AllowLogged, "", "process"};
@@ -178,7 +308,15 @@ std::string Governor::categorize(const std::string& tool_name) const {
         tool_name == "parse_build_errors" || tool_name == "suggest_context" ||
         tool_name == "index_project" || tool_name == "search_symbols" ||
         tool_name == "query_includes" || tool_name == "smart_context" ||
-        tool_name == "kb_status") {
+        tool_name == "kb_status" ||
+        tool_name == "bayesian_confidence" || tool_name == "update_evidence" ||
+        tool_name == "resolve_hypothesis" || tool_name == "multi_hypothesis" ||
+        tool_name == "record_procedure" || tool_name == "recall_procedure" ||
+        tool_name == "detect_impasse" || tool_name == "resolve_impasse" ||
+        tool_name == "calibration_stats" ||
+        tool_name == "htn_plan" || tool_name == "htn_register_method" ||
+        tool_name == "htn_execute_step" || tool_name == "htn_check_preconditions" ||
+        tool_name == "htn_verify_plan" || tool_name == "htn_list_methods") {
         return "filesystem";
     }
 

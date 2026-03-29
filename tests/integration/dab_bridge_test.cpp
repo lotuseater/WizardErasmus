@@ -7,6 +7,7 @@
 #include "tools/tool_base.h"
 
 #include <filesystem>
+#include <fstream>
 
 namespace wizard {
 namespace {
@@ -30,6 +31,67 @@ protected:
     std::shared_ptr<automation::DabSubprocess> bridge_;
 };
 
+class FakeDabBridgeTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        temp_dir_ = std::filesystem::temp_directory_path() / "wizard_fake_dab_test";
+        std::filesystem::create_directories(temp_dir_);
+        log_path_ = temp_dir_ / "commands.log";
+        script_path_ = temp_dir_ / "fake_dab.py";
+
+        std::ofstream script(script_path_);
+        script << R"PY(#!/usr/bin/env python3
+import json
+import pathlib
+import sys
+
+log_path = pathlib.Path(sys.argv[0]).with_name("commands.log")
+with log_path.open("a", encoding="utf-8") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\n")
+
+cmd = sys.argv[1]
+if cmd == "find_window":
+    title = sys.argv[2]
+    if title == "unique":
+        print(json.dumps({"status": "ok", "matches": [{"hwnd": 111, "title": "unique"}]}))
+    elif title == "ambiguous":
+        print(json.dumps({"status": "ok", "matches": [{"hwnd": 111, "title": "one"}, {"hwnd": 222, "title": "two"}]}))
+    else:
+        print(json.dumps({"status": "ok", "matches": []}))
+elif cmd == "list_windows":
+    print(json.dumps({"status": "ok", "windows": [{"hwnd": 321, "title": "fake"}]}))
+elif cmd == "screenshot":
+    print(json.dumps({"status": "ok", "hwnd": int(sys.argv[2]), "path": sys.argv[3]}))
+else:
+    print(json.dumps({"status": "ok"}))
+)PY";
+        script.close();
+
+        bridge_ = std::make_shared<automation::DabSubprocess>("python", script_path_);
+    }
+
+    void TearDown() override {
+        bridge_.reset();
+        std::error_code ec;
+        std::filesystem::remove_all(temp_dir_, ec);
+    }
+
+    std::vector<std::string> loggedCommands() const {
+        std::ifstream log(log_path_);
+        std::vector<std::string> commands;
+        std::string line;
+        while (std::getline(log, line)) {
+            commands.push_back(line);
+        }
+        return commands;
+    }
+
+    std::filesystem::path temp_dir_;
+    std::filesystem::path script_path_;
+    std::filesystem::path log_path_;
+    std::shared_ptr<automation::DabSubprocess> bridge_;
+};
+
 TEST_F(DabBridgeTest, ListWindowsReturnsJson) {
     auto result = bridge_->listWindows();
     if (!result) {
@@ -49,6 +111,36 @@ TEST_F(DabBridgeTest, FindWindowForNonexistentDoesNotCrash) {
     auto result = bridge_->findWindow("ThisWindowDefinitelyDoesNotExist_XYZ123");
     // We don't assert on the result — just verify no crash/hang
     SUCCEED();
+}
+
+TEST_F(FakeDabBridgeTest, ScreenshotByTitleResolvesSingleMatch) {
+    auto result = bridge_->screenshot("unique", 0, "C:/Temp/fake.png");
+    ASSERT_TRUE(result.has_value());
+    EXPECT_TRUE(*result);
+
+    auto commands = loggedCommands();
+    ASSERT_EQ(commands.size(), 2u);
+    EXPECT_NE(commands[0].find("\"find_window\""), std::string::npos);
+    EXPECT_NE(commands[0].find("\"unique\""), std::string::npos);
+    EXPECT_NE(commands[1].find("\"screenshot\""), std::string::npos);
+    EXPECT_NE(commands[1].find("\"111\""), std::string::npos);
+}
+
+TEST_F(FakeDabBridgeTest, ScreenshotByHwndSkipsTitleLookup) {
+    auto result = bridge_->screenshot("", 222, "C:/Temp/fake.png");
+    ASSERT_TRUE(result.has_value());
+    EXPECT_TRUE(*result);
+
+    auto commands = loggedCommands();
+    ASSERT_EQ(commands.size(), 1u);
+    EXPECT_NE(commands[0].find("\"screenshot\""), std::string::npos);
+    EXPECT_NE(commands[0].find("\"222\""), std::string::npos);
+}
+
+TEST_F(FakeDabBridgeTest, AmbiguousWindowTitleFailsDeterministically) {
+    auto result = bridge_->screenshot("ambiguous", 0, "C:/Temp/fake.png");
+    ASSERT_FALSE(result.has_value());
+    EXPECT_NE(result.error().find("matched 2 windows"), std::string::npos);
 }
 
 // Test that the governor blocks screenshots of blocked windows

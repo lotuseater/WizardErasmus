@@ -255,6 +255,22 @@ TEST_F(FilesystemToolTest, CopyFileSourceMissing) {
     EXPECT_TRUE(result->content.find("does not exist") != std::string::npos);
 }
 
+TEST_F(FilesystemToolTest, CopyFileOutsideWorkspaceBlockedByGovernor) {
+    createTestFile("source.txt", "copy me");
+    auto outside_dir = temp_dir_.parent_path() / "wizard_fs_outside";
+    std::error_code ec;
+    fs::create_directories(outside_dir, ec);
+
+    auto result = registry_.execute("copy_file",
+        {{"source", (temp_dir_ / "source.txt").string()},
+         {"destination", (outside_dir / "dest.txt").string()}});
+    ASSERT_TRUE(result.has_value());
+    EXPECT_FALSE(result->success);
+    EXPECT_TRUE(result->content.find("security policy") != std::string::npos);
+
+    fs::remove_all(outside_dir, ec);
+}
+
 TEST_F(FilesystemToolTest, CopyFileMissingParams) {
     auto result = registry_.execute("copy_file",
         {{"source", ""}, {"destination", ""}});

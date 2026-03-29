@@ -69,6 +69,15 @@ TEST_F(GovernorTest, DeniesPathOutsideWorkspace) {
     EXPECT_EQ(result.verdict, ActionVerdict::DenyExplain);
 }
 
+TEST_F(GovernorTest, DeniesSiblingWorkspaceEscape) {
+    ToolCall call{
+        .tool_name = "read_file",
+        .target = "C:/Users/Test/Projects2/secrets.txt"
+    };
+    auto result = governor_->check(call);
+    EXPECT_EQ(result.verdict, ActionVerdict::DenyExplain);
+}
+
 TEST_F(GovernorTest, DeniesMailFileAccess) {
     ToolCall call{
         .tool_name = "read_file",
@@ -133,6 +142,51 @@ TEST_F(GovernorTest, DeniesUnknownCommand) {
     };
     auto result = governor_->check(call);
     EXPECT_EQ(result.verdict, ActionVerdict::DenyExplain);
+}
+
+TEST_F(GovernorTest, DeniesCommandSubstringMatch) {
+    ToolCall call{
+        .tool_name = "run_process",
+        .target = "git-malicious"
+    };
+    auto result = governor_->check(call);
+    EXPECT_EQ(result.verdict, ActionVerdict::DenyExplain);
+}
+
+TEST_F(GovernorTest, AllowsExactAllowedDomain) {
+    ToolCall call{
+        .tool_name = "navigate_url",
+        .target = "https://github.com/openai/openai-python"
+    };
+    auto result = governor_->check(call);
+    EXPECT_EQ(result.verdict, ActionVerdict::AllowLogged);
+}
+
+TEST_F(GovernorTest, DeniesSubstringDomainSpoof) {
+    ToolCall call{
+        .tool_name = "navigate_url",
+        .target = "https://evilgithub.com/login"
+    };
+    auto result = governor_->check(call);
+    EXPECT_EQ(result.verdict, ActionVerdict::AskUser);
+}
+
+TEST_F(GovernorTest, AllowsCalibrationStatsWithoutApproval) {
+    ToolCall call{
+        .tool_name = "calibration_stats",
+        .raw_json = R"({"domain":"build"})"
+    };
+    auto result = governor_->check(call);
+    EXPECT_EQ(result.verdict, ActionVerdict::AllowLogged);
+}
+
+TEST_F(GovernorTest, AllowsHtnListMethodsWithoutApproval) {
+    ToolCall call{
+        .tool_name = "htn_list_methods",
+        .raw_json = R"({"task_name":"build_project"})"
+    };
+    auto result = governor_->check(call);
+    EXPECT_EQ(result.verdict, ActionVerdict::AllowLogged);
 }
 
 TEST_F(GovernorTest, AuditLogWritten) {

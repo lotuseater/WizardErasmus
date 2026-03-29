@@ -27,12 +27,17 @@ void registerScreenshotTools(
                 {"hwnd", {{"type", "integer"}, {"description", "Window handle (alternative to title)"}}},
                 {"output_path", {{"type", "string"}, {"description", "Path to save screenshot (optional)"}}}
             }},
-            {"required", json::array({"window_title"})}
+            {"required", json::array()}
         },
         governor,
         [bridge_ptr](const json& input) -> ToolResult {
             auto title = input.value("window_title", "");
+            int hwnd = input.value("hwnd", 0);
             auto output = input.value("output_path", "");
+
+            if (title.empty() && hwnd == 0) {
+                return {false, "window_title or hwnd is required", {}};
+            }
 
             if (output.empty()) {
                 // Generate temp path
@@ -40,7 +45,7 @@ void registerScreenshotTools(
                 output = temp.string();
             }
 
-            auto result = bridge_ptr->screenshot(title, output);
+            auto result = bridge_ptr->screenshot(title, hwnd, output);
             if (result) {
                 return {true,
                         std::format("Screenshot saved to: {}", output),

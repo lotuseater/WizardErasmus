@@ -106,7 +106,7 @@ void registerUiInteractionTools(
                 {"hwnd", {{"type", "integer"}, {"description", "Window handle"}}},
                 {"max_depth", {{"type", "integer"}, {"description", "Maximum tree depth (default: 3)"}}}
             }},
-            {"required", json::array({"window_title"})}
+            {"required", json::array()}
         },
         governor,
         [bridge_ptr](const json& input) -> ToolResult {

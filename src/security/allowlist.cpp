@@ -1,19 +1,64 @@
 #include "security/allowlist.h"
 
 #include <algorithm>
+#include <cctype>
+#include <string>
 
 namespace wizard::security {
 
 namespace {
+
+std::string toLower(std::string_view value) {
+    std::string lowered;
+    lowered.reserve(value.size());
+    for (unsigned char c : value) {
+        lowered.push_back(static_cast<char>(std::tolower(c)));
+    }
+    return lowered;
+}
 
 bool containsIgnoreCase(std::string_view haystack, std::string_view needle) {
     if (needle.size() > haystack.size()) return false;
     auto it = std::search(
         haystack.begin(), haystack.end(),
         needle.begin(), needle.end(),
-        [](char a, char b) { return std::tolower(a) == std::tolower(b); }
+        [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); }
     );
     return it != haystack.end();
+}
+
+std::string normalizeCommandName(std::string_view command) {
+    auto last_sep = command.find_last_of("/\\");
+    auto cmd_name = (last_sep != std::string_view::npos)
+                    ? command.substr(last_sep + 1)
+                    : command;
+
+    auto lowered = toLower(cmd_name);
+    for (std::string_view suffix : {".exe", ".cmd", ".bat", ".com", ".ps1"}) {
+        if (lowered.size() > suffix.size() &&
+            lowered.ends_with(suffix)) {
+            lowered.resize(lowered.size() - suffix.size());
+            break;
+        }
+    }
+    return lowered;
+}
+
+bool isPathWithinWorkspace(const std::filesystem::path& candidate,
+                           const std::filesystem::path& workspace) {
+    auto ws_it = workspace.begin();
+    auto ws_end = workspace.end();
+    auto path_it = candidate.begin();
+    auto path_end = candidate.end();
+
+    for (; ws_it != ws_end; ++ws_it, ++path_it) {
+        if (path_it == path_end) return false;
+        if (toLower(ws_it->string()) != toLower(path_it->string())) {
+            return false;
+        }
+    }
+
+    return true;
 }
 
 } // anonymous namespace
@@ -40,14 +85,9 @@ void Allowlist::addAllowedFileExtension(const std::string& ext) {
 
 bool Allowlist::isPathAllowed(const std::filesystem::path& path) const {
     auto canonical = std::filesystem::weakly_canonical(path);
-    auto path_str = canonical.string();
 
     for (const auto& ws : workspaces_) {
-        auto ws_str = ws.string();
-        // Check if path starts with workspace
-        if (path_str.size() >= ws_str.size() &&
-            std::equal(ws_str.begin(), ws_str.end(), path_str.begin(),
-                       [](char a, char b) { return std::tolower(a) == std::tolower(b); })) {
+        if (isPathWithinWorkspace(canonical, ws)) {
             return true;
         }
     }
@@ -64,8 +104,22 @@ bool Allowlist::isAppAllowed(std::string_view app_name) const {
 }
 
 bool Allowlist::isDomainAllowed(std::string_view domain) const {
+    auto normalized = toLower(domain);
+    while (!normalized.empty() && normalized.back() == '.') {
+        normalized.pop_back();
+    }
+
     for (const auto& d : allowed_domains_) {
-        if (containsIgnoreCase(domain, d)) {
+        auto allowed = toLower(d);
+        while (!allowed.empty() && allowed.back() == '.') {
+            allowed.pop_back();
+        }
+        if (normalized == allowed) {
+            return true;
+        }
+        if (normalized.size() > allowed.size() &&
+            normalized.ends_with(allowed) &&
+            normalized[normalized.size() - allowed.size() - 1] == '.') {
             return true;
         }
     }
@@ -73,22 +127,10 @@ bool Allowlist::isDomainAllowed(std::string_view domain) const {
 }
 
 bool Allowlist::isCommandAllowed(std::string_view command) const {
-    // Extract just the command name (no path, no args)
-    auto last_sep = command.find_last_of("/\\");
-    auto cmd_name = (last_sep != std::string_view::npos)
-                    ? command.substr(last_sep + 1)
-                    : command;
-
-    // Strip .exe suffix on Windows
-    if (cmd_name.size() > 4) {
-        auto suffix = cmd_name.substr(cmd_name.size() - 4);
-        if (containsIgnoreCase(suffix, ".exe")) {
-            cmd_name = cmd_name.substr(0, cmd_name.size() - 4);
-        }
-    }
+    auto normalized = normalizeCommandName(command);
 
     for (const auto& c : allowed_commands_) {
-        if (containsIgnoreCase(cmd_name, c)) {
+        if (normalized == normalizeCommandName(c)) {
             return true;
         }
     }
@@ -96,16 +138,18 @@ bool Allowlist::isCommandAllowed(std::string_view command) const {
 }
 
 bool Allowlist::isFileExtensionAllowed(std::string_view ext) const {
+    auto normalized = toLower(ext);
+
     // Check custom extensions first
     for (const auto& e : allowed_extensions_) {
-        if (containsIgnoreCase(ext, e)) {
+        if (normalized == toLower(e)) {
             return true;
         }
     }
 
     // Then check default code extensions
     for (const auto& e : defaultCodeExtensions()) {
-        if (containsIgnoreCase(ext, e)) {
+        if (normalized == toLower(e)) {
             return true;
         }
     }

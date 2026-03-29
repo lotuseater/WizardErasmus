@@ -1,4 +1,5 @@
 #include "server/ws_server.h"
+#include "server/tool_dispatch_temp.h"
 
 #include <ixwebsocket/IXSocketTLSOptions.h>
 #include <spdlog/spdlog.h>
@@ -736,17 +737,17 @@ void WsServer::handleTextMessage(ClientSession& session, ix::WebSocket& ws,
             std::thread([this, session_copy, &ws, tool_name, tool_input]() mutable {
                 try {
                     auto script = std::filesystem::current_path() / "src" / "mcp" / "call_tool.py";
-
-                    // Write args to temp file (avoids shell quoting issues)
-                    auto tmp_path = std::filesystem::temp_directory_path() / "wizard_tool_args.json";
-                    {
-                        std::ofstream f(tmp_path);
-                        f << tool_input.dump();
+                    ScopedTempJsonFile tmp_args;
+                    if (!tmp_args.write(tool_input.dump())) {
+                        sendJson(ws, session_copy, "tool_error", {
+                            {"tool", tool_name}, {"error", "Failed to write temp tool arguments"}
+                        });
+                        return;
                     }
 
                     std::string cmd = std::format(
                         "python \"{}\" \"{}\" < \"{}\"",
-                        script.string(), tool_name, tmp_path.string()
+                        script.string(), tool_name, tmp_args.path().string()
                     );
 
                     auto pipe = _popen(cmd.c_str(), "r");

@@ -21,7 +21,8 @@ public:
     virtual std::expected<json, std::string> listWindows() = 0;
 
     virtual std::expected<bool, std::string> screenshot(
-        const std::string& window_title, const std::string& output_path) = 0;
+        const std::string& window_title, int hwnd,
+        const std::string& output_path) = 0;
 
     virtual std::expected<bool, std::string> click(
         const std::string& window_title, int hwnd,

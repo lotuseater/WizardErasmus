@@ -4,8 +4,54 @@
 #include <cstdio>
 #include <array>
 #include <format>
+#include <vector>
 
 namespace wizard::automation {
+
+namespace {
+
+std::expected<int, std::string> singleWindowMatch(
+    const json& result,
+    std::string_view title) {
+
+    auto extract_hwnd = [](const json& entry) -> int {
+        if (entry.contains("hwnd") && entry["hwnd"].is_number_integer()) {
+            return entry["hwnd"].get<int>();
+        }
+        return 0;
+    };
+
+    if (result.contains("hwnd") && result["hwnd"].is_number_integer()) {
+        return result["hwnd"].get<int>();
+    }
+
+    std::vector<json> matches;
+    for (const char* key : {"matches", "windows"}) {
+        if (!result.contains(key) || !result.at(key).is_array()) continue;
+        for (const auto& entry : result.at(key)) {
+            if (entry.is_object()) matches.push_back(entry);
+        }
+        if (!matches.empty()) break;
+    }
+
+    if (matches.empty()) {
+        return std::unexpected(std::format("Window not found: {}", title));
+    }
+    if (matches.size() != 1) {
+        return std::unexpected(
+            std::format("Window title '{}' matched {} windows; use hwnd for a deterministic target",
+                        title, matches.size()));
+    }
+
+    int hwnd = extract_hwnd(matches.front());
+    if (hwnd == 0) {
+        return std::unexpected(std::format(
+            "Window title '{}' resolved to an invalid hwnd", title));
+    }
+    return hwnd;
+}
+
+} // anonymous namespace
 
 DabSubprocess::DabSubprocess(std::string python_cmd,
                              std::filesystem::path dab_script)
@@ -91,14 +137,14 @@ std::expected<int, std::string> DabSubprocess::resolveHwnd(
     const std::string& title, int hwnd) const {
 
     if (hwnd != 0) return hwnd;
+    if (title.empty()) {
+        return std::unexpected("Window title or hwnd is required");
+    }
 
     auto result = runDab({"find_window", title});
     if (!result) return std::unexpected(result.error());
 
-    if (result->contains("hwnd")) {
-        return result->at("hwnd").get<int>();
-    }
-    return std::unexpected("Window not found: " + title);
+    return singleWindowMatch(*result, title);
 }
 
 std::expected<json, std::string> DabSubprocess::findWindow(
@@ -111,9 +157,9 @@ std::expected<json, std::string> DabSubprocess::listWindows() {
 }
 
 std::expected<bool, std::string> DabSubprocess::screenshot(
-    const std::string& window_title, const std::string& output_path) {
+    const std::string& window_title, int hwnd_val, const std::string& output_path) {
 
-    auto hwnd = resolveHwnd(window_title, 0);
+    auto hwnd = resolveHwnd(window_title, hwnd_val);
     if (!hwnd) return std::unexpected(hwnd.error());
 
     auto result = runDab({"screenshot", std::to_string(*hwnd), output_path});

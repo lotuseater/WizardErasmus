@@ -1,10 +1,9 @@
 #include "tools/git_tools.h"
+#include "tools/subprocess_runner.h"
 #include "tools/tool_base.h"
 
-#include <cstdio>
-#include <array>
-#include <format>
 #include <filesystem>
+#include <format>
 
 namespace wizard::tools {
 
@@ -14,45 +13,29 @@ using ai::json;
 namespace {
 
 // Run a git command and capture output
-ToolResult runGit(const std::string& args, const std::string& working_dir = "") {
-    std::string cmd = "git";
-    if (!working_dir.empty()) {
-        cmd = std::format("git -C \"{}\"", working_dir);
-    }
-    cmd += " " + args + " 2>&1";
-
-    std::array<char, 4096> buffer;
-    std::string output;
-
-#ifdef _WIN32
-    FILE* pipe = _popen(cmd.c_str(), "r");
-#else
-    FILE* pipe = popen(cmd.c_str(), "r");
-#endif
-    if (!pipe) {
-        return {false, "Failed to run git command", {}};
+ToolResult runGit(const std::vector<std::string>& args,
+                  const std::string& working_dir = "",
+                  int timeout_seconds = 60) {
+    auto result = runSubprocess(
+        "git",
+        args,
+        std::filesystem::path(working_dir),
+        timeout_seconds,
+        524'288);
+    if (!result) {
+        return {false, result.error(), {}};
     }
 
-    while (fgets(buffer.data(), static_cast<int>(buffer.size()), pipe) != nullptr) {
-        output += buffer.data();
-        if (output.size() > 524'288) {  // 512KB limit for git output
-            output += "\n... [output truncated]";
-            break;
-        }
-    }
-
-#ifdef _WIN32
-    int status = _pclose(pipe);
-#else
-    int status = pclose(pipe);
-#endif
-
-    return {status == 0, output, {{"exit_code", status}}};
+    return {result->exit_code == 0 && !result->timed_out,
+            result->timed_out ? result->output + "\n[git command timed out]" : result->output,
+            {{"exit_code", result->exit_code},
+             {"command", result->command_line},
+             {"timed_out", result->timed_out}}};
 }
 
 ToolResult gitStatus(const json& input) {
     auto path = input.value("path", ".");
-    return runGit("status --short --branch", path);
+    return runGit({"status", "--short", "--branch"}, path);
 }
 
 ToolResult gitDiff(const json& input) {
@@ -61,9 +44,12 @@ ToolResult gitDiff(const json& input) {
     auto file = input.value("file", "");
     int context = input.value("context_lines", 3);
 
-    std::string args = std::format("diff -U{}", context);
-    if (staged) args += " --cached";
-    if (!file.empty()) args += std::format(" -- \"{}\"", file);
+    std::vector<std::string> args = {"diff", std::format("-U{}", context)};
+    if (staged) args.push_back("--cached");
+    if (!file.empty()) {
+        args.push_back("--");
+        args.push_back(file);
+    }
 
     return runGit(args, path);
 }
@@ -74,13 +60,17 @@ ToolResult gitLog(const json& input) {
     auto file = input.value("file", "");
     bool oneline = input.value("oneline", true);
 
-    std::string args = std::format("log -n {}", count);
+    std::vector<std::string> args = {"log", "-n", std::to_string(count)};
     if (oneline) {
-        args += " --oneline --decorate";
+        args.push_back("--oneline");
+        args.push_back("--decorate");
     } else {
-        args += " --format=medium";
+        args.push_back("--format=medium");
     }
-    if (!file.empty()) args += std::format(" -- \"{}\"", file);
+    if (!file.empty()) {
+        args.push_back("--");
+        args.push_back(file);
+    }
 
     return runGit(args, path);
 }
@@ -97,24 +87,16 @@ ToolResult gitCommit(const json& input) {
 
     // Stage files
     if (all) {
-        auto stage = runGit("add -A", path);
+        auto stage = runGit({"add", "-A"}, path);
         if (!stage.success) return stage;
     } else if (!files.empty()) {
         for (const auto& f : files) {
-            auto stage = runGit(std::format("add \"{}\"", f), path);
+            auto stage = runGit({"add", f}, path);
             if (!stage.success) return stage;
         }
     }
 
-    // Escape double quotes in message
-    std::string escaped_msg = message;
-    size_t pos = 0;
-    while ((pos = escaped_msg.find('"', pos)) != std::string::npos) {
-        escaped_msg.replace(pos, 1, "\\\"");
-        pos += 2;
-    }
-
-    return runGit(std::format("commit -m \"{}\"", escaped_msg), path);
+    return runGit({"commit", "-m", message}, path);
 }
 
 ToolResult gitBranch(const json& input) {
@@ -123,22 +105,22 @@ ToolResult gitBranch(const json& input) {
     auto name = input.value("name", "");
 
     if (action == "list") {
-        return runGit("branch -a --no-color", path);
+        return runGit({"branch", "-a", "--no-color"}, path);
     }
     if (action == "current") {
-        return runGit("branch --show-current", path);
+        return runGit({"branch", "--show-current"}, path);
     }
     if (name.empty()) {
         return {false, "name is required for create/switch/delete", {}};
     }
     if (action == "create") {
-        return runGit(std::format("branch \"{}\"", name), path);
+        return runGit({"branch", name}, path);
     }
     if (action == "switch") {
-        return runGit(std::format("switch \"{}\"", name), path);
+        return runGit({"switch", name}, path);
     }
     if (action == "delete") {
-        return runGit(std::format("branch -d \"{}\"", name), path);
+        return runGit({"branch", "-d", name}, path);
     }
 
     return {false, std::format("Unknown action: {}", action), {}};
@@ -154,11 +136,13 @@ ToolResult gitBlame(const json& input) {
         return {false, "file is required", {}};
     }
 
-    std::string args = "blame --no-color";
+    std::vector<std::string> args = {"blame", "--no-color"};
     if (start_line > 0 && end_line > 0) {
-        args += std::format(" -L {},{}", start_line, end_line);
+        args.push_back("-L");
+        args.push_back(std::format("{},{}", start_line, end_line));
     }
-    args += std::format(" -- \"{}\"", file);
+    args.push_back("--");
+    args.push_back(file);
 
     return runGit(args, path);
 }

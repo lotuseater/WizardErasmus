@@ -560,7 +560,7 @@ def cmd_list_windows():
 
     WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.wintypes.HWND, ctypes.wintypes.LPARAM)
     user32.EnumWindows(WNDENUMPROC(enum_callback), 0)
-    j({"windows": windows})
+    j({"status": "ok", "windows": windows})
 
 
 def cmd_find_window(title_regex):
@@ -590,7 +590,7 @@ def cmd_find_window(title_regex):
 
     WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.wintypes.HWND, ctypes.wintypes.LPARAM)
     user32.EnumWindows(WNDENUMPROC(enum_callback), 0)
-    j({"matches": matches})
+    j({"status": "ok", "matches": matches})
 
 
 def cmd_wait_window(title_regex, timeout_s=30):
