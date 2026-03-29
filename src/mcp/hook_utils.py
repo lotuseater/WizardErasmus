@@ -115,12 +115,20 @@ def save_session_state(state: dict, cwd: str = "", session_id: str = ""):
     """Save session state atomically (temp file + rename to prevent race conditions)."""
     state_file = session_state_path(cwd, session_id)
     try:
+        state_to_save = dict(state)
+        created = state_to_save.get("created", 0)
+        if not isinstance(created, (int, float)) or created <= 0:
+            state_to_save["created"] = time.time()
+        elif time.time() - created > SESSION_MAX_AGE:
+            # Normalize stale snapshots on write so per-session files survive test/setup writes.
+            state_to_save["created"] = time.time()
+
         import tempfile
         fd, temp_path = tempfile.mkstemp(
             dir=os.path.dirname(state_file), suffix=".tmp")
         try:
             with os.fdopen(fd, "w") as f:
-                json.dump(state, f)
+                json.dump(state_to_save, f)
             os.replace(temp_path, state_file)
         except Exception:
             try:

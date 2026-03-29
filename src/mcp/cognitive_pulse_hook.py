@@ -24,8 +24,60 @@ WIZARD_DIR = os.path.dirname(os.path.abspath(__file__))
 if WIZARD_DIR not in sys.path:
     sys.path.insert(0, WIZARD_DIR)
 
+from pulse_core import run_cognitive_pulse as run_shared_pulse
+
 _CURRENT_CWD = ""
 _CURRENT_SESSION_ID = ""
+_BUDGET_LIMITS = {
+    "compact": {
+        "signals": 2,
+        "memories": 1,
+        "actions": 1,
+        "working_memory": 1,
+        "procedures": 1,
+        "cross_project": 1,
+        "rules": 2,
+        "terminal_lines": 3,
+        "broadcasts": 1,
+    },
+    "standard": {
+        "signals": 3,
+        "memories": 2,
+        "actions": 2,
+        "working_memory": 2,
+        "procedures": 2,
+        "cross_project": 2,
+        "rules": 3,
+        "terminal_lines": 4,
+        "broadcasts": 2,
+    },
+    "rich": {
+        "signals": 4,
+        "memories": 3,
+        "actions": 3,
+        "working_memory": 3,
+        "procedures": 2,
+        "cross_project": 2,
+        "rules": 4,
+        "terminal_lines": 5,
+        "broadcasts": 3,
+    },
+}
+
+_INJECTION_SIGNAL_KEYWORDS = (
+    "CAUTION",
+    "ERROR DETECTED",
+    "ANTI-PATTERN",
+    "IMPASSE",
+    "CONTEXT SHIFT",
+    "REPEATED:",
+    "CIRCULAR:",
+    "STALE WORKERS",
+    "TEAM ",
+    "BROADCASTS",
+    "FROM ",
+    "DISCREPANCY",
+)
 
 
 def _set_hook_context(cwd: str = "", session_id: str = ""):
@@ -40,8 +92,6 @@ def run_pulse(user_input: str, cwd: str = "", session_id: str = "") -> dict:
         import wizard_db as db
         from hook_utils import (log_conversation_turn, get_recent_turns,
                                 get_screen_history, hook_receive, get_session_id)
-
-        result = {"signals": [], "actions": []}
         _set_hook_context(cwd, session_id)
 
         # Truncate input
@@ -62,51 +112,26 @@ def run_pulse(user_input: str, cwd: str = "", session_id: str = "") -> dict:
         except Exception:
             pass
 
-        # Guess action type from keywords
         input_lower = user_input.lower()
-        action = "research"
-        if any(w in input_lower for w in ["build", "compile", "cmake", "make"]):
-            action = "build"
-        elif any(w in input_lower for w in ["test", "pytest", "verify"]):
-            action = "test"
-        elif any(w in input_lower for w in ["commit", "push", "merge"]):
-            action = "commit"
-        elif any(w in input_lower for w in ["debug", "fix", "error", "bug", "fail", "crash", "segfault",
-                                             "traceback", "exception", "delete", "broken"]):
-            action = "debug"
-        elif any(w in input_lower for w in ["edit", "change", "update", "add", "remove", "port", "convert"]):
-            action = "edit"
-        elif any(w in input_lower for w in ["review", "check", "analyze"]):
-            action = "review"
-
-        memory_ids = []  # Track for Hebbian learning
-
-        # 1. Memory scan
-        try:
-            query = user_input[:100]
-            memories = db.recall_memories(query=query, max_results=3)
-            if memories:
-                memory_ids = [m["id"] for m in memories]
-                result["relevant_memories"] = [{
-                    "id": m["id"],
-                    "title": m["title"],
-                    "type": m.get("memory_type"),
-                    "confidence": m.get("confidence"),
-                    "preview": (m.get("content") or "")[:80],
-                } for m in memories]
-                # 1a. Check for defeated memories (argumentation)
-                for m in memories:
-                    defeaters = db.get_defeaters(m["id"], "memory")
-                    if defeaters:
-                        result["signals"].append(
-                            f"DEFEATED: Memory '{m['title']}' has {len(defeaters)} "
-                            f"active defeater(s) -- verify before using")
-        except Exception:
-            pass
+        result = run_shared_pulse(
+            user_input=user_input,
+            cwd=cwd,
+            session_id=session_id,
+            db_module=db,
+        )
+        action = result.get("action_type", "research")
+        context_budget = result.get("context_budget", "compact")
+        needs_prepare_context = bool(result.get("needs_prepare_context"))
+        deep_context = needs_prepare_context or context_budget in ("standard", "rich")
+        rich_context = context_budget == "rich"
+        collaboration_focus = any(
+            w in input_lower for w in ["team", "worker", "overseer", "broadcast", "instance"]
+        )
+        memory_ids = list(result.pop("memory_ids", []))  # Track for Hebbian learning
 
         # 1b. Spreading activation — find related memories via graph edges
         try:
-            if memory_ids:
+            if memory_ids and deep_context:
                 spread = db.spreading_activation(
                     start_ids=memory_ids, max_nodes=5, decay_factor=0.6)
                 # Add non-duplicate spread results
@@ -128,7 +153,7 @@ def run_pulse(user_input: str, cwd: str = "", session_id: str = "") -> dict:
 
         # 1c. Working memory — cross-turn continuity
         try:
-            wm_items = db.wm_get(session_id)
+            wm_items = db.wm_get(session_id) if deep_context else []
             if wm_items:
                 result["working_memory"] = [{
                     "content": (w.get("content") or "")[:80],
@@ -138,29 +163,30 @@ def run_pulse(user_input: str, cwd: str = "", session_id: str = "") -> dict:
             pass
 
         # 2. Compiled procedures
-        try:
-            patterns = db.get_compiled_patterns()
-            matching = [p for p in patterns
-                       if any(w in p["pattern_name"].lower()
-                             for w in user_input.lower().split() if len(w) >= 3)]
-            if matching:
-                best = matching[0]
-                steps = best.get("steps", "[]")
-                if isinstance(steps, str):
-                    try:
-                        steps = json.loads(steps)
-                    except Exception:
-                        pass
-                result["compiled_procedure"] = {
-                    "name": best["pattern_name"],
-                    "success_count": best.get("success_count", 0),
-                    "steps": steps if isinstance(steps, list) else [],
-                }
-                result["signals"].append(
-                    f"FAST PATH: Compiled procedure '{best['pattern_name']}' "
-                    f"({best.get('success_count', 0)} successes)")
-        except Exception:
-            pass
+        if not result.get("compiled_procedure") and deep_context:
+            try:
+                patterns = db.get_compiled_patterns()
+                matching = [p for p in patterns
+                           if any(w in p["pattern_name"].lower()
+                                 for w in user_input.lower().split() if len(w) >= 3)]
+                if matching:
+                    best = matching[0]
+                    steps = best.get("steps", "[]")
+                    if isinstance(steps, str):
+                        try:
+                            steps = json.loads(steps)
+                        except Exception:
+                            pass
+                    result["compiled_procedure"] = {
+                        "name": best["pattern_name"],
+                        "success_count": best.get("success_count", 0),
+                        "steps": steps if isinstance(steps, list) else [],
+                    }
+                    result["signals"].append(
+                        f"FAST PATH: Compiled procedure '{best['pattern_name']}' "
+                        f"({best.get('success_count', 0)} successes)")
+            except Exception:
+                pass
 
         # 3. Anti-pattern detection
         if any(w in input_lower for w in ["try again", "retry", "one more time", "still failing"]):
@@ -202,21 +228,22 @@ def run_pulse(user_input: str, cwd: str = "", session_id: str = "") -> dict:
             result["actions"].append("test_coverage")
 
         # 5b. Tool transition prediction — suggest next tool from history
-        try:
-            from hook_utils import load_session_state
-            state = load_session_state(cwd, session_id)
-            last_tool = state.get("last_tool")
-            if last_tool:
-                transitions = db.get_tool_transitions(
-                    last_tool=last_tool, context_type=action, min_count=2)
-                if transitions:
-                    top = transitions[:2]
-                    for t in top:
-                        tool_short = t["tool_name"].replace("mcp__wizard__", "")
-                        if tool_short not in result["actions"]:
-                            result["actions"].append(tool_short)
-        except Exception:
-            pass
+        if deep_context:
+            try:
+                from hook_utils import load_session_state
+                state = load_session_state(cwd, session_id)
+                last_tool = state.get("last_tool")
+                if last_tool:
+                    transitions = db.get_tool_transitions(
+                        last_tool=last_tool, context_type=action, min_count=2)
+                    if transitions:
+                        top = transitions[:2]
+                        for t in top:
+                            tool_short = t["tool_name"].replace("mcp__wizard__", "")
+                            if tool_short not in result["actions"]:
+                                result["actions"].append(tool_short)
+            except Exception:
+                pass
 
         # 6. Error detection
         if any(w in input_lower for w in ["error", "failed", "broken", "crash", "exception",
@@ -255,12 +282,14 @@ def run_pulse(user_input: str, cwd: str = "", session_id: str = "") -> dict:
             from hook_utils import read_ocr_cache
             cache = read_ocr_cache(max_age=30)
             if cache:
-                result["visual_context"] = {
-                    "window": cache.get("window", "cached"),
-                    "patterns": cache.get("patterns", []),
-                    "terminal_lines": cache.get("terminal_lines", []),
-                    "cache_age": cache.get("cache_age_seconds", "?"),
-                }
+                patterns = cache.get("patterns", []) or []
+                if deep_context or any(p in patterns for p in ("ERRORS_VISIBLE", "WARNINGS_VISIBLE")):
+                    result["visual_context"] = {
+                        "window": cache.get("window", "cached"),
+                        "patterns": patterns,
+                        "terminal_lines": cache.get("terminal_lines", []),
+                        "cache_age": cache.get("cache_age_seconds", "?"),
+                    }
             else:
                 visual_triggers = ["check", "verify", "look", "screen", "window",
                                    "instance", "running", "monitor", "progress", "status",
@@ -282,32 +311,34 @@ def run_pulse(user_input: str, cwd: str = "", session_id: str = "") -> dict:
             pass
 
         # 8b. Conversation context — inject recent turns for hooks that process history
-        try:
-            recent_turns = get_recent_turns(n=5, session_id=session_id)
-            if len(recent_turns) >= 2:
-                # Check for repeated user messages (sign of frustration/impasse)
-                user_msgs = [t["content"][:50] for t in recent_turns if t["role"] == "user"]
-                if len(user_msgs) >= 2 and user_msgs[-1] == user_msgs[-2]:
-                    result["signals"].append("PATTERN: User repeating same message — check if previous response was wrong")
-                # Check for rapid-fire messages (user sending many messages quickly)
-                timestamps = [t.get("timestamp", 0) for t in recent_turns]
-                if len(timestamps) >= 3:
-                    gaps = [timestamps[i+1] - timestamps[i] for i in range(len(timestamps)-1) if timestamps[i+1] > timestamps[i]]
-                    if gaps and sum(gaps) / len(gaps) < 5:
-                        result["signals"].append("PATTERN: Rapid messages — user may be frustrated or testing")
-        except Exception:
-            pass
+        if deep_context:
+            try:
+                recent_turns = get_recent_turns(n=5, session_id=session_id)
+                if len(recent_turns) >= 2:
+                    # Check for repeated user messages (sign of frustration/impasse)
+                    user_msgs = [t["content"][:50] for t in recent_turns if t["role"] == "user"]
+                    if len(user_msgs) >= 2 and user_msgs[-1] == user_msgs[-2]:
+                        result["signals"].append("PATTERN: User repeating same message — check if previous response was wrong")
+                    # Check for rapid-fire messages (user sending many messages quickly)
+                    timestamps = [t.get("timestamp", 0) for t in recent_turns]
+                    if len(timestamps) >= 3:
+                        gaps = [timestamps[i+1] - timestamps[i] for i in range(len(timestamps)-1) if timestamps[i+1] > timestamps[i]]
+                        if gaps and sum(gaps) / len(gaps) < 5:
+                            result["signals"].append("PATTERN: Rapid messages — user may be frustrated or testing")
+            except Exception:
+                pass
 
         # 8c. Read inter-hook messages (from visual_verify, session_tracker, etc.)
-        try:
-            bus_msgs = hook_receive(target="cognitive_pulse", max_age=120, consume=True)
-            for msg in bus_msgs:
-                if msg["type"] == "error_detected":
-                    result["signals"].append(f"FROM {msg['source']}: {msg['payload'].get('summary', '?')}")
-                elif msg["type"] == "discrepancy":
-                    result["signals"].append(f"DISCREPANCY from {msg['source']}: {msg['payload'].get('detail', '?')}")
-        except Exception:
-            pass
+        if deep_context:
+            try:
+                bus_msgs = hook_receive(target="cognitive_pulse", max_age=120, consume=True)
+                for msg in bus_msgs:
+                    if msg["type"] == "error_detected":
+                        result["signals"].append(f"FROM {msg['source']}: {msg['payload'].get('summary', '?')}")
+                    elif msg["type"] == "discrepancy":
+                        result["signals"].append(f"DISCREPANCY from {msg['source']}: {msg['payload'].get('detail', '?')}")
+            except Exception:
+                pass
 
         # 9. Self-executing actions (bypass Claude's choice entirely)
         # These run directly in the hook — no waiting for Claude to call MCP tools
@@ -336,29 +367,30 @@ def run_pulse(user_input: str, cwd: str = "", session_id: str = "") -> dict:
             pass
 
         # 12. Inline impasse detection (when error_count >= 3)
-        try:
-            from hook_utils import load_session_state as _load_state
-            sess = _load_state(cwd, session_id)
-            err_count = sess.get("error_count", 0)
-            if err_count >= 3 and action == "debug":
-                last_error = sess.get("last_error", "")
-                # Auto-search for past impasse resolutions
-                past_impasses = db.find_similar_impasse(last_error)
-                if past_impasses:
-                    result["signals"].append(
-                        f"IMPASSE ({err_count} errors): Similar past impasse found with resolution:")
-                    for imp in past_impasses[:2]:
-                        res = imp.get("resolution", "no resolution recorded")
-                        result["signals"].append(f"  Past: {imp.get('original_goal', '?')[:50]} → {res[:80]}")
-                else:
-                    result["signals"].append(
-                        f"IMPASSE ({err_count} errors): No past resolution found. "
-                        f"Try different approach or call detect_impasse for subgoal decomposition.")
-        except Exception:
-            pass
+        if action == "debug" and (deep_context or rich_context):
+            try:
+                from hook_utils import load_session_state as _load_state
+                sess = _load_state(cwd, session_id)
+                err_count = sess.get("error_count", 0)
+                if err_count >= 3:
+                    last_error = sess.get("last_error", "")
+                    # Auto-search for past impasse resolutions
+                    past_impasses = db.find_similar_impasse(last_error)
+                    if past_impasses:
+                        result["signals"].append(
+                            f"IMPASSE ({err_count} errors): Similar past impasse found with resolution:")
+                        for imp in past_impasses[:2]:
+                            res = imp.get("resolution", "no resolution recorded")
+                            result["signals"].append(f"  Past: {imp.get('original_goal', '?')[:50]} → {res[:80]}")
+                    else:
+                        result["signals"].append(
+                            f"IMPASSE ({err_count} errors): No past resolution found. "
+                            f"Try different approach or call detect_impasse for subgoal decomposition.")
+            except Exception:
+                pass
 
         # 13. Cross-project error search (when debugging)
-        if action == "debug":
+        if action == "debug" and deep_context:
             try:
                 cross = _cross_project_error_search(db, user_input)
                 if cross:
@@ -388,10 +420,11 @@ def run_pulse(user_input: str, cwd: str = "", session_id: str = "") -> dict:
             pass
 
         # 16. Conversation-aware analysis (context rot, goal drift, circular reasoning)
-        try:
-            _analyze_conversation_context(result, user_input, session_id)
-        except Exception:
-            pass
+        if deep_context:
+            try:
+                _analyze_conversation_context(result, user_input, session_id)
+            except Exception:
+                pass
 
         # 17. Log tool usage
         try:
@@ -400,30 +433,34 @@ def run_pulse(user_input: str, cwd: str = "", session_id: str = "") -> dict:
             pass
 
         # 18. Cross-instance broadcasts — check for notifications from peer instances
-        try:
-            broadcasts = _check_instance_broadcasts(db)
-            if broadcasts:
-                result["instance_broadcasts"] = broadcasts
-                result["signals"].append(
-                    f"BROADCASTS: {len(broadcasts)} notification(s) from peer instances")
-        except Exception:
-            pass
+        if collaboration_focus or rich_context:
+            try:
+                broadcasts = _check_instance_broadcasts(db)
+                if broadcasts:
+                    result["instance_broadcasts"] = broadcasts
+                    result["signals"].append(
+                        f"BROADCASTS: {len(broadcasts)} notification(s) from peer instances")
+            except Exception:
+                pass
 
         # 19. Overseer: active team monitoring
-        try:
-            team_info = _check_active_teams(db)
-            if team_info:
-                result["active_team"] = team_info
-                result["signals"].append(
-                    f"TEAM '{team_info['name']}': {team_info['summary']}")
-                result["actions"].append("team_status")
-                if team_info.get("stale_workers"):
+        if collaboration_focus or rich_context:
+            try:
+                team_info = _check_active_teams(db)
+                if team_info:
+                    result["active_team"] = team_info
                     result["signals"].append(
-                        f"STALE WORKERS: {', '.join(team_info['stale_workers'])} "
-                        f"— check their output and send team_remind if drifting")
-        except Exception:
-            pass
+                        f"TEAM '{team_info['name']}': {team_info['summary']}")
+                    result["actions"].append("team_status")
+                    if team_info.get("stale_workers"):
+                        result["signals"].append(
+                            f"STALE WORKERS: {', '.join(team_info['stale_workers'])} "
+                            f"— check their output and send team_remind if drifting")
+            except Exception:
+                pass
 
+        result["signals"] = list(dict.fromkeys(result.get("signals", [])))
+        result["actions"] = list(dict.fromkeys(result.get("actions", [])))
         result["action_type"] = action
         result["project_cwd"] = cwd
         return result
@@ -865,111 +902,240 @@ def _analyze_conversation_context(result: dict, user_input: str, session_id: str
                 f"Previous approaches failed — try fundamentally different strategy.")
 
 
-def format_context(pulse_result: dict) -> str:
-    """Format pulse results with enforcement-grade framing.
+def _limits_for_budget(budget: str) -> dict:
+    return _BUDGET_LIMITS.get(budget, _BUDGET_LIMITS["compact"])
 
-    Key insight from analysis: 'RECOMMENDED TOOLS' framing had 99% ignore rate.
-    New framing uses GATE REQUIREMENTS to connect with blocking PreToolUse hooks.
-    Claude learns that ignoring recommendations leads to blocked commits/stops.
-    """
-    parts = []
-    parts.append("<cognitive-pulse-hook>")
 
-    # Metacognitive routing — first line, sets the tone
+def _as_float(value, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except Exception:
+        return default
+
+
+def _signal_priority(signal: str) -> int:
+    text = (signal or "").upper()
+    for index, keyword in enumerate(_INJECTION_SIGNAL_KEYWORDS):
+        if keyword in text:
+            return 120 - index * 8
+    if "FAST PATH" in text:
+        return 52
+    if "PATTERN:" in text:
+        return 40
+    if "REVIEW:" in text:
+        return 24
+    return 10
+
+
+def _ranked_signals(pulse_result: dict) -> list[str]:
+    signals = pulse_result.get("signals", []) or []
+    return sorted(signals, key=lambda item: (-_signal_priority(item), item))
+
+
+def _ranked_memories(pulse_result: dict) -> list[dict]:
+    memories = pulse_result.get("relevant_memories", []) or []
+    return sorted(
+        memories,
+        key=lambda item: (
+            -(1 if item.get("source") != "association" else 0),
+            -_as_float(item.get("confidence"), 0.0),
+            str(item.get("title", "")),
+        ),
+    )
+
+
+def _has_actionable_visual_context(pulse_result: dict) -> bool:
+    visual = pulse_result.get("visual_context") or {}
+    patterns = set(visual.get("patterns", []) or [])
+    if patterns.intersection({"ERRORS_VISIBLE", "WARNINGS_VISIBLE"}):
+        return True
+    if visual.get("history"):
+        return True
+    for line in visual.get("terminal_lines", []) or []:
+        lowered = str(line).lower()
+        if any(token in lowered for token in ("error", "warning", "failed", "exception", "denied")):
+            return True
+    return False
+
+
+def _is_valuable_memory(memory: dict) -> bool:
+    confidence = _as_float(memory.get("confidence"), 0.0)
+    if confidence >= 0.65:
+        return True
+    return memory.get("source") != "association" and bool(memory.get("preview"))
+
+
+def should_emit_additional_context(pulse_result: dict) -> tuple[bool, str]:
+    """Decide whether prompt injection is worth the token cost."""
+    if pulse_result.get("error"):
+        return False, ""
+
+    reasons = []
+    important_signals = [s for s in _ranked_signals(pulse_result) if _signal_priority(s) >= 50]
+    valuable_memories = [m for m in _ranked_memories(pulse_result) if _is_valuable_memory(m)]
+    compiled = pulse_result.get("compiled_procedure") or {}
+    has_impasse_history = bool(pulse_result.get("impasse_matches") or pulse_result.get("cross_project_matches"))
+    has_continuity_context = bool(pulse_result.get("context_reminder") or pulse_result.get("user_rules"))
+    has_live_context = bool(pulse_result.get("instance_broadcasts") or pulse_result.get("active_team"))
+
+    if pulse_result.get("needs_prepare_context"):
+        reasons.append(pulse_result.get("prepare_reason", "prepare_context recommended"))
+    if pulse_result.get("hard_triggers"):
+        reasons.append("hard triggers present")
+    if has_impasse_history:
+        reasons.append("past failure context matched")
+    if compiled and (compiled.get("success_count", 0) >= 2 or compiled.get("steps")):
+        reasons.append("compiled procedure available")
+    if _has_actionable_visual_context(pulse_result):
+        reasons.append("visual state is actionable")
+    if has_continuity_context:
+        reasons.append("conversation continuity needs reinforcement")
+    if has_live_context:
+        reasons.append("live team/broadcast context available")
+    if not reasons and important_signals and (valuable_memories or pulse_result.get("actions")):
+        reasons.append("signals are actionable")
+
+    weighted_pressure = (
+        _as_float(pulse_result.get("risk_score"))
+        + _as_float(pulse_result.get("complexity_score"))
+        + _as_float(pulse_result.get("retry_score"))
+    )
+    if not reasons and pulse_result.get("context_budget") == "rich" and weighted_pressure >= 12.0:
+        reasons.append("task pressure is high")
+
+    if not reasons:
+        return False, ""
+
+    return True, "; ".join(reasons[:2])
+
+
+def format_context(pulse_result: dict, emit_reason: str = "") -> str:
+    """Format pulse results into a compact, ranked hook context block."""
+    budget = pulse_result.get("context_budget", "compact")
+    limits = _limits_for_budget(budget)
+    parts = [f"<cognitive-pulse-hook budget=\"{budget}\">"]
+    summary = pulse_result.get("summary") or "Cognitive pulse context available."
+    parts.append(f"Pulse: {summary}")
+    if emit_reason:
+        parts.append(f"Injected because: {emit_reason}")
+
     if pulse_result.get("metacognitive_route"):
-        parts.append(pulse_result["metacognitive_route"])
-        parts.append("")
+        parts.append(f"Mode: {pulse_result['metacognitive_route']}")
 
-    # Working memory — cross-turn continuity
-    if pulse_result.get("working_memory"):
-        parts.append("WORKING MEMORY:")
-        for wm in pulse_result["working_memory"]:
-            parts.append(f"  - {wm['content']}")
-        parts.append("")
+    if max(
+        _as_float(pulse_result.get("risk_score")),
+        _as_float(pulse_result.get("complexity_score")),
+        _as_float(pulse_result.get("retry_score")),
+    ) >= 4.0:
+        parts.append(
+            "Scores: "
+            f"risk={pulse_result.get('risk_score', 0)}, "
+            f"complexity={pulse_result.get('complexity_score', 0)}, "
+            f"novelty={pulse_result.get('novelty_score', 0)}, "
+            f"retry={pulse_result.get('retry_score', 0)}"
+        )
 
-    if pulse_result.get("relevant_memories"):
-        parts.append("RELEVANT MEMORIES:")
-        for m in pulse_result["relevant_memories"]:
-            parts.append(f"  - [{m['type']}] {m['title']} (confidence: {m.get('confidence', '?')})")
-            if m.get("preview"):
-                parts.append(f"    {m['preview']}")
+    working_memory = sorted(
+        pulse_result.get("working_memory", []) or [],
+        key=lambda item: (-_as_float(item.get("relevance"), 0.0), item.get("content", "")),
+    )[:limits["working_memory"]]
+    if working_memory:
+        parts.append("Working memory:")
+        for item in working_memory:
+            parts.append(f"- {item.get('content', '')}")
 
-    if pulse_result.get("compiled_procedure"):
-        proc = pulse_result["compiled_procedure"]
-        parts.append(f"COMPILED PROCEDURE: '{proc['name']}' ({proc['success_count']} successes)")
-        if proc.get("steps"):
-            for i, step in enumerate(proc["steps"][:5], 1):
-                parts.append(f"  {i}. {step}")
+    memories = _ranked_memories(pulse_result)[:limits["memories"]]
+    if memories:
+        parts.append("Relevant memory:")
+        for memory in memories:
+            line = f"[{memory.get('type', '?')}] {memory.get('title', '')}"
+            confidence = memory.get("confidence")
+            if confidence not in (None, ""):
+                line += f" (confidence {confidence})"
+            parts.append(f"- {line}")
+            if memory.get("preview"):
+                parts.append(f"  {memory['preview']}")
 
-    if pulse_result.get("signals"):
-        parts.append("SIGNALS:")
-        for s in pulse_result["signals"]:
-            parts.append(f"  * {s}")
+    procedures = []
+    compiled = pulse_result.get("compiled_procedure") or {}
+    if compiled:
+        label = f"compiled:{compiled.get('name', '')} ({compiled.get('success_count', 0)} successes)"
+        if compiled.get("steps"):
+            label += f" -> {compiled['steps'][0]}"
+        procedures.append(label)
+    for impasse in (pulse_result.get("impasse_matches") or [])[:limits["procedures"]]:
+        resolution = impasse.get("resolution") or impasse.get("stuck_description") or impasse.get("goal") or ""
+        procedures.append(f"impasse:{resolution[:110]}")
+    if procedures:
+        parts.append("Procedure / past fix:")
+        for item in procedures[:limits["procedures"]]:
+            parts.append(f"- {item}")
 
-    # Enforcement-grade tool requirements with gate warnings
-    actions = pulse_result.get("actions", [])
-    action_type = pulse_result.get("action_type", "")
+    signals = _ranked_signals(pulse_result)[:limits["signals"]]
+    if signals:
+        parts.append("Signals:")
+        for signal in signals:
+            parts.append(f"- {signal}")
+
+    if _has_actionable_visual_context(pulse_result):
+        visual = pulse_result.get("visual_context") or {}
+        parts.append(f"Visual context: {visual.get('window', 'unknown')}")
+        patterns = visual.get("patterns", []) or []
+        if patterns:
+            parts.append(f"- patterns: {', '.join(patterns)}")
+        if visual.get("terminal_lines"):
+            for line in visual["terminal_lines"][:limits["terminal_lines"]]:
+                parts.append(f"- {line}")
+        history = visual.get("history") or []
+        for entry in history[:1]:
+            parts.append(
+                f"- recent screen: {entry.get('title', '?')} "
+                f"patterns={entry.get('patterns', [])}"
+            )
+
+    cross_project = (pulse_result.get("cross_project_matches") or [])[:limits["cross_project"]]
+    if cross_project:
+        parts.append("Cross-project matches:")
+        for match in cross_project:
+            parts.append(f"- [{match.get('type', '?')}] {match.get('title', '')}")
+            if match.get("preview"):
+                parts.append(f"  {match['preview']}")
+
+    actions = (pulse_result.get("actions", []) or [])[:limits["actions"]]
     if actions:
-        parts.append("")
-        parts.append("REQUIRED MCP TOOLS (enforced by guard hooks):")
+        parts.append("Next tools:")
         for tool in actions:
-            reason = _tool_reason(tool, action_type)
-            parts.append(f"  >> mcp__wizard__{tool} — {reason}")
-
-        # Connect to blocking hooks so Claude understands consequences
+            parts.append(f"- mcp__wizard__{tool} — {_tool_reason(tool, pulse_result.get('action_type', ''))}")
         if "analyze_git_diff" in actions:
-            parts.append("  GATE: git commit will be BLOCKED until analyze_git_diff is called")
+            parts.append("- guard: commit stays blocked until diff review happens")
         if "smart_test" in actions or "smart_build" in actions:
-            parts.append("  GATE: session stop will be BLOCKED until tests pass")
-        if "error_diagnosis" in actions:
-            parts.append("  NOTE: Structured error analysis prevents repeat failures")
-        if "prepare_context" in actions:
-            parts.append("  NOTE: Context preparation catches anti-patterns before edits")
+            parts.append("- guard: do not stop after code changes without verification")
 
-    if pulse_result.get("visual_context"):
-        vc = pulse_result["visual_context"]
-        parts.append(f"VISUAL CONTEXT ({vc.get('window', 'unknown')}):")
-        if vc.get("patterns"):
-            parts.append(f"  Patterns: {', '.join(vc['patterns'])}")
-        if vc.get("terminal_lines"):
-            parts.append("  Terminal:")
-            for line in vc["terminal_lines"]:
-                parts.append(f"    {line}")
+    broadcasts = (pulse_result.get("instance_broadcasts") or [])[:limits["broadcasts"]]
+    if broadcasts:
+        parts.append("Peer broadcasts:")
+        for item in broadcasts:
+            snippet = item.get("memory_title") or item.get("message") or item.get("preview") or ""
+            parts.append(f"- {item.get('type', 'shared')} from {item.get('from', '?')}: {snippet[:110]}")
 
-    if pulse_result.get("cross_project_matches"):
-        parts.append("CROSS-PROJECT MATCHES (similar past errors):")
-        for m in pulse_result["cross_project_matches"]:
-            parts.append(f"  - [{m['type']}] {m['title']}")
-            if m.get("preview"):
-                parts.append(f"    {m['preview']}")
+    if pulse_result.get("active_team"):
+        team = pulse_result["active_team"]
+        parts.append(f"Active team: {team.get('name', '?')} — {team.get('summary', '')}")
+        for item in (team.get("critical_context") or [])[:limits["broadcasts"]]:
+            parts.append(f"- critical: {item}")
 
-    if (not pulse_result.get("relevant_memories")
-            and not pulse_result.get("signals")
-            and not pulse_result.get("visual_context")
-            and not actions
-            and not pulse_result.get("cross_project_matches")
-            and not pulse_result.get("context_reminder")
-            and not pulse_result.get("user_rules")):
-        parts.append("No cognitive signals. Proceed normally.")
-
-    # CRITICAL: Context rot protection + user rules — placed at END for recency bias
-    # (LLMs attend most to START and END of context, least to MIDDLE)
     if pulse_result.get("user_rules"):
-        parts.append("")
-        parts.append("USER RULES (stated earlier in this conversation):")
-        for rule in pulse_result["user_rules"]:
-            parts.append(f"  ! {rule}")
+        parts.append("User rules:")
+        for rule in pulse_result["user_rules"][:limits["rules"]]:
+            parts.append(f"- {rule}")
 
     if pulse_result.get("context_reminder"):
-        cr = pulse_result["context_reminder"]
-        parts.append("")
-        parts.append("CONTEXT REMINDER (re-injected to prevent context rot):")
-        if cr.get("original_goal"):
-            parts.append(f"  Original goal: {cr['original_goal']}")
-        if cr.get("user_constraints"):
-            parts.append("  Constraints:")
-            for c in cr["user_constraints"]:
-                parts.append(f"    - {c}")
+        reminder = pulse_result["context_reminder"]
+        parts.append("Context reminder:")
+        if reminder.get("original_goal"):
+            parts.append(f"- goal: {reminder['original_goal']}")
+        for constraint in (reminder.get("user_constraints") or [])[:limits["rules"]]:
+            parts.append(f"- constraint: {constraint}")
 
     parts.append("</cognitive-pulse-hook>")
     return "\n".join(parts)
@@ -1017,7 +1183,10 @@ def main():
         sys.exit(0)
 
     pulse_result = run_pulse(user_prompt, cwd, session_id)
-    context = format_context(pulse_result)
+    should_emit, emit_reason = should_emit_additional_context(pulse_result)
+    if not should_emit:
+        sys.exit(0)
+    context = format_context(pulse_result, emit_reason)
 
     # Output as additionalContext — Claude sees this as hook feedback
     output = {"additionalContext": context}

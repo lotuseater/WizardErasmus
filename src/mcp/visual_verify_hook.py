@@ -133,8 +133,8 @@ def extract_visual_context(ocr_text, ocr_lines, tool_name, tool_output=""):
         if new_lines:
             new_content = f"NEW since last scan: {'; '.join(new_lines[-5:])}"
 
-    context_parts = []
-    context_parts.append(f"<visual-verify tool=\"{tool_name}\">")
+    context_parts = [f"<visual-verify tool=\"{tool_name}\">"]
+    discrepancy_messages = []
 
     if patterns:
         context_parts.append(f"Visual patterns: {', '.join(patterns)}")
@@ -151,12 +151,37 @@ def extract_visual_context(ocr_text, ocr_lines, tool_name, tool_output=""):
     if tool_output:
         tool_lower = tool_output.lower()
         if "success" in tool_lower and "ERRORS_VISIBLE" in patterns:
-            context_parts.append("WARNING: Tool reports success but errors visible on screen!")
+            discrepancy_messages.append("WARNING: Tool reports success but errors visible on screen!")
         if "error" in tool_lower and "SUCCESS_VISIBLE" in patterns:
-            context_parts.append("NOTE: Tool reports error but success also visible — check which is current.")
+            discrepancy_messages.append("NOTE: Tool reports error but success also visible — check which is current.")
+
+    context_parts.extend(discrepancy_messages)
 
     context_parts.append("</visual-verify>")
-    return "\n".join(context_parts)
+    return {
+        "context": "\n".join(context_parts),
+        "patterns": patterns,
+        "recent_lines": recent_lines,
+        "new_content": new_content,
+        "discrepancy_messages": discrepancy_messages,
+    }
+
+
+def should_emit_visual_context(summary: dict | None, tool_name: str) -> bool:
+    """Only inject when the visual state adds signal beyond routine success."""
+    if not summary:
+        return False
+
+    patterns = set(summary.get("patterns", []) or [])
+    if patterns.intersection({"ERRORS_VISIBLE", "WARNINGS_VISIBLE"}):
+        return True
+    if summary.get("discrepancy_messages"):
+        return True
+    if summary.get("new_content"):
+        return True
+    if tool_name.startswith("mcp__wizard__dab_") and patterns - {"PROMPT_READY", "SUCCESS_VISIBLE"}:
+        return True
+    return False
 
 
 def _inline_abductive(error_lines: list, domain: str, past_memories: list) -> list:
@@ -302,12 +327,12 @@ def main():
         sys.exit(0)
 
     # Build visual context
-    context = extract_visual_context(ocr_text, ocr_lines, tool_name, tool_output)
+    context_summary = extract_visual_context(ocr_text, ocr_lines, tool_name, tool_output)
 
     # Write OCR results to shared cache (cognitive_pulse_hook reads this)
     try:
         sys.path.insert(0, WIZARD_DIR)
-        from hook_utils import write_ocr_cache, log_screen_state, hook_send
+        from hook_utils import write_ocr_cache, log_screen_state, hook_send, get_screen_history
         patterns_for_cache = []
         text_lower = ocr_text.lower()
         if any(kw in text_lower for kw in ERROR_KEYWORDS):
@@ -347,10 +372,14 @@ def main():
                 curr_patterns = set(patterns_for_cache)
                 # New error appeared that wasn't there before
                 if "ERRORS_VISIBLE" in curr_patterns and "ERRORS_VISIBLE" not in prev_patterns:
-                    context += "\n\nREGRESSION: Errors appeared that weren't visible before!"
+                    context_summary["context"] += "\n\nREGRESSION: Errors appeared that weren't visible before!"
+                    context_summary.setdefault("discrepancy_messages", []).append(
+                        "REGRESSION: Errors appeared that weren't visible before!")
                 # Success disappeared
                 if "SUCCESS_VISIBLE" in prev_patterns and "SUCCESS_VISIBLE" not in curr_patterns:
-                    context += "\n\nREGRESSION: Previous success is now gone!"
+                    context_summary["context"] += "\n\nREGRESSION: Previous success is now gone!"
+                    context_summary.setdefault("discrepancy_messages", []).append(
+                        "REGRESSION: Previous success is now gone!")
         except Exception:
             pass
 
@@ -363,10 +392,10 @@ def main():
     except Exception:
         pass
 
-    if context:
+    if context_summary:
         # Self-execute: when errors visible, do inline error diagnosis
         # (instead of recommending error_diagnosis tool which Claude ignores 99% of the time)
-        if "ERRORS_VISIBLE" in (context or ""):
+        if "ERRORS_VISIBLE" in (context_summary.get("patterns", []) or []):
             try:
                 sys.path.insert(0, WIZARD_DIR)
                 import wizard_db as db
@@ -390,12 +419,12 @@ def main():
                     query = " ".join(error_lines[0].split()[:8])
                     past_fixes = db.recall_memories(query=query, max_results=2)
                     if past_fixes:
-                        context += "\n\nPAST FIXES FOR SIMILAR ERRORS:"
+                        context_summary["context"] += "\n\nPAST FIXES FOR SIMILAR ERRORS:"
                         for fix in past_fixes:
-                            context += f"\n  - [{fix.get('memory_type','')}] {fix['title']}"
+                            context_summary["context"] += f"\n  - [{fix.get('memory_type','')}] {fix['title']}"
                             preview = (fix.get("content") or "")[:100]
                             if preview:
-                                context += f"\n    {preview}"
+                                context_summary["context"] += f"\n    {preview}"
 
                     # 3. Inline abductive_explain — generate hypotheses automatically
                     # (instead of waiting for Claude to call abductive_explain)
@@ -406,12 +435,12 @@ def main():
                         domain = "security"
                     hypotheses = _inline_abductive(error_lines, domain, past_fixes)
                     if hypotheses:
-                        context += "\n\nAUTO-HYPOTHESES (most likely causes):"
+                        context_summary["context"] += "\n\nAUTO-HYPOTHESES (most likely causes):"
                         for h in hypotheses[:3]:
-                            context += f"\n  {h['rank']}. {h['name']} (score: {h['score']:.2f})"
-                            context += f"\n     {h['reasoning']}"
+                            context_summary["context"] += f"\n  {h['rank']}. {h['name']} (score: {h['score']:.2f})"
+                            context_summary["context"] += f"\n     {h['reasoning']}"
                             if h.get("past_match"):
-                                context += f"\n     CONFIRMED: seen before in memory"
+                                context_summary["context"] += "\n     CONFIRMED: seen before in memory"
 
                     # 4. Check for compiled procedure that matches this error type
                     patterns = db.get_compiled_patterns()
@@ -425,9 +454,12 @@ def main():
                                 except Exception:
                                     steps = []
                             if steps:
-                                context += f"\n\nCOMPILED FIX: '{p['pattern_name']}' ({p.get('success_count',0)} successes)"
+                                context_summary["context"] += (
+                                    f"\n\nCOMPILED FIX: '{p['pattern_name']}' "
+                                    f"({p.get('success_count',0)} successes)"
+                                )
                                 for i, s in enumerate(steps[:5], 1):
-                                    context += f"\n  {i}. {s}"
+                                    context_summary["context"] += f"\n  {i}. {s}"
                             break
 
                     # 4. Track error count in session for impasse detection
@@ -440,13 +472,17 @@ def main():
                         state["cwd"] = cwd
                     save_session_state(state, cwd, session_id)
                     if error_count >= 3:
-                        context += f"\n\nWARNING: {error_count} errors this session. Consider detect_impasse for stuck-state analysis."
+                        context_summary["context"] += (
+                            f"\n\nWARNING: {error_count} errors this session. "
+                            f"Consider detect_impasse for stuck-state analysis."
+                        )
 
             except Exception:
                 pass
 
-        output = {"additionalContext": context}
-        print(json.dumps(output))
+        if should_emit_visual_context(context_summary, tool_name):
+            output = {"additionalContext": context_summary["context"]}
+            print(json.dumps(output))
 
     sys.exit(0)
 
