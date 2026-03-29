@@ -147,7 +147,6 @@ export function renderAutomationPanel(state: AutomationPanelState): string {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
       gap: 10px;
-      margin-top: 14px;
     }
     .stat {
       background: #fff;
@@ -302,15 +301,9 @@ export function renderAutomationPanel(state: AutomationPanelState): string {
       <div class="panel-header">
         <div>
           <h1>Wizard Erasmus Automation</h1>
-          <p class="sub">Docked sidebar surface for DAB, seeded smoke tests, and fast operator controls.</p>
+          <p class="sub">Docked sidebar surface for DAB, seeded smoke tests, and fast controls.</p>
         </div>
         <span class="version-badge" data-testid="automation-version-badge">v${escapeHtml(state.extensionVersion)} | overlay ${state.overlayEnabled ? 'on' : 'off'} | hints ${state.hintsVisible ? 'on' : 'off'}</span>
-      </div>
-      <div class="stats">
-        <div class="stat"><strong>${state.teamCount}</strong>Active Teams</div>
-        <div class="stat"><strong>${state.workerCount}</strong>Tracked Workers</div>
-        <div class="stat"><strong>${state.fenrusAvailable ? 'Yes' : 'No'}</strong>Fenrus CLI</div>
-        <div class="stat"><strong>${state.recoveryEnabled ? 'On' : 'Off'}</strong>Recovery</div>
       </div>
     </section>
     <section class="panel" data-testid="automation-toolbar-panel">
@@ -325,6 +318,14 @@ export function renderAutomationPanel(state: AutomationPanelState): string {
     </section>
     <section class="panel" data-testid="automation-last-action-panel">
       <div class="message" data-testid="automation-last-action">Last action: ${escapeHtml(lastMessage)}<span>Generated at ${escapeHtml(state.generatedAt)}</span></div>
+    </section>
+    <section class="panel" data-testid="automation-stats-panel">
+      <div class="stats">
+        <div class="stat"><strong>${state.teamCount}</strong>Active Teams</div>
+        <div class="stat"><strong>${state.workerCount}</strong>Tracked Workers</div>
+        <div class="stat"><strong>${state.fenrusAvailable ? 'Yes' : 'No'}</strong>Fenrus CLI</div>
+        <div class="stat"><strong>${state.recoveryEnabled ? 'On' : 'Off'}</strong>Recovery</div>
+      </div>
     </section>
     <section class="panel" data-testid="automation-create-team-panel">
       <div class="panel-subheader">

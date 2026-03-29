@@ -302,14 +302,7 @@ export class WizardService {
     async loadSnapshot(): Promise<TeamSnapshot> {
         const runtime = this.getRuntimeConfig();
         const fenrusAvailable = await this.isFenrusAvailable(runtime);
-        await runPythonFunction<Record<string, unknown>>({
-            pythonPath: runtime.pythonPath,
-            modulePath: runtime.mcpDir,
-            moduleName: 'wizard_mcp_server',
-            functionName: 'tool_sync_team_coordination',
-            kwargs: {},
-            timeoutMs: 20000,
-        });
+        await this.callMcpTool<Record<string, unknown>>('tool_sync_team_coordination', {}, 20000, runtime);
         const payload = await runPythonFunction<ExtensionSnapshotPayload>({
             pythonPath: runtime.pythonPath,
             modulePath: runtime.mcpDir,
@@ -338,14 +331,7 @@ export class WizardService {
         bootstrap?: TeamBootstrapResult;
     }> {
         const runtime = this.getRuntimeConfig();
-        const result = await runPythonFunction<TeamCreateResult>({
-            pythonPath: runtime.pythonPath,
-            modulePath: runtime.mcpDir,
-            moduleName: 'wizard_mcp_server',
-            functionName: 'tool_create_team',
-            kwargs: { name, task },
-            timeoutMs: 25000,
-        });
+        const result = await this.callMcpTool<TeamCreateResult>('tool_create_team', { name, task }, 25000, runtime);
 
         result.protocolContextCount = await this.applyTeamworkProtocolById(result.team_id);
 
@@ -381,14 +367,7 @@ export class WizardService {
         }
 
         const runtime = this.getRuntimeConfig();
-        await runPythonFunction<Record<string, unknown>>({
-            pythonPath: runtime.pythonPath,
-            modulePath: runtime.mcpDir,
-            moduleName: 'wizard_mcp_server',
-            functionName: 'dab_focus',
-            kwargs: { hwnd: agent.vscode_hwnd },
-            timeoutMs: 10000,
-        });
+        await this.callMcpTool<Record<string, unknown>>('dab_focus', { hwnd: agent.vscode_hwnd }, 10000, runtime);
     }
 
     async exportSnapshotDocument(snapshot?: TeamSnapshot): Promise<TeamSnapshot> {
@@ -485,19 +464,12 @@ export class WizardService {
 
     async bootstrapTeam(team: Pick<TeamData, 'id' | 'name' | 'task'>): Promise<TeamBootstrapResult> {
         const runtime = this.getRuntimeConfig();
-        const result = await runPythonFunction<TeamBootstrapResult>({
-            pythonPath: runtime.pythonPath,
-            modulePath: runtime.mcpDir,
-            moduleName: 'wizard_mcp_server',
-            functionName: 'tool_bootstrap_team',
-            kwargs: {
-                team_id: team.id,
-                project_path: firstWorkspaceFolder() || runtime.projectRoot,
-                worker_launch_command: runtime.team.workerLaunchCommand,
-                notify_fenrus: runtime.team.notifyFenrusOnBootstrap,
-            },
-            timeoutMs: 120000,
-        });
+        const result = await this.callMcpTool<TeamBootstrapResult>('tool_bootstrap_team', {
+            team_id: team.id,
+            project_path: firstWorkspaceFolder() || runtime.projectRoot,
+            worker_launch_command: runtime.team.workerLaunchCommand,
+            notify_fenrus: runtime.team.notifyFenrusOnBootstrap,
+        }, 120000, runtime);
 
         if (result.status !== 'ok') {
             throw new Error(result.msg || result.message || `Failed to bootstrap team "${team.name}".`);
@@ -703,20 +675,13 @@ export class WizardService {
 
     async suggestRecovery(team: TeamData, member: AgentInfo, observation: RecoveryObservation): Promise<RecoverySuggestion | undefined> {
         const runtime = this.getRuntimeConfig();
-        const response = await runPythonFunction<{ status: string; suggestion?: RecoverySuggestion | null }>({
-            pythonPath: runtime.pythonPath,
-            modulePath: runtime.mcpDir,
-            moduleName: 'wizard_mcp_server',
-            functionName: 'tool_suggest_team_recovery',
-            kwargs: {
-                team_id: team.id,
-                instance_id: member.instance_id || member.id,
-                stale_refreshes: observation.staleRefreshes,
-                no_progress_refreshes: observation.noProgressRefreshes,
-                minutes_since_change: observation.minutesSinceChange,
-            },
-            timeoutMs: 15000,
-        });
+        const response = await this.callMcpTool<{ status: string; suggestion?: RecoverySuggestion | null }>('tool_suggest_team_recovery', {
+            team_id: team.id,
+            instance_id: member.instance_id || member.id,
+            stale_refreshes: observation.staleRefreshes,
+            no_progress_refreshes: observation.noProgressRefreshes,
+            minutes_since_change: observation.minutesSinceChange,
+        }, 15000, runtime);
 
         return response.suggestion || undefined;
     }
@@ -760,37 +725,23 @@ export class WizardService {
         dependencyNote?: string;
     } = {}): Promise<void> {
         const runtime = this.getRuntimeConfig();
-        await runPythonFunction<void>({
-            pythonPath: runtime.pythonPath,
-            modulePath: runtime.mcpDir,
-            moduleName: 'wizard_mcp_server',
-            functionName: 'tool_reassign_team_member',
-            kwargs: {
-                team_id: team.id,
-                instance_id: member.instance_id || member.id,
-                subtask,
-                instruction: options.instruction,
-                waiting_on_type: options.waitingOnType,
-                waiting_on_target: options.waitingOnTarget,
-                dependency_note: options.dependencyNote,
-            },
-            timeoutMs: 15000,
-        });
+        await this.callMcpTool<void>('tool_reassign_team_member', {
+            team_id: team.id,
+            instance_id: member.instance_id || member.id,
+            subtask,
+            instruction: options.instruction,
+            waiting_on_type: options.waitingOnType,
+            waiting_on_target: options.waitingOnTarget,
+            dependency_note: options.dependencyNote,
+        }, 15000, runtime);
     }
 
     async sendTeamReminder(team: TeamData, message: string): Promise<void> {
         const runtime = this.getRuntimeConfig();
-        await runPythonFunction<void>({
-            pythonPath: runtime.pythonPath,
-            modulePath: runtime.mcpDir,
-            moduleName: 'wizard_mcp_server',
-            functionName: 'tool_team_remind',
-            kwargs: {
-                team_id: team.id,
-                message,
-            },
-            timeoutMs: 15000,
-        });
+        await this.callMcpTool<void>('tool_team_remind', {
+            team_id: team.id,
+            message,
+        }, 15000, runtime);
     }
 
     async loadResumePacket(team: TeamData, member: AgentInfo): Promise<Record<string, unknown> | undefined> {
@@ -810,18 +761,11 @@ export class WizardService {
 
     async loadTeamEvents(team: TeamData, member?: AgentInfo, limit = 25): Promise<TeamEvent[]> {
         const runtime = this.getRuntimeConfig();
-        const response = await runPythonFunction<{ status: string; events?: TeamEvent[] }>({
-            pythonPath: runtime.pythonPath,
-            modulePath: runtime.mcpDir,
-            moduleName: 'wizard_mcp_server',
-            functionName: 'tool_team_event_log',
-            kwargs: {
-                team_id: team.id,
-                instance_id: member ? (member.instance_id || member.id) : undefined,
-                limit,
-            },
-            timeoutMs: 15000,
-        });
+        const response = await this.callMcpTool<{ status: string; events?: TeamEvent[] }>('tool_team_event_log', {
+            team_id: team.id,
+            instance_id: member ? (member.instance_id || member.id) : undefined,
+            limit,
+        }, 15000, runtime);
 
         return response.events || [];
     }
@@ -835,23 +779,16 @@ export class WizardService {
         confidence?: number;
     }): Promise<void> {
         const runtime = this.getRuntimeConfig();
-        await runPythonFunction<void>({
-            pythonPath: runtime.pythonPath,
-            modulePath: runtime.mcpDir,
-            moduleName: 'wizard_mcp_server',
-            functionName: 'tool_update_team_belief',
-            kwargs: {
-                team_id: team.id,
-                instance_id: member.instance_id || member.id,
-                belief_summary: belief.beliefSummary,
-                current_focus: belief.currentFocus,
-                believed_state: belief.believedState,
-                blocker: belief.blocker,
-                next_step: belief.nextStep,
-                confidence: belief.confidence,
-            },
-            timeoutMs: 15000,
-        });
+        await this.callMcpTool<void>('tool_update_team_belief', {
+            team_id: team.id,
+            instance_id: member.instance_id || member.id,
+            belief_summary: belief.beliefSummary,
+            current_focus: belief.currentFocus,
+            believed_state: belief.believedState,
+            blocker: belief.blocker,
+            next_step: belief.nextStep,
+            confidence: belief.confidence,
+        }, 15000, runtime);
     }
 
     async setWorkerDependency(team: TeamData, member: AgentInfo, dependency: {
@@ -862,22 +799,15 @@ export class WizardService {
         status?: 'active' | 'resolved';
     }): Promise<void> {
         const runtime = this.getRuntimeConfig();
-        await runPythonFunction<void>({
-            pythonPath: runtime.pythonPath,
-            modulePath: runtime.mcpDir,
-            moduleName: 'wizard_mcp_server',
-            functionName: 'tool_set_team_dependency',
-            kwargs: {
-                team_id: team.id,
-                source_instance_id: member.instance_id || member.id,
-                target_instance_id: dependency.targetInstanceId,
-                dependency_kind: dependency.dependencyKind,
-                dependency_label: dependency.dependencyLabel,
-                blocking: dependency.blocking,
-                status: dependency.status,
-            },
-            timeoutMs: 15000,
-        });
+        await this.callMcpTool<void>('tool_set_team_dependency', {
+            team_id: team.id,
+            source_instance_id: member.instance_id || member.id,
+            target_instance_id: dependency.targetInstanceId,
+            dependency_kind: dependency.dependencyKind,
+            dependency_label: dependency.dependencyLabel,
+            blocking: dependency.blocking,
+            status: dependency.status,
+        }, 15000, runtime);
     }
 
     private async setFenrusProtocol(teamId: string): Promise<void> {
@@ -930,22 +860,15 @@ export class WizardService {
         } = {},
     ): Promise<RecoveryActionResult> {
         const runtime = this.getRuntimeConfig();
-        const result = await runPythonFunction<RecoveryActionResult>({
-            pythonPath: runtime.pythonPath,
-            modulePath: runtime.mcpDir,
-            moduleName: 'wizard_mcp_server',
-            functionName: 'tool_apply_team_recovery',
-            kwargs: {
-                team_id: teamId,
-                instance_id: member.instance_id || member.id,
-                action,
-                auto_applied: Boolean(options.autoApplied),
-                message: options.message,
-                stop_old_instance: options.stopOldInstance,
-                subtask: options.subtask,
-            },
-            timeoutMs: action === 'restart' || action === 'replace' ? 60000 : 20000,
-        });
+        const result = await this.callMcpTool<RecoveryActionResult>('tool_apply_team_recovery', {
+            team_id: teamId,
+            instance_id: member.instance_id || member.id,
+            action,
+            auto_applied: Boolean(options.autoApplied),
+            message: options.message,
+            stop_old_instance: options.stopOldInstance,
+            subtask: options.subtask,
+        }, action === 'restart' || action === 'replace' ? 60000 : 20000, runtime);
 
         if (result.status !== 'ok') {
             throw new Error(result.msg || result.message || `Recovery action "${action}" failed.`);
@@ -979,19 +902,12 @@ export class WizardService {
             maxBulletsPerTurn: runtime.fenrus.maxBulletsPerTurn,
         });
 
-        const instance = await runPythonFunction<InstanceCreateResult>({
-            pythonPath: runtime.pythonPath,
-            modulePath: runtime.mcpDir,
-            moduleName: 'wizard_mcp_server',
-            functionName: 'tool_create_instance',
-            kwargs: {
-                project_path: projectPath,
-                project_name: runtime.fenrus.projectName,
-                launch_command: runtime.fenrus.launchCommand,
-                initial_instruction: initialInstruction,
-            },
-            timeoutMs: 45000,
-        });
+        const instance = await this.callMcpTool<InstanceCreateResult>('tool_create_instance', {
+            project_path: projectPath,
+            project_name: runtime.fenrus.projectName,
+            launch_command: runtime.fenrus.launchCommand,
+            initial_instruction: initialInstruction,
+        }, 45000, runtime);
 
         if (instance.status !== 'ok') {
             return {
@@ -1061,5 +977,21 @@ export class WizardService {
     private async isFenrusAvailable(runtime = this.getRuntimeConfig()): Promise<boolean> {
         const launchBinary = parseCommandBinary(runtime.fenrus.launchCommand);
         return runtime.fenrus.enabled && Boolean(launchBinary) && await this.commandExists(launchBinary);
+    }
+
+    private async callMcpTool<T>(
+        functionName: string,
+        args: Record<string, unknown>,
+        timeoutMs: number,
+        runtime = this.getRuntimeConfig(),
+    ): Promise<T> {
+        return await runPythonFunction<T>({
+            pythonPath: runtime.pythonPath,
+            modulePath: runtime.mcpDir,
+            moduleName: 'wizard_mcp_server',
+            functionName,
+            args: [args],
+            timeoutMs,
+        });
     }
 }
