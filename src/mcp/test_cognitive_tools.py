@@ -3390,12 +3390,27 @@ class TestCognitivePulse:
         assert result["status"] == "ok"
         assert len(result.get("relevant_memories", [])) >= 1
 
+    def test_pulse_includes_decision_fields(self):
+        """The shared pulse core should expose deterministic gating fields."""
+        result = mcp.tool_cognitive_pulse({
+            "user_input": "investigate why the websocket auth flow is failing",
+            "action_type": "debug",
+            "cwd": os.getcwd(),
+            "session_id": "pulse-decision-fields",
+        })
+        assert "needs_prepare_context" in result
+        assert "prepare_reason" in result
+        assert result["context_budget"] in ("compact", "standard", "rich")
+        for field in ("risk_score", "complexity_score", "novelty_score", "retry_score"):
+            assert field in result
+
     def test_pulse_detects_retry_antipattern(self):
         """Should signal retry anti-pattern."""
         result = mcp.tool_cognitive_pulse({
             "user_input": "let me try again, it's still failing",
         })
         assert any("ANTI-PATTERN" in s for s in result["signals"])
+        assert result["needs_prepare_context"] is True
 
     def test_pulse_detects_rewrite_antipattern(self):
         """Should signal large rewrite anti-pattern."""
@@ -3409,10 +3424,12 @@ class TestCognitivePulse:
         result = mcp.tool_cognitive_pulse({
             "user_input": "modify the authentication system and permissions",
             "action_type": "edit",
+            "files_involved": "src/security/governor.cpp,src/security/allowlist.cpp",
         })
         assert any("security" in s.lower() or "caution" in s.lower()
                    for s in result["signals"])
         assert "confidence_check" in result["actions"]
+        assert result["needs_prepare_context"] is True
 
     def test_pulse_suggests_build_tools(self):
         """Should suggest smart_build for build actions."""
@@ -3476,6 +3493,22 @@ class TestCognitivePulse:
         })
         assert any("review" in s.lower() for s in result["signals"])
 
+    def test_pulse_ignores_excluded_due_reviews(self):
+        """Due memories marked disproven/superseded should not trigger review signals."""
+        import time
+        mem_id = db.save_memory("semantic", "old incorrect fact", "test")
+        now_ms = int(time.time() * 1000)
+        with db.get_db() as conn:
+            conn.execute(
+                "UPDATE structured_memory SET next_review = ?, epistemic_status = 'disproven' "
+                "WHERE id = ?",
+                (now_ms - 86400000, mem_id)
+            )
+        result = mcp.tool_cognitive_pulse({
+            "user_input": "start working",
+        })
+        assert not any("review" in s.lower() for s in result["signals"])
+
     def test_pulse_warns_about_defeated_memories(self):
         """Should warn when recalled memories have defeaters."""
         mem_id = db.save_memory("semantic", "Build requires gcc-12",
@@ -3499,6 +3532,7 @@ class TestCognitivePulse:
             "files_involved": "file1.py,file2.py,file3.py,file4.py",
         })
         assert any("scope" in s.lower() for s in result["signals"])
+        assert result["needs_prepare_context"] is True
 
     def test_pulse_debug_recommends_counterfactual(self):
         """Should recommend counterfactual for debugging."""
@@ -3521,6 +3555,30 @@ class TestCognitivePulse:
                 "WHERE tool_name = 'cognitive_pulse'"
             ).fetchone()["c"]
         assert count >= 1
+
+    def test_pulse_continue_previous_triggers_prepare(self):
+        """Continuation prompts should force context expansion."""
+        result = mcp.tool_cognitive_pulse({
+            "user_input": "continue previous work on the logout hang from last time",
+            "cwd": os.getcwd(),
+            "session_id": "continue-previous",
+        })
+        assert result["needs_prepare_context"] is True
+        assert "continue_previous_work" in result["hard_triggers"]
+
+    def test_pulse_known_compiled_procedure_can_skip_prepare(self):
+        """A known low-risk compiled procedure should stay on the fast path."""
+        db.record_pattern_step("fix_linker", ["inspect CMakeLists", "link dependency", "rebuild"])
+        db.record_pattern_step("fix_linker", ["inspect CMakeLists", "link dependency", "rebuild"])
+        db.record_pattern_step("fix_linker", ["inspect CMakeLists", "link dependency", "rebuild"])
+        result = mcp.tool_cognitive_pulse({
+            "user_input": "fix linker issue",
+            "action_type": "debug",
+            "cwd": os.getcwd(),
+            "session_id": "compiled-fast-path",
+        })
+        assert result.get("compiled_procedure")
+        assert result["needs_prepare_context"] is False
 
 
 # ═══════════════════════════════════════════════════════════════════════

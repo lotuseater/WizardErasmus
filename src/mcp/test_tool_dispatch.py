@@ -17,6 +17,7 @@ from unittest.mock import patch, MagicMock
 # Use a temp DB for tests
 TEST_DB = os.path.join(tempfile.gettempdir(), "wizard_test_dispatch.db")
 os.environ["WIZARD_DB"] = TEST_DB
+os.environ["WIZARD_DISABLE_DAB_INLINE"] = "1"
 
 if os.path.exists(TEST_DB):
     os.remove(TEST_DB)
@@ -657,6 +658,28 @@ class TestInstanceManagement:
             "initial_instruction": "Fix the build"
         })
         assert result["status"] == "ok"
+
+    @patch("wizard_mcp_server.time.sleep")
+    @patch("wizard_mcp_server.subprocess.run")
+    def test_create_instance_with_custom_launch_command(self, mock_run, mock_sleep):
+        """Custom launch commands use the generic launcher and support custom display names."""
+        mock_run.side_effect = [
+            mock_dab_result({"status": "ok"}),
+            mock_dab_result({"status": "ok", "matches": [{"hwnd": 9999, "title": "Repo - VS Code"}]}),
+            mock_dab_result({"status": "ok", "hwnd": 9999, "command": "codex"}),
+            mock_dab_result({"status": "ok", "text": "Codex ready"}),
+        ]
+
+        result = mcp.tool_create_instance({
+            "project_path": "C:/Projects/Repo",
+            "project_name": "Fenrus",
+            "launch_command": "codex",
+        })
+
+        assert result["status"] == "ok"
+        assert result["project_name"] == "Fenrus"
+        assert result["launch_command"] == "codex"
+        assert any("launch_agent" in call.args[0][2] for call in mock_run.call_args_list)
 
     @patch("wizard_mcp_server.time.sleep")
     @patch("wizard_mcp_server.subprocess.run")
