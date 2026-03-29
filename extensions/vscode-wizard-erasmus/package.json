@@ -46,6 +46,10 @@
         "icon": "$(refresh)"
       },
       {
+        "command": "wizard-erasmus.openAutomationPanel",
+        "title": "Wizard: Open Automation Panel"
+      },
+      {
         "command": "wizard-erasmus.focusAgent",
         "title": "Wizard: Focus Agent Window"
       },
@@ -124,6 +128,11 @@
         },
         {
           "command": "wizard-erasmus.runHealthCheck",
+          "when": "view == wizard-erasmus.teams",
+          "group": "navigation"
+        },
+        {
+          "command": "wizard-erasmus.openAutomationPanel",
           "when": "view == wizard-erasmus.teams",
           "group": "navigation"
         },
@@ -340,7 +349,7 @@
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
     "compile:test": "tsc -p ./tsconfig.test.json",
-    "test": "npm run compile:test && node --test out-test/test/paths.test.js out-test/test/team-model.test.js out-test/test/fenrus.test.js out-test/test/teamwork-protocol.test.js out-test/test/claude-conversation-insights.test.js out-test/test/recovery.test.js"
+    "test": "npm run compile:test && node --test out-test/test/paths.test.js out-test/test/team-model.test.js out-test/test/fenrus.test.js out-test/test/teamwork-protocol.test.js out-test/test/claude-conversation-insights.test.js out-test/test/recovery.test.js out-test/test/automation-panel-render.test.js"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",

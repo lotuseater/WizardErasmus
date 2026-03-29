@@ -69,6 +69,14 @@ export interface TeamBootstrapResult {
     msg?: string;
 }
 
+export interface AutomationDemoSeedResult {
+    teamId: string;
+    name: string;
+    workerCount: number;
+    fenrusInstanceId: string;
+    workerInstanceIds: string[];
+}
+
 export interface FenrusSettings {
     enabled: boolean;
     autoProvisionOnTeamCreate: boolean;
@@ -465,6 +473,201 @@ export class WizardService {
         }
 
         return result;
+    }
+
+    async seedAutomationDemoTeam(): Promise<AutomationDemoSeedResult> {
+        const runtime = this.getRuntimeConfig();
+        const teamName = 'automation-demo';
+        const task = 'Automation-safe demo team for the panel and DAB visual tests.';
+        const subtasks = [
+            'Split auth logic into focused modules',
+            'Add verification coverage and test fixes',
+        ];
+        const approvedPlan = [
+            `Approved demo plan for ${teamName}`,
+            'Directors: Wizard Erasmus and Fenrus',
+            `Goal: ${task}`,
+            'Fenrus reviewed the seeded plan so the UI can show the co-director workflow without launching real agents.',
+            'Execution:',
+            `1. Worker 1 handles: ${subtasks[0]}`,
+            `2. Worker 2 handles: ${subtasks[1]}`,
+            'Common rules:',
+            '- Report changed files, commands run, blockers, and remaining risks.',
+            '- Escalate to Wizard Erasmus and Fenrus if the approach looks weak or blocked.',
+        ].join('\n');
+
+        const teamId = await runPythonFunction<string>({
+            pythonPath: runtime.pythonPath,
+            modulePath: runtime.mcpDir,
+            moduleName: 'wizard_db',
+            functionName: 'create_team',
+            kwargs: {
+                name: teamName,
+                task,
+                overseer_instance_id: 'wizard-main',
+            },
+            timeoutMs: 10000,
+        });
+
+        await runPythonFunction<void>({
+            pythonPath: runtime.pythonPath,
+            modulePath: runtime.mcpDir,
+            moduleName: 'wizard_db',
+            functionName: 'add_team_member',
+            kwargs: {
+                team_id: teamId,
+                instance_id: 'wizard-main',
+                role: 'overseer',
+                subtask: 'Direct the demo workers and keep the plan coherent.',
+            },
+            timeoutMs: 10000,
+        });
+
+        await this.applyTeamworkProtocolById(teamId);
+        await this.setTeamContext(teamId, 'original_task', task, 'critical');
+        await this.setTeamContext(teamId, 'worker_count', String(subtasks.length), 'normal');
+        await this.setTeamContext(teamId, 'approved_plan', approvedPlan, 'critical');
+        for (let index = 0; index < subtasks.length; index += 1) {
+            await this.setTeamContext(teamId, `subtask_${index}`, subtasks[index], 'high');
+        }
+
+        const fenrusInstanceId = await runPythonFunction<string>({
+            pythonPath: runtime.pythonPath,
+            modulePath: runtime.mcpDir,
+            moduleName: 'wizard_db',
+            functionName: 'create_instance',
+            kwargs: {
+                project_path: runtime.projectRoot,
+                project_name: runtime.fenrus.projectName,
+                launch_command: runtime.fenrus.launchCommand,
+            },
+            timeoutMs: 10000,
+        });
+        await runPythonFunction<void>({
+            pythonPath: runtime.pythonPath,
+            modulePath: runtime.mcpDir,
+            moduleName: 'wizard_db',
+            functionName: 'add_team_member',
+            kwargs: {
+                team_id: teamId,
+                instance_id: fenrusInstanceId,
+                role: runtime.fenrus.role,
+                subtask: FENRUS_TEAM_SUBTASK,
+            },
+            timeoutMs: 10000,
+        });
+        await runPythonFunction<void>({
+            pythonPath: runtime.pythonPath,
+            modulePath: runtime.mcpDir,
+            moduleName: 'wizard_db',
+            functionName: 'update_instance',
+            kwargs: {
+                instance_id: fenrusInstanceId,
+                state: 'working',
+                current_task: 'Review the seeded plan and watch worker execution.',
+                project_name: runtime.fenrus.projectName,
+            },
+            timeoutMs: 10000,
+        });
+        await this.setTeamContext(teamId, 'fenrus_instance_id', fenrusInstanceId, 'high');
+
+        const workerInstanceIds: string[] = [];
+        for (let index = 0; index < subtasks.length; index += 1) {
+            const workerName = `automation-demo-worker-${index + 1}`;
+            const workerId = await runPythonFunction<string>({
+                pythonPath: runtime.pythonPath,
+                modulePath: runtime.mcpDir,
+                moduleName: 'wizard_db',
+                functionName: 'create_instance',
+                kwargs: {
+                    project_path: runtime.projectRoot,
+                    project_name: workerName,
+                    launch_command: runtime.team.workerLaunchCommand,
+                },
+                timeoutMs: 10000,
+            });
+            workerInstanceIds.push(workerId);
+            await runPythonFunction<void>({
+                pythonPath: runtime.pythonPath,
+                modulePath: runtime.mcpDir,
+                moduleName: 'wizard_db',
+                functionName: 'add_team_member',
+                kwargs: {
+                    team_id: teamId,
+                    instance_id: workerId,
+                    role: 'worker',
+                    subtask: subtasks[index],
+                },
+                timeoutMs: 10000,
+            });
+            await runPythonFunction<void>({
+                pythonPath: runtime.pythonPath,
+                modulePath: runtime.mcpDir,
+                moduleName: 'wizard_db',
+                functionName: 'update_instance',
+                kwargs: {
+                    instance_id: workerId,
+                    state: 'working',
+                    current_task: subtasks[index],
+                    project_name: workerName,
+                },
+                timeoutMs: 10000,
+            });
+            await runPythonFunction<void>({
+                pythonPath: runtime.pythonPath,
+                modulePath: runtime.mcpDir,
+                moduleName: 'wizard_db',
+                functionName: 'update_team_member',
+                kwargs: {
+                    team_id: teamId,
+                    instance_id: workerId,
+                    status: 'working',
+                    progress: 'Seeded for visual automation.',
+                    last_checked: Date.now(),
+                },
+                timeoutMs: 10000,
+            });
+        }
+
+        await runPythonFunction<void>({
+            pythonPath: runtime.pythonPath,
+            modulePath: runtime.mcpDir,
+            moduleName: 'wizard_db',
+            functionName: 'append_team_event',
+            kwargs: {
+                team_id: teamId,
+                event_type: 'plan_approved',
+                summary: 'Automation panel seeded a demo plan for visual testing.',
+                severity: 'info',
+                source: 'wizard-automation-panel',
+                details_json: {
+                    fenrus_instance_id: fenrusInstanceId,
+                    workers: workerInstanceIds,
+                },
+                confidence: 0.95,
+                auto_applied: true,
+            },
+            timeoutMs: 10000,
+        });
+        await runPythonFunction<void>({
+            pythonPath: runtime.pythonPath,
+            modulePath: runtime.mcpDir,
+            moduleName: 'wizard_db',
+            functionName: 'update_team_status',
+            kwargs: {
+                team_id: teamId,
+                status: 'active',
+            },
+            timeoutMs: 10000,
+        });
+
+        return {
+            teamId,
+            name: teamName,
+            workerCount: subtasks.length,
+            fenrusInstanceId,
+            workerInstanceIds,
+        };
     }
 
     async suggestRecovery(team: TeamData, member: AgentInfo, observation: RecoveryObservation): Promise<RecoverySuggestion | undefined> {

@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 
+import { AutomationPanelController } from './automation-panel';
 import { buildClaudeInsightsMarkdown } from './claude-conversation-insights';
 import { AgentInfo, TeamData } from './team-model';
 import { promptCreateTeam, TeamTreeProvider, TreeNode } from './team-tree-view';
@@ -10,9 +11,11 @@ let treeProvider: TeamTreeProvider | undefined;
 export function activate(context: vscode.ExtensionContext) {
     const service = new WizardService(context);
     treeProvider = new TeamTreeProvider(service);
+    const automationPanel = new AutomationPanelController(service, treeProvider);
 
     context.subscriptions.push(
         treeProvider,
+        automationPanel,
         vscode.window.createTreeView('wizard-erasmus.teams', {
             treeDataProvider: treeProvider,
             showCollapseAll: true,
@@ -27,12 +30,18 @@ export function activate(context: vscode.ExtensionContext) {
             const teamId = await promptCreateTeam(service);
             if (teamId) {
                 await treeProvider?.refresh();
+                await automationPanel.refresh(false);
             }
             return teamId;
         }),
         vscode.commands.registerCommand('wizard-erasmus.refreshTeams', async () => {
             await treeProvider?.refresh();
+            await automationPanel.refresh(false);
             return treeProvider?.getSnapshot();
+        }),
+        vscode.commands.registerCommand('wizard-erasmus.openAutomationPanel', async () => {
+            await automationPanel.open();
+            return true;
         }),
         vscode.commands.registerCommand('wizard-erasmus.focusAgent', async (agent: AgentInfo) => {
             try {
