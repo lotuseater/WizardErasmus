@@ -229,8 +229,8 @@
         },
         "wizard-erasmus.fenrus.autoProvisionOnTeamCreate": {
           "type": "boolean",
-          "default": false,
-          "description": "Automatically launch a Fenrus helper instance when a new team is created."
+          "default": true,
+          "description": "Automatically launch a Fenrus helper instance when a new team is created. If the Fenrus CLI is unavailable, the team still runs without it."
         },
         "wizard-erasmus.fenrus.launchCommand": {
           "type": "string",

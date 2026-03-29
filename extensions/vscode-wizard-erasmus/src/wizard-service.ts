@@ -193,7 +193,7 @@ export class WizardService {
         const refreshIntervalMs = clampInt(config.get<number>('refreshIntervalSeconds', 15), 3, 300) * 1000;
         const fenrus: FenrusSettings = {
             enabled: config.get<boolean>('fenrus.enabled', true),
-            autoProvisionOnTeamCreate: config.get<boolean>('fenrus.autoProvisionOnTeamCreate', false),
+            autoProvisionOnTeamCreate: config.get<boolean>('fenrus.autoProvisionOnTeamCreate', true),
             launchCommand: config.get<string>('fenrus.launchCommand', 'codex').trim() || 'codex',
             projectName: config.get<string>('fenrus.projectName', DEFAULT_FENRUS_NAME).trim() || DEFAULT_FENRUS_NAME,
             role: config.get<string>('fenrus.role', DEFAULT_FENRUS_ROLE).trim() || DEFAULT_FENRUS_ROLE,
@@ -269,7 +269,6 @@ export class WizardService {
             timeoutMs: 25000,
         });
 
-        await this.setFenrusProtocol(result.team_id);
         result.protocolContextCount = await this.applyTeamworkProtocolById(result.team_id);
 
         let fenrus: FenrusAttachResult | undefined;
@@ -585,12 +584,13 @@ export class WizardService {
     }
 
     private async applyTeamworkProtocolById(teamId: string): Promise<number> {
+        await this.setFenrusProtocol(teamId);
         const entries = buildTeamworkProtocolEntries();
         for (const entry of entries) {
             await this.setTeamContext(teamId, entry.key, entry.value, entry.priority);
         }
 
-        return entries.length;
+        return entries.length + 1;
     }
 
     private async setTeamContext(teamId: string, key: string, value: string, priority: string): Promise<void> {

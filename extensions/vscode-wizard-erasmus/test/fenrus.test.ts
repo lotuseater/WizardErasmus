@@ -9,6 +9,8 @@ describe('fenrus', () => {
         assert.match(protocol, /Wizard draft/);
         assert.match(protocol, /Fenrus reply/);
         assert.match(protocol, /Wizard resolution/);
+        assert.match(protocol, /Final approval/);
+        assert.match(protocol, /approved jointly/i);
         assert.match(protocol, /2 rounds total/);
     });
 
@@ -23,6 +25,8 @@ describe('fenrus', () => {
         assert.match(prompt, /team-42/);
         assert.match(prompt, /auth-refactor/);
         assert.match(prompt, /Split auth service/);
+        assert.match(prompt, /second most important member/i);
+        assert.match(prompt, /redirect a worker, pause a bad approach, ask for stronger verification, or take over a fix/i);
         assert.match(prompt, /Output style: brief headings/);
     });
 });

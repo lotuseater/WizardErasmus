@@ -25,3 +25,9 @@ Sources: Microsoft OpenClaw safety blog, OWASP AI Agent Security Cheat Sheet, No
 - Consider microVM isolation for DAB subprocess in future (Firecracker/gVisor)
 - MagicHat: Perfect Forward Secrecy already in design via ephemeral DH
 - MagicHat: Consider Briar-like LAN/mesh fallback for offline scenarios
+
+## 2026-03-29: Fenrus standing role in agent teams
+- Fenrus is treated as Wizard's standing second-in-command for team planning and oversight when the CLI is available
+- Default behavior is to auto-provision Fenrus on team creation, while preserving graceful fallback when the launcher is missing
+- Plan approval is intentionally a short Wizard↔Fenrus exchange with strict round and bullet limits
+- Fenrus has explicit authority to challenge weak plans, redirect or stop workers, require stronger verification, or take over a fix and then report the correction back to the worker
