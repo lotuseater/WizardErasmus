@@ -108,7 +108,11 @@ describe('automation-panel-controller', () => {
                 showErrorMessage: async () => undefined,
             },
         };
-        const { AutomationPanelController, WIZARD_CONTAINER_COMMAND } = loadAutomationController(mockVscode);
+        const {
+            AutomationPanelController,
+            AUTOMATION_VIEW_FOCUS_COMMAND,
+            WIZARD_CONTAINER_COMMAND,
+        } = loadAutomationController(mockVscode);
         const treeProvider = {
             getSnapshot: async () => createSnapshot(false),
             refresh: async () => undefined,
@@ -144,7 +148,7 @@ describe('automation-panel-controller', () => {
         await controller.resolveWebviewView(view as never);
         await controller.open();
 
-        assert.deepEqual(commands, [WIZARD_CONTAINER_COMMAND]);
+        assert.deepEqual(commands, [WIZARD_CONTAINER_COMMAND, AUTOMATION_VIEW_FOCUS_COMMAND]);
         assert.equal(showCalls, 1);
         assert.ok(messageListener);
         assert.match(webview.html, /Wizard Erasmus Automation/);

@@ -1,8 +1,8 @@
 {
   "name": "wizard-erasmus",
   "displayName": "Wizard Erasmus — Agent Teams",
-  "description": "View and manage hierarchical agent teams. Click an agent to focus their window.",
-  "version": "3.0.0",
+  "description": "Create an agent team from a task description. Click any agent to see their terminal.",
+  "version": "3.1.0",
   "publisher": "wizard-erasmus",
   "engines": {
     "vscode": "^1.85.0"
@@ -12,9 +12,7 @@
     "Other"
   ],
   "activationEvents": [
-    "onStartupFinished",
-    "onCommand:wizard-erasmus.openAutomationPanel",
-    "onView:wizard-erasmus.automation"
+    "onStartupFinished"
   ],
   "main": "./out/extension.js",
   "icon": "media/wizard-icon.png",
@@ -33,19 +31,19 @@
         {
           "id": "wizard-erasmus.teams",
           "name": "Agents"
-        },
-        {
-          "id": "wizard-erasmus.automation",
-          "name": "Automation",
-          "type": "webview",
-          "visibility": "visible"
         }
       ]
     },
+    "viewsWelcome": [
+      {
+        "view": "wizard-erasmus.teams",
+        "contents": "No active agent team.\n[Create Team](command:wizard-erasmus.createTeam)\nDescribe a task and agents are launched automatically."
+      }
+    ],
     "commands": [
       {
         "command": "wizard-erasmus.createTeam",
-        "title": "Wizard: Create Agent Team",
+        "title": "Wizard: Create Team",
         "icon": "$(add)"
       },
       {
@@ -54,50 +52,12 @@
         "icon": "$(refresh)"
       },
       {
-        "command": "wizard-erasmus.openAutomationPanel",
-        "title": "Wizard: Open Automation Panel"
-      },
-      {
-        "command": "wizard-erasmus.seedDemoTeam",
-        "title": "Wizard: Seed Demo Team",
-        "icon": "$(beaker)"
-      },
-      {
-        "command": "wizard-erasmus.toggleAutomationHints",
-        "title": "Wizard: Toggle Automation Hints",
-        "icon": "$(eye)"
-      },
-      {
         "command": "wizard-erasmus.focusAgent",
-        "title": "Wizard: Focus Agent Window"
-      },
-      {
-        "command": "wizard-erasmus.exportTeamSnapshot",
-        "title": "Wizard: Export Team Snapshot"
+        "title": "Wizard: Focus Agent"
       },
       {
         "command": "wizard-erasmus.runHealthCheck",
-        "title": "Wizard: Run Health Check"
-      },
-      {
-        "command": "wizard-erasmus.exportClaudeConversationInsights",
-        "title": "Wizard: Export Claude Conversation Insights"
-      },
-      {
-        "command": "wizard-erasmus.applyTeamworkProtocol",
-        "title": "Wizard: Apply Teamwork Protocol"
-      },
-      {
-        "command": "wizard-erasmus.addFenrusHelper",
-        "title": "Wizard: Add Fenrus Helper"
-      },
-      {
-        "command": "wizard-erasmus.bootstrapTeam",
-        "title": "Wizard: Bootstrap Team"
-      },
-      {
-        "command": "wizard-erasmus.readWorkerOutput",
-        "title": "Wizard: Read Output"
+        "title": "Wizard: Health Check"
       },
       {
         "command": "wizard-erasmus.sendReminder",
@@ -116,20 +76,56 @@
         "title": "Wizard: Reassign Subtask"
       },
       {
-        "command": "wizard-erasmus.pauseRecovery",
-        "title": "Wizard: Pause Recovery"
-      },
-      {
         "command": "wizard-erasmus.escalateToFenrus",
         "title": "Wizard: Escalate to Fenrus"
       },
       {
+        "command": "wizard-erasmus.readWorkerOutput",
+        "title": "Wizard: Read Output"
+      },
+      {
+        "command": "wizard-erasmus.pauseRecovery",
+        "title": "Wizard: Pause Recovery"
+      },
+      {
+        "command": "wizard-erasmus.addFenrusHelper",
+        "title": "Wizard: Add Fenrus"
+      },
+      {
+        "command": "wizard-erasmus.exportTeamSnapshot",
+        "title": "Wizard: Export Snapshot"
+      },
+      {
+        "command": "wizard-erasmus.exportClaudeConversationInsights",
+        "title": "Wizard: Claude Insights"
+      },
+      {
+        "command": "wizard-erasmus.applyTeamworkProtocol",
+        "title": "Wizard: Apply Protocol"
+      },
+      {
+        "command": "wizard-erasmus.bootstrapTeam",
+        "title": "Wizard: Bootstrap Team"
+      },
+      {
         "command": "wizard-erasmus.updateBeliefCard",
-        "title": "Wizard: Update Belief Card"
+        "title": "Wizard: Update Belief"
       },
       {
         "command": "wizard-erasmus.setDependency",
         "title": "Wizard: Set Dependency"
+      },
+      {
+        "command": "wizard-erasmus.openAutomationPanel",
+        "title": "Wizard: Automation Panel"
+      },
+      {
+        "command": "wizard-erasmus.seedDemoTeam",
+        "title": "Wizard: Seed Demo"
+      },
+      {
+        "command": "wizard-erasmus.toggleAutomationHints",
+        "title": "Wizard: Toggle Hints"
       }
     ],
     "menus": {
@@ -143,73 +139,18 @@
           "command": "wizard-erasmus.refreshTeams",
           "when": "view == wizard-erasmus.teams",
           "group": "navigation"
-        },
-        {
-          "command": "wizard-erasmus.runHealthCheck",
-          "when": "view == wizard-erasmus.teams",
-          "group": "navigation"
-        },
-        {
-          "command": "wizard-erasmus.openAutomationPanel",
-          "when": "view == wizard-erasmus.teams",
-          "group": "navigation"
-        },
-        {
-          "command": "wizard-erasmus.exportClaudeConversationInsights",
-          "when": "view == wizard-erasmus.teams",
-          "group": "navigation"
-        },
-        {
-          "command": "wizard-erasmus.sendReminder",
-          "when": "view == wizard-erasmus.teams",
-          "group": "navigation"
-        },
-        {
-          "command": "wizard-erasmus.refreshTeams",
-          "when": "view == wizard-erasmus.automation",
-          "group": "navigation"
-        },
-        {
-          "command": "wizard-erasmus.seedDemoTeam",
-          "when": "view == wizard-erasmus.automation",
-          "group": "navigation"
-        },
-        {
-          "command": "wizard-erasmus.toggleAutomationHints",
-          "when": "view == wizard-erasmus.automation",
-          "group": "navigation"
-        },
-        {
-          "command": "wizard-erasmus.runHealthCheck",
-          "when": "view == wizard-erasmus.automation",
-          "group": "navigation"
         }
       ],
       "view/item/context": [
         {
-          "command": "wizard-erasmus.applyTeamworkProtocol",
+          "command": "wizard-erasmus.sendReminder",
           "when": "view == wizard-erasmus.teams && viewItem == wizard-team",
-          "group": "inline"
+          "group": "team@1"
         },
         {
           "command": "wizard-erasmus.addFenrusHelper",
           "when": "view == wizard-erasmus.teams && viewItem == wizard-team",
-          "group": "inline"
-        },
-        {
-          "command": "wizard-erasmus.bootstrapTeam",
-          "when": "view == wizard-erasmus.teams && viewItem == wizard-team",
-          "group": "inline"
-        },
-        {
-          "command": "wizard-erasmus.sendReminder",
-          "when": "view == wizard-erasmus.teams && viewItem == wizard-team",
           "group": "team@2"
-        },
-        {
-          "command": "wizard-erasmus.escalateToFenrus",
-          "when": "view == wizard-erasmus.teams && viewItem == wizard-team",
-          "group": "team@3"
         },
         {
           "command": "wizard-erasmus.readWorkerOutput",
@@ -237,24 +178,9 @@
           "group": "worker@4"
         },
         {
-          "command": "wizard-erasmus.updateBeliefCard",
-          "when": "view == wizard-erasmus.teams && viewItem == wizard-member",
-          "group": "worker@4.5"
-        },
-        {
-          "command": "wizard-erasmus.setDependency",
-          "when": "view == wizard-erasmus.teams && viewItem == wizard-member",
-          "group": "worker@4.6"
-        },
-        {
-          "command": "wizard-erasmus.pauseRecovery",
-          "when": "view == wizard-erasmus.teams && viewItem == wizard-member",
-          "group": "worker@5"
-        },
-        {
           "command": "wizard-erasmus.escalateToFenrus",
           "when": "view == wizard-erasmus.teams && viewItem == wizard-member",
-          "group": "worker@6"
+          "group": "worker@5"
         }
       ]
     },
@@ -264,136 +190,136 @@
         "wizard-erasmus.projectRoot": {
           "type": "string",
           "default": "",
-          "description": "Override the Wizard Erasmus repository root if auto-detection is not correct."
+          "description": "Override the Wizard Erasmus repository root."
         },
         "wizard-erasmus.pythonPath": {
           "type": "string",
           "default": "python",
-          "description": "Python executable used for Wizard Erasmus database and MCP calls."
+          "description": "Python executable for MCP calls."
         },
         "wizard-erasmus.refreshIntervalSeconds": {
           "type": "number",
           "default": 15,
           "minimum": 3,
           "maximum": 300,
-          "description": "How often the extension refreshes team state from the shared database."
+          "description": "Refresh interval for team state polling."
         },
         "wizard-erasmus.fenrus.enabled": {
           "type": "boolean",
           "default": true,
-          "description": "Enable Fenrus helper integration and plan-review protocol warnings."
+          "description": "Enable Fenrus co-director. Falls back to Claude if Codex is unavailable."
         },
         "wizard-erasmus.fenrus.autoProvisionOnTeamCreate": {
           "type": "boolean",
           "default": true,
-          "description": "Automatically launch a Fenrus helper instance when a new team is created. If the Fenrus CLI is unavailable, the team still runs without it."
+          "description": "Auto-attach Fenrus when a team is created."
         },
         "wizard-erasmus.fenrus.launchCommand": {
           "type": "string",
           "default": "codex",
-          "description": "CLI command used to launch Fenrus inside a VS Code terminal."
+          "description": "CLI for Fenrus (falls back to claude if unavailable)."
         },
         "wizard-erasmus.fenrus.projectName": {
           "type": "string",
           "default": "Fenrus",
-          "description": "Display name used for the Fenrus helper instance."
+          "description": "Display name for Fenrus."
         },
         "wizard-erasmus.fenrus.role": {
           "type": "string",
           "default": "reviewer",
           "enum": ["reviewer", "tester", "worker"],
-          "description": "Role recorded for Fenrus in the team database."
+          "description": "Fenrus team role."
         },
         "wizard-erasmus.fenrus.maxRounds": {
           "type": "number",
           "default": 2,
           "minimum": 1,
           "maximum": 4,
-          "description": "Maximum back-and-forth rounds between Wizard and Fenrus when settling a plan."
+          "description": "Max Wizard/Fenrus planning rounds."
         },
         "wizard-erasmus.fenrus.maxBulletsPerTurn": {
           "type": "number",
           "default": 3,
           "minimum": 1,
           "maximum": 5,
-          "description": "Maximum bullet points per side in the Wizard/Fenrus planning protocol."
-        },
-        "wizard-erasmus.claude.enabled": {
-          "type": "boolean",
-          "default": true,
-          "description": "Scan local Claude conversation logs for teamwork diagnostics and protocol suggestions."
-        },
-        "wizard-erasmus.claude.logsPath": {
-          "type": "string",
-          "default": "",
-          "description": "Optional path to the Claude project conversation folder (~/.claude/projects/<project-slug>). Leave empty for auto-detection."
+          "description": "Max bullets per planning turn."
         },
         "wizard-erasmus.team.autoLaunchWorkersOnCreate": {
           "type": "boolean",
           "default": true,
-          "description": "Automatically bootstrap workers and dispatch subtasks after a new team is created."
+          "description": "Auto-launch workers when team is created."
         },
         "wizard-erasmus.team.workerLaunchCommand": {
           "type": "string",
           "default": "claude",
-          "description": "CLI command used to launch worker instances when a team is bootstrapped."
+          "description": "CLI for worker instances."
         },
         "wizard-erasmus.team.notifyFenrusOnBootstrap": {
           "type": "boolean",
           "default": true,
-          "description": "Send the approved plan and worker-launch summary to Fenrus after workers are bootstrapped."
-        },
-        "wizard-erasmus.automation.overlayEnabled": {
-          "type": "boolean",
-          "default": true,
-          "description": "Enable the invisible automation hotspot overlay inside the docked automation webview."
-        },
-        "wizard-erasmus.automation.hintsVisible": {
-          "type": "boolean",
-          "default": false,
-          "description": "Show visible automation hotspot outlines and labels for DAB/debugging."
-        },
-        "wizard-erasmus.automation.statusBarEnabled": {
-          "type": "boolean",
-          "default": true,
-          "description": "Show a status bar shortcut that reveals the docked automation view."
+          "description": "Send plan to Fenrus after workers launch."
         },
         "wizard-erasmus.recovery.enabled": {
           "type": "boolean",
           "default": true,
-          "description": "Enable automated recovery suggestions and worker intervention commands."
+          "description": "Enable automated recovery."
         },
         "wizard-erasmus.recovery.mode": {
           "type": "string",
           "default": "autonomous",
           "enum": ["autonomous", "manual"],
-          "description": "Autonomous mode can auto-apply high-confidence recovery actions. Manual mode only surfaces prompts and explicit commands."
-        },
-        "wizard-erasmus.recovery.notificationTimeoutSeconds": {
-          "type": "number",
-          "default": 90,
-          "minimum": 5,
-          "maximum": 600,
-          "description": "How long recovery prompts wait before timing out. Low-confidence destructive prompts are automatically extended."
+          "description": "Recovery mode."
         },
         "wizard-erasmus.recovery.staleMinutes": {
           "type": "number",
           "default": 8,
           "minimum": 1,
           "maximum": 120,
-          "description": "Minutes without fresh worker state before the extension treats a worker as stale for recovery."
+          "description": "Minutes before a worker is flagged stale."
         },
         "wizard-erasmus.recovery.noProgressRefreshes": {
           "type": "number",
           "default": 4,
           "minimum": 1,
           "maximum": 20,
-          "description": "Number of refreshes with no worker output/progress changes before recovery escalates to restart-or-replace logic."
+          "description": "Refreshes without progress before escalation."
         },
         "wizard-erasmus.recovery.autoReplaceAfterFailedRestart": {
           "type": "boolean",
           "default": true,
-          "description": "Allow the extension to continue from failed restart into replacement when the backend marks it as the recommended recovery action."
+          "description": "Replace worker after failed restart."
+        },
+        "wizard-erasmus.recovery.notificationTimeoutSeconds": {
+          "type": "number",
+          "default": 90,
+          "minimum": 5,
+          "maximum": 600,
+          "description": "Recovery prompt timeout."
+        },
+        "wizard-erasmus.automation.overlayEnabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable automation overlay (advanced)."
+        },
+        "wizard-erasmus.automation.hintsVisible": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show automation hints (advanced)."
+        },
+        "wizard-erasmus.automation.statusBarEnabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show automation status bar item."
+        },
+        "wizard-erasmus.claude.enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Scan Claude logs for insights (advanced)."
+        },
+        "wizard-erasmus.claude.logsPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to Claude conversation logs."
         }
       }
     }
@@ -402,7 +328,7 @@
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
     "compile:test": "tsc -p ./tsconfig.test.json",
-    "test": "npm run compile:test && node --test out-test/test/paths.test.js out-test/test/team-model.test.js out-test/test/fenrus.test.js out-test/test/teamwork-protocol.test.js out-test/test/claude-conversation-insights.test.js out-test/test/recovery.test.js out-test/test/automation-panel-render.test.js out-test/test/automation-panel-controller.test.js"
+    "test": "npm run compile:test && node --test out-test/test/paths.test.js out-test/test/team-model.test.js out-test/test/fenrus.test.js out-test/test/teamwork-protocol.test.js out-test/test/claude-conversation-insights.test.js out-test/test/recovery.test.js out-test/test/automation-panel-render.test.js out-test/test/automation-panel-controller.test.js out-test/test/extension.integration.test.js"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",

@@ -3856,11 +3856,36 @@ def get_active_team_trees(db_path: str = None) -> list[dict]:
 
 
 def get_extension_snapshot(db_path: str = None) -> dict:
-    """Return a compact snapshot for the VS Code extension."""
+    """Return a compact snapshot for the VS Code extension.
+
+    Only returns teams and their members.  Solo instances (old sessions,
+    Welcome windows, etc.) are excluded — the sidebar only shows agents
+    that belong to an active team.
+    """
+    teams = get_active_team_trees(db_path)
+
+    # Only include instances that belong to active teams
+    team_instance_ids: set[str] = set()
+    def _collect(tree: dict):
+        for m in tree.get("members", []):
+            iid = m.get("instance_id") or m.get("id")
+            if iid:
+                team_instance_ids.add(iid)
+        for sub in tree.get("sub_teams", []):
+            _collect(sub)
+    for t in teams:
+        _collect(t)
+
+    all_instances = list_instances(db_path) if team_instance_ids else []
+    team_instances = [
+        inst for inst in all_instances
+        if inst.get("id") in team_instance_ids
+    ]
+
     return {
-        "teams": get_active_team_trees(db_path),
-        "instances": list_instances(db_path),
-        "events": list_team_events(limit=100, db_path=db_path),
+        "teams": teams,
+        "instances": team_instances,
+        "events": list_team_events(limit=50, db_path=db_path),
     }
 
 

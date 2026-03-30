@@ -2,10 +2,12 @@ import * as vscode from 'vscode';
 
 import { collectTeamSubtasks } from './fenrus';
 import { RecoveryTracker, describeRecoveryAction, fallbackActionForSuggestion, RecoveryObservationTarget, timeoutForSuggestion } from './recovery';
-import { AgentInfo, formatAgentLabel, getAgentId, getTeamBelief, getTeamDependencies, isFenrusAgent, isStaleAgent, summarizeCriticalPath, summarizeTeam, TeamAlert, TeamData, TeamDependency, TeamEvent, TeamSnapshot } from './team-model';
+import { AgentInfo, formatAgentLabel, getAgentId, getTeamBelief, getTeamDependencies, isFenrusAgent, isStaleAgent, TeamData, TeamDependency, TeamEvent, TeamSnapshot } from './team-model';
 import { RecoverySuggestion, WizardService } from './wizard-service';
 
-type NodeKind = 'overview' | 'alert' | 'team' | 'member' | 'belief' | 'dependency' | 'context-header' | 'context-item' | 'instance' | 'error';
+// ── Node types ──────────────────────────────────────────────────────
+
+type NodeKind = 'team' | 'member' | 'belief' | 'dependency' | 'empty' | 'error';
 
 export interface TreeNode {
     kind: NodeKind;
@@ -14,79 +16,11 @@ export interface TreeNode {
     tooltip?: string;
     team?: TeamData;
     member?: AgentInfo;
-    instance?: AgentInfo;
-    alert?: TeamAlert;
-    contextItem?: { key: string; value: string; priority: string };
     dependency?: TeamDependency;
     children?: TreeNode[];
 }
 
-function buildOverviewNode(snapshot: TeamSnapshot): TreeNode {
-    const children = snapshot.alerts.length > 0
-        ? snapshot.alerts.map((alert) => ({
-            kind: 'alert' as const,
-            label: alert.message,
-            description: alert.code,
-            alert,
-        }))
-        : [{
-            kind: 'alert' as const,
-            label: 'No active team alerts.',
-            description: 'healthy',
-        }];
-
-    return {
-        kind: 'overview',
-        label: 'Overview',
-        description: `${snapshot.stats.rootTeams} teams · ${snapshot.stats.totalMembers} members · ${snapshot.alerts.length} alerts`,
-        tooltip: [
-            `Teams: ${snapshot.stats.totalTeams} total (${snapshot.stats.rootTeams} roots)`,
-            `Members: ${snapshot.stats.totalMembers}`,
-            `Stuck: ${snapshot.stats.stuckWorkers}`,
-            `Stale: ${snapshot.stats.staleWorkers}`,
-            `Solo instances: ${snapshot.stats.soloInstances}`,
-            `Fenrus attached: ${snapshot.stats.fenrusPresent ? 'yes' : 'no'}`,
-            snapshot.runtime ? `Fenrus launcher: ${snapshot.runtime.fenrusEnabled ? (snapshot.runtime.fenrusAvailable ? 'available' : 'unavailable') : 'disabled'}` : '',
-            snapshot.runtime?.recoveryEnabled !== undefined ? `Recovery: ${snapshot.runtime.recoveryEnabled ? snapshot.runtime.recoveryMode || 'enabled' : 'disabled'}` : '',
-        ].filter(Boolean).join('\n'),
-        children,
-    };
-}
-
-function latestTeamEvent(snapshot: TeamSnapshot | undefined, teamId: string, instanceId?: string): TeamEvent | undefined {
-    return (snapshot?.events || []).find((event) => event.team_id === teamId && (!instanceId || event.instance_id === instanceId));
-}
-
-function formatEventLine(event: TeamEvent | undefined): string | undefined {
-    if (!event) {
-        return undefined;
-    }
-
-    const action = event.event_type.replace(/_/g, ' ');
-    const mode = event.auto_applied ? 'auto' : 'manual';
-    const details = typeof event.details_json === 'string'
-        ? (() => {
-            try {
-                return JSON.parse(event.details_json) as Record<string, unknown>;
-            } catch {
-                return undefined;
-            }
-        })()
-        : event.details as Record<string, unknown> | undefined;
-    const resumeReady = details && typeof details === 'object' && details.resume_packet ? ' · resume packet ready' : '';
-    return `Recovery: ${action} (${mode})${resumeReady} - ${event.summary}`;
-}
-
-function formatDependencyLine(team: TeamData, dependency: TeamDependency): string {
-    const targetMember = dependency.target_instance_id
-        ? (team.members || []).find((member) => getAgentId(member) === dependency.target_instance_id)
-        : undefined;
-    const targetLabel = targetMember ? formatAgentLabel(targetMember) : dependency.target_instance_id;
-    if (dependency.dependency_kind === 'worker' && targetLabel) {
-        return `Depends on ${targetLabel}: ${dependency.dependency_label}`;
-    }
-    return `${dependency.dependency_kind}: ${dependency.dependency_label}`;
-}
+// ── Tree provider ───────────────────────────────────────────────────
 
 export class TeamTreeProvider implements vscode.TreeDataProvider<TreeNode>, vscode.Disposable {
     private readonly onDidChangeEmitter = new vscode.EventEmitter<TreeNode | undefined>();
@@ -125,17 +59,17 @@ export class TeamTreeProvider implements vscode.TreeDataProvider<TreeNode>, vsco
         if (!this.snapshot || forceReload) {
             await this.reload();
         }
-
         if (!this.snapshot) {
             throw new Error('Wizard Erasmus snapshot is unavailable.');
         }
-
         return this.snapshot;
     }
 
     getTeams(): TeamData[] {
         return this.snapshot?.teams || [];
     }
+
+    // ── Internals ───────────────────────────────────────────────────
 
     private startRefreshLoop(): void {
         const runtime = this.service.getRuntimeConfig();
@@ -158,8 +92,8 @@ export class TeamTreeProvider implements vscode.TreeDataProvider<TreeNode>, vsco
             this.snapshot = undefined;
             this.roots = [{
                 kind: 'error',
-                label: 'Wizard Erasmus unavailable',
-                description: 'health check recommended',
+                label: 'Could not load team state',
+                description: 'click to retry',
                 tooltip: message,
             }];
         }
@@ -173,23 +107,18 @@ export class TeamTreeProvider implements vscode.TreeDataProvider<TreeNode>, vsco
             return;
         }
 
-        const roots: TreeNode[] = [buildOverviewNode(this.snapshot)];
-
-        for (const team of this.snapshot.teams) {
-            roots.push(this.buildTeamNode(team));
+        // Only show the first active team (simplicity: 0 or 1 team per window)
+        const team = this.snapshot.teams[0];
+        if (!team) {
+            // No team — the welcomeContent in package.json shows the Create button
+            this.roots = [];
+            return;
         }
 
-        for (const instance of this.snapshot.soloInstances) {
-            roots.push({
-                kind: 'instance',
-                label: formatAgentLabel(instance),
-                description: instance.state || 'unknown',
-                instance,
-            });
-        }
-
-        this.roots = roots;
+        this.roots = [this.buildTeamNode(team)];
     }
+
+    // ── Recovery ────────────────────────────────────────────────────
 
     private async runRecovery(snapshot: TeamSnapshot): Promise<boolean> {
         const runtime = this.service.getRuntimeConfig();
@@ -325,10 +254,7 @@ export class TeamTreeProvider implements vscode.TreeDataProvider<TreeNode>, vsco
                     applied = true;
                     break;
                 case 'replace':
-                    await this.service.replaceWorker(target.team, target.member, {
-                        autoApplied,
-                        stopOldInstance: false,
-                    });
+                    await this.service.replaceWorker(target.team, target.member, { autoApplied, stopOldInstance: false });
                     applied = true;
                     break;
                 case 'request_evidence':
@@ -355,55 +281,41 @@ export class TeamTreeProvider implements vscode.TreeDataProvider<TreeNode>, vsco
         return applied;
     }
 
+    // ── Tree building ───────────────────────────────────────────────
+
     private buildTeamNode(team: TeamData): TreeNode {
         const runtime = this.service.getRuntimeConfig();
-        const metrics = summarizeTeam(team, {
-            fenrusName: runtime.fenrus.projectName,
-            expectFenrus: runtime.fenrus.enabled,
-            staleAfterMs: runtime.recovery.staleMinutes * 60 * 1000,
-        });
         const children: TreeNode[] = [];
-        const latestEvent = latestTeamEvent(this.snapshot, team.id);
-        const pausedMembers = (team.members || []).filter((member) => member.status === 'paused').length;
-        const recoveringMembers = (team.members || []).filter((member) => member.status === 'recovering').length;
-        const criticalPathIds = summarizeCriticalPath(team);
-        const criticalPathLabels = criticalPathIds.map((instanceId) => {
-            const member = (team.members || []).find((item) => getAgentId(item) === instanceId);
-            return member ? formatAgentLabel(member) : instanceId;
-        });
 
         for (const member of team.members || []) {
             const memberId = getAgentId(member);
             const belief = getTeamBelief(team, memberId);
             const dependencies = getTeamDependencies(team, memberId);
             const memberChildren: TreeNode[] = [];
+
             if (belief) {
                 memberChildren.push({
                     kind: 'belief',
                     label: belief.belief_summary,
                     description: belief.believed_state || belief.current_focus,
-                    tooltip: [
-                        belief.current_focus ? `Current focus: ${belief.current_focus}` : '',
-                        belief.believed_state ? `Believed state: ${belief.believed_state}` : '',
-                        belief.blocker ? `Blocker: ${belief.blocker}` : '',
-                        belief.next_step ? `Next step: ${belief.next_step}` : '',
-                        belief.confidence !== undefined ? `Confidence: ${belief.confidence}` : '',
-                    ].filter(Boolean).join('\n'),
                 });
             }
+
             for (const dependency of dependencies) {
+                const targetMember = dependency.target_instance_id
+                    ? (team.members || []).find((m) => getAgentId(m) === dependency.target_instance_id)
+                    : undefined;
+                const targetLabel = targetMember ? formatAgentLabel(targetMember) : dependency.target_instance_id;
                 memberChildren.push({
                     kind: 'dependency',
-                    label: formatDependencyLine(team, dependency),
-                    description: dependency.status || (dependency.blocking ? 'blocking' : 'non-blocking'),
-                    tooltip: [
-                        `Type: ${dependency.dependency_kind}`,
-                        dependency.target_instance_id ? `Target: ${dependency.target_instance_id}` : '',
-                        dependency.source ? `Source: ${dependency.source}` : '',
-                    ].filter(Boolean).join('\n'),
+                    label: dependency.dependency_kind === 'worker' && targetLabel
+                        ? `Depends on ${targetLabel}`
+                        : `${dependency.dependency_kind}: ${dependency.dependency_label}`,
+                    description: dependency.status || (dependency.blocking ? 'blocking' : ''),
                     dependency,
                 });
             }
+
             children.push({
                 kind: 'member',
                 label: formatAgentLabel(member),
@@ -413,58 +325,25 @@ export class TeamTreeProvider implements vscode.TreeDataProvider<TreeNode>, vsco
             });
         }
 
-        if ((team.context || []).length > 0) {
-            children.push({
-                kind: 'context-header',
-                label: `Context (${team.context.length})`,
-                children: team.context.map((contextItem) => ({
-                    kind: 'context-item',
-                    label: contextItem.key,
-                    contextItem,
-                    description: contextItem.value.substring(0, 60),
-                    tooltip: `[${contextItem.priority}] ${contextItem.value}`,
-                })),
-            });
-        }
-
+        // Sub-teams (recursive)
         for (const subTeam of team.sub_teams || []) {
             children.push(this.buildTeamNode(subTeam));
         }
 
-        const detailParts = [`${team.status}`, `${metrics.workerCount} members`];
-        if (metrics.stuckWorkers > 0) {
-            detailParts.push(`${metrics.stuckWorkers} stuck`);
-        }
-        if (metrics.staleWorkers > 0) {
-            detailParts.push(`${metrics.staleWorkers} stale`);
-        }
-        if (metrics.helperCount > 0) {
-            detailParts.push(`${metrics.helperCount} helper`);
-        }
-        if (pausedMembers > 0) {
-            detailParts.push(`${pausedMembers} paused`);
-        }
-        if (recoveringMembers > 0) {
-            detailParts.push(`${recoveringMembers} recovering`);
-        }
-        if (criticalPathLabels.length > 1) {
-            detailParts.push(`critical path ${criticalPathLabels.length}`);
-        }
+        const workerCount = (team.members || []).length;
+        const fenrusAttached = (team.members || []).some((m) => isFenrusAgent(m, runtime.fenrus.projectName));
 
         return {
             kind: 'team',
             label: team.name,
-            description: detailParts.join(' · '),
-            tooltip: [
-                team.task,
-                criticalPathLabels.length > 1 ? `Critical path: ${criticalPathLabels.join(' -> ')}` : '',
-                buildFenrusTooltip(team),
-                formatEventLine(latestEvent),
-            ].filter(Boolean).join('\n\n'),
+            description: `${team.status} · ${workerCount} agents${fenrusAttached ? ' · Fenrus' : ''}`,
+            tooltip: team.task,
             team,
             children,
         };
     }
+
+    // ── TreeDataProvider ────────────────────────────────────────────
 
     getTreeItem(node: TreeNode): vscode.TreeItem {
         const item = new vscode.TreeItem(node.label);
@@ -472,66 +351,50 @@ export class TeamTreeProvider implements vscode.TreeDataProvider<TreeNode>, vsco
         item.tooltip = node.tooltip;
 
         switch (node.kind) {
-            case 'overview':
-                item.collapsibleState = vscode.TreeItemCollapsibleState.Expanded;
-                item.iconPath = new vscode.ThemeIcon('dashboard');
-                item.contextValue = 'wizard-overview';
-                break;
-            case 'alert':
-                item.collapsibleState = vscode.TreeItemCollapsibleState.None;
-                item.iconPath = new vscode.ThemeIcon(
-                    node.alert?.severity === 'error' ? 'error' :
-                    node.alert?.severity === 'warning' ? 'warning' : 'info'
-                );
-                break;
             case 'team':
                 item.collapsibleState = vscode.TreeItemCollapsibleState.Expanded;
-                item.iconPath = new vscode.ThemeIcon(
-                    node.team?.status === 'active' ? 'pulse' :
-                    node.team?.status === 'completed' ? 'check' : 'organization'
-                );
+                item.iconPath = new vscode.ThemeIcon('organization');
                 item.contextValue = 'wizard-team';
                 break;
+
             case 'member': {
                 const member = node.member!;
                 const runtime = this.service.getRuntimeConfig();
-                const memberKey = `${node.team?.id || ''}:${getAgentId(member)}`;
-                const pendingRecovery = this.pendingRecoveries.get(memberKey);
-                const memberEvent = node.team ? latestTeamEvent(this.snapshot, node.team.id, getAgentId(member)) : undefined;
                 const stale = isStaleAgent(member, Date.now(), runtime.recovery.staleMinutes * 60 * 1000);
-                const belief = node.team ? getTeamBelief(node.team, getAgentId(member)) : undefined;
-                const dependencies = node.team ? getTeamDependencies(node.team, getAgentId(member)) : [];
-                item.collapsibleState = vscode.TreeItemCollapsibleState.None;
+                const engine = member.launch_command ? member.launch_command.trim().split(/\s/)[0] : '';
+
                 item.iconPath = new vscode.ThemeIcon(
                     isFenrusAgent(member, runtime.fenrus.projectName) ? 'hubot' :
                     member.role === 'overseer' ? 'telescope' :
                     member.role === 'reviewer' ? 'eye' :
-                    member.role === 'tester' ? 'beaker' :
-                    member.status === 'paused' ? 'debug-pause' :
-                    member.status === 'recovering' ? 'sync~spin' :
-                    member.status === 'blocked' ? 'error' :
-                    member.status === 'replaced' ? 'discard' :
-                    member.status === 'stuck' ? 'warning' :
                     member.status === 'done' ? 'pass-filled' :
+                    member.status === 'stuck' ? 'warning' :
                     member.status === 'working' ? 'sync~spin' : 'circle-outline'
                 );
-                item.description = `${member.role || 'member'} · ${member.status || member.state || 'assigned'}${member.waiting_on_target ? ` · waiting on ${member.waiting_on_target}` : ''}${stale ? ' · stale' : ''}${pendingRecovery ? ` · pending ${describeRecoveryAction(pendingRecovery.action as RecoverySuggestion['action']).toLowerCase()}` : ''}`;
+
+                const parts = [member.role || 'worker'];
+                if (member.status && member.status !== 'assigned') {
+                    parts.push(member.status);
+                }
+                if (engine) {
+                    parts.push(engine);
+                }
+                if (stale) {
+                    parts.push('stale');
+                }
+                item.description = parts.join(' \u00b7 ');
+
                 item.tooltip = [
                     member.subtask ? `Task: ${member.subtask}` : '',
                     member.progress ? `Progress: ${member.progress}` : '',
-                    member.project_path ? `Path: ${member.project_path}` : '',
-                    member.current_task ? `Current task: ${member.current_task}` : '',
-                    belief?.belief_summary ? `Belief: ${belief.belief_summary}` : '',
-                    belief?.blocker ? `Belief blocker: ${belief.blocker}` : '',
-                    dependencies.length > 0 ? `Dependencies:\n${dependencies.map((dependency) => `- ${formatDependencyLine(node.team!, dependency)}`).join('\n')}` : '',
-                    member.status === 'paused' ? 'Recovery paused' : '',
-                    formatEventLine(memberEvent),
-                    pendingRecovery ? `Pending recovery: ${describeRecoveryAction(pendingRecovery.action as RecoverySuggestion['action'])}` : '',
-                ].filter(Boolean).join('\n');
+                ].filter(Boolean).join('\n') || undefined;
+
                 item.contextValue = 'wizard-member';
                 item.collapsibleState = (node.children && node.children.length > 0)
                     ? vscode.TreeItemCollapsibleState.Collapsed
                     : vscode.TreeItemCollapsibleState.None;
+
+                // Click → open terminal
                 item.command = {
                     command: 'wizard-erasmus.focusAgent',
                     title: 'Focus Agent',
@@ -539,48 +402,28 @@ export class TeamTreeProvider implements vscode.TreeDataProvider<TreeNode>, vsco
                 };
                 break;
             }
+
             case 'belief':
                 item.collapsibleState = vscode.TreeItemCollapsibleState.None;
                 item.iconPath = new vscode.ThemeIcon('comment-discussion');
-                item.contextValue = 'wizard-belief';
                 break;
+
             case 'dependency':
                 item.collapsibleState = vscode.TreeItemCollapsibleState.None;
                 item.iconPath = new vscode.ThemeIcon('link');
-                item.contextValue = 'wizard-dependency';
                 break;
-            case 'instance': {
-                const instance = node.instance!;
-                const runtime = this.service.getRuntimeConfig();
-                item.collapsibleState = vscode.TreeItemCollapsibleState.None;
-                item.iconPath = new vscode.ThemeIcon(
-                    isFenrusAgent(instance, runtime.fenrus.projectName) ? 'hubot' :
-                    instance.state === 'working' ? 'sync~spin' :
-                    instance.state === 'idle' ? 'circle-filled' : 'circle-outline'
-                );
-                item.contextValue = 'wizard-instance';
-                item.command = {
-                    command: 'wizard-erasmus.focusAgent',
-                    title: 'Focus Agent',
-                    arguments: [instance],
-                };
-                break;
-            }
-            case 'context-header':
-                item.collapsibleState = vscode.TreeItemCollapsibleState.Collapsed;
-                item.iconPath = new vscode.ThemeIcon('book');
-                break;
-            case 'context-item':
-                item.collapsibleState = vscode.TreeItemCollapsibleState.None;
-                item.iconPath = new vscode.ThemeIcon(
-                    node.contextItem?.priority === 'critical' ? 'error' :
-                    node.contextItem?.priority === 'high' ? 'warning' : 'info'
-                );
-                break;
+
             case 'error':
                 item.collapsibleState = vscode.TreeItemCollapsibleState.None;
                 item.iconPath = new vscode.ThemeIcon('error');
-                item.contextValue = 'wizard-error';
+                item.command = {
+                    command: 'wizard-erasmus.refreshTeams',
+                    title: 'Retry',
+                };
+                break;
+
+            case 'empty':
+                item.collapsibleState = vscode.TreeItemCollapsibleState.None;
                 break;
         }
 
@@ -592,59 +435,28 @@ export class TeamTreeProvider implements vscode.TreeDataProvider<TreeNode>, vsco
     }
 }
 
-function buildFenrusTooltip(team: TeamData): string | undefined {
-    const subtasks = collectTeamSubtasks(team);
-    if (subtasks.length === 0) {
-        return undefined;
-    }
-
-    return `Subtasks:\n${subtasks.map((subtask, index) => `${index + 1}. ${subtask}`).join('\n')}`;
-}
+// ── Quick team creation (single input) ──────────────────────────────
 
 export async function promptCreateTeam(service: WizardService): Promise<string | null> {
-    const name = await vscode.window.showInputBox({
-        placeHolder: 'auth-refactor',
-        prompt: 'Team name',
+    const task = await vscode.window.showInputBox({
+        placeHolder: 'Refactor auth: split JWT, OAuth, and session handling into focused modules',
+        prompt: 'Describe the task. Workers and subtasks are generated automatically.',
+        ignoreFocusOut: true,
     });
-    if (!name) {
+    if (!task?.trim()) {
         return null;
     }
 
-    const task = await vscode.window.showInputBox({
-        placeHolder: 'Refactor auth: split JWT, OAuth, session handling',
-        prompt: 'Task description (subtasks auto-generated)',
-    });
-    if (!task) {
-        return null;
-    }
+    // Auto-generate a short team name from the task
+    const name = task.trim().substring(0, 30).replace(/[^a-zA-Z0-9 _-]/g, '').trim().replace(/\s+/g, '-').toLowerCase() || 'team';
 
     try {
-        const created = await service.createTeam(name, task);
-        const summaryParts = [`Team "${name}" created (${created.subtasks?.length || 0} subtasks)`];
-        if (created.protocolContextCount) {
-            summaryParts.push(`${created.protocolContextCount} teamwork protocol rules attached`);
-        }
-        if (created.auto_decomposition) {
-            const decompositionSummary = `${created.auto_decomposition.complexity || 'unknown'} complexity`
-                + (created.auto_decomposition.domains?.length ? ` across ${created.auto_decomposition.domains.join(', ')}` : '');
-            summaryParts.push(decompositionSummary);
-        }
-        if (created.fenrus) {
-            summaryParts.push(created.fenrus.attached ? created.fenrus.message : `Fenrus skipped: ${created.fenrus.message}`);
-        }
-        if (created.bootstrap) {
-            const launched = created.bootstrap.workers?.length || 0;
-            const failures = created.bootstrap.failures?.length || 0;
-            const approvers = created.bootstrap.approved_by?.join(' + ');
-            summaryParts.push(created.bootstrap.already_bootstrapped
-                ? 'Workers were already running for this team'
-                : `${launched} workers launched${approvers ? ` after ${approvers} approved the plan` : ''}`);
-            if (failures > 0) {
-                summaryParts.push(`${failures} worker launches failed`);
-            }
-        }
+        const created = await service.createTeam(name, task.trim());
+        const workers = created.bootstrap?.workers?.length || 0;
+        const subtasks = created.subtasks?.length || 0;
+        const fenrus = created.fenrus?.attached ? ' + Fenrus' : '';
         await vscode.window.showInformationMessage(
-            `${summaryParts.join('. ')}.`
+            `Team "${name}" created: ${subtasks} subtasks, ${workers} workers launched${fenrus}.`
         );
         return created.team_id;
     } catch (error) {

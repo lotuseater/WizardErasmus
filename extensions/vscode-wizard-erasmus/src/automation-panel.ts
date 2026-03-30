@@ -15,6 +15,7 @@ interface PanelMessage {
 
 export const AUTOMATION_VIEW_ID = 'wizard-erasmus.automation';
 export const WIZARD_CONTAINER_COMMAND = 'workbench.view.extension.wizard-erasmus';
+export const AUTOMATION_VIEW_FOCUS_COMMAND = `${AUTOMATION_VIEW_ID}.focus`;
 
 export class AutomationPanelController implements vscode.Disposable, vscode.WebviewViewProvider {
     private view: vscode.WebviewView | undefined;
@@ -64,6 +65,11 @@ export class AutomationPanelController implements vscode.Disposable, vscode.Webv
     async open(): Promise<void> {
         this.pendingReveal = true;
         await vscode.commands.executeCommand(WIZARD_CONTAINER_COMMAND);
+        try {
+            await vscode.commands.executeCommand(AUTOMATION_VIEW_FOCUS_COMMAND);
+        } catch {
+            // Older VS Code builds may not expose an auto-generated focus command for the view.
+        }
         if (this.view) {
             this.pendingReveal = false;
             this.view.show(false);

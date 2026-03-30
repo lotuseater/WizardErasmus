@@ -1,6 +1,7 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
 
+import { AgentTerminalManager } from './agent-terminals';
 import { analyzeClaudeConversationLogs, ClaudeConversationInsights } from './claude-conversation-insights';
 import {
     buildFenrusInitialInstruction,
@@ -12,7 +13,7 @@ import {
 } from './fenrus';
 import { defaultWizardSearchRoots, findWizardRoot } from './paths';
 import { runPythonFunction } from './python-bridge';
-import { AgentInfo, buildTeamSnapshot, TeamBelief, TeamData, TeamEvent, TeamSnapshot, withRuntimeStatus } from './team-model';
+import { AgentInfo, buildTeamSnapshot, getAgentId, isFenrusAgent, TeamBelief, TeamData, TeamEvent, TeamSnapshot, withRuntimeStatus } from './team-model';
 import { buildTeamworkProtocolEntries } from './teamwork-protocol';
 
 interface ExtensionSnapshotPayload {
@@ -192,6 +193,10 @@ export interface RecoveryActionResult {
 const CONFIG_SECTION = 'wizard-erasmus';
 const COMMAND_CACHE_TTL_MS = 60 * 1000;
 const CLAUDE_INSIGHTS_CACHE_TTL_MS = 5 * 60 * 1000;
+const TEAM_CREATE_TIMEOUT_MS = 3 * 60 * 1000;
+const BOOTSTRAP_TIMEOUT_BASE_MS = 30 * 1000;
+const BOOTSTRAP_TIMEOUT_PER_WORKER_MS = 40 * 1000;
+const BOOTSTRAP_TIMEOUT_MAX_MS = 8 * 60 * 1000;
 
 function firstWorkspaceFolder(): string | undefined {
     return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
@@ -219,8 +224,12 @@ function parseCommandBinary(command: string): string {
 export class WizardService {
     private readonly commandAvailabilityCache = new Map<string, { value: boolean; checkedAt: number }>();
     private claudeInsightsCache: { key: string; value: ClaudeConversationInsights; checkedAt: number } | undefined;
+    readonly terminalManager: AgentTerminalManager;
 
-    constructor(private readonly context: vscode.ExtensionContext) {}
+    constructor(private readonly context: vscode.ExtensionContext) {
+        this.terminalManager = new AgentTerminalManager();
+        context.subscriptions.push(this.terminalManager);
+    }
 
     clearRuntimeCaches(): void {
         this.commandAvailabilityCache.clear();
@@ -302,7 +311,11 @@ export class WizardService {
     async loadSnapshot(): Promise<TeamSnapshot> {
         const runtime = this.getRuntimeConfig();
         const fenrusAvailable = await this.isFenrusAvailable(runtime);
-        await this.callMcpTool<Record<string, unknown>>('tool_sync_team_coordination', {}, 20000, runtime);
+        try {
+            await this.callMcpTool<Record<string, unknown>>('tool_sync_team_coordination', {}, 20000, runtime);
+        } catch {
+            // Sync is best-effort — snapshot loading continues even if coordination refresh fails
+        }
         const payload = await runPythonFunction<ExtensionSnapshotPayload>({
             pythonPath: runtime.pythonPath,
             modulePath: runtime.mcpDir,
@@ -331,43 +344,110 @@ export class WizardService {
         bootstrap?: TeamBootstrapResult;
     }> {
         const runtime = this.getRuntimeConfig();
-        const result = await this.callMcpTool<TeamCreateResult>('tool_create_team', { name, task }, 25000, runtime);
+        const result = await this.callMcpTool<TeamCreateResult>('tool_create_team', { name, task }, TEAM_CREATE_TIMEOUT_MS, runtime);
 
-        result.protocolContextCount = await this.applyTeamworkProtocolById(result.team_id);
+        try { result.protocolContextCount = await this.applyTeamworkProtocolById(result.team_id); } catch { /* optional */ }
 
+        const subtasks = result.subtasks || [];
+        const projectPath = firstWorkspaceFolder() || runtime.projectRoot;
+
+        // Launch worker terminals directly — don't depend on DAB-based bootstrap
+        const workerCli = runtime.team.workerLaunchCommand || 'claude';
+        const launchedWorkers: Array<{ id: string; subtask: string }> = [];
+        for (let i = 0; i < subtasks.length; i++) {
+            const workerId = `worker-${result.team_id}-${i}`;
+            const workerName = `W${i + 1}: ${subtasks[i].substring(0, 30)}`;
+            this.terminalManager.createWorkerTerminal(workerId, {
+                name: workerName,
+                subtask: subtasks[i],
+                launchCommand: workerCli,
+                cwd: projectPath,
+            });
+            launchedWorkers.push({ id: workerId, subtask: subtasks[i] });
+
+            // Register in DB (best-effort)
+            try {
+                await runPythonFunction<void>({
+                    pythonPath: runtime.pythonPath,
+                    modulePath: runtime.mcpDir,
+                    moduleName: 'wizard_db',
+                    functionName: 'add_team_member',
+                    kwargs: {
+                        team_id: result.team_id,
+                        instance_id: workerId,
+                        role: 'worker',
+                        subtask: subtasks[i],
+                    },
+                    timeoutMs: 10000,
+                });
+            } catch { /* DB registration is best-effort */ }
+        }
+
+        // Launch Fenrus co-director terminal
         let fenrus: FenrusAttachResult | undefined;
-        if (runtime.fenrus.enabled && runtime.fenrus.autoProvisionOnTeamCreate) {
-            fenrus = await this.attachFenrusHelperByBlueprint({
-                id: result.team_id,
-                name,
-                task,
-                subtasks: result.subtasks || [],
-            });
+        if (runtime.fenrus.enabled && runtime.fenrus.autoProvisionOnTeamCreate && subtasks.length > 0) {
+            try {
+                const resolved = await this.resolveFenrusLaunchCommand(runtime);
+                if (resolved.command) {
+                    const fenrusInstruction = buildFenrusInitialInstruction({
+                        teamId: result.team_id,
+                        teamName: name,
+                        task,
+                        subtasks,
+                        fenrusName: runtime.fenrus.projectName,
+                        maxRounds: runtime.fenrus.maxRounds,
+                        maxBulletsPerTurn: runtime.fenrus.maxBulletsPerTurn,
+                    });
+                    this.terminalManager.createFenrusTerminal(resolved.command, projectPath, fenrusInstruction);
+                    fenrus = { attached: true, message: `Fenrus launched with ${resolved.command}.` };
+                } else {
+                    fenrus = { attached: false, message: 'Neither codex nor claude available.' };
+                }
+            } catch {
+                fenrus = { attached: false, message: 'Fenrus launch failed.' };
+            }
         }
 
-        let bootstrap: TeamBootstrapResult | undefined;
-        if (runtime.team.autoLaunchWorkersOnCreate) {
-            bootstrap = await this.bootstrapTeam({
-                id: result.team_id,
-                name,
-                task,
-            });
-        }
+        const bootstrap: TeamBootstrapResult = {
+            status: 'ok',
+            team_id: result.team_id,
+            workers: launchedWorkers.map((w) => ({ instance_id: w.id, subtask: w.subtask, status: 'starting' })),
+        };
 
         return { ...result, fenrus, bootstrap };
     }
 
     async focusAgent(agent: AgentInfo): Promise<void> {
-        if (!agent.vscode_hwnd || agent.vscode_hwnd <= 0) {
-            const label = agent.project_name || agent.instance_id || agent.id || '?';
-            await vscode.window.showInformationMessage(
-                `Agent ${label}: ${agent.subtask || agent.project_path || 'no focus target available'}`
-            );
+        const runtime = this.getRuntimeConfig();
+        const terminalId = this.terminalManager.resolveAgentId(agent, runtime.fenrus.projectName);
+
+        // Try terminal tab first
+        if (this.terminalManager.focusTerminal(terminalId)) {
             return;
         }
 
-        const runtime = this.getRuntimeConfig();
-        await this.callMcpTool<Record<string, unknown>>('dab_focus', { hwnd: agent.vscode_hwnd }, 10000, runtime);
+        // Create a terminal on-the-fly if none exists
+        const label = agent.project_name || agent.instance_id || agent.id || '?';
+        const cwd = agent.project_path || firstWorkspaceFolder();
+
+        if (isFenrusAgent(agent, runtime.fenrus.projectName)) {
+            const resolved = await this.resolveFenrusLaunchCommand(runtime);
+            if (resolved.command) {
+                this.terminalManager.createFenrusTerminal(resolved.command, cwd);
+                this.terminalManager.focusTerminal('fenrus');
+            }
+            return;
+        }
+
+        // Worker or overseer: create a terminal with their CLI and subtask
+        const cli = agent.launch_command || runtime.team.workerLaunchCommand || 'claude';
+        this.terminalManager.createWorkerTerminal(getAgentId(agent), {
+            name: label,
+            subtask: agent.subtask,
+            launchCommand: cli,
+            cwd,
+        });
+        this.terminalManager.focusTerminal(getAgentId(agent));
     }
 
     async exportSnapshotDocument(snapshot?: TeamSnapshot): Promise<TeamSnapshot> {
@@ -462,17 +542,43 @@ export class WizardService {
         });
     }
 
-    async bootstrapTeam(team: Pick<TeamData, 'id' | 'name' | 'task'>): Promise<TeamBootstrapResult> {
+    async bootstrapTeam(
+        team: Pick<TeamData, 'id' | 'name' | 'task'> & Partial<Pick<TeamData, 'context'>>,
+        options: { expectedWorkers?: number } = {},
+    ): Promise<TeamBootstrapResult> {
         const runtime = this.getRuntimeConfig();
+        const expectedWorkers = Math.max(
+            1,
+            options.expectedWorkers
+                || collectTeamSubtasks(team as TeamData).length
+                || 1,
+        );
+        const timeoutMs = Math.min(
+            BOOTSTRAP_TIMEOUT_MAX_MS,
+            BOOTSTRAP_TIMEOUT_BASE_MS + (expectedWorkers * BOOTSTRAP_TIMEOUT_PER_WORKER_MS),
+        );
+        const projectPath = firstWorkspaceFolder() || runtime.projectRoot;
         const result = await this.callMcpTool<TeamBootstrapResult>('tool_bootstrap_team', {
             team_id: team.id,
-            project_path: firstWorkspaceFolder() || runtime.projectRoot,
+            project_path: projectPath,
             worker_launch_command: runtime.team.workerLaunchCommand,
             notify_fenrus: runtime.team.notifyFenrusOnBootstrap,
-        }, 120000, runtime);
+        }, timeoutMs, runtime);
 
         if (result.status !== 'ok') {
             throw new Error(result.msg || result.message || `Failed to bootstrap team "${team.name}".`);
+        }
+
+        // Create terminal tabs for each launched worker (if bootstrap succeeded via DAB)
+        for (const worker of result.workers || []) {
+            if (worker.instance_id) {
+                this.terminalManager.createWorkerTerminal(worker.instance_id, {
+                    name: worker.project_name || worker.instance_id,
+                    subtask: worker.subtask,
+                    launchCommand: worker.launch_command || runtime.team.workerLaunchCommand,
+                    cwd: projectPath,
+                });
+            }
         }
 
         return result;
@@ -877,19 +983,40 @@ export class WizardService {
         return result;
     }
 
+    private async resolveFenrusLaunchCommand(runtime: WizardRuntimeConfig): Promise<{ command: string; fallback: boolean }> {
+        const primary = parseCommandBinary(runtime.fenrus.launchCommand);
+        if (primary && await this.commandExists(primary)) {
+            return { command: runtime.fenrus.launchCommand, fallback: false };
+        }
+
+        // Fallback: use Claude CLI instead of Codex
+        const claudeCmd = runtime.team.workerLaunchCommand || 'claude';
+        const claudeBinary = parseCommandBinary(claudeCmd);
+        if (claudeBinary && await this.commandExists(claudeBinary)) {
+            return { command: claudeCmd, fallback: true };
+        }
+
+        return { command: '', fallback: true };
+    }
+
     private async attachFenrusHelperByBlueprint(team: { id: string; name: string; task: string; subtasks: string[] }): Promise<FenrusAttachResult> {
         const runtime = this.getRuntimeConfig();
         if (!runtime.fenrus.enabled) {
             return { attached: false, message: 'Fenrus integration is disabled in settings.' };
         }
 
-        const launchBinary = parseCommandBinary(runtime.fenrus.launchCommand);
-        if (!launchBinary || !(await this.commandExists(launchBinary))) {
+        const resolved = await this.resolveFenrusLaunchCommand(runtime);
+        if (!resolved.command) {
             return {
                 attached: false,
-                message: `Fenrus launch command "${runtime.fenrus.launchCommand}" is not available on PATH.`,
+                message: `Neither "${runtime.fenrus.launchCommand}" nor "${runtime.team.workerLaunchCommand}" are available on PATH. Install Codex or Claude CLI.`,
             };
         }
+
+        const actualLaunchCommand = resolved.command;
+        const fallbackNote = resolved.fallback
+            ? ` (falling back to ${actualLaunchCommand} because ${runtime.fenrus.launchCommand} is unavailable)`
+            : '';
 
         const projectPath = firstWorkspaceFolder() || runtime.projectRoot;
         const initialInstruction = buildFenrusInitialInstruction({
@@ -902,17 +1029,20 @@ export class WizardService {
             maxBulletsPerTurn: runtime.fenrus.maxBulletsPerTurn,
         });
 
+        // Create a visible terminal tab for Fenrus
+        this.terminalManager.createFenrusTerminal(actualLaunchCommand, projectPath, initialInstruction);
+
         const instance = await this.callMcpTool<InstanceCreateResult>('tool_create_instance', {
             project_path: projectPath,
             project_name: runtime.fenrus.projectName,
-            launch_command: runtime.fenrus.launchCommand,
+            launch_command: actualLaunchCommand,
             initial_instruction: initialInstruction,
         }, 45000, runtime);
 
         if (instance.status !== 'ok') {
             return {
                 attached: false,
-                message: instance.msg || 'Fenrus instance creation failed.',
+                message: (instance.msg || 'Fenrus instance creation failed.') + fallbackNote,
             };
         }
 
@@ -948,7 +1078,7 @@ export class WizardService {
         return {
             attached: true,
             instanceId: instance.instance_id,
-            message: `${runtime.fenrus.projectName} attached as ${runtime.fenrus.role}.`,
+            message: `${runtime.fenrus.projectName} attached as ${runtime.fenrus.role}.${fallbackNote}`,
         };
     }
 
@@ -975,8 +1105,11 @@ export class WizardService {
     }
 
     private async isFenrusAvailable(runtime = this.getRuntimeConfig()): Promise<boolean> {
-        const launchBinary = parseCommandBinary(runtime.fenrus.launchCommand);
-        return runtime.fenrus.enabled && Boolean(launchBinary) && await this.commandExists(launchBinary);
+        if (!runtime.fenrus.enabled) {
+            return false;
+        }
+        const resolved = await this.resolveFenrusLaunchCommand(runtime);
+        return Boolean(resolved.command);
     }
 
     private async callMcpTool<T>(
@@ -990,7 +1123,7 @@ export class WizardService {
             modulePath: runtime.mcpDir,
             moduleName: 'wizard_mcp_server',
             functionName,
-            args: [args],
+            kwargs: { args },
             timeoutMs,
         });
     }

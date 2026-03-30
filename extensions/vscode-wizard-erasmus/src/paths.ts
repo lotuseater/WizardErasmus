@@ -59,12 +59,21 @@ export function findWizardRoot(searchRoots: string[]): string | undefined {
 }
 
 export function defaultWizardSearchRoots(extensionPath: string, workspaceFolders: string[], explicitRoot?: string): string[] {
+    // The global extension install sits at ~/.vscode/extensions/wizard-erasmus.wizard-erasmus-X.Y.Z/
+    // which is NOT inside the Wizard_Erasmus repo.  We add the original repo location
+    // baked into the extension path (two dirs up from extensions/vscode-wizard-erasmus/)
+    // and also try the source location for development setups.
+    const repoFromExtension = path.resolve(extensionPath, '..', '..');
+    const userHome = process.env.USERPROFILE || process.env.HOME || '';
+
     return uniquePaths([
         explicitRoot,
         ...workspaceFolders,
         extensionPath,
         path.join(extensionPath, '..'),
-        path.join(extensionPath, '..', '..'),
+        repoFromExtension,
         process.env.WIZARD_ERASMUS_ROOT,
+        // Common install locations as last resort
+        userHome ? path.join(userHome, 'Documents', 'GitHub', 'Wizard_Erasmus') : undefined,
     ]);
 }

@@ -373,7 +373,11 @@ def validate_window(hwnd: int) -> dict:
     """Check if a window handle is still valid. Returns status + title if found."""
     try:
         result = run_dab("find_window", f".*")
-        raw = result.get("matches", result) if isinstance(result, dict) else result
+        raw = result if not isinstance(result, dict) else (
+            result.get("matches")
+            or result.get("windows")
+            or result
+        )
         if isinstance(raw, list):
             for w in raw:
                 if w.get("hwnd") == hwnd:
@@ -413,7 +417,81 @@ def safe_dab(hwnd: int, action: str, *args, recover_title: str = None) -> dict:
         run_dab("focus", str(hwnd))
         time.sleep(0.15)
 
+    if action in ("click", "right_click", "double_click") and len(args) >= 2:
+        verify = run_dab("verify_target", str(hwnd), str(args[0]), str(args[1]))
+        if isinstance(verify, dict) and verify.get("status") == "ok" and not verify.get("safe_to_click", False):
+            return {
+                "status": "error",
+                "msg": "Refusing interactive action because the target point is not owned by the expected window.",
+                "preflight": verify,
+            }
+    elif action in ("type_text", "send_keys", "ocr_click"):
+        verify = run_dab("verify_target", str(hwnd))
+        if isinstance(verify, dict) and verify.get("status") == "ok" and not verify.get("safe_to_type", False):
+            return {
+                "status": "error",
+                "msg": "Refusing interactive action because the expected window is not foreground.",
+                "preflight": verify,
+            }
+
     return run_dab(action, str(hwnd), *[str(a) for a in args])
+
+
+def _instance_window_check(instance: dict, require_title_match: bool = True,
+                           observed_title: str | None = None) -> dict:
+    """Validate that an instance hwnd still points at the expected VS Code project window.
+
+    This is intentionally conservative for actions that type text or close a window.
+    """
+    hwnd = int(instance.get("vscode_hwnd") or 0)
+    if hwnd <= 0:
+        return {"valid": False, "msg": "Instance has no VS Code window handle"}
+
+    if observed_title is None:
+        info = validate_window(hwnd)
+        if not info.get("valid"):
+            return {"valid": False, "msg": f"VS Code window {hwnd} is no longer available"}
+        title = str(info.get("title") or "")
+    else:
+        title = str(observed_title or "")
+    title_lower = title.lower()
+    if title and "visual studio code" not in title_lower and "vs code" not in title_lower:
+        return {
+            "valid": False,
+            "msg": f"Window {hwnd} does not appear to be a VS Code window: {title}",
+        }
+
+    tokens = []
+    project_path = str(instance.get("project_path") or "").strip()
+    if project_path:
+        folder_name = os.path.basename(project_path.rstrip("/\\")).strip().lower()
+        if folder_name:
+            tokens.append(folder_name)
+    project_name = str(instance.get("project_name") or "").strip().lower()
+    if project_name:
+        tokens.append(project_name)
+
+    unique_tokens = []
+    for token in tokens:
+        if token and token not in unique_tokens:
+            unique_tokens.append(token)
+
+    if require_title_match and unique_tokens:
+        if not title_lower:
+            return {
+                "valid": False,
+                "msg": f"Window {hwnd} cannot be verified because its title could not be read.",
+            }
+        if not any(token in title_lower for token in unique_tokens):
+            return {
+                "valid": False,
+                "msg": (
+                    f"Window {hwnd} title did not match the expected project context. "
+                    f"Title={title!r}, expected one of {unique_tokens!r}"
+                ),
+            }
+
+    return {"valid": True, "hwnd": hwnd, "title": title}
 
 
 # ── Lazy import wizard_db (avoid import error if DB path not ready) ──
@@ -494,7 +572,8 @@ def dab_wait_window(args):
 @tool("dab_focus", "Bring a window to the foreground",
       {"hwnd": {"type": "number", "description": "Window handle"}},
       ["hwnd"])
-def dab_focus(args):
+def dab_focus(args=None, **kwargs):
+    args = args or kwargs
     return run_dab("focus", args["hwnd"])
 
 
@@ -531,6 +610,34 @@ def dab_restore(args):
       ["hwnd", "path"])
 def dab_screenshot(args):
     return run_dab("screenshot", args["hwnd"], args["path"])
+
+
+@tool("dab_screen_map", "Capture a screenshot, OCR hotspot map, and window identity summary. "
+      "Use this before fragile UI actions or when debugging target selection.",
+      {"hwnd": {"type": "number", "description": "Window handle"},
+       "output_dir": {"type": "string", "description": "Optional directory for screenshot/map files"}},
+      ["hwnd"])
+def dab_screen_map(args):
+    cmd = ["screen_map", str(args["hwnd"])]
+    if args.get("output_dir"):
+        cmd.append(args["output_dir"])
+    return run_dab(*cmd, timeout=90)
+
+
+@tool("dab_capture_burst", "Capture a low-FPS screenshot sequence for unstable GUI flows. "
+      "Frames are stored locally together with a manifest.",
+      {"hwnd": {"type": "number", "description": "Window handle"},
+       "output_dir": {"type": "string", "description": "Directory that will receive frames and the manifest"},
+       "fps": {"type": "number", "description": "Frames per second (default 2)"},
+       "duration_s": {"type": "number", "description": "Capture duration in seconds (default 3)"}},
+      ["hwnd", "output_dir"])
+def dab_capture_burst(args):
+    cmd = ["capture_burst", str(args["hwnd"]), args["output_dir"]]
+    if "fps" in args:
+        cmd.append(str(args["fps"]))
+    if "duration_s" in args:
+        cmd.append(str(args["duration_s"]))
+    return run_dab(*cmd, timeout=180)
 
 
 # ── Mouse (window-relative) ─────────────────────────────────────────
@@ -696,6 +803,22 @@ def dab_post_text(args):
       {"x": {"type": "number"}, "y": {"type": "number"}}, ["x", "y"])
 def dab_window_at(args):
     return run_dab("window_at", args["x"], args["y"])
+
+
+@tool("dab_verify_target", "Check whether the window is foreground and whether an optional click point belongs to it.",
+      {"hwnd": {"type": "number", "description": "Window handle"},
+       "x": {"type": "number", "description": "Optional window-relative x coordinate"},
+       "y": {"type": "number", "description": "Optional window-relative y coordinate"}},
+      ["hwnd"])
+def dab_verify_target(args):
+    cmd = ["verify_target", str(args["hwnd"])]
+    has_x = "x" in args
+    has_y = "y" in args
+    if has_x != has_y:
+        return {"status": "error", "msg": "dab_verify_target requires both x and y when checking a point"}
+    if has_x and has_y:
+        cmd.extend([str(args["x"]), str(args["y"])])
+    return run_dab(*cmd)
 
 
 @tool("dab_wait_idle", "Wait until a window finishes processing messages",
@@ -1024,21 +1147,39 @@ def tool_create_instance(args):
         return {"status": "error", "msg": f"Failed to open VS Code: {result.get('msg', '')}",
                 "instance_id": instance_id}
 
-    # Wait for window with exponential backoff (replaces hardcoded sleep)
-    find_result = retry_with_backoff(
-        fn=lambda: run_dab_vscode("find_vscode", window_pattern),
-        check=lambda r: bool(r.get("windows") or r.get("matches")),
-        max_attempts=6,
-        initial_ms=1000,
-        max_ms=8000,
-    )
-    windows = find_result.get("windows") or find_result.get("matches") or []
-    if not windows:
-        db().update_instance(instance_id, state="error")
-        return {"status": "error", "msg": "VS Code window not found after opening project",
-                "instance_id": instance_id}
+    hwnd = int(result.get("hwnd", 0) or 0)
+    observed_title = str(result.get("title") or "")
+    if not hwnd:
+        # Fall back to a title scan only if open_project could not identify the new window.
+        find_result = retry_with_backoff(
+            fn=lambda: run_dab_vscode("find_vscode", window_pattern),
+            check=lambda r: bool(r.get("windows") or r.get("matches")),
+            max_attempts=6,
+            initial_ms=1000,
+            max_ms=8000,
+        )
+        windows = find_result.get("windows") or find_result.get("matches") or []
+        if not windows:
+            db().update_instance(instance_id, state="error")
+            return {"status": "error", "msg": "VS Code window not found after opening project",
+                    "instance_id": instance_id}
+        selected_window = windows[0]
+        hwnd = int(selected_window.get("hwnd", 0) or 0)
+        observed_title = str(selected_window.get("title") or "")
 
-    hwnd = windows[0].get("hwnd", 0)
+    hwnd_check = _instance_window_check({
+        "vscode_hwnd": hwnd,
+        "project_path": project_path,
+        "project_name": project_name,
+    }, observed_title=observed_title)
+    if not hwnd_check.get("valid"):
+        db().update_instance(instance_id, state="error")
+        return {
+            "status": "error",
+            "msg": hwnd_check.get("msg", "Opened VS Code window could not be validated safely."),
+            "instance_id": instance_id,
+        }
+
     db().update_instance(instance_id, vscode_hwnd=hwnd, state="starting")
 
     # Launch the requested CLI
@@ -1086,6 +1227,10 @@ def tool_stop_instance(args):
     instance = db().get_instance(args["instance_id"])
     if not instance:
         return {"status": "error", "msg": "Instance not found"}
+
+    hwnd_check = _instance_window_check(instance)
+    if not hwnd_check.get("valid"):
+        return {"status": "error", "msg": hwnd_check.get("msg")}
 
     hwnd = instance.get("vscode_hwnd")
     if hwnd:
@@ -1146,9 +1291,11 @@ def tool_send_to_instance(args):
     if not instance:
         return {"status": "error", "msg": "Instance not found"}
 
+    hwnd_check = _instance_window_check(instance)
+    if not hwnd_check.get("valid"):
+        return {"status": "error", "msg": hwnd_check.get("msg")}
+
     hwnd = instance.get("vscode_hwnd")
-    if not hwnd:
-        return {"status": "error", "msg": "Instance has no VS Code window handle"}
 
     # Queue task and send via clipboard paste
     db().queue_task(args["instance_id"], args["instruction"])
@@ -1176,11 +1323,15 @@ def tool_read_instance_output(args):
     if not instance:
         return {"status": "error", "msg": "Instance not found"}
 
+    hwnd_check = _instance_window_check(instance)
     hwnd = instance.get("vscode_hwnd")
     if not hwnd:
         return {"status": "error", "msg": "No window handle"}
 
     ocr_result = run_dab_vscode("ocr_terminal", hwnd)
+    if not hwnd_check.get("valid") and not (ocr_result.get("text") or ocr_result.get("raw_output")):
+        return {"status": "error", "msg": hwnd_check.get("msg")}
+
     raw_text = ocr_result.get("text", ocr_result.get("raw_output", ""))
 
     # Infer state from OCR
@@ -3687,7 +3838,8 @@ def tool_team_status(args):
       "Use this before reading plugin state when you want the overseer's coordination view to be current.",
       {"team_id": {"type": "string", "description": "Optional team ID. If omitted, all active teams are synced."}},
       [])
-def tool_sync_team_coordination(args):
+def tool_sync_team_coordination(args=None):
+    args = args or {}
     if args.get("team_id"):
         return _sync_team_coordination(args["team_id"])
 

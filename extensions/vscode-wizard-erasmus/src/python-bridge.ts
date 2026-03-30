@@ -43,6 +43,7 @@ export async function runPythonFunction<T>(request: PythonBridgeRequest): Promis
         const child = spawn(request.pythonPath, ['-c', PYTHON_BRIDGE_CODE], {
             windowsHide: true,
             stdio: ['pipe', 'pipe', 'pipe'],
+            env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
         });
 
         let stdout = '';
