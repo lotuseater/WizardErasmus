@@ -39,6 +39,8 @@ All output is JSON.
 
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -78,6 +80,46 @@ def _find_vscode(pattern=None):
     return out.get("matches", []) if out else []
 
 
+def _window_hwnds(matches):
+    return {
+        int(match.get("hwnd", 0))
+        for match in matches
+        if int(match.get("hwnd", 0) or 0) > 0
+    }
+
+
+def _code_executable():
+    return shutil.which("code.cmd") or shutil.which("code") or "code"
+
+
+def _code_extra_args():
+    args = []
+    mapped_args = (
+        ("WIZARD_VSCODE_USER_DATA_DIR", "--user-data-dir"),
+        ("WIZARD_VSCODE_EXTENSIONS_DIR", "--extensions-dir"),
+        ("WIZARD_VSCODE_EXTENSION_DEVELOPMENT_PATH", "--extensionDevelopmentPath"),
+    )
+    for env_name, flag in mapped_args:
+        value = os.environ.get(env_name, "").strip()
+        if value:
+            args.extend([flag, value])
+
+    extra = os.environ.get("WIZARD_VSCODE_EXTRA_ARGS", "").strip()
+    if extra:
+        args.extend(shlex.split(extra, posix=False))
+    return args
+
+
+def _launch_code(*args):
+    command = [_code_executable(), *_code_extra_args(), *args]
+    subprocess.Popen(
+        command,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        cwd=os.getcwd(),
+    )
+
+
 def _send(hwnd, keys):
     """Send keys to VS Code hwnd with --force."""
     return dab("send_keys", str(hwnd), keys, "--force")
@@ -85,14 +127,135 @@ def _send(hwnd, keys):
 
 def _type(hwnd, text):
     """Type text in VS Code."""
-    return dab("type_text", str(hwnd), text)
+    return dab("type_text", str(hwnd), text, "--force")
+
+
+def _ocr_region(hwnd, x, y, w, h, *, timeout=30):
+    """OCR a region inside the VS Code window."""
+    return dab("ocr", str(hwnd), str(x), str(y), str(w), str(h), timeout=timeout) or {}
+
+
+def _looks_like_command_palette(text):
+    """Heuristics for detecting the VS Code command palette."""
+    haystack = (text or "").lower()
+    if not haystack:
+        return False
+    direct_markers = (
+        "show and run commands",
+        "type the name of a command",
+        "command palette",
+        "run commands",
+    )
+    if any(marker in haystack for marker in direct_markers):
+        return True
+
+    list_markers = (
+        "accounts: manage accounts",
+        "accounts: manage extension account preferences",
+        "accounts: manage trusted extensions for account",
+        "accounts: manage trusted mcp servers for account",
+        "add data breakpoint at address",
+        "add function breakpoint",
+        "browser: clear storage",
+        "browser: open integrated browser",
+    )
+    marker_hits = sum(1 for marker in list_markers if marker in haystack)
+    if marker_hits >= 2:
+        return True
+
+    command_like_lines = [
+        line.strip()
+        for line in haystack.splitlines()
+        if ":" in line and len(line.strip()) >= 12
+    ]
+    return len(command_like_lines) >= 3 and marker_hits >= 1
+
+
+def _open_command_palette(hwnd):
+    """Open the command palette and verify it appeared before typing into it."""
+    hwnd = int(hwnd)
+    dab("focus", str(hwnd))
+    time.sleep(0.2)
+    last_scan = _ocr_region(hwnd, 0, 0, 1000, 260)
+    last_text = (last_scan.get("text") or "").lower()
+    if _looks_like_command_palette(last_text):
+        return {"status": "ok", "hwnd": hwnd, "ocr_text": last_text, "keys": "already-open"}
+    attempts = ("^+p", "{F1}", "^+p", "{F1}")
+    for keys in attempts:
+        _send(hwnd, "{ESC}")
+        time.sleep(0.2)
+        _send(hwnd, keys)
+        time.sleep(0.7)
+        last_scan = _ocr_region(hwnd, 0, 0, 1000, 260)
+        last_text = (last_scan.get("text") or "").lower()
+        if _looks_like_command_palette(last_text):
+            return {"status": "ok", "hwnd": hwnd, "ocr_text": last_text, "keys": keys}
+    return {
+        "status": "error",
+        "msg": "Command palette did not become visible. Refusing to type blindly.",
+        "hwnd": hwnd,
+        "ocr_text": last_text,
+        "ocr_result": last_scan,
+    }
+
+
+def _run_palette_command(hwnd, command):
+    """Execute a VS Code command via the command palette with visibility checks."""
+    palette = _open_command_palette(hwnd)
+    if palette.get("status") != "ok":
+        return palette
+    type_result = _type(hwnd, command)
+    if type_result.get("status") != "ok":
+        return {
+            "status": "error",
+            "msg": "Failed to type the command into the command palette.",
+            "hwnd": int(hwnd),
+            "command": command,
+            "palette": palette,
+            "type_result": type_result,
+        }
+    time.sleep(0.3)
+    _send(hwnd, "{ENTER}")
+    return {
+        "status": "ok",
+        "hwnd": int(hwnd),
+        "command": command,
+        "palette": palette,
+        "type_result": type_result,
+    }
+
+
+def _terminal_ocr(hwnd):
+    """OCR the bottom terminal area of the VS Code window."""
+    rect = dab("get_window_rect", str(hwnd))
+    if not rect or rect.get("status") != "ok":
+        return {"status": "error", "msg": "Cannot get window rect"}
+    metrics = rect.get("rect", rect)
+    height = int(metrics.get("height") or 0)
+    width = int(metrics.get("width") or 1200)
+    if height <= 0:
+        return {"status": "error", "msg": "Window height unavailable"}
+    scan_width = max(600, min(width - 40, 1400))
+    scan_height = max(200, min(320, height))
+    top = max(0, height - scan_height - 20)
+    return _ocr_region(hwnd, 0, top, scan_width, scan_height)
+
+
+def _looks_like_terminal_surface(text):
+    """Heuristics for detecting a visible terminal area."""
+    haystack = (text or "").lower()
+    if not haystack:
+        return False
+    strong_markers = ("terminal", "powershell", "pwsh", "bash", "cmd", "zsh")
+    prompt_markers = ("\n>", "\n$", "ps ", "> ", "$ ")
+    return any(marker in haystack for marker in strong_markers + prompt_markers)
 
 
 # ── Commands ────────────────────────────────────────────────────────────────
 
 def cmd_new_window():
     """Open a new empty VS Code window."""
-    dab("run", "code --new-window")
+    _launch_code("--new-window")
     time.sleep(3)
     matches = _find_vscode("Welcome")
     if matches:
@@ -112,20 +275,35 @@ def cmd_open_project(path):
         return
 
     folder_name = os.path.basename(abs_path)
-    dab("run", f'code --new-window "{abs_path}"')
-    time.sleep(4)
+    existing_hwnds = _window_hwnds(_find_vscode())
+    _launch_code("--new-window", abs_path)
+    time.sleep(1.5)
 
-    # Find the window by folder name
-    matches = _find_vscode(folder_name)
-    if matches:
-        hwnd = matches[0]["hwnd"]
-        # Handle workspace trust dialog if it appears
-        dab("focus", str(hwnd))
-        time.sleep(0.5)
-        j({"status": "ok", "hwnd": hwnd, "title": matches[0]["title"], "path": abs_path})
-    else:
-        j({"status": "ok", "msg": "Window opened but not found by name",
-           "path": abs_path})
+    selected = None
+    matches = []
+    for _ in range(8):
+        matches = _find_vscode()
+        new_matches = [match for match in matches if int(match.get("hwnd", 0) or 0) not in existing_hwnds]
+        if new_matches:
+            titled = [match for match in new_matches if folder_name.lower() in (match.get("title", "").lower())]
+            selected = titled[0] if titled else new_matches[0]
+            break
+        time.sleep(0.75)
+
+    if not selected:
+        titled_matches = [match for match in matches if folder_name.lower() in (match.get("title", "").lower())]
+        if titled_matches:
+            selected = titled_matches[0]
+
+    if selected:
+        hwnd = int(selected.get("hwnd", 0) or 0)
+        if hwnd > 0:
+            dab("focus", str(hwnd))
+            time.sleep(0.5)
+            j({"status": "ok", "hwnd": hwnd, "title": selected.get("title"), "path": abs_path})
+            return
+
+    j({"status": "ok", "msg": "Window opened but not found by name", "path": abs_path})
 
 
 def cmd_open_file(path):
@@ -138,15 +316,7 @@ def cmd_open_file(path):
 
 def cmd_command_palette(hwnd, command):
     """Open command palette and type a command."""
-    hwnd = int(hwnd)
-    dab("focus", str(hwnd))
-    time.sleep(0.2)
-    _send(hwnd, "^+p")  # Ctrl+Shift+P
-    time.sleep(0.5)
-    _type(hwnd, command)
-    time.sleep(0.3)
-    _send(hwnd, "{ENTER}")
-    j({"status": "ok", "hwnd": hwnd, "command": command})
+    j(_run_palette_command(hwnd, command))
 
 
 def _terminal_run(hwnd, command):
@@ -156,41 +326,48 @@ def _terminal_run(hwnd, command):
     hwnd = int(hwnd)
     dab("focus", str(hwnd))
     time.sleep(0.3)
+    focus_terminal = _run_palette_command(hwnd, "Terminal: Focus Terminal")
+    if focus_terminal.get("status") != "ok":
+        created = _run_palette_command(hwnd, "Terminal: Create New")
+        if created.get("status") != "ok":
+            return created
+        time.sleep(0.8)
+        focus_terminal = _run_palette_command(hwnd, "Terminal: Focus Terminal")
+        if focus_terminal.get("status") != "ok":
+            return focus_terminal
+        time.sleep(0.6)
 
-    # Get window size
-    rect = dab("get_window_rect", str(hwnd))
-    if not rect or rect.get("status") != "ok":
-        j({"status": "error", "msg": "Cannot get window rect"})
-        return
-    h = rect["rect"]["height"]
-
-    # OCR the bottom portion to find terminal prompt
-    ocr = dab("ocr", str(hwnd), "0", str(h - 300), "700", "280", timeout=30)
-    if not ocr or ocr.get("status") != "ok":
-        # Fallback: click near bottom
-        dab("click", str(hwnd), "300", str(h - 50))
-        time.sleep(0.2)
-    else:
-        # Find "PS " or ">" or "$" prompt
-        prompt_y = None
-        for line in ocr.get("lines", []):
-            text = line["text"]
-            if "PS " in text or "> " in text or "$ " in text:
-                words = line.get("words", [])
-                if words:
-                    prompt_y = words[0]["rect"]["top"] + (h - 300)
-                    break
-        if prompt_y:
-            dab("click", str(hwnd), "300", str(prompt_y + 5))
-        else:
-            # Fallback: click at bottom
-            dab("click", str(hwnd), "300", str(h - 50))
-        time.sleep(0.2)
-
-    _type(hwnd, command)
+    terminal_scan = _terminal_ocr(hwnd)
+    terminal_text = (terminal_scan.get("text") or "").lower()
+    if terminal_scan.get("status") != "ok" or not _looks_like_terminal_surface(terminal_text):
+        return {
+            "status": "error",
+            "msg": "Terminal surface could not be verified. Refusing to type blindly.",
+            "hwnd": hwnd,
+            "focus_terminal": focus_terminal,
+            "terminal_scan": terminal_scan,
+        }
+    type_result = _type(hwnd, command)
+    if type_result.get("status") != "ok":
+        return {
+            "status": "error",
+            "msg": "Failed to type the terminal command.",
+            "hwnd": hwnd,
+            "command": command,
+            "focus_terminal": focus_terminal,
+            "terminal_scan": terminal_scan,
+            "type_result": type_result,
+        }
     time.sleep(0.1)
     _send(hwnd, "{ENTER}")
-    return {"status": "ok", "hwnd": hwnd, "command": command}
+    return {
+        "status": "ok",
+        "hwnd": hwnd,
+        "command": command,
+        "focus_terminal": focus_terminal,
+        "terminal_scan": terminal_scan,
+        "type_result": type_result,
+    }
 
 
 def cmd_terminal_run(hwnd, command):
@@ -200,16 +377,16 @@ def cmd_terminal_run(hwnd, command):
 
 def _new_terminal(hwnd):
     """Open a new terminal via command palette (backtick is unreliable via SendInput)."""
-    hwnd = int(hwnd)
-    dab("focus", str(hwnd))
-    time.sleep(0.2)
-    _send(hwnd, "^+p")  # Ctrl+Shift+P
-    time.sleep(0.5)
-    _type(hwnd, "Terminal: Create New")
-    time.sleep(0.5)
-    _send(hwnd, "{ENTER}")
-    time.sleep(0.5)
-    return {"status": "ok", "hwnd": hwnd}
+    result = _run_palette_command(hwnd, "Terminal: Create New")
+    if result.get("status") != "ok":
+        return result
+    time.sleep(0.8)
+    terminal_scan = _terminal_ocr(hwnd)
+    if terminal_scan.get("status") != "ok":
+        return terminal_scan
+    result["terminal_scan"] = terminal_scan
+    result["terminal_visible"] = _looks_like_terminal_surface((terminal_scan.get("text") or "").lower())
+    return result
 
 
 def cmd_new_terminal(hwnd):
@@ -262,16 +439,11 @@ def cmd_close_window(hwnd):
 
 def cmd_toggle_terminal(hwnd):
     """Toggle terminal panel via command palette."""
-    hwnd = int(hwnd)
-    dab("focus", str(hwnd))
-    time.sleep(0.2)
-    _send(hwnd, "^+p")
-    time.sleep(0.5)
-    _type(hwnd, "View: Toggle Terminal")
-    time.sleep(0.3)
-    _send(hwnd, "{ENTER}")
-    time.sleep(0.3)
-    j({"status": "ok"})
+    result = _run_palette_command(hwnd, "View: Toggle Terminal")
+    time.sleep(0.4)
+    if result.get("status") == "ok":
+        result["terminal_scan"] = _terminal_ocr(hwnd)
+    j(result)
 
 
 def cmd_toggle_sidebar(hwnd):

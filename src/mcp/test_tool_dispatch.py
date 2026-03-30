@@ -221,6 +221,35 @@ class TestDabMouse:
         result = mcp.dab_abs_move({"x": 960, "y": 540})
         assert result["status"] == "ok"
 
+    @patch("wizard_mcp_server.subprocess.run")
+    def test_verify_target_with_point(self, mock_run):
+        mock_run.return_value = mock_dab_result({"status": "ok", "safe_to_click": True})
+        result = mcp.dab_verify_target({"hwnd": 100, "x": 50, "y": 75})
+        assert result["status"] == "ok"
+        call_args = mock_run.call_args[0][0]
+        assert "verify_target" in call_args
+        assert "100" in call_args
+        assert "50" in call_args
+        assert "75" in call_args
+
+    @patch("wizard_mcp_server.subprocess.run")
+    def test_screen_map(self, mock_run):
+        mock_run.return_value = mock_dab_result({"status": "ok", "map_path": "capture.json"})
+        result = mcp.dab_screen_map({"hwnd": 100, "output_dir": "captures"})
+        assert result["status"] == "ok"
+        call_args = mock_run.call_args[0][0]
+        assert "screen_map" in call_args
+        assert "captures" in call_args
+
+    @patch("wizard_mcp_server.subprocess.run")
+    def test_capture_burst(self, mock_run):
+        mock_run.return_value = mock_dab_result({"status": "ok", "frame_count": 4})
+        result = mcp.dab_capture_burst({"hwnd": 100, "output_dir": "captures", "fps": 2, "duration_s": 3})
+        assert result["status"] == "ok"
+        call_args = mock_run.call_args[0][0]
+        assert "capture_burst" in call_args
+        assert "captures" in call_args
+
 
 # ═══════════════════════════════════════════════════════════════════════
 #  DAB KEYBOARD & CLIPBOARD
@@ -259,6 +288,35 @@ class TestDabKeyboard:
         mock_run.return_value = mock_dab_result({"status": "ok"})
         result = mcp.dab_clipboard_set({"text": "new clipboard"})
         assert result["status"] == "ok"
+
+
+class TestSafeDab:
+
+    @patch("wizard_mcp_server.subprocess.run")
+    def test_blocks_click_when_verify_target_fails(self, mock_run):
+        mock_run.side_effect = [
+            mock_dab_result({"status": "ok", "windows": [{"hwnd": 100, "title": "Target"}]}),
+            mock_dab_result({"status": "ok"}),
+            mock_dab_result({"status": "ok", "safe_to_click": False, "foreground_ok": False}),
+        ]
+
+        result = mcp.safe_dab(100, "click", 50, 75)
+
+        assert result["status"] == "error"
+        assert "Refusing interactive action" in result["msg"]
+
+    @patch("wizard_mcp_server.subprocess.run")
+    def test_blocks_typing_when_foreground_is_wrong(self, mock_run):
+        mock_run.side_effect = [
+            mock_dab_result({"status": "ok", "windows": [{"hwnd": 100, "title": "Target"}]}),
+            mock_dab_result({"status": "ok"}),
+            mock_dab_result({"status": "ok", "safe_to_type": False, "foreground_ok": False}),
+        ]
+
+        result = mcp.safe_dab(100, "type_text", "hello")
+
+        assert result["status"] == "error"
+        assert "foreground" in result["msg"].lower()
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -661,6 +719,22 @@ class TestInstanceManagement:
 
     @patch("wizard_mcp_server.time.sleep")
     @patch("wizard_mcp_server.subprocess.run")
+    def test_create_instance_prefers_open_project_hwnd(self, mock_run, mock_sleep):
+        """If open_project already identifies the new VS Code hwnd, do not rescan by title."""
+        mock_run.side_effect = [
+            mock_dab_result({"status": "ok", "hwnd": 3333, "title": "Repo - Visual Studio Code"}),
+            mock_dab_result({"status": "ok", "hwnd": 3333, "command": "claude"}),
+            mock_dab_result({"status": "ok", "text": "Claude Code ready"}),
+        ]
+
+        result = mcp.tool_create_instance({"project_path": "C:/Projects/Repo"})
+
+        assert result["status"] == "ok"
+        assert result["hwnd"] == 3333
+        assert all("find_vscode" not in call.args[0][2] for call in mock_run.call_args_list)
+
+    @patch("wizard_mcp_server.time.sleep")
+    @patch("wizard_mcp_server.subprocess.run")
     def test_create_instance_with_custom_launch_command(self, mock_run, mock_sleep):
         """Custom launch commands use the generic launcher and support custom display names."""
         mock_run.side_effect = [
@@ -707,6 +781,25 @@ class TestInstanceManagement:
         result = mcp.tool_stop_instance({"instance_id": instance_id})
         assert result["status"] == "ok"
 
+    @patch("wizard_mcp_server.time.sleep")
+    @patch("wizard_mcp_server.subprocess.run")
+    def test_send_to_instance_rejects_mismatched_window(self, mock_run, mock_sleep):
+        mock_run.side_effect = [
+            mock_dab_result({"status": "ok", "hwnd": 7777, "title": "Repo - VS Code"}),
+            mock_dab_result({"status": "ok", "hwnd": 7777, "command": "claude"}),
+            mock_dab_result({"status": "ok", "text": "Claude Code ready"}),
+            mock_dab_result({"status": "ok", "windows": [{"hwnd": 7777, "title": "OtherProject - VS Code"}]}),
+        ]
+
+        create_result = mcp.tool_create_instance({"project_path": "C:/Projects/Repo"})
+        result = mcp.tool_send_to_instance({
+            "instance_id": create_result["instance_id"],
+            "instruction": "Investigate the failing test",
+        })
+
+        assert result["status"] == "error"
+        assert "expected project context" in result["msg"]
+
     def test_send_to_instance_not_found(self):
         result = mcp.tool_send_to_instance({
             "instance_id": "nonexistent", "instruction": "do something"
@@ -736,6 +829,24 @@ class TestInstanceManagement:
         result = mcp.tool_read_instance_output({"instance_id": instance_id})
         assert result["status"] == "ok"
         assert "untrusted" in result["terminal_text"].lower() or "Building" in result["raw_text"]
+
+    @patch("wizard_mcp_server.time.sleep")
+    @patch("wizard_mcp_server.subprocess.run")
+    def test_read_instance_output_can_fallback_to_ocr_when_window_lookup_is_weak(self, mock_run, mock_sleep):
+        mock_run.side_effect = [
+            mock_dab_result({"status": "ok", "hwnd": 6666, "title": "Repo - VS Code"}),
+            mock_dab_result({"status": "ok", "hwnd": 6666, "command": "claude"}),
+            mock_dab_result({"status": "ok", "text": "Claude Code ready"}),
+            mock_dab_result({"status": "ok"}),
+            mock_dab_result({"status": "ok"}),
+            mock_dab_result({"status": "ok", "text": "ECHO: reminder received"}),
+        ]
+
+        create_result = mcp.tool_create_instance({"project_path": "C:/Projects/Repo"})
+        result = mcp.tool_read_instance_output({"instance_id": create_result["instance_id"]})
+
+        assert result["status"] == "ok"
+        assert "ECHO:" in result["raw_text"]
 
 
 # ═══════════════════════════════════════════════════════════════════════

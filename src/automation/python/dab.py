@@ -86,8 +86,14 @@ CDP (Chrome DevTools Protocol — for Electron/Chromium):
 
 Window Inspection:
     window_at <x> <y>              — Identify window at screen coords (debug clicks)
+    verify_target <hwnd> [x y]     — Check foreground/point ownership before typing or clicking
     wait_idle <hwnd> [timeout_s]    — Wait until window stops processing
     get_pixel <hwnd> <x> <y>       — Get pixel color at position (from screenshot)
+
+Screen Capture & Mapping:
+    screen_map <hwnd> [output_dir] — Capture screenshot + OCR hotspot map + window metadata
+    capture_burst <hwnd> <output_dir> [fps] [duration_s]
+                                   — Save a low-FPS frame sequence for debugging
 
 Menu & Process:
     menu <hwnd> <path>              — Navigate menu (e.g. "File->Save")
@@ -104,6 +110,7 @@ import re
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 # ── Win32 API constants and structures ───────────────────────────────────────
@@ -398,6 +405,185 @@ def _get_window_rect_raw(hwnd):
         return {"left": rect.left, "top": rect.top,
                 "right": rect.right, "bottom": rect.bottom}
     return None
+
+
+def _get_window_text(hwnd):
+    """Read a window title safely."""
+    hwnd = int(hwnd)
+    length = user32.GetWindowTextLengthW(hwnd)
+    if length <= 0:
+        return ""
+    buf = ctypes.create_unicode_buffer(length + 1)
+    user32.GetWindowTextW(hwnd, buf, length + 1)
+    return buf.value
+
+
+def _get_window_class(hwnd):
+    """Read a window class name safely."""
+    hwnd = int(hwnd)
+    buf = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW(hwnd, buf, 256)
+    return buf.value
+
+
+def _get_window_pid(hwnd):
+    """Resolve the process id that owns a window."""
+    hwnd = int(hwnd)
+    pid = ctypes.wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return int(pid.value)
+
+
+def _get_root_hwnd(hwnd):
+    """Get the root ancestor for a window handle."""
+    hwnd = int(hwnd)
+    if hwnd <= 0:
+        return 0
+    root = user32.GetAncestor(hwnd, GA_ROOT)
+    return int(root or hwnd)
+
+
+def _describe_window(hwnd):
+    """Build a compact description of a window handle."""
+    hwnd = int(hwnd or 0)
+    if hwnd <= 0:
+        return None
+    if not user32.IsWindow(hwnd):
+        return None
+    rect = _get_window_rect_raw(hwnd)
+    return {
+        "hwnd": hwnd,
+        "root_hwnd": _get_root_hwnd(hwnd),
+        "title": _get_window_text(hwnd),
+        "class": _get_window_class(hwnd),
+        "pid": _get_window_pid(hwnd),
+        "visible": bool(user32.IsWindowVisible(hwnd)),
+        "is_foreground": int(user32.GetForegroundWindow() or 0) == hwnd,
+        "rect": rect,
+    }
+
+
+def _point_window_info(screen_x, screen_y):
+    """Describe the direct and root windows at a screen coordinate."""
+    x, y = int(screen_x), int(screen_y)
+    pt = ctypes.wintypes.POINT(x, y)
+    hwnd = int(user32.WindowFromPoint(pt) or 0)
+    if hwnd <= 0:
+        return None
+    root = _get_root_hwnd(hwnd)
+    return {
+        "screen": [x, y],
+        "direct": _describe_window(hwnd),
+        "root": _describe_window(root),
+    }
+
+
+def _target_match(expected_hwnd, observed_hwnd):
+    """Check whether two hwnd values belong to the same root window."""
+    expected = int(expected_hwnd or 0)
+    observed = int(observed_hwnd or 0)
+    if expected <= 0 or observed <= 0:
+        return False
+    return _get_root_hwnd(expected) == _get_root_hwnd(observed)
+
+
+def _capture_root_dir(explicit_dir=None):
+    """Resolve the directory used for captured screenshots/evidence."""
+    base = (explicit_dir or os.environ.get("WIZARD_DAB_CAPTURE_DIR") or "").strip()
+    if not base:
+        return None
+    os.makedirs(base, exist_ok=True)
+    return base
+
+
+def _timestamp_slug():
+    """Generate a filesystem-friendly timestamp for captures."""
+    return time.strftime("%Y%m%d-%H%M%S") + f"-{int((time.time() % 1) * 1000):03d}"
+
+
+def _write_json_file(path, payload):
+    """Write JSON metadata sidecars for captures."""
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, indent=2, ensure_ascii=False, default=str)
+
+
+def _save_png_from_pixels(width, height, pixels, path):
+    """Persist BGRA pixel data to a PNG file."""
+    if not HAS_PIL:
+        raise RuntimeError("Pillow required for PNG capture. Install: pip install Pillow")
+    from PIL import Image
+
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    image = Image.frombuffer("RGBA", (int(width), int(height)), pixels, "raw", "BGRA", 0, 1)
+    image.save(path)
+    return path
+
+
+def _capture_png(hwnd, path, region=None):
+    """Capture a window (or region) directly to a PNG."""
+    width, height, pixels = _capture_window_pixels(hwnd, region)
+    if not pixels:
+        raise RuntimeError("Failed to capture window")
+    _save_png_from_pixels(width, height, pixels, path)
+    return {"path": path, "size": [int(width), int(height)]}
+
+
+def _maybe_capture_action(hwnd, action_name, stage, metadata=None):
+    """Capture a before/after evidence frame when DAB capture dir is configured."""
+    root = _capture_root_dir()
+    if not root:
+        return None
+    filename = f"{_timestamp_slug()}-{action_name}-{stage}-hwnd{int(hwnd)}.png"
+    png_path = os.path.join(root, filename)
+    meta_path = os.path.splitext(png_path)[0] + ".json"
+    try:
+        capture = _capture_png(hwnd, png_path)
+        payload = {
+            "action": action_name,
+            "stage": stage,
+            "captured_at": time.time(),
+            "window": _describe_window(hwnd),
+            "capture": capture,
+            "metadata": metadata or {},
+        }
+        _write_json_file(meta_path, payload)
+        return {"path": png_path, "metadata_path": meta_path, "size": capture["size"]}
+    except Exception as exc:
+        return {"status": "error", "msg": str(exc), "path": png_path, "metadata_path": meta_path}
+
+
+def _verify_foreground_target(hwnd):
+    """Check whether the foreground window still belongs to the expected root."""
+    expected = _describe_window(hwnd)
+    foreground = _describe_window(user32.GetForegroundWindow())
+    ok = bool(expected and foreground and _target_match(expected["hwnd"], foreground["hwnd"]))
+    return {
+        "ok": ok,
+        "expected": expected,
+        "foreground": foreground,
+    }
+
+
+def _verify_click_target(hwnd, screen_x, screen_y):
+    """Check that a click point is owned by the expected target window."""
+    expected = _describe_window(hwnd)
+    point = _point_window_info(screen_x, screen_y)
+    point_direct = (point or {}).get("direct") or {}
+    point_root = (point or {}).get("root") or {}
+    point_hwnd = int(point_direct.get("hwnd") or point_root.get("hwnd") or 0)
+    foreground_check = _verify_foreground_target(hwnd)
+    return {
+        "ok": bool(expected and point and _target_match(expected["hwnd"], point_hwnd) and foreground_check["ok"]),
+        "expected": expected,
+        "point": point,
+        "foreground": foreground_check.get("foreground"),
+        "foreground_ok": foreground_check.get("ok", False),
+    }
 
 
 def _get_dpi_for_window(hwnd):
@@ -709,54 +895,9 @@ def _get_physical_window_size(hwnd):
 
 def cmd_screenshot(hwnd, path):
     """Capture window to image file using PrintWindow (handles same-process windows)."""
-    hwnd = int(hwnd)
     try:
-        rect, w, h = _get_physical_window_size(hwnd)
-        if not rect:
-            j({"status": "error", "msg": "Window not found"})
-            return
-
-        gdi32 = ctypes.windll.gdi32
-        hdc_win = user32.GetDC(hwnd)
-        hdc_mem = gdi32.CreateCompatibleDC(hdc_win)
-        hbm = gdi32.CreateCompatibleBitmap(hdc_win, w, h)
-        gdi32.SelectObject(hdc_mem, hbm)
-
-        # PW_RENDERFULLCONTENT=2 for DWM/Chromium windows
-        user32.PrintWindow(hwnd, hdc_mem, 2)
-
-        # Extract pixel data
-        class BITMAPINFOHEADER(ctypes.Structure):
-            _fields_ = [
-                ('biSize', ctypes.c_uint32), ('biWidth', ctypes.c_int32),
-                ('biHeight', ctypes.c_int32), ('biPlanes', ctypes.c_uint16),
-                ('biBitCount', ctypes.c_uint16), ('biCompression', ctypes.c_uint32),
-                ('biSizeImage', ctypes.c_uint32), ('biXPelsPerMeter', ctypes.c_int32),
-                ('biYPelsPerMeter', ctypes.c_int32), ('biClrUsed', ctypes.c_uint32),
-                ('biClrImportant', ctypes.c_uint32),
-            ]
-        bih = BITMAPINFOHEADER()
-        bih.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-        bih.biWidth = w
-        bih.biHeight = -h  # top-down
-        bih.biPlanes = 1
-        bih.biBitCount = 32
-        bih.biCompression = 0
-        buf = ctypes.create_string_buffer(w * h * 4)
-        gdi32.GetDIBits(hdc_mem, hbm, 0, h, buf, ctypes.byref(bih), 0)
-
-        gdi32.DeleteObject(hbm)
-        gdi32.DeleteDC(hdc_mem)
-        user32.ReleaseDC(hwnd, hdc_win)
-
-        if HAS_PIL:
-            from PIL import Image
-            img = Image.frombuffer('RGBA', (w, h), buf.raw, 'raw', 'BGRA', 0, 1)
-            img.save(path)
-            j({"status": "ok", "path": path, "size": [w, h]})
-        else:
-            # Save as raw BMP if no PIL
-            j({"status": "error", "msg": "Pillow required for PNG. pip install Pillow"})
+        result = _capture_png(int(hwnd), path)
+        j({"status": "ok", **result})
     except Exception as e:
         j({"status": "error", "msg": str(e)})
 
@@ -806,12 +947,45 @@ def _click_with_diagnostics(hwnd, x, y, click_fn):
     finally:
         _restore_dpi_context(old_ctx)
 
+    preflight = _verify_click_target(hwnd_int, abs_x, abs_y)
+    before_capture = _maybe_capture_action(
+        hwnd_int,
+        click_fn.__name__,
+        "before",
+        {
+            "window_coords": [int(x), int(y)],
+            "screen_coords": [abs_x, abs_y],
+            "preflight": preflight,
+        },
+    )
+    if not preflight.get("ok"):
+        return {
+            "status": "error",
+            "msg": "Target point is not owned by the expected foreground window. Refusing click.",
+            "window_coords": [int(x), int(y)],
+            "screen_coords": [abs_x, abs_y],
+            "preflight": preflight,
+            "before_capture": before_capture,
+        }
+
     time.sleep(0.05)
     click_fn(abs_x, abs_y)
 
     # Report where we actually clicked
     actual_x, actual_y = _get_cursor_pos()
     drift = abs(actual_x - abs_x) + abs(actual_y - abs_y)
+    after_point = _point_window_info(actual_x, actual_y)
+    after_capture = _maybe_capture_action(
+        hwnd_int,
+        click_fn.__name__,
+        "after",
+        {
+            "window_coords": [int(x), int(y)],
+            "screen_coords": [abs_x, abs_y],
+            "cursor_after": [actual_x, actual_y],
+            "point_after": after_point,
+        },
+    )
 
     result = {
         "status": "ok",
@@ -820,6 +994,10 @@ def _click_with_diagnostics(hwnd, x, y, click_fn):
         "drift": drift,
         "window_dpi": _get_dpi_for_window(hwnd_int),
         "process_dpi_awareness": _PROCESS_DPI_AWARENESS,
+        "preflight": preflight,
+        "point_after": after_point,
+        "before_capture": before_capture,
+        "after_capture": after_capture,
     }
     if drift > _CURSOR_DRIFT_TOLERANCE:
         result["warning"] = f"Cursor drifted {drift}px from target"
@@ -1028,7 +1206,7 @@ def _is_own_window(hwnd):
     return False
 
 
-def cmd_send_keys(hwnd, keys):
+def cmd_send_keys(hwnd, keys, *flags):
     """Send keystrokes to a window. Uses pywinauto key syntax.
     Examples: '{ENTER}', '^c' (Ctrl+C), '%{F4}' (Alt+F4), 'hello'
 
@@ -1038,7 +1216,8 @@ def cmd_send_keys(hwnd, keys):
     _require_pywinauto()
     try:
         # Safety check: warn if targeting own process window
-        if _is_own_window(hwnd) and "--force" not in sys.argv:
+        force = "--force" in sys.argv or "--force" in flags
+        if _is_own_window(hwnd) and not force:
             j({"status": "warning",
                "msg": "Target window belongs to this process or its parent (e.g. VS Code). "
                       "Sending keys here may interrupt execution. "
@@ -1046,25 +1225,83 @@ def cmd_send_keys(hwnd, keys):
                "hwnd": int(hwnd)})
             return
         _focus_window(hwnd)
+        preflight = _verify_foreground_target(hwnd)
+        before_capture = _maybe_capture_action(
+            hwnd,
+            "send_keys",
+            "before",
+            {"keys": str(keys), "preflight": preflight},
+        )
+        if not preflight.get("ok"):
+            j({
+                "status": "error",
+                "msg": "Foreground window does not match the expected target. Refusing to send keys.",
+                "preflight": preflight,
+                "before_capture": before_capture,
+            })
+            return
         time.sleep(0.1)
         pw_send_keys(keys)
-        j({"status": "ok"})
+        after_capture = _maybe_capture_action(
+            hwnd,
+            "send_keys",
+            "after",
+            {"keys": str(keys), "foreground": _verify_foreground_target(hwnd)},
+        )
+        j({"status": "ok", "preflight": preflight, "before_capture": before_capture,
+           "after_capture": after_capture})
     except Exception as e:
         j({"status": "error", "msg": str(e)})
 
 
-def cmd_type_text(hwnd, text):
+def cmd_type_text(hwnd, text, *flags):
     """Type literal text character by character. Handles special chars safely."""
     _require_pywinauto()
     try:
+        force = "--force" in sys.argv or "--force" in flags
+        if _is_own_window(hwnd) and not force:
+            j({"status": "warning",
+               "msg": "Target window belongs to this process or its parent (e.g. VS Code). "
+                      "Typing here may interrupt execution. "
+                      "Add --force after the text argument to proceed anyway.",
+               "hwnd": int(hwnd)})
+            return
         _focus_window(hwnd)
+        preview = text if len(text) <= 120 else text[:117] + "..."
+        preflight = _verify_foreground_target(hwnd)
+        before_capture = _maybe_capture_action(
+            hwnd,
+            "type_text",
+            "before",
+            {"text_preview": preview, "text_length": len(text), "preflight": preflight},
+        )
+        if not preflight.get("ok"):
+            j({
+                "status": "error",
+                "msg": "Foreground window does not match the expected target. Refusing to type text.",
+                "preflight": preflight,
+                "before_capture": before_capture,
+            })
+            return
         time.sleep(0.1)
-        # Use clipboard for reliable text input with special chars
-        _clipboard_set(text)
+        typing_method = "send_keys"
+        try:
+            pw_send_keys(text, with_spaces=True, pause=0.01)
+        except Exception:
+            typing_method = "clipboard_paste"
+            _clipboard_set(text)
+            time.sleep(0.05)
+            pw_send_keys("^v")  # Ctrl+V
         time.sleep(0.05)
-        pw_send_keys("^v")  # Ctrl+V
-        time.sleep(0.05)
-        j({"status": "ok"})
+        after_capture = _maybe_capture_action(
+            hwnd,
+            "type_text",
+            "after",
+            {"text_preview": preview, "text_length": len(text),
+             "foreground": _verify_foreground_target(hwnd), "typing_method": typing_method},
+        )
+        j({"status": "ok", "preflight": preflight, "before_capture": before_capture,
+           "after_capture": after_capture, "typing_method": typing_method})
     except Exception as e:
         j({"status": "error", "msg": str(e)})
 
@@ -1091,7 +1328,7 @@ def _clipboard_set(text):
     """Set clipboard text. Uses clip.exe for reliability."""
     proc = subprocess.Popen(["clip.exe"], stdin=subprocess.PIPE)
     # clip.exe expects UTF-16LE with BOM on Windows
-    proc.communicate(input=text.encode("utf-16-le"))
+    proc.communicate(input=(b"\xff\xfe" + text.encode("utf-16-le")))
     proc.wait()
 
 
@@ -1677,6 +1914,45 @@ def cmd_find_child(hwnd, class_pattern):
     j({"matches": matches, "count": len(matches)})
 
 
+def cmd_verify_target(hwnd, *coords):
+    """Verify the current foreground window and optional click point belong to the target."""
+    hwnd = int(hwnd)
+    target = _describe_window(hwnd)
+    if not target:
+        j({"status": "error", "msg": f"Window {hwnd} not found"})
+        return
+
+    foreground_check = _verify_foreground_target(hwnd)
+    point = None
+    point_ok = None
+    if len(coords) == 2:
+        screen_x, screen_y = _to_abs_coords(hwnd, coords[0], coords[1])
+        point_check = _verify_click_target(hwnd, screen_x, screen_y)
+        point = point_check.get("point")
+        point_ok = point_check.get("ok")
+    elif coords:
+        j({"status": "error", "msg": "verify_target accepts either 0 or 2 coordinate arguments"})
+        return
+
+    result = {
+        "status": "ok",
+        "target": target,
+        "foreground": foreground_check.get("foreground"),
+        "foreground_ok": foreground_check.get("ok", False),
+        "point": point,
+        "point_ok": point_ok,
+        "safe_to_type": bool(foreground_check.get("ok", False)),
+        "safe_to_click": bool(
+            foreground_check.get("ok", False) and
+            (point_ok if point_ok is not None else True)
+        ),
+    }
+    if point is not None:
+        result["screen_coords"] = [screen_x, screen_y]
+        result["window_coords"] = [int(coords[0]), int(coords[1])]
+    j(result)
+
+
 def cmd_window_at(x, y):
     """Find the window at screen coordinates. Returns hwnd, title, class.
     Useful for figuring out what you're clicking on.
@@ -2030,34 +2306,28 @@ async def _ocr_from_bgra(width, height, bgra_bytes):
     return result
 
 
-def cmd_ocr(hwnd, *region_args):
-    """OCR text from a window screenshot using Windows built-in OCR.
-    Optional region: ocr <hwnd> <x> <y> <w> <h>
-    Requires: pip install winrt-Windows.Media.Ocr winrt-Windows.Graphics.Imaging winrt-Windows.Storage.Streams
-    """
+def _ocr_window_capture(hwnd, region=None, pixels=None, width=None, height=None):
+    """OCR a captured window or region and return structured lines/words."""
     if not HAS_WINRT_OCR:
-        j({"status": "error", "msg": "WinRT OCR not available. Install: pip install winrt-Windows.Media.Ocr winrt-Windows.Graphics.Imaging winrt-Windows.Storage.Streams winrt-runtime"})
-        return
+        return {
+            "status": "error",
+            "msg": "WinRT OCR not available. Install: pip install winrt-Windows.Media.Ocr winrt-Windows.Graphics.Imaging winrt-Windows.Storage.Streams winrt-runtime",
+        }
     if not HAS_PIL:
-        j({"status": "error", "msg": "Pillow required for OCR. Install: pip install Pillow"})
-        return
+        return {"status": "error", "msg": "Pillow required for OCR. Install: pip install Pillow"}
 
     try:
         import asyncio
         from PIL import Image
         import io
 
-        region = None
-        if len(region_args) == 4:
-            region = [int(a) for a in region_args]
-
-        w, h, pixels = _capture_window_pixels(hwnd, region)
+        if pixels is None or width is None or height is None:
+            width, height, pixels = _capture_window_pixels(hwnd, region)
         if not pixels:
-            j({"status": "error", "msg": "Failed to capture window"})
-            return
+            return {"status": "error", "msg": "Failed to capture window"}
 
         # Convert BGRA to PNG for WinRT (it needs an image stream)
-        img = Image.frombuffer('RGBA', (w, h), pixels, 'raw', 'BGRA', 0, 1)
+        img = Image.frombuffer('RGBA', (width, height), pixels, 'raw', 'BGRA', 0, 1)
         png_buf = io.BytesIO()
         img.save(png_buf, format='PNG')
         png_bytes = png_buf.getvalue()
@@ -2086,8 +2356,7 @@ def cmd_ocr(hwnd, *region_args):
 
         result = asyncio.run(do_ocr())
         if result is None:
-            j({"status": "error", "msg": "OCR engine unavailable. Install language pack."})
-            return
+            return {"status": "error", "msg": "OCR engine unavailable. Install language pack."}
 
         lines = []
         for line in result.lines:
@@ -2105,89 +2374,236 @@ def cmd_ocr(hwnd, *region_args):
         full_text = result.text if hasattr(result, 'text') else "\n".join(l["text"] for l in lines)
         offset_x = int(region[0]) if region else 0
         offset_y = int(region[1]) if region else 0
-        j({"status": "ok", "text": full_text, "lines": lines,
-           "size": [w, h], "offset": [offset_x, offset_y]})
+        return {"status": "ok", "text": full_text, "lines": lines,
+                "size": [int(width), int(height)], "offset": [offset_x, offset_y]}
     except Exception as e:
-        j({"status": "error", "msg": str(e)})
+        return {"status": "error", "msg": str(e)}
+
+
+def _ocr_hotspots(ocr_result, max_items=160):
+    """Convert OCR lines/words into click-ready hotspot metadata."""
+    hotspots = []
+    lines = ocr_result.get("lines", []) if isinstance(ocr_result, dict) else []
+    for line in lines:
+        words = line.get("words", [])
+        if not words:
+            continue
+        left = min(word["rect"]["left"] for word in words)
+        top = min(word["rect"]["top"] for word in words)
+        right = max(word["rect"]["right"] for word in words)
+        bottom = max(word["rect"]["bottom"] for word in words)
+        hotspots.append({
+            "kind": "line",
+            "text": line.get("text", ""),
+            "rect": {"left": left, "top": top, "right": right, "bottom": bottom},
+            "click": [int((left + right) / 2), int((top + bottom) / 2)],
+        })
+        if len(hotspots) >= max_items:
+            break
+        for word in words:
+            hotspots.append({
+                "kind": "word",
+                "text": word.get("text", ""),
+                "rect": word.get("rect"),
+                "click": [
+                    int((word["rect"]["left"] + word["rect"]["right"]) / 2),
+                    int((word["rect"]["top"] + word["rect"]["bottom"]) / 2),
+                ],
+            })
+            if len(hotspots) >= max_items:
+                break
+        if len(hotspots) >= max_items:
+            break
+    return hotspots
+
+
+def cmd_ocr(hwnd, *region_args):
+    """OCR text from a window screenshot using Windows built-in OCR.
+    Optional region: ocr <hwnd> <x> <y> <w> <h>
+    Requires: pip install winrt-Windows.Media.Ocr winrt-Windows.Graphics.Imaging winrt-Windows.Storage.Streams
+    """
+    region = None
+    if len(region_args) == 4:
+        region = [int(a) for a in region_args]
+    elif region_args:
+        j({"status": "error", "msg": "ocr accepts either 0 or 4 region arguments"})
+        return
+    j(_ocr_window_capture(hwnd, region))
 
 
 def cmd_ocr_click(hwnd, text_pattern):
     """Find text via OCR and click its center.
     Uses regex matching on OCR results.
     """
-    if not HAS_WINRT_OCR or not HAS_PIL:
-        j({"status": "error", "msg": "OCR requires: pip install winrt-Windows.Media.Ocr winrt-Windows.Graphics.Imaging winrt-Windows.Storage.Streams Pillow"})
-        return
-
     try:
-        import asyncio
-        from PIL import Image
-        import io
-
-        w, h, pixels = _capture_window_pixels(hwnd)
-        if not pixels:
-            j({"status": "error", "msg": "Failed to capture window"})
-            return
-
-        img = Image.frombuffer('RGBA', (w, h), pixels, 'raw', 'BGRA', 0, 1)
-        png_buf = io.BytesIO()
-        img.save(png_buf, format='PNG')
-        png_bytes = png_buf.getvalue()
-
-        async def do_ocr():
-            stream = InMemoryRandomAccessStream()
-            writer = DataWriter(stream)
-            writer.write_bytes(png_bytes)
-            await writer.store_async()
-            stream.seek(0)
-            from winrt.windows.graphics.imaging import BitmapDecoder
-            decoder = await BitmapDecoder.create_async(stream)
-            bitmap = await decoder.get_software_bitmap_async()
-            engine = OcrEngine.try_create_from_user_profile_languages()
-            if not engine:
-                return None
-            return await engine.recognize_async(bitmap)
-
-        result = asyncio.run(do_ocr())
-        if result is None:
-            j({"status": "error", "msg": "OCR engine unavailable"})
+        ocr_result = _ocr_window_capture(hwnd)
+        if ocr_result.get("status") != "ok":
+            j(ocr_result)
             return
 
         pattern = re.compile(text_pattern, re.IGNORECASE)
-        for line in result.lines:
-            for word in line.words:
-                if pattern.search(word.text):
-                    r = word.bounding_rect
-                    cx = int(r.x + r.width / 2)
-                    cy = int(r.y + r.height / 2)
-                    # Click at the word center (window-relative coords)
-                    _focus_window(hwnd)
-                    abs_x, abs_y = _to_abs_coords(hwnd, cx, cy)
-                    time.sleep(0.05)
-                    _left_click(abs_x, abs_y)
-                    j({"status": "ok", "clicked_text": word.text,
-                       "window_coords": [cx, cy], "abs_coords": [abs_x, abs_y]})
+        for line in ocr_result.get("lines", []):
+            words = line.get("words", [])
+            for word in words:
+                if pattern.search(word.get("text", "")):
+                    rect = word["rect"]
+                    cx = int((rect["left"] + rect["right"]) / 2)
+                    cy = int((rect["top"] + rect["bottom"]) / 2)
+                    result = _click_with_diagnostics(hwnd, cx, cy, _left_click)
+                    if result.get("status") == "ok":
+                        result["clicked_text"] = word.get("text", "")
+                    j(result)
                     return
 
             # Also check full line text
-            line_text = " ".join(word.text for word in line.words)
+            line_text = " ".join(word.get("text", "") for word in words)
             if pattern.search(line_text):
                 # Click center of the line's first matching word span
-                r = line.words[0].bounding_rect
-                last_r = line.words[-1].bounding_rect
-                cx = int((r.x + last_r.x + last_r.width) / 2)
-                cy = int(r.y + r.height / 2)
-                _focus_window(hwnd)
-                abs_x, abs_y = _to_abs_coords(hwnd, cx, cy)
-                time.sleep(0.05)
-                _left_click(abs_x, abs_y)
-                j({"status": "ok", "clicked_text": line_text,
-                   "window_coords": [cx, cy], "abs_coords": [abs_x, abs_y]})
+                if not words:
+                    continue
+                first = words[0]["rect"]
+                last = words[-1]["rect"]
+                cx = int((first["left"] + last["right"]) / 2)
+                cy = int((first["top"] + first["bottom"]) / 2)
+                result = _click_with_diagnostics(hwnd, cx, cy, _left_click)
+                if result.get("status") == "ok":
+                    result["clicked_text"] = line_text
+                j(result)
                 return
 
         j({"status": "error", "msg": f"Text '{text_pattern}' not found via OCR"})
     except Exception as e:
         j({"status": "error", "msg": str(e)})
+
+
+def cmd_screen_map(hwnd, output_dir=None):
+    """Capture a compact screen map: screenshot, OCR hotspots, window identity, and point ownership."""
+    hwnd = int(hwnd)
+    target = _describe_window(hwnd)
+    if not target:
+        j({"status": "error", "msg": f"Window {hwnd} not found"})
+        return
+
+    capture_dir = _capture_root_dir(output_dir)
+    if not capture_dir:
+        capture_dir = tempfile.mkdtemp(prefix="dab-screen-map-")
+
+    image_path = os.path.join(capture_dir, f"{_timestamp_slug()}-screen-map-hwnd{hwnd}.png")
+    width, height, pixels = _capture_window_pixels(hwnd)
+    if not pixels:
+        j({"status": "error", "msg": "Failed to capture window"})
+        return
+    _save_png_from_pixels(width, height, pixels, image_path)
+
+    ocr_result = _ocr_window_capture(hwnd, pixels=pixels, width=width, height=height)
+    center_x = int(width / 2)
+    center_y = int(height / 2)
+    center_abs_x, center_abs_y = _to_abs_coords(hwnd, center_x, center_y)
+    center_point = _point_window_info(center_abs_x, center_abs_y)
+    cursor_x, cursor_y = _get_cursor_pos()
+    cursor_point = _point_window_info(cursor_x, cursor_y)
+    child_scan = []
+    try:
+        children_result = []
+
+        def enum_callback(child_hwnd, _):
+            children_result.append(_describe_window(child_hwnd))
+            return True
+
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.wintypes.HWND, ctypes.wintypes.LPARAM)
+        user32.EnumChildWindows(hwnd, WNDENUMPROC(enum_callback), 0)
+        child_scan = [child for child in children_result if child][:60]
+    except Exception:
+        child_scan = []
+
+    hotspots = _ocr_hotspots(ocr_result) if ocr_result.get("status") == "ok" else []
+    payload = {
+        "status": "ok",
+        "window": target,
+        "foreground": _describe_window(user32.GetForegroundWindow()),
+        "screenshot_path": image_path,
+        "size": [int(width), int(height)],
+        "center_point": center_point,
+        "cursor_point": cursor_point,
+        "children": child_scan,
+        "ocr": {
+            "status": ocr_result.get("status"),
+            "text_preview": (ocr_result.get("text") or "")[:2000],
+            "text_length": len(ocr_result.get("text") or ""),
+            "line_count": len(ocr_result.get("lines", [])),
+            "hotspots": hotspots,
+        },
+    }
+    if ocr_result.get("status") != "ok":
+        payload["ocr"]["error"] = ocr_result.get("msg")
+
+    map_path = os.path.join(capture_dir, f"{_timestamp_slug()}-screen-map-hwnd{hwnd}.json")
+    _write_json_file(map_path, payload)
+    payload["map_path"] = map_path
+    j(payload)
+
+
+def cmd_capture_burst(hwnd, output_dir, fps="2", duration_s="3"):
+    """Capture a low-FPS sequence of screenshots and metadata for debugging."""
+    hwnd = int(hwnd)
+    try:
+        fps_value = max(0.2, min(float(fps), 8.0))
+        duration_value = max(0.5, min(float(duration_s), 20.0))
+    except Exception:
+        j({"status": "error", "msg": "fps and duration_s must be numeric"})
+        return
+    frame_interval = 1.0 / fps_value
+    capture_dir = _capture_root_dir(output_dir)
+    if not capture_dir:
+        j({"status": "error", "msg": "output_dir is required for capture_burst"})
+        return
+
+    started = time.time()
+    deadline = started + duration_value
+    frames = []
+    index = 0
+    while True:
+        now = time.time()
+        if index > 0 and now >= deadline:
+            break
+        frame_name = f"{_timestamp_slug()}-frame-{index:03d}-hwnd{hwnd}.png"
+        frame_path = os.path.join(capture_dir, frame_name)
+        try:
+            capture = _capture_png(hwnd, frame_path)
+            frame = {
+                "index": index,
+                "timestamp": now,
+                "path": frame_path,
+                "size": capture["size"],
+                "window": _describe_window(hwnd),
+                "foreground": _describe_window(user32.GetForegroundWindow()),
+            }
+            frames.append(frame)
+            _write_json_file(os.path.splitext(frame_path)[0] + ".json", frame)
+        except Exception as exc:
+            frames.append({
+                "index": index,
+                "timestamp": now,
+                "error": str(exc),
+                "window": _describe_window(hwnd),
+            })
+        index += 1
+        sleep_for = frame_interval - (time.time() - now)
+        if sleep_for > 0:
+            time.sleep(sleep_for)
+
+    manifest = {
+        "status": "ok",
+        "hwnd": hwnd,
+        "fps": fps_value,
+        "duration_s": round(time.time() - started, 3),
+        "frame_count": len(frames),
+        "directory": capture_dir,
+        "frames": frames,
+    }
+    manifest_path = os.path.join(capture_dir, f"{_timestamp_slug()}-burst-hwnd{hwnd}.json")
+    _write_json_file(manifest_path, manifest)
+    j({**manifest, "manifest_path": manifest_path})
 
 
 # ── Image template matching ─────────────────────────────────────────────────
@@ -2645,8 +3061,8 @@ def main():
         "abs_right_click": (cmd_abs_right_click, 2),
         "abs_move":        (cmd_abs_move, 2),
         # Keyboard
-        "send_keys":       (cmd_send_keys, 2),
-        "type_text":       (cmd_type_text, 2),
+        "send_keys":       (cmd_send_keys, [2, 3]),
+        "type_text":       (cmd_type_text, [2, 3]),
         # Cursor & clipboard
         "get_cursor":      (cmd_get_cursor, 0),
         "clipboard_get":   (cmd_clipboard_get, 0),
@@ -2669,6 +3085,7 @@ def main():
         "get_tooltip":     (cmd_get_tooltip, 0),
         # Window inspection
         "window_at":       (cmd_window_at, 2),
+        "verify_target":   (cmd_verify_target, [1, 3]),
         "wait_idle":       (cmd_wait_idle, [1, 2]),
         "get_pixel":       (cmd_get_pixel, 3),
         # Background text
@@ -2678,6 +3095,8 @@ def main():
         # OCR
         "ocr":             (cmd_ocr, [1, 5]),
         "ocr_click":       (cmd_ocr_click, 2),
+        "screen_map":      (cmd_screen_map, [1, 2]),
+        "capture_burst":   (cmd_capture_burst, [2, 4]),
         # Image matching
         "find_image":      (cmd_find_image, [2, 3]),
         "click_image":     (cmd_click_image, [2, 3]),

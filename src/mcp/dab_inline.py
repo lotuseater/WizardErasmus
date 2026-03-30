@@ -89,8 +89,8 @@ def _init_dab():
                 "abs_right_click":  (_dab.cmd_abs_right_click, 2),
                 "abs_move":         (_dab.cmd_abs_move, 2),
                 # Keyboard
-                "send_keys":        (_dab.cmd_send_keys, 2),
-                "type_text":        (_dab.cmd_type_text, 2),
+                "send_keys":        (_dab.cmd_send_keys, [2, 3]),
+                "type_text":        (_dab.cmd_type_text, [2, 3]),
                 # Cursor & clipboard
                 "get_cursor":       (_dab.cmd_get_cursor, 0),
                 "clipboard_get":    (_dab.cmd_clipboard_get, 0),
@@ -113,6 +113,7 @@ def _init_dab():
                 "get_tooltip":      (_dab.cmd_get_tooltip, 0),
                 # Window inspection
                 "window_at":        (_dab.cmd_window_at, 2),
+                "verify_target":    (_dab.cmd_verify_target, [1, 3]),
                 "wait_idle":        (_dab.cmd_wait_idle, [1, 2]),
                 "get_pixel":        (_dab.cmd_get_pixel, 3),
                 # Background text
@@ -122,6 +123,8 @@ def _init_dab():
                 # OCR
                 "ocr":              (_dab.cmd_ocr, [1, 5]),
                 "ocr_click":        (_dab.cmd_ocr_click, 2),
+                "screen_map":       (_dab.cmd_screen_map, [1, 2]),
+                "capture_burst":    (_dab.cmd_capture_burst, [2, 4]),
                 # Image matching
                 "find_image":       (_dab.cmd_find_image, [2, 3]),
                 "click_image":      (_dab.cmd_click_image, [2, 3]),
