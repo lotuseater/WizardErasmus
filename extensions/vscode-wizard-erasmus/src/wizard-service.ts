@@ -1,7 +1,8 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
 
-import { AgentTerminalManager } from './agent-terminals';
+import { AgentOutputPanel } from './agent-output-panel';
+import { AgentProcessRegistry } from './agent-process';
 import { analyzeClaudeConversationLogs, ClaudeConversationInsights } from './claude-conversation-insights';
 import {
     buildFenrusInitialInstruction,
@@ -224,11 +225,11 @@ function parseCommandBinary(command: string): string {
 export class WizardService {
     private readonly commandAvailabilityCache = new Map<string, { value: boolean; checkedAt: number }>();
     private claudeInsightsCache: { key: string; value: ClaudeConversationInsights; checkedAt: number } | undefined;
-    readonly terminalManager: AgentTerminalManager;
+    readonly processRegistry: AgentProcessRegistry;
 
     constructor(private readonly context: vscode.ExtensionContext) {
-        this.terminalManager = new AgentTerminalManager();
-        context.subscriptions.push(this.terminalManager);
+        this.processRegistry = new AgentProcessRegistry();
+        context.subscriptions.push(this.processRegistry);
     }
 
     clearRuntimeCaches(): void {
@@ -351,17 +352,17 @@ export class WizardService {
         const subtasks = result.subtasks || [];
         const projectPath = firstWorkspaceFolder() || runtime.projectRoot;
 
-        // Launch worker terminals directly — don't depend on DAB-based bootstrap
+        // Spawn worker processes directly — no terminals, no DAB, no shell escaping
         const workerCli = runtime.team.workerLaunchCommand || 'claude';
         const launchedWorkers: Array<{ id: string; subtask: string }> = [];
         for (let i = 0; i < subtasks.length; i++) {
             const workerId = `worker-${result.team_id}-${i}`;
-            const workerName = `W${i + 1}: ${subtasks[i].substring(0, 30)}`;
-            this.terminalManager.createWorkerTerminal(workerId, {
-                name: workerName,
-                subtask: subtasks[i],
-                launchCommand: workerCli,
+            this.processRegistry.spawn(workerId, {
+                cli: workerCli,
+                args: ['-p', subtasks[i]],
                 cwd: projectPath,
+                role: 'worker',
+                subtask: subtasks[i],
             });
             launchedWorkers.push({ id: workerId, subtask: subtasks[i] });
 
@@ -383,7 +384,7 @@ export class WizardService {
             } catch { /* DB registration is best-effort */ }
         }
 
-        // Launch Fenrus co-director terminal
+        // Spawn Fenrus co-director process
         let fenrus: FenrusAttachResult | undefined;
         if (runtime.fenrus.enabled && runtime.fenrus.autoProvisionOnTeamCreate && subtasks.length > 0) {
             try {
@@ -398,7 +399,15 @@ export class WizardService {
                         maxRounds: runtime.fenrus.maxRounds,
                         maxBulletsPerTurn: runtime.fenrus.maxBulletsPerTurn,
                     });
-                    this.terminalManager.createFenrusTerminal(resolved.command, projectPath, fenrusInstruction);
+                    // Collapse instruction to single line for -p flag
+                    const oneLineInstruction = fenrusInstruction.replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim();
+                    this.processRegistry.spawn('fenrus', {
+                        cli: resolved.command,
+                        args: ['-p', oneLineInstruction],
+                        cwd: projectPath,
+                        role: 'reviewer',
+                        subtask: 'Co-director oversight',
+                    });
                     fenrus = { attached: true, message: `Fenrus launched with ${resolved.command}.` };
                 } else {
                     fenrus = { attached: false, message: 'Neither codex nor claude available.' };
@@ -418,36 +427,31 @@ export class WizardService {
     }
 
     async focusAgent(agent: AgentInfo): Promise<void> {
-        const runtime = this.getRuntimeConfig();
-        const terminalId = this.terminalManager.resolveAgentId(agent, runtime.fenrus.projectName);
+        const agentId = getAgentId(agent);
 
-        // Try terminal tab first
-        if (this.terminalManager.focusTerminal(terminalId)) {
+        // If panel already open, just reveal it
+        if (AgentOutputPanel.reveal(agentId)) {
             return;
         }
 
-        // Create a terminal on-the-fly if none exists
-        const label = agent.project_name || agent.instance_id || agent.id || '?';
-        const cwd = agent.project_path || firstWorkspaceFolder();
-
-        if (isFenrusAgent(agent, runtime.fenrus.projectName)) {
-            const resolved = await this.resolveFenrusLaunchCommand(runtime);
-            if (resolved.command) {
-                this.terminalManager.createFenrusTerminal(resolved.command, cwd);
-                this.terminalManager.focusTerminal('fenrus');
-            }
-            return;
+        // Get or create the process
+        let proc = this.processRegistry.get(agentId);
+        if (!proc) {
+            // Spawn on-demand for agents registered in DB but not running locally
+            const runtime = this.getRuntimeConfig();
+            const cli = agent.launch_command || runtime.team.workerLaunchCommand || 'claude';
+            const cwd = agent.project_path || firstWorkspaceFolder() || runtime.projectRoot;
+            proc = this.processRegistry.spawn(agentId, {
+                cli,
+                args: ['-p', agent.subtask || 'Report your current status.'],
+                cwd,
+                role: agent.role || 'worker',
+                subtask: agent.subtask || '',
+            });
         }
 
-        // Worker or overseer: create a terminal with their CLI and subtask
-        const cli = agent.launch_command || runtime.team.workerLaunchCommand || 'claude';
-        this.terminalManager.createWorkerTerminal(getAgentId(agent), {
-            name: label,
-            subtask: agent.subtask,
-            launchCommand: cli,
-            cwd,
-        });
-        this.terminalManager.focusTerminal(getAgentId(agent));
+        // Open the webview panel
+        AgentOutputPanel.open(this.context, agent, proc);
     }
 
     async exportSnapshotDocument(snapshot?: TeamSnapshot): Promise<TeamSnapshot> {
@@ -569,14 +573,15 @@ export class WizardService {
             throw new Error(result.msg || result.message || `Failed to bootstrap team "${team.name}".`);
         }
 
-        // Create terminal tabs for each launched worker (if bootstrap succeeded via DAB)
+        // Spawn processes for workers launched by DAB-based bootstrap
         for (const worker of result.workers || []) {
-            if (worker.instance_id) {
-                this.terminalManager.createWorkerTerminal(worker.instance_id, {
-                    name: worker.project_name || worker.instance_id,
-                    subtask: worker.subtask,
-                    launchCommand: worker.launch_command || runtime.team.workerLaunchCommand,
+            if (worker.instance_id && !this.processRegistry.get(worker.instance_id)) {
+                this.processRegistry.spawn(worker.instance_id, {
+                    cli: worker.launch_command || runtime.team.workerLaunchCommand,
+                    args: ['-p', worker.subtask || ''],
                     cwd: projectPath,
+                    role: worker.role || 'worker',
+                    subtask: worker.subtask || '',
                 });
             }
         }
@@ -1029,8 +1034,15 @@ export class WizardService {
             maxBulletsPerTurn: runtime.fenrus.maxBulletsPerTurn,
         });
 
-        // Create a visible terminal tab for Fenrus
-        this.terminalManager.createFenrusTerminal(actualLaunchCommand, projectPath, initialInstruction);
+        // Spawn Fenrus as a managed process
+        const oneLineInstruction = initialInstruction.replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim();
+        this.processRegistry.spawn('fenrus-legacy', {
+            cli: actualLaunchCommand,
+            args: ['-p', oneLineInstruction],
+            cwd: projectPath,
+            role: 'reviewer',
+            subtask: 'Co-director oversight',
+        });
 
         const instance = await this.callMcpTool<InstanceCreateResult>('tool_create_instance', {
             project_path: projectPath,

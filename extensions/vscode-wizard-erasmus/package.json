@@ -1,7 +1,7 @@
 {
   "name": "wizard-erasmus",
   "displayName": "Wizard Erasmus — Agent Teams",
-  "description": "Create an agent team from a task description. Click any agent to see their terminal.",
+  "description": "Create an agent team from a task description. Click any agent to see their output.",
   "version": "3.1.0",
   "publisher": "wizard-erasmus",
   "engines": {

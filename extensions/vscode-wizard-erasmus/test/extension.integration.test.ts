@@ -38,13 +38,11 @@ function loadExtensionWithMocks() {
         static instances: FakeWizardService[] = [];
 
         clearRuntimeCachesCalls = 0;
-        terminalManager = {
-            createWizardTerminal() { return { show() {}, sendText() {} }; },
-            createFenrusTerminal() { return { show() {}, sendText() {} }; },
-            createWorkerTerminal() { return { show() {}, sendText() {} }; },
-            focusTerminal() { return false; },
-            hasTerminal() { return false; },
-            resolveAgentId() { return 'mock'; },
+        processRegistry = {
+            spawn() { return { id: 'mock', status: 'running', onOutput: { event() {} }, onStatusChange: { event() {} }, dispose() {} }; },
+            get() { return undefined; },
+            getAll() { return []; },
+            killAll() {},
             dispose() {},
         };
 
