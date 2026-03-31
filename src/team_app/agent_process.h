@@ -34,10 +34,14 @@ struct AgentProcess {
     HWND notifyHwnd = nullptr;
 
     void spawn(const std::string& cli, const std::string& prompt, const std::string& cwd);
+    void spawnPersistent(const std::string& cli, const std::string& systemPrompt, const std::string& cwd);
     void sendInput(const std::string& text);
+    void closeStdin();
     void kill();
     std::string drainOutput();
     bool isDone() const { return status == AgentStatus::Done || status == AgentStatus::Error; }
+    bool isPersistent() const { return persistent_; }
+    bool persistent_ = false;
 
     ~AgentProcess();
 };

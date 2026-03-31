@@ -112,6 +112,10 @@ private:
     static constexpr int kWorkerCount = 3;
     int oversight_round_ = 0;        // alternates Erasmus/Fenrus oversight
 
+    // Director conversation history (gives continuity across one-shot spawns)
+    std::string erasmus_history_;     // Accumulated Erasmus exchanges
+    std::string fenrus_history_;      // Accumulated Fenrus exchanges
+
     // Tree data
     std::vector<TreeAgent> tree_agents_;
 
