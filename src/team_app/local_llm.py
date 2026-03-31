@@ -11,14 +11,15 @@ When True, the caller should use raw text instead.
 """
 
 import json
+import os
 import sys
 import time
 from urllib.request import urlopen, Request
 from urllib.error import URLError
 
-OLLAMA_URL = "http://localhost:11434"
-DEFAULT_MODEL = "qwen2.5-coder:3b"
-FAST_MODEL = "qwen2.5-coder:3b"  # Use same model until llama3.2:1b is pulled
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
+DEFAULT_MODEL = os.environ.get("WIZARD_LLM_MODEL", "qwen2.5-coder:3b")
+FAST_MODEL = os.environ.get("WIZARD_LLM_FAST_MODEL", DEFAULT_MODEL)
 
 # Cache availability to avoid repeated 3s timeout probes
 _ollama_available = None

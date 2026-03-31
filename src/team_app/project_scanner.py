@@ -329,22 +329,29 @@ def find_relevant_files(task: str, project_path: str,
             except ImportError:
                 pass
 
-    # Fallback: keyword matching
+    # Fallback: keyword matching (parameterized queries to prevent SQL injection)
     if not results:
-        words = task.lower().split()[:5]
-        conditions = " OR ".join(
-            f"LOWER(relative_path) LIKE '%{w}%' OR LOWER(summary) LIKE '%{w}%'"
-            for w in words
-        )
-        rows = conn.execute(f"""
-            SELECT relative_path, summary, language, size_bytes
-            FROM project_files WHERE {conditions} LIMIT {top_k}
-        """).fetchall()
-        for r in rows:
-            results.append({
-                "path": r[0], "score": 0.5, "summary": r[1],
-                "language": r[2], "size": r[3],
-            })
+        words = [w for w in task.lower().split()[:5] if w.isalnum()]
+        if words:
+            conditions = " OR ".join(
+                "LOWER(relative_path) LIKE ? OR LOWER(summary) LIKE ?"
+                for _ in words
+            )
+            params = []
+            for w in words:
+                like_param = f"%{w}%"
+                params.extend([like_param, like_param])
+            params.append(top_k)
+            rows = conn.execute(
+                f"SELECT relative_path, summary, language, size_bytes "
+                f"FROM project_files WHERE {conditions} LIMIT ?",
+                params
+            ).fetchall()
+            for r in rows:
+                results.append({
+                    "path": r[0], "score": 0.5, "summary": r[1],
+                    "language": r[2], "size": r[3],
+                })
 
     conn.close()
     return {"files": results, "count": len(results)}

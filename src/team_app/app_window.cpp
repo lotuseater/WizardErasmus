@@ -800,7 +800,8 @@ void AppWindow::spawnWorkers(const std::string& erasmusPlan) {
             }
             findInput += "\",\"project_path\":\"";
             for (char c : target_project_path_) {
-                if (c == '\\') findInput += "\\\\";
+                if (c == '"') findInput += "\\\"";
+                else if (c == '\\') findInput += "\\\\";
                 else findInput += c;
             }
             findInput += "\",\"top_k\":8}";

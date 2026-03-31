@@ -1188,7 +1188,7 @@ def _tool_reason(tool: str, action_type: str) -> str:
 
 
 _SCAN_STALE_SECONDS = 3600  # Rescan project if DB older than 1 hour
-_scan_triggered_for = set()  # Track which dirs we already triggered a scan for this session
+_scan_triggered_at = {}  # {cwd: timestamp} — bounded, allows rescan after staleness
 
 
 def _trigger_background_scan(cwd: str):
@@ -1242,8 +1242,13 @@ def _gather_local_llm_context(user_input: str, cwd: str) -> dict:
         except OSError:
             needs_scan = True
 
-    if needs_scan and cwd not in _scan_triggered_for:
-        _scan_triggered_for.add(cwd)
+    last_triggered = _scan_triggered_at.get(cwd, 0)
+    if needs_scan and (time.time() - last_triggered) > _SCAN_STALE_SECONDS:
+        _scan_triggered_at[cwd] = time.time()
+        # Evict old entries to prevent unbounded growth
+        if len(_scan_triggered_at) > 50:
+            oldest = min(_scan_triggered_at, key=_scan_triggered_at.get)
+            del _scan_triggered_at[oldest]
         _trigger_background_scan(cwd)
         # First message won't have context — next message will (scan runs in background)
         if not os.path.exists(graph_db):
@@ -1253,32 +1258,36 @@ def _gather_local_llm_context(user_input: str, cwd: str) -> dict:
     if os.path.exists(graph_db):
         try:
             import sqlite3
-            conn = sqlite3.connect(graph_db)
-            conn.row_factory = sqlite3.Row
+            with sqlite3.connect(graph_db) as conn:
+                conn.row_factory = sqlite3.Row
 
-            # Get cached project summary
-            row = conn.execute(
-                "SELECT value FROM scan_metadata WHERE key = 'last_scan_summary'"
-            ).fetchone()
-            if row:
-                result["project_summary"] = row[0]
+                # Get cached project summary
+                row = conn.execute(
+                    "SELECT value FROM scan_metadata WHERE key = 'last_scan_summary'"
+                ).fetchone()
+                if row:
+                    result["project_summary"] = row[0]
 
-            # Find relevant files via keyword match (no embedding model needed)
-            words = [w for w in user_input.lower().split() if len(w) >= 4][:5]
-            if words:
-                conditions = " OR ".join(
-                    f"LOWER(relative_path) LIKE '%{w}%' OR LOWER(summary) LIKE '%{w}%'"
-                    for w in words
-                )
-                rows = conn.execute(
-                    f"SELECT relative_path, summary FROM project_files "
-                    f"WHERE {conditions} LIMIT 5"
-                ).fetchall()
-                if rows:
-                    result["relevant_files"] = [
-                        f"{r['relative_path']}: {(r['summary'] or '')[:60]}" for r in rows
-                    ]
-            conn.close()
+                # Find relevant files via keyword match (parameterized, no injection)
+                words = [w for w in user_input.lower().split() if len(w) >= 4 and w.isalnum()][:5]
+                if words:
+                    conditions = " OR ".join(
+                        "LOWER(relative_path) LIKE ? OR LOWER(summary) LIKE ?"
+                        for _ in words
+                    )
+                    params = []
+                    for w in words:
+                        like_param = f"%{w}%"
+                        params.extend([like_param, like_param])
+                    rows = conn.execute(
+                        f"SELECT relative_path, summary FROM project_files "
+                        f"WHERE {conditions} LIMIT 5",
+                        params
+                    ).fetchall()
+                    if rows:
+                        result["relevant_files"] = [
+                            f"{r['relative_path']}: {(r['summary'] or '')[:60]}" for r in rows
+                        ]
         except Exception:
             pass
 
