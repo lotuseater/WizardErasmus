@@ -3885,7 +3885,7 @@ def get_extension_snapshot(db_path: str = None) -> dict:
     return {
         "teams": teams,
         "instances": team_instances,
-        "events": list_team_events(limit=50, db_path=db_path),
+        "events": list_team_events(limit=50, include_details=True, db_path=db_path),
     }
 
 
@@ -3989,8 +3989,13 @@ def append_team_event(team_id: str, event_type: str, summary: str,
 
 
 def list_team_events(team_id: str = None, instance_id: str = None,
-                     limit: int = 50, db_path: str = None) -> list[dict]:
-    """List team events, newest first."""
+                     limit: int = 50, db_path: str = None,
+                     include_details: bool = False) -> list[dict]:
+    """List team events, newest first.
+
+    By default excludes the potentially huge details_json column.
+    Pass include_details=True to fetch and parse it.
+    """
     safe_limit = max(1, int(limit))
     clauses = []
     values = []
@@ -4002,15 +4007,19 @@ def list_team_events(team_id: str = None, instance_id: str = None,
         values.append(instance_id)
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     values.append(safe_limit)
+    columns = "*" if include_details else (
+        "id, team_id, instance_id, event_type, severity, source, "
+        "summary, confidence, auto_applied, created_at"
+    )
     with get_db(db_path) as conn:
         rows = conn.execute(
-            f"SELECT * FROM team_events {where} ORDER BY created_at DESC LIMIT ?",
+            f"SELECT {columns} FROM team_events {where} ORDER BY created_at DESC LIMIT ?",
             values
         ).fetchall()
         result = []
         for row in rows:
             event = dict(row)
-            if event.get("details_json"):
+            if include_details and event.get("details_json"):
                 try:
                     event["details"] = json.loads(event["details_json"])
                 except (TypeError, json.JSONDecodeError):

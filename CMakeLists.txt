@@ -1,38 +1,3 @@
-
-Terminal: Create New
-
-
-Team: plugin-e2e-1774783095 (96c88aa9)
-Task: Refactor the settings sidebar flow: split data loading, add automated smoke coverage, and prepare a review-ready patch.
-Your role: worker
-Your subtask: [refactor] Update and expand test coverage
-Critical context:
-- Approved team plan for plugin-e2e-1774783095
-Directors: Wizard Erasmus
-Goal: Refactor the settings sidebar flow: split data loading, add automated smoke coverage, and prepare a review-ready patch.
-Fenrus was unavailable, so Wizard Erasmus approved the initial plan solo and marked it for later review.
-Execution:
-1. Assign worker 1 to: [refactor] Extract modules and define interfaces
-2. Assign worker 2 to: [refactor] Update imports and wire new structure
-3. Assign worker 3 to: [refactor] Update and expand test coverage
-4. Assign worker 4 to: [testing] Write unit tests for core logic
-5. Assign worker 5 to: [testing] Write integration tests
-Common rules:
-- Report changed files, commands run, and blockers before claiming completion.
-- Escalate to Wizard Erasmus and Fenrus when blocked, uncertain, or when the approach looks weak.
-- Keep work scoped to the assigned subtask unless directors reassign it.
-- Startup check: confirm repo root, list available/missing tools, and state the first verification command before editing.
-- Fenrus is the standing co-director reviewer/overseer when available: after Wizard's first draft, Fenrus challenges the plan briefly, adds missing constraints, and the final plan is approved jointly after a few limited exchanges.
-- Wizard Erasmus and Fenrus are the two directors of the team when Fenrus is available. Wizard has the lead voice, about 60%, and distributes subtasks. Fenrus has the remaining 40% to challenge assumptions, tighten sequencing, and patch weak plans before execution.
-High-priority context:
-- Handoff in at most 6 bullets: goal, current facts, failing command/output, next step, and open risks.
-- Before claiming done: list changed files, commands/tests run, results, and any remaining risks or blockers.
-- Wizard and Fenrus periodically check each other's decisions. If one of them is missing a risk, making a weak sequencing call, or pushing the wrong approach, the other should say so directly and correct the plan or execution.
-- During execution, Fenrus watches for drift, weak verification, wrong sequencing, and bad approaches. Fenrus may redirect a worker, ask them to stop and improve, or take the fix directly and then tell the worker what was wrong and what changed.
-Previous progress: Bootstrapped with approved plan
-Overseer belief card: 313f49f2 is working on You are worker 3 of 5 for team plugin-e2e-1774783095.
-Primary task: Refactor the settings….
-First reply with: current state, blockers, next step, and verification command.
 cmake_minimum_required(VERSION 3.28)
 project(WizardErasmus VERSION 0.1.0 LANGUAGES CXX)
 
@@ -137,6 +102,11 @@ if(WIN32)
         uxtheme
         gdiplus
     )
+endif()
+
+# Team App (standalone Win32 app — separate from main GUI)
+if(WIN32)
+    add_subdirectory(src/team_app)
 endif()
 
 # Tests

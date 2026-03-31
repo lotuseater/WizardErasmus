@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 
 import { renderAutomationPanel, AutomationPanelState } from './automation-panel-render';
+import { resolveStyleUris, StyleUris } from './html-utils';
 import { isFenrusAgent, TeamData, TeamSnapshot } from './team-model';
 import { TeamTreeProvider } from './team-tree-view';
 import { WizardService } from './wizard-service';
@@ -26,6 +27,7 @@ export class AutomationPanelController implements vscode.Disposable, vscode.Webv
     constructor(
         private readonly service: WizardService,
         private readonly treeProvider: TeamTreeProvider,
+        private readonly extensionUri?: vscode.Uri,
     ) {}
 
     dispose(): void {
@@ -35,8 +37,12 @@ export class AutomationPanelController implements vscode.Disposable, vscode.Webv
     async resolveWebviewView(webviewView: vscode.WebviewView): Promise<void> {
         this.disposeViewBindings();
         this.view = webviewView;
+        const localResourceRoots = this.extensionUri
+            ? [vscode.Uri.joinPath(this.extensionUri, 'media')]
+            : [];
         webviewView.webview.options = {
             enableScripts: true,
+            localResourceRoots,
         };
         this.viewDisposables = [
             webviewView.onDidDispose(() => {
@@ -82,8 +88,21 @@ export class AutomationPanelController implements vscode.Disposable, vscode.Webv
             return;
         }
 
-        const snapshot = await this.treeProvider.getSnapshot(forceReload);
-        this.view.webview.html = renderAutomationPanel(this.buildState(snapshot));
+        try {
+            const snapshot = await this.treeProvider.getSnapshot(forceReload);
+            const styleUris = this.getStyleUris(this.view.webview);
+            this.view.webview.html = renderAutomationPanel(this.buildState(snapshot), styleUris);
+        } catch {
+            // Snapshot unavailable — keep current HTML, update status message only
+            this.lastMessage = 'Snapshot unavailable. Click Refresh to retry.';
+        }
+    }
+
+    private getStyleUris(webview: vscode.Webview): StyleUris | undefined {
+        if (!this.extensionUri) {
+            return undefined;
+        }
+        return resolveStyleUris(webview, this.extensionUri, 'automation-panel.css');
     }
 
     async seedDemoTeam(): Promise<void> {

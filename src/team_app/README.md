@@ -1,0 +1,103 @@
+# Wizard Erasmus — Team Orchestrator
+
+Standalone C++ Win32 desktop application for orchestrating agent teams.
+
+## What it does
+
+1. **User types a task** in the prompt bar and clicks **Go**
+2. **Erasmus** (Claude instance) creates a plan with 3 subtasks
+3. **Fenrus** (Claude instance) reviews the plan and flags risks
+4. **Workers 1-3** (Claude instances, not yet spawned) execute the subtasks
+5. **Leaders Chat** shows the real-time Erasmus/Fenrus dialog with colored text
+6. **Worker Output** tab shows raw output when you click an agent in the tree
+7. **Summary** tab will show the final report when all workers are done
+
+## Build
+
+Requires: CMake 3.20+, MSVC (Visual Studio 2022), vcpkg.
+
+```bash
+# From the Wizard_Erasmus root:
+cmake --preset default
+cmake --build build --target wizard_team_app
+```
+
+Binary: `build/src/team_app/wizard_team_app.exe`
+
+## Run
+
+```bash
+build/src/team_app/wizard_team_app.exe
+```
+
+- Type a task description in the top prompt bar
+- Press Enter or click **Go**
+- Watch Erasmus and Fenrus plan in the **Leaders Chat** tab
+- Click any agent in the tree to see their output in **Worker Output** tab
+- Use the chat input at the bottom to reply to the leaders
+
+## Automation (for Claude Code / testing)
+
+The app has a file-based IPC layer for programmatic control:
+
+| File | Direction | Purpose |
+|------|-----------|---------|
+| `_auto_cmd.json` | Claude writes | Send commands to the app |
+| `_auto_resp.jsonl` | App writes | Responses (one JSON per line) |
+| `_auto_events.jsonl` | App writes | UI event log |
+
+### Commands
+
+```json
+{"seq":1,"cmd":"snapshot"}
+```
+Returns: `{"seq":1,"ts":12345,"status":"ok","tab":0,"agents":5,"chat_lines":10,"prompt":""}`
+
+```json
+{"seq":2,"cmd":"create_team","task":"Refactor auth module"}
+```
+Returns: `{"seq":2,"ts":12346,"status":"ok","agents":5}`
+
+```json
+{"seq":3,"cmd":"get_chat"}
+```
+Returns: `{"seq":3,"ts":12347,"status":"ok","lines":[{"sender":"Erasmus","text":"..."},...]}`
+
+### Protocol
+
+- `seq` must increment (duplicates are ignored)
+- Write atomically: write to `.tmp`, then rename to `_auto_cmd.json`
+- Poll `_auto_resp.jsonl` for the response matching your `seq`
+
+## Architecture
+
+```
++--[Prompt bar + Go]----------------------------------------+
+|                                                            |
+|  [Tree: agents]  |  [Tabs: Leaders Chat | Worker | Sum]  |
+|                  |                                         |
+|  Erasmus         |  Colored RichEdit chat panel           |
+|  Fenrus          |  [Erasmus] in cyan, bold               |
+|  Worker 1-3      |  [Fenrus] in gold, bold                |
+|                  |  [System] in gray                       |
+|                  |  [User] in lavender                     |
+|                                                            |
++--[Status bar: team | agents | automation]-----------------+
+```
+
+### Key files
+
+| File | Purpose |
+|------|---------|
+| `main.cpp` | WinMain entry point |
+| `app_window.h/cpp` | Main window, UI, message loop |
+| `agent_process.h/cpp` | Spawn Claude CLI, capture stdout |
+| `resources.h` | Control IDs, colors, geometry |
+| `darktheme.h` | Windows 10/11 dark mode |
+| `CMakeLists.txt` | Build configuration |
+
+### Process spawning
+
+Agents are spawned as `claude -p` processes. The prompt is written to a temp file
+and piped via a `.bat` wrapper (`type prompt.tmp | claude -p`). Output is captured
+via anonymous pipes and streamed to the UI via a 100ms poll timer.

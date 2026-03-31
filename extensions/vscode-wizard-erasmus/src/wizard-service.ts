@@ -3,6 +3,7 @@ import * as vscode from 'vscode';
 
 import { AgentOutputPanel } from './agent-output-panel';
 import { AgentProcessRegistry } from './agent-process';
+import { CliBridge, PluginState } from './cli-bridge';
 import { analyzeClaudeConversationLogs, ClaudeConversationInsights } from './claude-conversation-insights';
 import {
     buildFenrusInitialInstruction,
@@ -225,11 +226,37 @@ function parseCommandBinary(command: string): string {
 export class WizardService {
     private readonly commandAvailabilityCache = new Map<string, { value: boolean; checkedAt: number }>();
     private claudeInsightsCache: { key: string; value: ClaudeConversationInsights; checkedAt: number } | undefined;
+    private readonly outputChannel: vscode.OutputChannel;
+    private cliBridge: CliBridge | undefined;
     readonly processRegistry: AgentProcessRegistry;
 
     constructor(private readonly context: vscode.ExtensionContext) {
         this.processRegistry = new AgentProcessRegistry();
-        context.subscriptions.push(this.processRegistry);
+        this.outputChannel = vscode.window.createOutputChannel('Wizard Erasmus');
+        context.subscriptions.push(this.processRegistry, this.outputChannel);
+    }
+
+    log(message: string): void {
+        this.outputChannel.appendLine(`[${new Date().toISOString()}] ${message}`);
+    }
+
+    /** Initialize the CLI bridge for file-based IPC with Claude Code. */
+    initCliBridge(handler: CliBridge['handler']): CliBridge {
+        const runtime = this.getRuntimeConfig();
+        this.cliBridge = new CliBridge(runtime.projectRoot, handler, (msg) => this.log(msg));
+        this.context.subscriptions.push(this.cliBridge);
+        return this.cliBridge;
+    }
+
+    /** Dump current plugin state to .wizard-state.json for Claude Code to read. */
+    dumpCliBridgeState(state: PluginState): void {
+        if (!this.cliBridge) {
+            // Lazy-init with no command handler (state dump only)
+            const runtime = this.getRuntimeConfig();
+            this.cliBridge = new CliBridge(runtime.projectRoot, async () => ({ status: 'no handler' }), (msg) => this.log(msg));
+            this.context.subscriptions.push(this.cliBridge);
+        }
+        this.cliBridge.dumpState(state);
     }
 
     clearRuntimeCaches(): void {
@@ -311,19 +338,19 @@ export class WizardService {
 
     async loadSnapshot(): Promise<TeamSnapshot> {
         const runtime = this.getRuntimeConfig();
-        const fenrusAvailable = await this.isFenrusAvailable(runtime);
-        try {
-            await this.callMcpTool<Record<string, unknown>>('tool_sync_team_coordination', {}, 20000, runtime);
-        } catch {
-            // Sync is best-effort — snapshot loading continues even if coordination refresh fails
-        }
-        const payload = await runPythonFunction<ExtensionSnapshotPayload>({
-            pythonPath: runtime.pythonPath,
-            modulePath: runtime.mcpDir,
-            moduleName: 'wizard_db',
-            functionName: 'get_extension_snapshot',
-            timeoutMs: 15000,
-        });
+
+        // Run all three in parallel — sync and Fenrus are best-effort, only snapshot is required
+        const [fenrusAvailable, , payload] = await Promise.all([
+            this.isFenrusAvailable(runtime).catch(() => false),
+            this.callMcpTool<Record<string, unknown>>('tool_sync_team_coordination', {}, 20000, runtime).catch(() => {}),
+            runPythonFunction<ExtensionSnapshotPayload>({
+                pythonPath: runtime.pythonPath,
+                modulePath: runtime.mcpDir,
+                moduleName: 'wizard_db',
+                functionName: 'get_extension_snapshot',
+                timeoutMs: 15000,
+            }),
+        ]);
 
         const snapshot = buildTeamSnapshot(payload.teams || [], payload.instances || [], payload.events || [], {
             fenrusName: runtime.fenrus.projectName,
@@ -451,7 +478,7 @@ export class WizardService {
         }
 
         // Open the webview panel
-        AgentOutputPanel.open(this.context, agent, proc);
+        AgentOutputPanel.open(this.context, agent, proc, this.processRegistry);
     }
 
     async exportSnapshotDocument(snapshot?: TeamSnapshot): Promise<TeamSnapshot> {

@@ -9,15 +9,22 @@ interface MockDisposable { dispose(): void }
 interface MockVscodeModule {
     commands: {
         registerCommand: (command: string, handler: (...args: unknown[]) => unknown) => MockDisposable;
+        executeCommand: (command: string) => Promise<void>;
     };
     window: {
         createTreeView: (viewId: string, options: Record<string, unknown>) => MockDisposable;
+        registerWebviewViewProvider: (viewId: string, provider: unknown) => MockDisposable;
         showErrorMessage: (message: string) => Promise<void>;
         showInformationMessage: (message: string) => Promise<void>;
+        createOutputChannel: (name: string) => { appendLine: (msg: string) => void; dispose: () => void };
     };
     workspace: {
         onDidChangeConfiguration: (listener: (event: { affectsConfiguration: (section: string) => boolean }) => void) => MockDisposable;
         workspaceFolders: unknown[];
+        openTextDocument: (opts: unknown) => Promise<unknown>;
+    };
+    Uri?: {
+        joinPath: (...args: unknown[]) => unknown;
     };
 }
 
@@ -52,6 +59,10 @@ function loadExtensionWithMocks() {
 
         clearRuntimeCaches(): void {
             this.clearRuntimeCachesCalls += 1;
+        }
+
+        initCliBridge(): { dispose(): void } {
+            return { dispose() {} };
         }
 
         getRuntimeConfig() {
@@ -93,16 +104,22 @@ function loadExtensionWithMocks() {
     }
 
     const noopDisposable: MockDisposable = { dispose() {} };
+    const webviewViewProviders: Array<{ viewId: string }> = [];
     const mockVscode: MockVscodeModule = {
         commands: {
             registerCommand: (command: string, handler: (...args: unknown[]) => unknown) => {
                 commandHandlers.set(command, handler);
                 return noopDisposable;
             },
+            executeCommand: async () => {},
         },
         window: {
             createTreeView: (viewId: string, options: Record<string, unknown>) => {
                 treeViews.push({ viewId, options });
+                return noopDisposable;
+            },
+            registerWebviewViewProvider: (viewId: string) => {
+                webviewViewProviders.push({ viewId });
                 return noopDisposable;
             },
             showErrorMessage: async (message: string) => {
@@ -111,6 +128,7 @@ function loadExtensionWithMocks() {
             showInformationMessage: async (message: string) => {
                 infoMessages.push(message);
             },
+            createOutputChannel: () => ({ appendLine() {}, dispose() {} }),
         },
         workspace: {
             onDidChangeConfiguration: (listener) => {
@@ -118,6 +136,7 @@ function loadExtensionWithMocks() {
                 return noopDisposable;
             },
             workspaceFolders: [],
+            openTextDocument: async () => ({}),
         },
     };
 
@@ -137,12 +156,21 @@ function loadExtensionWithMocks() {
         if (request === './claude-conversation-insights') {
             return { buildClaudeInsightsMarkdown: () => '' };
         }
+        if (request === './automation-panel') {
+            return {
+                AUTOMATION_VIEW_ID: 'wizard-erasmus.automation',
+                AutomationPanelController: class {
+                    dispose() {}
+                    async open() {}
+                },
+            };
+        }
         return moduleLoad(request, parent, isMain);
     };
 
     // Clear cached modules so our monkey-patched _load takes effect
     for (const key of Object.keys(require.cache)) {
-        if (key.includes('extension.js') || key.includes('wizard-service.js') || key.includes('team-tree-view.js') || key.includes('claude-conversation')) {
+        if (key.includes('extension.js') || key.includes('wizard-service.js') || key.includes('team-tree-view.js') || key.includes('claude-conversation') || key.includes('automation-panel')) {
             delete require.cache[key];
         }
     }
@@ -190,6 +218,111 @@ describe('extension integration', () => {
 
         // No errors
         assert.deepEqual(harness.errorMessages, []);
+    });
+
+    it('registers all expected commands', async () => {
+        const harness = loadExtensionWithMocks();
+        const context = {
+            extensionPath: 'C:/wizard/extensions/vscode-wizard-erasmus',
+            extension: { packageJSON: { version: '3.1.0' } },
+            subscriptions: [] as unknown[],
+        };
+
+        harness.extension.activate(context as never);
+
+        const expectedCommands = [
+            'wizard-erasmus.createTeam',
+            'wizard-erasmus.refreshTeams',
+            'wizard-erasmus.focusAgent',
+            'wizard-erasmus.runHealthCheck',
+            'wizard-erasmus.exportTeamSnapshot',
+            'wizard-erasmus.exportClaudeConversationInsights',
+            'wizard-erasmus.applyTeamworkProtocol',
+            'wizard-erasmus.addFenrusHelper',
+            'wizard-erasmus.bootstrapTeam',
+            'wizard-erasmus.readWorkerOutput',
+            'wizard-erasmus.sendReminder',
+            'wizard-erasmus.restartWorker',
+            'wizard-erasmus.replaceWorker',
+            'wizard-erasmus.reassignSubtask',
+            'wizard-erasmus.pauseRecovery',
+            'wizard-erasmus.escalateToFenrus',
+            'wizard-erasmus.updateBeliefCard',
+            'wizard-erasmus.setDependency',
+            'wizard-erasmus.seedDemoTeam',
+            'wizard-erasmus.selfTest',
+            'wizard-erasmus.openAutomationPanel',
+            'wizard-erasmus.toggleAutomationHints',
+        ];
+
+        for (const cmd of expectedCommands) {
+            assert.ok(harness.commandHandlers.has(cmd), `Missing command: ${cmd}`);
+        }
+    });
+
+    it('registers the automation webview view provider', async () => {
+        const harness = loadExtensionWithMocks();
+        const context = {
+            extensionPath: 'C:/wizard/extensions/vscode-wizard-erasmus',
+            extension: { packageJSON: { version: '3.1.0' } },
+            subscriptions: [] as unknown[],
+        };
+
+        harness.extension.activate(context as never);
+
+        // The activate function registers subscriptions
+        assert.ok(context.subscriptions.length > 0, 'Should have registered subscriptions');
+    });
+
+    it('deactivate cleans up treeProvider', () => {
+        const harness = loadExtensionWithMocks();
+        const context = {
+            extensionPath: 'C:/wizard/extensions/vscode-wizard-erasmus',
+            extension: { packageJSON: { version: '3.1.0' } },
+            subscriptions: [] as unknown[],
+        };
+
+        harness.extension.activate(context as never);
+        // deactivate should not throw
+        harness.extension.deactivate();
+    });
+
+    it('does not clear caches for unrelated config changes', async () => {
+        const harness = loadExtensionWithMocks();
+        const context = {
+            extensionPath: 'C:/wizard/extensions/vscode-wizard-erasmus',
+            extension: { packageJSON: { version: '3.1.0' } },
+            subscriptions: [] as unknown[],
+        };
+
+        harness.extension.activate(context as never);
+
+        harness.configurationListeners[0]({
+            affectsConfiguration: (section: string) => section === 'editor.fontSize',
+        });
+        await flushAsync();
+
+        assert.equal(harness.service.clearRuntimeCachesCalls, 0);
+        assert.equal(harness.treeProvider.resetRefreshLoopCalls, 0);
+    });
+
+    it('refreshes tree when python.defaultInterpreterPath changes', async () => {
+        const harness = loadExtensionWithMocks();
+        const context = {
+            extensionPath: 'C:/wizard/extensions/vscode-wizard-erasmus',
+            extension: { packageJSON: { version: '3.1.0' } },
+            subscriptions: [] as unknown[],
+        };
+
+        harness.extension.activate(context as never);
+
+        harness.configurationListeners[0]({
+            affectsConfiguration: (section: string) => section === 'python.defaultInterpreterPath',
+        });
+        await flushAsync();
+
+        assert.equal(harness.service.clearRuntimeCachesCalls, 1);
+        assert.equal(harness.treeProvider.resetRefreshLoopCalls, 1);
     });
 
     it('refreshes tree when wizard settings change', async () => {

@@ -31,6 +31,12 @@
         {
           "id": "wizard-erasmus.teams",
           "name": "Agents"
+        },
+        {
+          "id": "wizard-erasmus.automation",
+          "type": "webview",
+          "name": "Automation",
+          "visibility": "collapsed"
         }
       ]
     },
@@ -126,6 +132,10 @@
       {
         "command": "wizard-erasmus.toggleAutomationHints",
         "title": "Wizard: Toggle Hints"
+      },
+      {
+        "command": "wizard-erasmus.selfTest",
+        "title": "Wizard: Self-Test"
       }
     ],
     "menus": {
@@ -328,7 +338,7 @@
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
     "compile:test": "tsc -p ./tsconfig.test.json",
-    "test": "npm run compile:test && node --test out-test/test/paths.test.js out-test/test/team-model.test.js out-test/test/fenrus.test.js out-test/test/teamwork-protocol.test.js out-test/test/claude-conversation-insights.test.js out-test/test/recovery.test.js out-test/test/automation-panel-render.test.js out-test/test/automation-panel-controller.test.js out-test/test/extension.integration.test.js"
+    "test": "npm run compile:test && node --test out-test/test/paths.test.js out-test/test/team-model.test.js out-test/test/fenrus.test.js out-test/test/teamwork-protocol.test.js out-test/test/claude-conversation-insights.test.js out-test/test/recovery.test.js out-test/test/automation-panel-render.test.js out-test/test/automation-panel-controller.test.js out-test/test/extension.integration.test.js out-test/test/agent-process.test.js out-test/test/agent-terminals.test.js out-test/test/agent-output-panel.test.js out-test/test/team-tree-view.test.js"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",

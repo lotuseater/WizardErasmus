@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 
+import { snapshotToState } from './cli-bridge';
 import { collectTeamSubtasks } from './fenrus';
 import { RecoveryTracker, describeRecoveryAction, fallbackActionForSuggestion, RecoveryObservationTarget, timeoutForSuggestion } from './recovery';
 import { AgentInfo, formatAgentLabel, getAgentId, getTeamBelief, getTeamDependencies, isFenrusAgent, isStaleAgent, TeamData, TeamDependency, TeamEvent, TeamSnapshot } from './team-model';
@@ -31,6 +32,7 @@ export class TeamTreeProvider implements vscode.TreeDataProvider<TreeNode>, vsco
     private roots: TreeNode[] = [];
     private snapshot: TeamSnapshot | undefined;
     private refreshTimer: NodeJS.Timeout | undefined;
+    private reloading = false;
 
     constructor(private readonly service: WizardService) {
         this.startRefreshLoop();
@@ -79,6 +81,11 @@ export class TeamTreeProvider implements vscode.TreeDataProvider<TreeNode>, vsco
     }
 
     private async reload(): Promise<void> {
+        if (this.reloading) {
+            return;
+        }
+        this.reloading = true;
+        let errorMsg: string | undefined;
         try {
             this.snapshot = await this.service.loadSnapshot();
             this.rebuildRoots();
@@ -88,15 +95,21 @@ export class TeamTreeProvider implements vscode.TreeDataProvider<TreeNode>, vsco
                 this.rebuildRoots();
             }
         } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
+            errorMsg = error instanceof Error ? error.message : String(error);
+            this.service.log(`Snapshot load failed: ${errorMsg}`);
             this.snapshot = undefined;
             this.roots = [{
                 kind: 'error',
                 label: 'Could not load team state',
                 description: 'click to retry',
-                tooltip: message,
+                tooltip: errorMsg,
             }];
+        } finally {
+            this.reloading = false;
         }
+
+        // Dump state for CLI bridge (Claude reads .wizard-state.json)
+        this.service.dumpCliBridgeState(snapshotToState(this.snapshot, errorMsg));
 
         this.onDidChangeEmitter.fire(undefined);
     }
@@ -272,7 +285,8 @@ export class TeamTreeProvider implements vscode.TreeDataProvider<TreeNode>, vsco
             }
         } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
-            await vscode.window.showErrorMessage(`Recovery action failed: ${message}`);
+            // Log instead of popup — auto-recovery failures are expected for stale/unregistered instances
+            this.service.log(`Recovery action failed: ${message}`);
         }
 
         if (applied) {

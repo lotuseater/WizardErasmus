@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
-import { AgentProcess, AgentStatus } from './agent-process';
+import { AgentProcess, AgentProcessRegistry, AgentStatus } from './agent-process';
+import { escapeHtml, resolveStyleUris, StyleUris } from './html-utils';
 import { AgentInfo, getAgentId } from './team-model';
 
 // ── Panel registry (one panel per agent) ────────────────────────────
@@ -11,11 +12,18 @@ const activePanels = new Map<string, AgentOutputPanel>();
 export class AgentOutputPanel implements vscode.Disposable {
     private readonly disposables: vscode.Disposable[] = [];
 
+    private readonly styleUris: StyleUris | undefined;
+
     private constructor(
         private readonly panel: vscode.WebviewPanel,
         private readonly agent: AgentInfo,
-        private readonly proc: AgentProcess,
+        private proc: AgentProcess,
+        private readonly registry?: AgentProcessRegistry,
+        extensionUri?: vscode.Uri,
     ) {
+        if (extensionUri) {
+            this.styleUris = resolveStyleUris(panel.webview, extensionUri, 'agent-output.css');
+        }
         panel.webview.html = this.renderHtml();
 
         // Stream output to webview
@@ -49,6 +57,7 @@ export class AgentOutputPanel implements vscode.Disposable {
         context: vscode.ExtensionContext,
         agent: AgentInfo,
         proc: AgentProcess,
+        registry?: AgentProcessRegistry,
     ): AgentOutputPanel {
         const existing = activePanels.get(proc.id);
         if (existing) {
@@ -56,14 +65,18 @@ export class AgentOutputPanel implements vscode.Disposable {
             return existing;
         }
 
+        const localResourceRoots = context.extensionUri
+            ? [vscode.Uri.joinPath(context.extensionUri, 'media')]
+            : [];
+
         const panel = vscode.window.createWebviewPanel(
             'wizard-erasmus.agentOutput',
             `Agent: ${agent.project_name || getAgentId(agent)}`,
             { viewColumn: vscode.ViewColumn.One, preserveFocus: false },
-            { enableScripts: true, retainContextWhenHidden: true },
+            { enableScripts: true, retainContextWhenHidden: true, localResourceRoots },
         );
 
-        return new AgentOutputPanel(panel, agent, proc);
+        return new AgentOutputPanel(panel, agent, proc, registry, context.extensionUri);
     }
 
     /** Reveal an existing panel. Returns true if found. */
@@ -88,7 +101,7 @@ export class AgentOutputPanel implements vscode.Disposable {
                 this.proc.kill();
                 break;
             case 'restart':
-                // TODO: restart via wizard-service
+                this.restartAgent();
                 break;
             case 'sendInput':
                 if (msg.text) {
@@ -96,6 +109,46 @@ export class AgentOutputPanel implements vscode.Disposable {
                 }
                 break;
         }
+    }
+
+    private restartAgent(): void {
+        if (!this.registry) { return; }
+
+        // Respawn the process with the same parameters
+        const newProc = this.registry.spawn(this.proc.id, {
+            cli: this.proc.cli,
+            args: ['-p', this.agent.subtask || 'Continue your work.'],
+            cwd: this.agent.project_path || '.',
+            role: this.proc.role,
+            subtask: this.proc.subtask,
+        });
+
+        // Rebind event listeners
+        this.disposables.push(
+            newProc.onOutput((chunk) => {
+                void this.panel.webview.postMessage({ type: 'append', text: chunk });
+            }),
+            newProc.onStatusChange((status) => {
+                this.panel.title = this.buildTitle(status);
+                void this.panel.webview.postMessage({
+                    type: 'status',
+                    status,
+                    exitCode: newProc.exitCode,
+                    elapsed: this.elapsed(),
+                });
+            }),
+        );
+
+        this.proc = newProc;
+
+        // Notify webview of restart
+        void this.panel.webview.postMessage({ type: 'append', text: '\n--- Restarted ---\n' });
+        void this.panel.webview.postMessage({
+            type: 'status',
+            status: newProc.status,
+            exitCode: null,
+            elapsed: '0s',
+        });
     }
 
     // ── Rendering ───────────────────────────────────────────────────
@@ -116,144 +169,66 @@ export class AgentOutputPanel implements vscode.Disposable {
     }
 
     private renderHtml(): string {
-        const name = esc(this.agent.project_name || getAgentId(this.agent));
-        const role = esc(this.agent.role || 'worker');
-        const subtask = esc(this.agent.subtask || '');
+        const name = escapeHtml(this.agent.project_name || getAgentId(this.agent));
+        const role = escapeHtml(this.agent.role || 'worker');
+        const subtask = escapeHtml(this.agent.subtask || '');
         const status = this.proc.status;
-        const output = esc(this.proc.output);
+        const output = escapeHtml(this.proc.output);
         const elapsed = this.elapsed();
+
+        const styleBlock = this.styleUris
+            ? `<link rel="stylesheet" href="${this.styleUris.sharedCss}" />\n<link rel="stylesheet" href="${this.styleUris.panelCss}" />`
+            : `<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:var(--vscode-editor-background,#1e1e1e);color:var(--vscode-foreground,#ccc);font-family:var(--vscode-font-family,'Segoe UI',sans-serif);font-size:13px;display:flex;flex-direction:column;height:100vh;overflow:hidden}
+.header{background:var(--vscode-sideBar-background,#252526);border-bottom:1px solid var(--vscode-widget-border,#3c3c3c);padding:10px 14px;flex-shrink:0}
+.header h2{font-size:15px;font-weight:600;margin-bottom:4px}
+.header-meta{display:flex;align-items:center;flex-wrap:wrap;gap:6px;font-size:12px;color:var(--vscode-descriptionForeground,#888)}
+.header-meta .sep{opacity:.4}
+.header-meta .status{font-weight:600;transition:color .2s ease}
+.status-running{color:var(--vscode-testing-runAction,#4ec9b0)}.status-done{color:var(--vscode-terminal-ansiGreen,#4ec9b0)}.status-error{color:var(--vscode-errorForeground,#f44747)}.status-starting{color:var(--vscode-terminal-ansiYellow,#dcdcaa)}
+.subtask{margin-top:6px;font-size:12px;color:var(--vscode-foreground,#ccc);opacity:.85}
+.toolbar{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.toolbar button{padding:4px 12px;border:1px solid var(--vscode-widget-border,#3c3c3c);border-radius:4px;background:var(--vscode-sideBar-background,#252526);color:var(--vscode-foreground,#ccc);cursor:pointer;font-size:12px}
+.toolbar button:hover{background:var(--vscode-widget-border,#3c3c3c)}
+.btn-danger{border-color:var(--vscode-errorForeground,#f44747)!important;color:var(--vscode-errorForeground,#f44747)!important;background:transparent}
+.btn-danger:hover{background:var(--vscode-inputValidation-errorBackground,rgba(244,71,71,.12))!important}
+.output-wrap{flex:1;overflow-y:auto;padding:8px 14px;background:var(--vscode-editor-background,#1e1e1e);scroll-behavior:smooth}
+#output{font-family:var(--vscode-editor-font-family,'Cascadia Code','Consolas','Courier New',monospace);font-size:var(--vscode-editor-font-size,13px);line-height:var(--vscode-editor-line-height,1.5);white-space:pre-wrap;word-break:break-word;color:var(--vscode-terminal-foreground,var(--vscode-foreground,#ccc))}
+#output:empty::after{content:'Waiting for output\\2026';color:var(--vscode-descriptionForeground,#888);font-style:italic}
+.input-bar{display:flex;border-top:1px solid var(--vscode-widget-border,#3c3c3c);background:var(--vscode-sideBar-background,#252526);flex-shrink:0}
+.input-bar input{flex:1;min-width:0;padding:8px 12px;border:none;background:transparent;color:var(--vscode-input-foreground,var(--vscode-foreground,#ccc));font:inherit;font-size:13px;outline:none}
+.input-bar input::placeholder{color:var(--vscode-input-placeholderForeground,#888)}
+.input-bar button{padding:8px 16px;border:none;background:var(--vscode-button-background,#0e639c);color:var(--vscode-button-foreground,#fff);cursor:pointer;font-size:12px;font-weight:600;flex-shrink:0}
+.input-bar button:hover{background:var(--vscode-button-hoverBackground,#1177bb)}
+.footer{background:var(--vscode-sideBar-background,#252526);border-top:1px solid var(--vscode-widget-border,#3c3c3c);padding:4px 14px;font-size:11px;color:var(--vscode-descriptionForeground,#888);flex-shrink:0;display:flex;align-items:center;gap:8px}
+::-webkit-scrollbar{width:10px;height:10px}::-webkit-scrollbar-thumb{background:var(--vscode-scrollbarSlider-background,rgba(121,121,121,.4));border-radius:5px}::-webkit-scrollbar-thumb:hover{background:var(--vscode-scrollbarSlider-hoverBackground,rgba(100,100,100,.7))}::-webkit-scrollbar-track{background:transparent}
+@media(max-width:350px){.header{padding:8px 10px}.header h2{font-size:13px}.output-wrap{padding:6px 10px}.input-bar input{padding:6px 8px;font-size:12px}.input-bar button{padding:6px 12px}.footer{padding:3px 10px;font-size:10px}.toolbar{gap:4px}.toolbar button{padding:4px 8px;font-size:11px}}
+@media(min-width:600px){.header{padding:12px 20px}.output-wrap{padding:10px 20px}.input-bar input{padding:10px 16px}.footer{padding:5px 20px}}
+@media(prefers-reduced-motion:reduce){.output-wrap{scroll-behavior:auto}.header-meta .status{transition:none}}
+</style>`;
 
         return `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<style>
-:root {
-    --bg: #1e1e1e;
-    --panel: #252526;
-    --border: #3c3c3c;
-    --text: #cccccc;
-    --muted: #888888;
-    --accent: #007acc;
-    --green: #4ec9b0;
-    --red: #f44747;
-    --yellow: #dcdcaa;
-}
-* { margin: 0; padding: 0; box-sizing: border-box; }
-body {
-    background: var(--bg);
-    color: var(--text);
-    font-family: 'Segoe UI', sans-serif;
-    font-size: 13px;
-    display: flex;
-    flex-direction: column;
-    height: 100vh;
-    overflow: hidden;
-}
-.header {
-    background: var(--panel);
-    border-bottom: 1px solid var(--border);
-    padding: 10px 16px;
-    flex-shrink: 0;
-}
-.header h2 {
-    font-size: 15px;
-    font-weight: 600;
-    margin-bottom: 4px;
-}
-.meta {
-    font-size: 12px;
-    color: var(--muted);
-}
-.meta .status {
-    font-weight: 600;
-}
-.meta .status.running { color: var(--green); }
-.meta .status.done { color: var(--accent); }
-.meta .status.error { color: var(--red); }
-.meta .status.starting { color: var(--yellow); }
-.subtask {
-    margin-top: 6px;
-    font-size: 12px;
-    color: var(--text);
-    opacity: 0.85;
-}
-.toolbar {
-    display: flex;
-    gap: 6px;
-    margin-top: 8px;
-}
-.toolbar button {
-    padding: 4px 12px;
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    background: var(--panel);
-    color: var(--text);
-    cursor: pointer;
-    font-size: 12px;
-}
-.toolbar button:hover { background: var(--border); }
-.toolbar button.danger { border-color: var(--red); color: var(--red); }
-.output-wrap {
-    flex: 1;
-    overflow-y: auto;
-    padding: 8px 16px;
-    background: var(--bg);
-}
-#output {
-    font-family: 'Cascadia Code', 'Consolas', 'Courier New', monospace;
-    font-size: 13px;
-    line-height: 1.5;
-    white-space: pre-wrap;
-    word-break: break-word;
-}
-.input-bar {
-    display: flex;
-    border-top: 1px solid var(--border);
-    background: var(--panel);
-    flex-shrink: 0;
-}
-.input-bar input {
-    flex: 1;
-    padding: 8px 12px;
-    border: none;
-    background: transparent;
-    color: var(--text);
-    font-size: 13px;
-    outline: none;
-}
-.input-bar input::placeholder { color: var(--muted); }
-.input-bar button {
-    padding: 8px 16px;
-    border: none;
-    background: var(--accent);
-    color: white;
-    cursor: pointer;
-    font-size: 12px;
-}
-.input-bar button:hover { opacity: 0.85; }
-.footer {
-    background: var(--panel);
-    border-top: 1px solid var(--border);
-    padding: 4px 16px;
-    font-size: 11px;
-    color: var(--muted);
-    flex-shrink: 0;
-}
-</style>
+${styleBlock}
 </head>
 <body>
     <div class="header">
         <h2>${name}</h2>
-        <div class="meta">
-            <span>${role}</span> &middot;
-            <span class="status ${status}" id="status">${status}</span> &middot;
+        <div class="header-meta">
+            <span>${role}</span>
+            <span class="sep">&middot;</span>
+            <span class="status status-${status}" id="status">${status}</span>
+            <span class="sep">&middot;</span>
             <span id="elapsed">${elapsed}</span>
         </div>
         <div class="subtask">${subtask}</div>
         <div class="toolbar">
-            <button class="danger" data-action="stop">Stop</button>
+            <button class="btn-danger" data-action="stop">Stop</button>
+            <button data-action="restart">Restart</button>
         </div>
     </div>
     <div class="output-wrap" id="output-wrap">
@@ -292,7 +267,7 @@ body {
             scrollToBottom();
         } else if (msg.type === 'status') {
             statusEl.textContent = msg.status;
-            statusEl.className = 'status ' + msg.status;
+            statusEl.className = 'status status-' + msg.status;
             if (msg.elapsed) { elapsedEl.textContent = msg.elapsed; }
             if (msg.status === 'done' || msg.status === 'error') {
                 const suffix = msg.exitCode !== null ? ' (exit ' + msg.exitCode + ')' : '';
@@ -338,10 +313,5 @@ interface PanelMessage {
     text?: string;
 }
 
-function esc(text: string): string {
-    return text
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
-}
+// Re-export for backward compatibility with tests that import { esc } from this module
+export { escapeHtml as esc } from './html-utils';

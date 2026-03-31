@@ -41,3 +41,8 @@ screenshots/
 # Python cache
 __pycache__/
 *.pyc
+
+# CLI bridge (runtime IPC)
+.wizard-state.json
+.wizard-cmd.json
+.wizard-result.json
