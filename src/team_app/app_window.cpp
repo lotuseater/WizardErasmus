@@ -432,63 +432,67 @@ void AppWindow::onTimer(UINT_PTR id) {
             }
 
             // Review loop: Erasmus plans → Fenrus reviews → Erasmus adjusts (3 rounds) → workers
-            if (proc->isDone() && proc->status == AgentStatus::Done) {
-                if (proc->id.find("erasmus") == 0 && !workers_launched_) {
-                    std::string plan;
-                    { std::lock_guard planLk(proc->outputMutex); plan = proc->outputBuffer; }
+            if (proc->isDone() && !proc->completionHandled) {
+                proc->completionHandled = true;
 
-                    if (review_round_ < kMaxReviewRounds) {
-                        // Spawn Fenrus to review this round
-                        review_round_++;
-                        std::string reviewPrompt =
-                            "You are Fenrus, a sharp co-director wizard. Review round " + std::to_string(review_round_) + " of " + std::to_string(kMaxReviewRounds) + ".\n\n"
-                            "Task: " + current_task_utf8_ + "\n\n"
-                            "Erasmus's current plan:\n" + plan + "\n\n"
-                            "Give a brief (under 80 words) critique. "
-                            "Point out 1-2 specific issues: missing edge cases, wrong approach, unclear assignments. "
-                            "If the plan is solid, say 'Plan approved' and suggest minor improvements. "
-                            "Be direct and specific.";
-                        agents_.spawn("fenrus-r" + std::to_string(review_round_), "leader", L"Fenrus", "claude", reviewPrompt, ".");
-                        addChatLine(L"System", L"Fenrus reviewing plan (round " + std::to_wstring(review_round_) + L"/" + std::to_wstring(kMaxReviewRounds) + L")...", kDimText);
-                    } else {
-                        // All review rounds done — launch workers
-                        spawnWorkers(plan);
-                    }
-                } else if (proc->id.find("fenrus") == 0 && !workers_launched_) {
-                    // Fenrus finished review — Erasmus adjusts
-                    std::string review;
-                    { std::lock_guard lk(proc->outputMutex); review = proc->outputBuffer; }
+                if (proc->status == AgentStatus::Done) {
+                    if (proc->id.find("erasmus") == 0 && !workers_launched_) {
+                        std::string plan;
+                        { std::lock_guard planLk(proc->outputMutex); plan = proc->outputBuffer; }
 
-                    // Get Erasmus's last plan
-                    std::string lastPlan;
-                    for (auto* p : agents_.getAll()) {
-                        if (p->id.find("erasmus") == 0) {
-                            std::lock_guard lk(p->outputMutex);
-                            lastPlan = p->outputBuffer;
+                        if (review_round_ < kMaxReviewRounds) {
+                            // Spawn Fenrus to review this round
+                            review_round_++;
+                            std::string reviewPrompt =
+                                "You are Fenrus, a sharp co-director wizard. Review round " + std::to_string(review_round_) + " of " + std::to_string(kMaxReviewRounds) + ".\n\n"
+                                "Task: " + current_task_utf8_ + "\n\n"
+                                "Erasmus's current plan:\n" + plan + "\n\n"
+                                "Give a brief (under 80 words) critique. "
+                                "Point out 1-2 specific issues: missing edge cases, wrong approach, unclear assignments. "
+                                "If the plan is solid, say 'Plan approved' and suggest minor improvements. "
+                                "Be direct and specific.";
+                            agents_.spawn("fenrus-r" + std::to_string(review_round_), "leader", L"Fenrus", "claude", reviewPrompt, ".");
+                            addChatLine(L"System", L"Fenrus reviewing plan (round " + std::to_wstring(review_round_) + L"/" + std::to_wstring(kMaxReviewRounds) + L")...", kDimText);
+                        } else {
+                            // All review rounds done — launch workers
+                            spawnWorkers(plan);
                         }
-                    }
+                    } else if (proc->id.find("fenrus") == 0 && !workers_launched_) {
+                        // Fenrus finished review — Erasmus adjusts
+                        std::string review;
+                        { std::lock_guard lk(proc->outputMutex); review = proc->outputBuffer; }
 
-                    if (review_round_ < kMaxReviewRounds) {
-                        std::string adjustPrompt =
-                            "You are Wizard Erasmus. Fenrus reviewed your plan (round " + std::to_string(review_round_) + ").\n\n"
-                            "Your previous plan:\n" + lastPlan + "\n\n"
-                            "Fenrus's feedback:\n" + review + "\n\n"
-                            "Adjust your plan based on the feedback. Keep the same 3-worker structure. "
-                            "Address Fenrus's specific concerns. Be concise (under 200 words). "
-                            "Do NOT ask questions. End with 'Workers, begin your assigned tasks now!'";
-                        agents_.spawn("erasmus-r" + std::to_string(review_round_), "leader", L"Erasmus", "claude", adjustPrompt, ".");
-                        addChatLine(L"System", L"Erasmus adjusting plan based on Fenrus feedback...", kDimText);
+                        // Get Erasmus's last plan
+                        std::string lastPlan;
+                        for (auto* p : agents_.getAll()) {
+                            if (p->id.find("erasmus") == 0) {
+                                std::lock_guard lk(p->outputMutex);
+                                lastPlan = p->outputBuffer;
+                            }
+                        }
+
+                        if (review_round_ < kMaxReviewRounds) {
+                            std::string adjustPrompt =
+                                "You are Wizard Erasmus. Fenrus reviewed your plan (round " + std::to_string(review_round_) + ").\n\n"
+                                "Your previous plan:\n" + lastPlan + "\n\n"
+                                "Fenrus's feedback:\n" + review + "\n\n"
+                                "Adjust your plan based on the feedback. Keep the same 3-worker structure. "
+                                "Address Fenrus's specific concerns. Be concise (under 200 words). "
+                                "Do NOT ask questions. End with 'Workers, begin your assigned tasks now!'";
+                            agents_.spawn("erasmus-r" + std::to_string(review_round_), "leader", L"Erasmus", "claude", adjustPrompt, ".");
+                            addChatLine(L"System", L"Erasmus adjusting plan based on Fenrus feedback...", kDimText);
+                        } else {
+                            // Final review done — launch workers with latest plan
+                            spawnWorkers(lastPlan);
+                        }
                     } else {
-                        // Final review done — launch workers with latest plan
-                        spawnWorkers(lastPlan);
+                        std::wstring doneMsg = sender + L" finished";
+                        addChatLine(L"System", doneMsg, kDimText);
                     }
                 } else {
-                    std::wstring doneMsg = sender + L" finished";
+                    std::wstring doneMsg = sender + L" finished (error)";
                     addChatLine(L"System", doneMsg, kDimText);
                 }
-            } else if (proc->isDone() && proc->status == AgentStatus::Error) {
-                std::wstring doneMsg = sender + L" finished (error)";
-                addChatLine(L"System", doneMsg, kDimText);
             }
         });
         break;
@@ -696,6 +700,30 @@ void AppWindow::refreshTree() {
 
 // ── Automation ─────────────────────────────────────────────────────
 
+static std::string jsonEscape(const char* s) {
+    std::string out;
+    out.reserve(strlen(s) + 16);
+    for (; *s; ++s) {
+        unsigned char c = static_cast<unsigned char>(*s);
+        switch (c) {
+        case '"':  out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n";  break;
+        case '\r': out += "\\r";  break;
+        case '\t': out += "\\t";  break;
+        default:
+            if (c < 0x20) {
+                char buf[8];
+                snprintf(buf, sizeof(buf), "\\u%04x", c);
+                out += buf;
+            } else {
+                out += static_cast<char>(c);
+            }
+        }
+    }
+    return out;
+}
+
 static void appendFile(const char* path, const std::string& line) {
     FILE* f = fopen(path, "a");
     if (!f) return;
@@ -766,13 +794,19 @@ void AppWindow::pollAutomation() {
         ss << "\"status\":\"ok\",\"lines\":[";
         for (size_t i = 0; i < chat_lines_.size(); ++i) {
             if (i) ss << ",";
-            wchar_t wsender[256], wtext[4096];
-            wcscpy_s(wsender, chat_lines_[i].sender.c_str());
-            wcscpy_s(wtext, chat_lines_[i].text.c_str());
-            char sender8[512], text8[8192];
-            WideCharToMultiByte(CP_UTF8, 0, wsender, -1, sender8, sizeof(sender8), nullptr, nullptr);
-            WideCharToMultiByte(CP_UTF8, 0, wtext, -1, text8, sizeof(text8), nullptr, nullptr);
-            ss << "{\"sender\":\"" << sender8 << "\",\"text\":\"" << text8 << "\"}";
+            // Convert wide strings to UTF-8 with dynamic buffers
+            auto toUtf8 = [](const std::wstring& ws) -> std::string {
+                if (ws.empty()) return "";
+                int sz = WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), -1, nullptr, 0, nullptr, nullptr);
+                if (sz <= 0) return "";
+                std::string s(sz - 1, '\0');
+                WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), -1, s.data(), sz, nullptr, nullptr);
+                return s;
+            };
+            std::string sender8 = toUtf8(chat_lines_[i].sender);
+            std::string text8 = toUtf8(chat_lines_[i].text);
+            ss << "{\"sender\":\"" << jsonEscape(sender8.c_str())
+               << "\",\"text\":\"" << jsonEscape(text8.c_str()) << "\"}";
         }
         ss << "]";
         resp = ss.str();

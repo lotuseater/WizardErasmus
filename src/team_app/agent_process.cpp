@@ -193,7 +193,8 @@ void AgentManager::killAll() {
 void AgentManager::pollOutput(std::function<void(AgentProcess*, const std::string&)> onOutput) {
     for (auto& p : processes_) {
         std::string out = p->drainOutput();
-        if (!out.empty()) {
+        // Fire callback if there's new output OR if the process just completed
+        if (!out.empty() || (p->isDone() && !p->completionHandled)) {
             onOutput(p.get(), out);
         }
     }

@@ -25,6 +25,7 @@ struct AgentProcess {
     std::string outputBuffer;     // Full accumulated output (never cleared)
     std::string pendingOutput;    // New output since last drain
     bool hasNewOutput = false;
+    bool completionHandled = false;  // Set after done-state callback fires
 
     // Reader thread
     std::thread readerThread;
