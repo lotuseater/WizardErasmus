@@ -262,21 +262,44 @@ class TestCommitMessages(unittest.TestCase):
 
 
 class TestSelfAssessment(unittest.TestCase):
-    """Category 6: Validate should_use_local decisions."""
+    """Category 6: Validate should_use_local routing decisions."""
 
-    def test_simple_tasks_use_local(self):
-        """Simple tasks should use local model."""
-        for task in ["classify this error", "summarize the output", "generate commit message"]:
+    def test_tier1_always_local(self):
+        """Tier 1 tasks (classification) should always use local."""
+        for task in ["classify this error", "detect worker status",
+                     "categorize the output", "generate commit message"]:
             r = local_llm.should_use_local(task)
-            self.assertTrue(r["use_local"], f"'{task}' should use local")
+            self.assertTrue(r["use_local"], f"'{task}' should use local (tier 1)")
+            self.assertEqual(r["tier"], 1)
 
-    def test_complex_tasks_skip_local(self):
-        """Complex tasks should defer to Claude."""
+    def test_tier2_local_with_time(self):
+        """Tier 2 tasks (summarization) use local only with enough time budget."""
+        r = local_llm.should_use_local("summarize the output", time_budget_ms=20000)
+        self.assertTrue(r["use_local"], "summarize with 20s budget should use local")
+        r = local_llm.should_use_local("summarize the output", time_budget_ms=5000)
+        self.assertFalse(r["use_local"], "summarize with 5s budget should skip local")
+
+    def test_tier3_never_local(self):
+        """Tier 3 tasks should always defer to Claude."""
         for task in ["design the authentication architecture",
                      "debug this race condition",
-                     "implement a new feature for user management"]:
+                     "implement a new feature for user management",
+                     "review code quality",
+                     "explain why this fails",
+                     "fix the broken test"]:
             r = local_llm.should_use_local(task)
-            self.assertFalse(r["use_local"], f"'{task}' should NOT use local")
+            self.assertFalse(r["use_local"], f"'{task}' should NOT use local (tier 3)")
+            self.assertEqual(r["tier"], 3)
+
+    def test_long_input_skips_local(self):
+        """Very long input should defer to Claude (context degradation)."""
+        r = local_llm.should_use_local("summarize", input_length=5000)
+        self.assertFalse(r["use_local"], "long input should skip local")
+
+    def test_unknown_defaults_to_claude(self):
+        """Unknown task types default to Claude for quality safety."""
+        r = local_llm.should_use_local("do something with the frobnicator")
+        self.assertFalse(r["use_local"], "unknown task should default to Claude")
 
 
 class TestPreprocessorPipeline(unittest.TestCase):

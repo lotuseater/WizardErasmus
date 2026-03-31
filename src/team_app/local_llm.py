@@ -65,85 +65,99 @@ def _is_ollama_up() -> bool:
 
 
 # ── Self-assessment: decide when local LLM should handle a task ───
+# Calibrated from benchmark results (test_local_llm_quality.py):
+#   Classification: 100% accuracy, 4.6s avg → ALWAYS use local
+#   Error classification: 88% accuracy, 5.0s → use local
+#   Summarization: 100% adequate, 15.9s → use local ONLY if time budget allows
+#   Commit messages: usable, 10.6s → use local
+#   Architecture/design/debug → NEVER use local (0% tested, too complex)
 
-# Tasks the local model handles well (fast, accurate enough)
-_GOOD_FOR_LOCAL = {
-    "classify", "categorize", "status", "label", "tag",
-    "summarize", "summary", "brief", "compress", "shorten",
+# Tier 1: Always use local (proven 88-100% accuracy)
+_TIER1_LOCAL = {
+    "classify", "categorize", "status", "label", "tag", "detect",
+    "error type", "error category", "worker status",
     "commit message", "changelog",
-    "extract", "parse", "list files", "find pattern",
-    "simple", "trivial", "straightforward",
 }
 
-# Tasks that need Claude (too complex for 3B model)
-_NEEDS_CLOUD = {
-    "architect", "design", "refactor", "restructure",
-    "debug", "diagnose", "root cause", "investigate",
-    "implement", "write code", "create", "build", "develop",
-    "security", "vulnerability", "audit",
-    "review", "quality", "improve",
-    "plan", "strategy", "decompose",
-    "explain", "teach", "document",
+# Tier 2: Use local if time allows (adequate quality, 10-16s)
+_TIER2_LOCAL = {
+    "summarize", "summary", "brief", "compress", "shorten", "condense",
+    "extract", "parse", "list", "count", "find pattern",
+}
+
+# Tier 3: NEVER use local (requires reasoning, creativity, multi-step)
+_NEVER_LOCAL = {
+    "architect", "design", "refactor", "restructure", "rewrite",
+    "debug", "diagnose", "root cause", "investigate", "fix",
+    "implement", "write code", "create", "build", "develop", "code",
+    "security", "vulnerability", "audit", "review",
+    "plan", "strategy", "decompose", "break down",
+    "explain", "teach", "document", "why",
     "test", "verify", "validate",
+    "improve", "optimize", "enhance",
     "novel", "creative", "innovative",
+    "compare", "analyze", "evaluate", "assess",
+    "decide", "choose", "recommend",
 }
 
 
-def should_use_local(task_description: str, input_length: int = 0) -> dict:
-    """Decide whether the local LLM can handle this task or if Claude should.
+def should_use_local(task_description: str, input_length: int = 0,
+                     time_budget_ms: int = 20000) -> dict:
+    """Decide whether the local LLM can handle this task.
 
-    Heuristic scoring (no LLM call needed — this must be instant):
-    - Short classification/summarization tasks → local
-    - Long complex reasoning/implementation → cloud
-    - Very short input (<100 chars) → local can handle
-    - Very long input (>5000 chars) → local may struggle with context
+    Calibrated from benchmarks:
+    - Tier 1 (classify/detect): always local, 5s, 88-100% accuracy
+    - Tier 2 (summarize/extract): local if time allows, 16s, adequate
+    - Tier 3 (implement/debug/design): never local, defer to Claude
 
-    Returns: {"use_local": bool, "reason": str, "confidence": float}
+    Returns: {"use_local": bool, "reason": str, "confidence": float, "tier": int}
     """
+    if not _is_ollama_up():
+        return {"use_local": False, "reason": "Ollama not available",
+                "confidence": 1.0, "tier": 0}
+
     desc = task_description.lower()
 
-    # Score for local vs cloud
-    local_score = 0
-    cloud_score = 0
-
-    for keyword in _GOOD_FOR_LOCAL:
+    # Check Tier 3 first (hard no)
+    for keyword in _NEVER_LOCAL:
         if keyword in desc:
-            local_score += 1
+            return {"use_local": False, "reason": f"'{keyword}' requires Claude",
+                    "confidence": 0.9, "tier": 3}
 
-    for keyword in _NEEDS_CLOUD:
+    # Check Tier 1 (always yes)
+    for keyword in _TIER1_LOCAL:
         if keyword in desc:
-            cloud_score += 1
+            return {"use_local": True, "reason": f"'{keyword}' proven accurate locally",
+                    "confidence": 0.95, "tier": 1}
 
-    # Input length heuristics
-    if input_length < 200:
-        local_score += 1  # Short input is easy for local
-    elif input_length > 5000:
-        cloud_score += 1  # Long context may overwhelm small model
+    # Check Tier 2 (yes if time allows AND input not too long)
+    for keyword in _TIER2_LOCAL:
+        if keyword in desc:
+            if input_length > 3000:
+                return {"use_local": False,
+                        "reason": f"'{keyword}' input too long for reliable local processing",
+                        "confidence": 0.7, "tier": 2}
+            if time_budget_ms >= 15000:  # Summarization takes ~16s
+                return {"use_local": True, "reason": f"'{keyword}' adequate locally",
+                        "confidence": 0.7, "tier": 2}
+            else:
+                return {"use_local": False, "reason": f"'{keyword}' too slow for time budget",
+                        "confidence": 0.6, "tier": 2}
 
-    # If task description itself is short, it's likely a simple task
-    if len(desc) < 50:
-        local_score += 1
+    # Input length check for unmatched tasks
+    if input_length > 3000:
+        # Local model degrades after 500-750 words (Chroma 2025 study)
+        return {"use_local": False, "reason": "input too long for reliable local processing",
+                "confidence": 0.7, "tier": 0}
 
-    # Decision
-    if cloud_score > local_score:
-        return {
-            "use_local": False,
-            "reason": "task too complex for local model",
-            "confidence": min(0.95, 0.5 + 0.1 * (cloud_score - local_score)),
-        }
-    elif local_score > 0:
-        return {
-            "use_local": True,
-            "reason": "task suitable for local model",
-            "confidence": min(0.95, 0.5 + 0.1 * (local_score - cloud_score)),
-        }
-    else:
-        # Default: use local for efficiency, Claude as backup
-        return {
-            "use_local": True,
-            "reason": "defaulting to local for efficiency",
-            "confidence": 0.5,
-        }
+    # Default: simple/short tasks → local
+    if len(desc) < 30 and input_length < 500:
+        return {"use_local": True, "reason": "short simple task",
+                "confidence": 0.6, "tier": 2}
+
+    # Unknown task type → defer to Claude for safety
+    return {"use_local": False, "reason": "unknown task type — defaulting to Claude for quality",
+            "confidence": 0.5, "tier": 0}
 
 
 def generate(prompt: str, model: str = DEFAULT_MODEL,
