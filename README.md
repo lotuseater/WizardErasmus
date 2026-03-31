@@ -475,6 +475,17 @@ ollama pull qwen2.5-coder:3b
 
 Ollama runs as a background service on `http://localhost:11434`. All code auto-detects it — if Ollama isn't running, everything falls back to regex heuristics or passes raw text to Claude.
 
+### Automatic Project Scanning
+
+When you start a Claude Code session in **any** project directory, the cognitive pulse hook automatically:
+
+1. Checks if `.wizard_project_graph.db` exists in the project root
+2. If missing or older than 1 hour, launches a **background scan** (fire-and-forget subprocess)
+3. The scanner indexes all code files, creates embeddings, and parses import/include dependencies
+4. Next user message picks up the cached context — project summary and relevant files are injected into Claude's context
+
+No manual setup needed. Works for any project with code files. Rescans incrementally — only re-embeds files modified since the last scan.
+
 ### How It Works
 
 Two separate preprocessing pipelines, no collision:

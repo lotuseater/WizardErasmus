@@ -1187,22 +1187,75 @@ def _tool_reason(tool: str, action_type: str) -> str:
     return reasons.get(tool, f"Required for {action_type} workflow")
 
 
+_SCAN_STALE_SECONDS = 3600  # Rescan project if DB older than 1 hour
+_scan_triggered_for = set()  # Track which dirs we already triggered a scan for this session
+
+
+def _trigger_background_scan(cwd: str):
+    """Launch project_scanner.py as a background subprocess (fire-and-forget).
+    Runs incrementally — only re-embeds files modified since last scan."""
+    scanner_path = os.path.join(os.path.dirname(WIZARD_DIR), "team_app", "project_scanner.py")
+    if not os.path.exists(scanner_path):
+        return
+    import subprocess
+    try:
+        # Spawn detached subprocess — don't wait for it
+        # The scanner writes to .wizard_project_graph.db in cwd
+        scan_input = json.dumps({"action": "scan", "project_path": cwd})
+        proc = subprocess.Popen(
+            [sys.executable, scanner_path],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            cwd=cwd,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        proc.stdin.write(scan_input.encode())
+        proc.stdin.close()
+        # Don't wait — let it run in background
+    except Exception:
+        pass
+
+
 def _gather_local_llm_context(user_input: str, cwd: str) -> dict:
     """Gather project context using cached scanner DB and Ollama.
 
     Lightweight — no Python model loading (WIZARD_HOOK=1 stays respected).
-    Uses only SQLite reads and HTTP calls. Target: < 3s total.
+    Uses only SQLite reads and HTTP calls. Target: < 1s total.
+
+    Auto-triggers background scan if:
+    - No .wizard_project_graph.db exists yet (first use in this project)
+    - DB is older than 1 hour (incremental rescan for changed files)
     """
     result = {}
-    team_app_dir = os.path.join(os.path.dirname(WIZARD_DIR), "team_app")
-
-    # 1. Check for cached project graph DB
     graph_db = os.path.join(cwd, ".wizard_project_graph.db")
+
+    # Auto-scan: trigger background scan if DB missing or stale
+    needs_scan = False
+    if not os.path.exists(graph_db):
+        needs_scan = True
+    else:
+        try:
+            db_age = time.time() - os.path.getmtime(graph_db)
+            if db_age > _SCAN_STALE_SECONDS:
+                needs_scan = True
+        except OSError:
+            needs_scan = True
+
+    if needs_scan and cwd not in _scan_triggered_for:
+        _scan_triggered_for.add(cwd)
+        _trigger_background_scan(cwd)
+        # First message won't have context — next message will (scan runs in background)
+        if not os.path.exists(graph_db):
+            return {}
+
+    # Read cached project graph DB (fast — SQLite only, no model loading)
     if os.path.exists(graph_db):
         try:
             import sqlite3
             conn = sqlite3.connect(graph_db)
             conn.row_factory = sqlite3.Row
+
             # Get cached project summary
             row = conn.execute(
                 "SELECT value FROM scan_metadata WHERE key = 'last_scan_summary'"
@@ -1229,13 +1282,10 @@ def _gather_local_llm_context(user_input: str, cwd: str) -> dict:
         except Exception:
             pass
 
-    # 2. Quick Ollama task assessment (only if available, < 2s timeout)
+    # Check Ollama availability (fast — 1s timeout)
     try:
         from urllib.request import urlopen
-        resp = urlopen("http://localhost:11434/api/tags", timeout=1)
-        # Ollama is running — we could do a quick assessment
-        # But skip in hook to save time (5-8s per call is too slow for 8s hook budget)
-        # Only mark as available so Claude knows local LLM can be used
+        urlopen("http://localhost:11434/api/tags", timeout=1)
         result["ollama_available"] = True
     except Exception:
         result["ollama_available"] = False
