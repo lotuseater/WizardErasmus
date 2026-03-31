@@ -57,6 +57,10 @@ private:
     // Actions
     void onGoClicked(const std::wstring& taskOverride = {});
     void spawnWorkers(const std::string& erasmusPlan);
+    void onWorkersDone();
+    void onSynthesisDone(const std::string& synthesis);
+    void onValidationDone(const std::string& validation);
+    void updateAgentStatus(const std::string& idPrefix, const std::string& newStatus);
     void addChatLine(const std::wstring& sender, const std::wstring& text, COLORREF color);
 
     // Automation
@@ -89,6 +93,9 @@ private:
     HBRUSH panel_brush_ = nullptr;
     HBRUSH edit_brush_  = nullptr;
 
+    // Task lifecycle phases
+    enum class Phase { Idle, Planning, Execution, Synthesis, Validation, Complete };
+
     // State
     int current_tab_ = 0;  // 0=Chat, 1=Worker, 2=Summary
     std::vector<ChatLine> chat_lines_;
@@ -99,6 +106,11 @@ private:
     bool workers_launched_ = false;
     int review_round_ = 0;           // 0=initial plan, 1-3=review rounds
     static constexpr int kMaxReviewRounds = 3;
+    Phase phase_ = Phase::Idle;
+    int workers_done_ = 0;           // count of completed workers
+    int workers_errored_ = 0;        // count of errored workers
+    static constexpr int kWorkerCount = 3;
+    int oversight_round_ = 0;        // alternates Erasmus/Fenrus oversight
 
     // Tree data
     std::vector<TreeAgent> tree_agents_;

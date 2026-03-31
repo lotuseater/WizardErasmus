@@ -16,6 +16,7 @@
 #define IDT_OUTPUT_POLL     1       // 100ms — pump agent stdout
 #define IDT_AUTOMATION      2       // 100ms — file-based IPC
 #define IDT_TREE_REFRESH    3       // 2000ms — refresh tree from DB
+#define IDT_OVERSIGHT       4       // 30000ms — periodic director oversight during execution
 
 // ── Custom messages ────────────────────────────────────────────────
 #define WM_AGENT_OUTPUT     (WM_APP + 1)
