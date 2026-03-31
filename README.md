@@ -145,6 +145,7 @@ Wizard_Erasmus/
     mcp/                       # Python MCP server, hooks, database, tests
     security/                  # Governor, hard blocks, allowlist, audit log
     server/                    # WebSocket server, tool dispatch, auth, UPnP
+    team_app/                  # Standalone Team Orchestrator (Win32 GUI, agent spawning, file IPC)
     tools/                     # 11+ C++ tool modules
   tests/
     unit/                      # C++ unit tests (11 files)
@@ -369,6 +370,60 @@ All settings are under `wizard-erasmus.*` in VS Code settings:
 | `recovery.enabled` | true | Enable automated recovery suggestions |
 | `recovery.mode` | `autonomous` | `autonomous` auto-applies high-confidence actions; `manual` only prompts |
 | `recovery.staleMinutes` | 8 | Minutes without progress before worker is flagged stale |
+
+## Team Orchestrator (Standalone App)
+
+A native Win32 C++ desktop application that orchestrates multi-agent coding teams through a review loop.
+
+### How It Works
+
+1. **User enters a task** in the prompt bar and clicks **Go**
+2. **Erasmus** (Claude CLI) creates a plan breaking the task into 3 worker subtasks
+3. **Fenrus** (Claude CLI) reviews the plan, flags issues and edge cases
+4. **Review loop** runs up to 3 rounds: Erasmus revises based on Fenrus's feedback, Fenrus re-reviews
+5. **Workers 1-3** (Claude CLI) are dispatched with their assigned subtasks after the final review
+6. All agent output streams into a **Leaders Chat** panel with colored, sender-tagged RichEdit text
+
+### Build & Run
+
+```bash
+cmake --build build --target wizard_team_app
+build/src/team_app/wizard_team_app.exe
+```
+
+### UI Layout
+
+```
++--[Prompt bar + Go]----------------------------------------+
+|                                                            |
+|  [Tree: agents]  |  [Tabs: Leaders Chat | Worker | Sum]  |
+|  Erasmus         |  [Erasmus] cyan bold                   |
+|  Fenrus          |  [Fenrus]  gold bold                   |
+|  Worker 1-3      |  [System]  gray                        |
+|                  |  [User]    lavender                     |
+|                                                            |
++--[Status bar: team | agents | automation]-----------------+
+```
+
+Click any agent in the tree to see their full output in the **Worker Output** tab. The tree uses prefix matching so "Fenrus" shows the latest review round's output.
+
+### File-Based Automation IPC
+
+The app exposes a file-based protocol for programmatic control (used by tests and Claude Code):
+
+| File | Direction | Purpose |
+|------|-----------|---------|
+| `_auto_cmd.json` | Client writes | Commands (`snapshot`, `create_team`, `get_chat`) |
+| `_auto_resp.jsonl` | App writes | JSON responses keyed by `seq` number |
+| `_auto_events.jsonl` | App writes | Session lifecycle events |
+
+### Tests
+
+```bash
+python src/team_app/test_team_app.py -v
+```
+
+29 tests across 6 classes: smoke, leader planning, worker execution, chat interaction, protocol validation, and full end-to-end workflow. Tests launch the app as a subprocess and drive it through the file IPC.
 
 ## MCP Tools (138 tools)
 
