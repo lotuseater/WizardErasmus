@@ -167,6 +167,15 @@ export class TeamTreeProvider implements vscode.TreeDataProvider<TreeNode>, vsco
                 continue;
             }
 
+            // Auto-restart failed workers in autonomous mode (medium+ confidence)
+            if (runtime.recovery.mode === 'autonomous' && suggestion.action === 'restart'
+                && suggestion.confidence_level !== 'low') {
+                this.service.log(`Auto-restarting ${formatAgentLabel(target.member)} (autonomous mode)`);
+                const applied = await this.applyRecoverySuggestion(target, suggestion, true);
+                changed = changed || applied;
+                continue;
+            }
+
             this.queueRecoveryDecision(target, suggestion, runtime.recovery.mode !== 'manual');
         }
 
