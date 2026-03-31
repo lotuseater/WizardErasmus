@@ -25,6 +25,7 @@ struct AgentProcess {
     std::string outputBuffer;     // Full accumulated output (never cleared)
     std::string pendingOutput;    // New output since last drain
     bool hasNewOutput = false;
+    bool completionHandled = false;  // Set after done-state callback fires
 
     // Reader thread
     std::thread readerThread;
@@ -33,12 +34,23 @@ struct AgentProcess {
     HWND notifyHwnd = nullptr;
 
     void spawn(const std::string& cli, const std::string& prompt, const std::string& cwd);
+    void spawnPersistent(const std::string& cli, const std::string& systemPrompt, const std::string& cwd);
     void sendInput(const std::string& text);
+    void closeStdin();
     void kill();
     std::string drainOutput();
     bool isDone() const { return status == AgentStatus::Done || status == AgentStatus::Error; }
+    bool isPersistent() const { return persistent_; }
+    bool persistent_ = false;
 
     ~AgentProcess();
+};
+
+// Result from running a Python script synchronously
+struct PythonResult {
+    bool success = false;
+    std::string json_output;
+    int exit_code = -1;
 };
 
 class AgentManager {
@@ -50,9 +62,15 @@ public:
                         const std::string& prompt, const std::string& cwd);
 
     AgentProcess* get(const std::string& id);
+    AgentProcess* getLatestByPrefix(const std::string& prefix);
     std::vector<AgentProcess*> getAll();
     void killAll();
     void pollOutput(std::function<void(AgentProcess*, const std::string&)> onOutput);
+
+    // Run a Python script synchronously, piping json_input to stdin, capturing stdout
+    PythonResult runPythonScript(const std::string& script_path,
+                                const std::string& json_input,
+                                int timeout_ms = 10000);
 
 private:
     std::vector<std::unique_ptr<AgentProcess>> processes_;

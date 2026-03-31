@@ -365,7 +365,9 @@ LRESULT AppWindow::onNotify(NMHDR* nmhdr) {
             selected_agent_id_ = agentId;
 
             // Show worker output tab and populate with agent's full output
+            // Use prefix match: tree has "fenrus" but spawned agent is "fenrus-r1"
             auto* proc = agents_.get(selected_agent_id_);
+            if (!proc) proc = agents_.getLatestByPrefix(selected_agent_id_);
             if (proc) {
                 std::lock_guard lk(proc->outputMutex);
                 // Show accumulated output — note drainOutput clears it, so we read directly
@@ -396,8 +398,123 @@ void AppWindow::onTimer(UINT_PTR id) {
     case IDT_AUTOMATION:
         pollAutomation();
         break;
-    case IDT_TREE_REFRESH:
+    case IDT_TREE_REFRESH: {
+        // Update running agent count in status bar
+        int running = 0;
+        for (auto* p : agents_.getAll()) { if (!p->isDone()) ++running; }
+        if (running > 0) {
+            wchar_t buf[64];
+            swprintf_s(buf, L"%d agents running", running);
+            SendMessage(status_bar_, SB_SETTEXTW, 1, reinterpret_cast<LPARAM>(buf));
+        }
         break;
+    }
+    case IDT_OVERSIGHT: {
+        // Periodic director oversight during worker execution
+        if (phase_ != Phase::Execution) break;
+
+        // Collect current worker progress
+        std::string progress;
+        int active = 0;
+        for (auto* p : agents_.getAll()) {
+            if (p->id.find("worker") == 0) {
+                std::lock_guard lk(p->outputMutex);
+                std::string tag = p->isDone() ? (p->status == AgentStatus::Done ? "DONE" : "ERROR") : "WORKING";
+                progress += "--- " + p->id + " [" + tag + "] ---\n";
+                // Last 500 chars of output as progress snapshot
+                if (p->outputBuffer.size() > 500) {
+                    progress += "...\n" + p->outputBuffer.substr(p->outputBuffer.size() - 500) + "\n\n";
+                } else {
+                    progress += p->outputBuffer + "\n\n";
+                }
+                if (!p->isDone()) active++;
+            }
+        }
+
+        if (active == 0) break;  // All done, onWorkersDone will handle it
+
+        // Try to preprocess worker output via local LLM to save tokens
+        std::string compactProgress = progress;
+        {
+            // Build JSON for preprocessor
+            std::string ppInput = "{\"action\":\"preprocess\",\"workers\":[";
+            bool first = true;
+            for (auto* p : agents_.getAll()) {
+                if (p->id.find("worker") == 0) {
+                    if (!first) ppInput += ",";
+                    first = false;
+                    std::lock_guard lk(p->outputMutex);
+                    std::string lastChunk = p->outputBuffer.size() > 500 ?
+                        p->outputBuffer.substr(p->outputBuffer.size() - 500) : p->outputBuffer;
+                    ppInput += "{\"id\":\"" + p->id + "\",\"output\":\"";
+                    // Escape JSON
+                    for (char c : lastChunk) {
+                        if (c == '"') ppInput += "\\\"";
+                        else if (c == '\\') ppInput += "\\\\";
+                        else if (c == '\n') ppInput += "\\n";
+                        else if (c == '\r') ppInput += "\\r";
+                        else if (static_cast<unsigned char>(c) >= 0x20) ppInput += c;
+                    }
+                    ppInput += "\"}";
+                }
+            }
+            ppInput += "]}";
+
+            auto ppResult = agents_.runPythonScript("src/team_app/director_preprocessor.py", ppInput, 8000);
+            if (ppResult.success) {
+                // Extract "summary" field
+                auto pos = ppResult.json_output.find("\"summary\"");
+                if (pos != std::string::npos) {
+                    pos = ppResult.json_output.find('"', ppResult.json_output.find(':', pos) + 1);
+                    auto end = ppResult.json_output.find('"', pos + 1);
+                    if (pos != std::string::npos && end != std::string::npos) {
+                        compactProgress = ppResult.json_output.substr(pos + 1, end - pos - 1);
+                        token_metrics_.preprocessed_calls++;
+                        token_metrics_.local_llm_calls++;
+                        token_metrics_.estimated_tokens_saved += (int)(progress.size() - compactProgress.size()) / 4;
+                    }
+                }
+            } else {
+                token_metrics_.fallback_count++;
+            }
+        }
+
+        oversight_round_++;
+        bool fenrusTurn = (oversight_round_ % 2 == 0);
+        token_metrics_.total_claude_calls++;
+
+        if (!fenrusTurn) {
+            std::string oversightPrompt =
+                "You are Wizard Erasmus monitoring your workers. Give a BRIEF status update (under 60 words).\n\n"
+                "Task: " + current_task_utf8_ + "\n\n"
+                "Worker status:\n" + compactProgress + "\n"
+                "Comment on: Are workers on track? Any concerns? "
+                "If a worker seems stuck or doing the wrong thing, say so clearly.";
+            agents_.spawn("erasmus-oversight-" + std::to_string(oversight_round_), "leader", L"Erasmus", "claude", oversightPrompt, ".");
+            addChatLine(L"System", L"Erasmus checking worker progress...", kDimText);
+            erasmus_history_ += "Oversight " + std::to_string(oversight_round_) + ": " + compactProgress + "\n";
+        } else {
+            std::string lastOversight;
+            for (auto* p : agents_.getAll()) {
+                if (p->id.find("erasmus-oversight") == 0) {
+                    std::lock_guard lk(p->outputMutex);
+                    lastOversight = p->outputBuffer;
+                }
+            }
+            std::string fenrusPrompt =
+                "You are Fenrus, the sharp co-director. Erasmus is monitoring workers. "
+                "Give your OWN brief assessment (under 60 words).\n\n"
+                "Task: " + current_task_utf8_ + "\n\n"
+                "Erasmus's take:\n" + lastOversight + "\n\n"
+                "Worker status:\n" + compactProgress + "\n"
+                "Do you agree with Erasmus? Spot anything he missed? "
+                "Any worker that needs redirection? Be direct.";
+            agents_.spawn("fenrus-oversight-" + std::to_string(oversight_round_), "leader", L"Fenrus", "claude", fenrusPrompt, ".");
+            addChatLine(L"System", L"Fenrus reviewing worker progress...", kDimText);
+            fenrus_history_ += "Oversight " + std::to_string(oversight_round_) + ": " + compactProgress + "\n";
+        }
+        break;
+    }
     case IDT_OUTPUT_POLL:
         agents_.pollOutput([this](AgentProcess* proc, const std::string& output) {
             // Determine color based on role
@@ -423,72 +540,144 @@ void AppWindow::onTimer(UINT_PTR id) {
                 addChatLine(sender, toWide(line), color);
             }
 
-            // Also update worker output panel if this agent is selected
-            if (proc->id == selected_agent_id_) {
+            // Also update worker output panel if this agent is selected (prefix match)
+            if (proc->id == selected_agent_id_ ||
+                (!selected_agent_id_.empty() && proc->id.compare(0, selected_agent_id_.size(), selected_agent_id_) == 0)) {
                 std::wstring wout = toWide(output);
                 int len = GetWindowTextLengthW(worker_output_);
                 SendMessage(worker_output_, EM_SETSEL, len, len);
                 SendMessage(worker_output_, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(wout.c_str()));
             }
 
-            // Review loop: Erasmus plans → Fenrus reviews → Erasmus adjusts (3 rounds) → workers
-            if (proc->isDone() && proc->status == AgentStatus::Done) {
-                if (proc->id.find("erasmus") == 0 && !workers_launched_) {
-                    std::string plan;
-                    { std::lock_guard planLk(proc->outputMutex); plan = proc->outputBuffer; }
+            // ── Lifecycle state machine ──────────────────────────────
+            if (proc->isDone() && !proc->completionHandled) {
+                proc->completionHandled = true;
+                bool ok = (proc->status == AgentStatus::Done);
+                std::string statusStr = ok ? "done" : "error";
 
-                    if (review_round_ < kMaxReviewRounds) {
-                        // Spawn Fenrus to review this round
-                        review_round_++;
-                        std::string reviewPrompt =
-                            "You are Fenrus, a sharp co-director wizard. Review round " + std::to_string(review_round_) + " of " + std::to_string(kMaxReviewRounds) + ".\n\n"
-                            "Task: " + current_task_utf8_ + "\n\n"
-                            "Erasmus's current plan:\n" + plan + "\n\n"
-                            "Give a brief (under 80 words) critique. "
-                            "Point out 1-2 specific issues: missing edge cases, wrong approach, unclear assignments. "
-                            "If the plan is solid, say 'Plan approved' and suggest minor improvements. "
-                            "Be direct and specific.";
-                        agents_.spawn("fenrus-r" + std::to_string(review_round_), "leader", L"Fenrus", "claude", reviewPrompt, ".");
-                        addChatLine(L"System", L"Fenrus reviewing plan (round " + std::to_wstring(review_round_) + L"/" + std::to_wstring(kMaxReviewRounds) + L")...", kDimText);
-                    } else {
-                        // All review rounds done — launch workers
-                        spawnWorkers(plan);
+                // Update tree status for this agent
+                updateAgentStatus(proc->id, statusStr);
+
+                if (phase_ == Phase::Planning) {
+                    // ── Planning: Erasmus/Fenrus review loop ──
+                    if (ok && proc->id.find("erasmus") == 0 && !workers_launched_) {
+                        std::string plan;
+                        { std::lock_guard planLk(proc->outputMutex); plan = proc->outputBuffer; }
+
+                        if (review_round_ < kMaxReviewRounds) {
+                            review_round_++;
+                            std::string reviewPrompt =
+                                "You are Fenrus, a sharp co-director wizard. Review round " + std::to_string(review_round_) + " of " + std::to_string(kMaxReviewRounds) + ".\n\n"
+                                "Task: " + current_task_utf8_ + "\n\n"
+                                "Erasmus's current plan:\n" + plan + "\n\n"
+                                "Give a brief (under 80 words) critique. "
+                                "Point out 1-2 specific issues: missing edge cases, wrong approach, unclear assignments. "
+                                "If the plan is solid, say 'Plan approved' and suggest minor improvements. "
+                                "Be direct and specific.";
+                            agents_.spawn("fenrus-r" + std::to_string(review_round_), "leader", L"Fenrus", "claude", reviewPrompt, ".");
+                            addChatLine(L"System", L"Fenrus reviewing plan (round " + std::to_wstring(review_round_) + L"/" + std::to_wstring(kMaxReviewRounds) + L")...", kDimText);
+                        } else {
+                            spawnWorkers(plan);
+                        }
+                    } else if (ok && proc->id.find("fenrus") == 0 && !workers_launched_) {
+                        std::string review;
+                        { std::lock_guard lk(proc->outputMutex); review = proc->outputBuffer; }
+                        std::string lastPlan;
+                        for (auto* p : agents_.getAll()) {
+                            if (p->id.find("erasmus") == 0) {
+                                std::lock_guard lk(p->outputMutex);
+                                lastPlan = p->outputBuffer;
+                            }
+                        }
+                        if (review_round_ < kMaxReviewRounds) {
+                            std::string adjustPrompt =
+                                "You are Wizard Erasmus. Fenrus reviewed your plan (round " + std::to_string(review_round_) + ").\n\n"
+                                "Your previous plan:\n" + lastPlan + "\n\n"
+                                "Fenrus's feedback:\n" + review + "\n\n"
+                                "Adjust your plan based on the feedback. Keep the same 3-worker structure. "
+                                "Address Fenrus's specific concerns. Be concise (under 200 words). "
+                                "Do NOT ask questions. End with 'Workers, begin your assigned tasks now!'";
+                            agents_.spawn("erasmus-r" + std::to_string(review_round_), "leader", L"Erasmus", "claude", adjustPrompt, ".");
+                            addChatLine(L"System", L"Erasmus adjusting plan based on Fenrus feedback...", kDimText);
+                        } else {
+                            spawnWorkers(lastPlan);
+                        }
+                    } else if (!ok) {
+                        addChatLine(L"System", sender + L" failed during planning (error)", kDimText);
                     }
-                } else if (proc->id.find("fenrus") == 0 && !workers_launched_) {
-                    // Fenrus finished review — Erasmus adjusts
-                    std::string review;
-                    { std::lock_guard lk(proc->outputMutex); review = proc->outputBuffer; }
+                } else if (phase_ == Phase::Execution) {
+                    // ── Execution: track worker completion ──
+                    if (proc->id.find("worker") == 0) {
+                        if (ok) {
+                            workers_done_++;
+                            addChatLine(L"System", sender + L" finished successfully (" +
+                                std::to_wstring(workers_done_) + L"/" + std::to_wstring(kWorkerCount) + L")", kDimText);
+                            updateAgentStatus(proc->id, "done");
+                        } else {
+                            // Worker failed — try to retry with revised instructions
+                            std::string errOutput;
+                            { std::lock_guard lk(proc->outputMutex); errOutput = proc->outputBuffer; }
 
-                    // Get Erasmus's last plan
-                    std::string lastPlan;
-                    for (auto* p : agents_.getAll()) {
-                        if (p->id.find("erasmus") == 0) {
-                            std::lock_guard lk(p->outputMutex);
-                            lastPlan = p->outputBuffer;
+                            if (worker_retry_count_[proc->id] < kMaxRetriesPerWorker) {
+                                worker_retry_count_[proc->id]++;
+                                addChatLine(L"Erasmus", sender + L" failed. Retrying with revised instructions (" +
+                                    std::to_wstring(worker_retry_count_[proc->id]) + L"/" + std::to_wstring(kMaxRetriesPerWorker) + L")...", kErasmusColor);
+                                updateAgentStatus(proc->id, "retrying");
+
+                                // Respawn with error context
+                                std::string retryPrompt =
+                                    "You are " + proc->id + " on a coding team. Your previous attempt FAILED.\n\n"
+                                    "Error output from previous attempt:\n" + errOutput.substr(0, 1000) + "\n\n"
+                                    "Original task: " + current_task_utf8_ + "\n\n"
+                                    "Fix the issues and complete your subtask. Be careful about the error above.";
+
+                                std::string workerCwd = target_project_path_.empty() ? "." : target_project_path_;
+                                agents_.spawn(proc->id + "-retry", "worker", sender, "claude", retryPrompt, workerCwd);
+                            } else {
+                                workers_errored_++;
+                                addChatLine(L"System", sender + L" FAILED after retries (" +
+                                    std::to_wstring(workers_errored_) + L" error(s))", kDimText);
+                                updateAgentStatus(proc->id, "error");
+                            }
+                        }
+                        if (workers_done_ + workers_errored_ >= kWorkerCount) {
+                            onWorkersDone();
                         }
                     }
-
-                    if (review_round_ < kMaxReviewRounds) {
-                        std::string adjustPrompt =
-                            "You are Wizard Erasmus. Fenrus reviewed your plan (round " + std::to_string(review_round_) + ").\n\n"
-                            "Your previous plan:\n" + lastPlan + "\n\n"
-                            "Fenrus's feedback:\n" + review + "\n\n"
-                            "Adjust your plan based on the feedback. Keep the same 3-worker structure. "
-                            "Address Fenrus's specific concerns. Be concise (under 200 words). "
-                            "Do NOT ask questions. End with 'Workers, begin your assigned tasks now!'";
-                        agents_.spawn("erasmus-r" + std::to_string(review_round_), "leader", L"Erasmus", "claude", adjustPrompt, ".");
-                        addChatLine(L"System", L"Erasmus adjusting plan based on Fenrus feedback...", kDimText);
-                    } else {
-                        // Final review done — launch workers with latest plan
-                        spawnWorkers(lastPlan);
+                    // Handle retry completions
+                    if (proc->id.find("-retry") != std::string::npos) {
+                        std::string baseId = proc->id.substr(0, proc->id.find("-retry"));
+                        if (ok) {
+                            workers_done_++;
+                            addChatLine(L"System", toWide(baseId) + L" retry succeeded (" +
+                                std::to_wstring(workers_done_) + L"/" + std::to_wstring(kWorkerCount) + L")", kDimText);
+                            updateAgentStatus(baseId, "done");
+                        } else {
+                            workers_errored_++;
+                            addChatLine(L"System", toWide(baseId) + L" retry also FAILED", kDimText);
+                            updateAgentStatus(baseId, "error");
+                        }
+                        if (workers_done_ + workers_errored_ >= kWorkerCount) {
+                            onWorkersDone();
+                        }
+                    }
+                } else if (phase_ == Phase::Synthesis) {
+                    // ── Synthesis: Erasmus reviewed worker output ──
+                    if (proc->id == "erasmus-synthesis") {
+                        std::string synthesis;
+                        { std::lock_guard lk(proc->outputMutex); synthesis = proc->outputBuffer; }
+                        onSynthesisDone(synthesis);
+                    }
+                } else if (phase_ == Phase::Validation) {
+                    // ── Validation: Fenrus validated final results ──
+                    if (proc->id == "fenrus-validation") {
+                        std::string validation;
+                        { std::lock_guard lk(proc->outputMutex); validation = proc->outputBuffer; }
+                        onValidationDone(validation);
                     }
                 } else {
-                    std::wstring doneMsg = sender + L" finished";
-                    addChatLine(L"System", doneMsg, kDimText);
+                    addChatLine(L"System", sender + L" finished", kDimText);
                 }
-            } else if (proc->isDone() && proc->status == AgentStatus::Error) {
-                std::wstring doneMsg = sender + L" finished (error)";
-                addChatLine(L"System", doneMsg, kDimText);
             }
         });
         break;
@@ -499,6 +688,7 @@ void AppWindow::onDestroy() {
     KillTimer(hwnd_, IDT_OUTPUT_POLL);
     KillTimer(hwnd_, IDT_AUTOMATION);
     KillTimer(hwnd_, IDT_TREE_REFRESH);
+    KillTimer(hwnd_, IDT_OVERSIGHT);
     agents_.killAll();
     shutdownAutomation();
 
@@ -526,14 +716,16 @@ void AppWindow::showTab(int index) {
 
 void AppWindow::spawnWorkers(const std::string& erasmusPlan) {
     workers_launched_ = true;
+    phase_ = Phase::Execution;
+    erasmus_plan_ = erasmusPlan;
     addChatLine(L"System", L"Erasmus finished planning. Launching workers...", kDimText);
+    SendMessage(status_bar_, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(L"Execution phase"));
 
     // Extract subtask sections from Erasmus's plan for each worker
     // Look for "Worker 1:", "Worker 2:", "Worker 3:" or "### Worker 1" patterns
     auto extractSection = [&](const std::string& marker) -> std::string {
         auto pos = erasmusPlan.find(marker);
         if (pos == std::string::npos) return "";
-        // Take text from marker to next "###" or "Worker" or end
         auto start = pos;
         auto next = erasmusPlan.find("\n###", start + marker.size());
         if (next == std::string::npos) next = erasmusPlan.find("\nWorker", start + marker.size());
@@ -551,18 +743,119 @@ void AppWindow::spawnWorkers(const std::string& erasmusPlan) {
     if (w2task.empty()) w2task = "Write tests for: " + current_task_utf8_;
     if (w3task.empty()) w3task = "Review and integrate: " + current_task_utf8_;
 
-    auto makeWorkerPrompt = [&](int n, const std::string& subtask) -> std::string {
-        return "You are Worker " + std::to_string(n) + " on a coding team led by Wizard Erasmus. "
-               "Your task assignment:\n\n" + subtask + "\n\n"
-               "The overall project task is: " + current_task_utf8_ + "\n\n"
-               "Execute your assigned subtask. Write the actual code or tests. "
-               "Be concise and output only what's needed. "
-               "When done, state: 'DONE: [brief summary of what you did]'";
+    // Parse MODE tags from plan (director's preprocessing decision per worker)
+    auto parseMode = [](const std::string& section) -> WorkerMode {
+        // Look for "MODE: direct", "MODE: preprocessed", "MODE: tips"
+        auto pos = section.find("MODE:");
+        if (pos == std::string::npos) pos = section.find("mode:");
+        if (pos == std::string::npos) return WorkerMode::Preprocessed; // default
+        std::string modeStr = section.substr(pos + 5, 20);
+        if (modeStr.find("direct") != std::string::npos) return WorkerMode::Direct;
+        if (modeStr.find("tips") != std::string::npos) return WorkerMode::Tips;
+        return WorkerMode::Preprocessed;
     };
+    WorkerMode modes[3] = { parseMode(w1task), parseMode(w2task), parseMode(w3task) };
+    std::string modeNames[3];
+    for (int i = 0; i < 3; i++) {
+        switch (modes[i]) {
+            case WorkerMode::Direct: modeNames[i] = "direct"; break;
+            case WorkerMode::Tips: modeNames[i] = "tips"; break;
+            default: modeNames[i] = "preprocessed"; break;
+        }
+    }
 
-    agents_.spawn("worker-1", "worker", L"Worker 1", "claude", makeWorkerPrompt(1, w1task), ".");
-    agents_.spawn("worker-2", "worker", L"Worker 2", "claude", makeWorkerPrompt(2, w2task), ".");
-    agents_.spawn("worker-3", "worker", L"Worker 3", "claude", makeWorkerPrompt(3, w3task), ".");
+    std::string projectCtx;
+    if (!target_project_path_.empty()) {
+        projectCtx = "\nYou MUST work in: " + target_project_path_ + "\n";
+    }
+
+    std::string workerCwd = target_project_path_.empty() ? "." : target_project_path_;
+    std::string tasks[3] = { w1task, w2task, w3task };
+
+    // Build team coordination context so workers know what others are doing
+    std::string teamCtx =
+        "=== TEAM COORDINATION ===\n"
+        "Worker 1 assignment: " + w1task.substr(0, 200) + "\n"
+        "Worker 2 assignment: " + w2task.substr(0, 200) + "\n"
+        "Worker 3 assignment: " + w3task.substr(0, 200) + "\n"
+        "=== END COORDINATION ===\n"
+        "Do NOT duplicate another worker's work. If your task depends on another worker's output, "
+        "write your code to work with the expected interfaces.\n\n";
+
+    for (int i = 0; i < 3; i++) {
+        std::string prompt = "You are Worker " + std::to_string(i + 1) +
+            " on a coding team led by Wizard Erasmus.\n" + projectCtx +
+            "\nYour task assignment:\n\n" + tasks[i] + "\n\n"
+            "The overall project task is: " + current_task_utf8_ + "\n\n" + teamCtx;
+
+        // Apply director-chosen preprocessing mode
+        if (modes[i] == WorkerMode::Preprocessed && !target_project_path_.empty()) {
+            // Full context injection: find relevant files for this subtask
+            std::string findInput = "{\"action\":\"find_relevant\",\"task\":\"";
+            for (char c : tasks[i].substr(0, 300)) {
+                if (c == '"') findInput += "\\\"";
+                else if (c == '\\') findInput += "\\\\";
+                else if (c == '\n') findInput += " ";
+                else if (static_cast<unsigned char>(c) >= 0x20) findInput += c;
+            }
+            findInput += "\",\"project_path\":\"";
+            for (char c : target_project_path_) {
+                if (c == '"') findInput += "\\\"";
+                else if (c == '\\') findInput += "\\\\";
+                else findInput += c;
+            }
+            findInput += "\",\"top_k\":8}";
+
+            auto result = agents_.runPythonScript("src/team_app/project_scanner.py", findInput, 10000);
+            if (result.success) {
+                // Extract file list from JSON — simple extraction
+                prompt += "=== RELEVANT PROJECT FILES ===\n" + result.json_output.substr(0, 600) + "\n===\n\n";
+                token_metrics_.local_llm_calls++;
+            }
+            addChatLine(L"System", toWide("Worker " + std::to_string(i+1) + " [preprocessed mode]"), kDimText);
+
+        } else if (modes[i] == WorkerMode::Tips) {
+            // Tips mode: local LLM pre-analyzes, output appended as advisory
+            std::string tipsInput = "{\"action\":\"summarize\",\"text\":\"";
+            std::string taskSnippet = tasks[i].substr(0, 500);
+            for (char c : taskSnippet) {
+                if (c == '"') tipsInput += "\\\"";
+                else if (c == '\\') tipsInput += "\\\\";
+                else if (c == '\n') tipsInput += " ";
+                else if (static_cast<unsigned char>(c) >= 0x20) tipsInput += c;
+            }
+            tipsInput += "\",\"max_words\":80}";
+
+            auto result = agents_.runPythonScript("src/team_app/local_llm.py", tipsInput, 10000);
+            if (result.success) {
+                // Extract summary from JSON
+                auto pos = result.json_output.find("\"summary\"");
+                if (pos != std::string::npos) {
+                    pos = result.json_output.find('"', result.json_output.find(':', pos) + 1);
+                    auto end = result.json_output.find('"', pos + 1);
+                    if (pos != std::string::npos && end != std::string::npos) {
+                        std::string tips = result.json_output.substr(pos + 1, end - pos - 1);
+                        prompt += "=== LOCAL AI ANALYSIS (advisory hints) ===\n" + tips +
+                                  "\n=== END HINTS (use your own judgment) ===\n\n";
+                        token_metrics_.local_llm_calls++;
+                    }
+                }
+            }
+            addChatLine(L"System", toWide("Worker " + std::to_string(i+1) + " [tips mode]"), kDimText);
+
+        } else {
+            // Direct mode: no preprocessing
+            addChatLine(L"System", toWide("Worker " + std::to_string(i+1) + " [direct mode]"), kDimText);
+        }
+
+        prompt += "Execute your assigned subtask thoroughly. Read existing files first, then make changes. "
+                  "Be concrete — write actual code, modify actual files. Don't just describe what to do. "
+                  "When done, state: 'DONE: [brief summary of what you did]'";
+
+        std::string workerId = "worker-" + std::to_string(i + 1);
+        agents_.spawn(workerId, "worker", toWide("Worker " + std::to_string(i + 1)), "claude", prompt, workerCwd);
+        token_metrics_.total_claude_calls++;
+    }
 
     // Update tree labels
     for (auto& agent : tree_agents_) {
@@ -579,6 +872,150 @@ void AppWindow::spawnWorkers(const std::string& erasmusPlan) {
     for (auto* p : agents_.getAll()) { if (!p->isDone()) ++running; }
     swprintf_s(statusBuf, L"%d agents running", running);
     SendMessage(status_bar_, SB_SETTEXTW, 1, reinterpret_cast<LPARAM>(statusBuf));
+
+    // Start periodic oversight timer (30s)
+    SetTimer(hwnd_, IDT_OVERSIGHT, 30000, nullptr);
+}
+
+// ── Post-worker lifecycle ─────────────────────────────────────────
+
+void AppWindow::onWorkersDone() {
+    KillTimer(hwnd_, IDT_OVERSIGHT);
+    phase_ = Phase::Synthesis;
+
+    addChatLine(L"System", L"All workers finished. Erasmus is reviewing results...", kDimText);
+    SendMessage(status_bar_, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(L"Synthesis phase"));
+
+    // Collect all worker outputs
+    std::string allOutputs;
+    for (auto* p : agents_.getAll()) {
+        if (p->id.find("worker") == 0) {
+            std::lock_guard lk(p->outputMutex);
+            std::string statusTag = (p->status == AgentStatus::Done) ? "COMPLETED" : "FAILED";
+            allOutputs += "=== " + p->id + " [" + statusTag + "] ===\n";
+            allOutputs += p->outputBuffer + "\n\n";
+        }
+    }
+
+    std::string synthesisPrompt =
+        "You are Wizard Erasmus. Your workers have finished their tasks.\n\n"
+        "Original task: " + current_task_utf8_ + "\n\n"
+        "Your plan was:\n" + erasmus_plan_.substr(0, 1500) + "\n\n"
+        "Worker results (" + std::to_string(workers_done_) + " succeeded, " +
+        std::to_string(workers_errored_) + " failed):\n" + allOutputs + "\n\n"
+        "Review all worker outputs. For EACH worker:\n"
+        "1. Did they follow the plan? What did they actually do?\n"
+        "2. What files did they create/modify?\n"
+        "3. Any issues, mistakes, or missed requirements?\n\n"
+        "Then provide an overall assessment: is the task ACTUALLY complete? "
+        "What's missing or needs fixing? Rate quality 1-10. Be specific (under 300 words).";
+
+    std::string synthCwd = target_project_path_.empty() ? "." : target_project_path_;
+    agents_.spawn("erasmus-synthesis", "leader", L"Erasmus", "claude", synthesisPrompt, synthCwd);
+    updateAgentStatus("erasmus", "working");
+}
+
+void AppWindow::onSynthesisDone(const std::string& synthesis) {
+    phase_ = Phase::Validation;
+
+    addChatLine(L"System", L"Fenrus is validating the final results...", kDimText);
+    SendMessage(status_bar_, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(L"Validation phase"));
+    updateAgentStatus("erasmus", "done");
+    updateAgentStatus("fenrus", "working");
+
+    // Collect worker outputs for Fenrus too
+    std::string allOutputs;
+    for (auto* p : agents_.getAll()) {
+        if (p->id.find("worker") == 0) {
+            std::lock_guard lk(p->outputMutex);
+            allOutputs += "=== " + p->id + " ===\n" + p->outputBuffer + "\n\n";
+        }
+    }
+
+    std::string validationPrompt =
+        "You are Fenrus, the sharp co-director. Erasmus's workers have completed their tasks.\n\n"
+        "Original task: " + current_task_utf8_ + "\n\n"
+        "Erasmus's assessment:\n" + synthesis + "\n\n"
+        "Worker outputs:\n" + allOutputs + "\n\n"
+        "Your job is QUALITY CONTROL. Check:\n"
+        "1. Did workers actually do what was asked? (not just claim they did)\n"
+        "2. Any bugs, missing edge cases, or sloppy work?\n"
+        "3. Does the combined output satisfy the original task?\n"
+        "4. What specific improvements would you demand before shipping?\n\n"
+        "Be ruthlessly honest. Rate each worker 1-10. "
+        "End with VERDICT: PASS, PASS WITH NOTES, or FAIL. "
+        "Keep under 200 words.";
+
+    std::string valCwd = target_project_path_.empty() ? "." : target_project_path_;
+    agents_.spawn("fenrus-validation", "leader", L"Fenrus", "claude", validationPrompt, valCwd);
+}
+
+void AppWindow::onValidationDone(const std::string& validation) {
+    phase_ = Phase::Complete;
+    updateAgentStatus("fenrus", "done");
+
+    addChatLine(L"System", L"Task complete! Summary available in the Summary tab.", kDimText);
+    SendMessage(status_bar_, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(L"COMPLETE"));
+    SendMessage(status_bar_, SB_SETTEXTW, 1, reinterpret_cast<LPARAM>(L"See Summary tab"));
+
+    // Get Erasmus synthesis for summary
+    std::string synthesis;
+    auto* synthProc = agents_.get("erasmus-synthesis");
+    if (synthProc) {
+        std::lock_guard lk(synthProc->outputMutex);
+        synthesis = synthProc->outputBuffer;
+    }
+
+    // Build summary report
+    std::string summary;
+    summary += "=== TASK ===\n" + current_task_utf8_ + "\n\n";
+    summary += "=== WORKERS (" + std::to_string(workers_done_) + " ok, " +
+               std::to_string(workers_errored_) + " errors) ===\n";
+    for (auto* p : agents_.getAll()) {
+        if (p->id.find("worker") == 0) {
+            std::lock_guard lk(p->outputMutex);
+            std::string tag = (p->status == AgentStatus::Done) ? "OK" : "ERROR";
+            summary += "\n--- " + p->id + " [" + tag + "] ---\n";
+            // Truncate very long output for summary
+            if (p->outputBuffer.size() > 2000) {
+                summary += p->outputBuffer.substr(0, 2000) + "\n...(truncated)\n";
+            } else {
+                summary += p->outputBuffer + "\n";
+            }
+        }
+    }
+    summary += "\n=== ERASMUS ASSESSMENT ===\n" + synthesis + "\n";
+    summary += "\n=== FENRUS VALIDATION ===\n" + validation + "\n";
+
+    // Token savings metrics
+    summary += "\n=== TOKEN SAVINGS ===\n";
+    summary += "Claude API calls: " + std::to_string(token_metrics_.total_claude_calls) + "\n";
+    summary += "Local LLM preprocessed: " + std::to_string(token_metrics_.preprocessed_calls) + "\n";
+    summary += "Estimated tokens saved: ~" + std::to_string(token_metrics_.estimated_tokens_saved) + "\n";
+    summary += "Fallbacks (local unavailable): " + std::to_string(token_metrics_.fallback_count) + "\n";
+
+    // Populate Summary tab
+    SetWindowTextW(summary_text_, toWide(summary).c_str());
+
+    // Auto-switch to Summary tab
+    TabCtrl_SetCurSel(tab_ctrl_, 2);
+    showTab(2);
+}
+
+void AppWindow::updateAgentStatus(const std::string& idPrefix, const std::string& newStatus) {
+    for (auto& agent : tree_agents_) {
+        if (agent.id.compare(0, idPrefix.size(), idPrefix) == 0 ||
+            idPrefix.compare(0, agent.id.size(), agent.id) == 0) {
+            agent.status = newStatus;
+        }
+        for (auto& child : agent.children) {
+            if (child.id.compare(0, idPrefix.size(), idPrefix) == 0 ||
+                idPrefix.compare(0, child.id.size(), child.id) == 0) {
+                child.status = newStatus;
+            }
+        }
+    }
+    refreshTree();
 }
 
 // ── Chat ───────────────────────────────────────────────────────────
@@ -634,6 +1071,44 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
 
     addChatLine(L"System", L"Creating team for: " + task, kDimText);
 
+    current_task_utf8_ = taskUtf8;
+
+    // Extract project path from task (look for absolute path patterns)
+    target_project_path_.clear();
+    {
+        std::string t(taskUtf8);
+        // Match Windows path: C:\..., D:\... or Unix path: /home/...
+        auto findPath = [](const std::string& s, const std::string& prefix) -> std::string {
+            auto pos = s.find(prefix);
+            if (pos == std::string::npos) return "";
+            auto end = pos;
+            while (end < s.size() && s[end] != ' ' && s[end] != '"' && s[end] != '\'' &&
+                   s[end] != '\n' && s[end] != '\r' && s[end] != ',') end++;
+            // Trim trailing punctuation
+            while (end > pos && (s[end-1] == '.' || s[end-1] == '!' || s[end-1] == ';')) end--;
+            return s.substr(pos, end - pos);
+        };
+        for (char drive = 'A'; drive <= 'Z'; ++drive) {
+            std::string prefix = {drive, ':', '\\'};
+            std::string path = findPath(t, prefix);
+            if (!path.empty() && path.size() > 5) { target_project_path_ = path; break; }
+            prefix = {drive, ':', '/'};
+            path = findPath(t, prefix);
+            if (!path.empty() && path.size() > 5) { target_project_path_ = path; break; }
+        }
+        if (target_project_path_.empty()) {
+            std::string path = findPath(t, "/home/");
+            if (!path.empty()) target_project_path_ = path;
+        }
+    }
+
+    std::string projectNote;
+    if (!target_project_path_.empty()) {
+        projectNote = "\n\nProject path: " + target_project_path_ +
+            "\nWorkers MUST work in this directory. All file operations are relative to it.";
+        addChatLine(L"System", L"Target project: " + toWide(target_project_path_), kDimText);
+    }
+
     // Populate tree
     tree_agents_.clear();
     TreeAgent erasmus { "erasmus", L"Erasmus (Leader)", "leader", "working", {} };
@@ -644,22 +1119,65 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     tree_agents_ = { erasmus, fenrus, w1, w2, w3 };
     refreshTree();
 
+    // Scan project for semantic graph (background-friendly, ~3s)
+    project_summary_.clear();
+    if (!target_project_path_.empty()) {
+        std::string scanInput = "{\"action\":\"scan\",\"project_path\":\"";
+        for (char c : target_project_path_) {
+            if (c == '\\') scanInput += "\\\\";
+            else if (c == '"') scanInput += "\\\"";
+            else scanInput += c;
+        }
+        scanInput += "\"}";
+        auto scanResult = agents_.runPythonScript("src/team_app/project_scanner.py", scanInput, 20000);
+        if (scanResult.success) {
+            // Extract structure_summary from JSON
+            auto pos = scanResult.json_output.find("\"structure_summary\"");
+            if (pos != std::string::npos) {
+                pos = scanResult.json_output.find('"', scanResult.json_output.find(':', pos) + 1);
+                auto end = scanResult.json_output.find('"', pos + 1);
+                if (pos != std::string::npos && end != std::string::npos) {
+                    project_summary_ = scanResult.json_output.substr(pos + 1, end - pos - 1);
+                    addChatLine(L"System", L"Indexed project: " + toWide(project_summary_), kDimText);
+                    token_metrics_.local_llm_calls++;
+                }
+            }
+        }
+    }
+
+    // Get project summary for Erasmus prompt
+    std::string projectContext;
+    if (!project_summary_.empty()) {
+        projectContext = "\n\nProject structure: " + project_summary_;
+    }
+
     // Spawn Erasmus — he plans and assigns, no questions asked
     agents_.setNotifyHwnd(hwnd_);
     std::string erasmusPrompt =
         "You are Wizard Erasmus, a wise coding wizard and team leader from Quest for Glory. "
         "You speak with authority but warmth.\n\n"
-        "The user has given you this task:\n" + std::string(taskUtf8) + "\n\n"
+        "The user has given you this task:\n" + std::string(taskUtf8) + projectNote + projectContext + "\n\n"
         "Create a concrete plan and break it into exactly 3 subtasks for Worker 1, Worker 2, Worker 3. "
+        "Each worker subtask must be SPECIFIC: list exact files to create/modify, exact changes to make. "
+        "Workers work INDEPENDENTLY and IN PARALLEL, so assign non-overlapping work.\n\n"
+        "For EACH worker, also choose a MODE (how much AI preprocessing they get):\n"
+        "- MODE: direct — Worker gets the raw task only. Best for simple, clear subtasks.\n"
+        "- MODE: preprocessed — Worker gets project context + relevant files injected. Best for tasks needing project understanding.\n"
+        "- MODE: tips — A small local AI pre-analyzes the subtask and appends hints. Best for complex tasks where a quick analysis helps.\n"
+        "Put the MODE tag on a line by itself under each Worker heading.\n\n"
         "Do NOT ask questions. Do NOT ask 'shall I proceed'. Do NOT wait for approval. "
         "Just make the plan, assign the subtasks, and end with: 'Workers, begin your assigned tasks now!' "
-        "Format with markdown headers. Be concise (under 250 words).";
+        "Format with markdown headers. Be concise (under 350 words).";
 
-    agents_.spawn("erasmus", "leader", L"Erasmus", "claude", erasmusPrompt, ".");
+    std::string planCwd = target_project_path_.empty() ? "." : target_project_path_;
+    agents_.spawn("erasmus", "leader", L"Erasmus", "claude", erasmusPrompt, planCwd);
 
-    current_task_utf8_ = taskUtf8;
     workers_launched_ = false;
     review_round_ = 0;
+    workers_done_ = 0;
+    workers_errored_ = 0;
+    worker_retry_count_.clear();
+    phase_ = Phase::Planning;
 
     addChatLine(L"System", L"Erasmus is creating the initial plan...", kDimText);
 
@@ -695,6 +1213,30 @@ void AppWindow::refreshTree() {
 }
 
 // ── Automation ─────────────────────────────────────────────────────
+
+static std::string jsonEscape(const char* s) {
+    std::string out;
+    out.reserve(strlen(s) + 16);
+    for (; *s; ++s) {
+        unsigned char c = static_cast<unsigned char>(*s);
+        switch (c) {
+        case '"':  out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n";  break;
+        case '\r': out += "\\r";  break;
+        case '\t': out += "\\t";  break;
+        default:
+            if (c < 0x20) {
+                char buf[8];
+                snprintf(buf, sizeof(buf), "\\u%04x", c);
+                out += buf;
+            } else {
+                out += static_cast<char>(c);
+            }
+        }
+    }
+    return out;
+}
 
 static void appendFile(const char* path, const std::string& line) {
     FILE* f = fopen(path, "a");
@@ -766,13 +1308,19 @@ void AppWindow::pollAutomation() {
         ss << "\"status\":\"ok\",\"lines\":[";
         for (size_t i = 0; i < chat_lines_.size(); ++i) {
             if (i) ss << ",";
-            wchar_t wsender[256], wtext[4096];
-            wcscpy_s(wsender, chat_lines_[i].sender.c_str());
-            wcscpy_s(wtext, chat_lines_[i].text.c_str());
-            char sender8[512], text8[8192];
-            WideCharToMultiByte(CP_UTF8, 0, wsender, -1, sender8, sizeof(sender8), nullptr, nullptr);
-            WideCharToMultiByte(CP_UTF8, 0, wtext, -1, text8, sizeof(text8), nullptr, nullptr);
-            ss << "{\"sender\":\"" << sender8 << "\",\"text\":\"" << text8 << "\"}";
+            // Convert wide strings to UTF-8 with dynamic buffers
+            auto toUtf8 = [](const std::wstring& ws) -> std::string {
+                if (ws.empty()) return "";
+                int sz = WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), -1, nullptr, 0, nullptr, nullptr);
+                if (sz <= 0) return "";
+                std::string s(sz - 1, '\0');
+                WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), -1, s.data(), sz, nullptr, nullptr);
+                return s;
+            };
+            std::string sender8 = toUtf8(chat_lines_[i].sender);
+            std::string text8 = toUtf8(chat_lines_[i].text);
+            ss << "{\"sender\":\"" << jsonEscape(sender8.c_str())
+               << "\",\"text\":\"" << jsonEscape(text8.c_str()) << "\"}";
         }
         ss << "]";
         resp = ss.str();

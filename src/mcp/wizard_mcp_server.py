@@ -1129,7 +1129,8 @@ def tool_get_instance(args):
       {"project_path": {"type": "string", "description": "Full path to the project folder"},
        "project_name": {"type": "string", "description": "Optional display name stored in the shared DB"},
        "launch_command": {"type": "string", "description": "CLI command to launch in the terminal (default: claude)"},
-       "initial_instruction": {"type": "string", "description": "Optional first instruction to send"}},
+       "initial_instruction": {"type": "string", "description": "Optional first instruction to send"},
+       "preprocess": {"type": "boolean", "description": "Enrich instruction with project context via local LLM (default: true)"}},
       ["project_path"])
 def tool_create_instance(args):
     project_path = args["project_path"]
@@ -1203,16 +1204,30 @@ def tool_create_instance(args):
 
     # Send initial instruction if provided
     if args.get("initial_instruction"):
-        db().queue_task(instance_id, args["initial_instruction"])
+        instruction = args["initial_instruction"]
+
+        # Optional preprocessing: enrich instruction with project context
+        # Skip if preprocess=False or instruction is already preprocessed
+        if args.get("preprocess", True):
+            try:
+                from instance_preprocessor import preprocess_instruction, is_already_preprocessed
+                if not is_already_preprocessed(instruction):
+                    pp_result = preprocess_instruction(instruction, project_path)
+                    if pp_result.get("preprocessed"):
+                        instruction = pp_result["instruction"]
+            except Exception:
+                pass  # Preprocessing failure is never fatal
+
+        db().queue_task(instance_id, instruction)
         # Type instruction via clipboard paste
         run_dab("focus", hwnd)
         time.sleep(0.3)
-        run_dab("clipboard_set", args["initial_instruction"])
+        run_dab("clipboard_set", instruction)
         run_dab("send_keys", hwnd, "^v")
         time.sleep(0.2)
         run_dab("send_keys", hwnd, "{ENTER}")
         db().update_instance(instance_id, state="working",
-                             current_task=args["initial_instruction"])
+                             current_task=instruction)
 
     else:
         db().update_instance(instance_id, state="idle")

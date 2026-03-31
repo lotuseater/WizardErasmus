@@ -36,7 +36,7 @@ const PYTHON_BRIDGE_CODE = [
     '    main()',
 ].join('\n');
 
-export async function runPythonFunction<T>(request: PythonBridgeRequest): Promise<T> {
+async function runPythonFunctionOnce<T>(request: PythonBridgeRequest): Promise<T> {
     const timeoutMs = request.timeoutMs ?? 20000;
 
     return await new Promise<T>((resolve, reject) => {
@@ -105,4 +105,27 @@ export async function runPythonFunction<T>(request: PythonBridgeRequest): Promis
         }));
         child.stdin.end();
     });
+}
+
+export async function runPythonFunction<T>(request: PythonBridgeRequest): Promise<T> {
+    const maxRetries = 3;
+    const baseDelay = 500;
+
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+        try {
+            return await runPythonFunctionOnce<T>(request);
+        } catch (error) {
+            const isTimeout = error instanceof Error && error.message.includes('timed out');
+            const isLastAttempt = attempt === maxRetries;
+
+            if (isLastAttempt || !isTimeout) {
+                throw error;
+            }
+
+            // Exponential backoff: 500ms, 1000ms
+            await new Promise(r => setTimeout(r, baseDelay * attempt));
+        }
+    }
+
+    throw new Error('unreachable');
 }

@@ -4,6 +4,7 @@
 
 #include <string>
 #include <vector>
+#include <map>
 #include <mutex>
 
 #include "agent_process.h"
@@ -57,6 +58,10 @@ private:
     // Actions
     void onGoClicked(const std::wstring& taskOverride = {});
     void spawnWorkers(const std::string& erasmusPlan);
+    void onWorkersDone();
+    void onSynthesisDone(const std::string& synthesis);
+    void onValidationDone(const std::string& validation);
+    void updateAgentStatus(const std::string& idPrefix, const std::string& newStatus);
     void addChatLine(const std::wstring& sender, const std::wstring& text, COLORREF color);
 
     // Automation
@@ -89,6 +94,16 @@ private:
     HBRUSH panel_brush_ = nullptr;
     HBRUSH edit_brush_  = nullptr;
 
+    // Task lifecycle phases
+    enum class Phase { Idle, Planning, Execution, Synthesis, Validation, Complete };
+
+    // Worker preprocessing modes (director chooses per worker)
+    enum class WorkerMode {
+        Direct,       // No local LLM — raw task to Claude (fastest, for simple/clear tasks)
+        Preprocessed, // Full context injection — project scan + relevant files in prompt
+        Tips,         // Local LLM pre-analyzes subtask, output appended as advisory hints
+    };
+
     // State
     int current_tab_ = 0;  // 0=Chat, 1=Worker, 2=Summary
     std::vector<ChatLine> chat_lines_;
@@ -99,6 +114,30 @@ private:
     bool workers_launched_ = false;
     int review_round_ = 0;           // 0=initial plan, 1-3=review rounds
     static constexpr int kMaxReviewRounds = 3;
+    Phase phase_ = Phase::Idle;
+    int workers_done_ = 0;           // count of completed workers
+    int workers_errored_ = 0;        // count of errored workers
+    static constexpr int kWorkerCount = 3;
+    int oversight_round_ = 0;        // alternates Erasmus/Fenrus oversight
+
+    // Director conversation history (gives continuity across one-shot spawns)
+    std::string erasmus_history_;     // Accumulated Erasmus exchanges
+    std::string fenrus_history_;      // Accumulated Fenrus exchanges
+    std::string target_project_path_; // Extracted from task (e.g., C:\...\DonutGame)
+    std::string erasmus_plan_;        // Final approved plan for reference
+    std::string project_summary_;     // Cached from project scanner
+    std::map<std::string, int> worker_retry_count_;  // Per-worker retry counter
+    static constexpr int kMaxRetriesPerWorker = 2;
+
+    // Token savings tracking
+    struct TokenMetrics {
+        int total_claude_calls = 0;
+        int preprocessed_calls = 0;
+        int local_llm_calls = 0;
+        int fallback_count = 0;
+        int estimated_tokens_saved = 0;
+    };
+    TokenMetrics token_metrics_;
 
     // Tree data
     std::vector<TreeAgent> tree_agents_;

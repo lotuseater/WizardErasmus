@@ -145,6 +145,7 @@ Wizard_Erasmus/
     mcp/                       # Python MCP server, hooks, database, tests
     security/                  # Governor, hard blocks, allowlist, audit log
     server/                    # WebSocket server, tool dispatch, auth, UPnP
+    team_app/                  # Standalone Team Orchestrator (Win32 GUI, agent spawning, file IPC)
     tools/                     # 11+ C++ tool modules
   tests/
     unit/                      # C++ unit tests (11 files)
@@ -370,6 +371,60 @@ All settings are under `wizard-erasmus.*` in VS Code settings:
 | `recovery.mode` | `autonomous` | `autonomous` auto-applies high-confidence actions; `manual` only prompts |
 | `recovery.staleMinutes` | 8 | Minutes without progress before worker is flagged stale |
 
+## Team Orchestrator (Standalone App)
+
+A native Win32 C++ desktop application that orchestrates multi-agent coding teams through a review loop.
+
+### How It Works
+
+1. **User enters a task** in the prompt bar and clicks **Go**
+2. **Erasmus** (Claude CLI) creates a plan breaking the task into 3 worker subtasks
+3. **Fenrus** (Claude CLI) reviews the plan, flags issues and edge cases
+4. **Review loop** runs up to 3 rounds: Erasmus revises based on Fenrus's feedback, Fenrus re-reviews
+5. **Workers 1-3** (Claude CLI) are dispatched with their assigned subtasks after the final review
+6. All agent output streams into a **Leaders Chat** panel with colored, sender-tagged RichEdit text
+
+### Build & Run
+
+```bash
+cmake --build build --target wizard_team_app
+build/src/team_app/wizard_team_app.exe
+```
+
+### UI Layout
+
+```
++--[Prompt bar + Go]----------------------------------------+
+|                                                            |
+|  [Tree: agents]  |  [Tabs: Leaders Chat | Worker | Sum]  |
+|  Erasmus         |  [Erasmus] cyan bold                   |
+|  Fenrus          |  [Fenrus]  gold bold                   |
+|  Worker 1-3      |  [System]  gray                        |
+|                  |  [User]    lavender                     |
+|                                                            |
++--[Status bar: team | agents | automation]-----------------+
+```
+
+Click any agent in the tree to see their full output in the **Worker Output** tab. The tree uses prefix matching so "Fenrus" shows the latest review round's output.
+
+### File-Based Automation IPC
+
+The app exposes a file-based protocol for programmatic control (used by tests and Claude Code):
+
+| File | Direction | Purpose |
+|------|-----------|---------|
+| `_auto_cmd.json` | Client writes | Commands (`snapshot`, `create_team`, `get_chat`) |
+| `_auto_resp.jsonl` | App writes | JSON responses keyed by `seq` number |
+| `_auto_events.jsonl` | App writes | Session lifecycle events |
+
+### Tests
+
+```bash
+python src/team_app/test_team_app.py -v
+```
+
+29 tests across 6 classes: smoke, leader planning, worker execution, chat interaction, protocol validation, and full end-to-end workflow. Tests launch the app as a subprocess and drive it through the file IPC.
+
 ## MCP Tools (138 tools)
 
 The Python MCP server exposes tools organized by category:
@@ -403,6 +458,83 @@ The Python MCP server exposes tools organized by category:
 
 ### Logic & Prolog
 `prolog_create_kb`, `prolog_query`, `prolog_add_facts`, `prolog_list_kbs`, `prolog_auto_analyze`, `prolog_validate_security`, `prolog_task_schedule`.
+
+## Local LLM Integration (Ollama)
+
+A local small LLM preprocesses, classifies, and summarizes text before it reaches Claude — saving ~60% of input tokens while maintaining quality. All preprocessing is optional and degrades gracefully.
+
+### Installation
+
+```bash
+# Install Ollama (Windows)
+# Download OllamaSetup.exe from https://ollama.com/download and run it
+
+# Pull the coding model (~1.9GB)
+ollama pull qwen2.5-coder:3b
+```
+
+Ollama runs as a background service on `http://localhost:11434`. All code auto-detects it — if Ollama isn't running, everything falls back to regex heuristics or passes raw text to Claude.
+
+### Automatic Project Scanning
+
+When you start a Claude Code session in **any** project directory, the cognitive pulse hook automatically:
+
+1. Checks if `.wizard_project_graph.db` exists in the project root
+2. If missing or older than 1 hour, launches a **background scan** (fire-and-forget subprocess)
+3. The scanner indexes all code files, creates embeddings, and parses import/include dependencies
+4. Next user message picks up the cached context — project summary and relevant files are injected into Claude's context
+
+No manual setup needed. Works for any project with code files. Rescans incrementally — only re-embeds files modified since the last scan.
+
+### How It Works
+
+Two separate preprocessing pipelines, no collision:
+
+| Pipeline | Trigger | What it does |
+|----------|---------|-------------|
+| **Team app** (C++) | IDT_OVERSIGHT timer, onWorkersDone | Compresses worker output for director oversight (1500→200 chars) |
+| **MCP instances** (Python) | `tool_create_instance()` | Enriches instruction with project context + relevant files |
+| **Cognitive pulse hook** | Every user message | Injects cached project summary + relevant files into Claude's context |
+
+### 3-Tier Task Routing
+
+The system self-assesses which tasks are suitable for the local model (calibrated from benchmarks):
+
+| Tier | When | Accuracy | Latency | Examples |
+|------|------|----------|---------|----------|
+| **1: Always local** | Classification, status detection | 88-100% | 5s | error type, worker status, commit messages |
+| **2: Local if time allows** | Summarization (input <3000 chars) | 100% adequate | 16s | condense worker output, extract key facts |
+| **3: Never local** | Reasoning, implementation, design | N/A | N/A | debug, architect, review, implement, fix |
+
+Unknown task types default to Claude for quality safety.
+
+### Worker Preprocessing Modes
+
+Directors (Erasmus/Fenrus) choose per-worker how much local AI preprocessing each gets:
+
+- **`MODE: direct`** — Raw task to Claude. Best for simple, clear subtasks.
+- **`MODE: preprocessed`** — Project scanner finds relevant files via embedding similarity, injects into worker prompt.
+- **`MODE: tips`** — Local LLM pre-analyzes subtask, appends output as advisory hints that Claude can use or ignore.
+
+### Key Files
+
+| File | Purpose |
+|------|---------|
+| `src/team_app/local_llm.py` | Ollama REST wrapper, `should_use_local()` routing, generate/classify/summarize |
+| `src/team_app/director_preprocessor.py` | Worker output classification + summarization pipeline |
+| `src/team_app/project_scanner.py` | Embedding-based project indexing (all-MiniLM-L6-v2, sqlite-vec) |
+| `src/mcp/instance_preprocessor.py` | General instruction enrichment for all Claude instances |
+| `src/team_app/test_local_llm_quality.py` | 36 benchmark test cases across 6 categories |
+
+### Benchmarks (qwen2.5-coder:3b)
+
+| Task | Accuracy | Avg Latency |
+|------|----------|-------------|
+| Worker status classification | 10/10 (100%) | 4.6s |
+| Error type classification | 7/8 (88%) | 5.0s |
+| Output summarization | 3/3 adequate | 15.9s |
+| Commit message generation | 2/2 usable | 10.6s |
+| Self-assessment routing | 5/5 correct | instant |
 
 ## Security
 

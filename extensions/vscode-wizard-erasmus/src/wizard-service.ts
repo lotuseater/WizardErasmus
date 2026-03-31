@@ -384,13 +384,14 @@ export class WizardService {
         const launchedWorkers: Array<{ id: string; subtask: string }> = [];
         for (let i = 0; i < subtasks.length; i++) {
             const workerId = `worker-${result.team_id}-${i}`;
-            this.processRegistry.spawn(workerId, {
+            const proc = this.processRegistry.spawn(workerId, {
                 cli: workerCli,
                 args: ['-p', subtasks[i]],
                 cwd: projectPath,
                 role: 'worker',
                 subtask: subtasks[i],
             });
+            this.watchProcessCompletion(proc, result.team_id, workerId);
             launchedWorkers.push({ id: workerId, subtask: subtasks[i] });
 
             // Register in DB (best-effort)
@@ -1013,6 +1014,43 @@ export class WizardService {
         }
 
         return result;
+    }
+
+    private watchProcessCompletion(proc: import('./agent-process').AgentProcess, teamId: string, instanceId: string): void {
+        const sub = proc.onStatusChange((status) => {
+            if (status !== 'done' && status !== 'error') {
+                return;
+            }
+            sub.dispose();
+
+            // Persist final output and status to DB (best-effort)
+            const output = proc.getOutputLines().join('\n');
+            const state = status === 'done' ? 'completed' : 'error';
+            const runtime = this.getRuntimeConfig();
+            void runPythonFunction<void>({
+                pythonPath: runtime.pythonPath,
+                modulePath: runtime.mcpDir,
+                moduleName: 'wizard_db',
+                functionName: 'update_instance',
+                kwargs: { instance_id: instanceId, state, last_output: output.slice(-2000) },
+                timeoutMs: 10000,
+            }).catch(() => { /* best-effort persistence */ });
+
+            void runPythonFunction<void>({
+                pythonPath: runtime.pythonPath,
+                modulePath: runtime.mcpDir,
+                moduleName: 'wizard_db',
+                functionName: 'append_team_event',
+                kwargs: {
+                    team_id: teamId,
+                    event_type: status === 'done' ? 'worker_completed' : 'worker_failed',
+                    severity: status === 'done' ? 'info' : 'warning',
+                    summary: `${instanceId} ${state}`,
+                    details_json: JSON.stringify({ exit_code: proc.exitCode, output_lines: proc.getOutputLines().length }),
+                },
+                timeoutMs: 10000,
+            }).catch(() => { /* best-effort event logging */ });
+        });
     }
 
     private async resolveFenrusLaunchCommand(runtime: WizardRuntimeConfig): Promise<{ command: string; fallback: boolean }> {
