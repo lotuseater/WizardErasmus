@@ -115,6 +115,10 @@ private:
     // Director conversation history (gives continuity across one-shot spawns)
     std::string erasmus_history_;     // Accumulated Erasmus exchanges
     std::string fenrus_history_;      // Accumulated Fenrus exchanges
+    std::string target_project_path_; // Extracted from task (e.g., C:\...\DonutGame)
+    std::string erasmus_plan_;        // Final approved plan for reference
+    int worker_retries_ = 0;         // Number of worker restarts
+    static constexpr int kMaxWorkerRetries = 2;
 
     // Tree data
     std::vector<TreeAgent> tree_agents_;

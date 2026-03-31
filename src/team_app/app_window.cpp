@@ -565,10 +565,50 @@ void AppWindow::onTimer(UINT_PTR id) {
                             workers_done_++;
                             addChatLine(L"System", sender + L" finished successfully (" +
                                 std::to_wstring(workers_done_) + L"/" + std::to_wstring(kWorkerCount) + L")", kDimText);
+                            updateAgentStatus(proc->id, "done");
+                        } else {
+                            // Worker failed — try to retry with revised instructions
+                            std::string errOutput;
+                            { std::lock_guard lk(proc->outputMutex); errOutput = proc->outputBuffer; }
+
+                            if (worker_retries_ < kMaxWorkerRetries) {
+                                worker_retries_++;
+                                addChatLine(L"Erasmus", sender + L" failed. Retrying with revised instructions (" +
+                                    std::to_wstring(worker_retries_) + L"/" + std::to_wstring(kMaxWorkerRetries) + L")...", kErasmusColor);
+                                updateAgentStatus(proc->id, "retrying");
+
+                                // Respawn with error context
+                                std::string retryPrompt =
+                                    "You are " + proc->id + " on a coding team. Your previous attempt FAILED.\n\n"
+                                    "Error output from previous attempt:\n" + errOutput.substr(0, 1000) + "\n\n"
+                                    "Original task: " + current_task_utf8_ + "\n\n"
+                                    "Fix the issues and complete your subtask. Be careful about the error above.";
+
+                                std::string workerCwd = target_project_path_.empty() ? "." : target_project_path_;
+                                agents_.spawn(proc->id + "-retry", "worker", sender, "claude", retryPrompt, workerCwd);
+                            } else {
+                                workers_errored_++;
+                                addChatLine(L"System", sender + L" FAILED after retries (" +
+                                    std::to_wstring(workers_errored_) + L" error(s))", kDimText);
+                                updateAgentStatus(proc->id, "error");
+                            }
+                        }
+                        if (workers_done_ + workers_errored_ >= kWorkerCount) {
+                            onWorkersDone();
+                        }
+                    }
+                    // Handle retry completions
+                    if (proc->id.find("-retry") != std::string::npos) {
+                        std::string baseId = proc->id.substr(0, proc->id.find("-retry"));
+                        if (ok) {
+                            workers_done_++;
+                            addChatLine(L"System", toWide(baseId) + L" retry succeeded (" +
+                                std::to_wstring(workers_done_) + L"/" + std::to_wstring(kWorkerCount) + L")", kDimText);
+                            updateAgentStatus(baseId, "done");
                         } else {
                             workers_errored_++;
-                            addChatLine(L"System", sender + L" FAILED (" +
-                                std::to_wstring(workers_errored_) + L" error(s))", kDimText);
+                            addChatLine(L"System", toWide(baseId) + L" retry also FAILED", kDimText);
+                            updateAgentStatus(baseId, "error");
                         }
                         if (workers_done_ + workers_errored_ >= kWorkerCount) {
                             onWorkersDone();
@@ -630,6 +670,7 @@ void AppWindow::showTab(int index) {
 void AppWindow::spawnWorkers(const std::string& erasmusPlan) {
     workers_launched_ = true;
     phase_ = Phase::Execution;
+    erasmus_plan_ = erasmusPlan;
     addChatLine(L"System", L"Erasmus finished planning. Launching workers...", kDimText);
     SendMessage(status_bar_, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(L"Execution phase"));
 
@@ -638,7 +679,6 @@ void AppWindow::spawnWorkers(const std::string& erasmusPlan) {
     auto extractSection = [&](const std::string& marker) -> std::string {
         auto pos = erasmusPlan.find(marker);
         if (pos == std::string::npos) return "";
-        // Take text from marker to next "###" or "Worker" or end
         auto start = pos;
         auto next = erasmusPlan.find("\n###", start + marker.size());
         if (next == std::string::npos) next = erasmusPlan.find("\nWorker", start + marker.size());
@@ -656,18 +696,36 @@ void AppWindow::spawnWorkers(const std::string& erasmusPlan) {
     if (w2task.empty()) w2task = "Write tests for: " + current_task_utf8_;
     if (w3task.empty()) w3task = "Review and integrate: " + current_task_utf8_;
 
+    std::string projectCtx;
+    if (!target_project_path_.empty()) {
+        projectCtx = "\nYou MUST work in: " + target_project_path_ + "\n";
+    }
+
+    // Build team coordination context so workers know what others are doing
+    std::string teamCtx =
+        "=== TEAM COORDINATION ===\n"
+        "Worker 1 assignment: " + w1task.substr(0, 200) + "\n"
+        "Worker 2 assignment: " + w2task.substr(0, 200) + "\n"
+        "Worker 3 assignment: " + w3task.substr(0, 200) + "\n"
+        "=== END COORDINATION ===\n"
+        "Do NOT duplicate another worker's work. If your task depends on another worker's output, "
+        "write your code to work with the expected interfaces.\n\n";
+
     auto makeWorkerPrompt = [&](int n, const std::string& subtask) -> std::string {
-        return "You are Worker " + std::to_string(n) + " on a coding team led by Wizard Erasmus. "
-               "Your task assignment:\n\n" + subtask + "\n\n"
-               "The overall project task is: " + current_task_utf8_ + "\n\n"
-               "Execute your assigned subtask. Write the actual code or tests. "
-               "Be concise and output only what's needed. "
+        return "You are Worker " + std::to_string(n) + " on a coding team led by Wizard Erasmus.\n" +
+               projectCtx +
+               "\nYour task assignment:\n\n" + subtask + "\n\n"
+               "The overall project task is: " + current_task_utf8_ + "\n\n" +
+               teamCtx +
+               "Execute your assigned subtask thoroughly. Read existing files first, then make changes. "
+               "Be concrete — write actual code, modify actual files. Don't just describe what to do. "
                "When done, state: 'DONE: [brief summary of what you did]'";
     };
 
-    agents_.spawn("worker-1", "worker", L"Worker 1", "claude", makeWorkerPrompt(1, w1task), ".");
-    agents_.spawn("worker-2", "worker", L"Worker 2", "claude", makeWorkerPrompt(2, w2task), ".");
-    agents_.spawn("worker-3", "worker", L"Worker 3", "claude", makeWorkerPrompt(3, w3task), ".");
+    std::string workerCwd = target_project_path_.empty() ? "." : target_project_path_;
+    agents_.spawn("worker-1", "worker", L"Worker 1", "claude", makeWorkerPrompt(1, w1task), workerCwd);
+    agents_.spawn("worker-2", "worker", L"Worker 2", "claude", makeWorkerPrompt(2, w2task), workerCwd);
+    agents_.spawn("worker-3", "worker", L"Worker 3", "claude", makeWorkerPrompt(3, w3task), workerCwd);
 
     // Update tree labels
     for (auto& agent : tree_agents_) {
@@ -712,15 +770,18 @@ void AppWindow::onWorkersDone() {
     std::string synthesisPrompt =
         "You are Wizard Erasmus. Your workers have finished their tasks.\n\n"
         "Original task: " + current_task_utf8_ + "\n\n"
-        "Worker outputs:\n" + allOutputs + "\n\n"
+        "Your plan was:\n" + erasmus_plan_.substr(0, 1500) + "\n\n"
+        "Worker results (" + std::to_string(workers_done_) + " succeeded, " +
+        std::to_string(workers_errored_) + " failed):\n" + allOutputs + "\n\n"
         "Review all worker outputs. For EACH worker:\n"
-        "1. Was their subtask completed successfully?\n"
-        "2. What did they produce? (list files/changes)\n"
-        "3. Any issues or mistakes?\n\n"
-        "Then provide an overall assessment: is the task complete? What's missing? "
-        "Rate quality 1-10. Be specific and concise (under 300 words).";
+        "1. Did they follow the plan? What did they actually do?\n"
+        "2. What files did they create/modify?\n"
+        "3. Any issues, mistakes, or missed requirements?\n\n"
+        "Then provide an overall assessment: is the task ACTUALLY complete? "
+        "What's missing or needs fixing? Rate quality 1-10. Be specific (under 300 words).";
 
-    agents_.spawn("erasmus-synthesis", "leader", L"Erasmus", "claude", synthesisPrompt, ".");
+    std::string synthCwd = target_project_path_.empty() ? "." : target_project_path_;
+    agents_.spawn("erasmus-synthesis", "leader", L"Erasmus", "claude", synthesisPrompt, synthCwd);
     updateAgentStatus("erasmus", "working");
 }
 
@@ -755,7 +816,8 @@ void AppWindow::onSynthesisDone(const std::string& synthesis) {
         "End with VERDICT: PASS, PASS WITH NOTES, or FAIL. "
         "Keep under 200 words.";
 
-    agents_.spawn("fenrus-validation", "leader", L"Fenrus", "claude", validationPrompt, ".");
+    std::string valCwd = target_project_path_.empty() ? "." : target_project_path_;
+    agents_.spawn("fenrus-validation", "leader", L"Fenrus", "claude", validationPrompt, valCwd);
 }
 
 void AppWindow::onValidationDone(const std::string& validation) {
@@ -872,6 +934,44 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
 
     addChatLine(L"System", L"Creating team for: " + task, kDimText);
 
+    current_task_utf8_ = taskUtf8;
+
+    // Extract project path from task (look for absolute path patterns)
+    target_project_path_.clear();
+    {
+        std::string t(taskUtf8);
+        // Match Windows path: C:\..., D:\... or Unix path: /home/...
+        auto findPath = [](const std::string& s, const std::string& prefix) -> std::string {
+            auto pos = s.find(prefix);
+            if (pos == std::string::npos) return "";
+            auto end = pos;
+            while (end < s.size() && s[end] != ' ' && s[end] != '"' && s[end] != '\'' &&
+                   s[end] != '\n' && s[end] != '\r' && s[end] != ',') end++;
+            // Trim trailing punctuation
+            while (end > pos && (s[end-1] == '.' || s[end-1] == '!' || s[end-1] == ';')) end--;
+            return s.substr(pos, end - pos);
+        };
+        for (char drive = 'A'; drive <= 'Z'; ++drive) {
+            std::string prefix = {drive, ':', '\\'};
+            std::string path = findPath(t, prefix);
+            if (!path.empty() && path.size() > 5) { target_project_path_ = path; break; }
+            prefix = {drive, ':', '/'};
+            path = findPath(t, prefix);
+            if (!path.empty() && path.size() > 5) { target_project_path_ = path; break; }
+        }
+        if (target_project_path_.empty()) {
+            std::string path = findPath(t, "/home/");
+            if (!path.empty()) target_project_path_ = path;
+        }
+    }
+
+    std::string projectNote;
+    if (!target_project_path_.empty()) {
+        projectNote = "\n\nProject path: " + target_project_path_ +
+            "\nWorkers MUST work in this directory. All file operations are relative to it.";
+        addChatLine(L"System", L"Target project: " + toWide(target_project_path_), kDimText);
+    }
+
     // Populate tree
     tree_agents_.clear();
     TreeAgent erasmus { "erasmus", L"Erasmus (Leader)", "leader", "working", {} };
@@ -887,19 +987,22 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     std::string erasmusPrompt =
         "You are Wizard Erasmus, a wise coding wizard and team leader from Quest for Glory. "
         "You speak with authority but warmth.\n\n"
-        "The user has given you this task:\n" + std::string(taskUtf8) + "\n\n"
+        "The user has given you this task:\n" + std::string(taskUtf8) + projectNote + "\n\n"
         "Create a concrete plan and break it into exactly 3 subtasks for Worker 1, Worker 2, Worker 3. "
+        "Each worker subtask must be SPECIFIC: list exact files to create/modify, exact changes to make. "
+        "Workers work INDEPENDENTLY and IN PARALLEL, so assign non-overlapping work. "
         "Do NOT ask questions. Do NOT ask 'shall I proceed'. Do NOT wait for approval. "
         "Just make the plan, assign the subtasks, and end with: 'Workers, begin your assigned tasks now!' "
-        "Format with markdown headers. Be concise (under 250 words).";
+        "Format with markdown headers. Be concise (under 300 words).";
 
-    agents_.spawn("erasmus", "leader", L"Erasmus", "claude", erasmusPrompt, ".");
+    std::string planCwd = target_project_path_.empty() ? "." : target_project_path_;
+    agents_.spawn("erasmus", "leader", L"Erasmus", "claude", erasmusPrompt, planCwd);
 
-    current_task_utf8_ = taskUtf8;
     workers_launched_ = false;
     review_round_ = 0;
     workers_done_ = 0;
     workers_errored_ = 0;
+    worker_retries_ = 0;
     phase_ = Phase::Planning;
 
     addChatLine(L"System", L"Erasmus is creating the initial plan...", kDimText);
