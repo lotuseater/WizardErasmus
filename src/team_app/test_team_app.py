@@ -34,9 +34,10 @@ RESP_FILE = os.path.join(WORK_DIR, "_auto_resp.jsonl")
 EVENTS_FILE = os.path.join(WORK_DIR, "_auto_events.jsonl")
 
 # How long to wait for various stages (seconds)
+# The review loop runs 3 rounds (7 Claude CLI invocations at ~10-15s each)
 STARTUP_WAIT = 3
-LEADER_PLAN_TIMEOUT = 90
-WORKER_TIMEOUT = 120
+LEADER_PLAN_TIMEOUT = 180
+WORKER_TIMEOUT = 240
 POLL_INTERVAL = 2
 
 
@@ -172,12 +173,22 @@ def launch_app() -> subprocess.Popen:
 
 
 def kill_app(proc: subprocess.Popen):
-    """Terminate the app."""
+    """Terminate the app and all child processes (Claude CLI instances)."""
     try:
-        proc.terminate()
+        # Kill entire process tree on Windows
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            capture_output=True, timeout=10
+        )
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
         proc.wait(timeout=5)
     except Exception:
-        proc.kill()
+        pass
 
 
 # ── Test Classes ────────────────────────────────────────────────────
@@ -377,8 +388,18 @@ class TestChatInteraction(unittest.TestCase):
     def test_03_chat_line_count_grows(self):
         """Chat line count increases as agents produce output."""
         snap1 = self.client.snapshot()
-        time.sleep(15)  # Wait for some output
-        snap2 = self.client.snapshot()
+        # Wait for Erasmus to produce plan output (~15-20s for first response)
+        deadline = time.time() + 45
+        while time.time() < deadline:
+            time.sleep(5)
+            try:
+                snap2 = self.client.snapshot()
+            except (TimeoutError, OSError):
+                continue
+            if snap2["chat_lines"] > snap1["chat_lines"]:
+                break
+        else:
+            snap2 = self.client.snapshot()
         self.assertGreater(
             snap2["chat_lines"], snap1["chat_lines"],
             "Chat should grow as agents produce output"

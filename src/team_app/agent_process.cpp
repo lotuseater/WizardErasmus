@@ -180,6 +180,16 @@ AgentProcess* AgentManager::get(const std::string& id) {
     return nullptr;
 }
 
+AgentProcess* AgentManager::getLatestByPrefix(const std::string& prefix) {
+    AgentProcess* latest = nullptr;
+    for (auto& p : processes_) {
+        if (p->id.compare(0, prefix.size(), prefix) == 0) {
+            latest = p.get();  // Last match is the most recently spawned
+        }
+    }
+    return latest;
+}
+
 std::vector<AgentProcess*> AgentManager::getAll() {
     std::vector<AgentProcess*> result;
     for (auto& p : processes_) result.push_back(p.get());

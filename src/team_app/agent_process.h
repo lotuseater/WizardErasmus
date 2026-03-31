@@ -51,6 +51,7 @@ public:
                         const std::string& prompt, const std::string& cwd);
 
     AgentProcess* get(const std::string& id);
+    AgentProcess* getLatestByPrefix(const std::string& prefix);
     std::vector<AgentProcess*> getAll();
     void killAll();
     void pollOutput(std::function<void(AgentProcess*, const std::string&)> onOutput);

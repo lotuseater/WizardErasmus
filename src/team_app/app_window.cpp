@@ -365,7 +365,9 @@ LRESULT AppWindow::onNotify(NMHDR* nmhdr) {
             selected_agent_id_ = agentId;
 
             // Show worker output tab and populate with agent's full output
+            // Use prefix match: tree has "fenrus" but spawned agent is "fenrus-r1"
             auto* proc = agents_.get(selected_agent_id_);
+            if (!proc) proc = agents_.getLatestByPrefix(selected_agent_id_);
             if (proc) {
                 std::lock_guard lk(proc->outputMutex);
                 // Show accumulated output — note drainOutput clears it, so we read directly
@@ -423,8 +425,9 @@ void AppWindow::onTimer(UINT_PTR id) {
                 addChatLine(sender, toWide(line), color);
             }
 
-            // Also update worker output panel if this agent is selected
-            if (proc->id == selected_agent_id_) {
+            // Also update worker output panel if this agent is selected (prefix match)
+            if (proc->id == selected_agent_id_ ||
+                (!selected_agent_id_.empty() && proc->id.compare(0, selected_agent_id_.size(), selected_agent_id_) == 0)) {
                 std::wstring wout = toWide(output);
                 int len = GetWindowTextLengthW(worker_output_);
                 SendMessage(worker_output_, EM_SETSEL, len, len);
