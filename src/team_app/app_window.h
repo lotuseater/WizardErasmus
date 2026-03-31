@@ -97,6 +97,13 @@ private:
     // Task lifecycle phases
     enum class Phase { Idle, Planning, Execution, Synthesis, Validation, Complete };
 
+    // Worker preprocessing modes (director chooses per worker)
+    enum class WorkerMode {
+        Direct,       // No local LLM — raw task to Claude (fastest, for simple/clear tasks)
+        Preprocessed, // Full context injection — project scan + relevant files in prompt
+        Tips,         // Local LLM pre-analyzes subtask, output appended as advisory hints
+    };
+
     // State
     int current_tab_ = 0;  // 0=Chat, 1=Worker, 2=Summary
     std::vector<ChatLine> chat_lines_;

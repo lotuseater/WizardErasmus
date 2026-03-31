@@ -743,10 +743,34 @@ void AppWindow::spawnWorkers(const std::string& erasmusPlan) {
     if (w2task.empty()) w2task = "Write tests for: " + current_task_utf8_;
     if (w3task.empty()) w3task = "Review and integrate: " + current_task_utf8_;
 
+    // Parse MODE tags from plan (director's preprocessing decision per worker)
+    auto parseMode = [](const std::string& section) -> WorkerMode {
+        // Look for "MODE: direct", "MODE: preprocessed", "MODE: tips"
+        auto pos = section.find("MODE:");
+        if (pos == std::string::npos) pos = section.find("mode:");
+        if (pos == std::string::npos) return WorkerMode::Preprocessed; // default
+        std::string modeStr = section.substr(pos + 5, 20);
+        if (modeStr.find("direct") != std::string::npos) return WorkerMode::Direct;
+        if (modeStr.find("tips") != std::string::npos) return WorkerMode::Tips;
+        return WorkerMode::Preprocessed;
+    };
+    WorkerMode modes[3] = { parseMode(w1task), parseMode(w2task), parseMode(w3task) };
+    std::string modeNames[3];
+    for (int i = 0; i < 3; i++) {
+        switch (modes[i]) {
+            case WorkerMode::Direct: modeNames[i] = "direct"; break;
+            case WorkerMode::Tips: modeNames[i] = "tips"; break;
+            default: modeNames[i] = "preprocessed"; break;
+        }
+    }
+
     std::string projectCtx;
     if (!target_project_path_.empty()) {
         projectCtx = "\nYou MUST work in: " + target_project_path_ + "\n";
     }
+
+    std::string workerCwd = target_project_path_.empty() ? "." : target_project_path_;
+    std::string tasks[3] = { w1task, w2task, w3task };
 
     // Build team coordination context so workers know what others are doing
     std::string teamCtx =
@@ -758,21 +782,79 @@ void AppWindow::spawnWorkers(const std::string& erasmusPlan) {
         "Do NOT duplicate another worker's work. If your task depends on another worker's output, "
         "write your code to work with the expected interfaces.\n\n";
 
-    auto makeWorkerPrompt = [&](int n, const std::string& subtask) -> std::string {
-        return "You are Worker " + std::to_string(n) + " on a coding team led by Wizard Erasmus.\n" +
-               projectCtx +
-               "\nYour task assignment:\n\n" + subtask + "\n\n"
-               "The overall project task is: " + current_task_utf8_ + "\n\n" +
-               teamCtx +
-               "Execute your assigned subtask thoroughly. Read existing files first, then make changes. "
-               "Be concrete — write actual code, modify actual files. Don't just describe what to do. "
-               "When done, state: 'DONE: [brief summary of what you did]'";
-    };
+    for (int i = 0; i < 3; i++) {
+        std::string prompt = "You are Worker " + std::to_string(i + 1) +
+            " on a coding team led by Wizard Erasmus.\n" + projectCtx +
+            "\nYour task assignment:\n\n" + tasks[i] + "\n\n"
+            "The overall project task is: " + current_task_utf8_ + "\n\n" + teamCtx;
 
-    std::string workerCwd = target_project_path_.empty() ? "." : target_project_path_;
-    agents_.spawn("worker-1", "worker", L"Worker 1", "claude", makeWorkerPrompt(1, w1task), workerCwd);
-    agents_.spawn("worker-2", "worker", L"Worker 2", "claude", makeWorkerPrompt(2, w2task), workerCwd);
-    agents_.spawn("worker-3", "worker", L"Worker 3", "claude", makeWorkerPrompt(3, w3task), workerCwd);
+        // Apply director-chosen preprocessing mode
+        if (modes[i] == WorkerMode::Preprocessed && !target_project_path_.empty()) {
+            // Full context injection: find relevant files for this subtask
+            std::string findInput = "{\"action\":\"find_relevant\",\"task\":\"";
+            for (char c : tasks[i].substr(0, 300)) {
+                if (c == '"') findInput += "\\\"";
+                else if (c == '\\') findInput += "\\\\";
+                else if (c == '\n') findInput += " ";
+                else if (static_cast<unsigned char>(c) >= 0x20) findInput += c;
+            }
+            findInput += "\",\"project_path\":\"";
+            for (char c : target_project_path_) {
+                if (c == '\\') findInput += "\\\\";
+                else findInput += c;
+            }
+            findInput += "\",\"top_k\":8}";
+
+            auto result = agents_.runPythonScript("src/team_app/project_scanner.py", findInput, 10000);
+            if (result.success) {
+                // Extract file list from JSON — simple extraction
+                prompt += "=== RELEVANT PROJECT FILES ===\n" + result.json_output.substr(0, 600) + "\n===\n\n";
+                token_metrics_.local_llm_calls++;
+            }
+            addChatLine(L"System", toWide("Worker " + std::to_string(i+1) + " [preprocessed mode]"), kDimText);
+
+        } else if (modes[i] == WorkerMode::Tips) {
+            // Tips mode: local LLM pre-analyzes, output appended as advisory
+            std::string tipsInput = "{\"action\":\"summarize\",\"text\":\"";
+            std::string taskSnippet = tasks[i].substr(0, 500);
+            for (char c : taskSnippet) {
+                if (c == '"') tipsInput += "\\\"";
+                else if (c == '\\') tipsInput += "\\\\";
+                else if (c == '\n') tipsInput += " ";
+                else if (static_cast<unsigned char>(c) >= 0x20) tipsInput += c;
+            }
+            tipsInput += "\",\"max_words\":80}";
+
+            auto result = agents_.runPythonScript("src/team_app/local_llm.py", tipsInput, 10000);
+            if (result.success) {
+                // Extract summary from JSON
+                auto pos = result.json_output.find("\"summary\"");
+                if (pos != std::string::npos) {
+                    pos = result.json_output.find('"', result.json_output.find(':', pos) + 1);
+                    auto end = result.json_output.find('"', pos + 1);
+                    if (pos != std::string::npos && end != std::string::npos) {
+                        std::string tips = result.json_output.substr(pos + 1, end - pos - 1);
+                        prompt += "=== LOCAL AI ANALYSIS (advisory hints) ===\n" + tips +
+                                  "\n=== END HINTS (use your own judgment) ===\n\n";
+                        token_metrics_.local_llm_calls++;
+                    }
+                }
+            }
+            addChatLine(L"System", toWide("Worker " + std::to_string(i+1) + " [tips mode]"), kDimText);
+
+        } else {
+            // Direct mode: no preprocessing
+            addChatLine(L"System", toWide("Worker " + std::to_string(i+1) + " [direct mode]"), kDimText);
+        }
+
+        prompt += "Execute your assigned subtask thoroughly. Read existing files first, then make changes. "
+                  "Be concrete — write actual code, modify actual files. Don't just describe what to do. "
+                  "When done, state: 'DONE: [brief summary of what you did]'";
+
+        std::string workerId = "worker-" + std::to_string(i + 1);
+        agents_.spawn(workerId, "worker", toWide("Worker " + std::to_string(i + 1)), "claude", prompt, workerCwd);
+        token_metrics_.total_claude_calls++;
+    }
 
     // Update tree labels
     for (auto& agent : tree_agents_) {
@@ -1076,10 +1158,15 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
         "The user has given you this task:\n" + std::string(taskUtf8) + projectNote + projectContext + "\n\n"
         "Create a concrete plan and break it into exactly 3 subtasks for Worker 1, Worker 2, Worker 3. "
         "Each worker subtask must be SPECIFIC: list exact files to create/modify, exact changes to make. "
-        "Workers work INDEPENDENTLY and IN PARALLEL, so assign non-overlapping work. "
+        "Workers work INDEPENDENTLY and IN PARALLEL, so assign non-overlapping work.\n\n"
+        "For EACH worker, also choose a MODE (how much AI preprocessing they get):\n"
+        "- MODE: direct — Worker gets the raw task only. Best for simple, clear subtasks.\n"
+        "- MODE: preprocessed — Worker gets project context + relevant files injected. Best for tasks needing project understanding.\n"
+        "- MODE: tips — A small local AI pre-analyzes the subtask and appends hints. Best for complex tasks where a quick analysis helps.\n"
+        "Put the MODE tag on a line by itself under each Worker heading.\n\n"
         "Do NOT ask questions. Do NOT ask 'shall I proceed'. Do NOT wait for approval. "
         "Just make the plan, assign the subtasks, and end with: 'Workers, begin your assigned tasks now!' "
-        "Format with markdown headers. Be concise (under 300 words).";
+        "Format with markdown headers. Be concise (under 350 words).";
 
     std::string planCwd = target_project_path_.empty() ? "." : target_project_path_;
     agents_.spawn("erasmus", "leader", L"Erasmus", "claude", erasmusPrompt, planCwd);
