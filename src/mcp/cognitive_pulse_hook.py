@@ -463,6 +463,17 @@ def run_pulse(user_input: str, cwd: str = "", session_id: str = "") -> dict:
         result["actions"] = list(dict.fromkeys(result.get("actions", [])))
         result["action_type"] = action
         result["project_cwd"] = cwd
+
+        # 14. Local LLM context — lightweight, no model loading in hook
+        # Uses: cached project scanner DB (SQLite) + Ollama HTTP API
+        if deep_context and cwd:
+            try:
+                local_ctx = _gather_local_llm_context(user_input, cwd)
+                if local_ctx:
+                    result["local_llm_context"] = local_ctx
+            except Exception:
+                pass
+
         return result
 
     except Exception as e:
@@ -1124,6 +1135,19 @@ def format_context(pulse_result: dict, emit_reason: str = "") -> str:
         for item in (team.get("critical_context") or [])[:limits["broadcasts"]]:
             parts.append(f"- critical: {item}")
 
+    # Local LLM project context — uses cached scanner DB + Ollama REST API
+    # No heavy Python model loading (WIZARD_HOOK=1 stays respected)
+    local_context = pulse_result.get("local_llm_context")
+    if local_context:
+        if local_context.get("project_summary"):
+            parts.append(f"Project: {local_context['project_summary']}")
+        if local_context.get("relevant_files"):
+            parts.append("Relevant files:")
+            for f in local_context["relevant_files"][:5]:
+                parts.append(f"- {f}")
+        if local_context.get("task_assessment"):
+            parts.append(f"Local LLM assessment: {local_context['task_assessment']}")
+
     if pulse_result.get("user_rules"):
         parts.append("User rules:")
         for rule in pulse_result["user_rules"][:limits["rules"]]:
@@ -1161,6 +1185,62 @@ def _tool_reason(tool: str, action_type: str) -> str:
         "get_alternative_tools": "Tool failed — find alternative approach",
     }
     return reasons.get(tool, f"Required for {action_type} workflow")
+
+
+def _gather_local_llm_context(user_input: str, cwd: str) -> dict:
+    """Gather project context using cached scanner DB and Ollama.
+
+    Lightweight — no Python model loading (WIZARD_HOOK=1 stays respected).
+    Uses only SQLite reads and HTTP calls. Target: < 3s total.
+    """
+    result = {}
+    team_app_dir = os.path.join(os.path.dirname(WIZARD_DIR), "team_app")
+
+    # 1. Check for cached project graph DB
+    graph_db = os.path.join(cwd, ".wizard_project_graph.db")
+    if os.path.exists(graph_db):
+        try:
+            import sqlite3
+            conn = sqlite3.connect(graph_db)
+            conn.row_factory = sqlite3.Row
+            # Get cached project summary
+            row = conn.execute(
+                "SELECT value FROM scan_metadata WHERE key = 'last_scan_summary'"
+            ).fetchone()
+            if row:
+                result["project_summary"] = row[0]
+
+            # Find relevant files via keyword match (no embedding model needed)
+            words = [w for w in user_input.lower().split() if len(w) >= 4][:5]
+            if words:
+                conditions = " OR ".join(
+                    f"LOWER(relative_path) LIKE '%{w}%' OR LOWER(summary) LIKE '%{w}%'"
+                    for w in words
+                )
+                rows = conn.execute(
+                    f"SELECT relative_path, summary FROM project_files "
+                    f"WHERE {conditions} LIMIT 5"
+                ).fetchall()
+                if rows:
+                    result["relevant_files"] = [
+                        f"{r['relative_path']}: {(r['summary'] or '')[:60]}" for r in rows
+                    ]
+            conn.close()
+        except Exception:
+            pass
+
+    # 2. Quick Ollama task assessment (only if available, < 2s timeout)
+    try:
+        from urllib.request import urlopen
+        resp = urlopen("http://localhost:11434/api/tags", timeout=1)
+        # Ollama is running — we could do a quick assessment
+        # But skip in hook to save time (5-8s per call is too slow for 8s hook budget)
+        # Only mark as available so Claude knows local LLM can be used
+        result["ollama_available"] = True
+    except Exception:
+        result["ollama_available"] = False
+
+    return result if (result.get("project_summary") or result.get("relevant_files")) else {}
 
 
 def main():

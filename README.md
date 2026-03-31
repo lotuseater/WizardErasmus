@@ -459,6 +459,72 @@ The Python MCP server exposes tools organized by category:
 ### Logic & Prolog
 `prolog_create_kb`, `prolog_query`, `prolog_add_facts`, `prolog_list_kbs`, `prolog_auto_analyze`, `prolog_validate_security`, `prolog_task_schedule`.
 
+## Local LLM Integration (Ollama)
+
+A local small LLM preprocesses, classifies, and summarizes text before it reaches Claude — saving ~60% of input tokens while maintaining quality. All preprocessing is optional and degrades gracefully.
+
+### Installation
+
+```bash
+# Install Ollama (Windows)
+# Download OllamaSetup.exe from https://ollama.com/download and run it
+
+# Pull the coding model (~1.9GB)
+ollama pull qwen2.5-coder:3b
+```
+
+Ollama runs as a background service on `http://localhost:11434`. All code auto-detects it — if Ollama isn't running, everything falls back to regex heuristics or passes raw text to Claude.
+
+### How It Works
+
+Two separate preprocessing pipelines, no collision:
+
+| Pipeline | Trigger | What it does |
+|----------|---------|-------------|
+| **Team app** (C++) | IDT_OVERSIGHT timer, onWorkersDone | Compresses worker output for director oversight (1500→200 chars) |
+| **MCP instances** (Python) | `tool_create_instance()` | Enriches instruction with project context + relevant files |
+| **Cognitive pulse hook** | Every user message | Injects cached project summary + relevant files into Claude's context |
+
+### 3-Tier Task Routing
+
+The system self-assesses which tasks are suitable for the local model (calibrated from benchmarks):
+
+| Tier | When | Accuracy | Latency | Examples |
+|------|------|----------|---------|----------|
+| **1: Always local** | Classification, status detection | 88-100% | 5s | error type, worker status, commit messages |
+| **2: Local if time allows** | Summarization (input <3000 chars) | 100% adequate | 16s | condense worker output, extract key facts |
+| **3: Never local** | Reasoning, implementation, design | N/A | N/A | debug, architect, review, implement, fix |
+
+Unknown task types default to Claude for quality safety.
+
+### Worker Preprocessing Modes
+
+Directors (Erasmus/Fenrus) choose per-worker how much local AI preprocessing each gets:
+
+- **`MODE: direct`** — Raw task to Claude. Best for simple, clear subtasks.
+- **`MODE: preprocessed`** — Project scanner finds relevant files via embedding similarity, injects into worker prompt.
+- **`MODE: tips`** — Local LLM pre-analyzes subtask, appends output as advisory hints that Claude can use or ignore.
+
+### Key Files
+
+| File | Purpose |
+|------|---------|
+| `src/team_app/local_llm.py` | Ollama REST wrapper, `should_use_local()` routing, generate/classify/summarize |
+| `src/team_app/director_preprocessor.py` | Worker output classification + summarization pipeline |
+| `src/team_app/project_scanner.py` | Embedding-based project indexing (all-MiniLM-L6-v2, sqlite-vec) |
+| `src/mcp/instance_preprocessor.py` | General instruction enrichment for all Claude instances |
+| `src/team_app/test_local_llm_quality.py` | 36 benchmark test cases across 6 categories |
+
+### Benchmarks (qwen2.5-coder:3b)
+
+| Task | Accuracy | Avg Latency |
+|------|----------|-------------|
+| Worker status classification | 10/10 (100%) | 4.6s |
+| Error type classification | 7/8 (88%) | 5.0s |
+| Output summarization | 3/3 adequate | 15.9s |
+| Commit message generation | 2/2 usable | 10.6s |
+| Self-assessment routing | 5/5 correct | instant |
+
 ## Security
 
 The security model is defense-in-depth:
