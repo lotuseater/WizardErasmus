@@ -1,3 +1,5 @@
+import { escapeHtml, StyleUris } from './html-utils';
+
 export interface AutomationPanelTeamSummary {
     id: string;
     name: string;
@@ -21,15 +23,6 @@ export interface AutomationPanelState {
     teams: AutomationPanelTeamSummary[];
 }
 
-function escapeHtml(value: string): string {
-    return value
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
-}
-
 function renderTeamCard(team: AutomationPanelTeamSummary, index: number): string {
     const escapedId = escapeHtml(team.id);
     return [
@@ -49,7 +42,10 @@ function renderTeamCard(team: AutomationPanelTeamSummary, index: number): string
     ].join('');
 }
 
-export function renderAutomationPanel(state: AutomationPanelState): string {
+/** @deprecated Use StyleUris from html-utils instead */
+export type AutomationPanelStyleUris = StyleUris;
+
+export function renderAutomationPanel(state: AutomationPanelState, styleUris?: StyleUris): string {
     const teamCards = state.teams.length > 0
         ? state.teams.map((team, index) => renderTeamCard(team, index)).join('\n')
         : '<div class="empty" data-testid="automation-empty-state">No teams yet. Use the demo seed or create a real team.</div>';
@@ -57,243 +53,72 @@ export function renderAutomationPanel(state: AutomationPanelState): string {
     const lastMessage = state.lastMessage || 'Ready. Use the docked automation view for fast OCR-safe actions.';
     const bodyClass = state.hintsVisible ? 'hints-visible' : 'hints-hidden';
 
+    const styleBlock = styleUris
+        ? `<link rel="stylesheet" href="${styleUris.sharedCss}" />\n  <link rel="stylesheet" href="${styleUris.panelCss}" />`
+        : `<style>
+    :root {
+      --wz-bg: #f3efe5; --wz-panel: #fffaf0; --wz-line: #d7c7a7;
+      --wz-text: #24170b; --wz-muted: #6f5b44;
+      --wz-accent: #9d4d14; --wz-accent-strong: #6f2e05;
+      --wz-secondary: #47677a; --wz-secondary-strong: #294354;
+      --wz-ghost: #5b6a3b; --wz-ghost-strong: #3a4a20;
+      --wz-ok: #2b6f3a;
+      --wz-hint-fill: rgba(157,77,20,0.12); --wz-hint-outline: rgba(157,77,20,0.75);
+    }
+    body[data-vscode-theme-kind="vscode-dark"]{--wz-accent:#d97a3e;--wz-accent-strong:#b5622a;--wz-secondary:#6999b3;--wz-secondary-strong:#4e7a94;--wz-ghost:#8da36d;--wz-ghost-strong:#6b8050;--wz-ok:#4ec98a;--wz-hint-fill:rgba(217,122,62,.15);--wz-hint-outline:rgba(217,122,62,.75)}
+    body[data-vscode-theme-kind="vscode-high-contrast"]{--wz-accent:#ffa04d;--wz-accent-strong:#ff8a2e;--wz-secondary:#7ec8f0;--wz-secondary-strong:#5ab4e0;--wz-ghost:#a3d672;--wz-ghost-strong:#8cc055;--wz-ok:#5cffa0;--wz-hint-fill:rgba(255,160,77,.2);--wz-hint-outline:rgba(255,160,77,.9)}
+    body[data-vscode-theme-kind="vscode-high-contrast-light"]{--wz-accent:#6e3200;--wz-accent-strong:#4a2000;--wz-secondary:#1a4a6a;--wz-secondary-strong:#0d3350;--wz-ghost:#2d4a10;--wz-ghost-strong:#1c3500;--wz-ok:#0a5520;--wz-hint-fill:rgba(110,50,0,.15);--wz-hint-outline:rgba(110,50,0,.9)}
+    *,*::before,*::after{box-sizing:border-box}html,body{margin:0;padding:0;min-height:100%}h1,h2,h3,p{margin:0}
+    :focus-visible{outline:2px solid var(--vscode-focusBorder,#007acc);outline-offset:1px}
+    body{position:relative;padding:12px;background:var(--wz-bg);color:var(--wz-text);font-family:var(--vscode-font-family,'Segoe UI',sans-serif);font-size:var(--vscode-font-size,13px);line-height:1.45;-webkit-font-smoothing:antialiased}
+    .shell{position:relative;display:grid;gap:12px;padding-bottom:20px}
+    .panel{background:var(--wz-panel);border:1px solid var(--wz-line);border-radius:10px;padding:14px;box-shadow:0 2px 8px rgba(0,0,0,.06)}
+    .panel-header,.panel-subheader,.team-card-header{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+    h1{font-size:18px;font-weight:700;letter-spacing:.02em}h2{font-size:15px;font-weight:600}
+    .sub{color:var(--wz-muted);margin-top:4px;font-size:12px}
+    .version-badge,.status-badge{display:inline-flex;align-items:center;gap:4px;border-radius:999px;border:1px solid var(--wz-line);background:var(--vscode-badge-background,#fff);color:var(--vscode-badge-foreground,var(--wz-muted));padding:4px 8px;font-size:11px;font-weight:600;white-space:nowrap}
+    .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));gap:8px}
+    .stat{background:var(--vscode-editor-background,#fff);border:1px solid var(--wz-line);border-radius:8px;padding:10px;text-align:center}
+    .stat strong{display:block;font-size:20px;margin-bottom:2px;color:var(--wz-accent)}
+    .stat span{font-size:11px;color:var(--wz-muted)}
+    .toolbar{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+    .action-button{min-height:36px;border:0;border-radius:6px;padding:8px 12px;font:inherit;font-size:12px;font-weight:600;color:white;background:var(--wz-accent);cursor:pointer;transition:filter .1s ease,transform .08s ease}
+    .action-button:hover{filter:brightness(1.1)}.action-button:active{transform:scale(.97)}
+    .action-button.secondary{background:var(--wz-secondary)}.action-button.ghost{background:var(--wz-ghost)}
+    .hint{color:var(--wz-muted);margin-top:8px;font-size:11px;line-height:1.4}
+    .message{border-left:3px solid var(--wz-ok);padding:10px 12px;background:var(--vscode-editor-background,#f2f8f2);color:var(--vscode-foreground,#1f4727);border-radius:6px;font-weight:600;font-size:12px}
+    .message span{display:block;font-weight:400;margin-top:4px;font-size:11px;color:var(--wz-muted)}
+    .form{display:grid;gap:8px;grid-template-columns:1fr;align-items:start;margin-top:10px}
+    .form input,.form textarea{width:100%;border:1px solid var(--wz-line);border-radius:6px;background:var(--vscode-input-background,white);color:var(--vscode-input-foreground,var(--wz-text));padding:8px 10px;font:inherit;font-size:12px}
+    .form input:focus,.form textarea:focus{border-color:var(--vscode-focusBorder,var(--wz-accent));outline:none}
+    .form textarea{min-height:64px;resize:vertical}
+    .teams{display:grid;gap:10px;margin-top:8px}
+    .team-card{background:var(--vscode-editor-background,#fff);border:1px solid var(--wz-line);border-radius:8px;padding:12px;display:grid;gap:6px}
+    .meta,.task,.empty{color:var(--wz-muted);font-size:12px}
+    .team-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px}
+    .team-actions .action-button{min-height:28px;padding:4px 10px;font-size:11px}
+    .empty{border:1px dashed var(--wz-line);border-radius:8px;padding:16px;background:var(--vscode-editor-background,rgba(255,255,255,.65));text-align:center}
+    .automation-overlay{position:fixed;inset:0;z-index:40;pointer-events:none}
+    .overlay-hit{position:fixed;border-radius:6px;border:0;padding:0;margin:0;background:transparent;pointer-events:auto;cursor:pointer}
+    .overlay-hit .overlay-label{display:none}
+    body.hints-visible .overlay-hit{outline:2px dashed var(--wz-hint-outline);background:var(--wz-hint-fill);box-shadow:inset 0 0 0 1px rgba(255,255,255,.25)}
+    body.hints-visible .overlay-hit .overlay-label{display:inline-flex;position:absolute;top:3px;left:3px;max-width:calc(100% - 6px);border-radius:999px;background:rgba(0,0,0,.78);color:white;padding:2px 7px;font-size:10px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    body.hints-hidden .overlay-hit{outline:none}
+    ::-webkit-scrollbar{width:10px;height:10px}::-webkit-scrollbar-thumb{background:var(--vscode-scrollbarSlider-background,rgba(121,121,121,.4));border-radius:5px}::-webkit-scrollbar-thumb:hover{background:var(--vscode-scrollbarSlider-hoverBackground,rgba(100,100,100,.7))}::-webkit-scrollbar-track{background:transparent}
+    @media(max-width:260px){body{padding:8px}.shell{gap:8px}.panel{padding:10px;border-radius:6px}h1{font-size:15px}.sub{font-size:11px}.toolbar{grid-template-columns:1fr;gap:6px}.stats{grid-template-columns:repeat(2,1fr);gap:6px}.stat{padding:8px}.stat strong{font-size:16px}.version-badge,.status-badge{font-size:10px;padding:2px 6px}.panel-header{flex-direction:column;align-items:flex-start}.team-actions{flex-direction:column}.team-actions .action-button{width:100%}}
+    @media(min-width:261px) and (max-width:400px){.toolbar{grid-template-columns:1fr 1fr}.stats{grid-template-columns:repeat(2,1fr)}}
+    @media(min-width:561px){body{padding:16px 20px}.shell{gap:14px;max-width:720px}.panel{padding:18px;border-radius:12px}h1{font-size:20px}.toolbar{grid-template-columns:repeat(3,1fr)}.stats{grid-template-columns:repeat(4,1fr)}.form{grid-template-columns:1fr 1fr}.form textarea{grid-column:1/-1}.form .action-button{grid-column:1/-1}}
+    @media(min-width:800px){.shell{max-width:860px;margin:0 auto}.toolbar{grid-template-columns:repeat(5,1fr)}.teams{grid-template-columns:repeat(2,1fr)}}
+    @media(prefers-reduced-motion:reduce){.action-button{transition:none}}
+  </style>`;
+
     return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Wizard Erasmus Automation</title>
-  <style>
-    :root {
-      color-scheme: light;
-      --bg: #f3efe5;
-      --panel: #fffaf0;
-      --line: #d7c7a7;
-      --text: #24170b;
-      --muted: #6f5b44;
-      --accent: #9d4d14;
-      --accent-strong: #6f2e05;
-      --secondary: #47677a;
-      --secondary-strong: #294354;
-      --ghost: #5b6a3b;
-      --ghost-strong: #3a4a20;
-      --ok: #2b6f3a;
-      --hint-fill: rgba(157, 77, 20, 0.12);
-      --hint-outline: rgba(157, 77, 20, 0.75);
-    }
-    * { box-sizing: border-box; }
-    html, body {
-      margin: 0;
-      min-height: 100%;
-    }
-    body {
-      position: relative;
-      padding: 16px;
-      background: linear-gradient(180deg, #f7f2e8 0%, var(--bg) 100%);
-      color: var(--text);
-      font: 13px/1.45 "Segoe UI", "Helvetica Neue", sans-serif;
-    }
-    .shell {
-      position: relative;
-      display: grid;
-      gap: 14px;
-      padding-bottom: 24px;
-    }
-    .panel {
-      background: var(--panel);
-      border: 1px solid var(--line);
-      border-radius: 14px;
-      padding: 16px;
-      box-shadow: 0 8px 22px rgba(59, 40, 17, 0.08);
-    }
-    .panel-header,
-    .panel-subheader,
-    .team-card-header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      flex-wrap: wrap;
-    }
-    h1, h2, h3, p {
-      margin: 0;
-    }
-    h1 {
-      font-size: 22px;
-      letter-spacing: 0.03em;
-    }
-    h2 {
-      font-size: 16px;
-    }
-    .sub {
-      color: var(--muted);
-      margin-top: 6px;
-    }
-    .version-badge,
-    .status-badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      border-radius: 999px;
-      border: 1px solid var(--line);
-      background: #fff;
-      color: var(--muted);
-      padding: 6px 10px;
-      font-size: 12px;
-      font-weight: 700;
-      white-space: nowrap;
-    }
-    .stats {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
-      gap: 10px;
-    }
-    .stat {
-      background: #fff;
-      border: 1px solid var(--line);
-      border-radius: 12px;
-      padding: 11px 12px;
-    }
-    .stat strong {
-      display: block;
-      font-size: 18px;
-      margin-bottom: 4px;
-    }
-    .toolbar {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 10px;
-    }
-    .action-button {
-      min-height: 44px;
-      border: 0;
-      border-radius: 10px;
-      padding: 10px 12px;
-      font: inherit;
-      font-weight: 700;
-      color: white;
-      background: linear-gradient(180deg, var(--accent) 0%, var(--accent-strong) 100%);
-      cursor: pointer;
-    }
-    .action-button.secondary {
-      background: linear-gradient(180deg, var(--secondary) 0%, var(--secondary-strong) 100%);
-    }
-    .action-button.ghost {
-      background: linear-gradient(180deg, var(--ghost) 0%, var(--ghost-strong) 100%);
-    }
-    .hint {
-      color: var(--muted);
-      margin-top: 10px;
-    }
-    .message {
-      border-left: 4px solid var(--ok);
-      padding: 12px 14px;
-      background: #f2f8f2;
-      color: #1f4727;
-      border-radius: 10px;
-      font-weight: 700;
-    }
-    .message span {
-      display: block;
-      font-weight: 500;
-      margin-top: 4px;
-    }
-    .form {
-      display: grid;
-      gap: 10px;
-      grid-template-columns: 1fr;
-      align-items: start;
-      margin-top: 10px;
-    }
-    .form input, .form textarea {
-      width: 100%;
-      border: 1px solid var(--line);
-      border-radius: 10px;
-      background: white;
-      padding: 11px 12px;
-      font: inherit;
-      color: var(--text);
-    }
-    .form textarea {
-      min-height: 76px;
-      resize: vertical;
-    }
-    .teams {
-      display: grid;
-      gap: 12px;
-      margin-top: 10px;
-    }
-    .team-card {
-      background: #fff;
-      border: 1px solid var(--line);
-      border-radius: 12px;
-      padding: 14px;
-      display: grid;
-      gap: 8px;
-    }
-    .meta, .task, .empty {
-      color: var(--muted);
-    }
-    .team-actions {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 10px;
-    }
-    .empty {
-      border: 1px dashed var(--line);
-      border-radius: 12px;
-      padding: 18px;
-      background: rgba(255, 255, 255, 0.65);
-    }
-    .automation-overlay {
-      position: fixed;
-      inset: 0;
-      z-index: 40;
-      pointer-events: none;
-    }
-    .overlay-hit {
-      position: fixed;
-      border-radius: 10px;
-      border: 0;
-      padding: 0;
-      margin: 0;
-      background: transparent;
-      pointer-events: auto;
-      cursor: pointer;
-    }
-    .overlay-hit .overlay-label {
-      display: none;
-    }
-    body.hints-visible .overlay-hit {
-      outline: 2px dashed var(--hint-outline);
-      background: var(--hint-fill);
-      box-shadow: inset 0 0 0 1px rgba(255,255,255,0.35);
-    }
-    body.hints-visible .overlay-hit .overlay-label {
-      display: inline-flex;
-      position: absolute;
-      top: 4px;
-      left: 4px;
-      max-width: calc(100% - 8px);
-      border-radius: 999px;
-      background: rgba(36, 23, 11, 0.84);
-      color: white;
-      padding: 3px 8px;
-      font-size: 11px;
-      font-weight: 700;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-    body.hints-hidden .overlay-hit {
-      outline: none;
-    }
-    @media (max-width: 560px) {
-      .toolbar {
-        grid-template-columns: 1fr;
-      }
-    }
-  </style>
+  ${styleBlock}
 </head>
 <body class="${bodyClass}">
   <div class="shell" data-testid="automation-shell">

@@ -154,6 +154,113 @@ describe('automation-panel-controller', () => {
         assert.match(webview.html, /Wizard Erasmus Automation/);
     });
 
+    it('handles refresh without a resolved view (no-op)', async () => {
+        const mockVscode: MockVscodeModule = {
+            commands: { executeCommand: async () => undefined },
+            window: { showErrorMessage: async () => undefined },
+        };
+        const { AutomationPanelController } = loadAutomationController(mockVscode);
+        const service = {
+            getRuntimeConfig: () => ({
+                fenrus: { projectName: 'Fenrus' },
+                automation: { overlayEnabled: false, hintsVisible: false, statusBarEnabled: false },
+            }),
+            getExtensionVersion: () => '3.0.0',
+        };
+        const treeProvider = {
+            getSnapshot: async () => createSnapshot(false),
+            refresh: async () => undefined,
+        };
+        const controller = new AutomationPanelController(service as never, treeProvider as never);
+        // refresh without resolveWebviewView should not throw
+        await controller.refresh();
+        controller.dispose();
+    });
+
+    it('handles message with unknown action gracefully', async () => {
+        const errors: string[] = [];
+        const mockVscode: MockVscodeModule = {
+            commands: { executeCommand: async () => undefined },
+            window: { showErrorMessage: async (msg: string) => { errors.push(msg); } },
+        };
+        const { AutomationPanelController } = loadAutomationController(mockVscode);
+        let messageListener: ((message: unknown) => void) | undefined;
+        const webview: MockWebview = {
+            html: '',
+            options: {},
+            onDidReceiveMessage: (listener) => {
+                messageListener = listener;
+                return { dispose() {} };
+            },
+        };
+        const view: MockWebviewView = {
+            webview,
+            visible: true,
+            onDidDispose: () => ({ dispose() {} }),
+            onDidChangeVisibility: () => ({ dispose() {} }),
+            show: () => undefined,
+        };
+        const treeProvider = {
+            getSnapshot: async () => createSnapshot(false),
+            refresh: async () => undefined,
+        };
+        const service = {
+            getRuntimeConfig: () => ({
+                fenrus: { projectName: 'Fenrus' },
+                automation: { overlayEnabled: false, hintsVisible: false, statusBarEnabled: false },
+            }),
+            getExtensionVersion: () => '3.0.0',
+        };
+        const controller = new AutomationPanelController(service as never, treeProvider as never);
+        await controller.resolveWebviewView(view as never);
+        assert.ok(messageListener);
+        // Send unknown action — should update lastMessage but not throw
+        messageListener!({ action: 'nonExistentAction' });
+        // Wait for async handling
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.match(webview.html, /Unknown panel action: nonExistentAction/);
+    });
+
+    it('handles createRealTeam with missing name/task', async () => {
+        const mockVscode: MockVscodeModule = {
+            commands: { executeCommand: async () => undefined },
+            window: { showErrorMessage: async () => undefined },
+        };
+        const { AutomationPanelController } = loadAutomationController(mockVscode);
+        let messageListener: ((message: unknown) => void) | undefined;
+        const webview: MockWebview = {
+            html: '',
+            options: {},
+            onDidReceiveMessage: (listener) => {
+                messageListener = listener;
+                return { dispose() {} };
+            },
+        };
+        const view: MockWebviewView = {
+            webview,
+            visible: true,
+            onDidDispose: () => ({ dispose() {} }),
+            onDidChangeVisibility: () => ({ dispose() {} }),
+            show: () => undefined,
+        };
+        const treeProvider = {
+            getSnapshot: async () => createSnapshot(false),
+            refresh: async () => undefined,
+        };
+        const service = {
+            getRuntimeConfig: () => ({
+                fenrus: { projectName: 'Fenrus' },
+                automation: { overlayEnabled: false, hintsVisible: false, statusBarEnabled: false },
+            }),
+            getExtensionVersion: () => '3.0.0',
+        };
+        const controller = new AutomationPanelController(service as never, treeProvider as never);
+        await controller.resolveWebviewView(view as never);
+        messageListener!({ action: 'createRealTeam', name: '', task: '' });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.match(webview.html, /Team name and task are required/);
+    });
+
     it('toggles hints and refreshes the rendered docked view state', async () => {
         const mockVscode: MockVscodeModule = {
             commands: {

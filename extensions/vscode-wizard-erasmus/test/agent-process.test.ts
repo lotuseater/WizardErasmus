@@ -1,0 +1,212 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+
+const moduleCtor = require('module') as { _load: (...args: unknown[]) => unknown };
+const moduleLoad = moduleCtor._load.bind(moduleCtor);
+
+class FakeEventEmitter<T> {
+    private listeners: Array<(e: T) => void> = [];
+    readonly event = (listener: (e: T) => void) => {
+        this.listeners.push(listener);
+        return { dispose: () => {} };
+    };
+    fire(data: T): void {
+        for (const l of this.listeners) { l(data); }
+    }
+    dispose(): void { this.listeners = []; }
+}
+
+function loadWithMockVscode() {
+    moduleCtor._load = function patchedLoad(request: unknown, parent: unknown, isMain: unknown) {
+        if (request === 'vscode') {
+            return { EventEmitter: FakeEventEmitter };
+        }
+        return moduleLoad(request, parent, isMain);
+    };
+
+    for (const key of Object.keys(require.cache)) {
+        if (key.includes('agent-process')) {
+            delete require.cache[key];
+        }
+    }
+
+    return require('../src/agent-process') as typeof import('../src/agent-process');
+}
+
+describe('OutputBuffer', () => {
+    it('appends lines from a single chunk', () => {
+        const { OutputBuffer } = loadWithMockVscode();
+        const buf = new OutputBuffer();
+        const newLines = buf.append('hello\nworld\n');
+        assert.deepEqual(newLines, ['hello', 'world']);
+        assert.equal(buf.getText(), 'hello\nworld');
+        assert.equal(buf.lineCount(), 2);
+    });
+
+    it('handles partial lines across chunks', () => {
+        const { OutputBuffer } = loadWithMockVscode();
+        const buf = new OutputBuffer();
+        buf.append('hel');
+        buf.append('lo\nwor');
+        const newLines = buf.append('ld\n');
+        assert.deepEqual(newLines, ['world']);
+        assert.equal(buf.getText(), 'hello\nworld');
+    });
+
+    it('flushes the partial line', () => {
+        const { OutputBuffer } = loadWithMockVscode();
+        const buf = new OutputBuffer();
+        buf.append('hello\npartial');
+        assert.equal(buf.lineCount(), 2); // 1 full line + 1 partial
+        const flushed = buf.flush();
+        assert.deepEqual(flushed, ['partial']);
+        assert.equal(buf.lineCount(), 2); // now 2 committed lines
+    });
+
+    it('flush with no partial returns empty', () => {
+        const { OutputBuffer } = loadWithMockVscode();
+        const buf = new OutputBuffer();
+        buf.append('hello\n');
+        const flushed = buf.flush();
+        assert.deepEqual(flushed, []);
+    });
+
+    it('trims to MAX_OUTPUT_LINES (10000)', () => {
+        const { OutputBuffer } = loadWithMockVscode();
+        const buf = new OutputBuffer();
+        const lines = Array.from({ length: 10500 }, (_, i) => `line-${i}`).join('\n') + '\n';
+        buf.append(lines);
+        assert.equal(buf.lineCount(), 10000);
+        const all = buf.getAll();
+        assert.equal(all[all.length - 1], 'line-10499');
+        assert.equal(all[0], 'line-500');
+    });
+
+    it('handles \\r\\n line endings', () => {
+        const { OutputBuffer } = loadWithMockVscode();
+        const buf = new OutputBuffer();
+        const newLines = buf.append('line1\r\nline2\r\n');
+        assert.deepEqual(newLines, ['line1', 'line2']);
+    });
+
+    it('getAll includes partial line', () => {
+        const { OutputBuffer } = loadWithMockVscode();
+        const buf = new OutputBuffer();
+        buf.append('full\npartial');
+        assert.deepEqual(buf.getAll(), ['full', 'partial']);
+    });
+
+    it('getText joins all lines including partial', () => {
+        const { OutputBuffer } = loadWithMockVscode();
+        const buf = new OutputBuffer();
+        buf.append('a\nb\nc');
+        assert.equal(buf.getText(), 'a\nb\nc');
+    });
+
+    it('starts empty', () => {
+        const { OutputBuffer } = loadWithMockVscode();
+        const buf = new OutputBuffer();
+        assert.equal(buf.getText(), '');
+        assert.equal(buf.lineCount(), 0);
+        assert.deepEqual(buf.getAll(), []);
+    });
+
+    it('handles empty string append', () => {
+        const { OutputBuffer } = loadWithMockVscode();
+        const buf = new OutputBuffer();
+        const newLines = buf.append('');
+        assert.deepEqual(newLines, []);
+        assert.equal(buf.lineCount(), 0);
+    });
+
+    it('handles chunk that is just a newline', () => {
+        const { OutputBuffer } = loadWithMockVscode();
+        const buf = new OutputBuffer();
+        buf.append('hello');
+        const newLines = buf.append('\n');
+        assert.deepEqual(newLines, ['hello']);
+        assert.equal(buf.lineCount(), 1);
+    });
+});
+
+describe('AgentProcessRegistry', () => {
+    it('tracks and retrieves processes by id', () => {
+        const { AgentProcessRegistry } = loadWithMockVscode();
+        const registry = new AgentProcessRegistry();
+        assert.equal(registry.get('nonexistent'), undefined);
+        assert.deepEqual(registry.getAll(), []);
+        registry.dispose();
+    });
+
+    it('spawn creates and tracks a process', () => {
+        const { AgentProcessRegistry } = loadWithMockVscode();
+        const registry = new AgentProcessRegistry();
+        // Spawning with a nonexistent CLI will error but still register
+        const proc = registry.spawn('test-1', {
+            cli: 'echo', args: ['-p', 'hello'], cwd: '.', role: 'worker', subtask: 'test',
+        });
+        assert.equal(proc.id, 'test-1');
+        assert.equal(proc.role, 'worker');
+        assert.equal(proc.subtask, 'test');
+        assert.equal(proc.cli, 'echo');
+        assert.ok(registry.get('test-1'));
+        assert.equal(registry.getAll().length, 1);
+        registry.dispose();
+    });
+
+    it('spawn replaces existing process with same id', () => {
+        const { AgentProcessRegistry } = loadWithMockVscode();
+        const registry = new AgentProcessRegistry();
+        const first = registry.spawn('dup', {
+            cli: 'echo', args: [], cwd: '.', role: 'worker', subtask: 'first',
+        });
+        const second = registry.spawn('dup', {
+            cli: 'echo', args: [], cwd: '.', role: 'worker', subtask: 'second',
+        });
+        assert.notEqual(first, second);
+        assert.equal(registry.get('dup')?.subtask, 'second');
+        assert.equal(registry.getAll().length, 1);
+        registry.dispose();
+    });
+
+    it('killAll kills all processes without removing them', () => {
+        const { AgentProcessRegistry } = loadWithMockVscode();
+        const registry = new AgentProcessRegistry();
+        registry.spawn('a', { cli: 'echo', args: [], cwd: '.', role: 'worker', subtask: 'a' });
+        registry.spawn('b', { cli: 'echo', args: [], cwd: '.', role: 'worker', subtask: 'b' });
+        // killAll should not throw
+        registry.killAll();
+        assert.equal(registry.getAll().length, 2); // still tracked, just killed
+        registry.dispose();
+    });
+
+    it('dispose clears all tracked processes', () => {
+        const { AgentProcessRegistry } = loadWithMockVscode();
+        const registry = new AgentProcessRegistry();
+        registry.spawn('x', { cli: 'echo', args: [], cwd: '.', role: 'worker', subtask: 'x' });
+        registry.dispose();
+        assert.deepEqual(registry.getAll(), []);
+        assert.equal(registry.get('x'), undefined);
+    });
+});
+
+describe('AgentProcess properties', () => {
+    it('exposes status, output, and line count', () => {
+        const { AgentProcessRegistry } = loadWithMockVscode();
+        const registry = new AgentProcessRegistry();
+        const proc = registry.spawn('test-props', {
+            cli: 'echo', args: ['-p', 'hello'], cwd: '.', role: 'reviewer', subtask: 'review code',
+        });
+        assert.equal(proc.role, 'reviewer');
+        assert.equal(proc.subtask, 'review code');
+        assert.equal(typeof proc.startedAt, 'number');
+        assert.ok(proc.startedAt > 0);
+        assert.equal(typeof proc.output, 'string');
+        assert.equal(typeof proc.lineCount, 'number');
+        assert.ok(Array.isArray(proc.getOutputLines()));
+        registry.dispose();
+    });
+});
+
+// Restore
+moduleCtor._load = moduleLoad;

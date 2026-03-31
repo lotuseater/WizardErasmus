@@ -17,7 +17,7 @@ export interface AgentProcessOptions {
 
 const MAX_OUTPUT_LINES = 10_000;
 
-class OutputBuffer {
+export class OutputBuffer {
     private lines: string[] = [];
     private partial = '';
 

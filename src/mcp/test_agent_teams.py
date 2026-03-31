@@ -52,8 +52,8 @@ class TestAgentTeams(unittest.TestCase):
         child = wizard_db.create_team(
             "child", "Child task", parent_team_id=root, db_path=self.db_path)
         self.assertTrue(child)
-        wizard_db.add_team_member(root, "inst-A", role="worker", db_path=self.db_path)
-        wizard_db.create_instance("C:/projects/example", project_name="Fenrus", db_path=self.db_path)
+        inst_id = wizard_db.create_instance("C:/projects/example", project_name="Fenrus", db_path=self.db_path)
+        wizard_db.add_team_member(root, inst_id, role="worker", db_path=self.db_path)
 
         snapshot = wizard_db.get_extension_snapshot(db_path=self.db_path)
 
@@ -61,6 +61,7 @@ class TestAgentTeams(unittest.TestCase):
         self.assertEqual(snapshot["teams"][0]["id"], root)
         self.assertEqual(len(snapshot["teams"][0]["sub_teams"]), 1)
         self.assertEqual(snapshot["teams"][0]["sub_teams"][0]["id"], child)
+        # Only team-member instances appear in the snapshot
         self.assertEqual(len(snapshot["instances"]), 1)
 
     def test_get_team_not_found(self):

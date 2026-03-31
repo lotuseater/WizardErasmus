@@ -362,7 +362,7 @@ class TestInstanceToolsWithDb(unittest.TestCase):
         new_member = next(member for member in team["members"] if member["instance_id"] == result["new_instance_id"])
         self.assertEqual(old_member["status"], "replaced")
         self.assertEqual(new_member["status"], "recovering")
-        events = wizard_db.list_team_events(team_id=team_id, instance_id=result["new_instance_id"], db_path=self.db_path)
+        events = wizard_db.list_team_events(team_id=team_id, instance_id=result["new_instance_id"], include_details=True, db_path=self.db_path)
         self.assertEqual(events[0]["event_type"], "replace")
         self.assertIn("resume_packet", events[0]["details"])
 

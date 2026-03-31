@@ -1,0 +1,430 @@
+/* ─── Wizard Erasmus — Automation Panel Styles ──────────────────────
+   Docked sidebar surface for DAB automation, team management, and
+   smoke-test controls.  Warm accent palette with full VS Code theme
+   integration and responsive layout for sidebar widths.
+   ──────────────────────────────────────────────────────────────────── */
+
+/* ── Warm-accent tokens (layered on shared design system) ──────────── */
+:root {
+    --wz-bg: var(--vscode-sideBar-background, #f3efe5);
+    --wz-panel: var(--vscode-editor-background, #fffaf0);
+    --wz-line: var(--vscode-widget-border, #d7c7a7);
+    --wz-text: var(--vscode-foreground, #24170b);
+    --wz-muted: var(--vscode-descriptionForeground, #6f5b44);
+    --wz-accent: #9d4d14;
+    --wz-accent-strong: #6f2e05;
+    --wz-secondary: #47677a;
+    --wz-secondary-strong: #294354;
+    --wz-ghost: #5b6a3b;
+    --wz-ghost-strong: #3a4a20;
+    --wz-ok: #2b6f3a;
+    --wz-hint-fill: rgba(157, 77, 20, 0.12);
+    --wz-hint-outline: rgba(157, 77, 20, 0.75);
+}
+
+/* Dark-theme overrides (VS Code sets body[data-vscode-theme-kind]) */
+body[data-vscode-theme-kind="vscode-dark"] {
+    --wz-accent: #d97a3e;
+    --wz-accent-strong: #b5622a;
+    --wz-secondary: #6999b3;
+    --wz-secondary-strong: #4e7a94;
+    --wz-ghost: #8da36d;
+    --wz-ghost-strong: #6b8050;
+    --wz-ok: #4ec98a;
+    --wz-hint-fill: rgba(217, 122, 62, 0.15);
+    --wz-hint-outline: rgba(217, 122, 62, 0.75);
+}
+
+/* High-contrast dark theme */
+body[data-vscode-theme-kind="vscode-high-contrast"] {
+    --wz-accent: #ffa04d;
+    --wz-accent-strong: #ff8a2e;
+    --wz-secondary: #7ec8f0;
+    --wz-secondary-strong: #5ab4e0;
+    --wz-ghost: #a3d672;
+    --wz-ghost-strong: #8cc055;
+    --wz-ok: #5cffa0;
+    --wz-hint-fill: rgba(255, 160, 77, 0.2);
+    --wz-hint-outline: rgba(255, 160, 77, 0.9);
+}
+
+/* High-contrast light theme */
+body[data-vscode-theme-kind="vscode-high-contrast-light"] {
+    --wz-accent: #6e3200;
+    --wz-accent-strong: #4a2000;
+    --wz-secondary: #1a4a6a;
+    --wz-secondary-strong: #0d3350;
+    --wz-ghost: #2d4a10;
+    --wz-ghost-strong: #1c3500;
+    --wz-ok: #0a5520;
+    --wz-hint-fill: rgba(110, 50, 0, 0.15);
+    --wz-hint-outline: rgba(110, 50, 0, 0.9);
+}
+
+/* ── Body ──────────────────────────────────────────────────────────── */
+body {
+    position: relative;
+    padding: 12px;
+    background: var(--wz-bg);
+    color: var(--wz-text);
+}
+
+/* ── Shell: main vertical stack ────────────────────────────────────── */
+.shell {
+    position: relative;
+    display: grid;
+    gap: 12px;
+    padding-bottom: 20px;
+}
+
+/* ── Panel card ────────────────────────────────────────────────────── */
+.panel {
+    background: var(--wz-panel);
+    border: 1px solid var(--wz-line);
+    border-radius: 10px;
+    padding: 14px;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
+}
+
+/* ── Panel headers ─────────────────────────────────────────────────── */
+.panel-header,
+.panel-subheader,
+.team-card-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+/* ── Headings ──────────────────────────────────────────────────────── */
+h1 {
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+}
+
+h2 {
+    font-size: 15px;
+    font-weight: 600;
+}
+
+.sub {
+    color: var(--wz-muted);
+    margin-top: 4px;
+    font-size: 12px;
+}
+
+/* ── Version / status badge ────────────────────────────────────────── */
+.version-badge,
+.status-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border-radius: 999px;
+    border: 1px solid var(--wz-line);
+    background: var(--vscode-badge-background, #fff);
+    color: var(--vscode-badge-foreground, var(--wz-muted));
+    padding: 4px 8px;
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+/* ── Stats grid ────────────────────────────────────────────────────── */
+.stats {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(100px, 1fr));
+    gap: 8px;
+}
+
+.stat {
+    background: var(--vscode-editor-background, #fff);
+    border: 1px solid var(--wz-line);
+    border-radius: 8px;
+    padding: 10px;
+    text-align: center;
+}
+
+.stat strong {
+    display: block;
+    font-size: 20px;
+    margin-bottom: 2px;
+    color: var(--wz-accent);
+}
+
+.stat span {
+    font-size: 11px;
+    color: var(--wz-muted);
+}
+
+/* ── Toolbar (action buttons grid) ─────────────────────────────────── */
+.toolbar {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+}
+
+/* ── Action buttons (warm accent palette) ──────────────────────────── */
+.action-button {
+    min-height: 36px;
+    border: 0;
+    border-radius: 6px;
+    padding: 8px 12px;
+    font: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    color: white;
+    background: var(--wz-accent);
+    cursor: pointer;
+    transition: filter 0.1s ease, transform 0.08s ease;
+}
+
+.action-button:hover {
+    filter: brightness(1.1);
+}
+
+.action-button:active {
+    transform: scale(0.97);
+}
+
+.action-button.secondary {
+    background: var(--wz-secondary);
+}
+
+.action-button.ghost {
+    background: var(--wz-ghost);
+}
+
+/* ── Hint text ─────────────────────────────────────────────────────── */
+.hint {
+    color: var(--wz-muted);
+    margin-top: 8px;
+    font-size: 11px;
+    line-height: 1.4;
+}
+
+/* ── Message bar (last action) ─────────────────────────────────────── */
+.message {
+    border-left: 3px solid var(--wz-ok);
+    padding: 10px 12px;
+    background: var(--vscode-editor-background, #f2f8f2);
+    color: var(--vscode-foreground, #1f4727);
+    border-radius: 6px;
+    font-weight: 600;
+    font-size: 12px;
+}
+
+.message span {
+    display: block;
+    font-weight: 400;
+    margin-top: 4px;
+    font-size: 11px;
+    color: var(--wz-muted);
+}
+
+/* ── Form ──────────────────────────────────────────────────────────── */
+.form {
+    display: grid;
+    gap: 8px;
+    grid-template-columns: 1fr;
+    align-items: start;
+    margin-top: 10px;
+}
+
+.form input,
+.form textarea {
+    width: 100%;
+    border: 1px solid var(--wz-line);
+    border-radius: 6px;
+    background: var(--vscode-input-background, white);
+    color: var(--vscode-input-foreground, var(--wz-text));
+    padding: 8px 10px;
+    font: inherit;
+    font-size: 12px;
+}
+
+.form input:focus,
+.form textarea:focus {
+    border-color: var(--vscode-focusBorder, var(--wz-accent));
+    outline: none;
+}
+
+.form textarea {
+    min-height: 64px;
+    resize: vertical;
+}
+
+/* ── Team cards ────────────────────────────────────────────────────── */
+.teams {
+    display: grid;
+    gap: 10px;
+    margin-top: 8px;
+}
+
+.team-card {
+    background: var(--vscode-editor-background, #fff);
+    border: 1px solid var(--wz-line);
+    border-radius: 8px;
+    padding: 12px;
+    display: grid;
+    gap: 6px;
+}
+
+.meta, .task, .empty {
+    color: var(--wz-muted);
+    font-size: 12px;
+}
+
+.team-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 4px;
+}
+
+.team-actions .action-button {
+    min-height: 28px;
+    padding: 4px 10px;
+    font-size: 11px;
+}
+
+.empty {
+    border: 1px dashed var(--wz-line);
+    border-radius: 8px;
+    padding: 16px;
+    background: var(--vscode-editor-background, rgba(255, 255, 255, 0.65));
+    text-align: center;
+}
+
+/* ── Loading state ────────────────────────────────────────────────── */
+.panel.loading {
+    min-height: 60px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--wz-muted);
+    font-size: 12px;
+    gap: 8px;
+}
+
+.panel.loading::before {
+    content: '';
+    width: 16px;
+    height: 16px;
+    border: 2px solid var(--wz-line);
+    border-top-color: var(--wz-accent);
+    border-radius: 50%;
+    animation: spin 0.8s linear infinite;
+}
+
+@keyframes spin {
+    to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .panel.loading::before { animation: none; border-top-color: var(--wz-line); }
+}
+
+/* ── DAB overlay & hotspots ────────────────────────────────────────── */
+.automation-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+    pointer-events: none;
+}
+
+.overlay-hit {
+    position: fixed;
+    border-radius: 6px;
+    border: 0;
+    padding: 0;
+    margin: 0;
+    background: transparent;
+    pointer-events: auto;
+    cursor: pointer;
+}
+
+.overlay-hit .overlay-label {
+    display: none;
+}
+
+body.hints-visible .overlay-hit {
+    outline: 2px dashed var(--wz-hint-outline);
+    background: var(--wz-hint-fill);
+    box-shadow: inset 0 0 0 1px rgba(255,255,255,0.25);
+}
+
+body.hints-visible .overlay-hit .overlay-label {
+    display: inline-flex;
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    max-width: calc(100% - 6px);
+    border-radius: 999px;
+    background: rgba(0, 0, 0, 0.78);
+    color: white;
+    padding: 2px 7px;
+    font-size: 10px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+body.hints-hidden .overlay-hit {
+    outline: none;
+}
+
+/* ── Responsive: narrow sidebar (<260px) ───────────────────────────── */
+@media (max-width: 260px) {
+    body { padding: 8px; }
+    .shell { gap: 8px; }
+    .panel { padding: 10px; border-radius: 6px; }
+
+    h1 { font-size: 15px; }
+    .sub { font-size: 11px; }
+
+    .toolbar { grid-template-columns: 1fr; gap: 6px; }
+
+    .stats { grid-template-columns: repeat(2, 1fr); gap: 6px; }
+    .stat { padding: 8px; }
+    .stat strong { font-size: 16px; }
+
+    .version-badge,
+    .status-badge { font-size: 10px; padding: 2px 6px; }
+
+    .panel-header { flex-direction: column; align-items: flex-start; }
+
+    .team-actions { flex-direction: column; }
+    .team-actions .action-button { width: 100%; }
+}
+
+/* ── Responsive: medium sidebar (261px–400px) ──────────────────────── */
+@media (min-width: 261px) and (max-width: 400px) {
+    .toolbar { grid-template-columns: 1fr 1fr; }
+    .stats { grid-template-columns: repeat(2, 1fr); }
+}
+
+/* ── Responsive: wide panel (>560px, e.g. webview tab) ─────────────── */
+@media (min-width: 561px) {
+    body { padding: 16px 20px; }
+    .shell { gap: 14px; max-width: 720px; }
+    .panel { padding: 18px; border-radius: 12px; }
+
+    h1 { font-size: 20px; }
+
+    .toolbar { grid-template-columns: repeat(3, 1fr); }
+    .stats { grid-template-columns: repeat(4, 1fr); }
+
+    .form { grid-template-columns: 1fr 1fr; }
+    .form textarea { grid-column: 1 / -1; }
+    .form .action-button { grid-column: 1 / -1; }
+}
+
+/* ── Responsive: very wide (>800px) ────────────────────────────────── */
+@media (min-width: 800px) {
+    .shell { max-width: 860px; margin: 0 auto; }
+    .toolbar { grid-template-columns: repeat(5, 1fr); }
+    .teams { grid-template-columns: repeat(2, 1fr); }
+}

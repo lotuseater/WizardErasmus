@@ -47,7 +47,7 @@ export function workerBanner(name: string, subtask: string): string {
  *  For Codex:  `codex "escaped instruction"`
  *  The instruction is shell-escaped for both PowerShell and bash.
  */
-function buildLaunchWithPrompt(cli: string, instruction?: string): string {
+export function buildLaunchWithPrompt(cli: string, instruction?: string): string {
     if (!instruction) {
         return cli;
     }

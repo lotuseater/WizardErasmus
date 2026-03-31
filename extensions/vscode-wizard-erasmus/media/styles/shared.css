@@ -1,0 +1,275 @@
+/* ─── Wizard Erasmus — Shared Design Tokens ─────────────────────────
+   Provides a unified set of CSS custom properties that adapt to the
+   VS Code theme (light / dark / high-contrast).  Both automation-panel
+   and agent-output webviews import this file.
+   ──────────────────────────────────────────────────────────────────── */
+
+/* ── Reset ─────────────────────────────────────────────────────────── */
+*, *::before, *::after {
+    box-sizing: border-box;
+}
+
+html, body {
+    margin: 0;
+    padding: 0;
+    min-height: 100%;
+}
+
+h1, h2, h3, h4, p {
+    margin: 0;
+}
+
+/* ── Typography ────────────────────────────────────────────────────── */
+body {
+    font-family: var(--vscode-font-family, 'Segoe UI', 'Helvetica Neue', sans-serif);
+    font-size: var(--vscode-font-size, 13px);
+    line-height: 1.45;
+    color: var(--vscode-foreground, #ccc);
+    -webkit-font-smoothing: antialiased;
+}
+
+code, pre, .mono {
+    font-family: var(--vscode-editor-font-family, 'Cascadia Code', 'Consolas', 'Courier New', monospace);
+    font-size: var(--vscode-editor-font-size, 13px);
+}
+
+/* ── Focus ring (a11y) ─────────────────────────────────────────────── */
+:focus-visible {
+    outline: 2px solid var(--vscode-focusBorder, #007acc);
+    outline-offset: 1px;
+}
+
+/* ── Shared component: Badge ───────────────────────────────────────── */
+.badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border-radius: 999px;
+    border: 1px solid var(--vscode-widget-border, #3c3c3c);
+    background: var(--vscode-badge-background, #4d4d4d);
+    color: var(--vscode-badge-foreground, #fff);
+    padding: 3px 10px;
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+/* ── Shared component: Button ──────────────────────────────────────── */
+.btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 32px;
+    padding: 6px 14px;
+    border: none;
+    border-radius: 4px;
+    font: inherit;
+    font-weight: 600;
+    font-size: 12px;
+    cursor: pointer;
+    background: var(--vscode-button-background, #0e639c);
+    color: var(--vscode-button-foreground, #fff);
+    transition: opacity 0.12s ease;
+}
+
+.btn:hover {
+    background: var(--vscode-button-hoverBackground, #1177bb);
+}
+
+.btn-secondary {
+    background: var(--vscode-button-secondaryBackground, #3a3d41);
+    color: var(--vscode-button-secondaryForeground, #ccc);
+}
+
+.btn-secondary:hover {
+    background: var(--vscode-button-secondaryHoverBackground, #45494e);
+}
+
+.btn-ghost {
+    background: transparent;
+    color: var(--vscode-foreground, #ccc);
+    border: 1px solid var(--vscode-widget-border, #3c3c3c);
+}
+
+.btn-ghost:hover {
+    background: var(--vscode-list-hoverBackground, rgba(255,255,255,0.05));
+}
+
+.btn-danger {
+    background: transparent;
+    color: var(--vscode-errorForeground, #f44747);
+    border: 1px solid var(--vscode-errorForeground, #f44747);
+}
+
+.btn-danger:hover {
+    background: var(--vscode-inputValidation-errorBackground, rgba(244,71,71,0.12));
+}
+
+/* ── Shared component: Card ────────────────────────────────────────── */
+.card {
+    background: var(--vscode-editor-background, #1e1e1e);
+    border: 1px solid var(--vscode-widget-border, #3c3c3c);
+    border-radius: 8px;
+    padding: 14px;
+}
+
+/* ── Shared component: Panel section ───────────────────────────────── */
+.panel-section {
+    background: var(--vscode-sideBar-background, #252526);
+    border: 1px solid var(--vscode-widget-border, #3c3c3c);
+    border-radius: 10px;
+    padding: 16px;
+}
+
+/* ── Shared component: Input fields ────────────────────────────────── */
+.field {
+    width: 100%;
+    border: 1px solid var(--vscode-input-border, #3c3c3c);
+    border-radius: 4px;
+    background: var(--vscode-input-background, #3c3c3c);
+    color: var(--vscode-input-foreground, #ccc);
+    padding: 8px 10px;
+    font: inherit;
+}
+
+.field::placeholder {
+    color: var(--vscode-input-placeholderForeground, #888);
+}
+
+.field:focus {
+    border-color: var(--vscode-focusBorder, #007acc);
+}
+
+textarea.field {
+    min-height: 64px;
+    resize: vertical;
+}
+
+/* ── Utility: muted text ───────────────────────────────────────────── */
+.muted {
+    color: var(--vscode-descriptionForeground, #888);
+}
+
+/* ── Utility: status colors ────────────────────────────────────────── */
+.status-running  { color: var(--vscode-testing-runAction, #4ec9b0); }
+.status-done     { color: var(--vscode-terminal-ansiGreen, #4ec9b0); }
+.status-error    { color: var(--vscode-errorForeground, #f44747); }
+.status-starting { color: var(--vscode-terminal-ansiYellow, #dcdcaa); }
+.status-pending  { color: var(--vscode-descriptionForeground, #888); }
+
+/* ── Status transition animation ──────────────────────────────────── */
+[class*="status-"] {
+    transition: color 0.2s ease;
+}
+
+/* ── Loading skeleton ─────────────────────────────────────────────── */
+.skeleton {
+    background: linear-gradient(
+        90deg,
+        var(--vscode-editor-background, #1e1e1e) 25%,
+        var(--vscode-sideBar-background, #252526) 50%,
+        var(--vscode-editor-background, #1e1e1e) 75%
+    );
+    background-size: 200% 100%;
+    animation: skeleton-pulse 1.5s ease-in-out infinite;
+    border-radius: 4px;
+    color: transparent !important;
+    pointer-events: none;
+    user-select: none;
+}
+
+.skeleton-line {
+    height: 14px;
+    margin-bottom: 8px;
+}
+
+.skeleton-block {
+    height: 48px;
+    margin-bottom: 10px;
+}
+
+@keyframes skeleton-pulse {
+    0% { background-position: 200% 0; }
+    100% { background-position: -200% 0; }
+}
+
+/* ── Fade-in for freshly loaded content ───────────────────────────── */
+.fade-in {
+    animation: fadeIn 0.2s ease-out;
+}
+
+@keyframes fadeIn {
+    from { opacity: 0; transform: translateY(4px); }
+    to   { opacity: 1; transform: translateY(0); }
+}
+
+/* ── Responsive utilities ──────────────────────────────────────────── */
+.responsive-grid {
+    display: grid;
+    gap: 12px;
+}
+
+/* Stack vertically when sidebar is narrow (<300px) */
+@media (max-width: 300px) {
+    .responsive-grid { grid-template-columns: 1fr; }
+    .responsive-2col  { grid-template-columns: 1fr; }
+    .responsive-stats { grid-template-columns: 1fr; }
+
+    .panel-section { padding: 10px; border-radius: 6px; }
+    .badge { font-size: 10px; padding: 2px 6px; }
+    h1 { font-size: 16px; }
+    h2 { font-size: 14px; }
+}
+
+/* 2-column toolbar for medium widths */
+@media (min-width: 301px) and (max-width: 560px) {
+    .responsive-2col  { grid-template-columns: 1fr 1fr; }
+    .responsive-stats { grid-template-columns: repeat(2, 1fr); }
+}
+
+/* Full-width layouts for wider panels */
+@media (min-width: 561px) {
+    .responsive-2col  { grid-template-columns: 1fr 1fr; }
+    .responsive-stats { grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); }
+}
+
+@media (min-width: 800px) {
+    .responsive-2col  { grid-template-columns: repeat(3, 1fr); }
+}
+
+/* ── Smooth scroll (opt-in via class, respects reduced motion) ────── */
+.smooth-scroll {
+    scroll-behavior: smooth;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .smooth-scroll { scroll-behavior: auto; }
+    .fade-in { animation: none; }
+    .skeleton { animation: none; }
+    [class*="status-"] { transition: none; }
+    .action-button { transition: none; }
+    .btn { transition: none; }
+}
+
+/* ── Scrollbar styling (match VS Code) ─────────────────────────────── */
+::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+}
+
+::-webkit-scrollbar-thumb {
+    background: var(--vscode-scrollbarSlider-background, rgba(121,121,121,.4));
+    border-radius: 5px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+    background: var(--vscode-scrollbarSlider-hoverBackground, rgba(100,100,100,.7));
+}
+
+::-webkit-scrollbar-thumb:active {
+    background: var(--vscode-scrollbarSlider-activeBackground, rgba(191,191,191,.4));
+}
+
+::-webkit-scrollbar-track {
+    background: transparent;
+}

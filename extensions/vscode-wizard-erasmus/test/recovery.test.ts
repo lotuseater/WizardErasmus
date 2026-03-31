@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { RecoveryTracker, fallbackActionForSuggestion, timeoutForSuggestion } from '../src/recovery';
+import { RecoveryTracker, describeRecoveryAction, fallbackActionForSuggestion, timeoutForSuggestion } from '../src/recovery';
 import { TeamSnapshot } from '../src/team-model';
 import { RecoverySettings, RecoverySuggestion } from '../src/wizard-service';
 
@@ -56,6 +56,71 @@ function makeSnapshot(lastCheckedOffsetMs: number, overrides: Record<string, unk
     };
 }
 
+describe('describeRecoveryAction', () => {
+    it('maps all action types to human-readable strings', () => {
+        assert.equal(describeRecoveryAction('read_output'), 'Inspect output');
+        assert.equal(describeRecoveryAction('remind'), 'Send reminder');
+        assert.equal(describeRecoveryAction('restart'), 'Restart worker');
+        assert.equal(describeRecoveryAction('replace'), 'Replace worker');
+        assert.equal(describeRecoveryAction('request_evidence'), 'Request evidence');
+        assert.equal(describeRecoveryAction('pause'), 'Pause recovery');
+        assert.equal(describeRecoveryAction('escalate'), 'Escalate');
+    });
+});
+
+describe('fallbackActionForSuggestion', () => {
+    it('returns escalate for low-confidence suggestions', () => {
+        const suggestion: RecoverySuggestion = {
+            action: 'replace', confidence: 0.3, confidence_level: 'low',
+            severity: 'error', summary: 'Risky', reason: 'test', auto_apply: false,
+        };
+        assert.equal(fallbackActionForSuggestion(suggestion), 'escalate');
+    });
+
+    it('returns original action for high-confidence suggestions', () => {
+        const suggestion: RecoverySuggestion = {
+            action: 'restart', confidence: 0.9, confidence_level: 'high',
+            severity: 'warning', summary: 'OK', reason: 'test', auto_apply: true,
+        };
+        assert.equal(fallbackActionForSuggestion(suggestion), 'restart');
+    });
+
+    it('returns original action for medium-confidence suggestions', () => {
+        const suggestion: RecoverySuggestion = {
+            action: 'remind', confidence: 0.6, confidence_level: 'medium',
+            severity: 'warning', summary: 'Maybe', reason: 'test', auto_apply: false,
+        };
+        assert.equal(fallbackActionForSuggestion(suggestion), 'remind');
+    });
+});
+
+describe('timeoutForSuggestion', () => {
+    it('uses longer timeout for low-confidence suggestions', () => {
+        const suggestion: RecoverySuggestion = {
+            action: 'replace', confidence: 0.3, confidence_level: 'low',
+            severity: 'error', summary: 'Risky', reason: 'test', auto_apply: false,
+        };
+        assert.equal(timeoutForSuggestion(settings, suggestion), 5 * 60 * 1000);
+    });
+
+    it('uses configured timeout for high-confidence suggestions', () => {
+        const suggestion: RecoverySuggestion = {
+            action: 'restart', confidence: 0.9, confidence_level: 'high',
+            severity: 'warning', summary: 'OK', reason: 'test', auto_apply: true,
+        };
+        assert.equal(timeoutForSuggestion(settings, suggestion), settings.notificationTimeoutMs);
+    });
+
+    it('uses at least 5 minutes for low-confidence even if notification timeout is higher', () => {
+        const longSettings: RecoverySettings = { ...settings, notificationTimeoutMs: 600_000 };
+        const suggestion: RecoverySuggestion = {
+            action: 'replace', confidence: 0.3, confidence_level: 'low',
+            severity: 'error', summary: 'Risky', reason: 'test', auto_apply: false,
+        };
+        assert.equal(timeoutForSuggestion(longSettings, suggestion), 600_000);
+    });
+});
+
 describe('recovery', () => {
     it('tracks stale and no-progress refresh counts across snapshots', () => {
         const tracker = new RecoveryTracker();
@@ -101,5 +166,46 @@ describe('recovery', () => {
 
         assert.equal(fallbackActionForSuggestion(suggestion), 'escalate');
         assert.equal(timeoutForSuggestion(settings, suggestion), 5 * 60 * 1000);
+    });
+
+    it('ignores overseer members', () => {
+        const tracker = new RecoveryTracker();
+        const snapshot: TeamSnapshot = {
+            ...makeSnapshot(20 * 60 * 1000),
+        };
+        snapshot.teams[0].members = [{
+            instance_id: 'overseer-1',
+            role: 'overseer',
+            status: 'working',
+            last_checked: snapshot.generatedAt - 20 * 60 * 1000,
+        }];
+
+        const targets = tracker.observe(snapshot, settings);
+        assert.equal(targets.length, 0);
+    });
+
+    it('cleans up entries for members no longer in snapshot', () => {
+        const tracker = new RecoveryTracker();
+
+        // First observe with a worker
+        tracker.observe(makeSnapshot(9 * 60 * 1000), settings);
+
+        // Second observe with no members (worker removed)
+        const emptySnapshot: TeamSnapshot = {
+            ...makeSnapshot(0),
+        };
+        emptySnapshot.teams[0].members = [];
+        const targets = tracker.observe(emptySnapshot, settings);
+        assert.equal(targets.length, 0);
+
+        // Re-add a worker — should start fresh (noProgressRefreshes = 0)
+        const fresh = tracker.observe(makeSnapshot(9 * 60 * 1000), settings);
+        assert.equal(fresh[0].observation.noProgressRefreshes, 0);
+    });
+
+    it('ignores done workers', () => {
+        const tracker = new RecoveryTracker();
+        const targets = tracker.observe(makeSnapshot(20 * 60 * 1000, { status: 'done' }), settings);
+        assert.equal(targets.length, 0);
     });
 });

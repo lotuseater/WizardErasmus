@@ -1,0 +1,93 @@
+import codex_cli_wrapper
+
+
+def test_turn_start_injects_preflight_block_and_preserves_cwd():
+    state = codex_cli_wrapper.ProxyState()
+    state.set_thread_cwd("thread-1", r"c:\repo")
+
+    def fake_preflight_runner(**kwargs):
+        assert kwargs["prompt"] == "fix the build"
+        assert kwargs["cwd"] == r"c:\repo"
+        assert kwargs["session_id"] == "thread-1"
+        return {"preflight_block": "<codex-preflight>\nctx\n</codex-preflight>"}
+
+    message = {
+        "id": "3",
+        "method": "turn/start",
+        "params": {
+            "threadId": "thread-1",
+            "input": [
+                {
+                    "type": "text",
+                    "text": "fix the build",
+                    "text_elements": [
+                        {"byteRange": {"start": 0, "end": 3}}
+                    ],
+                }
+            ],
+        },
+    }
+
+    rewritten = codex_cli_wrapper.maybe_rewrite_client_request(
+        message,
+        state,
+        preflight_runner=fake_preflight_runner,
+    )
+
+    text_item = rewritten["params"]["input"][0]
+    assert text_item["text"].startswith("<codex-preflight>")
+    assert text_item["text"].endswith("fix the build")
+    assert text_item["text_elements"][0]["byteRange"]["start"] > 0
+
+
+def test_turn_request_skips_slash_command():
+    state = codex_cli_wrapper.ProxyState()
+    message = {
+        "id": "4",
+        "method": "turn/start",
+        "params": {
+            "threadId": "thread-2",
+            "input": [{"type": "text", "text": "/review"}],
+        },
+    }
+
+    rewritten = codex_cli_wrapper.maybe_rewrite_client_request(
+        message,
+        state,
+        preflight_runner=lambda **_: {"preflight_block": "should not run"},
+    )
+
+    assert rewritten == message
+
+
+def test_server_response_updates_thread_context():
+    state = codex_cli_wrapper.ProxyState()
+    state.remember_pending_thread_request("2", "thread/start", r"c:\repo")
+
+    response = {
+        "id": "2",
+        "result": {
+            "cwd": r"c:\repo",
+            "thread": {
+                "id": "thread-abc",
+                "cwd": r"c:\repo",
+            },
+        },
+    }
+
+    codex_cli_wrapper._update_state_from_server_message(response, state)
+
+    assert state.resolve_thread_cwd("thread-abc") == r"c:\repo"
+
+
+def test_extract_file_hints_uses_mentions_and_local_images():
+    items = [
+        {"type": "mention", "path": r"c:\repo\src\main.cpp", "name": "main.cpp"},
+        {"type": "localImage", "path": r"c:\repo\shot.png"},
+        {"type": "text", "text": "hello"},
+    ]
+
+    hints = codex_cli_wrapper._extract_file_hints(items)
+
+    assert r"c:\repo\src\main.cpp" in hints
+    assert r"c:\repo\shot.png" in hints

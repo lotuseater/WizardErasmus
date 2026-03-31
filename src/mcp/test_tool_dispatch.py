@@ -25,6 +25,9 @@ if os.path.exists(TEST_DB):
 import wizard_db as db
 import wizard_mcp_server as mcp
 
+# Force subprocess path even if dab_inline was loaded by a prior test module
+mcp._HAS_DAB_INLINE = False
+
 
 @pytest.fixture(autouse=True)
 def clean_db():
