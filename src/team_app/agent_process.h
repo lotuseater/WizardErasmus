@@ -46,6 +46,13 @@ struct AgentProcess {
     ~AgentProcess();
 };
 
+// Result from running a Python script synchronously
+struct PythonResult {
+    bool success = false;
+    std::string json_output;
+    int exit_code = -1;
+};
+
 class AgentManager {
 public:
     void setNotifyHwnd(HWND hwnd) { notifyHwnd_ = hwnd; }
@@ -59,6 +66,11 @@ public:
     std::vector<AgentProcess*> getAll();
     void killAll();
     void pollOutput(std::function<void(AgentProcess*, const std::string&)> onOutput);
+
+    // Run a Python script synchronously, piping json_input to stdin, capturing stdout
+    PythonResult runPythonScript(const std::string& script_path,
+                                const std::string& json_input,
+                                int timeout_ms = 10000);
 
 private:
     std::vector<std::unique_ptr<AgentProcess>> processes_;

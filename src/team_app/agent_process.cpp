@@ -324,6 +324,84 @@ void AgentManager::killAll() {
     for (auto& p : processes_) p->kill();
 }
 
+PythonResult AgentManager::runPythonScript(const std::string& script_path,
+                                            const std::string& json_input,
+                                            int timeout_ms) {
+    PythonResult result;
+
+    // Write JSON input to temp file
+    char tmpPath[MAX_PATH];
+    GetTempPathA(MAX_PATH, tmpPath);
+    std::string inputFile = std::string(tmpPath) + "_wizard_py_input.json";
+    {
+        FILE* f = fopen(inputFile.c_str(), "wb");
+        if (!f) return result;
+        fwrite(json_input.c_str(), 1, json_input.size(), f);
+        fclose(f);
+    }
+
+    // Build command: python script.py < input.json
+    std::string cmd = "python \"" + script_path + "\" < \"" + inputFile + "\"";
+
+    // Create pipes for stdout capture
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, TRUE };
+    HANDLE hReadPipe = nullptr, hWritePipe = nullptr;
+    CreatePipe(&hReadPipe, &hWritePipe, &sa, 0);
+    SetHandleInformation(hReadPipe, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOA si = { sizeof(si) };
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.hStdOutput = hWritePipe;
+    si.hStdError = hWritePipe;
+    si.hStdInput = INVALID_HANDLE_VALUE;
+    si.wShowWindow = SW_HIDE;
+
+    PROCESS_INFORMATION pi = {};
+    std::string fullCmd = "cmd.exe /c " + cmd;
+
+    BOOL ok = CreateProcessA(
+        nullptr, fullCmd.data(),
+        nullptr, nullptr, TRUE,
+        CREATE_NO_WINDOW, nullptr, nullptr,
+        &si, &pi
+    );
+
+    CloseHandle(hWritePipe);
+
+    if (!ok) {
+        CloseHandle(hReadPipe);
+        _unlink(inputFile.c_str());
+        return result;
+    }
+
+    // Read stdout with timeout
+    DWORD waitResult = WaitForSingleObject(pi.hProcess, timeout_ms);
+    if (waitResult == WAIT_TIMEOUT) {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 2000);
+    }
+
+    // Read all available output
+    char buf[8192];
+    DWORD bytesRead = 0;
+    while (ReadFile(hReadPipe, buf, sizeof(buf) - 1, &bytesRead, nullptr) && bytesRead > 0) {
+        buf[bytesRead] = '\0';
+        result.json_output.append(buf, bytesRead);
+    }
+
+    DWORD exitCode = 1;
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    result.exit_code = static_cast<int>(exitCode);
+    result.success = (exitCode == 0 && !result.json_output.empty());
+
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    CloseHandle(hReadPipe);
+    _unlink(inputFile.c_str());
+
+    return result;
+}
+
 void AgentManager::pollOutput(std::function<void(AgentProcess*, const std::string&)> onOutput) {
     for (auto& p : processes_) {
         std::string out = p->drainOutput();
