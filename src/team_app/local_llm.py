@@ -18,7 +18,7 @@ from urllib.error import URLError
 
 OLLAMA_URL = "http://localhost:11434"
 DEFAULT_MODEL = "qwen2.5-coder:3b"
-FAST_MODEL = "llama3.2:1b"
+FAST_MODEL = "qwen2.5-coder:3b"  # Use same model until llama3.2:1b is pulled
 
 # Cache availability to avoid repeated 3s timeout probes
 _ollama_available = None
@@ -29,7 +29,7 @@ def check_ollama_available() -> dict:
     """Probe Ollama server. Returns available models and latency."""
     try:
         t0 = time.time()
-        resp = urlopen(f"{OLLAMA_URL}/api/tags", timeout=3)
+        resp = urlopen(f"{OLLAMA_URL}/api/tags", timeout=8)
         data = json.loads(resp.read())
         models = [m["name"] for m in data.get("models", [])]
         return {
