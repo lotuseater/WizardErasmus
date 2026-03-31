@@ -4,6 +4,7 @@
 
 #include <string>
 #include <vector>
+#include <map>
 #include <mutex>
 
 #include "agent_process.h"
@@ -117,8 +118,19 @@ private:
     std::string fenrus_history_;      // Accumulated Fenrus exchanges
     std::string target_project_path_; // Extracted from task (e.g., C:\...\DonutGame)
     std::string erasmus_plan_;        // Final approved plan for reference
-    int worker_retries_ = 0;         // Number of worker restarts
-    static constexpr int kMaxWorkerRetries = 2;
+    std::string project_summary_;     // Cached from project scanner
+    std::map<std::string, int> worker_retry_count_;  // Per-worker retry counter
+    static constexpr int kMaxRetriesPerWorker = 2;
+
+    // Token savings tracking
+    struct TokenMetrics {
+        int total_claude_calls = 0;
+        int preprocessed_calls = 0;
+        int local_llm_calls = 0;
+        int fallback_count = 0;
+        int estimated_tokens_saved = 0;
+    };
+    TokenMetrics token_metrics_;
 
     // Tree data
     std::vector<TreeAgent> tree_agents_;
