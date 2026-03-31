@@ -57,7 +57,11 @@ def classify_worker_status_heuristic(output: str) -> dict:
 
 
 def classify_worker_status(output: str) -> dict:
-    """Classify worker status using LLM with heuristic fallback."""
+    """Classify worker status using LLM with heuristic fallback.
+    Self-assessment: classification is always suitable for local model."""
+    assessment = local_llm.should_use_local("classify worker status", len(output))
+    if not assessment["use_local"]:
+        return classify_worker_status_heuristic(output)
     result = local_llm.classify(output[-500:], WORKER_STATUSES)
     if result["fallback"]:
         return classify_worker_status_heuristic(output)
@@ -65,10 +69,15 @@ def classify_worker_status(output: str) -> dict:
 
 
 def summarize_worker_output(worker_id: str, output: str) -> str:
-    """Generate 1-sentence summary of worker output."""
+    """Generate 1-sentence summary of worker output.
+    Self-assessment: very long or complex output may be better left for Claude."""
+    assessment = local_llm.should_use_local("summarize worker output", len(output))
+    if not assessment["use_local"]:
+        # Too complex — return a truncated excerpt instead of LLM summary
+        lines = [l.strip() for l in output.strip().split("\n") if l.strip()]
+        return lines[-1][:200] if lines else "(no output)"
     result = local_llm.summarize(output[-1500:], max_words=30)
     if result["fallback"]:
-        # Heuristic: extract last meaningful line
         lines = [l.strip() for l in output.strip().split("\n") if l.strip()]
         return lines[-1][:200] if lines else "(no output)"
     return result["summary"]

@@ -63,6 +63,89 @@ def _is_ollama_up() -> bool:
     return _ollama_available
 
 
+
+# ── Self-assessment: decide when local LLM should handle a task ───
+
+# Tasks the local model handles well (fast, accurate enough)
+_GOOD_FOR_LOCAL = {
+    "classify", "categorize", "status", "label", "tag",
+    "summarize", "summary", "brief", "compress", "shorten",
+    "commit message", "changelog",
+    "extract", "parse", "list files", "find pattern",
+    "simple", "trivial", "straightforward",
+}
+
+# Tasks that need Claude (too complex for 3B model)
+_NEEDS_CLOUD = {
+    "architect", "design", "refactor", "restructure",
+    "debug", "diagnose", "root cause", "investigate",
+    "implement", "write code", "create", "build", "develop",
+    "security", "vulnerability", "audit",
+    "review", "quality", "improve",
+    "plan", "strategy", "decompose",
+    "explain", "teach", "document",
+    "test", "verify", "validate",
+    "novel", "creative", "innovative",
+}
+
+
+def should_use_local(task_description: str, input_length: int = 0) -> dict:
+    """Decide whether the local LLM can handle this task or if Claude should.
+
+    Heuristic scoring (no LLM call needed — this must be instant):
+    - Short classification/summarization tasks → local
+    - Long complex reasoning/implementation → cloud
+    - Very short input (<100 chars) → local can handle
+    - Very long input (>5000 chars) → local may struggle with context
+
+    Returns: {"use_local": bool, "reason": str, "confidence": float}
+    """
+    desc = task_description.lower()
+
+    # Score for local vs cloud
+    local_score = 0
+    cloud_score = 0
+
+    for keyword in _GOOD_FOR_LOCAL:
+        if keyword in desc:
+            local_score += 1
+
+    for keyword in _NEEDS_CLOUD:
+        if keyword in desc:
+            cloud_score += 1
+
+    # Input length heuristics
+    if input_length < 200:
+        local_score += 1  # Short input is easy for local
+    elif input_length > 5000:
+        cloud_score += 1  # Long context may overwhelm small model
+
+    # If task description itself is short, it's likely a simple task
+    if len(desc) < 50:
+        local_score += 1
+
+    # Decision
+    if cloud_score > local_score:
+        return {
+            "use_local": False,
+            "reason": "task too complex for local model",
+            "confidence": min(0.95, 0.5 + 0.1 * (cloud_score - local_score)),
+        }
+    elif local_score > 0:
+        return {
+            "use_local": True,
+            "reason": "task suitable for local model",
+            "confidence": min(0.95, 0.5 + 0.1 * (local_score - cloud_score)),
+        }
+    else:
+        # Default: use local for efficiency, Claude as backup
+        return {
+            "use_local": True,
+            "reason": "defaulting to local for efficiency",
+            "confidence": 0.5,
+        }
+
+
 def generate(prompt: str, model: str = DEFAULT_MODEL,
              max_tokens: int = 500, temperature: float = 0.3,
              timeout_s: float = 15.0) -> dict:
@@ -190,6 +273,11 @@ def main():
             payload["text"],
             max_words=payload.get("max_words", 100),
             model=payload.get("model", DEFAULT_MODEL),
+        )
+    elif action == "should_use_local":
+        result = should_use_local(
+            payload.get("task", ""),
+            payload.get("input_length", 0),
         )
     else:
         result = {"error": f"Unknown action: {action}", "fallback": True}
