@@ -46,6 +46,9 @@ public:
     int run(HINSTANCE hInstance, int nCmdShow);
 
 private:
+    enum class Phase { Idle, Planning, Execution, Synthesis, Validation, Complete };
+    enum class WorkerMode { Direct, Preprocessed, Tips };
+
     static LRESULT CALLBACK wndProc(HWND, UINT, WPARAM, LPARAM);
     LRESULT handleMessage(HWND, UINT, WPARAM, LPARAM);
 
@@ -115,6 +118,11 @@ private:
     void initAutomation();
     void pollAutomation();
     void shutdownAutomation();
+    void cleanupAutomationArtifactsOnExit();
+    void initRunLog();
+    void appendRunLogEvent(const std::string& event, const std::string& detail = {});
+    void setPhase(Phase phase, const std::string& reason = {});
+    void noteShutdownReason(const std::string& reason);
     std::string buildSnapshot();
     HWND automationControl(const std::string& name) const;
     bool automationSetText(const std::string& control, const std::wstring& text, std::string& error);
@@ -185,9 +193,6 @@ private:
     HBRUSH status_brush_ = nullptr;
     HBRUSH status_divider_brush_ = nullptr;
 
-    enum class Phase { Idle, Planning, Execution, Synthesis, Validation, Complete };
-    enum class WorkerMode { Direct, Preprocessed, Tips };
-
     int current_tab_ = 0;
     std::vector<ChatLine> chat_lines_;
     std::mutex chat_mutex_;
@@ -251,6 +256,9 @@ private:
     std::filesystem::path automation_cmd_path_;
     std::filesystem::path automation_resp_path_;
     std::filesystem::path automation_events_path_;
+    std::filesystem::path run_log_path_;
+    std::filesystem::path artifact_dir_;
+    std::filesystem::path run_artifact_dir_;
 
     AgentManager agents_;
 
@@ -264,6 +272,9 @@ private:
     bool headless_prompts_ = false;
     bool background_launch_mode_ = false;
     bool network_available_ = true;
+    bool keep_automation_artifacts_ = false;
+    bool had_agent_errors_ = false;
+    std::string shutdown_reason_ = "destroy";
     std::optional<bool> automation_trust_decision_;
 
     WNDPROC orig_prompt_proc_ = nullptr;

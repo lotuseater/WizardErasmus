@@ -158,6 +158,13 @@ def build_response(prompt: str) -> str:
 
 def main() -> int:
     prompt = sys.stdin.read()
+    delay_ms = 0
+    try:
+        delay_ms = max(0, int(os.environ.get("WIZARD_FAKE_AGENT_DELAY_MS", "0")))
+    except ValueError:
+        delay_ms = 0
+    if delay_ms:
+        time.sleep(delay_ms / 1000.0)
     tag = extract_tag(prompt)
     response = build_response(prompt)
     if tag:

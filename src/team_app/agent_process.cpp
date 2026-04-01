@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cstring>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <optional>
@@ -81,6 +82,24 @@ std::string wideToUtf8(const std::wstring& text) {
     WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, buffer.data(), len, nullptr, nullptr);
     buffer.resize(static_cast<size_t>(len - 1));
     return buffer;
+}
+
+std::filesystem::path teamAppArtifactRoot() {
+    for (const char* key : { "WIZARD_TEAM_APP_TEMP_DIR", "WIZARD_TEAM_APP_ARTIFACT_DIR" }) {
+        if (const char* env = std::getenv(key)) {
+            std::string value = trim(std::string(env));
+            if (!value.empty()) {
+                std::filesystem::path path = std::filesystem::u8path(value);
+                std::error_code ec;
+                std::filesystem::create_directories(path, ec);
+                return path;
+            }
+        }
+    }
+    std::error_code ec;
+    std::filesystem::path path = std::filesystem::temp_directory_path(ec) / "wizard_team_app" / "transient";
+    std::filesystem::create_directories(path, ec);
+    return path;
 }
 
 std::vector<std::string> splitCommandArgs(const std::string& raw) {
@@ -481,6 +500,7 @@ bool AgentProcess::spawn(const LaunchProfile& profile, const std::string& initia
     execLogBuffer_.clear();
     failedRun_.reset();
     currentRunTask_.reset();
+    cleanupTransientFiles();
 
     if (codexExecTransport_) {
         status = AgentStatus::Running;
@@ -507,11 +527,15 @@ bool AgentProcess::spawnLegacy(const std::string& initialPrompt, const std::stri
     SetHandleInformation(hInputWrite, HANDLE_FLAG_INHERIT, 0);
 
     auto resolved = resolveWorkingDir(cwd);
-    auto promptFile = (resolved / ("_wp_" + id + ".tmp")).string();
+    auto promptPath = artifactDir() / ("_wp_" + id + ".tmp");
+    auto batPath = promptPath.parent_path() / (promptPath.stem().string() + ".bat");
+    auto promptFile = promptPath.string();
     {
         std::ofstream out(promptFile, std::ios::binary | std::ios::trunc);
         out << initialPrompt;
     }
+    transientFiles_.push_back(promptPath);
+    transientFiles_.push_back(batPath);
 
     auto cmdLine = buildLegacyCommandLine(promptFile, resolvedCommand());
     auto wcwd = resolved.wstring();
@@ -1201,6 +1225,7 @@ void AgentProcess::kill() {
     if (hProcess) {
         TerminateProcess(hProcess, 1);
     }
+    cleanupTransientFiles();
 }
 
 AgentProcess::~AgentProcess() {
@@ -1215,6 +1240,22 @@ AgentProcess::~AgentProcess() {
             closePseudoConsole(hPseudoConsole);
         }
     }
+}
+
+std::filesystem::path AgentProcess::artifactDir() const {
+    std::filesystem::path path = teamAppArtifactRoot();
+    std::error_code ec;
+    std::filesystem::create_directories(path, ec);
+    return path;
+}
+
+void AgentProcess::cleanupTransientFiles() {
+    std::error_code ec;
+    for (const auto& path : transientFiles_) {
+        std::filesystem::remove(path, ec);
+        ec.clear();
+    }
+    transientFiles_.clear();
 }
 
 AgentProcess* AgentManager::spawn(const std::string& id, const std::string& role,
@@ -1268,10 +1309,11 @@ PythonResult AgentManager::runPythonScript(const std::string& script_path,
                                            const std::string& json_input,
                                            int timeout_ms) {
     PythonResult result;
-
-    char tmpPath[MAX_PATH];
-    GetTempPathA(MAX_PATH, tmpPath);
-    std::string inputFile = std::string(tmpPath) + "_wizard_py_input.json";
+    auto artifactRoot = teamAppArtifactRoot();
+    auto inputPath = artifactRoot / ("_wr_py_" +
+        std::to_string(static_cast<unsigned int>(GetCurrentProcessId())) + "_" +
+        std::to_string(static_cast<unsigned long long>(GetTickCount64())) + ".json");
+    std::string inputFile = inputPath.string();
     {
         std::ofstream out(inputFile, std::ios::binary | std::ios::trunc);
         out << json_input;
@@ -1283,7 +1325,7 @@ PythonResult AgentManager::runPythonScript(const std::string& script_path,
     result.exit_code = command.exit_code;
     result.json_output = command.output;
     std::error_code ec;
-    std::filesystem::remove(inputFile, ec);
+    std::filesystem::remove(inputPath, ec);
     return result;
 }
 

@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <mutex>
 #include <optional>
@@ -132,6 +133,8 @@ private:
     std::wstring buildConPtyCommandLine(const std::string& cwd) const;
     std::wstring buildLegacyCommandLine(const std::string& promptFile, const std::string& cli) const;
     std::string resolvedCommand() const;
+    std::filesystem::path artifactDir() const;
+    void cleanupTransientFiles();
 
     std::optional<ActiveTask> activeTask_;
     std::deque<QueuedTask> queuedTasks_;
@@ -148,6 +151,7 @@ private:
     std::string currentRunResponse_;
     std::string jsonLineBuffer_;
     std::string execLogBuffer_;
+    std::vector<std::filesystem::path> transientFiles_;
     std::atomic<unsigned long long> runStartTick_{ 0 };
     std::atomic<unsigned long long> lastOutputTick_{ 0 };
 };

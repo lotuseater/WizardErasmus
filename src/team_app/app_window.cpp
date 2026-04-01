@@ -83,6 +83,23 @@ std::string normalizeWhitespace(std::string value) {
     return trimCopy(normalized);
 }
 
+std::filesystem::path defaultRunArtifactRoot() {
+    if (const char* env = std::getenv("WIZARD_TEAM_APP_RUN_ARTIFACT_ROOT")) {
+        std::string value = trimCopy(std::string(env));
+        if (!value.empty()) {
+            return std::filesystem::u8path(value);
+        }
+    }
+    if (const char* env = std::getenv("LOCALAPPDATA")) {
+        std::string value = trimCopy(std::string(env));
+        if (!value.empty()) {
+            return std::filesystem::u8path(value) / "wizard_team_app" / "runs";
+        }
+    }
+    std::error_code ec;
+    return std::filesystem::temp_directory_path(ec) / "wizard_team_app" / "runs";
+}
+
 bool startsWith(std::string_view text, std::string_view prefix) {
     return text.size() >= prefix.size() && text.substr(0, prefix.size()) == prefix;
 }
@@ -243,9 +260,9 @@ void drawOwnerTab(const DRAWITEMSTRUCT* dis) {
     TabCtrl_GetItem(dis->hwndItem, dis->itemID, &item);
 
     const bool selected = (dis->itemState & ODS_SELECTED) != 0;
-    COLORREF fill = selected ? RGB(42, 38, 24) : RGB(18, 18, 18);
-    COLORREF border = selected ? RGB(184, 170, 82) : kBorderColor;
-    COLORREF text = selected ? kAccent : kDimText;
+    COLORREF fill = selected ? RGB(34, 30, 16) : RGB(8, 8, 12);
+    COLORREF border = selected ? RGB(184, 170, 82) : RGB(54, 54, 62);
+    COLORREF text = selected ? kAccent : RGB(170, 170, 136);
     if ((dis->itemState & ODS_DISABLED) != 0) {
         text = RGB(100, 100, 100);
     }
@@ -314,6 +331,31 @@ void appendFile(const std::filesystem::path& path, const std::string& line) {
     fputs(line.c_str(), f);
     fputc('\n', f);
     fclose(f);
+}
+
+std::string sanitizeFilePart(std::string value) {
+    for (char& ch : value) {
+        unsigned char byte = static_cast<unsigned char>(ch);
+        if (std::isalnum(byte) == 0 && ch != '-' && ch != '_') {
+            ch = '_';
+        }
+    }
+    return trimCopy(value);
+}
+
+std::string timestampForFilename() {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char buf[64] = {};
+    std::snprintf(buf, sizeof(buf), "%04u%02u%02u_%02u%02u%02u_%03u",
+        static_cast<unsigned>(st.wYear),
+        static_cast<unsigned>(st.wMonth),
+        static_cast<unsigned>(st.wDay),
+        static_cast<unsigned>(st.wHour),
+        static_cast<unsigned>(st.wMinute),
+        static_cast<unsigned>(st.wSecond),
+        static_cast<unsigned>(st.wMilliseconds));
+    return buf;
 }
 
 void richAppend(HWND rich, const std::wstring& text, COLORREF color, bool bold = false) {
@@ -917,6 +959,20 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         FillRect(hdc, &rc, bg_brush_);
         return 1;
     }
+    case WM_CLOSE:
+        noteShutdownReason("wm_close");
+        appendRunLogEvent("wm_close");
+        break;
+    case WM_QUERYENDSESSION:
+        noteShutdownReason("query_end_session");
+        appendRunLogEvent("query_end_session", std::to_string(static_cast<unsigned long long>(lp)));
+        return TRUE;
+    case WM_ENDSESSION:
+        if (wp) {
+            noteShutdownReason("end_session");
+            appendRunLogEvent("end_session", std::to_string(static_cast<unsigned long long>(lp)));
+        }
+        return 0;
     case WM_DESTROY:
         onDestroy();
         PostQuitMessage(0);
@@ -1043,7 +1099,7 @@ void AppWindow::createToolbar(HWND parent, HINSTANCE hInst) {
         0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_DANGER_CHECK), hInst, nullptr);
     SendMessageW(danger_check_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
 
-    command_label_ = CreateWindowExW(0, L"STATIC", L"Advanced Override",
+    command_label_ = CreateWindowExW(0, L"STATIC", L"Command Override",
         WS_CHILD | WS_VISIBLE,
         0, 0, 0, 0, parent, nullptr, hInst, nullptr);
     SendMessageW(command_label_, WM_SETFONT, reinterpret_cast<WPARAM>(font_bold_), TRUE);
@@ -1054,7 +1110,7 @@ void AppWindow::createToolbar(HWND parent, HINSTANCE hInst) {
     enableDarkChrome(command_edit_);
     SendMessageW(command_edit_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
     SendMessageW(command_edit_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(8, 8));
-    SendMessageW(command_edit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Advanced command override: executable [args...]"));
+    SendMessageW(command_edit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Optional launch command override, e.g. codex.exe or python wrapper"));
 
     orig_prompt_proc_ = reinterpret_cast<WNDPROC>(
         SetWindowLongPtrW(prompt_edit_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(promptSubclass)));
@@ -1094,7 +1150,7 @@ void AppWindow::createTabPanel(HWND parent, HINSTANCE hInst) {
     SendMessageW(chat_display_, WM_SETFONT, reinterpret_cast<WPARAM>(font_mono_), TRUE);
     SendMessageW(chat_display_, EM_SETBKGNDCOLOR, 0, static_cast<LPARAM>(kEditBg));
 
-    chat_hint_label_ = CreateWindowExW(0, L"STATIC", L"Leaders Chat  Enter sends  Shift+Enter newline",
+    chat_hint_label_ = CreateWindowExW(0, L"STATIC", L"Leaders Chat  Enter sends. Shift+Enter adds a newline.",
         WS_CHILD | WS_VISIBLE,
         0, 0, 0, 0, parent, nullptr, hInst, nullptr);
     SendMessageW(chat_hint_label_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
@@ -1132,7 +1188,7 @@ void AppWindow::createTabPanel(HWND parent, HINSTANCE hInst) {
         }
     });
 
-    terminal_hint_label_ = CreateWindowExW(0, L"STATIC", L"Selected Agent  Enter sends  Shift+Enter newline",
+    terminal_hint_label_ = CreateWindowExW(0, L"STATIC", L"Selected Agent  Enter sends. Shift+Enter adds a newline.",
         WS_CHILD | WS_VISIBLE,
         0, 0, 0, 0, parent, nullptr, hInst, nullptr);
     SendMessageW(terminal_hint_label_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
@@ -1253,17 +1309,17 @@ void AppWindow::onSize(int w, int h) {
         return;
     }
 
-    MoveWindow(task_label_, 12, 8, 180, 18, TRUE);
-    MoveWindow(task_hint_label_, std::max(220, w - 360), 8, 348, 18, TRUE);
-    MoveWindow(prompt_edit_, 12, 28, std::max(200, w - 108), 48, TRUE);
-    MoveWindow(go_button_, w - 84, 28, 72, 48, TRUE);
-    MoveWindow(launcher_label_, 12, 84, 120, 18, TRUE);
-    MoveWindow(model_label_, 196, 84, 120, 18, TRUE);
-    MoveWindow(command_label_, 522, 84, 180, 18, TRUE);
-    MoveWindow(launcher_combo_, 12, 104, 170, 28, TRUE);
-    MoveWindow(model_edit_, 196, 104, 164, 28, TRUE);
-    MoveWindow(danger_check_, 372, 106, 138, 24, TRUE);
-    MoveWindow(command_edit_, 522, 104, std::max(120, w - 534), 28, TRUE);
+    MoveWindow(task_label_, 12, 8, 180, 20, TRUE);
+    MoveWindow(task_hint_label_, std::max(220, w - 392), 8, 380, 20, TRUE);
+    MoveWindow(prompt_edit_, 12, 30, std::max(200, w - 108), 64, TRUE);
+    MoveWindow(go_button_, w - 84, 30, 72, 64, TRUE);
+    MoveWindow(launcher_label_, 12, 102, 120, 20, TRUE);
+    MoveWindow(model_label_, 196, 102, 120, 20, TRUE);
+    MoveWindow(command_label_, 544, 102, 190, 20, TRUE);
+    MoveWindow(launcher_combo_, 12, 124, 170, 32, TRUE);
+    MoveWindow(model_edit_, 196, 124, 164, 32, TRUE);
+    MoveWindow(danger_check_, 372, 126, 160, 28, TRUE);
+    MoveWindow(command_edit_, 544, 124, std::max(120, w - 556), 32, TRUE);
 
     int content_top = kToolbarHeight;
     int content_h = h - kToolbarHeight - kStatusHeight;
@@ -1280,12 +1336,12 @@ void AppWindow::onSize(int w, int h) {
     int cy = content_top + tab_rc.top;
     int cw = tab_rc.right - tab_rc.left;
     int ch = tab_rc.bottom - tab_rc.top;
-    int hint_h = 18;
-    int input_h = 54;
-    int send_w = 72;
+    int hint_h = 24;
+    int input_h = 74;
+    int send_w = 76;
 
     MoveWindow(chat_display_, cx, cy, cw, std::max(50, ch - input_h - hint_h - 10), TRUE);
-    MoveWindow(chat_hint_label_, cx, cy + ch - input_h - hint_h - 4, std::max(80, cw - send_w - 4), hint_h, TRUE);
+    MoveWindow(chat_hint_label_, cx, cy + ch - input_h - hint_h - 6, std::max(80, cw - send_w - 6), hint_h, TRUE);
     MoveWindow(chat_input_, cx, cy + ch - input_h, std::max(50, cw - send_w - 4), input_h, TRUE);
     MoveWindow(chat_send_, cx + cw - send_w, cy + ch - input_h, send_w, input_h, TRUE);
 
@@ -1298,7 +1354,7 @@ void AppWindow::onSize(int w, int h) {
     int tcw = agent_rc.right - agent_rc.left;
     int tch = agent_rc.bottom - agent_rc.top;
     MoveWindow(terminal_view_.hwnd(), tcx, tcy, tcw, std::max(50, tch - input_h - hint_h - 10), TRUE);
-    MoveWindow(terminal_hint_label_, tcx, tcy + tch - input_h - hint_h - 4, std::max(80, tcw - send_w - 4), hint_h, TRUE);
+    MoveWindow(terminal_hint_label_, tcx, tcy + tch - input_h - hint_h - 6, std::max(80, tcw - send_w - 6), hint_h, TRUE);
     MoveWindow(terminal_input_, tcx, tcy + tch - input_h, std::max(50, tcw - send_w - 4), input_h, TRUE);
     MoveWindow(terminal_send_, tcx + tcw - send_w, tcy + tch - input_h, send_w, input_h, TRUE);
 
@@ -1311,8 +1367,8 @@ void AppWindow::onSize(int w, int h) {
     MoveWindow(status_primary_, 12, status_y + 6, 306, kStatusHeight - 10, TRUE);
     MoveWindow(status_agents_, 344, status_y + 6, 214, kStatusHeight - 10, TRUE);
     MoveWindow(status_meta_, 584, status_y + 6, std::max(120, w - 596), kStatusHeight - 10, TRUE);
-    SendMessageW(tab_ctrl_, TCM_SETITEMSIZE, 0, MAKELPARAM(140, 28));
-    SendMessageW(agent_tab_ctrl_, TCM_SETITEMSIZE, 0, MAKELPARAM(128, 26));
+    SendMessageW(tab_ctrl_, TCM_SETITEMSIZE, 0, MAKELPARAM(144, 32));
+    SendMessageW(agent_tab_ctrl_, TCM_SETITEMSIZE, 0, MAKELPARAM(132, 30));
     refreshContentZOrder();
     updateTerminalSelection();
 }
@@ -1572,6 +1628,17 @@ LRESULT AppWindow::onNotify(NMHDR* nmhdr) {
         return 0;
     }
 
+    if ((nmhdr->idFrom == IDC_TAB_CTRL || nmhdr->idFrom == IDC_AGENT_TAB_CTRL) &&
+        nmhdr->code == NM_CUSTOMDRAW) {
+        auto* custom = reinterpret_cast<NMCUSTOMDRAW*>(nmhdr);
+        if (custom->dwDrawStage == CDDS_PREPAINT) {
+            fillSolidRect(custom->hdc, custom->rc,
+                nmhdr->idFrom == IDC_TAB_CTRL ? RGB(6, 6, 10) : RGB(4, 4, 8));
+            return CDRF_NOTIFYITEMDRAW;
+        }
+        return CDRF_DODEFAULT;
+    }
+
     if (nmhdr->idFrom == IDC_TAB_CTRL && nmhdr->code == TCN_SELCHANGE) {
         showTab(TabCtrl_GetCurSel(tab_ctrl_));
     }
@@ -1727,8 +1794,10 @@ void AppWindow::onDestroy() {
     KillTimer(hwnd_, IDT_OVERSIGHT);
     KillTimer(hwnd_, IDT_NETWORK);
 
+    appendRunLogEvent("run_end");
     shutdownAutomation();
     agents_.killAll();
+    cleanupAutomationArtifactsOnExit();
 
     if (font_ui_) DeleteObject(font_ui_);
     if (font_mono_) DeleteObject(font_mono_);
@@ -2366,7 +2435,7 @@ void AppWindow::routePromptToAgent(const std::string& agent_id, const std::strin
 }
 void AppWindow::spawnWorkers(const std::string& erasmusPlan) {
     workers_launched_ = true;
-    phase_ = Phase::Execution;
+    setPhase(Phase::Execution, "workers_launched");
     workers_done_ = 0;
     workers_errored_ = 0;
     oversight_round_ = 0;
@@ -2555,7 +2624,7 @@ void AppWindow::onSubworkersDone(const std::string& worker_id) {
 }
 
 void AppWindow::onWorkersDone() {
-    phase_ = Phase::Synthesis;
+    setPhase(Phase::Synthesis, "workers_done");
     oversight_round_ = 0;
     addChatLine(L"System", L"All worker task prompts completed. Erasmus is synthesizing the results.", kDimText);
     setStatusText(0, L"Synthesis phase");
@@ -2578,7 +2647,7 @@ void AppWindow::onWorkersDone() {
 }
 
 void AppWindow::onSynthesisDone(const std::string& synthesis) {
-    phase_ = Phase::Validation;
+    setPhase(Phase::Validation, "synthesis_done");
     oversight_round_ = 0;
     synthesis_result_ = synthesis;
     updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
@@ -2603,7 +2672,7 @@ void AppWindow::onSynthesisDone(const std::string& synthesis) {
 }
 
 void AppWindow::onValidationDone(const std::string& validation) {
-    phase_ = Phase::Complete;
+    setPhase(Phase::Complete, "validation_done");
     validation_result_ = validation;
     updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
     updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
@@ -2634,15 +2703,25 @@ void AppWindow::onValidationDone(const std::string& validation) {
 }
 
 void AppWindow::updateAgentStatus(const std::string& idPrefix, const std::string& newStatus) {
+    bool changed = false;
     std::function<void(std::vector<TreeAgent>&)> apply = [&](std::vector<TreeAgent>& agents) {
         for (auto& agent : agents) {
             if (agent.id == idPrefix) {
-                agent.status = newStatus;
+                if (agent.status != newStatus) {
+                    agent.status = newStatus;
+                    changed = true;
+                }
             }
             apply(agent.children);
         }
     };
     apply(tree_agents_);
+    if (newStatus == "error" || newStatus == "paused") {
+        had_agent_errors_ = true;
+    }
+    if (changed) {
+        appendRunLogEvent("agent_status", idPrefix + " -> " + newStatus);
+    }
     refreshTree();
 }
 
@@ -2976,7 +3055,7 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     workers_launched_ = false;
     oversight_round_ = 0;
     review_round_ = 0;
-    phase_ = Phase::Planning;
+    setPhase(Phase::Planning, "task_started");
     plan_review_pending_ = false;
     leader_transcript_size_at_note_.clear();
     leader_last_peer_note_.clear();
@@ -3024,6 +3103,9 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
             }
         }).detach();
     }
+    appendRunLogEvent("task_started",
+        "project=" + (target_project_path_.empty() ? std::string("<none>") : target_project_path_) +
+        " | prompt_chars=" + std::to_string(current_task_utf8_.size()));
 
     std::string project_note;
     if (!target_project_path_.empty()) {
@@ -3085,9 +3167,53 @@ void AppWindow::initAutomation() {
             automation_prefix_ = value;
         }
     }
-    automation_cmd_path_ = automation_prefix_ + "_cmd.json";
-    automation_resp_path_ = automation_prefix_ + "_resp.jsonl";
-    automation_events_path_ = automation_prefix_ + "_events.jsonl";
+    if (const char* env = std::getenv("WIZARD_TEAM_APP_KEEP_AUTOMATION_ARTIFACTS")) {
+        keep_automation_artifacts_ = std::string_view(env) == "1";
+    }
+    const std::string session_name =
+        automation_prefix_ + "_" + std::to_string(static_cast<unsigned int>(GetCurrentProcessId())) + "_" + timestampForFilename();
+
+    if (const char* env = std::getenv("WIZARD_TEAM_APP_TEMP_DIR")) {
+        std::string value = trimCopy(std::string(env));
+        if (!value.empty()) {
+            artifact_dir_ = std::filesystem::u8path(value);
+        }
+    }
+    if (artifact_dir_.empty()) {
+        if (const char* env = std::getenv("WIZARD_TEAM_APP_ARTIFACT_DIR")) {
+            std::string value = trimCopy(std::string(env));
+            if (!value.empty()) {
+                artifact_dir_ = std::filesystem::u8path(value);
+            }
+        }
+    }
+    if (const char* env = std::getenv("WIZARD_TEAM_APP_RUN_ARTIFACT_DIR")) {
+        std::string value = trimCopy(std::string(env));
+        if (!value.empty()) {
+            run_artifact_dir_ = std::filesystem::u8path(value);
+        }
+    }
+    if (artifact_dir_.empty()) {
+        std::error_code ec;
+        artifact_dir_ = std::filesystem::temp_directory_path(ec) /
+            "wizard_team_app" /
+            "transient" /
+            std::filesystem::u8path(session_name);
+    }
+    if (run_artifact_dir_.empty()) {
+        run_artifact_dir_ = defaultRunArtifactRoot() / std::filesystem::u8path(session_name);
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(artifact_dir_, ec);
+    std::filesystem::create_directories(run_artifact_dir_, ec);
+    std::string artifact_env = artifact_dir_.string();
+    std::string run_artifact_env = run_artifact_dir_.string();
+    _putenv_s("WIZARD_TEAM_APP_TEMP_DIR", artifact_env.c_str());
+    _putenv_s("WIZARD_TEAM_APP_RUN_ARTIFACT_DIR", run_artifact_env.c_str());
+    automation_cmd_path_ = artifact_dir_ / (automation_prefix_ + "_cmd.json");
+    automation_resp_path_ = artifact_dir_ / (automation_prefix_ + "_resp.jsonl");
+    automation_events_path_ = artifact_dir_ / (automation_prefix_ + "_events.jsonl");
+    initRunLog();
 
     { FILE* f = _wfopen(automation_events_path_.c_str(), L"w"); if (f) fclose(f); }
     { FILE* f = _wfopen(automation_resp_path_.c_str(), L"w"); if (f) fclose(f); }
@@ -3096,8 +3222,74 @@ void AppWindow::initAutomation() {
             {"ts", static_cast<unsigned long long>(GetTickCount64())},
             {"type", "session_start"},
             {"pid", static_cast<unsigned int>(GetCurrentProcessId())},
-            {"automation_prefix", automation_prefix_}
+            {"automation_prefix", automation_prefix_},
+            {"run_log_path", run_log_path_.u8string()}
         }.dump());
+    appendRunLogEvent("session_start");
+}
+
+void AppWindow::initRunLog() {
+    std::string base = "team_app_run_" + timestampForFilename() +
+        "_pid" + std::to_string(static_cast<unsigned int>(GetCurrentProcessId())) +
+        "_" + sanitizeFilePart(automation_prefix_) + ".jsonl";
+    run_log_path_ = run_artifact_dir_ / base;
+    { FILE* f = _wfopen(run_log_path_.c_str(), L"w"); if (f) fclose(f); }
+    appendRunLogEvent("run_start");
+}
+
+void AppWindow::appendRunLogEvent(const std::string& event, const std::string& detail) {
+    if (run_log_path_.empty()) {
+        return;
+    }
+    json payload{
+        {"ts", static_cast<unsigned long long>(GetTickCount64())},
+        {"event", event},
+        {"pid", static_cast<unsigned int>(GetCurrentProcessId())},
+        {"automation_prefix", automation_prefix_},
+        {"phase", currentPhaseLabel()},
+        {"shutdown_reason", shutdown_reason_}
+    };
+    if (!detail.empty()) {
+        payload["detail"] = detail;
+    }
+    appendFile(run_log_path_, payload.dump());
+}
+
+void AppWindow::cleanupAutomationArtifactsOnExit() {
+    const bool keep_for_debug =
+        keep_automation_artifacts_ ||
+        had_agent_errors_ ||
+        !pending_agent_resumes_.empty() ||
+        (phase_ != Phase::Idle && phase_ != Phase::Complete) ||
+        (shutdown_reason_ != "wm_close" && shutdown_reason_ != "destroy");
+    if (keep_for_debug) {
+        return;
+    }
+
+    std::error_code ec;
+    if (!artifact_dir_.empty()) {
+        std::filesystem::remove_all(artifact_dir_, ec);
+    }
+    if (!run_artifact_dir_.empty() && std::filesystem::is_directory(run_artifact_dir_, ec)) {
+        std::error_code empty_ec;
+        if (std::filesystem::is_empty(run_artifact_dir_, empty_ec)) {
+            std::filesystem::remove(run_artifact_dir_, empty_ec);
+        }
+    }
+}
+
+void AppWindow::setPhase(Phase phase, const std::string& reason) {
+    if (phase_ == phase) {
+        return;
+    }
+    phase_ = phase;
+    appendRunLogEvent("phase_change", currentPhaseLabel() + (reason.empty() ? "" : " | " + reason));
+}
+
+void AppWindow::noteShutdownReason(const std::string& reason) {
+    if (!reason.empty()) {
+        shutdown_reason_ = reason;
+    }
 }
 
 HWND AppWindow::automationControl(const std::string& name) const {
@@ -3287,6 +3479,10 @@ bool AppWindow::automationInvoke(const std::string& action, std::string& error) 
     else if (key == "agent_override_current") id = IDM_AGENT_OVERRIDE_CURRENT;
     else if (key == "agent_force_codex") id = IDM_AGENT_FORCE_CODEX;
     else if (key == "agent_force_claude") id = IDM_AGENT_FORCE_CLAUDE;
+    else if (key == "close_app") {
+        PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+        return true;
+    }
     else if (key == "force_oversight" || key == "trigger_oversight") {
         if (!maybeRunOversight(true)) {
             error = "oversight was not eligible in the current phase";
@@ -3478,6 +3674,10 @@ std::string AppWindow::buildSnapshot() {
     snap["network_available"] = network_available_;
     snap["pending_resumes"] = pending_agent_resumes_.size();
     snap["automation_prefix"] = automation_prefix_;
+    snap["artifact_dir"] = artifact_dir_.u8string();
+    snap["run_artifact_dir"] = run_artifact_dir_.u8string();
+    snap["run_log_path"] = run_log_path_.u8string();
+    snap["shutdown_reason"] = shutdown_reason_;
     snap["default_provider"] = launchPresetName(default_profile_.preset);
     snap["codex_cli_available"] = codexCliAvailable();
     snap["codex_cli_path"] = resolveCodexCliPath();
@@ -3514,7 +3714,9 @@ void AppWindow::shutdownAutomation() {
             {"ts", static_cast<unsigned long long>(GetTickCount64())},
             {"type", "session_end"},
             {"pid", static_cast<unsigned int>(GetCurrentProcessId())},
-            {"automation_prefix", automation_prefix_}
+            {"automation_prefix", automation_prefix_},
+            {"shutdown_reason", shutdown_reason_},
+            {"run_log_path", run_log_path_.u8string()}
         }.dump());
 }
 

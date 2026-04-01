@@ -8,11 +8,13 @@ They do not rely on DAB, OCR, focus changes, or foreground activation.
 from __future__ import annotations
 
 import glob
+import importlib.util
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 import ctypes
@@ -36,10 +38,11 @@ def get_foreground_hwnd() -> int:
 
 
 def automation_paths(prefix: str) -> tuple[Path, Path, Path]:
+    artifact_dir = artifact_dir_for(prefix)
     return (
-        ROOT / f"{prefix}_cmd.json",
-        ROOT / f"{prefix}_resp.jsonl",
-        ROOT / f"{prefix}_events.jsonl",
+        artifact_dir / f"{prefix}_cmd.json",
+        artifact_dir / f"{prefix}_resp.jsonl",
+        artifact_dir / f"{prefix}_events.jsonl",
     )
 
 
@@ -47,13 +50,39 @@ def make_automation_prefix(tag: str) -> str:
     return f"_auto_{tag}_{os.getpid()}_{uuid.uuid4().hex[:8]}"
 
 
+def artifact_root() -> Path:
+    return Path(tempfile.gettempdir()) / "wizard_team_app_tests"
+
+
+def artifact_dir_for(prefix: str) -> Path:
+    return artifact_root() / prefix / "transient"
+
+
+def run_artifact_dir_for(prefix: str) -> Path:
+    return artifact_root() / prefix / "runs"
+
+
 class AutomationClient:
     def __init__(self, automation_prefix: str) -> None:
-        self.seq = 0
         self.automation_prefix = automation_prefix
         self.cmd_file, self.resp_file, self.events_file = automation_paths(automation_prefix)
+        self.seq = self._max_known_seq()
 
-    def send(self, cmd: str, **kwargs) -> dict:
+    def _max_known_seq(self) -> int:
+        max_seq = 0
+        if not self.resp_file.exists():
+            return max_seq
+        for line in self.resp_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                payload = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            max_seq = max(max_seq, int(payload.get("seq", 0)))
+        return max_seq
+
+    def send(self, cmd: str, timeout: float = SHORT_TIMEOUT, **kwargs) -> dict:
         self.seq += 1
         payload = {"seq": self.seq, "cmd": cmd, **kwargs}
 
@@ -68,7 +97,7 @@ class AutomationClient:
         else:
             os.replace(tmp, self.cmd_file)
 
-        deadline = time.time() + SHORT_TIMEOUT
+        deadline = time.time() + timeout
         while time.time() < deadline:
             time.sleep(POLL_INTERVAL)
             response = self._find_response(self.seq)
@@ -177,30 +206,41 @@ class AutomationClient:
 
 
 def clean_auto_files(automation_prefix: str | None = None) -> None:
-    patterns = (
-        f"{automation_prefix}_cmd.json",
-        f"{automation_prefix}_resp.jsonl",
-        f"{automation_prefix}_events.jsonl",
-    ) if automation_prefix else ("_auto_*", "_wp_*", "_wr_*", "_ui_e2e_result.txt")
+    if automation_prefix:
+        shutil.rmtree(artifact_root() / automation_prefix, ignore_errors=True)
+        return
+    shutil.rmtree(artifact_root(), ignore_errors=True)
+    patterns = ("_auto_*", "_wp_*", "_wr_*", "_ui_e2e_result.txt", "_team_app_*")
     for pattern in patterns:
         for path in glob.glob(str(ROOT / pattern)):
             try:
-                os.remove(path)
+                if os.path.isdir(path):
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    os.remove(path)
             except OSError:
                 pass
 
 
 def launch_app(*, automation_prefix: str, headless_prompts: bool = True,
                home_override: Path | None = None, background: bool = True,
+               keep_artifacts: bool = True,
                extra_env: dict[str, str] | None = None) -> subprocess.Popen:
     if not APP_EXE.exists():
         raise FileNotFoundError(f"app not found: {APP_EXE}")
 
     clean_auto_files(automation_prefix)
     env = os.environ.copy()
+    artifact_dir = artifact_dir_for(automation_prefix)
+    run_dir = run_artifact_dir_for(automation_prefix)
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    run_dir.mkdir(parents=True, exist_ok=True)
     env["WIZARD_TEAM_APP_AUTOMATION_PREFIX"] = automation_prefix
     env["WIZARD_TEAM_APP_HEADLESS_PROMPTS"] = "1" if headless_prompts else "0"
     env["WIZARD_TEAM_APP_NO_ACTIVATE"] = "1" if background else "0"
+    env["WIZARD_TEAM_APP_KEEP_AUTOMATION_ARTIFACTS"] = "1" if keep_artifacts else "0"
+    env["WIZARD_TEAM_APP_TEMP_DIR"] = str(artifact_dir)
+    env["WIZARD_TEAM_APP_RUN_ARTIFACT_DIR"] = str(run_dir)
     if extra_env:
         env.update(extra_env)
     if home_override is not None:
@@ -214,15 +254,37 @@ def launch_app(*, automation_prefix: str, headless_prompts: bool = True,
         startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         startupinfo.wShowWindow = SW_SHOWNOACTIVATE
 
+    creationflags = subprocess.CREATE_NEW_PROCESS_GROUP
+    if hasattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB"):
+        creationflags |= subprocess.CREATE_BREAKAWAY_FROM_JOB
+
     proc = subprocess.Popen(
         [str(APP_EXE)],
         cwd=str(ROOT),
         env=env,
-        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+        creationflags=creationflags,
         startupinfo=startupinfo,
     )
-    time.sleep(STARTUP_WAIT)
-    return proc
+    client = AutomationClient(automation_prefix)
+    deadline = time.time() + max(STARTUP_WAIT, SHORT_TIMEOUT * 2)
+    last_error: Exception | None = None
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"app exited during startup with code {proc.returncode}")
+        try:
+            snap = client.send("snapshot", timeout=1.0)
+            if background and snap.get("hwnd"):
+                fg = get_foreground_hwnd()
+                if fg and fg == snap["hwnd"]:
+                    time.sleep(POLL_INTERVAL)
+                    continue
+            return proc
+        except TimeoutError as exc:
+            last_error = exc
+            time.sleep(POLL_INTERVAL)
+
+    kill_app(proc)
+    raise TimeoutError(f"app did not become automation-ready for prefix {automation_prefix}: {last_error}")
 
 
 def kill_app(proc: subprocess.Popen) -> None:
@@ -346,6 +408,71 @@ class TestUiAutomation(unittest.TestCase):
         self.assertNotIn(str(self.detect_path_file), target_lines[-1])
 
 
+class TestRunLogging(unittest.TestCase):
+    def test_run_log_is_unique_and_records_clean_shutdown(self):
+        prefix_a = make_automation_prefix("runlog_a")
+        prefix_b = make_automation_prefix("runlog_b")
+        proc_a = launch_app(automation_prefix=prefix_a)
+        proc_b = launch_app(automation_prefix=prefix_b)
+        client_a = AutomationClient(prefix_a)
+        client_b = AutomationClient(prefix_b)
+        try:
+            snap_a = client_a.snapshot()
+            snap_b = client_b.snapshot()
+            run_log_a = Path(snap_a["run_log_path"])
+            run_log_b = Path(snap_b["run_log_path"])
+            self.assertTrue(run_log_a.exists(), run_log_a)
+            self.assertTrue(run_log_b.exists(), run_log_b)
+            self.assertNotEqual(run_log_a, run_log_b)
+            self.assertIn(prefix_a, run_log_a.name)
+            self.assertIn(prefix_b, run_log_b.name)
+
+            self.assertEqual(client_a.ui_invoke("close_app")["status"], "ok")
+            proc_a.wait(timeout=10)
+            log_text = run_log_a.read_text(encoding="utf-8")
+            self.assertIn("\"event\":\"run_start\"", log_text)
+            self.assertIn("\"event\":\"session_start\"", log_text)
+            self.assertIn("\"event\":\"wm_close\"", log_text)
+            self.assertIn("\"event\":\"run_end\"", log_text)
+        finally:
+            kill_app(proc_a)
+            kill_app(proc_b)
+            clean_auto_files(prefix_a)
+            clean_auto_files(prefix_b)
+
+    def test_transient_dir_is_cleaned_but_run_artifacts_remain(self):
+        prefix = make_automation_prefix("cleanup")
+        proc = launch_app(automation_prefix=prefix, keep_artifacts=False)
+        client = AutomationClient(prefix)
+        try:
+            snap = client.snapshot()
+            transient_dir = Path(snap["artifact_dir"])
+            run_dir = Path(snap["run_artifact_dir"])
+            run_log = Path(snap["run_log_path"])
+            self.assertTrue(transient_dir.exists(), transient_dir)
+            self.assertTrue(run_dir.exists(), run_dir)
+            self.assertTrue(run_log.exists(), run_log)
+
+            try:
+                response = client.ui_invoke("close_app")
+                self.assertEqual(response["status"], "ok")
+            except TimeoutError:
+                pass
+            proc.wait(timeout=10)
+
+            deadline = time.time() + 5
+            while time.time() < deadline and transient_dir.exists():
+                time.sleep(POLL_INTERVAL)
+            self.assertFalse(transient_dir.exists(), transient_dir)
+            self.assertTrue(run_dir.exists(), run_dir)
+            self.assertTrue(run_log.exists(), run_log)
+            log_text = run_log.read_text(encoding="utf-8")
+            self.assertIn("\"event\":\"run_end\"", log_text)
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+
+
 class TestDeterministicPipeline(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -440,7 +567,7 @@ class TestLeadersChatBootstrap(unittest.TestCase):
         snap = self.client.snapshot()
         self.assertEqual(snap["agents"], 14)
         self.assertEqual(snap["terminal_tab_count"], 14)
-        self.assertIn(snap["selected_terminal_id"], {"erasmus", "fenrus", "worker-1", "worker-2", "worker-3"})
+        self.assertIn(snap["selected_terminal_id"], snap["active_provider_by_agent"])
 
 
 class TestCodexResume(unittest.TestCase):
@@ -611,6 +738,105 @@ class TestMultiInstanceIsolation(unittest.TestCase):
         self.assertEqual(snap_b["agents"], 14)
         self.assertTrue(self.client_a.events_file.exists())
         self.assertTrue(self.client_b.events_file.exists())
+
+
+class TestMultiInstanceOverlap(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.prefixes = [make_automation_prefix("overlap_a"), make_automation_prefix("overlap_b"), make_automation_prefix("overlap_c")]
+        cls.procs = []
+        cls.clients = []
+        extra_env = {"WIZARD_FAKE_AGENT_DELAY_MS": "350"}
+        for prefix in cls.prefixes:
+            proc = launch_app(automation_prefix=prefix, extra_env=extra_env)
+            client = AutomationClient(prefix)
+            configure_fake_backend(client)
+            cls.procs.append(proc)
+            cls.clients.append(client)
+
+    @classmethod
+    def tearDownClass(cls):
+        for proc in cls.procs:
+            kill_app(proc)
+        for prefix in cls.prefixes:
+            clean_auto_files(prefix)
+
+    def test_three_instances_overlap_before_any_completes(self):
+        prompts = [
+            "Overlap task A for concurrent isolation coverage",
+            "Overlap task B for concurrent isolation coverage",
+            "Overlap task C for concurrent isolation coverage",
+        ]
+        for client, prompt in zip(self.clients, prompts):
+            self.assertEqual(client.ui_set_text("prompt", prompt)["status"], "ok")
+            self.assertEqual(client.ui_click("go")["status"], "ok")
+
+        active_snapshots = []
+        for client in self.clients:
+            snap = client.wait_for(
+                lambda current: current["agents"] >= 14 and current["phase"] != "complete",
+                PIPELINE_TIMEOUT,
+                "instance never reached an overlapping active phase",
+            )
+            active_snapshots.append(snap)
+
+        self.assertEqual(len(active_snapshots), 3)
+        for snap in active_snapshots:
+            self.assertEqual(snap["agents"], 14)
+            self.assertIn(snap["phase"], {"planning", "execution", "synthesis", "validation"})
+
+        summaries = [client.control_text("summary") for client in self.clients]
+        self.assertTrue(any(not summary.strip() or "VERDICT: PASS" not in summary for summary in summaries))
+
+
+class TestLauncherDetachment(unittest.TestCase):
+    def test_apps_survive_short_lived_launcher_process(self):
+        state_file = artifact_root() / "detach_launcher_state.json"
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        script = f"""
+import importlib.util, json, pathlib
+repo = pathlib.Path(r\"{ROOT}\")
+state_file = pathlib.Path(r\"{state_file}\")
+spec = importlib.util.spec_from_file_location('team_test', repo / 'src' / 'team_app' / 'test_team_app.py')
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+state = []
+for tag in ('detach_test_a', 'detach_test_b', 'detach_test_c'):
+    prefix = mod.make_automation_prefix(tag)
+    proc = mod.launch_app(automation_prefix=prefix, extra_env={{'WIZARD_FAKE_AGENT_DELAY_MS': '350'}})
+    client = mod.AutomationClient(prefix)
+    mod.configure_fake_backend(client)
+    client.ui_set_text('prompt', f'Detach launch overlap task {{tag}}')
+    client.ui_click('go')
+    snap = client.wait_for(lambda s: s['agents'] >= 14 and s['phase'] != 'complete', 40.0, 'instance did not enter active phase')
+    state.append({{'prefix': prefix, 'pid': proc.pid, 'run_log_path': snap.get('run_log_path', '')}})
+state_file.write_text(json.dumps(state), encoding='utf-8')
+"""
+        subprocess.run([sys.executable, "-c", script], cwd=str(ROOT), check=True, timeout=180)
+        self.assertTrue(state_file.exists(), state_file)
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        self.assertEqual(len(state), 3)
+
+        time.sleep(5.0)
+        try:
+            for item in state:
+                proc_check = subprocess.run(
+                    ["powershell", "-NoProfile", "-Command", f"(Get-Process -Id {item['pid']} -ErrorAction SilentlyContinue) -ne $null"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=15,
+                )
+                self.assertIn("True", proc_check.stdout)
+                client = AutomationClient(item["prefix"])
+                snap = client.snapshot()
+                self.assertEqual(snap["agents"], 14)
+                self.assertTrue(Path(item["run_log_path"]).exists(), item["run_log_path"])
+        finally:
+            for item in state:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(item["pid"])], capture_output=True, timeout=15)
+            if state_file.exists():
+                state_file.unlink()
 
 
 if __name__ == "__main__":

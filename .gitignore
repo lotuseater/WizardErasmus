@@ -46,3 +46,12 @@ __pycache__/
 .wizard-state.json
 .wizard-cmd.json
 .wizard-result.json
+
+# Team App automation and run artifacts
+/_auto_*
+/_wp_*
+/_wr_*
+/_ui_e2e_result.txt
+/_team_app_*
+/_tmp_multi_detach_state.json
+/team_app_runs/

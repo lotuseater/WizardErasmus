@@ -40,8 +40,8 @@
 
 // ── Window geometry ────────────────────────────────────────────────
 constexpr int kWindowWidth  = 1100;
-constexpr int kWindowHeight = 750;
-constexpr int kToolbarHeight = 138;
+constexpr int kWindowHeight = 820;
+constexpr int kToolbarHeight = 162;
 constexpr int kTreeWidth     = 260;
 constexpr int kStatusHeight  = 30;
 
