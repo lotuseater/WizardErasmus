@@ -2286,6 +2286,8 @@ void AppWindow::launchWorkerPlanning(const std::string& worker_id) {
         "You are " + worker_id + " inside Wizard Team App. "
         "Plan your assigned work before execution. Break your assignment into exactly three concrete subworker tasks with headings "
         "Subworker 1, Subworker 2, and Subworker 3. "
+        "Timebox reconnaissance aggressively: inspect only the minimum needed to delegate safely, then return the first workable three-way split in this response. "
+        "Push deeper repo investigation into the subworkers instead of continuing to explore here. "
         "Do not execute the task yet. Keep the three subworker assignments non-overlapping and focused on directly finishing your assignment.\n\n"
         "Original task:\n" + current_task_utf8_ + "\n\n"
         "Your assignment from Erasmus:\n" + it->second.assignment;
@@ -2302,6 +2304,7 @@ void AppWindow::startWorkerSubplanReview(const std::string& worker_id) {
     std::string prompt =
         "You are Wizard Erasmus, reviewing " + worker_id + "'s sub-plan. "
         "Decide whether the worker's three-way delegation is concrete enough to execute. "
+        "Review only the highest-risk gap you can verify quickly; do not re-research the whole repository here. "
         "Call out missing coverage, overlap, or weak verification. "
         "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
         "Original task:\n" + current_task_utf8_ + "\n\n"
@@ -2327,6 +2330,7 @@ void AppWindow::finishWorkerSubplanReview(const std::string& worker_id) {
         std::string revise_prompt =
             "Erasmus and Fenrus reviewed your sub-plan and want a stronger delegation structure. "
             "Revise the plan accordingly, keep exactly three subworker assignments, and stay concrete.\n\n"
+            "Return the revised three-way split in this response; do not continue repo exploration here.\n\n"
             "Original task:\n" + current_task_utf8_ + "\n\n"
             "Your assignment from Erasmus:\n" + it->second.assignment + "\n\n"
             "Erasmus review:\n" + it->second.erasmus_review + "\n\n"
@@ -2577,6 +2581,7 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
         std::string review_prompt =
             "You are Fenrus, reviewing Erasmus's team plan. "
             "Call out concrete flaws. Decide whether the plan should execute now or must be revised first. "
+            "Sanity-check only the highest-risk assumptions you can verify quickly. Do not re-audit the whole repository before answering. "
             "End with exactly one line: DECISION: EXECUTE or DECISION: REVISE.\n\n"
             "Original task:\n" + current_task_utf8_ + "\n\n"
             "Plan:\n" + prompt.response;
@@ -2616,6 +2621,7 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
             std::string review_prompt =
                 "You are Fenrus, reviewing " + worker_id + "'s sub-plan. "
                 "Decide whether the worker's three-way delegation is concrete enough to execute. "
+                "Review only the highest-risk implementation gap you can verify quickly; do not re-research the whole repository here. "
                 "Call out missing coverage, overlap, or weak verification. "
                 "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
                 "Original task:\n" + current_task_utf8_ + "\n\n"
@@ -2660,6 +2666,7 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
             std::string revise_prompt =
                 "Fenrus reviewed your plan and requested revisions. "
                 "Adjust the plan accordingly, keep exactly three worker assignments, and be concrete.\n\n"
+                "Return the revised plan in this response; do not continue broad repo exploration here.\n\n"
                 "Fenrus review:\n" + prompt.response + "\n\nCurrent plan:\n" + erasmus_plan_;
             routePromptToAgent("erasmus", revise_prompt, L"System", false, "erasmus-adjust");
             updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
@@ -2880,6 +2887,8 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
         "You are Wizard Erasmus, leading a small software team in Team App. "
         "Create a concrete plan and break it into exactly three non-overlapping worker assignments. "
         "Use headings for Worker 1, Worker 2, and Worker 3. "
+        "Timebox reconnaissance aggressively: inspect only the minimum needed to split the work safely, then produce the first workable plan in this response. "
+        "Do not keep exploring once you can name the three workstreams; push deeper investigation into the workers. "
         "Do not ask for permission; proceed directly. "
         "This is the planning stage only: do not execute the task yet and do not claim the work is already complete.\n\n"
         "Task:\n" + current_task_utf8_ + project_note;
