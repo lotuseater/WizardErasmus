@@ -4,6 +4,7 @@
 #include "resources.h"
 
 #include <shellapi.h>
+#include <uxtheme.h>
 #include <windowsx.h>
 #include <richedit.h>
 
@@ -31,6 +32,7 @@ using json = nlohmann::json;
 
 AppWindow* g_app = nullptr;
 constexpr wchar_t kClassName[] = L"WizardTeamApp";
+constexpr size_t kMeaningfulSupervisorProgressBytes = 200;
 
 std::string trimCopy(std::string value) {
     auto is_space = [](unsigned char ch) { return std::isspace(ch) != 0; };
@@ -61,6 +63,24 @@ std::string toLowerCopy(std::string value) {
     return value;
 }
 
+std::string normalizeWhitespace(std::string value) {
+    std::string normalized;
+    normalized.reserve(value.size());
+    bool in_space = false;
+    for (unsigned char ch : value) {
+        if (std::isspace(ch) != 0) {
+            if (!in_space && !normalized.empty()) {
+                normalized.push_back(' ');
+            }
+            in_space = true;
+            continue;
+        }
+        normalized.push_back(static_cast<char>(ch));
+        in_space = false;
+    }
+    return trimCopy(normalized);
+}
+
 bool startsWith(std::string_view text, std::string_view prefix) {
     return text.size() >= prefix.size() && text.substr(0, prefix.size()) == prefix;
 }
@@ -68,6 +88,189 @@ bool startsWith(std::string_view text, std::string_view prefix) {
 bool startsWith(const std::wstring& text, const wchar_t* prefix) {
     size_t prefix_len = wcslen(prefix);
     return text.size() >= prefix_len && text.compare(0, prefix_len, prefix) == 0;
+}
+
+struct FontSearchState {
+    const wchar_t* target = L"";
+    bool found = false;
+};
+
+int CALLBACK enumFontFamilyProc(const LOGFONTW* logfont, const TEXTMETRICW*, DWORD, LPARAM lparam) {
+    auto* state = reinterpret_cast<FontSearchState*>(lparam);
+    if (!state || !state->target) {
+        return 0;
+    }
+    if (_wcsicmp(logfont->lfFaceName, state->target) == 0) {
+        state->found = true;
+        return 0;
+    }
+    return 1;
+}
+
+bool fontFaceAvailable(const wchar_t* face_name) {
+    if (!face_name || !*face_name) {
+        return false;
+    }
+    HDC hdc = GetDC(nullptr);
+    if (!hdc) {
+        return false;
+    }
+
+    LOGFONTW logfont{};
+    logfont.lfCharSet = DEFAULT_CHARSET;
+    lstrcpynW(logfont.lfFaceName, face_name, LF_FACESIZE);
+
+    FontSearchState state{ face_name, false };
+    EnumFontFamiliesExW(hdc, &logfont, enumFontFamilyProc, reinterpret_cast<LPARAM>(&state), 0);
+    ReleaseDC(nullptr, hdc);
+    return state.found;
+}
+
+std::wstring preferredMonospaceFace() {
+    for (const wchar_t* candidate : { L"Cascadia Mono", L"Consolas", L"Lucida Console" }) {
+        if (fontFaceAvailable(candidate)) {
+            return candidate;
+        }
+    }
+    return L"Consolas";
+}
+
+void drawFrame(HDC hdc, const RECT& rc, COLORREF fill, COLORREF border) {
+    HBRUSH fill_br = CreateSolidBrush(fill);
+    FillRect(hdc, &rc, fill_br);
+    DeleteObject(fill_br);
+    HBRUSH border_br = CreateSolidBrush(border);
+    FrameRect(hdc, &rc, border_br);
+    DeleteObject(border_br);
+}
+
+void fillSolidRect(HDC hdc, const RECT& rc, COLORREF color) {
+    HBRUSH brush = CreateSolidBrush(color);
+    FillRect(hdc, &rc, brush);
+    DeleteObject(brush);
+}
+
+void drawStatusBarPart(HDC hdc, const RECT& rc, const std::wstring& text, bool primary) {
+    const COLORREF fill = primary ? RGB(8, 16, 18) : RGB(14, 14, 18);
+    const COLORREF border = primary ? RGB(0, 176, 190) : RGB(92, 82, 34);
+    const COLORREF text_color = primary ? kAccent : kTextColor;
+
+    fillSolidRect(hdc, rc, fill);
+
+    RECT top_line = rc;
+    top_line.bottom = std::min(rc.bottom, rc.top + 2);
+    fillSolidRect(hdc, top_line, primary ? RGB(255, 0, 255) : border);
+
+    RECT left_divider = rc;
+    left_divider.right = std::min(rc.right, rc.left + 1);
+    fillSolidRect(hdc, left_divider, border);
+
+    RECT text_rc = rc;
+    text_rc.left += 10;
+    text_rc.right -= 8;
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, text_color);
+    DrawTextW(hdc, text.c_str(), -1, &text_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+}
+
+void enableDarkChrome(HWND hwnd, const wchar_t* theme = nullptr) {
+    if (!hwnd) {
+        return;
+    }
+    AllowDarkModeForWindow(hwnd);
+    if (theme) {
+        SetWindowTheme(hwnd, theme, nullptr);
+    }
+}
+
+void drawOwnerButton(const DRAWITEMSTRUCT* dis) {
+    if (!dis) {
+        return;
+    }
+    const bool disabled = (dis->itemState & ODS_DISABLED) != 0;
+    const bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+    COLORREF fill = RGB(34, 31, 18);
+    COLORREF border = RGB(176, 162, 66);
+    COLORREF text = kAccent;
+    if (disabled) {
+        fill = RGB(24, 24, 24);
+        border = kBorderColor;
+        text = kDimText;
+    } else if (pressed) {
+        fill = RGB(48, 43, 20);
+        border = RGB(214, 200, 92);
+        text = RGB(255, 255, 170);
+    }
+
+    drawFrame(dis->hDC, dis->rcItem, fill, border);
+    RECT text_rc = dis->rcItem;
+    SetBkMode(dis->hDC, TRANSPARENT);
+    SetTextColor(dis->hDC, text);
+    HFONT old_font = nullptr;
+    HFONT control_font = reinterpret_cast<HFONT>(SendMessageW(dis->hwndItem, WM_GETFONT, 0, 0));
+    if (!control_font) {
+        control_font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+    }
+    if (control_font) {
+        old_font = static_cast<HFONT>(SelectObject(dis->hDC, control_font));
+    }
+
+    wchar_t caption[64] = {};
+    GetWindowTextW(dis->hwndItem, caption, 64);
+    DrawTextW(dis->hDC, caption, -1, &text_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    if (old_font) {
+        SelectObject(dis->hDC, old_font);
+    }
+
+    if ((dis->itemState & ODS_FOCUS) != 0) {
+        RECT focus = dis->rcItem;
+        InflateRect(&focus, -4, -4);
+        DrawFocusRect(dis->hDC, &focus);
+    }
+}
+
+void drawOwnerTab(const DRAWITEMSTRUCT* dis) {
+    if (!dis || dis->CtlType != ODT_TAB) {
+        return;
+    }
+    wchar_t caption[96] = {};
+    TCITEMW item{};
+    item.mask = TCIF_TEXT;
+    item.pszText = caption;
+    item.cchTextMax = 96;
+    TabCtrl_GetItem(dis->hwndItem, dis->itemID, &item);
+
+    const bool selected = (dis->itemState & ODS_SELECTED) != 0;
+    COLORREF fill = selected ? RGB(42, 38, 24) : RGB(18, 18, 18);
+    COLORREF border = selected ? RGB(184, 170, 82) : kBorderColor;
+    COLORREF text = selected ? kAccent : kDimText;
+    if ((dis->itemState & ODS_DISABLED) != 0) {
+        text = RGB(100, 100, 100);
+    }
+
+    RECT rc = dis->rcItem;
+    drawFrame(dis->hDC, rc, fill, border);
+    if (selected) {
+        RECT glow = rc;
+        glow.bottom = glow.top + 3;
+        HBRUSH glow_br = CreateSolidBrush(kAccent);
+        FillRect(dis->hDC, &glow, glow_br);
+        DeleteObject(glow_br);
+    }
+    SetBkMode(dis->hDC, TRANSPARENT);
+    SetTextColor(dis->hDC, text);
+    HFONT old_font = nullptr;
+    HFONT control_font = reinterpret_cast<HFONT>(SendMessageW(dis->hwndItem, WM_GETFONT, 0, 0));
+    if (!control_font) {
+        control_font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+    }
+    if (control_font) {
+        old_font = static_cast<HFONT>(SelectObject(dis->hDC, control_font));
+    }
+    DrawTextW(dis->hDC, caption, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    if (old_font) {
+        SelectObject(dis->hDC, old_font);
+    }
 }
 
 std::wstring controlText(HWND hwnd) {
@@ -290,12 +493,112 @@ std::string extractWorkerSection(const std::string& plan, int worker_index) {
     return trimCopy(plan.substr(begin, end - begin));
 }
 
+constexpr unsigned long long kWorkerSoftRuntimeMs = 180000;
+constexpr unsigned long long kWorkerIdleRuntimeMs = 60000;
+
+std::string tailExcerpt(const std::string& text, size_t max_chars) {
+    if (text.size() <= max_chars) {
+        return text;
+    }
+    return text.substr(text.size() - max_chars);
+}
+
+std::string normalizeSupervisorInstruction(const std::string& instruction) {
+    return toLowerCopy(normalizeWhitespace(instruction));
+}
+
+enum class SupervisorDirectiveMode {
+    Continue,
+    Redirect,
+    Stop,
+};
+
+struct SupervisorDirective {
+    std::string worker_id;
+    SupervisorDirectiveMode mode = SupervisorDirectiveMode::Continue;
+    std::string instruction;
+};
+
+std::optional<SupervisorDirective> parseSupervisorDirectiveLine(const std::string& line) {
+    std::string trimmed = trimCopy(line);
+    if (trimmed.empty()) {
+        return std::nullopt;
+    }
+
+    std::string lower = toLowerCopy(trimmed);
+    if (!startsWith(lower, "worker ")) {
+        if (!startsWith(lower, "worker-")) {
+            return std::nullopt;
+        }
+    }
+    if (!startsWith(lower, "worker ") && !startsWith(lower, "worker-")) {
+        return std::nullopt;
+    }
+
+    size_t colon = trimmed.find(':');
+    if (colon == std::string::npos) {
+        return std::nullopt;
+    }
+
+    std::string worker = toLowerCopy(trimCopy(trimmed.substr(0, colon)));
+    if (worker == "worker worker-1") worker = "worker-1";
+    else if (worker == "worker worker-2") worker = "worker-2";
+    else if (worker == "worker worker-3") worker = "worker-3";
+    if (worker == "worker 1") worker = "worker-1";
+    else if (worker == "worker 2") worker = "worker-2";
+    else if (worker == "worker 3") worker = "worker-3";
+    if (worker != "worker-1" && worker != "worker-2" && worker != "worker-3") {
+        return std::nullopt;
+    }
+
+    std::string command = trimCopy(trimmed.substr(colon + 1));
+    std::string lower_command = toLowerCopy(command);
+    SupervisorDirective directive;
+    directive.worker_id = worker;
+
+    if (startsWith(lower_command, "continue")) {
+        directive.mode = SupervisorDirectiveMode::Continue;
+        return directive;
+    }
+
+    size_t pipe = command.find('|');
+    std::string action = toLowerCopy(trimCopy(command.substr(0, pipe)));
+    std::string instruction = pipe == std::string::npos ? std::string() : trimCopy(command.substr(pipe + 1));
+
+    if (action == "redirect" || action == "revise") {
+        directive.mode = SupervisorDirectiveMode::Redirect;
+        directive.instruction = instruction;
+        return directive;
+    }
+    if (action == "stop" || action == "cancel") {
+        directive.mode = SupervisorDirectiveMode::Stop;
+        directive.instruction = instruction;
+        return directive;
+    }
+    return std::nullopt;
+}
+
+std::vector<SupervisorDirective> parseSupervisorDirectives(const std::string& response) {
+    std::vector<SupervisorDirective> directives;
+    std::istringstream in(response);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (auto directive = parseSupervisorDirectiveLine(line)) {
+            directives.push_back(*directive);
+        }
+    }
+    return directives;
+}
+
 } // namespace
 
 int AppWindow::run(HINSTANCE hInstance, int nCmdShow) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     InitDarkMode();
     LoadLibraryW(L"msftedit.dll");
+    if (const char* env = std::getenv("WIZARD_TEAM_APP_NO_ACTIVATE")) {
+        background_launch_mode_ = std::string_view(env) == "1";
+    }
 
     INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_TAB_CLASSES | ICC_TREEVIEW_CLASSES | ICC_BAR_CLASSES };
     InitCommonControlsEx(&icc);
@@ -319,7 +622,12 @@ int AppWindow::run(HINSTANCE hInstance, int nCmdShow) {
         CW_USEDEFAULT, CW_USEDEFAULT, kWindowWidth, kWindowHeight,
         nullptr, nullptr, hInstance, nullptr);
 
-    ShowWindow(hwnd, nCmdShow);
+    int show_cmd = background_launch_mode_ ? SW_SHOWNOACTIVATE : nCmdShow;
+    ShowWindow(hwnd, show_cmd);
+    if (background_launch_mode_) {
+        SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+    }
     UpdateWindow(hwnd);
 
     MSG msg{};
@@ -352,6 +660,18 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_NOTIFY:
         return onNotify(reinterpret_cast<NMHDR*>(lp));
+    case WM_DRAWITEM: {
+        auto* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
+        if (dis && dis->CtlType == ODT_BUTTON) {
+            drawOwnerButton(dis);
+            return TRUE;
+        }
+        if (dis && dis->CtlType == ODT_TAB) {
+            drawOwnerTab(dis);
+            return TRUE;
+        }
+        break;
+    }
     case WM_TIMER:
         onTimer(static_cast<UINT_PTR>(wp));
         return 0;
@@ -372,9 +692,51 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORSTATIC: {
         HDC hdc = reinterpret_cast<HDC>(wp);
+        HWND target = reinterpret_cast<HWND>(lp);
+        if (target == status_bar_) {
+            SetTextColor(hdc, kTextColor);
+            SetBkColor(hdc, RGB(8, 16, 18));
+            return reinterpret_cast<LRESULT>(status_brush_);
+        }
+        if (target == status_top_glow_ || target == status_divider_1_ || target == status_divider_2_) {
+            SetTextColor(hdc, RGB(0, 176, 190));
+            SetBkColor(hdc, RGB(0, 176, 190));
+            return reinterpret_cast<LRESULT>(status_divider_brush_);
+        }
+        if (target == status_primary_) {
+            SetTextColor(hdc, kAccent);
+            SetBkMode(hdc, TRANSPARENT);
+            return reinterpret_cast<LRESULT>(status_brush_);
+        }
+        if (target == status_agents_ || target == status_meta_) {
+            SetTextColor(hdc, kTextColor);
+            SetBkMode(hdc, TRANSPARENT);
+            return reinterpret_cast<LRESULT>(status_brush_);
+        }
+        if (target == task_label_ || target == launcher_label_ || target == model_label_ ||
+            target == command_label_ || target == chat_hint_label_ || target == terminal_hint_label_) {
+            SetTextColor(hdc, kLabelColor);
+            SetBkMode(hdc, TRANSPARENT);
+            return reinterpret_cast<LRESULT>(bg_brush_);
+        }
+        if (target == task_hint_label_ || target == danger_check_) {
+            SetTextColor(hdc, kDimText);
+            SetBkMode(hdc, TRANSPARENT);
+            return reinterpret_cast<LRESULT>(bg_brush_);
+        }
         SetTextColor(hdc, kTextColor);
         SetBkColor(hdc, kEditBg);
         return reinterpret_cast<LRESULT>(edit_brush_);
+    }
+    case WM_CTLCOLORBTN: {
+        HDC hdc = reinterpret_cast<HDC>(wp);
+        HWND target = reinterpret_cast<HWND>(lp);
+        if (target == danger_check_) {
+            SetTextColor(hdc, kDimText);
+            SetBkMode(hdc, TRANSPARENT);
+            return reinterpret_cast<LRESULT>(bg_brush_);
+        }
+        break;
     }
     case WM_CTLCOLORLISTBOX: {
         HDC hdc = reinterpret_cast<HDC>(wp);
@@ -408,17 +770,22 @@ void AppWindow::onCreate(HWND hwnd) {
     int ui_size = -MulDiv(10, dpi, 72);
     int mono_size = -MulDiv(10, dpi, 72);
     int bold_size = -MulDiv(10, dpi, 72);
+    std::wstring mono_face = preferredMonospaceFace();
 
     font_ui_ = CreateFontW(ui_size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
     font_mono_ = CreateFontW(mono_size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Consolas");
+        DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, mono_face.c_str());
+    font_mono_bold_ = CreateFontW(mono_size, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, mono_face.c_str());
     font_bold_ = CreateFontW(bold_size, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
 
     bg_brush_ = CreateSolidBrush(kBgColor);
     panel_brush_ = CreateSolidBrush(kPanelBg);
     edit_brush_ = CreateSolidBrush(kEditBg);
+    status_brush_ = CreateSolidBrush(RGB(8, 16, 18));
+    status_divider_brush_ = CreateSolidBrush(RGB(0, 176, 190));
 
     default_profile_.preset = LaunchPreset::Codex;
     default_profile_.use_default = false;
@@ -453,29 +820,54 @@ void AppWindow::onCreate(HWND hwnd) {
 }
 
 void AppWindow::createToolbar(HWND parent, HINSTANCE hInst) {
-    prompt_edit_ = CreateWindowExW(0, L"EDIT", L"",
-        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
+    task_label_ = CreateWindowExW(0, L"STATIC", L"Task Prompt",
+        WS_CHILD | WS_VISIBLE,
+        0, 0, 0, 0, parent, nullptr, hInst, nullptr);
+    SendMessageW(task_label_, WM_SETFONT, reinterpret_cast<WPARAM>(font_bold_), TRUE);
+
+    task_hint_label_ = CreateWindowExW(0, L"STATIC", L"Enter sends. Shift+Enter adds a newline.",
+        WS_CHILD | WS_VISIBLE,
+        0, 0, 0, 0, parent, nullptr, hInst, nullptr);
+    SendMessageW(task_hint_label_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
+
+    prompt_edit_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
+        ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
         0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_PROMPT_EDIT), hInst, nullptr);
+    enableDarkChrome(prompt_edit_);
     SendMessageW(prompt_edit_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
-    SendMessageW(prompt_edit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Describe the task for the team..."));
+    SendMessageW(prompt_edit_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(8, 8));
 
     go_button_ = CreateWindowExW(0, L"BUTTON", L"Go",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
+        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
         0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_GO_BUTTON), hInst, nullptr);
     SendMessageW(go_button_, WM_SETFONT, reinterpret_cast<WPARAM>(font_bold_), TRUE);
+
+    launcher_label_ = CreateWindowExW(0, L"STATIC", L"Launcher",
+        WS_CHILD | WS_VISIBLE,
+        0, 0, 0, 0, parent, nullptr, hInst, nullptr);
+    SendMessageW(launcher_label_, WM_SETFONT, reinterpret_cast<WPARAM>(font_bold_), TRUE);
 
     launcher_combo_ = CreateWindowExW(0, WC_COMBOBOXW, L"",
         WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
         0, 0, 0, 200, parent, reinterpret_cast<HMENU>(IDC_LAUNCHER_COMBO), hInst, nullptr);
+    enableDarkChrome(launcher_combo_, L"DarkMode_CFD");
     SendMessageW(launcher_combo_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
     ComboBox_AddString(launcher_combo_, L"Codex");
     ComboBox_AddString(launcher_combo_, L"Claude (legacy)");
     ComboBox_AddString(launcher_combo_, L"Custom (legacy)");
 
+    model_label_ = CreateWindowExW(0, L"STATIC", L"Model",
+        WS_CHILD | WS_VISIBLE,
+        0, 0, 0, 0, parent, nullptr, hInst, nullptr);
+    SendMessageW(model_label_, WM_SETFONT, reinterpret_cast<WPARAM>(font_bold_), TRUE);
+
     model_edit_ = CreateWindowExW(0, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
         0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_MODEL_EDIT), hInst, nullptr);
+    enableDarkChrome(model_edit_);
     SendMessageW(model_edit_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
+    SendMessageW(model_edit_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(8, 8));
     SendMessageW(model_edit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Model override (optional)"));
 
     danger_check_ = CreateWindowExW(0, L"BUTTON", L"Dangerous mode",
@@ -483,10 +875,17 @@ void AppWindow::createToolbar(HWND parent, HINSTANCE hInst) {
         0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_DANGER_CHECK), hInst, nullptr);
     SendMessageW(danger_check_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
 
+    command_label_ = CreateWindowExW(0, L"STATIC", L"Advanced Override",
+        WS_CHILD | WS_VISIBLE,
+        0, 0, 0, 0, parent, nullptr, hInst, nullptr);
+    SendMessageW(command_label_, WM_SETFONT, reinterpret_cast<WPARAM>(font_bold_), TRUE);
+
     command_edit_ = CreateWindowExW(0, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
         0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_COMMAND_EDIT), hInst, nullptr);
+    enableDarkChrome(command_edit_);
     SendMessageW(command_edit_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
+    SendMessageW(command_edit_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(8, 8));
     SendMessageW(command_edit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Advanced command override: executable [args...]"));
 
     orig_prompt_proc_ = reinterpret_cast<WNDPROC>(
@@ -498,16 +897,18 @@ void AppWindow::createTreeView(HWND parent, HINSTANCE hInst) {
         WS_CHILD | WS_VISIBLE | TVS_HASLINES | TVS_HASBUTTONS | TVS_LINESATROOT |
         TVS_SHOWSELALWAYS | WS_TABSTOP,
         0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_TEAM_TREE), hInst, nullptr);
+    enableDarkChrome(tree_view_, L"DarkMode_Explorer");
     SendMessageW(tree_view_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
     TreeView_SetBkColor(tree_view_, kPanelBg);
     TreeView_SetTextColor(tree_view_, kTextColor);
-    TreeView_SetLineColor(tree_view_, RGB(80, 80, 90));
+    TreeView_SetLineColor(tree_view_, RGB(0, 92, 104));
 }
 
 void AppWindow::createTabPanel(HWND parent, HINSTANCE hInst) {
     tab_ctrl_ = CreateWindowExW(0, WC_TABCONTROLW, L"",
-        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | TCS_OWNERDRAWFIXED,
         0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_TAB_CTRL), hInst, nullptr);
+    enableDarkChrome(tab_ctrl_, L"");
     SendMessageW(tab_ctrl_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
 
     TCITEMW ti{};
@@ -525,24 +926,33 @@ void AppWindow::createTabPanel(HWND parent, HINSTANCE hInst) {
     SendMessageW(chat_display_, WM_SETFONT, reinterpret_cast<WPARAM>(font_mono_), TRUE);
     SendMessageW(chat_display_, EM_SETBKGNDCOLOR, 0, static_cast<LPARAM>(kEditBg));
 
-    chat_input_ = CreateWindowExW(0, L"EDIT", L"",
-        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
+    chat_hint_label_ = CreateWindowExW(0, L"STATIC", L"Leaders Chat  Enter sends  Shift+Enter newline",
+        WS_CHILD | WS_VISIBLE,
+        0, 0, 0, 0, parent, nullptr, hInst, nullptr);
+    SendMessageW(chat_hint_label_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
+
+    chat_input_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
+        ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
         0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_CHAT_INPUT), hInst, nullptr);
+    enableDarkChrome(chat_input_);
     SendMessageW(chat_input_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
-    SendMessageW(chat_input_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Message Erasmus..."));
+    SendMessageW(chat_input_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(8, 8));
 
     chat_send_ = CreateWindowExW(0, L"BUTTON", L"Send",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
+        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
         0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_CHAT_SEND), hInst, nullptr);
     SendMessageW(chat_send_, WM_SETFONT, reinterpret_cast<WPARAM>(font_bold_), TRUE);
 
     agent_tab_ctrl_ = CreateWindowExW(0, WC_TABCONTROLW, L"",
-        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_TABSTOP,
+        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_TABSTOP | TCS_OWNERDRAWFIXED,
         0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_AGENT_TAB_CTRL), hInst, nullptr);
+    enableDarkChrome(agent_tab_ctrl_, L"");
     SendMessageW(agent_tab_ctrl_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
 
     terminal_view_.create(parent, hInst, IDC_TERMINAL_VIEW);
     terminal_view_.setUiFont(font_mono_);
+    terminal_view_.setBoldFont(font_mono_bold_);
     terminal_view_.setInputSink([this](const std::string& text) {
         if (selected_terminal_agent_id_.empty()) {
             return;
@@ -554,39 +964,118 @@ void AppWindow::createTabPanel(HWND parent, HINSTANCE hInst) {
         }
     });
 
-    terminal_input_ = CreateWindowExW(0, L"EDIT", L"",
-        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
+    terminal_hint_label_ = CreateWindowExW(0, L"STATIC", L"Selected Agent  Enter sends  Shift+Enter newline",
+        WS_CHILD | WS_VISIBLE,
+        0, 0, 0, 0, parent, nullptr, hInst, nullptr);
+    SendMessageW(terminal_hint_label_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
+
+    terminal_input_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
+        ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
         0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_TERMINAL_INPUT), hInst, nullptr);
+    enableDarkChrome(terminal_input_);
     SendMessageW(terminal_input_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
-    SendMessageW(terminal_input_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Send a message to the selected agent terminal..."));
+    SendMessageW(terminal_input_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(8, 8));
 
     terminal_send_ = CreateWindowExW(0, L"BUTTON", L"Send",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
+        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
         0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_TERMINAL_SEND), hInst, nullptr);
     SendMessageW(terminal_send_, WM_SETFONT, reinterpret_cast<WPARAM>(font_bold_), TRUE);
 
     summary_text_ = CreateWindowExW(0, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
         0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_SUMMARY_TEXT), hInst, nullptr);
+    enableDarkChrome(summary_text_);
     SendMessageW(summary_text_, WM_SETFONT, reinterpret_cast<WPARAM>(font_mono_), TRUE);
 
     orig_chat_proc_ = reinterpret_cast<WNDPROC>(
         SetWindowLongPtrW(chat_input_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(chatSubclass)));
+    orig_terminal_proc_ = reinterpret_cast<WNDPROC>(
+        SetWindowLongPtrW(terminal_input_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(terminalSubclass)));
 
     showTab(0);
 }
 
 void AppWindow::createStatusBar(HWND parent, HINSTANCE hInst) {
-    status_bar_ = CreateWindowExW(0, STATUSCLASSNAMEW, L"",
-        WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
+    status_bar_ = CreateWindowExW(0, L"STATIC", L"",
+        WS_CHILD | WS_VISIBLE,
         0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_STATUS_BAR), hInst, nullptr);
+    enableDarkChrome(status_bar_);
     SendMessageW(status_bar_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
 
-    int parts[] = { 330, 570, -1 };
-    SendMessageW(status_bar_, SB_SETPARTS, 3, reinterpret_cast<LPARAM>(parts));
-    SendMessageW(status_bar_, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(L"Ready"));
-    SendMessageW(status_bar_, SB_SETTEXTW, 1, reinterpret_cast<LPARAM>(L"0 agents"));
-    SendMessageW(status_bar_, SB_SETTEXTW, 2, reinterpret_cast<LPARAM>(L"MCP: not_checked  Trust: not_checked"));
+    status_top_glow_ = CreateWindowExW(0, L"STATIC", L"",
+        WS_CHILD | WS_VISIBLE,
+        0, 0, 0, 0, parent, nullptr, hInst, nullptr);
+    status_divider_1_ = CreateWindowExW(0, L"STATIC", L"",
+        WS_CHILD | WS_VISIBLE,
+        0, 0, 0, 0, parent, nullptr, hInst, nullptr);
+    status_divider_2_ = CreateWindowExW(0, L"STATIC", L"",
+        WS_CHILD | WS_VISIBLE,
+        0, 0, 0, 0, parent, nullptr, hInst, nullptr);
+
+    status_primary_ = CreateWindowExW(0, L"STATIC", L"",
+        WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP,
+        0, 0, 0, 0, parent, nullptr, hInst, nullptr);
+    status_agents_ = CreateWindowExW(0, L"STATIC", L"",
+        WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP,
+        0, 0, 0, 0, parent, nullptr, hInst, nullptr);
+    status_meta_ = CreateWindowExW(0, L"STATIC", L"",
+        WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP,
+        0, 0, 0, 0, parent, nullptr, hInst, nullptr);
+
+    SendMessageW(status_primary_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
+    SendMessageW(status_agents_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
+    SendMessageW(status_meta_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
+
+    setStatusText(0, L"Ready");
+    setStatusText(1, L"0 agents");
+    setStatusText(2, L"MCP: not_checked  Trust: not_checked");
+}
+
+void AppWindow::setStatusText(int part, const std::wstring& text) {
+    switch (part) {
+    case 0:
+        if (status_primary_) SetWindowTextW(status_primary_, text.c_str());
+        break;
+    case 1:
+        if (status_agents_) SetWindowTextW(status_agents_, text.c_str());
+        break;
+    case 2:
+        if (status_meta_) SetWindowTextW(status_meta_, text.c_str());
+        break;
+    default:
+        break;
+    }
+}
+
+void AppWindow::refreshContentZOrder() {
+    auto raise = [](HWND hwnd) {
+        if (hwnd) {
+            SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
+    };
+
+    raise(tab_ctrl_);
+    raise(chat_display_);
+    raise(chat_hint_label_);
+    raise(chat_input_);
+    raise(chat_send_);
+
+    raise(agent_tab_ctrl_);
+    raise(terminal_view_.hwnd());
+    raise(terminal_hint_label_);
+    raise(terminal_input_);
+    raise(terminal_send_);
+
+    raise(summary_text_);
+    raise(status_bar_);
+    raise(status_top_glow_);
+    raise(status_divider_1_);
+    raise(status_divider_2_);
+    raise(status_primary_);
+    raise(status_agents_);
+    raise(status_meta_);
 }
 
 // ── Layout ─────────────────────────────────────────────────────────
@@ -596,12 +1085,17 @@ void AppWindow::onSize(int w, int h) {
         return;
     }
 
-    MoveWindow(prompt_edit_, 8, 8, w - 84, 28, TRUE);
-    MoveWindow(go_button_, w - 68, 8, 60, 28, TRUE);
-    MoveWindow(launcher_combo_, 8, 42, 170, 28, TRUE);
-    MoveWindow(model_edit_, 186, 42, 180, 28, TRUE);
-    MoveWindow(danger_check_, 374, 44, 130, 24, TRUE);
-    MoveWindow(command_edit_, 512, 42, std::max(120, w - 520), 28, TRUE);
+    MoveWindow(task_label_, 12, 8, 180, 18, TRUE);
+    MoveWindow(task_hint_label_, std::max(220, w - 360), 8, 348, 18, TRUE);
+    MoveWindow(prompt_edit_, 12, 28, std::max(200, w - 108), 48, TRUE);
+    MoveWindow(go_button_, w - 84, 28, 72, 48, TRUE);
+    MoveWindow(launcher_label_, 12, 84, 120, 18, TRUE);
+    MoveWindow(model_label_, 196, 84, 120, 18, TRUE);
+    MoveWindow(command_label_, 522, 84, 180, 18, TRUE);
+    MoveWindow(launcher_combo_, 12, 104, 170, 28, TRUE);
+    MoveWindow(model_edit_, 196, 104, 164, 28, TRUE);
+    MoveWindow(danger_check_, 372, 106, 138, 24, TRUE);
+    MoveWindow(command_edit_, 522, 104, std::max(120, w - 534), 28, TRUE);
 
     int content_top = kToolbarHeight;
     int content_h = h - kToolbarHeight - kStatusHeight;
@@ -618,10 +1112,12 @@ void AppWindow::onSize(int w, int h) {
     int cy = content_top + tab_rc.top;
     int cw = tab_rc.right - tab_rc.left;
     int ch = tab_rc.bottom - tab_rc.top;
-    int input_h = 28;
-    int send_w = 60;
+    int hint_h = 18;
+    int input_h = 54;
+    int send_w = 72;
 
-    MoveWindow(chat_display_, cx, cy, cw, std::max(50, ch - input_h - 6), TRUE);
+    MoveWindow(chat_display_, cx, cy, cw, std::max(50, ch - input_h - hint_h - 10), TRUE);
+    MoveWindow(chat_hint_label_, cx, cy + ch - input_h - hint_h - 4, std::max(80, cw - send_w - 4), hint_h, TRUE);
     MoveWindow(chat_input_, cx, cy + ch - input_h, std::max(50, cw - send_w - 4), input_h, TRUE);
     MoveWindow(chat_send_, cx + cw - send_w, cy + ch - input_h, send_w, input_h, TRUE);
 
@@ -633,12 +1129,23 @@ void AppWindow::onSize(int w, int h) {
     int tcy = cy + agent_rc.top;
     int tcw = agent_rc.right - agent_rc.left;
     int tch = agent_rc.bottom - agent_rc.top;
-    MoveWindow(terminal_view_.hwnd(), tcx, tcy, tcw, std::max(50, tch - input_h - 6), TRUE);
+    MoveWindow(terminal_view_.hwnd(), tcx, tcy, tcw, std::max(50, tch - input_h - hint_h - 10), TRUE);
+    MoveWindow(terminal_hint_label_, tcx, tcy + tch - input_h - hint_h - 4, std::max(80, tcw - send_w - 4), hint_h, TRUE);
     MoveWindow(terminal_input_, tcx, tcy + tch - input_h, std::max(50, tcw - send_w - 4), input_h, TRUE);
     MoveWindow(terminal_send_, tcx + tcw - send_w, tcy + tch - input_h, send_w, input_h, TRUE);
 
     MoveWindow(summary_text_, cx, cy, cw, ch, TRUE);
-    SendMessageW(status_bar_, WM_SIZE, 0, 0);
+    int status_y = std::max(0, h - kStatusHeight);
+    MoveWindow(status_bar_, 0, status_y, w, kStatusHeight, TRUE);
+    MoveWindow(status_top_glow_, 0, status_y, w, 2, TRUE);
+    MoveWindow(status_divider_1_, 330, status_y + 6, 1, std::max(8, kStatusHeight - 12), TRUE);
+    MoveWindow(status_divider_2_, 570, status_y + 6, 1, std::max(8, kStatusHeight - 12), TRUE);
+    MoveWindow(status_primary_, 12, status_y + 6, 306, kStatusHeight - 10, TRUE);
+    MoveWindow(status_agents_, 344, status_y + 6, 214, kStatusHeight - 10, TRUE);
+    MoveWindow(status_meta_, 584, status_y + 6, std::max(120, w - 596), kStatusHeight - 10, TRUE);
+    SendMessageW(tab_ctrl_, TCM_SETITEMSIZE, 0, MAKELPARAM(140, 28));
+    SendMessageW(agent_tab_ctrl_, TCM_SETITEMSIZE, 0, MAKELPARAM(128, 26));
+    refreshContentZOrder();
     updateTerminalSelection();
 }
 
@@ -657,11 +1164,13 @@ void AppWindow::showTab(int index) {
     bool summary = (index == 2);
 
     show(chat_display_, chat);
+    show(chat_hint_label_, chat);
     show(chat_input_, chat);
     show(chat_send_, chat);
 
     show(agent_tab_ctrl_, terminals);
     show(terminal_view_.hwnd(), terminals);
+    show(terminal_hint_label_, terminals);
     show(terminal_input_, terminals);
     show(terminal_send_, terminals);
 
@@ -671,6 +1180,10 @@ void AppWindow::showTab(int index) {
         syncTerminalTabs();
         updateTerminalSelection();
     }
+    InvalidateRect(tab_ctrl_, nullptr, TRUE);
+    InvalidateRect(agent_tab_ctrl_, nullptr, TRUE);
+    InvalidateRect(status_bar_, nullptr, TRUE);
+    refreshContentZOrder();
 }
 
 void AppWindow::syncTerminalTabs() {
@@ -738,20 +1251,11 @@ void AppWindow::updateTerminalSelection() {
     terminal_view_.invalidate();
     EnableWindow(terminal_input_, !selected_terminal_agent_id_.empty());
     EnableWindow(terminal_send_, !selected_terminal_agent_id_.empty());
+    refreshContentZOrder();
 
     if (proc && proc->isInteractive() && terminal_view_.hwnd()) {
-        RECT rc{};
-        GetClientRect(terminal_view_.hwnd(), &rc);
-        HDC hdc = GetDC(terminal_view_.hwnd());
-        HFONT old_font = font_mono_ ? static_cast<HFONT>(SelectObject(hdc, font_mono_)) : nullptr;
-        TEXTMETRICW tm{};
-        GetTextMetricsW(hdc, &tm);
-        if (old_font) {
-            SelectObject(hdc, old_font);
-        }
-        ReleaseDC(terminal_view_.hwnd(), hdc);
-        short cols = static_cast<short>(std::max(40, static_cast<int>(rc.right - rc.left) / std::max(static_cast<int>(tm.tmAveCharWidth), 1)));
-        short rows = static_cast<short>(std::max(10, static_cast<int>(rc.bottom - rc.top) / std::max(static_cast<int>(tm.tmHeight + tm.tmExternalLeading), 1)));
+        short cols = static_cast<short>(std::max(40, terminal_view_.visibleCols()));
+        short rows = static_cast<short>(std::max(10, terminal_view_.visibleRows()));
         proc->resizeTerminal(cols, rows);
     }
 }
@@ -950,9 +1454,34 @@ LRESULT AppWindow::onNotify(NMHDR* nmhdr) {
         case CDDS_PREPAINT:
             return CDRF_NOTIFYITEMDRAW;
         case CDDS_ITEMPREPAINT:
-            cd->clrText = (cd->nmcd.uItemState & CDIS_SELECTED) ? RGB(255, 255, 255) : kTextColor;
-            cd->clrTextBk = (cd->nmcd.uItemState & CDIS_SELECTED) ? RGB(50, 80, 130) : kPanelBg;
+            cd->clrText = (cd->nmcd.uItemState & CDIS_SELECTED) ? RGB(255, 248, 170) : kTextColor;
+            cd->clrTextBk = (cd->nmcd.uItemState & CDIS_SELECTED) ? RGB(42, 32, 0) : kPanelBg;
             return CDRF_NEWFONT;
+        default:
+            break;
+        }
+    }
+
+    if (nmhdr->idFrom == IDC_STATUS_BAR && nmhdr->code == NM_CUSTOMDRAW) {
+        auto* cd = reinterpret_cast<NMCUSTOMDRAW*>(nmhdr);
+        switch (cd->dwDrawStage) {
+        case CDDS_PREPAINT:
+            return CDRF_NOTIFYITEMDRAW;
+        case CDDS_ITEMPREPAINT: {
+            int part = static_cast<int>(cd->dwItemSpec);
+            RECT rc{};
+            SendMessageW(status_bar_, SB_GETRECT, static_cast<WPARAM>(part), reinterpret_cast<LPARAM>(&rc));
+
+            wchar_t text[256] = {};
+            SendMessageW(status_bar_, SB_GETTEXTW, static_cast<WPARAM>(part), reinterpret_cast<LPARAM>(text));
+
+            HFONT old_font = font_ui_ ? static_cast<HFONT>(SelectObject(cd->hdc, font_ui_)) : nullptr;
+            drawStatusBarPart(cd->hdc, rc, text, part == 0);
+            if (old_font) {
+                SelectObject(cd->hdc, old_font);
+            }
+            return CDRF_SKIPDEFAULT;
+        }
         default:
             break;
         }
@@ -995,28 +1524,38 @@ void AppWindow::onTimer(UINT_PTR id) {
         if (alive > 0) {
             status += L"  " + std::to_wstring(alive) + L" active sessions";
         }
-        SendMessageW(status_bar_, SB_SETTEXTW, 1, reinterpret_cast<LPARAM>(status.c_str()));
+        setStatusText(1, status);
         std::wstring mcp = L"MCP: " + toWide(mcp_status_) + L"  Trust: " + toWide(trust_status_);
-        SendMessageW(status_bar_, SB_SETTEXTW, 2, reinterpret_cast<LPARAM>(mcp.c_str()));
+        setStatusText(2, mcp);
         break;
     }
     case IDT_OVERSIGHT: {
         if (phase_ != Phase::Execution || workers_done_ >= kWorkerCount) {
             break;
         }
-        std::ostringstream progress;
+        bool needs_supervision = (oversight_round_ == 0);
         for (const auto& worker : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
-            progress << worker << ": " << (worker_finished_[worker] ? "done" : "running") << "\n";
+            if (worker_finished_[worker]) {
+                continue;
+            }
+            if (auto* worker_proc = agents_.getLatestByPrefix(worker)) {
+                if (worker_proc->runDurationMs() >= kWorkerSoftRuntimeMs ||
+                    worker_proc->idleDurationMs() >= kWorkerIdleRuntimeMs) {
+                    needs_supervision = true;
+                }
+            }
+        }
+        if (!needs_supervision) {
+            break;
         }
         std::string leader = (oversight_round_ % 2 == 0) ? "erasmus" : "fenrus";
         auto* proc = agents_.getLatestByPrefix(leader);
         if (proc && proc->awaitingResponse()) {
             break;
         }
-        std::string prompt =
-            "Provide a short oversight note for the current team run. "
-            "Comment on progress and any visible risks.\n\n" + progress.str();
+        std::string prompt = buildOversightPrompt(leader);
         routePromptToAgent(leader, prompt, L"System", false, "oversight-" + leader);
+        updateAgentStatus(leader, "supervising");
         ++oversight_round_;
         break;
     }
@@ -1036,10 +1575,13 @@ void AppWindow::onDestroy() {
 
     if (font_ui_) DeleteObject(font_ui_);
     if (font_mono_) DeleteObject(font_mono_);
+    if (font_mono_bold_) DeleteObject(font_mono_bold_);
     if (font_bold_) DeleteObject(font_bold_);
     if (bg_brush_) DeleteObject(bg_brush_);
     if (panel_brush_) DeleteObject(panel_brush_);
     if (edit_brush_) DeleteObject(edit_brush_);
+    if (status_brush_) DeleteObject(status_brush_);
+    if (status_divider_brush_) DeleteObject(status_divider_brush_);
 }
 
 void AppWindow::sendChatToErasmus() {
@@ -1048,6 +1590,14 @@ void AppWindow::sendChatToErasmus() {
         return;
     }
     SetWindowTextW(chat_input_, L"");
+
+    if (tree_agents_.empty()) {
+        addChatLine(L"User", text, kUserColor);
+        addChatLine(L"System", L"Leaders chat bootstrapped a new team run.", kDimText);
+        onGoClicked(text);
+        return;
+    }
+
     addChatLine(L"User", text, kUserColor);
 
     std::string prompt =
@@ -1079,6 +1629,115 @@ std::string AppWindow::nextTag(const std::string& prefix) {
     std::ostringstream tag;
     tag << prefix << "-" << task_counter_;
     return tag.str();
+}
+
+std::string AppWindow::buildOversightPrompt(const std::string& leader_id) {
+    std::ostringstream prompt;
+    prompt
+        << "You are " << leader_id << " supervising a live Wizard Team App run.\n"
+        << "Review the worker progress below and decide whether each worker should keep going, be redirected, or be stopped and restarted with a better instruction.\n\n"
+        << "For each worker output exactly one line in one of these formats:\n"
+        << "worker-1: CONTINUE\n"
+        << "worker-2: REDIRECT | <replacement instruction>\n"
+        << "worker-3: STOP | <replacement instruction>\n\n"
+        << "Use REDIRECT or STOP when a worker is drifting, over-researching, blocked, or taking too long without producing the concrete requested artifact. "
+        << "After the worker lines you may add up to three NOTE: lines.\n\n"
+        << "Original task:\n" << current_task_utf8_ << "\n\n"
+        << "Current worker state:\n";
+
+    for (const auto& worker_id : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+        auto* proc = agents_.getLatestByPrefix(worker_id);
+        unsigned long long run_ms = proc ? proc->runDurationMs() : 0;
+        unsigned long long idle_ms = proc ? proc->idleDurationMs() : 0;
+        bool done = worker_finished_.contains(worker_id) && worker_finished_.at(worker_id);
+        std::string transcript = tailExcerpt(buildAgentTranscript(worker_id), 2000);
+
+        prompt << "=== " << worker_id << " ===\n";
+        prompt << "status: " << (done ? "done" : (proc && proc->awaitingResponse() ? "running" : "idle")) << "\n";
+        if (run_ms > 0) {
+            prompt << "run_seconds: " << (run_ms / 1000) << "\n";
+        }
+        if (idle_ms > 0) {
+            prompt << "idle_seconds: " << (idle_ms / 1000) << "\n";
+        }
+        auto retry_it = worker_redirects_without_progress_.find(worker_id);
+        int retries = retry_it == worker_redirects_without_progress_.end() ? 0 : retry_it->second;
+        prompt << "redirects_without_progress: " << retries << "\n";
+        prompt << "recent_transcript:\n";
+        prompt << (transcript.empty() ? "<no transcript yet>" : transcript) << "\n\n";
+    }
+    return prompt.str();
+}
+
+int AppWindow::applySupervisorDirectives(const std::string& leader_id, const std::string& response) {
+    int applied = 0;
+    for (const auto& directive : parseSupervisorDirectives(response)) {
+        if (directive.mode == SupervisorDirectiveMode::Continue) {
+            continue;
+        }
+        if (worker_finished_[directive.worker_id]) {
+            continue;
+        }
+
+        std::wstring label = toWide(directive.worker_id);
+        if (const TreeAgent* agent = findTreeAgent(tree_agents_, directive.worker_id)) {
+            label = agent->label;
+        }
+
+        std::string instruction = directive.instruction;
+        if (instruction.empty()) {
+            instruction =
+                "Stop the current line of work, summarize the concrete progress so far, and finish the smallest useful deliverable for your assignment now.";
+        }
+        std::string normalized_instruction = normalizeSupervisorInstruction(instruction);
+        size_t transcript_size = buildAgentTranscript(directive.worker_id).size();
+        size_t last_size = 0;
+        if (auto it = worker_transcript_size_at_redirect_.find(directive.worker_id);
+            it != worker_transcript_size_at_redirect_.end()) {
+            last_size = it->second;
+        }
+        bool made_meaningful_progress =
+            transcript_size >= last_size + kMeaningfulSupervisorProgressBytes;
+        bool instruction_changed =
+            worker_last_redirect_instruction_[directive.worker_id] != normalized_instruction;
+        if (made_meaningful_progress || instruction_changed) {
+            worker_redirects_without_progress_[directive.worker_id] = 0;
+        }
+        if (worker_redirects_without_progress_[directive.worker_id] >= kMaxRedirectsWithoutProgress) {
+            addChatLine(L"System",
+                toWide(leader_id) + L" wanted to redirect " + label +
+                L" again, but it has not shown meaningful new output since the last "
+                + std::to_wstring(kMaxRedirectsWithoutProgress) + L" redirects.",
+                kErrorColor);
+            continue;
+        }
+
+        auto* proc = agents_.getLatestByPrefix(directive.worker_id);
+        if (proc && proc->usesCodexExecTransport() && proc->awaitingResponse()) {
+            proc->interruptActiveRun("Supervisor " + leader_id + " redirected this worker.");
+        }
+
+        std::string corrective_prompt =
+            "Supervisor correction from " + leader_id + " inside Wizard Team App.\n\n"
+            "Your previous run was interrupted because the team lead wants a more direct course.\n"
+            "Follow this replacement instruction exactly:\n" + instruction + "\n\n"
+            "Original task:\n" + current_task_utf8_ +
+            "\n\nReport only the concrete result you directly completed and verified after following this corrected direction.";
+
+        routePromptToAgent(directive.worker_id, corrective_prompt, toWide(leader_id), true,
+                           directive.worker_id + "-redirect");
+        updateAgentStatus(directive.worker_id, "working");
+        ++worker_redirects_without_progress_[directive.worker_id];
+        worker_transcript_size_at_redirect_[directive.worker_id] = transcript_size;
+        worker_last_redirect_instruction_[directive.worker_id] = normalized_instruction;
+        ++applied;
+
+        std::wstring action = directive.mode == SupervisorDirectiveMode::Stop ? L"stopped and restarted" : L"redirected";
+        addChatLine(L"System",
+            toWide(leader_id) + L" " + action + L" " + label + L".",
+            kDimText);
+    }
+    return applied;
 }
 
 AgentProcess* AppWindow::ensureAgentSession(const std::string& id, const std::wstring& label,
@@ -1161,10 +1820,15 @@ void AppWindow::spawnWorkers(const std::string& erasmusPlan) {
     workers_done_ = 0;
     workers_errored_ = 0;
     worker_finished_.clear();
+    worker_redirects_without_progress_.clear();
+    worker_transcript_size_at_redirect_.clear();
+    worker_last_redirect_instruction_.clear();
 
     addChatLine(L"System", L"Workers are launching in live terminal sessions.", kDimText);
     addChatLine(L"Erasmus", L"Dispatching the approved subtasks to Worker 1, Worker 2, and Worker 3.", kErasmusColor);
-    SendMessageW(status_bar_, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(L"Execution phase"));
+    setStatusText(0, L"Execution phase");
+    updateAgentStatus("erasmus", "supervising");
+    updateAgentStatus("fenrus", "supervising");
 
     for (int index = 1; index <= 3; ++index) {
         std::string worker_id = "worker-" + std::to_string(index);
@@ -1190,7 +1854,7 @@ void AppWindow::spawnWorkers(const std::string& erasmusPlan) {
 void AppWindow::onWorkersDone() {
     phase_ = Phase::Synthesis;
     addChatLine(L"System", L"All worker task prompts completed. Erasmus is synthesizing the results.", kDimText);
-    SendMessageW(status_bar_, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(L"Synthesis phase"));
+    setStatusText(0, L"Synthesis phase");
     updateAgentStatus("erasmus", "working");
     updateAgentStatus("fenrus", "waiting");
 
@@ -1214,7 +1878,7 @@ void AppWindow::onSynthesisDone(const std::string& synthesis) {
     updateAgentStatus("erasmus", "done");
     updateAgentStatus("fenrus", "working");
     addChatLine(L"System", L"Fenrus is validating Erasmus's synthesis against the worker output.", kDimText);
-    SendMessageW(status_bar_, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(L"Validation phase"));
+    setStatusText(0, L"Validation phase");
 
     std::ostringstream outputs;
     for (const auto& worker : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
@@ -1236,7 +1900,7 @@ void AppWindow::onValidationDone(const std::string& validation) {
     phase_ = Phase::Complete;
     updateAgentStatus("fenrus", "done");
     addChatLine(L"System", L"Task complete. Summary is available in the Summary tab.", kDimText);
-    SendMessageW(status_bar_, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(L"Complete"));
+    setStatusText(0, L"Complete");
 
     std::ostringstream summary;
     summary << "=== TASK ===\r\n" << current_task_utf8_ << "\r\n\r\n";
@@ -1297,7 +1961,7 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
         erasmus_plan_ = prompt.response;
         erasmus_history_ += "\n" + prompt.response;
         addChatLine(L"Erasmus", toWide(prompt.response), color);
-        updateAgentStatus("erasmus", "done");
+        updateAgentStatus("erasmus", "waiting");
 
         std::string review_prompt =
             "You are Fenrus, reviewing Erasmus's team plan. "
@@ -1306,14 +1970,14 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
             "Original task:\n" + current_task_utf8_ + "\n\n"
             "Plan:\n" + prompt.response;
         routePromptToAgent("fenrus", review_prompt, L"System", false, "fenrus-review");
-        updateAgentStatus("fenrus", "working");
+        updateAgentStatus("fenrus", "reviewing");
         return;
     }
 
     if (startsWith(prompt.tag, "fenrus-review")) {
         fenrus_history_ += "\n" + prompt.response;
         addChatLine(L"Fenrus", toWide(prompt.response), color);
-        updateAgentStatus("fenrus", "done");
+        updateAgentStatus("fenrus", "waiting");
 
         std::string lower = toLowerCopy(prompt.response);
         bool wants_revision = lower.find("decision: revise") != std::string::npos;
@@ -1362,7 +2026,17 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
 
     if (startsWith(prompt.tag, "manual-") || startsWith(prompt.tag, "oversight-")) {
         addChatLine(label, toWide(prompt.response), color);
-        updateAgentStatus(base_id, "done");
+        if (startsWith(prompt.tag, "oversight-") && phase_ == Phase::Execution) {
+            int interventions = applySupervisorDirectives(base_id, prompt.response);
+            if (interventions > 0) {
+                addChatLine(L"System",
+                    toWide(base_id) + L" issued " + std::to_wstring(interventions) + L" supervisory correction(s).",
+                    kDimText);
+            }
+            updateAgentStatus(base_id, "supervising");
+        } else {
+            updateAgentStatus(base_id, "done");
+        }
         return;
     }
 
@@ -1502,7 +2176,7 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
         "Task:\n" + current_task_utf8_ + project_note;
 
     addChatLine(L"System", L"Erasmus is creating the initial plan.", kDimText);
-    SendMessageW(status_bar_, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(L"Planning phase"));
+    setStatusText(0, L"Planning phase");
     routePromptToAgent("erasmus", erasmus_prompt, L"System", false, "erasmus-plan");
 }
 
@@ -1572,6 +2246,8 @@ bool AppWindow::automationSetText(const std::string& control, const std::wstring
         return false;
     }
     SetWindowTextW(hwnd, text.c_str());
+    SendMessageW(hwnd, EM_SETSEL, static_cast<WPARAM>(text.size()), static_cast<LPARAM>(text.size()));
+    SendMessageW(hwnd, EM_SCROLLCARET, 0, 0);
     WORD id = static_cast<WORD>(GetDlgCtrlID(hwnd));
     if (id == IDC_MODEL_EDIT || id == IDC_COMMAND_EDIT) {
         SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(id, EN_CHANGE), reinterpret_cast<LPARAM>(hwnd));
@@ -1594,6 +2270,84 @@ bool AppWindow::automationClick(const std::string& control, std::string& error) 
     WORD id = static_cast<WORD>(GetDlgCtrlID(hwnd));
     onCommand(id, BN_CLICKED);
     return true;
+}
+
+bool AppWindow::automationSendKey(const std::string& control, const std::string& key,
+                                  bool shift, bool ctrl, bool alt, std::string& error) {
+    HWND hwnd = automationControl(control);
+    if (!hwnd) {
+        error = "unknown control";
+        return false;
+    }
+
+    std::string raw = trimCopy(key);
+    std::string normalized = toLowerCopy(raw);
+    if (normalized.empty()) {
+        error = "missing key";
+        return false;
+    }
+
+    if ((normalized == "enter" || normalized == "return") && !ctrl && !alt) {
+        if (shift) {
+            if (hwnd == prompt_edit_ || hwnd == chat_input_ || hwnd == terminal_input_) {
+                SendMessageW(hwnd, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(L"\r\n"));
+                SendMessageW(hwnd, EM_SCROLLCARET, 0, 0);
+                return true;
+            }
+            error = "shift+enter is only supported for multiline edit controls";
+            return false;
+        }
+
+        if (hwnd == prompt_edit_) {
+            onCommand(IDC_GO_BUTTON, BN_CLICKED);
+            return true;
+        }
+        if (hwnd == chat_input_) {
+            onCommand(IDC_CHAT_SEND, BN_CLICKED);
+            return true;
+        }
+        if (hwnd == terminal_input_) {
+            onCommand(IDC_TERMINAL_SEND, BN_CLICKED);
+            return true;
+        }
+        SendMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0);
+        return true;
+    }
+
+    if ((hwnd == prompt_edit_ || hwnd == chat_input_ || hwnd == terminal_input_) && !shift && !ctrl && !alt) {
+        if (raw.size() == 1) {
+            std::wstring text = toWide(raw);
+            SendMessageW(hwnd, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(text.c_str()));
+            SendMessageW(hwnd, EM_SCROLLCARET, 0, 0);
+            return true;
+        }
+        if (normalized == "backspace") {
+            SendMessageW(hwnd, WM_KEYDOWN, VK_BACK, 0);
+            return true;
+        }
+    }
+
+    if (hwnd == terminal_view_.hwnd()) {
+        WPARAM vk = 0;
+        if (normalized == "backspace") vk = VK_BACK;
+        else if (normalized == "escape") vk = VK_ESCAPE;
+        else if (normalized == "up") vk = VK_UP;
+        else if (normalized == "down") vk = VK_DOWN;
+        else if (normalized == "left") vk = VK_LEFT;
+        else if (normalized == "right") vk = VK_RIGHT;
+
+        if (vk != 0) {
+            SendMessageW(hwnd, WM_KEYDOWN, vk, 0);
+            return true;
+        }
+        if (!shift && !ctrl && !alt && normalized.size() == 1) {
+            SendMessageW(hwnd, WM_CHAR, static_cast<WPARAM>(static_cast<unsigned char>(normalized[0])), 0);
+            return true;
+        }
+    }
+
+    error = "unsupported key";
+    return false;
 }
 
 bool AppWindow::automationSelectCombo(const std::string& control, int index, std::string& error) {
@@ -1753,6 +2507,16 @@ void AppWindow::pollAutomation() {
             std::string error;
             resp["status"] = automationClick(cmd.value("control", ""), error) ? "ok" : "error";
             if (!error.empty()) resp["msg"] = error;
+        } else if (name == "ui_send_key") {
+            std::string error;
+            resp["status"] = automationSendKey(
+                cmd.value("control", ""),
+                cmd.value("key", ""),
+                cmd.value("shift", false),
+                cmd.value("ctrl", false),
+                cmd.value("alt", false),
+                error) ? "ok" : "error";
+            if (!error.empty()) resp["msg"] = error;
         } else if (name == "ui_select_combo") {
             std::string error;
             resp["status"] = automationSelectCombo(cmd.value("control", ""), cmd.value("index", -1), error) ? "ok" : "error";
@@ -1807,6 +2571,7 @@ void AppWindow::pollAutomation() {
 std::string AppWindow::buildSnapshot() {
     json snap;
     snap["status"] = "ok";
+    snap["hwnd"] = static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(hwnd_));
     snap["tab"] = current_tab_;
     snap["agents"] = tree_agents_.size();
     snap["chat_lines"] = chat_lines_.size();
@@ -1818,21 +2583,25 @@ std::string AppWindow::buildSnapshot() {
     snap["trust_status"] = trust_status_;
     snap["pending_trust_project"] = pending_trust_project_;
     snap["headless_prompts"] = headless_prompts_;
+    snap["background_launch_mode"] = background_launch_mode_;
     snap["default_provider"] = launchPresetName(default_profile_.preset);
     snap["codex_cli_available"] = codexCliAvailable();
     snap["codex_cli_path"] = resolveCodexCliPath();
 
     json providers = json::object();
     json backends = json::object();
+    json statuses = json::object();
     for (const auto& agent : tree_agents_) {
         LaunchProfile profile = profileForAgent(agent.id);
         providers[agent.id] = launchPresetName(profile.preset);
         backends[agent.id] = (profile.preset == LaunchPreset::Codex && profile.interactive_backend == SessionBackend::ConPty)
             ? "pty"
             : "legacy";
+        statuses[agent.id] = agent.status;
     }
     snap["active_provider_by_agent"] = providers;
     snap["session_backend_by_agent"] = backends;
+    snap["agent_status_by_agent"] = statuses;
     return snap.dump();
 }
 void AppWindow::shutdownAutomation() {
@@ -2153,16 +2922,63 @@ int AppWindow::comboIndexForPreset(LaunchPreset preset) {
 
 LRESULT CALLBACK AppWindow::promptSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_KEYDOWN && wp == VK_RETURN) {
+        if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) {
+            return CallWindowProcW(g_app->orig_prompt_proc_, hwnd, msg, wp, lp);
+        }
         PostMessageW(GetParent(hwnd), WM_COMMAND, MAKEWPARAM(IDC_GO_BUTTON, BN_CLICKED), 0);
         return 0;
     }
-    return CallWindowProcW(g_app->orig_prompt_proc_, hwnd, msg, wp, lp);
+    if (msg == WM_CHAR && wp == VK_RETURN && (GetKeyState(VK_SHIFT) & 0x8000) == 0) {
+        return 0;
+    }
+    if (msg == WM_GETDLGCODE) {
+        return DLGC_WANTALLKEYS | CallWindowProcW(g_app->orig_prompt_proc_, hwnd, msg, wp, lp);
+    }
+    LRESULT result = CallWindowProcW(g_app->orig_prompt_proc_, hwnd, msg, wp, lp);
+    if (msg == WM_PASTE || msg == WM_SETTEXT) {
+        SendMessageW(hwnd, EM_SCROLLCARET, 0, 0);
+    }
+    return result;
 }
 
 LRESULT CALLBACK AppWindow::chatSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_KEYDOWN && wp == VK_RETURN) {
+        if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) {
+            return CallWindowProcW(g_app->orig_chat_proc_, hwnd, msg, wp, lp);
+        }
         PostMessageW(GetParent(hwnd), WM_COMMAND, MAKEWPARAM(IDC_CHAT_SEND, BN_CLICKED), 0);
         return 0;
     }
-    return CallWindowProcW(g_app->orig_chat_proc_, hwnd, msg, wp, lp);
+    if (msg == WM_CHAR && wp == VK_RETURN && (GetKeyState(VK_SHIFT) & 0x8000) == 0) {
+        return 0;
+    }
+    if (msg == WM_GETDLGCODE) {
+        return DLGC_WANTALLKEYS | CallWindowProcW(g_app->orig_chat_proc_, hwnd, msg, wp, lp);
+    }
+    LRESULT result = CallWindowProcW(g_app->orig_chat_proc_, hwnd, msg, wp, lp);
+    if (msg == WM_PASTE || msg == WM_SETTEXT) {
+        SendMessageW(hwnd, EM_SCROLLCARET, 0, 0);
+    }
+    return result;
+}
+
+LRESULT CALLBACK AppWindow::terminalSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_KEYDOWN && wp == VK_RETURN) {
+        if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) {
+            return CallWindowProcW(g_app->orig_terminal_proc_, hwnd, msg, wp, lp);
+        }
+        PostMessageW(GetParent(hwnd), WM_COMMAND, MAKEWPARAM(IDC_TERMINAL_SEND, BN_CLICKED), 0);
+        return 0;
+    }
+    if (msg == WM_CHAR && wp == VK_RETURN && (GetKeyState(VK_SHIFT) & 0x8000) == 0) {
+        return 0;
+    }
+    if (msg == WM_GETDLGCODE) {
+        return DLGC_WANTALLKEYS | CallWindowProcW(g_app->orig_terminal_proc_, hwnd, msg, wp, lp);
+    }
+    LRESULT result = CallWindowProcW(g_app->orig_terminal_proc_, hwnd, msg, wp, lp);
+    if (msg == WM_PASTE || msg == WM_SETTEXT) {
+        SendMessageW(hwnd, EM_SCROLLCARET, 0, 0);
+    }
+    return result;
 }

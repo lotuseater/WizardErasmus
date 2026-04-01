@@ -12,12 +12,12 @@ TerminalLine makeBlankLine(int cols, const TerminalStyle& style) {
 
 COLORREF colorForAnsi(int code, bool bright) {
     static constexpr COLORREF base[8] = {
-        RGB(12, 14, 20),   RGB(220, 82, 82),  RGB(88, 166, 94),  RGB(210, 160, 70),
-        RGB(82, 135, 214), RGB(177, 98, 190), RGB(84, 185, 190), RGB(222, 226, 230),
+        RGB(0, 0, 0),      RGB(255, 70, 70),  RGB(0, 255, 120),  RGB(255, 220, 70),
+        RGB(0, 190, 255),  RGB(255, 0, 255),  RGB(0, 255, 255),  RGB(170, 255, 255),
     };
     static constexpr COLORREF bright_colors[8] = {
-        RGB(90, 98, 108),   RGB(255, 122, 122), RGB(120, 205, 128), RGB(236, 191, 92),
-        RGB(111, 167, 255), RGB(214, 138, 225), RGB(106, 214, 214), RGB(255, 255, 255),
+        RGB(88, 88, 88),    RGB(255, 120, 120), RGB(110, 255, 170), RGB(255, 240, 120),
+        RGB(110, 220, 255), RGB(255, 110, 255), RGB(110, 255, 255), RGB(230, 255, 255),
     };
     int idx = std::clamp(code, 0, 7);
     return bright ? bright_colors[idx] : base[idx];
@@ -67,6 +67,7 @@ void TerminalBuffer::clear() {
     scroll_bottom_ = rows_ - 1;
     cursor_visible_ = true;
     style_ = {};
+    flushPendingUtf8Locked(false);
 }
 
 void TerminalBuffer::resetPrimaryScreenLocked() {
@@ -165,6 +166,18 @@ void TerminalBuffer::putCharLocked(wchar_t ch) {
     } else {
         ++cursor_col_;
     }
+}
+
+void TerminalBuffer::putCodePointLocked(uint32_t codepoint) {
+    if (codepoint > 0x10FFFF || (codepoint >= 0xD800 && codepoint <= 0xDFFF)) {
+        putCharLocked(L'\xFFFD');
+        return;
+    }
+    if (codepoint > 0xFFFF) {
+        putCharLocked(L'\xFFFD');
+        return;
+    }
+    putCharLocked(static_cast<wchar_t>(codepoint));
 }
 
 void TerminalBuffer::eraseDisplayLocked(int mode) {
@@ -363,14 +376,86 @@ void TerminalBuffer::handleCsiLocked(bool private_mode, char final_char, const s
     }
 }
 
+void TerminalBuffer::flushPendingUtf8Locked(bool emit_replacement) {
+    if (utf8_expected_ != 0 && emit_replacement) {
+        putCharLocked(L'\xFFFD');
+    }
+    utf8_codepoint_ = 0;
+    utf8_expected_ = 0;
+    utf8_seen_ = 0;
+}
+
+void TerminalBuffer::processPrintByteLocked(unsigned char byte) {
+    if (utf8_expected_ == 0) {
+        if (byte < 0x80) {
+            putCodePointLocked(byte);
+            return;
+        }
+        if ((byte & 0xE0) == 0xC0) {
+            utf8_codepoint_ = byte & 0x1F;
+            utf8_expected_ = 1;
+            utf8_seen_ = 0;
+            return;
+        }
+        if ((byte & 0xF0) == 0xE0) {
+            utf8_codepoint_ = byte & 0x0F;
+            utf8_expected_ = 2;
+            utf8_seen_ = 0;
+            return;
+        }
+        if ((byte & 0xF8) == 0xF0) {
+            utf8_codepoint_ = byte & 0x07;
+            utf8_expected_ = 3;
+            utf8_seen_ = 0;
+            return;
+        }
+        putCharLocked(L'\xFFFD');
+        return;
+    }
+
+    if ((byte & 0xC0) != 0x80) {
+        flushPendingUtf8Locked(true);
+        processPrintByteLocked(byte);
+        return;
+    }
+
+    utf8_codepoint_ = (utf8_codepoint_ << 6) | static_cast<uint32_t>(byte & 0x3F);
+    ++utf8_seen_;
+
+    if (utf8_seen_ != utf8_expected_) {
+        return;
+    }
+
+    const int total_bytes = utf8_expected_ + 1;
+    const uint32_t codepoint = utf8_codepoint_;
+    const bool overlong =
+        (total_bytes == 2 && codepoint < 0x80) ||
+        (total_bytes == 3 && codepoint < 0x800) ||
+        (total_bytes == 4 && codepoint < 0x10000);
+    const bool valid =
+        !overlong &&
+        codepoint <= 0x10FFFF &&
+        !(codepoint >= 0xD800 && codepoint <= 0xDFFF);
+
+    if (valid) {
+        putCodePointLocked(codepoint);
+    } else {
+        putCharLocked(L'\xFFFD');
+    }
+    utf8_codepoint_ = 0;
+    utf8_expected_ = 0;
+    utf8_seen_ = 0;
+}
+
 void TerminalBuffer::feed(std::string_view bytes) {
     std::lock_guard lock(mutex_);
     parser_.feed(bytes, [this](const vtparse::Sequence& seq) {
         switch (seq.kind) {
         case vtparse::Sequence::Kind::Print:
-            putCharLocked(static_cast<unsigned char>(seq.ch));
+            processPrintByteLocked(static_cast<unsigned char>(seq.ch));
             break;
         case vtparse::Sequence::Kind::Control:
+            flushPendingUtf8Locked(true);
             switch (seq.ch) {
             case '\r':
                 cursor_col_ = 0;
@@ -389,12 +474,15 @@ void TerminalBuffer::feed(std::string_view bytes) {
             }
             break;
         case vtparse::Sequence::Kind::Escape:
+            flushPendingUtf8Locked(true);
             handleEscapeLocked(seq.final_char);
             break;
         case vtparse::Sequence::Kind::Csi:
+            flushPendingUtf8Locked(true);
             handleCsiLocked(seq.private_mode, seq.final_char, seq.params);
             break;
         case vtparse::Sequence::Kind::Osc:
+            flushPendingUtf8Locked(true);
             break;
         }
     });

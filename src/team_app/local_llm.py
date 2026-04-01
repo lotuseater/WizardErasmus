@@ -17,9 +17,71 @@ import time
 from urllib.request import urlopen, Request
 from urllib.error import URLError
 
-OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
-DEFAULT_MODEL = os.environ.get("WIZARD_LLM_MODEL", "qwen2.5-coder:3b")
-FAST_MODEL = os.environ.get("WIZARD_LLM_FAST_MODEL", DEFAULT_MODEL)
+# ── Config: reads config/default.yaml → local_llm section ───────────
+_config_cache = None
+
+
+def _read_config() -> dict:
+    """Read local_llm section from config/default.yaml. Cached after first read."""
+    global _config_cache
+    if _config_cache is not None:
+        return _config_cache
+    _config_cache = {}
+    try:
+        config_paths = [
+            os.path.join(os.path.dirname(__file__), "..", "..", "config", "default.yaml"),
+            os.path.join(os.getcwd(), "config", "default.yaml"),
+        ]
+        for path in config_paths:
+            path = os.path.normpath(path)
+            if not os.path.exists(path):
+                continue
+            in_section = False
+            with open(path) as f:
+                for line in f:
+                    if line.startswith("local_llm:"):
+                        in_section = True
+                        continue
+                    if in_section:
+                        if line[0:1] not in (" ", "\t", ""):
+                            break
+                        key_val = line.strip().split(":", 1)
+                        if len(key_val) == 2:
+                            k = key_val[0].strip()
+                            v = key_val[1].strip().strip('"').strip("'")
+                            if v == "true":
+                                v = True
+                            elif v == "false":
+                                v = False
+                            _config_cache[k] = v
+            if _config_cache:
+                break
+    except Exception:
+        pass
+    return _config_cache
+
+
+def _cfg(env_key: str, config_key: str, default: str) -> str:
+    """Resolve setting: env var > config/default.yaml > hardcoded default."""
+    val = os.environ.get(env_key)
+    if val:
+        return val
+    cfg_val = _read_config().get(config_key, "")
+    return cfg_val if cfg_val else default
+
+
+def _is_enabled() -> bool:
+    """Check if local LLM usage is enabled.
+    Checks: env WIZARD_LOCAL_LLM_ENABLED=1 > config local_llm.enabled > False."""
+    env_val = os.environ.get("WIZARD_LOCAL_LLM_ENABLED")
+    if env_val is not None:
+        return env_val == "1"
+    return _read_config().get("enabled", False) is True
+
+
+OLLAMA_URL = _cfg("OLLAMA_URL", "url", "http://localhost:11434")
+DEFAULT_MODEL = _cfg("WIZARD_LLM_MODEL", "model", "qwen2.5-coder:3b")
+FAST_MODEL = _cfg("WIZARD_LLM_FAST_MODEL", "fast_model", DEFAULT_MODEL)
 
 # Cache availability to avoid repeated 3s timeout probes
 _ollama_available = None
@@ -53,7 +115,9 @@ def ensure_model(model_name: str = DEFAULT_MODEL) -> dict:
 
 
 def _is_ollama_up() -> bool:
-    """Fast cached check — re-probes every 30s."""
+    """Fast cached check — re-probes every 30s. Respects enabled flag."""
+    if not _is_enabled():
+        return False
     global _ollama_available, _ollama_checked_at
     now = time.time()
     if _ollama_available is not None and (now - _ollama_checked_at) < 30:
@@ -106,17 +170,12 @@ def should_use_local(task_description: str, input_length: int = 0,
                      time_budget_ms: int = 20000) -> dict:
     """Decide whether the local LLM can handle this task.
 
-    Calibrated from benchmarks:
-    - Tier 1 (classify/detect): always local, 5s, 88-100% accuracy
-    - Tier 2 (summarize/extract): local if time allows, 16s, adequate
-    - Tier 3 (implement/debug/design): never local, defer to Claude
+    Routing logic runs regardless of Ollama availability — callers can
+    inspect 'tier' even when use_local is False.
 
     Returns: {"use_local": bool, "reason": str, "confidence": float, "tier": int}
     """
-    if not _is_ollama_up():
-        return {"use_local": False, "reason": "Ollama not available",
-                "confidence": 1.0, "tier": 0}
-
+    available = _is_ollama_up()
     desc = task_description.lower()
 
     # Check Tier 3 first (hard no)
@@ -125,13 +184,13 @@ def should_use_local(task_description: str, input_length: int = 0,
             return {"use_local": False, "reason": f"'{keyword}' requires Claude",
                     "confidence": 0.9, "tier": 3}
 
-    # Check Tier 1 (always yes)
+    # Check Tier 1 (always yes — if available)
     for keyword in _TIER1_LOCAL:
         if keyword in desc:
-            return {"use_local": True, "reason": f"'{keyword}' proven accurate locally",
+            return {"use_local": available, "reason": f"'{keyword}' proven accurate locally",
                     "confidence": 0.95, "tier": 1}
 
-    # Check Tier 2 (yes if time allows AND input not too long)
+    # Check Tier 2 (yes if time allows AND input not too long AND available)
     for keyword in _TIER2_LOCAL:
         if keyword in desc:
             if input_length > 3000:
@@ -139,7 +198,7 @@ def should_use_local(task_description: str, input_length: int = 0,
                         "reason": f"'{keyword}' input too long for reliable local processing",
                         "confidence": 0.7, "tier": 2}
             if time_budget_ms >= 15000:  # Summarization takes ~16s
-                return {"use_local": True, "reason": f"'{keyword}' adequate locally",
+                return {"use_local": available, "reason": f"'{keyword}' adequate locally",
                         "confidence": 0.7, "tier": 2}
             else:
                 return {"use_local": False, "reason": f"'{keyword}' too slow for time budget",
@@ -147,13 +206,12 @@ def should_use_local(task_description: str, input_length: int = 0,
 
     # Input length check for unmatched tasks
     if input_length > 3000:
-        # Local model degrades after 500-750 words (Chroma 2025 study)
         return {"use_local": False, "reason": "input too long for reliable local processing",
                 "confidence": 0.7, "tier": 0}
 
-    # Default: simple/short tasks → local
+    # Default: simple/short tasks → local if available
     if len(desc) < 30 and input_length < 500:
-        return {"use_local": True, "reason": "short simple task",
+        return {"use_local": available, "reason": "short simple task",
                 "confidence": 0.6, "tier": 2}
 
     # Unknown task type → defer to Claude for safety

@@ -264,6 +264,14 @@ class TestCommitMessages(unittest.TestCase):
 class TestSelfAssessment(unittest.TestCase):
     """Category 6: Validate should_use_local routing decisions."""
 
+    def setUp(self):
+        """Mock Ollama as available so routing logic is testable."""
+        self._orig_is_ollama_up = local_llm._is_ollama_up
+        local_llm._is_ollama_up = lambda: True
+
+    def tearDown(self):
+        local_llm._is_ollama_up = self._orig_is_ollama_up
+
     def test_tier1_always_local(self):
         """Tier 1 tasks (classification) should always use local."""
         for task in ["classify this error", "detect worker status",

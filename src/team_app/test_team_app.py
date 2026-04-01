@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 import unittest
+import ctypes
 from pathlib import Path
 
 
@@ -29,6 +30,11 @@ STARTUP_WAIT = 2.0
 SHORT_TIMEOUT = 10.0
 PIPELINE_TIMEOUT = 40.0
 POLL_INTERVAL = 0.2
+SW_SHOWNOACTIVATE = 4
+
+
+def get_foreground_hwnd() -> int:
+    return int(ctypes.windll.user32.GetForegroundWindow())
 
 
 class AutomationClient:
@@ -83,6 +89,9 @@ class AutomationClient:
 
     def ui_click(self, control: str) -> dict:
         return self.send("ui_click", control=control)
+
+    def ui_send_key(self, control: str, key: str, *, shift: bool = False, ctrl: bool = False, alt: bool = False) -> dict:
+        return self.send("ui_send_key", control=control, key=key, shift=shift, ctrl=ctrl, alt=alt)
 
     def ui_select_combo(self, control: str, index: int) -> dict:
         return self.send("ui_select_combo", control=control, index=index)
@@ -154,23 +163,31 @@ def clean_auto_files() -> None:
                 pass
 
 
-def launch_app(*, headless_prompts: bool = True, home_override: Path | None = None) -> subprocess.Popen:
+def launch_app(*, headless_prompts: bool = True, home_override: Path | None = None, background: bool = True) -> subprocess.Popen:
     if not APP_EXE.exists():
         raise FileNotFoundError(f"app not found: {APP_EXE}")
 
     clean_auto_files()
     env = os.environ.copy()
     env["WIZARD_TEAM_APP_HEADLESS_PROMPTS"] = "1" if headless_prompts else "0"
+    env["WIZARD_TEAM_APP_NO_ACTIVATE"] = "1" if background else "0"
     if home_override is not None:
         home_override.mkdir(parents=True, exist_ok=True)
         env["USERPROFILE"] = str(home_override)
         env["HOME"] = str(home_override)
+
+    startupinfo = None
+    if background:
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startupinfo.wShowWindow = SW_SHOWNOACTIVATE
 
     proc = subprocess.Popen(
         [str(APP_EXE)],
         cwd=str(ROOT),
         env=env,
         creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+        startupinfo=startupinfo,
     )
     time.sleep(STARTUP_WAIT)
     return proc
@@ -222,6 +239,11 @@ class TestUiAutomation(unittest.TestCase):
         self.assertEqual(snap["agents"], 0)
         self.assertIn("codex_cli_available", snap)
         self.assertIn("codex_cli_path", snap)
+        self.assertTrue(snap["background_launch_mode"])
+        if snap["hwnd"]:
+            fg = get_foreground_hwnd()
+            if fg:
+                self.assertNotEqual(fg, snap["hwnd"])
         self.assertTrue(EVENTS_FILE.exists())
 
     def test_02_controls_can_be_driven_in_background(self):
@@ -232,7 +254,24 @@ class TestUiAutomation(unittest.TestCase):
         snap = self.client.snapshot()
         self.assertEqual(snap["default_provider"], "custom-legacy")
 
-    def test_03_agent_override_command_is_testable(self):
+    def test_03_multiline_prompt_is_preserved(self):
+        text = "first line\r\nsecond line\r\nthird line"
+        self.assertEqual(self.client.ui_set_text("prompt", text)["status"], "ok")
+        echoed = self.client.control_text("prompt")
+        self.assertIn("first line", echoed)
+        self.assertIn("second line", echoed)
+        self.assertIn("third line", echoed)
+
+    def test_04_shift_enter_keeps_prompt_multiline(self):
+        self.assertEqual(self.client.ui_set_text("prompt", "first line")["status"], "ok")
+        self.assertEqual(self.client.ui_send_key("prompt", "enter", shift=True)["status"], "ok")
+        self.assertEqual(self.client.ui_send_key("prompt", "Z")["status"], "ok")
+        echoed = self.client.control_text("prompt")
+        self.assertIn("first line", echoed)
+        self.assertIn("\n", echoed)
+        self.assertTrue(echoed.rstrip().endswith("Z"), echoed)
+
+    def test_05_agent_override_command_is_testable(self):
         configure_fake_backend(self.client)
         self.client.ui_set_text("prompt", "Warm up the team UI")
         self.client.ui_click("go")
@@ -288,9 +327,47 @@ class TestDeterministicPipeline(unittest.TestCase):
         transcript = self.client.wait_for_terminal("worker-2", "Completed the requested step")
         self.assertIn("Completed the requested step", transcript)
 
-    def test_04_requested_artifact_was_created(self):
+    def test_04_chat_enter_submits_without_focus(self):
+        self.assertEqual(self.client.ui_select_tab("tab", 0)["status"], "ok")
+        self.assertEqual(self.client.ui_set_text("chat_input", "Ping from Enter key")["status"], "ok")
+        self.assertEqual(self.client.ui_send_key("chat_input", "enter")["status"], "ok")
+        deadline = time.time() + SHORT_TIMEOUT
+        while time.time() < deadline:
+            chat = self.client.get_chat()
+            if any(line.get("sender") == "User" and "Ping from Enter key" in line.get("text", "") for line in chat):
+                break
+            time.sleep(POLL_INTERVAL)
+        else:
+            self.fail("chat send via Enter did not add a user line")
+
+    def test_05_requested_artifact_was_created(self):
         self.assertTrue(ARTIFACT_FILE.exists(), f"expected artifact at {ARTIFACT_FILE}")
         self.assertEqual(ARTIFACT_FILE.read_text(encoding="utf-8"), "UI E2E pass")
+
+
+class TestLeadersChatBootstrap(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.proc = launch_app()
+        cls.client = AutomationClient()
+        configure_fake_backend(cls.client)
+        cls.client.ui_set_text(
+            "chat_input",
+            "Create a file called '_ui_e2e_result.txt' containing the text 'UI E2E pass'",
+        )
+        cls.client.ui_click("chat_send")
+        cls.client.wait_for(lambda snap: snap["agents"] == 5, PIPELINE_TIMEOUT, "leaders chat did not bootstrap the team")
+
+    @classmethod
+    def tearDownClass(cls):
+        kill_app(cls.proc)
+        clean_auto_files()
+
+    def test_leaders_chat_creates_full_team(self):
+        snap = self.client.snapshot()
+        self.assertEqual(snap["agents"], 5)
+        self.assertEqual(snap["terminal_tab_count"], 5)
+        self.assertIn(snap["selected_terminal_id"], {"erasmus", "fenrus", "worker-1", "worker-2", "worker-3"})
 
 
 class TestTrustPromptAutomation(unittest.TestCase):

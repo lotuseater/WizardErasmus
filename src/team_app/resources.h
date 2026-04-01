@@ -40,20 +40,22 @@
 // ── Window geometry ────────────────────────────────────────────────
 constexpr int kWindowWidth  = 1100;
 constexpr int kWindowHeight = 750;
-constexpr int kToolbarHeight = 76;
+constexpr int kToolbarHeight = 138;
 constexpr int kTreeWidth     = 260;
-constexpr int kStatusHeight  = 24;
+constexpr int kStatusHeight  = 30;
 
 // ── Colors ─────────────────────────────────────────────────────────
-constexpr COLORREF kBgColor       = RGB(24, 24, 28);
-constexpr COLORREF kPanelBg       = RGB(30, 30, 34);
-constexpr COLORREF kToolbarBg     = RGB(36, 36, 40);
-constexpr COLORREF kEditBg        = RGB(18, 18, 22);
-constexpr COLORREF kTextColor     = RGB(210, 210, 215);
-constexpr COLORREF kDimText       = RGB(140, 140, 150);
-constexpr COLORREF kAccent        = RGB(80, 160, 240);
-constexpr COLORREF kErasmusColor  = RGB(120, 200, 255);
-constexpr COLORREF kFenrusColor   = RGB(255, 200, 80);
+constexpr COLORREF kBgColor       = RGB(0, 0, 0);
+constexpr COLORREF kPanelBg       = RGB(10, 10, 14);
+constexpr COLORREF kToolbarBg     = RGB(0, 0, 0);
+constexpr COLORREF kEditBg        = RGB(18, 18, 18);
+constexpr COLORREF kTextColor     = RGB(0, 232, 232);
+constexpr COLORREF kDimText       = RGB(150, 150, 118);
+constexpr COLORREF kAccent        = RGB(255, 253, 85);
+constexpr COLORREF kLabelColor    = RGB(255, 0, 255);
+constexpr COLORREF kBorderColor   = RGB(76, 76, 76);
+constexpr COLORREF kErasmusColor  = RGB(0, 232, 255);
+constexpr COLORREF kFenrusColor   = RGB(255, 208, 70);
 constexpr COLORREF kWorkerColor   = RGB(160, 220, 160);
 constexpr COLORREF kErrorColor    = RGB(255, 90, 90);
-constexpr COLORREF kUserColor     = RGB(200, 200, 255);
+constexpr COLORREF kUserColor     = RGB(190, 196, 255);

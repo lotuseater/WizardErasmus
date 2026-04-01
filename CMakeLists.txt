@@ -129,10 +129,20 @@ if(BUILD_TESTS)
         tests/unit/htn_planner_test.cpp
         tests/integration/dab_bridge_test.cpp
     )
+    if(WIN32)
+        target_sources(wizard_tests PRIVATE
+            src/team_app/terminal_buffer.cpp
+            tests/unit/terminal_buffer_test.cpp
+        )
+    endif()
     target_link_libraries(wizard_tests PRIVATE
         wizard_core
         GTest::gtest
         GTest::gtest_main
+    )
+    target_compile_definitions(wizard_tests PRIVATE
+        NOMINMAX
+        WIN32_LEAN_AND_MEAN
     )
     include(GoogleTest)
     gtest_discover_tests(wizard_tests)

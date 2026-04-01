@@ -641,7 +641,6 @@ void AgentProcess::processCodexExecLineLocked(std::string line) {
         return;
     }
     if (type == "turn.started") {
-        appendPlainLocked("[Codex is working...]\n");
         return;
     }
     if (type != "item.completed" || !event.contains("item")) {
@@ -740,10 +739,13 @@ bool AgentProcess::startCodexExecRun(const std::string& prompt, const std::strin
     CloseHandle(pi.hThread);
     completionHandled = false;
     runFinished_ = false;
+    interruptRequested_ = false;
     currentRunResponse_.clear();
     jsonLineBuffer_.clear();
+    unsigned long long now = static_cast<unsigned long long>(GetTickCount64());
+    runStartTick_ = now;
+    lastOutputTick_ = now;
     activeTask_ = ActiveTask{ .tag = tag, .search_pos = outputBuffer.size(), .skip_echo_pair = false };
-    appendPlainLocked("\nUser> " + flattenPrompt(prompt) + "\n");
     status = AgentStatus::Running;
     startReader();
     return true;
@@ -765,13 +767,20 @@ void AgentProcess::startReader() {
             GetExitCodeProcess(hProcess, &code);
         }
         exitCode = code;
+        const bool interrupted = interruptRequested_.exchange(false);
         if (codexExecTransport_) {
             std::lock_guard lock(outputMutex);
-            if (!jsonLineBuffer_.empty()) {
+            if (!jsonLineBuffer_.empty() && !interrupted) {
                 processCodexExecLineLocked(std::move(jsonLineBuffer_));
                 jsonLineBuffer_.clear();
             }
-            if (activeTask_) {
+            if (interrupted) {
+                activeTask_.reset();
+                currentRunResponse_.clear();
+                jsonLineBuffer_.clear();
+                status = AgentStatus::Running;
+                runFinished_ = false;
+            } else if (activeTask_) {
                 std::string response = trim(currentRunResponse_);
                 if (response.empty() && code != 0) {
                     response = "Codex session failed before producing a final response.";
@@ -787,15 +796,17 @@ void AgentProcess::startReader() {
                 }
                 activeTask_.reset();
             }
-            if (status != AgentStatus::Error) {
+            if (!interrupted && status != AgentStatus::Error) {
                 status = (code == 0) ? AgentStatus::Running : AgentStatus::Error;
             }
-            runFinished_ = true;
+            if (!interrupted) {
+                runFinished_ = true;
+            }
         } else if (status != AgentStatus::Error) {
             status = (code == 0 || code == STILL_ACTIVE) ? AgentStatus::Done : AgentStatus::Error;
             runFinished_ = true;
         }
-        if (notifyHwnd) {
+        if (notifyHwnd && !interrupted) {
             PostMessage(notifyHwnd, WM_APP + 2, 0, 0);
         }
     });
@@ -803,6 +814,7 @@ void AgentProcess::startReader() {
 
 void AgentProcess::appendChunk(const char* data, size_t size) {
     std::lock_guard lock(outputMutex);
+    lastOutputTick_ = static_cast<unsigned long long>(GetTickCount64());
     if (codexExecTransport_) {
         appendCodexExecChunkLocked(data, size);
         return;
@@ -1039,6 +1051,59 @@ bool AgentProcess::finalizeFinishedRun() {
         return false;
     }
     return startCodexExecRun(next->prompt, next->tag);
+}
+
+bool AgentProcess::interruptActiveRun(const std::string& reason) {
+    if (!codexExecTransport_ || !hProcess || !childProcessRunning()) {
+        return false;
+    }
+
+    {
+        std::lock_guard lock(outputMutex);
+        if (!reason.empty()) {
+            appendPlainLocked("\n[Team App supervisor redirect] " + reason + "\n");
+        } else {
+            appendPlainLocked("\n[Team App supervisor redirect]\n");
+        }
+    }
+
+    interruptRequested_ = true;
+    TerminateProcess(hProcess, 2);
+    if (readerThread.joinable()) {
+        readerThread.join();
+    }
+    resetChildHandles();
+
+    {
+        std::lock_guard lock(outputMutex);
+        activeTask_.reset();
+        currentRunResponse_.clear();
+        jsonLineBuffer_.clear();
+        runFinished_ = false;
+        status = AgentStatus::Running;
+    }
+    completionHandled = false;
+    return true;
+}
+
+unsigned long long AgentProcess::runDurationMs() const {
+    std::lock_guard lock(outputMutex);
+    unsigned long long start = runStartTick_.load();
+    if (!start || !activeTask_) {
+        return 0;
+    }
+    unsigned long long now = static_cast<unsigned long long>(GetTickCount64());
+    return now > start ? (now - start) : 0;
+}
+
+unsigned long long AgentProcess::idleDurationMs() const {
+    std::lock_guard lock(outputMutex);
+    unsigned long long last = lastOutputTick_.load();
+    if (!last || !activeTask_) {
+        return 0;
+    }
+    unsigned long long now = static_cast<unsigned long long>(GetTickCount64());
+    return now > last ? (now - last) : 0;
 }
 
 void AgentProcess::kill() {

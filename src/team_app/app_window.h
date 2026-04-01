@@ -46,6 +46,8 @@ private:
     void createTreeView(HWND parent, HINSTANCE hInst);
     void createTabPanel(HWND parent, HINSTANCE hInst);
     void createStatusBar(HWND parent, HINSTANCE hInst);
+    void refreshContentZOrder();
+    void setStatusText(int part, const std::wstring& text);
 
     void showTab(int index);
     void refreshTree();
@@ -70,6 +72,8 @@ private:
                             const std::wstring& sender, bool add_chat_notice = false,
                             const std::string& tag_prefix = {});
     std::string nextTag(const std::string& prefix);
+    std::string buildOversightPrompt(const std::string& leader_id);
+    int applySupervisorDirectives(const std::string& leader_id, const std::string& response);
     AgentProcess* ensureAgentSession(const std::string& id, const std::wstring& label,
                                      const std::string& role, const std::string& cwd);
     void handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt& prompt);
@@ -82,6 +86,8 @@ private:
     HWND automationControl(const std::string& name) const;
     bool automationSetText(const std::string& control, const std::wstring& text, std::string& error);
     bool automationClick(const std::string& control, std::string& error);
+    bool automationSendKey(const std::string& control, const std::string& key,
+                           bool shift, bool ctrl, bool alt, std::string& error);
     bool automationSelectCombo(const std::string& control, int index, std::string& error);
     bool automationSetCheck(const std::string& control, bool checked, std::string& error);
     bool automationSelectTab(const std::string& control, int index, std::string& error);
@@ -104,31 +110,47 @@ private:
     static int comboIndexForPreset(LaunchPreset preset);
 
     HWND hwnd_ = nullptr;
+    HWND task_label_ = nullptr;
+    HWND task_hint_label_ = nullptr;
     HWND prompt_edit_ = nullptr;
     HWND go_button_ = nullptr;
+    HWND launcher_label_ = nullptr;
     HWND launcher_combo_ = nullptr;
+    HWND model_label_ = nullptr;
     HWND model_edit_ = nullptr;
     HWND danger_check_ = nullptr;
+    HWND command_label_ = nullptr;
     HWND command_edit_ = nullptr;
     HWND tree_view_ = nullptr;
     HWND tab_ctrl_ = nullptr;
     HWND agent_tab_ctrl_ = nullptr;
     HWND chat_display_ = nullptr;
+    HWND chat_hint_label_ = nullptr;
     HWND chat_input_ = nullptr;
     HWND chat_send_ = nullptr;
+    HWND terminal_hint_label_ = nullptr;
     HWND terminal_input_ = nullptr;
     HWND terminal_send_ = nullptr;
     HWND summary_text_ = nullptr;
     HWND status_bar_ = nullptr;
+    HWND status_primary_ = nullptr;
+    HWND status_agents_ = nullptr;
+    HWND status_meta_ = nullptr;
+    HWND status_divider_1_ = nullptr;
+    HWND status_divider_2_ = nullptr;
+    HWND status_top_glow_ = nullptr;
 
     team_app::TerminalControl terminal_view_;
 
     HFONT font_ui_ = nullptr;
     HFONT font_mono_ = nullptr;
+    HFONT font_mono_bold_ = nullptr;
     HFONT font_bold_ = nullptr;
     HBRUSH bg_brush_ = nullptr;
     HBRUSH panel_brush_ = nullptr;
     HBRUSH edit_brush_ = nullptr;
+    HBRUSH status_brush_ = nullptr;
+    HBRUSH status_divider_brush_ = nullptr;
 
     enum class Phase { Idle, Planning, Execution, Synthesis, Validation, Complete };
     enum class WorkerMode { Direct, Preprocessed, Tips };
@@ -154,8 +176,10 @@ private:
     std::string target_project_path_;
     std::string erasmus_plan_;
     std::string project_summary_;
-    std::map<std::string, int> worker_retry_count_;
-    static constexpr int kMaxRetriesPerWorker = 2;
+    std::map<std::string, int> worker_redirects_without_progress_;
+    std::map<std::string, size_t> worker_transcript_size_at_redirect_;
+    std::map<std::string, std::string> worker_last_redirect_instruction_;
+    static constexpr int kMaxRedirectsWithoutProgress = 2;
 
     struct TokenMetrics {
         int total_agent_calls = 0;
@@ -186,10 +210,13 @@ private:
     bool suppress_tree_selection_ = false;
     bool suppress_terminal_tab_selection_ = false;
     bool headless_prompts_ = false;
+    bool background_launch_mode_ = false;
     std::optional<bool> automation_trust_decision_;
 
     WNDPROC orig_prompt_proc_ = nullptr;
     WNDPROC orig_chat_proc_ = nullptr;
+    WNDPROC orig_terminal_proc_ = nullptr;
     static LRESULT CALLBACK promptSubclass(HWND, UINT, WPARAM, LPARAM);
     static LRESULT CALLBACK chatSubclass(HWND, UINT, WPARAM, LPARAM);
+    static LRESULT CALLBACK terminalSubclass(HWND, UINT, WPARAM, LPARAM);
 };

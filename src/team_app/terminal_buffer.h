@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <cstdint>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -12,8 +13,8 @@
 namespace team_app {
 
 struct TerminalStyle {
-    COLORREF fg = RGB(222, 226, 230);
-    COLORREF bg = RGB(12, 14, 20);
+    COLORREF fg = RGB(0, 255, 170);
+    COLORREF bg = RGB(0, 0, 0);
     bool bold = false;
 };
 
@@ -52,6 +53,7 @@ private:
     void clearScreenLocked(std::vector<TerminalLine>& screen);
     void ensureCursorVisibleLocked();
     void putCharLocked(wchar_t ch);
+    void putCodePointLocked(uint32_t codepoint);
     void newlineLocked();
     void reverseIndexLocked();
     void scrollUpLocked(int lines = 1);
@@ -62,6 +64,8 @@ private:
     void setSgrLocked(const std::vector<int>& params);
     void handleEscapeLocked(char final_char);
     void handleCsiLocked(bool private_mode, char final_char, const std::vector<int>& params);
+    void flushPendingUtf8Locked(bool emit_replacement);
+    void processPrintByteLocked(unsigned char byte);
     std::vector<TerminalLine>& activeScreenLocked();
     const std::vector<TerminalLine>& activeScreenLocked() const;
     int clampRowLocked(int row) const;
@@ -84,6 +88,9 @@ private:
     std::vector<TerminalLine> primary_;
     std::vector<TerminalLine> alternate_;
     std::vector<TerminalLine> scrollback_;
+    uint32_t utf8_codepoint_ = 0;
+    int utf8_expected_ = 0;
+    int utf8_seen_ = 0;
 };
 
 } // namespace team_app

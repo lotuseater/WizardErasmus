@@ -85,9 +85,12 @@ struct AgentProcess {
     bool hasFinishedRun() const { return runFinished_.load(); }
     bool usesCodexExecTransport() const { return codexExecTransport_; }
     bool finalizeFinishedRun();
+    bool interruptActiveRun(const std::string& reason = {});
     bool isDone() const { return status == AgentStatus::Done || status == AgentStatus::Error; }
     bool isInteractive() const { return backend == SessionBackend::ConPty; }
     std::string providerName() const;
+    unsigned long long runDurationMs() const;
+    unsigned long long idleDurationMs() const;
 
     ~AgentProcess();
 
@@ -127,10 +130,13 @@ private:
     bool interactiveReady_ = false;
     bool codexExecTransport_ = false;
     std::atomic<bool> runFinished_{ false };
+    std::atomic<bool> interruptRequested_{ false };
     std::string workingDirectory_;
     std::string sessionThreadId_;
     std::string currentRunResponse_;
     std::string jsonLineBuffer_;
+    std::atomic<unsigned long long> runStartTick_{ 0 };
+    std::atomic<unsigned long long> lastOutputTick_{ 0 };
 };
 
 struct PythonResult {
