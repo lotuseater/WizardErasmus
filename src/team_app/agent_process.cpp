@@ -1,267 +1,992 @@
 #include "agent_process.h"
+
+#include <shellapi.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cstring>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <optional>
+#include <sstream>
 
-// ── AgentProcess ───────────────────────────────────────────────────
+#include <nlohmann/json.hpp>
 
-void AgentProcess::spawn(const std::string& cli, const std::string& prompt, const std::string& cwd) {
-    // Create pipes for stdout and stdin
-    SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, TRUE };
+#ifndef PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE
+#define PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE 0x00020016
+#endif
 
-    HANDLE hStdoutWrite = nullptr;
-    HANDLE hStdinRead = nullptr;
+using json = nlohmann::json;
 
-    CreatePipe(&hStdoutRead, &hStdoutWrite, &sa, 0);
-    SetHandleInformation(hStdoutRead, HANDLE_FLAG_INHERIT, 0);
+namespace {
 
-    CreatePipe(&hStdinRead, &hStdinWrite, &sa, 0);
-    SetHandleInformation(hStdinWrite, HANDLE_FLAG_INHERIT, 0);
+using HPCON_HANDLE = HANDLE;
+using CreatePseudoConsoleFn = HRESULT(WINAPI*)(COORD, HANDLE, HANDLE, DWORD, HPCON_HANDLE*);
+using ResizePseudoConsoleFn = HRESULT(WINAPI*)(HPCON_HANDLE, COORD);
+using ClosePseudoConsoleFn = void(WINAPI*)(HPCON_HANDLE);
 
-    // Resolve absolute working directory
-    char absCwd[MAX_PATH] = {};
-    if (cwd.empty() || cwd == ".") {
-        GetCurrentDirectoryA(MAX_PATH, absCwd);
-    } else {
-        GetFullPathNameA(cwd.c_str(), MAX_PATH, absCwd, nullptr);
+CreatePseudoConsoleFn loadCreatePseudoConsole() {
+    static auto fn = reinterpret_cast<CreatePseudoConsoleFn>(
+        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "CreatePseudoConsole"));
+    return fn;
+}
+
+ResizePseudoConsoleFn loadResizePseudoConsole() {
+    static auto fn = reinterpret_cast<ResizePseudoConsoleFn>(
+        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "ResizePseudoConsole"));
+    return fn;
+}
+
+ClosePseudoConsoleFn loadClosePseudoConsole() {
+    static auto fn = reinterpret_cast<ClosePseudoConsoleFn>(
+        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "ClosePseudoConsole"));
+    return fn;
+}
+
+std::string trim(std::string value) {
+    auto not_space = [](unsigned char ch) { return !std::isspace(ch); };
+    while (!value.empty() && !not_space(static_cast<unsigned char>(value.front()))) {
+        value.erase(value.begin());
     }
-    std::string resolvedCwd(absCwd);
-
-    // Write prompt to temp file (absolute paths)
-    std::string tmpPrompt = resolvedCwd + "\\_wp_" + id + ".tmp";
-    std::string tmpBat = resolvedCwd + "\\_wr_" + id + ".bat";
-    {
-        FILE* f = fopen(tmpPrompt.c_str(), "wb");
-        if (f) { fwrite(prompt.c_str(), 1, prompt.size(), f); fclose(f); }
+    while (!value.empty() && !not_space(static_cast<unsigned char>(value.back()))) {
+        value.pop_back();
     }
-    // Write a batch file that pipes the prompt to claude
-    {
-        FILE* f = fopen(tmpBat.c_str(), "w");
-        if (f) {
-            fprintf(f, "@echo off\ntype \"%s\" | %s -p\n", tmpPrompt.c_str(), cli.c_str());
-            fclose(f);
+    return value;
+}
+
+std::wstring utf8ToWide(const std::string& text) {
+    if (text.empty()) {
+        return {};
+    }
+    int len = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0);
+    if (len <= 0) {
+        return {};
+    }
+    std::wstring buffer(static_cast<size_t>(len), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, buffer.data(), len);
+    buffer.resize(static_cast<size_t>(len - 1));
+    return buffer;
+}
+
+std::string wideToUtf8(const std::wstring& text) {
+    if (text.empty()) {
+        return {};
+    }
+    int len = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (len <= 0) {
+        return {};
+    }
+    std::string buffer(static_cast<size_t>(len), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, buffer.data(), len, nullptr, nullptr);
+    buffer.resize(static_cast<size_t>(len - 1));
+    return buffer;
+}
+
+std::vector<std::string> splitCommandArgs(const std::string& raw) {
+    if (raw.empty()) {
+        return {};
+    }
+    std::wstring wide = utf8ToWide("x " + raw);
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(wide.c_str(), &argc);
+    if (!argv) {
+        return { raw };
+    }
+
+    std::vector<std::string> args;
+    args.reserve(static_cast<size_t>(std::max(argc - 1, 0)));
+    for (int i = 1; i < argc; ++i) {
+        int bytes = WideCharToMultiByte(CP_UTF8, 0, argv[i], -1, nullptr, 0, nullptr, nullptr);
+        if (bytes <= 0) {
+            continue;
+        }
+        std::string value(static_cast<size_t>(bytes), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, argv[i], -1, value.data(), bytes, nullptr, nullptr);
+        value.resize(static_cast<size_t>(bytes - 1));
+        args.push_back(std::move(value));
+    }
+    LocalFree(argv);
+    return args;
+}
+
+std::optional<std::filesystem::path> searchPathForExecutable(const wchar_t* name) {
+    DWORD len = SearchPathW(nullptr, name, nullptr, 0, nullptr, nullptr);
+    if (len == 0) {
+        return std::nullopt;
+    }
+    std::wstring buffer(static_cast<size_t>(len), L'\0');
+    DWORD written = SearchPathW(nullptr, name, nullptr, len, buffer.data(), nullptr);
+    if (written == 0 || written >= len) {
+        return std::nullopt;
+    }
+    buffer.resize(static_cast<size_t>(written));
+    return std::filesystem::path(buffer);
+}
+
+std::optional<std::filesystem::path> discoverVsCodeCodexExecutable() {
+    std::vector<std::filesystem::path> roots;
+    if (const char* user_profile = std::getenv("USERPROFILE")) {
+        roots.push_back(std::filesystem::path(user_profile) / ".vscode" / "extensions");
+    }
+    if (const char* home = std::getenv("HOME")) {
+        std::filesystem::path root = std::filesystem::path(home) / ".vscode" / "extensions";
+        if (std::find(roots.begin(), roots.end(), root) == roots.end()) {
+            roots.push_back(root);
         }
     }
 
-    // Run the batch file
-    std::wstring wtmpBat;
-    int len = MultiByteToWideChar(CP_UTF8, 0, tmpBat.c_str(), -1, nullptr, 0);
-    wtmpBat.resize(len - 1);
-    MultiByteToWideChar(CP_UTF8, 0, tmpBat.c_str(), -1, wtmpBat.data(), len);
-    std::wstring cmdLine = L"cmd.exe /c \"" + wtmpBat + L"\"";
-
-    std::wstring wcwd;
-    {
-        int cwdLen = MultiByteToWideChar(CP_ACP, 0, absCwd, -1, nullptr, 0);
-        wcwd.resize(cwdLen - 1);
-        MultiByteToWideChar(CP_ACP, 0, absCwd, -1, wcwd.data(), cwdLen);
+    std::optional<std::filesystem::path> best;
+    std::filesystem::file_time_type best_time{};
+    for (const auto& root : roots) {
+        std::error_code ec;
+        if (!std::filesystem::exists(root, ec) || ec) {
+            continue;
+        }
+        for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
+            if (ec || !entry.is_directory()) {
+                continue;
+            }
+            std::string name = entry.path().filename().string();
+            if (name.rfind("openai.chatgpt-", 0) != 0) {
+                continue;
+            }
+            std::filesystem::path candidate = entry.path() / "bin" / "windows-x86_64" / "codex.exe";
+            if (!std::filesystem::exists(candidate, ec) || ec) {
+                continue;
+            }
+            auto modified = std::filesystem::last_write_time(candidate, ec);
+            if (ec) {
+                modified = std::filesystem::file_time_type::min();
+            }
+            if (!best || modified > best_time) {
+                best = candidate;
+                best_time = modified;
+            }
+        }
     }
+    return best;
+}
+
+std::optional<std::filesystem::path> discoverDotnetCodexWrapper() {
+    std::vector<std::filesystem::path> roots;
+    if (const char* user_profile = std::getenv("USERPROFILE")) {
+        roots.push_back(std::filesystem::path(user_profile) / ".dotnet" / "tools" / "codex.cmd");
+    }
+    if (const char* home = std::getenv("HOME")) {
+        std::filesystem::path root = std::filesystem::path(home) / ".dotnet" / "tools" / "codex.cmd";
+        if (std::find(roots.begin(), roots.end(), root) == roots.end()) {
+            roots.push_back(root);
+        }
+    }
+    for (const auto& candidate : roots) {
+        std::error_code ec;
+        if (std::filesystem::exists(candidate, ec) && !ec) {
+            return candidate;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<std::filesystem::path> discoverCodexCliPathImpl() {
+    if (auto direct = searchPathForExecutable(L"codex.exe")) {
+        return direct;
+    }
+    if (auto vscode = discoverVsCodeCodexExecutable()) {
+        return vscode;
+    }
+    if (auto wrapper = searchPathForExecutable(L"codex.cmd")) {
+        return wrapper;
+    }
+    if (auto dotnet = discoverDotnetCodexWrapper()) {
+        return dotnet;
+    }
+    return std::nullopt;
+}
+
+bool needsCmdWrapper(const std::string& command) {
+    std::filesystem::path path(command);
+    std::string ext = path.extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+    });
+    return ext == ".cmd" || ext == ".bat";
+}
+
+std::string quoteCmdArg(const std::string& arg) {
+    if (arg.empty()) {
+        return "\"\"";
+    }
+    if (arg.find_first_of(" \t\"") == std::string::npos) {
+        return arg;
+    }
+    std::string result = "\"";
+    for (char ch : arg) {
+        if (ch == '"') {
+            result += "\\\"";
+        } else {
+            result.push_back(ch);
+        }
+    }
+    result += '"';
+    return result;
+}
+
+std::string flattenPrompt(const std::string& prompt) {
+    std::string flat;
+    flat.reserve(prompt.size());
+    bool last_space = false;
+    for (char ch : prompt) {
+        if (ch == '\r' || ch == '\n' || ch == '\t') {
+            if (!last_space) {
+                flat += " | ";
+                last_space = true;
+            }
+        } else if (std::isspace(static_cast<unsigned char>(ch))) {
+            if (!last_space) {
+                flat.push_back(' ');
+                last_space = true;
+            }
+        } else {
+            flat.push_back(ch);
+            last_space = false;
+        }
+    }
+    return flat;
+}
+
+std::filesystem::path resolveWorkingDir(const std::string& cwd) {
+    if (cwd.empty() || cwd == ".") {
+        return std::filesystem::current_path();
+    }
+    return std::filesystem::absolute(std::filesystem::path(cwd));
+}
+
+} // namespace
+
+std::string launchPresetName(LaunchPreset preset) {
+    switch (preset) {
+    case LaunchPreset::Codex: return "codex";
+    case LaunchPreset::ClaudeLegacy: return "claude-legacy";
+    case LaunchPreset::CustomLegacy: return "custom-legacy";
+    }
+    return "unknown";
+}
+
+std::string resolveCodexCliPath() {
+    static const std::string cached = []() -> std::string {
+        if (auto path = discoverCodexCliPathImpl()) {
+            return wideToUtf8(path->wstring());
+        }
+        return {};
+    }();
+    return cached;
+}
+
+bool codexCliAvailable() {
+    return !resolveCodexCliPath().empty();
+}
+
+std::string AgentProcess::resolvedCommand() const {
+    if (!launch_profile.command.empty()) {
+        return launch_profile.command;
+    }
+    switch (launch_profile.preset) {
+    case LaunchPreset::Codex:
+        if (std::string cli = resolveCodexCliPath(); !cli.empty()) {
+            return cli;
+        }
+        return "codex";
+    case LaunchPreset::ClaudeLegacy:
+        return "claude";
+    case LaunchPreset::CustomLegacy:
+        return "cmd.exe";
+    }
+    return "cmd.exe";
+}
+
+std::string AgentProcess::providerName() const {
+    return launchPresetName(launch_profile.preset);
+}
+
+std::wstring AgentProcess::buildCodexExecCommandLine(const std::string& prompt) const {
+    std::vector<std::string> args;
+    args.push_back(resolvedCommand());
+    args.push_back("exec");
+    if (!sessionThreadId_.empty()) {
+        args.push_back("resume");
+    }
+    args.push_back("--json");
+    args.push_back("--skip-git-repo-check");
+    if (launch_profile.dangerous_mode) {
+        args.push_back("--dangerously-bypass-approvals-and-sandbox");
+    }
+    if (!launch_profile.model.empty()) {
+        args.push_back("-m");
+        args.push_back(launch_profile.model);
+    }
+    for (const auto& extra : splitCommandArgs(launch_profile.args)) {
+        args.push_back(extra);
+    }
+    if (sessionThreadId_.empty()) {
+        args.push_back("-C");
+        args.push_back(workingDirectory_);
+    } else {
+        args.push_back(sessionThreadId_);
+    }
+    args.push_back(prompt);
+
+    std::ostringstream cmd;
+    if (!args.empty() && needsCmdWrapper(args.front())) {
+        cmd << "cmd.exe /d /c ";
+    }
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (i) cmd << ' ';
+        cmd << quoteCmdArg(args[i]);
+    }
+    return utf8ToWide(cmd.str());
+}
+
+std::wstring AgentProcess::buildConPtyCommandLine(const std::string& cwd) const {
+    std::vector<std::string> args;
+    args.push_back(resolvedCommand());
+    args.push_back("-C");
+    args.push_back(cwd);
+    if (launch_profile.dangerous_mode) {
+        args.push_back("--dangerously-bypass-approvals-and-sandbox");
+    }
+    if (!launch_profile.model.empty()) {
+        args.push_back("-m");
+        args.push_back(launch_profile.model);
+    }
+    for (const auto& extra : splitCommandArgs(launch_profile.args)) {
+        args.push_back(extra);
+    }
+
+    std::ostringstream cmd;
+    if (!args.empty() && needsCmdWrapper(args.front())) {
+        cmd << "cmd.exe /d /c ";
+    }
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (i) cmd << ' ';
+        cmd << quoteCmdArg(args[i]);
+    }
+    return utf8ToWide(cmd.str());
+}
+
+std::wstring AgentProcess::buildLegacyCommandLine(const std::string& promptFile, const std::string& cli) const {
+    std::ostringstream script;
+    script << "@echo off\n"
+           << "type \"" << promptFile << "\" | " << quoteCmdArg(cli);
+    if (!launch_profile.args.empty()) {
+        script << ' ' << launch_profile.args;
+    }
+    if (launch_profile.preset != LaunchPreset::CustomLegacy && launch_profile.args.find("-p") == std::string::npos) {
+        script << " -p";
+    }
+    script << "\n";
+
+    auto promptPath = std::filesystem::path(promptFile);
+    auto batPath = promptPath.parent_path() / (promptPath.stem().string() + ".bat");
+    std::ofstream out(batPath, std::ios::binary | std::ios::trunc);
+    out << script.str();
+    out.close();
+
+    std::ostringstream cmd;
+    cmd << "cmd.exe /d /c " << quoteCmdArg(batPath.string());
+    return utf8ToWide(cmd.str());
+}
+
+bool AgentProcess::spawn(const LaunchProfile& profile, const std::string& initialPrompt, const std::string& cwd) {
+    launch_profile = profile;
+    backend = (profile.preset == LaunchPreset::Codex && profile.interactive_backend == SessionBackend::ConPty)
+        ? SessionBackend::ConPty
+        : SessionBackend::LegacyPipe;
+    status = AgentStatus::Starting;
+    completionHandled = false;
+    exitCode = STILL_ACTIVE;
+    outputBuffer.clear();
+    pendingOutput.clear();
+    rawOutputBuffer.clear();
+    hasNewOutput = false;
+    terminal.clear();
+    activeTask_.reset();
+    queuedTasks_.clear();
+    interactiveReady_ = (backend != SessionBackend::ConPty);
+    codexExecTransport_ = (backend == SessionBackend::ConPty);
+    runFinished_ = false;
+    workingDirectory_ = resolveWorkingDir(cwd).string();
+    sessionThreadId_.clear();
+    currentRunResponse_.clear();
+    jsonLineBuffer_.clear();
+
+    if (codexExecTransport_) {
+        status = AgentStatus::Running;
+        interactiveReady_ = true;
+        if (!initialPrompt.empty()) {
+            return queuePrompt(initialPrompt, id + "-bootstrap");
+        }
+        return true;
+    }
+    if (backend == SessionBackend::ConPty) {
+        return spawnConPty(initialPrompt, cwd);
+    }
+    return spawnLegacy(initialPrompt, cwd);
+}
+
+bool AgentProcess::spawnLegacy(const std::string& initialPrompt, const std::string& cwd) {
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, TRUE };
+    HANDLE outputWrite = nullptr;
+    HANDLE inputRead = nullptr;
+
+    if (!CreatePipe(&hOutputRead, &outputWrite, &sa, 0)) return false;
+    SetHandleInformation(hOutputRead, HANDLE_FLAG_INHERIT, 0);
+    if (!CreatePipe(&inputRead, &hInputWrite, &sa, 0)) return false;
+    SetHandleInformation(hInputWrite, HANDLE_FLAG_INHERIT, 0);
+
+    auto resolved = resolveWorkingDir(cwd);
+    auto promptFile = (resolved / ("_wp_" + id + ".tmp")).string();
+    {
+        std::ofstream out(promptFile, std::ios::binary | std::ios::trunc);
+        out << initialPrompt;
+    }
+
+    auto cmdLine = buildLegacyCommandLine(promptFile, resolvedCommand());
+    auto wcwd = resolved.wstring();
 
     STARTUPINFOW si = { sizeof(si) };
     si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.hStdOutput = hStdoutWrite;
-    si.hStdError = hStdoutWrite;
-    si.hStdInput = hStdinRead;
+    si.hStdOutput = outputWrite;
+    si.hStdError = outputWrite;
+    si.hStdInput = inputRead;
     si.wShowWindow = SW_HIDE;
 
-    PROCESS_INFORMATION pi = {};
+    PROCESS_INFORMATION pi{};
     BOOL ok = CreateProcessW(
         nullptr,
         cmdLine.data(),
         nullptr, nullptr, TRUE,
         CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
         nullptr,
-        wcwd.empty() ? nullptr : wcwd.c_str(),
+        wcwd.c_str(),
         &si, &pi
     );
 
-    // Close pipe ends we don't use
-    CloseHandle(hStdoutWrite);
-    CloseHandle(hStdinRead);
+    CloseHandle(outputWrite);
+    CloseHandle(inputRead);
 
     if (!ok) {
         status = AgentStatus::Error;
-        CloseHandle(hStdoutRead);
-        CloseHandle(hStdinWrite);
-        hStdoutRead = nullptr;
-        hStdinWrite = nullptr;
-        return;
+        if (hOutputRead) CloseHandle(hOutputRead);
+        if (hInputWrite) CloseHandle(hInputWrite);
+        hOutputRead = nullptr;
+        hInputWrite = nullptr;
+        return false;
     }
 
     hProcess = pi.hProcess;
     CloseHandle(pi.hThread);
     status = AgentStatus::Running;
-
-    // Close stdin — prompt is provided via file redirect in command line
-    CloseHandle(hStdinWrite);
-    hStdinWrite = nullptr;
-
-    // Start reader thread
-    readerThread = std::thread([this]() {
-        char buf[4096];
-        DWORD bytesRead = 0;
-        while (ReadFile(hStdoutRead, buf, sizeof(buf) - 1, &bytesRead, nullptr) && bytesRead > 0) {
-            buf[bytesRead] = '\0';
-            {
-                std::lock_guard lk(outputMutex);
-                outputBuffer.append(buf, bytesRead);
-                pendingOutput.append(buf, bytesRead);
-                hasNewOutput = true;
-            }
-            // Notify UI thread
-            if (notifyHwnd) {
-                PostMessage(notifyHwnd, WM_APP + 1, 0, 0);
-            }
-        }
-        // Process ended
-        DWORD code = 0;
-        GetExitCodeProcess(hProcess, &code);
-        exitCode = code;
-        status = (code == 0) ? AgentStatus::Done : AgentStatus::Error;
-        if (notifyHwnd) {
-            PostMessage(notifyHwnd, WM_APP + 2, 0, 0);
-        }
-    });
+    CloseHandle(hInputWrite);
+    hInputWrite = nullptr;
+    startReader();
+    return true;
 }
 
-void AgentProcess::spawnPersistent(const std::string& cli, const std::string& systemPrompt, const std::string& cwd) {
-    persistent_ = true;
+bool AgentProcess::spawnConPty(const std::string& initialPrompt, const std::string& cwd) {
+    auto createPseudoConsole = loadCreatePseudoConsole();
+    auto closePseudoConsole = loadClosePseudoConsole();
+    if (!createPseudoConsole || !closePseudoConsole) {
+        status = AgentStatus::Error;
+        return false;
+    }
 
     SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, TRUE };
-    HANDLE hStdoutWrite = nullptr;
-    HANDLE hStdinRead = nullptr;
+    HANDLE inputRead = nullptr;
+    HANDLE outputWrite = nullptr;
 
-    CreatePipe(&hStdoutRead, &hStdoutWrite, &sa, 0);
-    SetHandleInformation(hStdoutRead, HANDLE_FLAG_INHERIT, 0);
-    CreatePipe(&hStdinRead, &hStdinWrite, &sa, 0);
-    SetHandleInformation(hStdinWrite, HANDLE_FLAG_INHERIT, 0);
+    if (!CreatePipe(&inputRead, &hInputWrite, &sa, 0)) return false;
+    SetHandleInformation(hInputWrite, HANDLE_FLAG_INHERIT, 0);
+    if (!CreatePipe(&hOutputRead, &outputWrite, &sa, 0)) return false;
+    SetHandleInformation(hOutputRead, HANDLE_FLAG_INHERIT, 0);
 
-    char absCwd[MAX_PATH] = {};
-    if (cwd.empty() || cwd == ".") {
-        GetCurrentDirectoryA(MAX_PATH, absCwd);
-    } else {
-        GetFullPathNameA(cwd.c_str(), MAX_PATH, absCwd, nullptr);
+    COORD size{ 120, 40 };
+    HPCON_HANDLE pseudo = nullptr;
+    HRESULT hr = createPseudoConsole(size, inputRead, outputWrite, 0, &pseudo);
+    CloseHandle(inputRead);
+    CloseHandle(outputWrite);
+    if (FAILED(hr)) {
+        status = AgentStatus::Error;
+        if (hInputWrite) CloseHandle(hInputWrite);
+        if (hOutputRead) CloseHandle(hOutputRead);
+        hInputWrite = nullptr;
+        hOutputRead = nullptr;
+        return false;
     }
-    std::string resolvedCwd(absCwd);
 
-    // Write system prompt to file
-    std::string sysFile = resolvedCwd + "\\_wp_" + id + ".tmp";
-    {
-        FILE* f = fopen(sysFile.c_str(), "wb");
-        if (f) { fwrite(systemPrompt.c_str(), 1, systemPrompt.size(), f); fclose(f); }
+    SIZE_T attrSize = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
+    std::vector<unsigned char> attrBuf(attrSize);
+    auto* attrList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuf.data());
+    if (!InitializeProcThreadAttributeList(attrList, 1, 0, &attrSize)) {
+        closePseudoConsole(pseudo);
+        status = AgentStatus::Error;
+        return false;
+    }
+    if (!UpdateProcThreadAttribute(attrList, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                                   pseudo, sizeof(pseudo), nullptr, nullptr)) {
+        DeleteProcThreadAttributeList(attrList);
+        closePseudoConsole(pseudo);
+        status = AgentStatus::Error;
+        return false;
     }
 
-    // Launch: type system_prompt | claude -p  (first prompt piped)
-    // Then for follow-ups, we'll spawn new "claude -p --continue" processes
-    // For now: spawn ONE process per prompt, but track the session via --continue
-    std::string tmpBat = resolvedCwd + "\\_wr_" + id + ".bat";
-    {
-        FILE* f = fopen(tmpBat.c_str(), "w");
-        if (f) {
-            fprintf(f, "@echo off\ntype \"%s\" | %s -p\n", sysFile.c_str(), cli.c_str());
-            fclose(f);
+    auto resolved = resolveWorkingDir(cwd);
+    auto cmdLine = buildConPtyCommandLine(resolved.string());
+    auto wcwd = resolved.wstring();
+
+    STARTUPINFOEXW si{};
+    si.StartupInfo.cb = sizeof(si);
+    si.lpAttributeList = attrList;
+
+    PROCESS_INFORMATION pi{};
+    BOOL ok = CreateProcessW(
+        nullptr,
+        cmdLine.data(),
+        nullptr, nullptr, FALSE,
+        EXTENDED_STARTUPINFO_PRESENT,
+        nullptr,
+        wcwd.c_str(),
+        &si.StartupInfo,
+        &pi
+    );
+
+    DeleteProcThreadAttributeList(attrList);
+
+    if (!ok) {
+        closePseudoConsole(pseudo);
+        status = AgentStatus::Error;
+        return false;
+    }
+
+    hPseudoConsole = pseudo;
+    hProcess = pi.hProcess;
+    CloseHandle(pi.hThread);
+    status = AgentStatus::Running;
+    startReader();
+
+    if (!initialPrompt.empty()) {
+        queuePrompt(initialPrompt, id + "-bootstrap");
+    }
+    return true;
+}
+
+void AgentProcess::resetChildHandles() {
+    if (hInputWrite) {
+        CloseHandle(hInputWrite);
+        hInputWrite = nullptr;
+    }
+    if (hOutputRead) {
+        CloseHandle(hOutputRead);
+        hOutputRead = nullptr;
+    }
+    if (hProcess) {
+        CloseHandle(hProcess);
+        hProcess = nullptr;
+    }
+    if (hPseudoConsole) {
+        if (auto closePseudoConsole = loadClosePseudoConsole()) {
+            closePseudoConsole(hPseudoConsole);
         }
+        hPseudoConsole = nullptr;
+    }
+}
+
+bool AgentProcess::childProcessRunning() const {
+    if (!hProcess) {
+        return false;
+    }
+    return WaitForSingleObject(hProcess, 0) == WAIT_TIMEOUT;
+}
+
+void AgentProcess::appendPlainLocked(const std::string& text) {
+    if (text.empty()) {
+        return;
+    }
+    rawOutputBuffer += text;
+    outputBuffer += text;
+    pendingOutput += text;
+    hasNewOutput = !pendingOutput.empty();
+    terminal.feed(text);
+}
+
+void AgentProcess::processCodexExecLineLocked(std::string line) {
+    while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) {
+        line.pop_back();
+    }
+    if (line.empty() || line.front() != '{') {
+        return;
     }
 
-    std::wstring wtmpBat;
-    {
-        int len = MultiByteToWideChar(CP_UTF8, 0, tmpBat.c_str(), -1, nullptr, 0);
-        wtmpBat.resize(len - 1);
-        MultiByteToWideChar(CP_UTF8, 0, tmpBat.c_str(), -1, wtmpBat.data(), len);
+    json event;
+    try {
+        event = json::parse(line);
+    } catch (...) {
+        return;
     }
-    std::wstring cmdLine = L"cmd.exe /c \"" + wtmpBat + L"\"";
 
-    std::wstring wcwd;
-    {
-        int cwdLen = MultiByteToWideChar(CP_ACP, 0, absCwd, -1, nullptr, 0);
-        wcwd.resize(cwdLen - 1);
-        MultiByteToWideChar(CP_ACP, 0, absCwd, -1, wcwd.data(), cwdLen);
+    const std::string type = event.value("type", "");
+    if (type == "thread.started") {
+        sessionThreadId_ = event.value("thread_id", sessionThreadId_);
+        return;
     }
+    if (type == "turn.started") {
+        appendPlainLocked("[Codex is working...]\n");
+        return;
+    }
+    if (type != "item.completed" || !event.contains("item")) {
+        return;
+    }
+
+    const auto& item = event["item"];
+    if (item.value("type", "") != "agent_message") {
+        return;
+    }
+
+    std::string text = item.value("text", "");
+    if (text.empty()) {
+        return;
+    }
+    if (!currentRunResponse_.empty()) {
+        currentRunResponse_ += "\n";
+    }
+    currentRunResponse_ += text;
+    appendPlainLocked(text + "\n");
+}
+
+void AgentProcess::appendCodexExecChunkLocked(const char* data, size_t size) {
+    jsonLineBuffer_.append(data, size);
+    size_t newline = 0;
+    while ((newline = jsonLineBuffer_.find('\n')) != std::string::npos) {
+        std::string line = jsonLineBuffer_.substr(0, newline);
+        jsonLineBuffer_.erase(0, newline + 1);
+        processCodexExecLineLocked(std::move(line));
+    }
+}
+
+bool AgentProcess::startCodexExecRun(const std::string& prompt, const std::string& tag) {
+    if (prompt.empty()) {
+        return false;
+    }
+    if (readerThread.joinable()) {
+        readerThread.join();
+    }
+    resetChildHandles();
+
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, TRUE };
+    HANDLE outputWrite = nullptr;
+    HANDLE inputRead = nullptr;
+
+    if (!CreatePipe(&hOutputRead, &outputWrite, &sa, 0)) {
+        status = AgentStatus::Error;
+        return false;
+    }
+    SetHandleInformation(hOutputRead, HANDLE_FLAG_INHERIT, 0);
+    if (!CreatePipe(&inputRead, &hInputWrite, &sa, 0)) {
+        CloseHandle(hOutputRead);
+        hOutputRead = nullptr;
+        CloseHandle(outputWrite);
+        status = AgentStatus::Error;
+        return false;
+    }
+    SetHandleInformation(hInputWrite, HANDLE_FLAG_INHERIT, 0);
+
+    auto cmdLine = buildCodexExecCommandLine(prompt);
+    auto wcwd = utf8ToWide(workingDirectory_);
 
     STARTUPINFOW si = { sizeof(si) };
     si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.hStdOutput = hStdoutWrite;
-    si.hStdError = hStdoutWrite;
-    si.hStdInput = hStdinRead;
+    si.hStdOutput = outputWrite;
+    si.hStdError = outputWrite;
+    si.hStdInput = inputRead;
     si.wShowWindow = SW_HIDE;
 
-    PROCESS_INFORMATION pi = {};
+    PROCESS_INFORMATION pi{};
     BOOL ok = CreateProcessW(
-        nullptr, cmdLine.data(),
+        nullptr,
+        cmdLine.data(),
         nullptr, nullptr, TRUE,
         CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
         nullptr,
-        wcwd.empty() ? nullptr : wcwd.c_str(),
+        wcwd.c_str(),
         &si, &pi
     );
 
-    CloseHandle(hStdoutWrite);
-    CloseHandle(hStdinRead);
+    CloseHandle(outputWrite);
+    CloseHandle(inputRead);
+    CloseHandle(hInputWrite);
+    hInputWrite = nullptr;
 
     if (!ok) {
+        if (hOutputRead) {
+            CloseHandle(hOutputRead);
+            hOutputRead = nullptr;
+        }
         status = AgentStatus::Error;
-        CloseHandle(hStdoutRead);
-        CloseHandle(hStdinWrite);
-        hStdoutRead = nullptr;
-        hStdinWrite = nullptr;
-        return;
+        return false;
     }
 
     hProcess = pi.hProcess;
     CloseHandle(pi.hThread);
+    completionHandled = false;
+    runFinished_ = false;
+    currentRunResponse_.clear();
+    jsonLineBuffer_.clear();
+    activeTask_ = ActiveTask{ .tag = tag, .search_pos = outputBuffer.size(), .skip_echo_pair = false };
+    appendPlainLocked("\nUser> " + flattenPrompt(prompt) + "\n");
     status = AgentStatus::Running;
+    startReader();
+    return true;
+}
 
-    // Close stdin for this round — prompt is piped via file
-    CloseHandle(hStdinWrite);
-    hStdinWrite = nullptr;
-
-    // Reader thread
+void AgentProcess::startReader() {
     readerThread = std::thread([this]() {
         char buf[4096];
         DWORD bytesRead = 0;
-        while (ReadFile(hStdoutRead, buf, sizeof(buf) - 1, &bytesRead, nullptr) && bytesRead > 0) {
-            buf[bytesRead] = '\0';
-            {
-                std::lock_guard lk(outputMutex);
-                outputBuffer.append(buf, bytesRead);
-                pendingOutput.append(buf, bytesRead);
-                hasNewOutput = true;
-            }
+        while (hOutputRead && ReadFile(hOutputRead, buf, sizeof(buf), &bytesRead, nullptr) && bytesRead > 0) {
+            appendChunk(buf, bytesRead);
             if (notifyHwnd) {
                 PostMessage(notifyHwnd, WM_APP + 1, 0, 0);
             }
         }
+
         DWORD code = 0;
-        GetExitCodeProcess(hProcess, &code);
+        if (hProcess) {
+            GetExitCodeProcess(hProcess, &code);
+        }
         exitCode = code;
-        status = (code == 0) ? AgentStatus::Done : AgentStatus::Error;
+        if (codexExecTransport_) {
+            std::lock_guard lock(outputMutex);
+            if (!jsonLineBuffer_.empty()) {
+                processCodexExecLineLocked(std::move(jsonLineBuffer_));
+                jsonLineBuffer_.clear();
+            }
+            if (activeTask_) {
+                std::string response = trim(currentRunResponse_);
+                if (response.empty() && code != 0) {
+                    response = "Codex session failed before producing a final response.";
+                }
+                if (!response.empty()) {
+                    completedPrompts_.push_back({
+                        .tag = activeTask_->tag,
+                        .response = response,
+                    });
+                } else {
+                    status = AgentStatus::Error;
+                    appendPlainLocked("Codex returned no final response.\n");
+                }
+                activeTask_.reset();
+            }
+            if (status != AgentStatus::Error) {
+                status = (code == 0) ? AgentStatus::Running : AgentStatus::Error;
+            }
+            runFinished_ = true;
+        } else if (status != AgentStatus::Error) {
+            status = (code == 0 || code == STILL_ACTIVE) ? AgentStatus::Done : AgentStatus::Error;
+            runFinished_ = true;
+        }
         if (notifyHwnd) {
             PostMessage(notifyHwnd, WM_APP + 2, 0, 0);
         }
     });
 }
 
-void AgentProcess::closeStdin() {
-    if (hStdinWrite) {
-        CloseHandle(hStdinWrite);
-        hStdinWrite = nullptr;
+void AgentProcess::appendChunk(const char* data, size_t size) {
+    std::lock_guard lock(outputMutex);
+    if (codexExecTransport_) {
+        appendCodexExecChunkLocked(data, size);
+        return;
+    }
+
+    rawOutputBuffer.append(data, size);
+    terminal.feed(std::string_view(data, size));
+
+    std::string plainDelta;
+    transcriptParser_.feed(std::string_view(data, size), [&plainDelta](const team_app::vtparse::Sequence& seq) {
+        switch (seq.kind) {
+        case team_app::vtparse::Sequence::Kind::Print:
+            plainDelta.push_back(seq.ch);
+            break;
+        case team_app::vtparse::Sequence::Kind::Control:
+            if (seq.ch == '\n') plainDelta.push_back('\n');
+            else if (seq.ch == '\t') plainDelta.push_back('\t');
+            else if (seq.ch == '\r') plainDelta.push_back('\n');
+            break;
+        case team_app::vtparse::Sequence::Kind::Escape:
+        case team_app::vtparse::Sequence::Kind::Csi:
+        case team_app::vtparse::Sequence::Kind::Osc:
+            break;
+        }
+    });
+
+    outputBuffer += plainDelta;
+    pendingOutput += plainDelta;
+    hasNewOutput = !pendingOutput.empty();
+    if (isInteractive() && !interactiveReady_) {
+        if (outputBuffer.find("OpenAI Codex") != std::string::npos ||
+            outputBuffer.find("/skills") != std::string::npos) {
+            interactiveReady_ = true;
+        }
+    }
+    scanCompletedTasksLocked();
+    if (auto next = dispatchNextQueuedTaskLocked()) {
+        sendInput(*next, true);
     }
 }
 
-void AgentProcess::sendInput(const std::string& text) {
-    if (hStdinWrite) {
-        DWORD written = 0;
-        WriteFile(hStdinWrite, text.c_str(), static_cast<DWORD>(text.size()), &written, nullptr);
-        WriteFile(hStdinWrite, "\n", 1, &written, nullptr);
+std::string AgentProcess::composeWrappedPrompt(const std::string& prompt, const std::string& tag) const {
+    if (tag.empty()) {
+        return flattenPrompt(prompt);
+    }
+    const std::string begin = "<<" + tag + ":BEGIN>>";
+    const std::string end = "<<" + tag + ":END>>";
+    return "Wizard Team App protocol: start your answer with " + begin +
+        " and end your answer with " + end +
+        ". Do not use those tokens anywhere else. " + flattenPrompt(prompt);
+}
+
+bool AgentProcess::queuePrompt(const std::string& prompt, const std::string& tag) {
+    if (prompt.empty()) {
+        return false;
+    }
+
+    if (codexExecTransport_) {
+        if (runFinished_.load() && !finalizeFinishedRun()) {
+            if (status == AgentStatus::Error) {
+                return false;
+            }
+        }
+
+        {
+            std::lock_guard lock(outputMutex);
+            if (childProcessRunning() || activeTask_) {
+                queuedTasks_.push_back(QueuedTask{ prompt, tag });
+                return true;
+            }
+        }
+        return startCodexExecRun(prompt, tag);
+    }
+
+    std::optional<std::string> to_send;
+    {
+        std::lock_guard outLock(outputMutex);
+        if (activeTask_ || (isInteractive() && !interactiveReady_)) {
+            queuedTasks_.push_back(QueuedTask{ prompt, tag });
+            return true;
+        }
+        if (!tag.empty()) {
+            activeTask_ = ActiveTask{
+                .tag = tag,
+                .search_pos = outputBuffer.size(),
+                .skip_echo_pair = isInteractive(),
+            };
+        }
+        to_send = composeWrappedPrompt(prompt, tag);
+    }
+
+    sendInput(*to_send, true);
+    return true;
+}
+
+void AgentProcess::sendInput(const std::string& text, bool append_newline) {
+    if (codexExecTransport_) {
+        return;
+    }
+    if (!hInputWrite) {
+        return;
+    }
+    DWORD written = 0;
+    WriteFile(hInputWrite, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+    if (append_newline) {
+        const char* newline = isInteractive() ? "\r" : "\n";
+        if (isInteractive()) {
+            Sleep(50);
+        }
+        WriteFile(hInputWrite, newline, static_cast<DWORD>(strlen(newline)), &written, nullptr);
     }
 }
 
-void AgentProcess::kill() {
-    if (hProcess) {
-        TerminateProcess(hProcess, 1);
+void AgentProcess::scanCompletedTasksLocked() {
+    if (!activeTask_) {
+        return;
+    }
+
+    const std::string beginToken = "<<" + activeTask_->tag + ":BEGIN>>";
+    const std::string endToken = "<<" + activeTask_->tag + ":END>>";
+    size_t searchPos = activeTask_->search_pos;
+
+    while (true) {
+        size_t begin = outputBuffer.find(beginToken, searchPos);
+        if (begin == std::string::npos) {
+            activeTask_->search_pos = searchPos;
+            return;
+        }
+        size_t contentStart = begin + beginToken.size();
+        size_t end = outputBuffer.find(endToken, contentStart);
+        if (end == std::string::npos) {
+            activeTask_->search_pos = begin;
+            return;
+        }
+        if (activeTask_->skip_echo_pair) {
+            activeTask_->skip_echo_pair = false;
+            searchPos = end + endToken.size();
+            continue;
+        }
+
+        completedPrompts_.push_back({
+            .tag = activeTask_->tag,
+            .response = trim(outputBuffer.substr(contentStart, end - contentStart)),
+        });
+        activeTask_.reset();
+        return;
+    }
+}
+
+std::optional<std::string> AgentProcess::dispatchNextQueuedTaskLocked() {
+    if (activeTask_ || queuedTasks_.empty()) {
+        return std::nullopt;
+    }
+    if (isInteractive() && !interactiveReady_) {
+        return std::nullopt;
+    }
+
+    QueuedTask next = std::move(queuedTasks_.front());
+    queuedTasks_.pop_front();
+    if (!next.tag.empty()) {
+        activeTask_ = ActiveTask{
+            .tag = next.tag,
+            .search_pos = outputBuffer.size(),
+            .skip_echo_pair = isInteractive(),
+        };
+    }
+    return composeWrappedPrompt(next.prompt, next.tag);
+}
+
+void AgentProcess::resizeTerminal(short cols, short rows) {
+    if (codexExecTransport_) {
+        terminal.resize(cols, rows);
+        return;
+    }
+    auto resizePseudoConsole = loadResizePseudoConsole();
+    if (hPseudoConsole && resizePseudoConsole) {
+        COORD size{ cols, rows };
+        resizePseudoConsole(hPseudoConsole, size);
+        terminal.resize(cols, rows);
     }
 }
 
 std::string AgentProcess::drainOutput() {
-    std::lock_guard lk(outputMutex);
+    std::lock_guard lock(outputMutex);
     std::string result;
     if (hasNewOutput) {
         result = std::move(pendingOutput);
@@ -271,27 +996,86 @@ std::string AgentProcess::drainOutput() {
     return result;
 }
 
-AgentProcess::~AgentProcess() {
-    if (hProcess) {
-        TerminateProcess(hProcess, 1);
-        CloseHandle(hProcess);
+std::optional<CompletedPrompt> AgentProcess::drainCompletedPrompt() {
+    std::lock_guard lock(outputMutex);
+    if (completedPrompts_.empty()) {
+        return std::nullopt;
     }
-    if (hStdoutRead) CloseHandle(hStdoutRead);
-    if (hStdinWrite) CloseHandle(hStdinWrite);
-    if (readerThread.joinable()) readerThread.detach();
+    CompletedPrompt prompt = std::move(completedPrompts_.front());
+    completedPrompts_.pop_front();
+    return prompt;
 }
 
-// ── AgentManager ───────────────────────────────────────────────────
+bool AgentProcess::awaitingResponse() const {
+    std::lock_guard lock(outputMutex);
+    return activeTask_.has_value();
+}
+
+bool AgentProcess::finalizeFinishedRun() {
+    if (!codexExecTransport_ || !runFinished_.load()) {
+        return false;
+    }
+
+    if (readerThread.joinable()) {
+        readerThread.join();
+    }
+    resetChildHandles();
+
+    std::optional<QueuedTask> next;
+    {
+        std::lock_guard lock(outputMutex);
+        runFinished_ = false;
+        if (status != AgentStatus::Error && !queuedTasks_.empty()) {
+            next = std::move(queuedTasks_.front());
+            queuedTasks_.pop_front();
+        }
+    }
+
+    if (status == AgentStatus::Error) {
+        return false;
+    }
+    if (!next) {
+        status = AgentStatus::Running;
+        return false;
+    }
+    return startCodexExecRun(next->prompt, next->tag);
+}
+
+void AgentProcess::kill() {
+    if (hInputWrite) {
+        CloseHandle(hInputWrite);
+        hInputWrite = nullptr;
+    }
+    if (hProcess) {
+        TerminateProcess(hProcess, 1);
+    }
+}
+
+AgentProcess::~AgentProcess() {
+    kill();
+    if (readerThread.joinable()) {
+        readerThread.join();
+    }
+    if (hProcess) CloseHandle(hProcess);
+    if (hOutputRead) CloseHandle(hOutputRead);
+    if (hPseudoConsole) {
+        if (auto closePseudoConsole = loadClosePseudoConsole()) {
+            closePseudoConsole(hPseudoConsole);
+        }
+    }
+}
 
 AgentProcess* AgentManager::spawn(const std::string& id, const std::string& role,
-                                   const std::wstring& label, const std::string& cli,
-                                   const std::string& prompt, const std::string& cwd) {
+                                  const std::wstring& label, const LaunchProfile& profile,
+                                  const std::string& prompt, const std::string& cwd) {
     auto proc = std::make_unique<AgentProcess>();
     proc->id = id;
     proc->role = role;
     proc->label = label;
     proc->notifyHwnd = notifyHwnd_;
-    proc->spawn(cli, prompt, cwd);
+    if (!proc->spawn(profile, prompt, cwd)) {
+        proc->status = AgentStatus::Error;
+    }
     auto* ptr = proc.get();
     processes_.push_back(std::move(proc));
     return ptr;
@@ -308,7 +1092,7 @@ AgentProcess* AgentManager::getLatestByPrefix(const std::string& prefix) {
     AgentProcess* latest = nullptr;
     for (auto& p : processes_) {
         if (p->id.compare(0, prefix.size(), prefix) == 0) {
-            latest = p.get();  // Last match is the most recently spawned
+            latest = p.get();
         }
     }
     return latest;
@@ -316,97 +1100,104 @@ AgentProcess* AgentManager::getLatestByPrefix(const std::string& prefix) {
 
 std::vector<AgentProcess*> AgentManager::getAll() {
     std::vector<AgentProcess*> result;
-    for (auto& p : processes_) result.push_back(p.get());
+    for (auto& p : processes_) {
+        result.push_back(p.get());
+    }
     return result;
 }
 
 void AgentManager::killAll() {
-    for (auto& p : processes_) p->kill();
+    for (auto& p : processes_) {
+        p->kill();
+    }
 }
 
 PythonResult AgentManager::runPythonScript(const std::string& script_path,
-                                            const std::string& json_input,
-                                            int timeout_ms) {
+                                           const std::string& json_input,
+                                           int timeout_ms) {
     PythonResult result;
 
-    // Write JSON input to temp file
     char tmpPath[MAX_PATH];
     GetTempPathA(MAX_PATH, tmpPath);
     std::string inputFile = std::string(tmpPath) + "_wizard_py_input.json";
     {
-        FILE* f = fopen(inputFile.c_str(), "wb");
-        if (!f) return result;
-        fwrite(json_input.c_str(), 1, json_input.size(), f);
-        fclose(f);
+        std::ofstream out(inputFile, std::ios::binary | std::ios::trunc);
+        out << json_input;
     }
 
-    // Build command: python script.py < input.json
     std::string cmd = "python \"" + script_path + "\" < \"" + inputFile + "\"";
+    auto command = runCommand(cmd, {}, timeout_ms);
+    result.success = command.success;
+    result.exit_code = command.exit_code;
+    result.json_output = command.output;
+    std::error_code ec;
+    std::filesystem::remove(inputFile, ec);
+    return result;
+}
 
-    // Create pipes for stdout capture
+CommandResult AgentManager::runCommand(const std::string& command_line,
+                                       const std::string& cwd,
+                                       int timeout_ms) {
+    CommandResult result;
+
     SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, TRUE };
-    HANDLE hReadPipe = nullptr, hWritePipe = nullptr;
-    CreatePipe(&hReadPipe, &hWritePipe, &sa, 0);
-    SetHandleInformation(hReadPipe, HANDLE_FLAG_INHERIT, 0);
+    HANDLE readPipe = nullptr;
+    HANDLE writePipe = nullptr;
+    CreatePipe(&readPipe, &writePipe, &sa, 0);
+    SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
 
     STARTUPINFOA si = { sizeof(si) };
     si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.hStdOutput = hWritePipe;
-    si.hStdError = hWritePipe;
+    si.hStdOutput = writePipe;
+    si.hStdError = writePipe;
     si.hStdInput = INVALID_HANDLE_VALUE;
     si.wShowWindow = SW_HIDE;
 
-    PROCESS_INFORMATION pi = {};
-    std::string fullCmd = "cmd.exe /c " + cmd;
-
+    PROCESS_INFORMATION pi{};
+    std::string fullCmd = "cmd.exe /d /c " + command_line;
     BOOL ok = CreateProcessA(
-        nullptr, fullCmd.data(),
+        nullptr,
+        fullCmd.data(),
         nullptr, nullptr, TRUE,
-        CREATE_NO_WINDOW, nullptr, nullptr,
+        CREATE_NO_WINDOW,
+        nullptr,
+        cwd.empty() ? nullptr : cwd.c_str(),
         &si, &pi
     );
 
-    CloseHandle(hWritePipe);
-
+    CloseHandle(writePipe);
     if (!ok) {
-        CloseHandle(hReadPipe);
-        _unlink(inputFile.c_str());
+        CloseHandle(readPipe);
         return result;
     }
 
-    // Read stdout with timeout
     DWORD waitResult = WaitForSingleObject(pi.hProcess, timeout_ms);
     if (waitResult == WAIT_TIMEOUT) {
         TerminateProcess(pi.hProcess, 1);
-        WaitForSingleObject(pi.hProcess, 2000);
+        WaitForSingleObject(pi.hProcess, 1000);
     }
 
-    // Read all available output
     char buf[8192];
     DWORD bytesRead = 0;
-    while (ReadFile(hReadPipe, buf, sizeof(buf) - 1, &bytesRead, nullptr) && bytesRead > 0) {
-        buf[bytesRead] = '\0';
-        result.json_output.append(buf, bytesRead);
+    while (ReadFile(readPipe, buf, sizeof(buf), &bytesRead, nullptr) && bytesRead > 0) {
+        result.output.append(buf, bytesRead);
     }
 
     DWORD exitCode = 1;
     GetExitCodeProcess(pi.hProcess, &exitCode);
     result.exit_code = static_cast<int>(exitCode);
-    result.success = (exitCode == 0 && !result.json_output.empty());
+    result.success = (exitCode == 0);
 
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
-    CloseHandle(hReadPipe);
-    _unlink(inputFile.c_str());
-
+    CloseHandle(readPipe);
     return result;
 }
 
 void AgentManager::pollOutput(std::function<void(AgentProcess*, const std::string&)> onOutput) {
     for (auto& p : processes_) {
         std::string out = p->drainOutput();
-        // Fire callback if there's new output OR if the process just completed
-        if (!out.empty() || (p->isDone() && !p->completionHandled)) {
+        if (!out.empty() || (p->hasFinishedRun() && !p->completionHandled)) {
             onOutput(p.get(), out);
         }
     }

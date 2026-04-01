@@ -1,52 +1,138 @@
 #pragma once
+
 #include <windows.h>
-#include <string>
+
+#include <atomic>
+#include <deque>
+#include <functional>
 #include <mutex>
+#include <optional>
+#include <string>
 #include <thread>
 #include <vector>
-#include <functional>
+
+#include "terminal_buffer.h"
+#include "vtparse.h"
 
 enum class AgentStatus { Starting, Running, Done, Error };
 
+enum class LaunchPreset {
+    Codex,
+    ClaudeLegacy,
+    CustomLegacy,
+};
+
+enum class SessionBackend {
+    ConPty,
+    LegacyPipe,
+};
+
+struct LaunchProfile {
+    LaunchPreset preset = LaunchPreset::Codex;
+    bool use_default = true;
+    std::string command;
+    std::string args;
+    std::string model;
+    std::string cwd;
+    bool dangerous_mode = true;
+    SessionBackend interactive_backend = SessionBackend::ConPty;
+};
+
+struct CompletedPrompt {
+    std::string tag;
+    std::string response;
+};
+
+struct CommandResult {
+    bool success = false;
+    std::string output;
+    int exit_code = -1;
+};
+
 struct AgentProcess {
     std::string id;
-    std::string role;       // "leader", "worker"
+    std::string role;
     std::wstring label;
+    LaunchProfile launch_profile;
+    SessionBackend backend = SessionBackend::LegacyPipe;
     AgentStatus status = AgentStatus::Starting;
     DWORD exitCode = 0;
 
-    // Pipes
-    HANDLE hProcess    = nullptr;
-    HANDLE hStdoutRead = nullptr;
-    HANDLE hStdinWrite = nullptr;
+    HANDLE hProcess = nullptr;
+    HANDLE hOutputRead = nullptr;
+    HANDLE hInputWrite = nullptr;
+    HANDLE hPseudoConsole = nullptr;
 
-    // Output buffer (thread-safe)
-    std::mutex outputMutex;
-    std::string outputBuffer;     // Full accumulated output (never cleared)
-    std::string pendingOutput;    // New output since last drain
+    mutable std::mutex outputMutex;
+    std::string rawOutputBuffer;
+    std::string outputBuffer;
+    std::string pendingOutput;
     bool hasNewOutput = false;
-    bool completionHandled = false;  // Set after done-state callback fires
+    bool completionHandled = false;
 
-    // Reader thread
+    team_app::TerminalBuffer terminal;
     std::thread readerThread;
-
-    // Callback for new output (called from reader thread — post to UI)
     HWND notifyHwnd = nullptr;
 
-    void spawn(const std::string& cli, const std::string& prompt, const std::string& cwd);
-    void spawnPersistent(const std::string& cli, const std::string& systemPrompt, const std::string& cwd);
-    void sendInput(const std::string& text);
-    void closeStdin();
+    bool spawn(const LaunchProfile& profile, const std::string& initialPrompt, const std::string& cwd);
+    bool queuePrompt(const std::string& prompt, const std::string& tag);
+    void sendInput(const std::string& text, bool append_newline = true);
+    void resizeTerminal(short cols, short rows);
     void kill();
     std::string drainOutput();
+    std::optional<CompletedPrompt> drainCompletedPrompt();
+    bool awaitingResponse() const;
+    bool hasFinishedRun() const { return runFinished_.load(); }
+    bool usesCodexExecTransport() const { return codexExecTransport_; }
+    bool finalizeFinishedRun();
     bool isDone() const { return status == AgentStatus::Done || status == AgentStatus::Error; }
-    bool isPersistent() const { return persistent_; }
-    bool persistent_ = false;
+    bool isInteractive() const { return backend == SessionBackend::ConPty; }
+    std::string providerName() const;
 
     ~AgentProcess();
+
+private:
+    struct ActiveTask {
+        std::string tag;
+        size_t search_pos = 0;
+        bool skip_echo_pair = true;
+    };
+    struct QueuedTask {
+        std::string prompt;
+        std::string tag;
+    };
+
+    bool spawnLegacy(const std::string& initialPrompt, const std::string& cwd);
+    bool spawnConPty(const std::string& initialPrompt, const std::string& cwd);
+    void startReader();
+    void appendChunk(const char* data, size_t size);
+    void scanCompletedTasksLocked();
+    std::optional<std::string> dispatchNextQueuedTaskLocked();
+    std::string composeWrappedPrompt(const std::string& prompt, const std::string& tag) const;
+    bool startCodexExecRun(const std::string& prompt, const std::string& tag);
+    void resetChildHandles();
+    bool childProcessRunning() const;
+    void appendPlainLocked(const std::string& text);
+    void appendCodexExecChunkLocked(const char* data, size_t size);
+    void processCodexExecLineLocked(std::string line);
+    std::wstring buildCodexExecCommandLine(const std::string& prompt) const;
+    std::wstring buildConPtyCommandLine(const std::string& cwd) const;
+    std::wstring buildLegacyCommandLine(const std::string& promptFile, const std::string& cli) const;
+    std::string resolvedCommand() const;
+
+    std::optional<ActiveTask> activeTask_;
+    std::deque<QueuedTask> queuedTasks_;
+    std::deque<CompletedPrompt> completedPrompts_;
+    team_app::vtparse::Parser transcriptParser_;
+    bool interactiveReady_ = false;
+    bool codexExecTransport_ = false;
+    std::atomic<bool> runFinished_{ false };
+    std::string workingDirectory_;
+    std::string sessionThreadId_;
+    std::string currentRunResponse_;
+    std::string jsonLineBuffer_;
 };
 
-// Result from running a Python script synchronously
 struct PythonResult {
     bool success = false;
     std::string json_output;
@@ -58,7 +144,7 @@ public:
     void setNotifyHwnd(HWND hwnd) { notifyHwnd_ = hwnd; }
 
     AgentProcess* spawn(const std::string& id, const std::string& role,
-                        const std::wstring& label, const std::string& cli,
+                        const std::wstring& label, const LaunchProfile& profile,
                         const std::string& prompt, const std::string& cwd);
 
     AgentProcess* get(const std::string& id);
@@ -67,12 +153,19 @@ public:
     void killAll();
     void pollOutput(std::function<void(AgentProcess*, const std::string&)> onOutput);
 
-    // Run a Python script synchronously, piping json_input to stdin, capturing stdout
     PythonResult runPythonScript(const std::string& script_path,
-                                const std::string& json_input,
-                                int timeout_ms = 10000);
+                                 const std::string& json_input,
+                                 int timeout_ms = 10000);
+
+    CommandResult runCommand(const std::string& command_line,
+                             const std::string& cwd = {},
+                             int timeout_ms = 15000);
 
 private:
     std::vector<std::unique_ptr<AgentProcess>> processes_;
     HWND notifyHwnd_ = nullptr;
 };
+
+std::string launchPresetName(LaunchPreset preset);
+std::string resolveCodexCliPath();
+bool codexCliAvailable();

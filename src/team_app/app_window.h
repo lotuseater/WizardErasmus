@@ -1,31 +1,32 @@
 #pragma once
+
 #include <windows.h>
 #include <commctrl.h>
 
-#include <string>
-#include <vector>
+#include <filesystem>
 #include <map>
 #include <mutex>
+#include <optional>
+#include <string>
+#include <vector>
 
 #include "agent_process.h"
+#include "terminal_control.h"
 
-// ── Chat line for Leaders Chat panel ───────────────────────────────
 struct ChatLine {
-    std::wstring sender;  // L"Erasmus", L"Fenrus", L"User", L"System"
+    std::wstring sender;
     std::wstring text;
     COLORREF color;
 };
 
-// ── Tree node for team hierarchy ───────────────────────────────────
 struct TreeAgent {
     std::string id;
     std::wstring label;
-    std::string role;       // "leader", "worker", "overseer"
-    std::string status;     // "starting", "working", "done", "error", "stuck"
+    std::string role;
+    std::string status;
     std::vector<TreeAgent> children;
 };
 
-// ── Main application window ────────────────────────────────────────
 class AppWindow {
 public:
     int run(HINSTANCE hInstance, int nCmdShow);
@@ -41,21 +42,21 @@ private:
     void onTimer(UINT_PTR id);
     void onDestroy();
 
-    // UI creation
     void createToolbar(HWND parent, HINSTANCE hInst);
     void createTreeView(HWND parent, HINSTANCE hInst);
     void createTabPanel(HWND parent, HINSTANCE hInst);
     void createStatusBar(HWND parent, HINSTANCE hInst);
 
-    // Tab panels
     void showTab(int index);
-    void paintChatPanel(HDC hdc, RECT rc);
-
-    // Team tree
     void refreshTree();
-    void populateTree(const std::vector<TreeAgent>& agents);
+    void syncTerminalTabs();
+    void selectAgent(const std::string& agent_id, bool switch_to_terminal = false);
+    void updateTerminalSelection();
+    void refreshDefaultLauncherUi();
+    LaunchProfile buildProfileFromToolbar(bool use_default) const;
+    LaunchProfile profileForAgent(const std::string& agent_id) const;
+    void applyProfileToAgent(const std::string& agent_id, const LaunchProfile& profile, bool use_default);
 
-    // Actions
     void onGoClicked(const std::wstring& taskOverride = {});
     void spawnWorkers(const std::string& erasmusPlan);
     void onWorkersDone();
@@ -63,95 +64,132 @@ private:
     void onValidationDone(const std::string& validation);
     void updateAgentStatus(const std::string& idPrefix, const std::string& newStatus);
     void addChatLine(const std::wstring& sender, const std::wstring& text, COLORREF color);
+    void sendChatToErasmus();
+    void sendTerminalInputToSelectedAgent();
+    void routePromptToAgent(const std::string& agent_id, const std::string& prompt,
+                            const std::wstring& sender, bool add_chat_notice = false,
+                            const std::string& tag_prefix = {});
+    std::string nextTag(const std::string& prefix);
+    AgentProcess* ensureAgentSession(const std::string& id, const std::wstring& label,
+                                     const std::string& role, const std::string& cwd);
+    void handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt& prompt);
+    void handleAgentTermination(AgentProcess* proc);
 
-    // Automation
     void initAutomation();
     void pollAutomation();
     void shutdownAutomation();
     std::string buildSnapshot();
+    HWND automationControl(const std::string& name) const;
+    bool automationSetText(const std::string& control, const std::wstring& text, std::string& error);
+    bool automationClick(const std::string& control, std::string& error);
+    bool automationSelectCombo(const std::string& control, int index, std::string& error);
+    bool automationSetCheck(const std::string& control, bool checked, std::string& error);
+    bool automationSelectTab(const std::string& control, int index, std::string& error);
+    bool automationInvoke(const std::string& action, std::string& error);
+    std::string automationControlText(const std::string& control, std::string& error);
+    std::string buildAgentTranscript(const std::string& agent_id);
 
-    // Helpers
+    bool ensureCodexEnvironment(const LaunchProfile& profile, const std::string& cwd);
+    bool ensureCodexMcpServer();
+    bool ensureProjectTrust(const std::string& cwd);
+    bool isProjectTrusted(const std::filesystem::path& path) const;
+    bool writeProjectTrust(const std::filesystem::path& path);
+    std::filesystem::path resolveRepoRoot() const;
+
     static std::wstring toWide(const std::string& s);
+    static std::string toUtf8(const std::wstring& s);
+    static std::string jsonEscape(const std::string& s);
+    static std::string quoteCmdArg(const std::string& arg);
+    static LaunchPreset presetFromComboIndex(int idx);
+    static int comboIndexForPreset(LaunchPreset preset);
 
-    // Window handles
-    HWND hwnd_          = nullptr;
-    HWND prompt_edit_   = nullptr;
-    HWND go_button_     = nullptr;
-    HWND tree_view_     = nullptr;
-    HWND tab_ctrl_      = nullptr;
-    HWND chat_display_  = nullptr;
-    HWND chat_input_    = nullptr;
-    HWND chat_send_     = nullptr;
-    HWND worker_output_ = nullptr;
-    HWND summary_text_  = nullptr;
-    HWND status_bar_    = nullptr;
+    HWND hwnd_ = nullptr;
+    HWND prompt_edit_ = nullptr;
+    HWND go_button_ = nullptr;
+    HWND launcher_combo_ = nullptr;
+    HWND model_edit_ = nullptr;
+    HWND danger_check_ = nullptr;
+    HWND command_edit_ = nullptr;
+    HWND tree_view_ = nullptr;
+    HWND tab_ctrl_ = nullptr;
+    HWND agent_tab_ctrl_ = nullptr;
+    HWND chat_display_ = nullptr;
+    HWND chat_input_ = nullptr;
+    HWND chat_send_ = nullptr;
+    HWND terminal_input_ = nullptr;
+    HWND terminal_send_ = nullptr;
+    HWND summary_text_ = nullptr;
+    HWND status_bar_ = nullptr;
 
-    // Fonts & brushes
-    HFONT font_ui_      = nullptr;
-    HFONT font_mono_    = nullptr;
-    HFONT font_bold_    = nullptr;
-    HBRUSH bg_brush_    = nullptr;
+    team_app::TerminalControl terminal_view_;
+
+    HFONT font_ui_ = nullptr;
+    HFONT font_mono_ = nullptr;
+    HFONT font_bold_ = nullptr;
+    HBRUSH bg_brush_ = nullptr;
     HBRUSH panel_brush_ = nullptr;
-    HBRUSH edit_brush_  = nullptr;
+    HBRUSH edit_brush_ = nullptr;
 
-    // Task lifecycle phases
     enum class Phase { Idle, Planning, Execution, Synthesis, Validation, Complete };
+    enum class WorkerMode { Direct, Preprocessed, Tips };
 
-    // Worker preprocessing modes (director chooses per worker)
-    enum class WorkerMode {
-        Direct,       // No local LLM — raw task to Claude (fastest, for simple/clear tasks)
-        Preprocessed, // Full context injection — project scan + relevant files in prompt
-        Tips,         // Local LLM pre-analyzes subtask, output appended as advisory hints
-    };
-
-    // State
-    int current_tab_ = 0;  // 0=Chat, 1=Worker, 2=Summary
+    int current_tab_ = 0;
     std::vector<ChatLine> chat_lines_;
     std::mutex chat_mutex_;
-    int chat_scroll_ = 0;
     std::string selected_agent_id_;
-    std::string current_task_utf8_;   // task for worker prompts
+    std::string selected_terminal_agent_id_;
+    std::string current_task_utf8_;
     bool workers_launched_ = false;
-    int review_round_ = 0;           // 0=initial plan, 1-3=review rounds
+    int review_round_ = 0;
     static constexpr int kMaxReviewRounds = 3;
     Phase phase_ = Phase::Idle;
-    int workers_done_ = 0;           // count of completed workers
-    int workers_errored_ = 0;        // count of errored workers
+    int workers_done_ = 0;
+    int workers_errored_ = 0;
     static constexpr int kWorkerCount = 3;
-    int oversight_round_ = 0;        // alternates Erasmus/Fenrus oversight
+    int oversight_round_ = 0;
+    int task_counter_ = 0;
 
-    // Director conversation history (gives continuity across one-shot spawns)
-    std::string erasmus_history_;     // Accumulated Erasmus exchanges
-    std::string fenrus_history_;      // Accumulated Fenrus exchanges
-    std::string target_project_path_; // Extracted from task (e.g., C:\...\DonutGame)
-    std::string erasmus_plan_;        // Final approved plan for reference
-    std::string project_summary_;     // Cached from project scanner
-    std::map<std::string, int> worker_retry_count_;  // Per-worker retry counter
+    std::string erasmus_history_;
+    std::string fenrus_history_;
+    std::string target_project_path_;
+    std::string erasmus_plan_;
+    std::string project_summary_;
+    std::map<std::string, int> worker_retry_count_;
     static constexpr int kMaxRetriesPerWorker = 2;
 
-    // Token savings tracking
     struct TokenMetrics {
-        int total_claude_calls = 0;
+        int total_agent_calls = 0;
         int preprocessed_calls = 0;
         int local_llm_calls = 0;
         int fallback_count = 0;
         int estimated_tokens_saved = 0;
+        int interactive_sessions = 0;
     };
     TokenMetrics token_metrics_;
 
-    // Tree data
     std::vector<TreeAgent> tree_agents_;
+    std::map<std::string, LaunchProfile> agent_overrides_;
+    std::vector<std::string> terminal_tab_order_;
+    std::map<std::string, bool> worker_finished_;
+    std::map<std::string, std::string> last_completed_response_;
+    std::map<std::string, std::string> legacy_prompt_tags_;
+    std::map<std::string, std::string> legacy_prompt_agents_;
+    LaunchProfile default_profile_;
 
-    // Agent processes
     AgentManager agents_;
 
-    // Automation
-    int auto_last_seq_  = 0;
-    FILETIME auto_cmd_mtime_ = {};
+    int auto_last_seq_ = 0;
+    std::string mcp_status_ = "not_checked";
+    std::string trust_status_ = "not_checked";
+    std::string pending_trust_project_;
+    bool codex_mcp_ready_ = false;
+    bool suppress_tree_selection_ = false;
+    bool suppress_terminal_tab_selection_ = false;
+    bool headless_prompts_ = false;
+    std::optional<bool> automation_trust_decision_;
 
-    // Edit subclass for Enter key
     WNDPROC orig_prompt_proc_ = nullptr;
-    WNDPROC orig_chat_proc_   = nullptr;
+    WNDPROC orig_chat_proc_ = nullptr;
     static LRESULT CALLBACK promptSubclass(HWND, UINT, WPARAM, LPARAM);
     static LRESULT CALLBACK chatSubclass(HWND, UINT, WPARAM, LPARAM);
 };
