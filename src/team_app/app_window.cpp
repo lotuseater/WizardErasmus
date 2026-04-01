@@ -645,6 +645,27 @@ std::string tailExcerpt(const std::string& text, size_t max_chars) {
     return text.substr(text.size() - max_chars);
 }
 
+bool usesFreshReviewContext(std::string_view tag_prefix) {
+    return startsWith(tag_prefix, "fenrus-review") ||
+        startsWith(tag_prefix, "erasmus-review-") ||
+        startsWith(tag_prefix, "oversight-") ||
+        startsWith(tag_prefix, "fenrus-validation");
+}
+
+std::string readOnlyReviewRules() {
+    return
+        "This is a read-only review turn. Do not edit files, do not run build/test commands, "
+        "do not change plans directly, and do not claim execution work happened in this turn. "
+        "If a quick check is necessary, keep it read-only and minimal.";
+}
+
+std::string strictSupervisionRules() {
+    return
+        "This is a supervision-only turn. Do not do the work yourself. Do not edit files, do not run builds/tests, "
+        "and do not write code in this turn. Use only the transcripts and the smallest necessary read-only checks. "
+        "Return only the requested directive lines. No headings, bullets, code fences, or extra narrative.";
+}
+
 std::string normalizeSupervisorInstruction(const std::string& instruction) {
     return toLowerCopy(normalizeWhitespace(instruction));
 }
@@ -1750,7 +1771,7 @@ void AppWindow::onTimer(UINT_PTR id) {
             }
             if (proc->hasFinishedRun() && !proc->completionHandled) {
                 handleAgentTermination(proc);
-                proc->completionHandled = true;
+                proc->completionHandled = proc->hasFinishedRun();
                 pollAutomation();
             }
         }
@@ -1910,24 +1931,38 @@ std::vector<std::string> AppWindow::directChildAgentIds(const std::string& paren
     return ids;
 }
 
-std::vector<std::string> AppWindow::executionSupervisorIds() const {
-    std::vector<std::string> ids{ "erasmus", "fenrus" };
+std::vector<std::string> AppWindow::leaderExecutionWorkerIds() const {
+    std::vector<std::string> ids;
     for (const std::string& worker_id : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
         auto plan_it = worker_subplan_states_.find(worker_id);
         if (plan_it == worker_subplan_states_.end() || !plan_it->second.subworkers_launched) {
             continue;
         }
         auto finished_it = worker_finished_.find(worker_id);
-        if (finished_it == worker_finished_.end() || !finished_it->second) {
-            ids.push_back(worker_id);
+        if (finished_it != worker_finished_.end() && finished_it->second) {
+            continue;
         }
+        ids.push_back(worker_id);
+    }
+    return ids;
+}
+
+std::vector<std::string> AppWindow::executionSupervisorIds() const {
+    std::vector<std::string> ids;
+    std::vector<std::string> leader_workers = leaderExecutionWorkerIds();
+    if (!leader_workers.empty()) {
+        ids.push_back("erasmus");
+        ids.push_back("fenrus");
+    }
+    for (const auto& worker_id : leader_workers) {
+        ids.push_back(worker_id);
     }
     return ids;
 }
 
 std::vector<std::string> AppWindow::superviseeIds(const std::string& supervisor_id) const {
     if (isLeaderId(supervisor_id)) {
-        return { "worker-1", "worker-2", "worker-3" };
+        return leaderExecutionWorkerIds();
     }
     return directChildAgentIds(supervisor_id);
 }
@@ -2072,7 +2107,8 @@ std::string AppWindow::buildOversightPrompt(const std::string& supervisor_id) {
     std::ostringstream prompt;
     prompt
         << "You are " << supervisor_id << " supervising a live Wizard Team App run.\n"
-        << "Current phase: " << currentPhaseLabel() << ".\n";
+        << "Current phase: " << currentPhaseLabel() << ".\n"
+        << strictSupervisionRules() << "\n";
 
     if (phase_ == Phase::Execution) {
         if (isLeaderId(supervisor_id)) {
@@ -2095,7 +2131,8 @@ std::string AppWindow::buildOversightPrompt(const std::string& supervisor_id) {
                 << "LEADER_NOTE | <short corrective note for " << peer_id << ">\n\n"
                 << "Use REDIRECT or STOP when a worker is drifting, over-researching, blocked, or taking too long without producing the concrete requested artifact. "
                 << "Use LEADER_NOTE when the other leader is missing a concrete risk, overcomplicating the work, or should change emphasis. "
-                << "Do not tell the other leader to stop.\n\n";
+                << "Do not tell the other leader to stop. "
+                << "Return only the worker lines and an optional LEADER_NOTE line. No extra prose.\n\n";
 
             prompt << "Peer leader state:\n";
             prompt << "=== " << peer_id << " ===\n";
@@ -2109,7 +2146,8 @@ std::string AppWindow::buildOversightPrompt(const std::string& supervisor_id) {
             for (const auto& child_id : children) {
                 prompt << child_id << ": CONTINUE\n";
             }
-            prompt << "\nUse REDIRECT or STOP when a subworker is drifting, blocked, or taking too long without producing the requested artifact.\n\n";
+            prompt << "\nUse REDIRECT or STOP when a subworker is drifting, blocked, or taking too long without producing the requested artifact. "
+                   << "Return only the subworker directive lines. No extra prose.\n\n";
             if (auto it = worker_subplan_states_.find(supervisor_id); it != worker_subplan_states_.end()) {
                 prompt << "Your assignment from Erasmus:\n" << it->second.assignment << "\n\n";
                 prompt << "Your approved sub-plan:\n" << it->second.plan << "\n\n";
@@ -2154,6 +2192,7 @@ std::string AppWindow::buildOversightPrompt(const std::string& supervisor_id) {
 
     prompt
         << "Focus on the other leader's current work and decide whether they need a non-blocking corrective note.\n"
+        << strictSupervisionRules() << "\n"
         << "Output exactly one line in one of these formats:\n"
         << "LEADER_NOTE | <short corrective note for " << peer_id << ">\n"
         << "LEADER_NOTE | NONE\n\n"
@@ -2403,7 +2442,8 @@ void AppWindow::routePromptToAgent(const std::string& agent_id, const std::strin
             }
             return;
         }
-        if (!proc->queuePrompt(prompt, tag)) {
+        bool resume_context = !usesFreshReviewContext(tag);
+        if (!proc->queuePrompt(prompt, tag, resume_context)) {
             if (proc->status == AgentStatus::Error) {
                 addChatLine(L"System", label + L" could not accept the new prompt because the Codex session is in an error state.", kErrorColor);
             } else {
@@ -2494,8 +2534,8 @@ void AppWindow::startWorkerSubplanReview(const std::string& worker_id) {
     std::string prompt =
         "You are Wizard Erasmus, reviewing " + worker_id + "'s sub-plan. "
         "Decide whether the worker's three-way delegation is concrete enough to execute. "
-        "Review only the highest-risk gap you can verify quickly; do not re-research the whole repository here. "
-        "Call out missing coverage, overlap, or weak verification. "
+        "Start with the highest-risk gap you can verify quickly. If that is not enough for a clear decision, do one more narrow read-only check, then decide. Do not re-research the whole repository here. "
+        "Call out missing coverage, overlap, or weak verification. " + readOnlyReviewRules() + " "
         "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
         "Original task:\n" + current_task_utf8_ + "\n\n"
         "Worker assignment:\n" + it->second.assignment + "\n\n"
@@ -2785,7 +2825,8 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
         std::string review_prompt =
             "You are Fenrus, reviewing Erasmus's team plan. "
             "Call out concrete flaws. Decide whether the plan should execute now or must be revised first. "
-            "Sanity-check only the highest-risk assumptions you can verify quickly. Do not re-audit the whole repository before answering. "
+            "Start with the highest-risk assumptions you can verify quickly. If that is not enough for a clear decision, do one more narrow read-only check, then decide. Do not re-audit the whole repository before answering. "
+            + readOnlyReviewRules() + " "
             "End with exactly one line: DECISION: EXECUTE or DECISION: REVISE.\n\n"
             "Original task:\n" + current_task_utf8_ + "\n\n"
             "Plan:\n" + prompt.response;
@@ -2825,8 +2866,8 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
             std::string review_prompt =
                 "You are Fenrus, reviewing " + worker_id + "'s sub-plan. "
                 "Decide whether the worker's three-way delegation is concrete enough to execute. "
-                "Review only the highest-risk implementation gap you can verify quickly; do not re-research the whole repository here. "
-                "Call out missing coverage, overlap, or weak verification. "
+                "Start with the highest-risk implementation gap you can verify quickly. If that is not enough for a clear decision, do one more narrow read-only check, then decide. Do not re-research the whole repository here. "
+                "Call out missing coverage, overlap, or weak verification. " + readOnlyReviewRules() + " "
                 "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
                 "Original task:\n" + current_task_utf8_ + "\n\n"
                 "Worker assignment:\n" + state.assignment + "\n\n"
@@ -2923,6 +2964,8 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
         addChatLine(label, toWide(prompt.response), color);
         if (startsWith(prompt.tag, "oversight-") &&
             (phase_ == Phase::Execution || phase_ == Phase::Synthesis || phase_ == Phase::Validation)) {
+            std::vector<SupervisorDirective> directives =
+                parseSupervisorDirectives(prompt.response, superviseeIds(base_id));
             int interventions = 0;
             if (phase_ == Phase::Execution) {
                 interventions = applySupervisorDirectives(base_id, prompt.response);
@@ -2937,6 +2980,15 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
                 addChatLine(L"System",
                     toWide(base_id) + L" also reviewed the other leader's work.",
                     kDimText);
+            }
+            if (!directives.empty() && interventions == 0 && !peer_note_sent) {
+                addChatLine(L"System",
+                    toWide(base_id) + L" supervised the run and kept all current supervisees on CONTINUE.",
+                    kDimText);
+            } else if (directives.empty() && !peer_note_sent) {
+                addChatLine(L"System",
+                    toWide(base_id) + L" supervision response was not actionable.",
+                    kErrorColor);
             }
             if (isLeaderId(base_id)) {
                 updateAgentStatus(base_id, leaderBaselineStatus(base_id));

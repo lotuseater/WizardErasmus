@@ -379,11 +379,11 @@ std::string AgentProcess::providerName() const {
     return launchPresetName(launch_profile.preset);
 }
 
-std::wstring AgentProcess::buildCodexExecCommandLine(const std::string& prompt) const {
+std::wstring AgentProcess::buildCodexExecCommandLine(const QueuedTask& task) const {
     std::vector<std::string> args;
     appendCommandPrefix(args, resolvedCommand());
     args.push_back("exec");
-    if (!sessionThreadId_.empty()) {
+    if (task.resume_context && !sessionThreadId_.empty()) {
         args.push_back("resume");
     }
     args.push_back("--json");
@@ -398,13 +398,13 @@ std::wstring AgentProcess::buildCodexExecCommandLine(const std::string& prompt) 
     for (const auto& extra : splitCommandArgs(launch_profile.args)) {
         args.push_back(extra);
     }
-    if (sessionThreadId_.empty()) {
+    if (!task.resume_context || sessionThreadId_.empty()) {
         args.push_back("-C");
         args.push_back(workingDirectory_);
     } else {
         args.push_back(sessionThreadId_);
     }
-    args.push_back(prompt);
+    args.push_back(task.prompt);
 
     std::ostringstream cmd;
     if (!args.empty() && needsCmdWrapper(args.front())) {
@@ -415,6 +415,29 @@ std::wstring AgentProcess::buildCodexExecCommandLine(const std::string& prompt) 
         cmd << quoteCmdArg(args[i]);
     }
     return utf8ToWide(cmd.str());
+}
+
+void AgentProcess::appendExecTraceLocked(const QueuedTask& task, const std::wstring& cmdLine) {
+    std::ostringstream trace;
+    trace << "[Team App] " << (task.resume_context ? "resume" : "fresh") << " turn";
+    if (!task.tag.empty()) {
+        trace << " tag=" << task.tag;
+    }
+    trace << "\n";
+    trace << "[Team App] cwd: " << workingDirectory_ << "\n";
+    std::string command_preview = wideToUtf8(cmdLine);
+    constexpr size_t kCommandPreviewChars = 220;
+    if (command_preview.size() > kCommandPreviewChars) {
+        command_preview = command_preview.substr(0, kCommandPreviewChars) + "...";
+    }
+    trace << "[Team App] command: " << command_preview << "\n";
+    std::string flat = flattenPrompt(task.prompt);
+    constexpr size_t kPromptPreviewChars = 240;
+    if (flat.size() > kPromptPreviewChars) {
+        flat = flat.substr(0, kPromptPreviewChars) + "...";
+    }
+    trace << "[Team App] prompt: " << flat << "\n";
+    appendPlainLocked(trace.str());
 }
 
 std::wstring AgentProcess::buildConPtyCommandLine(const std::string& cwd) const {
@@ -506,7 +529,7 @@ bool AgentProcess::spawn(const LaunchProfile& profile, const std::string& initia
         status = AgentStatus::Running;
         interactiveReady_ = true;
         if (!initialPrompt.empty()) {
-            return queuePrompt(initialPrompt, id + "-bootstrap");
+            return queuePrompt(initialPrompt, id + "-bootstrap", true);
         }
         return true;
     }
@@ -662,7 +685,7 @@ bool AgentProcess::spawnConPty(const std::string& initialPrompt, const std::stri
     startReader();
 
     if (!initialPrompt.empty()) {
-        queuePrompt(initialPrompt, id + "-bootstrap");
+        queuePrompt(initialPrompt, id + "-bootstrap", true);
     }
     return true;
 }
@@ -723,10 +746,35 @@ void AgentProcess::processCodexExecLineLocked(std::string line) {
 
     const std::string type = event.value("type", "");
     if (type == "thread.started") {
-        sessionThreadId_ = event.value("thread_id", sessionThreadId_);
+        std::string thread_id = event.value("thread_id", "");
+        if (currentRunTask_ && currentRunTask_->resume_context && !thread_id.empty()) {
+            sessionThreadId_ = thread_id;
+        }
+        if (!thread_id.empty()) {
+            appendPlainLocked("[Team App] thread: " + thread_id + "\n");
+        }
         return;
     }
     if (type == "turn.started") {
+        appendPlainLocked("[Team App] turn started\n");
+        return;
+    }
+    if (type == "turn.completed") {
+        if (event.contains("usage")) {
+            const auto& usage = event["usage"];
+            std::ostringstream line;
+            line << "[Team App] turn completed";
+            if (usage.contains("input_tokens")) {
+                line << " input_tokens=" << usage["input_tokens"].get<int>();
+            }
+            if (usage.contains("output_tokens")) {
+                line << " output_tokens=" << usage["output_tokens"].get<int>();
+            }
+            line << "\n";
+            appendPlainLocked(line.str());
+        } else {
+            appendPlainLocked("[Team App] turn completed\n");
+        }
         return;
     }
     if (type != "item.completed" || !event.contains("item")) {
@@ -734,7 +782,19 @@ void AgentProcess::processCodexExecLineLocked(std::string line) {
     }
 
     const auto& item = event["item"];
-    if (item.value("type", "") != "agent_message") {
+    const std::string item_type = item.value("type", "");
+    if (item_type != "agent_message") {
+        std::ostringstream line;
+        line << "[Codex] " << (item_type.empty() ? "item.completed" : item_type);
+        if (item.contains("name") && item["name"].is_string()) {
+            line << ": " << item["name"].get<std::string>();
+        } else if (item.contains("tool_name") && item["tool_name"].is_string()) {
+            line << ": " << item["tool_name"].get<std::string>();
+        } else if (item.contains("command") && item["command"].is_string()) {
+            line << ": " << item["command"].get<std::string>();
+        }
+        line << "\n";
+        appendPlainLocked(line.str());
         return;
     }
 
@@ -760,8 +820,8 @@ void AgentProcess::appendCodexExecChunkLocked(const char* data, size_t size) {
     }
 }
 
-bool AgentProcess::startCodexExecRun(const std::string& prompt, const std::string& tag) {
-    if (prompt.empty()) {
+bool AgentProcess::startCodexExecRun(const QueuedTask& task) {
+    if (task.prompt.empty()) {
         return false;
     }
     if (readerThread.joinable()) {
@@ -787,7 +847,7 @@ bool AgentProcess::startCodexExecRun(const std::string& prompt, const std::strin
     }
     SetHandleInformation(hInputWrite, HANDLE_FLAG_INHERIT, 0);
 
-    auto cmdLine = buildCodexExecCommandLine(prompt);
+    auto cmdLine = buildCodexExecCommandLine(task);
     auto wcwd = utf8ToWide(workingDirectory_);
 
     STARTUPINFOW si = { sizeof(si) };
@@ -832,11 +892,20 @@ bool AgentProcess::startCodexExecRun(const std::string& prompt, const std::strin
     unsigned long long now = static_cast<unsigned long long>(GetTickCount64());
     runStartTick_ = now;
     lastOutputTick_ = now;
-    activeTask_ = ActiveTask{ .tag = tag, .search_pos = outputBuffer.size(), .skip_echo_pair = false };
-    currentRunTask_ = QueuedTask{ prompt, tag };
+    activeTask_ = ActiveTask{
+        .tag = task.tag,
+        .search_pos = outputBuffer.size(),
+        .skip_echo_pair = false,
+        .resume_context = task.resume_context,
+    };
+    currentRunTask_ = task;
     failedRun_.reset();
     execLogBuffer_.clear();
     status = AgentStatus::Running;
+    {
+        std::lock_guard lock(outputMutex);
+        appendExecTraceLocked(task, cmdLine);
+    }
     startReader();
     return true;
 }
@@ -965,7 +1034,7 @@ std::string AgentProcess::composeWrappedPrompt(const std::string& prompt, const 
         ". Do not use those tokens anywhere else. " + flattenPrompt(prompt);
 }
 
-bool AgentProcess::queuePrompt(const std::string& prompt, const std::string& tag) {
+bool AgentProcess::queuePrompt(const std::string& prompt, const std::string& tag, bool resume_context) {
     if (prompt.empty()) {
         return false;
     }
@@ -980,18 +1049,34 @@ bool AgentProcess::queuePrompt(const std::string& prompt, const std::string& tag
         {
             std::lock_guard lock(outputMutex);
             if (childProcessRunning() || activeTask_) {
-                queuedTasks_.push_back(QueuedTask{ prompt, tag });
+                queuedTasks_.push_back(QueuedTask{ prompt, tag, resume_context });
+                std::ostringstream note;
+                note << "[Team App] queued "
+                     << (resume_context ? "resume" : "fresh")
+                     << " turn";
+                if (!tag.empty()) {
+                    note << " tag=" << tag;
+                }
+                note << "\n";
+                appendPlainLocked(note.str());
                 return true;
             }
         }
-        return startCodexExecRun(prompt, tag);
+        return startCodexExecRun(QueuedTask{ prompt, tag, resume_context });
     }
 
     std::optional<std::string> to_send;
     {
         std::lock_guard outLock(outputMutex);
         if (activeTask_ || (isInteractive() && !interactiveReady_)) {
-            queuedTasks_.push_back(QueuedTask{ prompt, tag });
+            queuedTasks_.push_back(QueuedTask{ prompt, tag, resume_context });
+            std::ostringstream note;
+            note << "[Team App] queued interactive turn";
+            if (!tag.empty()) {
+                note << " tag=" << tag;
+            }
+            note << "\n";
+            appendPlainLocked(note.str());
             return true;
         }
         if (!tag.empty()) {
@@ -999,6 +1084,7 @@ bool AgentProcess::queuePrompt(const std::string& prompt, const std::string& tag
                 .tag = tag,
                 .search_pos = outputBuffer.size(),
                 .skip_echo_pair = isInteractive(),
+                .resume_context = resume_context,
             };
         }
         to_send = composeWrappedPrompt(prompt, tag);
@@ -1077,6 +1163,7 @@ std::optional<std::string> AgentProcess::dispatchNextQueuedTaskLocked() {
             .tag = next.tag,
             .search_pos = outputBuffer.size(),
             .skip_echo_pair = isInteractive(),
+            .resume_context = next.resume_context,
         };
     }
     return composeWrappedPrompt(next.prompt, next.tag);
@@ -1158,7 +1245,7 @@ bool AgentProcess::finalizeFinishedRun() {
         status = AgentStatus::Running;
         return false;
     }
-    return startCodexExecRun(next->prompt, next->tag);
+    return startCodexExecRun(*next);
 }
 
 bool AgentProcess::interruptActiveRun(const std::string& reason) {

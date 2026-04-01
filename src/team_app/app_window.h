@@ -92,6 +92,7 @@ private:
     std::string resolveAgentIdForProcess(const std::string& process_id) const;
     AgentProcess* latestProcessForAgent(const std::string& agent_id) const;
     std::vector<std::string> directChildAgentIds(const std::string& parent_id) const;
+    std::vector<std::string> leaderExecutionWorkerIds() const;
     std::vector<std::string> executionSupervisorIds() const;
     std::vector<std::string> superviseeIds(const std::string& supervisor_id) const;
     std::string currentPhaseLabel() const;

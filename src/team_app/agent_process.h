@@ -84,7 +84,7 @@ struct AgentProcess {
     HWND notifyHwnd = nullptr;
 
     bool spawn(const LaunchProfile& profile, const std::string& initialPrompt, const std::string& cwd);
-    bool queuePrompt(const std::string& prompt, const std::string& tag);
+    bool queuePrompt(const std::string& prompt, const std::string& tag, bool resume_context = true);
     void sendInput(const std::string& text, bool append_newline = true);
     void resizeTerminal(short cols, short rows);
     void kill();
@@ -110,10 +110,12 @@ private:
         std::string tag;
         size_t search_pos = 0;
         bool skip_echo_pair = true;
+        bool resume_context = true;
     };
     struct QueuedTask {
         std::string prompt;
         std::string tag;
+        bool resume_context = true;
     };
 
     bool spawnLegacy(const std::string& initialPrompt, const std::string& cwd);
@@ -123,16 +125,17 @@ private:
     void scanCompletedTasksLocked();
     std::optional<std::string> dispatchNextQueuedTaskLocked();
     std::string composeWrappedPrompt(const std::string& prompt, const std::string& tag) const;
-    bool startCodexExecRun(const std::string& prompt, const std::string& tag);
+    bool startCodexExecRun(const QueuedTask& task);
     void resetChildHandles();
     bool childProcessRunning() const;
     void appendPlainLocked(const std::string& text);
     void appendCodexExecChunkLocked(const char* data, size_t size);
     void processCodexExecLineLocked(std::string line);
-    std::wstring buildCodexExecCommandLine(const std::string& prompt) const;
+    std::wstring buildCodexExecCommandLine(const QueuedTask& task) const;
     std::wstring buildConPtyCommandLine(const std::string& cwd) const;
     std::wstring buildLegacyCommandLine(const std::string& promptFile, const std::string& cli) const;
     std::string resolvedCommand() const;
+    void appendExecTraceLocked(const QueuedTask& task, const std::wstring& cmdLine);
     std::filesystem::path artifactDir() const;
     void cleanupTransientFiles();
 
