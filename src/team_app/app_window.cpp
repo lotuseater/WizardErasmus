@@ -1637,6 +1637,7 @@ LRESULT AppWindow::onNotify(NMHDR* nmhdr) {
 void AppWindow::onTimer(UINT_PTR id) {
     switch (id) {
     case IDT_OUTPUT_POLL: {
+        pollAutomation();
         agents_.pollOutput([this](AgentProcess* proc, const std::string&) {
             if (proc && selected_terminal_agent_id_ == resolveAgentIdForProcess(proc->id)) {
                 terminal_view_.invalidate();
@@ -1646,10 +1647,12 @@ void AppWindow::onTimer(UINT_PTR id) {
         for (auto* proc : agents_.getAll()) {
             while (auto completed = proc->drainCompletedPrompt()) {
                 handleCompletedPrompt(proc, *completed);
+                pollAutomation();
             }
             if (proc->hasFinishedRun() && !proc->completionHandled) {
                 handleAgentTermination(proc);
                 proc->completionHandled = true;
+                pollAutomation();
             }
         }
         break;
