@@ -1,6 +1,7 @@
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 
@@ -54,17 +55,43 @@ def build_response(prompt: str) -> str:
         )
 
     if "you are fenrus, reviewing erasmus's team plan" in lower:
-        return "The plan is concrete and executable. No revision is required; proceed to worker execution."
+        return "The plan is concrete and executable. No revision is required; proceed to worker execution.\nDECISION: EXECUTE"
+
+    if "peer supervision note from" in lower:
+        return "Acknowledged the peer supervision note and adjusted the next step accordingly."
+
+    if "you are erasmus supervising a live wizard team app run" in lower or "you are fenrus supervising a live wizard team app run" in lower:
+        if "current phase: execution" in lower:
+            if "you are erasmus" in lower:
+                return (
+                    "worker-1: CONTINUE\n"
+                    "worker-2: CONTINUE\n"
+                    "worker-3: CONTINUE\n"
+                    "LEADER_NOTE | Keep the supervision grounded in the single riskiest assumption."
+                )
+            return (
+                "worker-1: CONTINUE\n"
+                "worker-2: CONTINUE\n"
+                "worker-3: CONTINUE\n"
+                "LEADER_NOTE | Push for a direct artifact check before calling the execution healthy."
+            )
+        return "LEADER_NOTE | NONE"
 
     if "you are worker-1" in lower:
+        if "oversight regression" in lower:
+            time.sleep(3.0)
         detail = created or "Reviewed the task, identified the target surface, and prepared the edit path."
         return f"Worker 1 complete. {detail}"
 
     if "you are worker-2" in lower:
+        if "oversight regression" in lower:
+            time.sleep(3.0)
         detail = created or "Implemented the main requested change in the target project."
         return f"Worker 2 complete. {detail}"
 
     if "you are worker-3" in lower:
+        if "oversight regression" in lower:
+            time.sleep(3.0)
         return "Worker 3 complete. Reviewed integration risk and found no blocking regression in the simulated run."
 
     if "synthesize the worker results" in lower:

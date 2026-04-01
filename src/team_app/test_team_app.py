@@ -153,6 +153,16 @@ class AutomationClient:
             time.sleep(POLL_INTERVAL)
         raise TimeoutError(f"terminal {agent_id} never contained {text!r}: {last[:400]}")
 
+    def wait_for_chat_text(self, text: str, timeout: float = PIPELINE_TIMEOUT) -> list[dict]:
+        deadline = time.time() + timeout
+        last: list[dict] = []
+        while time.time() < deadline:
+            last = self.get_chat()
+            if any(text in line.get("text", "") for line in last):
+                return last
+            time.sleep(POLL_INTERVAL)
+        raise TimeoutError(f"chat never contained {text!r}: {last[-5:] if last else last}")
+
 
 def clean_auto_files() -> None:
     for pattern in ("_auto_*", "_wp_*", "_wr_*", "_ui_e2e_result.txt"):
@@ -306,9 +316,12 @@ class TestDeterministicPipeline(unittest.TestCase):
         snap = self.client.snapshot()
         self.assertEqual(snap["status"], "ok")
         self.assertEqual(snap["tab"], 2)
+        self.assertEqual(snap["phase"], "complete")
         self.assertEqual(snap["agents"], 5)
         self.assertEqual(snap["default_provider"], "custom-legacy")
         self.assertEqual(snap["terminal_tab_count"], 5)
+        self.assertEqual(snap["agent_status_by_agent"]["erasmus"], "complete")
+        self.assertEqual(snap["agent_status_by_agent"]["fenrus"], "complete")
         self.assertIn("PASS", self.summary)
 
     def test_02_worker_terminal_tabs_are_selectable(self):
@@ -368,6 +381,38 @@ class TestLeadersChatBootstrap(unittest.TestCase):
         self.assertEqual(snap["agents"], 5)
         self.assertEqual(snap["terminal_tab_count"], 5)
         self.assertIn(snap["selected_terminal_id"], {"erasmus", "fenrus", "worker-1", "worker-2", "worker-3"})
+
+
+class TestLeaderOversight(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.proc = launch_app()
+        cls.client = AutomationClient()
+        configure_fake_backend(cls.client)
+        cls.client.ui_set_text("prompt", "Oversight regression exercise for Team App")
+        cls.client.ui_click("go")
+        cls.client.wait_for(lambda snap: snap["agents"] == 5, PIPELINE_TIMEOUT, "team did not start")
+        cls.client.wait_for(
+            lambda snap: snap["phase"] == "execution"
+            and snap["agent_status_by_agent"]["erasmus"] == "supervising"
+            and snap["agent_status_by_agent"]["fenrus"] == "supervising",
+            PIPELINE_TIMEOUT,
+            "leaders never entered supervising state",
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        kill_app(cls.proc)
+        clean_auto_files()
+
+    def test_leaders_can_force_oversight_and_note_each_other(self):
+        self.assertEqual(self.client.ui_invoke("force_oversight")["status"], "ok")
+        self.client.wait_for_chat_text("sent a supervision note to fenrus", PIPELINE_TIMEOUT)
+        self.client.wait_for_chat_text("Acknowledged the peer supervision note", PIPELINE_TIMEOUT)
+        self.assertEqual(self.client.ui_invoke("force_oversight")["status"], "ok")
+        self.client.wait_for_chat_text("sent a supervision note to erasmus", PIPELINE_TIMEOUT)
+        snap = self.client.snapshot()
+        self.assertIn(snap["phase"], {"execution", "synthesis", "validation", "complete"})
 
 
 class TestTrustPromptAutomation(unittest.TestCase):

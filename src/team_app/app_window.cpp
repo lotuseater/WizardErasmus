@@ -590,6 +590,52 @@ std::vector<SupervisorDirective> parseSupervisorDirectives(const std::string& re
     return directives;
 }
 
+bool isLeaderId(std::string_view id) {
+    return id == "erasmus" || id == "fenrus";
+}
+
+std::string peerLeaderId(std::string_view leader_id) {
+    if (leader_id == "erasmus") {
+        return "fenrus";
+    }
+    if (leader_id == "fenrus") {
+        return "erasmus";
+    }
+    return {};
+}
+
+std::optional<std::string> parsePeerLeaderNote(const std::string& response) {
+    std::istringstream in(response);
+    std::string line;
+    while (std::getline(in, line)) {
+        std::string trimmed = trimCopy(line);
+        if (trimmed.empty()) {
+            continue;
+        }
+
+        size_t split = trimmed.find('|');
+        if (split == std::string::npos) {
+            split = trimmed.find(':');
+        }
+        if (split == std::string::npos) {
+            continue;
+        }
+
+        std::string key = toLowerCopy(trimCopy(trimmed.substr(0, split)));
+        if (key != "leader_note" && key != "leader note" && key != "leader-note") {
+            continue;
+        }
+
+        std::string note = trimCopy(trimmed.substr(split + 1));
+        std::string lower_note = toLowerCopy(note);
+        if (note.empty() || lower_note == "none" || lower_note == "no note") {
+            return std::nullopt;
+        }
+        return note;
+    }
+    return std::nullopt;
+}
+
 } // namespace
 
 int AppWindow::run(HINSTANCE hInstance, int nCmdShow) {
@@ -1530,33 +1576,7 @@ void AppWindow::onTimer(UINT_PTR id) {
         break;
     }
     case IDT_OVERSIGHT: {
-        if (phase_ != Phase::Execution || workers_done_ >= kWorkerCount) {
-            break;
-        }
-        bool needs_supervision = (oversight_round_ == 0);
-        for (const auto& worker : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
-            if (worker_finished_[worker]) {
-                continue;
-            }
-            if (auto* worker_proc = agents_.getLatestByPrefix(worker)) {
-                if (worker_proc->runDurationMs() >= kWorkerSoftRuntimeMs ||
-                    worker_proc->idleDurationMs() >= kWorkerIdleRuntimeMs) {
-                    needs_supervision = true;
-                }
-            }
-        }
-        if (!needs_supervision) {
-            break;
-        }
-        std::string leader = (oversight_round_ % 2 == 0) ? "erasmus" : "fenrus";
-        auto* proc = agents_.getLatestByPrefix(leader);
-        if (proc && proc->awaitingResponse()) {
-            break;
-        }
-        std::string prompt = buildOversightPrompt(leader);
-        routePromptToAgent(leader, prompt, L"System", false, "oversight-" + leader);
-        updateAgentStatus(leader, "supervising");
-        ++oversight_round_;
+        maybeRunOversight(false);
         break;
     }
     default:
@@ -1631,42 +1651,177 @@ std::string AppWindow::nextTag(const std::string& prefix) {
     return tag.str();
 }
 
+std::string AppWindow::currentPhaseLabel() const {
+    switch (phase_) {
+    case Phase::Idle:
+        return "idle";
+    case Phase::Planning:
+        return "planning";
+    case Phase::Execution:
+        return "execution";
+    case Phase::Synthesis:
+        return "synthesis";
+    case Phase::Validation:
+        return "validation";
+    case Phase::Complete:
+        return "complete";
+    }
+    return "unknown";
+}
+
+std::string AppWindow::leaderBaselineStatus(const std::string& leader_id) const {
+    if (!isLeaderId(leader_id)) {
+        return "waiting";
+    }
+
+    switch (phase_) {
+    case Phase::Planning:
+        if (leader_id == "erasmus") {
+            return "planning";
+        }
+        return plan_review_pending_ ? "reviewing" : "waiting";
+    case Phase::Execution:
+        return "supervising";
+    case Phase::Synthesis:
+        return leader_id == "erasmus" ? "synthesizing" : "supervising";
+    case Phase::Validation:
+        return leader_id == "fenrus" ? "reviewing" : "supervising";
+    case Phase::Complete:
+        return "complete";
+    case Phase::Idle:
+    default:
+        return "waiting";
+    }
+}
+
 std::string AppWindow::buildOversightPrompt(const std::string& leader_id) {
+    std::string peer_id = peerLeaderId(leader_id);
+    const TreeAgent* peer_agent = findTreeAgent(tree_agents_, peer_id);
+    auto* peer_proc = peer_id.empty() ? nullptr : agents_.getLatestByPrefix(peer_id);
+    std::string peer_transcript = tailExcerpt(buildAgentTranscript(peer_id), 2000);
+    std::string peer_status = peer_agent ? peer_agent->status : "unknown";
+    if (peer_proc && peer_proc->awaitingResponse()) {
+        peer_status += " (active)";
+    }
+
     std::ostringstream prompt;
     prompt
         << "You are " << leader_id << " supervising a live Wizard Team App run.\n"
-        << "Review the worker progress below and decide whether each worker should keep going, be redirected, or be stopped and restarted with a better instruction.\n\n"
-        << "For each worker output exactly one line in one of these formats:\n"
-        << "worker-1: CONTINUE\n"
-        << "worker-2: REDIRECT | <replacement instruction>\n"
-        << "worker-3: STOP | <replacement instruction>\n\n"
-        << "Use REDIRECT or STOP when a worker is drifting, over-researching, blocked, or taking too long without producing the concrete requested artifact. "
-        << "After the worker lines you may add up to three NOTE: lines.\n\n"
-        << "Original task:\n" << current_task_utf8_ << "\n\n"
-        << "Current worker state:\n";
+        << "Current phase: " << currentPhaseLabel() << ".\n";
 
-    for (const auto& worker_id : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
-        auto* proc = agents_.getLatestByPrefix(worker_id);
-        unsigned long long run_ms = proc ? proc->runDurationMs() : 0;
-        unsigned long long idle_ms = proc ? proc->idleDurationMs() : 0;
-        bool done = worker_finished_.contains(worker_id) && worker_finished_.at(worker_id);
-        std::string transcript = tailExcerpt(buildAgentTranscript(worker_id), 2000);
+    if (phase_ == Phase::Execution) {
+        prompt
+            << "Review the worker progress below and decide whether each worker should keep going, be redirected, or be stopped and restarted with a better instruction.\n\n"
+            << "For each worker output exactly one line in one of these formats:\n"
+            << "worker-1: CONTINUE\n"
+            << "worker-2: REDIRECT | <replacement instruction>\n"
+            << "worker-3: STOP | <replacement instruction>\n\n"
+            << "After the worker lines you may optionally add one line in this format:\n"
+            << "LEADER_NOTE | <short corrective note for " << peer_id << ">\n\n"
+            << "Use REDIRECT or STOP when a worker is drifting, over-researching, blocked, or taking too long without producing the concrete requested artifact. "
+            << "Use LEADER_NOTE when the other leader is missing a concrete risk, overcomplicating the work, or should change emphasis. "
+            << "Do not tell the other leader to stop.\n\n"
+            << "Original task:\n" << current_task_utf8_ << "\n\n"
+            << "Current worker state:\n";
 
-        prompt << "=== " << worker_id << " ===\n";
-        prompt << "status: " << (done ? "done" : (proc && proc->awaitingResponse() ? "running" : "idle")) << "\n";
-        if (run_ms > 0) {
-            prompt << "run_seconds: " << (run_ms / 1000) << "\n";
+        for (const auto& worker_id : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+            auto* proc = agents_.getLatestByPrefix(worker_id);
+            unsigned long long run_ms = proc ? proc->runDurationMs() : 0;
+            unsigned long long idle_ms = proc ? proc->idleDurationMs() : 0;
+            bool done = worker_finished_.contains(worker_id) && worker_finished_.at(worker_id);
+            std::string transcript = tailExcerpt(buildAgentTranscript(worker_id), 2000);
+
+            prompt << "=== " << worker_id << " ===\n";
+            prompt << "status: " << (done ? "done" : (proc && proc->awaitingResponse() ? "running" : "idle")) << "\n";
+            if (run_ms > 0) {
+                prompt << "run_seconds: " << (run_ms / 1000) << "\n";
+            }
+            if (idle_ms > 0) {
+                prompt << "idle_seconds: " << (idle_ms / 1000) << "\n";
+            }
+            auto retry_it = worker_redirects_without_progress_.find(worker_id);
+            int retries = retry_it == worker_redirects_without_progress_.end() ? 0 : retry_it->second;
+            prompt << "redirects_without_progress: " << retries << "\n";
+            prompt << "recent_transcript:\n";
+            prompt << (transcript.empty() ? "<no transcript yet>" : transcript) << "\n\n";
         }
-        if (idle_ms > 0) {
-            prompt << "idle_seconds: " << (idle_ms / 1000) << "\n";
-        }
-        auto retry_it = worker_redirects_without_progress_.find(worker_id);
-        int retries = retry_it == worker_redirects_without_progress_.end() ? 0 : retry_it->second;
-        prompt << "redirects_without_progress: " << retries << "\n";
-        prompt << "recent_transcript:\n";
-        prompt << (transcript.empty() ? "<no transcript yet>" : transcript) << "\n\n";
+    } else {
+        prompt
+            << "Focus on the other leader's current work and decide whether they need a non-blocking corrective note.\n"
+            << "Output exactly one line in one of these formats:\n"
+            << "LEADER_NOTE | <short corrective note for " << peer_id << ">\n"
+            << "LEADER_NOTE | NONE\n\n"
+            << "Do not tell the other leader to stop; give a concise adjustment they can incorporate on their next step.\n\n"
+            << "Original task:\n" << current_task_utf8_ << "\n\n";
     }
+
+    prompt << "Peer leader state:\n";
+    prompt << "=== " << peer_id << " ===\n";
+    prompt << "status: " << peer_status << "\n";
+    prompt << "recent_transcript:\n";
+    prompt << (peer_transcript.empty() ? "<no transcript yet>" : peer_transcript) << "\n";
     return prompt.str();
+}
+
+bool AppWindow::maybeRunOversight(bool forced) {
+    std::string leader;
+    bool needs_supervision = forced;
+
+    if (phase_ == Phase::Execution) {
+        if (!forced && workers_done_ >= kWorkerCount) {
+            return false;
+        }
+        if (!needs_supervision) {
+            needs_supervision = (oversight_round_ == 0);
+            for (const auto& worker : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+                if (worker_finished_[worker]) {
+                    continue;
+                }
+                if (auto* worker_proc = agents_.getLatestByPrefix(worker)) {
+                    if (worker_proc->runDurationMs() >= kWorkerSoftRuntimeMs ||
+                        worker_proc->idleDurationMs() >= kWorkerIdleRuntimeMs) {
+                        needs_supervision = true;
+                    }
+                }
+            }
+        }
+        leader = (oversight_round_ % 2 == 0) ? "erasmus" : "fenrus";
+    } else if (phase_ == Phase::Synthesis) {
+        leader = "fenrus";
+        if (!needs_supervision) {
+            if (auto* proc = agents_.getLatestByPrefix("erasmus")) {
+                needs_supervision =
+                    oversight_round_ == 0 ||
+                    proc->runDurationMs() >= kWorkerSoftRuntimeMs ||
+                    proc->idleDurationMs() >= kWorkerIdleRuntimeMs;
+            }
+        }
+    } else if (phase_ == Phase::Validation) {
+        leader = "erasmus";
+        if (!needs_supervision) {
+            if (auto* proc = agents_.getLatestByPrefix("fenrus")) {
+                needs_supervision =
+                    oversight_round_ == 0 ||
+                    proc->runDurationMs() >= kWorkerSoftRuntimeMs ||
+                    proc->idleDurationMs() >= kWorkerIdleRuntimeMs;
+            }
+        }
+    } else {
+        return false;
+    }
+
+    if (!needs_supervision || leader.empty()) {
+        return false;
+    }
+
+    if (auto* proc = agents_.getLatestByPrefix(leader); proc && proc->awaitingResponse()) {
+        return false;
+    }
+
+    routePromptToAgent(leader, buildOversightPrompt(leader), L"System", false, "oversight-" + leader);
+    updateAgentStatus(leader, leaderBaselineStatus(leader));
+    ++oversight_round_;
+    return true;
 }
 
 int AppWindow::applySupervisorDirectives(const std::string& leader_id, const std::string& response) {
@@ -1740,6 +1895,49 @@ int AppWindow::applySupervisorDirectives(const std::string& leader_id, const std
     return applied;
 }
 
+bool AppWindow::applyPeerLeaderNote(const std::string& leader_id, const std::string& response) {
+    std::optional<std::string> note = parsePeerLeaderNote(response);
+    if (!note || note->empty()) {
+        return false;
+    }
+
+    std::string target_id = peerLeaderId(leader_id);
+    if (target_id.empty()) {
+        return false;
+    }
+
+    std::string normalized_note = normalizeSupervisorInstruction(*note);
+    size_t transcript_size = buildAgentTranscript(target_id).size();
+    size_t last_size = 0;
+    if (auto it = leader_transcript_size_at_note_.find(leader_id); it != leader_transcript_size_at_note_.end()) {
+        last_size = it->second;
+    }
+
+    bool made_meaningful_progress =
+        transcript_size >= last_size + kMeaningfulSupervisorProgressBytes;
+    bool note_changed = leader_last_peer_note_[leader_id] != normalized_note;
+    if (!made_meaningful_progress && !note_changed) {
+        return false;
+    }
+
+    std::string peer_prompt =
+        "Peer supervision note from " + leader_id + " inside Wizard Team App.\n\n"
+        "Do not stop your current work. Adjust your next step to account for this note if it is valid:\n" +
+        *note + "\n\n"
+        "Current phase: " + currentPhaseLabel() + "\n"
+        "Original task:\n" + current_task_utf8_ +
+        "\n\nAcknowledge the note briefly, then continue the work appropriate for your current phase.";
+
+    routePromptToAgent(target_id, peer_prompt, toWide(leader_id), false,
+        "leader-note-" + leader_id + "-to-" + target_id);
+    leader_transcript_size_at_note_[leader_id] = transcript_size;
+    leader_last_peer_note_[leader_id] = normalized_note;
+    addChatLine(L"System",
+        toWide(leader_id) + L" sent a supervision note to " + toWide(target_id) + L".",
+        kDimText);
+    return true;
+}
+
 AgentProcess* AppWindow::ensureAgentSession(const std::string& id, const std::wstring& label,
                                             const std::string& role, const std::string& cwd) {
     LaunchProfile profile = profileForAgent(id);
@@ -1760,7 +1958,6 @@ AgentProcess* AppWindow::ensureAgentSession(const std::string& id, const std::ws
     AgentProcess* proc = agents_.spawn(spawn_id, role, label, profile, "", cwd);
     if (proc && proc->status != AgentStatus::Error && proc->isInteractive()) {
         ++token_metrics_.interactive_sessions;
-        updateAgentStatus(id, "working");
     }
     return proc;
 }
@@ -1806,6 +2003,12 @@ void AppWindow::routePromptToAgent(const std::string& agent_id, const std::strin
         agents_.spawn(proc_id, role, label, profile, wrapPromptForMarkers(prompt, tag), cwd);
     }
 
+    if (isLeaderId(agent_id)) {
+        updateAgentStatus(agent_id, leaderBaselineStatus(agent_id));
+    } else {
+        updateAgentStatus(agent_id, "working");
+    }
+
     selected_terminal_agent_id_ = agent_id;
     syncTerminalTabs();
     updateTerminalSelection();
@@ -1819,16 +2022,19 @@ void AppWindow::spawnWorkers(const std::string& erasmusPlan) {
     phase_ = Phase::Execution;
     workers_done_ = 0;
     workers_errored_ = 0;
+    oversight_round_ = 0;
     worker_finished_.clear();
     worker_redirects_without_progress_.clear();
     worker_transcript_size_at_redirect_.clear();
     worker_last_redirect_instruction_.clear();
+    leader_transcript_size_at_note_.clear();
+    leader_last_peer_note_.clear();
 
     addChatLine(L"System", L"Workers are launching in live terminal sessions.", kDimText);
     addChatLine(L"Erasmus", L"Dispatching the approved subtasks to Worker 1, Worker 2, and Worker 3.", kErasmusColor);
     setStatusText(0, L"Execution phase");
-    updateAgentStatus("erasmus", "supervising");
-    updateAgentStatus("fenrus", "supervising");
+    updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
+    updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
 
     for (int index = 1; index <= 3; ++index) {
         std::string worker_id = "worker-" + std::to_string(index);
@@ -1853,10 +2059,11 @@ void AppWindow::spawnWorkers(const std::string& erasmusPlan) {
 
 void AppWindow::onWorkersDone() {
     phase_ = Phase::Synthesis;
+    oversight_round_ = 0;
     addChatLine(L"System", L"All worker task prompts completed. Erasmus is synthesizing the results.", kDimText);
     setStatusText(0, L"Synthesis phase");
-    updateAgentStatus("erasmus", "working");
-    updateAgentStatus("fenrus", "waiting");
+    updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
+    updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
 
     std::ostringstream outputs;
     for (const auto& worker : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
@@ -1875,8 +2082,10 @@ void AppWindow::onWorkersDone() {
 
 void AppWindow::onSynthesisDone(const std::string& synthesis) {
     phase_ = Phase::Validation;
-    updateAgentStatus("erasmus", "done");
-    updateAgentStatus("fenrus", "working");
+    oversight_round_ = 0;
+    synthesis_result_ = synthesis;
+    updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
+    updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
     addChatLine(L"System", L"Fenrus is validating Erasmus's synthesis against the worker output.", kDimText);
     setStatusText(0, L"Validation phase");
 
@@ -1898,7 +2107,9 @@ void AppWindow::onSynthesisDone(const std::string& synthesis) {
 
 void AppWindow::onValidationDone(const std::string& validation) {
     phase_ = Phase::Complete;
-    updateAgentStatus("fenrus", "done");
+    validation_result_ = validation;
+    updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
+    updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
     addChatLine(L"System", L"Task complete. Summary is available in the Summary tab.", kDimText);
     setStatusText(0, L"Complete");
 
@@ -1913,8 +2124,8 @@ void AppWindow::onValidationDone(const std::string& validation) {
         summary << "\r\n--- " << worker << " ---\r\n"
                 << last_completed_response_[worker] << "\r\n";
     }
-    summary << "\r\n=== ERASMUS SYNTHESIS ===\r\n" << last_completed_response_["erasmus"] << "\r\n";
-    summary << "\r\n=== FENRUS VALIDATION ===\r\n" << validation << "\r\n";
+    summary << "\r\n=== ERASMUS SYNTHESIS ===\r\n" << synthesis_result_ << "\r\n";
+    summary << "\r\n=== FENRUS VALIDATION ===\r\n" << validation_result_ << "\r\n";
     summary << "\r\n=== METRICS ===\r\n";
     summary << "agent launches: " << token_metrics_.total_agent_calls << "\r\n";
     summary << "interactive sessions: " << token_metrics_.interactive_sessions << "\r\n";
@@ -1961,7 +2172,8 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
         erasmus_plan_ = prompt.response;
         erasmus_history_ += "\n" + prompt.response;
         addChatLine(L"Erasmus", toWide(prompt.response), color);
-        updateAgentStatus("erasmus", "waiting");
+        plan_review_pending_ = true;
+        updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
 
         std::string review_prompt =
             "You are Fenrus, reviewing Erasmus's team plan. "
@@ -1970,14 +2182,15 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
             "Original task:\n" + current_task_utf8_ + "\n\n"
             "Plan:\n" + prompt.response;
         routePromptToAgent("fenrus", review_prompt, L"System", false, "fenrus-review");
-        updateAgentStatus("fenrus", "reviewing");
+        updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
         return;
     }
 
     if (startsWith(prompt.tag, "fenrus-review")) {
         fenrus_history_ += "\n" + prompt.response;
         addChatLine(L"Fenrus", toWide(prompt.response), color);
-        updateAgentStatus("fenrus", "waiting");
+        plan_review_pending_ = false;
+        updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
 
         std::string lower = toLowerCopy(prompt.response);
         bool wants_revision = lower.find("decision: revise") != std::string::npos;
@@ -1992,7 +2205,7 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
                 "Adjust the plan accordingly, keep exactly three worker assignments, and be concrete.\n\n"
                 "Fenrus review:\n" + prompt.response + "\n\nCurrent plan:\n" + erasmus_plan_;
             routePromptToAgent("erasmus", revise_prompt, L"System", false, "erasmus-adjust");
-            updateAgentStatus("erasmus", "working");
+            updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
         } else if (!workers_launched_) {
             spawnWorkers(erasmus_plan_);
         }
@@ -2024,18 +2237,29 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
         return;
     }
 
-    if (startsWith(prompt.tag, "manual-") || startsWith(prompt.tag, "oversight-")) {
+    if (startsWith(prompt.tag, "manual-") || startsWith(prompt.tag, "oversight-") ||
+        startsWith(prompt.tag, "leader-note-")) {
         addChatLine(label, toWide(prompt.response), color);
-        if (startsWith(prompt.tag, "oversight-") && phase_ == Phase::Execution) {
-            int interventions = applySupervisorDirectives(base_id, prompt.response);
+        if (startsWith(prompt.tag, "oversight-") &&
+            (phase_ == Phase::Execution || phase_ == Phase::Synthesis || phase_ == Phase::Validation)) {
+            int interventions = 0;
+            if (phase_ == Phase::Execution) {
+                interventions = applySupervisorDirectives(base_id, prompt.response);
+            }
+            bool peer_note_sent = applyPeerLeaderNote(base_id, prompt.response);
             if (interventions > 0) {
                 addChatLine(L"System",
                     toWide(base_id) + L" issued " + std::to_wstring(interventions) + L" supervisory correction(s).",
                     kDimText);
             }
-            updateAgentStatus(base_id, "supervising");
+            if (peer_note_sent) {
+                addChatLine(L"System",
+                    toWide(base_id) + L" also reviewed the other leader's work.",
+                    kDimText);
+            }
+            updateAgentStatus(base_id, leaderBaselineStatus(base_id));
         } else {
-            updateAgentStatus(base_id, "done");
+            updateAgentStatus(base_id, isLeaderId(base_id) ? leaderBaselineStatus(base_id) : "done");
         }
         return;
     }
@@ -2106,6 +2330,8 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     erasmus_history_.clear();
     fenrus_history_.clear();
     project_summary_.clear();
+    synthesis_result_.clear();
+    validation_result_.clear();
     worker_finished_.clear();
     last_completed_response_.clear();
     legacy_prompt_tags_.clear();
@@ -2116,11 +2342,14 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     oversight_round_ = 0;
     review_round_ = 0;
     phase_ = Phase::Planning;
+    plan_review_pending_ = false;
+    leader_transcript_size_at_note_.clear();
+    leader_last_peer_note_.clear();
 
     default_profile_ = buildProfileFromToolbar(false);
 
     tree_agents_.clear();
-    tree_agents_.push_back({ "erasmus", L"Erasmus", "leader", "working", {} });
+    tree_agents_.push_back({ "erasmus", L"Erasmus", "leader", "planning", {} });
     tree_agents_.push_back({ "fenrus", L"Fenrus", "leader", "waiting", {} });
     tree_agents_.push_back({ "worker-1", L"Worker 1", "worker", "waiting", {} });
     tree_agents_.push_back({ "worker-2", L"Worker 2", "worker", "waiting", {} });
@@ -2404,6 +2633,13 @@ bool AppWindow::automationInvoke(const std::string& action, std::string& error) 
     else if (key == "agent_override_current") id = IDM_AGENT_OVERRIDE_CURRENT;
     else if (key == "agent_force_codex") id = IDM_AGENT_FORCE_CODEX;
     else if (key == "agent_force_claude") id = IDM_AGENT_FORCE_CLAUDE;
+    else if (key == "force_oversight" || key == "trigger_oversight") {
+        if (!maybeRunOversight(true)) {
+            error = "oversight was not eligible in the current phase";
+            return false;
+        }
+        return true;
+    }
 
     if (!id) {
         error = "unknown action";
@@ -2573,6 +2809,7 @@ std::string AppWindow::buildSnapshot() {
     snap["status"] = "ok";
     snap["hwnd"] = static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(hwnd_));
     snap["tab"] = current_tab_;
+    snap["phase"] = currentPhaseLabel();
     snap["agents"] = tree_agents_.size();
     snap["chat_lines"] = chat_lines_.size();
     snap["prompt"] = toUtf8(controlText(prompt_edit_));

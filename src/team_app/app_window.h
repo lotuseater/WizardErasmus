@@ -72,8 +72,12 @@ private:
                             const std::wstring& sender, bool add_chat_notice = false,
                             const std::string& tag_prefix = {});
     std::string nextTag(const std::string& prefix);
+    std::string currentPhaseLabel() const;
+    std::string leaderBaselineStatus(const std::string& leader_id) const;
     std::string buildOversightPrompt(const std::string& leader_id);
+    bool maybeRunOversight(bool forced = false);
     int applySupervisorDirectives(const std::string& leader_id, const std::string& response);
+    bool applyPeerLeaderNote(const std::string& leader_id, const std::string& response);
     AgentProcess* ensureAgentSession(const std::string& id, const std::wstring& label,
                                      const std::string& role, const std::string& cwd);
     void handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt& prompt);
@@ -176,9 +180,14 @@ private:
     std::string target_project_path_;
     std::string erasmus_plan_;
     std::string project_summary_;
+    std::string synthesis_result_;
+    std::string validation_result_;
+    bool plan_review_pending_ = false;
     std::map<std::string, int> worker_redirects_without_progress_;
     std::map<std::string, size_t> worker_transcript_size_at_redirect_;
     std::map<std::string, std::string> worker_last_redirect_instruction_;
+    std::map<std::string, size_t> leader_transcript_size_at_note_;
+    std::map<std::string, std::string> leader_last_peer_note_;
     static constexpr int kMaxRedirectsWithoutProgress = 2;
 
     struct TokenMetrics {
