@@ -43,6 +43,14 @@ struct CompletedPrompt {
     std::string response;
 };
 
+struct FailedRun {
+    std::string prompt;
+    std::string tag;
+    std::string detail;
+    DWORD exit_code = 0;
+    bool likely_transient = false;
+};
+
 struct CommandResult {
     bool success = false;
     std::string output;
@@ -85,6 +93,8 @@ struct AgentProcess {
     bool hasFinishedRun() const { return runFinished_.load(); }
     bool usesCodexExecTransport() const { return codexExecTransport_; }
     bool finalizeFinishedRun();
+    std::optional<FailedRun> failedRun() const;
+    void clearFailedRun();
     bool interruptActiveRun(const std::string& reason = {});
     bool isDone() const { return status == AgentStatus::Done || status == AgentStatus::Error; }
     bool isInteractive() const { return backend == SessionBackend::ConPty; }
@@ -126,6 +136,8 @@ private:
     std::optional<ActiveTask> activeTask_;
     std::deque<QueuedTask> queuedTasks_;
     std::deque<CompletedPrompt> completedPrompts_;
+    std::optional<QueuedTask> currentRunTask_;
+    std::optional<FailedRun> failedRun_;
     team_app::vtparse::Parser transcriptParser_;
     bool interactiveReady_ = false;
     bool codexExecTransport_ = false;
@@ -135,6 +147,7 @@ private:
     std::string sessionThreadId_;
     std::string currentRunResponse_;
     std::string jsonLineBuffer_;
+    std::string execLogBuffer_;
     std::atomic<unsigned long long> runStartTick_{ 0 };
     std::atomic<unsigned long long> lastOutputTick_{ 0 };
 };

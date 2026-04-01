@@ -30,6 +30,7 @@
 #define IDT_AUTOMATION      2       // 100ms — file-based IPC
 #define IDT_TREE_REFRESH    3       // 2000ms — refresh tree from DB
 #define IDT_OVERSIGHT       4       // 30000ms — periodic director oversight during execution
+#define IDT_NETWORK         5       // 5000ms — connectivity probe for resumable Codex failures
 
 // ── Custom messages ────────────────────────────────────────────────
 #define WM_AGENT_OUTPUT     (WM_APP + 1)

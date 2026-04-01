@@ -262,6 +262,57 @@ std::filesystem::path resolveWorkingDir(const std::string& cwd) {
     return std::filesystem::absolute(std::filesystem::path(cwd));
 }
 
+void appendCommandPrefix(std::vector<std::string>& args, const std::string& raw_command) {
+    std::vector<std::string> parts = splitCommandArgs(raw_command);
+    if (parts.empty()) {
+        args.push_back(raw_command);
+        return;
+    }
+    args.insert(args.end(), parts.begin(), parts.end());
+}
+
+std::string tailForDiagnostic(const std::string& text, size_t max_chars = 2000) {
+    if (text.size() <= max_chars) {
+        return text;
+    }
+    return text.substr(text.size() - max_chars);
+}
+
+bool looksTransientCodexFailure(const std::string& diagnostic) {
+    std::string lower = diagnostic;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+    });
+    for (const char* needle : {
+             "network",
+             "connection",
+             "timed out",
+             "timeout",
+             "transport",
+             "temporarily",
+             "temporary",
+             "service unavailable",
+             "connection reset",
+             "connection refused",
+             "could not resolve",
+             "dns",
+             "429",
+             "rate limit",
+             "too many requests",
+             "502",
+             "503",
+             "504",
+             "bad gateway",
+             "gateway timeout",
+             "unavailable",
+         }) {
+        if (lower.find(needle) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 std::string launchPresetName(LaunchPreset preset) {
@@ -311,7 +362,7 @@ std::string AgentProcess::providerName() const {
 
 std::wstring AgentProcess::buildCodexExecCommandLine(const std::string& prompt) const {
     std::vector<std::string> args;
-    args.push_back(resolvedCommand());
+    appendCommandPrefix(args, resolvedCommand());
     args.push_back("exec");
     if (!sessionThreadId_.empty()) {
         args.push_back("resume");
@@ -349,7 +400,7 @@ std::wstring AgentProcess::buildCodexExecCommandLine(const std::string& prompt) 
 
 std::wstring AgentProcess::buildConPtyCommandLine(const std::string& cwd) const {
     std::vector<std::string> args;
-    args.push_back(resolvedCommand());
+    appendCommandPrefix(args, resolvedCommand());
     args.push_back("-C");
     args.push_back(cwd);
     if (launch_profile.dangerous_mode) {
@@ -376,8 +427,16 @@ std::wstring AgentProcess::buildConPtyCommandLine(const std::string& cwd) const 
 
 std::wstring AgentProcess::buildLegacyCommandLine(const std::string& promptFile, const std::string& cli) const {
     std::ostringstream script;
+    std::vector<std::string> cmd_parts;
+    appendCommandPrefix(cmd_parts, cli);
     script << "@echo off\n"
-           << "type \"" << promptFile << "\" | " << quoteCmdArg(cli);
+           << "type \"" << promptFile << "\" | ";
+    for (size_t i = 0; i < cmd_parts.size(); ++i) {
+        if (i) {
+            script << ' ';
+        }
+        script << quoteCmdArg(cmd_parts[i]);
+    }
     if (!launch_profile.args.empty()) {
         script << ' ' << launch_profile.args;
     }
@@ -419,6 +478,9 @@ bool AgentProcess::spawn(const LaunchProfile& profile, const std::string& initia
     sessionThreadId_.clear();
     currentRunResponse_.clear();
     jsonLineBuffer_.clear();
+    execLogBuffer_.clear();
+    failedRun_.reset();
+    currentRunTask_.reset();
 
     if (codexExecTransport_) {
         status = AgentStatus::Running;
@@ -664,6 +726,7 @@ void AgentProcess::processCodexExecLineLocked(std::string line) {
 }
 
 void AgentProcess::appendCodexExecChunkLocked(const char* data, size_t size) {
+    execLogBuffer_.append(data, size);
     jsonLineBuffer_.append(data, size);
     size_t newline = 0;
     while ((newline = jsonLineBuffer_.find('\n')) != std::string::npos) {
@@ -746,6 +809,9 @@ bool AgentProcess::startCodexExecRun(const std::string& prompt, const std::strin
     runStartTick_ = now;
     lastOutputTick_ = now;
     activeTask_ = ActiveTask{ .tag = tag, .search_pos = outputBuffer.size(), .skip_echo_pair = false };
+    currentRunTask_ = QueuedTask{ prompt, tag };
+    failedRun_.reset();
+    execLogBuffer_.clear();
     status = AgentStatus::Running;
     startReader();
     return true;
@@ -778,26 +844,34 @@ void AgentProcess::startReader() {
                 activeTask_.reset();
                 currentRunResponse_.clear();
                 jsonLineBuffer_.clear();
+                execLogBuffer_.clear();
+                currentRunTask_.reset();
+                failedRun_.reset();
                 status = AgentStatus::Running;
                 runFinished_ = false;
             } else if (activeTask_) {
                 std::string response = trim(currentRunResponse_);
-                if (response.empty() && code != 0) {
-                    response = "Codex session failed before producing a final response.";
-                }
+                std::string diagnostic = trim(tailForDiagnostic(execLogBuffer_));
                 if (!response.empty()) {
                     completedPrompts_.push_back({
                         .tag = activeTask_->tag,
                         .response = response,
                     });
+                    failedRun_.reset();
+                    status = AgentStatus::Running;
                 } else {
                     status = AgentStatus::Error;
+                    failedRun_ = FailedRun{
+                        .prompt = currentRunTask_ ? currentRunTask_->prompt : std::string(),
+                        .tag = activeTask_->tag,
+                        .detail = diagnostic,
+                        .exit_code = code,
+                        .likely_transient = looksTransientCodexFailure(diagnostic),
+                    };
                     appendPlainLocked("Codex returned no final response.\n");
                 }
                 activeTask_.reset();
-            }
-            if (!interrupted && status != AgentStatus::Error) {
-                status = (code == 0) ? AgentStatus::Running : AgentStatus::Error;
+                currentRunTask_.reset();
             }
             if (!interrupted) {
                 runFinished_ = true;
@@ -1023,6 +1097,16 @@ bool AgentProcess::awaitingResponse() const {
     return activeTask_.has_value();
 }
 
+std::optional<FailedRun> AgentProcess::failedRun() const {
+    std::lock_guard lock(outputMutex);
+    return failedRun_;
+}
+
+void AgentProcess::clearFailedRun() {
+    std::lock_guard lock(outputMutex);
+    failedRun_.reset();
+}
+
 bool AgentProcess::finalizeFinishedRun() {
     if (!codexExecTransport_ || !runFinished_.load()) {
         return false;
@@ -1079,6 +1163,9 @@ bool AgentProcess::interruptActiveRun(const std::string& reason) {
         activeTask_.reset();
         currentRunResponse_.clear();
         jsonLineBuffer_.clear();
+        execLogBuffer_.clear();
+        currentRunTask_.reset();
+        failedRun_.reset();
         runFinished_ = false;
         status = AgentStatus::Running;
     }

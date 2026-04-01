@@ -191,7 +191,8 @@ def clean_auto_files(automation_prefix: str | None = None) -> None:
 
 
 def launch_app(*, automation_prefix: str, headless_prompts: bool = True,
-               home_override: Path | None = None, background: bool = True) -> subprocess.Popen:
+               home_override: Path | None = None, background: bool = True,
+               extra_env: dict[str, str] | None = None) -> subprocess.Popen:
     if not APP_EXE.exists():
         raise FileNotFoundError(f"app not found: {APP_EXE}")
 
@@ -200,6 +201,8 @@ def launch_app(*, automation_prefix: str, headless_prompts: bool = True,
     env["WIZARD_TEAM_APP_AUTOMATION_PREFIX"] = automation_prefix
     env["WIZARD_TEAM_APP_HEADLESS_PROMPTS"] = "1" if headless_prompts else "0"
     env["WIZARD_TEAM_APP_NO_ACTIVATE"] = "1" if background else "0"
+    if extra_env:
+        env.update(extra_env)
     if home_override is not None:
         home_override.mkdir(parents=True, exist_ok=True)
         env["USERPROFILE"] = str(home_override)
@@ -244,6 +247,17 @@ def configure_fake_backend(client: AutomationClient) -> None:
     resp = client.ui_select_combo("launcher", 2)
     assert resp["status"] == "ok", resp
     resp = client.ui_set_text("command", "python src/team_app/fake_agent.py")
+    assert resp["status"] == "ok", resp
+    resp = client.ui_set_text("model", "")
+    assert resp["status"] == "ok", resp
+    resp = client.ui_set_check("danger", False)
+    assert resp["status"] == "ok", resp
+
+
+def configure_fake_codex_backend(client: AutomationClient) -> None:
+    resp = client.ui_select_combo("launcher", 0)
+    assert resp["status"] == "ok", resp
+    resp = client.ui_set_text("command", "python src/team_app/fake_codex_exec.py")
     assert resp["status"] == "ok", resp
     resp = client.ui_set_text("model", "")
     assert resp["status"] == "ok", resp
@@ -427,6 +441,52 @@ class TestLeadersChatBootstrap(unittest.TestCase):
         self.assertEqual(snap["agents"], 14)
         self.assertEqual(snap["terminal_tab_count"], 14)
         self.assertIn(snap["selected_terminal_id"], {"erasmus", "fenrus", "worker-1", "worker-2", "worker-3"})
+
+
+class TestCodexResume(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.automation_prefix = make_automation_prefix("codex_resume")
+        cls.state_file = ROOT / f"{cls.automation_prefix}_fake_codex_state.json"
+        if cls.state_file.exists():
+            cls.state_file.unlink()
+        cls.proc = launch_app(
+            automation_prefix=cls.automation_prefix,
+            extra_env={
+                "WIZARD_FAKE_CODEX_FAIL_ONCE": "1",
+                "WIZARD_FAKE_CODEX_STATE": str(cls.state_file),
+            },
+        )
+        cls.client = AutomationClient(cls.automation_prefix)
+        configure_fake_codex_backend(cls.client)
+        cls.client.ui_set_text(
+            "prompt",
+            "Create a file called '_ui_e2e_result.txt' containing the text 'resume pass'",
+        )
+        cls.client.ui_click("go")
+        cls.client.wait_for(
+            lambda snap: snap["pending_resumes"] >= 1,
+            PIPELINE_TIMEOUT,
+            "codex failure did not produce a resumable task",
+        )
+        cls.client.ui_set_text("chat_input", "go on")
+        cls.client.ui_click("chat_send")
+        cls.summary = cls.client.wait_for_summary("VERDICT: PASS", PIPELINE_TIMEOUT)
+
+    @classmethod
+    def tearDownClass(cls):
+        kill_app(cls.proc)
+        clean_auto_files(cls.automation_prefix)
+        if cls.state_file.exists():
+            cls.state_file.unlink()
+
+    def test_go_on_resumes_failed_codex_run(self):
+        snap = self.client.snapshot()
+        self.assertEqual(snap["phase"], "complete")
+        self.assertEqual(snap["pending_resumes"], 0)
+        self.assertTrue(ARTIFACT_FILE.exists())
+        self.assertEqual(ARTIFACT_FILE.read_text(encoding="utf-8"), "resume pass")
+        self.assertIn("VERDICT: PASS", self.summary)
 
 
 class TestLeaderOversight(unittest.TestCase):

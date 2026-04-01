@@ -5,6 +5,7 @@
 
 #include <shellapi.h>
 #include <uxtheme.h>
+#include <wininet.h>
 #include <windowsx.h>
 #include <richedit.h>
 
@@ -25,6 +26,7 @@
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "uxtheme.lib")
 #pragma comment(lib, "shlwapi.lib")
+#pragma comment(lib, "wininet.lib")
 
 namespace {
 
@@ -967,11 +969,13 @@ void AppWindow::onCreate(HWND hwnd) {
 
     agents_.setNotifyHwnd(hwnd_);
     initAutomation();
+    network_available_ = probeNetworkAvailability();
 
     SetTimer(hwnd_, IDT_OUTPUT_POLL, 100, nullptr);
     SetTimer(hwnd_, IDT_AUTOMATION, 100, nullptr);
     SetTimer(hwnd_, IDT_TREE_REFRESH, 1000, nullptr);
     SetTimer(hwnd_, IDT_OVERSIGHT, 30000, nullptr);
+    SetTimer(hwnd_, IDT_NETWORK, 5000, nullptr);
 
     addChatLine(L"Erasmus", L"Wizard Erasmus online. Codex is now the shared default launcher, and each agent can keep a live terminal session.", kErasmusColor);
     addChatLine(L"Fenrus", L"Fenrus online. I will review the plan, challenge weak assumptions, and validate the final result.", kFenrusColor);
@@ -1121,7 +1125,7 @@ void AppWindow::createTabPanel(HWND parent, HINSTANCE hInst) {
         if (selected_terminal_agent_id_.empty()) {
             return;
         }
-        if (auto* proc = agents_.getLatestByPrefix(selected_terminal_agent_id_)) {
+        if (auto* proc = latestProcessForAgent(selected_terminal_agent_id_)) {
             if (!proc->isDone()) {
                 proc->sendInput(text, false);
             }
@@ -1405,7 +1409,7 @@ void AppWindow::updateTerminalSelection() {
 
     AgentProcess* proc = nullptr;
     if (!selected_terminal_agent_id_.empty()) {
-        proc = agents_.getLatestByPrefix(selected_terminal_agent_id_);
+        proc = latestProcessForAgent(selected_terminal_agent_id_);
         auto it = std::find(terminal_tab_order_.begin(), terminal_tab_order_.end(), selected_terminal_agent_id_);
         if (it != terminal_tab_order_.end()) {
             suppress_terminal_tab_selection_ = true;
@@ -1452,15 +1456,20 @@ LaunchProfile AppWindow::buildProfileFromToolbar(bool use_default) const {
     profile.model = trimCopy(toUtf8(controlText(model_edit_)));
     profile.dangerous_mode = Button_GetCheck(danger_check_) == BST_CHECKED;
 
-    for (const auto& part : splitCommandLineWindows(controlText(command_edit_))) {
-        if (profile.command.empty()) {
-            profile.command = toUtf8(part);
-            continue;
+    std::wstring raw_command = trimCopy(controlText(command_edit_));
+    if (profile.preset == LaunchPreset::Codex) {
+        profile.command = toUtf8(raw_command);
+    } else {
+        for (const auto& part : splitCommandLineWindows(raw_command)) {
+            if (profile.command.empty()) {
+                profile.command = toUtf8(part);
+                continue;
+            }
+            if (!profile.args.empty()) {
+                profile.args.push_back(' ');
+            }
+            profile.args += quoteCmdArg(toUtf8(part));
         }
-        if (!profile.args.empty()) {
-            profile.args.push_back(' ');
-        }
-        profile.args += quoteCmdArg(toUtf8(part));
     }
 
     if (profile.preset == LaunchPreset::CustomLegacy && profile.command.empty()) {
@@ -1703,6 +1712,9 @@ void AppWindow::onTimer(UINT_PTR id) {
         maybeRunOversight(false);
         break;
     }
+    case IDT_NETWORK:
+        monitorConnectivityAndResume();
+        break;
     default:
         break;
     }
@@ -1713,6 +1725,7 @@ void AppWindow::onDestroy() {
     KillTimer(hwnd_, IDT_AUTOMATION);
     KillTimer(hwnd_, IDT_TREE_REFRESH);
     KillTimer(hwnd_, IDT_OVERSIGHT);
+    KillTimer(hwnd_, IDT_NETWORK);
 
     shutdownAutomation();
     agents_.killAll();
@@ -1743,6 +1756,11 @@ void AppWindow::sendChatToErasmus() {
     }
 
     addChatLine(L"User", text, kUserColor);
+    if (isResumeCommand(text)) {
+        if (resumePendingAgentPrompts(L"User", false) > 0) {
+            return;
+        }
+    }
 
     std::string prompt =
         "You are Wizard Erasmus, continuing the leaders chat inside Team App. "
@@ -1800,6 +1818,16 @@ std::string AppWindow::resolveAgentIdForProcess(const std::string& process_id) c
         return best;
     }
     return baseAgentIdFromProcess(process_id);
+}
+
+AgentProcess* AppWindow::latestProcessForAgent(const std::string& agent_id) const {
+    AgentProcess* latest = nullptr;
+    for (auto* proc : const_cast<AgentManager&>(agents_).getAll()) {
+        if (proc && resolveAgentIdForProcess(proc->id) == agent_id) {
+            latest = proc;
+        }
+    }
+    return latest;
 }
 
 std::vector<std::string> AppWindow::directChildAgentIds(const std::string& parent_id) const {
@@ -1878,6 +1906,98 @@ std::string AppWindow::leaderBaselineStatus(const std::string& leader_id) const 
     }
 }
 
+bool AppWindow::isResumeCommand(const std::wstring& text) const {
+    std::string normalized = toLowerCopy(normalizeWhitespace(toUtf8(text)));
+    return normalized == "go on" ||
+        normalized == "continue" ||
+        normalized == "resume" ||
+        normalized == "go ahead" ||
+        normalized == "carry on";
+}
+
+bool AppWindow::probeNetworkAvailability() const {
+    DWORD flags = 0;
+    if (!InternetGetConnectedState(&flags, 0)) {
+        return false;
+    }
+    return InternetCheckConnectionW(L"https://chatgpt.com", FLAG_ICC_FORCE_CONNECTION, 0) == TRUE;
+}
+
+int AppWindow::resumePendingAgentPrompts(const std::wstring& trigger_source, bool automatic_only) {
+    if (automatic_only && !network_available_) {
+        return 0;
+    }
+
+    std::vector<std::string> resumable_ids;
+    for (const auto& [agent_id, pending] : pending_agent_resumes_) {
+        if (!automatic_only || pending.wait_for_network) {
+            resumable_ids.push_back(agent_id);
+        }
+    }
+    if (resumable_ids.empty()) {
+        if (!automatic_only) {
+            addChatLine(L"System", L"No paused agent task was available to resume.", kDimText);
+        }
+        return 0;
+    }
+
+    int resumed = 0;
+    for (const auto& agent_id : resumable_ids) {
+        auto it = pending_agent_resumes_.find(agent_id);
+        if (it == pending_agent_resumes_.end()) {
+            continue;
+        }
+
+        const TreeAgent* agent = findTreeAgent(tree_agents_, agent_id);
+        std::wstring label = agent ? agent->label : toWide(agent_id);
+        std::string role = agent ? agent->role : "worker";
+        std::string cwd = target_project_path_.empty() ? "." : target_project_path_;
+        AgentProcess* proc = ensureAgentSession(agent_id, label, role, cwd);
+        if (!proc) {
+            continue;
+        }
+        if (!proc->queuePrompt(it->second.prompt, it->second.tag)) {
+            continue;
+        }
+
+        ++token_metrics_.total_agent_calls;
+        std::wstring notice = L"Resuming " + label + L" after ";
+        if (automatic_only) {
+            notice += L"network connectivity recovered.";
+        } else {
+            notice += trigger_source + L" requested continuation.";
+        }
+        addChatLine(L"System", notice, kDimText);
+
+        if (isLeaderId(agent_id)) {
+            updateAgentStatus(agent_id, leaderBaselineStatus(agent_id));
+        } else if (isPrimaryWorkerId(agent_id) || isSubworkerId(agent_id)) {
+            updateAgentStatus(agent_id, "working");
+        } else {
+            updateAgentStatus(agent_id, "working");
+        }
+
+        pending_agent_resumes_.erase(it);
+        ++resumed;
+    }
+    return resumed;
+}
+
+void AppWindow::monitorConnectivityAndResume() {
+    bool was_online = network_available_;
+    bool now_online = probeNetworkAvailability();
+    network_available_ = now_online;
+
+    if (now_online != was_online) {
+        addChatLine(L"System",
+            now_online ? L"Network connectivity restored." : L"Network connectivity lost.",
+            kDimText);
+    }
+    if (now_online && !pending_agent_resumes_.empty()) {
+        resumePendingAgentPrompts(L"System", true);
+    }
+}
+
 std::string AppWindow::buildOversightPrompt(const std::string& supervisor_id) {
     std::vector<std::string> children = superviseeIds(supervisor_id);
     std::ostringstream prompt;
@@ -1889,7 +2009,7 @@ std::string AppWindow::buildOversightPrompt(const std::string& supervisor_id) {
         if (isLeaderId(supervisor_id)) {
             std::string peer_id = peerLeaderId(supervisor_id);
             const TreeAgent* peer_agent = findTreeAgent(tree_agents_, peer_id);
-            auto* peer_proc = peer_id.empty() ? nullptr : agents_.getLatestByPrefix(peer_id);
+            auto* peer_proc = peer_id.empty() ? nullptr : latestProcessForAgent(peer_id);
             std::string peer_transcript = tailExcerpt(buildAgentTranscript(peer_id), 2000);
             std::string peer_status = peer_agent ? peer_agent->status : "unknown";
             if (peer_proc && peer_proc->awaitingResponse()) {
@@ -1930,7 +2050,7 @@ std::string AppWindow::buildOversightPrompt(const std::string& supervisor_id) {
         prompt << "Original task:\n" << current_task_utf8_ << "\n\n";
         prompt << "Current supervisee state:\n";
         for (const auto& child_id : children) {
-            auto* proc = agents_.getLatestByPrefix(child_id);
+            auto* proc = latestProcessForAgent(child_id);
             unsigned long long run_ms = proc ? proc->runDurationMs() : 0;
             unsigned long long idle_ms = proc ? proc->idleDurationMs() : 0;
             bool done = worker_finished_.contains(child_id) && worker_finished_.at(child_id);
@@ -1956,7 +2076,7 @@ std::string AppWindow::buildOversightPrompt(const std::string& supervisor_id) {
 
     std::string peer_id = peerLeaderId(supervisor_id);
     const TreeAgent* peer_agent = findTreeAgent(tree_agents_, peer_id);
-    auto* peer_proc = peer_id.empty() ? nullptr : agents_.getLatestByPrefix(peer_id);
+    auto* peer_proc = peer_id.empty() ? nullptr : latestProcessForAgent(peer_id);
     std::string peer_transcript = tailExcerpt(buildAgentTranscript(peer_id), 2000);
     std::string peer_status = peer_agent ? peer_agent->status : "unknown";
     if (peer_proc && peer_proc->awaitingResponse()) {
@@ -2000,7 +2120,7 @@ bool AppWindow::maybeRunOversight(bool forced) {
                     if (finished_it != worker_finished_.end() && finished_it->second) {
                         continue;
                     }
-                    if (auto* child_proc = agents_.getLatestByPrefix(child_id)) {
+                    if (auto* child_proc = latestProcessForAgent(child_id)) {
                         if (child_proc->runDurationMs() >= kWorkerSoftRuntimeMs ||
                             child_proc->idleDurationMs() >= kWorkerIdleRuntimeMs) {
                             needs_supervision = true;
@@ -2013,7 +2133,7 @@ bool AppWindow::maybeRunOversight(bool forced) {
     } else if (phase_ == Phase::Synthesis) {
         supervisor_id = "fenrus";
         if (!needs_supervision) {
-            if (auto* proc = agents_.getLatestByPrefix("erasmus")) {
+            if (auto* proc = latestProcessForAgent("erasmus")) {
                 needs_supervision =
                     oversight_round_ == 0 ||
                     proc->runDurationMs() >= kWorkerSoftRuntimeMs ||
@@ -2023,7 +2143,7 @@ bool AppWindow::maybeRunOversight(bool forced) {
     } else if (phase_ == Phase::Validation) {
         supervisor_id = "erasmus";
         if (!needs_supervision) {
-            if (auto* proc = agents_.getLatestByPrefix("fenrus")) {
+            if (auto* proc = latestProcessForAgent("fenrus")) {
                 needs_supervision =
                     oversight_round_ == 0 ||
                     proc->runDurationMs() >= kWorkerSoftRuntimeMs ||
@@ -2038,7 +2158,7 @@ bool AppWindow::maybeRunOversight(bool forced) {
         return false;
     }
 
-    if (auto* proc = agents_.getLatestByPrefix(supervisor_id); proc && proc->awaitingResponse()) {
+    if (auto* proc = latestProcessForAgent(supervisor_id); proc && proc->awaitingResponse()) {
         return false;
     }
 
@@ -2093,7 +2213,7 @@ int AppWindow::applySupervisorDirectives(const std::string& supervisor_id, const
             continue;
         }
 
-        auto* proc = agents_.getLatestByPrefix(directive.worker_id);
+        auto* proc = latestProcessForAgent(directive.worker_id);
         if (proc && proc->usesCodexExecTransport() && proc->awaitingResponse()) {
             proc->interruptActiveRun("Supervisor " + supervisor_id + " redirected this worker.");
         }
@@ -2174,13 +2294,13 @@ AgentProcess* AppWindow::ensureAgentSession(const std::string& id, const std::ws
         return nullptr;
     }
 
-    if (auto* current = agents_.getLatestByPrefix(id)) {
+    if (auto* current = latestProcessForAgent(id)) {
         if (!current->isDone()) {
             return current;
         }
     }
 
-    std::string spawn_id = agents_.getLatestByPrefix(id) ? nextTag(id + "-session") : id;
+    std::string spawn_id = latestProcessForAgent(id) ? nextTag(id + "-session") : id;
     AgentProcess* proc = agents_.spawn(spawn_id, role, label, profile, "", cwd);
     if (proc && proc->status != AgentStatus::Error && proc->isInteractive()) {
         ++token_metrics_.interactive_sessions;
@@ -2228,6 +2348,7 @@ void AppWindow::routePromptToAgent(const std::string& agent_id, const std::strin
         legacy_prompt_agents_[proc_id] = agent_id;
         agents_.spawn(proc_id, role, label, profile, wrapPromptForMarkers(prompt, tag), cwd);
     }
+    pending_agent_resumes_.erase(agent_id);
 
     if (isLeaderId(agent_id)) {
         updateAgentStatus(agent_id, leaderBaselineStatus(agent_id));
@@ -2532,6 +2653,10 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
 
     const std::string base_id = resolveAgentIdForProcess(proc->id);
     last_completed_response_[base_id] = prompt.response;
+    pending_agent_resumes_.erase(base_id);
+    if (proc) {
+        proc->clearFailedRun();
+    }
     terminal_view_.invalidate();
 
     COLORREF color = kWorkerColor;
@@ -2759,11 +2884,34 @@ void AppWindow::handleAgentTermination(AgentProcess* proc) {
 
     const std::string base_id = resolveAgentIdForProcess(proc->id);
     if (proc->usesCodexExecTransport()) {
+        std::optional<FailedRun> failed = proc->failedRun();
         proc->finalizeFinishedRun();
         if (proc->status == AgentStatus::Error && phase_ != Phase::Complete) {
             std::wstring label = proc->label.empty() ? toWide(base_id) : proc->label;
-            addChatLine(L"System", label + L" Codex session failed.", kErrorColor);
-            updateAgentStatus(base_id, "error");
+            bool online_now = probeNetworkAvailability();
+            network_available_ = online_now;
+            if (failed && !failed->prompt.empty() && !failed->tag.empty()) {
+                PendingResume pending{
+                    .prompt = failed->prompt,
+                    .tag = failed->tag,
+                    .detail = failed->detail,
+                    .wait_for_network = failed->likely_transient || !online_now,
+                    .resume_attempts = 0,
+                };
+                pending_agent_resumes_[base_id] = pending;
+                std::wstring msg = label + L" paused after a Codex failure";
+                if (pending.wait_for_network) {
+                    msg += L". The app will retry automatically when network connectivity returns, or you can type 'go on'.";
+                    updateAgentStatus(base_id, "paused");
+                } else {
+                    msg += L". Type 'go on' to retry this step.";
+                    updateAgentStatus(base_id, "error");
+                }
+                addChatLine(L"System", msg, kErrorColor);
+            } else {
+                addChatLine(L"System", label + L" Codex session failed.", kErrorColor);
+                updateAgentStatus(base_id, "error");
+            }
         }
         return;
     }
@@ -2822,6 +2970,7 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     last_completed_response_.clear();
     legacy_prompt_tags_.clear();
     legacy_prompt_agents_.clear();
+    pending_agent_resumes_.clear();
     workers_done_ = 0;
     workers_errored_ = 0;
     workers_launched_ = false;
@@ -3170,7 +3319,7 @@ std::string AppWindow::buildAgentTranscript(const std::string& agent_id) {
     if (agent_id.empty()) {
         return {};
     }
-    if (auto* proc = agents_.getLatestByPrefix(agent_id)) {
+    if (auto* proc = latestProcessForAgent(agent_id)) {
         std::lock_guard lock(proc->outputMutex);
         return proc->outputBuffer;
     }
@@ -3326,6 +3475,8 @@ std::string AppWindow::buildSnapshot() {
     snap["pending_trust_project"] = pending_trust_project_;
     snap["headless_prompts"] = headless_prompts_;
     snap["background_launch_mode"] = background_launch_mode_;
+    snap["network_available"] = network_available_;
+    snap["pending_resumes"] = pending_agent_resumes_.size();
     snap["automation_prefix"] = automation_prefix_;
     snap["default_provider"] = launchPresetName(default_profile_.preset);
     snap["codex_cli_available"] = codexCliAvailable();

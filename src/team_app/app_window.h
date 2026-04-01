@@ -87,6 +87,7 @@ private:
                             const std::string& tag_prefix = {});
     std::string nextTag(const std::string& prefix);
     std::string resolveAgentIdForProcess(const std::string& process_id) const;
+    AgentProcess* latestProcessForAgent(const std::string& agent_id) const;
     std::vector<std::string> directChildAgentIds(const std::string& parent_id) const;
     std::vector<std::string> executionSupervisorIds() const;
     std::vector<std::string> superviseeIds(const std::string& supervisor_id) const;
@@ -96,6 +97,10 @@ private:
     bool maybeRunOversight(bool forced = false);
     int applySupervisorDirectives(const std::string& supervisor_id, const std::string& response);
     bool applyPeerLeaderNote(const std::string& leader_id, const std::string& response);
+    bool isResumeCommand(const std::wstring& text) const;
+    bool probeNetworkAvailability() const;
+    void monitorConnectivityAndResume();
+    int resumePendingAgentPrompts(const std::wstring& trigger_source, bool automatic_only);
     void launchWorkerPlanning(const std::string& worker_id);
     void startWorkerSubplanReview(const std::string& worker_id);
     void finishWorkerSubplanReview(const std::string& worker_id);
@@ -199,6 +204,14 @@ private:
     int oversight_round_ = 0;
     int task_counter_ = 0;
 
+    struct PendingResume {
+        std::string prompt;
+        std::string tag;
+        std::string detail;
+        bool wait_for_network = false;
+        int resume_attempts = 0;
+    };
+
     std::string erasmus_history_;
     std::string fenrus_history_;
     std::string target_project_path_;
@@ -232,6 +245,7 @@ private:
     std::map<std::string, std::string> last_completed_response_;
     std::map<std::string, std::string> legacy_prompt_tags_;
     std::map<std::string, std::string> legacy_prompt_agents_;
+    std::map<std::string, PendingResume> pending_agent_resumes_;
     LaunchProfile default_profile_;
     std::string automation_prefix_ = "_auto";
     std::filesystem::path automation_cmd_path_;
@@ -249,6 +263,7 @@ private:
     bool suppress_terminal_tab_selection_ = false;
     bool headless_prompts_ = false;
     bool background_launch_mode_ = false;
+    bool network_available_ = true;
     std::optional<bool> automation_trust_decision_;
 
     WNDPROC orig_prompt_proc_ = nullptr;
