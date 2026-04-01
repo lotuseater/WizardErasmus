@@ -257,11 +257,16 @@ class TestUiAutomation(unittest.TestCase):
         cls.automation_prefix = make_automation_prefix("ui")
         cls.proc = launch_app(automation_prefix=cls.automation_prefix)
         cls.client = AutomationClient(cls.automation_prefix)
+        cls.detect_path_dir = ROOT / "_team_app_detect_path"
+        cls.detect_path_dir.mkdir(exist_ok=True)
+        cls.detect_path_file = cls.detect_path_dir / "notes.md"
+        cls.detect_path_file.write_text("path detection", encoding="utf-8")
 
     @classmethod
     def tearDownClass(cls):
         kill_app(cls.proc)
         clean_auto_files(cls.automation_prefix)
+        shutil.rmtree(cls.detect_path_dir, ignore_errors=True)
 
     def test_01_startup_snapshot(self):
         snap = self.client.snapshot()
@@ -312,6 +317,19 @@ class TestUiAutomation(unittest.TestCase):
         self.client.ui_invoke("agent_override_current")
         snap = self.client.snapshot()
         self.assertEqual(snap["active_provider_by_agent"]["worker-1"], "claude-legacy")
+
+    def test_06_file_paths_are_normalized_to_project_directory(self):
+        configure_fake_backend(self.client)
+        before = self.client.snapshot()["chat_lines"]
+        self.client.ui_set_text("prompt", f"Please inspect {self.detect_path_file} and continue the work there.")
+        self.client.ui_click("go")
+        self.client.wait_for(lambda snap: snap["chat_lines"] > before, PIPELINE_TIMEOUT, "file-path prompt was not processed")
+        self.client.wait_for_chat_text(f"Target project: {self.detect_path_dir}", PIPELINE_TIMEOUT)
+        chat = self.client.get_chat()
+        target_lines = [line["text"] for line in chat if line.get("sender") == "System" and line.get("text", "").startswith("Target project: ")]
+        self.assertTrue(target_lines, chat)
+        self.assertIn(str(self.detect_path_dir), target_lines[-1])
+        self.assertNotIn(str(self.detect_path_file), target_lines[-1])
 
 
 class TestDeterministicPipeline(unittest.TestCase):

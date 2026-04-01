@@ -528,6 +528,29 @@ HTREEITEM findTreeItemById(HWND tree, HTREEITEM item, const std::string& id) {
 }
 
 std::string detectProjectPath(const std::string& text) {
+    auto normalizePath = [](std::string raw) -> std::string {
+        raw = trimCopy(raw);
+        if (raw.empty()) {
+            return {};
+        }
+
+        std::error_code ec;
+        std::filesystem::path path = std::filesystem::path(raw).lexically_normal();
+        if (std::filesystem::exists(path, ec)) {
+            if (std::filesystem::is_regular_file(path, ec)) {
+                path = path.parent_path();
+            }
+        } else if (path.has_extension()) {
+            std::filesystem::path parent = path.parent_path();
+            if (!parent.empty() &&
+                std::filesystem::exists(parent, ec) &&
+                std::filesystem::is_directory(parent, ec)) {
+                path = parent;
+            }
+        }
+        return path.string();
+    };
+
     auto findPath = [&](const std::string& prefix) -> std::string {
         size_t pos = text.find(prefix);
         if (pos == std::string::npos) {
@@ -544,7 +567,7 @@ std::string detectProjectPath(const std::string& text) {
         while (end > pos && (text[end - 1] == '.' || text[end - 1] == '!' || text[end - 1] == ';')) {
             --end;
         }
-        return text.substr(pos, end - pos);
+        return normalizePath(text.substr(pos, end - pos));
     };
 
     for (char drive = 'A'; drive <= 'Z'; ++drive) {
