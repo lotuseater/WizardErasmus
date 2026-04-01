@@ -57,6 +57,10 @@ def build_response(prompt: str) -> str:
     if "you are fenrus, reviewing erasmus's team plan" in lower:
         return "The plan is concrete and executable. No revision is required; proceed to worker execution.\nDECISION: EXECUTE"
 
+    if "reviewing worker-" in lower and "sub-plan" in lower:
+        reviewer = "Fenrus" if "you are fenrus" in lower else "Erasmus"
+        return f"{reviewer} review: the sub-plan is concrete enough to execute.\nDECISION: APPROVE"
+
     if "peer supervision note from" in lower:
         return "Acknowledged the peer supervision note and adjusted the next step accordingly."
 
@@ -77,10 +81,47 @@ def build_response(prompt: str) -> str:
             )
         return "LEADER_NOTE | NONE"
 
+    if "inside wizard team app. plan your assigned work before execution" in lower and "subworker 1" in lower:
+        worker_match = re.search(r"you are (worker-\d+)", lower)
+        worker_id = worker_match.group(1) if worker_match else "worker-1"
+        return (
+            "## Sub-plan\n"
+            "### Subworker 1\n"
+            f"- Take the first concrete slice of {worker_id}'s assignment and deliver the primary artifact.\n"
+            "### Subworker 2\n"
+            f"- Verify or implement the second concrete slice needed to finish {worker_id}'s assignment.\n"
+            "### Subworker 3\n"
+            f"- Review risk, tests, and final checks for {worker_id}'s assignment.\n"
+            "Keep the work direct and verifiable."
+        )
+
+    if "supervising a live wizard team app run" in lower and "-subworker-" in lower:
+        subworkers = sorted(set(re.findall(r"(worker-\d+-subworker-\d+):", lower)))
+        if not subworkers:
+            subworkers = sorted(set(re.findall(r"(worker-\d+-subworker-\d+)", lower)))
+        lines = [f"{child}: CONTINUE" for child in subworkers[:3]]
+        return "\n".join(lines) if lines else "worker-1-subworker-1: CONTINUE"
+
+    if "you are worker-" in lower and "-subworker-" in lower and "execute your subtask directly" in lower:
+        if "oversight regression" in lower:
+            time.sleep(3.0)
+        subworker_match = re.search(r"you are (worker-\d+-subworker-\d+)", lower)
+        subworker_id = subworker_match.group(1) if subworker_match else "worker-1-subworker-1"
+        detail = created or f"Completed the concrete slice assigned to {subworker_id}."
+        return f"{subworker_id} complete. {detail}"
+
+    if "synthesize your subworker results into one concise report for erasmus" in lower:
+        worker_match = re.search(r"you are (worker-\d+)", lower)
+        worker_id = worker_match.group(1) if worker_match else "worker-1"
+        return (
+            f"{worker_id} synthesis complete. The subworkers finished the assigned slices, "
+            "the concrete deliverable is in place, and the remaining risk is low."
+        )
+
     if "you are worker-1" in lower:
         if "oversight regression" in lower:
             time.sleep(3.0)
-        detail = created or "Reviewed the task, identified the target surface, and prepared the edit path."
+        detail = created or "Reviewed the task, identified the target surface, and prepared the delegation path."
         return f"Worker 1 complete. {detail}"
 
     if "you are worker-2" in lower:

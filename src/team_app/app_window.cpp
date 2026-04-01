@@ -304,18 +304,14 @@ std::vector<std::wstring> splitCommandLineWindows(const std::wstring& raw) {
     return parts;
 }
 
-void appendFile(const char* path, const std::string& line) {
-    FILE* f = fopen(path, "a");
+void appendFile(const std::filesystem::path& path, const std::string& line) {
+    FILE* f = _wfopen(path.c_str(), L"a");
     if (!f) {
         return;
     }
     fputs(line.c_str(), f);
     fputc('\n', f);
     fclose(f);
-}
-
-void logEvent(const std::string& payload) {
-    appendFile("_auto_events.jsonl", payload);
 }
 
 void richAppend(HWND rich, const std::wstring& text, COLORREF color, bool bold = false) {
@@ -404,6 +400,112 @@ const TreeAgent* findTreeAgent(const std::vector<TreeAgent>& agents, const std::
     return nullptr;
 }
 
+TreeAgent* findTreeAgentMutable(std::vector<TreeAgent>& agents, const std::string& id) {
+    for (auto& agent : agents) {
+        if (agent.id == id) {
+            return &agent;
+        }
+        if (TreeAgent* child = findTreeAgentMutable(agent.children, id)) {
+            return child;
+        }
+    }
+    return nullptr;
+}
+
+void flattenTreeAgents(const std::vector<TreeAgent>& agents, std::vector<const TreeAgent*>& flat) {
+    for (const auto& agent : agents) {
+        flat.push_back(&agent);
+        flattenTreeAgents(agent.children, flat);
+    }
+}
+
+size_t countTreeAgents(const std::vector<TreeAgent>& agents) {
+    size_t count = 0;
+    for (const auto& agent : agents) {
+        ++count;
+        count += countTreeAgents(agent.children);
+    }
+    return count;
+}
+
+bool isPrimaryWorkerId(std::string_view id) {
+    return id == "worker-1" || id == "worker-2" || id == "worker-3";
+}
+
+bool isSubworkerId(std::string_view id) {
+    return id.find("-subworker-") != std::string_view::npos;
+}
+
+std::string parentWorkerIdForSubworker(std::string_view id) {
+    size_t pos = id.find("-subworker-");
+    if (pos == std::string_view::npos) {
+        return {};
+    }
+    return std::string(id.substr(0, pos));
+}
+
+std::string subworkerIdFor(const std::string& worker_id, int sub_index) {
+    return worker_id + "-subworker-" + std::to_string(sub_index);
+}
+
+std::string primaryWorkerIdFromTag(const std::string& tag) {
+    for (const auto& worker_id : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+        if (tag.find(worker_id) != std::string::npos) {
+            return worker_id;
+        }
+    }
+    return {};
+}
+
+std::wstring subworkerLabelFor(const std::string& worker_id, int sub_index) {
+    std::wstring base = L"Subworker ";
+    if (worker_id == "worker-1") {
+        return base + L"1." + std::to_wstring(sub_index);
+    }
+    if (worker_id == "worker-2") {
+        return base + L"2." + std::to_wstring(sub_index);
+    }
+    if (worker_id == "worker-3") {
+        return base + L"3." + std::to_wstring(sub_index);
+    }
+    return base + std::wstring(worker_id.begin(), worker_id.end()) + L"." + std::to_wstring(sub_index);
+}
+
+std::string extractIndexedSection(const std::string& plan, const std::string& noun, int index, int max_index) {
+    std::string lower = toLowerCopy(plan);
+    std::vector<std::string> patterns = {
+        noun + " " + std::to_string(index),
+        noun + " #" + std::to_string(index),
+        noun + "-" + std::to_string(index),
+    };
+
+    size_t begin = std::string::npos;
+    for (const auto& pattern : patterns) {
+        begin = lower.find(pattern);
+        if (begin != std::string::npos) {
+            break;
+        }
+    }
+    if (begin == std::string::npos) {
+        return {};
+    }
+
+    size_t end = plan.size();
+    for (int next = index + 1; next <= max_index; ++next) {
+        for (const auto& pattern : {
+            std::string(noun + " " + std::to_string(next)),
+            std::string(noun + " #" + std::to_string(next)),
+            std::string(noun + "-" + std::to_string(next))
+        }) {
+            size_t pos = lower.find(pattern, begin + 1);
+            if (pos != std::string::npos) {
+                end = std::min(end, pos);
+            }
+        }
+    }
+    return trimCopy(plan.substr(begin, end - begin));
+}
+
 HTREEITEM findTreeItemById(HWND tree, HTREEITEM item, const std::string& id) {
     while (item) {
         TVITEMW tv{};
@@ -459,38 +561,11 @@ std::string detectProjectPath(const std::string& text) {
 }
 
 std::string extractWorkerSection(const std::string& plan, int worker_index) {
-    std::string lower = toLowerCopy(plan);
-    std::vector<std::string> patterns = {
-        "worker " + std::to_string(worker_index),
-        "worker #" + std::to_string(worker_index),
-        "worker-" + std::to_string(worker_index),
-    };
+    return extractIndexedSection(plan, "worker", worker_index, 3);
+}
 
-    size_t begin = std::string::npos;
-    for (const auto& pattern : patterns) {
-        begin = lower.find(pattern);
-        if (begin != std::string::npos) {
-            break;
-        }
-    }
-    if (begin == std::string::npos) {
-        return {};
-    }
-
-    size_t end = plan.size();
-    for (int next = worker_index + 1; next <= 3; ++next) {
-        for (const auto& pattern : {
-            std::string("worker " + std::to_string(next)),
-            std::string("worker #" + std::to_string(next)),
-            std::string("worker-" + std::to_string(next))
-        }) {
-            size_t pos = lower.find(pattern, begin + 1);
-            if (pos != std::string::npos) {
-                end = std::min(end, pos);
-            }
-        }
-    }
-    return trimCopy(plan.substr(begin, end - begin));
+std::string extractSubworkerSection(const std::string& plan, int subworker_index) {
+    return extractIndexedSection(plan, "subworker", subworker_index, 3);
 }
 
 constexpr unsigned long long kWorkerSoftRuntimeMs = 180000;
@@ -519,19 +594,43 @@ struct SupervisorDirective {
     std::string instruction;
 };
 
-std::optional<SupervisorDirective> parseSupervisorDirectiveLine(const std::string& line) {
-    std::string trimmed = trimCopy(line);
-    if (trimmed.empty()) {
-        return std::nullopt;
+std::string matchDirectiveTarget(std::string token, const std::vector<std::string>& allowed_ids) {
+    token = toLowerCopy(trimCopy(token));
+    if (token.empty()) {
+        return {};
     }
 
-    std::string lower = toLowerCopy(trimmed);
-    if (!startsWith(lower, "worker ")) {
-        if (!startsWith(lower, "worker-")) {
-            return std::nullopt;
+    for (const auto& allowed_id : allowed_ids) {
+        if (token == toLowerCopy(allowed_id)) {
+            return allowed_id;
+        }
+
+        if (isPrimaryWorkerId(allowed_id)) {
+            std::string suffix = allowed_id.substr(std::string("worker-").size());
+            if (token == "worker " + suffix || token == "worker #" + suffix) {
+                return allowed_id;
+            }
+        }
+
+        if (isSubworkerId(allowed_id)) {
+            size_t marker = allowed_id.rfind("-subworker-");
+            if (marker != std::string::npos) {
+                std::string suffix = allowed_id.substr(marker + std::string("-subworker-").size());
+                if (token == "subworker-" + suffix || token == "subworker " + suffix ||
+                    token == "subworker #" + suffix) {
+                    return allowed_id;
+                }
+            }
         }
     }
-    if (!startsWith(lower, "worker ") && !startsWith(lower, "worker-")) {
+    return {};
+}
+
+std::optional<SupervisorDirective> parseSupervisorDirectiveLine(
+    const std::string& line,
+    const std::vector<std::string>& allowed_ids) {
+    std::string trimmed = trimCopy(line);
+    if (trimmed.empty()) {
         return std::nullopt;
     }
 
@@ -540,14 +639,8 @@ std::optional<SupervisorDirective> parseSupervisorDirectiveLine(const std::strin
         return std::nullopt;
     }
 
-    std::string worker = toLowerCopy(trimCopy(trimmed.substr(0, colon)));
-    if (worker == "worker worker-1") worker = "worker-1";
-    else if (worker == "worker worker-2") worker = "worker-2";
-    else if (worker == "worker worker-3") worker = "worker-3";
-    if (worker == "worker 1") worker = "worker-1";
-    else if (worker == "worker 2") worker = "worker-2";
-    else if (worker == "worker 3") worker = "worker-3";
-    if (worker != "worker-1" && worker != "worker-2" && worker != "worker-3") {
+    std::string worker = matchDirectiveTarget(trimCopy(trimmed.substr(0, colon)), allowed_ids);
+    if (worker.empty()) {
         return std::nullopt;
     }
 
@@ -578,12 +671,14 @@ std::optional<SupervisorDirective> parseSupervisorDirectiveLine(const std::strin
     return std::nullopt;
 }
 
-std::vector<SupervisorDirective> parseSupervisorDirectives(const std::string& response) {
+std::vector<SupervisorDirective> parseSupervisorDirectives(
+    const std::string& response,
+    const std::vector<std::string>& allowed_ids) {
     std::vector<SupervisorDirective> directives;
     std::istringstream in(response);
     std::string line;
     while (std::getline(in, line)) {
-        if (auto directive = parseSupervisorDirectiveLine(line)) {
+        if (auto directive = parseSupervisorDirectiveLine(line, allowed_ids)) {
             directives.push_back(*directive);
         }
     }
@@ -1236,8 +1331,11 @@ void AppWindow::syncTerminalTabs() {
     terminal_tab_order_.clear();
     TabCtrl_DeleteAllItems(agent_tab_ctrl_);
 
-    for (size_t i = 0; i < tree_agents_.size(); ++i) {
-        const auto& agent = tree_agents_[i];
+    std::vector<const TreeAgent*> flat;
+    flattenTreeAgents(tree_agents_, flat);
+
+    for (size_t i = 0; i < flat.size(); ++i) {
+        const auto& agent = *flat[i];
         terminal_tab_order_.push_back(agent.id);
         TCITEMW item{};
         item.mask = TCIF_TEXT;
@@ -1540,7 +1638,7 @@ void AppWindow::onTimer(UINT_PTR id) {
     switch (id) {
     case IDT_OUTPUT_POLL: {
         agents_.pollOutput([this](AgentProcess* proc, const std::string&) {
-            if (proc && selected_terminal_agent_id_ == baseAgentIdFromProcess(proc->id)) {
+            if (proc && selected_terminal_agent_id_ == resolveAgentIdForProcess(proc->id)) {
                 terminal_view_.invalidate();
             }
         });
@@ -1566,7 +1664,7 @@ void AppWindow::onTimer(UINT_PTR id) {
                 ++alive;
             }
         }
-        std::wstring status = std::to_wstring(tree_agents_.size()) + L" agents";
+        std::wstring status = std::to_wstring(countTreeAgents(tree_agents_)) + L" agents";
         if (alive > 0) {
             status += L"  " + std::to_wstring(alive) + L" active sessions";
         }
@@ -1651,6 +1749,66 @@ std::string AppWindow::nextTag(const std::string& prefix) {
     return tag.str();
 }
 
+std::string AppWindow::resolveAgentIdForProcess(const std::string& process_id) const {
+    if (auto it = legacy_prompt_agents_.find(process_id); it != legacy_prompt_agents_.end()) {
+        return it->second;
+    }
+
+    std::vector<const TreeAgent*> flat;
+    flattenTreeAgents(tree_agents_, flat);
+
+    std::string best;
+    for (const TreeAgent* agent : flat) {
+        if (!agent) {
+            continue;
+        }
+        if (process_id == agent->id ||
+            startsWith(process_id, agent->id + "-") ||
+            startsWith(process_id, agent->id + " ")) {
+            if (agent->id.size() > best.size()) {
+                best = agent->id;
+            }
+        }
+    }
+    if (!best.empty()) {
+        return best;
+    }
+    return baseAgentIdFromProcess(process_id);
+}
+
+std::vector<std::string> AppWindow::directChildAgentIds(const std::string& parent_id) const {
+    std::vector<std::string> ids;
+    if (const TreeAgent* parent = findTreeAgent(tree_agents_, parent_id)) {
+        ids.reserve(parent->children.size());
+        for (const auto& child : parent->children) {
+            ids.push_back(child.id);
+        }
+    }
+    return ids;
+}
+
+std::vector<std::string> AppWindow::executionSupervisorIds() const {
+    std::vector<std::string> ids{ "erasmus", "fenrus" };
+    for (const std::string& worker_id : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+        auto plan_it = worker_subplan_states_.find(worker_id);
+        if (plan_it == worker_subplan_states_.end() || !plan_it->second.subworkers_launched) {
+            continue;
+        }
+        auto finished_it = worker_finished_.find(worker_id);
+        if (finished_it == worker_finished_.end() || !finished_it->second) {
+            ids.push_back(worker_id);
+        }
+    }
+    return ids;
+}
+
+std::vector<std::string> AppWindow::superviseeIds(const std::string& supervisor_id) const {
+    if (isLeaderId(supervisor_id)) {
+        return { "worker-1", "worker-2", "worker-3" };
+    }
+    return directChildAgentIds(supervisor_id);
+}
+
 std::string AppWindow::currentPhaseLabel() const {
     switch (phase_) {
     case Phase::Idle:
@@ -1694,8 +1852,83 @@ std::string AppWindow::leaderBaselineStatus(const std::string& leader_id) const 
     }
 }
 
-std::string AppWindow::buildOversightPrompt(const std::string& leader_id) {
-    std::string peer_id = peerLeaderId(leader_id);
+std::string AppWindow::buildOversightPrompt(const std::string& supervisor_id) {
+    std::vector<std::string> children = superviseeIds(supervisor_id);
+    std::ostringstream prompt;
+    prompt
+        << "You are " << supervisor_id << " supervising a live Wizard Team App run.\n"
+        << "Current phase: " << currentPhaseLabel() << ".\n";
+
+    if (phase_ == Phase::Execution) {
+        if (isLeaderId(supervisor_id)) {
+            std::string peer_id = peerLeaderId(supervisor_id);
+            const TreeAgent* peer_agent = findTreeAgent(tree_agents_, peer_id);
+            auto* peer_proc = peer_id.empty() ? nullptr : agents_.getLatestByPrefix(peer_id);
+            std::string peer_transcript = tailExcerpt(buildAgentTranscript(peer_id), 2000);
+            std::string peer_status = peer_agent ? peer_agent->status : "unknown";
+            if (peer_proc && peer_proc->awaitingResponse()) {
+                peer_status += " (active)";
+            }
+
+            prompt
+                << "Review the worker progress below and decide whether each worker should keep going, be redirected, or be stopped and restarted with a better instruction.\n\n"
+                << "For each worker output exactly one line in one of these formats:\n"
+                << "worker-1: CONTINUE\n"
+                << "worker-2: REDIRECT | <replacement instruction>\n"
+                << "worker-3: STOP | <replacement instruction>\n\n"
+                << "After the worker lines you may optionally add one line in this format:\n"
+                << "LEADER_NOTE | <short corrective note for " << peer_id << ">\n\n"
+                << "Use REDIRECT or STOP when a worker is drifting, over-researching, blocked, or taking too long without producing the concrete requested artifact. "
+                << "Use LEADER_NOTE when the other leader is missing a concrete risk, overcomplicating the work, or should change emphasis. "
+                << "Do not tell the other leader to stop.\n\n";
+
+            prompt << "Peer leader state:\n";
+            prompt << "=== " << peer_id << " ===\n";
+            prompt << "status: " << peer_status << "\n";
+            prompt << "recent_transcript:\n";
+            prompt << (peer_transcript.empty() ? "<no transcript yet>" : peer_transcript) << "\n\n";
+        } else {
+            prompt
+                << "Review the subworker progress below and decide whether each subworker should keep going, be redirected, or be stopped and restarted with a better instruction.\n\n"
+                << "Use the exact child ids shown below when you answer, for example:\n";
+            for (const auto& child_id : children) {
+                prompt << child_id << ": CONTINUE\n";
+            }
+            prompt << "\nUse REDIRECT or STOP when a subworker is drifting, blocked, or taking too long without producing the requested artifact.\n\n";
+            if (auto it = worker_subplan_states_.find(supervisor_id); it != worker_subplan_states_.end()) {
+                prompt << "Your assignment from Erasmus:\n" << it->second.assignment << "\n\n";
+                prompt << "Your approved sub-plan:\n" << it->second.plan << "\n\n";
+            }
+        }
+
+        prompt << "Original task:\n" << current_task_utf8_ << "\n\n";
+        prompt << "Current supervisee state:\n";
+        for (const auto& child_id : children) {
+            auto* proc = agents_.getLatestByPrefix(child_id);
+            unsigned long long run_ms = proc ? proc->runDurationMs() : 0;
+            unsigned long long idle_ms = proc ? proc->idleDurationMs() : 0;
+            bool done = worker_finished_.contains(child_id) && worker_finished_.at(child_id);
+            const TreeAgent* child = findTreeAgent(tree_agents_, child_id);
+            std::string transcript = tailExcerpt(buildAgentTranscript(child_id), 2000);
+
+            prompt << "=== " << child_id << " ===\n";
+            prompt << "status: " << (done ? "done" : (child ? child->status : (proc && proc->awaitingResponse() ? "running" : "idle"))) << "\n";
+            if (run_ms > 0) {
+                prompt << "run_seconds: " << (run_ms / 1000) << "\n";
+            }
+            if (idle_ms > 0) {
+                prompt << "idle_seconds: " << (idle_ms / 1000) << "\n";
+            }
+            auto retry_it = worker_redirects_without_progress_.find(child_id);
+            int retries = retry_it == worker_redirects_without_progress_.end() ? 0 : retry_it->second;
+            prompt << "redirects_without_progress: " << retries << "\n";
+            prompt << "recent_transcript:\n";
+            prompt << (transcript.empty() ? "<no transcript yet>" : transcript) << "\n\n";
+        }
+        return prompt.str();
+    }
+
+    std::string peer_id = peerLeaderId(supervisor_id);
     const TreeAgent* peer_agent = findTreeAgent(tree_agents_, peer_id);
     auto* peer_proc = peer_id.empty() ? nullptr : agents_.getLatestByPrefix(peer_id);
     std::string peer_transcript = tailExcerpt(buildAgentTranscript(peer_id), 2000);
@@ -1704,90 +1937,55 @@ std::string AppWindow::buildOversightPrompt(const std::string& leader_id) {
         peer_status += " (active)";
     }
 
-    std::ostringstream prompt;
     prompt
-        << "You are " << leader_id << " supervising a live Wizard Team App run.\n"
-        << "Current phase: " << currentPhaseLabel() << ".\n";
-
-    if (phase_ == Phase::Execution) {
-        prompt
-            << "Review the worker progress below and decide whether each worker should keep going, be redirected, or be stopped and restarted with a better instruction.\n\n"
-            << "For each worker output exactly one line in one of these formats:\n"
-            << "worker-1: CONTINUE\n"
-            << "worker-2: REDIRECT | <replacement instruction>\n"
-            << "worker-3: STOP | <replacement instruction>\n\n"
-            << "After the worker lines you may optionally add one line in this format:\n"
-            << "LEADER_NOTE | <short corrective note for " << peer_id << ">\n\n"
-            << "Use REDIRECT or STOP when a worker is drifting, over-researching, blocked, or taking too long without producing the concrete requested artifact. "
-            << "Use LEADER_NOTE when the other leader is missing a concrete risk, overcomplicating the work, or should change emphasis. "
-            << "Do not tell the other leader to stop.\n\n"
-            << "Original task:\n" << current_task_utf8_ << "\n\n"
-            << "Current worker state:\n";
-
-        for (const auto& worker_id : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
-            auto* proc = agents_.getLatestByPrefix(worker_id);
-            unsigned long long run_ms = proc ? proc->runDurationMs() : 0;
-            unsigned long long idle_ms = proc ? proc->idleDurationMs() : 0;
-            bool done = worker_finished_.contains(worker_id) && worker_finished_.at(worker_id);
-            std::string transcript = tailExcerpt(buildAgentTranscript(worker_id), 2000);
-
-            prompt << "=== " << worker_id << " ===\n";
-            prompt << "status: " << (done ? "done" : (proc && proc->awaitingResponse() ? "running" : "idle")) << "\n";
-            if (run_ms > 0) {
-                prompt << "run_seconds: " << (run_ms / 1000) << "\n";
-            }
-            if (idle_ms > 0) {
-                prompt << "idle_seconds: " << (idle_ms / 1000) << "\n";
-            }
-            auto retry_it = worker_redirects_without_progress_.find(worker_id);
-            int retries = retry_it == worker_redirects_without_progress_.end() ? 0 : retry_it->second;
-            prompt << "redirects_without_progress: " << retries << "\n";
-            prompt << "recent_transcript:\n";
-            prompt << (transcript.empty() ? "<no transcript yet>" : transcript) << "\n\n";
-        }
-    } else {
-        prompt
-            << "Focus on the other leader's current work and decide whether they need a non-blocking corrective note.\n"
-            << "Output exactly one line in one of these formats:\n"
-            << "LEADER_NOTE | <short corrective note for " << peer_id << ">\n"
-            << "LEADER_NOTE | NONE\n\n"
-            << "Do not tell the other leader to stop; give a concise adjustment they can incorporate on their next step.\n\n"
-            << "Original task:\n" << current_task_utf8_ << "\n\n";
-    }
-
-    prompt << "Peer leader state:\n";
-    prompt << "=== " << peer_id << " ===\n";
-    prompt << "status: " << peer_status << "\n";
-    prompt << "recent_transcript:\n";
-    prompt << (peer_transcript.empty() ? "<no transcript yet>" : peer_transcript) << "\n";
+        << "Focus on the other leader's current work and decide whether they need a non-blocking corrective note.\n"
+        << "Output exactly one line in one of these formats:\n"
+        << "LEADER_NOTE | <short corrective note for " << peer_id << ">\n"
+        << "LEADER_NOTE | NONE\n\n"
+        << "Do not tell the other leader to stop; give a concise adjustment they can incorporate on their next step.\n\n"
+        << "Original task:\n" << current_task_utf8_ << "\n\n"
+        << "Peer leader state:\n"
+        << "=== " << peer_id << " ===\n"
+        << "status: " << peer_status << "\n"
+        << "recent_transcript:\n"
+        << (peer_transcript.empty() ? "<no transcript yet>" : peer_transcript) << "\n";
     return prompt.str();
 }
 
 bool AppWindow::maybeRunOversight(bool forced) {
-    std::string leader;
+    std::string supervisor_id;
     bool needs_supervision = forced;
 
     if (phase_ == Phase::Execution) {
         if (!forced && workers_done_ >= kWorkerCount) {
             return false;
         }
+
+        std::vector<std::string> supervisors = executionSupervisorIds();
+        if (supervisors.empty()) {
+            return false;
+        }
+
         if (!needs_supervision) {
             needs_supervision = (oversight_round_ == 0);
-            for (const auto& worker : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
-                if (worker_finished_[worker]) {
-                    continue;
-                }
-                if (auto* worker_proc = agents_.getLatestByPrefix(worker)) {
-                    if (worker_proc->runDurationMs() >= kWorkerSoftRuntimeMs ||
-                        worker_proc->idleDurationMs() >= kWorkerIdleRuntimeMs) {
-                        needs_supervision = true;
+            for (const auto& current_supervisor : supervisors) {
+                for (const auto& child_id : superviseeIds(current_supervisor)) {
+                    auto finished_it = worker_finished_.find(child_id);
+                    if (finished_it != worker_finished_.end() && finished_it->second) {
+                        continue;
+                    }
+                    if (auto* child_proc = agents_.getLatestByPrefix(child_id)) {
+                        if (child_proc->runDurationMs() >= kWorkerSoftRuntimeMs ||
+                            child_proc->idleDurationMs() >= kWorkerIdleRuntimeMs) {
+                            needs_supervision = true;
+                        }
                     }
                 }
             }
         }
-        leader = (oversight_round_ % 2 == 0) ? "erasmus" : "fenrus";
+        supervisor_id = supervisors[static_cast<size_t>(oversight_round_ % static_cast<int>(supervisors.size()))];
     } else if (phase_ == Phase::Synthesis) {
-        leader = "fenrus";
+        supervisor_id = "fenrus";
         if (!needs_supervision) {
             if (auto* proc = agents_.getLatestByPrefix("erasmus")) {
                 needs_supervision =
@@ -1797,7 +1995,7 @@ bool AppWindow::maybeRunOversight(bool forced) {
             }
         }
     } else if (phase_ == Phase::Validation) {
-        leader = "erasmus";
+        supervisor_id = "erasmus";
         if (!needs_supervision) {
             if (auto* proc = agents_.getLatestByPrefix("fenrus")) {
                 needs_supervision =
@@ -1810,23 +2008,25 @@ bool AppWindow::maybeRunOversight(bool forced) {
         return false;
     }
 
-    if (!needs_supervision || leader.empty()) {
+    if (!needs_supervision || supervisor_id.empty()) {
         return false;
     }
 
-    if (auto* proc = agents_.getLatestByPrefix(leader); proc && proc->awaitingResponse()) {
+    if (auto* proc = agents_.getLatestByPrefix(supervisor_id); proc && proc->awaitingResponse()) {
         return false;
     }
 
-    routePromptToAgent(leader, buildOversightPrompt(leader), L"System", false, "oversight-" + leader);
-    updateAgentStatus(leader, leaderBaselineStatus(leader));
+    routePromptToAgent(supervisor_id, buildOversightPrompt(supervisor_id), L"System", false,
+        "oversight-" + supervisor_id);
+    updateAgentStatus(supervisor_id,
+        isLeaderId(supervisor_id) ? leaderBaselineStatus(supervisor_id) : "supervising");
     ++oversight_round_;
     return true;
 }
 
-int AppWindow::applySupervisorDirectives(const std::string& leader_id, const std::string& response) {
+int AppWindow::applySupervisorDirectives(const std::string& supervisor_id, const std::string& response) {
     int applied = 0;
-    for (const auto& directive : parseSupervisorDirectives(response)) {
+    for (const auto& directive : parseSupervisorDirectives(response, superviseeIds(supervisor_id))) {
         if (directive.mode == SupervisorDirectiveMode::Continue) {
             continue;
         }
@@ -1860,7 +2060,7 @@ int AppWindow::applySupervisorDirectives(const std::string& leader_id, const std
         }
         if (worker_redirects_without_progress_[directive.worker_id] >= kMaxRedirectsWithoutProgress) {
             addChatLine(L"System",
-                toWide(leader_id) + L" wanted to redirect " + label +
+                toWide(supervisor_id) + L" wanted to redirect " + label +
                 L" again, but it has not shown meaningful new output since the last "
                 + std::to_wstring(kMaxRedirectsWithoutProgress) + L" redirects.",
                 kErrorColor);
@@ -1869,17 +2069,17 @@ int AppWindow::applySupervisorDirectives(const std::string& leader_id, const std
 
         auto* proc = agents_.getLatestByPrefix(directive.worker_id);
         if (proc && proc->usesCodexExecTransport() && proc->awaitingResponse()) {
-            proc->interruptActiveRun("Supervisor " + leader_id + " redirected this worker.");
+            proc->interruptActiveRun("Supervisor " + supervisor_id + " redirected this worker.");
         }
 
         std::string corrective_prompt =
-            "Supervisor correction from " + leader_id + " inside Wizard Team App.\n\n"
+            "Supervisor correction from " + supervisor_id + " inside Wizard Team App.\n\n"
             "Your previous run was interrupted because the team lead wants a more direct course.\n"
             "Follow this replacement instruction exactly:\n" + instruction + "\n\n"
             "Original task:\n" + current_task_utf8_ +
             "\n\nReport only the concrete result you directly completed and verified after following this corrected direction.";
 
-        routePromptToAgent(directive.worker_id, corrective_prompt, toWide(leader_id), true,
+        routePromptToAgent(directive.worker_id, corrective_prompt, toWide(supervisor_id), true,
                            directive.worker_id + "-redirect");
         updateAgentStatus(directive.worker_id, "working");
         ++worker_redirects_without_progress_[directive.worker_id];
@@ -1889,7 +2089,7 @@ int AppWindow::applySupervisorDirectives(const std::string& leader_id, const std
 
         std::wstring action = directive.mode == SupervisorDirectiveMode::Stop ? L"stopped and restarted" : L"redirected";
         addChatLine(L"System",
-            toWide(leader_id) + L" " + action + L" " + label + L".",
+            toWide(supervisor_id) + L" " + action + L" " + label + L".",
             kDimText);
     }
     return applied;
@@ -2029,8 +2229,9 @@ void AppWindow::spawnWorkers(const std::string& erasmusPlan) {
     worker_last_redirect_instruction_.clear();
     leader_transcript_size_at_note_.clear();
     leader_last_peer_note_.clear();
+    worker_subplan_states_.clear();
 
-    addChatLine(L"System", L"Workers are launching in live terminal sessions.", kDimText);
+    addChatLine(L"System", L"Workers are launching in live terminal sessions and planning their own sub-teams.", kDimText);
     addChatLine(L"Erasmus", L"Dispatching the approved subtasks to Worker 1, Worker 2, and Worker 3.", kErasmusColor);
     setStatusText(0, L"Execution phase");
     updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
@@ -2044,17 +2245,162 @@ void AppWindow::spawnWorkers(const std::string& erasmusPlan) {
                 "Follow the team plan and take ownership of the part that best fits " + worker_id + ". "
                 "Use the current project as your working directory.";
         }
-        std::string worker_prompt =
-            "You are " + worker_id + " inside Wizard Team App. "
-            "Carry out the assigned subtask directly in the target project. "
-            "Do the work, verify the result with a direct check, then summarize the concrete changes you made. "
-            "Only claim exact whitespace, byte-level properties, or completion details if you explicitly verified them, "
-            "and do not add extra requirements the original task did not ask for.\n\n"
-            "Original task:\n" + current_task_utf8_ + "\n\n"
-            "Erasmus plan section:\n" + section;
-        routePromptToAgent(worker_id, worker_prompt, L"Erasmus", false, worker_id + "-task");
-        updateAgentStatus(worker_id, "working");
+        worker_subplan_states_[worker_id].assignment = section;
+        launchWorkerPlanning(worker_id);
     }
+}
+
+void AppWindow::launchWorkerPlanning(const std::string& worker_id) {
+    auto it = worker_subplan_states_.find(worker_id);
+    if (it == worker_subplan_states_.end()) {
+        return;
+    }
+
+    std::string prompt =
+        "You are " + worker_id + " inside Wizard Team App. "
+        "Plan your assigned work before execution. Break your assignment into exactly three concrete subworker tasks with headings "
+        "Subworker 1, Subworker 2, and Subworker 3. "
+        "Do not execute the task yet. Keep the three subworker assignments non-overlapping and focused on directly finishing your assignment.\n\n"
+        "Original task:\n" + current_task_utf8_ + "\n\n"
+        "Your assignment from Erasmus:\n" + it->second.assignment;
+    routePromptToAgent(worker_id, prompt, L"Erasmus", false, worker_id + "-plan");
+    updateAgentStatus(worker_id, "planning");
+}
+
+void AppWindow::startWorkerSubplanReview(const std::string& worker_id) {
+    auto it = worker_subplan_states_.find(worker_id);
+    if (it == worker_subplan_states_.end()) {
+        return;
+    }
+
+    std::string prompt =
+        "You are Wizard Erasmus, reviewing " + worker_id + "'s sub-plan. "
+        "Decide whether the worker's three-way delegation is concrete enough to execute. "
+        "Call out missing coverage, overlap, or weak verification. "
+        "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
+        "Original task:\n" + current_task_utf8_ + "\n\n"
+        "Worker assignment:\n" + it->second.assignment + "\n\n"
+        "Worker sub-plan:\n" + it->second.plan;
+    routePromptToAgent("erasmus", prompt, L"System", false, "erasmus-review-" + worker_id + "-subplan");
+}
+
+void AppWindow::finishWorkerSubplanReview(const std::string& worker_id) {
+    auto it = worker_subplan_states_.find(worker_id);
+    if (it == worker_subplan_states_.end()) {
+        return;
+    }
+
+    bool wants_revision = it->second.erasmus_wants_revision || it->second.fenrus_wants_revision;
+    if (wants_revision && it->second.review_round < kMaxReviewRounds) {
+        ++it->second.review_round;
+        it->second.erasmus_review_complete = false;
+        it->second.fenrus_review_complete = false;
+        it->second.erasmus_wants_revision = false;
+        it->second.fenrus_wants_revision = false;
+
+        std::string revise_prompt =
+            "Erasmus and Fenrus reviewed your sub-plan and want a stronger delegation structure. "
+            "Revise the plan accordingly, keep exactly three subworker assignments, and stay concrete.\n\n"
+            "Original task:\n" + current_task_utf8_ + "\n\n"
+            "Your assignment from Erasmus:\n" + it->second.assignment + "\n\n"
+            "Erasmus review:\n" + it->second.erasmus_review + "\n\n"
+            "Fenrus review:\n" + it->second.fenrus_review + "\n\n"
+            "Current sub-plan:\n" + it->second.plan;
+        routePromptToAgent(worker_id, revise_prompt, L"System", false, worker_id + "-plan-revise");
+        updateAgentStatus(worker_id, "planning");
+        return;
+    }
+
+    launchSubworkersFor(worker_id);
+}
+
+void AppWindow::launchSubworkersFor(const std::string& worker_id) {
+    auto it = worker_subplan_states_.find(worker_id);
+    if (it == worker_subplan_states_.end()) {
+        return;
+    }
+
+    TreeAgent* worker = findTreeAgentMutable(tree_agents_, worker_id);
+    if (worker) {
+        worker->children.clear();
+        for (int index = 1; index <= 3; ++index) {
+            worker->children.push_back({
+                subworkerIdFor(worker_id, index),
+                subworkerLabelFor(worker_id, index),
+                "subworker",
+                "waiting",
+                {}
+            });
+        }
+    }
+
+    it->second.subworkers_launched = true;
+    refreshTree();
+    syncTerminalTabs();
+    updateAgentStatus(worker_id, "supervising");
+
+    for (int index = 1; index <= 3; ++index) {
+        std::string child_id = subworkerIdFor(worker_id, index);
+        std::string section = extractSubworkerSection(it->second.plan, index);
+        if (section.empty()) {
+            section =
+                "Take ownership of the concrete part of " + worker_id +
+                "'s assignment that best matches " + child_id + ".";
+        }
+
+        std::string prompt =
+            "You are " + child_id + " inside Wizard Team App. "
+            "Execute your subtask directly in the target project. "
+            "Do the work, verify the result with a direct check, then summarize the concrete changes you made. "
+            "Only claim exact properties if you explicitly verified them.\n\n"
+            "Original task:\n" + current_task_utf8_ + "\n\n"
+            "Your parent worker assignment:\n" + it->second.assignment + "\n\n"
+            "Approved worker sub-plan:\n" + it->second.plan + "\n\n"
+            "Your subworker section:\n" + section;
+        routePromptToAgent(child_id, prompt, L"System", false, child_id + "-task");
+        updateAgentStatus(child_id, "working");
+    }
+}
+
+bool AppWindow::areAllSubworkersDone(const std::string& worker_id) const {
+    std::vector<std::string> children = directChildAgentIds(worker_id);
+    if (children.empty()) {
+        return false;
+    }
+    for (const auto& child_id : children) {
+        auto it = worker_finished_.find(child_id);
+        if (it == worker_finished_.end() || !it->second) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void AppWindow::onSubworkersDone(const std::string& worker_id) {
+    auto it = worker_subplan_states_.find(worker_id);
+    if (it == worker_subplan_states_.end() || it->second.synthesis_started) {
+        return;
+    }
+
+    it->second.synthesis_started = true;
+    updateAgentStatus(worker_id, "synthesizing");
+
+    std::ostringstream outputs;
+    for (const auto& child_id : directChildAgentIds(worker_id)) {
+        outputs << "=== " << child_id << " ===\n"
+                << last_completed_response_[child_id] << "\n\n";
+    }
+
+    std::string prompt =
+        "You are " + worker_id + " inside Wizard Team App. "
+        "Synthesize your subworker results into one concise report for Erasmus. "
+        "State what was completed for your assignment, what you directly verified, and any remaining risk. "
+        "Only claim facts supported by the subworker outputs.\n\n"
+        "Original task:\n" + current_task_utf8_ + "\n\n"
+        "Your assignment from Erasmus:\n" + it->second.assignment + "\n\n"
+        "Subworker outputs:\n" + outputs.str();
+    routePromptToAgent(worker_id, prompt, L"System", false, worker_id + "-synthesis");
+    updateAgentStatus(worker_id, "synthesizing");
 }
 
 void AppWindow::onWorkersDone() {
@@ -2139,7 +2485,7 @@ void AppWindow::onValidationDone(const std::string& validation) {
 void AppWindow::updateAgentStatus(const std::string& idPrefix, const std::string& newStatus) {
     std::function<void(std::vector<TreeAgent>&)> apply = [&](std::vector<TreeAgent>& agents) {
         for (auto& agent : agents) {
-            if (startsWith(agent.id, idPrefix) || startsWith(idPrefix, agent.id)) {
+            if (agent.id == idPrefix) {
                 agent.status = newStatus;
             }
             apply(agent.children);
@@ -2154,7 +2500,7 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
         return;
     }
 
-    const std::string base_id = baseAgentIdFromProcess(proc->id);
+    const std::string base_id = resolveAgentIdForProcess(proc->id);
     last_completed_response_[base_id] = prompt.response;
     terminal_view_.invalidate();
 
@@ -2167,6 +2513,33 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
 
     const TreeAgent* agent = findTreeAgent(tree_agents_, base_id);
     std::wstring label = agent ? agent->label : proc->label;
+    auto wants_revision = [](const std::string& text) {
+        std::string lower = toLowerCopy(text);
+        bool revise = lower.find("decision: revise") != std::string::npos;
+        if (!revise && lower.find("decision: approve") == std::string::npos &&
+            lower.find("decision: execute") == std::string::npos) {
+            revise = lower.find("revise") != std::string::npos;
+        }
+        return revise;
+    };
+    auto restoreNonLeaderStatus = [&](const std::string& agent_id) {
+        if (isPrimaryWorkerId(agent_id)) {
+            auto state_it = worker_subplan_states_.find(agent_id);
+            if (state_it != worker_subplan_states_.end()) {
+                if (worker_finished_[agent_id]) {
+                    updateAgentStatus(agent_id, "done");
+                } else if (state_it->second.synthesis_started) {
+                    updateAgentStatus(agent_id, "synthesizing");
+                } else if (state_it->second.subworkers_launched) {
+                    updateAgentStatus(agent_id, "supervising");
+                } else {
+                    updateAgentStatus(agent_id, "planning");
+                }
+                return;
+            }
+        }
+        updateAgentStatus(agent_id, worker_finished_[agent_id] ? "done" : "working");
+    };
 
     if (startsWith(prompt.tag, "erasmus-plan") || startsWith(prompt.tag, "erasmus-adjust")) {
         erasmus_plan_ = prompt.response;
@@ -2184,6 +2557,64 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
         routePromptToAgent("fenrus", review_prompt, L"System", false, "fenrus-review");
         updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
         return;
+    }
+
+    if ((startsWith(prompt.tag, "worker-") && prompt.tag.find("-plan") != std::string::npos) ||
+        (startsWith(prompt.tag, "worker-") && prompt.tag.find("-plan-revise") != std::string::npos)) {
+        std::string worker_id = primaryWorkerIdFromTag(prompt.tag);
+        if (!worker_id.empty()) {
+            auto& state = worker_subplan_states_[worker_id];
+            state.plan = prompt.response;
+            state.erasmus_review.clear();
+            state.fenrus_review.clear();
+            state.erasmus_review_complete = false;
+            state.fenrus_review_complete = false;
+            state.erasmus_wants_revision = false;
+            state.fenrus_wants_revision = false;
+            addChatLine(label, toWide(prompt.response), color);
+            updateAgentStatus(worker_id, "planning");
+            startWorkerSubplanReview(worker_id);
+            return;
+        }
+    }
+
+    if (startsWith(prompt.tag, "erasmus-review-") && prompt.tag.find("-subplan") != std::string::npos) {
+        std::string worker_id = primaryWorkerIdFromTag(prompt.tag);
+        if (!worker_id.empty()) {
+            auto& state = worker_subplan_states_[worker_id];
+            state.erasmus_review = prompt.response;
+            state.erasmus_review_complete = true;
+            state.erasmus_wants_revision = wants_revision(prompt.response);
+            addChatLine(L"Erasmus", toWide(prompt.response), color);
+
+            std::string review_prompt =
+                "You are Fenrus, reviewing " + worker_id + "'s sub-plan. "
+                "Decide whether the worker's three-way delegation is concrete enough to execute. "
+                "Call out missing coverage, overlap, or weak verification. "
+                "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
+                "Original task:\n" + current_task_utf8_ + "\n\n"
+                "Worker assignment:\n" + state.assignment + "\n\n"
+                "Worker sub-plan:\n" + state.plan + "\n\n"
+                "Erasmus review:\n" + state.erasmus_review;
+            routePromptToAgent("fenrus", review_prompt, L"System", false, "fenrus-review-" + worker_id + "-subplan");
+            updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
+            updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
+            return;
+        }
+    }
+
+    if (startsWith(prompt.tag, "fenrus-review-") && prompt.tag.find("-subplan") != std::string::npos) {
+        std::string worker_id = primaryWorkerIdFromTag(prompt.tag);
+        if (!worker_id.empty()) {
+            auto& state = worker_subplan_states_[worker_id];
+            state.fenrus_review = prompt.response;
+            state.fenrus_review_complete = true;
+            state.fenrus_wants_revision = wants_revision(prompt.response);
+            addChatLine(L"Fenrus", toWide(prompt.response), color);
+            updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
+            finishWorkerSubplanReview(worker_id);
+            return;
+        }
     }
 
     if (startsWith(prompt.tag, "fenrus-review")) {
@@ -2212,7 +2643,20 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
         return;
     }
 
-    if (startsWith(prompt.tag, "worker-")) {
+    if (isSubworkerId(base_id) && startsWith(prompt.tag, base_id + "-")) {
+        addChatLine(label, toWide(prompt.response), color);
+        if (!worker_finished_[base_id]) {
+            worker_finished_[base_id] = true;
+        }
+        updateAgentStatus(base_id, "done");
+        std::string parent_worker = parentWorkerIdForSubworker(base_id);
+        if (!parent_worker.empty() && areAllSubworkersDone(parent_worker)) {
+            onSubworkersDone(parent_worker);
+        }
+        return;
+    }
+
+    if (isPrimaryWorkerId(base_id) && startsWith(prompt.tag, base_id + "-synthesis")) {
         addChatLine(label, toWide(prompt.response), color);
         if (!worker_finished_[base_id]) {
             worker_finished_[base_id] = true;
@@ -2246,7 +2690,7 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
             if (phase_ == Phase::Execution) {
                 interventions = applySupervisorDirectives(base_id, prompt.response);
             }
-            bool peer_note_sent = applyPeerLeaderNote(base_id, prompt.response);
+            bool peer_note_sent = isLeaderId(base_id) && applyPeerLeaderNote(base_id, prompt.response);
             if (interventions > 0) {
                 addChatLine(L"System",
                     toWide(base_id) + L" issued " + std::to_wstring(interventions) + L" supervisory correction(s).",
@@ -2257,9 +2701,17 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
                     toWide(base_id) + L" also reviewed the other leader's work.",
                     kDimText);
             }
-            updateAgentStatus(base_id, leaderBaselineStatus(base_id));
+            if (isLeaderId(base_id)) {
+                updateAgentStatus(base_id, leaderBaselineStatus(base_id));
+            } else {
+                restoreNonLeaderStatus(base_id);
+            }
         } else {
-            updateAgentStatus(base_id, isLeaderId(base_id) ? leaderBaselineStatus(base_id) : "done");
+            if (isLeaderId(base_id)) {
+                updateAgentStatus(base_id, leaderBaselineStatus(base_id));
+            } else {
+                restoreNonLeaderStatus(base_id);
+            }
         }
         return;
     }
@@ -2272,7 +2724,7 @@ void AppWindow::handleAgentTermination(AgentProcess* proc) {
         return;
     }
 
-    const std::string base_id = baseAgentIdFromProcess(proc->id);
+    const std::string base_id = resolveAgentIdForProcess(proc->id);
     if (proc->usesCodexExecTransport()) {
         proc->finalizeFinishedRun();
         if (proc->status == AgentStatus::Error && phase_ != Phase::Complete) {
@@ -2333,6 +2785,7 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     synthesis_result_.clear();
     validation_result_.clear();
     worker_finished_.clear();
+    worker_subplan_states_.clear();
     last_completed_response_.clear();
     legacy_prompt_tags_.clear();
     legacy_prompt_agents_.clear();
@@ -2349,11 +2802,12 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     default_profile_ = buildProfileFromToolbar(false);
 
     tree_agents_.clear();
-    tree_agents_.push_back({ "erasmus", L"Erasmus", "leader", "planning", {} });
+    TreeAgent erasmus{ "erasmus", L"Erasmus", "leader", "planning", {} };
+    erasmus.children.push_back({ "worker-1", L"Worker 1", "worker", "waiting", {} });
+    erasmus.children.push_back({ "worker-2", L"Worker 2", "worker", "waiting", {} });
+    erasmus.children.push_back({ "worker-3", L"Worker 3", "worker", "waiting", {} });
+    tree_agents_.push_back(std::move(erasmus));
     tree_agents_.push_back({ "fenrus", L"Fenrus", "leader", "waiting", {} });
-    tree_agents_.push_back({ "worker-1", L"Worker 1", "worker", "waiting", {} });
-    tree_agents_.push_back({ "worker-2", L"Worker 2", "worker", "waiting", {} });
-    tree_agents_.push_back({ "worker-3", L"Worker 3", "worker", "waiting", {} });
 
     selected_agent_id_ = "erasmus";
     selected_terminal_agent_id_ = "erasmus";
@@ -2441,9 +2895,25 @@ void AppWindow::refreshTree() {
 }
 
 void AppWindow::initAutomation() {
-    { FILE* f = fopen("_auto_events.jsonl", "w"); if (f) fclose(f); }
-    { FILE* f = fopen("_auto_resp.jsonl", "w"); if (f) fclose(f); }
-    logEvent(json{{"ts", static_cast<unsigned long long>(GetTickCount64())}, {"type", "session_start"}}.dump());
+    if (const char* env = std::getenv("WIZARD_TEAM_APP_AUTOMATION_PREFIX")) {
+        std::string value = trimCopy(std::string(env));
+        if (!value.empty()) {
+            automation_prefix_ = value;
+        }
+    }
+    automation_cmd_path_ = automation_prefix_ + "_cmd.json";
+    automation_resp_path_ = automation_prefix_ + "_resp.jsonl";
+    automation_events_path_ = automation_prefix_ + "_events.jsonl";
+
+    { FILE* f = _wfopen(automation_events_path_.c_str(), L"w"); if (f) fclose(f); }
+    { FILE* f = _wfopen(automation_resp_path_.c_str(), L"w"); if (f) fclose(f); }
+    appendFile(automation_events_path_,
+        json{
+            {"ts", static_cast<unsigned long long>(GetTickCount64())},
+            {"type", "session_start"},
+            {"pid", static_cast<unsigned int>(GetCurrentProcessId())},
+            {"automation_prefix", automation_prefix_}
+        }.dump());
 }
 
 HWND AppWindow::automationControl(const std::string& name) const {
@@ -2673,7 +3143,7 @@ std::string AppWindow::buildAgentTranscript(const std::string& agent_id) {
 }
 
 void AppWindow::pollAutomation() {
-    std::ifstream input("_auto_cmd.json", std::ios::binary);
+    std::ifstream input(automation_cmd_path_, std::ios::binary);
     if (!input) {
         return;
     }
@@ -2801,7 +3271,7 @@ void AppWindow::pollAutomation() {
         resp["msg"] = ex.what();
     }
 
-    appendFile("_auto_resp.jsonl", resp.dump());
+    appendFile(automation_resp_path_, resp.dump());
 }
 
 std::string AppWindow::buildSnapshot() {
@@ -2810,7 +3280,7 @@ std::string AppWindow::buildSnapshot() {
     snap["hwnd"] = static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(hwnd_));
     snap["tab"] = current_tab_;
     snap["phase"] = currentPhaseLabel();
-    snap["agents"] = tree_agents_.size();
+    snap["agents"] = countTreeAgents(tree_agents_);
     snap["chat_lines"] = chat_lines_.size();
     snap["prompt"] = toUtf8(controlText(prompt_edit_));
     snap["selected_agent"] = selected_agent_id_;
@@ -2821,6 +3291,7 @@ std::string AppWindow::buildSnapshot() {
     snap["pending_trust_project"] = pending_trust_project_;
     snap["headless_prompts"] = headless_prompts_;
     snap["background_launch_mode"] = background_launch_mode_;
+    snap["automation_prefix"] = automation_prefix_;
     snap["default_provider"] = launchPresetName(default_profile_.preset);
     snap["codex_cli_available"] = codexCliAvailable();
     snap["codex_cli_path"] = resolveCodexCliPath();
@@ -2828,21 +3299,37 @@ std::string AppWindow::buildSnapshot() {
     json providers = json::object();
     json backends = json::object();
     json statuses = json::object();
-    for (const auto& agent : tree_agents_) {
-        LaunchProfile profile = profileForAgent(agent.id);
-        providers[agent.id] = launchPresetName(profile.preset);
-        backends[agent.id] = (profile.preset == LaunchPreset::Codex && profile.interactive_backend == SessionBackend::ConPty)
-            ? "pty"
-            : "legacy";
-        statuses[agent.id] = agent.status;
-    }
+    json children = json::object();
+    std::function<void(const std::vector<TreeAgent>&)> append = [&](const std::vector<TreeAgent>& agents) {
+        for (const auto& agent : agents) {
+            LaunchProfile profile = profileForAgent(agent.id);
+            providers[agent.id] = launchPresetName(profile.preset);
+            backends[agent.id] = (profile.preset == LaunchPreset::Codex && profile.interactive_backend == SessionBackend::ConPty)
+                ? "pty"
+                : "legacy";
+            statuses[agent.id] = agent.status;
+            children[agent.id] = json::array();
+            for (const auto& child : agent.children) {
+                children[agent.id].push_back(child.id);
+            }
+            append(agent.children);
+        }
+    };
+    append(tree_agents_);
     snap["active_provider_by_agent"] = providers;
     snap["session_backend_by_agent"] = backends;
     snap["agent_status_by_agent"] = statuses;
+    snap["tree_children_by_agent"] = children;
     return snap.dump();
 }
 void AppWindow::shutdownAutomation() {
-    logEvent(json{{"ts", static_cast<unsigned long long>(GetTickCount64())}, {"type", "session_end"}}.dump());
+    appendFile(automation_events_path_,
+        json{
+            {"ts", static_cast<unsigned long long>(GetTickCount64())},
+            {"type", "session_end"},
+            {"pid", static_cast<unsigned int>(GetCurrentProcessId())},
+            {"automation_prefix", automation_prefix_}
+        }.dump());
 }
 
 bool AppWindow::ensureCodexEnvironment(const LaunchProfile& profile, const std::string& cwd) {

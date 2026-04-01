@@ -42,9 +42,11 @@ The app has a file-based IPC layer for programmatic control:
 
 | File | Direction | Purpose |
 |------|-----------|---------|
-| `_auto_cmd.json` | Claude writes | Send commands to the app |
-| `_auto_resp.jsonl` | App writes | Responses (one JSON per line) |
-| `_auto_events.jsonl` | App writes | UI event log |
+| `<prefix>_cmd.json` | Client writes | Send commands to the app |
+| `<prefix>_resp.jsonl` | App writes | Responses (one JSON per line) |
+| `<prefix>_events.jsonl` | App writes | UI event log |
+
+By default the prefix is `_auto`. Set `WIZARD_TEAM_APP_AUTOMATION_PREFIX=<prefix>` to run multiple app instances side by side without their automation channels colliding.
 
 ### Commands
 
@@ -66,8 +68,8 @@ Returns: `{"seq":3,"ts":12347,"status":"ok","lines":[{"sender":"Erasmus","text":
 ### Protocol
 
 - `seq` must increment (duplicates are ignored)
-- Write atomically: write to `.tmp`, then rename to `_auto_cmd.json`
-- Poll `_auto_resp.jsonl` for the response matching your `seq`
+- Write atomically: write to `.tmp`, then rename to `<prefix>_cmd.json`
+- Poll `<prefix>_resp.jsonl` for the response matching your `seq`
 
 ## Architecture
 

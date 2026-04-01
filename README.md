@@ -413,9 +413,11 @@ The app exposes a file-based protocol for programmatic control (used by tests an
 
 | File | Direction | Purpose |
 |------|-----------|---------|
-| `_auto_cmd.json` | Client writes | Commands (`snapshot`, `create_team`, `get_chat`) |
-| `_auto_resp.jsonl` | App writes | JSON responses keyed by `seq` number |
-| `_auto_events.jsonl` | App writes | Session lifecycle events |
+| `<prefix>_cmd.json` | Client writes | Commands (`snapshot`, `create_team`, `get_chat`) |
+| `<prefix>_resp.jsonl` | App writes | JSON responses keyed by `seq` number |
+| `<prefix>_events.jsonl` | App writes | Session lifecycle events |
+
+The default prefix is `_auto`. Set `WIZARD_TEAM_APP_AUTOMATION_PREFIX=<prefix>` to isolate multiple running Team App instances for testing or automation.
 
 ### Tests
 
@@ -423,7 +425,7 @@ The app exposes a file-based protocol for programmatic control (used by tests an
 python src/team_app/test_team_app.py -v
 ```
 
-29 tests across 6 classes: smoke, leader planning, worker execution, chat interaction, protocol validation, and full end-to-end workflow. Tests launch the app as a subprocess and drive it through the file IPC.
+16 tests across 6 classes: smoke, hierarchy execution, leaders-chat bootstrap, leader oversight, multi-instance automation isolation, and trust-prompt automation. Tests launch the app as a subprocess and drive it through the file IPC.
 
 ## MCP Tools (138 tools)
 

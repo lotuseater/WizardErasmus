@@ -27,6 +27,20 @@ struct TreeAgent {
     std::vector<TreeAgent> children;
 };
 
+struct WorkerSubplanState {
+    std::string assignment;
+    std::string plan;
+    std::string erasmus_review;
+    std::string fenrus_review;
+    int review_round = 0;
+    bool erasmus_review_complete = false;
+    bool fenrus_review_complete = false;
+    bool erasmus_wants_revision = false;
+    bool fenrus_wants_revision = false;
+    bool subworkers_launched = false;
+    bool synthesis_started = false;
+};
+
 class AppWindow {
 public:
     int run(HINSTANCE hInstance, int nCmdShow);
@@ -72,12 +86,22 @@ private:
                             const std::wstring& sender, bool add_chat_notice = false,
                             const std::string& tag_prefix = {});
     std::string nextTag(const std::string& prefix);
+    std::string resolveAgentIdForProcess(const std::string& process_id) const;
+    std::vector<std::string> directChildAgentIds(const std::string& parent_id) const;
+    std::vector<std::string> executionSupervisorIds() const;
+    std::vector<std::string> superviseeIds(const std::string& supervisor_id) const;
     std::string currentPhaseLabel() const;
     std::string leaderBaselineStatus(const std::string& leader_id) const;
-    std::string buildOversightPrompt(const std::string& leader_id);
+    std::string buildOversightPrompt(const std::string& supervisor_id);
     bool maybeRunOversight(bool forced = false);
-    int applySupervisorDirectives(const std::string& leader_id, const std::string& response);
+    int applySupervisorDirectives(const std::string& supervisor_id, const std::string& response);
     bool applyPeerLeaderNote(const std::string& leader_id, const std::string& response);
+    void launchWorkerPlanning(const std::string& worker_id);
+    void startWorkerSubplanReview(const std::string& worker_id);
+    void finishWorkerSubplanReview(const std::string& worker_id);
+    void launchSubworkersFor(const std::string& worker_id);
+    bool areAllSubworkersDone(const std::string& worker_id) const;
+    void onSubworkersDone(const std::string& worker_id);
     AgentProcess* ensureAgentSession(const std::string& id, const std::wstring& label,
                                      const std::string& role, const std::string& cwd);
     void handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt& prompt);
@@ -183,6 +207,7 @@ private:
     std::string synthesis_result_;
     std::string validation_result_;
     bool plan_review_pending_ = false;
+    std::map<std::string, WorkerSubplanState> worker_subplan_states_;
     std::map<std::string, int> worker_redirects_without_progress_;
     std::map<std::string, size_t> worker_transcript_size_at_redirect_;
     std::map<std::string, std::string> worker_last_redirect_instruction_;
@@ -208,6 +233,10 @@ private:
     std::map<std::string, std::string> legacy_prompt_tags_;
     std::map<std::string, std::string> legacy_prompt_agents_;
     LaunchProfile default_profile_;
+    std::string automation_prefix_ = "_auto";
+    std::filesystem::path automation_cmd_path_;
+    std::filesystem::path automation_resp_path_;
+    std::filesystem::path automation_events_path_;
 
     AgentManager agents_;
 

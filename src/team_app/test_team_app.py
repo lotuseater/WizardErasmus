@@ -16,14 +16,12 @@ import sys
 import time
 import unittest
 import ctypes
+import uuid
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
 APP_EXE = ROOT / "build" / "src" / "team_app" / "wizard_team_app.exe"
-CMD_FILE = ROOT / "_auto_cmd.json"
-RESP_FILE = ROOT / "_auto_resp.jsonl"
-EVENTS_FILE = ROOT / "_auto_events.jsonl"
 ARTIFACT_FILE = ROOT / "_ui_e2e_result.txt"
 
 STARTUP_WAIT = 2.0
@@ -37,24 +35,38 @@ def get_foreground_hwnd() -> int:
     return int(ctypes.windll.user32.GetForegroundWindow())
 
 
+def automation_paths(prefix: str) -> tuple[Path, Path, Path]:
+    return (
+        ROOT / f"{prefix}_cmd.json",
+        ROOT / f"{prefix}_resp.jsonl",
+        ROOT / f"{prefix}_events.jsonl",
+    )
+
+
+def make_automation_prefix(tag: str) -> str:
+    return f"_auto_{tag}_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+
+
 class AutomationClient:
-    def __init__(self) -> None:
+    def __init__(self, automation_prefix: str) -> None:
         self.seq = 0
+        self.automation_prefix = automation_prefix
+        self.cmd_file, self.resp_file, self.events_file = automation_paths(automation_prefix)
 
     def send(self, cmd: str, **kwargs) -> dict:
         self.seq += 1
         payload = {"seq": self.seq, "cmd": cmd, **kwargs}
 
-        tmp = CMD_FILE.with_suffix(".json.tmp")
+        tmp = self.cmd_file.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(payload), encoding="utf-8")
         for _ in range(20):
             try:
-                os.replace(tmp, CMD_FILE)
+                os.replace(tmp, self.cmd_file)
                 break
             except PermissionError:
                 time.sleep(0.05)
         else:
-            os.replace(tmp, CMD_FILE)
+            os.replace(tmp, self.cmd_file)
 
         deadline = time.time() + SHORT_TIMEOUT
         while time.time() < deadline:
@@ -65,9 +77,9 @@ class AutomationClient:
         raise TimeoutError(f"no response for {cmd} seq={self.seq}")
 
     def _find_response(self, seq: int) -> dict | None:
-        if not RESP_FILE.exists():
+        if not self.resp_file.exists():
             return None
-        for line in RESP_FILE.read_text(encoding="utf-8", errors="replace").splitlines():
+        for line in self.resp_file.read_text(encoding="utf-8", errors="replace").splitlines():
             if not line.strip():
                 continue
             try:
@@ -164,8 +176,13 @@ class AutomationClient:
         raise TimeoutError(f"chat never contained {text!r}: {last[-5:] if last else last}")
 
 
-def clean_auto_files() -> None:
-    for pattern in ("_auto_*", "_wp_*", "_wr_*", "_ui_e2e_result.txt"):
+def clean_auto_files(automation_prefix: str | None = None) -> None:
+    patterns = (
+        f"{automation_prefix}_cmd.json",
+        f"{automation_prefix}_resp.jsonl",
+        f"{automation_prefix}_events.jsonl",
+    ) if automation_prefix else ("_auto_*", "_wp_*", "_wr_*", "_ui_e2e_result.txt")
+    for pattern in patterns:
         for path in glob.glob(str(ROOT / pattern)):
             try:
                 os.remove(path)
@@ -173,12 +190,14 @@ def clean_auto_files() -> None:
                 pass
 
 
-def launch_app(*, headless_prompts: bool = True, home_override: Path | None = None, background: bool = True) -> subprocess.Popen:
+def launch_app(*, automation_prefix: str, headless_prompts: bool = True,
+               home_override: Path | None = None, background: bool = True) -> subprocess.Popen:
     if not APP_EXE.exists():
         raise FileNotFoundError(f"app not found: {APP_EXE}")
 
-    clean_auto_files()
+    clean_auto_files(automation_prefix)
     env = os.environ.copy()
+    env["WIZARD_TEAM_APP_AUTOMATION_PREFIX"] = automation_prefix
     env["WIZARD_TEAM_APP_HEADLESS_PROMPTS"] = "1" if headless_prompts else "0"
     env["WIZARD_TEAM_APP_NO_ACTIVATE"] = "1" if background else "0"
     if home_override is not None:
@@ -235,13 +254,14 @@ def configure_fake_backend(client: AutomationClient) -> None:
 class TestUiAutomation(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.proc = launch_app()
-        cls.client = AutomationClient()
+        cls.automation_prefix = make_automation_prefix("ui")
+        cls.proc = launch_app(automation_prefix=cls.automation_prefix)
+        cls.client = AutomationClient(cls.automation_prefix)
 
     @classmethod
     def tearDownClass(cls):
         kill_app(cls.proc)
-        clean_auto_files()
+        clean_auto_files(cls.automation_prefix)
 
     def test_01_startup_snapshot(self):
         snap = self.client.snapshot()
@@ -249,12 +269,13 @@ class TestUiAutomation(unittest.TestCase):
         self.assertEqual(snap["agents"], 0)
         self.assertIn("codex_cli_available", snap)
         self.assertIn("codex_cli_path", snap)
+        self.assertEqual(snap["automation_prefix"], self.automation_prefix)
         self.assertTrue(snap["background_launch_mode"])
         if snap["hwnd"]:
             fg = get_foreground_hwnd()
             if fg:
                 self.assertNotEqual(fg, snap["hwnd"])
-        self.assertTrue(EVENTS_FILE.exists())
+        self.assertTrue(self.client.events_file.exists())
 
     def test_02_controls_can_be_driven_in_background(self):
         self.assertEqual(self.client.ui_set_text("prompt", "background-safe task")["status"], "ok")
@@ -285,7 +306,7 @@ class TestUiAutomation(unittest.TestCase):
         configure_fake_backend(self.client)
         self.client.ui_set_text("prompt", "Warm up the team UI")
         self.client.ui_click("go")
-        self.client.wait_for(lambda snap: snap["agents"] == 5, PIPELINE_TIMEOUT, "agents did not appear")
+        self.client.wait_for(lambda snap: snap["agents"] >= 5, PIPELINE_TIMEOUT, "agents did not appear")
         self.client.select_agent("worker-1", switch_to_terminal=False)
         self.client.ui_select_combo("launcher", 1)
         self.client.ui_invoke("agent_override_current")
@@ -296,42 +317,48 @@ class TestUiAutomation(unittest.TestCase):
 class TestDeterministicPipeline(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.proc = launch_app()
-        cls.client = AutomationClient()
+        cls.automation_prefix = make_automation_prefix("pipeline")
+        cls.proc = launch_app(automation_prefix=cls.automation_prefix)
+        cls.client = AutomationClient(cls.automation_prefix)
         configure_fake_backend(cls.client)
         cls.client.ui_set_text(
             "prompt",
             "Create a file called '_ui_e2e_result.txt' containing the text 'UI E2E pass'",
         )
         cls.client.ui_click("go")
-        cls.client.wait_for(lambda snap: snap["agents"] == 5, PIPELINE_TIMEOUT, "team did not start")
+        cls.client.wait_for(lambda snap: snap["agents"] >= 14, PIPELINE_TIMEOUT, "full team did not start")
         cls.summary = cls.client.wait_for_summary("VERDICT: PASS", PIPELINE_TIMEOUT)
 
     @classmethod
     def tearDownClass(cls):
         kill_app(cls.proc)
-        clean_auto_files()
+        clean_auto_files(cls.automation_prefix)
 
     def test_01_pipeline_reaches_summary(self):
         snap = self.client.snapshot()
         self.assertEqual(snap["status"], "ok")
         self.assertEqual(snap["tab"], 2)
         self.assertEqual(snap["phase"], "complete")
-        self.assertEqual(snap["agents"], 5)
+        self.assertEqual(snap["agents"], 14)
         self.assertEqual(snap["default_provider"], "custom-legacy")
-        self.assertEqual(snap["terminal_tab_count"], 5)
+        self.assertEqual(snap["terminal_tab_count"], 14)
         self.assertEqual(snap["agent_status_by_agent"]["erasmus"], "complete")
         self.assertEqual(snap["agent_status_by_agent"]["fenrus"], "complete")
+        self.assertEqual(snap["tree_children_by_agent"]["erasmus"], ["worker-1", "worker-2", "worker-3"])
+        self.assertEqual(len(snap["tree_children_by_agent"]["worker-1"]), 3)
         self.assertIn("PASS", self.summary)
 
     def test_02_worker_terminal_tabs_are_selectable(self):
         self.assertEqual(self.client.ui_select_tab("tab", 1)["status"], "ok")
-        self.assertEqual(self.client.ui_select_tab("agent_tab", 2)["status"], "ok")
+        self.assertEqual(self.client.select_agent("worker-1", switch_to_terminal=True)["status"], "ok")
         snap = self.client.snapshot()
         self.assertEqual(snap["tab"], 1)
         self.assertEqual(snap["selected_terminal_id"], "worker-1")
-        transcript = self.client.wait_for_terminal("worker-1", "Worker 1 complete")
-        self.assertIn("Worker 1 complete", transcript)
+        transcript = self.client.wait_for_terminal("worker-1", "worker-1 synthesis complete")
+        self.assertIn("worker-1 synthesis complete", transcript)
+        self.assertEqual(self.client.select_agent("worker-1-subworker-1", switch_to_terminal=True)["status"], "ok")
+        subworker_transcript = self.client.wait_for_terminal("worker-1-subworker-1", "worker-1-subworker-1 complete")
+        self.assertIn("worker-1-subworker-1 complete", subworker_transcript)
 
     def test_03_terminal_composer_routes_messages(self):
         self.client.select_agent("worker-2", switch_to_terminal=True)
@@ -361,37 +388,39 @@ class TestDeterministicPipeline(unittest.TestCase):
 class TestLeadersChatBootstrap(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.proc = launch_app()
-        cls.client = AutomationClient()
+        cls.automation_prefix = make_automation_prefix("leaders")
+        cls.proc = launch_app(automation_prefix=cls.automation_prefix)
+        cls.client = AutomationClient(cls.automation_prefix)
         configure_fake_backend(cls.client)
         cls.client.ui_set_text(
             "chat_input",
             "Create a file called '_ui_e2e_result.txt' containing the text 'UI E2E pass'",
         )
         cls.client.ui_click("chat_send")
-        cls.client.wait_for(lambda snap: snap["agents"] == 5, PIPELINE_TIMEOUT, "leaders chat did not bootstrap the team")
+        cls.client.wait_for(lambda snap: snap["agents"] >= 14, PIPELINE_TIMEOUT, "leaders chat did not bootstrap the team")
 
     @classmethod
     def tearDownClass(cls):
         kill_app(cls.proc)
-        clean_auto_files()
+        clean_auto_files(cls.automation_prefix)
 
     def test_leaders_chat_creates_full_team(self):
         snap = self.client.snapshot()
-        self.assertEqual(snap["agents"], 5)
-        self.assertEqual(snap["terminal_tab_count"], 5)
+        self.assertEqual(snap["agents"], 14)
+        self.assertEqual(snap["terminal_tab_count"], 14)
         self.assertIn(snap["selected_terminal_id"], {"erasmus", "fenrus", "worker-1", "worker-2", "worker-3"})
 
 
 class TestLeaderOversight(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.proc = launch_app()
-        cls.client = AutomationClient()
+        cls.automation_prefix = make_automation_prefix("oversight")
+        cls.proc = launch_app(automation_prefix=cls.automation_prefix)
+        cls.client = AutomationClient(cls.automation_prefix)
         configure_fake_backend(cls.client)
         cls.client.ui_set_text("prompt", "Oversight regression exercise for Team App")
         cls.client.ui_click("go")
-        cls.client.wait_for(lambda snap: snap["agents"] == 5, PIPELINE_TIMEOUT, "team did not start")
+        cls.client.wait_for(lambda snap: snap["agents"] >= 14, PIPELINE_TIMEOUT, "team did not start")
         cls.client.wait_for(
             lambda snap: snap["phase"] == "execution"
             and snap["agent_status_by_agent"]["erasmus"] == "supervising"
@@ -403,7 +432,7 @@ class TestLeaderOversight(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         kill_app(cls.proc)
-        clean_auto_files()
+        clean_auto_files(cls.automation_prefix)
 
     def test_leaders_can_force_oversight_and_note_each_other(self):
         self.assertEqual(self.client.ui_invoke("force_oversight")["status"], "ok")
@@ -421,8 +450,9 @@ class TestTrustPromptAutomation(unittest.TestCase):
         cls.temp_home = ROOT / "_team_app_test_home"
         if cls.temp_home.exists():
             shutil.rmtree(cls.temp_home)
-        cls.proc = launch_app(home_override=cls.temp_home)
-        cls.client = AutomationClient()
+        cls.automation_prefix = make_automation_prefix("trust")
+        cls.proc = launch_app(automation_prefix=cls.automation_prefix, home_override=cls.temp_home)
+        cls.client = AutomationClient(cls.automation_prefix)
         cls.client.set_headless_prompts(True)
         cls.project_dir = ROOT / "_team_app_trust_project"
         cls.project_dir.mkdir(exist_ok=True)
@@ -430,7 +460,7 @@ class TestTrustPromptAutomation(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         kill_app(cls.proc)
-        clean_auto_files()
+        clean_auto_files(cls.automation_prefix)
         shutil.rmtree(cls.temp_home, ignore_errors=True)
         shutil.rmtree(cls.project_dir, ignore_errors=True)
 
@@ -454,6 +484,55 @@ class TestTrustPromptAutomation(unittest.TestCase):
         config_path = self.temp_home / ".codex" / "config.toml"
         self.assertTrue(config_path.exists())
         self.assertIn("trust_level = \"trusted\"", config_path.read_text(encoding="utf-8"))
+
+
+class TestMultiInstanceIsolation(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.prefix_a = make_automation_prefix("multi_a")
+        cls.prefix_b = make_automation_prefix("multi_b")
+        cls.proc_a = launch_app(automation_prefix=cls.prefix_a)
+        cls.proc_b = launch_app(automation_prefix=cls.prefix_b)
+        cls.client_a = AutomationClient(cls.prefix_a)
+        cls.client_b = AutomationClient(cls.prefix_b)
+        configure_fake_backend(cls.client_a)
+        configure_fake_backend(cls.client_b)
+
+    @classmethod
+    def tearDownClass(cls):
+        kill_app(cls.proc_a)
+        kill_app(cls.proc_b)
+        clean_auto_files(cls.prefix_a)
+        clean_auto_files(cls.prefix_b)
+
+    def test_instances_do_not_cross_talk(self):
+        self.assertEqual(self.client_a.snapshot()["automation_prefix"], self.prefix_a)
+        self.assertEqual(self.client_b.snapshot()["automation_prefix"], self.prefix_b)
+
+        self.client_a.ui_set_text("prompt", "Instance A multi-instance isolation task")
+        self.client_a.ui_click("go")
+        self.client_a.wait_for(lambda snap: snap["agents"] >= 14, PIPELINE_TIMEOUT, "instance A did not start")
+
+        snap_b = self.client_b.snapshot()
+        self.assertEqual(snap_b["agents"], 0)
+        self.assertEqual(snap_b["phase"], "idle")
+        self.assertFalse(any(
+            "Instance A multi-instance isolation task" in line.get("text", "")
+            for line in self.client_b.get_chat()
+        ))
+
+        self.client_b.ui_set_text("prompt", "Instance B multi-instance isolation task")
+        self.client_b.ui_click("go")
+        self.client_b.wait_for(lambda snap: snap["agents"] >= 14, PIPELINE_TIMEOUT, "instance B did not start")
+
+        snap_a = self.client_a.snapshot()
+        snap_b = self.client_b.snapshot()
+        self.assertEqual(snap_a["automation_prefix"], self.prefix_a)
+        self.assertEqual(snap_b["automation_prefix"], self.prefix_b)
+        self.assertEqual(snap_a["agents"], 14)
+        self.assertEqual(snap_b["agents"], 14)
+        self.assertTrue(self.client_a.events_file.exists())
+        self.assertTrue(self.client_b.events_file.exists())
 
 
 if __name__ == "__main__":
