@@ -1223,10 +1223,14 @@ def _gather_local_llm_context(user_input: str, cwd: str) -> dict:
     Lightweight — no Python model loading (WIZARD_HOOK=1 stays respected).
     Uses only SQLite reads and HTTP calls. Target: < 1s total.
 
+    Disabled by default. Set WIZARD_LOCAL_LLM_ENABLED=1 to enable.
+
     Auto-triggers background scan if:
     - No .wizard_project_graph.db exists yet (first use in this project)
     - DB is older than 1 hour (incremental rescan for changed files)
     """
+    if os.environ.get("WIZARD_LOCAL_LLM_ENABLED", "0") != "1":
+        return {}
     result = {}
     graph_db = os.path.join(cwd, ".wizard_project_graph.db")
 
