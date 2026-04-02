@@ -3,11 +3,13 @@
 #include <windows.h>
 #include <commctrl.h>
 
+#include <atomic>
 #include <filesystem>
 #include <map>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "agent_process.h"
@@ -213,7 +215,7 @@ private:
     HBRUSH status_divider_brush_ = nullptr;
 
     int current_tab_ = 0;
-    TerminalPresentationMode terminal_mode_ = TerminalPresentationMode::Mixed;
+    TerminalPresentationMode terminal_mode_ = TerminalPresentationMode::Readable;
     bool terminal_show_low_signal_ = false;
     std::vector<ChatLine> chat_lines_;
     std::mutex chat_mutex_;
@@ -285,6 +287,9 @@ private:
     std::filesystem::path run_artifact_dir_;
 
     AgentManager agents_;
+    std::thread project_scan_thread_;
+    std::atomic<bool> shutting_down_{ false };
+    std::atomic<unsigned long long> project_scan_generation_{ 0 };
 
     int auto_last_seq_ = 0;
     std::string mcp_status_ = "not_checked";

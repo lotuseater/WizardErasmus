@@ -5,6 +5,10 @@ import time
 from pathlib import Path
 
 
+def env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def extract_tag(text: str) -> str:
     match = re.search(r"<<([^:<>]+):BEGIN>>", text)
     return match.group(1) if match else ""
@@ -38,6 +42,19 @@ def maybe_create_requested_file(prompt: str) -> str:
     return f"Created {path.name} with requested content."
 
 
+def build_subplan(worker_id: str) -> str:
+    return (
+        "## Sub-plan\n"
+        "### Subworker 1\n"
+        f"- Take the first concrete slice of {worker_id}'s assignment and deliver the primary artifact.\n"
+        "### Subworker 2\n"
+        f"- Verify or implement the second concrete slice needed to finish {worker_id}'s assignment.\n"
+        "### Subworker 3\n"
+        f"- Review risk, tests, and final checks for {worker_id}'s assignment.\n"
+        "Keep the work direct and verifiable."
+    )
+
+
 def build_response(prompt: str) -> str:
     lower = prompt.lower()
     created = maybe_create_requested_file(prompt)
@@ -58,6 +75,8 @@ def build_response(prompt: str) -> str:
         return "The plan is concrete and executable. No revision is required; proceed to worker execution.\nDECISION: EXECUTE"
 
     if "reviewing worker-" in lower and "sub-plan" in lower:
+        if env_flag("WIZARD_FAKE_REVISE_WORKER3_SUBPLAN") and "worker-3" in lower:
+            time.sleep(1.0)
         reviewer = "Fenrus" if "you are fenrus" in lower else "Erasmus"
         return f"{reviewer} review: the sub-plan is concrete enough to execute.\nDECISION: APPROVE"
 
@@ -66,6 +85,13 @@ def build_response(prompt: str) -> str:
 
     if "you are erasmus supervising a live wizard team app run" in lower or "you are fenrus supervising a live wizard team app run" in lower:
         if "current phase: execution" in lower:
+            if env_flag("WIZARD_FAKE_REVISE_WORKER3_SUBPLAN"):
+                return (
+                    "worker-1: CONTINUE\n"
+                    "worker-2: CONTINUE\n"
+                    "worker-3: REVISE | Revise the split so the three subworkers own distinct slices with no overlap before execution begins.\n"
+                    "LEADER_NOTE | Require a cleaner worker-3 split before calling the execution healthy."
+                )
             if "you are erasmus" in lower:
                 return (
                     "worker-1: CONTINUE\n"
@@ -84,16 +110,14 @@ def build_response(prompt: str) -> str:
     if "inside wizard team app. plan your assigned work before execution" in lower and "subworker 1" in lower:
         worker_match = re.search(r"you are (worker-\d+)", lower)
         worker_id = worker_match.group(1) if worker_match else "worker-1"
-        return (
-            "## Sub-plan\n"
-            "### Subworker 1\n"
-            f"- Take the first concrete slice of {worker_id}'s assignment and deliver the primary artifact.\n"
-            "### Subworker 2\n"
-            f"- Verify or implement the second concrete slice needed to finish {worker_id}'s assignment.\n"
-            "### Subworker 3\n"
-            f"- Review risk, tests, and final checks for {worker_id}'s assignment.\n"
-            "Keep the work direct and verifiable."
-        )
+        if env_flag("WIZARD_FAKE_REVISE_WORKER3_SUBPLAN") and worker_id == "worker-3":
+            time.sleep(1.0)
+        return build_subplan(worker_id)
+
+    if "revise the delegation plan instead of executing the task" in lower and "subworker 1" in lower:
+        worker_match = re.search(r"(worker-\d+)", lower)
+        worker_id = worker_match.group(1) if worker_match else "worker-1"
+        return build_subplan(worker_id)
 
     if "supervising a live wizard team app run" in lower and "-subworker-" in lower:
         subworkers = sorted(set(re.findall(r"(worker-\d+-subworker-\d+):", lower)))

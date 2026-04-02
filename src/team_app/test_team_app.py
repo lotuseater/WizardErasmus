@@ -649,6 +649,57 @@ class TestLeaderOversight(unittest.TestCase):
         self.assertIn(snap["phase"], {"execution", "synthesis", "validation", "complete"})
 
 
+class TestWorkerSubplanRevision(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.automation_prefix = make_automation_prefix("subplan_revision")
+        cls.proc = launch_app(
+            automation_prefix=cls.automation_prefix,
+            extra_env={
+                "WIZARD_FAKE_REVISE_WORKER3_SUBPLAN": "1",
+            },
+        )
+        cls.client = AutomationClient(cls.automation_prefix)
+        configure_fake_backend(cls.client)
+        cls.client.ui_set_text("prompt", "Sub-plan revision regression for Team App")
+        cls.client.ui_click("go")
+        cls.client.wait_for(
+            lambda snap: snap["phase"] == "execution"
+            and snap["agent_status_by_agent"].get("worker-3") == "planning"
+            and snap["tree_children_by_agent"].get("worker-3") == [],
+            PIPELINE_TIMEOUT,
+            "worker-3 never reached pre-subworker planning state",
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        kill_app(cls.proc)
+        clean_auto_files(cls.automation_prefix)
+
+    def test_supervisor_revision_keeps_worker_in_planning_until_subworkers_launch(self):
+        deadline = time.time() + PIPELINE_TIMEOUT
+        while time.time() < deadline:
+            response = self.client.ui_invoke("force_oversight")
+            if response.get("status") == "ok":
+                try:
+                    self.client.wait_for_chat_text("Worker 3's sub-plan", timeout=2.0)
+                    break
+                except TimeoutError:
+                    pass
+            time.sleep(POLL_INTERVAL)
+        else:
+            self.fail("leader oversight never redirected worker-3 back through sub-plan revision")
+
+        snap = self.client.wait_for(
+            lambda current: current["agent_status_by_agent"].get("worker-3") == "planning"
+            and current["tree_children_by_agent"].get("worker-3") == [],
+            PIPELINE_TIMEOUT,
+            "worker-3 left planning or launched subworkers during a sub-plan revision",
+        )
+        self.assertEqual(snap["agent_status_by_agent"]["worker-3"], "planning")
+        self.assertEqual(snap["tree_children_by_agent"]["worker-3"], [])
+
+
 class TestTrustPromptAutomation(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

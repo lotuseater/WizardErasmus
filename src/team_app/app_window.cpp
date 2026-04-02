@@ -815,6 +815,12 @@ constexpr unsigned long long kWorkerSoftRuntimeMs = 180000;
 constexpr unsigned long long kWorkerIdleRuntimeMs = 60000;
 constexpr unsigned long long kAutoResumeRetryBaseMs = 5000;
 constexpr unsigned long long kAutoResumeRetryMaxMs = 30000;
+constexpr int kProjectScanTimeoutMs = 5000;
+
+struct ProjectScanResult {
+    unsigned long long generation = 0;
+    std::string summary;
+};
 
 unsigned long long automaticResumeRetryDelayMs(int resume_attempts) {
     unsigned long long multiplier = static_cast<unsigned long long>(std::max(1, resume_attempts + 1));
@@ -1093,9 +1099,11 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_TEAM_CREATED:
         if (lp) {
-            std::unique_ptr<std::string> summary(reinterpret_cast<std::string*>(lp));
-            if (!summary->empty()) {
-                project_summary_ = *summary;
+            std::unique_ptr<ProjectScanResult> result(reinterpret_cast<ProjectScanResult*>(lp));
+            if (!shutting_down_ &&
+                result->generation == project_scan_generation_.load() &&
+                !result->summary.empty()) {
+                project_summary_ = result->summary;
                 ++token_metrics_.local_llm_calls;
                 addChatLine(L"System", L"Indexed project: " + toWide(project_summary_), kDimText);
             }
@@ -1217,6 +1225,7 @@ void AppWindow::onCreate(HWND hwnd) {
     default_profile_.use_default = false;
     default_profile_.interactive_backend = SessionBackend::ConPty;
     default_profile_.dangerous_mode = true;
+    shutting_down_ = false;
     if (const char* env = std::getenv("WIZARD_TEAM_APP_HEADLESS_PROMPTS")) {
         headless_prompts_ = std::string_view(env) == "1";
     }
@@ -1391,7 +1400,7 @@ void AppWindow::createTabPanel(HWND parent, HINSTANCE hInst) {
     ComboBox_AddString(terminal_mode_combo_, L"Raw");
     ComboBox_AddString(terminal_mode_combo_, L"Mixed");
     ComboBox_AddString(terminal_mode_combo_, L"Readable");
-    ComboBox_SetCurSel(terminal_mode_combo_, 1);
+    ComboBox_SetCurSel(terminal_mode_combo_, 2);
 
     terminal_trace_check_ = CreateWindowExW(0, L"BUTTON", L"Show Trace",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
@@ -1595,23 +1604,14 @@ void AppWindow::onSize(int w, int h) {
     int tcy = cy + agent_rc.top;
     int tcw = agent_rc.right - agent_rc.left;
     int tch = agent_rc.bottom - agent_rc.top;
-    MoveWindow(terminal_meta_label_, tcx, tcy + 2, std::max(120, tcw - 232), terminal_header_h, TRUE);
-    MoveWindow(terminal_mode_combo_, tcx + std::max(120, tcw - 224), tcy, 96, terminal_header_h, TRUE);
+    MoveWindow(terminal_meta_label_, tcx, tcy + 2, std::max(120, tcw - 128), terminal_header_h, TRUE);
+    MoveWindow(terminal_mode_combo_, tcx, tcy, 0, 0, TRUE);
     MoveWindow(terminal_trace_check_, tcx + std::max(120, tcw - 120), tcy + 4, 116, 22, TRUE);
 
     int terminal_body_y = tcy + terminal_header_h + 6;
     int terminal_body_h = std::max(50, tch - input_h - hint_h - terminal_header_h - 16);
-    int raw_h = terminal_body_h;
-    int rich_h = terminal_body_h;
-    int rich_y = terminal_body_y;
-    if (terminal_mode_ == TerminalPresentationMode::Mixed) {
-        raw_h = std::max(70, (terminal_body_h * 58) / 100);
-        rich_y = terminal_body_y + raw_h + 8;
-        rich_h = std::max(54, terminal_body_h - raw_h - 8);
-    }
-
-    MoveWindow(terminal_view_.hwnd(), tcx, terminal_body_y, tcw, raw_h, TRUE);
-    MoveWindow(terminal_rich_, tcx, rich_y, tcw, rich_h, TRUE);
+    MoveWindow(terminal_view_.hwnd(), tcx, terminal_body_y, tcw, terminal_body_h, TRUE);
+    MoveWindow(terminal_rich_, tcx, terminal_body_y, tcw, terminal_body_h, TRUE);
     MoveWindow(terminal_hint_label_, tcx, tcy + tch - input_h - hint_h - 6, std::max(80, tcw - send_w - 6), hint_h, TRUE);
     MoveWindow(terminal_input_, tcx, tcy + tch - input_h, std::max(50, tcw - send_w - 4), input_h, TRUE);
     MoveWindow(terminal_send_, tcx + tcw - send_w, tcy + tch - input_h, send_w, input_h, TRUE);
@@ -1652,10 +1652,10 @@ void AppWindow::showTab(int index) {
 
     show(agent_tab_ctrl_, terminals);
     show(terminal_meta_label_, terminals);
-    show(terminal_mode_combo_, terminals);
-    show(terminal_trace_check_, terminals && terminal_mode_ != TerminalPresentationMode::Raw);
-    show(terminal_view_.hwnd(), terminals && terminal_mode_ != TerminalPresentationMode::Readable);
-    show(terminal_rich_, terminals && terminal_mode_ != TerminalPresentationMode::Raw);
+    show(terminal_mode_combo_, false);
+    show(terminal_trace_check_, terminals);
+    show(terminal_view_.hwnd(), false);
+    show(terminal_rich_, terminals);
     show(terminal_hint_label_, terminals);
     show(terminal_input_, terminals);
     show(terminal_send_, terminals);
@@ -1683,27 +1683,19 @@ void AppWindow::showTab(int index) {
 void AppWindow::refreshTerminalPresentationVisibility() {
     bool terminals = (current_tab_ == 1);
     ShowWindow(terminal_meta_label_, terminals ? SW_SHOW : SW_HIDE);
-    ShowWindow(terminal_mode_combo_, terminals ? SW_SHOW : SW_HIDE);
-    ShowWindow(terminal_trace_check_,
-        (terminals && terminal_mode_ != TerminalPresentationMode::Raw) ? SW_SHOW : SW_HIDE);
-    ShowWindow(terminal_view_.hwnd(),
-        (terminals && terminal_mode_ != TerminalPresentationMode::Readable) ? SW_SHOW : SW_HIDE);
-    ShowWindow(terminal_rich_,
-        (terminals && terminal_mode_ != TerminalPresentationMode::Raw) ? SW_SHOW : SW_HIDE);
+    ShowWindow(terminal_mode_combo_, SW_HIDE);
+    ShowWindow(terminal_trace_check_, terminals ? SW_SHOW : SW_HIDE);
+    ShowWindow(terminal_view_.hwnd(), SW_HIDE);
+    ShowWindow(terminal_rich_, terminals ? SW_SHOW : SW_HIDE);
     refreshContentZOrder();
 }
 
 void AppWindow::setTerminalPresentationMode(TerminalPresentationMode mode) {
-    terminal_mode_ = mode;
+    (void)mode;
+    terminal_mode_ = TerminalPresentationMode::Readable;
     if (terminal_mode_combo_) {
-        int combo_index = 1;
-        if (mode == TerminalPresentationMode::Raw) {
-            combo_index = 0;
-        } else if (mode == TerminalPresentationMode::Readable) {
-            combo_index = 2;
-        }
-        if (ComboBox_GetCurSel(terminal_mode_combo_) != combo_index) {
-            ComboBox_SetCurSel(terminal_mode_combo_, combo_index);
+        if (ComboBox_GetCurSel(terminal_mode_combo_) != 2) {
+            ComboBox_SetCurSel(terminal_mode_combo_, 2);
         }
     }
     RECT rc{};
@@ -1891,18 +1883,7 @@ void AppWindow::onCommand(WORD id, WORD code) {
         break;
     case IDC_TERMINAL_MODE:
         if (code == CBN_SELCHANGE) {
-            int index = ComboBox_GetCurSel(terminal_mode_combo_);
-            switch (index) {
-            case 0:
-                setTerminalPresentationMode(TerminalPresentationMode::Raw);
-                break;
-            case 2:
-                setTerminalPresentationMode(TerminalPresentationMode::Readable);
-                break;
-            default:
-                setTerminalPresentationMode(TerminalPresentationMode::Mixed);
-                break;
-            }
+            setTerminalPresentationMode(TerminalPresentationMode::Readable);
         }
         break;
     case IDC_TERMINAL_TRACE:
@@ -2072,8 +2053,7 @@ void AppWindow::onTimer(UINT_PTR id) {
         pollAutomation();
         agents_.pollOutput([this](AgentProcess* proc, const std::string&) {
             if (proc && selected_terminal_agent_id_ == resolveAgentIdForProcess(proc->id)) {
-                terminal_view_.invalidate();
-                if (current_tab_ == 1 && terminal_mode_ != TerminalPresentationMode::Raw) {
+                if (current_tab_ == 1) {
                     renderSelectedTerminalReadable();
                 }
             }
@@ -2132,6 +2112,12 @@ void AppWindow::onDestroy() {
     KillTimer(hwnd_, IDT_TREE_REFRESH);
     KillTimer(hwnd_, IDT_OVERSIGHT);
     KillTimer(hwnd_, IDT_NETWORK);
+    shutting_down_ = true;
+    ++project_scan_generation_;
+
+    if (project_scan_thread_.joinable()) {
+        project_scan_thread_.join();
+    }
 
     appendRunLogEvent("run_end");
     shutdownAutomation();
@@ -2543,7 +2529,22 @@ int AppWindow::resumePendingAgentPrompts(const std::wstring& trigger_source, boo
 
         if (isLeaderId(agent_id)) {
             updateAgentStatus(agent_id, leaderBaselineStatus(agent_id));
-        } else if (isPrimaryWorkerId(agent_id) || isSubworkerId(agent_id)) {
+        } else if (isPrimaryWorkerId(agent_id)) {
+            auto state_it = worker_subplan_states_.find(agent_id);
+            if (state_it != worker_subplan_states_.end()) {
+                if (worker_finished_[agent_id]) {
+                    updateAgentStatus(agent_id, "done");
+                } else if (state_it->second.synthesis_started) {
+                    updateAgentStatus(agent_id, "synthesizing");
+                } else if (state_it->second.subworkers_launched) {
+                    updateAgentStatus(agent_id, "supervising");
+                } else {
+                    updateAgentStatus(agent_id, "planning");
+                }
+            } else {
+                updateAgentStatus(agent_id, "working");
+            }
+        } else if (isSubworkerId(agent_id)) {
             updateAgentStatus(agent_id, "working");
         } else {
             updateAgentStatus(agent_id, "working");
@@ -2816,25 +2817,62 @@ int AppWindow::applySupervisorDirectives(const std::string& supervisor_id, const
             proc->interruptActiveRun("Supervisor " + supervisor_id + " redirected this worker.");
         }
 
-        std::string corrective_prompt =
-            "Supervisor correction from " + supervisor_id + " inside Wizard Team App.\n\n"
-            "Your previous run was interrupted because the team lead wants a more direct course.\n"
-            "Follow this replacement instruction exactly:\n" + instruction + "\n\n"
-            "Original task:\n" + current_task_utf8_ +
-            "\n\nReport only the concrete result you directly completed and verified after following this corrected direction.";
+        bool needs_subplan_revision = false;
+        if (isPrimaryWorkerId(directive.worker_id)) {
+            auto state_it = worker_subplan_states_.find(directive.worker_id);
+            needs_subplan_revision = state_it != worker_subplan_states_.end() &&
+                !state_it->second.subworkers_launched &&
+                !state_it->second.synthesis_started &&
+                !worker_finished_[directive.worker_id];
+        }
 
-        routePromptToAgent(directive.worker_id, corrective_prompt, toWide(supervisor_id), true,
-                           directive.worker_id + "-redirect");
-        updateAgentStatus(directive.worker_id, "working");
+        if (needs_subplan_revision) {
+            auto& state = worker_subplan_states_[directive.worker_id];
+            std::string revise_prompt =
+                "Supervisor correction from " + supervisor_id + " inside Wizard Team App.\n\n"
+                "Your current worker split is not approved for execution yet. Revise the delegation plan instead of executing the task.\n"
+                "Keep exactly three concrete, non-overlapping subworker assignments with headings Subworker 1, Subworker 2, and Subworker 3.\n"
+                "Apply this corrective instruction exactly:\n" + instruction + "\n\n"
+                "Original task:\n" + current_task_utf8_ + "\n\n"
+                "Your assignment from Erasmus:\n" + state.assignment + "\n\n"
+                "Current sub-plan:\n" + state.plan +
+                "\n\nReturn only the revised three-way split in this response. Do not execute the task yet.";
+            routePromptToAgent(directive.worker_id, revise_prompt, toWide(supervisor_id), true,
+                               directive.worker_id + "-plan-revise-supervisor");
+            updateAgentStatus(directive.worker_id, "planning");
+        } else {
+            std::string corrective_prompt =
+                "Supervisor correction from " + supervisor_id + " inside Wizard Team App.\n\n"
+                "Your previous run was interrupted because the team lead wants a more direct course.\n"
+                "Follow this replacement instruction exactly:\n" + instruction + "\n\n"
+                "Original task:\n" + current_task_utf8_ +
+                "\n\nReport only the concrete result you directly completed and verified after following this corrected direction.";
+
+            routePromptToAgent(directive.worker_id, corrective_prompt, toWide(supervisor_id), true,
+                               directive.worker_id + "-redirect");
+            if (isPrimaryWorkerId(directive.worker_id)) {
+                updateAgentStatus(directive.worker_id, "supervising");
+            } else {
+                updateAgentStatus(directive.worker_id, "working");
+            }
+        }
         ++worker_redirects_without_progress_[directive.worker_id];
         worker_transcript_size_at_redirect_[directive.worker_id] = transcript_size;
         worker_last_redirect_instruction_[directive.worker_id] = normalized_instruction;
         ++applied;
 
-        std::wstring action = directive.mode == SupervisorDirectiveMode::Stop ? L"stopped and restarted" : L"redirected";
-        addChatLine(L"System",
-            toWide(supervisor_id) + L" " + action + L" " + label + L".",
-            kDimText);
+        std::wstring message;
+        if (needs_subplan_revision) {
+            if (directive.mode == SupervisorDirectiveMode::Stop) {
+                message = toWide(supervisor_id) + L" sent " + label + L" back for sub-plan revision.";
+            } else {
+                message = toWide(supervisor_id) + L" redirected " + label + L"'s sub-plan.";
+            }
+        } else {
+            std::wstring action = directive.mode == SupervisorDirectiveMode::Stop ? L"stopped and restarted" : L"redirected";
+            message = toWide(supervisor_id) + L" " + action + L" " + label + L".";
+        }
+        addChatLine(L"System", message, kDimText);
     }
     return applied;
 }
@@ -2951,6 +2989,21 @@ void AppWindow::routePromptToAgent(const std::string& agent_id, const std::strin
 
     if (isLeaderId(agent_id)) {
         updateAgentStatus(agent_id, leaderBaselineStatus(agent_id));
+    } else if (isPrimaryWorkerId(agent_id)) {
+        auto state_it = worker_subplan_states_.find(agent_id);
+        if (state_it != worker_subplan_states_.end()) {
+            if (worker_finished_[agent_id]) {
+                updateAgentStatus(agent_id, "done");
+            } else if (state_it->second.synthesis_started) {
+                updateAgentStatus(agent_id, "synthesizing");
+            } else if (state_it->second.subworkers_launched) {
+                updateAgentStatus(agent_id, "supervising");
+            } else {
+                updateAgentStatus(agent_id, "planning");
+            }
+        } else {
+            updateAgentStatus(agent_id, "working");
+        }
     } else {
         updateAgentStatus(agent_id, "working");
     }
@@ -3763,13 +3816,7 @@ std::wstring AppWindow::buildTerminalMetaText(const std::string& agent_id) const
         }
     }
 
-    std::wstring mode = L"Mixed";
-    if (terminal_mode_ == TerminalPresentationMode::Raw) {
-        mode = L"Raw";
-    } else if (terminal_mode_ == TerminalPresentationMode::Readable) {
-        mode = L"Readable";
-    }
-    return label + L"  |  mode: " + mode + L"  |  provider: " + provider +
+    return label + L"  |  provider: " + provider +
         L"  |  backend: " + backend + L"  |  status: " + status;
 }
 
@@ -3810,6 +3857,10 @@ void AppWindow::addChatLine(const std::wstring& sender, const std::wstring& text
 }
 
 void AppWindow::onGoClicked(const std::wstring& taskOverride) {
+    if (project_scan_thread_.joinable()) {
+        project_scan_thread_.join();
+    }
+
     std::wstring task = taskOverride.empty() ? controlText(prompt_edit_) : taskOverride;
     if (task.empty()) {
         return;
@@ -3865,16 +3916,18 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     updateTerminalSelection();
 
     addChatLine(L"System", L"Creating team for: " + task, kDimText);
+    unsigned long long project_scan_generation = ++project_scan_generation_;
     if (!target_project_path_.empty()) {
         addChatLine(L"System", L"Target project: " + toWide(target_project_path_), kDimText);
         HWND notify = hwnd_;
         std::string project_path = target_project_path_;
-        std::thread([this, notify, project_path]() {
+        project_scan_thread_ = std::thread([this, notify, project_path, project_scan_generation]() {
             json input;
             input["action"] = "scan";
             input["project_path"] = project_path;
-            auto scan = agents_.runPythonScript("src/team_app/project_scanner.py", input.dump(), 15000);
-            if (!scan.success) {
+            auto scan = agents_.runPythonScript("src/team_app/project_scanner.py", input.dump(), kProjectScanTimeoutMs);
+            if (!scan.success || shutting_down_ ||
+                project_scan_generation != project_scan_generation_.load()) {
                 return;
             }
             try {
@@ -3882,14 +3935,16 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
                 if (!parsed.contains("structure_summary")) {
                     return;
                 }
-                auto summary = std::make_unique<std::string>(parsed["structure_summary"].get<std::string>());
+                auto summary = std::make_unique<ProjectScanResult>();
+                summary->generation = project_scan_generation;
+                summary->summary = parsed["structure_summary"].get<std::string>();
                 if (notify && IsWindow(notify)) {
                     PostMessageW(notify, WM_TEAM_CREATED, 0, reinterpret_cast<LPARAM>(summary.release()));
                 }
             } catch (...) {
                 return;
             }
-        }).detach();
+        });
     }
     appendRunLogEvent("task_started",
         "project=" + (target_project_path_.empty() ? std::string("<none>") : target_project_path_) +
@@ -4458,9 +4513,7 @@ std::string AppWindow::buildSnapshot() {
     snap["selected_agent"] = selected_agent_id_;
     snap["selected_terminal_id"] = selected_terminal_agent_id_;
     snap["terminal_tab_count"] = terminal_tab_order_.size();
-    snap["terminal_mode"] =
-        terminal_mode_ == TerminalPresentationMode::Raw ? "raw" :
-        (terminal_mode_ == TerminalPresentationMode::Readable ? "readable" : "mixed");
+    snap["terminal_mode"] = "readable";
     snap["terminal_show_low_signal"] = terminal_show_low_signal_;
     snap["mcp_status"] = mcp_status_;
     snap["trust_status"] = trust_status_;
