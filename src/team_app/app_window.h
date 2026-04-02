@@ -132,6 +132,10 @@ private:
     int applySupervisorDirectives(const std::string& supervisor_id, const std::string& response);
     bool applyPeerLeaderNote(const std::string& leader_id, const std::string& response);
     bool isResumeCommand(const std::wstring& text) const;
+    std::string codexStartupPauseDetail() const;
+    std::wstring codexStartupPauseMessage(const std::wstring& label) const;
+    void preserveCodexPromptForRetry(const std::string& agent_id, const std::wstring& label,
+                                     const std::string& prompt, const std::string& tag);
     bool probeNetworkAvailability() const;
     void monitorConnectivityAndResume();
     int resumePendingAgentPrompts(const std::wstring& trigger_source, bool automatic_only);
@@ -244,7 +248,7 @@ private:
     TeamRunMode run_mode_ = TeamRunMode::Full;
     bool terminal_show_low_signal_ = false;
     std::vector<ChatLine> chat_lines_;
-    std::mutex chat_mutex_;
+    mutable std::mutex chat_mutex_;
     size_t current_session_chat_start_index_ = 0;
     std::string selected_agent_id_;
     std::string selected_terminal_agent_id_;

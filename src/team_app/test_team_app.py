@@ -353,8 +353,8 @@ def configure_fake_backend(client: AutomationClient, *, team_mode: str = "full")
     assert resp["status"] == "ok", resp
 
 
-def configure_fake_codex_backend(client: AutomationClient) -> None:
-    set_team_mode(client, "full")
+def configure_fake_codex_backend(client: AutomationClient, *, team_mode: str = "full") -> None:
+    set_team_mode(client, team_mode)
     resp = client.ui_select_combo("launcher", 0)
     assert resp["status"] == "ok", resp
     resp = client.ui_set_text("command", "python src/team_app/fake_codex_exec.py")
@@ -1107,6 +1107,56 @@ class TestCodexResume(unittest.TestCase):
         )
 
 
+class TestCodexStartupTrustRecovery(unittest.TestCase):
+    def test_startup_trust_block_keeps_the_original_prompt_for_resume(self):
+        prefix = make_automation_prefix("codex_startup_trust")
+        temp_home = ROOT / "_team_app_startup_trust_home"
+        project_dir = ROOT / "_team_app_startup_trust_project"
+        artifact_path = project_dir / "startup_trust_result.txt"
+        if temp_home.exists():
+            shutil.rmtree(temp_home)
+        shutil.rmtree(project_dir, ignore_errors=True)
+        project_dir.mkdir(exist_ok=True)
+        (project_dir / "README.md").write_text("# Startup Trust Fixture\n", encoding="utf-8")
+
+        proc = launch_app(automation_prefix=prefix, home_override=temp_home)
+        client = AutomationClient(prefix)
+        try:
+            client.set_headless_prompts(True)
+            configure_fake_codex_backend(client, team_mode="simple")
+            prompt = (
+                f"Please inspect {project_dir} and create a file called '{artifact_path.name}' "
+                "containing the text 'startup trust pass'"
+            )
+            self.assertEqual(client.ui_set_text("prompt", prompt)["status"], "ok")
+            self.assertEqual(client.ui_click("go")["status"], "ok")
+
+            blocked = client.wait_for(
+                lambda snap: snap["trust_status"] == "prompt_required" and snap["pending_resumes"] == 1,
+                PIPELINE_TIMEOUT,
+                "startup trust block did not preserve the original prompt as a paused resume",
+            )
+            self.assertEqual(blocked["agent_protocol_state_by_agent"]["erasmus"], "paused")
+            self.assertEqual(blocked["pending_resume_agents"][0]["agent_id"], "erasmus")
+            client.wait_for_chat_text("The original prompt was kept.", PIPELINE_TIMEOUT)
+
+            trust = client.answer_trust_prompt(True)
+            self.assertEqual(trust["trust_status"], "trusted")
+            self.assertEqual(client.ui_set_text("chat_input", "go on")["status"], "ok")
+            self.assertEqual(client.ui_click("chat_send")["status"], "ok")
+
+            summary = client.wait_for_summary("VERDICT: PASS", PIPELINE_TIMEOUT)
+            self.assertIn("VERDICT: PASS", summary)
+            self.assertTrue(artifact_path.exists(), artifact_path)
+            self.assertEqual(artifact_path.read_text(encoding="utf-8"), "startup trust pass")
+            self.assertEqual(client.snapshot()["pending_resumes"], 0)
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            shutil.rmtree(temp_home, ignore_errors=True)
+            shutil.rmtree(project_dir, ignore_errors=True)
+
+
 class TestHealthRecovery(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -1295,11 +1345,11 @@ class TestLeaderOversight(unittest.TestCase):
 
     def test_leaders_can_force_oversight_and_note_each_other(self):
         self.assertEqual(self.client.ui_invoke("force_oversight")["status"], "ok")
-        self.client.wait_for_chat_text("sent a supervision note to fenrus", PIPELINE_TIMEOUT)
+        self.client.wait_for_chat_text("sent a supervision note to Fenrus", PIPELINE_TIMEOUT)
         self.client.wait_for_chat_text("Acknowledged the peer supervision note", PIPELINE_TIMEOUT)
         self.assertEqual(self.client.ui_invoke("force_oversight")["status"], "ok")
         try:
-            self.client.wait_for_chat_text("sent a supervision note to erasmus", timeout=5.0)
+            self.client.wait_for_chat_text("sent a supervision note to Erasmus", timeout=5.0)
         except TimeoutError:
             pass
         snap = self.client.snapshot()

@@ -101,6 +101,16 @@ std::wstring utf8ToWideLocal(const std::string& text) {
     return buffer;
 }
 
+std::wstring displayNameForAgentId(std::string_view agent_id) {
+    if (agent_id == "erasmus") {
+        return L"Erasmus";
+    }
+    if (agent_id == "fenrus") {
+        return L"Fenrus";
+    }
+    return utf8ToWideLocal(std::string(agent_id));
+}
+
 std::string wideToUtf8Local(const std::wstring& text) {
     if (text.empty()) {
         return {};
@@ -2537,14 +2547,14 @@ void AppWindow::applyProfileToAgent(const std::string& agent_id, const LaunchPro
     }
     if (use_default) {
         agent_overrides_.erase(agent_id);
-        addChatLine(L"System", L"Agent launcher reset to inherit the shared default for " + toWide(agent_id) + L".", kDimText);
+        addChatLine(L"System", L"Agent launcher reset to inherit the shared default for " + displayNameForAgentId(agent_id) + L".", kDimText);
         return;
     }
 
     LaunchProfile resolved = profile;
     resolved.use_default = false;
     agent_overrides_[agent_id] = resolved;
-    addChatLine(L"System", L"Updated launcher override for " + toWide(agent_id) + L" to " + toWide(launchPresetName(resolved.preset)) + L".", kDimText);
+    addChatLine(L"System", L"Updated launcher override for " + displayNameForAgentId(agent_id) + L" to " + toWide(launchPresetName(resolved.preset)) + L".", kDimText);
 }
 
 // ── Commands ───────────────────────────────────────────────────────
@@ -2886,7 +2896,7 @@ void AppWindow::sendTerminalInputToSelectedAgent() {
     SetWindowTextW(terminal_input_, L"");
 
     const TreeAgent* agent = findTreeAgent(tree_agents_, selected_terminal_agent_id_);
-    std::wstring label = agent ? agent->label : toWide(selected_terminal_agent_id_);
+    std::wstring label = agent ? agent->label : displayNameForAgentId(selected_terminal_agent_id_);
     bool plan_related = phase_ == Phase::Planning || (agent && agent->status == "planning");
     addChatLine(L"User", L"[To " + label + L"] " + text, kUserColor, plan_related);
     if (isResumeCommand(text)) {
@@ -3201,6 +3211,88 @@ bool AppWindow::isResumeCommand(const std::wstring& text) const {
         normalized == "carry on";
 }
 
+std::string AppWindow::codexStartupPauseDetail() const {
+    if (trust_status_ == "prompt_required") {
+        return "Codex startup is blocked until project trust is approved.";
+    }
+    if (trust_status_ == "denied") {
+        return "Codex startup is blocked because project trust was denied.";
+    }
+    if (trust_status_ == "write_failed") {
+        return "Codex startup is blocked because Team App could not write the trusted project entry.";
+    }
+    if (mcp_status_ == "missing_codex") {
+        return "Codex startup is blocked because the Codex CLI was not found.";
+    }
+    if (mcp_status_ == "missing_bridge") {
+        return "Codex startup is blocked because the wizard-codex MCP bridge was not found.";
+    }
+    if (mcp_status_ == "query_timeout" ||
+        mcp_status_ == "repair_failed" ||
+        mcp_status_ == "repair_timeout" ||
+        mcp_status_ == "add_failed" ||
+        mcp_status_ == "add_timeout") {
+        if (!mcp_detail_.empty()) {
+            return "Codex startup is blocked because MCP setup failed: " + mcp_detail_;
+        }
+        return "Codex startup is blocked because MCP setup failed.";
+    }
+    if (!mcp_detail_.empty()) {
+        return "Codex startup is blocked: " + mcp_detail_;
+    }
+    return "Codex startup failed before the prompt could run.";
+}
+
+std::wstring AppWindow::codexStartupPauseMessage(const std::wstring& label) const {
+    std::wstring message = label + L" paused before Codex could start. ";
+    if (trust_status_ == "prompt_required") {
+        message += L"Project trust approval is still required.";
+    } else if (trust_status_ == "denied") {
+        message += L"Project trust was denied.";
+    } else if (trust_status_ == "write_failed") {
+        message += L"Team App could not write the trusted-project entry.";
+    } else if (mcp_status_ == "missing_codex") {
+        message += L"The Codex CLI was not found.";
+    } else if (mcp_status_ == "missing_bridge") {
+        message += L"The wizard-codex MCP bridge was not found.";
+    } else if (mcp_status_ == "query_timeout" ||
+               mcp_status_ == "repair_failed" ||
+               mcp_status_ == "repair_timeout" ||
+               mcp_status_ == "add_failed" ||
+               mcp_status_ == "add_timeout") {
+        message += L"Codex startup requirements are not ready yet.";
+    } else {
+        message += L"Codex startup failed.";
+    }
+    message += L" The original prompt was kept. Resolve the startup issue, then type 'go on' in Chat or any terminal input to continue.";
+    return message;
+}
+
+void AppWindow::preserveCodexPromptForRetry(const std::string& agent_id, const std::wstring& label,
+                                            const std::string& prompt, const std::string& tag) {
+    if (agent_id.empty() || prompt.empty() || tag.empty()) {
+        return;
+    }
+
+    PendingResume pending{
+        .prompt = prompt,
+        .tag = tag,
+        .detail = codexStartupPauseDetail(),
+        .wait_for_network = false,
+        .automatic_retry = false,
+        .resume_attempts = 0,
+        .queued_tick = static_cast<unsigned long long>(GetTickCount64()),
+        .next_retry_tick = 0,
+    };
+    if (auto it = pending_agent_resumes_.find(agent_id); it != pending_agent_resumes_.end()) {
+        pending.resume_attempts = it->second.resume_attempts;
+        pending.queued_tick = it->second.queued_tick;
+    }
+    pending_agent_resumes_[agent_id] = std::move(pending);
+    updateAgentStatus(agent_id, "paused");
+    addChatLine(L"System", codexStartupPauseMessage(label), kErrorColor);
+}
+
 bool AppWindow::probeNetworkAvailability() const {
     if (auto override = connectivityOverrideFromEnv()) {
         return *override;
@@ -3278,7 +3370,7 @@ int AppWindow::resumePendingAgentPrompts(const std::wstring& trigger_source, boo
         PendingResume pending = it->second;
 
         const TreeAgent* agent = findTreeAgent(tree_agents_, agent_id);
-        std::wstring label = agent ? agent->label : toWide(agent_id);
+        std::wstring label = agent ? agent->label : displayNameForAgentId(agent_id);
         std::string role = agent ? agent->role : "worker";
         std::string cwd = target_project_path_.empty() ? "." : target_project_path_;
         AgentProcess* proc = ensureAgentSession(agent_id, label, role, cwd);
@@ -3290,9 +3382,7 @@ int AppWindow::resumePendingAgentPrompts(const std::wstring& trigger_source, boo
                     now_tick + automaticResumeRetryDelayMs(it->second.resume_attempts);
                 updateAgentStatus(agent_id, "paused");
             } else {
-                addChatLine(L"System",
-                    L"Failed to restart " + label + L" for continuation. The task remains paused.",
-                    kErrorColor);
+                preserveCodexPromptForRetry(agent_id, label, pending.prompt, pending.tag);
             }
             continue;
         }
@@ -3304,9 +3394,7 @@ int AppWindow::resumePendingAgentPrompts(const std::wstring& trigger_source, boo
                     now_tick + automaticResumeRetryDelayMs(it->second.resume_attempts);
                 updateAgentStatus(agent_id, "paused");
             } else {
-                addChatLine(L"System",
-                    label + L" could not accept the resume request yet. The task remains paused.",
-                    kErrorColor);
+                preserveCodexPromptForRetry(agent_id, label, pending.prompt, pending.tag);
             }
             continue;
         }
@@ -3506,7 +3594,7 @@ void AppWindow::maybeRecoverStalledAgents() {
         agent_last_stall_recovery_tick_[agent_id] = now_tick;
         agent_stall_output_size_[agent_id] = output_size;
         agent_stall_recovery_count_[agent_id] = recovery_count + 1;
-        std::wstring label = agent->label.empty() ? toWide(agent_id) : agent->label;
+        std::wstring label = agent->label.empty() ? displayNameForAgentId(agent_id) : agent->label;
         addChatLine(L"System",
             L"Health watchdog restarted stalled work for " + label + L".",
             kErrorColor);
@@ -3780,7 +3868,7 @@ int AppWindow::applySupervisorDirectives(const std::string& supervisor_id, const
         }
         if (worker_redirects_without_progress_[directive.worker_id] >= kMaxRedirectsWithoutProgress) {
             addChatLine(L"System",
-                toWide(supervisor_id) + L" wanted to redirect " + label +
+                displayNameForAgentId(supervisor_id) + L" wanted to redirect " + label +
                 L" again, but it has not shown meaningful new output since the last "
                 + std::to_wstring(kMaxRedirectsWithoutProgress) + L" redirects.",
                 kErrorColor);
@@ -3839,13 +3927,13 @@ int AppWindow::applySupervisorDirectives(const std::string& supervisor_id, const
         std::wstring message;
         if (needs_subplan_revision) {
             if (directive.mode == SupervisorDirectiveMode::Stop) {
-                message = toWide(supervisor_id) + L" sent " + label + L" back for sub-plan revision.";
+                message = displayNameForAgentId(supervisor_id) + L" sent " + label + L" back for sub-plan revision.";
             } else {
-                message = toWide(supervisor_id) + L" redirected " + label + L"'s sub-plan.";
+                message = displayNameForAgentId(supervisor_id) + L" redirected " + label + L"'s sub-plan.";
             }
         } else {
             std::wstring action = directive.mode == SupervisorDirectiveMode::Stop ? L"stopped and restarted" : L"redirected";
-            message = toWide(supervisor_id) + L" " + action + L" " + label + L".";
+            message = displayNameForAgentId(supervisor_id) + L" " + action + L" " + label + L".";
         }
         addChatLine(L"System", message, kDimText, needs_subplan_revision);
     }
@@ -3890,7 +3978,7 @@ bool AppWindow::applyPeerLeaderNote(const std::string& leader_id, const std::str
     leader_transcript_size_at_note_[leader_id] = transcript_size;
     leader_last_peer_note_[leader_id] = normalized_note;
     addChatLine(L"System",
-        toWide(leader_id) + L" sent a supervision note to " + toWide(target_id) + L".",
+        displayNameForAgentId(leader_id) + L" sent a supervision note to " + displayNameForAgentId(target_id) + L".",
         kDimText);
     return true;
 }
@@ -3928,7 +4016,7 @@ void AppWindow::routePromptToAgent(const std::string& agent_id, const std::strin
     }
 
     const TreeAgent* agent = findTreeAgent(tree_agents_, agent_id);
-    std::wstring label = agent ? agent->label : toWide(agent_id);
+    std::wstring label = agent ? agent->label : displayNameForAgentId(agent_id);
     std::string role = agent ? agent->role : "worker";
     std::string cwd = target_project_path_.empty() ? "." : target_project_path_;
     LaunchProfile profile = profileForAgent(agent_id);
@@ -3939,24 +4027,12 @@ void AppWindow::routePromptToAgent(const std::string& agent_id, const std::strin
     if (profile.preset == LaunchPreset::Codex && profile.interactive_backend == SessionBackend::ConPty) {
         AgentProcess* proc = ensureAgentSession(agent_id, label, role, cwd);
         if (!proc) {
-            if (mcp_status_ == "missing_codex") {
-                addChatLine(L"System", L"Codex CLI was not found. Install Codex or point the launcher override at codex.exe before starting " + label + L".", kErrorColor);
-            } else if (!mcp_detail_.empty()) {
-                addChatLine(L"System",
-                    L"Failed to start Codex session for " + label + L": " + toWide(ellipsizeUtf8(mcp_detail_, 220)),
-                    kErrorColor);
-            } else {
-                addChatLine(L"System", L"Failed to start Codex session for " + label + L".", kErrorColor);
-            }
+            preserveCodexPromptForRetry(agent_id, label, prompt, tag);
             return;
         }
         bool resume_context = !usesFreshReviewContext(tag);
         if (!proc->queuePrompt(prompt, tag, resume_context)) {
-            if (proc->status == AgentStatus::Error) {
-                addChatLine(L"System", label + L" could not accept the new prompt because the Codex session is in an error state.", kErrorColor);
-            } else {
-                addChatLine(L"System", label + L" is still handling the previous prompt.", kErrorColor);
-            }
+            preserveCodexPromptForRetry(agent_id, label, prompt, tag);
             return;
         }
     } else {
@@ -4535,21 +4611,21 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
             bool peer_note_sent = isLeaderId(base_id) && applyPeerLeaderNote(base_id, prompt.response);
             if (interventions > 0) {
                 addChatLine(L"System",
-                    toWide(base_id) + L" issued " + std::to_wstring(interventions) + L" supervisory correction(s).",
+                    displayNameForAgentId(base_id) + L" issued " + std::to_wstring(interventions) + L" supervisory correction(s).",
                     kDimText);
             }
             if (peer_note_sent) {
                 addChatLine(L"System",
-                    toWide(base_id) + L" also reviewed the other leader's work.",
+                    displayNameForAgentId(base_id) + L" also reviewed the other leader's work.",
                     kDimText);
             }
             if (!oversight_directives.empty() && interventions == 0 && !peer_note_sent) {
                 addChatLine(L"System",
-                    toWide(base_id) + L" supervised the run and kept all current supervisees on CONTINUE.",
+                    displayNameForAgentId(base_id) + L" supervised the run and kept all current supervisees on CONTINUE.",
                     kDimText);
             } else if (oversight_directives.empty() && !peer_note_sent) {
                 addChatLine(L"System",
-                    toWide(base_id) + L" supervision response was not actionable.",
+                    displayNameForAgentId(base_id) + L" supervision response was not actionable.",
                     kErrorColor);
             }
             if (isLeaderId(base_id)) {
@@ -4580,7 +4656,7 @@ void AppWindow::handleAgentTermination(AgentProcess* proc) {
         std::optional<FailedRun> failed = proc->failedRun();
         proc->finalizeFinishedRun();
         if (proc->status == AgentStatus::Error && phase_ != Phase::Complete) {
-            std::wstring label = proc->label.empty() ? toWide(base_id) : proc->label;
+            std::wstring label = proc->label.empty() ? displayNameForAgentId(base_id) : proc->label;
             bool online_now = applyNetworkProbeResult(
                 network_available_,
                 probeNetworkAvailability(),
@@ -4642,7 +4718,7 @@ void AppWindow::handleAgentTermination(AgentProcess* proc) {
     }
 
     if (proc->backend == SessionBackend::ConPty && phase_ != Phase::Complete && proc->status == AgentStatus::Error) {
-        std::wstring label = proc->label.empty() ? toWide(base_id) : proc->label;
+        std::wstring label = proc->label.empty() ? displayNameForAgentId(base_id) : proc->label;
         addChatLine(L"System", label + L" terminal session exited unexpectedly.", kErrorColor);
         updateAgentStatus(base_id, "error");
     }
@@ -4696,7 +4772,7 @@ void AppWindow::onSimpleExecutionDone(const std::string& executor_id, const std:
     updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
     updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
     addChatLine(L"System",
-        toWide(simple_supervisor_agent_) + L" is validating the executor's result in simple mode.",
+        displayNameForAgentId(simple_supervisor_agent_) + L" is validating the executor's result in simple mode.",
         kDimText);
     setStatusText(0, L"Validation phase");
 
@@ -5078,7 +5154,7 @@ std::wstring AppWindow::buildTerminalMetaText(const std::string& agent_id) const
     if (agent_id.empty()) {
         return L"No agent selected.";
     }
-    std::wstring label = toWide(agent_id);
+    std::wstring label = displayNameForAgentId(agent_id);
     std::wstring provider = L"none";
     std::wstring status = L"idle";
     std::wstring backend = L"n/a";
