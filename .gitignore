@@ -1,5 +1,8 @@
 # Build
 build/
+build_verify/
+build_verify_msvc/
+build_verify_ninja/
 out/
 cmake-build-*/
 
@@ -55,3 +58,4 @@ __pycache__/
 /_team_app_*
 /_tmp_multi_detach_state.json
 /team_app_runs/
+/src/team_app/docs/plans/_codex_write_test.tmp
