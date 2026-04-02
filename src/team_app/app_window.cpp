@@ -1,4 +1,5 @@
 #include "app_window.h"
+#include "win_cmdline.h"
 
 #include "darktheme.h"
 #include "resources.h"
@@ -167,6 +168,11 @@ bool startsWith(std::string_view text, std::string_view prefix) {
 bool startsWith(const std::wstring& text, const wchar_t* prefix) {
     size_t prefix_len = wcslen(prefix);
     return text.size() >= prefix_len && text.compare(0, prefix_len, prefix) == 0;
+}
+
+bool looksLikeRecoverableCodexExecArgvBug(std::string_view detail) {
+    return detail.find("error: unexpected argument") != std::string_view::npos &&
+        detail.find("Usage: codex exec") != std::string_view::npos;
 }
 
 struct FontSearchState {
@@ -4507,7 +4513,10 @@ void AppWindow::handleAgentTermination(AgentProcess* proc) {
             unsigned long long now_tick = static_cast<unsigned long long>(GetTickCount64());
             network_available_ = online_now;
             if (failed && !failed->prompt.empty() && !failed->tag.empty()) {
-                bool automatic_retry = failed->likely_transient || !online_now;
+                bool automatic_retry =
+                    failed->likely_transient ||
+                    !online_now ||
+                    looksLikeRecoverableCodexExecArgvBug(failed->detail);
                 PendingResume pending{
                     .prompt = failed->prompt,
                     .tag = failed->tag,
@@ -6398,7 +6407,9 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
             resume.tag = it.value().value("tag", std::string{});
             resume.detail = it.value().value("detail", std::string{});
             resume.wait_for_network = it.value().value("wait_for_network", false);
-            resume.automatic_retry = it.value().value("automatic_retry", true);
+            resume.automatic_retry =
+                it.value().value("automatic_retry", true) ||
+                looksLikeRecoverableCodexExecArgvBug(resume.detail);
             resume.resume_attempts = it.value().value("resume_attempts", 0);
             resume.queued_tick = it.value().value("queued_tick", static_cast<unsigned long long>(GetTickCount64()));
             resume.next_retry_tick = 0;
@@ -6427,7 +6438,9 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
                     resume.prompt = item["failed_run"].value("prompt", std::string{});
                     resume.tag = item["failed_run"].value("tag", std::string{});
                     resume.detail = item["failed_run"].value("detail", std::string{});
-                    resume.automatic_retry = item["failed_run"].value("likely_transient", false);
+                    resume.automatic_retry =
+                        item["failed_run"].value("likely_transient", false) ||
+                        looksLikeRecoverableCodexExecArgvBug(resume.detail);
                     resume.queued_tick = static_cast<unsigned long long>(GetTickCount64());
                     pending_agent_resumes_[base_id] = std::move(resume);
                 }
@@ -6502,6 +6515,12 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
     }
     if (!pending_agent_resumes_.empty()) {
         resumePendingAgentPrompts(L"System", true);
+    }
+    if (!target_project_path_.empty() &&
+        project_scan_status_ == "error" &&
+        project_scan_error_ == "project scan timed out") {
+        project_scan_retry_count_ = 0;
+        startProjectScan("restored session");
     }
     persistRestorableSessionState(false);
     return true;
@@ -6902,22 +6921,7 @@ std::string AppWindow::jsonEscape(const std::string& s) {
 }
 
 std::string AppWindow::quoteCmdArg(const std::string& arg) {
-    if (arg.empty()) {
-        return "\"\"";
-    }
-    if (arg.find_first_of(" \t\"") == std::string::npos) {
-        return arg;
-    }
-    std::string quoted = "\"";
-    for (char ch : arg) {
-        if (ch == '"') {
-            quoted += "\\\"";
-        } else {
-            quoted.push_back(ch);
-        }
-    }
-    quoted.push_back('"');
-    return quoted;
+    return team_app::quoteWindowsArgForCreateProcess(arg);
 }
 
 LaunchPreset AppWindow::presetFromComboIndex(int idx) {

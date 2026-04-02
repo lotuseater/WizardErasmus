@@ -18,6 +18,16 @@ def append_log(message: str) -> None:
         handle.write(message + "\n")
 
 
+def append_capture(payload: dict) -> None:
+    capture_path = os.environ.get("WIZARD_FAKE_CODEX_CAPTURE_PATH")
+    if not capture_path:
+        return
+    path = Path(capture_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload) + "\n")
+
+
 def load_state(path: Path) -> dict:
     if not path.exists():
         return {}
@@ -41,14 +51,22 @@ def main() -> int:
         sys.stderr.write("fake codex only supports `exec`\n")
         return 2
 
-    prompt = args[-1] if args else ""
+    prompt_arg = args[-1] if args else ""
+    prompt = sys.stdin.read() if prompt_arg == "-" else prompt_arg
     resume_mode = len(args) > 1 and args[1] == "resume"
     thread_id = args[-2] if resume_mode and len(args) >= 3 else f"fake-thread-{uuid.uuid4()}"
 
     state_path = Path(os.environ.get("WIZARD_FAKE_CODEX_STATE", Path.cwd() / "_fake_codex_state.json"))
     state = load_state(state_path)
     fail_once = os.environ.get("WIZARD_FAKE_CODEX_FAIL_ONCE") == "1"
-    append_log(f"args={args!r} prompt={prompt!r} fail_once={fail_once} state={state!r}")
+    append_capture({
+        "args": args,
+        "prompt_arg": prompt_arg,
+        "prompt": prompt,
+        "resume_mode": resume_mode,
+        "thread_id": thread_id,
+    })
+    append_log(f"args={args!r} prompt_arg={prompt_arg!r} prompt={prompt!r} fail_once={fail_once} state={state!r}")
 
     sys.stdout.write(json.dumps({"type": "thread.started", "thread_id": thread_id}) + "\n")
     sys.stdout.write(json.dumps({"type": "turn.started"}) + "\n")

@@ -79,6 +79,17 @@ def reset_shared_recent_index() -> None:
     os.replace(tmp, recent_index)
 
 
+def read_jsonl(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    rows: list[dict] = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        rows.append(json.loads(line))
+    return rows
+
+
 class AutomationClient:
     def __init__(self, automation_prefix: str) -> None:
         self.automation_prefix = automation_prefix
@@ -946,6 +957,8 @@ class TestCodexResume(unittest.TestCase):
     def setUpClass(cls):
         cls.automation_prefix = make_automation_prefix("codex_resume")
         cls.state_file = ROOT / f"{cls.automation_prefix}_fake_codex_state.json"
+        cls.capture_path = artifact_root() / cls.automation_prefix / "fake_codex_capture.jsonl"
+        cls.resume_marker = "=== resume regression marker ==="
         if cls.state_file.exists():
             cls.state_file.unlink()
         cls.proc = launch_app(
@@ -953,13 +966,19 @@ class TestCodexResume(unittest.TestCase):
             extra_env={
                 "WIZARD_FAKE_CODEX_FAIL_ONCE": "1",
                 "WIZARD_FAKE_CODEX_STATE": str(cls.state_file),
+                "WIZARD_FAKE_CODEX_CAPTURE_PATH": str(cls.capture_path),
             },
         )
         cls.client = AutomationClient(cls.automation_prefix)
         configure_fake_codex_backend(cls.client)
+        cls.prompt = (
+            "Create a file called '_ui_e2e_result.txt' containing the text 'resume pass'\n"
+            f"{cls.resume_marker}\n"
+            'Keep the literal path "android/app/src/main/java" intact.'
+        )
         cls.client.ui_set_text(
             "prompt",
-            "Create a file called '_ui_e2e_result.txt' containing the text 'resume pass'",
+            cls.prompt,
         )
         cls.client.ui_click("go")
         cls.client.wait_for(
@@ -985,6 +1004,25 @@ class TestCodexResume(unittest.TestCase):
         self.assertTrue(ARTIFACT_FILE.exists())
         self.assertEqual(ARTIFACT_FILE.read_text(encoding="utf-8"), "resume pass")
         self.assertIn("VERDICT: PASS", self.summary)
+
+    def test_resume_invocation_uses_stdin_prompt_transport(self):
+        entries = read_jsonl(self.capture_path)
+        resume_entries = [
+            entry for entry in entries
+            if entry.get("args", [])[:2] == ["exec", "resume"]
+        ]
+        self.assertTrue(resume_entries, entries)
+        matching = [
+            entry for entry in resume_entries
+            if self.resume_marker in entry.get("prompt", "")
+        ]
+        self.assertTrue(matching, resume_entries)
+        self.assertTrue(all(entry.get("prompt_arg") == "-" for entry in matching), matching)
+        self.assertTrue(all(entry.get("prompt") != "-" for entry in matching), matching)
+        self.assertTrue(
+            any("android/app/src/main/java" in entry.get("prompt", "") for entry in matching),
+            matching,
+        )
 
 
 class TestHealthRecovery(unittest.TestCase):
@@ -1370,6 +1408,70 @@ class TestProjectScanRecovery(unittest.TestCase):
             clean_auto_files(prefix)
             shutil.rmtree(project_dir, ignore_errors=True)
             shutil.rmtree(temp_home, ignore_errors=True)
+
+    def test_restored_session_retries_timed_out_project_scan(self):
+        source_prefix = make_automation_prefix("scan_restore_src")
+        restore_prefix = make_automation_prefix("scan_restore_dst")
+        project_dir = self._prepare_project("_team_app_scan_restore_project")
+
+        proc_source = launch_app(
+            automation_prefix=source_prefix,
+            extra_env={
+                "WIZARD_TEAM_APP_PROJECT_SCAN_TIMEOUT_MS": "1200",
+                "WIZARD_TEAM_APP_SCANNER_DELAY_MS": "4000",
+            },
+        )
+        client_source = AutomationClient(source_prefix)
+        restore_state_path = Path()
+        source_title = ""
+        try:
+            configure_fake_backend(client_source, team_mode="simple")
+            self.assertEqual(
+                client_source.ui_set_text("prompt", f"Please inspect {project_dir} and continue the work there.")["status"],
+                "ok",
+            )
+            self.assertEqual(client_source.ui_click("go")["status"], "ok")
+            timed_out = client_source.wait_for(
+                lambda current: current["project_scan_status"] == "error"
+                and current["project_scan_error"] == "project scan timed out",
+                PIPELINE_TIMEOUT,
+                "source run never persisted a timed out project scan",
+            )
+            source_title = timed_out["session_title"]
+            restore_state_path = Path(timed_out["restore_state_path"])
+            deadline = time.time() + SHORT_TIMEOUT
+            while time.time() < deadline and not restore_state_path.exists():
+                time.sleep(POLL_INTERVAL)
+            self.assertTrue(restore_state_path.exists(), restore_state_path)
+            self.assertEqual(client_source.ui_invoke("close_app")["status"], "ok")
+            proc_source.wait(timeout=10)
+        finally:
+            kill_app(proc_source)
+
+        proc_restore = launch_app(
+            automation_prefix=restore_prefix,
+            args=["--restore-run", str(restore_state_path)],
+            extra_env={
+                "WIZARD_TEAM_APP_PROJECT_SCAN_TIMEOUT_MS": "2500",
+            },
+        )
+        client_restore = AutomationClient(restore_prefix)
+        try:
+            restored = client_restore.wait_for(
+                lambda current: current["session_title"] == source_title
+                and current["project_scan_status"] == "ok"
+                and bool(current["project_summary"]),
+                PIPELINE_TIMEOUT,
+                "restored session did not retry the timed out project scan",
+            )
+            self.assertEqual(restored["project_scan_error"], "")
+            chat_text = " ".join(line.get("text", "") for line in client_restore.get_chat())
+            self.assertIn("Indexed project:", chat_text)
+        finally:
+            kill_app(proc_restore)
+            clean_auto_files(source_prefix)
+            clean_auto_files(restore_prefix)
+            shutil.rmtree(project_dir, ignore_errors=True)
 
 
 class TestMultiInstanceIsolation(unittest.TestCase):

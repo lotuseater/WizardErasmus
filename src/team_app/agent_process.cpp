@@ -1,4 +1,5 @@
 #include "agent_process.h"
+#include "win_cmdline.h"
 
 #include <shellapi.h>
 
@@ -233,33 +234,7 @@ bool needsCmdWrapper(const std::string& command) {
 }
 
 std::string quoteCmdArg(const std::string& arg) {
-    if (arg.empty()) {
-        return "\"\"";
-    }
-    if (arg.find_first_of(" \t\"") == std::string::npos) {
-        return arg;
-    }
-    std::string result = "\"";
-    for (char ch : arg) {
-        if (ch == '"') {
-            result += "\\\"";
-        } else {
-            result.push_back(ch);
-        }
-    }
-    result += '"';
-    return result;
-}
-
-std::string joinCommandArgs(const std::vector<std::string>& args) {
-    std::ostringstream command;
-    for (size_t i = 0; i < args.size(); ++i) {
-        if (i) {
-            command << ' ';
-        }
-        command << quoteCmdArg(args[i]);
-    }
-    return command.str();
+    return team_app::quoteWindowsArgForCreateProcess(arg);
 }
 
 std::string readTextFile(const std::filesystem::path& path) {
@@ -510,40 +485,23 @@ std::string AgentProcess::providerName() const {
 }
 
 std::wstring AgentProcess::buildCodexExecCommandLine(const QueuedTask& task) const {
-    std::vector<std::string> args;
-    appendCommandPrefix(args, resolvedCommand());
-    args.push_back("exec");
-    if (task.resume_context && !sessionThreadId_.empty()) {
-        args.push_back("resume");
-    }
-    args.push_back("--json");
-    args.push_back("--skip-git-repo-check");
-    if (launch_profile.dangerous_mode) {
-        args.push_back("--dangerously-bypass-approvals-and-sandbox");
-    }
-    if (!launch_profile.model.empty()) {
-        args.push_back("-m");
-        args.push_back(launch_profile.model);
-    }
-    for (const auto& extra : splitCommandArgs(launch_profile.args)) {
-        args.push_back(extra);
-    }
-    if (!task.resume_context || sessionThreadId_.empty()) {
-        args.push_back("-C");
-        args.push_back(workingDirectory_);
-    } else {
-        args.push_back(sessionThreadId_);
-    }
-    args.push_back(task.prompt);
+    std::vector<std::string> command_prefix;
+    appendCommandPrefix(command_prefix, resolvedCommand());
+    std::vector<std::string> args = team_app::buildCodexExecArgsForCreateProcess(
+        command_prefix,
+        workingDirectory_,
+        sessionThreadId_,
+        launch_profile.model,
+        splitCommandArgs(launch_profile.args),
+        launch_profile.dangerous_mode,
+        task.resume_context,
+        "-");
 
     std::ostringstream cmd;
     if (!args.empty() && needsCmdWrapper(args.front())) {
         cmd << "cmd.exe /d /c ";
     }
-    for (size_t i = 0; i < args.size(); ++i) {
-        if (i) cmd << ' ';
-        cmd << quoteCmdArg(args[i]);
-    }
+    cmd << team_app::joinWindowsCommandArgsForCreateProcess(args);
     return utf8ToWide(cmd.str());
 }
 
@@ -962,24 +920,53 @@ bool AgentProcess::startCodexExecRun(const QueuedTask& task) {
         readerThread.join();
     }
     resetChildHandles();
+    cleanupTransientFiles();
 
     SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, TRUE };
     HANDLE outputWrite = nullptr;
-    HANDLE inputRead = nullptr;
+    HANDLE stdinHandle = INVALID_HANDLE_VALUE;
 
     if (!CreatePipe(&hOutputRead, &outputWrite, &sa, 0)) {
         status = AgentStatus::Error;
         return false;
     }
     SetHandleInformation(hOutputRead, HANDLE_FLAG_INHERIT, 0);
-    if (!CreatePipe(&inputRead, &hInputWrite, &sa, 0)) {
+
+    auto stdinPath = helperTempPath("codex_stdin.txt");
+    {
+        std::ofstream promptInput(stdinPath, std::ios::binary | std::ios::trunc);
+        if (!promptInput) {
+            CloseHandle(hOutputRead);
+            hOutputRead = nullptr;
+            CloseHandle(outputWrite);
+            status = AgentStatus::Error;
+            return false;
+        }
+        promptInput.write(task.prompt.data(), static_cast<std::streamsize>(task.prompt.size()));
+        if (!promptInput) {
+            CloseHandle(hOutputRead);
+            hOutputRead = nullptr;
+            CloseHandle(outputWrite);
+            status = AgentStatus::Error;
+            return false;
+        }
+    }
+    transientFiles_.push_back(stdinPath);
+    stdinHandle = CreateFileW(
+        stdinPath.wstring().c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ,
+        &sa,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (stdinHandle == INVALID_HANDLE_VALUE) {
         CloseHandle(hOutputRead);
         hOutputRead = nullptr;
         CloseHandle(outputWrite);
         status = AgentStatus::Error;
         return false;
     }
-    SetHandleInformation(hInputWrite, HANDLE_FLAG_INHERIT, 0);
 
     auto cmdLine = buildCodexExecCommandLine(task);
     auto wcwd = utf8ToWide(workingDirectory_);
@@ -988,7 +975,7 @@ bool AgentProcess::startCodexExecRun(const QueuedTask& task) {
     si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
     si.hStdOutput = outputWrite;
     si.hStdError = outputWrite;
-    si.hStdInput = inputRead;
+    si.hStdInput = stdinHandle;
     si.wShowWindow = SW_HIDE;
 
     PROCESS_INFORMATION pi{};
@@ -1003,9 +990,7 @@ bool AgentProcess::startCodexExecRun(const QueuedTask& task) {
     );
 
     CloseHandle(outputWrite);
-    CloseHandle(inputRead);
-    CloseHandle(hInputWrite);
-    hInputWrite = nullptr;
+    CloseHandle(stdinHandle);
 
     if (!ok) {
         if (hOutputRead) {
@@ -1819,9 +1804,9 @@ CommandResult AgentManager::runCommand(const std::vector<std::string>& command_a
     }
     std::vector<std::string> actual_args = command_args;
     if (!actual_args.empty() && needsCmdWrapper(actual_args.front())) {
-        actual_args = { "cmd.exe", "/d", "/c", joinCommandArgs(command_args) };
+        actual_args = { "cmd.exe", "/d", "/c", team_app::joinWindowsCommandArgsForCreateProcess(command_args) };
     }
-    result.command_preview = joinCommandArgs(actual_args);
+    result.command_preview = team_app::joinWindowsCommandArgsForCreateProcess(actual_args);
 
     SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, TRUE };
     auto stdoutPath = helperTempPath("stdout.txt");

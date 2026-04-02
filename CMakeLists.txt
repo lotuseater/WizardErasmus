@@ -133,6 +133,7 @@ if(BUILD_TESTS)
         target_sources(wizard_tests PRIVATE
             src/team_app/terminal_buffer.cpp
             tests/unit/terminal_buffer_test.cpp
+            tests/unit/team_app_win_cmdline_test.cpp
         )
     endif()
     target_link_libraries(wizard_tests PRIVATE
