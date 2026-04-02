@@ -869,6 +869,34 @@ std::string detectProjectPath(const std::string& text) {
     return findPath("/home/");
 }
 
+std::filesystem::path resolvePlanFileProjectRoot(std::filesystem::path start) {
+    if (start.empty()) {
+        return {};
+    }
+
+    std::error_code ec;
+    if (!std::filesystem::exists(start, ec)) {
+        return {};
+    }
+    if (std::filesystem::is_regular_file(start, ec)) {
+        start = start.parent_path();
+    }
+    start = std::filesystem::absolute(start, ec).lexically_normal();
+    if (start.empty()) {
+        return {};
+    }
+
+    for (std::filesystem::path probe = start; !probe.empty(); probe = probe.parent_path()) {
+        if (std::filesystem::exists(probe / ".git", ec)) {
+            return probe;
+        }
+        if (probe == probe.root_path()) {
+            break;
+        }
+    }
+    return start;
+}
+
 std::string extractWorkerSection(const std::string& plan, int worker_index) {
     return extractIndexedSection(plan, "worker", worker_index, 3);
 }
@@ -891,6 +919,21 @@ constexpr unsigned long long kStalledRunRecoveryCooldownMs = 30000;
 constexpr int kMaxStallRecoveriesWithoutProgress = 1;
 constexpr wchar_t kRestoreStateFileName[] = L"session_restore.json";
 constexpr size_t kMaxRecentRestoreSessions = 5;
+
+std::string markdownFence(std::string text) {
+    text = trimCopy(text);
+    if (text.empty()) {
+        return {};
+    }
+
+    std::ostringstream out;
+    out << "~~~~text\n" << text;
+    if (text.back() != '\n') {
+        out << '\n';
+    }
+    out << "~~~~\n";
+    return out.str();
+}
 
 struct ProjectScanResult {
     unsigned long long generation = 0;
@@ -1104,6 +1147,7 @@ json chatLineToJson(const ChatLine& line) {
         {"sender", wideToUtf8Local(line.sender)},
         {"text", wideToUtf8Local(line.text)},
         {"color", static_cast<unsigned int>(line.color)},
+        {"plan_related", line.plan_related},
     };
 }
 
@@ -1112,6 +1156,7 @@ ChatLine chatLineFromJson(const json& payload) {
         utf8ToWideLocal(payload.value("sender", std::string{})),
         utf8ToWideLocal(payload.value("text", std::string{})),
         static_cast<COLORREF>(payload.value("color", 0u)),
+        payload.value("plan_related", false),
     };
 }
 
@@ -1796,7 +1841,7 @@ void AppWindow::createToolbar(HWND parent, HINSTANCE hInst) {
     SendMessageW(team_mode_combo_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
     ComboBox_AddString(team_mode_combo_, L"Simple");
     ComboBox_AddString(team_mode_combo_, L"Full");
-    ComboBox_SetCurSel(team_mode_combo_, 0);
+    ComboBox_SetCurSel(team_mode_combo_, 1);
 
     launcher_combo_ = CreateWindowExW(0, WC_COMBOBOXW, L"",
         WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
@@ -2803,15 +2848,20 @@ void AppWindow::sendChatToErasmus() {
         return;
     }
     SetWindowTextW(chat_input_, L"");
+    bool plan_related = phase_ == Phase::Planning;
 
     if (tree_agents_.empty()) {
-        addChatLine(L"User", text, kUserColor);
-        addChatLine(L"System", L"Chat bootstrapped a new team run.", kDimText);
+        {
+            std::lock_guard lock(chat_mutex_);
+            current_session_chat_start_index_ = chat_lines_.size();
+        }
+        addChatLine(L"User", text, kUserColor, true);
+        addChatLine(L"System", L"Chat bootstrapped a new team run.", kDimText, true);
         onGoClicked(text);
         return;
     }
 
-    addChatLine(L"User", text, kUserColor);
+    addChatLine(L"User", text, kUserColor, plan_related);
     if (isResumeCommand(text)) {
         if (resumePendingAgentPrompts(L"User", false) > 0) {
             return;
@@ -2837,7 +2887,8 @@ void AppWindow::sendTerminalInputToSelectedAgent() {
 
     const TreeAgent* agent = findTreeAgent(tree_agents_, selected_terminal_agent_id_);
     std::wstring label = agent ? agent->label : toWide(selected_terminal_agent_id_);
-    addChatLine(L"User", L"[To " + label + L"] " + text, kUserColor);
+    bool plan_related = phase_ == Phase::Planning || (agent && agent->status == "planning");
+    addChatLine(L"User", L"[To " + label + L"] " + text, kUserColor, plan_related);
     if (isResumeCommand(text)) {
         if (resumePendingAgentPrompts(L"User", false) > 0) {
             return;
@@ -3796,7 +3847,7 @@ int AppWindow::applySupervisorDirectives(const std::string& supervisor_id, const
             std::wstring action = directive.mode == SupervisorDirectiveMode::Stop ? L"stopped and restarted" : L"redirected";
             message = toWide(supervisor_id) + L" " + action + L" " + label + L".";
         }
-        addChatLine(L"System", message, kDimText);
+        addChatLine(L"System", message, kDimText, needs_subplan_revision);
     }
     return applied;
 }
@@ -3959,8 +4010,8 @@ void AppWindow::spawnWorkers(const std::string& erasmusPlan) {
     leader_last_peer_note_.clear();
     worker_subplan_states_.clear();
 
-    addChatLine(L"System", L"Workers are launching in live terminal sessions and planning their own sub-teams.", kDimText);
-    addChatLine(L"Erasmus", L"Dispatching the approved subtasks to Worker 1, Worker 2, and Worker 3.", kErasmusColor);
+    addChatLine(L"System", L"Workers are launching in live terminal sessions and planning their own sub-teams.", kDimText, true);
+    addChatLine(L"Erasmus", L"Dispatching the approved subtasks to Worker 1, Worker 2, and Worker 3.", kErasmusColor, true);
     setStatusText(0, L"Execution phase");
     updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
     updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
@@ -4272,7 +4323,7 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
     if (startsWith(prompt.tag, "erasmus-plan") || startsWith(prompt.tag, "erasmus-adjust")) {
         erasmus_plan_ = prompt.response;
         erasmus_history_ += "\n" + prompt.response;
-        addChatLine(L"Erasmus", toWide(prompt.response), color);
+        addChatLine(L"Erasmus", toWide(prompt.response), color, true);
         plan_review_pending_ = true;
         updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
 
@@ -4314,7 +4365,7 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
             state.fenrus_review_complete = false;
             state.erasmus_wants_revision = false;
             state.fenrus_wants_revision = false;
-            addChatLine(label, toWide(prompt.response), color);
+            addChatLine(label, toWide(prompt.response), color, true);
             updateAgentStatus(worker_id, "planning");
             startWorkerSubplanReview(worker_id);
             return;
@@ -4328,7 +4379,7 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
             state.erasmus_review = prompt.response;
             state.erasmus_review_complete = true;
             state.erasmus_wants_revision = wants_revision(prompt.response);
-            addChatLine(L"Erasmus", toWide(prompt.response), color);
+            addChatLine(L"Erasmus", toWide(prompt.response), color, true);
 
             std::string review_prompt =
                 "You are Fenrus, reviewing " + worker_id + "'s sub-plan. "
@@ -4354,7 +4405,7 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
             state.fenrus_review = prompt.response;
             state.fenrus_review_complete = true;
             state.fenrus_wants_revision = wants_revision(prompt.response);
-            addChatLine(L"Fenrus", toWide(prompt.response), color);
+            addChatLine(L"Fenrus", toWide(prompt.response), color, true);
             updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
             finishWorkerSubplanReview(worker_id);
             return;
@@ -4363,7 +4414,7 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
 
     if (startsWith(prompt.tag, "fenrus-review")) {
         fenrus_history_ += "\n" + prompt.response;
-        addChatLine(L"Fenrus", toWide(prompt.response), color);
+        addChatLine(L"Fenrus", toWide(prompt.response), color, true);
         plan_review_pending_ = false;
         updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
 
@@ -4448,11 +4499,35 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
 
     if (startsWith(prompt.tag, "manual-") || startsWith(prompt.tag, "oversight-") ||
         startsWith(prompt.tag, "leader-note-")) {
-        addChatLine(label, toWide(prompt.response), color);
-        if (startsWith(prompt.tag, "oversight-") &&
-            (phase_ == Phase::Execution || phase_ == Phase::Synthesis || phase_ == Phase::Validation)) {
-            std::vector<SupervisorDirective> directives =
-                parseSupervisorDirectives(prompt.response, superviseeIds(base_id));
+        bool is_oversight_turn =
+            startsWith(prompt.tag, "oversight-") &&
+            (phase_ == Phase::Execution || phase_ == Phase::Synthesis || phase_ == Phase::Validation);
+        std::vector<SupervisorDirective> oversight_directives;
+        if (is_oversight_turn) {
+            oversight_directives = parseSupervisorDirectives(prompt.response, superviseeIds(base_id));
+        }
+        bool plan_related =
+            phase_ == Phase::Planning ||
+            (isPrimaryWorkerId(base_id) &&
+             worker_subplan_states_.contains(base_id) &&
+             !worker_subplan_states_[base_id].subworkers_launched &&
+             !worker_subplan_states_[base_id].synthesis_started);
+        if (!plan_related && is_oversight_turn) {
+            for (const auto& directive : oversight_directives) {
+                auto state_it = worker_subplan_states_.find(directive.worker_id);
+                if (directive.mode != SupervisorDirectiveMode::Continue &&
+                    isPrimaryWorkerId(directive.worker_id) &&
+                    state_it != worker_subplan_states_.end() &&
+                    !state_it->second.subworkers_launched &&
+                    !state_it->second.synthesis_started &&
+                    !worker_finished_[directive.worker_id]) {
+                    plan_related = true;
+                    break;
+                }
+            }
+        }
+        addChatLine(label, toWide(prompt.response), color, plan_related);
+        if (is_oversight_turn) {
             int interventions = 0;
             if (phase_ == Phase::Execution) {
                 interventions = applySupervisorDirectives(base_id, prompt.response);
@@ -4468,11 +4543,11 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
                     toWide(base_id) + L" also reviewed the other leader's work.",
                     kDimText);
             }
-            if (!directives.empty() && interventions == 0 && !peer_note_sent) {
+            if (!oversight_directives.empty() && interventions == 0 && !peer_note_sent) {
                 addChatLine(L"System",
                     toWide(base_id) + L" supervised the run and kept all current supervisees on CONTINUE.",
                     kDimText);
-            } else if (directives.empty() && !peer_note_sent) {
+            } else if (oversight_directives.empty() && !peer_note_sent) {
                 addChatLine(L"System",
                     toWide(base_id) + L" supervision response was not actionable.",
                     kErrorColor);
@@ -4665,6 +4740,143 @@ void AppWindow::reloadChatDisplay() {
     SendMessageW(chat_display_, WM_VSCROLL, SB_BOTTOM, 0);
 }
 
+std::filesystem::path AppWindow::teamPlanPath() const {
+    if (target_project_path_.empty()) {
+        return {};
+    }
+    std::filesystem::path project_root = resolvePlanFileProjectRoot(std::filesystem::u8path(target_project_path_));
+    if (project_root.empty()) {
+        return {};
+    }
+    return project_root / "TEAM_PLAN.md";
+}
+
+std::string AppWindow::buildTeamPlanMarkdown() const {
+    std::vector<ChatLine> plan_lines;
+    {
+        std::lock_guard lock(chat_mutex_);
+        size_t begin = std::min(current_session_chat_start_index_, chat_lines_.size());
+        for (size_t index = begin; index < chat_lines_.size(); ++index) {
+            const auto& line = chat_lines_[index];
+            if (line.plan_related) {
+                plan_lines.push_back(line);
+            }
+        }
+    }
+
+    std::ostringstream out;
+    out << "# TEAM_PLAN\n\n";
+    out << "Generated by Wizard Team App. This file captures the planning conversation and the latest planning state for the active run.\n\n";
+    out << "- Session: " << (session_title_.empty() ? "(untitled session)" : session_title_) << "\n";
+    out << "- Phase: " << currentPhaseLabel() << "\n";
+    out << "- Mode: " << (run_mode_ == TeamRunMode::Simple ? "simple" : "full") << "\n";
+    out << "- Updated: " << timestampForFilename() << "\n";
+    out << "- Project: " << teamPlanPath().parent_path().generic_string() << "\n\n";
+
+    out << "## Task\n\n";
+    if (trimCopy(current_task_utf8_).empty()) {
+        out << "_No task is recorded for this session yet._\n\n";
+    } else {
+        out << markdownFence(current_task_utf8_) << "\n";
+    }
+
+    out << "## Current Planning Snapshot\n\n";
+    bool wrote_snapshot = false;
+    if (!trimCopy(erasmus_plan_).empty()) {
+        out << "### Erasmus Latest Plan\n\n";
+        out << markdownFence(erasmus_plan_) << "\n";
+        wrote_snapshot = true;
+    }
+
+    for (const auto& worker_id : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+        auto it = worker_subplan_states_.find(worker_id);
+        if (it == worker_subplan_states_.end()) {
+            continue;
+        }
+
+        if (!trimCopy(it->second.assignment).empty()) {
+            out << "### " << worker_id << " Current Assignment\n\n";
+            out << markdownFence(it->second.assignment) << "\n";
+            wrote_snapshot = true;
+        }
+        if (!trimCopy(it->second.plan).empty()) {
+            out << "### " << worker_id << " Current Sub-plan\n\n";
+            out << markdownFence(it->second.plan) << "\n";
+            wrote_snapshot = true;
+        }
+        if (!trimCopy(it->second.erasmus_review).empty()) {
+            out << "### " << worker_id << " Latest Erasmus Review\n\n";
+            out << markdownFence(it->second.erasmus_review) << "\n";
+            wrote_snapshot = true;
+        }
+        if (!trimCopy(it->second.fenrus_review).empty()) {
+            out << "### " << worker_id << " Latest Fenrus Review\n\n";
+            out << markdownFence(it->second.fenrus_review) << "\n";
+            wrote_snapshot = true;
+        }
+    }
+
+    if (!wrote_snapshot) {
+        out << "_No planning state has been captured yet._\n\n";
+    }
+
+    out << "## Planning Transcript\n\n";
+    if (plan_lines.empty()) {
+        out << "_No planning transcript has been captured yet._\n";
+        return out.str();
+    }
+
+    size_t entry_index = 0;
+    for (const auto& line : plan_lines) {
+        ++entry_index;
+        std::string sender = wideToUtf8Local(line.sender);
+        if (trimCopy(sender).empty()) {
+            sender = "Unknown";
+        }
+        out << "### " << entry_index << ". " << sender << "\n\n";
+        out << markdownFence(wideToUtf8Local(line.text)) << "\n";
+    }
+    return out.str();
+}
+
+void AppWindow::refreshTeamPlanFile() {
+    std::filesystem::path path = teamPlanPath();
+    if (path.empty()) {
+        return;
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec) {
+        return;
+    }
+
+    std::string markdown = buildTeamPlanMarkdown();
+    if (markdown.empty()) {
+        return;
+    }
+
+    std::filesystem::path tmp = path;
+    tmp += ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            return;
+        }
+        out << markdown;
+        if (!out) {
+            return;
+        }
+    }
+
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) {
+        std::filesystem::remove(path, ec);
+        ec.clear();
+        std::filesystem::rename(tmp, path, ec);
+    }
+}
+
 void AppWindow::renderSummaryView() {
     if (!summary_text_) {
         return;
@@ -4683,6 +4895,8 @@ void AppWindow::renderSummaryView() {
     if (!target_project_path_.empty()) {
         richAppend(summary_text_, L"\r\n## Target Project\r\n", kAccent, true);
         appendStructuredRichText(summary_text_, toWide(target_project_path_) + L"\r\n", kDimText, false, true);
+        std::filesystem::path planning_path = teamPlanPath();
+        appendStructuredRichText(summary_text_, L"Planning transcript: " + planning_path.wstring() + L"\r\n", kDimText, false, true);
         std::filesystem::path plan_path = std::filesystem::u8path(target_project_path_) / "FINAL_TEAM_PLAN.md";
         appendStructuredRichText(summary_text_, L"Plan path: " + plan_path.wstring() + L"\r\n", kDimText, false, true);
     }
@@ -4932,11 +5146,14 @@ void AppWindow::renderSelectedTerminalReadable() {
     SendMessageW(terminal_rich_, WM_VSCROLL, SB_BOTTOM, 0);
 }
 
-void AppWindow::addChatLine(const std::wstring& sender, const std::wstring& text, COLORREF color) {
-    std::lock_guard lock(chat_mutex_);
-    chat_lines_.push_back({ sender, text, color });
-    renderChatLine(chat_lines_.back());
+void AppWindow::addChatLine(const std::wstring& sender, const std::wstring& text, COLORREF color, bool plan_related) {
+    {
+        std::lock_guard lock(chat_mutex_);
+        chat_lines_.push_back({ sender, text, color, plan_related });
+        renderChatLine(chat_lines_.back());
+    }
     SendMessageW(chat_display_, WM_VSCROLL, SB_BOTTOM, 0);
+    refreshTeamPlanFile();
 }
 
 void AppWindow::onGoClicked(const std::wstring& taskOverride) {
@@ -4949,6 +5166,11 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
         return;
     }
     SetWindowTextW(prompt_edit_, L"");
+
+    if (taskOverride.empty()) {
+        std::lock_guard lock(chat_mutex_);
+        current_session_chat_start_index_ = chat_lines_.size();
+    }
 
     current_task_utf8_ = toUtf8(task);
     target_project_path_ = detectProjectPath(current_task_utf8_);
@@ -5013,9 +5235,9 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     syncTerminalTabs();
     updateTerminalSelection();
 
-    addChatLine(L"System", L"Creating team for: " + task, kDimText);
+    addChatLine(L"System", L"Creating team for: " + task, kDimText, true);
     if (!target_project_path_.empty()) {
-        addChatLine(L"System", L"Target project: " + toWide(target_project_path_), kDimText);
+        addChatLine(L"System", L"Target project: " + toWide(target_project_path_), kDimText, true);
         startProjectScan();
     }
     appendRunLogEvent("task_started",
@@ -5051,7 +5273,7 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
             "Task:\n" + current_task_utf8_ + project_note;
     }
 
-    addChatLine(L"System", L"Erasmus is creating the initial plan.", kDimText);
+    addChatLine(L"System", L"Erasmus is creating the initial plan.", kDimText, true);
     setStatusText(0, L"Planning phase");
     routePromptToAgent("erasmus", erasmus_prompt, L"System", false, "erasmus-plan");
 }
@@ -5214,6 +5436,7 @@ void AppWindow::setPhase(Phase phase, const std::string& reason) {
     }
     phase_ = phase;
     appendRunLogEvent("phase_change", currentPhaseLabel() + (reason.empty() ? "" : " | " + reason));
+    refreshTeamPlanFile();
 }
 
 void AppWindow::noteShutdownReason(const std::string& reason) {
@@ -5512,7 +5735,8 @@ void AppWindow::pollAutomation() {
             for (const auto& line : chat_lines_) {
                 resp["lines"].push_back({
                     {"sender", toUtf8(line.sender)},
-                    {"text", toUtf8(line.text)}
+                    {"text", toUtf8(line.text)},
+                    {"plan_related", line.plan_related},
                 });
             }
         } else if (name == "select_agent") {
@@ -5627,6 +5851,7 @@ std::string AppWindow::buildSnapshot() {
     snap["project_summary"] = project_summary_;
     snap["session_title"] = session_title_;
     snap["window_title"] = toUtf8(controlText(hwnd_));
+    snap["team_plan_path"] = teamPlanPath().u8string();
     snap["selected_agent"] = selected_agent_id_;
     snap["selected_terminal_id"] = selected_terminal_agent_id_;
     snap["terminal_tab_count"] = terminal_tab_order_.size();
@@ -5973,6 +6198,7 @@ void AppWindow::persistRestorableSessionState(bool shutdown_snapshot) {
         {"chat_input", toUtf8(controlText(chat_input_))},
         {"terminal_input", toUtf8(controlText(terminal_input_))},
         {"current_tab", current_tab_},
+        {"current_session_chat_start_index", current_session_chat_start_index_},
         {"selected_agent_id", selected_agent_id_},
         {"selected_terminal_agent_id", selected_terminal_agent_id_},
         {"terminal_show_low_signal", terminal_show_low_signal_},
@@ -6255,7 +6481,7 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
     current_task_utf8_ = payload.value("current_task", std::string{});
     target_project_path_ = payload.value("target_project_path", std::string{});
     session_title_ = payload.value("session_title", deriveSessionTitle(current_task_utf8_, target_project_path_));
-    run_mode_ = toLowerCopy(payload.value("team_mode", std::string{"simple"})) == "full"
+    run_mode_ = toLowerCopy(payload.value("team_mode", std::string{"full"})) == "full"
         ? TeamRunMode::Full
         : TeamRunMode::Simple;
     erasmus_plan_ = payload.value("erasmus_plan", std::string{});
@@ -6329,8 +6555,12 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
                 chat_lines_.push_back(chatLineFromJson(line));
             }
         }
+        current_session_chat_start_index_ = std::min(
+            payload.value("current_session_chat_start_index", static_cast<size_t>(0)),
+            chat_lines_.size());
     }
     reloadChatDisplay();
+    refreshTeamPlanFile();
 
     worker_finished_.clear();
     if (payload.contains("worker_finished") && payload["worker_finished"].is_object()) {

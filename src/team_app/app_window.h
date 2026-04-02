@@ -19,6 +19,7 @@ struct ChatLine {
     std::wstring sender;
     std::wstring text;
     COLORREF color;
+    bool plan_related = false;
 };
 
 struct TreeAgent {
@@ -92,12 +93,15 @@ private:
     void onSynthesisDone(const std::string& synthesis);
     void onValidationDone(const std::string& validation);
     void updateAgentStatus(const std::string& idPrefix, const std::string& newStatus);
-    void addChatLine(const std::wstring& sender, const std::wstring& text, COLORREF color);
+    void addChatLine(const std::wstring& sender, const std::wstring& text, COLORREF color, bool plan_related = false);
     void renderChatLine(const ChatLine& line);
     void renderSummaryView();
     void ensureSummaryVisibleContent();
     bool areAllTreeAgentsSettled() const;
     bool summaryNeedsRefresh() const;
+    std::filesystem::path teamPlanPath() const;
+    std::string buildTeamPlanMarkdown() const;
+    void refreshTeamPlanFile();
     void renderSelectedTerminalReadable();
     void refreshTerminalPresentationVisibility();
     void setTerminalPresentationMode(TerminalPresentationMode mode);
@@ -237,10 +241,11 @@ private:
 
     int current_tab_ = 0;
     TerminalPresentationMode terminal_mode_ = TerminalPresentationMode::Readable;
-    TeamRunMode run_mode_ = TeamRunMode::Simple;
+    TeamRunMode run_mode_ = TeamRunMode::Full;
     bool terminal_show_low_signal_ = false;
     std::vector<ChatLine> chat_lines_;
     std::mutex chat_mutex_;
+    size_t current_session_chat_start_index_ = 0;
     std::string selected_agent_id_;
     std::string selected_terminal_agent_id_;
     std::string current_task_utf8_;

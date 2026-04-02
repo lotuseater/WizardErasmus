@@ -393,7 +393,7 @@ class TestUiAutomation(unittest.TestCase):
         snap = self.client.snapshot()
         self.assertEqual(snap["status"], "ok")
         self.assertEqual(snap["agents"], 0)
-        self.assertEqual(snap["team_mode"], "simple")
+        self.assertEqual(snap["team_mode"], "full")
         self.assertIn("codex_cli_available", snap)
         self.assertIn("codex_cli_path", snap)
         self.assertEqual(snap["automation_prefix"], self.automation_prefix)
@@ -924,6 +924,88 @@ class TestSimpleModePipeline(unittest.TestCase):
         self.assertTrue(ARTIFACT_FILE.exists())
         self.assertEqual(ARTIFACT_FILE.read_text(encoding="utf-8"), "simple mode pass")
         self.assertIn("VERDICT: PASS", self.summary)
+
+
+class TestTeamPlanFile(unittest.TestCase):
+    def _prepare_project(self, name: str) -> Path:
+        project_dir = ROOT / name
+        project_dir.mkdir(exist_ok=True)
+        (project_dir / "README.md").write_text("# Team Plan Fixture\n\nUsed to verify TEAM_PLAN.md output.\n", encoding="utf-8")
+        (project_dir / "main.py").write_text("print('team plan fixture')\n", encoding="utf-8")
+        return project_dir
+
+    def test_full_team_writes_planning_transcript_to_target_repo(self):
+        prefix = make_automation_prefix("team_plan_full")
+        project_dir = self._prepare_project("_team_app_team_plan_full")
+        artifact_name = "team_plan_full_artifact.txt"
+        proc = launch_app(automation_prefix=prefix)
+        client = AutomationClient(prefix)
+        try:
+            configure_fake_backend(client)
+            prompt = (
+                f"Please inspect {project_dir} and create a file called '{artifact_name}' "
+                "containing the text 'team plan full pass'"
+            )
+            self.assertEqual(client.ui_set_text("prompt", prompt)["status"], "ok")
+            self.assertEqual(client.ui_click("go")["status"], "ok")
+            summary = client.wait_for_summary("VERDICT: PASS", PIPELINE_TIMEOUT)
+            self.assertIn("VERDICT: PASS", summary)
+
+            team_plan_path = project_dir / "TEAM_PLAN.md"
+            deadline = time.time() + SHORT_TIMEOUT
+            while time.time() < deadline and not team_plan_path.exists():
+                time.sleep(POLL_INTERVAL)
+            self.assertTrue(team_plan_path.exists(), team_plan_path)
+
+            text = team_plan_path.read_text(encoding="utf-8")
+            self.assertIn("# TEAM_PLAN", text)
+            self.assertIn("## Current Planning Snapshot", text)
+            self.assertIn("## Planning Transcript", text)
+            self.assertIn("Erasmus is creating the initial plan.", text)
+            self.assertIn("### Erasmus Latest Plan", text)
+            self.assertIn("### worker-1 Current Sub-plan", text)
+            self.assertIn("Dispatching the approved subtasks to Worker 1, Worker 2, and Worker 3.", text)
+            self.assertIn("DECISION: EXECUTE", text)
+            self.assertTrue((project_dir / artifact_name).exists())
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            shutil.rmtree(project_dir, ignore_errors=True)
+
+    def test_simple_mode_writes_leader_only_team_plan(self):
+        prefix = make_automation_prefix("team_plan_simple")
+        project_dir = self._prepare_project("_team_app_team_plan_simple")
+        artifact_name = "team_plan_simple_artifact.txt"
+        proc = launch_app(automation_prefix=prefix)
+        client = AutomationClient(prefix)
+        try:
+            configure_fake_backend(client, team_mode="simple")
+            prompt = (
+                f"Please inspect {project_dir} and create a file called '{artifact_name}' "
+                "containing the text 'team plan simple pass'"
+            )
+            self.assertEqual(client.ui_set_text("prompt", prompt)["status"], "ok")
+            self.assertEqual(client.ui_click("go")["status"], "ok")
+            summary = client.wait_for_summary("VERDICT: PASS", PIPELINE_TIMEOUT)
+            self.assertIn("VERDICT: PASS", summary)
+
+            team_plan_path = project_dir / "TEAM_PLAN.md"
+            deadline = time.time() + SHORT_TIMEOUT
+            while time.time() < deadline and not team_plan_path.exists():
+                time.sleep(POLL_INTERVAL)
+            self.assertTrue(team_plan_path.exists(), team_plan_path)
+
+            text = team_plan_path.read_text(encoding="utf-8")
+            self.assertIn("# TEAM_PLAN", text)
+            self.assertIn("### Erasmus Latest Plan", text)
+            self.assertIn("DECISION: EXECUTE", text)
+            self.assertNotIn("### worker-1 Current Sub-plan", text)
+            self.assertNotIn("Dispatching the approved subtasks to Worker 1, Worker 2, and Worker 3.", text)
+            self.assertTrue((project_dir / artifact_name).exists())
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            shutil.rmtree(project_dir, ignore_errors=True)
 
 
 class TestLeadersChatBootstrap(unittest.TestCase):
