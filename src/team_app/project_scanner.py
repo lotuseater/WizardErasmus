@@ -55,6 +55,32 @@ MAX_FILE_SIZE = 100_000
 DB_NAME = ".wizard_project_graph.db"
 
 
+def _apply_test_delay(action: str) -> None:
+    if action != "scan":
+        return
+
+    always_ms = int(os.environ.get("WIZARD_TEAM_APP_SCANNER_DELAY_MS", "0") or "0")
+    if always_ms > 0:
+        time.sleep(always_ms / 1000.0)
+
+    once_ms = int(os.environ.get("WIZARD_TEAM_APP_SCANNER_DELAY_ONCE_MS", "0") or "0")
+    if once_ms <= 0:
+        return
+
+    state_path_value = os.environ.get("WIZARD_TEAM_APP_SCANNER_DELAY_ONCE_STATE")
+    if not state_path_value:
+        time.sleep(once_ms / 1000.0)
+        return
+
+    state_path = Path(state_path_value)
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    if state_path.exists():
+        return
+
+    state_path.write_text("delayed", encoding="utf-8")
+    time.sleep(once_ms / 1000.0)
+
+
 def _init_db(db_path: str) -> sqlite3.Connection:
     """Initialize the project graph database."""
     conn = sqlite3.connect(db_path)
@@ -452,6 +478,7 @@ def main():
         payload = json.load(sys.stdin)
         action = payload.get("action", "scan")
         project_path = payload.get("project_path", ".")
+        _apply_test_delay(action)
 
         if action == "scan":
             result = scan_project(project_path, payload.get("db_path"))

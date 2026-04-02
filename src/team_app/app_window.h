@@ -72,6 +72,7 @@ private:
     void setStatusText(int part, const std::wstring& text);
     void reloadChatDisplay();
     void refreshSessionTitleUi();
+    void startProjectScan(const std::string& reason = {});
 
     void showTab(int index);
     void refreshTree();
@@ -288,6 +289,7 @@ private:
     std::string validation_result_;
     std::string synthesis_agent_id_ = "erasmus";
     std::string validation_agent_id_ = "fenrus";
+    int project_scan_retry_count_ = 0;
     bool plan_review_pending_ = false;
     std::map<std::string, WorkerSubplanState> worker_subplan_states_;
     std::map<std::string, int> worker_redirects_without_progress_;

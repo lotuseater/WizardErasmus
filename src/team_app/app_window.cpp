@@ -875,7 +875,8 @@ constexpr unsigned long long kWorkerSoftRuntimeMs = 180000;
 constexpr unsigned long long kWorkerIdleRuntimeMs = 60000;
 constexpr unsigned long long kAutoResumeRetryBaseMs = 5000;
 constexpr unsigned long long kAutoResumeRetryMaxMs = 30000;
-constexpr int kProjectScanTimeoutMs = 5000;
+constexpr int kProjectScanTimeoutMs = 15000;
+constexpr int kMaxAutomaticProjectScanRetries = 1;
 constexpr int kNetworkFailureConfirmationCount = 2;
 constexpr unsigned long long kStalledRunRecoveryIdleMs = 120000;
 constexpr unsigned long long kStalledRunRecoveryRuntimeMs = 480000;
@@ -1551,13 +1552,21 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (result->ok && !result->summary.empty()) {
                     project_scan_status_ = "ok";
                     project_scan_error_.clear();
+                    project_scan_retry_count_ = 0;
                     project_summary_ = result->summary;
                     ++token_metrics_.local_llm_calls;
                     addChatLine(L"System", L"Indexed project: " + toWide(project_summary_), kDimText);
                 } else if (!result->error.empty()) {
-                    project_scan_status_ = "error";
-                    project_scan_error_ = result->error;
-                    addChatLine(L"System", L"Project indexing failed: " + toWide(project_scan_error_), kErrorColor);
+                    if (result->error == "project scan timed out" &&
+                        project_scan_retry_count_ < kMaxAutomaticProjectScanRetries) {
+                        ++project_scan_retry_count_;
+                        addChatLine(L"System", L"Project indexing timed out. Retrying automatically.", kDimText);
+                        startProjectScan("timeout");
+                    } else {
+                        project_scan_status_ = "error";
+                        project_scan_error_ = result->error;
+                        addChatLine(L"System", L"Project indexing failed: " + toWide(project_scan_error_), kErrorColor);
+                    }
                 }
             }
         }
@@ -2031,6 +2040,106 @@ void AppWindow::refreshSessionTitleUi() {
     if (hwnd_) {
         SetWindowTextW(hwnd_, caption.c_str());
     }
+}
+
+void AppWindow::startProjectScan(const std::string& reason) {
+    if (target_project_path_.empty()) {
+        project_scan_status_ = "idle";
+        return;
+    }
+
+    if (project_scan_thread_.joinable()) {
+        ++project_scan_generation_;
+        project_scan_thread_.join();
+    }
+
+    std::filesystem::path repo_root = resolveRepoRoot();
+    std::filesystem::path scanner_script = repo_root / "src" / "team_app" / "project_scanner.py";
+    if (repo_root.empty() || !std::filesystem::exists(scanner_script)) {
+        project_scan_status_ = "error";
+        project_scan_error_ = "project scanner script not found";
+        addChatLine(L"System", L"Project indexing failed: " + toWide(project_scan_error_), kErrorColor);
+        return;
+    }
+
+    project_scan_status_ = "running";
+    project_scan_error_.clear();
+    unsigned long long project_scan_generation = ++project_scan_generation_;
+    HWND notify = hwnd_;
+    std::string project_path = target_project_path_;
+    std::string scanner_path = scanner_script.string();
+    std::string repo_cwd = repo_root.string();
+    unsigned long long scan_timeout_ms = envUnsignedLongLongOrDefault(
+        "WIZARD_TEAM_APP_PROJECT_SCAN_TIMEOUT_MS",
+        static_cast<unsigned long long>(kProjectScanTimeoutMs));
+
+    if (!reason.empty()) {
+        addChatLine(L"System", L"Retrying project indexing automatically.", kDimText);
+    }
+
+    project_scan_thread_ = std::thread([this, notify, project_path, scanner_path, repo_cwd, project_scan_generation, scan_timeout_ms]() {
+        json input;
+        input["action"] = "scan";
+        input["project_path"] = project_path;
+        auto scan = agents_.runPythonScript(scanner_path, input.dump(), static_cast<int>(scan_timeout_ms), repo_cwd);
+        if (shutting_down_ || project_scan_generation != project_scan_generation_.load()) {
+            return;
+        }
+        auto summary = std::make_unique<ProjectScanResult>();
+        summary->generation = project_scan_generation;
+        if (!scan.success) {
+            if (scan.timed_out) {
+                summary->error = "project scan timed out";
+            } else if (!scan.stderr_output.empty()) {
+                summary->error = trimCopy(scan.stderr_output);
+            } else if (scan.exit_code >= 0) {
+                summary->error = "project scan exited with code " + std::to_string(scan.exit_code);
+            } else {
+                summary->error = "project scan failed to launch";
+            }
+        } else {
+            try {
+                auto parsed = json::parse(scan.json_output);
+                json payload = parsed;
+                std::string status = parsed.value("status", std::string{});
+                if (status == "error") {
+                    summary->error = parsed.value("msg", std::string{});
+                    if (summary->error.empty()) {
+                        summary->error = parsed.value("error", std::string{});
+                    }
+                    if (summary->error.empty()) {
+                        summary->error = "project scan returned an error";
+                    }
+                } else if (status == "ok" && parsed.contains("data") && parsed["data"].is_object()) {
+                    payload = parsed["data"];
+                } else if (parsed.contains("ok") && parsed["ok"].is_boolean()) {
+                    if (!parsed.value("ok", false)) {
+                        if (parsed.contains("error") && parsed["error"].is_object()) {
+                            summary->error = parsed["error"].value("message", std::string{});
+                        }
+                        if (summary->error.empty()) {
+                            summary->error = "project scan returned an error";
+                        }
+                    } else if (parsed.contains("data") && parsed["data"].is_object()) {
+                        payload = parsed["data"];
+                    }
+                }
+                if (summary->error.empty()) {
+                    if (!payload.contains("structure_summary") || !payload["structure_summary"].is_string()) {
+                        summary->error = "project scan returned no structure summary";
+                    } else {
+                        summary->ok = true;
+                        summary->summary = payload["structure_summary"].get<std::string>();
+                    }
+                }
+            } catch (...) {
+                summary->error = "project scan returned invalid JSON";
+            }
+        }
+        if (notify && IsWindow(notify)) {
+            PostMessageW(notify, WM_TEAM_CREATED, 0, reinterpret_cast<LPARAM>(summary.release()));
+        }
+    });
 }
 
 void AppWindow::refreshContentZOrder() {
@@ -4836,6 +4945,7 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     target_project_path_ = detectProjectPath(current_task_utf8_);
     session_title_ = deriveSessionTitle(current_task_utf8_, target_project_path_);
     refreshSessionTitleUi();
+    project_scan_retry_count_ = 0;
     erasmus_plan_.clear();
     erasmus_history_.clear();
     fenrus_history_.clear();
@@ -4895,84 +5005,9 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     updateTerminalSelection();
 
     addChatLine(L"System", L"Creating team for: " + task, kDimText);
-    unsigned long long project_scan_generation = ++project_scan_generation_;
     if (!target_project_path_.empty()) {
         addChatLine(L"System", L"Target project: " + toWide(target_project_path_), kDimText);
-        std::filesystem::path repo_root = resolveRepoRoot();
-        std::filesystem::path scanner_script = repo_root / "src" / "team_app" / "project_scanner.py";
-        if (repo_root.empty() || !std::filesystem::exists(scanner_script)) {
-            project_scan_status_ = "error";
-            project_scan_error_ = "project scanner script not found";
-            addChatLine(L"System", L"Project indexing failed: " + toWide(project_scan_error_), kErrorColor);
-        } else {
-            HWND notify = hwnd_;
-            std::string project_path = target_project_path_;
-            std::string scanner_path = scanner_script.string();
-            std::string repo_cwd = repo_root.string();
-            project_scan_thread_ = std::thread([this, notify, project_path, scanner_path, repo_cwd, project_scan_generation]() {
-                json input;
-                input["action"] = "scan";
-                input["project_path"] = project_path;
-                auto scan = agents_.runPythonScript(scanner_path, input.dump(), kProjectScanTimeoutMs, repo_cwd);
-                if (shutting_down_ || project_scan_generation != project_scan_generation_.load()) {
-                    return;
-                }
-                auto summary = std::make_unique<ProjectScanResult>();
-                summary->generation = project_scan_generation;
-                if (!scan.success) {
-                    if (scan.timed_out) {
-                        summary->error = "project scan timed out";
-                    } else if (!scan.stderr_output.empty()) {
-                        summary->error = trimCopy(scan.stderr_output);
-                    } else if (scan.exit_code >= 0) {
-                        summary->error = "project scan exited with code " + std::to_string(scan.exit_code);
-                    } else {
-                        summary->error = "project scan failed to launch";
-                    }
-                } else {
-                    try {
-                        auto parsed = json::parse(scan.json_output);
-                        json payload = parsed;
-                        std::string status = parsed.value("status", std::string{});
-                        if (status == "error") {
-                            summary->error = parsed.value("msg", std::string{});
-                            if (summary->error.empty()) {
-                                summary->error = parsed.value("error", std::string{});
-                            }
-                            if (summary->error.empty()) {
-                                summary->error = "project scan returned an error";
-                            }
-                        } else if (status == "ok" && parsed.contains("data") && parsed["data"].is_object()) {
-                            payload = parsed["data"];
-                        } else if (parsed.contains("ok") && parsed["ok"].is_boolean()) {
-                            if (!parsed.value("ok", false)) {
-                                if (parsed.contains("error") && parsed["error"].is_object()) {
-                                    summary->error = parsed["error"].value("message", std::string{});
-                                }
-                                if (summary->error.empty()) {
-                                    summary->error = "project scan returned an error";
-                                }
-                            } else if (parsed.contains("data") && parsed["data"].is_object()) {
-                                payload = parsed["data"];
-                            }
-                        }
-                        if (summary->error.empty()) {
-                            if (!payload.contains("structure_summary") || !payload["structure_summary"].is_string()) {
-                                summary->error = "project scan returned no structure summary";
-                            } else {
-                                summary->ok = true;
-                                summary->summary = payload["structure_summary"].get<std::string>();
-                            }
-                        }
-                    } catch (...) {
-                        summary->error = "project scan returned invalid JSON";
-                    }
-                }
-                if (notify && IsWindow(notify)) {
-                    PostMessageW(notify, WM_TEAM_CREATED, 0, reinterpret_cast<LPARAM>(summary.release()));
-                }
-            });
-        }
+        startProjectScan();
     }
     appendRunLogEvent("task_started",
         "project=" + (target_project_path_.empty() ? std::string("<none>") : target_project_path_) +
@@ -5538,7 +5573,11 @@ void AppWindow::pollAutomation() {
             resp["enabled"] = headless_prompts_;
         } else if (name == "answer_trust_prompt") {
             automation_trust_decision_ = cmd.value("approved", false);
+            if (automation_trust_decision_.value_or(false) && !pending_trust_project_.empty()) {
+                ensureProjectTrust(pending_trust_project_);
+            }
             resp["status"] = "ok";
+            resp["trust_status"] = trust_status_;
             resp["pending_trust_project"] = pending_trust_project_;
         } else if (name == "request_project_trust") {
             resp["status"] = ensureProjectTrust(cmd.value("cwd", ".")) ? "ok" : "blocked";
@@ -6613,6 +6652,17 @@ bool AppWindow::ensureCodexMcpServer() {
 }
 
 bool AppWindow::ensureProjectTrust(const std::string& cwd) {
+    auto same_project_path = [this](const std::filesystem::path& path) {
+        if (target_project_path_.empty()) {
+            return false;
+        }
+        auto lhs = std::filesystem::absolute(path).lexically_normal().wstring();
+        auto rhs = std::filesystem::absolute(std::filesystem::u8path(target_project_path_)).lexically_normal().wstring();
+        std::replace(lhs.begin(), lhs.end(), L'/', L'\\');
+        std::replace(rhs.begin(), rhs.end(), L'/', L'\\');
+        return _wcsicmp(lhs.c_str(), rhs.c_str()) == 0;
+    };
+
     std::filesystem::path path = cwd.empty() ? std::filesystem::current_path() : std::filesystem::absolute(cwd);
     if (isProjectTrusted(path)) {
         trust_status_ = "trusted";
@@ -6639,6 +6689,11 @@ bool AppWindow::ensureProjectTrust(const std::string& cwd) {
         }
         trust_status_ = "trusted";
         pending_trust_project_.clear();
+        if (same_project_path(path) &&
+            (project_scan_status_ == "error" || project_scan_status_ == "idle")) {
+            project_scan_retry_count_ = 0;
+            startProjectScan("trust approved");
+        }
         return true;
     }
 
@@ -6658,6 +6713,11 @@ bool AppWindow::ensureProjectTrust(const std::string& cwd) {
 
     trust_status_ = "trusted";
     pending_trust_project_.clear();
+    if (same_project_path(path) &&
+        (project_scan_status_ == "error" || project_scan_status_ == "idle")) {
+        project_scan_retry_count_ = 0;
+        startProjectScan("trust approved");
+    }
     return true;
 }
 
