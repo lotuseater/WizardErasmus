@@ -1,6 +1,7 @@
 import json
 import os
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -60,6 +61,21 @@ def main() -> int:
         sys.stderr.write("network timeout while contacting Codex service\n")
         sys.stderr.flush()
         return 28
+
+    try:
+        delay_ms = max(0, int(os.environ.get("WIZARD_FAKE_CODEX_DELAY_MS", "0")))
+    except ValueError:
+        delay_ms = 0
+    try:
+        delay_once_ms = max(0, int(os.environ.get("WIZARD_FAKE_CODEX_DELAY_ONCE_MS", "0")))
+    except ValueError:
+        delay_once_ms = 0
+    if delay_once_ms and not state.get("delayed_once"):
+        state["delayed_once"] = True
+        save_state(state_path, state)
+        delay_ms = max(delay_ms, delay_once_ms)
+    if delay_ms:
+        time.sleep(delay_ms / 1000.0)
 
     response = build_response(prompt)
     append_log(f"responding={response!r}")

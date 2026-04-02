@@ -9,8 +9,10 @@ Standalone C++ Win32 desktop application for orchestrating agent teams.
 3. **Fenrus** reviews the plan and flags risks
 4. **Workers and subworkers** execute the delegated subtasks
 5. **Chat** shows the real-time leader, worker, system, and user timeline with richer formatting
-6. **Terminals** shows one tab per agent, with `Raw`, `Mixed`, and `Readable` terminal views
+6. **Terminals** shows one readable terminal tab per agent, with rich-text formatting over the live transcript
 7. **Summary** renders the final report as structured rich text when the run completes
+8. **Restore...** lets you reopen one of the 5 most recent Team App sessions from the toolbar
+9. **Session titles** are generated from the initial prompt and shown in the window caption, the toolbar title strip, and the recent-session list
 
 ## Build
 
@@ -30,11 +32,28 @@ Binary: `build/src/team_app/wizard_team_app.exe`
 build/src/team_app/wizard_team_app.exe
 ```
 
+To restore a saved Team App session on launch:
+
+```bash
+build/src/team_app/wizard_team_app.exe --restore-run "C:\path\to\session_restore.json"
+```
+
 - Type a task description in the top prompt bar
 - Press Enter or click **Go**
+- The app derives a short session title from the initial prompt so multiple Team App windows are easier to distinguish
 - Watch Erasmus and Fenrus plan in the **Chat** tab
 - Click any agent in the tree to see their output in **Terminals**
 - Use the chat input at the bottom to reply to the leaders
+- Click **Restore...** to pick one of the recent saved sessions and continue it in a fresh window
+
+Restore behavior:
+
+- Restore is opt-in. A normal launch still starts with a fresh empty app.
+- The app writes `session_restore.json` into each run artifact folder and keeps a recent-session index.
+- The recent-session menu is always available, uses the saved session titles, and keeps only the newest 5 sessions to limit disk usage.
+- Completed state, tree structure, chat, summaries, launch profiles, pending resumes, worker subplans, and agent transcripts are restored.
+- If the app was closed during an active Codex turn, that turn is restored as a resumable incident and the app attempts to continue it after restore.
+- The health watchdog distinguishes "request launched locally" from "Codex has already accepted the turn and the app is waiting on the server reply", so slow remote turns are not treated like local hangs.
 
 ## Automation (for Claude Code / testing)
 
@@ -101,5 +120,6 @@ Returns: `{"seq":3,"ts":12347,"status":"ok","lines":[{"sender":"Erasmus","text":
 ### Process spawning
 
 Codex-backed agents run as persistent sessions with per-agent terminals. The UI can
-show the exact raw transcript, a readable rich-text rendering, or a mixed split view.
+restore saved Codex session state by thread id, transcript, queued work, and pause state.
+The visible terminal surface is the readable rich-text view layered over the live transcript.
 Legacy launcher overrides still use captured subprocess output when configured.

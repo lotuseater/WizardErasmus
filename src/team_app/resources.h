@@ -23,11 +23,14 @@
 #define IDC_TERMINAL_RICH   1020
 #define IDC_TERMINAL_META   1021
 #define IDC_TERMINAL_TRACE  1022
+#define IDC_RESTORE_BUTTON  1023
+#define IDC_TEAM_MODE       1024
 
 #define IDM_AGENT_USE_DEFAULT      2001
 #define IDM_AGENT_OVERRIDE_CURRENT 2002
 #define IDM_AGENT_FORCE_CODEX      2003
 #define IDM_AGENT_FORCE_CLAUDE     2004
+#define IDM_RECENT_RESTORE_BASE    2100
 
 // ── Timer IDs ──────────────────────────────────────────────────────
 #define IDT_OUTPUT_POLL     1       // 100ms — pump agent stdout
@@ -44,8 +47,8 @@
 
 // ── Window geometry ────────────────────────────────────────────────
 constexpr int kWindowWidth  = 1100;
-constexpr int kWindowHeight = 820;
-constexpr int kToolbarHeight = 162;
+constexpr int kWindowHeight = 864;
+constexpr int kToolbarHeight = 196;
 constexpr int kTreeWidth     = 260;
 constexpr int kStatusHeight  = 30;
 

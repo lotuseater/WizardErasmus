@@ -57,7 +57,16 @@ def build_subplan(worker_id: str) -> str:
 
 def build_response(prompt: str) -> str:
     lower = prompt.lower()
-    created = maybe_create_requested_file(prompt)
+    created = ""
+
+    if "you are wizard erasmus, working with fenrus in team app simple mode" in lower:
+        return (
+            "## Plan\n"
+            "- Clarify the concrete target surface and the smallest safe end-to-end path.\n"
+            "- Implement the requested result directly instead of delegating it.\n"
+            "- Verify the concrete outcome against the task and report residual risk.\n"
+            "Keep the work directly executable by one person."
+        )
 
     if "you are wizard erasmus" in lower and "exactly three non-overlapping worker assignments" in lower:
         return (
@@ -74,6 +83,9 @@ def build_response(prompt: str) -> str:
     if "you are fenrus, reviewing erasmus's team plan" in lower:
         return "The plan is concrete and executable. No revision is required; proceed to worker execution.\nDECISION: EXECUTE"
 
+    if "you are fenrus, reviewing erasmus's simple-mode plan" in lower:
+        return "The plan is concrete and directly executable by one person. No revision is required; proceed to execution.\nDECISION: EXECUTE"
+
     if "reviewing worker-" in lower and "sub-plan" in lower:
         if env_flag("WIZARD_FAKE_REVISE_WORKER3_SUBPLAN") and "worker-3" in lower:
             time.sleep(1.0)
@@ -85,6 +97,10 @@ def build_response(prompt: str) -> str:
 
     if "you are erasmus supervising a live wizard team app run" in lower or "you are fenrus supervising a live wizard team app run" in lower:
         if "current phase: execution" in lower:
+            simple_line = re.search(r"^(erasmus|fenrus):", prompt, re.IGNORECASE | re.MULTILINE)
+            if simple_line:
+                agent_id = simple_line.group(1).lower()
+                return f"{agent_id}: CONTINUE"
             if env_flag("WIZARD_FAKE_REVISE_WORKER3_SUBPLAN"):
                 return (
                     "worker-1: CONTINUE\n"
@@ -129,6 +145,7 @@ def build_response(prompt: str) -> str:
     if "you are worker-" in lower and "-subworker-" in lower and "execute your subtask directly" in lower:
         if "oversight regression" in lower:
             time.sleep(3.0)
+        created = maybe_create_requested_file(prompt)
         subworker_match = re.search(r"you are (worker-\d+-subworker-\d+)", lower)
         subworker_id = subworker_match.group(1) if subworker_match else "worker-1-subworker-1"
         detail = created or f"Completed the concrete slice assigned to {subworker_id}."
@@ -145,25 +162,38 @@ def build_response(prompt: str) -> str:
     if "you are worker-1" in lower:
         if "oversight regression" in lower:
             time.sleep(3.0)
+        created = maybe_create_requested_file(prompt)
         detail = created or "Reviewed the task, identified the target surface, and prepared the delegation path."
         return f"Worker 1 complete. {detail}"
 
     if "you are worker-2" in lower:
         if "oversight regression" in lower:
             time.sleep(3.0)
+        created = maybe_create_requested_file(prompt)
         detail = created or "Implemented the main requested change in the target project."
         return f"Worker 2 complete. {detail}"
 
     if "you are worker-3" in lower:
         if "oversight regression" in lower:
             time.sleep(3.0)
+        created = maybe_create_requested_file(prompt)
         return "Worker 3 complete. Reviewed integration risk and found no blocking regression in the simulated run."
+
+    if "inside wizard team app simple mode" in lower and "execute the task directly using the agreed plan" in lower:
+        created = maybe_create_requested_file(prompt)
+        agent_match = re.search(r"you are (erasmus|fenrus)", lower)
+        agent_id = agent_match.group(1) if agent_match else "erasmus"
+        detail = created or "Completed the requested task directly, verified the main result, and noted the remaining risk."
+        return f"{agent_id} execution complete. {detail}"
 
     if "synthesize the worker results" in lower:
         return (
             "Completed the requested workflow with all three workers contributing. "
             "The main task is done, residual risk is low, and the result is ready for user review."
         )
+
+    if "in wizard team app simple mode" in lower and "validate the executor's result" in lower:
+        return "Validation complete. I checked the executor result against the task and plan. VERDICT: PASS"
 
     if "validate the final result" in lower:
         return "Validation complete. The synthesis matches the worker outputs and the task intent. VERDICT: PASS"
@@ -177,7 +207,7 @@ def build_response(prompt: str) -> str:
     if "improve" in lower and "team app" in lower:
         return "Suggested improvement: keep prompts queued per interactive agent session instead of rejecting overlapping work."
 
-    return created or "Completed the requested step in the simulated agent backend."
+    return "Completed the requested step in the simulated agent backend."
 
 
 def main() -> int:

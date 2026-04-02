@@ -45,12 +45,14 @@ struct WorkerSubplanState {
 
 class AppWindow {
 public:
+    void setRestoreRequestPath(const std::filesystem::path& path) { requested_restore_path_ = path; }
     int run(HINSTANCE hInstance, int nCmdShow);
 
 private:
     enum class Phase { Idle, Planning, Execution, Synthesis, Validation, Complete };
     enum class WorkerMode { Direct, Preprocessed, Tips };
     enum class TerminalPresentationMode { Raw, Mixed, Readable };
+    enum class TeamRunMode { Simple, Full };
 
     static LRESULT CALLBACK wndProc(HWND, UINT, WPARAM, LPARAM);
     LRESULT handleMessage(HWND, UINT, WPARAM, LPARAM);
@@ -68,6 +70,8 @@ private:
     void createStatusBar(HWND parent, HINSTANCE hInst);
     void refreshContentZOrder();
     void setStatusText(int part, const std::wstring& text);
+    void reloadChatDisplay();
+    void refreshSessionTitleUi();
 
     void showTab(int index);
     void refreshTree();
@@ -80,6 +84,8 @@ private:
     void applyProfileToAgent(const std::string& agent_id, const LaunchProfile& profile, bool use_default);
 
     void onGoClicked(const std::wstring& taskOverride = {});
+    void launchSimpleExecution();
+    void onSimpleExecutionDone(const std::string& executor_id, const std::string& result);
     void spawnWorkers(const std::string& erasmusPlan);
     void onWorkersDone();
     void onSynthesisDone(const std::string& synthesis);
@@ -113,14 +119,21 @@ private:
     std::vector<std::string> superviseeIds(const std::string& supervisor_id) const;
     std::string currentPhaseLabel() const;
     std::string leaderBaselineStatus(const std::string& leader_id) const;
+    std::string synthesisAgentId() const;
+    std::string validationAgentId() const;
     std::string buildOversightPrompt(const std::string& supervisor_id);
     bool maybeRunOversight(bool forced = false);
+    void maybeRecoverStalledAgents();
     int applySupervisorDirectives(const std::string& supervisor_id, const std::string& response);
     bool applyPeerLeaderNote(const std::string& leader_id, const std::string& response);
     bool isResumeCommand(const std::wstring& text) const;
     bool probeNetworkAvailability() const;
     void monitorConnectivityAndResume();
     int resumePendingAgentPrompts(const std::wstring& trigger_source, bool automatic_only);
+    void showRecentRestoreMenu();
+    bool restoreSessionFromPath(const std::filesystem::path& path, bool interactive_request);
+    void persistRestorableSessionState(bool shutdown_snapshot);
+    void refreshRecentRestoreEntries();
     void launchWorkerPlanning(const std::string& worker_id);
     void startWorkerSubplanReview(const std::string& worker_id);
     void finishWorkerSubplanReview(const std::string& worker_id);
@@ -166,14 +179,20 @@ private:
     static std::string quoteCmdArg(const std::string& arg);
     static LaunchPreset presetFromComboIndex(int idx);
     static int comboIndexForPreset(LaunchPreset preset);
+    static TeamRunMode teamRunModeFromComboIndex(int idx);
+    static int comboIndexForTeamRunMode(TeamRunMode mode);
 
     HWND hwnd_ = nullptr;
+    HWND session_title_label_ = nullptr;
     HWND task_label_ = nullptr;
     HWND task_hint_label_ = nullptr;
     HWND prompt_edit_ = nullptr;
     HWND go_button_ = nullptr;
+    HWND restore_button_ = nullptr;
     HWND launcher_label_ = nullptr;
     HWND launcher_combo_ = nullptr;
+    HWND team_mode_label_ = nullptr;
+    HWND team_mode_combo_ = nullptr;
     HWND model_label_ = nullptr;
     HWND model_edit_ = nullptr;
     HWND danger_check_ = nullptr;
@@ -205,6 +224,7 @@ private:
     team_app::TerminalControl terminal_view_;
 
     HFONT font_ui_ = nullptr;
+    HFONT font_title_ = nullptr;
     HFONT font_mono_ = nullptr;
     HFONT font_mono_bold_ = nullptr;
     HFONT font_bold_ = nullptr;
@@ -216,6 +236,7 @@ private:
 
     int current_tab_ = 0;
     TerminalPresentationMode terminal_mode_ = TerminalPresentationMode::Readable;
+    TeamRunMode run_mode_ = TeamRunMode::Simple;
     bool terminal_show_low_signal_ = false;
     std::vector<ChatLine> chat_lines_;
     std::mutex chat_mutex_;
@@ -243,13 +264,30 @@ private:
         unsigned long long next_retry_tick = 0;
     };
 
+    struct RecentRestoreEntry {
+        std::filesystem::path state_path;
+        std::filesystem::path run_dir;
+        std::string session_id;
+        std::string session_title;
+        std::string task_excerpt;
+        std::string phase;
+        std::string saved_at;
+        std::string project_path;
+    };
+
     std::string erasmus_history_;
     std::string fenrus_history_;
     std::string target_project_path_;
     std::string erasmus_plan_;
+    std::string simple_execution_agent_;
+    std::string simple_supervisor_agent_;
+    std::string project_scan_status_ = "idle";
+    std::string project_scan_error_;
     std::string project_summary_;
     std::string synthesis_result_;
     std::string validation_result_;
+    std::string synthesis_agent_id_ = "erasmus";
+    std::string validation_agent_id_ = "fenrus";
     bool plan_review_pending_ = false;
     std::map<std::string, WorkerSubplanState> worker_subplan_states_;
     std::map<std::string, int> worker_redirects_without_progress_;
@@ -285,6 +323,11 @@ private:
     std::filesystem::path run_log_path_;
     std::filesystem::path artifact_dir_;
     std::filesystem::path run_artifact_dir_;
+    std::filesystem::path requested_restore_path_;
+    std::filesystem::path restore_state_path_;
+    std::string session_id_;
+    std::string session_title_;
+    std::vector<RecentRestoreEntry> recent_restore_entries_;
 
     AgentManager agents_;
     std::thread project_scan_thread_;
@@ -293,14 +336,21 @@ private:
 
     int auto_last_seq_ = 0;
     std::string mcp_status_ = "not_checked";
+    std::string mcp_detail_;
     std::string trust_status_ = "not_checked";
     std::string pending_trust_project_;
     bool codex_mcp_ready_ = false;
     bool suppress_tree_selection_ = false;
     bool suppress_terminal_tab_selection_ = false;
+    bool suppress_profile_ui_sync_ = false;
+    bool recent_restore_fallback_scanned_ = false;
     bool headless_prompts_ = false;
     bool background_launch_mode_ = false;
     bool network_available_ = true;
+    int network_probe_failures_ = 0;
+    std::map<std::string, unsigned long long> agent_last_stall_recovery_tick_;
+    std::map<std::string, size_t> agent_stall_output_size_;
+    std::map<std::string, int> agent_stall_recovery_count_;
     bool keep_automation_artifacts_ = false;
     bool had_agent_errors_ = false;
     std::string shutdown_reason_ = "destroy";

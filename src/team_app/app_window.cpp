@@ -16,7 +16,10 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <optional>
+#include <random>
+#include <set>
 #include <sstream>
 #include <string_view>
 #include <thread>
@@ -83,6 +86,34 @@ std::string normalizeWhitespace(std::string value) {
     return trimCopy(normalized);
 }
 
+std::wstring utf8ToWideLocal(const std::string& text) {
+    if (text.empty()) {
+        return {};
+    }
+    int len = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0);
+    if (len <= 0) {
+        return {};
+    }
+    std::wstring buffer(static_cast<size_t>(len), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, buffer.data(), len);
+    buffer.resize(static_cast<size_t>(std::max(len - 1, 0)));
+    return buffer;
+}
+
+std::string wideToUtf8Local(const std::wstring& text) {
+    if (text.empty()) {
+        return {};
+    }
+    int len = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (len <= 0) {
+        return {};
+    }
+    std::string buffer(static_cast<size_t>(len), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, buffer.data(), len, nullptr, nullptr);
+    buffer.resize(static_cast<size_t>(std::max(len - 1, 0)));
+    return buffer;
+}
+
 std::filesystem::path defaultRunArtifactRoot() {
     if (const char* env = std::getenv("WIZARD_TEAM_APP_RUN_ARTIFACT_ROOT")) {
         std::string value = trimCopy(std::string(env));
@@ -98,6 +129,35 @@ std::filesystem::path defaultRunArtifactRoot() {
     }
     std::error_code ec;
     return std::filesystem::temp_directory_path(ec) / "wizard_team_app" / "runs";
+}
+
+std::filesystem::path sharedRecentSessionIndexPath() {
+    return defaultRunArtifactRoot() / "recent_sessions.json";
+}
+
+std::vector<std::filesystem::path> recentSessionDiscoveryRoots() {
+    std::vector<std::filesystem::path> roots;
+    roots.push_back(defaultRunArtifactRoot());
+    std::error_code ec;
+    if (const char* automation_prefix = std::getenv("WIZARD_TEAM_APP_AUTOMATION_PREFIX")) {
+        if (!trimCopy(std::string(automation_prefix)).empty()) {
+            roots.push_back(std::filesystem::temp_directory_path(ec) / "wizard_team_app_tests");
+        }
+    }
+    roots.push_back(std::filesystem::temp_directory_path(ec) / "wizard_team_app" / "runs");
+
+    std::vector<std::filesystem::path> unique;
+    std::set<std::wstring> seen;
+    for (const auto& root : roots) {
+        if (root.empty()) {
+            continue;
+        }
+        auto key = root.native();
+        if (seen.insert(key).second) {
+            unique.push_back(root);
+        }
+    }
+    return unique;
 }
 
 bool startsWith(std::string_view text, std::string_view prefix) {
@@ -816,11 +876,99 @@ constexpr unsigned long long kWorkerIdleRuntimeMs = 60000;
 constexpr unsigned long long kAutoResumeRetryBaseMs = 5000;
 constexpr unsigned long long kAutoResumeRetryMaxMs = 30000;
 constexpr int kProjectScanTimeoutMs = 5000;
+constexpr int kNetworkFailureConfirmationCount = 2;
+constexpr unsigned long long kStalledRunRecoveryIdleMs = 120000;
+constexpr unsigned long long kStalledRunRecoveryRuntimeMs = 480000;
+constexpr unsigned long long kServerWaitRecoveryMs = 1800000;
+constexpr unsigned long long kStalledRunRecoveryCooldownMs = 30000;
+constexpr int kMaxStallRecoveriesWithoutProgress = 1;
+constexpr wchar_t kRestoreStateFileName[] = L"session_restore.json";
+constexpr size_t kMaxRecentRestoreSessions = 5;
 
 struct ProjectScanResult {
     unsigned long long generation = 0;
+    bool ok = false;
     std::string summary;
+    std::string error;
 };
+
+std::optional<bool> connectivityOverrideFromEnv() {
+    const char* raw = std::getenv("WIZARD_TEAM_APP_CONNECTIVITY_OVERRIDE");
+    if (!raw) {
+        return std::nullopt;
+    }
+
+    std::string value = toLowerCopy(trimCopy(std::string(raw)));
+    if (value == "1" || value == "true" || value == "online" || value == "up") {
+        return true;
+    }
+    if (value == "0" || value == "false" || value == "offline" || value == "down") {
+        return false;
+    }
+    return std::nullopt;
+}
+
+unsigned long long envUnsignedLongLongOrDefault(const char* name, unsigned long long fallback) {
+    const char* raw = std::getenv(name);
+    if (!raw || !*raw) {
+        return fallback;
+    }
+    try {
+        return std::stoull(raw);
+    } catch (...) {
+        return fallback;
+    }
+}
+
+double envDoubleOrDefault(const char* name, double fallback) {
+    const char* raw = std::getenv(name);
+    if (!raw || !*raw) {
+        return fallback;
+    }
+    try {
+        return std::stod(raw);
+    } catch (...) {
+        return fallback;
+    }
+}
+
+bool probeReachableHttpUrl(HINTERNET session, const wchar_t* url) {
+    constexpr DWORD kFlags =
+        INTERNET_FLAG_RELOAD |
+        INTERNET_FLAG_NO_CACHE_WRITE |
+        INTERNET_FLAG_NO_COOKIES |
+        INTERNET_FLAG_NO_UI |
+        INTERNET_FLAG_KEEP_CONNECTION;
+
+    HINTERNET request = InternetOpenUrlW(session, url, nullptr, 0, kFlags, 0);
+    if (!request) {
+        return false;
+    }
+
+    DWORD status_code = 0;
+    DWORD status_size = sizeof(status_code);
+    bool reachable = true;
+    if (HttpQueryInfoW(request, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER,
+        &status_code, &status_size, nullptr)) {
+        reachable = status_code >= 100 && status_code < 600;
+    }
+
+    InternetCloseHandle(request);
+    return reachable;
+}
+
+bool applyNetworkProbeResult(bool previous_online, bool raw_online, int& failure_count) {
+    if (raw_online) {
+        failure_count = 0;
+        return true;
+    }
+
+    failure_count = std::min(kNetworkFailureConfirmationCount, failure_count + 1);
+    if (!previous_online) {
+        return false;
+    }
+    return failure_count < kNetworkFailureConfirmationCount;
+}
 
 unsigned long long automaticResumeRetryDelayMs(int resume_attempts) {
     unsigned long long multiplier = static_cast<unsigned long long>(std::max(1, resume_attempts + 1));
@@ -832,6 +980,55 @@ std::string tailExcerpt(const std::string& text, size_t max_chars) {
         return text;
     }
     return text.substr(text.size() - max_chars);
+}
+
+std::string normalizedPathKey(const std::filesystem::path& path) {
+    if (path.empty()) {
+        return {};
+    }
+    std::error_code ec;
+    std::filesystem::path normalized = std::filesystem::weakly_canonical(path, ec);
+    if (ec) {
+        ec.clear();
+        normalized = path.lexically_normal();
+    }
+    return toLowerCopy(normalized.generic_string());
+}
+
+std::string resolvedLaunchCommandPreview(const LaunchProfile& profile) {
+    if (!profile.command.empty()) {
+        return profile.command;
+    }
+    switch (profile.preset) {
+    case LaunchPreset::Codex:
+        return resolveCodexCliPath();
+    case LaunchPreset::ClaudeLegacy:
+        return "claude";
+    case LaunchPreset::CustomLegacy:
+        return "cmd.exe";
+    }
+    return {};
+}
+
+std::wstring ellipsizeWide(const std::wstring& text, size_t max_chars);
+std::string ellipsizeUtf8(const std::string& text, size_t max_chars);
+
+std::string describeCommandResult(const std::string& step, const CommandResult& result) {
+    std::ostringstream detail;
+    detail << step;
+    if (!result.command_preview.empty()) {
+        detail << " | cmd=" << tailExcerpt(result.command_preview, 180);
+    }
+    detail << " | exit=" << result.exit_code;
+    if (result.timed_out) {
+        detail << " | timed_out=true";
+    }
+    if (!result.stderr_output.empty()) {
+        detail << " | stderr=" << tailExcerpt(normalizeWhitespace(result.stderr_output), 240);
+    } else if (!result.stdout_output.empty()) {
+        detail << " | stdout=" << tailExcerpt(normalizeWhitespace(result.stdout_output), 240);
+    }
+    return detail.str();
 }
 
 bool usesFreshReviewContext(std::string_view tag_prefix) {
@@ -846,6 +1043,256 @@ std::string readOnlyReviewRules() {
         "This is a read-only review turn. Do not edit files, do not run build/test commands, "
         "do not change plans directly, and do not claim execution work happened in this turn. "
         "If a quick check is necessary, keep it read-only and minimal.";
+}
+
+LaunchPreset launchPresetFromName(std::string value) {
+    value = toLowerCopy(trimCopy(value));
+    if (value == "claude" || value == "claude-legacy") {
+        return LaunchPreset::ClaudeLegacy;
+    }
+    if (value == "custom" || value == "custom-legacy") {
+        return LaunchPreset::CustomLegacy;
+    }
+    return LaunchPreset::Codex;
+}
+
+std::string sessionBackendName(SessionBackend backend) {
+    return backend == SessionBackend::ConPty ? "pty" : "legacy";
+}
+
+SessionBackend sessionBackendFromName(std::string value) {
+    value = toLowerCopy(trimCopy(value));
+    return value == "pty" ? SessionBackend::ConPty : SessionBackend::LegacyPipe;
+}
+
+json launchProfileToJson(const LaunchProfile& profile) {
+    return json{
+        {"preset", launchPresetName(profile.preset)},
+        {"use_default", profile.use_default},
+        {"command", profile.command},
+        {"args", profile.args},
+        {"model", profile.model},
+        {"cwd", profile.cwd},
+        {"dangerous_mode", profile.dangerous_mode},
+        {"interactive_backend", sessionBackendName(profile.interactive_backend)},
+    };
+}
+
+LaunchProfile launchProfileFromJson(const json& payload) {
+    LaunchProfile profile;
+    profile.preset = launchPresetFromName(payload.value("preset", launchPresetName(profile.preset)));
+    profile.use_default = payload.value("use_default", profile.use_default);
+    profile.command = payload.value("command", std::string{});
+    profile.args = payload.value("args", std::string{});
+    profile.model = payload.value("model", std::string{});
+    profile.cwd = payload.value("cwd", std::string{});
+    profile.dangerous_mode = payload.value("dangerous_mode", profile.dangerous_mode);
+    profile.interactive_backend = sessionBackendFromName(
+        payload.value("interactive_backend", sessionBackendName(profile.interactive_backend)));
+    return profile;
+}
+
+json chatLineToJson(const ChatLine& line) {
+    return json{
+        {"sender", wideToUtf8Local(line.sender)},
+        {"text", wideToUtf8Local(line.text)},
+        {"color", static_cast<unsigned int>(line.color)},
+    };
+}
+
+ChatLine chatLineFromJson(const json& payload) {
+    return ChatLine{
+        utf8ToWideLocal(payload.value("sender", std::string{})),
+        utf8ToWideLocal(payload.value("text", std::string{})),
+        static_cast<COLORREF>(payload.value("color", 0u)),
+    };
+}
+
+json treeAgentToJson(const TreeAgent& agent) {
+    json children = json::array();
+    for (const auto& child : agent.children) {
+        children.push_back(treeAgentToJson(child));
+    }
+    return json{
+        {"id", agent.id},
+        {"label", wideToUtf8Local(agent.label)},
+        {"role", agent.role},
+        {"status", agent.status},
+        {"children", children},
+    };
+}
+
+TreeAgent treeAgentFromJson(const json& payload) {
+    TreeAgent agent;
+    agent.id = payload.value("id", std::string{});
+    agent.label = utf8ToWideLocal(payload.value("label", std::string{}));
+    agent.role = payload.value("role", std::string{});
+    agent.status = payload.value("status", std::string{});
+    if (payload.contains("children") && payload["children"].is_array()) {
+        for (const auto& child : payload["children"]) {
+            agent.children.push_back(treeAgentFromJson(child));
+        }
+    }
+    return agent;
+}
+
+json workerSubplanStateToJson(const WorkerSubplanState& state) {
+    return json{
+        {"assignment", state.assignment},
+        {"plan", state.plan},
+        {"erasmus_review", state.erasmus_review},
+        {"fenrus_review", state.fenrus_review},
+        {"review_round", state.review_round},
+        {"erasmus_review_complete", state.erasmus_review_complete},
+        {"fenrus_review_complete", state.fenrus_review_complete},
+        {"erasmus_wants_revision", state.erasmus_wants_revision},
+        {"fenrus_wants_revision", state.fenrus_wants_revision},
+        {"subworkers_launched", state.subworkers_launched},
+        {"synthesis_started", state.synthesis_started},
+    };
+}
+
+WorkerSubplanState workerSubplanStateFromJson(const json& payload) {
+    WorkerSubplanState state;
+    state.assignment = payload.value("assignment", std::string{});
+    state.plan = payload.value("plan", std::string{});
+    state.erasmus_review = payload.value("erasmus_review", std::string{});
+    state.fenrus_review = payload.value("fenrus_review", std::string{});
+    state.review_round = payload.value("review_round", 0);
+    state.erasmus_review_complete = payload.value("erasmus_review_complete", false);
+    state.fenrus_review_complete = payload.value("fenrus_review_complete", false);
+    state.erasmus_wants_revision = payload.value("erasmus_wants_revision", false);
+    state.fenrus_wants_revision = payload.value("fenrus_wants_revision", false);
+    state.subworkers_launched = payload.value("subworkers_launched", false);
+    state.synthesis_started = payload.value("synthesis_started", false);
+    return state;
+}
+
+std::filesystem::path normalizedRestoreStatePath(std::filesystem::path path) {
+    if (path.empty()) {
+        return {};
+    }
+    std::error_code ec;
+    path = path.lexically_normal();
+    if (std::filesystem::is_directory(path, ec)) {
+        return path / kRestoreStateFileName;
+    }
+    return path;
+}
+
+std::wstring ellipsizeWide(const std::wstring& text, size_t max_chars) {
+    if (text.size() <= max_chars) {
+        return text;
+    }
+    if (max_chars <= 3) {
+        return text.substr(0, max_chars);
+    }
+    return text.substr(0, max_chars - 3) + L"...";
+}
+
+std::string ellipsizeUtf8(const std::string& text, size_t max_chars) {
+    return wideToUtf8Local(ellipsizeWide(utf8ToWideLocal(text), max_chars));
+}
+
+void replaceAll(std::string& text, const std::string& from, const std::string& to) {
+    if (from.empty()) {
+        return;
+    }
+    size_t pos = 0;
+    while ((pos = text.find(from, pos)) != std::string::npos) {
+        text.replace(pos, from.size(), to);
+        pos += to.size();
+    }
+}
+
+std::string stripLeadingPoliteness(std::string text) {
+    static constexpr std::string_view kPrefixes[] = {
+        "please ", "please, ", "please: ",
+        "can you ", "could you ", "would you ", "kindly ",
+    };
+
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        std::string lower = toLowerCopy(text);
+        for (std::string_view prefix : kPrefixes) {
+            if (startsWith(lower, prefix)) {
+                text = trimCopy(text.substr(prefix.size()));
+                changed = true;
+                break;
+            }
+        }
+    }
+    return text;
+}
+
+std::string shortenTitlePhrase(std::string text, size_t max_chars) {
+    text = normalizeWhitespace(text);
+    if (text.empty()) {
+        return {};
+    }
+
+    for (char marker : {'.', '!', '?', ';', '\n', '\r'}) {
+        size_t pos = text.find(marker);
+        if (pos != std::string::npos && pos >= 18) {
+            text = trimCopy(text.substr(0, pos));
+            break;
+        }
+    }
+
+    if (text.size() <= max_chars) {
+        return text;
+    }
+
+    size_t cut = text.rfind(' ', max_chars - 3);
+    if (cut == std::string::npos || cut < max_chars / 2) {
+        cut = max_chars - 3;
+    }
+    return trimCopy(text.substr(0, cut)) + "...";
+}
+
+std::wstring defaultSessionTitleLabel() {
+    return L"New Team Session";
+}
+
+std::wstring defaultWindowCaption() {
+    return L"Wizard Erasmus - Team Orchestrator";
+}
+
+std::string deriveSessionTitle(const std::string& task, const std::string& project_path) {
+    std::string normalized = stripLeadingPoliteness(normalizeWhitespace(task));
+    if (normalized.empty()) {
+        return {};
+    }
+
+    std::string project_name;
+    if (!project_path.empty()) {
+        std::filesystem::path project = std::filesystem::u8path(project_path);
+        project_name = project.filename().string();
+        if (project_name.empty()) {
+            project_name = project.stem().string();
+        }
+        if (!project_name.empty()) {
+            replaceAll(normalized, project_path, project_name);
+            std::string alt = std::filesystem::path(project_path).generic_string();
+            replaceAll(normalized, alt, project_name);
+        }
+    }
+
+    std::string phrase = shortenTitlePhrase(normalized, 72);
+    if (phrase.empty()) {
+        phrase = ellipsizeUtf8(normalized, 72);
+    }
+
+    if (!project_name.empty()) {
+        std::string lower_phrase = toLowerCopy(phrase);
+        std::string lower_project = toLowerCopy(project_name);
+        if (lower_phrase.find(lower_project) == std::string::npos) {
+            phrase = project_name + ": " + phrase;
+        }
+    }
+
+    return ellipsizeUtf8(phrase, 72);
 }
 
 std::string strictSupervisionRules() {
@@ -1100,12 +1547,18 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TEAM_CREATED:
         if (lp) {
             std::unique_ptr<ProjectScanResult> result(reinterpret_cast<ProjectScanResult*>(lp));
-            if (!shutting_down_ &&
-                result->generation == project_scan_generation_.load() &&
-                !result->summary.empty()) {
-                project_summary_ = result->summary;
-                ++token_metrics_.local_llm_calls;
-                addChatLine(L"System", L"Indexed project: " + toWide(project_summary_), kDimText);
+            if (!shutting_down_ && result->generation == project_scan_generation_.load()) {
+                if (result->ok && !result->summary.empty()) {
+                    project_scan_status_ = "ok";
+                    project_scan_error_.clear();
+                    project_summary_ = result->summary;
+                    ++token_metrics_.local_llm_calls;
+                    addChatLine(L"System", L"Indexed project: " + toWide(project_summary_), kDimText);
+                } else if (!result->error.empty()) {
+                    project_scan_status_ = "error";
+                    project_scan_error_ = result->error;
+                    addChatLine(L"System", L"Project indexing failed: " + toWide(project_scan_error_), kErrorColor);
+                }
             }
         }
         return 0;
@@ -1132,6 +1585,11 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetTextColor(hdc, kTextColor);
             SetBkMode(hdc, TRANSPARENT);
             return reinterpret_cast<LRESULT>(status_brush_);
+        }
+        if (target == session_title_label_) {
+            SetTextColor(hdc, kAccent);
+            SetBkMode(hdc, TRANSPARENT);
+            return reinterpret_cast<LRESULT>(bg_brush_);
         }
         if (target == task_label_ || target == launcher_label_ || target == model_label_ ||
             target == command_label_ || target == chat_hint_label_ || target == terminal_hint_label_) {
@@ -1201,12 +1659,15 @@ void AppWindow::onCreate(HWND hwnd) {
     int dpi = GetDeviceCaps(hdc, LOGPIXELSY);
     ReleaseDC(hwnd, hdc);
 
+    int title_size = -MulDiv(12, dpi, 72);
     int ui_size = -MulDiv(10, dpi, 72);
     int mono_size = -MulDiv(10, dpi, 72);
     int bold_size = -MulDiv(10, dpi, 72);
     std::wstring mono_face = preferredMonospaceFace();
 
     font_ui_ = CreateFontW(ui_size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    font_title_ = CreateFontW(title_size, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
     font_mono_ = CreateFontW(mono_size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, mono_face.c_str());
@@ -1235,10 +1696,12 @@ void AppWindow::onCreate(HWND hwnd) {
     createTreeView(hwnd, hinst);
     createTabPanel(hwnd, hinst);
     createStatusBar(hwnd, hinst);
+    refreshSessionTitleUi();
 
     agents_.setNotifyHwnd(hwnd_);
     initAutomation();
     network_available_ = probeNetworkAvailability();
+    network_probe_failures_ = network_available_ ? 0 : kNetworkFailureConfirmationCount;
 
     SetTimer(hwnd_, IDT_OUTPUT_POLL, 100, nullptr);
     SetTimer(hwnd_, IDT_AUTOMATION, 100, nullptr);
@@ -1246,10 +1709,21 @@ void AppWindow::onCreate(HWND hwnd) {
     SetTimer(hwnd_, IDT_OVERSIGHT, 30000, nullptr);
     SetTimer(hwnd_, IDT_NETWORK, 5000, nullptr);
 
-    addChatLine(L"Erasmus", L"Wizard Erasmus online. Codex is now the shared default launcher, and each agent can keep a live terminal session.", kErasmusColor);
-    addChatLine(L"Fenrus", L"Fenrus online. I will review the plan, challenge weak assumptions, and validate the final result.", kFenrusColor);
-
     refreshDefaultLauncherUi();
+
+    bool restored = false;
+    if (!requested_restore_path_.empty()) {
+        restored = restoreSessionFromPath(requested_restore_path_, false);
+        if (!restored) {
+            addChatLine(L"System",
+                L"Restore request failed: " + requested_restore_path_.wstring(),
+                kErrorColor);
+        }
+    }
+    if (!restored) {
+        addChatLine(L"Erasmus", L"Wizard Erasmus online. Codex is now the shared default launcher, and each agent can keep a live terminal session.", kErasmusColor);
+        addChatLine(L"Fenrus", L"Fenrus online. I will review the plan, challenge weak assumptions, and validate the final result.", kFenrusColor);
+    }
 
     RECT rc{};
     GetClientRect(hwnd_, &rc);
@@ -1257,6 +1731,11 @@ void AppWindow::onCreate(HWND hwnd) {
 }
 
 void AppWindow::createToolbar(HWND parent, HINSTANCE hInst) {
+    session_title_label_ = CreateWindowExW(0, L"STATIC", defaultSessionTitleLabel().c_str(),
+        WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP,
+        0, 0, 0, 0, parent, nullptr, hInst, nullptr);
+    SendMessageW(session_title_label_, WM_SETFONT, reinterpret_cast<WPARAM>(font_title_ ? font_title_ : font_bold_), TRUE);
+
     task_label_ = CreateWindowExW(0, L"STATIC", L"Task Prompt",
         WS_CHILD | WS_VISIBLE,
         0, 0, 0, 0, parent, nullptr, hInst, nullptr);
@@ -1280,10 +1759,29 @@ void AppWindow::createToolbar(HWND parent, HINSTANCE hInst) {
         0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_GO_BUTTON), hInst, nullptr);
     SendMessageW(go_button_, WM_SETFONT, reinterpret_cast<WPARAM>(font_bold_), TRUE);
 
+    restore_button_ = CreateWindowExW(0, L"BUTTON", L"Restore...",
+        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
+        0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_RESTORE_BUTTON), hInst, nullptr);
+    SendMessageW(restore_button_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
+
     launcher_label_ = CreateWindowExW(0, L"STATIC", L"Launcher",
         WS_CHILD | WS_VISIBLE,
         0, 0, 0, 0, parent, nullptr, hInst, nullptr);
     SendMessageW(launcher_label_, WM_SETFONT, reinterpret_cast<WPARAM>(font_bold_), TRUE);
+
+    team_mode_label_ = CreateWindowExW(0, L"STATIC", L"Team Mode",
+        WS_CHILD | WS_VISIBLE,
+        0, 0, 0, 0, parent, nullptr, hInst, nullptr);
+    SendMessageW(team_mode_label_, WM_SETFONT, reinterpret_cast<WPARAM>(font_bold_), TRUE);
+
+    team_mode_combo_ = CreateWindowExW(0, WC_COMBOBOXW, L"",
+        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
+        0, 0, 0, 200, parent, reinterpret_cast<HMENU>(IDC_TEAM_MODE), hInst, nullptr);
+    enableDarkChrome(team_mode_combo_, L"DarkMode_CFD");
+    SendMessageW(team_mode_combo_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
+    ComboBox_AddString(team_mode_combo_, L"Simple");
+    ComboBox_AddString(team_mode_combo_, L"Full");
+    ComboBox_SetCurSel(team_mode_combo_, 0);
 
     launcher_combo_ = CreateWindowExW(0, WC_COMBOBOXW, L"",
         WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
@@ -1518,6 +2016,23 @@ void AppWindow::setStatusText(int part, const std::wstring& text) {
     }
 }
 
+void AppWindow::refreshSessionTitleUi() {
+    std::wstring session_title = session_title_.empty()
+        ? defaultSessionTitleLabel()
+        : ellipsizeWide(utf8ToWideLocal(session_title_), 96);
+    if (session_title_label_) {
+        SetWindowTextW(session_title_label_, session_title.c_str());
+    }
+
+    std::wstring caption = defaultWindowCaption();
+    if (!session_title_.empty()) {
+        caption = ellipsizeWide(utf8ToWideLocal(session_title_), 72) + L" - Wizard Erasmus";
+    }
+    if (hwnd_) {
+        SetWindowTextW(hwnd_, caption.c_str());
+    }
+}
+
 void AppWindow::refreshContentZOrder() {
     auto raise = [](HWND hwnd) {
         if (hwnd) {
@@ -1526,6 +2041,9 @@ void AppWindow::refreshContentZOrder() {
         }
     };
 
+    raise(session_title_label_);
+    raise(team_mode_label_);
+    raise(team_mode_combo_);
     raise(tab_ctrl_);
     raise(chat_display_);
     raise(chat_hint_label_);
@@ -1559,17 +2077,21 @@ void AppWindow::onSize(int w, int h) {
         return;
     }
 
-    MoveWindow(task_label_, 12, 8, 180, 20, TRUE);
-    MoveWindow(task_hint_label_, std::max(220, w - 392), 8, 380, 20, TRUE);
-    MoveWindow(prompt_edit_, 12, 30, std::max(200, w - 108), 64, TRUE);
-    MoveWindow(go_button_, w - 84, 30, 72, 64, TRUE);
-    MoveWindow(launcher_label_, 12, 102, 120, 20, TRUE);
-    MoveWindow(model_label_, 196, 102, 120, 20, TRUE);
-    MoveWindow(command_label_, 544, 102, 190, 20, TRUE);
-    MoveWindow(launcher_combo_, 12, 124, 170, 32, TRUE);
-    MoveWindow(model_edit_, 196, 124, 164, 32, TRUE);
-    MoveWindow(danger_check_, 372, 126, 160, 28, TRUE);
-    MoveWindow(command_edit_, 544, 124, std::max(120, w - 556), 32, TRUE);
+    MoveWindow(session_title_label_, 12, 8, std::max(220, w - 24), 24, TRUE);
+    MoveWindow(task_label_, 12, 38, 180, 20, TRUE);
+    MoveWindow(task_hint_label_, std::max(220, w - 392), 38, 380, 20, TRUE);
+    MoveWindow(prompt_edit_, 12, 60, std::max(200, w - 224), 68, TRUE);
+    MoveWindow(restore_button_, w - 196, 60, 104, 68, TRUE);
+    MoveWindow(go_button_, w - 84, 60, 72, 68, TRUE);
+    MoveWindow(team_mode_label_, 12, 136, 120, 20, TRUE);
+    MoveWindow(launcher_label_, 146, 136, 120, 20, TRUE);
+    MoveWindow(model_label_, 312, 136, 120, 20, TRUE);
+    MoveWindow(command_label_, 624, 136, 190, 20, TRUE);
+    MoveWindow(team_mode_combo_, 12, 158, 120, 32, TRUE);
+    MoveWindow(launcher_combo_, 146, 158, 152, 32, TRUE);
+    MoveWindow(model_edit_, 312, 158, 150, 32, TRUE);
+    MoveWindow(danger_check_, 472, 160, 140, 28, TRUE);
+    MoveWindow(command_edit_, 624, 158, std::max(120, w - 636), 32, TRUE);
 
     int content_top = kToolbarHeight;
     int content_h = h - kToolbarHeight - kStatusHeight;
@@ -1790,6 +2312,8 @@ void AppWindow::updateTerminalSelection() {
 }
 
 void AppWindow::refreshDefaultLauncherUi() {
+    suppress_profile_ui_sync_ = true;
+    ComboBox_SetCurSel(team_mode_combo_, comboIndexForTeamRunMode(run_mode_));
     ComboBox_SetCurSel(launcher_combo_, comboIndexForPreset(default_profile_.preset));
     SetWindowTextW(model_edit_, toWide(default_profile_.model).c_str());
     Button_SetCheck(danger_check_, default_profile_.dangerous_mode ? BST_CHECKED : BST_UNCHECKED);
@@ -1802,6 +2326,7 @@ void AppWindow::refreshDefaultLauncherUi() {
         command_line += default_profile_.args;
     }
     SetWindowTextW(command_edit_, toWide(command_line).c_str());
+    suppress_profile_ui_sync_ = false;
 }
 
 LaunchProfile AppWindow::buildProfileFromToolbar(bool use_default) const {
@@ -1871,6 +2396,11 @@ void AppWindow::onCommand(WORD id, WORD code) {
             onGoClicked();
         }
         break;
+    case IDC_RESTORE_BUTTON:
+        if (code == BN_CLICKED) {
+            showRecentRestoreMenu();
+        }
+        break;
     case IDC_CHAT_SEND:
         if (code == BN_CLICKED) {
             sendChatToErasmus();
@@ -1894,18 +2424,23 @@ void AppWindow::onCommand(WORD id, WORD code) {
         }
         break;
     case IDC_LAUNCHER_COMBO:
-        if (code == CBN_SELCHANGE) {
+        if (code == CBN_SELCHANGE && !suppress_profile_ui_sync_) {
             default_profile_ = buildProfileFromToolbar(false);
+        }
+        break;
+    case IDC_TEAM_MODE:
+        if (code == CBN_SELCHANGE) {
+            run_mode_ = teamRunModeFromComboIndex(ComboBox_GetCurSel(team_mode_combo_));
         }
         break;
     case IDC_MODEL_EDIT:
     case IDC_COMMAND_EDIT:
-        if (code == EN_CHANGE) {
+        if (code == EN_CHANGE && !suppress_profile_ui_sync_) {
             default_profile_ = buildProfileFromToolbar(false);
         }
         break;
     case IDC_DANGER_CHECK:
-        if (code == BN_CLICKED) {
+        if (code == BN_CLICKED && !suppress_profile_ui_sync_) {
             default_profile_ = buildProfileFromToolbar(false);
         }
         break;
@@ -1933,6 +2468,14 @@ void AppWindow::onCommand(WORD id, WORD code) {
         break;
     }
     default:
+        if (id >= IDM_RECENT_RESTORE_BASE &&
+            id < IDM_RECENT_RESTORE_BASE + static_cast<WORD>(kMaxRecentRestoreSessions)) {
+            size_t index = static_cast<size_t>(id - IDM_RECENT_RESTORE_BASE);
+            if (index < recent_restore_entries_.size()) {
+                restoreSessionFromPath(recent_restore_entries_[index].state_path, true);
+            }
+            break;
+        }
         break;
     }
 }
@@ -2092,6 +2635,7 @@ void AppWindow::onTimer(UINT_PTR id) {
         if (current_tab_ == 2 || phase_ == Phase::Complete || areAllTreeAgentsSettled()) {
             ensureSummaryVisibleContent();
         }
+        persistRestorableSessionState(false);
         break;
     }
     case IDT_OVERSIGHT: {
@@ -2100,6 +2644,7 @@ void AppWindow::onTimer(UINT_PTR id) {
     }
     case IDT_NETWORK:
         monitorConnectivityAndResume();
+        maybeRecoverStalledAgents();
         break;
     default:
         break;
@@ -2120,11 +2665,13 @@ void AppWindow::onDestroy() {
     }
 
     appendRunLogEvent("run_end");
+    persistRestorableSessionState(true);
     shutdownAutomation();
     agents_.killAll();
     cleanupAutomationArtifactsOnExit();
 
     if (font_ui_) DeleteObject(font_ui_);
+    if (font_title_) DeleteObject(font_title_);
     if (font_mono_) DeleteObject(font_mono_);
     if (font_mono_bold_) DeleteObject(font_mono_bold_);
     if (font_bold_) DeleteObject(font_bold_);
@@ -2299,11 +2846,23 @@ std::string AppWindow::buildAgentAttentionSummary(const std::string& agent_id) c
     }
 
     if (auto* proc = latestProcessForAgent(agent_id)) {
+        if (proc->waitingForServerReply()) {
+            notes.push_back("request accepted by Codex; waiting_for_server_reply_seconds=" +
+                std::to_string(proc->serverWaitDurationMs() / 1000ULL));
+        } else if (proc->serverTurnStarted() && proc->awaitingResponse()) {
+            notes.push_back("Codex accepted this turn and response output has started");
+        }
         if (proc->runDurationMs() >= kWorkerSoftRuntimeMs) {
             notes.push_back("run_seconds=" + std::to_string(proc->runDurationMs() / 1000ULL));
         }
         if (proc->idleDurationMs() >= kWorkerIdleRuntimeMs) {
             notes.push_back("idle_seconds=" + std::to_string(proc->idleDurationMs() / 1000ULL));
+        }
+        double cpu_percent = proc->sampleCpuUsagePercent();
+        if (cpu_percent > 0.0) {
+            std::ostringstream cpu_note;
+            cpu_note << "cpu_percent=" << std::fixed << std::setprecision(1) << cpu_percent;
+            notes.push_back(cpu_note.str());
         }
     }
 
@@ -2345,6 +2904,15 @@ std::vector<std::string> AppWindow::directChildAgentIds(const std::string& paren
 
 std::vector<std::string> AppWindow::leaderExecutionWorkerIds() const {
     std::vector<std::string> ids;
+    if (run_mode_ == TeamRunMode::Simple) {
+        if (!simple_execution_agent_.empty()) {
+            auto finished_it = worker_finished_.find(simple_execution_agent_);
+            if (finished_it == worker_finished_.end() || !finished_it->second) {
+                ids.push_back(simple_execution_agent_);
+            }
+        }
+        return ids;
+    }
     for (const std::string& worker_id : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
         auto plan_it = worker_subplan_states_.find(worker_id);
         if (plan_it == worker_subplan_states_.end()) {
@@ -2361,6 +2929,12 @@ std::vector<std::string> AppWindow::leaderExecutionWorkerIds() const {
 
 std::vector<std::string> AppWindow::executionSupervisorIds() const {
     std::vector<std::string> ids;
+    if (run_mode_ == TeamRunMode::Simple) {
+        if (!simple_supervisor_agent_.empty() && !leaderExecutionWorkerIds().empty()) {
+            ids.push_back(simple_supervisor_agent_);
+        }
+        return ids;
+    }
     std::vector<std::string> leader_workers = leaderExecutionWorkerIds();
     if (!leader_workers.empty()) {
         ids.push_back("erasmus");
@@ -2377,6 +2951,12 @@ std::vector<std::string> AppWindow::executionSupervisorIds() const {
 
 std::vector<std::string> AppWindow::superviseeIds(const std::string& supervisor_id) const {
     if (isLeaderId(supervisor_id)) {
+        if (run_mode_ == TeamRunMode::Simple) {
+            if (supervisor_id == simple_supervisor_agent_ && !simple_execution_agent_.empty()) {
+                return { simple_execution_agent_ };
+            }
+            return {};
+        }
         return leaderExecutionWorkerIds();
     }
     return directChildAgentIds(supervisor_id);
@@ -2412,17 +2992,38 @@ std::string AppWindow::leaderBaselineStatus(const std::string& leader_id) const 
         }
         return plan_review_pending_ ? "reviewing" : "waiting";
     case Phase::Execution:
+        if (run_mode_ == TeamRunMode::Simple) {
+            if (leader_id == simple_execution_agent_) {
+                auto finished_it = worker_finished_.find(leader_id);
+                return (finished_it != worker_finished_.end() && finished_it->second) ? "done" : "working";
+            }
+            if (leader_id == simple_supervisor_agent_) {
+                return "supervising";
+            }
+        }
         return "supervising";
     case Phase::Synthesis:
-        return leader_id == "erasmus" ? "synthesizing" : "supervising";
+        return leader_id == synthesisAgentId() ? "synthesizing" : "supervising";
     case Phase::Validation:
-        return leader_id == "fenrus" ? "reviewing" : "supervising";
+        if (run_mode_ == TeamRunMode::Simple && leader_id == simple_execution_agent_) {
+            auto finished_it = worker_finished_.find(leader_id);
+            return (finished_it != worker_finished_.end() && finished_it->second) ? "done" : "working";
+        }
+        return leader_id == validationAgentId() ? "reviewing" : "supervising";
     case Phase::Complete:
         return "complete";
     case Phase::Idle:
     default:
         return "waiting";
     }
+}
+
+std::string AppWindow::synthesisAgentId() const {
+    return synthesis_agent_id_.empty() ? std::string("erasmus") : synthesis_agent_id_;
+}
+
+std::string AppWindow::validationAgentId() const {
+    return validation_agent_id_.empty() ? std::string("fenrus") : validation_agent_id_;
 }
 
 bool AppWindow::isResumeCommand(const std::wstring& text) const {
@@ -2435,11 +3036,41 @@ bool AppWindow::isResumeCommand(const std::wstring& text) const {
 }
 
 bool AppWindow::probeNetworkAvailability() const {
+    if (auto override = connectivityOverrideFromEnv()) {
+        return *override;
+    }
+
     DWORD flags = 0;
     if (!InternetGetConnectedState(&flags, 0)) {
         return false;
     }
-    return InternetCheckConnectionW(L"https://chatgpt.com", FLAG_ICC_FORCE_CONNECTION, 0) == TRUE;
+
+    HINTERNET session = InternetOpenW(L"WizardTeamApp/1.0", INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, 0);
+    if (!session) {
+        return true;
+    }
+
+    DWORD timeout_ms = 3000;
+    InternetSetOptionW(session, INTERNET_OPTION_CONNECT_TIMEOUT, &timeout_ms, sizeof(timeout_ms));
+    InternetSetOptionW(session, INTERNET_OPTION_RECEIVE_TIMEOUT, &timeout_ms, sizeof(timeout_ms));
+    InternetSetOptionW(session, INTERNET_OPTION_SEND_TIMEOUT, &timeout_ms, sizeof(timeout_ms));
+
+    static constexpr const wchar_t* kConnectivityUrls[] = {
+        L"https://api.openai.com/v1/models",
+        L"https://chatgpt.com",
+        L"https://www.google.com/generate_204",
+        L"http://www.msftconnecttest.com/connecttest.txt",
+    };
+
+    bool reachable = false;
+    for (const auto* url : kConnectivityUrls) {
+        if (probeReachableHttpUrl(session, url)) {
+            reachable = true;
+            break;
+        }
+    }
+    InternetCloseHandle(session);
+    return reachable;
 }
 
 int AppWindow::resumePendingAgentPrompts(const std::wstring& trigger_source, bool automatic_only) {
@@ -2558,7 +3189,8 @@ int AppWindow::resumePendingAgentPrompts(const std::wstring& trigger_source, boo
 
 void AppWindow::monitorConnectivityAndResume() {
     bool was_online = network_available_;
-    bool now_online = probeNetworkAvailability();
+    bool raw_online = probeNetworkAvailability();
+    bool now_online = applyNetworkProbeResult(was_online, raw_online, network_probe_failures_);
     network_available_ = now_online;
 
     if (now_online != was_online) {
@@ -2568,6 +3200,163 @@ void AppWindow::monitorConnectivityAndResume() {
     }
     if (now_online && !pending_agent_resumes_.empty()) {
         resumePendingAgentPrompts(L"System", true);
+    }
+}
+
+void AppWindow::maybeRecoverStalledAgents() {
+    if (phase_ == Phase::Idle || phase_ == Phase::Complete) {
+        return;
+    }
+
+    auto meaningfulOutputSize = [](AgentProcess* proc) -> size_t {
+        if (!proc) {
+            return 0;
+        }
+        std::lock_guard lock(proc->outputMutex);
+        std::istringstream input(proc->outputBuffer);
+        std::string line;
+        size_t total = 0;
+        while (std::getline(input, line)) {
+            if (startsWith(line, "[Team App]")) {
+                continue;
+            }
+            total += trimCopy(line).size();
+        }
+        return total;
+    };
+
+    const unsigned long long idle_threshold_ms =
+        envUnsignedLongLongOrDefault("WIZARD_TEAM_APP_STALLED_IDLE_MS", kStalledRunRecoveryIdleMs);
+    const unsigned long long runtime_threshold_ms =
+        envUnsignedLongLongOrDefault("WIZARD_TEAM_APP_STALLED_RUNTIME_MS", kStalledRunRecoveryRuntimeMs);
+    const unsigned long long server_wait_threshold_ms =
+        envUnsignedLongLongOrDefault("WIZARD_TEAM_APP_SERVER_WAIT_RECOVERY_MS", kServerWaitRecoveryMs);
+    const unsigned long long cooldown_ms =
+        envUnsignedLongLongOrDefault("WIZARD_TEAM_APP_STALLED_COOLDOWN_MS", kStalledRunRecoveryCooldownMs);
+    const double max_cpu_percent =
+        envDoubleOrDefault("WIZARD_TEAM_APP_STALLED_CPU_MAX_PERCENT", 1.0);
+    const int max_recoveries_without_progress = std::max(
+        0, static_cast<int>(envUnsignedLongLongOrDefault(
+            "WIZARD_TEAM_APP_MAX_STALL_RECOVERIES_WITHOUT_PROGRESS",
+            static_cast<unsigned long long>(kMaxStallRecoveriesWithoutProgress))));
+
+    unsigned long long now_tick = static_cast<unsigned long long>(GetTickCount64());
+    bool recovered_any = false;
+
+    std::vector<const TreeAgent*> flat;
+    flattenTreeAgents(tree_agents_, flat);
+    for (const TreeAgent* agent : flat) {
+        if (!agent) {
+            continue;
+        }
+
+        const std::string& agent_id = agent->id;
+        AgentProcess* proc = latestProcessForAgent(agent_id);
+        if (!proc || !proc->usesCodexExecTransport()) {
+            agent_last_stall_recovery_tick_.erase(agent_id);
+            agent_stall_output_size_.erase(agent_id);
+            agent_stall_recovery_count_.erase(agent_id);
+            continue;
+        }
+
+        if (hasPendingResume(agent_id)) {
+            continue;
+        }
+
+        if (!proc->awaitingResponse()) {
+            size_t output_size = meaningfulOutputSize(proc);
+            auto size_it = agent_stall_output_size_.find(agent_id);
+            if (size_it != agent_stall_output_size_.end() && output_size > size_it->second) {
+                agent_stall_output_size_.erase(size_it);
+                agent_stall_recovery_count_.erase(agent_id);
+            }
+            agent_last_stall_recovery_tick_.erase(agent_id);
+            continue;
+        }
+
+        unsigned long long idle_ms = proc->idleDurationMs();
+        unsigned long long run_ms = proc->runDurationMs();
+        unsigned long long server_wait_ms = proc->serverWaitDurationMs();
+        bool server_waiting = proc->waitingForServerReply();
+        double cpu_percent = proc->sampleCpuUsagePercent();
+        bool stalled = false;
+        if (server_waiting) {
+            stalled = idle_ms >= idle_threshold_ms &&
+                server_wait_ms >= server_wait_threshold_ms;
+        } else {
+            stalled = idle_ms >= idle_threshold_ms &&
+                run_ms >= runtime_threshold_ms &&
+                cpu_percent <= max_cpu_percent;
+        }
+        if (!stalled) {
+            size_t output_size = meaningfulOutputSize(proc);
+            auto size_it = agent_stall_output_size_.find(agent_id);
+            if (size_it != agent_stall_output_size_.end() && output_size > size_it->second) {
+                agent_stall_output_size_.erase(size_it);
+                agent_stall_recovery_count_.erase(agent_id);
+            }
+            agent_last_stall_recovery_tick_.erase(agent_id);
+            continue;
+        }
+
+        size_t output_size = meaningfulOutputSize(proc);
+        auto size_it = agent_stall_output_size_.find(agent_id);
+        if (size_it != agent_stall_output_size_.end() && output_size > size_it->second) {
+            size_it->second = output_size;
+            agent_stall_recovery_count_[agent_id] = 0;
+        }
+
+        int recovery_count = agent_stall_recovery_count_[agent_id];
+        if (recovery_count >= max_recoveries_without_progress) {
+            agent_last_stall_recovery_tick_[agent_id] = now_tick;
+            continue;
+        }
+
+        auto cooldown_it = agent_last_stall_recovery_tick_.find(agent_id);
+        if (cooldown_it != agent_last_stall_recovery_tick_.end() &&
+            now_tick > cooldown_it->second &&
+            now_tick - cooldown_it->second < cooldown_ms) {
+            continue;
+        }
+
+        std::ostringstream reason;
+        if (server_waiting) {
+            reason << "request already accepted by Codex; waiting for server reply for "
+                   << (server_wait_ms / 1000ULL) << "s with no new protocol output";
+        } else if (idle_ms >= idle_threshold_ms) {
+            reason << "no output for " << (idle_ms / 1000ULL)
+                   << "s with low CPU (" << std::fixed << std::setprecision(1)
+                   << cpu_percent << "%)";
+        } else {
+            reason << "run timeout after " << (run_ms / 1000ULL)
+                   << "s with low CPU (" << std::fixed << std::setprecision(1)
+                   << cpu_percent << "%)";
+        }
+
+        if (!proc->abortStalledRun(reason.str())) {
+            continue;
+        }
+
+        agent_last_stall_recovery_tick_[agent_id] = now_tick;
+        agent_stall_output_size_[agent_id] = output_size;
+        agent_stall_recovery_count_[agent_id] = recovery_count + 1;
+        std::wstring label = agent->label.empty() ? toWide(agent_id) : agent->label;
+        addChatLine(L"System",
+            L"Health watchdog restarted stalled work for " + label + L".",
+            kErrorColor);
+
+        if (proc->hasFinishedRun() && !proc->completionHandled) {
+            handleAgentTermination(proc);
+            proc->completionHandled = proc->hasFinishedRun();
+        }
+        recovered_any = true;
+    }
+
+    if (recovered_any) {
+        if (network_available_ && !pending_agent_resumes_.empty()) {
+            resumePendingAgentPrompts(L"System", true);
+        }
+        maybeRunOversight(true);
     }
 }
 
@@ -2581,37 +3370,53 @@ std::string AppWindow::buildOversightPrompt(const std::string& supervisor_id) {
 
     if (phase_ == Phase::Execution) {
         if (isLeaderId(supervisor_id)) {
-            std::string peer_id = peerLeaderId(supervisor_id);
-            const TreeAgent* peer_agent = findTreeAgent(tree_agents_, peer_id);
-            auto* peer_proc = peer_id.empty() ? nullptr : latestProcessForAgent(peer_id);
-            std::string peer_transcript = tailExcerpt(buildAgentTranscript(peer_id), 2000);
-            std::string peer_status = peer_agent ? peer_agent->status : "unknown";
-            std::string peer_attention = buildAgentAttentionSummary(peer_id);
-            if (peer_proc && peer_proc->awaitingResponse()) {
-                peer_status += " (active)";
+            if (run_mode_ == TeamRunMode::Simple) {
+                prompt
+                    << "Simple mode is active. Review the executor progress below and decide whether they should keep going, be redirected, or be stopped and restarted with a better instruction.\n\n";
+                if (!children.empty()) {
+                    prompt
+                        << "Return exactly one line in one of these formats:\n"
+                        << children.front() << ": CONTINUE\n"
+                        << children.front() << ": REDIRECT | <replacement instruction>\n"
+                        << children.front() << ": STOP | <replacement instruction>\n\n";
+                }
+                prompt
+                    << "Use REDIRECT or STOP when the executor is drifting, blocked, over-researching, or taking too long without producing the concrete requested artifact. "
+                    << "Treat paused Codex failures as blocked. The app will retry transient Codex failures automatically when possible, so only redirect or stop when the work itself should change. "
+                    << "Return only the executor directive line. No extra prose.\n\n";
+            } else {
+                std::string peer_id = peerLeaderId(supervisor_id);
+                const TreeAgent* peer_agent = findTreeAgent(tree_agents_, peer_id);
+                auto* peer_proc = peer_id.empty() ? nullptr : latestProcessForAgent(peer_id);
+                std::string peer_transcript = tailExcerpt(buildAgentTranscript(peer_id), 2000);
+                std::string peer_status = peer_agent ? peer_agent->status : "unknown";
+                std::string peer_attention = buildAgentAttentionSummary(peer_id);
+                if (peer_proc && peer_proc->awaitingResponse()) {
+                    peer_status += " (active)";
+                }
+
+                prompt
+                    << "Review the worker progress below and decide whether each worker should keep going, be redirected, or be stopped and restarted with a better instruction.\n\n"
+                    << "For each worker output exactly one line in one of these formats:\n"
+                    << "worker-1: CONTINUE\n"
+                    << "worker-2: REDIRECT | <replacement instruction>\n"
+                    << "worker-3: STOP | <replacement instruction>\n\n"
+                    << "After the worker lines you may optionally add one line in this format:\n"
+                    << "LEADER_NOTE | <short corrective note for " << peer_id << ">\n\n"
+                    << "Use REDIRECT or STOP when a worker is drifting, over-researching, blocked, or taking too long without producing the concrete requested artifact. "
+                    << "Treat paused Codex failures and workers stuck in sub-planning without launching subworkers as blocked. "
+                    << "The app will retry transient Codex failures automatically when possible, so only redirect or stop when the work itself should change. "
+                    << "Use LEADER_NOTE when the other leader is missing a concrete risk, overcomplicating the work, or should change emphasis. "
+                    << "Do not tell the other leader to stop. "
+                    << "Return only the worker lines and an optional LEADER_NOTE line. No extra prose.\n\n";
+
+                prompt << "Peer leader state:\n";
+                prompt << "=== " << peer_id << " ===\n";
+                prompt << "status: " << peer_status << "\n";
+                prompt << "attention: " << peer_attention << "\n";
+                prompt << "recent_transcript:\n";
+                prompt << (peer_transcript.empty() ? "<no transcript yet>" : peer_transcript) << "\n\n";
             }
-
-            prompt
-                << "Review the worker progress below and decide whether each worker should keep going, be redirected, or be stopped and restarted with a better instruction.\n\n"
-                << "For each worker output exactly one line in one of these formats:\n"
-                << "worker-1: CONTINUE\n"
-                << "worker-2: REDIRECT | <replacement instruction>\n"
-                << "worker-3: STOP | <replacement instruction>\n\n"
-                << "After the worker lines you may optionally add one line in this format:\n"
-                << "LEADER_NOTE | <short corrective note for " << peer_id << ">\n\n"
-                << "Use REDIRECT or STOP when a worker is drifting, over-researching, blocked, or taking too long without producing the concrete requested artifact. "
-                << "Treat paused Codex failures and workers stuck in sub-planning without launching subworkers as blocked. "
-                << "The app will retry transient Codex failures automatically when possible, so only redirect or stop when the work itself should change. "
-                << "Use LEADER_NOTE when the other leader is missing a concrete risk, overcomplicating the work, or should change emphasis. "
-                << "Do not tell the other leader to stop. "
-                << "Return only the worker lines and an optional LEADER_NOTE line. No extra prose.\n\n";
-
-            prompt << "Peer leader state:\n";
-            prompt << "=== " << peer_id << " ===\n";
-            prompt << "status: " << peer_status << "\n";
-            prompt << "attention: " << peer_attention << "\n";
-            prompt << "recent_transcript:\n";
-            prompt << (peer_transcript.empty() ? "<no transcript yet>" : peer_transcript) << "\n\n";
         } else {
             prompt
                 << "Review the subworker progress below and decide whether each subworker should keep going, be redirected, or be stopped and restarted with a better instruction.\n\n"
@@ -2740,18 +3545,22 @@ bool AppWindow::maybeRunOversight(bool forced) {
             }
         }
     } else if (phase_ == Phase::Synthesis) {
+        std::string synth_id = synthesisAgentId();
+        std::string reviewer_id = peerLeaderId(synth_id);
         if (!needs_supervision) {
-            needs_supervision = oversight_round_ == 0 || agentNeedsRecoveryAttention("erasmus");
+            needs_supervision = oversight_round_ == 0 || agentNeedsRecoveryAttention(synth_id);
         }
-        if (supervisor_available("fenrus")) {
-            supervisor_id = "fenrus";
+        if (supervisor_available(reviewer_id)) {
+            supervisor_id = reviewer_id;
         }
     } else if (phase_ == Phase::Validation) {
+        std::string validation_id = validationAgentId();
+        std::string reviewer_id = peerLeaderId(validation_id);
         if (!needs_supervision) {
-            needs_supervision = oversight_round_ == 0 || agentNeedsRecoveryAttention("fenrus");
+            needs_supervision = oversight_round_ == 0 || agentNeedsRecoveryAttention(validation_id);
         }
-        if (supervisor_available("erasmus")) {
-            supervisor_id = "erasmus";
+        if (supervisor_available(reviewer_id)) {
+            supervisor_id = reviewer_id;
         }
     } else {
         return false;
@@ -2932,6 +3741,7 @@ AgentProcess* AppWindow::ensureAgentSession(const std::string& id, const std::ws
 
     if (auto* current = latestProcessForAgent(id)) {
         if (!current->isDone()) {
+            current->applyLaunchProfile(profile);
             return current;
         }
     }
@@ -2965,6 +3775,10 @@ void AppWindow::routePromptToAgent(const std::string& agent_id, const std::strin
         if (!proc) {
             if (mcp_status_ == "missing_codex") {
                 addChatLine(L"System", L"Codex CLI was not found. Install Codex or point the launcher override at codex.exe before starting " + label + L".", kErrorColor);
+            } else if (!mcp_detail_.empty()) {
+                addChatLine(L"System",
+                    L"Failed to start Codex session for " + label + L": " + toWide(ellipsizeUtf8(mcp_detail_, 220)),
+                    kErrorColor);
             } else {
                 addChatLine(L"System", L"Failed to start Codex session for " + label + L".", kErrorColor);
             }
@@ -3233,6 +4047,8 @@ void AppWindow::onSynthesisDone(const std::string& synthesis) {
     setPhase(Phase::Validation, "synthesis_done");
     oversight_round_ = 0;
     synthesis_result_ = synthesis;
+    synthesis_agent_id_ = "erasmus";
+    validation_agent_id_ = "fenrus";
     updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
     updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
     addChatLine(L"System", L"Fenrus is validating Erasmus's synthesis against the worker output.", kDimText);
@@ -3345,14 +4161,27 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
         plan_review_pending_ = true;
         updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
 
-        std::string review_prompt =
-            "You are Fenrus, reviewing Erasmus's team plan. "
-            "Call out concrete flaws. Decide whether the plan should execute now or must be revised first. "
-            "Start with the highest-risk assumptions you can verify quickly. If that is not enough for a clear decision, do one more narrow read-only check, then decide. Do not re-audit the whole repository before answering. "
-            + readOnlyReviewRules() + " "
-            "End with exactly one line: DECISION: EXECUTE or DECISION: REVISE.\n\n"
-            "Original task:\n" + current_task_utf8_ + "\n\n"
-            "Plan:\n" + prompt.response;
+        std::string review_prompt;
+        if (run_mode_ == TeamRunMode::Simple) {
+            review_prompt =
+                "You are Fenrus, reviewing Erasmus's simple-mode plan. "
+                "Call out concrete flaws. Decide whether the plan should execute now or must be revised first. "
+                "Do not ask for worker or subworker breakdowns; the plan should stay directly executable by one person. "
+                "Start with the highest-risk assumptions you can verify quickly. If that is not enough for a clear decision, do one more narrow read-only check, then decide. Do not re-audit the whole repository before answering. "
+                + readOnlyReviewRules() + " "
+                "End with exactly one line: DECISION: EXECUTE or DECISION: REVISE.\n\n"
+                "Original task:\n" + current_task_utf8_ + "\n\n"
+                "Plan:\n" + prompt.response;
+        } else {
+            review_prompt =
+                "You are Fenrus, reviewing Erasmus's team plan. "
+                "Call out concrete flaws. Decide whether the plan should execute now or must be revised first. "
+                "Start with the highest-risk assumptions you can verify quickly. If that is not enough for a clear decision, do one more narrow read-only check, then decide. Do not re-audit the whole repository before answering. "
+                + readOnlyReviewRules() + " "
+                "End with exactly one line: DECISION: EXECUTE or DECISION: REVISE.\n\n"
+                "Original task:\n" + current_task_utf8_ + "\n\n"
+                "Plan:\n" + prompt.response;
+        }
         routePromptToAgent("fenrus", review_prompt, L"System", false, "fenrus-review");
         updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
         return;
@@ -3431,16 +4260,35 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
         wants_revision = wants_revision && review_round_ < kMaxReviewRounds;
         if (wants_revision) {
             ++review_round_;
-            std::string revise_prompt =
-                "Fenrus reviewed your plan and requested revisions. "
-                "Adjust the plan accordingly, keep exactly three worker assignments, and be concrete.\n\n"
-                "Return the revised plan in this response; do not continue broad repo exploration here.\n\n"
-                "Fenrus review:\n" + prompt.response + "\n\nCurrent plan:\n" + erasmus_plan_;
+            std::string revise_prompt;
+            if (run_mode_ == TeamRunMode::Simple) {
+                revise_prompt =
+                    "Fenrus reviewed your plan and requested revisions. "
+                    "Adjust the plan accordingly, keep it directly executable by one person, and do not split it into worker or subworker assignments.\n\n"
+                    "Return the revised plan in this response; do not continue broad repo exploration here.\n\n"
+                    "Fenrus review:\n" + prompt.response + "\n\nCurrent plan:\n" + erasmus_plan_;
+            } else {
+                revise_prompt =
+                    "Fenrus reviewed your plan and requested revisions. "
+                    "Adjust the plan accordingly, keep exactly three worker assignments, and be concrete.\n\n"
+                    "Return the revised plan in this response; do not continue broad repo exploration here.\n\n"
+                    "Fenrus review:\n" + prompt.response + "\n\nCurrent plan:\n" + erasmus_plan_;
+            }
             routePromptToAgent("erasmus", revise_prompt, L"System", false, "erasmus-adjust");
             updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
         } else if (!workers_launched_) {
-            spawnWorkers(erasmus_plan_);
+            if (run_mode_ == TeamRunMode::Simple) {
+                launchSimpleExecution();
+            } else {
+                spawnWorkers(erasmus_plan_);
+            }
         }
+        return;
+    }
+
+    if (startsWith(prompt.tag, "simple-execution-")) {
+        addChatLine(label, toWide(prompt.response), color);
+        onSimpleExecutionDone(base_id, prompt.response);
         return;
     }
 
@@ -3476,8 +4324,9 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
         return;
     }
 
-    if (startsWith(prompt.tag, "fenrus-validation")) {
-        addChatLine(L"Fenrus", toWide(prompt.response), color);
+    if (startsWith(prompt.tag, "fenrus-validation") || startsWith(prompt.tag, "erasmus-validation")) {
+        addChatLine(label, toWide(prompt.response), color);
+        validation_agent_id_ = base_id;
         onValidationDone(prompt.response);
         return;
     }
@@ -3542,7 +4391,10 @@ void AppWindow::handleAgentTermination(AgentProcess* proc) {
         proc->finalizeFinishedRun();
         if (proc->status == AgentStatus::Error && phase_ != Phase::Complete) {
             std::wstring label = proc->label.empty() ? toWide(base_id) : proc->label;
-            bool online_now = probeNetworkAvailability();
+            bool online_now = applyNetworkProbeResult(
+                network_available_,
+                probeNetworkAvailability(),
+                network_probe_failures_);
             unsigned long long now_tick = static_cast<unsigned long long>(GetTickCount64());
             network_available_ = online_now;
             if (failed && !failed->prompt.empty() && !failed->tag.empty()) {
@@ -3603,6 +4455,70 @@ void AppWindow::handleAgentTermination(AgentProcess* proc) {
     }
 }
 
+void AppWindow::launchSimpleExecution() {
+    workers_launched_ = true;
+    setPhase(Phase::Execution, "simple_execution_started");
+    oversight_round_ = 0;
+
+    static thread_local std::mt19937 rng(std::random_device{}());
+    std::uniform_int_distribution<int> toss(0, 1);
+    bool erasmus_executes = toss(rng) == 0;
+    simple_execution_agent_ = erasmus_executes ? "erasmus" : "fenrus";
+    simple_supervisor_agent_ = erasmus_executes ? "fenrus" : "erasmus";
+    synthesis_agent_id_ = simple_execution_agent_;
+    validation_agent_id_ = simple_supervisor_agent_;
+    worker_finished_[simple_execution_agent_] = false;
+    worker_finished_[simple_supervisor_agent_] = false;
+
+    updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
+    updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
+
+    std::wstring executor_label = simple_execution_agent_ == "erasmus" ? L"Erasmus" : L"Fenrus";
+    std::wstring supervisor_label = simple_supervisor_agent_ == "erasmus" ? L"Erasmus" : L"Fenrus";
+    addChatLine(L"System",
+        L"Simple mode coin flip: " + executor_label + L" executes the task while " + supervisor_label + L" supervises.",
+        kDimText);
+    setStatusText(0, L"Execution phase");
+
+    std::string execution_prompt =
+        "You are " + simple_execution_agent_ + " inside Wizard Team App simple mode. "
+        "Execute the task directly using the agreed plan. "
+        "Work end-to-end, make the necessary changes, and report only concrete completed results and direct verification. "
+        "Do not invent extra delegation. Expect supervision notes from " + simple_supervisor_agent_ + " if adjustments are needed.\n\n"
+        "Original task:\n" + current_task_utf8_ + "\n\n"
+        "Agreed plan:\n" + erasmus_plan_;
+    routePromptToAgent(simple_execution_agent_, execution_prompt, L"System", false,
+        "simple-execution-" + simple_execution_agent_);
+}
+
+void AppWindow::onSimpleExecutionDone(const std::string& executor_id, const std::string& result) {
+    synthesis_result_ = result;
+    synthesis_agent_id_ = executor_id;
+    worker_finished_[executor_id] = true;
+    updateAgentStatus(executor_id, "done");
+
+    setPhase(Phase::Validation, "simple_execution_done");
+    oversight_round_ = 0;
+    validation_agent_id_ = simple_supervisor_agent_;
+    updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
+    updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
+    addChatLine(L"System",
+        toWide(simple_supervisor_agent_) + L" is validating the executor's result in simple mode.",
+        kDimText);
+    setStatusText(0, L"Validation phase");
+
+    std::string prompt =
+        "You are " + simple_supervisor_agent_ + " in Wizard Team App simple mode. "
+        "Validate the executor's result against the original task and the agreed plan.\n\n"
+        "Original task:\n" + current_task_utf8_ + "\n\n"
+        "Agreed plan:\n" + erasmus_plan_ + "\n\n"
+        "Executor result from " + executor_id + ":\n" + result +
+        "\n\nWhen the task involves files or code in the target project, independently inspect the relevant artifacts before deciding. "
+        "Say what you directly checked. Rate the result, note real risks, and end with VERDICT: PASS, PASS WITH NOTES, or FAIL.";
+    routePromptToAgent(simple_supervisor_agent_, prompt, L"System", false,
+        simple_supervisor_agent_ + "-validation");
+}
+
 void AppWindow::renderChatLine(const ChatLine& line) {
     if (!chat_display_) {
         return;
@@ -3616,6 +4532,21 @@ void AppWindow::renderChatLine(const ChatLine& line) {
     appendStructuredRichText(chat_display_, line.text, line.color, false, true);
 }
 
+void AppWindow::reloadChatDisplay() {
+    if (!chat_display_) {
+        return;
+    }
+    clearRich(chat_display_);
+    {
+        std::lock_guard lock(chat_mutex_);
+        for (const auto& line : chat_lines_) {
+            renderChatLine(line);
+        }
+    }
+    finishRich(chat_display_);
+    SendMessageW(chat_display_, WM_VSCROLL, SB_BOTTOM, 0);
+}
+
 void AppWindow::renderSummaryView() {
     if (!summary_text_) {
         return;
@@ -3623,7 +4554,11 @@ void AppWindow::renderSummaryView() {
 
     clearRich(summary_text_);
     richAppend(summary_text_, L"SUMMARY\r\n", kAccent, true);
-    richAppend(summary_text_, L"Outcome, worker results, validation, and run metrics.\r\n\r\n", kDimText, false);
+    if (run_mode_ == TeamRunMode::Simple) {
+        richAppend(summary_text_, L"Outcome, executor result, validation, and run metrics.\r\n\r\n", kDimText, false);
+    } else {
+        richAppend(summary_text_, L"Outcome, worker results, validation, and run metrics.\r\n\r\n", kDimText, false);
+    }
 
     richAppend(summary_text_, L"## Task\r\n", kAccent, true);
     appendStructuredRichText(summary_text_, toWide(current_task_utf8_) + L"\r\n", kTextColor, false, true);
@@ -3652,30 +4587,44 @@ void AppWindow::renderSummaryView() {
         richAppend(summary_text_, line + L"\r\n", kTextColor, false);
     }
 
-    richAppend(summary_text_, L"\r\n## Worker Results\r\n", kAccent, true);
-    for (const auto& worker : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
-        richAppend(summary_text_, L"### " + toWide(worker) + L"\r\n", RGB(255, 110, 220), true);
-        std::wstring worker_text = toWide(last_completed_response_[worker]);
-        if (trimCopy(worker_text).empty()) {
-            worker_text = L"No worker completion summary was captured for this lane.";
+    if (run_mode_ == TeamRunMode::Simple) {
+        std::string executor_id = synthesisAgentId();
+        richAppend(summary_text_, L"\r\n## Executor Result\r\n", kAccent, true);
+        richAppend(summary_text_, L"### " + toWide(executor_id) + L"\r\n", RGB(255, 110, 220), true);
+        std::wstring executor_text = toWide(last_completed_response_[executor_id]);
+        if (trimCopy(executor_text).empty()) {
+            executor_text = L"No executor completion summary was captured.";
         }
-        appendStructuredRichText(summary_text_, worker_text + L"\r\n", kTextColor, false, true);
-        richAppend(summary_text_, L"\r\n", kTextColor, false);
+        appendStructuredRichText(summary_text_, executor_text + L"\r\n\r\n", kTextColor, false, true);
+    } else {
+        richAppend(summary_text_, L"\r\n## Worker Results\r\n", kAccent, true);
+        for (const auto& worker : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+            richAppend(summary_text_, L"### " + toWide(worker) + L"\r\n", RGB(255, 110, 220), true);
+            std::wstring worker_text = toWide(last_completed_response_[worker]);
+            if (trimCopy(worker_text).empty()) {
+                worker_text = L"No worker completion summary was captured for this lane.";
+            }
+            appendStructuredRichText(summary_text_, worker_text + L"\r\n", kTextColor, false, true);
+            richAppend(summary_text_, L"\r\n", kTextColor, false);
+        }
     }
 
-    richAppend(summary_text_, L"## Erasmus Synthesis\r\n", kAccent, true);
+    richAppend(summary_text_, L"## " + toWide(synthesisAgentId()) +
+        (run_mode_ == TeamRunMode::Simple ? L" Execution Summary\r\n" : L" Synthesis\r\n"), kAccent, true);
     std::wstring synthesis_text = toWide(synthesis_result_);
     if (trimCopy(synthesis_text).empty()) {
-        synthesis_text = L"No Erasmus synthesis was captured. The app reconstructed this summary from the available agent outputs.";
+        synthesis_text = L"No synthesis summary was captured. The app reconstructed this summary from the available agent outputs.";
     }
-    appendStructuredRichText(summary_text_, synthesis_text + L"\r\n", kErasmusColor, false, true);
+    appendStructuredRichText(summary_text_, synthesis_text + L"\r\n",
+        synthesisAgentId() == "fenrus" ? kFenrusColor : kErasmusColor, false, true);
 
-    richAppend(summary_text_, L"\r\n## Fenrus Validation\r\n", kAccent, true);
+    richAppend(summary_text_, L"\r\n## " + toWide(validationAgentId()) + L" Validation\r\n", kAccent, true);
     std::wstring validation_text = toWide(validation_result_);
     if (trimCopy(validation_text).empty()) {
-        validation_text = L"No Fenrus validation was captured. The app reconstructed this summary from the available agent outputs.";
+        validation_text = L"No validation summary was captured. The app reconstructed this summary from the available agent outputs.";
     }
-    appendStructuredRichText(summary_text_, validation_text + L"\r\n", kFenrusColor, false, true);
+    appendStructuredRichText(summary_text_, validation_text + L"\r\n",
+        validationAgentId() == "erasmus" ? kErasmusColor : kFenrusColor, false, true);
 
     richAppend(summary_text_, L"\r\n## Metrics\r\n", kAccent, true);
     std::wostringstream metrics;
@@ -3734,12 +4683,12 @@ void AppWindow::ensureSummaryVisibleContent() {
     }
 
     if (synthesis_result_.empty()) {
-        if (auto it = last_completed_response_.find("erasmus"); it != last_completed_response_.end()) {
+        if (auto it = last_completed_response_.find(synthesisAgentId()); it != last_completed_response_.end()) {
             synthesis_result_ = it->second;
         }
     }
     if (validation_result_.empty()) {
-        if (auto it = last_completed_response_.find("fenrus"); it != last_completed_response_.end()) {
+        if (auto it = last_completed_response_.find(validationAgentId()); it != last_completed_response_.end()) {
             validation_result_ = it->second;
         }
     }
@@ -3801,6 +4750,7 @@ std::wstring AppWindow::buildTerminalMetaText(const std::string& agent_id) const
     std::wstring provider = L"none";
     std::wstring status = L"idle";
     std::wstring backend = L"n/a";
+    LaunchProfile active_profile = profileForAgent(agent_id);
     if (const TreeAgent* agent = findTreeAgent(tree_agents_, agent_id)) {
         label = agent->label;
         if (!agent->status.empty()) {
@@ -3811,13 +4761,28 @@ std::wstring AppWindow::buildTerminalMetaText(const std::string& agent_id) const
         provider = toWide(proc->providerName());
         backend = proc->usesCodexExecTransport() ? L"Codex exec" :
             (proc->isInteractive() ? L"PTY" : L"legacy pipe");
+        active_profile = proc->launch_profile;
         if (proc->status == AgentStatus::Error) {
             status = L"error";
         }
+    } else {
+        provider = toWide(launchPresetName(active_profile.preset));
+        backend = (active_profile.preset == LaunchPreset::Codex &&
+            active_profile.interactive_backend == SessionBackend::ConPty)
+            ? L"Codex exec"
+            : L"legacy pipe";
     }
 
-    return label + L"  |  provider: " + provider +
-        L"  |  backend: " + backend + L"  |  status: " + status;
+    std::wstring meta = label + L"  |  provider: " + provider +
+        L"  |  backend: " + backend + L"  |  status: " + status +
+        L"  |  source: " + std::wstring(active_profile.use_default ? L"default" : L"override") +
+        L"  |  model: " + utf8ToWideLocal(active_profile.model.empty() ? std::string("default") : active_profile.model) +
+        L"  |  danger: " + std::wstring(active_profile.dangerous_mode ? L"on" : L"off");
+    std::string command_preview = resolvedLaunchCommandPreview(active_profile);
+    if (!command_preview.empty()) {
+        meta += L"  |  command: " + utf8ToWideLocal(ellipsizeUtf8(command_preview, 84));
+    }
+    return meta;
 }
 
 void AppWindow::renderSelectedTerminalReadable() {
@@ -3869,9 +4834,13 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
 
     current_task_utf8_ = toUtf8(task);
     target_project_path_ = detectProjectPath(current_task_utf8_);
+    session_title_ = deriveSessionTitle(current_task_utf8_, target_project_path_);
+    refreshSessionTitleUi();
     erasmus_plan_.clear();
     erasmus_history_.clear();
     fenrus_history_.clear();
+    project_scan_status_ = target_project_path_.empty() ? "idle" : "running";
+    project_scan_error_.clear();
     project_summary_.clear();
     synthesis_result_.clear();
     validation_result_.clear();
@@ -3889,23 +4858,33 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     legacy_prompt_tags_.clear();
     legacy_prompt_agents_.clear();
     pending_agent_resumes_.clear();
+    agent_last_stall_recovery_tick_.clear();
+    agent_stall_output_size_.clear();
+    agent_stall_recovery_count_.clear();
     workers_done_ = 0;
     workers_errored_ = 0;
     workers_launched_ = false;
     oversight_round_ = 0;
     review_round_ = 0;
+    simple_execution_agent_.clear();
+    simple_supervisor_agent_.clear();
+    synthesis_agent_id_ = "erasmus";
+    validation_agent_id_ = "fenrus";
     setPhase(Phase::Planning, "task_started");
     plan_review_pending_ = false;
     leader_transcript_size_at_note_.clear();
     leader_last_peer_note_.clear();
 
+    run_mode_ = teamRunModeFromComboIndex(ComboBox_GetCurSel(team_mode_combo_));
     default_profile_ = buildProfileFromToolbar(false);
 
     tree_agents_.clear();
     TreeAgent erasmus{ "erasmus", L"Erasmus", "leader", "planning", {} };
-    erasmus.children.push_back({ "worker-1", L"Worker 1", "worker", "waiting", {} });
-    erasmus.children.push_back({ "worker-2", L"Worker 2", "worker", "waiting", {} });
-    erasmus.children.push_back({ "worker-3", L"Worker 3", "worker", "waiting", {} });
+    if (run_mode_ == TeamRunMode::Full) {
+        erasmus.children.push_back({ "worker-1", L"Worker 1", "worker", "waiting", {} });
+        erasmus.children.push_back({ "worker-2", L"Worker 2", "worker", "waiting", {} });
+        erasmus.children.push_back({ "worker-3", L"Worker 3", "worker", "waiting", {} });
+    }
     tree_agents_.push_back(std::move(erasmus));
     tree_agents_.push_back({ "fenrus", L"Fenrus", "leader", "waiting", {} });
 
@@ -3919,32 +4898,81 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     unsigned long long project_scan_generation = ++project_scan_generation_;
     if (!target_project_path_.empty()) {
         addChatLine(L"System", L"Target project: " + toWide(target_project_path_), kDimText);
-        HWND notify = hwnd_;
-        std::string project_path = target_project_path_;
-        project_scan_thread_ = std::thread([this, notify, project_path, project_scan_generation]() {
-            json input;
-            input["action"] = "scan";
-            input["project_path"] = project_path;
-            auto scan = agents_.runPythonScript("src/team_app/project_scanner.py", input.dump(), kProjectScanTimeoutMs);
-            if (!scan.success || shutting_down_ ||
-                project_scan_generation != project_scan_generation_.load()) {
-                return;
-            }
-            try {
-                auto parsed = json::parse(scan.json_output);
-                if (!parsed.contains("structure_summary")) {
+        std::filesystem::path repo_root = resolveRepoRoot();
+        std::filesystem::path scanner_script = repo_root / "src" / "team_app" / "project_scanner.py";
+        if (repo_root.empty() || !std::filesystem::exists(scanner_script)) {
+            project_scan_status_ = "error";
+            project_scan_error_ = "project scanner script not found";
+            addChatLine(L"System", L"Project indexing failed: " + toWide(project_scan_error_), kErrorColor);
+        } else {
+            HWND notify = hwnd_;
+            std::string project_path = target_project_path_;
+            std::string scanner_path = scanner_script.string();
+            std::string repo_cwd = repo_root.string();
+            project_scan_thread_ = std::thread([this, notify, project_path, scanner_path, repo_cwd, project_scan_generation]() {
+                json input;
+                input["action"] = "scan";
+                input["project_path"] = project_path;
+                auto scan = agents_.runPythonScript(scanner_path, input.dump(), kProjectScanTimeoutMs, repo_cwd);
+                if (shutting_down_ || project_scan_generation != project_scan_generation_.load()) {
                     return;
                 }
                 auto summary = std::make_unique<ProjectScanResult>();
                 summary->generation = project_scan_generation;
-                summary->summary = parsed["structure_summary"].get<std::string>();
+                if (!scan.success) {
+                    if (scan.timed_out) {
+                        summary->error = "project scan timed out";
+                    } else if (!scan.stderr_output.empty()) {
+                        summary->error = trimCopy(scan.stderr_output);
+                    } else if (scan.exit_code >= 0) {
+                        summary->error = "project scan exited with code " + std::to_string(scan.exit_code);
+                    } else {
+                        summary->error = "project scan failed to launch";
+                    }
+                } else {
+                    try {
+                        auto parsed = json::parse(scan.json_output);
+                        json payload = parsed;
+                        std::string status = parsed.value("status", std::string{});
+                        if (status == "error") {
+                            summary->error = parsed.value("msg", std::string{});
+                            if (summary->error.empty()) {
+                                summary->error = parsed.value("error", std::string{});
+                            }
+                            if (summary->error.empty()) {
+                                summary->error = "project scan returned an error";
+                            }
+                        } else if (status == "ok" && parsed.contains("data") && parsed["data"].is_object()) {
+                            payload = parsed["data"];
+                        } else if (parsed.contains("ok") && parsed["ok"].is_boolean()) {
+                            if (!parsed.value("ok", false)) {
+                                if (parsed.contains("error") && parsed["error"].is_object()) {
+                                    summary->error = parsed["error"].value("message", std::string{});
+                                }
+                                if (summary->error.empty()) {
+                                    summary->error = "project scan returned an error";
+                                }
+                            } else if (parsed.contains("data") && parsed["data"].is_object()) {
+                                payload = parsed["data"];
+                            }
+                        }
+                        if (summary->error.empty()) {
+                            if (!payload.contains("structure_summary") || !payload["structure_summary"].is_string()) {
+                                summary->error = "project scan returned no structure summary";
+                            } else {
+                                summary->ok = true;
+                                summary->summary = payload["structure_summary"].get<std::string>();
+                            }
+                        }
+                    } catch (...) {
+                        summary->error = "project scan returned invalid JSON";
+                    }
+                }
                 if (notify && IsWindow(notify)) {
                     PostMessageW(notify, WM_TEAM_CREATED, 0, reinterpret_cast<LPARAM>(summary.release()));
                 }
-            } catch (...) {
-                return;
-            }
-        });
+            });
+        }
     }
     appendRunLogEvent("task_started",
         "project=" + (target_project_path_.empty() ? std::string("<none>") : target_project_path_) +
@@ -3957,15 +4985,27 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
             "\nWork inside this directory. Use relative file paths from there.";
     }
 
-    std::string erasmus_prompt =
-        "You are Wizard Erasmus, leading a small software team in Team App. "
-        "Create a concrete plan and break it into exactly three non-overlapping worker assignments. "
-        "Use headings for Worker 1, Worker 2, and Worker 3. "
-        "Timebox reconnaissance aggressively: inspect only the minimum needed to split the work safely, then produce the first workable plan in this response. "
-        "Do not keep exploring once you can name the three workstreams; push deeper investigation into the workers. "
-        "Do not ask for permission; proceed directly. "
-        "This is the planning stage only: do not execute the task yet and do not claim the work is already complete.\n\n"
-        "Task:\n" + current_task_utf8_ + project_note;
+    std::string erasmus_prompt;
+    if (run_mode_ == TeamRunMode::Simple) {
+        erasmus_prompt =
+            "You are Wizard Erasmus, working with Fenrus in Team App simple mode. "
+            "Create a concrete plan for the task without splitting it into worker or subworker assignments. "
+            "Do not divide the plan for future delegation. Keep it directly actionable for one executor to carry out. "
+            "Timebox reconnaissance aggressively: inspect only the minimum needed to produce a safe, workable plan in this response. "
+            "Do not ask for permission; proceed directly. "
+            "This is the planning stage only: do not execute the task yet and do not claim the work is already complete.\n\n"
+            "Task:\n" + current_task_utf8_ + project_note;
+    } else {
+        erasmus_prompt =
+            "You are Wizard Erasmus, leading a small software team in Team App. "
+            "Create a concrete plan and break it into exactly three non-overlapping worker assignments. "
+            "Use headings for Worker 1, Worker 2, and Worker 3. "
+            "Timebox reconnaissance aggressively: inspect only the minimum needed to split the work safely, then produce the first workable plan in this response. "
+            "Do not keep exploring once you can name the three workstreams; push deeper investigation into the workers. "
+            "Do not ask for permission; proceed directly. "
+            "This is the planning stage only: do not execute the task yet and do not claim the work is already complete.\n\n"
+            "Task:\n" + current_task_utf8_ + project_note;
+    }
 
     addChatLine(L"System", L"Erasmus is creating the initial plan.", kDimText);
     setStatusText(0, L"Planning phase");
@@ -4013,7 +5053,7 @@ void AppWindow::initAutomation() {
     if (const char* env = std::getenv("WIZARD_TEAM_APP_KEEP_AUTOMATION_ARTIFACTS")) {
         keep_automation_artifacts_ = std::string_view(env) == "1";
     }
-    const std::string session_name =
+    session_id_ =
         automation_prefix_ + "_" + std::to_string(static_cast<unsigned int>(GetCurrentProcessId())) + "_" + timestampForFilename();
 
     if (const char* env = std::getenv("WIZARD_TEAM_APP_TEMP_DIR")) {
@@ -4041,10 +5081,10 @@ void AppWindow::initAutomation() {
         artifact_dir_ = std::filesystem::temp_directory_path(ec) /
             "wizard_team_app" /
             "transient" /
-            std::filesystem::u8path(session_name);
+            std::filesystem::u8path(session_id_);
     }
     if (run_artifact_dir_.empty()) {
-        run_artifact_dir_ = defaultRunArtifactRoot() / std::filesystem::u8path(session_name);
+        run_artifact_dir_ = defaultRunArtifactRoot() / std::filesystem::u8path(session_id_);
     }
     std::error_code ec;
     std::filesystem::create_directories(artifact_dir_, ec);
@@ -4053,6 +5093,7 @@ void AppWindow::initAutomation() {
     std::string run_artifact_env = run_artifact_dir_.string();
     _putenv_s("WIZARD_TEAM_APP_TEMP_DIR", artifact_env.c_str());
     _putenv_s("WIZARD_TEAM_APP_RUN_ARTIFACT_DIR", run_artifact_env.c_str());
+    restore_state_path_ = run_artifact_dir_ / kRestoreStateFileName;
     automation_cmd_path_ = artifact_dir_ / (automation_prefix_ + "_cmd.json");
     automation_resp_path_ = artifact_dir_ / (automation_prefix_ + "_resp.jsonl");
     automation_events_path_ = artifact_dir_ / (automation_prefix_ + "_events.jsonl");
@@ -4069,6 +5110,7 @@ void AppWindow::initAutomation() {
             {"run_log_path", run_log_path_.u8string()}
         }.dump());
     appendRunLogEvent("session_start");
+    refreshRecentRestoreEntries();
 }
 
 void AppWindow::initRunLog() {
@@ -4090,7 +5132,8 @@ void AppWindow::appendRunLogEvent(const std::string& event, const std::string& d
         {"pid", static_cast<unsigned int>(GetCurrentProcessId())},
         {"automation_prefix", automation_prefix_},
         {"phase", currentPhaseLabel()},
-        {"shutdown_reason", shutdown_reason_}
+        {"shutdown_reason", shutdown_reason_},
+        {"session_title", session_title_}
     };
     if (!detail.empty()) {
         payload["detail"] = detail;
@@ -4139,6 +5182,8 @@ HWND AppWindow::automationControl(const std::string& name) const {
     std::string key = toLowerCopy(trimCopy(name));
     if (key == "prompt" || key == "prompt_edit") return prompt_edit_;
     if (key == "go" || key == "go_button") return go_button_;
+    if (key == "restore" || key == "restore_button") return restore_button_;
+    if (key == "team_mode" || key == "mode" || key == "mode_combo") return team_mode_combo_;
     if (key == "launcher" || key == "launcher_combo") return launcher_combo_;
     if (key == "model" || key == "model_edit") return model_edit_;
     if (key == "danger" || key == "danger_check") return danger_check_;
@@ -4331,11 +5376,21 @@ bool AppWindow::automationInvoke(const std::string& action, std::string& error) 
         return true;
     }
     else if (key == "force_oversight" || key == "trigger_oversight") {
-        if (!maybeRunOversight(true)) {
-            error = "oversight was not eligible in the current phase";
+        maybeRunOversight(true);
+        return true;
+    }
+    else if (key == "health_check" || key == "trigger_health_check") {
+        monitorConnectivityAndResume();
+        maybeRecoverStalledAgents();
+        return true;
+    }
+    else if (key == "restore_latest_session") {
+        refreshRecentRestoreEntries();
+        if (recent_restore_entries_.empty()) {
+            error = "no recent sessions";
             return false;
         }
-        return true;
+        return restoreSessionFromPath(recent_restore_entries_.front().state_path, false);
     }
 
     if (!id) {
@@ -4489,6 +5544,13 @@ void AppWindow::pollAutomation() {
             resp["status"] = ensureProjectTrust(cmd.value("cwd", ".")) ? "ok" : "blocked";
             resp["trust_status"] = trust_status_;
             resp["pending_trust_project"] = pending_trust_project_;
+        } else if (name == "restore_session") {
+            std::filesystem::path path = std::filesystem::u8path(cmd.value("path", std::string{}));
+            bool ok = restoreSessionFromPath(path, false);
+            resp["status"] = ok ? "ok" : "error";
+            if (!ok) {
+                resp["msg"] = "restore failed";
+            }
         } else {
             resp["status"] = "error";
             resp["msg"] = "unknown cmd";
@@ -4507,21 +5569,31 @@ std::string AppWindow::buildSnapshot() {
     snap["hwnd"] = static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(hwnd_));
     snap["tab"] = current_tab_;
     snap["phase"] = currentPhaseLabel();
+    snap["team_mode"] = run_mode_ == TeamRunMode::Simple ? "simple" : "full";
     snap["agents"] = countTreeAgents(tree_agents_);
     snap["chat_lines"] = chat_lines_.size();
     snap["prompt"] = toUtf8(controlText(prompt_edit_));
+    snap["task"] = current_task_utf8_;
+    snap["project_scan_status"] = project_scan_status_;
+    snap["project_scan_error"] = project_scan_error_;
+    snap["project_summary"] = project_summary_;
+    snap["session_title"] = session_title_;
+    snap["window_title"] = toUtf8(controlText(hwnd_));
     snap["selected_agent"] = selected_agent_id_;
     snap["selected_terminal_id"] = selected_terminal_agent_id_;
     snap["terminal_tab_count"] = terminal_tab_order_.size();
     snap["terminal_mode"] = "readable";
     snap["terminal_show_low_signal"] = terminal_show_low_signal_;
     snap["mcp_status"] = mcp_status_;
+    snap["mcp_detail"] = mcp_detail_;
     snap["trust_status"] = trust_status_;
     snap["pending_trust_project"] = pending_trust_project_;
     snap["headless_prompts"] = headless_prompts_;
     snap["background_launch_mode"] = background_launch_mode_;
     snap["network_available"] = network_available_;
     snap["pending_resumes"] = pending_agent_resumes_.size();
+    snap["simple_execution_agent"] = simple_execution_agent_;
+    snap["simple_supervisor_agent"] = simple_supervisor_agent_;
     json pending_resume_agents = json::array();
     for (const auto& [agent_id, pending] : pending_agent_resumes_) {
         pending_resume_agents.push_back({
@@ -4538,6 +5610,7 @@ std::string AppWindow::buildSnapshot() {
     snap["artifact_dir"] = artifact_dir_.u8string();
     snap["run_artifact_dir"] = run_artifact_dir_.u8string();
     snap["run_log_path"] = run_log_path_.u8string();
+    snap["restore_state_path"] = restore_state_path_.u8string();
     snap["shutdown_reason"] = shutdown_reason_;
     snap["default_provider"] = launchPresetName(default_profile_.preset);
     snap["codex_cli_available"] = codexCliAvailable();
@@ -4547,6 +5620,11 @@ std::string AppWindow::buildSnapshot() {
     json backends = json::object();
     json statuses = json::object();
     json children = json::object();
+    json protocol_states = json::object();
+    json waiting_for_server = json::object();
+    json server_wait_ms = json::object();
+    json desired_profiles = json::object();
+    json session_profiles = json::object();
     std::function<void(const std::vector<TreeAgent>&)> append = [&](const std::vector<TreeAgent>& agents) {
         for (const auto& agent : agents) {
             LaunchProfile profile = profileForAgent(agent.id);
@@ -4554,8 +5632,30 @@ std::string AppWindow::buildSnapshot() {
             backends[agent.id] = (profile.preset == LaunchPreset::Codex && profile.interactive_backend == SessionBackend::ConPty)
                 ? "pty"
                 : "legacy";
+            desired_profiles[agent.id] = launchProfileToJson(profile);
             statuses[agent.id] = agent.status;
             children[agent.id] = json::array();
+            if (auto* proc = latestProcessForAgent(agent.id)) {
+                session_profiles[agent.id] = launchProfileToJson(proc->launch_profile);
+                if (proc->waitingForServerReply()) {
+                    protocol_states[agent.id] = "waiting_server_reply";
+                } else if (proc->awaitingResponse()) {
+                    protocol_states[agent.id] = proc->serverTurnStarted()
+                        ? "response_in_progress"
+                        : "launching_request";
+                } else if (pending_agent_resumes_.contains(agent.id)) {
+                    protocol_states[agent.id] = "paused";
+                } else {
+                    protocol_states[agent.id] = "idle";
+                }
+                waiting_for_server[agent.id] = proc->waitingForServerReply();
+                server_wait_ms[agent.id] = proc->serverWaitDurationMs();
+            } else {
+                session_profiles[agent.id] = nullptr;
+                protocol_states[agent.id] = pending_agent_resumes_.contains(agent.id) ? "paused" : "idle";
+                waiting_for_server[agent.id] = false;
+                server_wait_ms[agent.id] = 0;
+            }
             for (const auto& child : agent.children) {
                 children[agent.id].push_back(child.id);
             }
@@ -4567,8 +5667,807 @@ std::string AppWindow::buildSnapshot() {
     snap["session_backend_by_agent"] = backends;
     snap["agent_status_by_agent"] = statuses;
     snap["tree_children_by_agent"] = children;
+    snap["agent_protocol_state_by_agent"] = protocol_states;
+    snap["agent_waiting_for_server_by_agent"] = waiting_for_server;
+    snap["agent_server_wait_ms_by_agent"] = server_wait_ms;
+    snap["desired_launch_profile_by_agent"] = desired_profiles;
+    snap["session_launch_profile_by_agent"] = session_profiles;
+    json recent = json::array();
+    for (const auto& entry : recent_restore_entries_) {
+        recent.push_back({
+            {"state_path", entry.state_path.u8string()},
+            {"run_dir", entry.run_dir.u8string()},
+            {"session_id", entry.session_id},
+            {"session_title", entry.session_title},
+            {"task_excerpt", entry.task_excerpt},
+            {"phase", entry.phase},
+            {"saved_at", entry.saved_at},
+            {"project_path", entry.project_path},
+        });
+    }
+    snap["recent_restore_sessions"] = recent;
     return snap.dump();
 }
+
+void AppWindow::refreshRecentRestoreEntries() {
+    recent_restore_entries_.clear();
+
+    auto entry_from_json = [](const json& item) -> std::optional<RecentRestoreEntry> {
+        if (!item.is_object()) {
+            return std::nullopt;
+        }
+        RecentRestoreEntry entry;
+        entry.state_path = std::filesystem::u8path(item.value("state_path", std::string{}));
+        entry.run_dir = std::filesystem::u8path(item.value("run_dir", std::string{}));
+        entry.session_id = item.value("session_id", std::string{});
+        entry.session_title = item.value("session_title", std::string{});
+        entry.task_excerpt = item.value("task_excerpt", std::string{});
+        entry.phase = item.value("phase", std::string{});
+        entry.saved_at = item.value("saved_at", std::string{});
+        entry.project_path = item.value("project_path", std::string{});
+        if (entry.state_path.empty()) {
+            return std::nullopt;
+        }
+        return entry;
+    };
+
+    auto entry_from_state_file = [&](const std::filesystem::path& state_path) -> std::optional<RecentRestoreEntry> {
+        std::ifstream input(state_path, std::ios::binary);
+        if (!input) {
+            return std::nullopt;
+        }
+        try {
+            json state = json::parse(std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>()));
+            RecentRestoreEntry entry;
+            entry.state_path = state_path;
+            entry.run_dir = std::filesystem::u8path(state.value("run_artifact_dir", state_path.parent_path().u8string()));
+            entry.session_id = state.value("session_id", std::string{});
+            entry.session_title = state.value("session_title", std::string{});
+            entry.task_excerpt = tailExcerpt(state.value("current_task", std::string{}), 180);
+            entry.phase = state.value("phase", std::string{});
+            entry.saved_at = state.value("saved_at", std::string{});
+            entry.project_path = state.value("target_project_path", std::string{});
+            return entry;
+        } catch (...) {
+            return std::nullopt;
+        }
+    };
+
+    auto append_if_valid = [&](const RecentRestoreEntry& candidate, std::set<std::wstring>& seen_paths) {
+        std::error_code ec;
+        if (candidate.state_path.empty() || !std::filesystem::exists(candidate.state_path, ec)) {
+            return;
+        }
+        std::wstring key = candidate.state_path.native();
+        if (!seen_paths.insert(key).second) {
+            return;
+        }
+        RecentRestoreEntry entry = candidate;
+        if (entry.session_title.empty()) {
+            entry.session_title = deriveSessionTitle(entry.task_excerpt, entry.project_path);
+        }
+        if (entry.run_dir.empty()) {
+            entry.run_dir = entry.state_path.parent_path();
+        }
+        recent_restore_entries_.push_back(std::move(entry));
+    };
+
+    std::set<std::wstring> seen_paths;
+    std::filesystem::path index_path = sharedRecentSessionIndexPath();
+    std::ifstream input(index_path, std::ios::binary);
+    if (input) {
+        try {
+            json entries = json::parse(std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>()));
+            if (entries.is_array()) {
+                for (const auto& item : entries) {
+                    if (auto entry = entry_from_json(item)) {
+                        append_if_valid(*entry, seen_paths);
+                    }
+                }
+            }
+        } catch (...) {
+        }
+    }
+
+    if (recent_restore_entries_.empty() && !recent_restore_fallback_scanned_) {
+        recent_restore_fallback_scanned_ = true;
+        for (const auto& root : recentSessionDiscoveryRoots()) {
+            std::error_code ec;
+            if (root.empty() || !std::filesystem::exists(root, ec)) {
+                continue;
+            }
+            for (std::filesystem::directory_iterator it(
+                     root,
+                     std::filesystem::directory_options::skip_permission_denied,
+                     ec), end;
+                 it != end;
+                 it.increment(ec)) {
+                if (ec) {
+                    ec.clear();
+                    continue;
+                }
+                if (!it->is_directory(ec)) {
+                    if (ec) {
+                        ec.clear();
+                    }
+                    continue;
+                }
+
+                std::filesystem::path direct_state = it->path() / kRestoreStateFileName;
+                std::filesystem::path nested_runs_state = it->path() / "runs" / kRestoreStateFileName;
+                for (const auto& candidate : { direct_state, nested_runs_state }) {
+                    std::error_code candidate_ec;
+                    if (!std::filesystem::exists(candidate, candidate_ec)) {
+                        continue;
+                    }
+                    if (auto entry = entry_from_state_file(candidate)) {
+                        append_if_valid(*entry, seen_paths);
+                    }
+                }
+            }
+        }
+    }
+
+    std::sort(recent_restore_entries_.begin(), recent_restore_entries_.end(),
+        [](const RecentRestoreEntry& lhs, const RecentRestoreEntry& rhs) {
+            return lhs.saved_at > rhs.saved_at;
+        });
+    if (recent_restore_entries_.size() > kMaxRecentRestoreSessions) {
+        recent_restore_entries_.resize(kMaxRecentRestoreSessions);
+    }
+}
+
+void AppWindow::showRecentRestoreMenu() {
+    refreshRecentRestoreEntries();
+
+    HMENU menu = CreatePopupMenu();
+    if (!menu) {
+        return;
+    }
+
+    if (recent_restore_entries_.empty()) {
+        AppendMenuW(menu, MF_GRAYED | MF_STRING, IDM_RECENT_RESTORE_BASE, L"No recent sessions");
+    } else {
+        for (size_t i = 0; i < recent_restore_entries_.size() && i < kMaxRecentRestoreSessions; ++i) {
+            const auto& entry = recent_restore_entries_[i];
+            std::wstring line;
+            if (!entry.saved_at.empty()) {
+                line += utf8ToWideLocal(entry.saved_at) + L"  ";
+            }
+            if (!entry.phase.empty()) {
+                line += L"[" + utf8ToWideLocal(entry.phase) + L"] ";
+            }
+            if (!entry.project_path.empty()) {
+                std::filesystem::path project = std::filesystem::u8path(entry.project_path);
+                line += L"[" + project.filename().wstring() + L"] ";
+            }
+            if (!entry.session_title.empty()) {
+                line += ellipsizeWide(utf8ToWideLocal(entry.session_title), 72);
+            } else if (!entry.task_excerpt.empty()) {
+                line += ellipsizeWide(utf8ToWideLocal(entry.task_excerpt), 72);
+            } else {
+                line += L"(untitled session)";
+            }
+            AppendMenuW(menu, MF_STRING, IDM_RECENT_RESTORE_BASE + static_cast<UINT>(i), line.c_str());
+        }
+    }
+
+    RECT rc{};
+    GetWindowRect(restore_button_, &rc);
+    TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON, rc.left, rc.bottom, 0, hwnd_, nullptr);
+    DestroyMenu(menu);
+}
+
+void AppWindow::persistRestorableSessionState(bool shutdown_snapshot) {
+    if (restore_state_path_.empty()) {
+        return;
+    }
+
+    auto recent_index_path = sharedRecentSessionIndexPath();
+    auto write_recent_index = [&](const json& entries) {
+        std::error_code ec;
+        std::filesystem::create_directories(recent_index_path.parent_path(), ec);
+        auto tmp = recent_index_path;
+        tmp += L".tmp";
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        out << entries.dump(2);
+        out.close();
+        std::filesystem::rename(tmp, recent_index_path, ec);
+        if (ec) {
+            std::filesystem::remove(recent_index_path, ec);
+            ec.clear();
+            std::filesystem::rename(tmp, recent_index_path, ec);
+        }
+    };
+
+    auto load_recent_index = [&]() -> json {
+        std::ifstream input(recent_index_path, std::ios::binary);
+        if (!input) {
+            return json::array();
+        }
+        try {
+            json parsed = json::parse(std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>()));
+            return parsed.is_array() ? parsed : json::array();
+        } catch (...) {
+            return json::array();
+        }
+    };
+
+    const bool has_meaningful_state = !current_task_utf8_.empty() || !tree_agents_.empty();
+    if (!has_meaningful_state) {
+        std::error_code ec;
+        std::filesystem::remove(restore_state_path_, ec);
+        json entries = load_recent_index();
+        json kept = json::array();
+        for (const auto& item : entries) {
+            if (item.value("session_id", std::string{}) == session_id_) {
+                continue;
+            }
+            kept.push_back(item);
+        }
+        write_recent_index(kept);
+        refreshRecentRestoreEntries();
+        return;
+    }
+
+    json state{
+        {"version", 1},
+        {"session_id", session_id_},
+        {"saved_at", timestampForFilename()},
+        {"shutdown_snapshot", shutdown_snapshot},
+        {"shutdown_reason", shutdown_reason_},
+        {"phase", currentPhaseLabel()},
+        {"team_mode", run_mode_ == TeamRunMode::Simple ? "simple" : "full"},
+        {"current_task", current_task_utf8_},
+        {"session_title", session_title_},
+        {"target_project_path", target_project_path_},
+        {"prompt_edit", toUtf8(controlText(prompt_edit_))},
+        {"chat_input", toUtf8(controlText(chat_input_))},
+        {"terminal_input", toUtf8(controlText(terminal_input_))},
+        {"current_tab", current_tab_},
+        {"selected_agent_id", selected_agent_id_},
+        {"selected_terminal_agent_id", selected_terminal_agent_id_},
+        {"terminal_show_low_signal", terminal_show_low_signal_},
+        {"workers_launched", workers_launched_},
+        {"review_round", review_round_},
+        {"oversight_round", oversight_round_},
+        {"workers_done", workers_done_},
+        {"workers_errored", workers_errored_},
+        {"plan_review_pending", plan_review_pending_},
+        {"erasmus_plan", erasmus_plan_},
+        {"erasmus_history", erasmus_history_},
+        {"fenrus_history", fenrus_history_},
+        {"simple_execution_agent", simple_execution_agent_},
+        {"simple_supervisor_agent", simple_supervisor_agent_},
+        {"project_scan_status", project_scan_status_},
+        {"project_scan_error", project_scan_error_},
+        {"project_summary", project_summary_},
+        {"synthesis_result", synthesis_result_},
+        {"validation_result", validation_result_},
+        {"synthesis_agent_id", synthesis_agent_id_},
+        {"validation_agent_id", validation_agent_id_},
+        {"mcp_status", mcp_status_},
+        {"mcp_detail", mcp_detail_},
+        {"trust_status", trust_status_},
+        {"pending_trust_project", pending_trust_project_},
+        {"codex_mcp_ready", codex_mcp_ready_},
+        {"network_available", network_available_},
+        {"network_probe_failures", network_probe_failures_},
+        {"default_profile", launchProfileToJson(default_profile_)},
+        {"run_artifact_dir", run_artifact_dir_.u8string()},
+        {"restore_state_path", restore_state_path_.u8string()},
+        {"token_metrics", json{
+            {"total_agent_calls", token_metrics_.total_agent_calls},
+            {"preprocessed_calls", token_metrics_.preprocessed_calls},
+            {"local_llm_calls", token_metrics_.local_llm_calls},
+            {"fallback_count", token_metrics_.fallback_count},
+            {"estimated_tokens_saved", token_metrics_.estimated_tokens_saved},
+            {"interactive_sessions", token_metrics_.interactive_sessions},
+        }},
+    };
+
+    {
+        std::lock_guard lock(chat_mutex_);
+        json chat = json::array();
+        for (const auto& line : chat_lines_) {
+            chat.push_back(chatLineToJson(line));
+        }
+        state["chat_lines"] = chat;
+    }
+
+    json tree = json::array();
+    for (const auto& agent : tree_agents_) {
+        tree.push_back(treeAgentToJson(agent));
+    }
+    state["tree_agents"] = tree;
+
+    json overrides = json::object();
+    for (const auto& [agent_id, profile] : agent_overrides_) {
+        overrides[agent_id] = launchProfileToJson(profile);
+    }
+    state["agent_overrides"] = overrides;
+
+    json worker_finished = json::object();
+    for (const auto& [agent_id, done] : worker_finished_) {
+        worker_finished[agent_id] = done;
+    }
+    state["worker_finished"] = worker_finished;
+
+    json last_completed = json::object();
+    for (const auto& [agent_id, response] : last_completed_response_) {
+        last_completed[agent_id] = response;
+    }
+    state["last_completed_response"] = last_completed;
+
+    json worker_subplans = json::object();
+    for (const auto& [agent_id, subplan] : worker_subplan_states_) {
+        worker_subplans[agent_id] = workerSubplanStateToJson(subplan);
+    }
+    state["worker_subplan_states"] = worker_subplans;
+
+    json redirects_without_progress = json::object();
+    for (const auto& [agent_id, count] : worker_redirects_without_progress_) {
+        redirects_without_progress[agent_id] = count;
+    }
+    state["worker_redirects_without_progress"] = redirects_without_progress;
+
+    json transcript_sizes = json::object();
+    for (const auto& [agent_id, size] : worker_transcript_size_at_redirect_) {
+        transcript_sizes[agent_id] = size;
+    }
+    state["worker_transcript_size_at_redirect"] = transcript_sizes;
+
+    json last_redirects = json::object();
+    for (const auto& [agent_id, text] : worker_last_redirect_instruction_) {
+        last_redirects[agent_id] = text;
+    }
+    state["worker_last_redirect_instruction"] = last_redirects;
+
+    json leader_sizes = json::object();
+    for (const auto& [agent_id, size] : leader_transcript_size_at_note_) {
+        leader_sizes[agent_id] = size;
+    }
+    state["leader_transcript_size_at_note"] = leader_sizes;
+
+    json leader_notes = json::object();
+    for (const auto& [agent_id, text] : leader_last_peer_note_) {
+        leader_notes[agent_id] = text;
+    }
+    state["leader_last_peer_note"] = leader_notes;
+
+    json pending = json::object();
+    for (const auto& [agent_id, item] : pending_agent_resumes_) {
+        pending[agent_id] = json{
+            {"prompt", item.prompt},
+            {"tag", item.tag},
+            {"detail", item.detail},
+            {"wait_for_network", item.wait_for_network},
+            {"automatic_retry", item.automatic_retry},
+            {"resume_attempts", item.resume_attempts},
+            {"queued_tick", item.queued_tick},
+            {"next_retry_tick", item.next_retry_tick},
+        };
+    }
+
+    json processes = json::array();
+    for (auto* proc : agents_.getAll()) {
+        if (!proc) {
+            continue;
+        }
+        json proc_state = proc->snapshotState();
+        std::string base_id = resolveAgentIdForProcess(proc->id);
+        if (!pending.contains(base_id)) {
+            if (proc_state.contains("current_run_task") && proc_state["current_run_task"].is_object()) {
+                const auto& task = proc_state["current_run_task"];
+                pending[base_id] = json{
+                    {"prompt", task.value("prompt", std::string{})},
+                    {"tag", task.value("tag", std::string{})},
+                    {"detail", "This Codex turn was interrupted when Team App closed. Restore and continue this step."},
+                    {"wait_for_network", false},
+                    {"automatic_retry", true},
+                    {"resume_attempts", 0},
+                    {"queued_tick", static_cast<unsigned long long>(GetTickCount64())},
+                    {"next_retry_tick", 0},
+                };
+            } else if (proc_state.contains("failed_run") && proc_state["failed_run"].is_object()) {
+                const auto& failed = proc_state["failed_run"];
+                pending[base_id] = json{
+                    {"prompt", failed.value("prompt", std::string{})},
+                    {"tag", failed.value("tag", std::string{})},
+                    {"detail", failed.value("detail", std::string{})},
+                    {"wait_for_network", false},
+                    {"automatic_retry", failed.value("likely_transient", false)},
+                    {"resume_attempts", 0},
+                    {"queued_tick", static_cast<unsigned long long>(GetTickCount64())},
+                    {"next_retry_tick", 0},
+                };
+            }
+        }
+        processes.push_back(std::move(proc_state));
+    }
+    state["pending_agent_resumes"] = pending;
+    state["processes"] = processes;
+
+    std::error_code ec;
+    std::filesystem::create_directories(restore_state_path_.parent_path(), ec);
+    auto tmp = restore_state_path_;
+    tmp += L".tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        out << state.dump(2);
+    }
+    std::filesystem::rename(tmp, restore_state_path_, ec);
+    if (ec) {
+        std::filesystem::remove(restore_state_path_, ec);
+        ec.clear();
+        std::filesystem::rename(tmp, restore_state_path_, ec);
+    }
+
+    json entries = load_recent_index();
+    json kept = json::array();
+    for (const auto& item : entries) {
+        if (item.value("session_id", std::string{}) == session_id_) {
+            continue;
+        }
+        std::filesystem::path item_state = std::filesystem::u8path(item.value("state_path", std::string{}));
+        if (!item_state.empty() && std::filesystem::exists(item_state, ec)) {
+            kept.push_back(item);
+        }
+    }
+
+    kept.push_back(json{
+        {"session_id", session_id_},
+        {"state_path", restore_state_path_.u8string()},
+        {"run_dir", run_artifact_dir_.u8string()},
+        {"session_title", session_title_},
+        {"task_excerpt", tailExcerpt(current_task_utf8_, 180)},
+        {"phase", currentPhaseLabel()},
+        {"saved_at", state.value("saved_at", std::string{})},
+        {"project_path", target_project_path_},
+    });
+
+    std::sort(kept.begin(), kept.end(), [](const json& lhs, const json& rhs) {
+        return lhs.value("saved_at", std::string{}) > rhs.value("saved_at", std::string{});
+    });
+
+    while (kept.size() > kMaxRecentRestoreSessions) {
+        json removed = kept.back();
+        kept.erase(kept.end() - 1);
+        std::filesystem::path old_run_dir = std::filesystem::u8path(removed.value("run_dir", std::string{}));
+        std::error_code remove_ec;
+        std::filesystem::path old_state = std::filesystem::u8path(removed.value("state_path", std::string{}));
+        bool safe_to_delete = false;
+        if (!old_state.empty() && std::filesystem::exists(old_state, remove_ec)) {
+            try {
+                std::ifstream old_input(old_state, std::ios::binary);
+                json old_payload = json::parse(std::string((std::istreambuf_iterator<char>(old_input)), std::istreambuf_iterator<char>()));
+                safe_to_delete = old_payload.value("shutdown_snapshot", false);
+            } catch (...) {
+                safe_to_delete = false;
+            }
+        } else {
+            safe_to_delete = true;
+        }
+        if (shutdown_snapshot && safe_to_delete && !old_run_dir.empty() && old_run_dir != run_artifact_dir_) {
+            std::filesystem::remove_all(old_run_dir, remove_ec);
+        }
+    }
+
+    write_recent_index(kept);
+    refreshRecentRestoreEntries();
+}
+
+bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_path, bool interactive_request) {
+    std::filesystem::path state_path = normalizedRestoreStatePath(requested_path);
+    if (state_path.empty()) {
+        return false;
+    }
+
+    std::error_code ec;
+    if (!std::filesystem::exists(state_path, ec)) {
+        return false;
+    }
+
+    if (interactive_request && (!tree_agents_.empty() || !current_task_utf8_.empty())) {
+        int choice = MessageBoxW(
+            hwnd_,
+            L"Replace the current Team App session with the selected restored session?",
+            L"Restore Session",
+            MB_ICONQUESTION | MB_YESNO);
+        if (choice != IDYES) {
+            return false;
+        }
+    }
+
+    std::ifstream input(state_path, std::ios::binary);
+    if (!input) {
+        return false;
+    }
+
+    json payload;
+    try {
+        payload = json::parse(std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>()));
+    } catch (...) {
+        return false;
+    }
+
+    if (project_scan_thread_.joinable()) {
+        ++project_scan_generation_;
+        project_scan_thread_.join();
+    }
+    agents_.clearAll();
+    legacy_prompt_tags_.clear();
+    legacy_prompt_agents_.clear();
+    agent_last_stall_recovery_tick_.clear();
+    agent_stall_output_size_.clear();
+    agent_stall_recovery_count_.clear();
+    had_agent_errors_ = false;
+    automation_trust_decision_.reset();
+
+    current_task_utf8_ = payload.value("current_task", std::string{});
+    target_project_path_ = payload.value("target_project_path", std::string{});
+    session_title_ = payload.value("session_title", deriveSessionTitle(current_task_utf8_, target_project_path_));
+    run_mode_ = toLowerCopy(payload.value("team_mode", std::string{"simple"})) == "full"
+        ? TeamRunMode::Full
+        : TeamRunMode::Simple;
+    erasmus_plan_ = payload.value("erasmus_plan", std::string{});
+    erasmus_history_ = payload.value("erasmus_history", std::string{});
+    fenrus_history_ = payload.value("fenrus_history", std::string{});
+    simple_execution_agent_ = payload.value("simple_execution_agent", std::string{});
+    simple_supervisor_agent_ = payload.value("simple_supervisor_agent", std::string{});
+    project_summary_ = payload.value("project_summary", std::string{});
+    project_scan_status_ = payload.value("project_scan_status", project_summary_.empty() ? "idle" : "ok");
+    project_scan_error_ = payload.value("project_scan_error", std::string{});
+    synthesis_result_ = payload.value("synthesis_result", std::string{});
+    validation_result_ = payload.value("validation_result", std::string{});
+    synthesis_agent_id_ = payload.value("synthesis_agent_id", std::string{"erasmus"});
+    validation_agent_id_ = payload.value("validation_agent_id", std::string{"fenrus"});
+    workers_launched_ = payload.value("workers_launched", false);
+    review_round_ = payload.value("review_round", 0);
+    oversight_round_ = payload.value("oversight_round", 0);
+    workers_done_ = payload.value("workers_done", 0);
+    workers_errored_ = payload.value("workers_errored", 0);
+    plan_review_pending_ = payload.value("plan_review_pending", false);
+    mcp_status_ = payload.value("mcp_status", std::string{"not_checked"});
+    mcp_detail_ = payload.value("mcp_detail", std::string{});
+    trust_status_ = payload.value("trust_status", std::string{"not_checked"});
+    pending_trust_project_ = payload.value("pending_trust_project", std::string{});
+    codex_mcp_ready_ = payload.value("codex_mcp_ready", false);
+    network_available_ = payload.value("network_available", true);
+    network_probe_failures_ = payload.value("network_probe_failures", network_available_ ? 0 : kNetworkFailureConfirmationCount);
+    current_tab_ = payload.value("current_tab", 0);
+    selected_agent_id_ = payload.value("selected_agent_id", std::string{});
+    selected_terminal_agent_id_ = payload.value("selected_terminal_agent_id", std::string{});
+    terminal_show_low_signal_ = payload.value("terminal_show_low_signal", false);
+    Button_SetCheck(terminal_trace_check_, terminal_show_low_signal_ ? BST_CHECKED : BST_UNCHECKED);
+
+    auto phase_from_label = [](std::string value) {
+        value = toLowerCopy(trimCopy(value));
+        if (value == "planning") return Phase::Planning;
+        if (value == "execution") return Phase::Execution;
+        if (value == "synthesis") return Phase::Synthesis;
+        if (value == "validation") return Phase::Validation;
+        if (value == "complete") return Phase::Complete;
+        return Phase::Idle;
+    };
+    phase_ = phase_from_label(payload.value("phase", std::string{"idle"}));
+
+    default_profile_ = payload.contains("default_profile") && payload["default_profile"].is_object()
+        ? launchProfileFromJson(payload["default_profile"])
+        : LaunchProfile{};
+    refreshDefaultLauncherUi();
+
+    agent_overrides_.clear();
+    if (payload.contains("agent_overrides") && payload["agent_overrides"].is_object()) {
+        for (auto it = payload["agent_overrides"].begin(); it != payload["agent_overrides"].end(); ++it) {
+            if (it.value().is_object()) {
+                agent_overrides_[it.key()] = launchProfileFromJson(it.value());
+            }
+        }
+    }
+
+    tree_agents_.clear();
+    if (payload.contains("tree_agents") && payload["tree_agents"].is_array()) {
+        for (const auto& item : payload["tree_agents"]) {
+            tree_agents_.push_back(treeAgentFromJson(item));
+        }
+    }
+
+    {
+        std::lock_guard lock(chat_mutex_);
+        chat_lines_.clear();
+        if (payload.contains("chat_lines") && payload["chat_lines"].is_array()) {
+            for (const auto& line : payload["chat_lines"]) {
+                chat_lines_.push_back(chatLineFromJson(line));
+            }
+        }
+    }
+    reloadChatDisplay();
+
+    worker_finished_.clear();
+    if (payload.contains("worker_finished") && payload["worker_finished"].is_object()) {
+        for (auto it = payload["worker_finished"].begin(); it != payload["worker_finished"].end(); ++it) {
+            worker_finished_[it.key()] = it.value().get<bool>();
+        }
+    }
+
+    last_completed_response_.clear();
+    if (payload.contains("last_completed_response") && payload["last_completed_response"].is_object()) {
+        for (auto it = payload["last_completed_response"].begin(); it != payload["last_completed_response"].end(); ++it) {
+            last_completed_response_[it.key()] = it.value().get<std::string>();
+        }
+    }
+
+    worker_subplan_states_.clear();
+    if (payload.contains("worker_subplan_states") && payload["worker_subplan_states"].is_object()) {
+        for (auto it = payload["worker_subplan_states"].begin(); it != payload["worker_subplan_states"].end(); ++it) {
+            worker_subplan_states_[it.key()] = workerSubplanStateFromJson(it.value());
+        }
+    }
+
+    worker_redirects_without_progress_.clear();
+    if (payload.contains("worker_redirects_without_progress") && payload["worker_redirects_without_progress"].is_object()) {
+        for (auto it = payload["worker_redirects_without_progress"].begin(); it != payload["worker_redirects_without_progress"].end(); ++it) {
+            worker_redirects_without_progress_[it.key()] = it.value().get<int>();
+        }
+    }
+
+    worker_transcript_size_at_redirect_.clear();
+    if (payload.contains("worker_transcript_size_at_redirect") && payload["worker_transcript_size_at_redirect"].is_object()) {
+        for (auto it = payload["worker_transcript_size_at_redirect"].begin(); it != payload["worker_transcript_size_at_redirect"].end(); ++it) {
+            worker_transcript_size_at_redirect_[it.key()] = it.value().get<size_t>();
+        }
+    }
+
+    worker_last_redirect_instruction_.clear();
+    if (payload.contains("worker_last_redirect_instruction") && payload["worker_last_redirect_instruction"].is_object()) {
+        for (auto it = payload["worker_last_redirect_instruction"].begin(); it != payload["worker_last_redirect_instruction"].end(); ++it) {
+            worker_last_redirect_instruction_[it.key()] = it.value().get<std::string>();
+        }
+    }
+
+    leader_transcript_size_at_note_.clear();
+    if (payload.contains("leader_transcript_size_at_note") && payload["leader_transcript_size_at_note"].is_object()) {
+        for (auto it = payload["leader_transcript_size_at_note"].begin(); it != payload["leader_transcript_size_at_note"].end(); ++it) {
+            leader_transcript_size_at_note_[it.key()] = it.value().get<size_t>();
+        }
+    }
+
+    leader_last_peer_note_.clear();
+    if (payload.contains("leader_last_peer_note") && payload["leader_last_peer_note"].is_object()) {
+        for (auto it = payload["leader_last_peer_note"].begin(); it != payload["leader_last_peer_note"].end(); ++it) {
+            leader_last_peer_note_[it.key()] = it.value().get<std::string>();
+        }
+    }
+
+    token_metrics_ = {};
+    if (payload.contains("token_metrics") && payload["token_metrics"].is_object()) {
+        const auto& metrics = payload["token_metrics"];
+        token_metrics_.total_agent_calls = metrics.value("total_agent_calls", 0);
+        token_metrics_.preprocessed_calls = metrics.value("preprocessed_calls", 0);
+        token_metrics_.local_llm_calls = metrics.value("local_llm_calls", 0);
+        token_metrics_.fallback_count = metrics.value("fallback_count", 0);
+        token_metrics_.estimated_tokens_saved = metrics.value("estimated_tokens_saved", 0);
+        token_metrics_.interactive_sessions = metrics.value("interactive_sessions", 0);
+    }
+
+    pending_agent_resumes_.clear();
+    if (payload.contains("pending_agent_resumes") && payload["pending_agent_resumes"].is_object()) {
+        for (auto it = payload["pending_agent_resumes"].begin(); it != payload["pending_agent_resumes"].end(); ++it) {
+            PendingResume resume;
+            resume.prompt = it.value().value("prompt", std::string{});
+            resume.tag = it.value().value("tag", std::string{});
+            resume.detail = it.value().value("detail", std::string{});
+            resume.wait_for_network = it.value().value("wait_for_network", false);
+            resume.automatic_retry = it.value().value("automatic_retry", true);
+            resume.resume_attempts = it.value().value("resume_attempts", 0);
+            resume.queued_tick = it.value().value("queued_tick", static_cast<unsigned long long>(GetTickCount64()));
+            resume.next_retry_tick = 0;
+            pending_agent_resumes_[it.key()] = std::move(resume);
+        }
+    }
+
+    if (payload.contains("processes") && payload["processes"].is_array()) {
+        for (const auto& item : payload["processes"]) {
+            AgentProcess* proc = agents_.restore(item);
+            if (!proc) {
+                continue;
+            }
+            std::string base_id = resolveAgentIdForProcess(proc->id);
+            if (!pending_agent_resumes_.contains(base_id)) {
+                if (item.contains("current_run_task") && item["current_run_task"].is_object()) {
+                    PendingResume resume;
+                    resume.prompt = item["current_run_task"].value("prompt", std::string{});
+                    resume.tag = item["current_run_task"].value("tag", std::string{});
+                    resume.detail = "This Codex turn was interrupted when Team App closed. Continue to rerun this step.";
+                    resume.automatic_retry = true;
+                    resume.queued_tick = static_cast<unsigned long long>(GetTickCount64());
+                    pending_agent_resumes_[base_id] = std::move(resume);
+                } else if (item.contains("failed_run") && item["failed_run"].is_object()) {
+                    PendingResume resume;
+                    resume.prompt = item["failed_run"].value("prompt", std::string{});
+                    resume.tag = item["failed_run"].value("tag", std::string{});
+                    resume.detail = item["failed_run"].value("detail", std::string{});
+                    resume.automatic_retry = item["failed_run"].value("likely_transient", false);
+                    resume.queued_tick = static_cast<unsigned long long>(GetTickCount64());
+                    pending_agent_resumes_[base_id] = std::move(resume);
+                }
+            }
+        }
+    }
+
+    for (const auto& [agent_id, _] : pending_agent_resumes_) {
+        if (TreeAgent* agent = findTreeAgentMutable(tree_agents_, agent_id)) {
+            if (agent->status != "done" && agent->status != "complete") {
+                agent->status = "paused";
+            }
+        }
+    }
+
+    SetWindowTextW(prompt_edit_, toWide(payload.value("prompt_edit", std::string{})).c_str());
+    SetWindowTextW(chat_input_, toWide(payload.value("chat_input", std::string{})).c_str());
+    SetWindowTextW(terminal_input_, toWide(payload.value("terminal_input", std::string{})).c_str());
+    refreshSessionTitleUi();
+
+    refreshTree();
+    syncTerminalTabs();
+    updateTerminalSelection();
+    if (current_tab_ < 0 || current_tab_ > 2) {
+        current_tab_ = 0;
+    }
+    showTab(current_tab_);
+    renderSelectedTerminalReadable();
+    if (phase_ == Phase::Complete) {
+        renderSummaryView();
+    } else {
+        clearRich(summary_text_);
+        richAppend(summary_text_, L"SUMMARY\r\n", kAccent, true);
+        richAppend(summary_text_, L"Restored session. Final summary will refresh when the resumed run settles.\r\n", kDimText, false);
+        finishRich(summary_text_);
+    }
+    switch (phase_) {
+    case Phase::Planning:
+        setStatusText(0, L"Planning phase");
+        break;
+    case Phase::Execution:
+        setStatusText(0, L"Execution phase");
+        break;
+    case Phase::Synthesis:
+        setStatusText(0, L"Synthesis phase");
+        break;
+    case Phase::Validation:
+        setStatusText(0, L"Validation phase");
+        break;
+    case Phase::Complete:
+        setStatusText(0, L"Complete");
+        break;
+    case Phase::Idle:
+    default:
+        setStatusText(0, L"Ready");
+        break;
+    }
+
+    addChatLine(L"System",
+        L"Restored Team App session from " + state_path.wstring() + L".",
+        kDimText);
+    appendRunLogEvent("session_restored", state_path.string());
+
+    for (auto* proc : agents_.getAll()) {
+        if (!proc) {
+            continue;
+        }
+        std::string base_id = resolveAgentIdForProcess(proc->id);
+        if (!pending_agent_resumes_.contains(base_id)) {
+            proc->resumeRestoredQueue();
+        }
+    }
+    if (!pending_agent_resumes_.empty()) {
+        resumePendingAgentPrompts(L"System", true);
+    }
+    persistRestorableSessionState(false);
+    return true;
+}
+
 void AppWindow::shutdownAutomation() {
     appendFile(automation_events_path_,
         json{
@@ -4587,6 +6486,7 @@ bool AppWindow::ensureCodexEnvironment(const LaunchProfile& profile, const std::
     }
     if (!codexCliAvailable()) {
         mcp_status_ = "missing_codex";
+        mcp_detail_ = "Codex CLI was not found in PATH and no override command resolved to codex.";
         return false;
     }
     if (!ensureCodexMcpServer()) {
@@ -4599,9 +6499,11 @@ bool AppWindow::ensureCodexMcpServer() {
     if (codex_mcp_ready_) {
         return true;
     }
+    mcp_detail_.clear();
     std::string codex_cli = resolveCodexCliPath();
     if (codex_cli.empty()) {
         mcp_status_ = "missing_codex";
+        mcp_detail_ = "resolveCodexCliPath returned an empty path.";
         return false;
     }
 
@@ -4611,30 +6513,97 @@ bool AppWindow::ensureCodexMcpServer() {
 
     if (repo_root.empty() || !std::filesystem::exists(bridge_binary) || !std::filesystem::exists(bridge_script)) {
         mcp_status_ = "missing_bridge";
+        mcp_detail_ = "Could not find build/wizard_erasmus.exe and src/mcp/codex_bridge_server.py from the Team App repo root.";
         return false;
     }
 
-    auto get = agents_.runCommand(quoteCmdArg(codex_cli) + " mcp get wizard-codex --json", repo_root.string(), 15000);
+    auto mcp_entry_matches = [&](const CommandResult& get_result) {
+        try {
+            json payload = json::parse(get_result.stdout_output);
+            if (!payload.is_object() || !payload.contains("transport") || !payload["transport"].is_object()) {
+                return false;
+            }
+            const json& transport = payload["transport"];
+            std::string command = toLowerCopy(transport.value("command", std::string{}));
+            if (command.find("python") == std::string::npos) {
+                return false;
+            }
+            bool script_match = false;
+            if (transport.contains("args") && transport["args"].is_array()) {
+                for (const auto& arg : transport["args"]) {
+                    if (arg.is_string() &&
+                        normalizedPathKey(std::filesystem::u8path(arg.get<std::string>())) ==
+                            normalizedPathKey(bridge_script)) {
+                        script_match = true;
+                        break;
+                    }
+                }
+            }
+            if (!script_match || !transport.contains("env") || !transport["env"].is_object()) {
+                return false;
+            }
+            return normalizedPathKey(std::filesystem::u8path(
+                       transport["env"].value("WIZARD_CODEX_BINARY", std::string{}))) ==
+                normalizedPathKey(bridge_binary);
+        } catch (...) {
+            return false;
+        }
+    };
+
+    auto get = agents_.runCommand(
+        std::vector<std::string>{ codex_cli, "mcp", "get", "wizard-codex", "--json" },
+        repo_root.string(),
+        15000);
     bool needs_update = true;
     if (get.success) {
-        if (get.output.find(bridge_binary.string()) != std::string::npos &&
-            get.output.find(bridge_script.string()) != std::string::npos) {
+        if (mcp_entry_matches(get)) {
             needs_update = false;
+            mcp_detail_ = "wizard-codex MCP bridge verified";
         } else {
-            agents_.runCommand(quoteCmdArg(codex_cli) + " mcp remove wizard-codex", repo_root.string(), 15000);
+            auto remove = agents_.runCommand(
+                std::vector<std::string>{ codex_cli, "mcp", "remove", "wizard-codex" },
+                repo_root.string(),
+                15000);
+            if (!remove.success) {
+                mcp_status_ = remove.timed_out ? "repair_timeout" : "repair_failed";
+                mcp_detail_ = describeCommandResult("mcp remove wizard-codex", remove);
+                return false;
+            }
             mcp_status_ = "repaired";
+            mcp_detail_ = "wizard-codex MCP bridge config changed and was removed before reinstall";
         }
+    } else if (get.timed_out) {
+        mcp_status_ = "query_timeout";
+        mcp_detail_ = describeCommandResult("mcp get wizard-codex --json", get);
+        return false;
+    } else if (!get.stdout_output.empty() || !get.stderr_output.empty()) {
+        mcp_detail_ = describeCommandResult("mcp get wizard-codex --json", get);
     }
 
     if (needs_update) {
-        std::string cmd =
-            quoteCmdArg(codex_cli) + " mcp add wizard-codex --env " +
-            quoteCmdArg("WIZARD_CODEX_BINARY=" + bridge_binary.string()) +
-            " -- python " + quoteCmdArg(bridge_script.string());
-        auto add = agents_.runCommand(cmd, repo_root.string(), 20000);
+        auto add = agents_.runCommand(
+            std::vector<std::string>{
+                codex_cli,
+                "mcp",
+                "add",
+                "wizard-codex",
+                "--env",
+                "WIZARD_CODEX_BINARY=" + bridge_binary.string(),
+                "--",
+                "python",
+                bridge_script.string(),
+            },
+            repo_root.string(),
+            20000);
         if (!add.success) {
-            mcp_status_ = "add_failed";
+            mcp_status_ = add.timed_out ? "add_timeout" : "add_failed";
+            mcp_detail_ = describeCommandResult("mcp add wizard-codex", add);
             return false;
+        }
+        if (mcp_status_ == "repaired") {
+            mcp_detail_ = "wizard-codex MCP bridge repaired";
+        } else {
+            mcp_detail_ = "wizard-codex MCP bridge installed";
         }
     }
 
@@ -4795,13 +6764,34 @@ bool AppWindow::writeProjectTrust(const std::filesystem::path& path) {
 }
 
 std::filesystem::path AppWindow::resolveRepoRoot() const {
-    std::filesystem::path current = std::filesystem::current_path();
-    for (std::filesystem::path probe = current; !probe.empty(); probe = probe.parent_path()) {
-        if (std::filesystem::exists(probe / "src" / "mcp" / "codex_bridge_server.py")) {
-            return probe;
+    auto searchFrom = [](std::filesystem::path start) -> std::filesystem::path {
+        for (std::filesystem::path probe = start; !probe.empty(); probe = probe.parent_path()) {
+            if (std::filesystem::exists(probe / "src" / "mcp" / "codex_bridge_server.py") &&
+                std::filesystem::exists(probe / "src" / "team_app" / "project_scanner.py")) {
+                return probe;
+            }
+            if (probe == probe.root_path()) {
+                break;
+            }
         }
-        if (probe == probe.root_path()) {
-            break;
+        return {};
+    };
+
+    if (std::filesystem::path current = searchFrom(std::filesystem::current_path()); !current.empty()) {
+        return current;
+    }
+
+    std::wstring module_path(MAX_PATH, L'\0');
+    DWORD len = GetModuleFileNameW(nullptr, module_path.data(), static_cast<DWORD>(module_path.size()));
+    while (len != 0 && len >= module_path.size()) {
+        module_path.resize(module_path.size() * 2, L'\0');
+        len = GetModuleFileNameW(nullptr, module_path.data(), static_cast<DWORD>(module_path.size()));
+    }
+    if (len != 0) {
+        module_path.resize(len);
+        if (std::filesystem::path module_root = searchFrom(std::filesystem::path(module_path).parent_path());
+            !module_root.empty()) {
+            return module_root;
         }
     }
     return {};
@@ -4888,6 +6878,26 @@ int AppWindow::comboIndexForPreset(LaunchPreset preset) {
     case LaunchPreset::CustomLegacy:
         return 2;
     case LaunchPreset::Codex:
+    default:
+        return 0;
+    }
+}
+
+AppWindow::TeamRunMode AppWindow::teamRunModeFromComboIndex(int idx) {
+    switch (idx) {
+    case 1:
+        return TeamRunMode::Full;
+    case 0:
+    default:
+        return TeamRunMode::Simple;
+    }
+}
+
+int AppWindow::comboIndexForTeamRunMode(TeamRunMode mode) {
+    switch (mode) {
+    case TeamRunMode::Full:
+        return 1;
+    case TeamRunMode::Simple:
     default:
         return 0;
     }

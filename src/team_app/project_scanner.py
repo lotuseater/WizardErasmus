@@ -14,6 +14,10 @@ import sys
 import time
 from pathlib import Path
 
+# The Team App scanner runs as a short-lived CLI helper, so force the
+# lightweight path instead of paying a full embedding-model startup cost.
+os.environ.setdefault("WIZARD_HOOK", "1")
+
 # Add MCP directory to path for embedding_utils
 _mcp_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mcp")
 sys.path.insert(0, _mcp_dir)
@@ -443,37 +447,57 @@ def get_file_dependencies(file_path: str, project_path: str,
 # ── CLI entry point ───────────────────────────────────────────────
 
 def main():
-    """Read JSON from stdin, dispatch, write JSON to stdout."""
-    payload = json.load(sys.stdin)
-    action = payload.get("action", "scan")
-    project_path = payload.get("project_path", ".")
+    """Read JSON from stdin, dispatch, write a stable JSON envelope to stdout."""
+    try:
+        payload = json.load(sys.stdin)
+        action = payload.get("action", "scan")
+        project_path = payload.get("project_path", ".")
 
-    if action == "scan":
-        result = scan_project(project_path, payload.get("db_path"))
-    elif action == "find_relevant":
-        result = find_relevant_files(
-            payload.get("task", ""),
-            project_path,
-            top_k=payload.get("top_k", 10),
-            db_path=payload.get("db_path"),
-        )
-    elif action == "summary":
-        result = get_project_summary(
-            project_path,
-            max_words=payload.get("max_words", 200),
-            db_path=payload.get("db_path"),
-        )
-    elif action == "dependencies":
-        result = get_file_dependencies(
-            payload["file_path"],
-            project_path,
-            db_path=payload.get("db_path"),
-        )
-    else:
-        result = {"error": f"Unknown action: {action}"}
+        if action == "scan":
+            result = scan_project(project_path, payload.get("db_path"))
+        elif action == "find_relevant":
+            result = find_relevant_files(
+                payload.get("task", ""),
+                project_path,
+                top_k=payload.get("top_k", 10),
+                db_path=payload.get("db_path"),
+            )
+        elif action == "summary":
+            result = get_project_summary(
+                project_path,
+                max_words=payload.get("max_words", 200),
+                db_path=payload.get("db_path"),
+            )
+        elif action == "dependencies":
+            result = get_file_dependencies(
+                payload["file_path"],
+                project_path,
+                db_path=payload.get("db_path"),
+            )
+        else:
+            raise ValueError(f"Unknown action: {action}")
 
-    json.dump(result, sys.stdout, ensure_ascii=False)
+        json.dump({
+            "version": 1,
+            "status": "ok",
+            "ok": True,
+            "data": result,
+        }, sys.stdout, ensure_ascii=False)
+        return 0
+    except Exception as exc:
+        json.dump({
+            "version": 1,
+            "status": "error",
+            "ok": False,
+            "code": type(exc).__name__,
+            "msg": str(exc),
+            "error": {
+                "type": type(exc).__name__,
+                "message": str(exc),
+            },
+        }, sys.stdout, ensure_ascii=False)
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

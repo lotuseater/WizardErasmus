@@ -251,6 +251,34 @@ std::string quoteCmdArg(const std::string& arg) {
     return result;
 }
 
+std::string joinCommandArgs(const std::vector<std::string>& args) {
+    std::ostringstream command;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (i) {
+            command << ' ';
+        }
+        command << quoteCmdArg(args[i]);
+    }
+    return command.str();
+}
+
+std::string readTextFile(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        return {};
+    }
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+std::filesystem::path helperTempPath(const char* suffix) {
+    auto root = teamAppArtifactRoot();
+    return root / ("_wr_cmd_" +
+        std::to_string(static_cast<unsigned int>(GetCurrentProcessId())) + "_" +
+        std::to_string(static_cast<unsigned long long>(GetTickCount64())) + "_" +
+        std::to_string(static_cast<unsigned long long>(GetCurrentThreadId())) +
+        "_" + suffix);
+}
+
 std::string flattenPrompt(const std::string& prompt) {
     std::string flat;
     flat.reserve(prompt.size());
@@ -297,6 +325,13 @@ std::string tailForDiagnostic(const std::string& text, size_t max_chars = 2000) 
     return text.substr(text.size() - max_chars);
 }
 
+unsigned long long fileTimeToUint64(const FILETIME& value) {
+    ULARGE_INTEGER parts{};
+    parts.LowPart = value.dwLowDateTime;
+    parts.HighPart = value.dwHighDateTime;
+    return parts.QuadPart;
+}
+
 bool looksTransientCodexFailure(const std::string& diagnostic) {
     std::string lower = diagnostic;
     std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char ch) {
@@ -324,7 +359,9 @@ bool looksTransientCodexFailure(const std::string& diagnostic) {
              "bad gateway",
              "gateway timeout",
              "unavailable",
-         }) {
+             "health watchdog",
+             "stalled run recovery",
+          }) {
         if (lower.find(needle) != std::string::npos) {
             return true;
         }
@@ -341,6 +378,99 @@ std::string launchPresetName(LaunchPreset preset) {
     case LaunchPreset::CustomLegacy: return "custom-legacy";
     }
     return "unknown";
+}
+
+LaunchPreset launchPresetFromName(std::string value) {
+    value = trim(value);
+    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+    });
+    if (value == "codex") {
+        return LaunchPreset::Codex;
+    }
+    if (value == "claude-legacy" || value == "claude") {
+        return LaunchPreset::ClaudeLegacy;
+    }
+    if (value == "custom-legacy" || value == "custom") {
+        return LaunchPreset::CustomLegacy;
+    }
+    return LaunchPreset::Codex;
+}
+
+std::string sessionBackendName(SessionBackend backend) {
+    switch (backend) {
+    case SessionBackend::ConPty:
+        return "pty";
+    case SessionBackend::LegacyPipe:
+        return "legacy";
+    }
+    return "legacy";
+}
+
+SessionBackend sessionBackendFromName(std::string value) {
+    value = trim(value);
+    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+    });
+    return value == "pty" ? SessionBackend::ConPty : SessionBackend::LegacyPipe;
+}
+
+std::string agentStatusName(AgentStatus status) {
+    switch (status) {
+    case AgentStatus::Starting:
+        return "starting";
+    case AgentStatus::Running:
+        return "running";
+    case AgentStatus::Done:
+        return "done";
+    case AgentStatus::Error:
+        return "error";
+    }
+    return "running";
+}
+
+AgentStatus agentStatusFromName(std::string value) {
+    value = trim(value);
+    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+    });
+    if (value == "starting") {
+        return AgentStatus::Starting;
+    }
+    if (value == "done") {
+        return AgentStatus::Done;
+    }
+    if (value == "error") {
+        return AgentStatus::Error;
+    }
+    return AgentStatus::Running;
+}
+
+json launchProfileToJson(const LaunchProfile& profile) {
+    return json{
+        {"preset", launchPresetName(profile.preset)},
+        {"use_default", profile.use_default},
+        {"command", profile.command},
+        {"args", profile.args},
+        {"model", profile.model},
+        {"cwd", profile.cwd},
+        {"dangerous_mode", profile.dangerous_mode},
+        {"interactive_backend", sessionBackendName(profile.interactive_backend)},
+    };
+}
+
+LaunchProfile launchProfileFromJson(const json& payload) {
+    LaunchProfile profile;
+    profile.preset = launchPresetFromName(payload.value("preset", launchPresetName(profile.preset)));
+    profile.use_default = payload.value("use_default", profile.use_default);
+    profile.command = payload.value("command", std::string{});
+    profile.args = payload.value("args", std::string{});
+    profile.model = payload.value("model", std::string{});
+    profile.cwd = payload.value("cwd", std::string{});
+    profile.dangerous_mode = payload.value("dangerous_mode", profile.dangerous_mode);
+    profile.interactive_backend = sessionBackendFromName(
+        payload.value("interactive_backend", sessionBackendName(profile.interactive_backend)));
+    return profile;
 }
 
 std::string resolveCodexCliPath() {
@@ -756,10 +886,14 @@ void AgentProcess::processCodexExecLineLocked(std::string line) {
         return;
     }
     if (type == "turn.started") {
+        serverTurnStarted_ = true;
+        awaitingServerReply_ = true;
+        serverTurnStartedTick_ = static_cast<unsigned long long>(GetTickCount64());
         appendPlainLocked("[Team App] turn started\n");
         return;
     }
     if (type == "turn.completed") {
+        awaitingServerReply_ = false;
         if (event.contains("usage")) {
             const auto& usage = event["usage"];
             std::ostringstream line;
@@ -892,6 +1026,12 @@ bool AgentProcess::startCodexExecRun(const QueuedTask& task) {
     unsigned long long now = static_cast<unsigned long long>(GetTickCount64());
     runStartTick_ = now;
     lastOutputTick_ = now;
+    serverTurnStartedTick_ = 0;
+    serverTurnStarted_ = false;
+    awaitingServerReply_ = false;
+    lastCpuSampleTick_ = 0;
+    lastCpuSampleTotal100ns_ = 0;
+    lastCpuUsagePercent_ = 0.0;
     activeTask_ = ActiveTask{
         .tag = task.tag,
         .search_pos = outputBuffer.size(),
@@ -940,6 +1080,9 @@ void AgentProcess::startReader() {
                 execLogBuffer_.clear();
                 currentRunTask_.reset();
                 failedRun_.reset();
+                serverTurnStartedTick_ = 0;
+                serverTurnStarted_ = false;
+                awaitingServerReply_ = false;
                 status = AgentStatus::Running;
                 runFinished_ = false;
             } else if (activeTask_) {
@@ -963,6 +1106,9 @@ void AgentProcess::startReader() {
                     };
                     appendPlainLocked("Codex returned no final response.\n");
                 }
+                awaitingServerReply_ = false;
+                serverTurnStarted_ = false;
+                serverTurnStartedTick_ = 0;
                 activeTask_.reset();
                 currentRunTask_.reset();
             }
@@ -1284,6 +1430,41 @@ bool AgentProcess::interruptActiveRun(const std::string& reason) {
     return true;
 }
 
+bool AgentProcess::abortStalledRun(const std::string& reason) {
+    if (!codexExecTransport_ || !hProcess || !childProcessRunning()) {
+        return false;
+    }
+
+    {
+        std::lock_guard lock(outputMutex);
+        std::string line = "\n[Team App health watchdog] ";
+        line += reason.empty() ? "stalled run recovery timeout" : reason;
+        line += "\n";
+        appendPlainLocked(line);
+        execLogBuffer_ += line;
+    }
+
+    TerminateProcess(hProcess, 3);
+    if (readerThread.joinable()) {
+        readerThread.join();
+    }
+    resetChildHandles();
+    completionHandled = false;
+    return true;
+}
+
+unsigned long long AgentProcess::serverWaitDurationMs() const {
+    if (!awaitingServerReply_.load()) {
+        return 0;
+    }
+    unsigned long long start = serverTurnStartedTick_.load();
+    if (!start) {
+        return 0;
+    }
+    unsigned long long now = static_cast<unsigned long long>(GetTickCount64());
+    return now > start ? (now - start) : 0;
+}
+
 unsigned long long AgentProcess::runDurationMs() const {
     std::lock_guard lock(outputMutex);
     unsigned long long start = runStartTick_.load();
@@ -1302,6 +1483,188 @@ unsigned long long AgentProcess::idleDurationMs() const {
     }
     unsigned long long now = static_cast<unsigned long long>(GetTickCount64());
     return now > last ? (now - last) : 0;
+}
+
+double AgentProcess::sampleCpuUsagePercent() const {
+    std::lock_guard lock(outputMutex);
+    if (!hProcess || !activeTask_ || !childProcessRunning()) {
+        lastCpuSampleTick_ = 0;
+        lastCpuSampleTotal100ns_ = 0;
+        lastCpuUsagePercent_ = 0.0;
+        return 0.0;
+    }
+
+    FILETIME creation{}, exit{}, kernel{}, user{};
+    if (!GetProcessTimes(hProcess, &creation, &exit, &kernel, &user)) {
+        return lastCpuUsagePercent_;
+    }
+
+    unsigned long long total_cpu_100ns =
+        fileTimeToUint64(kernel) + fileTimeToUint64(user);
+    unsigned long long now_tick = static_cast<unsigned long long>(GetTickCount64());
+    if (!lastCpuSampleTick_ || now_tick <= lastCpuSampleTick_ ||
+        total_cpu_100ns < lastCpuSampleTotal100ns_) {
+        lastCpuSampleTick_ = now_tick;
+        lastCpuSampleTotal100ns_ = total_cpu_100ns;
+        return lastCpuUsagePercent_;
+    }
+
+    unsigned long long elapsed_ms = now_tick - lastCpuSampleTick_;
+    unsigned long long elapsed_cpu_100ns = total_cpu_100ns - lastCpuSampleTotal100ns_;
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    unsigned long long cpu_count = std::max<DWORD>(1, info.dwNumberOfProcessors);
+    double denominator = static_cast<double>(elapsed_ms) * 10000.0 * static_cast<double>(cpu_count);
+    double usage = denominator > 0.0
+        ? (static_cast<double>(elapsed_cpu_100ns) / denominator) * 100.0
+        : 0.0;
+    usage = std::clamp(usage, 0.0, 100.0);
+
+    lastCpuSampleTick_ = now_tick;
+    lastCpuSampleTotal100ns_ = total_cpu_100ns;
+    lastCpuUsagePercent_ = usage;
+    return lastCpuUsagePercent_;
+}
+
+nlohmann::json AgentProcess::snapshotState() const {
+    std::lock_guard lock(outputMutex);
+
+    auto queuedTaskToJson = [](const QueuedTask& task) {
+        return json{
+            {"prompt", task.prompt},
+            {"tag", task.tag},
+            {"resume_context", task.resume_context},
+        };
+    };
+
+    json queued = json::array();
+    for (const auto& task : queuedTasks_) {
+        queued.push_back(queuedTaskToJson(task));
+    }
+
+    json payload{
+        {"id", id},
+        {"role", role},
+        {"label", wideToUtf8(label)},
+        {"launch_profile", launchProfileToJson(launch_profile)},
+        {"backend", sessionBackendName(backend)},
+        {"status", agentStatusName(status)},
+        {"exit_code", exitCode},
+        {"working_directory", workingDirectory_},
+        {"session_thread_id", sessionThreadId_},
+        {"raw_output_buffer", rawOutputBuffer},
+        {"output_buffer", outputBuffer},
+        {"queued_tasks", queued},
+        {"codex_exec_transport", codexExecTransport_},
+    };
+
+    if (currentRunTask_) {
+        payload["current_run_task"] = queuedTaskToJson(*currentRunTask_);
+    }
+    if (failedRun_) {
+        payload["failed_run"] = json{
+            {"prompt", failedRun_->prompt},
+            {"tag", failedRun_->tag},
+            {"detail", failedRun_->detail},
+            {"exit_code", failedRun_->exit_code},
+            {"likely_transient", failedRun_->likely_transient},
+        };
+    }
+    return payload;
+}
+
+bool AgentProcess::restoreState(const nlohmann::json& state) {
+    try {
+        std::lock_guard lock(outputMutex);
+        id = state.value("id", id);
+        role = state.value("role", role);
+        label = utf8ToWide(state.value("label", wideToUtf8(label)));
+        if (state.contains("launch_profile") && state["launch_profile"].is_object()) {
+            launch_profile = launchProfileFromJson(state["launch_profile"]);
+        }
+        backend = sessionBackendFromName(state.value("backend", sessionBackendName(backend)));
+        codexExecTransport_ = state.value("codex_exec_transport", backend == SessionBackend::ConPty);
+        status = agentStatusFromName(state.value("status", agentStatusName(status)));
+        if (codexExecTransport_ && status == AgentStatus::Error) {
+            status = AgentStatus::Running;
+        }
+        exitCode = static_cast<DWORD>(state.value("exit_code", static_cast<unsigned long>(STILL_ACTIVE)));
+        completionHandled = false;
+        interactiveReady_ = true;
+        workingDirectory_ = state.value("working_directory", std::string{});
+        sessionThreadId_ = state.value("session_thread_id", std::string{});
+        rawOutputBuffer = state.value("raw_output_buffer", std::string{});
+        outputBuffer = state.value("output_buffer", rawOutputBuffer);
+        pendingOutput.clear();
+        hasNewOutput = false;
+        terminal.clear();
+        if (!rawOutputBuffer.empty()) {
+            terminal.feed(rawOutputBuffer);
+        } else if (!outputBuffer.empty()) {
+            terminal.feed(outputBuffer);
+        }
+
+        queuedTasks_.clear();
+        if (state.contains("queued_tasks") && state["queued_tasks"].is_array()) {
+            for (const auto& item : state["queued_tasks"]) {
+                queuedTasks_.push_back(QueuedTask{
+                    item.value("prompt", std::string{}),
+                    item.value("tag", std::string{}),
+                    item.value("resume_context", true),
+                });
+            }
+        }
+
+        failedRun_.reset();
+        if (state.contains("failed_run") && state["failed_run"].is_object()) {
+            failedRun_ = FailedRun{
+                state["failed_run"].value("prompt", std::string{}),
+                state["failed_run"].value("tag", std::string{}),
+                state["failed_run"].value("detail", std::string{}),
+                static_cast<DWORD>(state["failed_run"].value("exit_code", 0)),
+                state["failed_run"].value("likely_transient", false),
+            };
+        }
+
+        activeTask_.reset();
+        currentRunTask_.reset();
+        currentRunResponse_.clear();
+        jsonLineBuffer_.clear();
+        execLogBuffer_.clear();
+        interruptRequested_ = false;
+        runFinished_ = false;
+        runStartTick_ = 0;
+        lastOutputTick_ = 0;
+        serverTurnStartedTick_ = 0;
+        serverTurnStarted_ = false;
+        awaitingServerReply_ = false;
+        lastCpuSampleTick_ = 0;
+        lastCpuSampleTotal100ns_ = 0;
+        lastCpuUsagePercent_ = 0.0;
+        resetChildHandles();
+    } catch (...) {
+        return false;
+    }
+    return true;
+}
+
+bool AgentProcess::resumeRestoredQueue() {
+    std::optional<QueuedTask> next;
+    {
+        std::lock_guard lock(outputMutex);
+        if (!codexExecTransport_ || status == AgentStatus::Error || status == AgentStatus::Done ||
+            activeTask_.has_value() || currentRunTask_.has_value() || queuedTasks_.empty()) {
+            return false;
+        }
+        next = std::move(queuedTasks_.front());
+        queuedTasks_.pop_front();
+    }
+    return next.has_value() && startCodexExecRun(*next);
+}
+
+void AgentProcess::applyLaunchProfile(const LaunchProfile& profile) {
+    std::lock_guard lock(outputMutex);
+    launch_profile = profile;
 }
 
 void AgentProcess::kill() {
@@ -1392,10 +1755,32 @@ void AgentManager::killAll() {
     }
 }
 
+void AgentManager::clearAll() {
+    killAll();
+    processes_.clear();
+}
+
+AgentProcess* AgentManager::restore(const nlohmann::json& state) {
+    auto proc = std::make_unique<AgentProcess>();
+    proc->notifyHwnd = notifyHwnd_;
+    if (!proc->restoreState(state)) {
+        return nullptr;
+    }
+    auto* ptr = proc.get();
+    processes_.push_back(std::move(proc));
+    return ptr;
+}
+
 PythonResult AgentManager::runPythonScript(const std::string& script_path,
                                            const std::string& json_input,
-                                           int timeout_ms) {
+                                           int timeout_ms,
+                                           const std::string& cwd) {
     PythonResult result;
+    std::filesystem::path working_dir = resolveWorkingDir(cwd);
+    std::filesystem::path resolved_script = std::filesystem::u8path(script_path);
+    if (resolved_script.is_relative()) {
+        resolved_script = std::filesystem::absolute(working_dir / resolved_script);
+    }
     auto artifactRoot = teamAppArtifactRoot();
     auto inputPath = artifactRoot / ("_wr_py_" +
         std::to_string(static_cast<unsigned int>(GetCurrentProcessId())) + "_" +
@@ -1406,11 +1791,13 @@ PythonResult AgentManager::runPythonScript(const std::string& script_path,
         out << json_input;
     }
 
-    std::string cmd = "python \"" + script_path + "\" < \"" + inputFile + "\"";
-    auto command = runCommand(cmd, {}, timeout_ms);
+    std::vector<std::string> args = { "python", resolved_script.string() };
+    auto command = runCommand(args, working_dir.string(), timeout_ms, inputPath);
     result.success = command.success;
     result.exit_code = command.exit_code;
-    result.json_output = command.output;
+    result.json_output = command.stdout_output;
+    result.stderr_output = command.stderr_output;
+    result.timed_out = command.timed_out;
     std::error_code ec;
     std::filesystem::remove(inputPath, ec);
     return result;
@@ -1419,59 +1806,138 @@ PythonResult AgentManager::runPythonScript(const std::string& script_path,
 CommandResult AgentManager::runCommand(const std::string& command_line,
                                        const std::string& cwd,
                                        int timeout_ms) {
+    return runCommand(std::vector<std::string>{ "cmd.exe", "/d", "/c", command_line }, cwd, timeout_ms);
+}
+
+CommandResult AgentManager::runCommand(const std::vector<std::string>& command_args,
+                                       const std::string& cwd,
+                                       int timeout_ms,
+                                       const std::filesystem::path& stdin_path) {
     CommandResult result;
+    if (command_args.empty()) {
+        return result;
+    }
+    std::vector<std::string> actual_args = command_args;
+    if (!actual_args.empty() && needsCmdWrapper(actual_args.front())) {
+        actual_args = { "cmd.exe", "/d", "/c", joinCommandArgs(command_args) };
+    }
+    result.command_preview = joinCommandArgs(actual_args);
 
     SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, TRUE };
-    HANDLE readPipe = nullptr;
-    HANDLE writePipe = nullptr;
-    CreatePipe(&readPipe, &writePipe, &sa, 0);
-    SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
+    auto stdoutPath = helperTempPath("stdout.txt");
+    auto stderrPath = helperTempPath("stderr.txt");
 
-    STARTUPINFOA si = { sizeof(si) };
+    HANDLE stdoutHandle = CreateFileW(
+        stdoutPath.wstring().c_str(),
+        GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        &sa,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_TEMPORARY,
+        nullptr);
+    HANDLE stderrHandle = CreateFileW(
+        stderrPath.wstring().c_str(),
+        GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        &sa,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_TEMPORARY,
+        nullptr);
+    if (stdoutHandle == INVALID_HANDLE_VALUE || stderrHandle == INVALID_HANDLE_VALUE) {
+        if (stdoutHandle != INVALID_HANDLE_VALUE) {
+            CloseHandle(stdoutHandle);
+        }
+        if (stderrHandle != INVALID_HANDLE_VALUE) {
+            CloseHandle(stderrHandle);
+        }
+        return result;
+    }
+
+    std::filesystem::path stdinResolved = stdin_path;
+    if (stdinResolved.empty()) {
+        stdinResolved = helperTempPath("stdin.txt");
+        std::ofstream empty(stdinResolved, std::ios::binary | std::ios::trunc);
+    }
+    HANDLE stdinHandle = CreateFileW(
+        stdinResolved.wstring().c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        &sa,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (stdinHandle == INVALID_HANDLE_VALUE) {
+        CloseHandle(stdoutHandle);
+        CloseHandle(stderrHandle);
+        if (stdin_path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(stdinResolved, ec);
+        }
+        return result;
+    }
+
+    STARTUPINFOW si = { sizeof(si) };
     si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.hStdOutput = writePipe;
-    si.hStdError = writePipe;
-    si.hStdInput = INVALID_HANDLE_VALUE;
+    si.hStdOutput = stdoutHandle;
+    si.hStdError = stderrHandle;
+    si.hStdInput = stdinHandle;
     si.wShowWindow = SW_HIDE;
 
     PROCESS_INFORMATION pi{};
-    std::string fullCmd = "cmd.exe /d /c " + command_line;
-    BOOL ok = CreateProcessA(
+    std::wstring fullCmd = utf8ToWide(result.command_preview);
+    std::wstring cwdWide = utf8ToWide(cwd);
+    BOOL ok = CreateProcessW(
         nullptr,
-        fullCmd.data(),
+        fullCmd.empty() ? nullptr : fullCmd.data(),
         nullptr, nullptr, TRUE,
         CREATE_NO_WINDOW,
         nullptr,
-        cwd.empty() ? nullptr : cwd.c_str(),
+        cwd.empty() ? nullptr : cwdWide.c_str(),
         &si, &pi
     );
 
-    CloseHandle(writePipe);
+    CloseHandle(stdoutHandle);
+    CloseHandle(stderrHandle);
+    CloseHandle(stdinHandle);
     if (!ok) {
-        CloseHandle(readPipe);
+        std::error_code ec;
+        std::filesystem::remove(stdoutPath, ec);
+        std::filesystem::remove(stderrPath, ec);
+        if (stdin_path.empty()) {
+            std::filesystem::remove(stdinResolved, ec);
+        }
         return result;
     }
 
     DWORD waitResult = WaitForSingleObject(pi.hProcess, timeout_ms);
     if (waitResult == WAIT_TIMEOUT) {
+        result.timed_out = true;
         TerminateProcess(pi.hProcess, 1);
         WaitForSingleObject(pi.hProcess, 1000);
-    }
-
-    char buf[8192];
-    DWORD bytesRead = 0;
-    while (ReadFile(readPipe, buf, sizeof(buf), &bytesRead, nullptr) && bytesRead > 0) {
-        result.output.append(buf, bytesRead);
     }
 
     DWORD exitCode = 1;
     GetExitCodeProcess(pi.hProcess, &exitCode);
     result.exit_code = static_cast<int>(exitCode);
-    result.success = (exitCode == 0);
+    result.stdout_output = readTextFile(stdoutPath);
+    result.stderr_output = readTextFile(stderrPath);
+    result.output = result.stdout_output;
+    if (!result.stderr_output.empty()) {
+        if (!result.output.empty() && result.output.back() != '\n') {
+            result.output.push_back('\n');
+        }
+        result.output += result.stderr_output;
+    }
+    result.success = !result.timed_out && (exitCode == 0);
 
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
-    CloseHandle(readPipe);
+    std::error_code ec;
+    std::filesystem::remove(stdoutPath, ec);
+    std::filesystem::remove(stderrPath, ec);
+    if (stdin_path.empty()) {
+        std::filesystem::remove(stdinResolved, ec);
+    }
     return result;
 }
 

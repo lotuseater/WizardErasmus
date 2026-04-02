@@ -12,6 +12,8 @@
 #include <thread>
 #include <vector>
 
+#include <nlohmann/json.hpp>
+
 #include "terminal_buffer.h"
 #include "vtparse.h"
 
@@ -55,7 +57,11 @@ struct FailedRun {
 struct CommandResult {
     bool success = false;
     std::string output;
+    std::string stdout_output;
+    std::string stderr_output;
     int exit_code = -1;
+    bool timed_out = false;
+    std::string command_preview;
 };
 
 struct AgentProcess {
@@ -97,11 +103,20 @@ struct AgentProcess {
     std::optional<FailedRun> failedRun() const;
     void clearFailedRun();
     bool interruptActiveRun(const std::string& reason = {});
+    bool abortStalledRun(const std::string& reason);
+    double sampleCpuUsagePercent() const;
+    nlohmann::json snapshotState() const;
+    bool restoreState(const nlohmann::json& state);
+    bool resumeRestoredQueue();
+    void applyLaunchProfile(const LaunchProfile& profile);
     bool isDone() const { return status == AgentStatus::Done || status == AgentStatus::Error; }
     bool isInteractive() const { return backend == SessionBackend::ConPty; }
     std::string providerName() const;
     unsigned long long runDurationMs() const;
     unsigned long long idleDurationMs() const;
+    bool waitingForServerReply() const { return awaitingServerReply_.load(); }
+    bool serverTurnStarted() const { return serverTurnStarted_.load(); }
+    unsigned long long serverWaitDurationMs() const;
 
     ~AgentProcess();
 
@@ -157,12 +172,20 @@ private:
     std::vector<std::filesystem::path> transientFiles_;
     std::atomic<unsigned long long> runStartTick_{ 0 };
     std::atomic<unsigned long long> lastOutputTick_{ 0 };
+    std::atomic<unsigned long long> serverTurnStartedTick_{ 0 };
+    std::atomic<bool> serverTurnStarted_{ false };
+    std::atomic<bool> awaitingServerReply_{ false };
+    mutable unsigned long long lastCpuSampleTick_ = 0;
+    mutable unsigned long long lastCpuSampleTotal100ns_ = 0;
+    mutable double lastCpuUsagePercent_ = 0.0;
 };
 
 struct PythonResult {
     bool success = false;
     std::string json_output;
+    std::string stderr_output;
     int exit_code = -1;
+    bool timed_out = false;
 };
 
 class AgentManager {
@@ -177,15 +200,23 @@ public:
     AgentProcess* getLatestByPrefix(const std::string& prefix);
     std::vector<AgentProcess*> getAll();
     void killAll();
+    void clearAll();
+    AgentProcess* restore(const nlohmann::json& state);
     void pollOutput(std::function<void(AgentProcess*, const std::string&)> onOutput);
 
     PythonResult runPythonScript(const std::string& script_path,
                                  const std::string& json_input,
-                                 int timeout_ms = 10000);
+                                 int timeout_ms = 10000,
+                                 const std::string& cwd = {});
 
     CommandResult runCommand(const std::string& command_line,
                              const std::string& cwd = {},
                              int timeout_ms = 15000);
+
+    CommandResult runCommand(const std::vector<std::string>& command_args,
+                             const std::string& cwd = {},
+                             int timeout_ms = 15000,
+                             const std::filesystem::path& stdin_path = {});
 
 private:
     std::vector<std::unique_ptr<AgentProcess>> processes_;
