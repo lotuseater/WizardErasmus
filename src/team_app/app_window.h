@@ -48,6 +48,7 @@ public:
 private:
     enum class Phase { Idle, Planning, Execution, Synthesis, Validation, Complete };
     enum class WorkerMode { Direct, Preprocessed, Tips };
+    enum class TerminalPresentationMode { Raw, Mixed, Readable };
 
     static LRESULT CALLBACK wndProc(HWND, UINT, WPARAM, LPARAM);
     LRESULT handleMessage(HWND, UINT, WPARAM, LPARAM);
@@ -83,6 +84,16 @@ private:
     void onValidationDone(const std::string& validation);
     void updateAgentStatus(const std::string& idPrefix, const std::string& newStatus);
     void addChatLine(const std::wstring& sender, const std::wstring& text, COLORREF color);
+    void renderChatLine(const ChatLine& line);
+    void renderSummaryView();
+    void ensureSummaryVisibleContent();
+    bool areAllTreeAgentsSettled() const;
+    bool summaryNeedsRefresh() const;
+    void renderSelectedTerminalReadable();
+    void refreshTerminalPresentationVisibility();
+    void setTerminalPresentationMode(TerminalPresentationMode mode);
+    std::wstring buildReadableTerminalTranscript(const std::string& agent_id, bool show_low_signal) const;
+    std::wstring buildTerminalMetaText(const std::string& agent_id) const;
     void sendChatToErasmus();
     void sendTerminalInputToSelectedAgent();
     void routePromptToAgent(const std::string& agent_id, const std::string& prompt,
@@ -91,6 +102,9 @@ private:
     std::string nextTag(const std::string& prefix);
     std::string resolveAgentIdForProcess(const std::string& process_id) const;
     AgentProcess* latestProcessForAgent(const std::string& agent_id) const;
+    bool hasPendingResume(const std::string& agent_id) const;
+    bool agentNeedsRecoveryAttention(const std::string& agent_id) const;
+    std::string buildAgentAttentionSummary(const std::string& agent_id) const;
     std::vector<std::string> directChildAgentIds(const std::string& parent_id) const;
     std::vector<std::string> leaderExecutionWorkerIds() const;
     std::vector<std::string> executionSupervisorIds() const;
@@ -135,7 +149,7 @@ private:
     bool automationSelectTab(const std::string& control, int index, std::string& error);
     bool automationInvoke(const std::string& action, std::string& error);
     std::string automationControlText(const std::string& control, std::string& error);
-    std::string buildAgentTranscript(const std::string& agent_id);
+    std::string buildAgentTranscript(const std::string& agent_id) const;
 
     bool ensureCodexEnvironment(const LaunchProfile& profile, const std::string& cwd);
     bool ensureCodexMcpServer();
@@ -170,7 +184,11 @@ private:
     HWND chat_hint_label_ = nullptr;
     HWND chat_input_ = nullptr;
     HWND chat_send_ = nullptr;
+    HWND terminal_meta_label_ = nullptr;
+    HWND terminal_mode_combo_ = nullptr;
+    HWND terminal_trace_check_ = nullptr;
     HWND terminal_hint_label_ = nullptr;
+    HWND terminal_rich_ = nullptr;
     HWND terminal_input_ = nullptr;
     HWND terminal_send_ = nullptr;
     HWND summary_text_ = nullptr;
@@ -195,6 +213,8 @@ private:
     HBRUSH status_divider_brush_ = nullptr;
 
     int current_tab_ = 0;
+    TerminalPresentationMode terminal_mode_ = TerminalPresentationMode::Mixed;
+    bool terminal_show_low_signal_ = false;
     std::vector<ChatLine> chat_lines_;
     std::mutex chat_mutex_;
     std::string selected_agent_id_;
@@ -215,7 +235,10 @@ private:
         std::string tag;
         std::string detail;
         bool wait_for_network = false;
+        bool automatic_retry = false;
         int resume_attempts = 0;
+        unsigned long long queued_tick = 0;
+        unsigned long long next_retry_tick = 0;
     };
 
     std::string erasmus_history_;

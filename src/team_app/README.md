@@ -5,12 +5,12 @@ Standalone C++ Win32 desktop application for orchestrating agent teams.
 ## What it does
 
 1. **User types a task** in the prompt bar and clicks **Go**
-2. **Erasmus** (Claude instance) creates a plan with 3 subtasks
-3. **Fenrus** (Claude instance) reviews the plan and flags risks
-4. **Workers 1-3** (Claude instances, not yet spawned) execute the subtasks
-5. **Leaders Chat** shows the real-time Erasmus/Fenrus dialog with colored text
-6. **Worker Output** tab shows raw output when you click an agent in the tree
-7. **Summary** tab will show the final report when all workers are done
+2. **Erasmus** creates a plan with 3 subtasks
+3. **Fenrus** reviews the plan and flags risks
+4. **Workers and subworkers** execute the delegated subtasks
+5. **Chat** shows the real-time leader, worker, system, and user timeline with richer formatting
+6. **Terminals** shows one tab per agent, with `Raw`, `Mixed`, and `Readable` terminal views
+7. **Summary** renders the final report as structured rich text when the run completes
 
 ## Build
 
@@ -32,8 +32,8 @@ build/src/team_app/wizard_team_app.exe
 
 - Type a task description in the top prompt bar
 - Press Enter or click **Go**
-- Watch Erasmus and Fenrus plan in the **Leaders Chat** tab
-- Click any agent in the tree to see their output in **Worker Output** tab
+- Watch Erasmus and Fenrus plan in the **Chat** tab
+- Click any agent in the tree to see their output in **Terminals**
 - Use the chat input at the bottom to reply to the leaders
 
 ## Automation (for Claude Code / testing)
@@ -76,9 +76,9 @@ Returns: `{"seq":3,"ts":12347,"status":"ok","lines":[{"sender":"Erasmus","text":
 ```
 +--[Prompt bar + Go]----------------------------------------+
 |                                                            |
-|  [Tree: agents]  |  [Tabs: Leaders Chat | Worker | Sum]  |
+|  [Tree: agents]  |  [Tabs: Chat | Terminals | Summary]   |
 |                  |                                         |
-|  Erasmus         |  Colored RichEdit chat panel           |
+|  Erasmus         |  Colored RichEdit chat timeline        |
 |  Fenrus          |  [Erasmus] in cyan, bold               |
 |  Worker 1-3      |  [Fenrus] in gold, bold                |
 |                  |  [System] in gray                       |
@@ -93,13 +93,13 @@ Returns: `{"seq":3,"ts":12347,"status":"ok","lines":[{"sender":"Erasmus","text":
 |------|---------|
 | `main.cpp` | WinMain entry point |
 | `app_window.h/cpp` | Main window, UI, message loop |
-| `agent_process.h/cpp` | Spawn Claude CLI, capture stdout |
+| `agent_process.h/cpp` | Spawn Codex/legacy agent sessions, capture output |
 | `resources.h` | Control IDs, colors, geometry |
 | `darktheme.h` | Windows 10/11 dark mode |
 | `CMakeLists.txt` | Build configuration |
 
 ### Process spawning
 
-Agents are spawned as `claude -p` processes. The prompt is written to a temp file
-and piped via a `.bat` wrapper (`type prompt.tmp | claude -p`). Output is captured
-via anonymous pipes and streamed to the UI via a 100ms poll timer.
+Codex-backed agents run as persistent sessions with per-agent terminals. The UI can
+show the exact raw transcript, a readable rich-text rendering, or a mixed split view.
+Legacy launcher overrides still use captured subprocess output when configured.
