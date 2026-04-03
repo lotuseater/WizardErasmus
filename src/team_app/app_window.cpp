@@ -11,6 +11,7 @@
 #include <richedit.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cwctype>
 #include <cstdio>
@@ -40,6 +41,35 @@ AppWindow* g_app = nullptr;
 constexpr wchar_t kClassName[] = L"WizardTeamApp";
 constexpr size_t kMeaningfulSupervisorProgressBytes = 200;
 constexpr char kEranaId[] = "Erana";
+constexpr unsigned long long kSidebarArtFrameMs = 1400ULL;
+
+enum class StateAuditRuleId {
+    VisibleStatusMismatch,
+    StaleCompletionReview,
+    MissingReviewerTurn,
+    DuplicateRestoreLineage,
+};
+
+struct StateAuditIssue {
+    StateAuditRuleId id;
+    std::string subject_id;
+    std::string title;
+    std::string detail;
+};
+
+std::string stateAuditRuleCode(StateAuditRuleId id) {
+    switch (id) {
+    case StateAuditRuleId::VisibleStatusMismatch:
+        return "SA-STATUS-001";
+    case StateAuditRuleId::StaleCompletionReview:
+        return "SA-REVIEW-001";
+    case StateAuditRuleId::MissingReviewerTurn:
+        return "SA-REVIEW-002";
+    case StateAuditRuleId::DuplicateRestoreLineage:
+        return "SA-RESTORE-001";
+    }
+    return "SA-UNKNOWN";
+}
 
 std::string trimCopy(std::string value) {
     auto is_space = [](unsigned char ch) { return std::isspace(ch) != 0; };
@@ -915,9 +945,7 @@ std::string detectProjectPath(const std::string& text) {
             }
         } else if (path.has_extension()) {
             std::filesystem::path parent = path.parent_path();
-            if (!parent.empty() &&
-                std::filesystem::exists(parent, ec) &&
-                std::filesystem::is_directory(parent, ec)) {
+            if (!parent.empty()) {
                 path = parent;
             }
         }
@@ -2162,6 +2190,7 @@ void AppWindow::onCreate(HWND hwnd) {
 
     HINSTANCE hinst = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(hwnd, GWLP_HINSTANCE));
     createToolbar(hwnd, hinst);
+    createSidebarArtStrip(hwnd, hinst);
     createTreeView(hwnd, hinst);
     createTabPanel(hwnd, hinst);
     createStatusBar(hwnd, hinst);
@@ -2175,8 +2204,9 @@ void AppWindow::onCreate(HWND hwnd) {
     SetTimer(hwnd_, IDT_OUTPUT_POLL, 100, nullptr);
     SetTimer(hwnd_, IDT_AUTOMATION, 100, nullptr);
     SetTimer(hwnd_, IDT_TREE_REFRESH, 1000, nullptr);
-    SetTimer(hwnd_, IDT_OVERSIGHT, 30000, nullptr);
+    SetTimer(hwnd_, IDT_OVERSIGHT, 60000, nullptr);
     SetTimer(hwnd_, IDT_NETWORK, 5000, nullptr);
+    SetTimer(hwnd_, IDT_SIDEBAR_ART, static_cast<UINT>(kSidebarArtFrameMs), nullptr);
 
     refreshDefaultLauncherUi();
 
@@ -2281,6 +2311,56 @@ void AppWindow::createToolbar(HWND parent, HINSTANCE hInst) {
 
     orig_prompt_proc_ = reinterpret_cast<WNDPROC>(
         SetWindowLongPtrW(prompt_edit_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(promptSubclass)));
+}
+
+LRESULT CALLBACK AppWindow::sidebarArtSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* self = reinterpret_cast<AppWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+    case WM_ERASEBKGND:
+        return TRUE;
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        if (self) {
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            self->paintSidebarArt(hdc, rc);
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void AppWindow::createSidebarArtStrip(HWND parent, HINSTANCE hInst) {
+    sidebar_art_enabled_ = true;
+    if (const char* env = std::getenv("WIZARD_TEAM_APP_DISABLE_SIDEBAR_ART")) {
+        std::string value = toLowerCopy(trimCopy(std::string(env)));
+        sidebar_art_enabled_ = !(value == "1" || value == "true" || value == "yes" || value == "on");
+    }
+    if (!sidebar_art_enabled_) {
+        return;
+    }
+
+    sidebar_art_ = CreateWindowExW(
+        0,
+        L"STATIC",
+        L"",
+        WS_CHILD | WS_VISIBLE,
+        0,
+        0,
+        0,
+        0,
+        parent,
+        nullptr,
+        hInst,
+        nullptr);
+    enableDarkChrome(sidebar_art_);
+    SetWindowLongPtrW(sidebar_art_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+    SetWindowLongPtrW(sidebar_art_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(sidebarArtSubclass));
 }
 
 void AppWindow::createTreeView(HWND parent, HINSTANCE hInst) {
@@ -2456,6 +2536,359 @@ void AppWindow::createStatusBar(HWND parent, HINSTANCE hInst) {
     setStatusText(2, L"MCP: not_checked  Trust: not_checked");
 }
 
+void AppWindow::paintSidebarArt(HDC hdc, const RECT& rc) const {
+    int width = std::max<int>(1, static_cast<int>(rc.right - rc.left));
+    int height = std::max<int>(1, static_cast<int>(rc.bottom - rc.top));
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP bitmap = CreateCompatibleBitmap(hdc, width, height);
+    HGDIOBJ old_bitmap = SelectObject(mem, bitmap);
+
+    auto fill_rect = [&](int left, int top, int right, int bottom, COLORREF color) {
+        RECT box{ left, top, right, bottom };
+        HBRUSH brush = CreateSolidBrush(color);
+        FillRect(mem, &box, brush);
+        DeleteObject(brush);
+    };
+    auto draw_block = [&](int ox, int oy, int cell, int gx, int gy, int gw, int gh, COLORREF color) {
+        fill_rect(
+            ox + gx * cell,
+            oy + gy * cell,
+            ox + (gx + gw) * cell,
+            oy + (gy + gh) * cell,
+            color);
+    };
+
+    fill_rect(0, 0, width, height, RGB(8, 8, 14));
+    for (int y = 0; y < height; y += 4) {
+        int tint = 10 + (y * 18 / std::max(1, height));
+        fill_rect(0, y, width, std::min(height, y + 4), RGB(12, tint, 24));
+    }
+    for (int star = 0; star < 14; ++star) {
+        int sx = 8 + ((star * 17) % std::max(12, width - 10));
+        int sy = 12 + ((star * 29) % std::max(18, height - 18));
+        COLORREF color = (star % 2 == 0) ? RGB(255, 232, 138) : RGB(135, 244, 255);
+        fill_rect(sx, sy, std::min(width, sx + 2), std::min(height, sy + 2), color);
+    }
+
+    std::string erasmus_status = derivedVisibleStatus("erasmus");
+    std::string fenrus_status = derivedVisibleStatus("fenrus");
+    int frame = static_cast<int>((sidebar_art_frame_ / 4ULL) % 3ULL);
+    RECT stage{ 8, 8, std::max(24, width - 8), std::max(24, height - 8) };
+    fill_rect(stage.left, stage.top, stage.right, stage.bottom, RGB(12, 12, 18));
+    fill_rect(stage.left, stage.top, stage.right, stage.top + 2, RGB(54, 54, 72));
+    fill_rect(stage.left, stage.bottom - 2, stage.right, stage.bottom, RGB(44, 44, 58));
+    fill_rect(stage.left, stage.top, stage.left + 2, stage.bottom, RGB(38, 38, 52));
+    fill_rect(stage.right - 2, stage.top, stage.right, stage.bottom, RGB(38, 38, 52));
+
+    int floor_y = stage.bottom - 24;
+    fill_rect(stage.left + 6, floor_y, stage.right - 6, floor_y + 8, RGB(48, 34, 22));
+    fill_rect(stage.left + 6, floor_y + 8, stage.right - 6, stage.bottom - 6, RGB(24, 20, 16));
+
+    RECT erasmus_label{ stage.left + 10, stage.top + 8, stage.left + width / 2 - 8, stage.top + 28 };
+    RECT fenrus_label{ stage.left + width / 2 + 4, stage.top + 8, stage.right - 10, stage.top + 28 };
+    RECT erasmus_box{ stage.left + 8, stage.top + 36, stage.left + width / 2 + 12, stage.bottom - 12 };
+    RECT fenrus_box{ std::max(stage.left + width / 2 - 18, erasmus_box.right - 12), stage.top + 36, stage.right - 8, stage.bottom - 12 };
+
+    auto draw_label = [&](const RECT& box, COLORREF accent, const std::wstring& subtitle) {
+        SetBkMode(mem, TRANSPARENT);
+        SetTextColor(mem, accent);
+        RECT text_rc{ box.left, box.top, box.right, box.bottom };
+        DrawTextW(mem, subtitle.c_str(), -1, &text_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    };
+
+    std::wstring erasmus_subtitle = L"Tea, tricks, bubbles";
+    if (erasmus_status == "planning") {
+        erasmus_subtitle = L"Plotting spells";
+    } else if (erasmus_status == "reviewing") {
+        erasmus_subtitle = L"Inspecting results";
+    } else if (erasmus_status == "supervising") {
+        erasmus_subtitle = L"Watching the crew";
+    } else if (erasmus_status == "awaiting_review") {
+        erasmus_subtitle = L"Waiting on review";
+    }
+    std::wstring fenrus_subtitle = L"Book, cheese, sparks";
+    if (fenrus_status == "reviewing") {
+        fenrus_subtitle = L"Spellbook checks";
+    } else if (fenrus_status == "supervising") {
+        fenrus_subtitle = L"Rat supervision";
+    } else if (fenrus_status == "awaiting_review") {
+        fenrus_subtitle = L"Waiting on approval";
+    }
+    draw_label(erasmus_label, kErasmusColor, erasmus_subtitle);
+    draw_label(fenrus_label, kFenrusColor, fenrus_subtitle);
+
+    auto draw_erasmus = [&](const RECT& box) {
+        int cell = 4;
+        int cx = box.left + 58;
+        int base_y = floor_y - 3;
+        auto put = [&](int px, int py, COLORREF color) {
+            int sx = cx + px * cell;
+            int sy = base_y - (py + 1) * cell;
+            fill_rect(sx, sy, sx + cell, sy + cell, color);
+        };
+        auto put_r = [&](int px1, int px2, int py, COLORREF color) {
+            for (int px = px1; px <= px2; ++px) {
+                put(px, py, color);
+            }
+        };
+
+        COLORREF bk = RGB(6, 6, 10);
+        COLORREF chair_dark = RGB(78, 34, 18);
+        COLORREF chair = RGB(112, 58, 28);
+        COLORREF chair_light = RGB(160, 98, 52);
+        COLORREF robe_dark = RGB(48, 26, 74);
+        COLORREF robe = RGB(98, 56, 128);
+        COLORREF robe_light = RGB(176, 130, 210);
+        COLORREF hat_dark = robe_dark;
+        COLORREF hat = robe;
+        COLORREF hat_light = robe_light;
+        COLORREF band = RGB(246, 210, 86);
+        COLORREF skin = RGB(246, 212, 172);
+        COLORREF eyebrow = RGB(214, 214, 220);
+        COLORREF beard_dark = RGB(170, 176, 194);
+        COLORREF beard = RGB(236, 240, 246);
+        COLORREF beard_light = RGB(252, 252, 255);
+        COLORREF tea = RGB(255, 224, 110);
+        COLORREF steam = RGB(210, 248, 255);
+        COLORREF bubble = RGB(176, 236, 255);
+        COLORREF spark = RGB(255, 132, 228);
+
+        put_r(-9, 9, 0, chair_dark);
+        put_r(-8, 8, 1, chair);
+        put_r(-7, 7, 2, chair_light);
+        for (int py = 3; py <= 9; ++py) {
+            put_r(-10, -8, py, chair_dark);
+            put_r(8, 10, py, chair_dark);
+        }
+        put_r(-7, -5, 8, chair);
+        put_r(5, 7, 8, chair);
+        put_r(-6, 6, 9, chair_light);
+        put_r(-5, 5, 10, chair_light);
+
+        put(2, 22, bk);
+        put(1, 21, bk); put(2, 21, hat_dark); put(3, 21, bk);
+        put_r(0, 4, 20, bk); put(1, 20, hat_dark); put(2, 20, hat); put(3, 20, hat_dark);
+        put_r(-1, 5, 19, bk); put_r(0, 4, 19, hat_dark); put(2, 19, hat_light);
+        put_r(-2, 6, 18, bk); put_r(-1, 5, 18, hat); put(2, 18, hat_light);
+        put_r(-3, 7, 17, bk); put_r(-2, 6, 17, hat); put(1, 17, hat_light); put(2, 17, hat_light);
+        put_r(-4, 8, 16, bk); put_r(-3, 7, 16, hat); put(1, 16, hat_light); put(2, 16, hat_light);
+        put_r(-5, 9, 15, bk); put(-5, 15, hat_dark); put_r(-4, 8, 15, hat); put_r(1, 2, 15, hat_light); put(9, 15, hat_dark);
+        put_r(-6, 8, 14, bk); put(-6, 14, hat_dark); put_r(-5, 7, 14, hat); put_r(0, 2, 14, hat_light); put(8, 14, hat_dark);
+        put_r(-7, 8, 13, bk); put_r(-5, 6, 13, band);
+        put_r(-6, 7, 12, bk); put(-5, 12, beard_dark); put(-4, 12, beard); put(4, 12, beard); put(5, 12, beard_dark);
+
+        put_r(-4, 5, 11, bk); put_r(-3, 4, 11, skin);
+        put(0, 11, eyebrow); put(1, 11, bk); put(3, 11, eyebrow); put(4, 11, bk);
+        put_r(-4, 5, 10, bk); put_r(-3, 4, 10, skin); put(2, 10, bk); put(5, 10, skin);
+        put_r(-5, 6, 9, bk); put(-4, 9, beard_dark); put(-3, 9, beard); put(-2, 9, beard);
+        put(-1, 9, beard_light); put(0, 9, beard_light); put(1, 9, skin); put(2, 9, skin);
+        put(3, 9, beard_light); put(4, 9, beard); put(5, 9, beard_dark); put(6, 9, skin);
+        put_r(-5, 6, 8, bk); put(-4, 8, beard_dark); put(-3, 8, beard); put(-2, 8, beard);
+        put_r(-1, 2, 8, beard_light); put(3, 8, beard); put(4, 8, beard); put(5, 8, beard_dark);
+        put_r(-5, 5, 7, bk); put(-4, 7, beard_dark); put_r(-3, 2, 7, beard); put(-1, 7, beard_light); put(0, 7, beard_light); put(1, 7, beard_light); put(3, 7, beard_dark);
+        put_r(-4, 4, 6, bk); put(-3, 6, beard_dark); put_r(-2, 1, 6, beard); put(0, 6, beard_light); put(2, 6, beard_dark);
+        put_r(-3, 3, 5, bk); put(-1, 5, beard); put(0, 5, beard_light); put(1, 5, beard_dark);
+        put_r(-5, 5, 4, robe_dark); put_r(-4, 4, 4, robe); put_r(0, 1, 4, robe_light);
+        put_r(-6, 5, 3, robe_dark); put_r(-5, 4, 3, robe); put_r(0, 1, 3, robe_light);
+        put_r(-7, 6, 2, robe_dark); put_r(-6, 5, 2, robe); put_r(0, 1, 2, robe_light);
+        put_r(-7, 6, 1, robe_dark); put_r(-6, 5, 1, robe); put_r(0, 1, 1, robe_light);
+        put_r(-8, 7, 0, bk); put_r(-7, 6, 0, robe_dark);
+        put(-3, -1, bk); put(-2, -1, bk); put(3, -1, bk); put(4, -1, bk);
+
+        put(-8, 5, skin); put(-7, 5, skin);
+        put(7, 5, skin); put(8, 5, skin);
+        if (frame == 0) {
+            put(9, 5, tea); put(10, 5, tea); put(11, 5, RGB(240, 236, 228));
+            put(10, 6, tea); put(11, 6, RGB(255, 246, 190));
+            put(10, 8, steam); put(11, 9, steam);
+        } else if (frame == 1) {
+            put(9, 10, bubble); put(10, 11, bubble); put(11, 12, bubble);
+            put(12, 13, bubble); put(10, 9, bubble); put(12, 11, steam);
+        } else {
+            put(9, 5, spark); put(10, 6, RGB(255, 244, 120));
+            put(11, 7, spark); put(12, 6, RGB(255, 244, 120));
+            put(11, 5, spark); put(10, 4, spark);
+        }
+    };
+
+    auto draw_fenrus = [&](const RECT& box) {
+        int cell = 3;
+        int cx = box.left + 44;
+        int base_y = floor_y - 3;
+        auto put = [&](int px, int py, COLORREF color) {
+            int sx = cx + px * cell;
+            int sy = base_y - (py + 1) * cell;
+            fill_rect(sx, sy, sx + cell, sy + cell, color);
+        };
+        auto put_r = [&](int px1, int px2, int py, COLORREF color) {
+            for (int px = px1; px <= px2; ++px) {
+                put(px, py, color);
+            }
+        };
+
+        bool holding_book = (fenrus_status == "reviewing" || fenrus_status == "planning");
+        bool holding_cheese = (!holding_book && (fenrus_status == "supervising" || frame == 1));
+        bool casting = !holding_book && !holding_cheese;
+
+        COLORREF bk = RGB(0, 0, 0);
+        COLORREF db = RGB(25, 35, 90);
+        COLORREF bl = RGB(50, 65, 150);
+        COLORREF lb = RGB(80, 105, 195);
+        COLORREF ys = RGB(255, 255, 80);
+        COLORREF gr = RGB(145, 135, 125);
+        COLORREF gl = RGB(185, 175, 165);
+        COLORREF gw = RGB(210, 200, 190);
+        COLORREF gd = RGB(90, 80, 75);
+        COLORREF pk = RGB(225, 150, 150);
+        COLORREF pd = RGB(190, 120, 120);
+        COLORREF ey = RGB(15, 15, 15);
+        COLORREF es = RGB(255, 255, 255);
+        COLORREF wh = RGB(160, 150, 145);
+        COLORREF tl = RGB(175, 155, 145);
+        COLORREF gb = RGB(200, 170, 40);
+        COLORREF page = RGB(238, 232, 198);
+        COLORREF book = RGB(88, 48, 18);
+        COLORREF book_clasp = RGB(212, 176, 72);
+        COLORREF cheese_dark = RGB(185, 145, 20);
+        COLORREF cheese = RGB(250, 205, 40);
+        COLORREF cheese_light = RGB(255, 230, 90);
+        COLORREF cheese_hole = RGB(210, 165, 15);
+        COLORREF magic = RGB(160, 96, 220);
+
+        put(0, 25, bk);
+        put(-1, 24, bk); put(0, 24, db); put(1, 24, bk);
+        put_r(-2, 2, 23, bk); put(-1, 23, bl); put(0, 23, ys); put(1, 23, bl);
+        put_r(-3, 3, 22, bk); put_r(-2, 2, 22, bl); put(0, 22, lb);
+        put_r(-4, 4, 21, bk); put_r(-3, 3, 21, bl); put(0, 21, lb);
+        put_r(-4, 4, 20, bk); put(-4, 20, db); put_r(-3, 3, 20, bl); put(0, 20, lb); put(-1, 20, lb);
+        put_r(-4, 4, 19, bk); put(-4, 19, db); put_r(-3, 3, 19, bl); put(0, 19, lb); put(-1, 19, lb);
+        put_r(-5, 5, 18, bk); put(-5, 18, db); put_r(-4, 4, 18, bl); put(0, 18, lb); put(-1, 18, lb); put(5, 18, db);
+        put(-6, 18, bk); put(6, 18, bk);
+        put_r(-6, 6, 17, bk); put(-6, 17, db); put_r(-5, 5, 17, bl); put(6, 17, db);
+        put(-7, 17, bk); put(-6, 17, pk); put(-5, 17, pd);
+        put(5, 17, pd); put(6, 17, pk); put(7, 17, bk);
+
+        put_r(-5, 5, 16, bk); put_r(-4, 4, 16, gr); put_r(-2, 2, 16, gl);
+        put_r(-5, 5, 15, bk); put(-4, 15, gr);
+        put(-3, 15, gl); put(-2, 15, gl); put(-1, 15, ey); put(0, 15, es);
+        put(1, 15, gl); put(2, 15, gl); put(3, 15, ey); put(4, 15, es);
+        put(-6, 14, wh); put_r(-5, 5, 14, bk); put(-4, 14, gr); put(-3, 14, gl);
+        put(-2, 14, gr); put_r(-1, 1, 14, gl); put_r(0, 1, 14, gw);
+        put(2, 14, gr); put(3, 14, gl); put(4, 14, gr); put(6, 14, wh);
+        put(-7, 13, wh); put(-6, 13, wh);
+        put_r(-5, 5, 13, bk); put(-4, 13, gr); put(-3, 13, gl);
+        put_r(-2, 2, 13, gw); put(0, 13, pk); put(1, 13, pk);
+        put(3, 13, gw); put(4, 13, gr); put(6, 13, wh); put(7, 13, wh);
+        put_r(-5, 5, 12, bk); put(-4, 12, bk);
+        put(-3, 12, gr); put(-2, 12, gr); put_r(-1, 1, 12, gw);
+        put(0, 12, gd); put(1, 12, gd); put(2, 12, gw); put(3, 12, gr);
+        put(4, 12, bk); put(5, 12, bk);
+
+        put_r(-5, 5, 11, bk); put(-5, 11, db); put_r(-4, 4, 11, bl); put(0, 11, lb); put(-1, 11, lb); put(5, 11, db);
+        put_r(-6, 6, 10, bk); put(-6, 10, db); put_r(-5, 5, 10, bl); put(0, 10, lb); put(-1, 10, lb); put(6, 10, db);
+        put_r(-6, 6, 9, bk); put(-6, 9, db); put_r(-5, 5, 9, bl); put(0, 9, lb); put(-1, 9, lb); put(6, 9, db);
+        put_r(-6, 6, 8, bk); put(-6, 8, db); put_r(-5, 5, 8, gb); put(0, 8, ys); put(-1, 8, ys); put(6, 8, db);
+        put_r(-7, 7, 7, bk); put(-7, 7, db); put_r(-6, 6, 7, bl); put(0, 7, lb); put(-1, 7, lb); put(7, 7, db);
+        put_r(-7, 7, 6, bk); put(-7, 6, db); put_r(-6, 6, 6, bl); put(0, 6, lb); put(-1, 6, lb); put(7, 6, db);
+        put_r(-8, 8, 5, bk); put(-8, 5, db); put_r(-7, 7, 5, bl); put(0, 5, lb); put(-1, 5, lb); put(8, 5, db);
+        put_r(-8, 8, 4, bk); put(-8, 4, db); put_r(-7, 7, 4, bl); put(0, 4, lb); put(-1, 4, lb); put(8, 4, db);
+        put_r(-8, 8, 3, bk); put(-8, 3, db); put_r(-7, 7, 3, bl); put(0, 3, lb); put(-1, 3, lb); put(8, 3, db);
+        put_r(-8, 8, 2, bk); put_r(-7, 7, 2, db);
+        put_r(-4, -3, 1, bk); put(-3, 1, gr); put(-4, 1, gr);
+        put_r(3, 4, 1, bk); put(3, 1, gr); put(4, 1, gr);
+        put_r(-4, -3, 0, bk); put_r(3, 4, 0, bk);
+
+        put(-8, 10, bk); put(-7, 10, bl); put(-6, 10, bk);
+        put(-9, 9, bk); put(-8, 9, bl); put(-7, 9, db);
+        put(-9, 8, bk); put(-8, 8, bl); put(-7, 8, db);
+        put(-9, 7, bk); put(-8, 7, gl); put(-7, 7, gr);
+
+        if (casting) {
+            put(6, 10, bk); put(7, 10, bl); put(8, 10, bk);
+            put(7, 11, bk); put(8, 11, bl); put(9, 11, bk);
+            put(7, 12, bk); put(8, 12, bl); put(9, 12, bk);
+            put(7, 13, bk); put(8, 13, gl); put(9, 13, gr);
+        } else {
+            put(6, 10, bk); put(7, 10, bl); put(8, 10, bk);
+            put(7, 9, db); put(8, 9, bl); put(9, 9, bk);
+            put(7, 8, db); put(8, 8, bl); put(9, 8, bk);
+            put(7, 7, gr); put(8, 7, gl); put(9, 7, bk);
+        }
+
+        if (holding_book) {
+            put(10, 10, book); put(11, 10, book); put(12, 10, book);
+            put(10, 9, page); put(11, 9, page); put(12, 9, book_clasp);
+            put(10, 8, page); put(11, 8, page); put(12, 8, book);
+            put(9, 9, book); put(9, 8, book);
+        } else if (holding_cheese) {
+            put(10, 8, cheese_light); put(11, 8, cheese); put(12, 8, cheese_light);
+            put(10, 7, cheese_dark); put(11, 7, cheese_hole); put(12, 7, cheese);
+            put(11, 6, cheese_dark);
+        } else {
+            put(10, 13, magic); put(11, 14, ys); put(12, 13, magic);
+            put(11, 12, ys); put(10, 12, magic); put(12, 12, magic);
+        }
+
+        put(-9, 3, bk); put(-8, 3, tl);
+        put(-10, 4, bk); put(-9, 4, tl);
+        put(-11, 5, bk); put(-10, 5, tl);
+        put(-11, 6, tl); put(-10, 6, bk);
+        put(-11, 7, bk); put(-10, 7, tl);
+    };
+
+    draw_erasmus(erasmus_box);
+    draw_fenrus(fenrus_box);
+
+    auto draw_bubble = [&](const RECT& anchor, bool left_side, COLORREF accent, const std::wstring& text) {
+        RECT bubble{};
+        if (left_side) {
+            bubble.left = std::max(stage.left + 10, anchor.left + 4);
+            bubble.right = std::min(stage.right - 18, bubble.left + 116);
+        } else {
+            bubble.right = std::min(stage.right - 10, anchor.right - 2);
+            bubble.left = std::max(stage.left + 18, bubble.right - 120);
+        }
+        bubble.top = stage.top + 30;
+        bubble.bottom = bubble.top + 30;
+        fill_rect(bubble.left, bubble.top, bubble.right, bubble.bottom, RGB(18, 18, 24));
+        fill_rect(bubble.left, bubble.top, bubble.right, bubble.top + 2, accent);
+        fill_rect(bubble.left, bubble.bottom - 2, bubble.right, bubble.bottom, RGB(42, 42, 56));
+        fill_rect(bubble.left, bubble.top, bubble.left + 2, bubble.bottom, RGB(42, 42, 56));
+        fill_rect(bubble.right - 2, bubble.top, bubble.right, bubble.bottom, RGB(42, 42, 56));
+        if (left_side) {
+            fill_rect(bubble.left + 16, bubble.bottom, bubble.left + 24, bubble.bottom + 6, accent);
+        } else {
+            fill_rect(bubble.right - 24, bubble.bottom, bubble.right - 16, bubble.bottom + 6, accent);
+        }
+        SetBkMode(mem, TRANSPARENT);
+        SetTextColor(mem, RGB(240, 240, 240));
+        RECT text_rc{ bubble.left + 6, bubble.top + 6, bubble.right - 6, bubble.bottom - 4 };
+        DrawTextW(mem, text.c_str(), -1, &text_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    };
+
+    unsigned long long bubble_cycle = (sidebar_art_frame_ / 6ULL) % 8ULL;
+    if (bubble_cycle == 1ULL) {
+        static const std::array<std::wstring, 3> jokes{
+            L"Tea first, then transmute.",
+            L"Riddle: what compiles thrice?",
+            L"Bubbles expose weak logic."
+        };
+        draw_bubble(erasmus_box, true, kErasmusColor, jokes[(sidebar_art_frame_ / 12ULL) % jokes.size()]);
+    } else if (bubble_cycle == 4ULL) {
+        static const std::array<std::wstring, 3> jokes{
+            L"Cheese counts as research.",
+            L"Verify twice, whiskers once.",
+            L"Riddle me the flaky test."
+        };
+        draw_bubble(fenrus_box, false, kFenrusColor, jokes[(sidebar_art_frame_ / 12ULL) % jokes.size()]);
+    }
+
+    BitBlt(hdc, rc.left, rc.top, width, height, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old_bitmap);
+    DeleteObject(bitmap);
+    DeleteDC(mem);
+}
+
 void AppWindow::setStatusText(int part, const std::wstring& text) {
     switch (part) {
     case 0:
@@ -2610,6 +3043,8 @@ void AppWindow::refreshContentZOrder() {
     raise(session_title_label_);
     raise(team_mode_label_);
     raise(team_mode_combo_);
+    raise(sidebar_art_);
+    raise(tree_view_);
     raise(tab_ctrl_);
     raise(chat_display_);
     raise(chat_hint_label_);
@@ -2661,8 +3096,14 @@ void AppWindow::onSize(int w, int h) {
     int content_h = h - kToolbarHeight - kStatusHeight;
     int right_x = kTreeWidth;
     int right_w = std::max(100, w - kTreeWidth);
+    int tree_h = content_h;
+    if (sidebar_art_) {
+        int art_h = std::min(kSidebarArtHeight, std::max(112, content_h / 3));
+        tree_h = std::max(96, content_h - art_h);
+        MoveWindow(sidebar_art_, 0, content_top + tree_h, kTreeWidth, art_h, TRUE);
+    }
 
-    MoveWindow(tree_view_, 0, content_top, kTreeWidth, content_h, TRUE);
+    MoveWindow(tree_view_, 0, content_top, kTreeWidth, tree_h, TRUE);
     MoveWindow(tab_ctrl_, right_x, content_top, right_w, content_h, TRUE);
 
     RECT tab_rc{};
@@ -3191,6 +3632,7 @@ void AppWindow::onTimer(UINT_PTR id) {
             maybeRunOversight(false);
             maybeRunEranaAdvisoryPass();
         }
+        dispatchInitialErasmusPlanIfReady(false);
         break;
     }
     case IDT_AUTOMATION:
@@ -3235,6 +3677,17 @@ void AppWindow::onTimer(UINT_PTR id) {
         maybeRecoverStalledAgents();
         runStateConsistencyAudit(StateAuditTrigger::Periodic);
         break;
+    case IDT_SIDEBAR_ART:
+        if (sidebar_art_ && IsWindow(sidebar_art_)) {
+            bool active = GetForegroundWindow() == hwnd_ && !IsIconic(hwnd_);
+            if (active || (sidebar_art_frame_ % 3ULL) == 0ULL) {
+                ++sidebar_art_frame_;
+                InvalidateRect(sidebar_art_, nullptr, FALSE);
+            } else {
+                ++sidebar_art_frame_;
+            }
+        }
+        break;
     default:
         break;
     }
@@ -3246,6 +3699,7 @@ void AppWindow::onDestroy() {
     KillTimer(hwnd_, IDT_TREE_REFRESH);
     KillTimer(hwnd_, IDT_OVERSIGHT);
     KillTimer(hwnd_, IDT_NETWORK);
+    KillTimer(hwnd_, IDT_SIDEBAR_ART);
     shutting_down_ = true;
     ++project_scan_generation_;
 
@@ -3331,6 +3785,7 @@ void AppWindow::sendChatToErasmus() {
         const TreeAgent* agent = findTreeAgent(tree_agents_, target_id);
         prompt << "=== " << target_id << " ===\n"
                << "status: " << (agent ? agent->status : "unknown") << "\n"
+               << "status_reason: " << buildAgentStatusReason(target_id) << "\n"
                << "attention: " << buildAgentAttentionSummary(target_id) << "\n"
                << "recent_transcript:\n" << tailExcerpt(buildAgentTranscript(target_id), 1200) << "\n\n";
     }
@@ -3409,6 +3864,120 @@ bool AppWindow::hasPendingResume(const std::string& agent_id) const {
     return pending_agent_resumes_.find(agent_id) != pending_agent_resumes_.end();
 }
 
+std::vector<std::string> AppWindow::pendingReviewSubjectsForReviewer(const std::string& reviewer_id) const {
+    std::vector<std::string> subjects;
+    if (reviewer_id.empty()) {
+        return subjects;
+    }
+    for (const auto& [subject_id, state] : completion_review_states_) {
+        auto finished_it = worker_finished_.find(subject_id);
+        bool is_finished = finished_it != worker_finished_.end() && finished_it->second;
+        if (is_finished) {
+            continue;
+        }
+        if (state.primary_reviewer == reviewer_id && !state.primary_review_complete) {
+            subjects.push_back(subject_id);
+            continue;
+        }
+        if (state.secondary_reviewer == reviewer_id &&
+            state.primary_review_complete &&
+            !state.primary_wants_revision &&
+            !state.secondary_review_complete) {
+            subjects.push_back(subject_id);
+        }
+    }
+    return subjects;
+}
+
+std::string AppWindow::buildApprovalState(const std::string& agent_id) const {
+    auto review_it = completion_review_states_.find(agent_id);
+    if (review_it == completion_review_states_.end()) {
+        auto finished_it = worker_finished_.find(agent_id);
+        return (finished_it != worker_finished_.end() && finished_it->second) ? "approved" : "none";
+    }
+
+    const CompletionReviewState& state = review_it->second;
+    if (!state.primary_review_complete) {
+        return "awaiting_primary_review";
+    }
+    if (state.primary_wants_revision) {
+        return "revision_requested";
+    }
+    if (!state.secondary_reviewer.empty() && !state.secondary_review_complete) {
+        return "awaiting_secondary_review";
+    }
+    if (state.secondary_wants_revision) {
+        return "revision_requested";
+    }
+    return "approved";
+}
+
+std::string AppWindow::derivedVisibleStatus(const std::string& agent_id) const {
+    if (agent_id.empty()) {
+        return "waiting";
+    }
+    if (hasPendingResume(agent_id)) {
+        return "paused";
+    }
+    if (isEranaId(agent_id)) {
+        const TreeAgent* agent = findTreeAgent(tree_agents_, agent_id);
+        if (agent && agent->status == "unavailable") {
+            return "unavailable";
+        }
+        if (auto* proc = latestProcessForAgent(agent_id); proc && proc->awaitingResponse()) {
+            return "commenting";
+        }
+        return "waiting";
+    }
+    if (isLeaderId(agent_id)) {
+        return leaderBaselineStatus(agent_id);
+    }
+    if (completion_review_states_.contains(agent_id) && !worker_finished_.contains(agent_id)) {
+        return "awaiting_review";
+    }
+    if (completion_review_states_.contains(agent_id) && !worker_finished_.at(agent_id)) {
+        return "awaiting_review";
+    }
+    if (isPrimaryWorkerId(agent_id)) {
+        if (!pendingReviewSubjectsForReviewer(agent_id).empty()) {
+            return "reviewing_subworkers";
+        }
+        auto state_it = worker_subplan_states_.find(agent_id);
+        if (worker_finished_.contains(agent_id) && worker_finished_.at(agent_id)) {
+            return "done";
+        }
+        if (state_it != worker_subplan_states_.end()) {
+            if (state_it->second.synthesis_started) {
+                return "synthesizing";
+            }
+            if (state_it->second.subworkers_launched) {
+                return "supervising";
+            }
+            return "planning";
+        }
+        return "working";
+    }
+    if (isSubworkerId(agent_id)) {
+        if (completion_review_states_.contains(agent_id) &&
+            worker_finished_.contains(agent_id) &&
+            !worker_finished_.at(agent_id)) {
+            return "awaiting_review";
+        }
+        if (worker_finished_.contains(agent_id) && worker_finished_.at(agent_id)) {
+            return "done";
+        }
+        return "working";
+    }
+    if (worker_finished_.contains(agent_id) && worker_finished_.at(agent_id)) {
+        return "done";
+    }
+    return "working";
+}
+
+void AppWindow::restoreAgentVisibleStatus(const std::string& agent_id) {
+    updateAgentStatus(agent_id, derivedVisibleStatus(agent_id));
+}
+
 bool AppWindow::agentNeedsRecoveryAttention(const std::string& agent_id) const {
     if (agent_id.empty()) {
         return false;
@@ -3428,6 +3997,22 @@ bool AppWindow::agentNeedsRecoveryAttention(const std::string& agent_id) const {
         return true;
     }
 
+    if (auto review_it = completion_review_states_.find(agent_id);
+        review_it != completion_review_states_.end()) {
+        const CompletionReviewState& state = review_it->second;
+        if (!state.primary_review_complete &&
+            (!agentHasActiveOrPendingTurn(state.primary_reviewer) || state.primary_reviewer.empty())) {
+            return true;
+        }
+        if (!state.secondary_reviewer.empty() &&
+            state.primary_review_complete &&
+            !state.primary_wants_revision &&
+            !state.secondary_review_complete &&
+            !agentHasActiveOrPendingTurn(state.secondary_reviewer)) {
+            return true;
+        }
+    }
+
     if (phase_ == Phase::Execution && isPrimaryWorkerId(agent_id)) {
         auto finished_it = worker_finished_.find(agent_id);
         bool is_finished = finished_it != worker_finished_.end() && finished_it->second;
@@ -3443,6 +4028,127 @@ bool AppWindow::agentNeedsRecoveryAttention(const std::string& agent_id) const {
     }
 
     return false;
+}
+
+std::string AppWindow::buildAgentStatusReason(const std::string& agent_id) const {
+    if (agent_id.empty()) {
+        return "no agent selected";
+    }
+    if (hasPendingResume(agent_id)) {
+        return buildAgentAttentionSummary(agent_id);
+    }
+
+    std::string approval_state = buildApprovalState(agent_id);
+    auto review_it = completion_review_states_.find(agent_id);
+    if (approval_state == "awaiting_primary_review" && review_it != completion_review_states_.end()) {
+        return "waiting for " + review_it->second.primary_reviewer + " to approve the completed result";
+    }
+    if (approval_state == "awaiting_secondary_review" && review_it != completion_review_states_.end()) {
+        return "waiting for " + review_it->second.secondary_reviewer + " to approve the completed result";
+    }
+    if (approval_state == "revision_requested") {
+        return "review requested more concrete work before acceptance";
+    }
+    if (approval_state == "approved" &&
+        worker_finished_.contains(agent_id) &&
+        worker_finished_.at(agent_id)) {
+        return "completed work was reviewed and approved";
+    }
+
+    if (isLeaderId(agent_id)) {
+        switch (phase_) {
+        case Phase::Planning:
+            if (agent_id == "erasmus") {
+                return "drafting the current team plan";
+            }
+            return plan_review_pending_
+                ? "reviewing Erasmus's current plan before execution"
+                : "waiting for the next planning step";
+        case Phase::Execution:
+            if (run_mode_ == TeamRunMode::Simple && agent_id == simple_execution_agent_) {
+                return "executing the task directly while the other leader supervises";
+            }
+            if (run_mode_ == TeamRunMode::Simple && agent_id == simple_supervisor_agent_) {
+                return "supervising the simple-mode executor";
+            }
+            return "supervising workers and reacting to incidents or follow-up changes";
+        case Phase::Synthesis:
+            return agent_id == synthesisAgentId()
+                ? "combining the approved worker outputs into the final synthesis"
+                : "supervising the synthesis pass";
+        case Phase::Validation:
+            if (run_mode_ == TeamRunMode::Simple && agent_id == simple_execution_agent_) {
+                return "waiting for final validation of the simple-mode execution result";
+            }
+            return agent_id == validationAgentId()
+                ? "reviewing the final synthesis before completion"
+                : "supervising the final validation step";
+        case Phase::Complete:
+            return "final run state is complete";
+        case Phase::Idle:
+        default:
+            return "waiting for a new task";
+        }
+    }
+
+    if (isPrimaryWorkerId(agent_id)) {
+        std::vector<std::string> pending_reviews = pendingReviewSubjectsForReviewer(agent_id);
+        if (!pending_reviews.empty()) {
+            std::ostringstream out;
+            out << "reviewing completed subworker output";
+            if (pending_reviews.size() > 1) {
+                out << "s";
+            }
+            out << " from ";
+            for (size_t index = 0; index < pending_reviews.size(); ++index) {
+                if (index > 0) {
+                    out << ", ";
+                }
+                out << pending_reviews[index];
+            }
+            return out.str();
+        }
+        auto state_it = worker_subplan_states_.find(agent_id);
+        if (state_it != worker_subplan_states_.end()) {
+            if (state_it->second.synthesis_started) {
+                return "synthesizing approved subworker outputs for Erasmus";
+            }
+            if (state_it->second.subworkers_launched) {
+                std::vector<std::string> unfinished;
+                for (const auto& child_id : directChildAgentIds(agent_id)) {
+                    if (!worker_finished_.contains(child_id) || !worker_finished_.at(child_id)) {
+                        unfinished.push_back(child_id);
+                    }
+                }
+                if (unfinished.empty()) {
+                    return "waiting for the synthesis handoff to start";
+                }
+                std::ostringstream out;
+                out << "supervising ";
+                for (size_t index = 0; index < unfinished.size(); ++index) {
+                    if (index > 0) {
+                        out << ", ";
+                    }
+                    out << unfinished[index];
+                }
+                return out.str();
+            }
+            return "drafting or revising the worker's three-way sub-plan";
+        }
+        return "executing worker-owned task work";
+    }
+
+    if (isSubworkerId(agent_id)) {
+        std::string parent_worker = parentWorkerIdForSubworker(agent_id);
+        if (last_completed_response_.contains(agent_id) && approval_state != "approved") {
+            return "waiting for " + parent_worker + " to approve the completed result";
+        }
+        return "executing the assigned task slice for " + parent_worker;
+    }
+
+    return worker_finished_.contains(agent_id) && worker_finished_.at(agent_id)
+        ? "completed work was approved"
+        : "executing the current task";
 }
 
 std::string AppWindow::buildAgentAttentionSummary(const std::string& agent_id) const {
@@ -3500,7 +4206,22 @@ std::string AppWindow::buildAgentAttentionSummary(const std::string& agent_id) c
         auto finished_it = worker_finished_.find(agent_id);
         bool is_finished = finished_it != worker_finished_.end() && finished_it->second;
         if (!is_finished) {
-        notes.push_back("awaiting completion approval");
+            notes.push_back("approval_state=" + buildApprovalState(agent_id));
+        }
+    }
+
+    if (isPrimaryWorkerId(agent_id)) {
+        std::vector<std::string> pending_reviews = pendingReviewSubjectsForReviewer(agent_id);
+        if (!pending_reviews.empty()) {
+            std::ostringstream review_note;
+            review_note << "reviewing_subworkers=";
+            for (size_t index = 0; index < pending_reviews.size(); ++index) {
+                if (index > 0) {
+                    review_note << ",";
+                }
+                review_note << pending_reviews[index];
+            }
+            notes.push_back(review_note.str());
         }
     }
 
@@ -3692,7 +4413,7 @@ std::string AppWindow::leaderBaselineStatus(const std::string& leader_id) const 
     case Phase::Validation:
         if (run_mode_ == TeamRunMode::Simple && leader_id == simple_execution_agent_) {
             auto finished_it = worker_finished_.find(leader_id);
-            return (finished_it != worker_finished_.end() && finished_it->second) ? "done" : "working";
+            return (finished_it != worker_finished_.end() && finished_it->second) ? "done" : "awaiting_review";
         }
         return leader_id == validationAgentId() ? "reviewing" : "supervising";
     case Phase::Complete:
@@ -3807,6 +4528,7 @@ std::string AppWindow::buildCompletionReviewPrompt(const std::string& subject_id
             "Review the completed result from " + subject_id + ". "
             "Decide whether it is ready to accept or must be improved before you continue. "
             "Start with the single highest-risk gap you can verify quickly. "
+            "Do not approve it merely because the subworker returned text; require a concrete completed artifact or a direct verification you can defend. "
             + readOnlyReviewRules() + " "
             "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
             "Original task:\n" + current_task_utf8_ + "\n\n"
@@ -3831,6 +4553,7 @@ std::string AppWindow::buildCompletionReviewPrompt(const std::string& subject_id
             "You are Wizard Erasmus, reviewing " + subject_id + "'s completed execution result. "
             "Decide whether it is ready to accept or must be improved before the team can move on. "
             "Start with the highest-risk gap you can verify quickly. "
+            "Do not approve it merely because the worker returned text; require a concrete completed artifact or a direct verification you can defend. "
             + readOnlyReviewRules() + " "
             "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
             "Original task:\n" + current_task_utf8_ + "\n\n"
@@ -3845,6 +4568,7 @@ std::string AppWindow::buildCompletionReviewPrompt(const std::string& subject_id
             "You are Fenrus, reviewing " + subject_id + "'s completed execution result. "
             "Decide whether it is ready to accept or must be improved before the team can move on. "
             "Start with the highest-risk gap you can verify quickly. "
+            "Do not approve it merely because the worker returned text; require a concrete completed artifact or a direct verification you can defend. "
             + readOnlyReviewRules() + " "
             "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
             "Original task:\n" + current_task_utf8_ + "\n\n"
@@ -4974,6 +5698,188 @@ bool AppWindow::ensurePhaseCriticalTurnActive() {
     }
 }
 
+bool AppWindow::repairInconsistentAgentStates(StateAuditTrigger) {
+    std::vector<StateAuditIssue> issues;
+    std::vector<std::pair<std::string, std::string>> status_fixes;
+    std::vector<const TreeAgent*> flat;
+    flattenTreeAgents(tree_agents_, flat);
+    for (const TreeAgent* agent : flat) {
+        if (!agent) {
+            continue;
+        }
+        std::string expected = derivedVisibleStatus(agent->id);
+        if (agent->status != expected) {
+            std::ostringstream detail;
+            detail << "Rule: `" << stateAuditRuleCode(StateAuditRuleId::VisibleStatusMismatch) << "`\n\n"
+                   << "- Agent: `" << agent->id << "`\n"
+                   << "- Previous status: `" << agent->status << "`\n"
+                   << "- Expected status: `" << expected << "`\n"
+                   << "- Reason: " << buildAgentStatusReason(agent->id) << "\n";
+            issues.push_back({
+                StateAuditRuleId::VisibleStatusMismatch,
+                agent->id,
+                "Corrected visible agent state",
+                detail.str(),
+            });
+            status_fixes.push_back({ agent->id, expected });
+        }
+    }
+
+    for (const auto& [subject_id, state] : completion_review_states_) {
+        if (worker_finished_.contains(subject_id) && worker_finished_.at(subject_id)) {
+            std::ostringstream detail;
+            detail << "Rule: `" << stateAuditRuleCode(StateAuditRuleId::StaleCompletionReview) << "`\n\n"
+                   << "- Subject: `" << subject_id << "`\n"
+                   << "- Review state persisted even though the subject was already marked approved.\n";
+            issues.push_back({
+                StateAuditRuleId::StaleCompletionReview,
+                subject_id,
+                "Cleared stale completion review state",
+                detail.str(),
+            });
+            continue;
+        }
+        if (!state.primary_reviewer.empty() &&
+            !state.primary_review_complete &&
+            !agentHasActiveOrPendingTurn(state.primary_reviewer)) {
+            std::ostringstream detail;
+            detail << "Rule: `" << stateAuditRuleCode(StateAuditRuleId::MissingReviewerTurn) << "`\n\n"
+                   << "- Subject: `" << subject_id << "`\n"
+                   << "- Missing reviewer turn for `" << state.primary_reviewer << "` while approval is still pending.\n";
+            issues.push_back({
+                StateAuditRuleId::MissingReviewerTurn,
+                subject_id,
+                "Recovered missing reviewer turn",
+                detail.str(),
+            });
+        } else if (!state.secondary_reviewer.empty() &&
+                   state.primary_review_complete &&
+                   !state.primary_wants_revision &&
+                   !state.secondary_review_complete &&
+                   !agentHasActiveOrPendingTurn(state.secondary_reviewer)) {
+            std::ostringstream detail;
+            detail << "Rule: `" << stateAuditRuleCode(StateAuditRuleId::MissingReviewerTurn) << "`\n\n"
+                   << "- Subject: `" << subject_id << "`\n"
+                   << "- Missing reviewer turn for `" << state.secondary_reviewer << "` while secondary approval is still pending.\n";
+            issues.push_back({
+                StateAuditRuleId::MissingReviewerTurn,
+                subject_id,
+                "Recovered missing secondary reviewer turn",
+                detail.str(),
+            });
+        }
+    }
+
+    {
+        std::set<std::string> session_ids;
+        for (const auto& entry : recent_restore_entries_) {
+            if (entry.session_id.empty()) {
+                continue;
+            }
+            if (!session_ids.insert(entry.session_id).second) {
+                std::ostringstream detail;
+                detail << "Rule: `" << stateAuditRuleCode(StateAuditRuleId::DuplicateRestoreLineage) << "`\n\n"
+                       << "- Duplicate recent-session lineage detected for session id `" << entry.session_id << "`.\n";
+                issues.push_back({
+                    StateAuditRuleId::DuplicateRestoreLineage,
+                    entry.session_id,
+                    "Refreshed recent restore entries after duplicate lineage detection",
+                    detail.str(),
+                });
+                break;
+            }
+        }
+    }
+
+    bool recovered = false;
+    for (const auto& [agent_id, expected] : status_fixes) {
+        updateAgentStatus(agent_id, expected);
+        recovered = true;
+    }
+
+    std::vector<std::string> stale_review_subjects;
+    for (const auto& [subject_id, _] : completion_review_states_) {
+        if (worker_finished_.contains(subject_id) && worker_finished_.at(subject_id)) {
+            stale_review_subjects.push_back(subject_id);
+        }
+    }
+    for (const auto& subject_id : stale_review_subjects) {
+        completion_review_states_.erase(subject_id);
+        recovered = true;
+    }
+
+    bool has_duplicate_lineage = false;
+    {
+        std::set<std::string> session_ids;
+        for (const auto& entry : recent_restore_entries_) {
+            if (entry.session_id.empty()) {
+                continue;
+            }
+            if (!session_ids.insert(entry.session_id).second) {
+                has_duplicate_lineage = true;
+                break;
+            }
+        }
+    }
+    if (has_duplicate_lineage) {
+        refreshRecentRestoreEntries();
+        recovered = true;
+    }
+
+    for (const auto& issue : issues) {
+        appendStateAuditIssueMarkdown(
+            run_artifact_dir_,
+            "[" + stateAuditRuleCode(issue.id) + "] " + issue.title,
+            issue.detail);
+    }
+    return recovered;
+}
+
+int AppWindow::countOpenStateAuditIssues() const {
+    int count = 0;
+    std::vector<const TreeAgent*> flat;
+    flattenTreeAgents(tree_agents_, flat);
+    for (const TreeAgent* agent : flat) {
+        if (!agent) {
+            continue;
+        }
+        if (agent->status != derivedVisibleStatus(agent->id)) {
+            ++count;
+        }
+    }
+    for (const auto& [subject_id, state] : completion_review_states_) {
+        auto finished_it = worker_finished_.find(subject_id);
+        bool finished = finished_it != worker_finished_.end() && finished_it->second;
+        if (finished) {
+            ++count;
+            continue;
+        }
+        if (!state.primary_reviewer.empty() &&
+            !state.primary_review_complete &&
+            !agentHasActiveOrPendingTurn(state.primary_reviewer)) {
+            ++count;
+            continue;
+        }
+        if (!state.secondary_reviewer.empty() &&
+            state.primary_review_complete &&
+            !state.primary_wants_revision &&
+            !state.secondary_review_complete &&
+            !agentHasActiveOrPendingTurn(state.secondary_reviewer)) {
+            ++count;
+        }
+    }
+    std::set<std::string> session_ids;
+    for (const auto& entry : recent_restore_entries_) {
+        if (entry.session_id.empty()) {
+            continue;
+        }
+        if (!session_ids.insert(entry.session_id).second) {
+            ++count;
+        }
+    }
+    return count;
+}
+
 bool AppWindow::forceRecoverBlockedState(StateAuditTrigger trigger) {
     if (trigger != StateAuditTrigger::Periodic || phase_ == Phase::Idle || phase_ == Phase::Complete) {
         return false;
@@ -5138,7 +6044,7 @@ void AppWindow::runStateConsistencyAudit(StateAuditTrigger trigger) {
     }
 
     state_audit_running_ = true;
-    bool recovered = false;
+    bool recovered = repairInconsistentAgentStates(trigger);
     bool should_resume = false;
 
     if (restoreMissingPendingResumeState()) {
@@ -5150,7 +6056,7 @@ void AppWindow::runStateConsistencyAudit(StateAuditTrigger trigger) {
     if (ensureCriticalReviewTurnsActive()) {
         should_resume = true;
     }
-    recovered = forceRecoverBlockedState(trigger);
+    recovered = forceRecoverBlockedState(trigger) || recovered;
 
     if (network_available_ && should_resume && !pending_agent_resumes_.empty()) {
         resumePendingAgentPrompts(L"System", true);
@@ -5215,6 +6121,7 @@ std::string AppWindow::buildOversightPrompt(const std::string& supervisor_id) {
                 prompt << "Peer leader state:\n";
                 prompt << "=== " << promptIdentityForAgent(peer_id) << " ===\n";
                 prompt << "status: " << peer_status << "\n";
+                prompt << "status_reason: " << buildAgentStatusReason(peer_id) << "\n";
                 prompt << "attention: " << peer_attention << "\n";
                 prompt << "recent_transcript:\n";
                 prompt << (peer_transcript.empty() ? "<no transcript yet>" : peer_transcript) << "\n\n";
@@ -5247,6 +6154,7 @@ std::string AppWindow::buildOversightPrompt(const std::string& supervisor_id) {
 
             prompt << "=== " << child_id << " ===\n";
             prompt << "status: " << (done ? "done" : (child ? child->status : (proc && proc->awaitingResponse() ? "running" : "idle"))) << "\n";
+            prompt << "status_reason: " << buildAgentStatusReason(child_id) << "\n";
             if (run_ms > 0) {
                 prompt << "run_seconds: " << (run_ms / 1000) << "\n";
             }
@@ -5291,6 +6199,7 @@ std::string AppWindow::buildOversightPrompt(const std::string& supervisor_id) {
         << "Peer leader state:\n"
         << "=== " << promptIdentityForAgent(peer_id) << " ===\n"
         << "status: " << peer_status << "\n"
+        << "status_reason: " << buildAgentStatusReason(peer_id) << "\n"
         << "attention: " << peer_attention << "\n"
         << "recent_transcript:\n"
         << (peer_transcript.empty() ? "<no transcript yet>" : peer_transcript) << "\n";
@@ -5318,6 +6227,29 @@ void AppWindow::requestEranaWarmup() {
         context);
 }
 
+void AppWindow::dispatchInitialErasmusPlanIfReady(bool force) {
+    if (!initial_erasmus_plan_pending_ || trimCopy(pending_initial_erasmus_plan_prompt_).empty()) {
+        return;
+    }
+
+    const TreeAgent* erana_agent = findTreeAgent(tree_agents_, kEranaId);
+    bool erana_unavailable = erana_agent && erana_agent->status == "unavailable";
+    bool has_task_advice = erana_advice_by_scope_.contains("task");
+    unsigned long long now_tick = static_cast<unsigned long long>(GetTickCount64());
+    if (!force && !has_task_advice && !erana_unavailable && initial_erana_warmup_deadline_tick_ != 0) {
+        if (now_tick <= initial_erana_warmup_deadline_tick_) {
+            return;
+        }
+    }
+
+    std::string prompt = pending_initial_erasmus_plan_prompt_ +
+        buildOptionalEranaAdvisory({ "task", "plan" });
+    pending_initial_erasmus_plan_prompt_.clear();
+    initial_erasmus_plan_pending_ = false;
+    initial_erana_warmup_deadline_tick_ = 0;
+    routePromptToAgent("erasmus", prompt, L"System", false, "erasmus-plan");
+}
+
 std::string AppWindow::buildOptionalEranaAdvisory(const std::vector<std::string>& scopes) const {
     std::vector<std::string> ordered_scopes;
     for (const auto& scope : scopes) {
@@ -5342,7 +6274,8 @@ std::string AppWindow::buildOptionalEranaAdvisory(const std::vector<std::string>
         out << "- " << eranaScopeLabel(scope) << ": " << text << "\n";
     }
     if (wrote_any) {
-        out << "Treat this as optional context, not a blocking directive.";
+        out << "Treat this as optional context, not a blocking directive. "
+               "Adopt it only if it improves the work; if you do adopt it, mention that briefly in your next response.";
     }
     return out.str();
 }
@@ -5954,7 +6887,13 @@ void AppWindow::startCompletionReview(const std::string& subject_id) {
     prompt = buildCompletionReviewPrompt(subject_id, state.primary_reviewer, &state);
     routePromptToAgent(state.primary_reviewer, prompt, L"System", false,
         subject_id + "-review-by-" + state.primary_reviewer);
-    updateAgentStatus(subject_id, "reviewing");
+    updateAgentStatus(subject_id, "awaiting_review");
+    if (isSubworkerId(subject_id)) {
+        updateAgentStatus(state.primary_reviewer, "reviewing_subworkers");
+    } else if (isLeaderId(state.primary_reviewer)) {
+        updateAgentStatus(state.primary_reviewer, "reviewing");
+    }
+    markRelevantSupervisorsDirty(subject_id);
 }
 
 void AppWindow::recordCompletionReview(const std::string& subject_id,
@@ -6031,6 +6970,8 @@ void AppWindow::recordCompletionReview(const std::string& subject_id,
         routePromptToAgent(subject_id, prompt, L"System", false,
             subject_id + "-rework");
         updateAgentStatus(subject_id, "working");
+        restoreAgentVisibleStatus(reviewer_id);
+        markRelevantSupervisorsDirty(subject_id);
         addChatLine(L"System",
             requester_label + L" requested revisions before accepting " + subject_label() + L".",
             kErrorColor);
@@ -6040,6 +6981,8 @@ void AppWindow::recordCompletionReview(const std::string& subject_id,
         worker_finished_[subject_id] = true;
         completion_review_states_.erase(subject_id);
         updateAgentStatus(subject_id, "done");
+        restoreAgentVisibleStatus(reviewer_id);
+        markRelevantSupervisorsDirty(subject_id);
         if (isSubworkerId(subject_id)) {
             std::string parent_worker = parentWorkerIdForSubworker(subject_id);
             if (!parent_worker.empty() && areAllSubworkersDone(parent_worker)) {
@@ -6071,7 +7014,10 @@ void AppWindow::recordCompletionReview(const std::string& subject_id,
             std::string prompt = buildCompletionReviewPrompt(subject_id, state.secondary_reviewer, &state);
             routePromptToAgent(state.secondary_reviewer, prompt, L"System", false,
                 subject_id + "-review-by-" + state.secondary_reviewer);
-            updateAgentStatus(subject_id, "reviewing");
+            updateAgentStatus(subject_id, "awaiting_review");
+            updateAgentStatus(state.secondary_reviewer, "reviewing");
+            restoreAgentVisibleStatus(state.primary_reviewer);
+            markRelevantSupervisorsDirty(subject_id);
             return;
         }
         finalize_approved();
@@ -6327,6 +7273,9 @@ void AppWindow::updateAgentStatus(const std::string& idPrefix, const std::string
     if (changed) {
         appendRunLogEvent("agent_status", idPrefix + " -> " + newStatus);
         markRelevantSupervisorsDirty(idPrefix);
+        if ((idPrefix == "erasmus" || idPrefix == "fenrus") && sidebar_art_) {
+            InvalidateRect(sidebar_art_, nullptr, FALSE);
+        }
     }
     refreshTree();
 }
@@ -6365,26 +7314,7 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
         return revise;
     };
     auto restoreNonLeaderStatus = [&](const std::string& agent_id) {
-        if (completion_review_states_.contains(agent_id) && !worker_finished_[agent_id]) {
-            updateAgentStatus(agent_id, "reviewing");
-            return;
-        }
-        if (isPrimaryWorkerId(agent_id)) {
-            auto state_it = worker_subplan_states_.find(agent_id);
-            if (state_it != worker_subplan_states_.end()) {
-                if (worker_finished_[agent_id]) {
-                    updateAgentStatus(agent_id, "done");
-                } else if (state_it->second.synthesis_started) {
-                    updateAgentStatus(agent_id, "synthesizing");
-                } else if (state_it->second.subworkers_launched) {
-                    updateAgentStatus(agent_id, "supervising");
-                } else {
-                    updateAgentStatus(agent_id, "planning");
-                }
-                return;
-            }
-        }
-        updateAgentStatus(agent_id, worker_finished_[agent_id] ? "done" : "working");
+        restoreAgentVisibleStatus(agent_id);
     };
 
     if (startsWith(prompt.tag, "erasmus-plan") || startsWith(prompt.tag, "erasmus-adjust")) {
@@ -6576,6 +7506,7 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
         } else {
             updateAgentStatus(kEranaId, "waiting");
         }
+        dispatchInitialErasmusPlanIfReady(true);
         return;
     }
 
@@ -6822,7 +7753,7 @@ void AppWindow::onSimpleExecutionDone(const std::string& executor_id, const std:
     synthesis_result_ = result;
     synthesis_agent_id_ = executor_id;
     worker_finished_[executor_id] = false;
-    updateAgentStatus(executor_id, "working");
+    updateAgentStatus(executor_id, "awaiting_review");
 
     setPhase(Phase::Validation, "simple_execution_done");
     oversight_round_ = 0;
@@ -7274,6 +8205,10 @@ std::wstring AppWindow::buildTerminalMetaText(const std::string& agent_id) const
         L"  |  backend: " + backend + L"  |  status: " + status +
         L"  |  source: " + std::wstring(active_profile.use_default ? L"default" : L"override") +
         L"  |  danger: " + std::wstring(active_profile.dangerous_mode ? L"on" : L"off");
+    std::string status_reason = buildAgentStatusReason(agent_id);
+    if (!trimCopy(status_reason).empty() && status_reason != "none") {
+        meta += L"  |  reason: " + utf8ToWideLocal(ellipsizeUtf8(status_reason, 120));
+    }
     std::string command_preview = resolvedLaunchCommandPreview(active_profile);
     if (!command_preview.empty()) {
         meta += L"  |  command: " + utf8ToWideLocal(ellipsizeUtf8(command_preview, 84));
@@ -7337,6 +8272,7 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     }
 
     current_task_utf8_ = toUtf8(task);
+    sidebar_art_frame_ = 0;
     target_project_path_ = detectProjectPath(current_task_utf8_);
     session_title_ = deriveSessionTitle(current_task_utf8_, target_project_path_);
     refreshSessionTitleUi();
@@ -7375,6 +8311,9 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     erana_advice_by_scope_.clear();
     deferred_follow_up_notes_.clear();
     last_erana_periodic_comment_tick_ = 0;
+    initial_erana_warmup_deadline_tick_ = 0;
+    initial_erasmus_plan_pending_ = false;
+    pending_initial_erasmus_plan_prompt_.clear();
     workers_done_ = 0;
     workers_errored_ = 0;
     workers_launched_ = false;
@@ -7451,7 +8390,12 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     addChatLine(L"System", L"Erasmus is creating the initial plan.", kDimText, true);
     setStatusText(0, L"Planning phase");
     requestEranaWarmup();
-    routePromptToAgent("erasmus", erasmus_prompt, L"System", false, "erasmus-plan");
+    pending_initial_erasmus_plan_prompt_ = std::move(erasmus_prompt);
+    initial_erasmus_plan_pending_ = true;
+    initial_erana_warmup_deadline_tick_ =
+        static_cast<unsigned long long>(GetTickCount64()) +
+        envUnsignedLongLongOrDefault("WIZARD_TEAM_APP_ERANA_WARMUP_WAIT_MS", 1000ULL);
+    dispatchInitialErasmusPlanIfReady(false);
 }
 
 void AppWindow::refreshTree() {
@@ -7497,6 +8441,7 @@ void AppWindow::initAutomation() {
     }
     session_id_ =
         automation_prefix_ + "_" + std::to_string(static_cast<unsigned int>(GetCurrentProcessId())) + "_" + timestampForFilename();
+    pruneStaleArtifactDirectories();
 
     if (const char* env = std::getenv("WIZARD_TEAM_APP_TEMP_DIR")) {
         std::string value = trimCopy(std::string(env));
@@ -7604,6 +8549,32 @@ void AppWindow::cleanupAutomationArtifactsOnExit() {
             std::filesystem::remove(run_artifact_dir_, empty_ec);
         }
     }
+}
+
+void AppWindow::pruneStaleArtifactDirectories() {
+    auto prune_empty_children = [](const std::filesystem::path& root) {
+        if (root.empty()) {
+            return;
+        }
+        std::error_code ec;
+        if (!std::filesystem::exists(root, ec) || !std::filesystem::is_directory(root, ec)) {
+            return;
+        }
+        for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
+            if (ec || !entry.is_directory(ec)) {
+                continue;
+            }
+            std::error_code child_ec;
+            if (std::filesystem::is_empty(entry.path(), child_ec)) {
+                std::filesystem::remove(entry.path(), child_ec);
+            }
+        }
+    };
+
+    prune_empty_children(defaultRunArtifactRoot());
+    std::error_code temp_ec;
+    std::filesystem::path transient_root = std::filesystem::temp_directory_path(temp_ec) / "wizard_team_app" / "transient";
+    prune_empty_children(transient_root);
 }
 
 void AppWindow::setPhase(Phase phase, const std::string& reason) {
@@ -8067,10 +9038,15 @@ std::string AppWindow::buildSnapshot() {
     snap["default_provider"] = launchPresetName(default_profile_.preset);
     snap["codex_cli_available"] = codexCliAvailable();
     snap["codex_cli_path"] = resolveCodexCliPath();
+    snap["open_incident_count"] = countOpenStateAuditIssues();
+    snap["sidebar_art_enabled"] = sidebar_art_ != nullptr;
+    snap["sidebar_art_frame"] = sidebar_art_frame_;
 
     json providers = json::object();
     json backends = json::object();
     json statuses = json::object();
+    json status_reasons = json::object();
+    json approval_states = json::object();
     json children = json::object();
     json protocol_states = json::object();
     json waiting_for_server = json::object();
@@ -8086,6 +9062,8 @@ std::string AppWindow::buildSnapshot() {
                 : "legacy";
             desired_profiles[agent.id] = launchProfileToJson(profile);
             statuses[agent.id] = agent.status;
+            status_reasons[agent.id] = buildAgentStatusReason(agent.id);
+            approval_states[agent.id] = buildApprovalState(agent.id);
             children[agent.id] = json::array();
             if (auto* proc = latestProcessForAgent(agent.id)) {
                 session_profiles[agent.id] = launchProfileToJson(proc->launch_profile);
@@ -8118,6 +9096,8 @@ std::string AppWindow::buildSnapshot() {
     snap["active_provider_by_agent"] = providers;
     snap["session_backend_by_agent"] = backends;
     snap["agent_status_by_agent"] = statuses;
+    snap["agent_status_reason_by_agent"] = status_reasons;
+    snap["agent_approval_state_by_agent"] = approval_states;
     snap["tree_children_by_agent"] = children;
     snap["agent_protocol_state_by_agent"] = protocol_states;
     snap["agent_waiting_for_server_by_agent"] = waiting_for_server;
@@ -8256,12 +9236,14 @@ void AppWindow::refreshRecentRestoreEntries() {
 
     std::set<std::wstring> seen_paths;
     std::map<std::string, size_t> seen_sessions;
+    bool index_loaded = false;
     std::filesystem::path index_path = sharedRecentSessionIndexPath();
     std::ifstream input(index_path, std::ios::binary);
     if (input) {
         try {
             json entries = json::parse(std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>()));
             if (entries.is_array()) {
+                index_loaded = true;
                 for (const auto& item : entries) {
                     if (auto entry = entry_from_json(item)) {
                         append_if_valid(*entry, seen_paths, seen_sessions);
@@ -8272,7 +9254,7 @@ void AppWindow::refreshRecentRestoreEntries() {
         }
     }
 
-    if (recent_restore_entries_.empty() && !recent_restore_fallback_scanned_) {
+    if (!index_loaded && recent_restore_entries_.empty() && !recent_restore_fallback_scanned_) {
         recent_restore_fallback_scanned_ = true;
         for (const auto& root : recentSessionDiscoveryRoots()) {
             std::error_code ec;
@@ -8733,6 +9715,9 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
     supervisor_dirty_since_tick_.clear();
     erana_advice_by_scope_.clear();
     last_erana_periodic_comment_tick_ = 0;
+    initial_erana_warmup_deadline_tick_ = 0;
+    initial_erasmus_plan_pending_ = false;
+    pending_initial_erasmus_plan_prompt_.clear();
     had_agent_errors_ = false;
     automation_trust_decision_.reset();
 

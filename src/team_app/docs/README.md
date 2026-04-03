@@ -21,13 +21,15 @@ No runtime code was changed as part of this documentation pass.
 6. `research/02-mixed-language-boundary-audit.md`
 7. `research/02-execution-boundary-audit.md`
 8. `plans/cross_cutting_improvement_backlog.md`
-9. `plans/ui_ux_improvement_plan.md`
-10. `plans/runtime_and_boundary_improvement_plan.md`
-11. `plans/pre_run_setup_and_onboarding_plan.md`
-12. `plans/live_collaboration_and_runtime_recovery_plan.md`
-13. `plans/02-mixed-language-and-maintainability-plan.md`
-14. `plans/02-mixed-language-boundary-plan.md`
-15. `plans/02-execution-boundary-plan.md`
+9. `plans/state_audit_logic_issue_register.md`
+10. `plans/artifact_hygiene_and_disk_review.md`
+11. `plans/ui_ux_improvement_plan.md`
+12. `plans/runtime_and_boundary_improvement_plan.md`
+13. `plans/pre_run_setup_and_onboarding_plan.md`
+14. `plans/live_collaboration_and_runtime_recovery_plan.md`
+15. `plans/02-mixed-language-and-maintainability-plan.md`
+16. `plans/02-mixed-language-boundary-plan.md`
+17. `plans/02-execution-boundary-plan.md`
 
 ## Canonical Research Scope
 
@@ -50,6 +52,10 @@ No runtime code was changed as part of this documentation pass.
 
 - `plans/cross_cutting_improvement_backlog.md`
   - umbrella prioritization layer across the research set
+- `plans/state_audit_logic_issue_register.md`
+  - tracked register for recurring runtime state-audit rules and confirmed logic defects
+- `plans/artifact_hygiene_and_disk_review.md`
+  - tracked classification of durable state, build outputs, and scratch artifact policy
 - `plans/ui_ux_improvement_plan.md`
   - runtime UI and operator-experience plan
 - `plans/runtime_and_boundary_improvement_plan.md`

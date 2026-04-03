@@ -79,8 +79,86 @@ def maybe_create_requested_file(prompt: str) -> str:
     if not path.is_absolute():
         path = Path.cwd() / path
     path.parent.mkdir(parents=True, exist_ok=True)
+    last_error: OSError | None = None
+    for attempt in range(60):
+        temp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}.{attempt}")
+        try:
+            if path.exists():
+                try:
+                    if path.read_text(encoding="utf-8") == content:
+                        return f"Created {path.name} with requested content."
+                except OSError:
+                    pass
+            temp_path.write_text(content, encoding="utf-8")
+            os.replace(temp_path, path)
+            return f"Created {path.name} with requested content."
+        except OSError as exc:
+            last_error = exc
+            try:
+                if path.exists() and path.read_text(encoding="utf-8") == content:
+                    return f"Created {path.name} with requested content."
+            except OSError:
+                pass
+            time.sleep(0.05)
+        finally:
+            try:
+                if temp_path.exists():
+                    temp_path.unlink()
+            except OSError:
+                pass
+    if path.exists():
+        return f"Created {path.name} with requested content."
+    if last_error is not None:
+        raise last_error
     path.write_text(content, encoding="utf-8")
     return f"Created {path.name} with requested content."
+
+
+def extract_erana_advisory(prompt: str) -> str:
+    marker = "Optional Erana advisory:"
+    index = prompt.find(marker)
+    if index == -1:
+        return ""
+    tail = prompt[index + len(marker):]
+    lines: list[str] = []
+    for raw_line in tail.splitlines():
+        line = raw_line.strip()
+        if not line:
+            break
+        if line.lower().startswith("treat this as optional context"):
+            break
+        if line.startswith("- "):
+            line = line[2:]
+        lines.append(line)
+    return " ".join(lines).strip()
+
+
+def erana_behavior(name: str) -> str:
+    return os.environ.get(name, "").strip().lower()
+
+
+def erana_plan_suffix(prompt: str, env_name: str) -> str:
+    advice = extract_erana_advisory(prompt)
+    behavior = erana_behavior(env_name)
+    if not advice or behavior == "ignore" or not behavior:
+        return ""
+    if behavior == "adopt":
+        return f"\n- Applied Erana suggestion: {advice}"
+    if behavior == "defer":
+        return f"\n- Deferred Erana suggestion for a later verification pass: {advice}"
+    return ""
+
+
+def erana_result_suffix(prompt: str, env_name: str) -> str:
+    advice = extract_erana_advisory(prompt)
+    behavior = erana_behavior(env_name)
+    if not advice or behavior == "ignore" or not behavior:
+        return ""
+    if behavior == "adopt":
+        return f" Applied Erana suggestion: {advice}"
+    if behavior == "defer":
+        return f" Deferred Erana suggestion for a later verification pass: {advice}"
+    return ""
 
 
 def build_subplan(worker_id: str) -> str:
@@ -160,6 +238,7 @@ def build_response(prompt: str, state: dict) -> str:
             "- Implement the requested result directly instead of delegating it.\n"
             "- Verify the concrete outcome against the task and report residual risk.\n"
             "Keep the work directly executable by one person."
+            + erana_plan_suffix(prompt, "WIZARD_FAKE_AGENT_ERANA_ERASMUS_BEHAVIOR")
         )
 
     if starts.startswith("you are wizard erasmus") and "exactly three non-overlapping worker assignments" in starts:
@@ -172,6 +251,7 @@ def build_response(prompt: str, state: dict) -> str:
             "### Worker 3\n"
             "- Check integration risk, tests, and any obvious regressions.\n"
             "Proceed directly and report concrete outcomes."
+            + erana_plan_suffix(prompt, "WIZARD_FAKE_AGENT_ERANA_ERASMUS_BEHAVIOR")
         )
 
     if starts.startswith("you are fenrus, reviewing erasmus's team plan"):
@@ -220,12 +300,12 @@ def build_response(prompt: str, state: dict) -> str:
         worker_id = worker_match.group(1) if worker_match else "worker-1"
         if env_flag("WIZARD_FAKE_REVISE_WORKER3_SUBPLAN") and worker_id == "worker-3":
             time.sleep(1.0)
-        return build_subplan(worker_id)
+        return build_subplan(worker_id) + erana_plan_suffix(prompt, "WIZARD_FAKE_AGENT_ERANA_WORKER_BEHAVIOR")
 
     if "revise the delegation plan instead of executing the task" in lower and "subworker 1" in lower:
         worker_match = re.search(r"(worker-\d+)", lower)
         worker_id = worker_match.group(1) if worker_match else "worker-1"
-        return build_subplan(worker_id)
+        return build_subplan(worker_id) + erana_plan_suffix(prompt, "WIZARD_FAKE_AGENT_ERANA_WORKER_BEHAVIOR")
 
     if "supervising a live wizard team app run" in lower and "-subworker-" in lower:
         subworkers = sorted(set(re.findall(r"(worker-\d+-subworker-\d+):", lower)))
@@ -241,6 +321,7 @@ def build_response(prompt: str, state: dict) -> str:
         subworker_match = re.search(r"you are (worker-\d+-subworker-\d+)", lower)
         subworker_id = subworker_match.group(1) if subworker_match else "worker-1-subworker-1"
         detail = created or f"Completed the concrete slice assigned to {subworker_id}."
+        detail += erana_result_suffix(prompt, "WIZARD_FAKE_AGENT_ERANA_SUBWORKER_BEHAVIOR")
         return f"{subworker_id} complete. {detail}"
 
     if "current result for your worker assignment was not approved" in lower:
@@ -249,6 +330,7 @@ def build_response(prompt: str, state: dict) -> str:
         return (
             f"{worker_id} synthesis complete. Revised the worker result after review, "
             "closed the concrete gap, and re-verified the delivered work."
+            + erana_result_suffix(prompt, "WIZARD_FAKE_AGENT_ERANA_WORKER_BEHAVIOR")
         )
 
     if "synthesize your subworker results into one concise report for erasmus" in lower:
@@ -257,6 +339,7 @@ def build_response(prompt: str, state: dict) -> str:
         return (
             f"{worker_id} synthesis complete. The subworkers finished the assigned slices, "
             "the concrete deliverable is in place, and the remaining risk is low."
+            + erana_result_suffix(prompt, "WIZARD_FAKE_AGENT_ERANA_WORKER_BEHAVIOR")
         )
 
     if "you are worker-1" in lower:

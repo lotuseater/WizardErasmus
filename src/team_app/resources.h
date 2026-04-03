@@ -37,6 +37,7 @@
 #define IDT_TREE_REFRESH    3       // 2000ms — refresh tree from DB
 #define IDT_OVERSIGHT       4       // 30000ms — periodic director oversight during execution
 #define IDT_NETWORK         5       // 5000ms — connectivity probe for resumable Codex failures
+#define IDT_SIDEBAR_ART     6       // 450ms — lightweight left-bar pixel art animation
 
 // ── Custom messages ────────────────────────────────────────────────
 #define WM_AGENT_OUTPUT     (WM_APP + 1)
@@ -49,6 +50,8 @@ constexpr int kWindowWidth  = 1100;
 constexpr int kWindowHeight = 864;
 constexpr int kToolbarHeight = 196;
 constexpr int kTreeWidth     = 260;
+constexpr int kSidebarArtWidth = 92;
+constexpr int kSidebarArtHeight = 184;
 constexpr int kStatusHeight  = 30;
 
 // ── Colors ─────────────────────────────────────────────────────────

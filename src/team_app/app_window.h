@@ -80,6 +80,7 @@ private:
 
     void createToolbar(HWND parent, HINSTANCE hInst);
     void createTreeView(HWND parent, HINSTANCE hInst);
+    void createSidebarArtStrip(HWND parent, HINSTANCE hInst);
     void createTabPanel(HWND parent, HINSTANCE hInst);
     void createStatusBar(HWND parent, HINSTANCE hInst);
     void refreshContentZOrder();
@@ -120,6 +121,11 @@ private:
     void setTerminalPresentationMode(TerminalPresentationMode mode);
     std::wstring buildReadableTerminalTranscript(const std::string& agent_id, bool show_low_signal) const;
     std::wstring buildTerminalMetaText(const std::string& agent_id) const;
+    std::string derivedVisibleStatus(const std::string& agent_id) const;
+    std::string buildAgentStatusReason(const std::string& agent_id) const;
+    std::string buildApprovalState(const std::string& agent_id) const;
+    std::vector<std::string> pendingReviewSubjectsForReviewer(const std::string& reviewer_id) const;
+    void restoreAgentVisibleStatus(const std::string& agent_id);
     void sendChatToErasmus();
     void markSupervisorDirty(const std::string& supervisor_id);
     void markRelevantSupervisorsDirty(const std::string& agent_id);
@@ -153,6 +159,7 @@ private:
     std::string buildFinalValidationPrompt(const std::string& synthesis) const;
     std::string buildOversightPrompt(const std::string& supervisor_id);
     void requestEranaWarmup();
+    void dispatchInitialErasmusPlanIfReady(bool force = false);
     void maybeRequestEranaCommentary(const std::string& stage_tag,
                                      const std::string& subject_label,
                                      const std::string& plan_text,
@@ -162,6 +169,8 @@ private:
     bool maybeRunEranaAdvisoryPass();
     void maybeRecoverStalledAgents();
     void runStateConsistencyAudit(StateAuditTrigger trigger);
+    bool repairInconsistentAgentStates(StateAuditTrigger trigger);
+    int countOpenStateAuditIssues() const;
     bool restoreMissingPendingResumeState();
     bool ensureCriticalReviewTurnsActive();
     bool ensureSubplanReviewActive(const std::string& worker_id);
@@ -204,6 +213,7 @@ private:
     void pollAutomation();
     void shutdownAutomation();
     void cleanupAutomationArtifactsOnExit();
+    void pruneStaleArtifactDirectories();
     void initRunLog();
     void appendRunLogEvent(const std::string& event, const std::string& detail = {});
     void setPhase(Phase phase, const std::string& reason = {});
@@ -227,6 +237,7 @@ private:
     bool isProjectTrusted(const std::filesystem::path& path) const;
     bool writeProjectTrust(const std::filesystem::path& path);
     std::filesystem::path resolveRepoRoot() const;
+    void paintSidebarArt(HDC hdc, const RECT& rc) const;
 
     static std::wstring toWide(const std::string& s);
     static std::string toUtf8(const std::wstring& s);
@@ -236,6 +247,7 @@ private:
     static int comboIndexForPreset(LaunchPreset preset);
     static TeamRunMode teamRunModeFromComboIndex(int idx);
     static int comboIndexForTeamRunMode(TeamRunMode mode);
+    static LRESULT CALLBACK sidebarArtSubclass(HWND, UINT, WPARAM, LPARAM);
 
     HWND hwnd_ = nullptr;
     HWND session_title_label_ = nullptr;
@@ -251,6 +263,7 @@ private:
     HWND danger_check_ = nullptr;
     HWND command_label_ = nullptr;
     HWND command_edit_ = nullptr;
+    HWND sidebar_art_ = nullptr;
     HWND tree_view_ = nullptr;
     HWND tab_ctrl_ = nullptr;
     HWND agent_tab_ctrl_ = nullptr;
@@ -421,9 +434,14 @@ private:
     bool state_audit_running_ = false;
     unsigned long long last_restore_state_persist_tick_ = 0;
     unsigned long long last_erana_periodic_comment_tick_ = 0;
+    unsigned long long initial_erana_warmup_deadline_tick_ = 0;
+    unsigned long long sidebar_art_frame_ = 0;
+    bool sidebar_art_enabled_ = true;
+    bool initial_erasmus_plan_pending_ = false;
     bool keep_automation_artifacts_ = false;
     bool had_agent_errors_ = false;
     std::string shutdown_reason_ = "destroy";
+    std::string pending_initial_erasmus_plan_prompt_;
     std::optional<bool> automation_trust_decision_;
 
     WNDPROC orig_prompt_proc_ = nullptr;

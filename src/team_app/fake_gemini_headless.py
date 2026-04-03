@@ -46,9 +46,19 @@ def main() -> int:
         stage = "current stage"
         if stage_match:
             stage = " ".join(stage_match.group(1).split()) or stage
-        response = (
-            f"Erana suggestion: keep {stage.lower()} narrowly verified and avoid disruptive replanning."
-        )
+        stage_lower = stage.lower()
+        if "warm-up" in stage_lower or "plan" in stage_lower:
+            response = (
+                f"Erana suggestion: for {stage_lower}, prefer one direct artifact check before broad replanning."
+            )
+        elif "review" in stage_lower:
+            response = (
+                f"Erana suggestion: during {stage_lower}, push for one concrete verification pass before approval."
+            )
+        else:
+            response = (
+                f"Erana suggestion: keep {stage_lower} narrowly verified and avoid disruptive replanning."
+            )
 
     payload["response"] = response
     append_capture(payload)

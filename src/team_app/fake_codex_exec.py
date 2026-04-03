@@ -56,7 +56,8 @@ def main() -> int:
     resume_mode = len(args) > 1 and args[1] == "resume"
     thread_id = args[-2] if resume_mode and len(args) >= 3 else f"fake-thread-{uuid.uuid4()}"
 
-    state_path = Path(os.environ.get("WIZARD_FAKE_CODEX_STATE", Path.cwd() / "_fake_codex_state.json"))
+    default_state_root = Path(os.environ.get("WIZARD_TEAM_APP_TEMP_DIR", str(Path.cwd())))
+    state_path = Path(os.environ.get("WIZARD_FAKE_CODEX_STATE", default_state_root / "fake_codex_state.json"))
     state = load_state(state_path)
     fail_once = os.environ.get("WIZARD_FAKE_CODEX_FAIL_ONCE") == "1"
     capture = {
