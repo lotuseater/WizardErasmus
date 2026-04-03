@@ -284,11 +284,63 @@ std::filesystem::path resolveWorkingDir(const std::string& cwd) {
     return std::filesystem::absolute(std::filesystem::path(cwd));
 }
 
+std::filesystem::path commandResolutionBaseDir() {
+    std::error_code ec;
+    std::filesystem::path cwd = std::filesystem::current_path(ec);
+    if (ec) {
+        return {};
+    }
+    return cwd;
+}
+
+std::string maybeResolveRelativeCommandPath(const std::string& part,
+                                            const std::filesystem::path& base_dir) {
+    if (part.empty() || base_dir.empty()) {
+        return part;
+    }
+    if (part[0] == '-') {
+        return part;
+    }
+
+    std::filesystem::path path = std::filesystem::u8path(part);
+    if (path.is_absolute()) {
+        return part;
+    }
+
+    bool looks_like_path =
+        part.find('/') != std::string::npos ||
+        part.find('\\') != std::string::npos ||
+        path.has_extension();
+    if (!looks_like_path) {
+        return part;
+    }
+
+    std::error_code ec;
+    std::filesystem::path candidate = std::filesystem::absolute(base_dir / path, ec);
+    if (ec || !std::filesystem::exists(candidate, ec) || ec) {
+        return part;
+    }
+    return candidate.string();
+}
+
+std::vector<std::string> splitResolvedCommandArgs(const std::string& raw_args) {
+    std::vector<std::string> parts = splitCommandArgs(raw_args);
+    std::filesystem::path base_dir = commandResolutionBaseDir();
+    for (auto& part : parts) {
+        part = maybeResolveRelativeCommandPath(part, base_dir);
+    }
+    return parts;
+}
+
 void appendCommandPrefix(std::vector<std::string>& args, const std::string& raw_command) {
     std::vector<std::string> parts = splitCommandArgs(raw_command);
     if (parts.empty()) {
         args.push_back(raw_command);
         return;
+    }
+    std::filesystem::path base_dir = commandResolutionBaseDir();
+    for (auto& part : parts) {
+        part = maybeResolveRelativeCommandPath(part, base_dir);
     }
     args.insert(args.end(), parts.begin(), parts.end());
 }
@@ -492,7 +544,7 @@ std::wstring AgentProcess::buildCodexExecCommandLine(const QueuedTask& task) con
         workingDirectory_,
         sessionThreadId_,
         launch_profile.model,
-        splitCommandArgs(launch_profile.args),
+        splitResolvedCommandArgs(launch_profile.args),
         launch_profile.dangerous_mode,
         task.resume_context,
         "-");
@@ -540,7 +592,7 @@ std::wstring AgentProcess::buildConPtyCommandLine(const std::string& cwd) const 
         args.push_back("-m");
         args.push_back(launch_profile.model);
     }
-    for (const auto& extra : splitCommandArgs(launch_profile.args)) {
+    for (const auto& extra : splitResolvedCommandArgs(launch_profile.args)) {
         args.push_back(extra);
     }
 
@@ -559,6 +611,7 @@ std::wstring AgentProcess::buildLegacyCommandLine(const std::string& promptFile,
     std::ostringstream script;
     std::vector<std::string> cmd_parts;
     appendCommandPrefix(cmd_parts, cli);
+    std::vector<std::string> extra_args = splitResolvedCommandArgs(launch_profile.args);
     script << "@echo off\n"
            << "type \"" << promptFile << "\" | ";
     for (size_t i = 0; i < cmd_parts.size(); ++i) {
@@ -567,10 +620,12 @@ std::wstring AgentProcess::buildLegacyCommandLine(const std::string& promptFile,
         }
         script << quoteCmdArg(cmd_parts[i]);
     }
-    if (!launch_profile.args.empty()) {
-        script << ' ' << launch_profile.args;
+    for (const auto& extra : extra_args) {
+        script << ' ' << quoteCmdArg(extra);
     }
-    if (launch_profile.preset != LaunchPreset::CustomLegacy && launch_profile.args.find("-p") == std::string::npos) {
+    bool has_prompt_flag =
+        std::find(extra_args.begin(), extra_args.end(), "-p") != extra_args.end();
+    if (launch_profile.preset != LaunchPreset::CustomLegacy && !has_prompt_flag) {
         script << " -p";
     }
     script << "\n";

@@ -108,7 +108,57 @@ std::wstring displayNameForAgentId(std::string_view agent_id) {
     if (agent_id == "fenrus") {
         return L"Fenrus";
     }
+    if (agent_id.find("worker-") == 0) {
+        size_t worker_num_pos = std::string_view("worker-").size();
+        size_t subworker_pos = agent_id.find("-subworker-");
+        if (subworker_pos == std::string_view::npos) {
+            return L"Worker " + utf8ToWideLocal(std::string(agent_id.substr(worker_num_pos)));
+        }
+        std::wstring worker_num = utf8ToWideLocal(std::string(agent_id.substr(worker_num_pos, subworker_pos - worker_num_pos)));
+        std::wstring subworker_num = utf8ToWideLocal(std::string(agent_id.substr(subworker_pos + std::string_view("-subworker-").size())));
+        return L"Subworker " + worker_num + L"." + subworker_num;
+    }
     return utf8ToWideLocal(std::string(agent_id));
+}
+
+bool isProcessStillRunning(unsigned int pid) {
+    if (pid == 0) {
+        return false;
+    }
+    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+    if (!process) {
+        return false;
+    }
+    DWORD wait = WaitForSingleObject(process, 0);
+    CloseHandle(process);
+    return wait == WAIT_TIMEOUT;
+}
+
+std::string classifyPersistedShutdownState(std::string state, bool shutdown_snapshot, unsigned int session_pid) {
+    state = toLowerCopy(trimCopy(std::move(state)));
+    if (shutdown_snapshot || state == "clean") {
+        return "clean";
+    }
+    if (state == "abrupt") {
+        return "abrupt";
+    }
+    if (state.empty() || state == "running") {
+        return isProcessStillRunning(session_pid) ? "running" : "abrupt";
+    }
+    return state;
+}
+
+std::wstring shutdownStateBadge(std::string_view shutdown_state) {
+    if (shutdown_state == "clean") {
+        return L"[clean exit] ";
+    }
+    if (shutdown_state == "abrupt") {
+        return L"[abrupt exit] ";
+    }
+    if (shutdown_state == "running") {
+        return L"[running] ";
+    }
+    return {};
 }
 
 std::string wideToUtf8Local(const std::wstring& text) {
@@ -925,6 +975,7 @@ constexpr int kNetworkFailureConfirmationCount = 2;
 constexpr unsigned long long kStalledRunRecoveryIdleMs = 120000;
 constexpr unsigned long long kStalledRunRecoveryRuntimeMs = 480000;
 constexpr unsigned long long kServerWaitRecoveryMs = 1800000;
+constexpr unsigned long long kLeaderServerWaitRecoveryMs = 600000;
 constexpr unsigned long long kStalledRunRecoveryCooldownMs = 30000;
 constexpr int kMaxStallRecoveriesWithoutProgress = 1;
 constexpr wchar_t kRestoreStateFileName[] = L"session_restore.json";
@@ -1094,6 +1145,7 @@ std::string describeCommandResult(const std::string& step, const CommandResult& 
 bool usesFreshReviewContext(std::string_view tag_prefix) {
     return startsWith(tag_prefix, "fenrus-review") ||
         startsWith(tag_prefix, "erasmus-review-") ||
+        tag_prefix.find("-review-by-") != std::string_view::npos ||
         startsWith(tag_prefix, "oversight-") ||
         startsWith(tag_prefix, "fenrus-validation");
 }
@@ -1228,6 +1280,81 @@ WorkerSubplanState workerSubplanStateFromJson(const json& payload) {
     state.subworkers_launched = payload.value("subworkers_launched", false);
     state.synthesis_started = payload.value("synthesis_started", false);
     return state;
+}
+
+json completionReviewStateToJson(const CompletionReviewState& state) {
+    return json{
+        {"primary_reviewer", state.primary_reviewer},
+        {"secondary_reviewer", state.secondary_reviewer},
+        {"primary_review", state.primary_review},
+        {"secondary_review", state.secondary_review},
+        {"review_round", state.review_round},
+        {"primary_review_complete", state.primary_review_complete},
+        {"secondary_review_complete", state.secondary_review_complete},
+        {"primary_wants_revision", state.primary_wants_revision},
+        {"secondary_wants_revision", state.secondary_wants_revision},
+    };
+}
+
+CompletionReviewState completionReviewStateFromJson(const json& payload) {
+    CompletionReviewState state;
+    state.primary_reviewer = payload.value("primary_reviewer", std::string{});
+    state.secondary_reviewer = payload.value("secondary_reviewer", std::string{});
+    state.primary_review = payload.value("primary_review", std::string{});
+    state.secondary_review = payload.value("secondary_review", std::string{});
+    state.review_round = payload.value("review_round", 0);
+    state.primary_review_complete = payload.value("primary_review_complete", false);
+    state.secondary_review_complete = payload.value("secondary_review_complete", false);
+    state.primary_wants_revision = payload.value("primary_wants_revision", false);
+    state.secondary_wants_revision = payload.value("secondary_wants_revision", false);
+    return state;
+}
+
+std::string reviewSubjectIdFromTag(const std::string& tag) {
+    static constexpr std::string_view kMarker = "-review-by-";
+    size_t pos = tag.find(kMarker);
+    if (pos == std::string::npos) {
+        return {};
+    }
+    return tag.substr(0, pos);
+}
+
+bool responseRequestsRevision(std::string text,
+                              std::string_view approve_decision,
+                              std::string_view revise_decision) {
+    text = toLowerCopy(std::move(text));
+    std::string approve = toLowerCopy(std::string(approve_decision));
+    std::string revise = toLowerCopy(std::string(revise_decision));
+    bool wants_revision = text.find(revise) != std::string::npos;
+    if (!wants_revision && text.find(approve) == std::string::npos) {
+        wants_revision = text.find("revise") != std::string::npos ||
+            text.find("fail") != std::string::npos;
+    }
+    return wants_revision;
+}
+
+enum class ValidationVerdict {
+    Unknown,
+    Pass,
+    PassWithNotes,
+    Fail,
+};
+
+ValidationVerdict parseValidationVerdict(std::string text) {
+    text = toLowerCopy(std::move(text));
+    if (text.find("verdict: pass with notes") != std::string::npos) {
+        return ValidationVerdict::PassWithNotes;
+    }
+    if (text.find("verdict: fail") != std::string::npos) {
+        return ValidationVerdict::Fail;
+    }
+    if (text.find("verdict: pass") != std::string::npos) {
+        return ValidationVerdict::Pass;
+    }
+    if (text.find("fail") != std::string::npos) {
+        return ValidationVerdict::Fail;
+    }
+    return ValidationVerdict::Unknown;
 }
 
 std::filesystem::path normalizedRestoreStatePath(std::filesystem::path path) {
@@ -1614,11 +1741,16 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     project_scan_status_ = "ok";
                     project_scan_error_.clear();
                     project_scan_retry_count_ = 0;
+                    retry_project_scan_after_trust_approval_ = false;
                     project_summary_ = result->summary;
                     ++token_metrics_.local_llm_calls;
                     addChatLine(L"System", L"Indexed project: " + toWide(project_summary_), kDimText);
                 } else if (!result->error.empty()) {
-                    if (result->error == "project scan timed out" &&
+                    if (retry_project_scan_after_trust_approval_) {
+                        retry_project_scan_after_trust_approval_ = false;
+                        project_scan_retry_count_ = 0;
+                        startProjectScan("trust approved");
+                    } else if (result->error == "project scan timed out" &&
                         project_scan_retry_count_ < kMaxAutomaticProjectScanRetries) {
                         ++project_scan_retry_count_;
                         addChatLine(L"System", L"Project indexing timed out. Retrying automatically.", kDimText);
@@ -2837,7 +2969,7 @@ void AppWindow::onDestroy() {
     appendRunLogEvent("run_end");
     persistRestorableSessionState(true);
     shutdownAutomation();
-    agents_.killAll();
+    agents_.clearAll();
     cleanupAutomationArtifactsOnExit();
 
     if (font_ui_) DeleteObject(font_ui_);
@@ -3039,6 +3171,15 @@ std::string AppWindow::buildAgentAttentionSummary(const std::string& agent_id) c
             std::ostringstream cpu_note;
             cpu_note << "cpu_percent=" << std::fixed << std::setprecision(1) << cpu_percent;
             notes.push_back(cpu_note.str());
+        }
+    }
+
+    if (auto review_it = completion_review_states_.find(agent_id);
+        review_it != completion_review_states_.end()) {
+        auto finished_it = worker_finished_.find(agent_id);
+        bool is_finished = finished_it != worker_finished_.end() && finished_it->second;
+        if (!is_finished) {
+        notes.push_back("awaiting completion approval");
         }
     }
 
@@ -3485,6 +3626,8 @@ void AppWindow::maybeRecoverStalledAgents() {
         envUnsignedLongLongOrDefault("WIZARD_TEAM_APP_STALLED_RUNTIME_MS", kStalledRunRecoveryRuntimeMs);
     const unsigned long long server_wait_threshold_ms =
         envUnsignedLongLongOrDefault("WIZARD_TEAM_APP_SERVER_WAIT_RECOVERY_MS", kServerWaitRecoveryMs);
+    const unsigned long long leader_server_wait_threshold_ms =
+        envUnsignedLongLongOrDefault("WIZARD_TEAM_APP_LEADER_SERVER_WAIT_RECOVERY_MS", kLeaderServerWaitRecoveryMs);
     const unsigned long long cooldown_ms =
         envUnsignedLongLongOrDefault("WIZARD_TEAM_APP_STALLED_COOLDOWN_MS", kStalledRunRecoveryCooldownMs);
     const double max_cpu_percent =
@@ -3532,11 +3675,16 @@ void AppWindow::maybeRecoverStalledAgents() {
         unsigned long long run_ms = proc->runDurationMs();
         unsigned long long server_wait_ms = proc->serverWaitDurationMs();
         bool server_waiting = proc->waitingForServerReply();
+        unsigned long long effective_server_wait_threshold_ms = server_wait_threshold_ms;
+        if (isLeaderId(agent_id)) {
+            effective_server_wait_threshold_ms =
+                std::min(effective_server_wait_threshold_ms, leader_server_wait_threshold_ms);
+        }
         double cpu_percent = proc->sampleCpuUsagePercent();
         bool stalled = false;
         if (server_waiting) {
             stalled = idle_ms >= idle_threshold_ms &&
-                server_wait_ms >= server_wait_threshold_ms;
+                server_wait_ms >= effective_server_wait_threshold_ms;
         } else {
             stalled = idle_ms >= idle_threshold_ms &&
                 run_ms >= runtime_threshold_ms &&
@@ -3577,6 +3725,9 @@ void AppWindow::maybeRecoverStalledAgents() {
         if (server_waiting) {
             reason << "request already accepted by Codex; waiting for server reply for "
                    << (server_wait_ms / 1000ULL) << "s with no new protocol output";
+            if (isLeaderId(agent_id) && effective_server_wait_threshold_ms < server_wait_threshold_ms) {
+                reason << " on a leader supervision turn";
+            }
         } else if (idle_ms >= idle_threshold_ms) {
             reason << "no output for " << (idle_ms / 1000ULL)
                    << "s with low CPU (" << std::fixed << std::setprecision(1)
@@ -4084,6 +4235,7 @@ void AppWindow::spawnWorkers(const std::string& erasmusPlan) {
     worker_last_redirect_instruction_.clear();
     leader_transcript_size_at_note_.clear();
     leader_last_peer_note_.clear();
+    completion_review_states_.clear();
     worker_subplan_states_.clear();
 
     addChatLine(L"System", L"Workers are launching in live terminal sessions and planning their own sub-teams.", kDimText, true);
@@ -4171,6 +4323,229 @@ void AppWindow::finishWorkerSubplanReview(const std::string& worker_id) {
     }
 
     launchSubworkersFor(worker_id);
+}
+
+void AppWindow::startCompletionReview(const std::string& subject_id) {
+    if (subject_id.empty()) {
+        return;
+    }
+    auto result_it = last_completed_response_.find(subject_id);
+    if (result_it == last_completed_response_.end()) {
+        return;
+    }
+
+    CompletionReviewState& state = completion_review_states_[subject_id];
+    state.primary_review.clear();
+    state.secondary_review.clear();
+    state.primary_review_complete = false;
+    state.secondary_review_complete = false;
+    state.primary_wants_revision = false;
+    state.secondary_wants_revision = false;
+
+    std::string prompt;
+    if (isSubworkerId(subject_id)) {
+        state.primary_reviewer = parentWorkerIdForSubworker(subject_id);
+        state.secondary_reviewer.clear();
+        if (state.primary_reviewer.empty()) {
+            completion_review_states_.erase(subject_id);
+            return;
+        }
+
+        auto plan_it = worker_subplan_states_.find(state.primary_reviewer);
+        std::string assignment = plan_it == worker_subplan_states_.end() ? std::string{} : plan_it->second.assignment;
+        std::string plan = plan_it == worker_subplan_states_.end() ? std::string{} : plan_it->second.plan;
+        int subworker_index = 0;
+        if (size_t dash = subject_id.rfind('-'); dash != std::string::npos) {
+            subworker_index = std::max(0, std::atoi(subject_id.substr(dash + 1).c_str()));
+        }
+        std::string section = (plan_it == worker_subplan_states_.end() || subworker_index <= 0)
+            ? std::string{}
+            : extractSubworkerSection(plan_it->second.plan, subworker_index);
+
+        prompt =
+            "You are " + state.primary_reviewer + " inside Wizard Team App. "
+            "Review the completed result from " + subject_id + ". "
+            "Decide whether it is ready to accept or must be improved before you continue. "
+            "Start with the single highest-risk gap you can verify quickly. "
+            + readOnlyReviewRules() + " "
+            "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
+            "Original task:\n" + current_task_utf8_ + "\n\n"
+            "Your assignment from Erasmus:\n" + assignment + "\n\n"
+            "Approved worker sub-plan:\n" + plan + "\n\n"
+            "Subworker section:\n" + section + "\n\n"
+            "Completed result from " + subject_id + ":\n" + result_it->second;
+    } else if (isPrimaryWorkerId(subject_id)) {
+        state.primary_reviewer = "erasmus";
+        state.secondary_reviewer = "fenrus";
+        auto plan_it = worker_subplan_states_.find(subject_id);
+        std::string assignment = plan_it == worker_subplan_states_.end() ? std::string{} : plan_it->second.assignment;
+        std::string plan = plan_it == worker_subplan_states_.end() ? std::string{} : plan_it->second.plan;
+
+        prompt =
+            "You are Wizard Erasmus, reviewing " + subject_id + "'s completed execution result. "
+            "Decide whether it is ready to accept or must be improved before the team can move on. "
+            "Start with the highest-risk gap you can verify quickly. "
+            + readOnlyReviewRules() + " "
+            "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
+            "Original task:\n" + current_task_utf8_ + "\n\n"
+            "Worker assignment:\n" + assignment + "\n\n"
+            "Approved worker sub-plan:\n" + plan + "\n\n"
+            "Completed worker result:\n" + result_it->second;
+    } else {
+        completion_review_states_.erase(subject_id);
+        return;
+    }
+
+    routePromptToAgent(state.primary_reviewer, prompt, L"System", false,
+        subject_id + "-review-by-" + state.primary_reviewer);
+    updateAgentStatus(subject_id, "reviewing");
+}
+
+void AppWindow::recordCompletionReview(const std::string& subject_id,
+                                       const std::string& reviewer_id,
+                                       const std::string& response) {
+    auto it = completion_review_states_.find(subject_id);
+    if (it == completion_review_states_.end()) {
+        return;
+    }
+
+    auto subject_label = [&]() {
+        if (const TreeAgent* agent = findTreeAgent(tree_agents_, subject_id)) {
+            return agent->label;
+        }
+        return displayNameForAgentId(subject_id);
+    };
+
+    auto request_rework = [&](const std::wstring& requester_label, const std::string& review_text) {
+        CompletionReviewState& state = it->second;
+        if (state.review_round >= kMaxReviewRounds) {
+            updateAgentStatus(subject_id, "paused");
+            addChatLine(L"System",
+                requester_label + L" still does not approve " + subject_label() +
+                    L" after repeated revisions. Manual intervention is required.",
+                kErrorColor);
+            return;
+        }
+
+        ++state.review_round;
+        std::string prompt;
+        if (isSubworkerId(subject_id)) {
+            std::string parent_worker = parentWorkerIdForSubworker(subject_id);
+            auto plan_it = worker_subplan_states_.find(parent_worker);
+            std::string assignment = plan_it == worker_subplan_states_.end() ? std::string{} : plan_it->second.assignment;
+            std::string plan = plan_it == worker_subplan_states_.end() ? std::string{} : plan_it->second.plan;
+            int subworker_index = 0;
+            if (size_t dash = subject_id.rfind('-'); dash != std::string::npos) {
+                subworker_index = std::max(0, std::atoi(subject_id.substr(dash + 1).c_str()));
+            }
+            std::string section = (plan_it == worker_subplan_states_.end() || subworker_index <= 0)
+                ? std::string{}
+                : extractSubworkerSection(plan_it->second.plan, subworker_index);
+
+            prompt =
+                "You are " + subject_id + " inside Wizard Team App. "
+                "Execute your subtask directly in the target project again. "
+                "Your previous result was not approved. Improve the work accordingly, verify the corrected result, "
+                "and summarize only what you directly completed.\n\n"
+                "Original task:\n" + current_task_utf8_ + "\n\n"
+                "Your parent worker assignment:\n" + assignment + "\n\n"
+                "Approved worker sub-plan:\n" + plan + "\n\n"
+                "Your subworker section:\n" + section + "\n\n"
+                "Previous result:\n" + last_completed_response_[subject_id] + "\n\n"
+                "Review feedback:\n" + review_text;
+        } else {
+            auto plan_it = worker_subplan_states_.find(subject_id);
+            std::string assignment = plan_it == worker_subplan_states_.end() ? std::string{} : plan_it->second.assignment;
+            std::string plan = plan_it == worker_subplan_states_.end() ? std::string{} : plan_it->second.plan;
+
+            prompt =
+                "You are " + subject_id + " inside Wizard Team App. "
+                "Your current result for your worker assignment was not approved before acceptance. "
+                "Improve the work for your assignment directly as needed, verify the corrected result, "
+                "and return one concise updated result for Erasmus.\n\n"
+                "Original task:\n" + current_task_utf8_ + "\n\n"
+                "Your assignment from Erasmus:\n" + assignment + "\n\n"
+                "Approved worker sub-plan:\n" + plan + "\n\n"
+                "Previous result:\n" + last_completed_response_[subject_id] + "\n\n"
+                "Review feedback:\n" + review_text;
+        }
+
+        routePromptToAgent(subject_id, prompt, L"System", false,
+            subject_id + "-rework");
+        updateAgentStatus(subject_id, "working");
+        addChatLine(L"System",
+            requester_label + L" requested revisions before accepting " + subject_label() + L".",
+            kErrorColor);
+    };
+
+    auto finalize_approved = [&]() {
+        worker_finished_[subject_id] = true;
+        completion_review_states_.erase(subject_id);
+        updateAgentStatus(subject_id, "done");
+        if (isSubworkerId(subject_id)) {
+            std::string parent_worker = parentWorkerIdForSubworker(subject_id);
+            if (!parent_worker.empty() && areAllSubworkersDone(parent_worker)) {
+                onSubworkersDone(parent_worker);
+            }
+            return;
+        }
+
+        if (!worker_finished_[subject_id]) {
+            return;
+        }
+        ++workers_done_;
+        if (workers_done_ >= kWorkerCount) {
+            onWorkersDone();
+        }
+    };
+
+    CompletionReviewState& state = it->second;
+    if (reviewer_id == state.primary_reviewer) {
+        state.primary_review = response;
+        state.primary_review_complete = true;
+        state.primary_wants_revision = responseRequestsRevision(
+            response, "decision: approve", "decision: revise");
+        if (state.primary_wants_revision) {
+            request_rework(displayNameForAgentId(reviewer_id), response);
+            return;
+        }
+        if (!state.secondary_reviewer.empty()) {
+            auto plan_it = worker_subplan_states_.find(subject_id);
+            std::string assignment = plan_it == worker_subplan_states_.end() ? std::string{} : plan_it->second.assignment;
+            std::string plan = plan_it == worker_subplan_states_.end() ? std::string{} : plan_it->second.plan;
+            std::string prompt =
+                "You are Fenrus, reviewing " + subject_id + "'s completed execution result. "
+                "Decide whether it is ready to accept or must be improved before the team can move on. "
+                "Start with the highest-risk gap you can verify quickly. "
+                + readOnlyReviewRules() + " "
+                "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
+                "Original task:\n" + current_task_utf8_ + "\n\n"
+                "Worker assignment:\n" + assignment + "\n\n"
+                "Approved worker sub-plan:\n" + plan + "\n\n"
+                "Completed worker result:\n" + last_completed_response_[subject_id] + "\n\n"
+                "Erasmus review:\n" + state.primary_review;
+            routePromptToAgent(state.secondary_reviewer, prompt, L"System", false,
+                subject_id + "-review-by-" + state.secondary_reviewer);
+            updateAgentStatus(subject_id, "reviewing");
+            return;
+        }
+        finalize_approved();
+        return;
+    }
+
+    if (reviewer_id != state.secondary_reviewer) {
+        return;
+    }
+
+    state.secondary_review = response;
+    state.secondary_review_complete = true;
+    state.secondary_wants_revision = responseRequestsRevision(
+        response, "decision: approve", "decision: revise");
+    if (state.secondary_wants_revision) {
+        request_rework(displayNameForAgentId(reviewer_id), response);
+        return;
+    }
+    finalize_approved();
 }
 
 void AppWindow::launchSubworkersFor(const std::string& worker_id) {
@@ -4312,9 +4687,73 @@ void AppWindow::onSynthesisDone(const std::string& synthesis) {
     routePromptToAgent("fenrus", prompt, L"System", false, "fenrus-validation");
 }
 
+void AppWindow::handleValidationFailure(const std::string& validation) {
+    validation_result_ = validation;
+    oversight_round_ = 0;
+
+    if (run_mode_ == TeamRunMode::Simple) {
+        worker_finished_[simple_execution_agent_] = false;
+        setPhase(Phase::Execution, "simple_validation_failed");
+        updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
+        updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
+        addChatLine(L"System",
+            displayNameForAgentId(simple_supervisor_agent_) + L" requested execution revisions before completion.",
+            kErrorColor);
+        setStatusText(0, L"Execution phase");
+
+        std::string prompt =
+            "You are " + simple_execution_agent_ + " inside Wizard Team App simple mode. "
+            "Execute the task directly using the agreed plan again. "
+            "The supervisor did not approve the current result. Improve the work accordingly, "
+            "verify the corrected result, and report only the concrete completed result.\n\n"
+            "Original task:\n" + current_task_utf8_ + "\n\n"
+            "Agreed plan:\n" + erasmus_plan_ + "\n\n"
+            "Previous result:\n" + synthesis_result_ + "\n\n"
+            "Validation feedback from " + simple_supervisor_agent_ + ":\n" + validation;
+        routePromptToAgent(simple_execution_agent_, prompt, L"System", false,
+            "simple-execution-" + simple_execution_agent_ + "-rework");
+        updateAgentStatus(simple_execution_agent_, "working");
+        return;
+    }
+
+    setPhase(Phase::Synthesis, "validation_failed");
+    updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
+    updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
+    addChatLine(L"System",
+        displayNameForAgentId(validationAgentId()) + L" requested synthesis revisions before completion.",
+        kErrorColor);
+    setStatusText(0, L"Synthesis phase");
+
+    std::ostringstream outputs;
+    for (const auto& worker : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+        outputs << "=== " << worker << " ===\n"
+                << last_completed_response_[worker] << "\n\n";
+    }
+
+    std::string prompt =
+        "You are Wizard Erasmus. Revise the final synthesis because validation did not approve it. "
+        "Correct unsupported claims, address the validation findings, and return one revised final summary. "
+        "Only claim checks you directly performed or that are explicitly supported by the worker outputs.\n\n"
+        "Original task:\n" + current_task_utf8_ + "\n\n"
+        "Current synthesis:\n" + synthesis_result_ + "\n\n"
+        "Validation feedback:\n" + validation + "\n\n"
+        "Worker outputs:\n" + outputs.str();
+    routePromptToAgent("erasmus", prompt, L"System", false, "erasmus-synthesis-revise");
+}
+
 void AppWindow::onValidationDone(const std::string& validation) {
+    ValidationVerdict verdict = parseValidationVerdict(validation);
+    if (verdict == ValidationVerdict::Fail || verdict == ValidationVerdict::Unknown) {
+        handleValidationFailure(validation);
+        return;
+    }
+
     setPhase(Phase::Complete, "validation_done");
     validation_result_ = validation;
+    if (run_mode_ == TeamRunMode::Simple && !simple_execution_agent_.empty()) {
+        worker_finished_[simple_execution_agent_] = true;
+        updateAgentStatus(simple_execution_agent_, "done");
+    }
     updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
     updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
     addChatLine(L"System", L"Task complete. Summary is available in the Summary tab.", kDimText);
@@ -4378,6 +4817,10 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
         return revise;
     };
     auto restoreNonLeaderStatus = [&](const std::string& agent_id) {
+        if (completion_review_states_.contains(agent_id) && !worker_finished_[agent_id]) {
+            updateAgentStatus(agent_id, "reviewing");
+            return;
+        }
         if (isPrimaryWorkerId(agent_id)) {
             auto state_it = worker_subplan_states_.find(agent_id);
             if (state_it != worker_subplan_states_.end()) {
@@ -4488,6 +4931,17 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
         }
     }
 
+    if (std::string review_subject = reviewSubjectIdFromTag(prompt.tag); !review_subject.empty()) {
+        addChatLine(label, toWide(prompt.response), color);
+        if (isLeaderId(base_id)) {
+            updateAgentStatus(base_id, leaderBaselineStatus(base_id));
+        } else {
+            restoreNonLeaderStatus(base_id);
+        }
+        recordCompletionReview(review_subject, base_id, prompt.response);
+        return;
+    }
+
     if (startsWith(prompt.tag, "fenrus-review")) {
         fenrus_history_ += "\n" + prompt.response;
         addChatLine(L"Fenrus", toWide(prompt.response), color, true);
@@ -4536,27 +4990,16 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
 
     if (isSubworkerId(base_id) && startsWith(prompt.tag, base_id + "-")) {
         addChatLine(label, toWide(prompt.response), color);
-        if (!worker_finished_[base_id]) {
-            worker_finished_[base_id] = true;
-        }
-        updateAgentStatus(base_id, "done");
-        std::string parent_worker = parentWorkerIdForSubworker(base_id);
-        if (!parent_worker.empty() && areAllSubworkersDone(parent_worker)) {
-            onSubworkersDone(parent_worker);
-        }
+        worker_finished_[base_id] = false;
+        startCompletionReview(base_id);
         return;
     }
 
-    if (isPrimaryWorkerId(base_id) && startsWith(prompt.tag, base_id + "-synthesis")) {
+    if (isPrimaryWorkerId(base_id) &&
+        (startsWith(prompt.tag, base_id + "-synthesis") || startsWith(prompt.tag, base_id + "-rework"))) {
         addChatLine(label, toWide(prompt.response), color);
-        if (!worker_finished_[base_id]) {
-            worker_finished_[base_id] = true;
-            ++workers_done_;
-        }
-        updateAgentStatus(base_id, "done");
-        if (workers_done_ >= kWorkerCount) {
-            onWorkersDone();
-        }
+        worker_finished_[base_id] = false;
+        startCompletionReview(base_id);
         return;
     }
 
@@ -4763,8 +5206,8 @@ void AppWindow::launchSimpleExecution() {
 void AppWindow::onSimpleExecutionDone(const std::string& executor_id, const std::string& result) {
     synthesis_result_ = result;
     synthesis_agent_id_ = executor_id;
-    worker_finished_[executor_id] = true;
-    updateAgentStatus(executor_id, "done");
+    worker_finished_[executor_id] = false;
+    updateAgentStatus(executor_id, "working");
 
     setPhase(Phase::Validation, "simple_execution_done");
     oversight_round_ = 0;
@@ -4820,7 +5263,12 @@ std::filesystem::path AppWindow::teamPlanPath() const {
     if (target_project_path_.empty()) {
         return {};
     }
-    std::filesystem::path project_root = resolvePlanFileProjectRoot(std::filesystem::u8path(target_project_path_));
+    std::error_code ec;
+    std::filesystem::path project_root = std::filesystem::u8path(target_project_path_);
+    if (std::filesystem::is_regular_file(project_root, ec)) {
+        project_root = project_root.parent_path();
+    }
+    project_root = std::filesystem::absolute(project_root, ec).lexically_normal();
     if (project_root.empty()) {
         return {};
     }
@@ -5253,6 +5701,7 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     session_title_ = deriveSessionTitle(current_task_utf8_, target_project_path_);
     refreshSessionTitleUi();
     project_scan_retry_count_ = 0;
+    retry_project_scan_after_trust_approval_ = false;
     erasmus_plan_.clear();
     erasmus_history_.clear();
     fenrus_history_.clear();
@@ -5263,6 +5712,7 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     validation_result_.clear();
     worker_finished_.clear();
     worker_subplan_states_.clear();
+    completion_review_states_.clear();
     last_completed_response_.clear();
     selected_agent_id_.clear();
     selected_terminal_agent_id_.clear();
@@ -5774,6 +6224,7 @@ void AppWindow::pollAutomation() {
     }
 
     std::string data((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    input.close();
     if (data.empty()) {
         return;
     }
@@ -5960,7 +6411,9 @@ std::string AppWindow::buildSnapshot() {
     snap["run_artifact_dir"] = run_artifact_dir_.u8string();
     snap["run_log_path"] = run_log_path_.u8string();
     snap["restore_state_path"] = restore_state_path_.u8string();
+    snap["session_id"] = session_id_;
     snap["shutdown_reason"] = shutdown_reason_;
+    snap["shutdown_state"] = "running";
     snap["default_provider"] = launchPresetName(default_profile_.preset);
     snap["codex_cli_available"] = codexCliAvailable();
     snap["codex_cli_path"] = resolveCodexCliPath();
@@ -6032,6 +6485,8 @@ std::string AppWindow::buildSnapshot() {
             {"phase", entry.phase},
             {"saved_at", entry.saved_at},
             {"project_path", entry.project_path},
+            {"session_pid", entry.session_pid},
+            {"shutdown_state", entry.shutdown_state},
         });
     }
     snap["recent_restore_sessions"] = recent;
@@ -6040,25 +6495,6 @@ std::string AppWindow::buildSnapshot() {
 
 void AppWindow::refreshRecentRestoreEntries() {
     recent_restore_entries_.clear();
-
-    auto entry_from_json = [](const json& item) -> std::optional<RecentRestoreEntry> {
-        if (!item.is_object()) {
-            return std::nullopt;
-        }
-        RecentRestoreEntry entry;
-        entry.state_path = std::filesystem::u8path(item.value("state_path", std::string{}));
-        entry.run_dir = std::filesystem::u8path(item.value("run_dir", std::string{}));
-        entry.session_id = item.value("session_id", std::string{});
-        entry.session_title = item.value("session_title", std::string{});
-        entry.task_excerpt = item.value("task_excerpt", std::string{});
-        entry.phase = item.value("phase", std::string{});
-        entry.saved_at = item.value("saved_at", std::string{});
-        entry.project_path = item.value("project_path", std::string{});
-        if (entry.state_path.empty()) {
-            return std::nullopt;
-        }
-        return entry;
-    };
 
     auto entry_from_state_file = [&](const std::filesystem::path& state_path) -> std::optional<RecentRestoreEntry> {
         std::ifstream input(state_path, std::ios::binary);
@@ -6076,13 +6512,68 @@ void AppWindow::refreshRecentRestoreEntries() {
             entry.phase = state.value("phase", std::string{});
             entry.saved_at = state.value("saved_at", std::string{});
             entry.project_path = state.value("target_project_path", std::string{});
+            entry.session_pid = state.value("session_pid", static_cast<unsigned int>(0));
+            entry.shutdown_state = classifyPersistedShutdownState(
+                state.value("shutdown_state", std::string{}),
+                state.value("shutdown_snapshot", false),
+                entry.session_pid);
             return entry;
         } catch (...) {
             return std::nullopt;
         }
     };
 
-    auto append_if_valid = [&](const RecentRestoreEntry& candidate, std::set<std::wstring>& seen_paths) {
+    auto entry_from_json = [&](const json& item) -> std::optional<RecentRestoreEntry> {
+        if (!item.is_object()) {
+            return std::nullopt;
+        }
+        RecentRestoreEntry entry;
+        entry.state_path = std::filesystem::u8path(item.value("state_path", std::string{}));
+        entry.run_dir = std::filesystem::u8path(item.value("run_dir", std::string{}));
+        entry.session_id = item.value("session_id", std::string{});
+        entry.session_title = item.value("session_title", std::string{});
+        entry.task_excerpt = item.value("task_excerpt", std::string{});
+        entry.phase = item.value("phase", std::string{});
+        entry.saved_at = item.value("saved_at", std::string{});
+        entry.project_path = item.value("project_path", std::string{});
+        entry.session_pid = item.value("session_pid", static_cast<unsigned int>(0));
+        entry.shutdown_state = classifyPersistedShutdownState(
+            item.value("shutdown_state", std::string{}),
+            item.value("shutdown_snapshot", false),
+            entry.session_pid);
+        if (entry.state_path.empty()) {
+            return std::nullopt;
+        }
+        if (auto refreshed = entry_from_state_file(entry.state_path)) {
+            if (refreshed->session_title.empty()) {
+                refreshed->session_title = entry.session_title;
+            }
+            if (refreshed->task_excerpt.empty()) {
+                refreshed->task_excerpt = entry.task_excerpt;
+            }
+            if (refreshed->phase.empty()) {
+                refreshed->phase = entry.phase;
+            }
+            if (refreshed->saved_at.empty()) {
+                refreshed->saved_at = entry.saved_at;
+            }
+            if (refreshed->project_path.empty()) {
+                refreshed->project_path = entry.project_path;
+            }
+            if (refreshed->run_dir.empty()) {
+                refreshed->run_dir = entry.run_dir;
+            }
+            if (refreshed->session_id.empty()) {
+                refreshed->session_id = entry.session_id;
+            }
+            return refreshed;
+        }
+        return entry;
+    };
+
+    auto append_if_valid = [&](const RecentRestoreEntry& candidate,
+                               std::set<std::wstring>& seen_paths,
+                               std::map<std::string, size_t>& seen_sessions) {
         std::error_code ec;
         if (candidate.state_path.empty() || !std::filesystem::exists(candidate.state_path, ec)) {
             return;
@@ -6098,10 +6589,23 @@ void AppWindow::refreshRecentRestoreEntries() {
         if (entry.run_dir.empty()) {
             entry.run_dir = entry.state_path.parent_path();
         }
+        if (!entry.session_id.empty()) {
+            if (auto it = seen_sessions.find(entry.session_id); it != seen_sessions.end()) {
+                if (entry.saved_at > recent_restore_entries_[it->second].saved_at) {
+                    recent_restore_entries_[it->second] = std::move(entry);
+                }
+                return;
+            }
+        }
+        size_t index = recent_restore_entries_.size();
         recent_restore_entries_.push_back(std::move(entry));
+        if (!recent_restore_entries_.back().session_id.empty()) {
+            seen_sessions[recent_restore_entries_.back().session_id] = index;
+        }
     };
 
     std::set<std::wstring> seen_paths;
+    std::map<std::string, size_t> seen_sessions;
     std::filesystem::path index_path = sharedRecentSessionIndexPath();
     std::ifstream input(index_path, std::ios::binary);
     if (input) {
@@ -6110,7 +6614,7 @@ void AppWindow::refreshRecentRestoreEntries() {
             if (entries.is_array()) {
                 for (const auto& item : entries) {
                     if (auto entry = entry_from_json(item)) {
-                        append_if_valid(*entry, seen_paths);
+                        append_if_valid(*entry, seen_paths, seen_sessions);
                     }
                 }
             }
@@ -6150,7 +6654,7 @@ void AppWindow::refreshRecentRestoreEntries() {
                         continue;
                     }
                     if (auto entry = entry_from_state_file(candidate)) {
-                        append_if_valid(*entry, seen_paths);
+                        append_if_valid(*entry, seen_paths, seen_sessions);
                     }
                 }
             }
@@ -6183,6 +6687,7 @@ void AppWindow::showRecentRestoreMenu() {
             if (!entry.saved_at.empty()) {
                 line += utf8ToWideLocal(entry.saved_at) + L"  ";
             }
+            line += shutdownStateBadge(entry.shutdown_state);
             if (!entry.phase.empty()) {
                 line += L"[" + utf8ToWideLocal(entry.phase) + L"] ";
             }
@@ -6262,7 +6767,9 @@ void AppWindow::persistRestorableSessionState(bool shutdown_snapshot) {
     json state{
         {"version", 1},
         {"session_id", session_id_},
+        {"session_pid", static_cast<unsigned int>(GetCurrentProcessId())},
         {"saved_at", timestampForFilename()},
+        {"shutdown_state", shutdown_snapshot ? "clean" : "running"},
         {"shutdown_snapshot", shutdown_snapshot},
         {"shutdown_reason", shutdown_reason_},
         {"phase", currentPhaseLabel()},
@@ -6354,6 +6861,12 @@ void AppWindow::persistRestorableSessionState(bool shutdown_snapshot) {
         worker_subplans[agent_id] = workerSubplanStateToJson(subplan);
     }
     state["worker_subplan_states"] = worker_subplans;
+
+    json completion_reviews = json::object();
+    for (const auto& [agent_id, review] : completion_review_states_) {
+        completion_reviews[agent_id] = completionReviewStateToJson(review);
+    }
+    state["completion_review_states"] = completion_reviews;
 
     json redirects_without_progress = json::object();
     for (const auto& [agent_id, count] : worker_redirects_without_progress_) {
@@ -6474,6 +6987,8 @@ void AppWindow::persistRestorableSessionState(bool shutdown_snapshot) {
         {"phase", currentPhaseLabel()},
         {"saved_at", state.value("saved_at", std::string{})},
         {"project_path", target_project_path_},
+        {"session_pid", static_cast<unsigned int>(GetCurrentProcessId())},
+        {"shutdown_state", state.value("shutdown_state", std::string{"running"})},
     });
 
     std::sort(kept.begin(), kept.end(), [](const json& lhs, const json& rhs) {
@@ -6540,6 +7055,10 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
     } catch (...) {
         return false;
     }
+    std::string restored_shutdown_state = classifyPersistedShutdownState(
+        payload.value("shutdown_state", std::string{}),
+        payload.value("shutdown_snapshot", false),
+        payload.value("session_pid", static_cast<unsigned int>(0)));
 
     if (project_scan_thread_.joinable()) {
         ++project_scan_generation_;
@@ -6554,6 +7073,10 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
     had_agent_errors_ = false;
     automation_trust_decision_.reset();
 
+    std::string restored_session_id = payload.value("session_id", session_id_);
+    if (!trimCopy(restored_session_id).empty()) {
+        session_id_ = restored_session_id;
+    }
     current_task_utf8_ = payload.value("current_task", std::string{});
     target_project_path_ = payload.value("target_project_path", std::string{});
     session_title_ = payload.value("session_title", deriveSessionTitle(current_task_utf8_, target_project_path_));
@@ -6656,6 +7179,13 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
     if (payload.contains("worker_subplan_states") && payload["worker_subplan_states"].is_object()) {
         for (auto it = payload["worker_subplan_states"].begin(); it != payload["worker_subplan_states"].end(); ++it) {
             worker_subplan_states_[it.key()] = workerSubplanStateFromJson(it.value());
+        }
+    }
+
+    completion_review_states_.clear();
+    if (payload.contains("completion_review_states") && payload["completion_review_states"].is_object()) {
+        for (auto it = payload["completion_review_states"].begin(); it != payload["completion_review_states"].end(); ++it) {
+            completion_review_states_[it.key()] = completionReviewStateFromJson(it.value());
         }
     }
 
@@ -6805,9 +7335,15 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
         break;
     }
 
-    addChatLine(L"System",
-        L"Restored Team App session from " + state_path.wstring() + L".",
-        kDimText);
+    std::wstring restore_message = L"Restored Team App session from " + state_path.wstring() + L".";
+    COLORREF restore_color = kDimText;
+    if (restored_shutdown_state == "abrupt") {
+        restore_message += L" Previous exit appears abrupt.";
+        restore_color = kErrorColor;
+    } else if (restored_shutdown_state == "clean") {
+        restore_message += L" Previous exit was clean.";
+    }
+    addChatLine(L"System", restore_message, restore_color);
     appendRunLogEvent("session_restored", state_path.string());
 
     for (auto* proc : agents_.getAll()) {
@@ -7014,10 +7550,14 @@ bool AppWindow::ensureProjectTrust(const std::string& cwd) {
         }
         trust_status_ = "trusted";
         pending_trust_project_.clear();
-        if (same_project_path(path) &&
-            (project_scan_status_ == "error" || project_scan_status_ == "idle")) {
-            project_scan_retry_count_ = 0;
-            startProjectScan("trust approved");
+        if (same_project_path(path)) {
+            if (project_scan_status_ == "running") {
+                retry_project_scan_after_trust_approval_ = true;
+            } else if (project_scan_status_ == "error" || project_scan_status_ == "idle") {
+                retry_project_scan_after_trust_approval_ = false;
+                project_scan_retry_count_ = 0;
+                startProjectScan("trust approved");
+            }
         }
         return true;
     }
@@ -7038,10 +7578,14 @@ bool AppWindow::ensureProjectTrust(const std::string& cwd) {
 
     trust_status_ = "trusted";
     pending_trust_project_.clear();
-    if (same_project_path(path) &&
-        (project_scan_status_ == "error" || project_scan_status_ == "idle")) {
-        project_scan_retry_count_ = 0;
-        startProjectScan("trust approved");
+    if (same_project_path(path)) {
+        if (project_scan_status_ == "running") {
+            retry_project_scan_after_trust_approval_ = true;
+        } else if (project_scan_status_ == "error" || project_scan_status_ == "idle") {
+            retry_project_scan_after_trust_approval_ = false;
+            project_scan_retry_count_ = 0;
+            startProjectScan("trust approved");
+        }
     }
     return true;
 }

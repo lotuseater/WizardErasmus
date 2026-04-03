@@ -59,13 +59,14 @@ def main() -> int:
     state_path = Path(os.environ.get("WIZARD_FAKE_CODEX_STATE", Path.cwd() / "_fake_codex_state.json"))
     state = load_state(state_path)
     fail_once = os.environ.get("WIZARD_FAKE_CODEX_FAIL_ONCE") == "1"
-    append_capture({
+    capture = {
         "args": args,
         "prompt_arg": prompt_arg,
         "prompt": prompt,
         "resume_mode": resume_mode,
         "thread_id": thread_id,
-    })
+    }
+    append_capture(capture)
     append_log(f"args={args!r} prompt_arg={prompt_arg!r} prompt={prompt!r} fail_once={fail_once} state={state!r}")
 
     sys.stdout.write(json.dumps({"type": "thread.started", "thread_id": thread_id}) + "\n")
@@ -88,15 +89,32 @@ def main() -> int:
         delay_once_ms = max(0, int(os.environ.get("WIZARD_FAKE_CODEX_DELAY_ONCE_MS", "0")))
     except ValueError:
         delay_once_ms = 0
+    try:
+        leader_supervision_delay_once_ms = max(
+            0, int(os.environ.get("WIZARD_FAKE_CODEX_LEADER_SUPERVISION_DELAY_ONCE_MS", "0"))
+        )
+    except ValueError:
+        leader_supervision_delay_once_ms = 0
     if delay_once_ms and not state.get("delayed_once"):
         state["delayed_once"] = True
         save_state(state_path, state)
         delay_ms = max(delay_ms, delay_once_ms)
+    if (
+        leader_supervision_delay_once_ms
+        and "supervising a live wizard team app run" in prompt.lower()
+        and not state.get("delayed_leader_supervision_once")
+    ):
+        state["delayed_leader_supervision_once"] = True
+        save_state(state_path, state)
+        delay_ms = max(delay_ms, leader_supervision_delay_once_ms)
     if delay_ms:
         time.sleep(delay_ms / 1000.0)
 
-    response = build_response(prompt)
+    response = build_response(prompt, state)
+    save_state(state_path, state)
     append_log(f"responding={response!r}")
+    capture["response"] = response
+    append_capture(capture)
     sys.stdout.write(json.dumps({
         "type": "item.completed",
         "item": {

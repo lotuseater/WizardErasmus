@@ -44,6 +44,18 @@ struct WorkerSubplanState {
     bool synthesis_started = false;
 };
 
+struct CompletionReviewState {
+    std::string primary_reviewer;
+    std::string secondary_reviewer;
+    std::string primary_review;
+    std::string secondary_review;
+    int review_round = 0;
+    bool primary_review_complete = false;
+    bool secondary_review_complete = false;
+    bool primary_wants_revision = false;
+    bool secondary_wants_revision = false;
+};
+
 class AppWindow {
 public:
     void setRestoreRequestPath(const std::filesystem::path& path) { requested_restore_path_ = path; }
@@ -147,6 +159,10 @@ private:
     void startWorkerSubplanReview(const std::string& worker_id);
     void finishWorkerSubplanReview(const std::string& worker_id);
     void launchSubworkersFor(const std::string& worker_id);
+    void startCompletionReview(const std::string& subject_id);
+    void recordCompletionReview(const std::string& subject_id, const std::string& reviewer_id,
+                                const std::string& response);
+    void handleValidationFailure(const std::string& validation);
     bool areAllSubworkersDone(const std::string& worker_id) const;
     void onSubworkersDone(const std::string& worker_id);
     AgentProcess* ensureAgentSession(const std::string& id, const std::wstring& label,
@@ -283,6 +299,8 @@ private:
         std::string phase;
         std::string saved_at;
         std::string project_path;
+        unsigned int session_pid = 0;
+        std::string shutdown_state;
     };
 
     std::string erasmus_history_;
@@ -299,8 +317,10 @@ private:
     std::string synthesis_agent_id_ = "erasmus";
     std::string validation_agent_id_ = "fenrus";
     int project_scan_retry_count_ = 0;
+    bool retry_project_scan_after_trust_approval_ = false;
     bool plan_review_pending_ = false;
     std::map<std::string, WorkerSubplanState> worker_subplan_states_;
+    std::map<std::string, CompletionReviewState> completion_review_states_;
     std::map<std::string, int> worker_redirects_without_progress_;
     std::map<std::string, size_t> worker_transcript_size_at_redirect_;
     std::map<std::string, std::string> worker_last_redirect_instruction_;

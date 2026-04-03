@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import sys
@@ -7,6 +8,38 @@ from pathlib import Path
 
 def env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def append_capture(payload: dict) -> None:
+    capture_path = os.environ.get("WIZARD_FAKE_AGENT_CAPTURE_PATH")
+    if not capture_path:
+        return
+    path = Path(capture_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload) + "\n")
+
+
+def load_state() -> dict:
+    state_path = os.environ.get("WIZARD_FAKE_AGENT_STATE")
+    if not state_path:
+        return {}
+    path = Path(state_path)
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_state(state: dict) -> None:
+    state_path = os.environ.get("WIZARD_FAKE_AGENT_STATE")
+    if not state_path:
+        return
+    path = Path(state_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(state), encoding="utf-8")
 
 
 def extract_tag(text: str) -> str:
@@ -55,7 +88,7 @@ def build_subplan(worker_id: str) -> str:
     )
 
 
-def build_response(prompt: str) -> str:
+def build_response(prompt: str, state: dict) -> str:
     lower = prompt.lower()
     created = ""
 
@@ -86,11 +119,32 @@ def build_response(prompt: str) -> str:
     if "you are fenrus, reviewing erasmus's simple-mode plan" in lower:
         return "The plan is concrete and directly executable by one person. No revision is required; proceed to execution.\nDECISION: EXECUTE"
 
-    if "reviewing worker-" in lower and "sub-plan" in lower:
+    if "reviewing worker-" in lower and "sub-plan" in lower and "completed execution result" not in lower:
         if env_flag("WIZARD_FAKE_REVISE_WORKER3_SUBPLAN") and "worker-3" in lower:
             time.sleep(1.0)
         reviewer = "Fenrus" if "you are fenrus" in lower else "Erasmus"
         return f"{reviewer} review: the sub-plan is concrete enough to execute.\nDECISION: APPROVE"
+
+    if "review the completed result from" in lower and "decision: approve or decision: revise" in lower:
+        subject_match = re.search(r"review the completed result from (worker-\d+(?:-subworker-\d+)?)", lower)
+        subject_id = subject_match.group(1) if subject_match else ""
+        revise_subworker = os.environ.get("WIZARD_FAKE_AGENT_REVISE_SUBWORKER_RESULT_ONCE", "").strip().lower()
+        if subject_id and subject_id == revise_subworker and not state.get(f"revised_subworker_result:{subject_id}"):
+            state[f"revised_subworker_result:{subject_id}"] = True
+            save_state(state)
+            return "The completed result is not concrete enough yet and needs one more direct correction.\nDECISION: REVISE"
+        return "The completed result is concrete, verified, and ready to accept.\nDECISION: APPROVE"
+
+    if "reviewing worker-" in lower and "completed execution result" in lower:
+        subject_match = re.search(r"reviewing (worker-\d+)'s completed execution result", lower)
+        subject_id = subject_match.group(1) if subject_match else ""
+        revise_worker = os.environ.get("WIZARD_FAKE_AGENT_REVISE_WORKER_RESULT_ONCE", "").strip().lower()
+        if subject_id and subject_id == revise_worker and not state.get(f"revised_worker_result:{subject_id}"):
+            state[f"revised_worker_result:{subject_id}"] = True
+            save_state(state)
+            return "The worker result needs one more concrete improvement before acceptance.\nDECISION: REVISE"
+        reviewer = "Fenrus" if "you are fenrus" in lower else "Erasmus"
+        return f"{reviewer} review: the worker result is concrete enough to accept.\nDECISION: APPROVE"
 
     if "peer supervision note from" in lower:
         return "Acknowledged the peer supervision note and adjusted the next step accordingly."
@@ -151,6 +205,14 @@ def build_response(prompt: str) -> str:
         detail = created or f"Completed the concrete slice assigned to {subworker_id}."
         return f"{subworker_id} complete. {detail}"
 
+    if "current result for your worker assignment was not approved" in lower:
+        worker_match = re.search(r"you are (worker-\d+)", lower)
+        worker_id = worker_match.group(1) if worker_match else "worker-1"
+        return (
+            f"{worker_id} synthesis complete. Revised the worker result after review, "
+            "closed the concrete gap, and re-verified the delivered work."
+        )
+
     if "synthesize your subworker results into one concise report for erasmus" in lower:
         worker_match = re.search(r"you are (worker-\d+)", lower)
         worker_id = worker_match.group(1) if worker_match else "worker-1"
@@ -186,6 +248,12 @@ def build_response(prompt: str) -> str:
         detail = created or "Completed the requested task directly, verified the main result, and noted the remaining risk."
         return f"{agent_id} execution complete. {detail}"
 
+    if "revise the final synthesis because validation did not approve it" in lower:
+        return (
+            "Revised synthesis complete. I removed unsupported claims, addressed the validation feedback, "
+            "and kept the summary tied to the worker outputs."
+        )
+
     if "synthesize the worker results" in lower:
         return (
             "Completed the requested workflow with all three workers contributing. "
@@ -193,9 +261,17 @@ def build_response(prompt: str) -> str:
         )
 
     if "in wizard team app simple mode" in lower and "validate the executor's result" in lower:
+        if env_flag("WIZARD_FAKE_AGENT_SIMPLE_VALIDATION_FAIL_ONCE") and not state.get("simple_validation_failed_once"):
+            state["simple_validation_failed_once"] = True
+            save_state(state)
+            return "Validation complete. The executor result still needs improvement before acceptance. VERDICT: FAIL"
         return "Validation complete. I checked the executor result against the task and plan. VERDICT: PASS"
 
     if "validate the final result" in lower:
+        if env_flag("WIZARD_FAKE_AGENT_FINAL_VALIDATION_FAIL_ONCE") and not state.get("final_validation_failed_once"):
+            state["final_validation_failed_once"] = True
+            save_state(state)
+            return "Validation complete. The synthesis still has an unsupported gap. VERDICT: FAIL"
         return "Validation complete. The synthesis matches the worker outputs and the task intent. VERDICT: PASS"
 
     if "continuing the leaders chat" in lower:
@@ -212,6 +288,7 @@ def build_response(prompt: str) -> str:
 
 def main() -> int:
     prompt = sys.stdin.read()
+    state = load_state()
     delay_ms = 0
     try:
         delay_ms = max(0, int(os.environ.get("WIZARD_FAKE_AGENT_DELAY_MS", "0")))
@@ -220,7 +297,8 @@ def main() -> int:
     if delay_ms:
         time.sleep(delay_ms / 1000.0)
     tag = extract_tag(prompt)
-    response = build_response(prompt)
+    response = build_response(prompt, state)
+    append_capture({"prompt": prompt, "response": response, "tag": tag})
     if tag:
         sys.stdout.write(f"<<{tag}:BEGIN>>\n{response}\n<<{tag}:END>>\n")
     else:

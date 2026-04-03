@@ -562,6 +562,39 @@ class TestRunLogging(unittest.TestCase):
             clean_auto_files(prefix_a)
             clean_auto_files(prefix_b)
 
+    def test_close_app_exits_cleanly_during_active_run(self):
+        prefix = make_automation_prefix("active_close")
+        proc = launch_app(
+            automation_prefix=prefix,
+            extra_env={"WIZARD_FAKE_AGENT_DELAY_MS": "1500"},
+        )
+        client = AutomationClient(prefix)
+        try:
+            configure_fake_backend(client)
+            client.ui_set_text(
+                "prompt",
+                "Create a file called '_ui_e2e_result.txt' containing the text 'active close regression'",
+            )
+            client.ui_click("go")
+            snap = client.wait_for(
+                lambda current: current["agents"] >= 5 and current["phase"] in {"planning", "execution"},
+                PIPELINE_TIMEOUT,
+                "active run never spawned the team before close",
+            )
+            run_log = Path(snap["run_log_path"])
+            self.assertTrue(run_log.exists(), run_log)
+
+            self.assertEqual(client.ui_invoke("close_app")["status"], "ok")
+            proc.wait(timeout=10)
+            self.assertIsNotNone(proc.poll())
+
+            log_text = run_log.read_text(encoding="utf-8")
+            self.assertIn("\"event\":\"wm_close\"", log_text)
+            self.assertIn("\"event\":\"run_end\"", log_text)
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+
     def test_transient_dir_is_cleaned_but_run_artifacts_remain(self):
         prefix = make_automation_prefix("cleanup")
         proc = launch_app(automation_prefix=prefix, keep_artifacts=False)
@@ -700,7 +733,9 @@ class TestRecentRestoreSessions(unittest.TestCase):
         try:
             snap = client_restore.snapshot()
             self.assertGreaterEqual(len(snap["recent_restore_sessions"]), 1)
-            self.assertTrue(any(entry["session_title"] == source_title for entry in snap["recent_restore_sessions"]))
+            matching = [entry for entry in snap["recent_restore_sessions"] if entry["session_title"] == source_title]
+            self.assertTrue(matching)
+            self.assertEqual(matching[0]["shutdown_state"], "clean")
             self.assertEqual(client_restore.ui_invoke("restore_latest_session")["status"], "ok")
             restored = client_restore.wait_for(
                 lambda current: current["session_title"] == source_title and current["phase"] == "complete",
@@ -709,6 +744,56 @@ class TestRecentRestoreSessions(unittest.TestCase):
             )
             self.assertIn(source_title, restored["window_title"])
             self.assertIn("VERDICT: PASS", client_restore.wait_for_summary("VERDICT: PASS", SHORT_TIMEOUT))
+        finally:
+            kill_app(proc_restore)
+            clean_auto_files(source_prefix)
+            clean_auto_files(restore_prefix)
+
+    def test_restoring_session_does_not_duplicate_recent_entry(self):
+        source_prefix = make_automation_prefix("recent_dup_src")
+        restore_prefix = make_automation_prefix("recent_dup_dst")
+        reset_shared_recent_index()
+        proc_source = launch_app(automation_prefix=source_prefix)
+        client_source = AutomationClient(source_prefix)
+        prompt = "Please review the AutoEarn repo and produce a concise restoration duplicate regression note."
+        try:
+            configure_fake_backend(client_source)
+            client_source.ui_set_text("prompt", prompt)
+            client_source.ui_click("go")
+            snap = client_source.wait_for(
+                lambda current: current["phase"] == "complete",
+                PIPELINE_TIMEOUT,
+                "source run never completed",
+            )
+            source_title = snap["session_title"]
+            self.assertTrue(source_title)
+            self.assertEqual(client_source.ui_invoke("close_app")["status"], "ok")
+            proc_source.wait(timeout=10)
+        finally:
+            kill_app(proc_source)
+
+        proc_restore = launch_app(automation_prefix=restore_prefix)
+        client_restore = AutomationClient(restore_prefix)
+        try:
+            initial = client_restore.wait_for(
+                lambda current: len(current["recent_restore_sessions"]) == 1,
+                SHORT_TIMEOUT,
+                "recent session index should contain exactly one source session before restore",
+            )
+            self.assertEqual(initial["recent_restore_sessions"][0]["session_title"], source_title)
+            original_session_id = initial["recent_restore_sessions"][0]["session_id"]
+            self.assertEqual(initial["recent_restore_sessions"][0]["shutdown_state"], "clean")
+
+            self.assertEqual(client_restore.ui_invoke("restore_latest_session")["status"], "ok")
+            restored = client_restore.wait_for(
+                lambda current: current["session_title"] == source_title and current["phase"] == "complete",
+                SHORT_TIMEOUT,
+                "restored run did not complete",
+            )
+            self.assertEqual(len(restored["recent_restore_sessions"]), 1)
+            self.assertEqual(restored["recent_restore_sessions"][0]["session_title"], source_title)
+            self.assertEqual(restored["recent_restore_sessions"][0]["session_id"], original_session_id)
+            self.assertEqual(restored["recent_restore_sessions"][0]["shutdown_state"], "running")
         finally:
             kill_app(proc_restore)
             clean_auto_files(source_prefix)
@@ -750,7 +835,9 @@ class TestAbruptSessionDiscovery(unittest.TestCase):
                 SHORT_TIMEOUT,
                 "abruptly terminated session never appeared in discovered recent sessions",
             )
-            self.assertTrue(any(entry["session_title"] == source_title for entry in snap["recent_restore_sessions"]))
+            matching = [entry for entry in snap["recent_restore_sessions"] if entry["session_title"] == source_title]
+            self.assertTrue(matching)
+            self.assertEqual(matching[0]["shutdown_state"], "abrupt")
             self.assertEqual(client_restore.ui_invoke("restore_latest_session")["status"], "ok")
             restored = client_restore.wait_for(
                 lambda current: current["session_title"] == source_title,
@@ -758,6 +845,7 @@ class TestAbruptSessionDiscovery(unittest.TestCase):
                 "restore_latest_session did not load the discovered abrupt session",
             )
             self.assertEqual(restored["session_title"], source_title)
+            client_restore.wait_for_chat_text("Previous exit appears abrupt.", SHORT_TIMEOUT)
         finally:
             kill_app(proc_restore)
             clean_auto_files(source_prefix)
@@ -924,6 +1012,249 @@ class TestSimpleModePipeline(unittest.TestCase):
         self.assertTrue(ARTIFACT_FILE.exists())
         self.assertEqual(ARTIFACT_FILE.read_text(encoding="utf-8"), "simple mode pass")
         self.assertIn("VERDICT: PASS", self.summary)
+
+
+class TestSubworkerResultApproval(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.automation_prefix = make_automation_prefix("subworker_approval")
+        cls.state_file = ROOT / f"{cls.automation_prefix}_fake_agent_state.json"
+        cls.capture_path = artifact_root() / cls.automation_prefix / "fake_agent_capture.jsonl"
+        if cls.state_file.exists():
+            cls.state_file.unlink()
+        if ARTIFACT_FILE.exists():
+            ARTIFACT_FILE.unlink()
+        cls.proc = launch_app(
+            automation_prefix=cls.automation_prefix,
+            extra_env={
+                "WIZARD_FAKE_AGENT_STATE": str(cls.state_file),
+                "WIZARD_FAKE_AGENT_CAPTURE_PATH": str(cls.capture_path),
+                "WIZARD_FAKE_AGENT_REVISE_SUBWORKER_RESULT_ONCE": "worker-1-subworker-2",
+            },
+        )
+        cls.client = AutomationClient(cls.automation_prefix)
+        configure_fake_backend(cls.client)
+        cls.client.ui_set_text(
+            "prompt",
+            "Create a file called '_ui_e2e_result.txt' containing the text 'subworker approval pass'",
+        )
+        cls.client.ui_click("go")
+        cls.client.wait_for_chat_text(
+            "requested revisions before accepting Subworker 1.2.",
+            PIPELINE_TIMEOUT,
+        )
+        cls.summary = cls.client.wait_for_summary("VERDICT: PASS", PIPELINE_TIMEOUT)
+
+    @classmethod
+    def tearDownClass(cls):
+        kill_app(cls.proc)
+        clean_auto_files(cls.automation_prefix)
+        if cls.state_file.exists():
+            cls.state_file.unlink()
+
+    def test_subworker_result_is_reworked_before_acceptance(self):
+        snap = self.client.snapshot()
+        self.assertEqual(snap["phase"], "complete")
+        self.assertIn("VERDICT: PASS", self.summary)
+        self.assertTrue(ARTIFACT_FILE.exists())
+        self.assertEqual(ARTIFACT_FILE.read_text(encoding="utf-8"), "subworker approval pass")
+
+        entries = read_jsonl(self.capture_path)
+        executions = [
+            entry for entry in entries
+            if "you are worker-1-subworker-2 inside wizard team app." in entry.get("prompt", "").lower()
+            and "execute your subtask directly" in entry.get("prompt", "").lower()
+        ]
+        self.assertGreaterEqual(len(executions), 2, entries)
+        revise_reviews = [
+            entry for entry in entries
+            if "review the completed result from worker-1-subworker-2" in entry.get("prompt", "").lower()
+            and "DECISION: REVISE" in entry.get("response", "")
+        ]
+        self.assertEqual(len(revise_reviews), 1, entries)
+
+
+class TestWorkerResultApproval(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.automation_prefix = make_automation_prefix("worker_approval")
+        cls.state_file = ROOT / f"{cls.automation_prefix}_fake_agent_state.json"
+        cls.capture_path = artifact_root() / cls.automation_prefix / "fake_agent_capture.jsonl"
+        if cls.state_file.exists():
+            cls.state_file.unlink()
+        if ARTIFACT_FILE.exists():
+            ARTIFACT_FILE.unlink()
+        cls.proc = launch_app(
+            automation_prefix=cls.automation_prefix,
+            extra_env={
+                "WIZARD_FAKE_AGENT_STATE": str(cls.state_file),
+                "WIZARD_FAKE_AGENT_CAPTURE_PATH": str(cls.capture_path),
+                "WIZARD_FAKE_AGENT_REVISE_WORKER_RESULT_ONCE": "worker-2",
+            },
+        )
+        cls.client = AutomationClient(cls.automation_prefix)
+        configure_fake_backend(cls.client)
+        cls.client.ui_set_text(
+            "prompt",
+            "Create a file called '_ui_e2e_result.txt' containing the text 'worker approval pass'",
+        )
+        cls.client.ui_click("go")
+        cls.client.wait_for_chat_text(
+            "requested revisions before accepting Worker 2.",
+            PIPELINE_TIMEOUT,
+        )
+        cls.summary = cls.client.wait_for_summary("VERDICT: PASS", PIPELINE_TIMEOUT)
+
+    @classmethod
+    def tearDownClass(cls):
+        kill_app(cls.proc)
+        clean_auto_files(cls.automation_prefix)
+        if cls.state_file.exists():
+            cls.state_file.unlink()
+
+    def test_worker_result_is_reworked_before_acceptance(self):
+        snap = self.client.snapshot()
+        self.assertEqual(snap["phase"], "complete")
+        self.assertIn("VERDICT: PASS", self.summary)
+        self.assertTrue(ARTIFACT_FILE.exists())
+        self.assertEqual(ARTIFACT_FILE.read_text(encoding="utf-8"), "worker approval pass")
+
+        entries = read_jsonl(self.capture_path)
+        worker_result_prompts = [
+            entry for entry in entries
+            if "you are worker-2" in entry.get("prompt", "").lower()
+            and (
+                "synthesize your subworker results into one concise report for erasmus" in entry.get("prompt", "").lower()
+                or "current result for your worker assignment was not approved" in entry.get("prompt", "").lower()
+            )
+        ]
+        self.assertGreaterEqual(len(worker_result_prompts), 2, entries)
+        revise_reviews = [
+            entry for entry in entries
+            if "reviewing worker-2's completed execution result" in entry.get("prompt", "").lower()
+            and "DECISION: REVISE" in entry.get("response", "")
+        ]
+        self.assertEqual(len(revise_reviews), 1, entries)
+
+
+class TestSimpleModeValidationRework(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.automation_prefix = make_automation_prefix("simple_validation_rework")
+        cls.state_file = ROOT / f"{cls.automation_prefix}_fake_agent_state.json"
+        cls.capture_path = artifact_root() / cls.automation_prefix / "fake_agent_capture.jsonl"
+        if cls.state_file.exists():
+            cls.state_file.unlink()
+        if ARTIFACT_FILE.exists():
+            ARTIFACT_FILE.unlink()
+        cls.proc = launch_app(
+            automation_prefix=cls.automation_prefix,
+            extra_env={
+                "WIZARD_FAKE_AGENT_STATE": str(cls.state_file),
+                "WIZARD_FAKE_AGENT_CAPTURE_PATH": str(cls.capture_path),
+                "WIZARD_FAKE_AGENT_SIMPLE_VALIDATION_FAIL_ONCE": "1",
+            },
+        )
+        cls.client = AutomationClient(cls.automation_prefix)
+        configure_fake_backend(cls.client, team_mode="simple")
+        cls.client.ui_set_text(
+            "prompt",
+            "Create a file called '_ui_e2e_result.txt' containing the text 'simple validation rework pass'",
+        )
+        cls.client.ui_click("go")
+        cls.client.wait_for_chat_text(
+            "requested execution revisions before completion.",
+            PIPELINE_TIMEOUT,
+        )
+        cls.summary = cls.client.wait_for_summary("VERDICT: PASS", PIPELINE_TIMEOUT)
+
+    @classmethod
+    def tearDownClass(cls):
+        kill_app(cls.proc)
+        clean_auto_files(cls.automation_prefix)
+        if cls.state_file.exists():
+            cls.state_file.unlink()
+
+    def test_simple_mode_fail_reopens_execution(self):
+        snap = self.client.snapshot()
+        self.assertEqual(snap["phase"], "complete")
+        self.assertIn("VERDICT: PASS", self.summary)
+        self.assertTrue(ARTIFACT_FILE.exists())
+        self.assertEqual(ARTIFACT_FILE.read_text(encoding="utf-8"), "simple validation rework pass")
+
+        entries = read_jsonl(self.capture_path)
+        executions = [
+            entry for entry in entries
+            if "wizard team app simple mode" in entry.get("prompt", "").lower()
+            and "execute the task directly using the agreed plan" in entry.get("prompt", "").lower()
+        ]
+        self.assertGreaterEqual(len(executions), 2, entries)
+        fails = [
+            entry for entry in entries
+            if "validate the executor's result" in entry.get("prompt", "").lower()
+            and "VERDICT: FAIL" in entry.get("response", "")
+        ]
+        self.assertEqual(len(fails), 1, entries)
+
+
+class TestFullValidationRework(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.automation_prefix = make_automation_prefix("full_validation_rework")
+        cls.state_file = ROOT / f"{cls.automation_prefix}_fake_agent_state.json"
+        cls.capture_path = artifact_root() / cls.automation_prefix / "fake_agent_capture.jsonl"
+        if cls.state_file.exists():
+            cls.state_file.unlink()
+        if ARTIFACT_FILE.exists():
+            ARTIFACT_FILE.unlink()
+        cls.proc = launch_app(
+            automation_prefix=cls.automation_prefix,
+            extra_env={
+                "WIZARD_FAKE_AGENT_STATE": str(cls.state_file),
+                "WIZARD_FAKE_AGENT_CAPTURE_PATH": str(cls.capture_path),
+                "WIZARD_FAKE_AGENT_FINAL_VALIDATION_FAIL_ONCE": "1",
+            },
+        )
+        cls.client = AutomationClient(cls.automation_prefix)
+        configure_fake_backend(cls.client)
+        cls.client.ui_set_text(
+            "prompt",
+            "Create a file called '_ui_e2e_result.txt' containing the text 'full validation rework pass'",
+        )
+        cls.client.ui_click("go")
+        cls.client.wait_for_chat_text(
+            "requested synthesis revisions before completion.",
+            PIPELINE_TIMEOUT,
+        )
+        cls.summary = cls.client.wait_for_summary("VERDICT: PASS", PIPELINE_TIMEOUT)
+
+    @classmethod
+    def tearDownClass(cls):
+        kill_app(cls.proc)
+        clean_auto_files(cls.automation_prefix)
+        if cls.state_file.exists():
+            cls.state_file.unlink()
+
+    def test_full_validation_fail_reopens_synthesis(self):
+        snap = self.client.snapshot()
+        self.assertEqual(snap["phase"], "complete")
+        self.assertIn("VERDICT: PASS", self.summary)
+        self.assertTrue(ARTIFACT_FILE.exists())
+        self.assertEqual(ARTIFACT_FILE.read_text(encoding="utf-8"), "full validation rework pass")
+
+        entries = read_jsonl(self.capture_path)
+        synthesis_runs = [
+            entry for entry in entries
+            if "synthesize the worker results" in entry.get("prompt", "").lower()
+            or "revise the final synthesis because validation did not approve it" in entry.get("prompt", "").lower()
+        ]
+        self.assertGreaterEqual(len(synthesis_runs), 2, entries)
+        fails = [
+            entry for entry in entries
+            if "validate the final result" in entry.get("prompt", "").lower()
+            and "VERDICT: FAIL" in entry.get("response", "")
+        ]
+        self.assertEqual(len(fails), 1, entries)
 
 
 class TestTeamPlanFile(unittest.TestCase):
@@ -1261,6 +1592,74 @@ class TestServerWaitAwareness(unittest.TestCase):
         self.assertIn("VERDICT: PASS", summary)
         self.assertTrue(ARTIFACT_FILE.exists())
         self.assertEqual(ARTIFACT_FILE.read_text(encoding="utf-8"), "server wait pass")
+
+
+class TestLeaderServerWaitRecovery(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.automation_prefix = make_automation_prefix("leader_server_wait")
+        cls.state_file = ROOT / f"{cls.automation_prefix}_fake_codex_state.json"
+        if cls.state_file.exists():
+            cls.state_file.unlink()
+        cls.proc = launch_app(
+            automation_prefix=cls.automation_prefix,
+            extra_env={
+                "WIZARD_FAKE_CODEX_STATE": str(cls.state_file),
+                "WIZARD_FAKE_CODEX_LEADER_SUPERVISION_DELAY_ONCE_MS": "4000",
+                "WIZARD_TEAM_APP_STALLED_IDLE_MS": "300",
+                "WIZARD_TEAM_APP_STALLED_RUNTIME_MS": "10000",
+                "WIZARD_TEAM_APP_SERVER_WAIT_RECOVERY_MS": "10000",
+                "WIZARD_TEAM_APP_LEADER_SERVER_WAIT_RECOVERY_MS": "500",
+                "WIZARD_TEAM_APP_STALLED_COOLDOWN_MS": "100",
+            },
+        )
+        cls.client = AutomationClient(cls.automation_prefix)
+        configure_fake_codex_backend(cls.client)
+        cls.client.ui_set_text("prompt", "Leader server wait recovery regression for Team App")
+        cls.client.ui_click("go")
+        cls.client.wait_for(
+            lambda snap: snap["phase"] == "execution"
+            and snap["agent_status_by_agent"]["erasmus"] == "supervising"
+            and snap["agent_status_by_agent"]["fenrus"] == "supervising",
+            PIPELINE_TIMEOUT,
+            "leader server-wait run never entered supervising execution",
+        )
+        cls.client.ui_invoke("force_oversight")
+        cls.client.wait_for(
+            lambda snap: (
+                snap["agent_protocol_state_by_agent"]["erasmus"] == "waiting_server_reply"
+                or snap["agent_protocol_state_by_agent"]["fenrus"] == "waiting_server_reply"
+            ),
+            PIPELINE_TIMEOUT,
+            "forced oversight never produced a waiting leader turn",
+        )
+        time.sleep(0.8)
+        cls.client.ui_invoke("health_check")
+        cls.client.wait_for_chat_text("Health watchdog restarted stalled work for ", PIPELINE_TIMEOUT)
+
+    @classmethod
+    def tearDownClass(cls):
+        kill_app(cls.proc)
+        clean_auto_files(cls.automation_prefix)
+        if cls.state_file.exists():
+            cls.state_file.unlink()
+
+    def test_watchdog_recovers_blocking_leader_server_wait_sooner(self):
+        snap = self.client.wait_for(
+            lambda current: current["pending_resumes"] == 0
+            and current["agent_server_wait_ms_by_agent"]["erasmus"] < 4000
+            and current["agent_server_wait_ms_by_agent"]["fenrus"] < 4000,
+            PIPELINE_TIMEOUT,
+            "leader server-wait watchdog did not reset the blocking leader turn",
+        )
+        chat = self.client.get_chat()
+        restart_lines = [
+            line for line in chat
+            if "Health watchdog restarted stalled work for " in line.get("text", "")
+        ]
+        self.assertEqual(len(restart_lines), 1, chat[-12:])
+        self.assertEqual(snap["pending_resumes"], 0)
+        self.assertEqual(snap["phase"], "execution")
 
 
 class TestHealthRecoveryLoopGuard(unittest.TestCase):
