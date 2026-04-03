@@ -1,6 +1,7 @@
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 
@@ -27,6 +28,15 @@ def unwrap_protocol(text: str) -> str:
 
 
 def extract_response(stdout: str) -> str:
+    try:
+        payload = json.loads(stdout)
+    except json.JSONDecodeError:
+        payload = None
+    if isinstance(payload, dict):
+        response = payload.get("response")
+        if isinstance(response, str) and response.strip():
+            return response.strip()
+
     for line in reversed(stdout.splitlines()):
         line = line.strip()
         if not line:
@@ -42,6 +52,43 @@ def extract_response(stdout: str) -> str:
     return ""
 
 
+def candidate_cli_paths(program: str) -> list[str]:
+    seen: set[str] = set()
+    candidates: list[str] = []
+
+    def add(path: str | None) -> None:
+        if not path:
+            return
+        normalized = os.path.normcase(os.path.normpath(path))
+        if normalized in seen:
+            return
+        seen.add(normalized)
+        candidates.append(path)
+
+    add(shutil.which(program))
+    if os.path.dirname(program):
+        add(program if os.path.exists(program) else None)
+        return candidates
+
+    appdata = os.environ.get("APPDATA", "").strip()
+    local = os.environ.get("LOCALAPPDATA", "").strip()
+    for root in filter(None, [appdata, local]):
+        add(os.path.join(root, "npm", "gemini.cmd"))
+        add(os.path.join(root, "npm", "gemini.exe"))
+        add(os.path.join(root, "Microsoft", "WinGet", "Links", "gemini.exe"))
+    return [path for path in candidates if os.path.exists(path)]
+
+
+def resolve_cli_parts(cli_parts: list[str]) -> list[str]:
+    if not cli_parts:
+        return ["gemini"]
+    program = cli_parts[0]
+    resolved_candidates = candidate_cli_paths(program)
+    if resolved_candidates:
+        return [resolved_candidates[0], *cli_parts[1:]]
+    return cli_parts
+
+
 def main() -> int:
     prompt = unwrap_protocol(sys.stdin.read()).strip()
     if not prompt:
@@ -54,6 +101,7 @@ def main() -> int:
         return unavailable(f"invalid Gemini CLI command: {exc}")
     if not cli_parts:
         cli_parts = ["gemini"]
+    cli_parts = resolve_cli_parts(cli_parts)
 
     command = cli_parts + ["-p", prompt, "--output-format", "json", "--approval-mode", "plan"]
     model = os.environ.get("WIZARD_TEAM_APP_GEMINI_MODEL", "").strip()

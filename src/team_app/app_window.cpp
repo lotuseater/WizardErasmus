@@ -2572,7 +2572,7 @@ void AppWindow::paintSidebarArt(HDC hdc, const RECT& rc) const {
 
     std::string erasmus_status = derivedVisibleStatus("erasmus");
     std::string fenrus_status = derivedVisibleStatus("fenrus");
-    int frame = static_cast<int>((sidebar_art_frame_ / 4ULL) % 3ULL);
+    int frame = static_cast<int>((sidebar_art_frame_ / 18ULL) % 3ULL);
     RECT stage{ 8, 8, std::max(24, width - 8), std::max(24, height - 8) };
     fill_rect(stage.left, stage.top, stage.right, stage.bottom, RGB(12, 12, 18));
     fill_rect(stage.left, stage.top, stage.right, stage.top + 2, RGB(54, 54, 72));
@@ -2618,7 +2618,7 @@ void AppWindow::paintSidebarArt(HDC hdc, const RECT& rc) const {
     draw_label(fenrus_label, kFenrusColor, fenrus_subtitle);
 
     auto draw_erasmus = [&](const RECT& box) {
-        int cell = 4;
+        int cell = 3;
         int cx = box.left + 58;
         int base_y = floor_y - 3;
         auto put = [&](int px, int py, COLORREF color) {
@@ -2697,11 +2697,22 @@ void AppWindow::paintSidebarArt(HDC hdc, const RECT& rc) const {
 
         put(-8, 5, skin); put(-7, 5, skin);
         put(7, 5, skin); put(8, 5, skin);
-        if (frame == 0) {
+        bool tea_pose = true;
+        bool bubble_pose = (erasmus_status == "awaiting_review");
+        bool spark_pose = (erasmus_status == "planning" || erasmus_status == "reviewing");
+        if (spark_pose) {
+            tea_pose = false;
+        }
+        if (bubble_pose) {
+            tea_pose = false;
+            spark_pose = false;
+        }
+
+        if (tea_pose) {
             put(9, 5, tea); put(10, 5, tea); put(11, 5, RGB(240, 236, 228));
             put(10, 6, tea); put(11, 6, RGB(255, 246, 190));
             put(10, 8, steam); put(11, 9, steam);
-        } else if (frame == 1) {
+        } else if (bubble_pose) {
             put(9, 10, bubble); put(10, 11, bubble); put(11, 12, bubble);
             put(12, 13, bubble); put(10, 9, bubble); put(12, 11, steam);
         } else {
@@ -2712,8 +2723,8 @@ void AppWindow::paintSidebarArt(HDC hdc, const RECT& rc) const {
     };
 
     auto draw_fenrus = [&](const RECT& box) {
-        int cell = 3;
-        int cx = box.left + 44;
+        int cell = 2;
+        int cx = box.left + 32;
         int base_y = floor_y - 3;
         auto put = [&](int px, int py, COLORREF color) {
             int sx = cx + px * cell;
@@ -2727,7 +2738,7 @@ void AppWindow::paintSidebarArt(HDC hdc, const RECT& rc) const {
         };
 
         bool holding_book = (fenrus_status == "reviewing" || fenrus_status == "planning");
-        bool holding_cheese = (!holding_book && (fenrus_status == "supervising" || frame == 1));
+        bool holding_cheese = (!holding_book && fenrus_status == "supervising");
         bool casting = !holding_book && !holding_cheese;
 
         COLORREF bk = RGB(0, 0, 0);
@@ -2866,21 +2877,21 @@ void AppWindow::paintSidebarArt(HDC hdc, const RECT& rc) const {
         DrawTextW(mem, text.c_str(), -1, &text_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     };
 
-    unsigned long long bubble_cycle = (sidebar_art_frame_ / 6ULL) % 8ULL;
-    if (bubble_cycle == 1ULL) {
+    unsigned long long bubble_cycle = (sidebar_art_frame_ / 16ULL) % 20ULL;
+    if (bubble_cycle == 2ULL) {
         static const std::array<std::wstring, 3> jokes{
             L"Tea first, then transmute.",
             L"Riddle: what compiles thrice?",
             L"Bubbles expose weak logic."
         };
-        draw_bubble(erasmus_box, true, kErasmusColor, jokes[(sidebar_art_frame_ / 12ULL) % jokes.size()]);
-    } else if (bubble_cycle == 4ULL) {
+        draw_bubble(erasmus_box, true, kErasmusColor, jokes[(sidebar_art_frame_ / 24ULL) % jokes.size()]);
+    } else if (bubble_cycle == 11ULL) {
         static const std::array<std::wstring, 3> jokes{
             L"Cheese counts as research.",
             L"Verify twice, whiskers once.",
             L"Riddle me the flaky test."
         };
-        draw_bubble(fenrus_box, false, kFenrusColor, jokes[(sidebar_art_frame_ / 12ULL) % jokes.size()]);
+        draw_bubble(fenrus_box, false, kFenrusColor, jokes[(sidebar_art_frame_ / 24ULL) % jokes.size()]);
     }
 
     BitBlt(hdc, rc.left, rc.top, width, height, mem, 0, 0, SRCCOPY);
