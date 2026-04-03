@@ -81,6 +81,32 @@ def _apply_test_delay(action: str) -> None:
     time.sleep(once_ms / 1000.0)
 
 
+def _emit_test_stderr_noise(action: str) -> None:
+    if action != "scan":
+        return
+
+    text = os.environ.get("WIZARD_TEAM_APP_SCANNER_STDERR_TEXT", "")
+    if not text:
+        return
+
+    sys.stderr.write(text)
+    if not text.endswith("\n"):
+        sys.stderr.write("\n")
+    sys.stderr.flush()
+
+
+def _emit_test_invalid_stdout(action: str) -> bool:
+    if action != "scan":
+        return False
+
+    if os.environ.get("WIZARD_TEAM_APP_SCANNER_INVALID_STDOUT", "") != "1":
+        return False
+
+    sys.stdout.write("not-json-from-project-scanner")
+    sys.stdout.flush()
+    return True
+
+
 def _init_db(db_path: str) -> sqlite3.Connection:
     """Initialize the project graph database."""
     conn = sqlite3.connect(db_path)
@@ -479,6 +505,9 @@ def main():
         action = payload.get("action", "scan")
         project_path = payload.get("project_path", ".")
         _apply_test_delay(action)
+        _emit_test_stderr_noise(action)
+        if _emit_test_invalid_stdout(action):
+            return 0
 
         if action == "scan":
             result = scan_project(project_path, payload.get("db_path"))

@@ -90,7 +90,8 @@ struct AgentProcess {
     HWND notifyHwnd = nullptr;
 
     bool spawn(const LaunchProfile& profile, const std::string& initialPrompt, const std::string& cwd);
-    bool queuePrompt(const std::string& prompt, const std::string& tag, bool resume_context = true);
+    bool queuePrompt(const std::string& prompt, const std::string& tag, bool resume_context = true,
+                     bool prioritize = false);
     void sendInput(const std::string& text, bool append_newline = true);
     void resizeTerminal(short cols, short rows);
     void kill();
@@ -117,6 +118,7 @@ struct AgentProcess {
     bool waitingForServerReply() const { return awaitingServerReply_.load(); }
     bool serverTurnStarted() const { return serverTurnStarted_.load(); }
     unsigned long long serverWaitDurationMs() const;
+    std::string activeTaskTag() const;
 
     ~AgentProcess();
 

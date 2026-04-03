@@ -66,6 +66,7 @@ private:
     enum class WorkerMode { Direct, Preprocessed, Tips };
     enum class TerminalPresentationMode { Raw, Mixed, Readable };
     enum class TeamRunMode { Simple, Full };
+    enum class StateAuditTrigger { Transition, Periodic };
 
     static LRESULT CALLBACK wndProc(HWND, UINT, WPARAM, LPARAM);
     LRESULT handleMessage(HWND, UINT, WPARAM, LPARAM);
@@ -120,6 +121,9 @@ private:
     std::wstring buildReadableTerminalTranscript(const std::string& agent_id, bool show_low_signal) const;
     std::wstring buildTerminalMetaText(const std::string& agent_id) const;
     void sendChatToErasmus();
+    void markSupervisorDirty(const std::string& supervisor_id);
+    void markRelevantSupervisorsDirty(const std::string& agent_id);
+    std::vector<std::string> teamChatDirectiveTargetIds() const;
     void sendTerminalInputToSelectedAgent();
     void routePromptToAgent(const std::string& agent_id, const std::string& prompt,
                             const std::wstring& sender, bool add_chat_notice = false,
@@ -138,10 +142,36 @@ private:
     std::string leaderBaselineStatus(const std::string& leader_id) const;
     std::string synthesisAgentId() const;
     std::string validationAgentId() const;
+    std::string buildFenrusPlanReviewPrompt() const;
+    std::string buildWorkerSubplanReviewPrompt(const std::string& worker_id,
+                                               const std::string& reviewer_id) const;
+    std::string buildCompletionReviewPrompt(const std::string& subject_id,
+                                            const std::string& reviewer_id,
+                                            const CompletionReviewState* state = nullptr) const;
+    std::string buildWorkerResultsSummary() const;
+    std::string buildFinalSynthesisPrompt() const;
+    std::string buildFinalValidationPrompt(const std::string& synthesis) const;
     std::string buildOversightPrompt(const std::string& supervisor_id);
+    void requestEranaWarmup();
+    void maybeRequestEranaCommentary(const std::string& stage_tag,
+                                     const std::string& subject_label,
+                                     const std::string& plan_text,
+                                     const std::string& extra_context = {});
+    std::string buildOptionalEranaAdvisory(const std::vector<std::string>& scopes) const;
     bool maybeRunOversight(bool forced = false);
+    bool maybeRunEranaAdvisoryPass();
     void maybeRecoverStalledAgents();
-    int applySupervisorDirectives(const std::string& supervisor_id, const std::string& response);
+    void runStateConsistencyAudit(StateAuditTrigger trigger);
+    bool restoreMissingPendingResumeState();
+    bool ensureCriticalReviewTurnsActive();
+    bool ensureSubplanReviewActive(const std::string& worker_id);
+    bool ensureCompletionReviewActive(const std::string& subject_id);
+    bool ensurePhaseCriticalTurnActive();
+    bool forceRecoverBlockedState(StateAuditTrigger trigger);
+    bool agentHasActiveOrPendingTurn(const std::string& agent_id) const;
+    std::string buildLeaderSupervisionProgressMarker(const std::string& leader_id) const;
+    int applySupervisorDirectives(const std::string& supervisor_id, const std::string& response,
+                                  const std::vector<std::string>* allowed_targets = nullptr);
     bool applyPeerLeaderNote(const std::string& leader_id, const std::string& response);
     bool isResumeCommand(const std::wstring& text) const;
     std::string codexStartupPauseDetail() const;
@@ -218,8 +248,6 @@ private:
     HWND launcher_combo_ = nullptr;
     HWND team_mode_label_ = nullptr;
     HWND team_mode_combo_ = nullptr;
-    HWND model_label_ = nullptr;
-    HWND model_edit_ = nullptr;
     HWND danger_check_ = nullptr;
     HWND command_label_ = nullptr;
     HWND command_edit_ = nullptr;
@@ -327,6 +355,9 @@ private:
     std::map<std::string, size_t> leader_transcript_size_at_note_;
     std::map<std::string, std::string> leader_last_peer_note_;
     static constexpr int kMaxRedirectsWithoutProgress = 2;
+    std::vector<std::string> deferred_follow_up_notes_;
+    std::map<std::string, unsigned long long> supervisor_dirty_since_tick_;
+    std::map<std::string, std::string> erana_advice_by_scope_;
 
     struct TokenMetrics {
         int total_agent_calls = 0;
@@ -379,9 +410,17 @@ private:
     bool background_launch_mode_ = false;
     bool network_available_ = true;
     int network_probe_failures_ = 0;
+    mutable unsigned long long last_full_network_probe_tick_ = 0;
     std::map<std::string, unsigned long long> agent_last_stall_recovery_tick_;
     std::map<std::string, size_t> agent_stall_output_size_;
     std::map<std::string, int> agent_stall_recovery_count_;
+    std::map<std::string, std::string> agent_stall_recovery_scope_;
+    std::map<std::string, std::string> agent_stall_progress_marker_;
+    std::map<std::string, unsigned long long> agent_last_state_audit_recovery_tick_;
+    std::map<std::string, size_t> agent_state_audit_output_size_;
+    bool state_audit_running_ = false;
+    unsigned long long last_restore_state_persist_tick_ = 0;
+    unsigned long long last_erana_periodic_comment_tick_ = 0;
     bool keep_automation_artifacts_ = false;
     bool had_agent_errors_ = false;
     std::string shutdown_reason_ = "destroy";

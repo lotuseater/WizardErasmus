@@ -1,0 +1,100 @@
+import json
+import os
+import shlex
+import subprocess
+import sys
+
+
+def tail_excerpt(text: str, limit: int = 240) -> str:
+    collapsed = " ".join(text.split())
+    if len(collapsed) <= limit:
+        return collapsed
+    return collapsed[:limit] + "..."
+
+
+def unavailable(reason: str) -> int:
+    detail = reason.strip() or "unknown error"
+    sys.stdout.write(f"Gemini unavailable: {detail}\n")
+    return 0
+
+
+def unwrap_protocol(text: str) -> str:
+    marker = "Do not use those tokens anywhere else."
+    index = text.find(marker)
+    if index == -1:
+        return text
+    return text[index + len(marker):].lstrip()
+
+
+def extract_response(stdout: str) -> str:
+    for line in reversed(stdout.splitlines()):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            payload = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict):
+            response = payload.get("response")
+            if isinstance(response, str) and response.strip():
+                return response.strip()
+    return ""
+
+
+def main() -> int:
+    prompt = unwrap_protocol(sys.stdin.read()).strip()
+    if not prompt:
+        return unavailable("no prompt was provided")
+
+    cli_command = os.environ.get("WIZARD_TEAM_APP_GEMINI_CLI", "gemini").strip() or "gemini"
+    try:
+        cli_parts = shlex.split(cli_command, posix=False)
+    except ValueError as exc:
+        return unavailable(f"invalid Gemini CLI command: {exc}")
+    if not cli_parts:
+        cli_parts = ["gemini"]
+
+    command = cli_parts + ["-p", prompt, "--output-format", "json", "--approval-mode", "plan"]
+    model = os.environ.get("WIZARD_TEAM_APP_GEMINI_MODEL", "").strip()
+    if model:
+        command.extend(["--model", model])
+
+    try:
+        timeout_sec = max(1, int(os.environ.get("WIZARD_TEAM_APP_GEMINI_TIMEOUT_SEC", "180")))
+    except ValueError:
+        timeout_sec = 180
+
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_sec,
+        )
+    except FileNotFoundError:
+        return unavailable(f"`{cli_parts[0]}` is not installed or not on PATH")
+    except subprocess.TimeoutExpired:
+        return unavailable("request timed out")
+    except OSError as exc:
+        return unavailable(str(exc))
+
+    stdout = result.stdout or ""
+    stderr = result.stderr or ""
+    if result.returncode != 0:
+        detail = tail_excerpt(stderr) or tail_excerpt(stdout) or f"exit code {result.returncode}"
+        return unavailable(detail)
+
+    response = extract_response(stdout)
+    if not response:
+        detail = tail_excerpt(stdout) or "empty Gemini CLI response"
+        return unavailable(f"unexpected output: {detail}")
+
+    sys.stdout.write(response.rstrip() + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

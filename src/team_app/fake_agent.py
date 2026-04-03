@@ -47,6 +47,14 @@ def extract_tag(text: str) -> str:
     return match.group(1) if match else ""
 
 
+def unwrap_protocol(text: str) -> str:
+    marker = "Do not use those tokens anywhere else."
+    index = text.find(marker)
+    if index == -1:
+        return text
+    return text[index + len(marker):].lstrip()
+
+
 def maybe_create_requested_file(prompt: str) -> str:
     lower = prompt.lower()
     if "create a file" not in lower and "create a python file" not in lower:
@@ -89,10 +97,63 @@ def build_subplan(worker_id: str) -> str:
 
 
 def build_response(prompt: str, state: dict) -> str:
+    prompt = unwrap_protocol(prompt)
     lower = prompt.lower()
+    starts = lower.lstrip()
     created = ""
 
-    if "you are wizard erasmus, working with fenrus in team app simple mode" in lower:
+    if "you are erasmus supervising a live wizard team app run" in starts or "you are fenrus supervising a live wizard team app run" in starts:
+        if "current phase: execution" in lower:
+            simple_line = re.search(r"^(erasmus|fenrus):", prompt, re.IGNORECASE | re.MULTILINE)
+            if simple_line:
+                agent_id = simple_line.group(1).lower()
+                return f"{agent_id}: CONTINUE"
+            if env_flag("WIZARD_FAKE_REVISE_WORKER3_SUBPLAN"):
+                return (
+                    "worker-1: CONTINUE\n"
+                    "worker-2: CONTINUE\n"
+                    "worker-3: REVISE | Revise the split so the three subworkers own distinct slices with no overlap before execution begins.\n"
+                    "LEADER_NOTE | Require a cleaner worker-3 split before calling the execution healthy."
+                )
+            if "you are erasmus" in starts:
+                return (
+                    "worker-1: CONTINUE\n"
+                    "worker-2: CONTINUE\n"
+                    "worker-3: CONTINUE\n"
+                    "LEADER_NOTE | Keep the supervision grounded in the single riskiest assumption."
+                )
+            return (
+                "worker-1: CONTINUE\n"
+                "worker-2: CONTINUE\n"
+                "worker-3: CONTINUE\n"
+                "LEADER_NOTE | Push for a direct artifact check before calling the execution healthy."
+            )
+        return "LEADER_NOTE | NONE"
+
+    if "handling a live follow-up from the user inside team app" in lower:
+        followup_match = re.search(r"user follow-up:\s*(.*)$", prompt, re.IGNORECASE | re.DOTALL)
+        followup_lower = followup_match.group(1).strip().lower() if followup_match else lower
+        if "later" in followup_lower or "after the current plan completes" in followup_lower:
+            return (
+                "REPLY | I noted the follow-up and will carry it after the current plan completes.\n"
+                "FOLLOW_UP | DEFER | Revisit the requested follow-up after the current implementation finishes."
+            )
+        if "adjust now" in followup_lower or "change the implementation" in followup_lower or "worker-2" in followup_lower:
+            return (
+                "REPLY | I am adjusting the active implementation now so the team follows the updated requirement.\n"
+                "FOLLOW_UP | ADJUST | The user changed the current implementation target.\n"
+                "worker-2: REDIRECT | Update the implementation to match the user's follow-up before proceeding.\n"
+                "LEADER_NOTE | Re-check the updated requirement while supervising the current run."
+            )
+        return (
+            "REPLY | I reviewed the follow-up and the current implementation can continue unchanged.\n"
+            "FOLLOW_UP | NONE"
+        )
+
+    if "peer supervision note from" in starts:
+        return "Acknowledged the peer supervision note and adjusted the next step accordingly."
+
+    if starts.startswith("you are wizard erasmus, working with fenrus in team app simple mode"):
         return (
             "## Plan\n"
             "- Clarify the concrete target surface and the smallest safe end-to-end path.\n"
@@ -101,7 +162,7 @@ def build_response(prompt: str, state: dict) -> str:
             "Keep the work directly executable by one person."
         )
 
-    if "you are wizard erasmus" in lower and "exactly three non-overlapping worker assignments" in lower:
+    if starts.startswith("you are wizard erasmus") and "exactly three non-overlapping worker assignments" in starts:
         return (
             "## Plan\n"
             "### Worker 1\n"
@@ -113,10 +174,18 @@ def build_response(prompt: str, state: dict) -> str:
             "Proceed directly and report concrete outcomes."
         )
 
-    if "you are fenrus, reviewing erasmus's team plan" in lower:
+    if starts.startswith("you are fenrus, reviewing erasmus's team plan"):
+        if env_flag("WIZARD_FAKE_AGENT_PLAN_REVISE_ONCE") and not state.get("team_plan_revised_once"):
+            state["team_plan_revised_once"] = True
+            save_state(state)
+            return "The plan needs one tighter adjustment before execution.\nDECISION: REVISE"
         return "The plan is concrete and executable. No revision is required; proceed to worker execution.\nDECISION: EXECUTE"
 
-    if "you are fenrus, reviewing erasmus's simple-mode plan" in lower:
+    if starts.startswith("you are fenrus, reviewing erasmus's simple-mode plan"):
+        if env_flag("WIZARD_FAKE_AGENT_PLAN_REVISE_ONCE") and not state.get("simple_plan_revised_once"):
+            state["simple_plan_revised_once"] = True
+            save_state(state)
+            return "The plan needs one tighter adjustment before execution.\nDECISION: REVISE"
         return "The plan is concrete and directly executable by one person. No revision is required; proceed to execution.\nDECISION: EXECUTE"
 
     if "reviewing worker-" in lower and "sub-plan" in lower and "completed execution result" not in lower:
@@ -145,37 +214,6 @@ def build_response(prompt: str, state: dict) -> str:
             return "The worker result needs one more concrete improvement before acceptance.\nDECISION: REVISE"
         reviewer = "Fenrus" if "you are fenrus" in lower else "Erasmus"
         return f"{reviewer} review: the worker result is concrete enough to accept.\nDECISION: APPROVE"
-
-    if "peer supervision note from" in lower:
-        return "Acknowledged the peer supervision note and adjusted the next step accordingly."
-
-    if "you are erasmus supervising a live wizard team app run" in lower or "you are fenrus supervising a live wizard team app run" in lower:
-        if "current phase: execution" in lower:
-            simple_line = re.search(r"^(erasmus|fenrus):", prompt, re.IGNORECASE | re.MULTILINE)
-            if simple_line:
-                agent_id = simple_line.group(1).lower()
-                return f"{agent_id}: CONTINUE"
-            if env_flag("WIZARD_FAKE_REVISE_WORKER3_SUBPLAN"):
-                return (
-                    "worker-1: CONTINUE\n"
-                    "worker-2: CONTINUE\n"
-                    "worker-3: REVISE | Revise the split so the three subworkers own distinct slices with no overlap before execution begins.\n"
-                    "LEADER_NOTE | Require a cleaner worker-3 split before calling the execution healthy."
-                )
-            if "you are erasmus" in lower:
-                return (
-                    "worker-1: CONTINUE\n"
-                    "worker-2: CONTINUE\n"
-                    "worker-3: CONTINUE\n"
-                    "LEADER_NOTE | Keep the supervision grounded in the single riskiest assumption."
-                )
-            return (
-                "worker-1: CONTINUE\n"
-                "worker-2: CONTINUE\n"
-                "worker-3: CONTINUE\n"
-                "LEADER_NOTE | Push for a direct artifact check before calling the execution healthy."
-            )
-        return "LEADER_NOTE | NONE"
 
     if "inside wizard team app. plan your assigned work before execution" in lower and "subworker 1" in lower:
         worker_match = re.search(r"you are (worker-\d+)", lower)
@@ -245,8 +283,9 @@ def build_response(prompt: str, state: dict) -> str:
         created = maybe_create_requested_file(prompt)
         agent_match = re.search(r"you are (erasmus|fenrus)", lower)
         agent_id = agent_match.group(1) if agent_match else "erasmus"
+        agent_label = "Erasmus" if agent_id == "erasmus" else "Fenrus"
         detail = created or "Completed the requested task directly, verified the main result, and noted the remaining risk."
-        return f"{agent_id} execution complete. {detail}"
+        return f"{agent_label} execution complete. {detail}"
 
     if "revise the final synthesis because validation did not approve it" in lower:
         return (

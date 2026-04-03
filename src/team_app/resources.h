@@ -12,7 +12,6 @@
 #define IDC_SUMMARY_TEXT    1009
 #define IDC_STATUS_BAR      1010
 #define IDC_LAUNCHER_COMBO  1011
-#define IDC_MODEL_EDIT      1012
 #define IDC_DANGER_CHECK    1013
 #define IDC_COMMAND_EDIT    1014
 #define IDC_AGENT_TAB_CTRL  1015
@@ -64,6 +63,7 @@ constexpr COLORREF kLabelColor    = RGB(255, 0, 255);
 constexpr COLORREF kBorderColor   = RGB(76, 76, 76);
 constexpr COLORREF kErasmusColor  = RGB(0, 232, 255);
 constexpr COLORREF kFenrusColor   = RGB(255, 208, 70);
+constexpr COLORREF kEranaColor    = RGB(255, 110, 220);
 constexpr COLORREF kWorkerColor   = RGB(160, 220, 160);
 constexpr COLORREF kErrorColor    = RGB(255, 90, 90);
 constexpr COLORREF kUserColor     = RGB(190, 196, 255);

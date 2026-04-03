@@ -474,15 +474,17 @@ AgentStatus agentStatusFromName(std::string value) {
 }
 
 json launchProfileToJson(const LaunchProfile& profile) {
+    LaunchProfile normalized = profile;
+    normalized.model.clear();
     return json{
-        {"preset", launchPresetName(profile.preset)},
-        {"use_default", profile.use_default},
-        {"command", profile.command},
-        {"args", profile.args},
-        {"model", profile.model},
-        {"cwd", profile.cwd},
-        {"dangerous_mode", profile.dangerous_mode},
-        {"interactive_backend", sessionBackendName(profile.interactive_backend)},
+        {"preset", launchPresetName(normalized.preset)},
+        {"use_default", normalized.use_default},
+        {"command", normalized.command},
+        {"args", normalized.args},
+        {"model", normalized.model},
+        {"cwd", normalized.cwd},
+        {"dangerous_mode", normalized.dangerous_mode},
+        {"interactive_backend", sessionBackendName(normalized.interactive_backend)},
     };
 }
 
@@ -497,6 +499,7 @@ LaunchProfile launchProfileFromJson(const json& payload) {
     profile.dangerous_mode = payload.value("dangerous_mode", profile.dangerous_mode);
     profile.interactive_backend = sessionBackendFromName(
         payload.value("interactive_backend", sessionBackendName(profile.interactive_backend)));
+    profile.model.clear();
     return profile;
 }
 
@@ -543,7 +546,7 @@ std::wstring AgentProcess::buildCodexExecCommandLine(const QueuedTask& task) con
         command_prefix,
         workingDirectory_,
         sessionThreadId_,
-        launch_profile.model,
+        "",
         splitResolvedCommandArgs(launch_profile.args),
         launch_profile.dangerous_mode,
         task.resume_context,
@@ -587,10 +590,6 @@ std::wstring AgentProcess::buildConPtyCommandLine(const std::string& cwd) const 
     args.push_back(cwd);
     if (launch_profile.dangerous_mode) {
         args.push_back("--dangerously-bypass-approvals-and-sandbox");
-    }
-    if (!launch_profile.model.empty()) {
-        args.push_back("-m");
-        args.push_back(launch_profile.model);
     }
     for (const auto& extra : splitResolvedCommandArgs(launch_profile.args)) {
         args.push_back(extra);
@@ -643,6 +642,7 @@ std::wstring AgentProcess::buildLegacyCommandLine(const std::string& promptFile,
 
 bool AgentProcess::spawn(const LaunchProfile& profile, const std::string& initialPrompt, const std::string& cwd) {
     launch_profile = profile;
+    launch_profile.model.clear();
     backend = (profile.preset == LaunchPreset::Codex && profile.interactive_backend == SessionBackend::ConPty)
         ? SessionBackend::ConPty
         : SessionBackend::LegacyPipe;
@@ -972,6 +972,10 @@ bool AgentProcess::startCodexExecRun(const QueuedTask& task) {
         return false;
     }
     if (readerThread.joinable()) {
+        if (hOutputRead) {
+            CloseHandle(hOutputRead);
+            hOutputRead = nullptr;
+        }
         readerThread.join();
     }
     resetChildHandles();
@@ -1220,7 +1224,8 @@ std::string AgentProcess::composeWrappedPrompt(const std::string& prompt, const 
         ". Do not use those tokens anywhere else. " + flattenPrompt(prompt);
 }
 
-bool AgentProcess::queuePrompt(const std::string& prompt, const std::string& tag, bool resume_context) {
+bool AgentProcess::queuePrompt(const std::string& prompt, const std::string& tag, bool resume_context,
+                               bool prioritize) {
     if (prompt.empty()) {
         return false;
     }
@@ -1235,9 +1240,17 @@ bool AgentProcess::queuePrompt(const std::string& prompt, const std::string& tag
         {
             std::lock_guard lock(outputMutex);
             if (childProcessRunning() || activeTask_) {
-                queuedTasks_.push_back(QueuedTask{ prompt, tag, resume_context });
+                if (prioritize) {
+                    queuedTasks_.push_front(QueuedTask{ prompt, tag, resume_context });
+                } else {
+                    queuedTasks_.push_back(QueuedTask{ prompt, tag, resume_context });
+                }
                 std::ostringstream note;
-                note << "[Team App] queued "
+                note << "[Team App] queued ";
+                if (prioritize) {
+                    note << "priority ";
+                }
+                note
                      << (resume_context ? "resume" : "fresh")
                      << " turn";
                 if (!tag.empty()) {
@@ -1255,9 +1268,17 @@ bool AgentProcess::queuePrompt(const std::string& prompt, const std::string& tag
     {
         std::lock_guard outLock(outputMutex);
         if (activeTask_ || (isInteractive() && !interactiveReady_)) {
-            queuedTasks_.push_back(QueuedTask{ prompt, tag, resume_context });
+            if (prioritize) {
+                queuedTasks_.push_front(QueuedTask{ prompt, tag, resume_context });
+            } else {
+                queuedTasks_.push_back(QueuedTask{ prompt, tag, resume_context });
+            }
             std::ostringstream note;
-            note << "[Team App] queued interactive turn";
+            note << "[Team App] queued ";
+            if (prioritize) {
+                note << "priority ";
+            }
+            note << "interactive turn";
             if (!tag.empty()) {
                 note << " tag=" << tag;
             }
@@ -1410,6 +1431,10 @@ bool AgentProcess::finalizeFinishedRun() {
     }
 
     if (readerThread.joinable()) {
+        if (hOutputRead) {
+            CloseHandle(hOutputRead);
+            hOutputRead = nullptr;
+        }
         readerThread.join();
     }
     resetChildHandles();
@@ -1451,6 +1476,10 @@ bool AgentProcess::interruptActiveRun(const std::string& reason) {
     interruptRequested_ = true;
     TerminateProcess(hProcess, 2);
     if (readerThread.joinable()) {
+        if (hOutputRead) {
+            CloseHandle(hOutputRead);
+            hOutputRead = nullptr;
+        }
         readerThread.join();
     }
     resetChildHandles();
@@ -1486,6 +1515,10 @@ bool AgentProcess::abortStalledRun(const std::string& reason) {
 
     TerminateProcess(hProcess, 3);
     if (readerThread.joinable()) {
+        if (hOutputRead) {
+            CloseHandle(hOutputRead);
+            hOutputRead = nullptr;
+        }
         readerThread.join();
     }
     resetChildHandles();
@@ -1503,6 +1536,17 @@ unsigned long long AgentProcess::serverWaitDurationMs() const {
     }
     unsigned long long now = static_cast<unsigned long long>(GetTickCount64());
     return now > start ? (now - start) : 0;
+}
+
+std::string AgentProcess::activeTaskTag() const {
+    std::lock_guard lock(outputMutex);
+    if (activeTask_) {
+        return activeTask_->tag;
+    }
+    if (currentRunTask_) {
+        return currentRunTask_->tag;
+    }
+    return {};
 }
 
 unsigned long long AgentProcess::runDurationMs() const {
@@ -1705,6 +1749,7 @@ bool AgentProcess::resumeRestoredQueue() {
 void AgentProcess::applyLaunchProfile(const LaunchProfile& profile) {
     std::lock_guard lock(outputMutex);
     launch_profile = profile;
+    launch_profile.model.clear();
 }
 
 void AgentProcess::kill() {
@@ -1721,10 +1766,13 @@ void AgentProcess::kill() {
 AgentProcess::~AgentProcess() {
     kill();
     if (readerThread.joinable()) {
+        if (hOutputRead) {
+            CloseHandle(hOutputRead);
+            hOutputRead = nullptr;
+        }
         readerThread.join();
     }
     if (hProcess) CloseHandle(hProcess);
-    if (hOutputRead) CloseHandle(hOutputRead);
     if (hPseudoConsole) {
         if (auto closePseudoConsole = loadClosePseudoConsole()) {
             closePseudoConsole(hPseudoConsole);

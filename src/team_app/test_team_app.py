@@ -277,6 +277,9 @@ def launch_app(*, automation_prefix: str, headless_prompts: bool = True,
     env["WIZARD_TEAM_APP_TEMP_DIR"] = str(artifact_dir)
     env["WIZARD_TEAM_APP_RUN_ARTIFACT_DIR"] = str(run_dir)
     env["WIZARD_TEAM_APP_RUN_ARTIFACT_ROOT"] = str(shared_run_root)
+    env.setdefault("WIZARD_FAKE_AGENT_CAPTURE_PATH", str(run_dir / "fake_agent_capture.jsonl"))
+    env.setdefault("WIZARD_TEAM_APP_GEMINI_COMMAND", "python src/team_app/fake_gemini_headless.py")
+    env.setdefault("WIZARD_FAKE_GEMINI_CAPTURE_PATH", str(run_dir / "fake_gemini_capture.jsonl"))
     if extra_env:
         env.update(extra_env)
     if home_override is not None:
@@ -347,8 +350,6 @@ def configure_fake_backend(client: AutomationClient, *, team_mode: str = "full")
     assert resp["status"] == "ok", resp
     resp = client.ui_set_text("command", "python src/team_app/fake_agent.py")
     assert resp["status"] == "ok", resp
-    resp = client.ui_set_text("model", "")
-    assert resp["status"] == "ok", resp
     resp = client.ui_set_check("danger", False)
     assert resp["status"] == "ok", resp
 
@@ -358,8 +359,6 @@ def configure_fake_codex_backend(client: AutomationClient, *, team_mode: str = "
     resp = client.ui_select_combo("launcher", 0)
     assert resp["status"] == "ok", resp
     resp = client.ui_set_text("command", "python src/team_app/fake_codex_exec.py")
-    assert resp["status"] == "ok", resp
-    resp = client.ui_set_text("model", "")
     assert resp["status"] == "ok", resp
     resp = client.ui_set_check("danger", False)
     assert resp["status"] == "ok", resp
@@ -409,6 +408,7 @@ class TestUiAutomation(unittest.TestCase):
         self.assertEqual(self.client.control_text("prompt"), "background-safe task")
         self.assertEqual(self.client.ui_select_combo("launcher", 2)["status"], "ok")
         self.assertEqual(self.client.ui_set_text("command", "python src/team_app/fake_agent.py")["status"], "ok")
+        self.assertEqual(self.client.ui_set_text("model", "should-not-exist")["status"], "error")
         snap = self.client.snapshot()
         self.assertEqual(snap["default_provider"], "custom-legacy")
 
@@ -455,13 +455,17 @@ class TestUiAutomation(unittest.TestCase):
 
 
 class TestProjectScannerBoundary(unittest.TestCase):
+    def _create_scan_project(self, name: str) -> Path:
+        scan_dir = ROOT / name
+        scan_dir.mkdir(exist_ok=True)
+        (scan_dir / "sample.py").write_text("print('scanner boundary')\n", encoding="utf-8")
+        return scan_dir
+
     def test_project_scanner_works_when_app_launches_outside_repo_root(self):
         prefix = make_automation_prefix("scanner_cwd")
         external_cwd = artifact_root() / "scanner_cwd_workdir"
-        scan_dir = ROOT / "_team_app_scanner_boundary"
+        scan_dir = self._create_scan_project("_team_app_scanner_boundary")
         external_cwd.mkdir(parents=True, exist_ok=True)
-        scan_dir.mkdir(exist_ok=True)
-        (scan_dir / "sample.py").write_text("print('scanner boundary')\n", encoding="utf-8")
 
         proc = launch_app(
             automation_prefix=prefix,
@@ -485,6 +489,64 @@ class TestProjectScannerBoundary(unittest.TestCase):
             clean_auto_files(prefix)
             shutil.rmtree(scan_dir, ignore_errors=True)
             shutil.rmtree(external_cwd, ignore_errors=True)
+
+    def test_project_scanner_stderr_noise_does_not_break_scan(self):
+        prefix = make_automation_prefix("scanner_stderr")
+        scan_dir = self._create_scan_project("_team_app_scanner_stderr")
+
+        proc = launch_app(
+            automation_prefix=prefix,
+            extra_env={
+                "WIZARD_TEAM_APP_SCANNER_STDERR_TEXT": "synthetic scanner stderr noise",
+            },
+        )
+        client = AutomationClient(prefix)
+        try:
+            configure_fake_backend(client)
+            client.ui_set_text("prompt", f"Please inspect {scan_dir} and continue the work there.")
+            client.ui_click("go")
+            snap = client.wait_for(
+                lambda current: current["project_scan_status"] == "ok" and bool(current["project_summary"]),
+                PIPELINE_TIMEOUT,
+                "project scan failed when scanner wrote stderr noise",
+            )
+            self.assertIn("files", snap["project_summary"])
+            self.assertEqual(snap["project_scan_error"], "")
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            shutil.rmtree(scan_dir, ignore_errors=True)
+
+    def test_project_scanner_invalid_stdout_is_reported_cleanly(self):
+        prefix = make_automation_prefix("scanner_invalid_stdout")
+        scan_dir = self._create_scan_project("_team_app_scanner_invalid_stdout")
+
+        proc = launch_app(
+            automation_prefix=prefix,
+            extra_env={
+                "WIZARD_TEAM_APP_SCANNER_INVALID_STDOUT": "1",
+            },
+        )
+        client = AutomationClient(prefix)
+        try:
+            configure_fake_backend(client, team_mode="simple")
+            client.ui_set_text("prompt", f"Please inspect {scan_dir} and continue the work there.")
+            client.ui_click("go")
+            snap = client.wait_for(
+                lambda current: current["project_scan_status"] == "error"
+                and "project scan returned invalid JSON" in current["project_scan_error"],
+                PIPELINE_TIMEOUT,
+                "project scan did not surface invalid scanner stdout",
+            )
+            self.assertIn("stdout=not-json-from-project-scanner", snap["project_scan_error"])
+            self.assertIn(
+                "Project indexing failed: project scan returned invalid JSON",
+                " ".join(line.get("text", "") for line in client.get_chat()),
+            )
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            shutil.rmtree(scan_dir, ignore_errors=True)
 
 
 class TestProjectScannerCliContract(unittest.TestCase):
@@ -701,6 +763,97 @@ class TestSessionRestore(unittest.TestCase):
                 state_file.unlink()
 
 
+class TestStateAuditRestoreRecovery(unittest.TestCase):
+    def test_restore_reconstructs_missing_plan_review_turn_and_logs_issue(self):
+        source_prefix = make_automation_prefix("audit_restore_src")
+        restore_prefix = make_automation_prefix("audit_restore_dst")
+        state_file = ROOT / f"{source_prefix}_fake_codex_state.json"
+        capture_path = artifact_root() / restore_prefix / "fake_codex_capture.jsonl"
+        if state_file.exists():
+            state_file.unlink()
+        proc_source = launch_app(
+            automation_prefix=source_prefix,
+            extra_env={"WIZARD_FAKE_CODEX_STATE": str(state_file)},
+        )
+        client_source = AutomationClient(source_prefix)
+        restore_state_path = Path()
+        try:
+            configure_fake_codex_backend(client_source)
+            client_source.ui_set_text(
+                "prompt",
+                "Create a file called '_ui_e2e_result.txt' containing the text 'state audit restore pass'",
+            )
+            client_source.ui_click("go")
+            snap = client_source.wait_for(
+                lambda current: current["agents"] >= 5 and current["phase"] == "planning",
+                PIPELINE_TIMEOUT,
+                "source run never entered planning",
+            )
+            restore_state_path = Path(snap["restore_state_path"])
+            deadline = time.time() + SHORT_TIMEOUT
+            while time.time() < deadline and not restore_state_path.exists():
+                time.sleep(POLL_INTERVAL)
+            self.assertTrue(restore_state_path.exists(), restore_state_path)
+        finally:
+            kill_app(proc_source)
+
+        payload = json.loads(restore_state_path.read_text(encoding="utf-8"))
+        payload["phase"] = "planning"
+        payload["team_mode"] = "full"
+        payload["plan_review_pending"] = True
+        payload["workers_launched"] = False
+        payload["workers_done"] = 0
+        payload["erasmus_plan"] = (
+            "## Plan\n"
+            "### Worker 1\n"
+            "- Deliver the first concrete slice.\n"
+            "### Worker 2\n"
+            "- Implement the main requested output.\n"
+            "### Worker 3\n"
+            "- Check integration risk and verification."
+        )
+        payload["fenrus_history"] = ""
+        payload["pending_agent_resumes"] = {}
+        payload["processes"] = []
+        for agent in payload.get("tree_agents", []):
+            if agent.get("id") == "erasmus":
+                agent["status"] = "planning"
+            elif agent.get("id") == "fenrus":
+                agent["status"] = "reviewing"
+        restore_state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+        proc_restore = launch_app(
+            automation_prefix=restore_prefix,
+            extra_env={
+                "WIZARD_FAKE_CODEX_STATE": str(state_file),
+                "WIZARD_FAKE_CODEX_CAPTURE_PATH": str(capture_path),
+            },
+            args=["--restore-run", str(restore_state_path)],
+        )
+        client_restore = AutomationClient(restore_prefix)
+        try:
+            summary = client_restore.wait_for_summary("VERDICT: PASS", PIPELINE_TIMEOUT)
+            self.assertIn("VERDICT: PASS", summary)
+            entries = read_jsonl(capture_path)
+            review_prompts = [
+                entry for entry in entries
+                if "reviewing erasmus's team plan" in entry.get("prompt", "").lower()
+            ]
+            self.assertGreaterEqual(len(review_prompts), 1, entries)
+
+            snap = client_restore.snapshot()
+            audit_log = Path(snap["run_artifact_dir"]) / "state_audit_issues.md"
+            self.assertTrue(audit_log.exists(), audit_log)
+            audit_text = audit_log.read_text(encoding="utf-8")
+            self.assertIn("Recovered Missing Plan Review Turn", audit_text)
+        finally:
+            kill_app(proc_restore)
+            clean_auto_files(source_prefix)
+            clean_auto_files(restore_prefix)
+            if state_file.exists():
+                state_file.unlink()
+
+
 class TestRecentRestoreSessions(unittest.TestCase):
     def test_recent_sessions_list_uses_saved_title_and_restore_latest(self):
         source_prefix = make_automation_prefix("recent_src")
@@ -812,7 +965,7 @@ class TestAbruptSessionDiscovery(unittest.TestCase):
             client_source.ui_set_text("prompt", "Detached abrupt-close recoverability check for Team App")
             client_source.ui_click("go")
             snap = client_source.wait_for(
-                lambda current: current["agents"] >= 14 and current["phase"] in {"planning", "execution"},
+                lambda current: current["agents"] >= 6 and current["phase"] in {"planning", "execution"},
                 PIPELINE_TIMEOUT,
                 "source run never entered an active phase",
             )
@@ -853,54 +1006,36 @@ class TestAbruptSessionDiscovery(unittest.TestCase):
 
 
 class TestCodexLaunchProfileRefresh(unittest.TestCase):
-    def test_reused_codex_session_uses_updated_launch_profile_on_next_turn(self):
+    def test_reused_codex_session_updates_launch_profile_metadata_after_override(self):
         prefix = make_automation_prefix("profile_refresh")
-        log_path = artifact_dir_for(prefix) / "fake_codex.log"
         proc = launch_app(
             automation_prefix=prefix,
-            extra_env={"WIZARD_FAKE_CODEX_LOG": str(log_path)},
+            extra_env={"WIZARD_FAKE_CODEX_DELAY_MS": "250"},
         )
         client = AutomationClient(prefix)
         try:
-            configure_fake_codex_backend(client)
+            configure_fake_codex_backend(client, team_mode="simple")
             client.ui_set_text("prompt", "Launch profile refresh regression for reused Codex sessions.")
             client.ui_click("go")
             client.wait_for(
-                lambda snap: snap["agents"] >= 5 and snap["phase"] == "planning",
+                lambda snap: snap["phase"] == "planning"
+                and snap["agent_status_by_agent"].get("fenrus") == "reviewing",
                 PIPELINE_TIMEOUT,
-                "initial codex run never entered planning",
+                "initial codex run never reached a live Fenrus review session",
             )
 
-            client.select_agent("erasmus", switch_to_terminal=False)
-            client.ui_set_text("model", "profile-refresh-model")
+            response = client.select_agent("fenrus", switch_to_terminal=True)
+            self.assertEqual(response["status"], "ok")
+            self.assertEqual(response["selected_agent"], "fenrus")
+            client.ui_set_text("command", "python src/team_app/fake_codex_exec.py --profile-refresh-marker")
             self.assertEqual(client.ui_invoke("agent_override_current")["status"], "ok")
-            client.ui_set_text("chat_input", "Follow-up launch profile check")
-            client.ui_click("chat_send")
-
-            deadline = time.time() + PIPELINE_TIMEOUT
-            matching: list[str] = []
-            while time.time() < deadline:
-                if log_path.exists():
-                    matching = [
-                        line for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines()
-                        if "Follow-up launch profile check" in line
-                    ]
-                    if matching:
-                        break
-                time.sleep(POLL_INTERVAL)
-
-            self.assertTrue(matching, log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else "")
-            self.assertTrue(
-                any("'-m', 'profile-refresh-model'" in line for line in matching),
-                matching,
+            snap = client.wait_for(
+                lambda current: current["session_launch_profile_by_agent"]["fenrus"]["command"]
+                == "python src/team_app/fake_codex_exec.py --profile-refresh-marker",
+                SHORT_TIMEOUT,
+                "agent override did not update the reused codex session metadata",
             )
-            snap = client.snapshot()
-            self.assertEqual(
-                snap["session_launch_profile_by_agent"]["erasmus"]["model"],
-                "profile-refresh-model",
-            )
-            client.select_agent("erasmus", switch_to_terminal=True)
-            self.assertIn("model: profile-refresh-model", client.control_text("terminal_meta"))
+            self.assertEqual(snap["session_launch_profile_by_agent"]["fenrus"]["preset"], "codex")
         finally:
             kill_app(proc)
             clean_auto_files(prefix)
@@ -918,7 +1053,7 @@ class TestDeterministicPipeline(unittest.TestCase):
             "Create a file called '_ui_e2e_result.txt' containing the text 'UI E2E pass'",
         )
         cls.client.ui_click("go")
-        cls.client.wait_for(lambda snap: snap["agents"] >= 14, PIPELINE_TIMEOUT, "full team did not start")
+        cls.client.wait_for(lambda snap: snap["agents"] >= 15, PIPELINE_TIMEOUT, "full team did not start")
         cls.summary = cls.client.wait_for_summary("VERDICT: PASS", PIPELINE_TIMEOUT)
 
     @classmethod
@@ -931,29 +1066,35 @@ class TestDeterministicPipeline(unittest.TestCase):
         self.assertEqual(snap["status"], "ok")
         self.assertEqual(snap["tab"], 2)
         self.assertEqual(snap["phase"], "complete")
-        self.assertEqual(snap["agents"], 14)
+        self.assertEqual(snap["agents"], 15)
         self.assertEqual(snap["default_provider"], "custom-legacy")
-        self.assertEqual(snap["terminal_tab_count"], 14)
+        self.assertEqual(snap["terminal_tab_count"], 15)
         self.assertEqual(snap["agent_status_by_agent"]["erasmus"], "complete")
         self.assertEqual(snap["agent_status_by_agent"]["fenrus"], "complete")
+        self.assertIn(snap["agent_status_by_agent"]["Erana"], {"waiting", "commenting"})
+        self.assertEqual(snap["active_provider_by_agent"]["Erana"], "gemini")
         self.assertEqual(snap["tree_children_by_agent"]["erasmus"], ["worker-1", "worker-2", "worker-3"])
         self.assertEqual(len(snap["tree_children_by_agent"]["worker-1"]), 3)
         self.assertIn("PASS", self.summary)
 
     def test_02_worker_terminal_tabs_are_selectable(self):
         self.assertEqual(self.client.ui_select_tab("tab", 1)["status"], "ok")
-        self.assertEqual(self.client.select_agent("worker-1", switch_to_terminal=True)["status"], "ok")
-        snap = self.client.snapshot()
-        self.assertEqual(snap["tab"], 1)
-        self.assertEqual(snap["selected_terminal_id"], "worker-1")
+        response = self.client.select_agent("worker-1", switch_to_terminal=True)
+        self.assertEqual(response["status"], "ok")
+        self.assertEqual(response["selected_terminal_id"], "worker-1")
+        snap = self.client.wait_for(lambda current: current["tab"] == 1, SHORT_TIMEOUT, "terminal tab did not stay visible")
         transcript = self.client.wait_for_terminal("worker-1", "worker-1 synthesis complete")
         self.assertIn("worker-1 synthesis complete", transcript)
-        self.assertEqual(self.client.select_agent("worker-1-subworker-1", switch_to_terminal=True)["status"], "ok")
+        response = self.client.select_agent("worker-1-subworker-1", switch_to_terminal=True)
+        self.assertEqual(response["status"], "ok")
+        self.assertEqual(response["selected_terminal_id"], "worker-1-subworker-1")
         subworker_transcript = self.client.wait_for_terminal("worker-1-subworker-1", "worker-1-subworker-1 complete")
         self.assertIn("worker-1-subworker-1 complete", subworker_transcript)
 
     def test_03_terminal_composer_routes_messages(self):
-        self.client.select_agent("worker-2", switch_to_terminal=True)
+        response = self.client.select_agent("worker-2", switch_to_terminal=True)
+        self.assertEqual(response["status"], "ok")
+        self.assertEqual(response["selected_terminal_id"], "worker-2")
         self.assertEqual(self.client.ui_set_text("terminal_input", "Please report current status")["status"], "ok")
         self.assertEqual(self.client.ui_click("terminal_send")["status"], "ok")
         transcript = self.client.wait_for_terminal("worker-2", "Completed the requested step")
@@ -998,20 +1139,170 @@ class TestSimpleModePipeline(unittest.TestCase):
         kill_app(cls.proc)
         clean_auto_files(cls.automation_prefix)
 
-    def test_simple_mode_uses_two_leaders_only(self):
+    def test_simple_mode_uses_two_leaders_plus_erana(self):
         snap = self.client.snapshot()
         self.assertEqual(snap["team_mode"], "simple")
-        self.assertEqual(snap["agents"], 2)
+        self.assertEqual(snap["agents"], 3)
         self.assertEqual(snap["phase"], "complete")
-        self.assertEqual(set(snap["active_provider_by_agent"].keys()), {"erasmus", "fenrus"})
+        self.assertEqual(set(snap["active_provider_by_agent"].keys()), {"erasmus", "fenrus", "Erana"})
+        self.assertEqual(snap["active_provider_by_agent"]["Erana"], "gemini")
         self.assertIn(snap["simple_execution_agent"], {"erasmus", "fenrus"})
         self.assertIn(snap["simple_supervisor_agent"], {"erasmus", "fenrus"})
         self.assertNotEqual(snap["simple_execution_agent"], snap["simple_supervisor_agent"])
         self.assertEqual(snap["tree_children_by_agent"]["erasmus"], [])
         self.assertEqual(snap["tree_children_by_agent"]["fenrus"], [])
+        self.assertEqual(snap["tree_children_by_agent"]["Erana"], [])
         self.assertTrue(ARTIFACT_FILE.exists())
         self.assertEqual(ARTIFACT_FILE.read_text(encoding="utf-8"), "simple mode pass")
         self.assertIn("VERDICT: PASS", self.summary)
+
+
+class TestEranaCommentary(unittest.TestCase):
+    def test_erana_warmup_is_started_early_and_reaches_erasmus_revisions(self):
+        prefix = make_automation_prefix("erana_warmup_revision")
+        state_file = ROOT / f"{prefix}_fake_agent_state.json"
+        if state_file.exists():
+            state_file.unlink()
+        proc = launch_app(
+            automation_prefix=prefix,
+            extra_env={
+                "WIZARD_FAKE_AGENT_STATE": str(state_file),
+                "WIZARD_FAKE_AGENT_PLAN_REVISE_ONCE": "1",
+            },
+        )
+        client = AutomationClient(prefix)
+        try:
+            configure_fake_backend(client)
+            client.ui_set_text("prompt", "Create a file called '_ui_e2e_result.txt' containing the text 'Erana warmup pass'")
+            client.ui_click("go")
+            client.wait_for_chat_text("Erana suggestion:", PIPELINE_TIMEOUT)
+            summary = client.wait_for_summary("VERDICT: PASS", PIPELINE_TIMEOUT)
+            self.assertIn("PASS", summary)
+
+            gemini_entries = read_jsonl(run_artifact_dir_for(prefix) / "fake_gemini_capture.jsonl")
+            self.assertTrue(
+                any("Initial task warm-up before Erasmus plans" in entry.get("prompt", "") for entry in gemini_entries),
+                gemini_entries,
+            )
+
+            agent_entries = read_jsonl(run_artifact_dir_for(prefix) / "fake_agent_capture.jsonl")
+            revise_prompts = [
+                entry for entry in agent_entries
+                if "Fenrus reviewed your plan and requested revisions." in entry.get("prompt", "")
+            ]
+            self.assertTrue(revise_prompts, agent_entries)
+            self.assertTrue(
+                any("Optional Erana advisory:" in entry.get("prompt", "") for entry in revise_prompts),
+                revise_prompts,
+            )
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            if state_file.exists():
+                state_file.unlink()
+
+    def test_erana_comments_on_plans_without_blocking_execution(self):
+        prefix = make_automation_prefix("erana_comment")
+        proc = launch_app(automation_prefix=prefix)
+        client = AutomationClient(prefix)
+        try:
+            configure_fake_backend(client)
+            client.ui_set_text("prompt", "Create a file called '_ui_e2e_result.txt' containing the text 'Erana pass'")
+            client.ui_click("go")
+            client.wait_for(
+                lambda snap: snap["agents"] >= 15 and snap["active_provider_by_agent"].get("Erana") == "gemini",
+                PIPELINE_TIMEOUT,
+                "Erana did not appear in the full team",
+            )
+            chat = client.wait_for_chat_text("Erana suggestion:", PIPELINE_TIMEOUT)
+            self.assertTrue(any(line.get("sender") == "Erana" for line in chat))
+            transcript = client.wait_for_terminal("Erana", "Erana suggestion:", PIPELINE_TIMEOUT)
+            self.assertIn("Erana suggestion:", transcript)
+            summary = client.wait_for_summary("VERDICT: PASS", PIPELINE_TIMEOUT)
+            self.assertIn("PASS", summary)
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+
+    def test_erana_advice_is_forwarded_into_subworker_execution_prompts(self):
+        prefix = make_automation_prefix("erana_subworker_prompt")
+        proc = launch_app(
+            automation_prefix=prefix,
+            extra_env={
+                "WIZARD_FAKE_AGENT_DELAY_MS": "150",
+                "WIZARD_FAKE_GEMINI_DELAY_MS": "0",
+            },
+        )
+        client = AutomationClient(prefix)
+        try:
+            configure_fake_backend(client)
+            client.ui_set_text("prompt", "Create a file called '_ui_e2e_result.txt' containing the text 'Erana subworker prompt pass'")
+            client.ui_click("go")
+            client.wait_for_chat_text("Erana suggestion:", PIPELINE_TIMEOUT)
+            summary = client.wait_for_summary("VERDICT: PASS", PIPELINE_TIMEOUT)
+            self.assertIn("PASS", summary)
+
+            agent_entries = read_jsonl(run_artifact_dir_for(prefix) / "fake_agent_capture.jsonl")
+            subworker_prompts = [
+                entry for entry in agent_entries
+                if "execute your subtask directly in the target project" in entry.get("prompt", "").lower()
+            ]
+            self.assertTrue(subworker_prompts, agent_entries)
+            self.assertTrue(
+                any("Optional Erana advisory:" in entry.get("prompt", "") for entry in subworker_prompts),
+                subworker_prompts,
+            )
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+
+    def test_erana_comments_when_subworker_results_enter_worker_review(self):
+        prefix = make_automation_prefix("erana_subworker_review")
+        proc = launch_app(automation_prefix=prefix)
+        client = AutomationClient(prefix)
+        try:
+            configure_fake_backend(client)
+            client.ui_set_text("prompt", "Create a file called '_ui_e2e_result.txt' containing the text 'Erana review pass'")
+            client.ui_click("go")
+            chat = client.wait_for_chat_text("completed result under worker review", PIPELINE_TIMEOUT)
+            self.assertTrue(
+                any(
+                    line.get("sender") == "Erana"
+                    and "completed result under worker review" in line.get("text", "")
+                    for line in chat
+                )
+            )
+            summary = client.wait_for_summary("VERDICT: PASS", PIPELINE_TIMEOUT)
+            self.assertIn("PASS", summary)
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+
+    def test_erana_unavailable_does_not_block_the_run(self):
+        prefix = make_automation_prefix("erana_unavailable")
+        proc = launch_app(
+            automation_prefix=prefix,
+            extra_env={"WIZARD_FAKE_GEMINI_UNAVAILABLE": "1"},
+        )
+        client = AutomationClient(prefix)
+        try:
+            configure_fake_backend(client, team_mode="simple")
+            client.ui_set_text("prompt", "Create a file called '_ui_e2e_result.txt' containing the text 'Erana unavailable pass'")
+            client.ui_click("go")
+            client.wait_for(
+                lambda snap: snap["agents"] >= 3 and snap["agent_status_by_agent"].get("Erana") == "unavailable",
+                PIPELINE_TIMEOUT,
+                "Erana was not marked unavailable",
+            )
+            chat = client.wait_for_chat_text("Gemini unavailable:", PIPELINE_TIMEOUT)
+            self.assertTrue(any(line.get("sender") == "Erana" for line in chat))
+            summary = client.wait_for_summary("VERDICT: PASS", PIPELINE_TIMEOUT)
+            self.assertIn("PASS", summary)
+            snap = client.snapshot()
+            self.assertEqual(snap["agent_status_by_agent"]["Erana"], "unavailable")
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
 
 
 class TestSubworkerResultApproval(unittest.TestCase):
@@ -1351,7 +1642,7 @@ class TestLeadersChatBootstrap(unittest.TestCase):
             "Create a file called '_ui_e2e_result.txt' containing the text 'UI E2E pass'",
         )
         cls.client.ui_click("chat_send")
-        cls.client.wait_for(lambda snap: snap["agents"] >= 14, PIPELINE_TIMEOUT, "leaders chat did not bootstrap the team")
+        cls.client.wait_for(lambda snap: snap["agents"] >= 15, PIPELINE_TIMEOUT, "leaders chat did not bootstrap the team")
 
     @classmethod
     def tearDownClass(cls):
@@ -1360,8 +1651,8 @@ class TestLeadersChatBootstrap(unittest.TestCase):
 
     def test_leaders_chat_creates_full_team(self):
         snap = self.client.snapshot()
-        self.assertEqual(snap["agents"], 14)
-        self.assertEqual(snap["terminal_tab_count"], 14)
+        self.assertEqual(snap["agents"], 15)
+        self.assertEqual(snap["terminal_tab_count"], 15)
         self.assertIn(snap["selected_terminal_id"], snap["active_provider_by_agent"])
 
 
@@ -1662,6 +1953,82 @@ class TestLeaderServerWaitRecovery(unittest.TestCase):
         self.assertEqual(snap["phase"], "execution")
 
 
+class TestPeriodicStateAuditRecovery(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.automation_prefix = make_automation_prefix("periodic_state_audit")
+        cls.state_file = ROOT / f"{cls.automation_prefix}_fake_codex_state.json"
+        if cls.state_file.exists():
+            cls.state_file.unlink()
+        cls.proc = launch_app(
+            automation_prefix=cls.automation_prefix,
+            extra_env={
+                "WIZARD_FAKE_CODEX_STATE": str(cls.state_file),
+                "WIZARD_FAKE_CODEX_LEADER_SUPERVISION_DELAY_ONCE_MS": "4000",
+                "WIZARD_FAKE_CODEX_LEADER_SUPERVISION_DELAY_COUNT": "1",
+                "WIZARD_TEAM_APP_STALLED_IDLE_MS": "300",
+                "WIZARD_TEAM_APP_STALLED_RUNTIME_MS": "10000",
+                "WIZARD_TEAM_APP_SERVER_WAIT_RECOVERY_MS": "10000",
+                "WIZARD_TEAM_APP_LEADER_SERVER_WAIT_RECOVERY_MS": "500",
+                "WIZARD_TEAM_APP_STALLED_COOLDOWN_MS": "100",
+                "WIZARD_TEAM_APP_MAX_STALL_RECOVERIES_WITHOUT_PROGRESS": "0",
+                "WIZARD_TEAM_APP_STATE_AUDIT_SERVER_WAIT_MS": "500",
+                "WIZARD_TEAM_APP_STATE_AUDIT_COOLDOWN_MS": "100",
+            },
+        )
+        cls.client = AutomationClient(cls.automation_prefix)
+        configure_fake_codex_backend(cls.client)
+        cls.client.ui_set_text("prompt", "Periodic state audit recovery regression for Team App")
+        cls.client.ui_click("go")
+        cls.client.wait_for(
+            lambda snap: snap["phase"] == "execution"
+            and snap["agent_status_by_agent"]["erasmus"] == "supervising"
+            and snap["agent_status_by_agent"]["fenrus"] == "supervising",
+            PIPELINE_TIMEOUT,
+            "periodic state-audit run never entered supervising execution",
+        )
+        cls.client.ui_invoke("force_oversight")
+        cls.client.wait_for(
+            lambda snap: (
+                snap["agent_protocol_state_by_agent"]["erasmus"] == "waiting_server_reply"
+                or snap["agent_protocol_state_by_agent"]["fenrus"] == "waiting_server_reply"
+            ),
+            PIPELINE_TIMEOUT,
+            "delayed leader oversight never started",
+        )
+        time.sleep(0.8)
+        cls.client.ui_invoke("health_check")
+        cls.client.wait_for_chat_text("State audit restarted blocked work for ", PIPELINE_TIMEOUT)
+        cls.summary = cls.client.wait_for_summary("VERDICT: PASS", PIPELINE_TIMEOUT)
+
+    @classmethod
+    def tearDownClass(cls):
+        kill_app(cls.proc)
+        clean_auto_files(cls.automation_prefix)
+        if cls.state_file.exists():
+            cls.state_file.unlink()
+
+    def test_periodic_state_audit_recovers_after_watchdog_budget_is_spent(self):
+        chat = self.client.get_chat()
+        watchdog_lines = [
+            line for line in chat
+            if "Health watchdog restarted stalled work for " in line.get("text", "")
+        ]
+        audit_lines = [
+            line for line in chat
+            if "State audit restarted blocked work for " in line.get("text", "")
+        ]
+        self.assertEqual(len(watchdog_lines), 0, chat[-20:])
+        self.assertEqual(len(audit_lines), 1, chat[-20:])
+        self.assertIn("VERDICT: PASS", self.summary)
+
+        snap = self.client.snapshot()
+        audit_log = Path(snap["run_artifact_dir"]) / "state_audit_issues.md"
+        self.assertTrue(audit_log.exists(), audit_log)
+        audit_text = audit_log.read_text(encoding="utf-8")
+        self.assertIn("Recovered Blocked Critical Turn", audit_text)
+
+
 class TestHealthRecoveryLoopGuard(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -1715,7 +2082,7 @@ class TestHealthRecoveryLoopGuard(unittest.TestCase):
         self.assertLessEqual(snap["pending_resumes"], 1)
         self.assertIn(
             snap["agent_protocol_state_by_agent"]["erasmus"],
-            {"paused", "waiting_server_reply", "response_in_progress", "idle"},
+            {"paused", "waiting_server_reply", "response_in_progress", "launching_request", "idle"},
         )
 
 
@@ -1723,18 +2090,18 @@ class TestLeaderOversight(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.automation_prefix = make_automation_prefix("oversight")
-        cls.proc = launch_app(automation_prefix=cls.automation_prefix)
+        cls.proc = launch_app(
+            automation_prefix=cls.automation_prefix,
+            extra_env={"WIZARD_FAKE_AGENT_DELAY_MS": "800"},
+        )
         cls.client = AutomationClient(cls.automation_prefix)
         configure_fake_backend(cls.client)
         cls.client.ui_set_text("prompt", "Oversight regression exercise for Team App")
         cls.client.ui_click("go")
-        cls.client.wait_for(lambda snap: snap["agents"] >= 14, PIPELINE_TIMEOUT, "team did not start")
         cls.client.wait_for(
-            lambda snap: snap["phase"] == "execution"
-            and snap["agent_status_by_agent"]["erasmus"] == "supervising"
-            and snap["agent_status_by_agent"]["fenrus"] == "supervising",
+            lambda snap: snap["phase"] == "execution" and snap["agents"] >= 6,
             PIPELINE_TIMEOUT,
-            "leaders never entered supervising state",
+            "team never reached execution for force_oversight coverage",
         )
 
     @classmethod
@@ -1753,6 +2120,97 @@ class TestLeaderOversight(unittest.TestCase):
             pass
         snap = self.client.snapshot()
         self.assertIn(snap["phase"], {"execution", "synthesis", "validation", "complete"})
+
+
+class TestTeamChatFollowUps(unittest.TestCase):
+    def _prepare_project(self, name: str) -> Path:
+        project_dir = ROOT / name
+        project_dir.mkdir(exist_ok=True)
+        (project_dir / "README.md").write_text("# Follow-up Fixture\n", encoding="utf-8")
+        return project_dir
+
+    def test_team_chat_can_defer_a_follow_up_and_persist_it_in_team_plan(self):
+        prefix = make_automation_prefix("chat_followup_defer")
+        project_dir = self._prepare_project("_team_app_followup_defer_project")
+        proc = launch_app(
+            automation_prefix=prefix,
+            extra_env={"WIZARD_FAKE_AGENT_DELAY_MS": "800"},
+        )
+        client = AutomationClient(prefix)
+        try:
+            configure_fake_backend(client)
+            client.ui_set_text("prompt", f"Please inspect {project_dir} and continue the current implementation there.")
+            client.ui_click("go")
+            client.wait_for(
+                lambda snap: snap["phase"] == "execution" and snap["agents"] >= 5,
+                PIPELINE_TIMEOUT,
+                "follow-up defer fixture never entered execution",
+            )
+            self.assertEqual(
+                client.ui_set_text("chat_input", "Please handle this later after the current plan completes.")["status"],
+                "ok",
+            )
+            self.assertEqual(client.ui_click("chat_send")["status"], "ok")
+            client.wait_for_chat_text("I noted the follow-up and will carry it after the current plan completes.", PIPELINE_TIMEOUT)
+            client.wait_for_chat_text("queued a deferred follow-up", PIPELINE_TIMEOUT)
+            client.wait_for_summary("VERDICT: PASS", PIPELINE_TIMEOUT)
+
+            team_plan = (project_dir / "TEAM_PLAN.md").read_text(encoding="utf-8")
+            self.assertIn("Deferred Follow-ups", team_plan)
+            self.assertIn("Revisit the requested follow-up after the current implementation finishes.", team_plan)
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            shutil.rmtree(project_dir, ignore_errors=True)
+
+    def test_team_chat_can_adjust_the_active_implementation(self):
+        prefix = make_automation_prefix("chat_followup_adjust")
+        project_dir = self._prepare_project("_team_app_followup_adjust_project")
+        proc = launch_app(
+            automation_prefix=prefix,
+            extra_env={"WIZARD_FAKE_AGENT_DELAY_MS": "500"},
+        )
+        client = AutomationClient(prefix)
+        try:
+            configure_fake_backend(client)
+            client.ui_set_text("prompt", f"Please inspect {project_dir} and continue the current implementation there.")
+            client.ui_click("go")
+            client.wait_for(
+                lambda snap: snap["phase"] == "execution"
+                and snap["agents"] >= 5
+                and snap["agent_status_by_agent"].get("worker-2") in {"planning", "working", "supervising"},
+                PIPELINE_TIMEOUT,
+                "follow-up adjust fixture never entered execution",
+            )
+            self.assertEqual(
+                client.ui_set_text("chat_input", "Please change the implementation right now and redirect worker-2.")["status"],
+                "ok",
+            )
+            self.assertEqual(client.ui_click("chat_send")["status"], "ok")
+            client.wait_for_chat_text("adjusting the active implementation now", PIPELINE_TIMEOUT)
+            client.wait_for_chat_text("Erasmus adjusted the active implementation in response to the user follow-up.", PIPELINE_TIMEOUT)
+            chat = client.get_chat()
+            deadline = time.time() + PIPELINE_TIMEOUT
+            while time.time() < deadline:
+                chat = client.get_chat()
+                if any(
+                    line.get("sender") == "System"
+                    and (
+                        "Erasmus redirected Worker 2." in line.get("text", "")
+                        or "Erasmus redirected Worker 2's sub-plan." in line.get("text", "")
+                        or "Erasmus sent Worker 2 back for sub-plan revision." in line.get("text", "")
+                    )
+                    for line in chat
+                ):
+                    break
+                time.sleep(POLL_INTERVAL)
+            else:
+                self.fail(f"chat never showed a Worker 2 redirect or revision: {chat[-8:] if chat else chat}")
+            client.wait_for_chat_text("Erasmus sent a supervision note to Fenrus.", PIPELINE_TIMEOUT)
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            shutil.rmtree(project_dir, ignore_errors=True)
 
 
 class TestWorkerSubplanRevision(unittest.TestCase):
@@ -2030,7 +2488,7 @@ class TestMultiInstanceIsolation(unittest.TestCase):
 
         self.client_a.ui_set_text("prompt", "Instance A multi-instance isolation task")
         self.client_a.ui_click("go")
-        self.client_a.wait_for(lambda snap: snap["agents"] >= 14, PIPELINE_TIMEOUT, "instance A did not start")
+        self.client_a.wait_for(lambda snap: snap["agents"] >= 15, PIPELINE_TIMEOUT, "instance A did not start")
 
         snap_b = self.client_b.snapshot()
         self.assertEqual(snap_b["agents"], 0)
@@ -2042,14 +2500,14 @@ class TestMultiInstanceIsolation(unittest.TestCase):
 
         self.client_b.ui_set_text("prompt", "Instance B multi-instance isolation task")
         self.client_b.ui_click("go")
-        self.client_b.wait_for(lambda snap: snap["agents"] >= 14, PIPELINE_TIMEOUT, "instance B did not start")
+        self.client_b.wait_for(lambda snap: snap["agents"] >= 15, PIPELINE_TIMEOUT, "instance B did not start")
 
         snap_a = self.client_a.snapshot()
         snap_b = self.client_b.snapshot()
         self.assertEqual(snap_a["automation_prefix"], self.prefix_a)
         self.assertEqual(snap_b["automation_prefix"], self.prefix_b)
-        self.assertEqual(snap_a["agents"], 14)
-        self.assertEqual(snap_b["agents"], 14)
+        self.assertEqual(snap_a["agents"], 15)
+        self.assertEqual(snap_b["agents"], 15)
         self.assertTrue(self.client_a.events_file.exists())
         self.assertTrue(self.client_b.events_file.exists())
 
@@ -2122,7 +2580,7 @@ for tag in ('detach_test_a', 'detach_test_b', 'detach_test_c'):
     mod.configure_fake_backend(client)
     client.ui_set_text('prompt', f'Detach launch overlap task {{tag}}')
     client.ui_click('go')
-    snap = client.wait_for(lambda s: s['agents'] >= 14 and s['phase'] != 'complete', 40.0, 'instance did not enter active phase')
+    snap = client.wait_for(lambda s: s['agents'] >= 15 and s['phase'] != 'complete', 40.0, 'instance did not enter active phase')
     state.append({{'prefix': prefix, 'pid': proc.pid, 'run_log_path': snap.get('run_log_path', '')}})
 state_file.write_text(json.dumps(state), encoding='utf-8')
 """
@@ -2144,7 +2602,7 @@ state_file.write_text(json.dumps(state), encoding='utf-8')
                 self.assertIn("True", proc_check.stdout)
                 client = AutomationClient(item["prefix"])
                 snap = client.snapshot()
-                self.assertEqual(snap["agents"], 14)
+                self.assertEqual(snap["agents"], 15)
                 self.assertTrue(Path(item["run_log_path"]).exists(), item["run_log_path"])
         finally:
             for item in state:

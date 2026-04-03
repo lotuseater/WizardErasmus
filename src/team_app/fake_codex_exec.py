@@ -95,18 +95,34 @@ def main() -> int:
         )
     except ValueError:
         leader_supervision_delay_once_ms = 0
+    try:
+        leader_supervision_delay_count = max(
+            0, int(os.environ.get("WIZARD_FAKE_CODEX_LEADER_SUPERVISION_DELAY_COUNT", "0"))
+        )
+    except ValueError:
+        leader_supervision_delay_count = 0
     if delay_once_ms and not state.get("delayed_once"):
         state["delayed_once"] = True
         save_state(state_path, state)
         delay_ms = max(delay_ms, delay_once_ms)
-    if (
-        leader_supervision_delay_once_ms
-        and "supervising a live wizard team app run" in prompt.lower()
-        and not state.get("delayed_leader_supervision_once")
-    ):
-        state["delayed_leader_supervision_once"] = True
-        save_state(state_path, state)
-        delay_ms = max(delay_ms, leader_supervision_delay_once_ms)
+    if "supervising a live wizard team app run" in prompt.lower():
+        delayed_threads = state.get("delayed_leader_supervision_threads", [])
+        if not isinstance(delayed_threads, list):
+            delayed_threads = []
+        if leader_supervision_delay_count:
+            if thread_id not in delayed_threads and len(delayed_threads) < leader_supervision_delay_count:
+                delayed_threads.append(thread_id)
+                state["delayed_leader_supervision_threads"] = delayed_threads
+                save_state(state_path, state)
+                delay_ms = max(
+                    delay_ms,
+                    leader_supervision_delay_once_ms
+                    or max(0, int(os.environ.get("WIZARD_FAKE_CODEX_DELAY_MS", "0"))),
+                )
+        elif leader_supervision_delay_once_ms and not state.get("delayed_leader_supervision_once"):
+            state["delayed_leader_supervision_once"] = True
+            save_state(state_path, state)
+            delay_ms = max(delay_ms, leader_supervision_delay_once_ms)
     if delay_ms:
         time.sleep(delay_ms / 1000.0)
 

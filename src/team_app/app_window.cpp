@@ -39,6 +39,7 @@ using json = nlohmann::json;
 AppWindow* g_app = nullptr;
 constexpr wchar_t kClassName[] = L"WizardTeamApp";
 constexpr size_t kMeaningfulSupervisorProgressBytes = 200;
+constexpr char kEranaId[] = "Erana";
 
 std::string trimCopy(std::string value) {
     auto is_space = [](unsigned char ch) { return std::isspace(ch) != 0; };
@@ -108,6 +109,9 @@ std::wstring displayNameForAgentId(std::string_view agent_id) {
     if (agent_id == "fenrus") {
         return L"Fenrus";
     }
+    if (agent_id == kEranaId) {
+        return L"Erana";
+    }
     if (agent_id.find("worker-") == 0) {
         size_t worker_num_pos = std::string_view("worker-").size();
         size_t subworker_pos = agent_id.find("-subworker-");
@@ -119,6 +123,23 @@ std::wstring displayNameForAgentId(std::string_view agent_id) {
         return L"Subworker " + worker_num + L"." + subworker_num;
     }
     return utf8ToWideLocal(std::string(agent_id));
+}
+
+std::string promptIdentityForAgent(std::string_view agent_id) {
+    if (agent_id == "erasmus") {
+        return "Erasmus";
+    }
+    if (agent_id == "fenrus") {
+        return "Fenrus";
+    }
+    if (agent_id == kEranaId) {
+        return "Erana";
+    }
+    return std::string(agent_id);
+}
+
+bool isEranaId(std::string_view id) {
+    return id == kEranaId;
 }
 
 bool isProcessStillRunning(unsigned int pid) {
@@ -223,6 +244,11 @@ std::vector<std::filesystem::path> recentSessionDiscoveryRoots() {
 
 bool startsWith(std::string_view text, std::string_view prefix) {
     return text.size() >= prefix.size() && text.substr(0, prefix.size()) == prefix;
+}
+
+bool endsWith(std::string_view text, std::string_view suffix) {
+    return text.size() >= suffix.size() &&
+        text.substr(text.size() - suffix.size(), suffix.size()) == suffix;
 }
 
 bool startsWith(const std::wstring& text, const wchar_t* prefix) {
@@ -727,6 +753,7 @@ std::optional<std::string> extractTaggedText(const std::string& text, const std:
 std::string baseAgentIdFromProcess(const std::string& id) {
     if (startsWith(id, "erasmus")) return "erasmus";
     if (startsWith(id, "fenrus")) return "fenrus";
+    if (startsWith(id, "Erana")) return kEranaId;
     if (startsWith(id, "worker-1")) return "worker-1";
     if (startsWith(id, "worker-2")) return "worker-2";
     if (startsWith(id, "worker-3")) return "worker-3";
@@ -978,6 +1005,12 @@ constexpr unsigned long long kServerWaitRecoveryMs = 1800000;
 constexpr unsigned long long kLeaderServerWaitRecoveryMs = 600000;
 constexpr unsigned long long kStalledRunRecoveryCooldownMs = 30000;
 constexpr int kMaxStallRecoveriesWithoutProgress = 1;
+constexpr unsigned long long kStateAuditIdleMs = 60000;
+constexpr unsigned long long kStateAuditRuntimeMs = 180000;
+constexpr unsigned long long kStateAuditServerWaitMs = 180000;
+constexpr unsigned long long kStateAuditRecoveryCooldownMs = 30000;
+constexpr unsigned long long kNetworkFullProbeIntervalMs = 60000;
+constexpr unsigned long long kRestoreStatePersistIntervalMs = 30000;
 constexpr wchar_t kRestoreStateFileName[] = L"session_restore.json";
 constexpr size_t kMaxRecentRestoreSessions = 5;
 
@@ -1177,16 +1210,49 @@ SessionBackend sessionBackendFromName(std::string value) {
     return value == "pty" ? SessionBackend::ConPty : SessionBackend::LegacyPipe;
 }
 
+LaunchProfile normalizeLaunchProfileForTeamApp(LaunchProfile profile) {
+    profile.model.clear();
+    return profile;
+}
+
+std::string eranaLaunchCommand() {
+    if (const char* env = std::getenv("WIZARD_TEAM_APP_GEMINI_COMMAND")) {
+        std::string value = trimCopy(std::string(env));
+        if (!value.empty()) {
+            return value;
+        }
+    }
+    return "python src/team_app/gemini_headless.py";
+}
+
+LaunchProfile eranaLaunchProfile() {
+    LaunchProfile profile;
+    profile.preset = LaunchPreset::CustomLegacy;
+    profile.use_default = false;
+    profile.command = eranaLaunchCommand();
+    profile.dangerous_mode = false;
+    profile.interactive_backend = SessionBackend::LegacyPipe;
+    return normalizeLaunchProfileForTeamApp(profile);
+}
+
+std::string providerNameForAgent(std::string_view agent_id, const LaunchProfile& profile) {
+    if (isEranaId(agent_id)) {
+        return "gemini";
+    }
+    return launchPresetName(profile.preset);
+}
+
 json launchProfileToJson(const LaunchProfile& profile) {
+    LaunchProfile normalized = normalizeLaunchProfileForTeamApp(profile);
     return json{
-        {"preset", launchPresetName(profile.preset)},
-        {"use_default", profile.use_default},
-        {"command", profile.command},
-        {"args", profile.args},
-        {"model", profile.model},
-        {"cwd", profile.cwd},
-        {"dangerous_mode", profile.dangerous_mode},
-        {"interactive_backend", sessionBackendName(profile.interactive_backend)},
+        {"preset", launchPresetName(normalized.preset)},
+        {"use_default", normalized.use_default},
+        {"command", normalized.command},
+        {"args", normalized.args},
+        {"model", normalized.model},
+        {"cwd", normalized.cwd},
+        {"dangerous_mode", normalized.dangerous_mode},
+        {"interactive_backend", sessionBackendName(normalized.interactive_backend)},
     };
 }
 
@@ -1201,7 +1267,7 @@ LaunchProfile launchProfileFromJson(const json& payload) {
     profile.dangerous_mode = payload.value("dangerous_mode", profile.dangerous_mode);
     profile.interactive_backend = sessionBackendFromName(
         payload.value("interactive_backend", sessionBackendName(profile.interactive_backend)));
-    return profile;
+    return normalizeLaunchProfileForTeamApp(profile);
 }
 
 json chatLineToJson(const ChatLine& line) {
@@ -1317,6 +1383,83 @@ std::string reviewSubjectIdFromTag(const std::string& tag) {
         return {};
     }
     return tag.substr(0, pos);
+}
+
+std::string stripTrailingNumericSuffix(std::string value) {
+    size_t dash = value.rfind('-');
+    if (dash == std::string::npos || dash + 1 >= value.size()) {
+        return value;
+    }
+    if (std::all_of(value.begin() + static_cast<std::ptrdiff_t>(dash + 1), value.end(),
+            [](unsigned char ch) { return std::isdigit(ch) != 0; })) {
+        value.erase(dash);
+    }
+    return value;
+}
+
+void appendUniqueScope(std::vector<std::string>& scopes, const std::string& scope) {
+    if (trimCopy(scope).empty()) {
+        return;
+    }
+    if (std::find(scopes.begin(), scopes.end(), scope) == scopes.end()) {
+        scopes.push_back(scope);
+    }
+}
+
+std::vector<std::string> eranaScopesFromCommentTag(const std::string& tag) {
+    if (!startsWith(tag, "Erana-comment-")) {
+        return {};
+    }
+
+    std::string base = stripTrailingNumericSuffix(tag.substr(std::string("Erana-comment-").size()));
+    std::vector<std::string> scopes;
+    if (base == "warmup-task") {
+        appendUniqueScope(scopes, "task");
+        return scopes;
+    }
+    if (base == "initial-plan" || base == "revised-plan") {
+        appendUniqueScope(scopes, "plan");
+        return scopes;
+    }
+
+    if (startsWith(base, "periodic-")) {
+        base = base.substr(std::string("periodic-").size());
+    }
+
+    if (endsWith(base, "-revised-subplan") || endsWith(base, "-subplan")) {
+        appendUniqueScope(scopes, primaryWorkerIdFromTag(base));
+        return scopes;
+    }
+    if (endsWith(base, "-review")) {
+        std::string subject = base.substr(0, base.size() - std::string("-review").size());
+        if (isSubworkerId(subject)) {
+            appendUniqueScope(scopes, parentWorkerIdForSubworker(subject));
+            appendUniqueScope(scopes, subject);
+            return scopes;
+        }
+        appendUniqueScope(scopes, subject);
+        return scopes;
+    }
+    if (isSubworkerId(base)) {
+        appendUniqueScope(scopes, parentWorkerIdForSubworker(base));
+        appendUniqueScope(scopes, base);
+        return scopes;
+    }
+    appendUniqueScope(scopes, primaryWorkerIdFromTag(base));
+    return scopes;
+}
+
+std::string eranaScopeLabel(const std::string& scope) {
+    if (scope == "task") {
+        return "Task warm-up";
+    }
+    if (scope == "plan") {
+        return "Plan";
+    }
+    if (scope == "synthesis") {
+        return "Synthesis";
+    }
+    return wideToUtf8Local(displayNameForAgentId(scope));
 }
 
 bool responseRequestsRevision(std::string text,
@@ -1644,6 +1787,130 @@ std::optional<std::string> parsePeerLeaderNote(const std::string& response) {
     return std::nullopt;
 }
 
+enum class FollowUpActionMode {
+    None,
+    Defer,
+    Adjust,
+};
+
+struct FollowUpDecision {
+    std::string reply;
+    FollowUpActionMode mode = FollowUpActionMode::None;
+    std::string detail;
+};
+
+std::optional<FollowUpDecision> parseFollowUpDecision(const std::string& response) {
+    FollowUpDecision decision;
+    bool saw_reply = false;
+    bool saw_action = false;
+
+    std::istringstream in(response);
+    std::string line;
+    while (std::getline(in, line)) {
+        std::string trimmed = trimCopy(line);
+        if (trimmed.empty()) {
+            continue;
+        }
+
+        size_t split = trimmed.find('|');
+        if (split == std::string::npos) {
+            split = trimmed.find(':');
+        }
+        if (split == std::string::npos) {
+            continue;
+        }
+
+        std::string key = toLowerCopy(trimCopy(trimmed.substr(0, split)));
+        std::string rest = trimCopy(trimmed.substr(split + 1));
+        if (key == "reply") {
+            decision.reply = rest;
+            saw_reply = !decision.reply.empty();
+            continue;
+        }
+        if (key != "follow_up" && key != "follow up" && key != "follow-up") {
+            continue;
+        }
+
+        saw_action = true;
+        std::string action = rest;
+        std::string detail;
+        size_t action_split = rest.find('|');
+        if (action_split != std::string::npos) {
+            action = trimCopy(rest.substr(0, action_split));
+            detail = trimCopy(rest.substr(action_split + 1));
+        }
+        std::string lower_action = toLowerCopy(action);
+        if (lower_action == "defer") {
+            decision.mode = FollowUpActionMode::Defer;
+            decision.detail = detail;
+        } else if (lower_action == "adjust" || lower_action == "redirect") {
+            decision.mode = FollowUpActionMode::Adjust;
+            decision.detail = detail;
+        } else {
+            decision.mode = FollowUpActionMode::None;
+            decision.detail.clear();
+        }
+    }
+
+    if (!saw_reply && !saw_action) {
+        return std::nullopt;
+    }
+    return decision;
+}
+
+size_t meaningfulOutputSize(AgentProcess* proc) {
+    if (!proc) {
+        return 0;
+    }
+    std::lock_guard lock(proc->outputMutex);
+    std::istringstream input(proc->outputBuffer);
+    std::string line;
+    size_t total = 0;
+    while (std::getline(input, line)) {
+        if (startsWith(line, "[Team App]")) {
+            continue;
+        }
+        total += trimCopy(line).size();
+    }
+    return total;
+}
+
+std::string markdownTimestampNow() {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    std::ostringstream out;
+    out << std::setfill('0')
+        << std::setw(4) << st.wYear << '-'
+        << std::setw(2) << st.wMonth << '-'
+        << std::setw(2) << st.wDay << ' '
+        << std::setw(2) << st.wHour << ':'
+        << std::setw(2) << st.wMinute << ':'
+        << std::setw(2) << st.wSecond;
+    return out.str();
+}
+
+void appendStateAuditIssueMarkdown(const std::filesystem::path& run_dir,
+                                   const std::string& title,
+                                   const std::string& detail) {
+    if (run_dir.empty() || title.empty() || detail.empty()) {
+        return;
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(run_dir, ec);
+    std::filesystem::path path = run_dir / "state_audit_issues.md";
+    bool new_file = !std::filesystem::exists(path, ec);
+    std::ofstream out(path, std::ios::binary | std::ios::app);
+    if (!out) {
+        return;
+    }
+    if (new_file) {
+        out << "# Team App State Audit Issues\n\n";
+    }
+    out << "## " << markdownTimestampNow() << " - " << title << "\n\n";
+    out << detail << "\n\n";
+}
+
 } // namespace
 
 int AppWindow::run(HINSTANCE hInstance, int nCmdShow) {
@@ -1793,7 +2060,7 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetBkMode(hdc, TRANSPARENT);
             return reinterpret_cast<LRESULT>(bg_brush_);
         }
-        if (target == task_label_ || target == launcher_label_ || target == model_label_ ||
+        if (target == task_label_ || target == launcher_label_ ||
             target == command_label_ || target == chat_hint_label_ || target == terminal_hint_label_) {
             SetTextColor(hdc, kLabelColor);
             SetBkMode(hdc, TRANSPARENT);
@@ -1993,19 +2260,6 @@ void AppWindow::createToolbar(HWND parent, HINSTANCE hInst) {
     ComboBox_AddString(launcher_combo_, L"Codex");
     ComboBox_AddString(launcher_combo_, L"Claude (legacy)");
     ComboBox_AddString(launcher_combo_, L"Custom (legacy)");
-
-    model_label_ = CreateWindowExW(0, L"STATIC", L"Model",
-        WS_CHILD | WS_VISIBLE,
-        0, 0, 0, 0, parent, nullptr, hInst, nullptr);
-    SendMessageW(model_label_, WM_SETFONT, reinterpret_cast<WPARAM>(font_bold_), TRUE);
-
-    model_edit_ = CreateWindowExW(0, L"EDIT", L"",
-        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
-        0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_MODEL_EDIT), hInst, nullptr);
-    enableDarkChrome(model_edit_);
-    SendMessageW(model_edit_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
-    SendMessageW(model_edit_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(8, 8));
-    SendMessageW(model_edit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Model override (optional)"));
 
     danger_check_ = CreateWindowExW(0, L"BUTTON", L"Dangerous mode",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
@@ -2284,7 +2538,7 @@ void AppWindow::startProjectScan(const std::string& reason) {
             if (scan.timed_out) {
                 summary->error = "project scan timed out";
             } else if (!scan.stderr_output.empty()) {
-                summary->error = trimCopy(scan.stderr_output);
+                summary->error = tailExcerpt(normalizeWhitespace(scan.stderr_output), 240);
             } else if (scan.exit_code >= 0) {
                 summary->error = "project scan exited with code " + std::to_string(scan.exit_code);
             } else {
@@ -2320,13 +2574,23 @@ void AppWindow::startProjectScan(const std::string& reason) {
                 if (summary->error.empty()) {
                     if (!payload.contains("structure_summary") || !payload["structure_summary"].is_string()) {
                         summary->error = "project scan returned no structure summary";
+                        if (!payload.empty()) {
+                            summary->error += " | payload=" + tailExcerpt(normalizeWhitespace(payload.dump()), 180);
+                        }
                     } else {
                         summary->ok = true;
                         summary->summary = payload["structure_summary"].get<std::string>();
                     }
                 }
-            } catch (...) {
+            } catch (const std::exception&) {
                 summary->error = "project scan returned invalid JSON";
+                std::string stdout_excerpt = tailExcerpt(normalizeWhitespace(scan.json_output), 180);
+                if (!stdout_excerpt.empty()) {
+                    summary->error += " | stdout=" + stdout_excerpt;
+                }
+                if (!scan.stderr_output.empty()) {
+                    summary->error += " | stderr=" + tailExcerpt(normalizeWhitespace(scan.stderr_output), 180);
+                }
             }
         }
         if (notify && IsWindow(notify)) {
@@ -2387,13 +2651,11 @@ void AppWindow::onSize(int w, int h) {
     MoveWindow(go_button_, w - 84, 60, 72, 68, TRUE);
     MoveWindow(team_mode_label_, 12, 136, 120, 20, TRUE);
     MoveWindow(launcher_label_, 146, 136, 120, 20, TRUE);
-    MoveWindow(model_label_, 312, 136, 120, 20, TRUE);
-    MoveWindow(command_label_, 624, 136, 190, 20, TRUE);
+    MoveWindow(command_label_, 462, 136, 190, 20, TRUE);
     MoveWindow(team_mode_combo_, 12, 158, 120, 32, TRUE);
     MoveWindow(launcher_combo_, 146, 158, 152, 32, TRUE);
-    MoveWindow(model_edit_, 312, 158, 150, 32, TRUE);
-    MoveWindow(danger_check_, 472, 160, 140, 28, TRUE);
-    MoveWindow(command_edit_, 624, 158, std::max(120, w - 636), 32, TRUE);
+    MoveWindow(danger_check_, 312, 160, 140, 28, TRUE);
+    MoveWindow(command_edit_, 462, 158, std::max(120, w - 474), 32, TRUE);
 
     int content_top = kToolbarHeight;
     int content_h = h - kToolbarHeight - kStatusHeight;
@@ -2617,7 +2879,6 @@ void AppWindow::refreshDefaultLauncherUi() {
     suppress_profile_ui_sync_ = true;
     ComboBox_SetCurSel(team_mode_combo_, comboIndexForTeamRunMode(run_mode_));
     ComboBox_SetCurSel(launcher_combo_, comboIndexForPreset(default_profile_.preset));
-    SetWindowTextW(model_edit_, toWide(default_profile_.model).c_str());
     Button_SetCheck(danger_check_, default_profile_.dangerous_mode ? BST_CHECKED : BST_UNCHECKED);
 
     std::string command_line = default_profile_.command;
@@ -2638,7 +2899,6 @@ LaunchProfile AppWindow::buildProfileFromToolbar(bool use_default) const {
     profile.interactive_backend = (profile.preset == LaunchPreset::Codex)
         ? SessionBackend::ConPty
         : SessionBackend::LegacyPipe;
-    profile.model = trimCopy(toUtf8(controlText(model_edit_)));
     profile.dangerous_mode = Button_GetCheck(danger_check_) == BST_CHECKED;
 
     std::wstring raw_command = trimCopy(controlText(command_edit_));
@@ -2660,13 +2920,16 @@ LaunchProfile AppWindow::buildProfileFromToolbar(bool use_default) const {
     if (profile.preset == LaunchPreset::CustomLegacy && profile.command.empty()) {
         profile.command = "cmd.exe";
     }
-    return profile;
+    return normalizeLaunchProfileForTeamApp(profile);
 }
 
 LaunchProfile AppWindow::profileForAgent(const std::string& agent_id) const {
     auto it = agent_overrides_.find(agent_id);
     if (it != agent_overrides_.end() && !it->second.use_default) {
         return it->second;
+    }
+    if (isEranaId(agent_id)) {
+        return eranaLaunchProfile();
     }
     LaunchProfile profile = default_profile_;
     profile.use_default = true;
@@ -2679,6 +2942,9 @@ void AppWindow::applyProfileToAgent(const std::string& agent_id, const LaunchPro
     }
     if (use_default) {
         agent_overrides_.erase(agent_id);
+        if (auto* current = latestProcessForAgent(agent_id); current && !current->isDone()) {
+            current->applyLaunchProfile(profileForAgent(agent_id));
+        }
         addChatLine(L"System", L"Agent launcher reset to inherit the shared default for " + displayNameForAgentId(agent_id) + L".", kDimText);
         return;
     }
@@ -2686,6 +2952,9 @@ void AppWindow::applyProfileToAgent(const std::string& agent_id, const LaunchPro
     LaunchProfile resolved = profile;
     resolved.use_default = false;
     agent_overrides_[agent_id] = resolved;
+    if (auto* current = latestProcessForAgent(agent_id); current && !current->isDone()) {
+        current->applyLaunchProfile(resolved);
+    }
     addChatLine(L"System", L"Updated launcher override for " + displayNameForAgentId(agent_id) + L" to " + toWide(launchPresetName(resolved.preset)) + L".", kDimText);
 }
 
@@ -2735,7 +3004,6 @@ void AppWindow::onCommand(WORD id, WORD code) {
             run_mode_ = teamRunModeFromComboIndex(ComboBox_GetCurSel(team_mode_combo_));
         }
         break;
-    case IDC_MODEL_EDIT:
     case IDC_COMMAND_EDIT:
         if (code == EN_CHANGE && !suppress_profile_ui_sync_) {
             default_profile_ = buildProfileFromToolbar(false);
@@ -2896,6 +3164,7 @@ void AppWindow::onTimer(UINT_PTR id) {
     switch (id) {
     case IDT_OUTPUT_POLL: {
         pollAutomation();
+        bool state_transition = false;
         agents_.pollOutput([this](AgentProcess* proc, const std::string&) {
             if (proc && selected_terminal_agent_id_ == resolveAgentIdForProcess(proc->id)) {
                 if (current_tab_ == 1) {
@@ -2907,13 +3176,20 @@ void AppWindow::onTimer(UINT_PTR id) {
         for (auto* proc : agents_.getAll()) {
             while (auto completed = proc->drainCompletedPrompt()) {
                 handleCompletedPrompt(proc, *completed);
+                state_transition = true;
                 pollAutomation();
             }
             if (proc->hasFinishedRun() && !proc->completionHandled) {
                 handleAgentTermination(proc);
                 proc->completionHandled = proc->hasFinishedRun();
+                state_transition = true;
                 pollAutomation();
             }
+        }
+        if (state_transition) {
+            runStateConsistencyAudit(StateAuditTrigger::Transition);
+            maybeRunOversight(false);
+            maybeRunEranaAdvisoryPass();
         }
         break;
     }
@@ -2937,16 +3213,27 @@ void AppWindow::onTimer(UINT_PTR id) {
         if (current_tab_ == 2 || phase_ == Phase::Complete || areAllTreeAgentsSettled()) {
             ensureSummaryVisibleContent();
         }
-        persistRestorableSessionState(false);
+        unsigned long long now_tick = static_cast<unsigned long long>(GetTickCount64());
+        if (last_restore_state_persist_tick_ == 0 ||
+            now_tick <= last_restore_state_persist_tick_ ||
+            now_tick - last_restore_state_persist_tick_ >=
+                envUnsignedLongLongOrDefault(
+                    "WIZARD_TEAM_APP_PERSIST_INTERVAL_MS",
+                    kRestoreStatePersistIntervalMs)) {
+            persistRestorableSessionState(false);
+            last_restore_state_persist_tick_ = now_tick;
+        }
         break;
     }
     case IDT_OVERSIGHT: {
         maybeRunOversight(false);
+        maybeRunEranaAdvisoryPass();
         break;
     }
     case IDT_NETWORK:
         monitorConnectivityAndResume();
         maybeRecoverStalledAgents();
+        runStateConsistencyAudit(StateAuditTrigger::Periodic);
         break;
     default:
         break;
@@ -3010,11 +3297,45 @@ void AppWindow::sendChatToErasmus() {
         }
     }
 
-    std::string prompt =
-        "You are Wizard Erasmus, continuing the leaders chat inside Team App. "
-        "Respond directly to the user's latest message. Keep the reply concise and actionable.\n\n"
-        "User message:\n" + toUtf8(text);
-    routePromptToAgent("erasmus", prompt, L"User", false, "manual-erasmus");
+    std::vector<std::string> directive_targets = teamChatDirectiveTargetIds();
+    std::ostringstream prompt;
+    prompt
+        << "You are Wizard Erasmus, handling a live follow-up from the user inside Team App while the run is already active.\n"
+        << "Respond directly to the user, then decide whether the current approved work should stay as-is, be deferred for after the current plan completes, or be adjusted now.\n\n"
+        << "Return exactly these structured lines:\n"
+        << "REPLY | <concise reply to the user>\n"
+        << "FOLLOW_UP | NONE\n"
+        << "or FOLLOW_UP | DEFER | <short note to carry after the current plan completes>\n"
+        << "or FOLLOW_UP | ADJUST | <short reason>\n";
+    if (!directive_targets.empty()) {
+        prompt
+            << "\nIf you choose ADJUST, you may then add directive lines using only these active targets:\n";
+        for (const auto& target_id : directive_targets) {
+            prompt << target_id << ": CONTINUE\n";
+        }
+        prompt
+            << "\nYou may also add one peer-note line if Fenrus should adjust his supervision:\n"
+            << "LEADER_NOTE | <short corrective note for Fenrus>\n";
+    }
+    prompt
+        << "\nUse DEFER when the user message is valid but should wait until the current plan finishes.\n"
+        << "Use ADJUST only when the user message materially changes the implementation or priority right now.\n"
+        << "Return only the structured lines above. No extra prose.\n\n"
+        << "Current phase: " << currentPhaseLabel() << "\n"
+        << "Original task:\n" << current_task_utf8_ << "\n\n";
+    if (!trimCopy(erasmus_plan_).empty()) {
+        prompt << "Latest Erasmus plan:\n" << erasmus_plan_ << "\n\n";
+    }
+    prompt << "Current team state:\n";
+    for (const auto& target_id : directive_targets) {
+        const TreeAgent* agent = findTreeAgent(tree_agents_, target_id);
+        prompt << "=== " << target_id << " ===\n"
+               << "status: " << (agent ? agent->status : "unknown") << "\n"
+               << "attention: " << buildAgentAttentionSummary(target_id) << "\n"
+               << "recent_transcript:\n" << tailExcerpt(buildAgentTranscript(target_id), 1200) << "\n\n";
+    }
+    prompt << "User follow-up:\n" << toUtf8(text);
+    routePromptToAgent("erasmus", prompt.str(), L"User", false, "manual-followup-erasmus");
 }
 
 void AppWindow::sendTerminalInputToSelectedAgent() {
@@ -3219,6 +3540,53 @@ std::vector<std::string> AppWindow::directChildAgentIds(const std::string& paren
     return ids;
 }
 
+void AppWindow::markSupervisorDirty(const std::string& supervisor_id) {
+    if (supervisor_id.empty()) {
+        return;
+    }
+    supervisor_dirty_since_tick_[supervisor_id] = static_cast<unsigned long long>(GetTickCount64());
+}
+
+void AppWindow::markRelevantSupervisorsDirty(const std::string& agent_id) {
+    if (agent_id.empty()) {
+        return;
+    }
+    if (isLeaderId(agent_id)) {
+        std::string peer_id = peerLeaderId(agent_id);
+        if (!peer_id.empty()) {
+            markSupervisorDirty(peer_id);
+        }
+        return;
+    }
+    if (isPrimaryWorkerId(agent_id)) {
+        markSupervisorDirty("erasmus");
+        markSupervisorDirty("fenrus");
+        return;
+    }
+    if (isSubworkerId(agent_id)) {
+        std::string parent_id = parentWorkerIdForSubworker(agent_id);
+        if (!parent_id.empty()) {
+            markSupervisorDirty(parent_id);
+        }
+        markSupervisorDirty("erasmus");
+        markSupervisorDirty("fenrus");
+    }
+}
+
+std::vector<std::string> AppWindow::teamChatDirectiveTargetIds() const {
+    std::vector<std::string> ids;
+    std::vector<const TreeAgent*> flat;
+    flattenTreeAgents(tree_agents_, flat);
+    ids.reserve(flat.size());
+    for (const TreeAgent* agent : flat) {
+        if (!agent || isLeaderId(agent->id) || isEranaId(agent->id)) {
+            continue;
+        }
+        ids.push_back(agent->id);
+    }
+    return ids;
+}
+
 std::vector<std::string> AppWindow::leaderExecutionWorkerIds() const {
     std::vector<std::string> ids;
     if (run_mode_ == TeamRunMode::Simple) {
@@ -3343,6 +3711,185 @@ std::string AppWindow::validationAgentId() const {
     return validation_agent_id_.empty() ? std::string("fenrus") : validation_agent_id_;
 }
 
+std::string AppWindow::buildFenrusPlanReviewPrompt() const {
+    std::string erana_advisory = buildOptionalEranaAdvisory({ "task", "plan" });
+    if (run_mode_ == TeamRunMode::Simple) {
+        return
+            "You are Fenrus, reviewing Erasmus's simple-mode plan. "
+            "Call out concrete flaws. Decide whether the plan should execute now or must be revised first. "
+            "Do not ask for worker or subworker breakdowns; the plan should stay directly executable by one person. "
+            "Start with the highest-risk assumptions you can verify quickly. If that is not enough for a clear decision, do one more narrow read-only check, then decide. Do not re-audit the whole repository before answering. "
+            + readOnlyReviewRules() + " "
+            "End with exactly one line: DECISION: EXECUTE or DECISION: REVISE.\n\n"
+            "Original task:\n" + current_task_utf8_ + "\n\n"
+            "Plan:\n" + erasmus_plan_ +
+            erana_advisory;
+    }
+
+    return
+        "You are Fenrus, reviewing Erasmus's team plan. "
+        "Call out concrete flaws. Decide whether the plan should execute now or must be revised first. "
+        "Start with the highest-risk assumptions you can verify quickly. If that is not enough for a clear decision, do one more narrow read-only check, then decide. Do not re-audit the whole repository before answering. "
+        + readOnlyReviewRules() + " "
+        "End with exactly one line: DECISION: EXECUTE or DECISION: REVISE.\n\n"
+        "Original task:\n" + current_task_utf8_ + "\n\n"
+        "Plan:\n" + erasmus_plan_ +
+        erana_advisory;
+}
+
+std::string AppWindow::buildWorkerSubplanReviewPrompt(const std::string& worker_id,
+                                                      const std::string& reviewer_id) const {
+    auto it = worker_subplan_states_.find(worker_id);
+    if (it == worker_subplan_states_.end()) {
+        return {};
+    }
+    std::string erana_advisory = buildOptionalEranaAdvisory({ "task", worker_id });
+
+    if (reviewer_id == "erasmus") {
+        return
+            "You are Wizard Erasmus, reviewing " + worker_id + "'s sub-plan. "
+            "Decide whether the worker's three-way delegation is concrete enough to execute. "
+            "Start with the highest-risk gap you can verify quickly. If that is not enough for a clear decision, do one more narrow read-only check, then decide. Do not re-research the whole repository here. "
+            "Call out missing coverage, overlap, or weak verification. " + readOnlyReviewRules() + " "
+            "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
+            "Original task:\n" + current_task_utf8_ + "\n\n"
+            "Worker assignment:\n" + it->second.assignment + "\n\n"
+            "Worker sub-plan:\n" + it->second.plan +
+            erana_advisory;
+    }
+
+    if (reviewer_id == "fenrus") {
+        return
+            "You are Fenrus, reviewing " + worker_id + "'s sub-plan. "
+            "Decide whether the worker's three-way delegation is concrete enough to execute. "
+            "Start with the highest-risk implementation gap you can verify quickly. If that is not enough for a clear decision, do one more narrow read-only check, then decide. Do not re-research the whole repository here. "
+            "Call out missing coverage, overlap, or weak verification. " + readOnlyReviewRules() + " "
+            "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
+            "Original task:\n" + current_task_utf8_ + "\n\n"
+            "Worker assignment:\n" + it->second.assignment + "\n\n"
+            "Worker sub-plan:\n" + it->second.plan + "\n\n"
+            "Erasmus review:\n" + it->second.erasmus_review +
+            erana_advisory;
+    }
+
+    return {};
+}
+
+std::string AppWindow::buildCompletionReviewPrompt(const std::string& subject_id,
+                                                   const std::string& reviewer_id,
+                                                   const CompletionReviewState* review_state) const {
+    auto result_it = last_completed_response_.find(subject_id);
+    if (result_it == last_completed_response_.end()) {
+        return {};
+    }
+
+    if (isSubworkerId(subject_id)) {
+        std::string primary_reviewer = review_state ? review_state->primary_reviewer : parentWorkerIdForSubworker(subject_id);
+        if (reviewer_id != primary_reviewer || primary_reviewer.empty()) {
+            return {};
+        }
+
+        auto plan_it = worker_subplan_states_.find(primary_reviewer);
+        std::string assignment = plan_it == worker_subplan_states_.end() ? std::string{} : plan_it->second.assignment;
+        std::string plan = plan_it == worker_subplan_states_.end() ? std::string{} : plan_it->second.plan;
+        int subworker_index = 0;
+        if (size_t dash = subject_id.rfind('-'); dash != std::string::npos) {
+            subworker_index = std::max(0, std::atoi(subject_id.substr(dash + 1).c_str()));
+        }
+        std::string section = (plan_it == worker_subplan_states_.end() || subworker_index <= 0)
+            ? std::string{}
+            : extractSubworkerSection(plan_it->second.plan, subworker_index);
+        std::string erana_advisory =
+            buildOptionalEranaAdvisory({ "task", primary_reviewer, subject_id });
+
+        return
+            "You are " + promptIdentityForAgent(primary_reviewer) + " inside Wizard Team App. "
+            "Review the completed result from " + subject_id + ". "
+            "Decide whether it is ready to accept or must be improved before you continue. "
+            "Start with the single highest-risk gap you can verify quickly. "
+            + readOnlyReviewRules() + " "
+            "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
+            "Original task:\n" + current_task_utf8_ + "\n\n"
+            "Your assignment from Erasmus:\n" + assignment + "\n\n"
+            "Approved worker sub-plan:\n" + plan + "\n\n"
+            "Subworker section:\n" + section + "\n\n"
+            "Completed result from " + subject_id + ":\n" + result_it->second +
+            erana_advisory;
+    }
+
+    if (!isPrimaryWorkerId(subject_id)) {
+        return {};
+    }
+
+    auto plan_it = worker_subplan_states_.find(subject_id);
+    std::string assignment = plan_it == worker_subplan_states_.end() ? std::string{} : plan_it->second.assignment;
+    std::string plan = plan_it == worker_subplan_states_.end() ? std::string{} : plan_it->second.plan;
+    std::string erana_advisory = buildOptionalEranaAdvisory({ "task", subject_id });
+
+    if (reviewer_id == "erasmus") {
+        return
+            "You are Wizard Erasmus, reviewing " + subject_id + "'s completed execution result. "
+            "Decide whether it is ready to accept or must be improved before the team can move on. "
+            "Start with the highest-risk gap you can verify quickly. "
+            + readOnlyReviewRules() + " "
+            "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
+            "Original task:\n" + current_task_utf8_ + "\n\n"
+            "Worker assignment:\n" + assignment + "\n\n"
+            "Approved worker sub-plan:\n" + plan + "\n\n"
+            "Completed worker result:\n" + result_it->second +
+            erana_advisory;
+    }
+
+    if (reviewer_id == "fenrus" && review_state) {
+        return
+            "You are Fenrus, reviewing " + subject_id + "'s completed execution result. "
+            "Decide whether it is ready to accept or must be improved before the team can move on. "
+            "Start with the highest-risk gap you can verify quickly. "
+            + readOnlyReviewRules() + " "
+            "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
+            "Original task:\n" + current_task_utf8_ + "\n\n"
+            "Worker assignment:\n" + assignment + "\n\n"
+            "Approved worker sub-plan:\n" + plan + "\n\n"
+            "Completed worker result:\n" + result_it->second + "\n\n"
+            "Erasmus review:\n" + review_state->primary_review +
+            erana_advisory;
+    }
+
+    return {};
+}
+
+std::string AppWindow::buildWorkerResultsSummary() const {
+    std::ostringstream outputs;
+    for (const auto& worker : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+        outputs << "=== " << worker << " ===\n"
+                << last_completed_response_.at(worker) << "\n\n";
+    }
+    return outputs.str();
+}
+
+std::string AppWindow::buildFinalSynthesisPrompt() const {
+    std::string erana_advisory = buildOptionalEranaAdvisory({ "task", "synthesis" });
+    return
+        "You are Wizard Erasmus. Synthesize the worker results into one concise delivery summary.\n\n"
+        "Original task:\n" + current_task_utf8_ + "\n\n"
+        "Worker results:\n" + buildWorkerResultsSummary() +
+        "\nState what was completed, what remains risky, and what the user should know next. "
+        "Only claim facts supported by the worker outputs. Do not introduce extra requirements or unsupported verification claims." +
+        erana_advisory;
+}
+
+std::string AppWindow::buildFinalValidationPrompt(const std::string& synthesis) const {
+    std::string erana_advisory = buildOptionalEranaAdvisory({ "task", "synthesis" });
+    return
+        "You are Fenrus. Validate the final result against the original task and the worker outputs.\n\n"
+        "Original task:\n" + current_task_utf8_ + "\n\n"
+        "Erasmus synthesis:\n" + synthesis + "\n\n"
+        "Worker outputs:\n" + buildWorkerResultsSummary() +
+        "\nWhen the task involves files or code in the target project, independently inspect the relevant artifacts before deciding. "
+        "Say what you directly checked. Rate the result, note real risks, and end with VERDICT: PASS, PASS WITH NOTES, or FAIL." +
+        erana_advisory;
+}
+
 bool AppWindow::isResumeCommand(const std::wstring& text) const {
     std::string normalized = toLowerCopy(normalizeWhitespace(toUtf8(text)));
     return normalized == "go on" ||
@@ -3444,12 +3991,21 @@ bool AppWindow::probeNetworkAvailability() const {
         return false;
     }
 
+    unsigned long long now_tick = static_cast<unsigned long long>(GetTickCount64());
+    if (network_available_ &&
+        last_full_network_probe_tick_ != 0 &&
+        now_tick > last_full_network_probe_tick_ &&
+        now_tick - last_full_network_probe_tick_ < kNetworkFullProbeIntervalMs) {
+        return true;
+    }
+
     HINTERNET session = InternetOpenW(L"WizardTeamApp/1.0", INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, 0);
     if (!session) {
         return true;
     }
 
-    DWORD timeout_ms = 3000;
+    DWORD timeout_ms = static_cast<DWORD>(
+        envUnsignedLongLongOrDefault("WIZARD_TEAM_APP_NETWORK_PROBE_TIMEOUT_MS", 750));
     InternetSetOptionW(session, INTERNET_OPTION_CONNECT_TIMEOUT, &timeout_ms, sizeof(timeout_ms));
     InternetSetOptionW(session, INTERNET_OPTION_RECEIVE_TIMEOUT, &timeout_ms, sizeof(timeout_ms));
     InternetSetOptionW(session, INTERNET_OPTION_SEND_TIMEOUT, &timeout_ms, sizeof(timeout_ms));
@@ -3469,6 +4025,9 @@ bool AppWindow::probeNetworkAvailability() const {
         }
     }
     InternetCloseHandle(session);
+    if (reachable) {
+        last_full_network_probe_tick_ = now_tick;
+    }
     return reachable;
 }
 
@@ -3603,23 +4162,6 @@ void AppWindow::maybeRecoverStalledAgents() {
         return;
     }
 
-    auto meaningfulOutputSize = [](AgentProcess* proc) -> size_t {
-        if (!proc) {
-            return 0;
-        }
-        std::lock_guard lock(proc->outputMutex);
-        std::istringstream input(proc->outputBuffer);
-        std::string line;
-        size_t total = 0;
-        while (std::getline(input, line)) {
-            if (startsWith(line, "[Team App]")) {
-                continue;
-            }
-            total += trimCopy(line).size();
-        }
-        return total;
-    };
-
     const unsigned long long idle_threshold_ms =
         envUnsignedLongLongOrDefault("WIZARD_TEAM_APP_STALLED_IDLE_MS", kStalledRunRecoveryIdleMs);
     const unsigned long long runtime_threshold_ms =
@@ -3653,6 +4195,8 @@ void AppWindow::maybeRecoverStalledAgents() {
             agent_last_stall_recovery_tick_.erase(agent_id);
             agent_stall_output_size_.erase(agent_id);
             agent_stall_recovery_count_.erase(agent_id);
+            agent_stall_recovery_scope_.erase(agent_id);
+            agent_stall_progress_marker_.erase(agent_id);
             continue;
         }
 
@@ -3660,12 +4204,33 @@ void AppWindow::maybeRecoverStalledAgents() {
             continue;
         }
 
+        const bool leader_oversight_scope =
+            isLeaderId(agent_id) && startsWith(proc->activeTaskTag(), "oversight-");
+        const std::string progress_marker =
+            leader_oversight_scope ? buildLeaderSupervisionProgressMarker(agent_id) : std::string{};
+        const bool tracked_leader_scope =
+            agent_stall_recovery_scope_.find(agent_id) != agent_stall_recovery_scope_.end() &&
+            agent_stall_recovery_scope_[agent_id] == "leader-oversight";
+        bool recovered_progress = false;
+        if (tracked_leader_scope) {
+            auto marker_it = agent_stall_progress_marker_.find(agent_id);
+            if (marker_it != agent_stall_progress_marker_.end()) {
+                std::string current_marker =
+                    progress_marker.empty() ? buildLeaderSupervisionProgressMarker(agent_id) : progress_marker;
+                recovered_progress = marker_it->second != current_marker;
+            }
+        }
+
         if (!proc->awaitingResponse()) {
             size_t output_size = meaningfulOutputSize(proc);
             auto size_it = agent_stall_output_size_.find(agent_id);
-            if (size_it != agent_stall_output_size_.end() && output_size > size_it->second) {
+            if (recovered_progress ||
+                (size_it != agent_stall_output_size_.end() && output_size > size_it->second &&
+                 !tracked_leader_scope)) {
                 agent_stall_output_size_.erase(size_it);
                 agent_stall_recovery_count_.erase(agent_id);
+                agent_stall_recovery_scope_.erase(agent_id);
+                agent_stall_progress_marker_.erase(agent_id);
             }
             agent_last_stall_recovery_tick_.erase(agent_id);
             continue;
@@ -3693,9 +4258,13 @@ void AppWindow::maybeRecoverStalledAgents() {
         if (!stalled) {
             size_t output_size = meaningfulOutputSize(proc);
             auto size_it = agent_stall_output_size_.find(agent_id);
-            if (size_it != agent_stall_output_size_.end() && output_size > size_it->second) {
+            if (recovered_progress ||
+                (size_it != agent_stall_output_size_.end() && output_size > size_it->second &&
+                 !tracked_leader_scope)) {
                 agent_stall_output_size_.erase(size_it);
                 agent_stall_recovery_count_.erase(agent_id);
+                agent_stall_recovery_scope_.erase(agent_id);
+                agent_stall_progress_marker_.erase(agent_id);
             }
             agent_last_stall_recovery_tick_.erase(agent_id);
             continue;
@@ -3703,7 +4272,7 @@ void AppWindow::maybeRecoverStalledAgents() {
 
         size_t output_size = meaningfulOutputSize(proc);
         auto size_it = agent_stall_output_size_.find(agent_id);
-        if (size_it != agent_stall_output_size_.end() && output_size > size_it->second) {
+        if (size_it != agent_stall_output_size_.end() && output_size > size_it->second && !tracked_leader_scope) {
             size_it->second = output_size;
             agent_stall_recovery_count_[agent_id] = 0;
         }
@@ -3745,6 +4314,12 @@ void AppWindow::maybeRecoverStalledAgents() {
         agent_last_stall_recovery_tick_[agent_id] = now_tick;
         agent_stall_output_size_[agent_id] = output_size;
         agent_stall_recovery_count_[agent_id] = recovery_count + 1;
+        agent_stall_recovery_scope_[agent_id] = leader_oversight_scope ? "leader-oversight" : "";
+        if (leader_oversight_scope) {
+            agent_stall_progress_marker_[agent_id] = progress_marker;
+        } else {
+            agent_stall_progress_marker_.erase(agent_id);
+        }
         std::wstring label = agent->label.empty() ? displayNameForAgentId(agent_id) : agent->label;
         addChatLine(L"System",
             L"Health watchdog restarted stalled work for " + label + L".",
@@ -3761,15 +4336,837 @@ void AppWindow::maybeRecoverStalledAgents() {
         if (network_available_ && !pending_agent_resumes_.empty()) {
             resumePendingAgentPrompts(L"System", true);
         }
-        maybeRunOversight(true);
     }
+}
+
+bool AppWindow::agentHasActiveOrPendingTurn(const std::string& agent_id) const {
+    if (agent_id.empty()) {
+        return false;
+    }
+    if (hasPendingResume(agent_id)) {
+        return true;
+    }
+
+    AgentProcess* proc = latestProcessForAgent(agent_id);
+    if (!proc) {
+        return false;
+    }
+    if (proc->usesCodexExecTransport()) {
+        return proc->awaitingResponse() || (proc->hasFinishedRun() && !proc->completionHandled);
+    }
+    return !proc->isDone();
+}
+
+std::string AppWindow::buildLeaderSupervisionProgressMarker(const std::string& leader_id) const {
+    if (!isLeaderId(leader_id)) {
+        return {};
+    }
+
+    std::ostringstream marker;
+    marker << "phase=" << currentPhaseLabel()
+           << ";workers_done=" << workers_done_
+           << ";plan_pending=" << (plan_review_pending_ ? 1 : 0)
+           << ";synthesis=" << synthesis_result_.size()
+           << ";validation=" << validation_result_.size();
+
+    auto append_subject = [&](const std::string& subject_id) {
+        bool finished = false;
+        if (auto finished_it = worker_finished_.find(subject_id); finished_it != worker_finished_.end()) {
+            finished = finished_it->second;
+        }
+        marker << ";" << subject_id
+               << ":done=" << (finished ? 1 : 0)
+               << ":resume=" << (hasPendingResume(subject_id) ? 1 : 0)
+               << ":transcript=" << buildAgentTranscript(subject_id).size();
+        if (auto completed_it = last_completed_response_.find(subject_id);
+            completed_it != last_completed_response_.end()) {
+            marker << ":result=" << completed_it->second.size();
+        }
+        if (auto review_it = completion_review_states_.find(subject_id);
+            review_it != completion_review_states_.end()) {
+            const auto& review = review_it->second;
+            marker << ":primary=" << (review.primary_review_complete ? 1 : 0)
+                   << ":primary_revise=" << (review.primary_wants_revision ? 1 : 0)
+                   << ":secondary=" << (review.secondary_review_complete ? 1 : 0)
+                   << ":secondary_revise=" << (review.secondary_wants_revision ? 1 : 0);
+        }
+        if (auto subplan_it = worker_subplan_states_.find(subject_id);
+            subplan_it != worker_subplan_states_.end()) {
+            const auto& subplan = subplan_it->second;
+            marker << ":plan=" << subplan.plan.size()
+                   << ":launch=" << (subplan.subworkers_launched ? 1 : 0)
+                   << ":synth=" << (subplan.synthesis_started ? 1 : 0)
+                   << ":er=" << (subplan.erasmus_review_complete ? 1 : 0)
+                   << ":fr=" << (subplan.fenrus_review_complete ? 1 : 0)
+                   << ":er_revise=" << (subplan.erasmus_wants_revision ? 1 : 0)
+                   << ":fr_revise=" << (subplan.fenrus_wants_revision ? 1 : 0);
+        }
+    };
+
+    for (const auto& subject_id : superviseeIds(leader_id)) {
+        append_subject(subject_id);
+    }
+    if (phase_ == Phase::Planning || phase_ == Phase::Synthesis || phase_ == Phase::Validation) {
+        marker << ";erasmus_history=" << erasmus_history_.size()
+               << ";fenrus_history=" << fenrus_history_.size();
+    }
+    return marker.str();
+}
+
+bool AppWindow::restoreMissingPendingResumeState() {
+    unsigned long long now_tick = static_cast<unsigned long long>(GetTickCount64());
+    bool changed = false;
+
+    auto queue_pending = [&](const std::string& agent_id,
+                             const std::string& prompt,
+                             const std::string& tag,
+                             const std::string& detail,
+                             bool automatic_retry) {
+        if (agent_id.empty() || prompt.empty() || tag.empty() || hasPendingResume(agent_id)) {
+            return;
+        }
+
+        PendingResume pending{
+            .prompt = prompt,
+            .tag = tag,
+            .detail = detail,
+            .wait_for_network = automatic_retry && !network_available_,
+            .automatic_retry = automatic_retry,
+            .resume_attempts = 0,
+            .queued_tick = now_tick,
+            .next_retry_tick = (automatic_retry && network_available_)
+                ? (now_tick + automaticResumeRetryDelayMs(0))
+                : 0,
+        };
+        pending_agent_resumes_[agent_id] = std::move(pending);
+        updateAgentStatus(agent_id, "paused");
+        appendStateAuditIssueMarkdown(
+            run_artifact_dir_,
+            "Reconstructed Missing Pending Resume",
+            "Recovered a missing pending-resume record for `" + agent_id + "`.\n\n"
+            "Detail: " + detail + "\n"
+            "Tag: `" + tag + "`");
+        changed = true;
+    };
+
+    for (auto* proc : agents_.getAll()) {
+        if (!proc || !proc->usesCodexExecTransport()) {
+            continue;
+        }
+
+        std::string agent_id = resolveAgentIdForProcess(proc->id);
+        if (agent_id.empty() || hasPendingResume(agent_id)) {
+            continue;
+        }
+        if (latestProcessForAgent(agent_id) != proc) {
+            continue;
+        }
+
+        if (auto failed = proc->failedRun()) {
+            queue_pending(
+                agent_id,
+                failed->prompt,
+                failed->tag,
+                failed->detail,
+                failed->likely_transient ||
+                    looksLikeRecoverableCodexExecArgvBug(failed->detail));
+            proc->clearFailedRun();
+            continue;
+        }
+
+        if (proc->awaitingResponse()) {
+            continue;
+        }
+    }
+
+    return changed;
+}
+
+bool AppWindow::ensureSubplanReviewActive(const std::string& worker_id) {
+    auto it = worker_subplan_states_.find(worker_id);
+    if (it == worker_subplan_states_.end()) {
+        return false;
+    }
+
+    WorkerSubplanState& state = it->second;
+    if (worker_finished_[worker_id] || state.subworkers_launched || state.synthesis_started) {
+        return false;
+    }
+
+    if (state.plan.empty()) {
+        if (!agentHasActiveOrPendingTurn(worker_id)) {
+            launchWorkerPlanning(worker_id);
+            appendStateAuditIssueMarkdown(
+                run_artifact_dir_,
+                "Recovered Missing Worker Planning Turn",
+                "Re-launched the missing planning turn for `" + worker_id + "` because execution state existed without an active or pending planning prompt.");
+            return true;
+        }
+        return false;
+    }
+
+    if (!state.erasmus_review_complete) {
+        if (!agentHasActiveOrPendingTurn("erasmus")) {
+            std::string prompt = buildWorkerSubplanReviewPrompt(worker_id, "erasmus");
+            if (!prompt.empty()) {
+                routePromptToAgent(
+                    "erasmus",
+                    prompt,
+                    L"System",
+                    false,
+                    "erasmus-review-" + worker_id + "-subplan");
+                updateAgentStatus(worker_id, "planning");
+                appendStateAuditIssueMarkdown(
+                    run_artifact_dir_,
+                    "Recovered Missing Worker Subplan Review",
+                    "Reconstructed the Erasmus sub-plan review turn for `" + worker_id + "` because the worker sub-plan existed without a live review prompt.");
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if (!state.fenrus_review_complete) {
+        if (!agentHasActiveOrPendingTurn("fenrus")) {
+            std::string prompt = buildWorkerSubplanReviewPrompt(worker_id, "fenrus");
+            if (!prompt.empty()) {
+                routePromptToAgent(
+                    "fenrus",
+                    prompt,
+                    L"System",
+                    false,
+                    "fenrus-review-" + worker_id + "-subplan");
+                updateAgentStatus(worker_id, "planning");
+                appendStateAuditIssueMarkdown(
+                    run_artifact_dir_,
+                    "Recovered Missing Worker Subplan Review",
+                    "Reconstructed the Fenrus sub-plan review turn for `" + worker_id + "` because Erasmus review was complete but the second review turn was missing.");
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if ((state.erasmus_wants_revision || state.fenrus_wants_revision) &&
+        agentHasActiveOrPendingTurn(worker_id)) {
+        return false;
+    }
+
+    finishWorkerSubplanReview(worker_id);
+    appendStateAuditIssueMarkdown(
+        run_artifact_dir_,
+        "Recovered Worker Subplan Transition",
+        "Completed the missing sub-plan transition for `" + worker_id + "` after both review states were already present.");
+    return true;
+}
+
+bool AppWindow::ensureCompletionReviewActive(const std::string& subject_id) {
+    auto it = completion_review_states_.find(subject_id);
+    if (it == completion_review_states_.end()) {
+        return false;
+    }
+    if (worker_finished_[subject_id]) {
+        completion_review_states_.erase(it);
+        return true;
+    }
+    if (!last_completed_response_.contains(subject_id)) {
+        return false;
+    }
+
+    auto queue_rework = [&](const std::string& review_text) {
+        CompletionReviewState& state = it->second;
+        if (agentHasActiveOrPendingTurn(subject_id)) {
+            return false;
+        }
+
+        std::string prompt;
+        if (isSubworkerId(subject_id)) {
+            std::string parent_worker = parentWorkerIdForSubworker(subject_id);
+            auto plan_it = worker_subplan_states_.find(parent_worker);
+            std::string assignment = plan_it == worker_subplan_states_.end() ? std::string{} : plan_it->second.assignment;
+            std::string plan = plan_it == worker_subplan_states_.end() ? std::string{} : plan_it->second.plan;
+            int subworker_index = 0;
+            if (size_t dash = subject_id.rfind('-'); dash != std::string::npos) {
+                subworker_index = std::max(0, std::atoi(subject_id.substr(dash + 1).c_str()));
+            }
+            std::string section = (plan_it == worker_subplan_states_.end() || subworker_index <= 0)
+                ? std::string{}
+                : extractSubworkerSection(plan_it->second.plan, subworker_index);
+
+            prompt =
+                "You are " + promptIdentityForAgent(subject_id) + " inside Wizard Team App. "
+                "Execute your subtask directly in the target project again. "
+                "Your previous result was not approved. Improve the work accordingly, verify the corrected result, "
+                "and summarize only what you directly completed.\n\n"
+                "Original task:\n" + current_task_utf8_ + "\n\n"
+                "Your parent worker assignment:\n" + assignment + "\n\n"
+                "Approved worker sub-plan:\n" + plan + "\n\n"
+                "Your subworker section:\n" + section + "\n\n"
+                "Previous result:\n" + last_completed_response_[subject_id] + "\n\n"
+                "Review feedback:\n" + review_text;
+        } else if (isPrimaryWorkerId(subject_id)) {
+            auto plan_it = worker_subplan_states_.find(subject_id);
+            std::string assignment = plan_it == worker_subplan_states_.end() ? std::string{} : plan_it->second.assignment;
+            std::string plan = plan_it == worker_subplan_states_.end() ? std::string{} : plan_it->second.plan;
+
+            prompt =
+                "You are " + promptIdentityForAgent(subject_id) + " inside Wizard Team App. "
+                "Your current result for your worker assignment was not approved before acceptance. "
+                "Improve the work for your assignment directly as needed, verify the corrected result, "
+                "and return one concise updated result for Erasmus.\n\n"
+                "Original task:\n" + current_task_utf8_ + "\n\n"
+                "Your assignment from Erasmus:\n" + assignment + "\n\n"
+                "Approved worker sub-plan:\n" + plan + "\n\n"
+                "Previous result:\n" + last_completed_response_[subject_id] + "\n\n"
+                "Review feedback:\n" + review_text;
+        } else {
+            return false;
+        }
+
+        routePromptToAgent(subject_id, prompt, L"System", false, subject_id + "-rework");
+        updateAgentStatus(subject_id, "working");
+        appendStateAuditIssueMarkdown(
+            run_artifact_dir_,
+            "Recovered Missing Rework Turn",
+            "Reconstructed the missing revision turn for `" + subject_id + "` because review feedback requested changes but no active or pending rework prompt existed.");
+        return true;
+    };
+
+    auto finalize_approved = [&]() {
+        worker_finished_[subject_id] = true;
+        completion_review_states_.erase(subject_id);
+        updateAgentStatus(subject_id, "done");
+        if (isSubworkerId(subject_id)) {
+            std::string parent_worker = parentWorkerIdForSubworker(subject_id);
+            if (!parent_worker.empty() && areAllSubworkersDone(parent_worker)) {
+                onSubworkersDone(parent_worker);
+            }
+            return;
+        }
+
+        int completed_workers = 0;
+        for (const auto& worker_id : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+            if (worker_finished_[worker_id]) {
+                ++completed_workers;
+            }
+        }
+        workers_done_ = completed_workers;
+        if (workers_done_ >= kWorkerCount && phase_ == Phase::Execution) {
+            onWorkersDone();
+        }
+        appendStateAuditIssueMarkdown(
+            run_artifact_dir_,
+            "Recovered Completion Approval",
+            "Finalized the already-approved result for `" + subject_id + "` because the review state had completed but the acceptance transition was missing.");
+    };
+
+    CompletionReviewState& state = it->second;
+    if (state.primary_reviewer.empty()) {
+        startCompletionReview(subject_id);
+        appendStateAuditIssueMarkdown(
+            run_artifact_dir_,
+            "Recovered Missing Completion Review State",
+            "Rebuilt the completion-review state for `" + subject_id + "` because a completed result existed without reviewer ownership.");
+        return true;
+    }
+
+    if (!state.primary_review_complete) {
+        if (!agentHasActiveOrPendingTurn(state.primary_reviewer)) {
+            std::string prompt = buildCompletionReviewPrompt(subject_id, state.primary_reviewer, &state);
+            if (!prompt.empty()) {
+                routePromptToAgent(
+                    state.primary_reviewer,
+                    prompt,
+                    L"System",
+                    false,
+                    subject_id + "-review-by-" + state.primary_reviewer);
+                updateAgentStatus(subject_id, "reviewing");
+                appendStateAuditIssueMarkdown(
+                    run_artifact_dir_,
+                    "Recovered Missing Completion Review Turn",
+                    "Reconstructed the primary completion review turn for `" + subject_id + "` on reviewer `" + state.primary_reviewer + "`.");
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if (state.primary_wants_revision) {
+        return queue_rework(state.primary_review);
+    }
+
+    if (!state.secondary_reviewer.empty()) {
+        if (!state.secondary_review_complete) {
+            if (!agentHasActiveOrPendingTurn(state.secondary_reviewer)) {
+                std::string prompt = buildCompletionReviewPrompt(subject_id, state.secondary_reviewer, &state);
+                if (!prompt.empty()) {
+                routePromptToAgent(
+                    state.secondary_reviewer,
+                        prompt,
+                        L"System",
+                        false,
+                    subject_id + "-review-by-" + state.secondary_reviewer);
+                updateAgentStatus(subject_id, "reviewing");
+                appendStateAuditIssueMarkdown(
+                    run_artifact_dir_,
+                    "Recovered Missing Completion Review Turn",
+                    "Reconstructed the secondary completion review turn for `" + subject_id + "` on reviewer `" + state.secondary_reviewer + "`.");
+                return true;
+            }
+        }
+            return false;
+        }
+
+        if (state.secondary_wants_revision) {
+            return queue_rework(state.secondary_review);
+        }
+    }
+
+    finalize_approved();
+    return true;
+}
+
+bool AppWindow::ensureCriticalReviewTurnsActive() {
+    bool changed = false;
+
+    if (run_mode_ == TeamRunMode::Full && phase_ == Phase::Execution) {
+        for (const auto& worker_id : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+            changed = ensureSubplanReviewActive(worker_id) || changed;
+        }
+    }
+
+    std::vector<std::string> stale_reviews;
+    std::vector<std::string> missing_reviews;
+    std::vector<std::string> review_subjects;
+    review_subjects.reserve(completion_review_states_.size());
+    for (const auto& [subject_id, _] : completion_review_states_) {
+        review_subjects.push_back(subject_id);
+        if (worker_finished_[subject_id]) {
+            stale_reviews.push_back(subject_id);
+        }
+    }
+    for (const auto& subject_id : stale_reviews) {
+        completion_review_states_.erase(subject_id);
+        changed = true;
+    }
+
+    for (const auto& [subject_id, _] : last_completed_response_) {
+        if ((!isSubworkerId(subject_id) && !isPrimaryWorkerId(subject_id)) ||
+            worker_finished_[subject_id] ||
+            completion_review_states_.contains(subject_id) ||
+            agentHasActiveOrPendingTurn(subject_id)) {
+            continue;
+        }
+        missing_reviews.push_back(subject_id);
+    }
+    for (const auto& subject_id : missing_reviews) {
+        startCompletionReview(subject_id);
+        appendStateAuditIssueMarkdown(
+            run_artifact_dir_,
+            "Recovered Missing Approval Flow",
+            "Started a missing completion review for `" + subject_id + "` because a completed result existed but no acceptance flow was active.");
+        changed = true;
+    }
+
+    review_subjects.clear();
+    for (const auto& [subject_id, _] : completion_review_states_) {
+        review_subjects.push_back(subject_id);
+    }
+    for (const auto& subject_id : review_subjects) {
+        changed = ensureCompletionReviewActive(subject_id) || changed;
+    }
+
+    return changed;
+}
+
+bool AppWindow::ensurePhaseCriticalTurnActive() {
+    if (phase_ == Phase::Idle || phase_ == Phase::Complete || current_task_utf8_.empty()) {
+        return false;
+    }
+
+    auto build_initial_plan_prompt = [&]() {
+        std::string project_note;
+        if (!target_project_path_.empty()) {
+            project_note =
+                "\n\nProject path: " + target_project_path_ +
+                "\nWork inside this directory. Use relative file paths from there.";
+        }
+        if (run_mode_ == TeamRunMode::Simple) {
+            return
+                "You are Wizard Erasmus, working with Fenrus in Team App simple mode. "
+                "Create a concrete plan for the task without splitting it into worker or subworker assignments. "
+                "Do not divide the plan for future delegation. Keep it directly actionable for one executor to carry out. "
+                "Timebox reconnaissance aggressively: inspect only the minimum needed to produce a safe, workable plan in this response. "
+                "Do not ask for permission; proceed directly. "
+                "This is the planning stage only: do not execute the task yet and do not claim the work is already complete.\n\n"
+                "Task:\n" + current_task_utf8_ + project_note;
+        }
+        return
+            "You are Wizard Erasmus, leading a small software team in Team App. "
+            "Create a concrete plan and break it into exactly three non-overlapping worker assignments. "
+            "Use headings for Worker 1, Worker 2, and Worker 3. "
+            "Timebox reconnaissance aggressively: inspect only the minimum needed to split the work safely, then produce the first workable plan in this response. "
+            "Do not keep exploring once you can name the three workstreams; push deeper investigation into the workers. "
+            "Do not ask for permission; proceed directly. "
+            "This is the planning stage only: do not execute the task yet and do not claim the work is already complete.\n\n"
+            "Task:\n" + current_task_utf8_ + project_note;
+    };
+
+    auto latest_plan_review_decision = [&]() {
+        std::string history = toLowerCopy(fenrus_history_);
+        size_t execute_pos = history.rfind("decision: execute");
+        size_t revise_pos = history.rfind("decision: revise");
+        if (execute_pos == std::string::npos && revise_pos == std::string::npos) {
+            return 0;
+        }
+        if (execute_pos != std::string::npos &&
+            (revise_pos == std::string::npos || execute_pos > revise_pos)) {
+            return 1;
+        }
+        return -1;
+    };
+
+    auto build_plan_revise_prompt = [&]() {
+        if (run_mode_ == TeamRunMode::Simple) {
+            return
+                "Fenrus reviewed your plan and requested revisions. "
+                "Adjust the plan accordingly, keep it directly executable by one person, and do not split it into worker or subworker assignments.\n\n"
+                "Return the revised plan in this response; do not continue broad repo exploration here.\n\n"
+                "Fenrus review:\n" + fenrus_history_ + "\n\nCurrent plan:\n" + erasmus_plan_;
+        }
+        return
+            "Fenrus reviewed your plan and requested revisions. "
+            "Adjust the plan accordingly, keep exactly three worker assignments, and be concrete.\n\n"
+            "Return the revised plan in this response; do not continue broad repo exploration here.\n\n"
+            "Fenrus review:\n" + fenrus_history_ + "\n\nCurrent plan:\n" + erasmus_plan_;
+    };
+
+    if (run_mode_ == TeamRunMode::Full) {
+        int completed_workers = 0;
+        for (const auto& worker_id : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+            if (worker_finished_[worker_id]) {
+                ++completed_workers;
+            }
+        }
+        workers_done_ = completed_workers;
+    }
+
+    switch (phase_) {
+    case Phase::Planning:
+        if (erasmus_plan_.empty()) {
+            if (!agentHasActiveOrPendingTurn("erasmus")) {
+                routePromptToAgent("erasmus", build_initial_plan_prompt(), L"System", false, "erasmus-plan");
+                appendStateAuditIssueMarkdown(
+                    run_artifact_dir_,
+                    "Recovered Missing Initial Planning Turn",
+                    "Reconstructed Erasmus's initial planning turn because the run was in planning phase with no saved plan and no active planning prompt.");
+                return true;
+            }
+            return false;
+        }
+        if (plan_review_pending_) {
+            if (!agentHasActiveOrPendingTurn("fenrus")) {
+                std::string prompt = buildFenrusPlanReviewPrompt();
+                if (!prompt.empty()) {
+                    routePromptToAgent("fenrus", prompt, L"System", false, "fenrus-review");
+                    appendStateAuditIssueMarkdown(
+                        run_artifact_dir_,
+                        "Recovered Missing Plan Review Turn",
+                        "Reconstructed Fenrus's plan review turn because planning state indicated an outstanding review with no active or pending reviewer prompt.");
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (!workers_launched_) {
+            int decision = latest_plan_review_decision();
+            if (decision < 0) {
+                if (!agentHasActiveOrPendingTurn("erasmus")) {
+                    routePromptToAgent("erasmus", build_plan_revise_prompt(), L"System", false, "erasmus-adjust");
+                    appendStateAuditIssueMarkdown(
+                        run_artifact_dir_,
+                        "Recovered Missing Plan Revision Turn",
+                        "Reconstructed Erasmus's plan-revision turn because Fenrus had already requested revisions but no follow-up revision prompt was active.");
+                    return true;
+                }
+                return false;
+            }
+            if (decision > 0) {
+                if (run_mode_ == TeamRunMode::Simple) {
+                    launchSimpleExecution();
+                } else {
+                    spawnWorkers(erasmus_plan_);
+                }
+                appendStateAuditIssueMarkdown(
+                    run_artifact_dir_,
+                    "Recovered Missing Planning Transition",
+                    "Advanced planning into execution because approval was already recorded but the launch transition had not run.");
+                return true;
+            }
+        }
+        return false;
+    case Phase::Execution:
+        if (run_mode_ == TeamRunMode::Simple) {
+            if (!simple_execution_agent_.empty() &&
+                !worker_finished_[simple_execution_agent_] &&
+                synthesis_result_.empty() &&
+                !agentHasActiveOrPendingTurn(simple_execution_agent_)) {
+                launchSimpleExecution();
+                appendStateAuditIssueMarkdown(
+                    run_artifact_dir_,
+                    "Recovered Missing Simple Execution Turn",
+                    "Re-launched the simple execution turn because execution phase existed without an active executor turn.");
+                return true;
+            }
+            return false;
+        }
+        if (workers_done_ >= kWorkerCount &&
+            completion_review_states_.empty() &&
+            synthesis_result_.empty() &&
+            !agentHasActiveOrPendingTurn(synthesisAgentId())) {
+            onWorkersDone();
+            appendStateAuditIssueMarkdown(
+                run_artifact_dir_,
+                "Recovered Missing Synthesis Transition",
+                "Entered synthesis because all workers were already accepted but the synthesis transition had not executed.");
+            return true;
+        }
+        return false;
+    case Phase::Synthesis:
+        if (run_mode_ == TeamRunMode::Full &&
+            synthesis_result_.empty() &&
+            workers_done_ >= kWorkerCount &&
+            !agentHasActiveOrPendingTurn(synthesisAgentId())) {
+            routePromptToAgent(
+                synthesisAgentId(),
+                buildFinalSynthesisPrompt(),
+                L"System",
+                false,
+                "erasmus-synthesis");
+            appendStateAuditIssueMarkdown(
+                run_artifact_dir_,
+                "Recovered Missing Synthesis Turn",
+                "Reconstructed the final synthesis turn because synthesis phase existed without an active synthesis prompt.");
+            return true;
+        }
+        return false;
+    case Phase::Validation:
+        if (!synthesis_result_.empty() &&
+            validation_result_.empty() &&
+            !agentHasActiveOrPendingTurn(validationAgentId())) {
+            routePromptToAgent(
+                validationAgentId(),
+                buildFinalValidationPrompt(synthesis_result_),
+                L"System",
+                false,
+                validationAgentId() + "-validation");
+            appendStateAuditIssueMarkdown(
+                run_artifact_dir_,
+                "Recovered Missing Validation Turn",
+                "Reconstructed the final validation turn because validation phase existed without an active validation prompt.");
+            return true;
+        }
+        return false;
+    case Phase::Idle:
+    case Phase::Complete:
+    default:
+        return false;
+    }
+}
+
+bool AppWindow::forceRecoverBlockedState(StateAuditTrigger trigger) {
+    if (trigger != StateAuditTrigger::Periodic || phase_ == Phase::Idle || phase_ == Phase::Complete) {
+        return false;
+    }
+
+    const unsigned long long idle_threshold_ms =
+        envUnsignedLongLongOrDefault("WIZARD_TEAM_APP_STATE_AUDIT_IDLE_MS", kStateAuditIdleMs);
+    const unsigned long long runtime_threshold_ms =
+        envUnsignedLongLongOrDefault("WIZARD_TEAM_APP_STATE_AUDIT_RUNTIME_MS", kStateAuditRuntimeMs);
+    const unsigned long long server_wait_threshold_ms =
+        envUnsignedLongLongOrDefault("WIZARD_TEAM_APP_STATE_AUDIT_SERVER_WAIT_MS", kStateAuditServerWaitMs);
+    const unsigned long long cooldown_ms =
+        envUnsignedLongLongOrDefault("WIZARD_TEAM_APP_STATE_AUDIT_COOLDOWN_MS", kStateAuditRecoveryCooldownMs);
+    unsigned long long now_tick = static_cast<unsigned long long>(GetTickCount64());
+
+    std::vector<std::string> critical_agents;
+    auto push_critical = [&](const std::string& agent_id) {
+        if (agent_id.empty() ||
+            std::find(critical_agents.begin(), critical_agents.end(), agent_id) != critical_agents.end()) {
+            return;
+        }
+        critical_agents.push_back(agent_id);
+    };
+
+    if (phase_ == Phase::Planning) {
+        if (erasmus_plan_.empty()) {
+            push_critical("erasmus");
+        } else if (plan_review_pending_) {
+            push_critical("fenrus");
+        }
+    }
+
+    if (phase_ == Phase::Execution && run_mode_ == TeamRunMode::Full) {
+        for (const auto& worker_id : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+            auto state_it = worker_subplan_states_.find(worker_id);
+            if (worker_finished_[worker_id] || state_it == worker_subplan_states_.end()) {
+                continue;
+            }
+            if (state_it->second.plan.empty()) {
+                push_critical(worker_id);
+            } else if (!state_it->second.erasmus_review_complete) {
+                push_critical("erasmus");
+            } else if (!state_it->second.fenrus_review_complete) {
+                push_critical("fenrus");
+            }
+        }
+        for (const auto& leader_id : executionSupervisorIds()) {
+            AgentProcess* proc = latestProcessForAgent(leader_id);
+            if (proc && proc->usesCodexExecTransport() && startsWith(proc->activeTaskTag(), "oversight-")) {
+                push_critical(leader_id);
+            }
+        }
+    } else if (phase_ == Phase::Execution && run_mode_ == TeamRunMode::Simple) {
+        push_critical(simple_execution_agent_);
+        for (const auto& leader_id : executionSupervisorIds()) {
+            AgentProcess* proc = latestProcessForAgent(leader_id);
+            if (proc && proc->usesCodexExecTransport() && startsWith(proc->activeTaskTag(), "oversight-")) {
+                push_critical(leader_id);
+            }
+        }
+    }
+
+    for (const auto& [subject_id, state] : completion_review_states_) {
+        if (worker_finished_[subject_id]) {
+            continue;
+        }
+        if (!state.primary_review_complete) {
+            push_critical(state.primary_reviewer);
+        } else if (state.primary_wants_revision) {
+            push_critical(subject_id);
+        } else if (!state.secondary_reviewer.empty() && !state.secondary_review_complete) {
+            push_critical(state.secondary_reviewer);
+        } else if (state.secondary_wants_revision) {
+            push_critical(subject_id);
+        }
+    }
+
+    if ((phase_ == Phase::Execution || phase_ == Phase::Synthesis) &&
+        run_mode_ == TeamRunMode::Full &&
+        workers_done_ >= kWorkerCount &&
+        synthesis_result_.empty()) {
+        push_critical(synthesisAgentId());
+    }
+    if (phase_ == Phase::Validation && validation_result_.empty()) {
+        push_critical(validationAgentId());
+    }
+
+    bool recovered_any = false;
+    for (const auto& agent_id : critical_agents) {
+        AgentProcess* proc = latestProcessForAgent(agent_id);
+        if (!proc || !proc->usesCodexExecTransport()) {
+            agent_last_state_audit_recovery_tick_.erase(agent_id);
+            agent_state_audit_output_size_.erase(agent_id);
+            continue;
+        }
+        if (hasPendingResume(agent_id) || !proc->awaitingResponse()) {
+            continue;
+        }
+
+        size_t output_size = meaningfulOutputSize(proc);
+        auto size_it = agent_state_audit_output_size_.find(agent_id);
+        if (size_it != agent_state_audit_output_size_.end() && output_size > size_it->second) {
+            size_it->second = output_size;
+            agent_last_state_audit_recovery_tick_.erase(agent_id);
+        }
+
+        bool blocked = false;
+        if (proc->waitingForServerReply()) {
+            blocked = proc->serverWaitDurationMs() >= server_wait_threshold_ms;
+        } else {
+            blocked = proc->idleDurationMs() >= idle_threshold_ms &&
+                proc->runDurationMs() >= runtime_threshold_ms;
+        }
+        if (!blocked) {
+            continue;
+        }
+
+        auto cooldown_it = agent_last_state_audit_recovery_tick_.find(agent_id);
+        if (cooldown_it != agent_last_state_audit_recovery_tick_.end() &&
+            now_tick > cooldown_it->second &&
+            now_tick - cooldown_it->second < cooldown_ms) {
+            continue;
+        }
+
+        std::ostringstream reason;
+        reason << "state audit recovered a blocked critical turn after ";
+        if (proc->waitingForServerReply()) {
+            reason << (proc->serverWaitDurationMs() / 1000ULL) << "s of server wait";
+        } else {
+            reason << (proc->idleDurationMs() / 1000ULL) << "s of idle time";
+        }
+        if (!proc->abortStalledRun(reason.str())) {
+            continue;
+        }
+
+        agent_last_state_audit_recovery_tick_[agent_id] = now_tick;
+        agent_state_audit_output_size_[agent_id] = output_size;
+        std::wstring label = displayNameForAgentId(agent_id);
+        addChatLine(
+            L"System",
+            L"State audit restarted blocked work for " + label + L".",
+            kErrorColor);
+        appendStateAuditIssueMarkdown(
+            run_artifact_dir_,
+            "Recovered Blocked Critical Turn",
+            "Restarted blocked critical work for `" + agent_id + "` after the periodic state audit detected an unresolved critical turn.\n\n"
+            "Reason: " + reason.str());
+
+        if (proc->hasFinishedRun() && !proc->completionHandled) {
+            handleAgentTermination(proc);
+            proc->completionHandled = proc->hasFinishedRun();
+        }
+        recovered_any = true;
+    }
+
+    return recovered_any;
+}
+
+void AppWindow::runStateConsistencyAudit(StateAuditTrigger trigger) {
+    if (state_audit_running_ || phase_ == Phase::Idle || phase_ == Phase::Complete) {
+        return;
+    }
+
+    state_audit_running_ = true;
+    bool recovered = false;
+    bool should_resume = false;
+
+    if (restoreMissingPendingResumeState()) {
+        should_resume = true;
+    }
+    if (ensurePhaseCriticalTurnActive()) {
+        should_resume = true;
+    }
+    if (ensureCriticalReviewTurnsActive()) {
+        should_resume = true;
+    }
+    recovered = forceRecoverBlockedState(trigger);
+
+    if (network_available_ && should_resume && !pending_agent_resumes_.empty()) {
+        resumePendingAgentPrompts(L"System", true);
+    }
+    if (recovered && network_available_ && !pending_agent_resumes_.empty()) {
+        resumePendingAgentPrompts(L"System", true);
+    }
+
+    state_audit_running_ = false;
 }
 
 std::string AppWindow::buildOversightPrompt(const std::string& supervisor_id) {
     std::vector<std::string> children = superviseeIds(supervisor_id);
     std::ostringstream prompt;
     prompt
-        << "You are " << supervisor_id << " supervising a live Wizard Team App run.\n"
+        << "You are " << promptIdentityForAgent(supervisor_id) << " supervising a live Wizard Team App run.\n"
         << "Current phase: " << currentPhaseLabel() << ".\n"
         << strictSupervisionRules() << "\n";
 
@@ -3807,7 +5204,7 @@ std::string AppWindow::buildOversightPrompt(const std::string& supervisor_id) {
                     << "worker-2: REDIRECT | <replacement instruction>\n"
                     << "worker-3: STOP | <replacement instruction>\n\n"
                     << "After the worker lines you may optionally add one line in this format:\n"
-                    << "LEADER_NOTE | <short corrective note for " << peer_id << ">\n\n"
+                    << "LEADER_NOTE | <short corrective note for " << promptIdentityForAgent(peer_id) << ">\n\n"
                     << "Use REDIRECT or STOP when a worker is drifting, over-researching, blocked, or taking too long without producing the concrete requested artifact. "
                     << "Treat paused Codex failures and workers stuck in sub-planning without launching subworkers as blocked. "
                     << "The app will retry transient Codex failures automatically when possible, so only redirect or stop when the work itself should change. "
@@ -3816,7 +5213,7 @@ std::string AppWindow::buildOversightPrompt(const std::string& supervisor_id) {
                     << "Return only the worker lines and an optional LEADER_NOTE line. No extra prose.\n\n";
 
                 prompt << "Peer leader state:\n";
-                prompt << "=== " << peer_id << " ===\n";
+                prompt << "=== " << promptIdentityForAgent(peer_id) << " ===\n";
                 prompt << "status: " << peer_status << "\n";
                 prompt << "attention: " << peer_attention << "\n";
                 prompt << "recent_transcript:\n";
@@ -3887,12 +5284,12 @@ std::string AppWindow::buildOversightPrompt(const std::string& supervisor_id) {
         << "Focus on the other leader's current work and decide whether they need a non-blocking corrective note.\n"
         << strictSupervisionRules() << "\n"
         << "Output exactly one line in one of these formats:\n"
-        << "LEADER_NOTE | <short corrective note for " << peer_id << ">\n"
+        << "LEADER_NOTE | <short corrective note for " << promptIdentityForAgent(peer_id) << ">\n"
         << "LEADER_NOTE | NONE\n\n"
         << "Do not tell the other leader to stop; give a concise adjustment they can incorporate on their next step.\n\n"
         << "Original task:\n" << current_task_utf8_ << "\n\n"
         << "Peer leader state:\n"
-        << "=== " << peer_id << " ===\n"
+        << "=== " << promptIdentityForAgent(peer_id) << " ===\n"
         << "status: " << peer_status << "\n"
         << "attention: " << peer_attention << "\n"
         << "recent_transcript:\n"
@@ -3900,9 +5297,141 @@ std::string AppWindow::buildOversightPrompt(const std::string& supervisor_id) {
     return prompt.str();
 }
 
+void AppWindow::requestEranaWarmup() {
+    if (trimCopy(current_task_utf8_).empty()) {
+        return;
+    }
+    std::string context;
+    if (!trimCopy(target_project_path_).empty()) {
+        context += "Target project path:\n" + target_project_path_;
+    }
+    if (!trimCopy(project_summary_).empty()) {
+        if (!context.empty()) {
+            context += "\n\n";
+        }
+        context += "Known project summary:\n" + project_summary_;
+    }
+    maybeRequestEranaCommentary(
+        "warmup-task",
+        "Initial task warm-up before Erasmus plans",
+        current_task_utf8_,
+        context);
+}
+
+std::string AppWindow::buildOptionalEranaAdvisory(const std::vector<std::string>& scopes) const {
+    std::vector<std::string> ordered_scopes;
+    for (const auto& scope : scopes) {
+        appendUniqueScope(ordered_scopes, scope);
+    }
+
+    std::ostringstream out;
+    bool wrote_any = false;
+    for (const auto& scope : ordered_scopes) {
+        auto it = erana_advice_by_scope_.find(scope);
+        if (it == erana_advice_by_scope_.end()) {
+            continue;
+        }
+        std::string text = trimCopy(it->second);
+        if (text.empty()) {
+            continue;
+        }
+        if (!wrote_any) {
+            out << "\n\nOptional Erana advisory:\n";
+            wrote_any = true;
+        }
+        out << "- " << eranaScopeLabel(scope) << ": " << text << "\n";
+    }
+    if (wrote_any) {
+        out << "Treat this as optional context, not a blocking directive.";
+    }
+    return out.str();
+}
+
+void AppWindow::maybeRequestEranaCommentary(const std::string& stage_tag,
+                                            const std::string& subject_label,
+                                            const std::string& plan_text,
+                                            const std::string& extra_context) {
+    if (trimCopy(plan_text).empty()) {
+        return;
+    }
+    const TreeAgent* EranaAgent = findTreeAgent(tree_agents_, kEranaId);
+    if (!EranaAgent || EranaAgent->status == "unavailable") {
+        return;
+    }
+    if (auto* proc = latestProcessForAgent(kEranaId); proc && proc->awaitingResponse()) {
+        return;
+    }
+
+    std::ostringstream prompt;
+    prompt
+        << "You are Erana, a good witch in Wizard Team App.\n"
+        << "You are an optional advisory overseer only. Do not block the work, do not ask the team to stop, and do not issue hard directives.\n"
+        << "Comment on the planning or review stage below with concise optional suggestions the team may adopt or ignore.\n"
+        << "Keep the answer short: at most three bullets, or one short paragraph if the plan is already sound.\n"
+        << "Focus on code quality, optimization, verification quality, or safer implementation details.\n"
+        << "If Gemini is unavailable, say so plainly in one line.\n\n"
+        << "Original task:\n" << current_task_utf8_ << "\n\n"
+        << "Stage label:\n" << subject_label << "\n\n"
+        << "Stage artifact text:\n" << plan_text;
+    if (!trimCopy(extra_context).empty()) {
+        prompt << "\n\nSupporting context:\n" << extra_context;
+    }
+    routePromptToAgent(kEranaId, prompt.str(), L"System", false, "Erana-comment-" + stage_tag);
+}
+
+bool AppWindow::maybeRunEranaAdvisoryPass() {
+    if (run_mode_ != TeamRunMode::Full || phase_ != Phase::Execution) {
+        return false;
+    }
+    const TreeAgent* EranaAgent = findTreeAgent(tree_agents_, kEranaId);
+    if (!EranaAgent || EranaAgent->status == "unavailable") {
+        return false;
+    }
+    if (auto* proc = latestProcessForAgent(kEranaId); proc && proc->awaitingResponse()) {
+        return false;
+    }
+
+    unsigned long long now_tick = static_cast<unsigned long long>(GetTickCount64());
+    const unsigned long long interval_ms =
+        envUnsignedLongLongOrDefault("WIZARD_TEAM_APP_ERANA_PERIODIC_MS", 600000ULL);
+    if (last_erana_periodic_comment_tick_ != 0 &&
+        now_tick > last_erana_periodic_comment_tick_ &&
+        now_tick - last_erana_periodic_comment_tick_ < interval_ms) {
+        return false;
+    }
+
+    for (int worker_index = 1; worker_index <= kWorkerCount; ++worker_index) {
+        std::string worker_id = "worker-" + std::to_string(worker_index);
+        for (int subworker_index = 1; subworker_index <= 3; ++subworker_index) {
+            std::string subworker_id = worker_id + "-subworker-" + std::to_string(subworker_index);
+            if (worker_finished_[subworker_id]) {
+                continue;
+            }
+            std::string transcript = tailExcerpt(buildAgentTranscript(subworker_id), 1600);
+            if (trimCopy(transcript).empty()) {
+                continue;
+            }
+            auto plan_it = worker_subplan_states_.find(worker_id);
+            std::string assignment =
+                plan_it == worker_subplan_states_.end() ? std::string{} : extractSubworkerSection(plan_it->second.plan, subworker_index);
+            maybeRequestEranaCommentary(
+                "periodic-" + subworker_id,
+                promptIdentityForAgent(subworker_id) + " active work",
+                transcript,
+                "This is a sparse periodic advisory glance at an active subworker. Offer only optional optimization, code-quality, or verification suggestions.\n\nAssigned slice:\n" + assignment);
+            last_erana_periodic_comment_tick_ = now_tick;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool AppWindow::maybeRunOversight(bool forced) {
     std::string supervisor_id;
     bool needs_supervision = forced;
+    unsigned long long now_tick = static_cast<unsigned long long>(GetTickCount64());
+    const unsigned long long dirty_debounce_ms =
+        envUnsignedLongLongOrDefault("WIZARD_TEAM_APP_SUPERVISION_DEBOUNCE_MS", 2500ULL);
     auto supervisor_available = [&](const std::string& candidate_id) {
         if (candidate_id.empty() || hasPendingResume(candidate_id)) {
             return false;
@@ -3911,6 +5440,17 @@ bool AppWindow::maybeRunOversight(bool forced) {
             return false;
         }
         return true;
+    };
+    auto dirty_ready = [&](const std::string& candidate_id) {
+        auto it = supervisor_dirty_since_tick_.find(candidate_id);
+        if (it == supervisor_dirty_since_tick_.end()) {
+            return false;
+        }
+        return now_tick <= it->second || now_tick - it->second >= dirty_debounce_ms;
+    };
+    auto dirty_tick = [&](const std::string& candidate_id) {
+        auto it = supervisor_dirty_since_tick_.find(candidate_id);
+        return it == supervisor_dirty_since_tick_.end() ? 0ULL : it->second;
     };
 
     if (phase_ == Phase::Execution) {
@@ -3941,9 +5481,56 @@ bool AppWindow::maybeRunOversight(bool forced) {
                 }
             }
         }
-        size_t start_index = static_cast<size_t>(oversight_round_ % static_cast<int>(supervisors.size()));
-        for (size_t offset = 0; offset < supervisors.size(); ++offset) {
-            const std::string& candidate = supervisors[(start_index + offset) % supervisors.size()];
+        if (!needs_supervision) {
+            for (const auto& candidate : supervisors) {
+                if (dirty_ready(candidate)) {
+                    needs_supervision = true;
+                    break;
+                }
+            }
+        }
+        std::vector<std::string> ordered_supervisors = supervisors;
+        if (forced) {
+            std::stable_sort(
+                ordered_supervisors.begin(),
+                ordered_supervisors.end(),
+                [this](const std::string& lhs, const std::string& rhs) {
+                    int lhs_recoveries = 0;
+                    if (auto it = agent_stall_recovery_count_.find(lhs); it != agent_stall_recovery_count_.end()) {
+                        lhs_recoveries = it->second;
+                    }
+                    int rhs_recoveries = 0;
+                    if (auto it = agent_stall_recovery_count_.find(rhs); it != agent_stall_recovery_count_.end()) {
+                        rhs_recoveries = it->second;
+                    }
+                    return lhs_recoveries > rhs_recoveries;
+                });
+        } else if (std::any_of(ordered_supervisors.begin(), ordered_supervisors.end(), dirty_ready)) {
+            std::stable_sort(
+                ordered_supervisors.begin(),
+                ordered_supervisors.end(),
+                [&](const std::string& lhs, const std::string& rhs) {
+                    bool lhs_dirty = dirty_ready(lhs);
+                    bool rhs_dirty = dirty_ready(rhs);
+                    if (lhs_dirty != rhs_dirty) {
+                        return lhs_dirty;
+                    }
+                    unsigned long long lhs_tick = dirty_tick(lhs);
+                    unsigned long long rhs_tick = dirty_tick(rhs);
+                    if (lhs_tick != rhs_tick) {
+                        return lhs_tick < rhs_tick;
+                    }
+                    return false;
+                });
+        } else {
+            size_t start_index =
+                static_cast<size_t>(oversight_round_ % static_cast<int>(ordered_supervisors.size()));
+            std::rotate(
+                ordered_supervisors.begin(),
+                ordered_supervisors.begin() + static_cast<std::ptrdiff_t>(start_index),
+                ordered_supervisors.end());
+        }
+        for (const auto& candidate : ordered_supervisors) {
             if (supervisor_available(candidate)) {
                 supervisor_id = candidate;
                 break;
@@ -3953,7 +5540,8 @@ bool AppWindow::maybeRunOversight(bool forced) {
         std::string synth_id = synthesisAgentId();
         std::string reviewer_id = peerLeaderId(synth_id);
         if (!needs_supervision) {
-            needs_supervision = oversight_round_ == 0 || agentNeedsRecoveryAttention(synth_id);
+            needs_supervision =
+                oversight_round_ == 0 || agentNeedsRecoveryAttention(synth_id) || dirty_ready(reviewer_id);
         }
         if (supervisor_available(reviewer_id)) {
             supervisor_id = reviewer_id;
@@ -3962,7 +5550,8 @@ bool AppWindow::maybeRunOversight(bool forced) {
         std::string validation_id = validationAgentId();
         std::string reviewer_id = peerLeaderId(validation_id);
         if (!needs_supervision) {
-            needs_supervision = oversight_round_ == 0 || agentNeedsRecoveryAttention(validation_id);
+            needs_supervision =
+                oversight_round_ == 0 || agentNeedsRecoveryAttention(validation_id) || dirty_ready(reviewer_id);
         }
         if (supervisor_available(reviewer_id)) {
             supervisor_id = reviewer_id;
@@ -3977,15 +5566,19 @@ bool AppWindow::maybeRunOversight(bool forced) {
 
     routePromptToAgent(supervisor_id, buildOversightPrompt(supervisor_id), L"System", false,
         "oversight-" + supervisor_id);
+    supervisor_dirty_since_tick_.erase(supervisor_id);
     updateAgentStatus(supervisor_id,
         isLeaderId(supervisor_id) ? leaderBaselineStatus(supervisor_id) : "supervising");
     ++oversight_round_;
     return true;
 }
 
-int AppWindow::applySupervisorDirectives(const std::string& supervisor_id, const std::string& response) {
+int AppWindow::applySupervisorDirectives(const std::string& supervisor_id, const std::string& response,
+                                         const std::vector<std::string>* allowed_targets) {
     int applied = 0;
-    for (const auto& directive : parseSupervisorDirectives(response, superviseeIds(supervisor_id))) {
+    const std::vector<std::string> default_targets = superviseeIds(supervisor_id);
+    const std::vector<std::string>& targets = allowed_targets ? *allowed_targets : default_targets;
+    for (const auto& directive : parseSupervisorDirectives(response, targets)) {
         if (directive.mode == SupervisorDirectiveMode::Continue) {
             continue;
         }
@@ -4117,7 +5710,7 @@ bool AppWindow::applyPeerLeaderNote(const std::string& leader_id, const std::str
     }
 
     std::string peer_prompt =
-        "Peer supervision note from " + leader_id + " inside Wizard Team App.\n\n"
+        "Peer supervision note from " + promptIdentityForAgent(leader_id) + " inside Wizard Team App.\n\n"
         "Do not stop your current work. Adjust your next step to account for this note if it is valid:\n" +
         *note + "\n\n"
         "Current phase: " + currentPhaseLabel() + "\n"
@@ -4182,7 +5775,8 @@ void AppWindow::routePromptToAgent(const std::string& agent_id, const std::strin
             return;
         }
         bool resume_context = !usesFreshReviewContext(tag);
-        if (!proc->queuePrompt(prompt, tag, resume_context)) {
+        bool prioritize = startsWith(tag, "manual-");
+        if (!proc->queuePrompt(prompt, tag, resume_context, prioritize)) {
             preserveCodexPromptForRetry(agent_id, label, prompt, tag);
             return;
         }
@@ -4194,7 +5788,9 @@ void AppWindow::routePromptToAgent(const std::string& agent_id, const std::strin
     }
     pending_agent_resumes_.erase(agent_id);
 
-    if (isLeaderId(agent_id)) {
+    if (isEranaId(agent_id)) {
+        updateAgentStatus(agent_id, "commenting");
+    } else if (isLeaderId(agent_id)) {
         updateAgentStatus(agent_id, leaderBaselineStatus(agent_id));
     } else if (isPrimaryWorkerId(agent_id)) {
         auto state_it = worker_subplan_states_.find(agent_id);
@@ -4215,7 +5811,9 @@ void AppWindow::routePromptToAgent(const std::string& agent_id, const std::strin
         updateAgentStatus(agent_id, "working");
     }
 
-    selected_terminal_agent_id_ = agent_id;
+    if (selected_terminal_agent_id_.empty()) {
+        selected_terminal_agent_id_ = agent_id;
+    }
     syncTerminalTabs();
     updateTerminalSelection();
 
@@ -4263,15 +5861,17 @@ void AppWindow::launchWorkerPlanning(const std::string& worker_id) {
         return;
     }
 
+    std::string erana_advisory = buildOptionalEranaAdvisory({ "task", worker_id });
     std::string prompt =
-        "You are " + worker_id + " inside Wizard Team App. "
+        "You are " + promptIdentityForAgent(worker_id) + " inside Wizard Team App. "
         "Plan your assigned work before execution. Break your assignment into exactly three concrete subworker tasks with headings "
         "Subworker 1, Subworker 2, and Subworker 3. "
         "Timebox reconnaissance aggressively: inspect only the minimum needed to delegate safely, then return the first workable three-way split in this response. "
         "Push deeper repo investigation into the subworkers instead of continuing to explore here. "
         "Do not execute the task yet. Keep the three subworker assignments non-overlapping and focused on directly finishing your assignment.\n\n"
         "Original task:\n" + current_task_utf8_ + "\n\n"
-        "Your assignment from Erasmus:\n" + it->second.assignment;
+        "Your assignment from Erasmus:\n" + it->second.assignment +
+        erana_advisory;
     routePromptToAgent(worker_id, prompt, L"Erasmus", false, worker_id + "-plan");
     updateAgentStatus(worker_id, "planning");
 }
@@ -4282,15 +5882,7 @@ void AppWindow::startWorkerSubplanReview(const std::string& worker_id) {
         return;
     }
 
-    std::string prompt =
-        "You are Wizard Erasmus, reviewing " + worker_id + "'s sub-plan. "
-        "Decide whether the worker's three-way delegation is concrete enough to execute. "
-        "Start with the highest-risk gap you can verify quickly. If that is not enough for a clear decision, do one more narrow read-only check, then decide. Do not re-research the whole repository here. "
-        "Call out missing coverage, overlap, or weak verification. " + readOnlyReviewRules() + " "
-        "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
-        "Original task:\n" + current_task_utf8_ + "\n\n"
-        "Worker assignment:\n" + it->second.assignment + "\n\n"
-        "Worker sub-plan:\n" + it->second.plan;
+    std::string prompt = buildWorkerSubplanReviewPrompt(worker_id, "erasmus");
     routePromptToAgent("erasmus", prompt, L"System", false, "erasmus-review-" + worker_id + "-subplan");
 }
 
@@ -4316,7 +5908,8 @@ void AppWindow::finishWorkerSubplanReview(const std::string& worker_id) {
             "Your assignment from Erasmus:\n" + it->second.assignment + "\n\n"
             "Erasmus review:\n" + it->second.erasmus_review + "\n\n"
             "Fenrus review:\n" + it->second.fenrus_review + "\n\n"
-            "Current sub-plan:\n" + it->second.plan;
+            "Current sub-plan:\n" + it->second.plan +
+            buildOptionalEranaAdvisory({ "task", worker_id });
         routePromptToAgent(worker_id, revise_prompt, L"System", false, worker_id + "-plan-revise");
         updateAgentStatus(worker_id, "planning");
         return;
@@ -4350,52 +5943,15 @@ void AppWindow::startCompletionReview(const std::string& subject_id) {
             completion_review_states_.erase(subject_id);
             return;
         }
-
-        auto plan_it = worker_subplan_states_.find(state.primary_reviewer);
-        std::string assignment = plan_it == worker_subplan_states_.end() ? std::string{} : plan_it->second.assignment;
-        std::string plan = plan_it == worker_subplan_states_.end() ? std::string{} : plan_it->second.plan;
-        int subworker_index = 0;
-        if (size_t dash = subject_id.rfind('-'); dash != std::string::npos) {
-            subworker_index = std::max(0, std::atoi(subject_id.substr(dash + 1).c_str()));
-        }
-        std::string section = (plan_it == worker_subplan_states_.end() || subworker_index <= 0)
-            ? std::string{}
-            : extractSubworkerSection(plan_it->second.plan, subworker_index);
-
-        prompt =
-            "You are " + state.primary_reviewer + " inside Wizard Team App. "
-            "Review the completed result from " + subject_id + ". "
-            "Decide whether it is ready to accept or must be improved before you continue. "
-            "Start with the single highest-risk gap you can verify quickly. "
-            + readOnlyReviewRules() + " "
-            "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
-            "Original task:\n" + current_task_utf8_ + "\n\n"
-            "Your assignment from Erasmus:\n" + assignment + "\n\n"
-            "Approved worker sub-plan:\n" + plan + "\n\n"
-            "Subworker section:\n" + section + "\n\n"
-            "Completed result from " + subject_id + ":\n" + result_it->second;
     } else if (isPrimaryWorkerId(subject_id)) {
         state.primary_reviewer = "erasmus";
         state.secondary_reviewer = "fenrus";
-        auto plan_it = worker_subplan_states_.find(subject_id);
-        std::string assignment = plan_it == worker_subplan_states_.end() ? std::string{} : plan_it->second.assignment;
-        std::string plan = plan_it == worker_subplan_states_.end() ? std::string{} : plan_it->second.plan;
-
-        prompt =
-            "You are Wizard Erasmus, reviewing " + subject_id + "'s completed execution result. "
-            "Decide whether it is ready to accept or must be improved before the team can move on. "
-            "Start with the highest-risk gap you can verify quickly. "
-            + readOnlyReviewRules() + " "
-            "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
-            "Original task:\n" + current_task_utf8_ + "\n\n"
-            "Worker assignment:\n" + assignment + "\n\n"
-            "Approved worker sub-plan:\n" + plan + "\n\n"
-            "Completed worker result:\n" + result_it->second;
     } else {
         completion_review_states_.erase(subject_id);
         return;
     }
 
+    prompt = buildCompletionReviewPrompt(subject_id, state.primary_reviewer, &state);
     routePromptToAgent(state.primary_reviewer, prompt, L"System", false,
         subject_id + "-review-by-" + state.primary_reviewer);
     updateAgentStatus(subject_id, "reviewing");
@@ -4443,7 +5999,7 @@ void AppWindow::recordCompletionReview(const std::string& subject_id,
                 : extractSubworkerSection(plan_it->second.plan, subworker_index);
 
             prompt =
-                "You are " + subject_id + " inside Wizard Team App. "
+                "You are " + promptIdentityForAgent(subject_id) + " inside Wizard Team App. "
                 "Execute your subtask directly in the target project again. "
                 "Your previous result was not approved. Improve the work accordingly, verify the corrected result, "
                 "and summarize only what you directly completed.\n\n"
@@ -4452,14 +6008,15 @@ void AppWindow::recordCompletionReview(const std::string& subject_id,
                 "Approved worker sub-plan:\n" + plan + "\n\n"
                 "Your subworker section:\n" + section + "\n\n"
                 "Previous result:\n" + last_completed_response_[subject_id] + "\n\n"
-                "Review feedback:\n" + review_text;
+                "Review feedback:\n" + review_text +
+                buildOptionalEranaAdvisory({ "task", parent_worker, subject_id });
         } else {
             auto plan_it = worker_subplan_states_.find(subject_id);
             std::string assignment = plan_it == worker_subplan_states_.end() ? std::string{} : plan_it->second.assignment;
             std::string plan = plan_it == worker_subplan_states_.end() ? std::string{} : plan_it->second.plan;
 
             prompt =
-                "You are " + subject_id + " inside Wizard Team App. "
+                "You are " + promptIdentityForAgent(subject_id) + " inside Wizard Team App. "
                 "Your current result for your worker assignment was not approved before acceptance. "
                 "Improve the work for your assignment directly as needed, verify the corrected result, "
                 "and return one concise updated result for Erasmus.\n\n"
@@ -4467,7 +6024,8 @@ void AppWindow::recordCompletionReview(const std::string& subject_id,
                 "Your assignment from Erasmus:\n" + assignment + "\n\n"
                 "Approved worker sub-plan:\n" + plan + "\n\n"
                 "Previous result:\n" + last_completed_response_[subject_id] + "\n\n"
-                "Review feedback:\n" + review_text;
+                "Review feedback:\n" + review_text +
+                buildOptionalEranaAdvisory({ "task", subject_id });
         }
 
         routePromptToAgent(subject_id, prompt, L"System", false,
@@ -4510,20 +6068,7 @@ void AppWindow::recordCompletionReview(const std::string& subject_id,
             return;
         }
         if (!state.secondary_reviewer.empty()) {
-            auto plan_it = worker_subplan_states_.find(subject_id);
-            std::string assignment = plan_it == worker_subplan_states_.end() ? std::string{} : plan_it->second.assignment;
-            std::string plan = plan_it == worker_subplan_states_.end() ? std::string{} : plan_it->second.plan;
-            std::string prompt =
-                "You are Fenrus, reviewing " + subject_id + "'s completed execution result. "
-                "Decide whether it is ready to accept or must be improved before the team can move on. "
-                "Start with the highest-risk gap you can verify quickly. "
-                + readOnlyReviewRules() + " "
-                "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
-                "Original task:\n" + current_task_utf8_ + "\n\n"
-                "Worker assignment:\n" + assignment + "\n\n"
-                "Approved worker sub-plan:\n" + plan + "\n\n"
-                "Completed worker result:\n" + last_completed_response_[subject_id] + "\n\n"
-                "Erasmus review:\n" + state.primary_review;
+            std::string prompt = buildCompletionReviewPrompt(subject_id, state.secondary_reviewer, &state);
             routePromptToAgent(state.secondary_reviewer, prompt, L"System", false,
                 subject_id + "-review-by-" + state.secondary_reviewer);
             updateAgentStatus(subject_id, "reviewing");
@@ -4583,14 +6128,15 @@ void AppWindow::launchSubworkersFor(const std::string& worker_id) {
         }
 
         std::string prompt =
-            "You are " + child_id + " inside Wizard Team App. "
+            "You are " + promptIdentityForAgent(child_id) + " inside Wizard Team App. "
             "Execute your subtask directly in the target project. "
             "Do the work, verify the result with a direct check, then summarize the concrete changes you made. "
             "Only claim exact properties if you explicitly verified them.\n\n"
             "Original task:\n" + current_task_utf8_ + "\n\n"
             "Your parent worker assignment:\n" + it->second.assignment + "\n\n"
             "Approved worker sub-plan:\n" + it->second.plan + "\n\n"
-            "Your subworker section:\n" + section;
+            "Your subworker section:\n" + section +
+            buildOptionalEranaAdvisory({ "task", worker_id, child_id });
         routePromptToAgent(child_id, prompt, L"System", false, child_id + "-task");
         updateAgentStatus(child_id, "working");
     }
@@ -4626,18 +6172,23 @@ void AppWindow::onSubworkersDone(const std::string& worker_id) {
     }
 
     std::string prompt =
-        "You are " + worker_id + " inside Wizard Team App. "
+        "You are " + promptIdentityForAgent(worker_id) + " inside Wizard Team App. "
         "Synthesize your subworker results into one concise report for Erasmus. "
         "State what was completed for your assignment, what you directly verified, and any remaining risk. "
         "Only claim facts supported by the subworker outputs.\n\n"
         "Original task:\n" + current_task_utf8_ + "\n\n"
         "Your assignment from Erasmus:\n" + it->second.assignment + "\n\n"
-        "Subworker outputs:\n" + outputs.str();
+        "Subworker outputs:\n" + outputs.str() +
+        buildOptionalEranaAdvisory({ "task", worker_id });
     routePromptToAgent(worker_id, prompt, L"System", false, worker_id + "-synthesis");
     updateAgentStatus(worker_id, "synthesizing");
 }
 
 void AppWindow::onWorkersDone() {
+    if (phase_ != Phase::Execution || run_mode_ != TeamRunMode::Full || !synthesis_result_.empty()) {
+        return;
+    }
+
     setPhase(Phase::Synthesis, "workers_done");
     oversight_round_ = 0;
     addChatLine(L"System", L"All worker task prompts completed. Erasmus is synthesizing the results.", kDimText);
@@ -4645,22 +6196,15 @@ void AppWindow::onWorkersDone() {
     updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
     updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
 
-    std::ostringstream outputs;
-    for (const auto& worker : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
-        outputs << "=== " << worker << " ===\n"
-                << last_completed_response_[worker] << "\n\n";
-    }
-
-    std::string prompt =
-        "You are Wizard Erasmus. Synthesize the worker results into one concise delivery summary.\n\n"
-        "Original task:\n" + current_task_utf8_ + "\n\n"
-        "Worker results:\n" + outputs.str() +
-        "\nState what was completed, what remains risky, and what the user should know next. "
-        "Only claim facts supported by the worker outputs. Do not introduce extra requirements or unsupported verification claims.";
+    std::string prompt = buildFinalSynthesisPrompt();
     routePromptToAgent("erasmus", prompt, L"System", false, "erasmus-synthesis");
 }
 
 void AppWindow::onSynthesisDone(const std::string& synthesis) {
+    if (phase_ != Phase::Synthesis) {
+        return;
+    }
+
     setPhase(Phase::Validation, "synthesis_done");
     oversight_round_ = 0;
     synthesis_result_ = synthesis;
@@ -4671,19 +6215,7 @@ void AppWindow::onSynthesisDone(const std::string& synthesis) {
     addChatLine(L"System", L"Fenrus is validating Erasmus's synthesis against the worker output.", kDimText);
     setStatusText(0, L"Validation phase");
 
-    std::ostringstream outputs;
-    for (const auto& worker : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
-        outputs << "=== " << worker << " ===\n"
-                << last_completed_response_[worker] << "\n\n";
-    }
-
-    std::string prompt =
-        "You are Fenrus. Validate the final result against the original task and the worker outputs.\n\n"
-        "Original task:\n" + current_task_utf8_ + "\n\n"
-        "Erasmus synthesis:\n" + synthesis + "\n\n"
-        "Worker outputs:\n" + outputs.str() +
-        "\nWhen the task involves files or code in the target project, independently inspect the relevant artifacts before deciding. "
-        "Say what you directly checked. Rate the result, note real risks, and end with VERDICT: PASS, PASS WITH NOTES, or FAIL.";
+    std::string prompt = buildFinalValidationPrompt(synthesis);
     routePromptToAgent("fenrus", prompt, L"System", false, "fenrus-validation");
 }
 
@@ -4702,14 +6234,15 @@ void AppWindow::handleValidationFailure(const std::string& validation) {
         setStatusText(0, L"Execution phase");
 
         std::string prompt =
-            "You are " + simple_execution_agent_ + " inside Wizard Team App simple mode. "
+            "You are " + promptIdentityForAgent(simple_execution_agent_) + " inside Wizard Team App simple mode. "
             "Execute the task directly using the agreed plan again. "
             "The supervisor did not approve the current result. Improve the work accordingly, "
             "verify the corrected result, and report only the concrete completed result.\n\n"
             "Original task:\n" + current_task_utf8_ + "\n\n"
             "Agreed plan:\n" + erasmus_plan_ + "\n\n"
             "Previous result:\n" + synthesis_result_ + "\n\n"
-            "Validation feedback from " + simple_supervisor_agent_ + ":\n" + validation;
+            "Validation feedback from " + simple_supervisor_agent_ + ":\n" + validation +
+            buildOptionalEranaAdvisory({ "task", "plan" });
         routePromptToAgent(simple_execution_agent_, prompt, L"System", false,
             "simple-execution-" + simple_execution_agent_ + "-rework");
         updateAgentStatus(simple_execution_agent_, "working");
@@ -4737,11 +6270,16 @@ void AppWindow::handleValidationFailure(const std::string& validation) {
         "Original task:\n" + current_task_utf8_ + "\n\n"
         "Current synthesis:\n" + synthesis_result_ + "\n\n"
         "Validation feedback:\n" + validation + "\n\n"
-        "Worker outputs:\n" + outputs.str();
+        "Worker outputs:\n" + outputs.str() +
+        buildOptionalEranaAdvisory({ "task", "synthesis" });
     routePromptToAgent("erasmus", prompt, L"System", false, "erasmus-synthesis-revise");
 }
 
 void AppWindow::onValidationDone(const std::string& validation) {
+    if (phase_ != Phase::Validation) {
+        return;
+    }
+
     ValidationVerdict verdict = parseValidationVerdict(validation);
     if (verdict == ValidationVerdict::Fail || verdict == ValidationVerdict::Unknown) {
         handleValidationFailure(validation);
@@ -4757,6 +6295,13 @@ void AppWindow::onValidationDone(const std::string& validation) {
     updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
     updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
     addChatLine(L"System", L"Task complete. Summary is available in the Summary tab.", kDimText);
+    if (!deferred_follow_up_notes_.empty()) {
+        addChatLine(
+            L"System",
+            L"Deferred follow-up notes are queued in TEAM_PLAN.md for the next run.",
+            kDimText,
+            true);
+    }
     setStatusText(0, L"Complete");
     renderSummaryView();
     showTab(2);
@@ -4781,6 +6326,7 @@ void AppWindow::updateAgentStatus(const std::string& idPrefix, const std::string
     }
     if (changed) {
         appendRunLogEvent("agent_status", idPrefix + " -> " + newStatus);
+        markRelevantSupervisorsDirty(idPrefix);
     }
     refreshTree();
 }
@@ -4803,6 +6349,8 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
         color = kErasmusColor;
     } else if (base_id == "fenrus") {
         color = kFenrusColor;
+    } else if (isEranaId(base_id)) {
+        color = kEranaColor;
     }
 
     const TreeAgent* agent = findTreeAgent(tree_agents_, base_id);
@@ -4845,28 +6393,11 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
         addChatLine(L"Erasmus", toWide(prompt.response), color, true);
         plan_review_pending_ = true;
         updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
-
-        std::string review_prompt;
-        if (run_mode_ == TeamRunMode::Simple) {
-            review_prompt =
-                "You are Fenrus, reviewing Erasmus's simple-mode plan. "
-                "Call out concrete flaws. Decide whether the plan should execute now or must be revised first. "
-                "Do not ask for worker or subworker breakdowns; the plan should stay directly executable by one person. "
-                "Start with the highest-risk assumptions you can verify quickly. If that is not enough for a clear decision, do one more narrow read-only check, then decide. Do not re-audit the whole repository before answering. "
-                + readOnlyReviewRules() + " "
-                "End with exactly one line: DECISION: EXECUTE or DECISION: REVISE.\n\n"
-                "Original task:\n" + current_task_utf8_ + "\n\n"
-                "Plan:\n" + prompt.response;
-        } else {
-            review_prompt =
-                "You are Fenrus, reviewing Erasmus's team plan. "
-                "Call out concrete flaws. Decide whether the plan should execute now or must be revised first. "
-                "Start with the highest-risk assumptions you can verify quickly. If that is not enough for a clear decision, do one more narrow read-only check, then decide. Do not re-audit the whole repository before answering. "
-                + readOnlyReviewRules() + " "
-                "End with exactly one line: DECISION: EXECUTE or DECISION: REVISE.\n\n"
-                "Original task:\n" + current_task_utf8_ + "\n\n"
-                "Plan:\n" + prompt.response;
-        }
+        maybeRequestEranaCommentary(
+            startsWith(prompt.tag, "erasmus-adjust") ? "revised-plan" : "initial-plan",
+            startsWith(prompt.tag, "erasmus-adjust") ? "Erasmus revised plan" : "Erasmus initial plan",
+            prompt.response);
+        std::string review_prompt = buildFenrusPlanReviewPrompt();
         routePromptToAgent("fenrus", review_prompt, L"System", false, "fenrus-review");
         updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
         return;
@@ -4886,6 +6417,12 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
             state.fenrus_wants_revision = false;
             addChatLine(label, toWide(prompt.response), color, true);
             updateAgentStatus(worker_id, "planning");
+            maybeRequestEranaCommentary(
+                worker_id + (prompt.tag.find("-plan-revise") != std::string::npos ? "-revised-subplan" : "-subplan"),
+                promptIdentityForAgent(worker_id) +
+                    (prompt.tag.find("-plan-revise") != std::string::npos ? " revised sub-plan" : " sub-plan"),
+                prompt.response,
+                "Worker assignment:\n" + state.assignment);
             startWorkerSubplanReview(worker_id);
             return;
         }
@@ -4899,17 +6436,7 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
             state.erasmus_review_complete = true;
             state.erasmus_wants_revision = wants_revision(prompt.response);
             addChatLine(L"Erasmus", toWide(prompt.response), color, true);
-
-            std::string review_prompt =
-                "You are Fenrus, reviewing " + worker_id + "'s sub-plan. "
-                "Decide whether the worker's three-way delegation is concrete enough to execute. "
-                "Start with the highest-risk implementation gap you can verify quickly. If that is not enough for a clear decision, do one more narrow read-only check, then decide. Do not re-research the whole repository here. "
-                "Call out missing coverage, overlap, or weak verification. " + readOnlyReviewRules() + " "
-                "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
-                "Original task:\n" + current_task_utf8_ + "\n\n"
-                "Worker assignment:\n" + state.assignment + "\n\n"
-                "Worker sub-plan:\n" + state.plan + "\n\n"
-                "Erasmus review:\n" + state.erasmus_review;
+            std::string review_prompt = buildWorkerSubplanReviewPrompt(worker_id, "fenrus");
             routePromptToAgent("fenrus", review_prompt, L"System", false, "fenrus-review-" + worker_id + "-subplan");
             updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
             updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
@@ -4962,13 +6489,15 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
                     "Fenrus reviewed your plan and requested revisions. "
                     "Adjust the plan accordingly, keep it directly executable by one person, and do not split it into worker or subworker assignments.\n\n"
                     "Return the revised plan in this response; do not continue broad repo exploration here.\n\n"
-                    "Fenrus review:\n" + prompt.response + "\n\nCurrent plan:\n" + erasmus_plan_;
+                    "Fenrus review:\n" + prompt.response + "\n\nCurrent plan:\n" + erasmus_plan_ +
+                    buildOptionalEranaAdvisory({ "task", "plan" });
             } else {
                 revise_prompt =
                     "Fenrus reviewed your plan and requested revisions. "
                     "Adjust the plan accordingly, keep exactly three worker assignments, and be concrete.\n\n"
                     "Return the revised plan in this response; do not continue broad repo exploration here.\n\n"
-                    "Fenrus review:\n" + prompt.response + "\n\nCurrent plan:\n" + erasmus_plan_;
+                    "Fenrus review:\n" + prompt.response + "\n\nCurrent plan:\n" + erasmus_plan_ +
+                    buildOptionalEranaAdvisory({ "task", "plan" });
             }
             routePromptToAgent("erasmus", revise_prompt, L"System", false, "erasmus-adjust");
             updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
@@ -4990,6 +6519,11 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
 
     if (isSubworkerId(base_id) && startsWith(prompt.tag, base_id + "-")) {
         addChatLine(label, toWide(prompt.response), color);
+        maybeRequestEranaCommentary(
+            base_id + "-review",
+            promptIdentityForAgent(base_id) + " completed result under worker review",
+            prompt.response,
+            "This subworker result is entering worker review. Offer only optional optimization, code-quality, or verification suggestions.");
         worker_finished_[base_id] = false;
         startCompletionReview(base_id);
         return;
@@ -4998,6 +6532,11 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
     if (isPrimaryWorkerId(base_id) &&
         (startsWith(prompt.tag, base_id + "-synthesis") || startsWith(prompt.tag, base_id + "-rework"))) {
         addChatLine(label, toWide(prompt.response), color);
+        maybeRequestEranaCommentary(
+            base_id + "-review",
+            promptIdentityForAgent(base_id) + " completed result under leader review",
+            prompt.response,
+            "This worker result is entering leader review. Offer only optional optimization, code-quality, or verification suggestions.");
         worker_finished_[base_id] = false;
         startCompletionReview(base_id);
         return;
@@ -5013,6 +6552,79 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
         addChatLine(label, toWide(prompt.response), color);
         validation_agent_id_ = base_id;
         onValidationDone(prompt.response);
+        return;
+    }
+
+    if (startsWith(prompt.tag, "Erana-comment-")) {
+        std::string response = trimCopy(prompt.response);
+        std::vector<std::string> scopes = eranaScopesFromCommentTag(prompt.tag);
+        bool unavailable = startsWith(toLowerCopy(response), "gemini unavailable:");
+        if (!response.empty() && !unavailable) {
+            for (const auto& scope : scopes) {
+                erana_advice_by_scope_[scope] = response;
+                if (scope == "task" || scope == "plan" || scope == "synthesis") {
+                    markSupervisorDirty("erasmus");
+                    markSupervisorDirty("fenrus");
+                } else if (isPrimaryWorkerId(scope) || isSubworkerId(scope)) {
+                    markRelevantSupervisorsDirty(scope);
+                }
+            }
+        }
+        if (!response.empty()) {
+            addChatLine(L"Erana", toWide(response), unavailable ? kDimText : kEranaColor, true);
+            updateAgentStatus(kEranaId, unavailable ? "unavailable" : "waiting");
+        } else {
+            updateAgentStatus(kEranaId, "waiting");
+        }
+        return;
+    }
+
+    if (startsWith(prompt.tag, "manual-followup-erasmus")) {
+        auto decision = parseFollowUpDecision(prompt.response);
+        std::string reply = decision && !trimCopy(decision->reply).empty()
+            ? decision->reply
+            : trimCopy(prompt.response);
+        if (!reply.empty()) {
+            addChatLine(L"Erasmus", toWide(reply), color, phase_ == Phase::Planning);
+        }
+
+        bool peer_note_sent = false;
+        int interventions = 0;
+        if (decision) {
+            if (decision->mode == FollowUpActionMode::Defer && !trimCopy(decision->detail).empty()) {
+                deferred_follow_up_notes_.push_back(decision->detail);
+                addChatLine(
+                    L"System",
+                    L"Erasmus queued a deferred follow-up for after the current plan completes.",
+                    kDimText,
+                    true);
+            } else if (decision->mode == FollowUpActionMode::Adjust) {
+                std::vector<std::string> targets = teamChatDirectiveTargetIds();
+                interventions = applySupervisorDirectives(base_id, prompt.response, &targets);
+                peer_note_sent = applyPeerLeaderNote(base_id, prompt.response);
+                if (interventions > 0) {
+                    addChatLine(
+                        L"System",
+                        L"Erasmus adjusted the active implementation in response to the user follow-up.",
+                        kDimText);
+                }
+                if (!targets.empty()) {
+                    for (const auto& target_id : targets) {
+                        markRelevantSupervisorsDirty(target_id);
+                    }
+                }
+            }
+        }
+
+        if (isLeaderId(base_id)) {
+            updateAgentStatus(base_id, leaderBaselineStatus(base_id));
+        }
+        if (decision && decision->mode == FollowUpActionMode::Adjust && interventions == 0 && !peer_note_sent) {
+            addChatLine(
+                L"System",
+                L"Erasmus kept the current implementation after reviewing the follow-up.",
+                kDimText);
+        }
         return;
     }
 
@@ -5123,6 +6735,7 @@ void AppWindow::handleAgentTermination(AgentProcess* proc) {
                         (automatic_retry && online_now) ? (now_tick + automaticResumeRetryDelayMs(0)) : 0,
                 };
                 pending_agent_resumes_[base_id] = pending;
+                proc->clearFailedRun();
                 std::wstring msg = label + L" paused after a Codex failure";
                 if (pending.automatic_retry && pending.wait_for_network) {
                     msg += L". The app will retry automatically when network connectivity returns. Leaders will also see the pause during supervision, or you can type 'go on' in Chat or any terminal input.";
@@ -5132,6 +6745,7 @@ void AppWindow::handleAgentTermination(AgentProcess* proc) {
                     msg += L". Type 'go on' in Chat or any terminal input to retry this step, or let a leader redirect the work.";
                 }
                 updateAgentStatus(base_id, "paused");
+                markRelevantSupervisorsDirty(base_id);
                 addChatLine(L"System", msg, kErrorColor);
             } else {
                 addChatLine(L"System", label + L" Codex session failed.", kErrorColor);
@@ -5193,12 +6807,13 @@ void AppWindow::launchSimpleExecution() {
     setStatusText(0, L"Execution phase");
 
     std::string execution_prompt =
-        "You are " + simple_execution_agent_ + " inside Wizard Team App simple mode. "
+        "You are " + promptIdentityForAgent(simple_execution_agent_) + " inside Wizard Team App simple mode. "
         "Execute the task directly using the agreed plan. "
         "Work end-to-end, make the necessary changes, and report only concrete completed results and direct verification. "
         "Do not invent extra delegation. Expect supervision notes from " + simple_supervisor_agent_ + " if adjustments are needed.\n\n"
         "Original task:\n" + current_task_utf8_ + "\n\n"
-        "Agreed plan:\n" + erasmus_plan_;
+        "Agreed plan:\n" + erasmus_plan_ +
+        buildOptionalEranaAdvisory({ "task", "plan" });
     routePromptToAgent(simple_execution_agent_, execution_prompt, L"System", false,
         "simple-execution-" + simple_execution_agent_);
 }
@@ -5220,13 +6835,14 @@ void AppWindow::onSimpleExecutionDone(const std::string& executor_id, const std:
     setStatusText(0, L"Validation phase");
 
     std::string prompt =
-        "You are " + simple_supervisor_agent_ + " in Wizard Team App simple mode. "
+        "You are " + promptIdentityForAgent(simple_supervisor_agent_) + " in Wizard Team App simple mode. "
         "Validate the executor's result against the original task and the agreed plan.\n\n"
         "Original task:\n" + current_task_utf8_ + "\n\n"
         "Agreed plan:\n" + erasmus_plan_ + "\n\n"
         "Executor result from " + executor_id + ":\n" + result +
         "\n\nWhen the task involves files or code in the target project, independently inspect the relevant artifacts before deciding. "
-        "Say what you directly checked. Rate the result, note real risks, and end with VERDICT: PASS, PASS WITH NOTES, or FAIL.";
+        "Say what you directly checked. Rate the result, note real risks, and end with VERDICT: PASS, PASS WITH NOTES, or FAIL." +
+        buildOptionalEranaAdvisory({ "task", "plan" });
     routePromptToAgent(simple_supervisor_agent_, prompt, L"System", false,
         simple_supervisor_agent_ + "-validation");
 }
@@ -5302,6 +6918,16 @@ std::string AppWindow::buildTeamPlanMarkdown() const {
         out << "_No task is recorded for this session yet._\n\n";
     } else {
         out << markdownFence(current_task_utf8_) << "\n";
+    }
+
+    out << "## Deferred Follow-ups\n\n";
+    if (deferred_follow_up_notes_.empty()) {
+        out << "_No deferred follow-ups are currently queued._\n\n";
+    } else {
+        for (const auto& note : deferred_follow_up_notes_) {
+            out << "- " << note << "\n";
+        }
+        out << "\n";
     }
 
     out << "## Current Planning Snapshot\n\n";
@@ -5504,6 +7130,9 @@ bool AppWindow::areAllTreeAgentsSettled() const {
         if (!agent) {
             continue;
         }
+        if (isEranaId(agent->id)) {
+            continue;
+        }
         if (agent->status != "done" && agent->status != "complete") {
             return false;
         }
@@ -5591,6 +7220,19 @@ std::wstring AppWindow::buildReadableTerminalTranscript(const std::string& agent
             ++hidden_lines;
             continue;
         }
+        auto replace_all = [](std::wstring& target, const std::wstring& from, const std::wstring& to) {
+            if (from.empty()) {
+                return;
+            }
+            size_t pos = 0;
+            while ((pos = target.find(from, pos)) != std::wstring::npos) {
+                target.replace(pos, from.size(), to);
+                pos += to.size();
+            }
+        };
+        replace_all(line, L"erasmus", L"Erasmus");
+        replace_all(line, L"fenrus", L"Fenrus");
+        replace_all(line, L"erana", L"Erana");
         flush_hidden();
         out << line << L"\n";
     }
@@ -5614,7 +7256,6 @@ std::wstring AppWindow::buildTerminalMetaText(const std::string& agent_id) const
         }
     }
     if (auto* proc = latestProcessForAgent(agent_id)) {
-        provider = toWide(proc->providerName());
         backend = proc->usesCodexExecTransport() ? L"Codex exec" :
             (proc->isInteractive() ? L"PTY" : L"legacy pipe");
         active_profile = proc->launch_profile;
@@ -5622,17 +7263,16 @@ std::wstring AppWindow::buildTerminalMetaText(const std::string& agent_id) const
             status = L"error";
         }
     } else {
-        provider = toWide(launchPresetName(active_profile.preset));
         backend = (active_profile.preset == LaunchPreset::Codex &&
             active_profile.interactive_backend == SessionBackend::ConPty)
             ? L"Codex exec"
             : L"legacy pipe";
     }
+    provider = toWide(providerNameForAgent(agent_id, active_profile));
 
     std::wstring meta = label + L"  |  provider: " + provider +
         L"  |  backend: " + backend + L"  |  status: " + status +
         L"  |  source: " + std::wstring(active_profile.use_default ? L"default" : L"override") +
-        L"  |  model: " + utf8ToWideLocal(active_profile.model.empty() ? std::string("default") : active_profile.model) +
         L"  |  danger: " + std::wstring(active_profile.dangerous_mode ? L"on" : L"off");
     std::string command_preview = resolvedLaunchCommandPreview(active_profile);
     if (!command_preview.empty()) {
@@ -5717,6 +7357,7 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     selected_agent_id_.clear();
     selected_terminal_agent_id_.clear();
     terminal_tab_order_.clear();
+    last_restore_state_persist_tick_ = 0;
     clearRich(summary_text_);
     richAppend(summary_text_, L"SUMMARY\r\n", kAccent, true);
     richAppend(summary_text_, L"Waiting for the current team run to finish.\r\n", kDimText, false);
@@ -5728,6 +7369,12 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     agent_last_stall_recovery_tick_.clear();
     agent_stall_output_size_.clear();
     agent_stall_recovery_count_.clear();
+    agent_stall_recovery_scope_.clear();
+    agent_stall_progress_marker_.clear();
+    supervisor_dirty_since_tick_.clear();
+    erana_advice_by_scope_.clear();
+    deferred_follow_up_notes_.clear();
+    last_erana_periodic_comment_tick_ = 0;
     workers_done_ = 0;
     workers_errored_ = 0;
     workers_launched_ = false;
@@ -5754,6 +7401,7 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     }
     tree_agents_.push_back(std::move(erasmus));
     tree_agents_.push_back({ "fenrus", L"Fenrus", "leader", "waiting", {} });
+    tree_agents_.push_back({ kEranaId, L"Erana", "overseer", "waiting", {} });
 
     selected_agent_id_ = "erasmus";
     selected_terminal_agent_id_ = "erasmus";
@@ -5762,6 +7410,7 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     updateTerminalSelection();
 
     addChatLine(L"System", L"Creating team for: " + task, kDimText, true);
+    addChatLine(L"System", L"Erana will add optional Gemini commentary on planning and review stages when available.", kDimText, true);
     if (!target_project_path_.empty()) {
         addChatLine(L"System", L"Target project: " + toWide(target_project_path_), kDimText, true);
         startProjectScan();
@@ -5801,6 +7450,7 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
 
     addChatLine(L"System", L"Erasmus is creating the initial plan.", kDimText, true);
     setStatusText(0, L"Planning phase");
+    requestEranaWarmup();
     routePromptToAgent("erasmus", erasmus_prompt, L"System", false, "erasmus-plan");
 }
 
@@ -5978,7 +7628,6 @@ HWND AppWindow::automationControl(const std::string& name) const {
     if (key == "restore" || key == "restore_button") return restore_button_;
     if (key == "team_mode" || key == "mode" || key == "mode_combo") return team_mode_combo_;
     if (key == "launcher" || key == "launcher_combo") return launcher_combo_;
-    if (key == "model" || key == "model_edit") return model_edit_;
     if (key == "danger" || key == "danger_check") return danger_check_;
     if (key == "command" || key == "command_edit") return command_edit_;
     if (key == "tree" || key == "tree_view") return tree_view_;
@@ -6009,7 +7658,7 @@ bool AppWindow::automationSetText(const std::string& control, const std::wstring
     SendMessageW(hwnd, EM_SETSEL, static_cast<WPARAM>(text.size()), static_cast<LPARAM>(text.size()));
     SendMessageW(hwnd, EM_SCROLLCARET, 0, 0);
     WORD id = static_cast<WORD>(GetDlgCtrlID(hwnd));
-    if (id == IDC_MODEL_EDIT || id == IDC_COMMAND_EDIT) {
+    if (id == IDC_COMMAND_EDIT) {
         SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(id, EN_CHANGE), reinterpret_cast<LPARAM>(hwnd));
     }
     return true;
@@ -6175,6 +7824,7 @@ bool AppWindow::automationInvoke(const std::string& action, std::string& error) 
     else if (key == "health_check" || key == "trigger_health_check") {
         monitorConnectivityAndResume();
         maybeRecoverStalledAgents();
+        runStateConsistencyAudit(StateAuditTrigger::Periodic);
         return true;
     }
     else if (key == "restore_latest_session") {
@@ -6430,7 +8080,7 @@ std::string AppWindow::buildSnapshot() {
     std::function<void(const std::vector<TreeAgent>&)> append = [&](const std::vector<TreeAgent>& agents) {
         for (const auto& agent : agents) {
             LaunchProfile profile = profileForAgent(agent.id);
-            providers[agent.id] = launchPresetName(profile.preset);
+            providers[agent.id] = providerNameForAgent(agent.id, profile);
             backends[agent.id] = (profile.preset == LaunchPreset::Codex && profile.interactive_backend == SessionBackend::ConPty)
                 ? "pty"
                 : "legacy";
@@ -6794,6 +8444,7 @@ void AppWindow::persistRestorableSessionState(bool shutdown_snapshot) {
         {"erasmus_plan", erasmus_plan_},
         {"erasmus_history", erasmus_history_},
         {"fenrus_history", fenrus_history_},
+        {"deferred_follow_up_notes", deferred_follow_up_notes_},
         {"simple_execution_agent", simple_execution_agent_},
         {"simple_supervisor_agent", simple_supervisor_agent_},
         {"project_scan_status", project_scan_status_},
@@ -6897,6 +8548,12 @@ void AppWindow::persistRestorableSessionState(bool shutdown_snapshot) {
         leader_notes[agent_id] = text;
     }
     state["leader_last_peer_note"] = leader_notes;
+
+    json erana_advice = json::object();
+    for (const auto& [scope, text] : erana_advice_by_scope_) {
+        erana_advice[scope] = text;
+    }
+    state["erana_advice_by_scope"] = erana_advice;
 
     json pending = json::object();
     for (const auto& [agent_id, item] : pending_agent_resumes_) {
@@ -7020,6 +8677,7 @@ void AppWindow::persistRestorableSessionState(bool shutdown_snapshot) {
 
     write_recent_index(kept);
     refreshRecentRestoreEntries();
+    last_restore_state_persist_tick_ = static_cast<unsigned long long>(GetTickCount64());
 }
 
 bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_path, bool interactive_request) {
@@ -7070,6 +8728,11 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
     agent_last_stall_recovery_tick_.clear();
     agent_stall_output_size_.clear();
     agent_stall_recovery_count_.clear();
+    agent_stall_recovery_scope_.clear();
+    agent_stall_progress_marker_.clear();
+    supervisor_dirty_since_tick_.clear();
+    erana_advice_by_scope_.clear();
+    last_erana_periodic_comment_tick_ = 0;
     had_agent_errors_ = false;
     automation_trust_decision_.reset();
 
@@ -7086,6 +8749,22 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
     erasmus_plan_ = payload.value("erasmus_plan", std::string{});
     erasmus_history_ = payload.value("erasmus_history", std::string{});
     fenrus_history_ = payload.value("fenrus_history", std::string{});
+    erana_advice_by_scope_.clear();
+    if (payload.contains("erana_advice_by_scope") && payload["erana_advice_by_scope"].is_object()) {
+        for (auto it = payload["erana_advice_by_scope"].begin(); it != payload["erana_advice_by_scope"].end(); ++it) {
+            if (it.value().is_string()) {
+                erana_advice_by_scope_[it.key()] = it.value().get<std::string>();
+            }
+        }
+    }
+    deferred_follow_up_notes_.clear();
+    if (payload.contains("deferred_follow_up_notes") && payload["deferred_follow_up_notes"].is_array()) {
+        for (const auto& item : payload["deferred_follow_up_notes"]) {
+            if (item.is_string()) {
+                deferred_follow_up_notes_.push_back(item.get<std::string>());
+            }
+        }
+    }
     simple_execution_agent_ = payload.value("simple_execution_agent", std::string{});
     simple_supervisor_agent_ = payload.value("simple_supervisor_agent", std::string{});
     project_summary_ = payload.value("project_summary", std::string{});
@@ -7144,6 +8823,9 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
         for (const auto& item : payload["tree_agents"]) {
             tree_agents_.push_back(treeAgentFromJson(item));
         }
+    }
+    if (!findTreeAgent(tree_agents_, kEranaId)) {
+        tree_agents_.push_back({ kEranaId, L"Erana", "overseer", "waiting", {} });
     }
 
     {
@@ -7364,7 +9046,9 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
         project_scan_retry_count_ = 0;
         startProjectScan("restored session");
     }
+    runStateConsistencyAudit(StateAuditTrigger::Transition);
     persistRestorableSessionState(false);
+    last_restore_state_persist_tick_ = static_cast<unsigned long long>(GetTickCount64());
     return true;
 }
 
