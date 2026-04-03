@@ -1259,6 +1259,9 @@ class TestDeterministicPipeline(unittest.TestCase):
         self.assertEqual(snap["agent_status_by_agent"]["fenrus"], "complete")
         self.assertIn(snap["agent_status_by_agent"]["Erana"], {"waiting", "commenting"})
         self.assertEqual(snap["active_provider_by_agent"]["Erana"], "gemini")
+        self.assertEqual(snap["session_launch_profile_by_agent"]["Erana"]["preset"], "custom-legacy")
+        self.assertEqual(snap["session_launch_profile_by_agent"]["Erana"]["interactive_backend"], "pty")
+        self.assertIn("fake_gemini_headless.py", snap["session_launch_profile_by_agent"]["Erana"]["command"])
         self.assertEqual(snap["tree_children_by_agent"]["erasmus"], ["worker-1", "worker-2", "worker-3"])
         self.assertEqual(len(snap["tree_children_by_agent"]["worker-1"]), 3)
         self.assertIn("PASS", self.summary)
@@ -1334,6 +1337,8 @@ class TestSimpleModePipeline(unittest.TestCase):
         self.assertEqual(snap["phase"], "complete")
         self.assertEqual(set(snap["active_provider_by_agent"].keys()), {"erasmus", "fenrus", "Erana"})
         self.assertEqual(snap["active_provider_by_agent"]["Erana"], "gemini")
+        self.assertEqual(snap["session_launch_profile_by_agent"]["Erana"]["preset"], "custom-legacy")
+        self.assertEqual(snap["session_launch_profile_by_agent"]["Erana"]["interactive_backend"], "pty")
         self.assertIn(snap["simple_execution_agent"], {"erasmus", "fenrus"})
         self.assertIn(snap["simple_supervisor_agent"], {"erasmus", "fenrus"})
         self.assertNotEqual(snap["simple_execution_agent"], snap["simple_supervisor_agent"])
@@ -1483,16 +1488,21 @@ class TestEranaCommentary(unittest.TestCase):
             client.ui_set_text("prompt", create_file_prompt(artifact_file, "Erana unavailable pass"))
             client.ui_click("go")
             client.wait_for(
-                lambda snap: snap["agents"] >= 3 and snap["agent_status_by_agent"].get("Erana") == "unavailable",
+                lambda snap: snap["agents"] >= 3,
                 PIPELINE_TIMEOUT,
-                "Erana was not marked unavailable",
+                "Erana agent did not appear",
+            )
+            client.wait_for(
+                lambda snap: snap["agent_status_by_agent"].get("Erana") in {"waiting", "commenting"},
+                PIPELINE_TIMEOUT,
+                "Erana did not remain retryable after Gemini was unavailable",
             )
             chat = client.wait_for_chat_text("Gemini unavailable:", PIPELINE_TIMEOUT)
             self.assertTrue(any(line.get("sender") == "Erana" for line in chat))
             summary = client.wait_for_summary("VERDICT: PASS", PIPELINE_TIMEOUT)
             self.assertIn("PASS", summary)
             snap = client.snapshot()
-            self.assertEqual(snap["agent_status_by_agent"]["Erana"], "unavailable")
+            self.assertIn(snap["agent_status_by_agent"]["Erana"], {"waiting", "commenting"})
         finally:
             kill_app(proc)
             clean_auto_files(prefix)

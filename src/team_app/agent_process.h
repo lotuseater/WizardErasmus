@@ -23,6 +23,7 @@ enum class LaunchPreset {
     Codex,
     ClaudeLegacy,
     CustomLegacy,
+    Gemini,
 };
 
 enum class SessionBackend {

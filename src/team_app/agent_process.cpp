@@ -403,6 +403,7 @@ std::string launchPresetName(LaunchPreset preset) {
     case LaunchPreset::Codex: return "codex";
     case LaunchPreset::ClaudeLegacy: return "claude-legacy";
     case LaunchPreset::CustomLegacy: return "custom-legacy";
+    case LaunchPreset::Gemini: return "gemini";
     }
     return "unknown";
 }
@@ -420,6 +421,9 @@ LaunchPreset launchPresetFromName(std::string value) {
     }
     if (value == "custom-legacy" || value == "custom") {
         return LaunchPreset::CustomLegacy;
+    }
+    if (value == "gemini") {
+        return LaunchPreset::Gemini;
     }
     return LaunchPreset::Codex;
 }
@@ -531,6 +535,12 @@ std::string AgentProcess::resolvedCommand() const {
         return "claude";
     case LaunchPreset::CustomLegacy:
         return "cmd.exe";
+    case LaunchPreset::Gemini:
+#ifdef _WIN32
+        return "gemini.cmd";
+#else
+        return "gemini";
+#endif
     }
     return "cmd.exe";
 }
@@ -552,12 +562,11 @@ std::wstring AgentProcess::buildCodexExecCommandLine(const QueuedTask& task) con
         task.resume_context,
         "-");
 
-    std::ostringstream cmd;
-    if (!args.empty() && needsCmdWrapper(args.front())) {
-        cmd << "cmd.exe /d /c ";
+    std::vector<std::string> actual_args = args;
+    if (!actual_args.empty() && needsCmdWrapper(actual_args.front())) {
+        actual_args = { "cmd.exe", "/d", "/c", team_app::joinWindowsCommandArgsForCreateProcess(args) };
     }
-    cmd << team_app::joinWindowsCommandArgsForCreateProcess(args);
-    return utf8ToWide(cmd.str());
+    return utf8ToWide(team_app::joinWindowsCommandArgsForCreateProcess(actual_args));
 }
 
 void AgentProcess::appendExecTraceLocked(const QueuedTask& task, const std::wstring& cmdLine) {
@@ -586,24 +595,22 @@ void AgentProcess::appendExecTraceLocked(const QueuedTask& task, const std::wstr
 std::wstring AgentProcess::buildConPtyCommandLine(const std::string& cwd) const {
     std::vector<std::string> args;
     appendCommandPrefix(args, resolvedCommand());
-    args.push_back("-C");
-    args.push_back(cwd);
-    if (launch_profile.dangerous_mode) {
-        args.push_back("--dangerously-bypass-approvals-and-sandbox");
+    if (launch_profile.preset == LaunchPreset::Codex) {
+        args.push_back("-C");
+        args.push_back(cwd);
+        if (launch_profile.dangerous_mode) {
+            args.push_back("--dangerously-bypass-approvals-and-sandbox");
+        }
     }
     for (const auto& extra : splitResolvedCommandArgs(launch_profile.args)) {
         args.push_back(extra);
     }
 
-    std::ostringstream cmd;
-    if (!args.empty() && needsCmdWrapper(args.front())) {
-        cmd << "cmd.exe /d /c ";
+    std::vector<std::string> actual_args = args;
+    if (!actual_args.empty() && needsCmdWrapper(actual_args.front())) {
+        actual_args = { "cmd.exe", "/d", "/c", team_app::joinWindowsCommandArgsForCreateProcess(args) };
     }
-    for (size_t i = 0; i < args.size(); ++i) {
-        if (i) cmd << ' ';
-        cmd << quoteCmdArg(args[i]);
-    }
-    return utf8ToWide(cmd.str());
+    return utf8ToWide(team_app::joinWindowsCommandArgsForCreateProcess(actual_args));
 }
 
 std::wstring AgentProcess::buildLegacyCommandLine(const std::string& promptFile, const std::string& cli) const {
@@ -643,7 +650,10 @@ std::wstring AgentProcess::buildLegacyCommandLine(const std::string& promptFile,
 bool AgentProcess::spawn(const LaunchProfile& profile, const std::string& initialPrompt, const std::string& cwd) {
     launch_profile = profile;
     launch_profile.model.clear();
-    backend = (profile.preset == LaunchPreset::Codex && profile.interactive_backend == SessionBackend::ConPty)
+    bool use_conpty =
+        profile.interactive_backend == SessionBackend::ConPty &&
+        (profile.preset == LaunchPreset::Codex || profile.preset == LaunchPreset::CustomLegacy || profile.preset == LaunchPreset::Gemini);
+    backend = use_conpty
         ? SessionBackend::ConPty
         : SessionBackend::LegacyPipe;
     status = AgentStatus::Starting;
@@ -656,8 +666,8 @@ bool AgentProcess::spawn(const LaunchProfile& profile, const std::string& initia
     terminal.clear();
     activeTask_.reset();
     queuedTasks_.clear();
-    interactiveReady_ = (backend != SessionBackend::ConPty);
-    codexExecTransport_ = (backend == SessionBackend::ConPty);
+    interactiveReady_ = (backend != SessionBackend::ConPty) || profile.preset != LaunchPreset::Codex;
+    codexExecTransport_ = (backend == SessionBackend::ConPty && profile.preset == LaunchPreset::Codex);
     runFinished_ = false;
     workingDirectory_ = resolveWorkingDir(cwd).string();
     sessionThreadId_.clear();
@@ -1159,8 +1169,26 @@ void AgentProcess::startReader() {
             if (!interrupted) {
                 runFinished_ = true;
             }
-        } else if (status != AgentStatus::Error) {
-            status = (code == 0 || code == STILL_ACTIVE) ? AgentStatus::Done : AgentStatus::Error;
+        } else {
+            std::lock_guard lock(outputMutex);
+            if (activeTask_) {
+                std::string diagnostic = trim(tailForDiagnostic(outputBuffer));
+                if (diagnostic.empty()) {
+                    diagnostic = "interactive session exited without a tagged response";
+                }
+                status = AgentStatus::Error;
+                failedRun_ = FailedRun{
+                    .prompt = currentRunTask_ ? currentRunTask_->prompt : std::string(),
+                    .tag = activeTask_->tag,
+                    .detail = diagnostic,
+                    .exit_code = code,
+                    .likely_transient = looksTransientCodexFailure(diagnostic),
+                };
+                activeTask_.reset();
+                currentRunTask_.reset();
+            } else if (status != AgentStatus::Error) {
+                status = (code == 0 || code == STILL_ACTIVE) ? AgentStatus::Done : AgentStatus::Error;
+            }
             runFinished_ = true;
         }
         if (notifyHwnd && !interrupted) {
@@ -1500,7 +1528,7 @@ bool AgentProcess::interruptActiveRun(const std::string& reason) {
 }
 
 bool AgentProcess::abortStalledRun(const std::string& reason) {
-    if (!codexExecTransport_ || !hProcess || !childProcessRunning()) {
+    if (!hProcess || !childProcessRunning()) {
         return false;
     }
 
@@ -1522,6 +1550,25 @@ bool AgentProcess::abortStalledRun(const std::string& reason) {
         readerThread.join();
     }
     resetChildHandles();
+    if (!codexExecTransport_) {
+        std::lock_guard lock(outputMutex);
+        std::string diagnostic = reason.empty()
+            ? "stalled interactive session recovery timeout"
+            : reason;
+        if (activeTask_) {
+            failedRun_ = FailedRun{
+                .prompt = currentRunTask_ ? currentRunTask_->prompt : std::string(),
+                .tag = activeTask_->tag,
+                .detail = diagnostic,
+                .exit_code = 3,
+                .likely_transient = true,
+            };
+        }
+        activeTask_.reset();
+        currentRunTask_.reset();
+        status = AgentStatus::Error;
+        runFinished_ = true;
+    }
     completionHandled = false;
     return true;
 }

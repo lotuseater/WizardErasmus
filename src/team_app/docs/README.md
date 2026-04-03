@@ -7,7 +7,7 @@ This directory under `src/team_app/docs` is the source-of-truth docs set for Tea
 Important pathing note:
 
 - `src/team_app/docs` is the repo path that should be reviewed, staged, and committed.
-- `build/src/team_app/docs` is under `build/`, which is ignored by git and should not be used for completion or closeout.
+- `build/src/team_app/docs` is a non-canonical build copy under `build/`; handle it with the `ignore`/`prune`/`regenerate from source docs` policy in [build_copy_policy.md](build_copy_policy.md), not by editing the build copy directly.
 
 No runtime code was changed as part of this documentation pass.
 
@@ -81,6 +81,7 @@ No runtime code was changed as part of this documentation pass.
 - Add new governor or `dab.py` boundary findings to `research/02-execution-boundary-audit.md`.
 - Keep `plans/cross_cutting_improvement_backlog.md` focused on sequencing and priority, not detailed implementation notes.
 - Do not treat `build/src/team_app/docs` as canonical, even if it contains newer-looking copies.
+- Treat `src/team_app/docs` as authoritative and use [build_copy_policy.md](build_copy_policy.md) for the build-copy disposition rules.
 
 ## Coverage Summary
 

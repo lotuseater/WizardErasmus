@@ -1243,6 +1243,11 @@ LaunchProfile normalizeLaunchProfileForTeamApp(LaunchProfile profile) {
     return profile;
 }
 
+bool usesInteractiveAgentSession(const LaunchProfile& profile) {
+    return profile.interactive_backend == SessionBackend::ConPty &&
+           (profile.preset == LaunchPreset::Codex || profile.preset == LaunchPreset::CustomLegacy);
+}
+
 std::string eranaLaunchCommand() {
     if (const char* env = std::getenv("WIZARD_TEAM_APP_GEMINI_COMMAND")) {
         std::string value = trimCopy(std::string(env));
@@ -1250,7 +1255,28 @@ std::string eranaLaunchCommand() {
             return value;
         }
     }
-    return "python src/team_app/gemini_headless.py";
+#ifdef _WIN32
+    return "gemini.cmd";
+#else
+    return "gemini";
+#endif
+}
+
+std::string eranaLaunchArgs() {
+    if (const char* env = std::getenv("WIZARD_TEAM_APP_GEMINI_ARGS")) {
+        std::string value = trimCopy(std::string(env));
+        if (!value.empty()) {
+            return value;
+        }
+    }
+    std::string args = "--approval-mode plan";
+    if (const char* env = std::getenv("WIZARD_TEAM_APP_GEMINI_MODEL")) {
+        std::string model = trimCopy(std::string(env));
+        if (!model.empty()) {
+            args += " --model " + model;
+        }
+    }
+    return args;
 }
 
 LaunchProfile eranaLaunchProfile() {
@@ -1258,8 +1284,9 @@ LaunchProfile eranaLaunchProfile() {
     profile.preset = LaunchPreset::CustomLegacy;
     profile.use_default = false;
     profile.command = eranaLaunchCommand();
+    profile.args = eranaLaunchArgs();
     profile.dangerous_mode = false;
-    profile.interactive_backend = SessionBackend::LegacyPipe;
+    profile.interactive_backend = SessionBackend::ConPty;
     return normalizeLaunchProfileForTeamApp(profile);
 }
 
@@ -2290,6 +2317,7 @@ void AppWindow::createToolbar(HWND parent, HINSTANCE hInst) {
     ComboBox_AddString(launcher_combo_, L"Codex");
     ComboBox_AddString(launcher_combo_, L"Claude (legacy)");
     ComboBox_AddString(launcher_combo_, L"Custom (legacy)");
+    ComboBox_AddString(launcher_combo_, L"Gemini");
 
     danger_check_ = CreateWindowExW(0, L"BUTTON", L"Dangerous mode",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
@@ -2584,38 +2612,8 @@ void AppWindow::paintSidebarArt(HDC hdc, const RECT& rc) const {
     fill_rect(stage.left + 6, floor_y, stage.right - 6, floor_y + 8, RGB(48, 34, 22));
     fill_rect(stage.left + 6, floor_y + 8, stage.right - 6, stage.bottom - 6, RGB(24, 20, 16));
 
-    RECT erasmus_label{ stage.left + 10, stage.top + 8, stage.left + width / 2 - 8, stage.top + 28 };
-    RECT fenrus_label{ stage.left + width / 2 + 4, stage.top + 8, stage.right - 10, stage.top + 28 };
-    RECT erasmus_box{ stage.left + 8, stage.top + 36, stage.left + width / 2 + 12, stage.bottom - 12 };
-    RECT fenrus_box{ std::max(stage.left + width / 2 - 18, erasmus_box.right - 12), stage.top + 36, stage.right - 8, stage.bottom - 12 };
-
-    auto draw_label = [&](const RECT& box, COLORREF accent, const std::wstring& subtitle) {
-        SetBkMode(mem, TRANSPARENT);
-        SetTextColor(mem, accent);
-        RECT text_rc{ box.left, box.top, box.right, box.bottom };
-        DrawTextW(mem, subtitle.c_str(), -1, &text_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    };
-
-    std::wstring erasmus_subtitle = L"Tea, tricks, bubbles";
-    if (erasmus_status == "planning") {
-        erasmus_subtitle = L"Plotting spells";
-    } else if (erasmus_status == "reviewing") {
-        erasmus_subtitle = L"Inspecting results";
-    } else if (erasmus_status == "supervising") {
-        erasmus_subtitle = L"Watching the crew";
-    } else if (erasmus_status == "awaiting_review") {
-        erasmus_subtitle = L"Waiting on review";
-    }
-    std::wstring fenrus_subtitle = L"Book, cheese, sparks";
-    if (fenrus_status == "reviewing") {
-        fenrus_subtitle = L"Spellbook checks";
-    } else if (fenrus_status == "supervising") {
-        fenrus_subtitle = L"Rat supervision";
-    } else if (fenrus_status == "awaiting_review") {
-        fenrus_subtitle = L"Waiting on approval";
-    }
-    draw_label(erasmus_label, kErasmusColor, erasmus_subtitle);
-    draw_label(fenrus_label, kFenrusColor, fenrus_subtitle);
+    RECT erasmus_box{ stage.left + 8, stage.top + 18, stage.left + width / 2 + 12, stage.bottom - 12 };
+    RECT fenrus_box{ std::max(stage.left + width / 2 - 18, erasmus_box.right - 12), stage.top + 18, stage.right - 8, stage.bottom - 12 };
 
     auto draw_erasmus = [&](const RECT& box) {
         int cell = 3;
@@ -2859,8 +2857,13 @@ void AppWindow::paintSidebarArt(HDC hdc, const RECT& rc) const {
             bubble.right = std::min(stage.right - 10, anchor.right - 2);
             bubble.left = std::max(stage.left + 18, bubble.right - 120);
         }
-        bubble.top = stage.top + 30;
-        bubble.bottom = bubble.top + 30;
+        bubble.top = stage.top + 10;
+        int bubble_width = static_cast<int>(bubble.right - bubble.left);
+        RECT measure{ 0, 0, std::max(24, bubble_width - 12), 0 };
+        DrawTextW(mem, text.c_str(), -1, &measure, DT_CENTER | DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX);
+        int text_h = std::max(16, static_cast<int>(measure.bottom - measure.top));
+        int bubble_h = std::clamp(text_h + 12, 28, 54);
+        bubble.bottom = bubble.top + bubble_h;
         fill_rect(bubble.left, bubble.top, bubble.right, bubble.bottom, RGB(18, 18, 24));
         fill_rect(bubble.left, bubble.top, bubble.right, bubble.top + 2, accent);
         fill_rect(bubble.left, bubble.bottom - 2, bubble.right, bubble.bottom, RGB(42, 42, 56));
@@ -2874,7 +2877,7 @@ void AppWindow::paintSidebarArt(HDC hdc, const RECT& rc) const {
         SetBkMode(mem, TRANSPARENT);
         SetTextColor(mem, RGB(240, 240, 240));
         RECT text_rc{ bubble.left + 6, bubble.top + 6, bubble.right - 6, bubble.bottom - 4 };
-        DrawTextW(mem, text.c_str(), -1, &text_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        DrawTextW(mem, text.c_str(), -1, &text_rc, DT_CENTER | DT_VCENTER | DT_WORDBREAK | DT_NOPREFIX);
     };
 
     unsigned long long bubble_cycle = (sidebar_art_frame_ / 16ULL) % 20ULL;
@@ -6299,7 +6302,7 @@ void AppWindow::maybeRequestEranaCommentary(const std::string& stage_tag,
         return;
     }
     const TreeAgent* EranaAgent = findTreeAgent(tree_agents_, kEranaId);
-    if (!EranaAgent || EranaAgent->status == "unavailable") {
+    if (!EranaAgent) {
         return;
     }
     if (auto* proc = latestProcessForAgent(kEranaId); proc && proc->awaitingResponse()) {
@@ -6328,7 +6331,7 @@ bool AppWindow::maybeRunEranaAdvisoryPass() {
         return false;
     }
     const TreeAgent* EranaAgent = findTreeAgent(tree_agents_, kEranaId);
-    if (!EranaAgent || EranaAgent->status == "unavailable") {
+    if (!EranaAgent) {
         return false;
     }
     if (auto* proc = latestProcessForAgent(kEranaId); proc && proc->awaitingResponse()) {
@@ -6674,10 +6677,10 @@ bool AppWindow::applyPeerLeaderNote(const std::string& leader_id, const std::str
 AgentProcess* AppWindow::ensureAgentSession(const std::string& id, const std::wstring& label,
                                             const std::string& role, const std::string& cwd) {
     LaunchProfile profile = profileForAgent(id);
-    if (profile.preset != LaunchPreset::Codex || profile.interactive_backend != SessionBackend::ConPty) {
+    if (!usesInteractiveAgentSession(profile)) {
         return nullptr;
     }
-    if (!ensureCodexEnvironment(profile, cwd)) {
+    if (profile.preset == LaunchPreset::Codex && !ensureCodexEnvironment(profile, cwd)) {
         return nullptr;
     }
 
@@ -6712,16 +6715,26 @@ void AppWindow::routePromptToAgent(const std::string& agent_id, const std::strin
 
     ++token_metrics_.total_agent_calls;
 
-    if (profile.preset == LaunchPreset::Codex && profile.interactive_backend == SessionBackend::ConPty) {
+    if (usesInteractiveAgentSession(profile)) {
         AgentProcess* proc = ensureAgentSession(agent_id, label, role, cwd);
         if (!proc) {
-            preserveCodexPromptForRetry(agent_id, label, prompt, tag);
+            if (profile.preset == LaunchPreset::Codex) {
+                preserveCodexPromptForRetry(agent_id, label, prompt, tag);
+            } else if (isEranaId(agent_id)) {
+                addChatLine(L"Erana", L"Gemini unavailable: failed to start the Gemini CLI session.", kDimText, true);
+                updateAgentStatus(agent_id, "waiting");
+            }
             return;
         }
         bool resume_context = !usesFreshReviewContext(tag);
         bool prioritize = startsWith(tag, "manual-");
         if (!proc->queuePrompt(prompt, tag, resume_context, prioritize)) {
-            preserveCodexPromptForRetry(agent_id, label, prompt, tag);
+            if (profile.preset == LaunchPreset::Codex) {
+                preserveCodexPromptForRetry(agent_id, label, prompt, tag);
+            } else if (isEranaId(agent_id)) {
+                addChatLine(L"Erana", L"Gemini unavailable: the Gemini CLI session rejected the advisory request.", kDimText, true);
+                updateAgentStatus(agent_id, "waiting");
+            }
             return;
         }
     } else {
@@ -7513,7 +7526,7 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
         }
         if (!response.empty()) {
             addChatLine(L"Erana", toWide(response), unavailable ? kDimText : kEranaColor, true);
-            updateAgentStatus(kEranaId, unavailable ? "unavailable" : "waiting");
+            updateAgentStatus(kEranaId, "waiting");
         } else {
             updateAgentStatus(kEranaId, "waiting");
         }
@@ -7694,6 +7707,25 @@ void AppWindow::handleAgentTermination(AgentProcess* proc) {
                 updateAgentStatus(base_id, "error");
             }
         }
+        return;
+    }
+
+    if (proc->backend == SessionBackend::ConPty && isEranaId(base_id)) {
+        std::optional<FailedRun> failed = proc->failedRun();
+        if (failed && !trimCopy(failed->detail).empty()) {
+            std::string detail = tailExcerpt(trimCopy(failed->detail), 220);
+            addChatLine(L"Erana",
+                L"Gemini unavailable: " + toWide(detail),
+                kDimText,
+                true);
+            proc->clearFailedRun();
+        } else if (proc->status == AgentStatus::Error) {
+            addChatLine(L"Erana",
+                L"Gemini unavailable: the Gemini CLI session exited unexpectedly.",
+                kDimText,
+                true);
+        }
+        updateAgentStatus(base_id, "waiting");
         return;
     }
 
@@ -10460,6 +10492,8 @@ LaunchPreset AppWindow::presetFromComboIndex(int idx) {
         return LaunchPreset::ClaudeLegacy;
     case 2:
         return LaunchPreset::CustomLegacy;
+    case 3:
+        return LaunchPreset::Gemini;
     default:
         return LaunchPreset::Codex;
     }
@@ -10471,6 +10505,8 @@ int AppWindow::comboIndexForPreset(LaunchPreset preset) {
         return 1;
     case LaunchPreset::CustomLegacy:
         return 2;
+    case LaunchPreset::Gemini:
+        return 3;
     case LaunchPreset::Codex:
     default:
         return 0;
