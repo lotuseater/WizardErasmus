@@ -1,0 +1,482 @@
+--- /mnt/data/team_app_orig/gemini_headless.py	2026-04-05 04:51:40.462514826 +0000
++++ /mnt/data/team_app/gemini_headless.py	2026-04-05 04:51:20.246454735 +0000
+@@ -1,190 +1,289 @@
+-import json
+-import os
+-import shlex
+-import shutil
+-import subprocess
+-import sys
+-
+-
+-def tail_excerpt(text: str, limit: int = 240) -> str:
+-    collapsed = " ".join(text.split())
+-    if len(collapsed) <= limit:
+-        return collapsed
+-    return collapsed[:limit] + "..."
+-
+-
+-def unavailable(reason: str) -> int:
+-    detail = reason.strip() or "unknown error"
+-    sys.stdout.write(f"Gemini unavailable: {detail}\n")
+-    return 0
+-
+-
+-def unwrap_protocol(text: str) -> str:
+-    marker = "Do not use those tokens anywhere else."
+-    index = text.find(marker)
+-    if index == -1:
+-        return text
+-    return text[index + len(marker):].lstrip()
+-
+-
+-def extract_response(stdout: str) -> str:
+-    try:
+-        payload = json.loads(stdout)
+-    except json.JSONDecodeError:
+-        payload = None
+-    if isinstance(payload, dict):
+-        response = payload.get("response")
+-        if isinstance(response, str) and response.strip():
+-            return response.strip()
+-
+-    for line in reversed(stdout.splitlines()):
+-        line = line.strip()
+-        if not line:
+-            continue
+-        try:
+-            payload = json.loads(line)
+-        except json.JSONDecodeError:
+-            continue
+-        if isinstance(payload, dict):
+-            response = payload.get("response")
+-            if isinstance(response, str) and response.strip():
+-                return response.strip()
+-    return ""
+-
+-
+-def candidate_cli_paths(program: str) -> list[str]:
+-    seen: set[str] = set()
+-    candidates: list[str] = []
+-
+-    def add(path: str | None) -> None:
+-        if not path:
+-            return
+-        normalized = os.path.normcase(os.path.normpath(path))
+-        if normalized in seen:
+-            return
+-        seen.add(normalized)
+-        candidates.append(path)
+-
+-    add(shutil.which(program))
+-    if os.path.dirname(program):
+-        add(program if os.path.exists(program) else None)
+-        return candidates
+-
+-    appdata = os.environ.get("APPDATA", "").strip()
+-    local = os.environ.get("LOCALAPPDATA", "").strip()
+-    for root in filter(None, [appdata, local]):
+-        add(os.path.join(root, "npm", "gemini.cmd"))
+-        add(os.path.join(root, "npm", "gemini.exe"))
+-        add(os.path.join(root, "Microsoft", "WinGet", "Links", "gemini.exe"))
+-    return [path for path in candidates if os.path.exists(path)]
+-
+-
+-def extract_tags(text: str) -> tuple[str, str]:
+-    import re
+-    match = re.search(
+-        r"start your answer with\s*(<<[^>]+>>)\s*and end your answer with\s*(<<[^>]+>>)",
+-        text,
+-        re.IGNORECASE
+-    )
+-    if match:
+-        return match.group(1), match.group(2)
+-    return "", ""
+-
+-
+-def resolve_cli_parts(cli_parts: list[str]) -> list[str]:
+-    if not cli_parts:
+-        return ["gemini"]
+-    program = cli_parts[0]
+-    resolved_candidates = candidate_cli_paths(program)
+-    if resolved_candidates:
+-        cli_path = resolved_candidates[0]
+-        if cli_path.lower().endswith(".cmd"):
+-            npm_dir = os.path.dirname(cli_path)
+-            js_path = os.path.join(npm_dir, "node_modules", "@google", "gemini-cli", "bundle", "gemini.js")
+-            if os.path.exists(js_path):
+-                return [shutil.which("node") or "node", js_path, *cli_parts[1:]]
+-        return [cli_path, *cli_parts[1:]]
+-    return cli_parts
+-
+-
+-def main() -> int:
+-    raw_prompt = sys.stdin.read()
+-    prompt = unwrap_protocol(raw_prompt).strip()
+-    if not prompt:
+-        return unavailable("no prompt was provided")
+-
+-    cli_command = os.environ.get("WIZARD_TEAM_APP_GEMINI_CLI", "gemini").strip() or "gemini"
+-    try:
+-        cli_parts = shlex.split(cli_command, posix=False)
+-    except ValueError as exc:
+-        return unavailable(f"invalid Gemini CLI command: {exc}")
+-    if not cli_parts:
+-        cli_parts = ["gemini"]
+-    cli_parts = resolve_cli_parts(cli_parts)
+-
+-    command = cli_parts + ["-p", "-", "--output-format", "json", "--approval-mode", "plan"]
+-    
+-    with open(r"C:\Users\Oleh\AppData\Local\Temp\gemini_debug.txt", "a") as dbg:
+-        dbg.write(f"PROMPT LENGTH: {len(prompt)}\n")
+-        dbg.write(f"EXECUTING: {command}\n")
+-        dbg.write(f"ENV WIZARD_TEAM_APP_GEMINI_CLI: {os.environ.get('WIZARD_TEAM_APP_GEMINI_CLI', 'NOT_SET')}\n")
+-
+-    model = os.environ.get("WIZARD_TEAM_APP_GEMINI_MODEL", "").strip()
+-    if model:
+-        command.extend(["--model", model])
+-
+-    try:
+-        timeout_sec = max(1, int(os.environ.get("WIZARD_TEAM_APP_GEMINI_TIMEOUT_SEC", "180")))
+-    except ValueError:
+-        timeout_sec = 180
+-
+-    env = os.environ.copy()
+-    state_vars = [
+-        "GEMINI_PROJECT_ROOT",
+-        "GEMINI_WORKSPACE_DIRS",
+-        "GEMINI_PLANS_DIR",
+-        "GEMINI_SESSION_ID",
+-        "GEMINI_MEMORY_DIR",
+-        "GEMINI_MODE"
+-    ]
+-    for key in state_vars:
+-        env.pop(key, None)
+-
+-    try:
+-        result = subprocess.run(
+-            command,
+-            input=prompt,
+-            capture_output=True,
+-            text=True,
+-            encoding="utf-8",
+-            errors="replace",
+-            timeout=timeout_sec,
+-            env=env,
+-        )
+-    except FileNotFoundError:
+-        return unavailable(f"`{cli_parts[0]}` is not installed or not on PATH")
+-    except subprocess.TimeoutExpired:
+-        return unavailable("request timed out")
+-    except OSError as exc:
+-        return unavailable(str(exc))
+-
+-    stdout = result.stdout or ""
+-    stderr = result.stderr or ""
+-    if result.returncode != 0:
+-        detail = tail_excerpt(stderr) or tail_excerpt(stdout) or f"exit code {result.returncode}"
+-        return unavailable(detail)
+-
+-    response = extract_response(stdout)
+-    if not response:
+-        detail = tail_excerpt(stdout) or "empty Gemini CLI response"
+-        return unavailable(f"unexpected output: {detail}")
+-
+-    begin, end = extract_tags(raw_prompt)
+-    final_output = f"{begin}{response}{end}" if begin and end else response
+-
+-    sys.stdout.write(final_output.rstrip() + "\n")
+-    return 0
+-
+-
+-if __name__ == "__main__":
+-    raise SystemExit(main())
++import json
++import os
++import shlex
++import shutil
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++
++def tail_excerpt(text: str, limit: int = 240) -> str:
++    collapsed = " ".join(text.split())
++    if len(collapsed) <= limit:
++        return collapsed
++    return collapsed[:limit] + "..."
++
++
++def unavailable(reason: str) -> int:
++    detail = reason.strip() or "unknown error"
++    sys.stdout.write(f"Gemini unavailable: {detail}\n")
++    return 0
++
++
++def unwrap_protocol(text: str) -> str:
++    marker = "Do not use those tokens anywhere else."
++    index = text.find(marker)
++    if index == -1:
++        return text
++    return text[index + len(marker):].lstrip()
++
++
++def extract_response(stdout: str) -> str:
++    try:
++        payload = json.loads(stdout)
++    except json.JSONDecodeError:
++        payload = None
++    if isinstance(payload, dict):
++        response = payload.get("response")
++        if isinstance(response, str) and response.strip():
++            return response.strip()
++
++    for line in reversed(stdout.splitlines()):
++        line = line.strip()
++        if not line:
++            continue
++        try:
++            payload = json.loads(line)
++        except json.JSONDecodeError:
++            continue
++        if isinstance(payload, dict):
++            response = payload.get("response")
++            if isinstance(response, str) and response.strip():
++                return response.strip()
++    return ""
++
++
++def extract_plain_response(stdout: str) -> str:
++    response = extract_response(stdout)
++    if response:
++        return response
++    return stdout.strip()
++
++
++def candidate_cli_paths(program: str) -> list[str]:
++    seen: set[str] = set()
++    candidates: list[str] = []
++
++    def add(path: str | None) -> None:
++        if not path:
++            return
++        normalized = os.path.normcase(os.path.normpath(path))
++        if normalized in seen:
++            return
++        seen.add(normalized)
++        candidates.append(path)
++
++    add(shutil.which(program))
++    if os.path.dirname(program):
++        add(program if os.path.exists(program) else None)
++        return candidates
++
++    appdata = os.environ.get("APPDATA", "").strip()
++    local = os.environ.get("LOCALAPPDATA", "").strip()
++    for root in filter(None, [appdata, local]):
++        add(os.path.join(root, "npm", "gemini.cmd"))
++        add(os.path.join(root, "npm", "gemini.exe"))
++        add(os.path.join(root, "Microsoft", "WinGet", "Links", "gemini.exe"))
++    return [path for path in candidates if os.path.exists(path)]
++
++
++def extract_tags(text: str) -> tuple[str, str]:
++    import re
++    match = re.search(
++        r"start your answer with\s*(<<[^>]+>>)\s*and end your answer with\s*(<<[^>]+>>)",
++        text,
++        re.IGNORECASE,
++    )
++    if match:
++        return match.group(1), match.group(2)
++    return "", ""
++
++
++def resolve_cli_parts(cli_parts: list[str]) -> list[str]:
++    if not cli_parts:
++        return ["gemini"]
++    program = cli_parts[0]
++    resolved_candidates = candidate_cli_paths(program)
++    if resolved_candidates:
++        cli_path = resolved_candidates[0]
++        if cli_path.lower().endswith(".cmd"):
++            npm_dir = os.path.dirname(cli_path)
++            js_path = os.path.join(npm_dir, "node_modules", "@google", "gemini-cli", "bundle", "gemini.js")
++            if os.path.exists(js_path):
++                return [shutil.which("node") or "node", js_path, *cli_parts[1:]]
++        return [cli_path, *cli_parts[1:]]
++    return cli_parts
++
++
++def configured_cli_command() -> str:
++    for key in ("WIZARD_TEAM_APP_GEMINI_CLI", "WIZARD_TEAM_APP_GEMINI_COMMAND"):
++        value = os.environ.get(key, "").strip()
++        if value:
++            return value
++    return "gemini"
++
++
++def configured_approval_mode() -> str:
++    value = os.environ.get("WIZARD_TEAM_APP_GEMINI_APPROVAL_MODE", "").strip().lower()
++    if value in {"default", "auto_edit", "yolo", "plan"}:
++        return value
++    # For the main Gemini launcher, headless execution needs an execution-capable mode.
++    # Plan mode is read-only and can leave automation waiting for approval.
++    return "auto_edit"
++
++
++def debug_log(message: str) -> None:
++    debug_path = os.environ.get("WIZARD_TEAM_APP_GEMINI_DEBUG_LOG", "").strip()
++    if not debug_path:
++        return
++    try:
++        path = Path(debug_path)
++        if not path.is_absolute():
++            path = Path(tempfile.gettempdir()) / path
++        path.parent.mkdir(parents=True, exist_ok=True)
++        with path.open("a", encoding="utf-8") as handle:
++            handle.write(message)
++            if not message.endswith("\n"):
++                handle.write("\n")
++    except OSError:
++        pass
++
++
++def build_base_command(cli_parts: list[str]) -> list[str]:
++    command = [*cli_parts, "--approval-mode", configured_approval_mode()]
++    model = os.environ.get("WIZARD_TEAM_APP_GEMINI_MODEL", "").strip()
++    if model:
++        command.extend(["--model", model])
++    return command
++
++
++def run_attempt(command: list[str], *, prompt: str, timeout_sec: int, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
++    debug_log(f"EXECUTING: {command}")
++    return subprocess.run(
++        command,
++        input=prompt,
++        capture_output=True,
++        text=True,
++        encoding="utf-8",
++        errors="replace",
++        timeout=timeout_sec,
++        env=env,
++    )
++
++
++def main() -> int:
++    raw_prompt = sys.stdin.read()
++    prompt = unwrap_protocol(raw_prompt).strip()
++    if not prompt:
++        return unavailable("no prompt was provided")
++
++    cli_command = configured_cli_command()
++    try:
++        cli_parts = shlex.split(cli_command, posix=False)
++    except ValueError as exc:
++        return unavailable(f"invalid Gemini CLI command: {exc}")
++    if not cli_parts:
++        cli_parts = ["gemini"]
++    cli_parts = resolve_cli_parts(cli_parts)
++
++    try:
++        timeout_sec = max(1, int(os.environ.get("WIZARD_TEAM_APP_GEMINI_TIMEOUT_SEC", "180")))
++    except ValueError:
++        timeout_sec = 180
++
++    env = os.environ.copy()
++    state_vars = [
++        "GEMINI_PROJECT_ROOT",
++        "GEMINI_WORKSPACE_DIRS",
++        "GEMINI_PLANS_DIR",
++        "GEMINI_SESSION_ID",
++        "GEMINI_MEMORY_DIR",
++        "GEMINI_MODE",
++    ]
++    for key in state_vars:
++        env.pop(key, None)
++
++    begin, end = extract_tags(raw_prompt)
++    debug_log(f"PROMPT LENGTH: {len(prompt)}")
++    debug_log(f"CLI COMMAND: {cli_parts}")
++    debug_log(f"APPROVAL MODE: {configured_approval_mode()}")
++
++    attempts: list[tuple[str, list[str], bool]] = [
++        (
++            "json-stdin",
++            build_base_command(cli_parts) + ["--output-format", "json"],
++            True,
++        ),
++        (
++            "text-stdin",
++            build_base_command(cli_parts),
++            False,
++        ),
++    ]
++
++    last_stdout = ""
++    last_stderr = ""
++    last_return_code = 0
++
++    for name, command, expect_json in attempts:
++        try:
++            result = run_attempt(command, prompt=prompt, timeout_sec=timeout_sec, env=env)
++        except FileNotFoundError:
++            return unavailable(f"`{cli_parts[0]}` is not installed or not on PATH")
++        except subprocess.TimeoutExpired:
++            # Headless mode requires cached credentials or env-based auth.
++            # Report a targeted hint instead of looking frozen forever.
++            auth_hint = ""
++            if not any(env.get(key) for key in (
++                "GEMINI_API_KEY",
++                "GOOGLE_API_KEY",
++                "GOOGLE_APPLICATION_CREDENTIALS",
++            )):
++                auth_hint = " Headless Gemini also needs cached login or env-based auth."
++            return unavailable(f"request timed out while waiting for Gemini CLI.{auth_hint}")
++        except OSError as exc:
++            return unavailable(str(exc))
++
++        stdout = result.stdout or ""
++        stderr = result.stderr or ""
++        last_stdout = stdout
++        last_stderr = stderr
++        last_return_code = result.returncode
++
++        debug_log(f"ATTEMPT {name} RETURN CODE: {result.returncode}")
++        if stdout:
++            debug_log(f"ATTEMPT {name} STDOUT: {tail_excerpt(stdout, 2000)}")
++        if stderr:
++            debug_log(f"ATTEMPT {name} STDERR: {tail_excerpt(stderr, 2000)}")
++
++        if result.returncode != 0:
++            detail = tail_excerpt(stderr) or tail_excerpt(stdout) or f"exit code {result.returncode}"
++            lower_detail = detail.lower()
++            if expect_json and (
++                "unknown arguments: output-format" in lower_detail
++                or "unknown argument: output-format" in lower_detail
++            ):
++                continue
++            if "approval mode" in lower_detail and "plan" in lower_detail:
++                continue
++            return unavailable(detail)
++
++        response = extract_response(stdout) if expect_json else extract_plain_response(stdout)
++        if not response:
++            if expect_json:
++                # Some older CLI builds do not support JSON output cleanly.
++                continue
++            detail = tail_excerpt(stdout) or "empty Gemini CLI response"
++            return unavailable(f"unexpected output: {detail}")
++
++        final_output = f"{begin}{response}{end}" if begin and end else response
++        sys.stdout.write(final_output.rstrip() + "\n")
++        return 0
++
++    detail = tail_excerpt(last_stderr) or tail_excerpt(last_stdout) or f"exit code {last_return_code}"
++    return unavailable(detail or "empty Gemini CLI response")
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())

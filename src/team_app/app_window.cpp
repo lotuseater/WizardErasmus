@@ -1275,6 +1275,8 @@ std::string eranaLaunchArgs() {
         if (!model.empty()) {
             args += " --model " + model;
         }
+    } else {
+        args += " --model flash";
     }
     return args;
 }
@@ -2228,8 +2230,8 @@ void AppWindow::onCreate(HWND hwnd) {
     network_available_ = probeNetworkAvailability();
     network_probe_failures_ = network_available_ ? 0 : kNetworkFailureConfirmationCount;
 
-    SetTimer(hwnd_, IDT_OUTPUT_POLL, 100, nullptr);
-    SetTimer(hwnd_, IDT_AUTOMATION, 100, nullptr);
+    SetTimer(hwnd_, IDT_OUTPUT_POLL, 250, nullptr);
+    SetTimer(hwnd_, IDT_AUTOMATION, 250, nullptr);
     SetTimer(hwnd_, IDT_TREE_REFRESH, 1000, nullptr);
     SetTimer(hwnd_, IDT_OVERSIGHT, 60000, nullptr);
     SetTimer(hwnd_, IDT_NETWORK, 5000, nullptr);
@@ -8173,9 +8175,24 @@ std::wstring AppWindow::buildReadableTerminalTranscript(const std::string& agent
     }
 
     std::wistringstream in(readable);
+    std::vector<std::wstring> lines;
     std::wstring line;
+    while (std::getline(in, line)) {
+        lines.push_back(std::move(line));
+    }
+
+    constexpr size_t kMaxLines = 2000;
+    size_t start_idx = 0;
+    if (lines.size() > kMaxLines) {
+        start_idx = lines.size() - kMaxLines;
+    }
+
     int hidden_lines = 0;
     std::wostringstream out;
+    if (start_idx > 0) {
+        out << L"... [earlier session output truncated (" << start_idx << L" lines)] ...\n";
+    }
+
     auto flush_hidden = [&]() {
         if (hidden_lines <= 0) {
             return;
@@ -8188,9 +8205,10 @@ std::wstring AppWindow::buildReadableTerminalTranscript(const std::string& agent
         hidden_lines = 0;
     };
 
-    while (std::getline(in, line)) {
-        line = normalizeRichLine(trimCopy(line));
-        if (!show_low_signal && isLowSignalReadableLine(line)) {
+    for (size_t i = start_idx; i < lines.size(); ++i) {
+        std::wstring& current = lines[i];
+        current = normalizeRichLine(trimCopy(current));
+        if (!show_low_signal && isLowSignalReadableLine(current)) {
             ++hidden_lines;
             continue;
         }
@@ -8204,11 +8222,11 @@ std::wstring AppWindow::buildReadableTerminalTranscript(const std::string& agent
                 pos += to.size();
             }
         };
-        replace_all(line, L"erasmus", L"Erasmus");
-        replace_all(line, L"fenrus", L"Fenrus");
-        replace_all(line, L"erana", L"Erana");
+        replace_all(current, L"erasmus", L"Erasmus");
+        replace_all(current, L"fenrus", L"Fenrus");
+        replace_all(current, L"erana", L"Erana");
         flush_hidden();
-        out << line << L"\n";
+        out << current << L"\n";
     }
     flush_hidden();
     return out.str();

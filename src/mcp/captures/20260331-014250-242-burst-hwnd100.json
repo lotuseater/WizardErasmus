@@ -1,0 +1,46 @@
+{
+  "status": "ok",
+  "hwnd": 100,
+  "fps": 2.0,
+  "duration_s": 3.002,
+  "frame_count": 6,
+  "directory": "captures",
+  "frames": [
+    {
+      "index": 0,
+      "timestamp": 1774910567.24093,
+      "error": "Failed to capture window",
+      "window": null
+    },
+    {
+      "index": 1,
+      "timestamp": 1774910567.7410467,
+      "error": "Failed to capture window",
+      "window": null
+    },
+    {
+      "index": 2,
+      "timestamp": 1774910568.241479,
+      "error": "Failed to capture window",
+      "window": null
+    },
+    {
+      "index": 3,
+      "timestamp": 1774910568.7417886,
+      "error": "Failed to capture window",
+      "window": null
+    },
+    {
+      "index": 4,
+      "timestamp": 1774910569.2420788,
+      "error": "Failed to capture window",
+      "window": null
+    },
+    {
+      "index": 5,
+      "timestamp": 1774910569.7424412,
+      "error": "Failed to capture window",
+      "window": null
+    }
+  ]
+}

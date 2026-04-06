@@ -536,11 +536,7 @@ std::string AgentProcess::resolvedCommand() const {
     case LaunchPreset::CustomLegacy:
         return "cmd.exe";
     case LaunchPreset::Gemini:
-#ifdef _WIN32
-        return "gemini.cmd";
-#else
-        return "gemini";
-#endif
+        return "python src/team_app/gemini_headless.py";
     }
     return "cmd.exe";
 }
@@ -704,16 +700,39 @@ bool AgentProcess::spawnLegacy(const std::string& initialPrompt, const std::stri
 
     auto resolved = resolveWorkingDir(cwd);
     auto promptPath = artifactDir() / ("_wp_" + id + ".tmp");
-    auto batPath = promptPath.parent_path() / (promptPath.stem().string() + ".bat");
     auto promptFile = promptPath.string();
     {
         std::ofstream out(promptFile, std::ios::binary | std::ios::trunc);
         out << initialPrompt;
     }
     transientFiles_.push_back(promptPath);
-    transientFiles_.push_back(batPath);
 
-    auto cmdLine = buildLegacyCommandLine(promptFile, resolvedCommand());
+    std::wstring cmdLine;
+    if (launch_profile.preset == LaunchPreset::Gemini) {
+        std::vector<std::string> cmd_parts;
+        appendCommandPrefix(cmd_parts, resolvedCommand());
+        std::vector<std::string> extra_args = splitResolvedCommandArgs(launch_profile.args);
+        
+        std::string full_cmd;
+        for (size_t i = 0; i < cmd_parts.size(); ++i) {
+            if (i > 0) full_cmd += " ";
+            full_cmd += team_app::quoteWindowsArgForCreateProcess(cmd_parts[i]);
+        }
+        for (const auto& arg : extra_args) {
+            full_cmd += " " + team_app::quoteWindowsArgForCreateProcess(arg);
+        }
+        
+        bool has_p = std::find(extra_args.begin(), extra_args.end(), "-p") != extra_args.end();
+        if (!has_p) {
+            full_cmd += " -p -";
+        }
+        cmdLine = utf8ToWide(full_cmd);
+    } else {
+        auto batPath = promptPath.parent_path() / (promptPath.stem().string() + ".bat");
+        transientFiles_.push_back(batPath);
+        cmdLine = buildLegacyCommandLine(promptFile, resolvedCommand());
+    }
+
     auto wcwd = resolved.wstring();
 
     STARTUPINFOW si = { sizeof(si) };
@@ -744,6 +763,12 @@ bool AgentProcess::spawnLegacy(const std::string& initialPrompt, const std::stri
         hOutputRead = nullptr;
         hInputWrite = nullptr;
         return false;
+    }
+
+    // Write the prompt to stdin for Gemini (matches prototype)
+    if (launch_profile.preset == LaunchPreset::Gemini) {
+        DWORD written = 0;
+        WriteFile(hInputWrite, initialPrompt.c_str(), (DWORD)initialPrompt.size(), &written, nullptr);
     }
 
     hProcess = pi.hProcess;
@@ -1217,7 +1242,6 @@ void AgentProcess::appendChunk(const char* data, size_t size) {
         case team_app::vtparse::Sequence::Kind::Control:
             if (seq.ch == '\n') plainDelta.push_back('\n');
             else if (seq.ch == '\t') plainDelta.push_back('\t');
-            else if (seq.ch == '\r') plainDelta.push_back('\n');
             break;
         case team_app::vtparse::Sequence::Kind::Escape:
         case team_app::vtparse::Sequence::Kind::Csi:
@@ -1258,7 +1282,7 @@ bool AgentProcess::queuePrompt(const std::string& prompt, const std::string& tag
         return false;
     }
 
-    if (codexExecTransport_) {
+    if (codexExecTransport_ || launch_profile.preset == LaunchPreset::Gemini) {
         if (runFinished_.load() && !finalizeFinishedRun()) {
             if (status == AgentStatus::Error) {
                 return false;
@@ -1673,6 +1697,11 @@ nlohmann::json AgentProcess::snapshotState() const {
         queued.push_back(queuedTaskToJson(task));
     }
 
+    auto tailBuffer = [](const std::string& buf, size_t max_chars) {
+        if (buf.size() <= max_chars) return buf;
+        return "[truncated] " + buf.substr(buf.size() - max_chars);
+    };
+
     json payload{
         {"id", id},
         {"role", role},
@@ -1683,8 +1712,8 @@ nlohmann::json AgentProcess::snapshotState() const {
         {"exit_code", exitCode},
         {"working_directory", workingDirectory_},
         {"session_thread_id", sessionThreadId_},
-        {"raw_output_buffer", rawOutputBuffer},
-        {"output_buffer", outputBuffer},
+        {"raw_output_buffer", tailBuffer(rawOutputBuffer, 25000)},
+        {"output_buffer", tailBuffer(outputBuffer, 25000)},
         {"queued_tasks", queued},
         {"codex_exec_transport", codexExecTransport_},
     };

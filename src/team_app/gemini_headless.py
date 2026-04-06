@@ -79,18 +79,37 @@ def candidate_cli_paths(program: str) -> list[str]:
     return [path for path in candidates if os.path.exists(path)]
 
 
+def extract_tags(text: str) -> tuple[str, str]:
+    import re
+    match = re.search(
+        r"start your answer with\s*(<<[^>]+>>)\s*and end your answer with\s*(<<[^>]+>>)",
+        text,
+        re.IGNORECASE
+    )
+    if match:
+        return match.group(1), match.group(2)
+    return "", ""
+
+
 def resolve_cli_parts(cli_parts: list[str]) -> list[str]:
     if not cli_parts:
         return ["gemini"]
     program = cli_parts[0]
     resolved_candidates = candidate_cli_paths(program)
     if resolved_candidates:
-        return [resolved_candidates[0], *cli_parts[1:]]
+        cli_path = resolved_candidates[0]
+        if cli_path.lower().endswith(".cmd"):
+            npm_dir = os.path.dirname(cli_path)
+            js_path = os.path.join(npm_dir, "node_modules", "@google", "gemini-cli", "bundle", "gemini.js")
+            if os.path.exists(js_path):
+                return [shutil.which("node") or "node", js_path, *cli_parts[1:]]
+        return [cli_path, *cli_parts[1:]]
     return cli_parts
 
 
 def main() -> int:
-    prompt = unwrap_protocol(sys.stdin.read()).strip()
+    raw_prompt = sys.stdin.read()
+    prompt = raw_prompt.strip()
     if not prompt:
         return unavailable("no prompt was provided")
 
@@ -103,8 +122,9 @@ def main() -> int:
         cli_parts = ["gemini"]
     cli_parts = resolve_cli_parts(cli_parts)
 
-    command = cli_parts + ["-p", prompt, "--output-format", "json", "--approval-mode", "plan"]
-    model = os.environ.get("WIZARD_TEAM_APP_GEMINI_MODEL", "").strip()
+    command = cli_parts + ["-p", "-", "--output-format", "json", "--approval-mode", "plan"]
+
+    model = os.environ.get("WIZARD_TEAM_APP_GEMINI_MODEL", "flash").strip()
     if model:
         command.extend(["--model", model])
 
@@ -113,14 +133,28 @@ def main() -> int:
     except ValueError:
         timeout_sec = 180
 
+    env = os.environ.copy()
+    state_vars = [
+        "GEMINI_PROJECT_ROOT",
+        "GEMINI_WORKSPACE_DIRS",
+        "GEMINI_PLANS_DIR",
+        "GEMINI_SESSION_ID",
+        "GEMINI_MEMORY_DIR",
+        "GEMINI_MODE"
+    ]
+    for key in state_vars:
+        env.pop(key, None)
+
     try:
         result = subprocess.run(
             command,
+            input=prompt,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=timeout_sec,
+            env=env,
         )
     except FileNotFoundError:
         return unavailable(f"`{cli_parts[0]}` is not installed or not on PATH")
@@ -140,7 +174,15 @@ def main() -> int:
         detail = tail_excerpt(stdout) or "empty Gemini CLI response"
         return unavailable(f"unexpected output: {detail}")
 
-    sys.stdout.write(response.rstrip() + "\n")
+    begin, end = extract_tags(raw_prompt)
+    final_output = response
+    if begin and end:
+        if begin not in response:
+            final_output = f"{begin}{final_output}"
+        if end not in response:
+            final_output = f"{final_output}{end}"
+
+    sys.stdout.write(final_output.rstrip() + "\n")
     return 0
 
 

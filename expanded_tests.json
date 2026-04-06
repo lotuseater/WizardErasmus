@@ -1,0 +1,82 @@
+[
+    {
+        "q": "All cats are mammals. Fluffy is a cat. Is Fluffy a mammal?",
+        "a": "Yes, Fluffy is a mammal."
+    },
+    {
+        "q": "If it rains, the ground gets wet. The ground is not wet. Did it rain?",
+        "a": "No, it did not rain."
+    },
+    {
+        "q": "Some A are B. All B are C. Are some A definitely C?",
+        "a": "Yes, some A are C."
+    },
+    {
+        "q": "A is taller than B. B is taller than C. Who is the tallest?",
+        "a": "A is the tallest."
+    },
+    {
+        "q": "Tell me a story about a brave knight and a dragon.",
+        "a": "Once upon a time, a brave knight named Cedric faced a fierce dragon..."
+    },
+    {
+        "q": "What happened to Hansel and Gretel in the forest?",
+        "a": "Hansel and Gretel were led into the forest and found a gingerbread house..."
+    },
+    {
+        "q": "Who did Cinderella leave her glass slipper for?",
+        "a": "Cinderella left her glass slipper for the Prince."
+    },
+    {
+        "q": "Describe a magical forest at night.",
+        "a": "The magical forest glowed with bioluminescent fungi under the silver moon..."
+    },
+    {
+        "q": "How do I open a file in C++?",
+        "a": "Plan: 1. Include <fstream>. 2. Create an ifstream object. 3. Call open()."
+    },
+    {
+        "q": "What are the steps to bake a cake?",
+        "a": "Plan: 1. Preheat oven. 2. Mix ingredients. 3. Bake for 30 minutes."
+    },
+    {
+        "q": "How does the Jaynesian decibel scale work?",
+        "a": "It converts probabilities to decibels using 10 * log10(p / (1-p)) for additive evidence."
+    },
+    {
+        "q": "Is a square a rectangle?",
+        "a": "Yes, a square is a special type of rectangle."
+    },
+    {
+        "q": "What is the capital of France?",
+        "a": "The capital of France is Paris."
+    },
+    {
+        "q": "Write a short poem about coding.",
+        "a": "Lines of logic, swift and clean, building worlds yet to be seen."
+    },
+    {
+        "q": "Explain the concept of entropy in one sentence.",
+        "a": "Entropy is a measure of disorder or randomness in a system."
+    },
+    {
+        "q": "I see a blue window. What does that mean?",
+        "a": "Blue zones are often informational or primary actions."
+    },
+    {
+        "q": "There is a red button in the corner. Should I click it?",
+        "a": "Red zones usually indicate alerts or destructive actions. Use caution."
+    },
+    {
+        "q": "What is the edge density of the main content area?",
+        "a": "The main content area has high edge density, likely containing UI elements."
+    },
+    {
+        "q": "What is at coordinates (0,0)?",
+        "a": "The TopBar area is located at the top of the screen (0,0)."
+    },
+    {
+        "q": "Is there anything dangerous on the screen?",
+        "a": "Check for red zones, which might indicate dangerous or destructive actions."
+    }
+]
