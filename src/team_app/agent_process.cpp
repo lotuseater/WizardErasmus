@@ -1974,6 +1974,18 @@ void AgentProcess::kill() {
     if (hProcess) {
         TerminateProcess(hProcess, 1);
     }
+    // Close the pseudo console BEFORE closing hOutputRead / joining the reader
+    // thread.  ConPTY keeps the output pipe alive as long as the pseudo console
+    // handle exists, so the reader thread's ReadFile blocks indefinitely even
+    // after the child process is terminated.
+    if (hPseudoConsole) {
+        if (auto closePseudoConsole = loadClosePseudoConsole()) {
+            closePseudoConsole(hPseudoConsole);
+        } else {
+            CloseHandle(hPseudoConsole);
+        }
+        hPseudoConsole = nullptr;
+    }
     cleanupTransientFiles();
 }
 

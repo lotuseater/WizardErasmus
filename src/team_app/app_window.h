@@ -59,6 +59,7 @@ struct CompletionReviewState {
 class AppWindow {
 public:
     void setRestoreRequestPath(const std::filesystem::path& path) { requested_restore_path_ = path; }
+    void setBuildFailedLogPath(const std::filesystem::path& path) { build_failed_log_path_ = path; }
     int run(HINSTANCE hInstance, int nCmdShow);
 
 private:
@@ -209,6 +210,8 @@ private:
                                      const std::string& role, const std::string& cwd);
     void handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt& prompt);
     void handleAgentTermination(AgentProcess* proc);
+    void scheduleSelfRebuild();
+    void handleBuildFailedOnStartup();
 
     void initAutomation();
     void pollAutomation();
@@ -400,6 +403,7 @@ private:
     std::filesystem::path artifact_dir_;
     std::filesystem::path run_artifact_dir_;
     std::filesystem::path requested_restore_path_;
+    std::filesystem::path build_failed_log_path_;
     std::filesystem::path restore_state_path_;
     std::string session_id_;
     std::string session_title_;

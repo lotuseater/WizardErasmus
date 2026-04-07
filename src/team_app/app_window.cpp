@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <optional>
 #include <random>
@@ -2286,6 +2287,8 @@ void AppWindow::onCreate(HWND hwnd) {
         addChatLine(L"Fenrus", L"Fenrus online. I will review the plan, challenge weak assumptions, and validate the final result.", kFenrusColor);
     }
 
+    handleBuildFailedOnStartup();
+
     RECT rc{};
     GetClientRect(hwnd_, &rc);
     onSize(rc.right, rc.bottom);
@@ -3538,6 +3541,9 @@ void AppWindow::onCommand(WORD id, WORD code) {
         applyProfileToAgent(selected_agent_id_, profile, false);
         break;
     }
+    case IDM_SELF_REBUILD:
+        scheduleSelfRebuild();
+        break;
     default:
         if (id >= IDM_RECENT_RESTORE_BASE &&
             id < IDM_RECENT_RESTORE_BASE + static_cast<WORD>(kMaxRecentRestoreSessions)) {
@@ -3615,6 +3621,8 @@ LRESULT AppWindow::onNotify(NMHDR* nmhdr) {
         AppendMenuW(menu, MF_STRING, IDM_AGENT_FORCE_CLAUDE_CODE, L"Force Claude Code");
         AppendMenuW(menu, MF_STRING, IDM_AGENT_FORCE_CODEX, L"Force Codex");
         AppendMenuW(menu, MF_STRING, IDM_AGENT_FORCE_CLAUDE, L"Force Claude (legacy)");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, IDM_SELF_REBUILD, L"Self-Rebuild (exit, build, relaunch)");
         TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd_, nullptr);
         DestroyMenu(menu);
         return 0;
@@ -3771,14 +3779,24 @@ void AppWindow::onDestroy() {
     shutting_down_ = true;
     ++project_scan_generation_;
 
-    if (project_scan_thread_.joinable()) {
-        project_scan_thread_.join();
-    }
-
+    // Kill agents first — they're the time-critical path for clean exit.
     appendRunLogEvent("run_end");
     persistRestorableSessionState(true);
     shutdownAutomation();
     agents_.clearAll();
+
+    // Bounded wait for the project scan thread — it may be blocked on a
+    // subprocess with a 15-second timeout, so we give it at most 3 seconds
+    // before detaching (it will finish on its own after the script exits).
+    if (project_scan_thread_.joinable()) {
+        auto future = std::async(std::launch::async, [this]() {
+            project_scan_thread_.join();
+        });
+        if (future.wait_for(std::chrono::seconds(3)) == std::future_status::timeout) {
+            project_scan_thread_.detach();
+        }
+    }
+
     cleanupAutomationArtifactsOnExit();
 
     if (font_ui_) DeleteObject(font_ui_);
@@ -3810,6 +3828,16 @@ void AppWindow::sendChatToErasmus() {
         addChatLine(L"System", L"Chat bootstrapped a new team run.", kDimText, true);
         onGoClicked(text);
         return;
+    }
+
+    // /rebuild chat command triggers self-rebuild.
+    {
+        std::string utf8 = toLowerCopy(trimCopy(toUtf8(text)));
+        if (utf8 == "/rebuild" || utf8 == "/self-rebuild") {
+            addChatLine(L"User", text, kUserColor);
+            scheduleSelfRebuild();
+            return;
+        }
     }
 
     addChatLine(L"User", text, kUserColor, plan_related);
@@ -7819,6 +7847,133 @@ void AppWindow::handleAgentTermination(AgentProcess* proc) {
     }
 }
 
+// ── Self-rebuild: exit → build → relaunch ─────────────────────────
+void AppWindow::scheduleSelfRebuild() {
+    std::filesystem::path repo_root = resolveRepoRoot();
+    if (repo_root.empty()) {
+        addChatLine(L"System", L"Self-rebuild failed: could not locate the Wizard Erasmus repo root.", kErrorColor);
+        return;
+    }
+
+    // 1. Persist session state so we can resume after relaunch.
+    persistRestorableSessionState(true);
+    std::filesystem::path state_path = restore_state_path_;
+    if (state_path.empty() || !std::filesystem::exists(state_path)) {
+        addChatLine(L"System", L"Self-rebuild failed: could not save session state.", kErrorColor);
+        return;
+    }
+
+    // 2. Resolve paths.
+    std::filesystem::path exe_path = std::filesystem::path(repo_root) / "build" / "src" / "team_app" / "wizard_team_app.exe";
+    std::filesystem::path prev_exe = exe_path;
+    prev_exe.replace_extension(".prev.exe");
+    std::filesystem::path build_log = repo_root / "build" / "self_rebuild.log";
+    std::filesystem::path script_path = repo_root / "build" / "self_rebuild.cmd";
+
+    // 3. Write the rebuild batch script.
+    //    It waits for us to exit, backs up the exe, builds, and relaunches.
+    DWORD our_pid = GetCurrentProcessId();
+    std::ofstream script(script_path, std::ios::binary | std::ios::trunc);
+    if (!script) {
+        addChatLine(L"System", L"Self-rebuild failed: could not write rebuild script.", kErrorColor);
+        return;
+    }
+    script
+        << "@echo off\r\n"
+        << "echo Wizard Team App self-rebuild starting...\r\n"
+        << "echo Waiting for PID " << our_pid << " to exit...\r\n"
+        << ":wait\r\n"
+        << "tasklist /FI \"PID eq " << our_pid << "\" 2>NUL | find /I \"" << our_pid << "\" >NUL\r\n"
+        << "if not errorlevel 1 (\r\n"
+        << "    timeout /t 1 /nobreak >NUL\r\n"
+        << "    goto wait\r\n"
+        << ")\r\n"
+        << "echo Process exited. Backing up current exe...\r\n"
+        << "if exist \"" << exe_path.string() << "\" (\r\n"
+        << "    copy /Y \"" << exe_path.string() << "\" \"" << prev_exe.string() << "\" >NUL 2>&1\r\n"
+        << ")\r\n"
+        << "echo Building...\r\n"
+        << "cd /d \"" << repo_root.string() << "\"\r\n"
+        << "cmake --build build --target wizard_team_app > \"" << build_log.string() << "\" 2>&1\r\n"
+        << "if errorlevel 1 (\r\n"
+        << "    echo Build FAILED. Relaunching previous build...\r\n"
+        << "    if exist \"" << prev_exe.string() << "\" (\r\n"
+        << "        start \"\" \"" << prev_exe.string() << "\" --restore-run \"" << state_path.string() << "\" --build-failed \"" << build_log.string() << "\"\r\n"
+        << "    ) else (\r\n"
+        << "        start \"\" \"" << exe_path.string() << "\" --restore-run \"" << state_path.string() << "\" --build-failed \"" << build_log.string() << "\"\r\n"
+        << "    )\r\n"
+        << "    exit /b 1\r\n"
+        << ")\r\n"
+        << "echo Build succeeded. Launching new build...\r\n"
+        << "start \"\" \"" << exe_path.string() << "\" --restore-run \"" << state_path.string() << "\"\r\n";
+    script.close();
+
+    // 4. Launch the script detached and exit.
+    addChatLine(L"System", L"Self-rebuild scheduled. Saving session and exiting for rebuild...", kAccent);
+    appendRunLogEvent("self_rebuild", "script=" + script_path.string());
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_MINIMIZE;
+    PROCESS_INFORMATION pi{};
+    std::wstring cmd = L"cmd.exe /c \"" + script_path.wstring() + L"\"";
+    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE,
+                       CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS,
+                       nullptr, repo_root.wstring().c_str(), &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    } else {
+        addChatLine(L"System", L"Self-rebuild failed: could not launch rebuild script.", kErrorColor);
+        return;
+    }
+
+    noteShutdownReason("self_rebuild");
+    PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+}
+
+void AppWindow::handleBuildFailedOnStartup() {
+    if (build_failed_log_path_.empty() || !std::filesystem::exists(build_failed_log_path_)) {
+        return;
+    }
+
+    std::ifstream log_file(build_failed_log_path_, std::ios::binary);
+    std::string log_text((std::istreambuf_iterator<char>(log_file)),
+                          std::istreambuf_iterator<char>());
+    log_file.close();
+
+    if (log_text.empty()) {
+        addChatLine(L"System", L"Self-rebuild failed but the build log is empty.", kErrorColor);
+        return;
+    }
+
+    // Truncate to a reasonable size for display and agent consumption.
+    constexpr size_t kMaxLogSize = 8000;
+    std::string truncated = log_text.size() > kMaxLogSize
+        ? "... (truncated)\n" + log_text.substr(log_text.size() - kMaxLogSize)
+        : log_text;
+
+    addChatLine(L"System",
+        L"SELF-REBUILD FAILED. The app was relaunched from the previous build. "
+        L"Build log follows — please investigate and fix the compilation errors.",
+        kErrorColor);
+    addChatLine(L"System", toWide(truncated), kErrorColor);
+
+    // Route the build failure to the current executor agent for investigation.
+    std::string prompt =
+        "URGENT: The Wizard Team App attempted a self-rebuild but the build failed. "
+        "You are running inside the previous (working) build. "
+        "Please investigate the build errors below, fix the source code, and then "
+        "trigger another self-rebuild by typing '/rebuild' in chat when ready.\n\n"
+        "Build log:\n```\n" + truncated + "\n```\n\n"
+        "The build command was: cmake --build build --target wizard_team_app\n"
+        "Fix the errors and reply with what you changed.";
+
+    // Route to whichever leader is available.
+    std::string agent_id = simple_execution_agent_.empty() ? "erasmus" : simple_execution_agent_;
+    routePromptToAgent(agent_id, prompt, L"System", true, "build-failure-investigation");
+}
+
 void AppWindow::launchSimpleExecution() {
     workers_launched_ = true;
     setPhase(Phase::Execution, "simple_execution_started");
@@ -8910,6 +9065,10 @@ bool AppWindow::automationInvoke(const std::string& action, std::string& error) 
     else if (key == "agent_force_claude") id = IDM_AGENT_FORCE_CLAUDE;
     else if (key == "close_app") {
         PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+        return true;
+    }
+    else if (key == "self_rebuild" || key == "rebuild") {
+        scheduleSelfRebuild();
         return true;
     }
     else if (key == "force_oversight" || key == "trigger_oversight") {

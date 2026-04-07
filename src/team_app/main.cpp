@@ -82,6 +82,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
                 std::wstring arg = argv[i] ? argv[i] : L"";
                 if (arg == L"--restore-run" && i + 1 < argc) {
                     app.setRestoreRequestPath(argv[++i]);
+                } else if (arg == L"--build-failed" && i + 1 < argc) {
+                    app.setBuildFailedLogPath(argv[++i]);
                 }
             }
             LocalFree(argv);

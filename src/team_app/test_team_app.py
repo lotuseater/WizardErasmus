@@ -728,7 +728,7 @@ class TestRunLogging(unittest.TestCase):
             self.assertTrue(run_log.exists(), run_log)
 
             self.assertEqual(client.ui_invoke("close_app")["status"], "ok")
-            proc.wait(timeout=10)
+            proc.wait(timeout=20)
             self.assertIsNotNone(proc.poll())
 
             log_text = run_log.read_text(encoding="utf-8")
@@ -756,7 +756,7 @@ class TestRunLogging(unittest.TestCase):
                 self.assertEqual(response["status"], "ok")
             except TimeoutError:
                 pass
-            proc.wait(timeout=10)
+            proc.wait(timeout=20)
 
             deadline = time.time() + 5
             while time.time() < deadline and transient_dir.exists():

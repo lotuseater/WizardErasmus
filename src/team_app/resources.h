@@ -30,6 +30,7 @@
 #define IDM_AGENT_FORCE_CODEX      2003
 #define IDM_AGENT_FORCE_CLAUDE     2004
 #define IDM_AGENT_FORCE_CLAUDE_CODE 2005
+#define IDM_SELF_REBUILD           2006
 #define IDM_RECENT_RESTORE_BASE    2100
 
 // ── Timer IDs ──────────────────────────────────────────────────────
