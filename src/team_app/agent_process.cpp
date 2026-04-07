@@ -224,6 +224,83 @@ std::optional<std::filesystem::path> discoverCodexCliPathImpl() {
     return std::nullopt;
 }
 
+std::optional<std::filesystem::path> discoverVsCodeClaudeExecutable() {
+    std::vector<std::filesystem::path> roots;
+    if (const char* user_profile = std::getenv("USERPROFILE")) {
+        roots.push_back(std::filesystem::path(user_profile) / ".vscode" / "extensions");
+    }
+    if (const char* home = std::getenv("HOME")) {
+        std::filesystem::path root = std::filesystem::path(home) / ".vscode" / "extensions";
+        if (std::find(roots.begin(), roots.end(), root) == roots.end()) {
+            roots.push_back(root);
+        }
+    }
+
+    std::optional<std::filesystem::path> best;
+    std::filesystem::file_time_type best_time{};
+    for (const auto& root : roots) {
+        std::error_code ec;
+        if (!std::filesystem::exists(root, ec) || ec) {
+            continue;
+        }
+        for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
+            if (ec || !entry.is_directory()) {
+                continue;
+            }
+            std::string name = entry.path().filename().string();
+            if (name.rfind("anthropic.claude-code-", 0) != 0) {
+                continue;
+            }
+            std::filesystem::path candidate = entry.path() / "bin" / "claude.exe";
+            if (!std::filesystem::exists(candidate, ec) || ec) {
+                continue;
+            }
+            auto modified = std::filesystem::last_write_time(candidate, ec);
+            if (ec) {
+                modified = std::filesystem::file_time_type::min();
+            }
+            if (!best || modified > best_time) {
+                best = candidate;
+                best_time = modified;
+            }
+        }
+    }
+    return best;
+}
+
+std::optional<std::filesystem::path> discoverNpmClaudeWrapper() {
+    std::vector<std::filesystem::path> candidates;
+    if (const char* appdata = std::getenv("APPDATA")) {
+        candidates.push_back(std::filesystem::path(appdata) / "npm" / "claude.cmd");
+    }
+    if (const char* user_profile = std::getenv("USERPROFILE")) {
+        candidates.push_back(std::filesystem::path(user_profile) / ".npm-global" / "claude.cmd");
+    }
+    for (const auto& candidate : candidates) {
+        std::error_code ec;
+        if (std::filesystem::exists(candidate, ec) && !ec) {
+            return candidate;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<std::filesystem::path> discoverClaudeCliPathImpl() {
+    if (auto direct = searchPathForExecutable(L"claude.exe")) {
+        return direct;
+    }
+    if (auto vscode = discoverVsCodeClaudeExecutable()) {
+        return vscode;
+    }
+    if (auto wrapper = searchPathForExecutable(L"claude.cmd")) {
+        return wrapper;
+    }
+    if (auto npm = discoverNpmClaudeWrapper()) {
+        return npm;
+    }
+    return std::nullopt;
+}
+
 bool needsCmdWrapper(const std::string& command) {
     std::filesystem::path path(command);
     std::string ext = path.extension().string();
@@ -400,6 +477,7 @@ bool looksTransientCodexFailure(const std::string& diagnostic) {
 
 std::string launchPresetName(LaunchPreset preset) {
     switch (preset) {
+    case LaunchPreset::ClaudeCode: return "claude-code";
     case LaunchPreset::Codex: return "codex";
     case LaunchPreset::ClaudeLegacy: return "claude-legacy";
     case LaunchPreset::CustomLegacy: return "custom-legacy";
@@ -413,6 +491,9 @@ LaunchPreset launchPresetFromName(std::string value) {
     std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) {
         return static_cast<char>(std::tolower(ch));
     });
+    if (value == "claude-code") {
+        return LaunchPreset::ClaudeCode;
+    }
     if (value == "codex") {
         return LaunchPreset::Codex;
     }
@@ -425,7 +506,7 @@ LaunchPreset launchPresetFromName(std::string value) {
     if (value == "gemini") {
         return LaunchPreset::Gemini;
     }
-    return LaunchPreset::Codex;
+    return LaunchPreset::ClaudeCode;
 }
 
 std::string sessionBackendName(SessionBackend backend) {
@@ -479,7 +560,6 @@ AgentStatus agentStatusFromName(std::string value) {
 
 json launchProfileToJson(const LaunchProfile& profile) {
     LaunchProfile normalized = profile;
-    normalized.model.clear();
     return json{
         {"preset", launchPresetName(normalized.preset)},
         {"use_default", normalized.use_default},
@@ -503,7 +583,6 @@ LaunchProfile launchProfileFromJson(const json& payload) {
     profile.dangerous_mode = payload.value("dangerous_mode", profile.dangerous_mode);
     profile.interactive_backend = sessionBackendFromName(
         payload.value("interactive_backend", sessionBackendName(profile.interactive_backend)));
-    profile.model.clear();
     return profile;
 }
 
@@ -521,11 +600,30 @@ bool codexCliAvailable() {
     return !resolveCodexCliPath().empty();
 }
 
+std::string resolveClaudeCliPath() {
+    static const std::string cached = []() -> std::string {
+        if (auto path = discoverClaudeCliPathImpl()) {
+            return wideToUtf8(path->wstring());
+        }
+        return {};
+    }();
+    return cached;
+}
+
+bool claudeCliAvailable() {
+    return !resolveClaudeCliPath().empty();
+}
+
 std::string AgentProcess::resolvedCommand() const {
     if (!launch_profile.command.empty()) {
         return launch_profile.command;
     }
     switch (launch_profile.preset) {
+    case LaunchPreset::ClaudeCode:
+        if (std::string cli = resolveClaudeCliPath(); !cli.empty()) {
+            return cli;
+        }
+        return "claude";
     case LaunchPreset::Codex:
         if (std::string cli = resolveCodexCliPath(); !cli.empty()) {
             return cli;
@@ -552,7 +650,7 @@ std::wstring AgentProcess::buildCodexExecCommandLine(const QueuedTask& task) con
         command_prefix,
         workingDirectory_,
         sessionThreadId_,
-        "",
+        launch_profile.model,
         splitResolvedCommandArgs(launch_profile.args),
         launch_profile.dangerous_mode,
         task.resume_context,
@@ -591,11 +689,23 @@ void AgentProcess::appendExecTraceLocked(const QueuedTask& task, const std::wstr
 std::wstring AgentProcess::buildConPtyCommandLine(const std::string& cwd) const {
     std::vector<std::string> args;
     appendCommandPrefix(args, resolvedCommand());
-    if (launch_profile.preset == LaunchPreset::Codex) {
+    if (launch_profile.preset == LaunchPreset::ClaudeCode) {
+        if (launch_profile.dangerous_mode) {
+            args.push_back("--dangerously-skip-permissions");
+        }
+        if (!launch_profile.model.empty()) {
+            args.push_back("--model");
+            args.push_back(launch_profile.model);
+        }
+    } else if (launch_profile.preset == LaunchPreset::Codex) {
         args.push_back("-C");
         args.push_back(cwd);
         if (launch_profile.dangerous_mode) {
             args.push_back("--dangerously-bypass-approvals-and-sandbox");
+        }
+        if (!launch_profile.model.empty()) {
+            args.push_back("--model");
+            args.push_back(launch_profile.model);
         }
     }
     for (const auto& extra : splitResolvedCommandArgs(launch_profile.args)) {
@@ -622,6 +732,13 @@ std::wstring AgentProcess::buildLegacyCommandLine(const std::string& promptFile,
         }
         script << quoteCmdArg(cmd_parts[i]);
     }
+    // Claude Code needs --dangerously-skip-permissions for autonomous operation.
+    if (launch_profile.preset == LaunchPreset::ClaudeCode && launch_profile.dangerous_mode) {
+        script << " --dangerously-skip-permissions";
+    }
+    if (!launch_profile.model.empty()) {
+        script << " --model " << quoteCmdArg(launch_profile.model);
+    }
     for (const auto& extra : extra_args) {
         script << ' ' << quoteCmdArg(extra);
     }
@@ -645,10 +762,11 @@ std::wstring AgentProcess::buildLegacyCommandLine(const std::string& promptFile,
 
 bool AgentProcess::spawn(const LaunchProfile& profile, const std::string& initialPrompt, const std::string& cwd) {
     launch_profile = profile;
-    launch_profile.model.clear();
+    bool is_codex_exec = (profile.preset == LaunchPreset::Codex);
     bool use_conpty =
         profile.interactive_backend == SessionBackend::ConPty &&
-        (profile.preset == LaunchPreset::Codex || profile.preset == LaunchPreset::CustomLegacy || profile.preset == LaunchPreset::Gemini);
+        (is_codex_exec || profile.preset == LaunchPreset::ClaudeCode ||
+         profile.preset == LaunchPreset::CustomLegacy || profile.preset == LaunchPreset::Gemini);
     backend = use_conpty
         ? SessionBackend::ConPty
         : SessionBackend::LegacyPipe;
@@ -662,8 +780,13 @@ bool AgentProcess::spawn(const LaunchProfile& profile, const std::string& initia
     terminal.clear();
     activeTask_.reset();
     queuedTasks_.clear();
-    interactiveReady_ = (backend != SessionBackend::ConPty) || profile.preset != LaunchPreset::Codex;
-    codexExecTransport_ = (backend == SessionBackend::ConPty && profile.preset == LaunchPreset::Codex);
+    // ClaudeCode uses ConPty interactive mode (not exec transport).
+    // Codex uses exec transport (one subprocess per prompt with JSON output).
+    // Both ClaudeCode and Codex need startup readiness detection before accepting input.
+    bool needs_ready_detection = (backend == SessionBackend::ConPty) &&
+        (profile.preset == LaunchPreset::ClaudeCode || profile.preset == LaunchPreset::Codex);
+    interactiveReady_ = !needs_ready_detection;
+    codexExecTransport_ = (backend == SessionBackend::ConPty && is_codex_exec);
     runFinished_ = false;
     workingDirectory_ = resolveWorkingDir(cwd).string();
     sessionThreadId_.clear();
@@ -695,7 +818,11 @@ bool AgentProcess::spawnLegacy(const std::string& initialPrompt, const std::stri
 
     if (!CreatePipe(&hOutputRead, &outputWrite, &sa, 0)) return false;
     SetHandleInformation(hOutputRead, HANDLE_FLAG_INHERIT, 0);
-    if (!CreatePipe(&inputRead, &hInputWrite, &sa, 0)) return false;
+    if (!CreatePipe(&inputRead, &hInputWrite, &sa, 0)) {
+        CloseHandle(hOutputRead); hOutputRead = nullptr;
+        CloseHandle(outputWrite);
+        return false;
+    }
     SetHandleInformation(hInputWrite, HANDLE_FLAG_INHERIT, 0);
 
     auto resolved = resolveWorkingDir(cwd);
@@ -794,8 +921,21 @@ bool AgentProcess::spawnConPty(const std::string& initialPrompt, const std::stri
 
     if (!CreatePipe(&inputRead, &hInputWrite, &sa, 0)) return false;
     SetHandleInformation(hInputWrite, HANDLE_FLAG_INHERIT, 0);
-    if (!CreatePipe(&hOutputRead, &outputWrite, &sa, 0)) return false;
+    if (!CreatePipe(&hOutputRead, &outputWrite, &sa, 0)) {
+        CloseHandle(inputRead);
+        CloseHandle(hInputWrite); hInputWrite = nullptr;
+        return false;
+    }
     SetHandleInformation(hOutputRead, HANDLE_FLAG_INHERIT, 0);
+
+    // Cleanup helper: on any error after pipes are created, close all member
+    // handles so we don't leak hInputWrite / hOutputRead.
+    auto fail = [&](HPCON_HANDLE pseudo_to_close) {
+        resetChildHandles();
+        if (pseudo_to_close) closePseudoConsole(pseudo_to_close);
+        status = AgentStatus::Error;
+        return false;
+    };
 
     COORD size{ 120, 40 };
     HPCON_HANDLE pseudo = nullptr;
@@ -803,12 +943,7 @@ bool AgentProcess::spawnConPty(const std::string& initialPrompt, const std::stri
     CloseHandle(inputRead);
     CloseHandle(outputWrite);
     if (FAILED(hr)) {
-        status = AgentStatus::Error;
-        if (hInputWrite) CloseHandle(hInputWrite);
-        if (hOutputRead) CloseHandle(hOutputRead);
-        hInputWrite = nullptr;
-        hOutputRead = nullptr;
-        return false;
+        return fail(nullptr);
     }
 
     SIZE_T attrSize = 0;
@@ -816,16 +951,12 @@ bool AgentProcess::spawnConPty(const std::string& initialPrompt, const std::stri
     std::vector<unsigned char> attrBuf(attrSize);
     auto* attrList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuf.data());
     if (!InitializeProcThreadAttributeList(attrList, 1, 0, &attrSize)) {
-        closePseudoConsole(pseudo);
-        status = AgentStatus::Error;
-        return false;
+        return fail(pseudo);
     }
     if (!UpdateProcThreadAttribute(attrList, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
                                    pseudo, sizeof(pseudo), nullptr, nullptr)) {
         DeleteProcThreadAttributeList(attrList);
-        closePseudoConsole(pseudo);
-        status = AgentStatus::Error;
-        return false;
+        return fail(pseudo);
     }
 
     auto resolved = resolveWorkingDir(cwd);
@@ -851,9 +982,7 @@ bool AgentProcess::spawnConPty(const std::string& initialPrompt, const std::stri
     DeleteProcThreadAttributeList(attrList);
 
     if (!ok) {
-        closePseudoConsole(pseudo);
-        status = AgentStatus::Error;
-        return false;
+        return fail(pseudo);
     }
 
     hPseudoConsole = pseudo;
@@ -884,6 +1013,10 @@ void AgentProcess::resetChildHandles() {
     if (hPseudoConsole) {
         if (auto closePseudoConsole = loadClosePseudoConsole()) {
             closePseudoConsole(hPseudoConsole);
+        } else {
+            // Fallback: if ClosePseudoConsole can't be loaded, use CloseHandle
+            // to avoid leaking the kernel object.
+            CloseHandle(hPseudoConsole);
         }
         hPseudoConsole = nullptr;
     }
@@ -1254,8 +1387,14 @@ void AgentProcess::appendChunk(const char* data, size_t size) {
     pendingOutput += plainDelta;
     hasNewOutput = !pendingOutput.empty();
     if (isInteractive() && !interactiveReady_) {
+        // Codex readiness: look for "OpenAI Codex" or "/skills" in startup banner.
+        // Claude Code readiness: TUI uses cursor positioning so spaces between words
+        // are CSI sequences that get stripped.  The plain buffer contains "ClaudeCode"
+        // (no space).  Also check for "/help" which appears in both CLIs.
         if (outputBuffer.find("OpenAI Codex") != std::string::npos ||
-            outputBuffer.find("/skills") != std::string::npos) {
+            outputBuffer.find("/skills") != std::string::npos ||
+            outputBuffer.find("ClaudeCode") != std::string::npos ||
+            outputBuffer.find("/help") != std::string::npos) {
             interactiveReady_ = true;
         }
     }
@@ -1825,7 +1964,6 @@ bool AgentProcess::resumeRestoredQueue() {
 void AgentProcess::applyLaunchProfile(const LaunchProfile& profile) {
     std::lock_guard lock(outputMutex);
     launch_profile = profile;
-    launch_profile.model.clear();
 }
 
 void AgentProcess::kill() {
@@ -1841,19 +1979,17 @@ void AgentProcess::kill() {
 
 AgentProcess::~AgentProcess() {
     kill();
+    // Close hOutputRead first to unblock the reader thread's ReadFile.
+    if (hOutputRead) {
+        CloseHandle(hOutputRead);
+        hOutputRead = nullptr;
+    }
     if (readerThread.joinable()) {
-        if (hOutputRead) {
-            CloseHandle(hOutputRead);
-            hOutputRead = nullptr;
-        }
         readerThread.join();
     }
-    if (hProcess) CloseHandle(hProcess);
-    if (hPseudoConsole) {
-        if (auto closePseudoConsole = loadClosePseudoConsole()) {
-            closePseudoConsole(hPseudoConsole);
-        }
-    }
+    // resetChildHandles closes hInputWrite, hProcess, hPseudoConsole (and nulls them).
+    // hOutputRead is already nullptr so won't double-close.
+    resetChildHandles();
 }
 
 std::filesystem::path AgentProcess::artifactDir() const {

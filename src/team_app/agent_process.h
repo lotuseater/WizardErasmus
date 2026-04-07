@@ -20,6 +20,7 @@
 enum class AgentStatus { Starting, Running, Done, Error };
 
 enum class LaunchPreset {
+    ClaudeCode,
     Codex,
     ClaudeLegacy,
     CustomLegacy,
@@ -32,7 +33,7 @@ enum class SessionBackend {
 };
 
 struct LaunchProfile {
-    LaunchPreset preset = LaunchPreset::Codex;
+    LaunchPreset preset = LaunchPreset::ClaudeCode;
     bool use_default = true;
     std::string command;
     std::string args;
@@ -229,3 +230,5 @@ private:
 std::string launchPresetName(LaunchPreset preset);
 std::string resolveCodexCliPath();
 bool codexCliAvailable();
+std::string resolveClaudeCliPath();
+bool claudeCliAvailable();

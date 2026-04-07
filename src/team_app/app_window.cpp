@@ -288,7 +288,8 @@ bool startsWith(const std::wstring& text, const wchar_t* prefix) {
 
 bool looksLikeRecoverableCodexExecArgvBug(std::string_view detail) {
     return detail.find("error: unexpected argument") != std::string_view::npos &&
-        detail.find("Usage: codex exec") != std::string_view::npos;
+        (detail.find("Usage: codex exec") != std::string_view::npos ||
+         detail.find("Usage: claude exec") != std::string_view::npos);
 }
 
 struct FontSearchState {
@@ -1172,12 +1173,16 @@ std::string resolvedLaunchCommandPreview(const LaunchProfile& profile) {
         return profile.command;
     }
     switch (profile.preset) {
+    case LaunchPreset::ClaudeCode:
+        return resolveClaudeCliPath();
     case LaunchPreset::Codex:
         return resolveCodexCliPath();
     case LaunchPreset::ClaudeLegacy:
         return "claude";
     case LaunchPreset::CustomLegacy:
         return "cmd.exe";
+    case LaunchPreset::Gemini:
+        return "gemini";
     }
     return {};
 }
@@ -1220,13 +1225,22 @@ std::string readOnlyReviewRules() {
 
 LaunchPreset launchPresetFromName(std::string value) {
     value = toLowerCopy(trimCopy(value));
+    if (value == "claude-code") {
+        return LaunchPreset::ClaudeCode;
+    }
+    if (value == "codex") {
+        return LaunchPreset::Codex;
+    }
     if (value == "claude" || value == "claude-legacy") {
         return LaunchPreset::ClaudeLegacy;
     }
     if (value == "custom" || value == "custom-legacy") {
         return LaunchPreset::CustomLegacy;
     }
-    return LaunchPreset::Codex;
+    if (value == "gemini") {
+        return LaunchPreset::Gemini;
+    }
+    return LaunchPreset::ClaudeCode;
 }
 
 std::string sessionBackendName(SessionBackend backend) {
@@ -1239,13 +1253,16 @@ SessionBackend sessionBackendFromName(std::string value) {
 }
 
 LaunchProfile normalizeLaunchProfileForTeamApp(LaunchProfile profile) {
-    profile.model.clear();
     return profile;
+}
+
+bool isExecPreset(LaunchPreset preset) {
+    return preset == LaunchPreset::ClaudeCode || preset == LaunchPreset::Codex;
 }
 
 bool usesInteractiveAgentSession(const LaunchProfile& profile) {
     return profile.interactive_backend == SessionBackend::ConPty &&
-           (profile.preset == LaunchPreset::Codex || profile.preset == LaunchPreset::CustomLegacy);
+           (isExecPreset(profile.preset) || profile.preset == LaunchPreset::CustomLegacy);
 }
 
 std::string eranaLaunchCommand() {
@@ -2208,10 +2225,11 @@ void AppWindow::onCreate(HWND hwnd) {
     status_brush_ = CreateSolidBrush(RGB(8, 16, 18));
     status_divider_brush_ = CreateSolidBrush(RGB(0, 176, 190));
 
-    default_profile_.preset = LaunchPreset::Codex;
+    default_profile_.preset = LaunchPreset::ClaudeCode;
     default_profile_.use_default = false;
-    default_profile_.interactive_backend = SessionBackend::ConPty;
+    default_profile_.interactive_backend = SessionBackend::LegacyPipe;
     default_profile_.dangerous_mode = true;
+    default_profile_.model = "claude-opus-4-6";
     shutting_down_ = false;
     if (const char* env = std::getenv("WIZARD_TEAM_APP_HEADLESS_PROMPTS")) {
         headless_prompts_ = std::string_view(env) == "1";
@@ -2316,6 +2334,7 @@ void AppWindow::createToolbar(HWND parent, HINSTANCE hInst) {
         0, 0, 0, 200, parent, reinterpret_cast<HMENU>(IDC_LAUNCHER_COMBO), hInst, nullptr);
     enableDarkChrome(launcher_combo_, L"DarkMode_CFD");
     SendMessageW(launcher_combo_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
+    ComboBox_AddString(launcher_combo_, L"Claude Code");
     ComboBox_AddString(launcher_combo_, L"Codex");
     ComboBox_AddString(launcher_combo_, L"Claude (legacy)");
     ComboBox_AddString(launcher_combo_, L"Custom (legacy)");
@@ -3353,13 +3372,16 @@ LaunchProfile AppWindow::buildProfileFromToolbar(bool use_default) const {
     LaunchProfile profile;
     profile.use_default = use_default;
     profile.preset = presetFromComboIndex(ComboBox_GetCurSel(launcher_combo_));
+    // Codex uses ConPty (exec transport with per-prompt subprocesses).
+    // ClaudeCode uses LegacyPipe (--print mode: prompt via stdin, response on stdout).
+    // Claude Code's ink TUI absorbs Enter during paste, making ConPty unreliable.
     profile.interactive_backend = (profile.preset == LaunchPreset::Codex)
         ? SessionBackend::ConPty
         : SessionBackend::LegacyPipe;
     profile.dangerous_mode = Button_GetCheck(danger_check_) == BST_CHECKED;
 
     std::wstring raw_command = trimCopy(controlText(command_edit_));
-    if (profile.preset == LaunchPreset::Codex) {
+    if (isExecPreset(profile.preset)) {
         profile.command = toUtf8(raw_command);
     } else {
         for (const auto& part : splitCommandLineWindows(raw_command)) {
@@ -3477,6 +3499,13 @@ void AppWindow::onCommand(WORD id, WORD code) {
     case IDM_AGENT_OVERRIDE_CURRENT:
         applyProfileToAgent(selected_agent_id_, buildProfileFromToolbar(false), false);
         break;
+    case IDM_AGENT_FORCE_CLAUDE_CODE: {
+        LaunchProfile profile = buildProfileFromToolbar(false);
+        profile.preset = LaunchPreset::ClaudeCode;
+        profile.interactive_backend = SessionBackend::LegacyPipe;
+        applyProfileToAgent(selected_agent_id_, profile, false);
+        break;
+    }
     case IDM_AGENT_FORCE_CODEX: {
         LaunchProfile profile = buildProfileFromToolbar(false);
         profile.preset = LaunchPreset::Codex;
@@ -3568,6 +3597,7 @@ LRESULT AppWindow::onNotify(NMHDR* nmhdr) {
         AppendMenuW(menu, MF_STRING, IDM_AGENT_USE_DEFAULT, L"Inherit Shared Default");
         AppendMenuW(menu, MF_STRING, IDM_AGENT_OVERRIDE_CURRENT, L"Override With Toolbar");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, IDM_AGENT_FORCE_CLAUDE_CODE, L"Force Claude Code");
         AppendMenuW(menu, MF_STRING, IDM_AGENT_FORCE_CODEX, L"Force Codex");
         AppendMenuW(menu, MF_STRING, IDM_AGENT_FORCE_CLAUDE, L"Force Claude (legacy)");
         TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd_, nullptr);
@@ -3620,6 +3650,13 @@ LRESULT AppWindow::onNotify(NMHDR* nmhdr) {
 void AppWindow::onTimer(UINT_PTR id) {
     switch (id) {
     case IDT_OUTPUT_POLL: {
+        // Re-entrancy guard: handleCompletedPrompt and pollAutomation can
+        // post messages that recurse back into this poll case while we still
+        // hold raw pointers from agents_.getAll().
+        if (output_poll_in_progress_) break;
+        output_poll_in_progress_ = true;
+        struct PollGuard { bool& flag; ~PollGuard() { flag = false; } } guard{ output_poll_in_progress_ };
+
         pollAutomation();
         bool state_transition = false;
         agents_.pollOutput([this](AgentProcess* proc, const std::string&) {
@@ -4173,7 +4210,7 @@ std::string AppWindow::buildAgentAttentionSummary(const std::string& agent_id) c
     if (pending_it != pending_agent_resumes_.end()) {
         const PendingResume& pending = pending_it->second;
         std::ostringstream note;
-        note << "paused after a Codex failure";
+        note << "paused after a CLI exec failure";
         if (pending.wait_for_network && !network_available_) {
             note << "; waiting for network before automatic retry";
         } else if (pending.automatic_retry) {
@@ -4198,10 +4235,10 @@ std::string AppWindow::buildAgentAttentionSummary(const std::string& agent_id) c
 
     if (auto* proc = latestProcessForAgent(agent_id)) {
         if (proc->waitingForServerReply()) {
-            notes.push_back("request accepted by Codex; waiting_for_server_reply_seconds=" +
+            notes.push_back("request accepted by agent CLI; waiting_for_server_reply_seconds=" +
                 std::to_string(proc->serverWaitDurationMs() / 1000ULL));
         } else if (proc->serverTurnStarted() && proc->awaitingResponse()) {
-            notes.push_back("Codex accepted this turn and response output has started");
+            notes.push_back("agent CLI accepted this turn and response output has started");
         }
         if (proc->runDurationMs() >= kWorkerSoftRuntimeMs) {
             notes.push_back("run_seconds=" + std::to_string(proc->runDurationMs() / 1000ULL));
@@ -4639,21 +4676,28 @@ bool AppWindow::isResumeCommand(const std::wstring& text) const {
         normalized == "carry on";
 }
 
+std::string AppWindow::cliPresetLabel() const {
+    return isExecPreset(default_profile_.preset) &&
+           default_profile_.preset == LaunchPreset::ClaudeCode
+        ? "Claude Code" : "Codex";
+}
+
 std::string AppWindow::codexStartupPauseDetail() const {
+    std::string cli = cliPresetLabel();
     if (trust_status_ == "prompt_required") {
-        return "Codex startup is blocked until project trust is approved.";
+        return cli + " startup is blocked until project trust is approved.";
     }
     if (trust_status_ == "denied") {
-        return "Codex startup is blocked because project trust was denied.";
+        return cli + " startup is blocked because project trust was denied.";
     }
     if (trust_status_ == "write_failed") {
-        return "Codex startup is blocked because Team App could not write the trusted project entry.";
+        return cli + " startup is blocked because Team App could not write the trusted project entry.";
     }
-    if (mcp_status_ == "missing_codex") {
-        return "Codex startup is blocked because the Codex CLI was not found.";
+    if (mcp_status_ == "missing_codex" || mcp_status_ == "missing_claude") {
+        return cli + " startup is blocked because the " + cli + " CLI was not found.";
     }
     if (mcp_status_ == "missing_bridge") {
-        return "Codex startup is blocked because the wizard-codex MCP bridge was not found.";
+        return cli + " startup is blocked because the MCP bridge was not found.";
     }
     if (mcp_status_ == "query_timeout" ||
         mcp_status_ == "repair_failed" ||
@@ -4661,36 +4705,37 @@ std::string AppWindow::codexStartupPauseDetail() const {
         mcp_status_ == "add_failed" ||
         mcp_status_ == "add_timeout") {
         if (!mcp_detail_.empty()) {
-            return "Codex startup is blocked because MCP setup failed: " + mcp_detail_;
+            return cli + " startup is blocked because MCP setup failed: " + mcp_detail_;
         }
-        return "Codex startup is blocked because MCP setup failed.";
+        return cli + " startup is blocked because MCP setup failed.";
     }
     if (!mcp_detail_.empty()) {
-        return "Codex startup is blocked: " + mcp_detail_;
+        return cli + " startup is blocked: " + mcp_detail_;
     }
-    return "Codex startup failed before the prompt could run.";
+    return cli + " startup failed before the prompt could run.";
 }
 
 std::wstring AppWindow::codexStartupPauseMessage(const std::wstring& label) const {
-    std::wstring message = label + L" paused before Codex could start. ";
+    std::wstring cli = toWide(cliPresetLabel());
+    std::wstring message = label + L" paused before " + cli + L" could start. ";
     if (trust_status_ == "prompt_required") {
         message += L"Project trust approval is still required.";
     } else if (trust_status_ == "denied") {
         message += L"Project trust was denied.";
     } else if (trust_status_ == "write_failed") {
         message += L"Team App could not write the trusted-project entry.";
-    } else if (mcp_status_ == "missing_codex") {
-        message += L"The Codex CLI was not found.";
+    } else if (mcp_status_ == "missing_codex" || mcp_status_ == "missing_claude") {
+        message += L"The " + cli + L" CLI was not found.";
     } else if (mcp_status_ == "missing_bridge") {
-        message += L"The wizard-codex MCP bridge was not found.";
+        message += L"The MCP bridge was not found.";
     } else if (mcp_status_ == "query_timeout" ||
                mcp_status_ == "repair_failed" ||
                mcp_status_ == "repair_timeout" ||
                mcp_status_ == "add_failed" ||
                mcp_status_ == "add_timeout") {
-        message += L"Codex startup requirements are not ready yet.";
+        message += cli + L" startup requirements are not ready yet.";
     } else {
-        message += L"Codex startup failed.";
+        message += cli + L" startup failed.";
     }
     message += L" The original prompt was kept. Resolve the startup issue, then type 'go on' in Chat or any terminal input to continue.";
     return message;
@@ -4845,7 +4890,7 @@ int AppWindow::resumePendingAgentPrompts(const std::wstring& trigger_source, boo
             if (pending.wait_for_network) {
                 notice += L"network connectivity recovered.";
             } else {
-                notice += L"a transient Codex failure.";
+                notice += L"a transient CLI exec failure.";
             }
         } else {
             notice += trigger_source + L" requested continuation.";
@@ -6106,7 +6151,7 @@ std::string AppWindow::buildOversightPrompt(const std::string& supervisor_id) {
                 }
                 prompt
                     << "Use REDIRECT or STOP when the executor is drifting, blocked, over-researching, or taking too long without producing the concrete requested artifact. "
-                    << "Treat paused Codex failures as blocked. The app will retry transient Codex failures automatically when possible, so only redirect or stop when the work itself should change. "
+                    << "Treat paused CLI failures as blocked. The app will retry transient CLI failures automatically when possible, so only redirect or stop when the work itself should change. "
                     << "Return only the executor directive line. No extra prose.\n\n";
             } else {
                 std::string peer_id = peerLeaderId(supervisor_id);
@@ -6128,8 +6173,8 @@ std::string AppWindow::buildOversightPrompt(const std::string& supervisor_id) {
                     << "After the worker lines you may optionally add one line in this format:\n"
                     << "LEADER_NOTE | <short corrective note for " << promptIdentityForAgent(peer_id) << ">\n\n"
                     << "Use REDIRECT or STOP when a worker is drifting, over-researching, blocked, or taking too long without producing the concrete requested artifact. "
-                    << "Treat paused Codex failures and workers stuck in sub-planning without launching subworkers as blocked. "
-                    << "The app will retry transient Codex failures automatically when possible, so only redirect or stop when the work itself should change. "
+                    << "Treat paused CLI failures and workers stuck in sub-planning without launching subworkers as blocked. "
+                    << "The app will retry transient CLI failures automatically when possible, so only redirect or stop when the work itself should change. "
                     << "Use LEADER_NOTE when the other leader is missing a concrete risk, overcomplicating the work, or should change emphasis. "
                     << "Do not tell the other leader to stop. "
                     << "Return only the worker lines and an optional LEADER_NOTE line. No extra prose.\n\n";
@@ -6150,7 +6195,7 @@ std::string AppWindow::buildOversightPrompt(const std::string& supervisor_id) {
                 prompt << child_id << ": CONTINUE\n";
             }
             prompt << "\nUse REDIRECT or STOP when a subworker is drifting, blocked, or taking too long without producing the requested artifact. "
-                   << "Treat paused Codex failures as blocked. The app retries transient Codex failures automatically when possible, so only redirect or stop when the work itself should change. "
+                   << "Treat paused CLI failures as blocked. The app retries transient CLI failures automatically when possible, so only redirect or stop when the work itself should change. "
                    << "Return only the subworker directive lines. No extra prose.\n\n";
             if (auto it = worker_subplan_states_.find(supervisor_id); it != worker_subplan_states_.end()) {
                 prompt << "Your assignment from Erasmus:\n" << it->second.assignment << "\n\n";
@@ -6682,7 +6727,7 @@ AgentProcess* AppWindow::ensureAgentSession(const std::string& id, const std::ws
     if (!usesInteractiveAgentSession(profile)) {
         return nullptr;
     }
-    if (profile.preset == LaunchPreset::Codex && !ensureCodexEnvironment(profile, cwd)) {
+    if (isExecPreset(profile.preset) && !ensureCodexEnvironment(profile, cwd)) {
         return nullptr;
     }
 
@@ -6720,7 +6765,7 @@ void AppWindow::routePromptToAgent(const std::string& agent_id, const std::strin
     if (usesInteractiveAgentSession(profile)) {
         AgentProcess* proc = ensureAgentSession(agent_id, label, role, cwd);
         if (!proc) {
-            if (profile.preset == LaunchPreset::Codex) {
+            if (isExecPreset(profile.preset)) {
                 preserveCodexPromptForRetry(agent_id, label, prompt, tag);
             } else if (isEranaId(agent_id)) {
                 addChatLine(L"Erana", L"Gemini unavailable: failed to start the Gemini CLI session.", kDimText, true);
@@ -6731,7 +6776,7 @@ void AppWindow::routePromptToAgent(const std::string& agent_id, const std::strin
         bool resume_context = !usesFreshReviewContext(tag);
         bool prioritize = startsWith(tag, "manual-");
         if (!proc->queuePrompt(prompt, tag, resume_context, prioritize)) {
-            if (profile.preset == LaunchPreset::Codex) {
+            if (isExecPreset(profile.preset)) {
                 preserveCodexPromptForRetry(agent_id, label, prompt, tag);
             } else if (isEranaId(agent_id)) {
                 addChatLine(L"Erana", L"Gemini unavailable: the Gemini CLI session rejected the advisory request.", kDimText, true);
@@ -7693,7 +7738,7 @@ void AppWindow::handleAgentTermination(AgentProcess* proc) {
                 };
                 pending_agent_resumes_[base_id] = pending;
                 proc->clearFailedRun();
-                std::wstring msg = label + L" paused after a Codex failure";
+                std::wstring msg = label + L" paused after a CLI exec failure";
                 if (pending.automatic_retry && pending.wait_for_network) {
                     msg += L". The app will retry automatically when network connectivity returns. Leaders will also see the pause during supervision, or you can type 'go on' in Chat or any terminal input.";
                 } else if (pending.automatic_retry) {
@@ -8248,16 +8293,16 @@ std::wstring AppWindow::buildTerminalMetaText(const std::string& agent_id) const
         }
     }
     if (auto* proc = latestProcessForAgent(agent_id)) {
-        backend = proc->usesCodexExecTransport() ? L"Codex exec" :
+        backend = proc->usesCodexExecTransport() ? L"CLI exec" :
             (proc->isInteractive() ? L"PTY" : L"legacy pipe");
         active_profile = proc->launch_profile;
         if (proc->status == AgentStatus::Error) {
             status = L"error";
         }
     } else {
-        backend = (active_profile.preset == LaunchPreset::Codex &&
+        backend = (isExecPreset(active_profile.preset) &&
             active_profile.interactive_backend == SessionBackend::ConPty)
-            ? L"Codex exec"
+            ? L"CLI exec"
             : L"legacy pipe";
     }
     provider = toWide(providerNameForAgent(agent_id, active_profile));
@@ -8843,6 +8888,7 @@ bool AppWindow::automationInvoke(const std::string& action, std::string& error) 
     WORD id = 0;
     if (key == "agent_use_default") id = IDM_AGENT_USE_DEFAULT;
     else if (key == "agent_override_current") id = IDM_AGENT_OVERRIDE_CURRENT;
+    else if (key == "agent_force_claude_code") id = IDM_AGENT_FORCE_CLAUDE_CODE;
     else if (key == "agent_force_codex") id = IDM_AGENT_FORCE_CODEX;
     else if (key == "agent_force_claude") id = IDM_AGENT_FORCE_CLAUDE;
     else if (key == "close_app") {
@@ -9118,7 +9164,7 @@ std::string AppWindow::buildSnapshot() {
         for (const auto& agent : agents) {
             LaunchProfile profile = profileForAgent(agent.id);
             providers[agent.id] = providerNameForAgent(agent.id, profile);
-            backends[agent.id] = (profile.preset == LaunchPreset::Codex && profile.interactive_backend == SessionBackend::ConPty)
+            backends[agent.id] = (isExecPreset(profile.preset) && profile.interactive_backend == SessionBackend::ConPty)
                 ? "pty"
                 : "legacy";
             desired_profiles[agent.id] = launchProfileToJson(profile);
@@ -10111,13 +10157,21 @@ void AppWindow::shutdownAutomation() {
 }
 
 bool AppWindow::ensureCodexEnvironment(const LaunchProfile& profile, const std::string& cwd) {
-    if (profile.preset != LaunchPreset::Codex) {
+    if (!isExecPreset(profile.preset)) {
         return true;
     }
-    if (!codexCliAvailable()) {
-        mcp_status_ = "missing_codex";
-        mcp_detail_ = "Codex CLI was not found in PATH and no override command resolved to codex.";
-        return false;
+    if (profile.preset == LaunchPreset::ClaudeCode) {
+        if (!claudeCliAvailable()) {
+            mcp_status_ = "missing_claude";
+            mcp_detail_ = "Claude Code CLI was not found in PATH and no override command resolved to claude.";
+            return false;
+        }
+    } else {
+        if (!codexCliAvailable()) {
+            mcp_status_ = "missing_codex";
+            mcp_detail_ = "Codex CLI was not found in PATH and no override command resolved to codex.";
+            return false;
+        }
     }
     if (!ensureCodexMcpServer()) {
         return false;
@@ -10130,10 +10184,16 @@ bool AppWindow::ensureCodexMcpServer() {
         return true;
     }
     mcp_detail_.clear();
-    std::string codex_cli = resolveCodexCliPath();
+    bool use_claude = isExecPreset(default_profile_.preset) &&
+                      default_profile_.preset == LaunchPreset::ClaudeCode;
+    std::string codex_cli = use_claude ? resolveClaudeCliPath() : resolveCodexCliPath();
+    std::string mcp_name = use_claude ? "wizard-claude" : "wizard-codex";
+    std::string env_key = use_claude ? "WIZARD_CLAUDE_BINARY" : "WIZARD_CODEX_BINARY";
     if (codex_cli.empty()) {
-        mcp_status_ = "missing_codex";
-        mcp_detail_ = "resolveCodexCliPath returned an empty path.";
+        mcp_status_ = use_claude ? "missing_claude" : "missing_codex";
+        mcp_detail_ = use_claude
+            ? "resolveClaudeCliPath returned an empty path."
+            : "resolveCodexCliPath returned an empty path.";
         return false;
     }
 
@@ -10173,67 +10233,77 @@ bool AppWindow::ensureCodexMcpServer() {
                 return false;
             }
             return normalizedPathKey(std::filesystem::u8path(
-                       transport["env"].value("WIZARD_CODEX_BINARY", std::string{}))) ==
+                       transport["env"].value(env_key, std::string{}))) ==
                 normalizedPathKey(bridge_binary);
         } catch (...) {
             return false;
         }
     };
 
-    auto get = agents_.runCommand(
-        std::vector<std::string>{ codex_cli, "mcp", "get", "wizard-codex", "--json" },
-        repo_root.string(),
-        15000);
+    std::vector<std::string> get_args = { codex_cli, "mcp", "get", mcp_name };
+    if (!use_claude) {
+        get_args.push_back("--json");
+    }
+    auto get = agents_.runCommand(get_args, repo_root.string(), 15000);
     bool needs_update = true;
+    auto text_output_matches = [&](const CommandResult& result) {
+        std::string combined = result.stdout_output + result.stderr_output;
+        return combined.find(bridge_script.filename().string()) != std::string::npos &&
+               combined.find(bridge_binary.filename().string()) != std::string::npos;
+    };
     if (get.success) {
-        if (mcp_entry_matches(get)) {
+        bool matches = use_claude ? text_output_matches(get) : mcp_entry_matches(get);
+        if (matches) {
             needs_update = false;
-            mcp_detail_ = "wizard-codex MCP bridge verified";
+            mcp_detail_ = mcp_name + " MCP bridge verified";
         } else {
             auto remove = agents_.runCommand(
-                std::vector<std::string>{ codex_cli, "mcp", "remove", "wizard-codex" },
+                std::vector<std::string>{ codex_cli, "mcp", "remove", mcp_name },
                 repo_root.string(),
                 15000);
             if (!remove.success) {
                 mcp_status_ = remove.timed_out ? "repair_timeout" : "repair_failed";
-                mcp_detail_ = describeCommandResult("mcp remove wizard-codex", remove);
+                mcp_detail_ = describeCommandResult("mcp remove " + mcp_name, remove);
                 return false;
             }
             mcp_status_ = "repaired";
-            mcp_detail_ = "wizard-codex MCP bridge config changed and was removed before reinstall";
+            mcp_detail_ = mcp_name + " MCP bridge config changed and was removed before reinstall";
         }
     } else if (get.timed_out) {
         mcp_status_ = "query_timeout";
-        mcp_detail_ = describeCommandResult("mcp get wizard-codex --json", get);
+        mcp_detail_ = describeCommandResult("mcp get " + mcp_name, get);
         return false;
     } else if (!get.stdout_output.empty() || !get.stderr_output.empty()) {
-        mcp_detail_ = describeCommandResult("mcp get wizard-codex --json", get);
+        mcp_detail_ = describeCommandResult("mcp get " + mcp_name, get);
     }
 
     if (needs_update) {
-        auto add = agents_.runCommand(
-            std::vector<std::string>{
-                codex_cli,
-                "mcp",
-                "add",
-                "wizard-codex",
-                "--env",
-                "WIZARD_CODEX_BINARY=" + bridge_binary.string(),
-                "--",
-                "python",
-                bridge_script.string(),
-            },
-            repo_root.string(),
-            20000);
+        std::vector<std::string> add_args;
+        if (use_claude) {
+            // claude mcp add -e KEY=VALUE name -- python script.py
+            add_args = {
+                codex_cli, "mcp", "add",
+                "-e", env_key + "=" + bridge_binary.string(),
+                mcp_name, "--", "python", bridge_script.string(),
+            };
+        } else {
+            // codex mcp add name --env KEY=VALUE -- python script.py
+            add_args = {
+                codex_cli, "mcp", "add",
+                mcp_name, "--env", env_key + "=" + bridge_binary.string(),
+                "--", "python", bridge_script.string(),
+            };
+        }
+        auto add = agents_.runCommand(add_args, repo_root.string(), 20000);
         if (!add.success) {
             mcp_status_ = add.timed_out ? "add_timeout" : "add_failed";
-            mcp_detail_ = describeCommandResult("mcp add wizard-codex", add);
+            mcp_detail_ = describeCommandResult("mcp add " + mcp_name, add);
             return false;
         }
         if (mcp_status_ == "repaired") {
-            mcp_detail_ = "wizard-codex MCP bridge repaired";
+            mcp_detail_ = mcp_name + " MCP bridge repaired";
         } else {
-            mcp_detail_ = "wizard-codex MCP bridge installed";
+            mcp_detail_ = mcp_name + " MCP bridge installed";
         }
     }
 
@@ -10292,10 +10362,11 @@ bool AppWindow::ensureProjectTrust(const std::string& cwd) {
         return true;
     }
 
+    std::wstring cli_label = toWide(cliPresetLabel());
     std::wstring message =
-        L"Codex is about to run in this project:\n\n" + path.wstring() +
-        L"\n\nTeam App needs to add it to ~/.codex/config.toml as a trusted project. Continue?";
-    int choice = MessageBoxW(hwnd_, message.c_str(), L"Trust Project For Codex", MB_ICONQUESTION | MB_YESNO);
+        cli_label + L" is about to run in this project:\n\n" + path.wstring() +
+        L"\n\nTeam App needs to register it as a trusted project. Continue?";
+    int choice = MessageBoxW(hwnd_, message.c_str(), (L"Trust Project For " + cli_label).c_str(), MB_ICONQUESTION | MB_YESNO);
     if (choice != IDYES) {
         trust_status_ = "denied";
         return false;
@@ -10507,25 +10578,29 @@ std::string AppWindow::quoteCmdArg(const std::string& arg) {
 LaunchPreset AppWindow::presetFromComboIndex(int idx) {
     switch (idx) {
     case 1:
-        return LaunchPreset::ClaudeLegacy;
+        return LaunchPreset::Codex;
     case 2:
-        return LaunchPreset::CustomLegacy;
+        return LaunchPreset::ClaudeLegacy;
     case 3:
+        return LaunchPreset::CustomLegacy;
+    case 4:
         return LaunchPreset::Gemini;
     default:
-        return LaunchPreset::Codex;
+        return LaunchPreset::ClaudeCode;
     }
 }
 
 int AppWindow::comboIndexForPreset(LaunchPreset preset) {
     switch (preset) {
-    case LaunchPreset::ClaudeLegacy:
-        return 1;
-    case LaunchPreset::CustomLegacy:
-        return 2;
-    case LaunchPreset::Gemini:
-        return 3;
     case LaunchPreset::Codex:
+        return 1;
+    case LaunchPreset::ClaudeLegacy:
+        return 2;
+    case LaunchPreset::CustomLegacy:
+        return 3;
+    case LaunchPreset::Gemini:
+        return 4;
+    case LaunchPreset::ClaudeCode:
     default:
         return 0;
     }

@@ -364,7 +364,8 @@ def kill_app(proc: subprocess.Popen) -> None:
 
 def configure_fake_backend(client: AutomationClient, *, team_mode: str = "full") -> None:
     set_team_mode(client, team_mode)
-    resp = client.ui_select_combo("launcher", 2)
+    # Index 3 = Custom (legacy): 0=Claude Code, 1=Codex, 2=Claude (legacy), 3=Custom, 4=Gemini
+    resp = client.ui_select_combo("launcher", 3)
     assert resp["status"] == "ok", resp
     resp = client.ui_set_text("command", "python src/team_app/fake_agent.py")
     assert resp["status"] == "ok", resp
@@ -374,7 +375,8 @@ def configure_fake_backend(client: AutomationClient, *, team_mode: str = "full")
 
 def configure_fake_codex_backend(client: AutomationClient, *, team_mode: str = "full") -> None:
     set_team_mode(client, team_mode)
-    resp = client.ui_select_combo("launcher", 0)
+    # Index 1 = Codex: 0=Claude Code, 1=Codex, 2=Claude (legacy), 3=Custom, 4=Gemini
+    resp = client.ui_select_combo("launcher", 1)
     assert resp["status"] == "ok", resp
     resp = client.ui_set_text("command", "python src/team_app/fake_codex_exec.py")
     assert resp["status"] == "ok", resp
@@ -444,7 +446,8 @@ class TestUiAutomation(unittest.TestCase):
     def test_02_controls_can_be_driven_in_background(self):
         self.assertEqual(self.client.ui_set_text("prompt", "background-safe task")["status"], "ok")
         self.assertEqual(self.client.control_text("prompt"), "background-safe task")
-        self.assertEqual(self.client.ui_select_combo("launcher", 2)["status"], "ok")
+        # Index 3 = Custom (legacy): 0=Claude Code, 1=Codex, 2=Claude (legacy), 3=Custom, 4=Gemini
+        self.assertEqual(self.client.ui_select_combo("launcher", 3)["status"], "ok")
         self.assertEqual(self.client.ui_set_text("command", "python src/team_app/fake_agent.py")["status"], "ok")
         self.assertEqual(self.client.ui_set_text("model", "should-not-exist")["status"], "error")
         snap = self.client.snapshot()
@@ -473,7 +476,8 @@ class TestUiAutomation(unittest.TestCase):
         self.client.ui_click("go")
         self.client.wait_for(lambda snap: snap["agents"] >= 5, PIPELINE_TIMEOUT, "agents did not appear")
         self.client.select_agent("worker-1", switch_to_terminal=False)
-        self.client.ui_select_combo("launcher", 1)
+        # Index 2 = Claude (legacy): 0=Claude Code, 1=Codex, 2=Claude (legacy), 3=Custom, 4=Gemini
+        self.client.ui_select_combo("launcher", 2)
         self.client.ui_invoke("agent_override_current")
         snap = self.client.snapshot()
         self.assertEqual(snap["active_provider_by_agent"]["worker-1"], "claude-legacy")
@@ -2862,6 +2866,86 @@ class TestMultiInstanceOverlap(unittest.TestCase):
 
         summaries = [client.control_text("summary") for client in self.clients]
         self.assertTrue(any(not summary.strip() or "VERDICT: PASS" not in summary for summary in summaries))
+
+
+class TestRealClaudeCode(unittest.TestCase):
+    """Integration test that launches a real Claude Code session via the team app."""
+
+    @classmethod
+    def setUpClass(cls):
+        import shutil
+        if not shutil.which("claude") and not shutil.which("claude.cmd"):
+            raise unittest.SkipTest("Claude Code CLI not found in PATH")
+
+        cls.automation_prefix = make_automation_prefix("real_claude")
+        cls.proc = launch_app(
+            automation_prefix=cls.automation_prefix,
+            extra_env={
+                "WIZARD_TEAM_APP_GEMINI_COMMAND": "python src/team_app/fake_gemini_headless.py",
+            },
+        )
+        cls.client = AutomationClient(cls.automation_prefix)
+
+        # Select Claude Code launcher (index 0), simple mode, dangerous on
+        set_team_mode(cls.client, "simple")
+        resp = cls.client.ui_select_combo("launcher", 0)
+        assert resp["status"] == "ok", resp
+        resp = cls.client.ui_set_check("danger", True)
+        assert resp["status"] == "ok", resp
+        # Clear command override so real claude CLI is used
+        resp = cls.client.ui_set_text("command", "")
+        assert resp["status"] == "ok", resp
+
+        cls.client.ui_set_text(
+            "prompt",
+            "Reply with exactly the text 'WIZARD_CLAUDE_TEST_OK' and nothing else.",
+        )
+        cls.client.ui_click("go")
+        approve_trust_if_prompted(cls.client, timeout=15.0)
+
+    @classmethod
+    def tearDownClass(cls):
+        kill_app(cls.proc)
+        clean_auto_files(cls.automation_prefix)
+
+    def test_claude_code_agent_produces_output(self):
+        """Verify that a real Claude Code session starts and produces a response."""
+        REAL_TIMEOUT = 120.0
+
+        # Wait for the pipeline to progress past planning (Claude responds).
+        # Claude Code uses LegacyPipe (--print mode) so each prompt spawns a
+        # separate process.  Phase must advance beyond 'planning' to confirm
+        # Claude is actually processing prompts.
+        snap = self.client.wait_for(
+            lambda s: s.get("phase") in (
+                "execution", "synthesis", "validation", "complete",
+            ),
+            REAL_TIMEOUT,
+            "Claude Code pipeline did not progress past planning — check if "
+            "claude CLI is in PATH and the ANTHROPIC_API_KEY is set",
+        )
+
+        # Verify the default provider is claude-code
+        profiles = snap.get("active_provider_by_agent", {})
+        has_claude = any(v == "claude-code" for v in profiles.values())
+        self.assertTrue(has_claude,
+                        f"Expected at least one agent using claude-code: {profiles}")
+
+        # Now wait for completion or at least meaningful chat output
+        try:
+            self.client.wait_for(
+                lambda s: s.get("phase") == "complete",
+                REAL_TIMEOUT,
+                "Pipeline did not reach completion",
+            )
+        except TimeoutError:
+            chat = self.client.get_chat()
+            chat_text = " ".join(line.get("text", "") for line in chat)
+            self.assertTrue(
+                len(chat) > 5,
+                f"Pipeline timed out and chat has too few lines ({len(chat)}): "
+                f"{chat_text[:500]}",
+            )
 
 
 class TestLauncherDetachment(unittest.TestCase):

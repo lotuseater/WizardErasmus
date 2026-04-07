@@ -183,6 +183,7 @@ private:
                                   const std::vector<std::string>* allowed_targets = nullptr);
     bool applyPeerLeaderNote(const std::string& leader_id, const std::string& response);
     bool isResumeCommand(const std::wstring& text) const;
+    std::string cliPresetLabel() const;
     std::string codexStartupPauseDetail() const;
     std::wstring codexStartupPauseMessage(const std::wstring& label) const;
     void preserveCodexPromptForRetry(const std::string& agent_id, const std::wstring& label,
@@ -407,6 +408,7 @@ private:
     AgentManager agents_;
     std::thread project_scan_thread_;
     std::atomic<bool> shutting_down_{ false };
+    bool output_poll_in_progress_{ false };
     std::atomic<unsigned long long> project_scan_generation_{ 0 };
 
     int auto_last_seq_ = 0;

@@ -88,22 +88,6 @@ target_link_libraries(wizard_core PUBLIC
 add_executable(wizard_erasmus src/main.cpp)
 target_link_libraries(wizard_erasmus PRIVATE wizard_core)
 
-# GUI executable (Windows only)
-if(WIN32)
-    add_executable(wizard_erasmus_gui WIN32
-        src/gui_main.cpp
-        src/gui/gui_main.cpp
-        src/gui/gui_resources.rc
-    )
-    target_include_directories(wizard_erasmus_gui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_link_libraries(wizard_erasmus_gui PRIVATE
-        wizard_core
-        comctl32
-        uxtheme
-        gdiplus
-    )
-endif()
-
 # Team App (standalone Win32 app — separate from main GUI)
 if(WIN32)
     add_subdirectory(src/team_app)
