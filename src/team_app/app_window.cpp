@@ -2043,6 +2043,7 @@ LRESULT CALLBACK AppWindow::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    try {
     switch (msg) {
     case WM_CREATE:
         onCreate(hwnd);
@@ -2192,6 +2193,20 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
+    } catch (const std::exception& e) {
+        std::string what = e.what();
+        std::wstring wmsg = L"Caught exception in message handler (msg=" +
+            std::to_wstring(msg) + L"):\n" + std::wstring(what.begin(), what.end());
+        addChatLine(L"System", wmsg, kErrorColor);
+        OutputDebugStringW((wmsg + L"\n").c_str());
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    } catch (...) {
+        std::wstring wmsg = L"Caught unknown exception in message handler (msg=" +
+            std::to_wstring(msg) + L")";
+        addChatLine(L"System", wmsg, kErrorColor);
+        OutputDebugStringW((wmsg + L"\n").c_str());
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
 }
 
 void AppWindow::onCreate(HWND hwnd) {
@@ -3988,7 +4003,8 @@ std::string AppWindow::derivedVisibleStatus(const std::string& agent_id) const {
     if (completion_review_states_.contains(agent_id) && !worker_finished_.contains(agent_id)) {
         return "awaiting_review";
     }
-    if (completion_review_states_.contains(agent_id) && !worker_finished_.at(agent_id)) {
+    if (completion_review_states_.contains(agent_id) &&
+        worker_finished_.contains(agent_id) && !worker_finished_.at(agent_id)) {
         return "awaiting_review";
     }
     if (isPrimaryWorkerId(agent_id)) {
@@ -4638,8 +4654,9 @@ std::string AppWindow::buildCompletionReviewPrompt(const std::string& subject_id
 std::string AppWindow::buildWorkerResultsSummary() const {
     std::ostringstream outputs;
     for (const auto& worker : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+        auto it = last_completed_response_.find(worker);
         outputs << "=== " << worker << " ===\n"
-                << last_completed_response_.at(worker) << "\n\n";
+                << (it != last_completed_response_.end() ? it->second : std::string{}) << "\n\n";
     }
     return outputs.str();
 }

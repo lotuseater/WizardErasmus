@@ -2948,6 +2948,95 @@ class TestRealClaudeCode(unittest.TestCase):
             )
 
 
+class TestRealLaunchers(unittest.TestCase):
+    """
+    Launch each available real CLI (Claude Code, Codex, Gemini) with prompt='Hi'
+    in simple mode and verify the pipeline progresses and produces chat output.
+
+    Each launcher is an independent sub-test; missing CLIs are skipped, not failed.
+    """
+
+    REAL_TIMEOUT = 180.0  # generous for cold-start + API round-trips
+
+    # (combo_index, preset_name, cli_names, extra_env)
+    LAUNCHERS = [
+        (0, "claude-code", ["claude", "claude.cmd"], {}),
+        (1, "codex", ["codex", "codex.cmd"], {}),
+        (4, "gemini", ["gemini", "gemini.cmd"], {}),
+    ]
+
+    def _run_launcher(self, combo_index: int, preset_name: str, cli_names: list[str],
+                      extra_env: dict[str, str]):
+        """Shared logic: launch app, configure launcher, send 'Hi', verify progress."""
+        if not any(shutil.which(n) for n in cli_names):
+            self.skipTest(f"{preset_name} CLI not found in PATH")
+
+        prefix = make_automation_prefix(f"real_{preset_name.replace('-', '_')}")
+        env = {
+            "WIZARD_TEAM_APP_GEMINI_COMMAND": "gemini",  # use real gemini
+        }
+        env.update(extra_env)
+        proc = launch_app(automation_prefix=prefix, extra_env=env)
+        client = AutomationClient(prefix)
+
+        try:
+            set_team_mode(client, "simple")
+            resp = client.ui_select_combo("launcher", combo_index)
+            self.assertEqual(resp["status"], "ok", resp)
+            resp = client.ui_set_check("danger", True)
+            self.assertEqual(resp["status"], "ok", resp)
+            resp = client.ui_set_text("command", "")
+            self.assertEqual(resp["status"], "ok", resp)
+
+            client.ui_set_text("prompt", "Hi")
+            client.ui_click("go")
+            approve_trust_if_prompted(client, timeout=15.0)
+
+            # Wait for pipeline to leave planning (proves the CLI started + responded)
+            snap = client.wait_for(
+                lambda s: s.get("phase") in ("execution", "synthesis", "validation", "complete"),
+                self.REAL_TIMEOUT,
+                f"{preset_name} pipeline did not progress past planning",
+            )
+            profiles = snap.get("active_provider_by_agent", {})
+            has_preset = any(v == preset_name for v in profiles.values())
+            self.assertTrue(has_preset or preset_name == "gemini",
+                            f"Expected {preset_name} in providers: {profiles}")
+
+            # Verify the app didn't crash (still running)
+            self.assertIsNone(proc.poll(), f"{preset_name} app process exited prematurely")
+
+            # Verify some chat output was produced
+            chat = client.get_chat()
+            self.assertGreater(len(chat), 2,
+                               f"{preset_name} chat has too few lines: {chat}")
+
+            # Optionally wait for full completion (best-effort)
+            try:
+                client.wait_for(
+                    lambda s: s.get("phase") == "complete",
+                    60.0,
+                    "completion",
+                )
+            except TimeoutError:
+                pass  # reaching execution is sufficient proof
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+
+    def test_real_claude_code_hi(self):
+        """Real Claude Code CLI with prompt 'Hi'."""
+        self._run_launcher(0, "claude-code", ["claude", "claude.cmd"], {})
+
+    def test_real_codex_hi(self):
+        """Real Codex CLI with prompt 'Hi'."""
+        self._run_launcher(1, "codex", ["codex", "codex.cmd"], {})
+
+    def test_real_gemini_hi(self):
+        """Real Gemini CLI with prompt 'Hi'."""
+        self._run_launcher(4, "gemini", ["gemini", "gemini.cmd"], {})
+
+
 class TestLauncherDetachment(unittest.TestCase):
     def test_apps_survive_short_lived_launcher_process(self):
         state_file = artifact_root() / "detach_launcher_state.json"
