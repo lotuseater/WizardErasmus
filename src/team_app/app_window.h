@@ -211,6 +211,11 @@ private:
     void handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt& prompt);
     void handleAgentTermination(AgentProcess* proc);
     void scheduleSelfRebuild();
+    std::string classifySubworkerComplexity(const std::string& section,
+                                               const std::string& worker_assignment);
+    bool maybeEscalateSubworkerModel(const std::string& agent_id,
+                                     const std::string& trigger,
+                                     int failure_count);
     void handleBuildFailedOnStartup();
 
     void initAutomation();
@@ -371,6 +376,8 @@ private:
     std::map<std::string, std::string> worker_last_redirect_instruction_;
     std::map<std::string, size_t> leader_transcript_size_at_note_;
     std::map<std::string, std::string> leader_last_peer_note_;
+    std::map<std::string, int> subworker_escalation_count_;
+    std::map<std::string, std::string> subworker_assigned_complexity_;
     static constexpr int kMaxRedirectsWithoutProgress = 2;
     std::vector<std::string> deferred_follow_up_notes_;
     std::map<std::string, unsigned long long> supervisor_dirty_since_tick_;
@@ -383,6 +390,9 @@ private:
         int fallback_count = 0;
         int estimated_tokens_saved = 0;
         int interactive_sessions = 0;
+        int subworker_light_model_launches = 0;
+        int subworker_strong_model_launches = 0;
+        int subworker_escalations = 0;
     };
     TokenMetrics token_metrics_;
 

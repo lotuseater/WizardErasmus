@@ -1,16 +1,18 @@
 {
-  "serena": {
-    "command": "serena",
-    "args": ["start-mcp-server"],
-    "env": {
-      "PYTHONWARNINGS": "ignore::UserWarning"
-    }
-  },
-  "wizard-codex": {
-    "command": "python",
-    "args": ["src/mcp/codex_bridge_server.py"],
-    "env": {
-      "WIZARD_CODEX_BINARY": "build/wizard_erasmus.exe"
+  "mcpServers": {
+    "serena": {
+      "command": "serena",
+      "args": ["start-mcp-server"],
+      "env": {
+        "PYTHONWARNINGS": "ignore::UserWarning"
+      }
+    },
+    "wizard-codex": {
+      "command": "python",
+      "args": ["src/mcp/codex_bridge_server.py"],
+      "env": {
+        "WIZARD_CODEX_BINARY": "build/wizard_erasmus.exe"
+      }
     }
   }
 }

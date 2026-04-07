@@ -2982,8 +2982,11 @@ void AppWindow::startProjectScan(const std::string& reason) {
     }
 
     if (project_scan_thread_.joinable()) {
+        // Bump the generation so the old thread's result is discarded, then
+        // detach instead of join — the old scan may block for its full timeout
+        // (up to 15 seconds) and joining here freezes the message pump.
         ++project_scan_generation_;
-        project_scan_thread_.join();
+        project_scan_thread_.detach();
     }
 
     std::filesystem::path repo_root = resolveRepoRoot();
@@ -5155,6 +5158,11 @@ void AppWindow::maybeRecoverStalledAgents() {
             L"Health watchdog restarted stalled work for " + label + L".",
             kErrorColor);
 
+        // Escalate subworker model if repeatedly stalled on a weaker model
+        if (isSubworkerId(agent_id)) {
+            maybeEscalateSubworkerModel(agent_id, "stalled", recovery_count + 1);
+        }
+
         if (proc->hasFinishedRun() && !proc->completionHandled) {
             handleAgentTermination(proc);
             proc->completionHandled = proc->hasFinishedRun();
@@ -6884,6 +6892,8 @@ void AppWindow::spawnWorkers(const std::string& erasmusPlan) {
     leader_last_peer_note_.clear();
     completion_review_states_.clear();
     worker_subplan_states_.clear();
+    subworker_escalation_count_.clear();
+    subworker_assigned_complexity_.clear();
 
     addChatLine(L"System", L"Workers are launching in live terminal sessions and planning their own sub-teams.", kDimText, true);
     addChatLine(L"Erasmus", L"Dispatching the approved subtasks to Worker 1, Worker 2, and Worker 3.", kErasmusColor, true);
@@ -7091,6 +7101,11 @@ void AppWindow::recordCompletionReview(const std::string& subject_id,
         addChatLine(L"System",
             requester_label + L" requested revisions before accepting " + subject_label() + L".",
             kErrorColor);
+
+        // Escalate subworker model if review was rejected
+        if (isSubworkerId(subject_id)) {
+            maybeEscalateSubworkerModel(subject_id, "review_rejected", state.review_round);
+        }
     };
 
     auto finalize_approved = [&]() {
@@ -7155,6 +7170,111 @@ void AppWindow::recordCompletionReview(const std::string& subject_id,
     finalize_approved();
 }
 
+namespace {
+// Keyword sets for inline task complexity classification.
+// Mirrors subworker_classifier.py but avoids blocking the UI thread with a subprocess.
+const std::vector<std::string> kSimpleKeywords = {
+    "review", "format", "formatting", "docs", "documentation",
+    "rename", "lint", "linting", "typo", "comment", "comments",
+    "verify", "check", "checking", "move", "copy", "list", "count",
+    "cleanup", "clean up", "spelling", "whitespace", "style",
+    "readme", "changelog", "license", "trivial", "simple",
+    "log", "logging", "print", "cosmetic",
+};
+const std::vector<std::string> kComplexKeywords = {
+    "implement", "implementation", "debug", "debugging",
+    "security", "vulnerability", "architect", "architecture",
+    "refactor", "refactoring", "create", "build", "building",
+    "fix", "fixing", "diagnose", "diagnosis", "design",
+    "optimize", "optimization", "performance", "concurrency",
+    "threading", "async", "integration", "migrate", "migration",
+    "rewrite", "restructure", "algorithm", "cryptograph",
+    "authentication", "authorization", "injection", "exploit",
+};
+const std::string kStrongModel = "claude-opus-4-6";
+const std::string kLightModel = "claude-sonnet-4-5";
+} // namespace
+
+std::string AppWindow::classifySubworkerComplexity(
+    const std::string& section, const std::string& worker_assignment)
+{
+    // Inline keyword matching — no subprocess, no UI thread blocking.
+    std::string text = section + " " + worker_assignment;
+    for (auto& ch : text) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+
+    int simple_hits = 0;
+    int complex_hits = 0;
+    for (const auto& kw : kSimpleKeywords) {
+        if (text.find(kw) != std::string::npos) {
+            ++simple_hits;
+        }
+    }
+    for (const auto& kw : kComplexKeywords) {
+        if (text.find(kw) != std::string::npos) {
+            ++complex_hits;
+        }
+    }
+
+    if (complex_hits > 0 && complex_hits >= simple_hits) {
+        return kStrongModel;
+    }
+    if (simple_hits > 0 && complex_hits == 0) {
+        return kLightModel;
+    }
+    // Mixed or no signal — use default (strong model)
+    return kStrongModel;
+}
+
+bool AppWindow::maybeEscalateSubworkerModel(
+    const std::string& agent_id, const std::string& trigger, int failure_count)
+{
+    if (subworker_escalation_count_[agent_id] >= 1) {
+        return false;
+    }
+
+    LaunchProfile current = profileForAgent(agent_id);
+
+    // Already on strongest model — nowhere to escalate
+    if (current.model == kStrongModel || current.model.find("opus") != std::string::npos) {
+        return false;
+    }
+
+    // Inline escalation decision — mirrors subworker_classifier.py's should_escalate()
+    bool should_escalate = false;
+    std::string reason;
+    if (trigger == "review_rejected") {
+        should_escalate = true;
+        reason = "review rejected";
+    } else if (trigger == "stuck" || trigger == "needs_help") {
+        should_escalate = true;
+        reason = trigger;
+    } else if (trigger == "stalled" && failure_count >= 2) {
+        should_escalate = true;
+        reason = "stalled " + std::to_string(failure_count) + " times";
+    }
+
+    if (!should_escalate) {
+        return false;
+    }
+
+    std::string old_model = current.model;
+    LaunchProfile escalated = current;
+    escalated.model = kStrongModel;
+    applyProfileToAgent(agent_id, escalated, false);
+
+    ++subworker_escalation_count_[agent_id];
+    ++token_metrics_.subworker_escalations;
+
+    std::wstring label = displayNameForAgentId(agent_id);
+    addChatLine(L"System",
+        L"Escalated " + label + L" from " + toWide(old_model) +
+            L" to " + toWide(kStrongModel) + L" (" + toWide(reason) + L").",
+        kAccent);
+    return true;
+}
+
 void AppWindow::launchSubworkersFor(const std::string& worker_id) {
     auto it = worker_subplan_states_.find(worker_id);
     if (it == worker_subplan_states_.end()) {
@@ -7187,6 +7307,22 @@ void AppWindow::launchSubworkersFor(const std::string& worker_id) {
             section =
                 "Take ownership of the concrete part of " + worker_id +
                 "'s assignment that best matches " + child_id + ".";
+        }
+
+        // Classify task complexity and assign per-subworker model
+        std::string recommended = classifySubworkerComplexity(section, it->second.assignment);
+        if (!recommended.empty()) {
+            LaunchProfile child_profile = profileForAgent(child_id);
+            if (child_profile.model != recommended) {
+                child_profile.model = recommended;
+                applyProfileToAgent(child_id, child_profile, false);
+            }
+            bool is_light = (recommended.find("sonnet") != std::string::npos);
+            if (is_light) {
+                ++token_metrics_.subworker_light_model_launches;
+            } else {
+                ++token_metrics_.subworker_strong_model_launches;
+            }
         }
 
         std::string prompt =
@@ -8307,6 +8443,13 @@ void AppWindow::renderSummaryView() {
             << L"- interactive sessions: " << token_metrics_.interactive_sessions << L"\r\n"
             << L"- local preprocessing: " << token_metrics_.local_llm_calls << L"\r\n"
             << L"- fallbacks: " << token_metrics_.fallback_count << L"\r\n";
+    if (token_metrics_.subworker_light_model_launches + token_metrics_.subworker_strong_model_launches > 0) {
+        metrics << L"- subworker light model: " << token_metrics_.subworker_light_model_launches << L"\r\n"
+                << L"- subworker strong model: " << token_metrics_.subworker_strong_model_launches << L"\r\n";
+        if (token_metrics_.subworker_escalations > 0) {
+            metrics << L"- model escalations: " << token_metrics_.subworker_escalations << L"\r\n";
+        }
+    }
     appendStructuredRichText(summary_text_, metrics.str(), kTextColor, false, true);
 
     finishRich(summary_text_);
@@ -8587,6 +8730,8 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     agent_stall_progress_marker_.clear();
     supervisor_dirty_since_tick_.clear();
     erana_advice_by_scope_.clear();
+    subworker_escalation_count_.clear();
+    subworker_assigned_complexity_.clear();
     deferred_follow_up_notes_.clear();
     last_erana_periodic_comment_tick_ = 0;
     initial_erana_warmup_deadline_tick_ = 0;
@@ -9736,6 +9881,9 @@ void AppWindow::persistRestorableSessionState(bool shutdown_snapshot) {
             {"fallback_count", token_metrics_.fallback_count},
             {"estimated_tokens_saved", token_metrics_.estimated_tokens_saved},
             {"interactive_sessions", token_metrics_.interactive_sessions},
+            {"subworker_light_model_launches", token_metrics_.subworker_light_model_launches},
+            {"subworker_strong_model_launches", token_metrics_.subworker_strong_model_launches},
+            {"subworker_escalations", token_metrics_.subworker_escalations},
         }},
     };
 
@@ -9985,7 +10133,7 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
 
     if (project_scan_thread_.joinable()) {
         ++project_scan_generation_;
-        project_scan_thread_.join();
+        project_scan_thread_.detach();
     }
     agents_.clearAll();
     legacy_prompt_tags_.clear();
@@ -9997,6 +10145,8 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
     agent_stall_progress_marker_.clear();
     supervisor_dirty_since_tick_.clear();
     erana_advice_by_scope_.clear();
+    subworker_escalation_count_.clear();
+    subworker_assigned_complexity_.clear();
     last_erana_periodic_comment_tick_ = 0;
     initial_erana_warmup_deadline_tick_ = 0;
     initial_erasmus_plan_pending_ = false;
@@ -10174,6 +10324,9 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
         }
     }
 
+    subworker_escalation_count_.clear();
+    subworker_assigned_complexity_.clear();
+
     token_metrics_ = {};
     if (payload.contains("token_metrics") && payload["token_metrics"].is_object()) {
         const auto& metrics = payload["token_metrics"];
@@ -10183,6 +10336,9 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
         token_metrics_.fallback_count = metrics.value("fallback_count", 0);
         token_metrics_.estimated_tokens_saved = metrics.value("estimated_tokens_saved", 0);
         token_metrics_.interactive_sessions = metrics.value("interactive_sessions", 0);
+        token_metrics_.subworker_light_model_launches = metrics.value("subworker_light_model_launches", 0);
+        token_metrics_.subworker_strong_model_launches = metrics.value("subworker_strong_model_launches", 0);
+        token_metrics_.subworker_escalations = metrics.value("subworker_escalations", 0);
     }
 
     pending_agent_resumes_.clear();

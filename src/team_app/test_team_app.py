@@ -342,7 +342,12 @@ class AutomationClient:
         deadline = time.time() + timeout
         last = None
         while time.time() < deadline:
-            last = self.snapshot()
+            try:
+                last = self.snapshot()
+            except TimeoutError:
+                # App may be temporarily overloaded — retry rather than abort.
+                time.sleep(POLL_INTERVAL)
+                continue
             if predicate(last):
                 return last
             time.sleep(POLL_INTERVAL)
@@ -352,7 +357,11 @@ class AutomationClient:
         deadline = time.time() + timeout
         last = ""
         while time.time() < deadline:
-            last = self.control_text("summary")
+            try:
+                last = self.control_text("summary")
+            except TimeoutError:
+                time.sleep(POLL_INTERVAL)
+                continue
             if text in last:
                 return last
             time.sleep(POLL_INTERVAL)
@@ -362,7 +371,11 @@ class AutomationClient:
         deadline = time.time() + timeout
         last = ""
         while time.time() < deadline:
-            last = self.terminal_text(agent_id)
+            try:
+                last = self.terminal_text(agent_id)
+            except TimeoutError:
+                time.sleep(POLL_INTERVAL)
+                continue
             if text in last:
                 return last
             time.sleep(POLL_INTERVAL)
@@ -372,7 +385,11 @@ class AutomationClient:
         deadline = time.time() + timeout
         last: list[dict] = []
         while time.time() < deadline:
-            last = self.get_chat()
+            try:
+                last = self.get_chat()
+            except TimeoutError:
+                time.sleep(POLL_INTERVAL)
+                continue
             if any(text in line.get("text", "") for line in last):
                 return last
             time.sleep(POLL_INTERVAL)
@@ -504,7 +521,8 @@ def launch_app(*, automation_prefix: str, headless_prompts: bool = True,
     raise TimeoutError(f"app did not become automation-ready for prefix {automation_prefix}: {last_error}")
 
 
-def kill_app(proc: subprocess.Popen) -> None:
+def kill_app(proc: subprocess.Popen, *, cooldown: float = 0.5) -> None:
+    """Kill a tracked app process and wait briefly for resources to settle."""
     _spawned_processes.pop(proc.pid, None)
     _spawn_times.pop(proc.pid, None)
     try:
@@ -522,6 +540,10 @@ def kill_app(proc: subprocess.Popen) -> None:
         proc.wait(timeout=5)
     except Exception:
         pass
+    # Brief cooldown so the OS can release handles, ports, and temp file
+    # locks before the next test launches a fresh instance.
+    if cooldown > 0:
+        time.sleep(cooldown)
 
 
 def configure_fake_backend(client: AutomationClient, *, team_mode: str = "full") -> None:
@@ -709,11 +731,16 @@ class TestProjectScannerBoundary(TimeoutTestCase):
             configure_fake_backend(client)
             client.ui_set_text("prompt", f"Please inspect {scan_dir} and continue the work there.")
             client.ui_click("go")
+            # Project scans are background tasks that compete with agent pipelines
+            # for thread/process scheduling.  Use an extended timeout so the scan
+            # has time to complete under heavy suite-wide load.
             snap = client.wait_for(
-                lambda current: current["project_scan_status"] == "ok" and bool(current["project_summary"]),
-                PIPELINE_TIMEOUT,
+                lambda current: current["project_scan_status"] in ("ok", "error") and
+                    (bool(current["project_summary"]) or bool(current["project_scan_error"])),
+                PIPELINE_TIMEOUT * 2,
                 "project scan failed when scanner wrote stderr noise",
             )
+            self.assertEqual(snap["project_scan_status"], "ok", snap.get("project_scan_error"))
             self.assertIn("files", snap["project_summary"])
             self.assertEqual(snap["project_scan_error"], "")
         finally:
@@ -3247,6 +3274,202 @@ state_file.write_text(json.dumps(state), encoding='utf-8')
                 subprocess.run(["taskkill", "/F", "/T", "/PID", str(item["pid"])], capture_output=True, timeout=15)
             if state_file.exists():
                 state_file.unlink()
+
+
+class TestSubworkerModelAssignment(TimeoutTestCase):
+    """Verify that subworkers get different models based on task complexity."""
+
+    MODEL_ASSIGN_TIMEOUT = PIPELINE_TIMEOUT * 2  # extra time for 9 classifier subprocesses
+
+    @classmethod
+    def setUpClass(cls):
+        cls.automation_prefix = make_automation_prefix("model_assign")
+        cls.state_file = scratch_file_for(cls.automation_prefix, "fake_agent_state.json")
+        cls.artifact_file = artifact_file_for(cls.automation_prefix, "model_assign.txt")
+        if cls.state_file.exists():
+            cls.state_file.unlink()
+        if cls.artifact_file.exists():
+            cls.artifact_file.unlink()
+        cls.proc = launch_app(
+            automation_prefix=cls.automation_prefix,
+            extra_env={
+                "WIZARD_FAKE_AGENT_STATE": str(cls.state_file),
+            },
+        )
+        cls.client = AutomationClient(cls.automation_prefix)
+        configure_fake_backend(cls.client)
+        cls.client.ui_set_text(
+            "prompt",
+            create_file_prompt(cls.artifact_file, "model assignment pass"),
+        )
+        cls.client.ui_click("go")
+        cls.summary = cls.client.wait_for_summary("VERDICT: PASS", cls.MODEL_ASSIGN_TIMEOUT)
+
+    @classmethod
+    def tearDownClass(cls):
+        kill_app(cls.proc)
+        clean_auto_files(cls.automation_prefix)
+        if cls.state_file.exists():
+            cls.state_file.unlink()
+
+    def test_subworker_model_assignment_varies_by_complexity(self):
+        """Subworker 1 (review/format docs) should get sonnet; 2 and 3 (implement/debug) should get opus."""
+        snap = self.client.snapshot()
+        self.assertEqual(snap["phase"], "complete")
+        self.assertIn("VERDICT: PASS", self.summary)
+
+        profiles = snap.get("desired_launch_profile_by_agent", {})
+        # Subworker 1 task is "review and format docs" -> simple -> sonnet
+        sw1_model = profiles.get("worker-1-subworker-1", {}).get("model", "")
+        # Subworker 2 task is "implement core logic" -> complex -> opus
+        sw2_model = profiles.get("worker-1-subworker-2", {}).get("model", "")
+        # Subworker 3 task is "debug test failures" -> complex -> opus
+        sw3_model = profiles.get("worker-1-subworker-3", {}).get("model", "")
+
+        self.assertIn("sonnet", sw1_model, f"Expected sonnet for review/docs task, got: {sw1_model}")
+        self.assertIn("opus", sw2_model, f"Expected opus for implement task, got: {sw2_model}")
+        self.assertIn("opus", sw3_model, f"Expected opus for debug task, got: {sw3_model}")
+
+    def test_subworker_metrics_show_model_mix(self):
+        snap = self.client.snapshot()
+        metrics = snap.get("token_metrics", {})
+        # At least some subworkers on light model (3 workers x 1 simple subworker each)
+        self.assertGreaterEqual(metrics.get("subworker_light_model_launches", 0), 1)
+        # At least some on strong model
+        self.assertGreaterEqual(metrics.get("subworker_strong_model_launches", 0), 1)
+
+
+class TestSubworkerEscalationOnReviewReject(TimeoutTestCase):
+    """Verify that a subworker on a lighter model gets escalated when review is rejected."""
+
+    ESCALATION_TIMEOUT = PIPELINE_TIMEOUT * 2  # extra time for classifier subprocesses
+
+    @classmethod
+    def setUpClass(cls):
+        cls.automation_prefix = make_automation_prefix("escalation")
+        cls.state_file = scratch_file_for(cls.automation_prefix, "fake_agent_state.json")
+        cls.artifact_file = artifact_file_for(cls.automation_prefix, "escalation.txt")
+        if cls.state_file.exists():
+            cls.state_file.unlink()
+        if cls.artifact_file.exists():
+            cls.artifact_file.unlink()
+        cls.proc = launch_app(
+            automation_prefix=cls.automation_prefix,
+            extra_env={
+                "WIZARD_FAKE_AGENT_STATE": str(cls.state_file),
+                # Revise subworker-1 (the one that gets sonnet for review/docs task)
+                "WIZARD_FAKE_AGENT_REVISE_SUBWORKER_RESULT_ONCE": "worker-1-subworker-1",
+            },
+        )
+        cls.client = AutomationClient(cls.automation_prefix)
+        configure_fake_backend(cls.client)
+        cls.client.ui_set_text(
+            "prompt",
+            create_file_prompt(cls.artifact_file, "escalation pass"),
+        )
+        cls.client.ui_click("go")
+        cls.client.wait_for_chat_text(
+            "Escalated",
+            cls.ESCALATION_TIMEOUT,
+        )
+        cls.summary = cls.client.wait_for_summary("VERDICT: PASS", cls.ESCALATION_TIMEOUT)
+
+    @classmethod
+    def tearDownClass(cls):
+        kill_app(cls.proc)
+        clean_auto_files(cls.automation_prefix)
+        if cls.state_file.exists():
+            cls.state_file.unlink()
+
+    def test_subworker_escalation_on_review_rejection(self):
+        snap = self.client.snapshot()
+        self.assertEqual(snap["phase"], "complete")
+        self.assertIn("VERDICT: PASS", self.summary)
+
+        # After escalation, the subworker should now be on opus
+        profiles = snap.get("desired_launch_profile_by_agent", {})
+        sw1_model = profiles.get("worker-1-subworker-1", {}).get("model", "")
+        self.assertIn("opus", sw1_model, f"Expected escalation to opus, got: {sw1_model}")
+
+        # Escalation count should be tracked in metrics
+        metrics = snap.get("token_metrics", {})
+        self.assertGreaterEqual(metrics.get("subworker_escalations", 0), 1)
+
+
+class TestSubworkerClassifierStandalone(unittest.TestCase):
+    """Unit tests for the Python subworker_classifier.py script."""
+
+    def _run_classifier(self, payload: dict) -> dict:
+        script = ROOT / "src" / "team_app" / "subworker_classifier.py"
+        proc = subprocess.run(
+            [sys.executable, str(script)],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
+
+    def test_simple_task_gets_sonnet(self):
+        result = self._run_classifier({
+            "action": "classify_task",
+            "section": "Review and format the documentation for worker-1.",
+        })
+        self.assertEqual(result["complexity"], "simple")
+        self.assertIn("sonnet", result["recommended_model"])
+
+    def test_complex_task_gets_opus(self):
+        result = self._run_classifier({
+            "action": "classify_task",
+            "section": "Implement the core authentication logic and fix security issues.",
+        })
+        self.assertEqual(result["complexity"], "complex")
+        self.assertIn("opus", result["recommended_model"])
+
+    def test_moderate_task_gets_default(self):
+        result = self._run_classifier({
+            "action": "classify_task",
+            "section": "Handle the next step of the assignment.",
+        })
+        self.assertEqual(result["complexity"], "moderate")
+
+    def test_escalation_from_sonnet_on_review_reject(self):
+        result = self._run_classifier({
+            "action": "should_escalate",
+            "status": "review_rejected",
+            "stall_count": 1,
+            "current_model": "claude-sonnet-4-5",
+        })
+        self.assertTrue(result["escalate"])
+        self.assertIn("opus", result["new_model"])
+
+    def test_no_escalation_when_already_on_opus(self):
+        result = self._run_classifier({
+            "action": "should_escalate",
+            "status": "review_rejected",
+            "stall_count": 5,
+            "current_model": "claude-opus-4-6",
+        })
+        self.assertFalse(result["escalate"])
+
+    def test_no_escalation_on_first_stall(self):
+        result = self._run_classifier({
+            "action": "should_escalate",
+            "status": "stalled",
+            "stall_count": 1,
+            "current_model": "claude-sonnet-4-5",
+        })
+        self.assertFalse(result["escalate"])
+
+    def test_escalation_on_repeated_stall(self):
+        result = self._run_classifier({
+            "action": "should_escalate",
+            "status": "stalled",
+            "stall_count": 2,
+            "current_model": "claude-sonnet-4-5",
+        })
+        self.assertTrue(result["escalate"])
 
 
 if __name__ == "__main__":

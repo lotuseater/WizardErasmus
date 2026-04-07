@@ -165,12 +165,13 @@ def build_subplan(worker_id: str) -> str:
     return (
         "## Sub-plan\n"
         "### Subworker 1\n"
-        f"- Take the first concrete slice of {worker_id}'s assignment and deliver the primary artifact.\n"
+        f"- Review and format the documentation for {worker_id}'s assignment.\n"
         "### Subworker 2\n"
-        f"- Verify or implement the second concrete slice needed to finish {worker_id}'s assignment.\n"
+        f"- Implement the core logic needed to finish {worker_id}'s assignment.\n"
         "### Subworker 3\n"
-        f"- Review risk, tests, and final checks for {worker_id}'s assignment.\n"
-        "Keep the work direct and verifiable."
+        f"- Debug test failures and verify integration for {worker_id}'s assignment.\n"
+        "Keep the work direct and verifiable.\n"
+        "Do not execute the task yet."
     )
 
 
@@ -320,6 +321,12 @@ def build_response(prompt: str, state: dict) -> str:
         created = maybe_create_requested_file(prompt)
         subworker_match = re.search(r"you are (worker-\d+-subworker-\d+)", lower)
         subworker_id = subworker_match.group(1) if subworker_match else "worker-1-subworker-1"
+        # Simulate a struggling subworker that produces a poor result on first attempt
+        struggle_target = os.environ.get("WIZARD_FAKE_SUBWORKER_STRUGGLE", "").strip().lower()
+        if subworker_id == struggle_target and not state.get(f"subworker_struggled:{subworker_id}"):
+            state[f"subworker_struggled:{subworker_id}"] = True
+            save_state(state)
+            return f"{subworker_id} complete. Attempted the task but the result is incomplete and unverified."
         detail = created or f"Completed the concrete slice assigned to {subworker_id}."
         detail += erana_result_suffix(prompt, "WIZARD_FAKE_AGENT_ERANA_SUBWORKER_BEHAVIOR")
         return f"{subworker_id} complete. {detail}"
