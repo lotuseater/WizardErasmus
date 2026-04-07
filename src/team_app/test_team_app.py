@@ -7,6 +7,7 @@ They do not rely on DAB, OCR, focus changes, or foreground activation.
 
 from __future__ import annotations
 
+import atexit
 import glob
 import importlib.util
 import json
@@ -30,6 +31,37 @@ SHORT_TIMEOUT = 10.0
 PIPELINE_TIMEOUT = 40.0
 POLL_INTERVAL = 0.2
 SW_SHOWNOACTIVATE = 4
+
+# ---------------------------------------------------------------------------
+# Global process tracker — prevents orphaned wizard_team_app.exe instances.
+#
+# Every process spawned by launch_app() is registered here.  kill_app()
+# removes it.  The atexit handler kills anything still alive when the test
+# runner exits — whether due to normal completion, assertion failure,
+# KeyboardInterrupt, or an unhandled exception.
+# ---------------------------------------------------------------------------
+_spawned_processes: dict[int, subprocess.Popen] = {}
+
+
+def _kill_all_spawned() -> None:
+    """atexit handler: forcibly kill every tracked team-app process."""
+    for pid, proc in list(_spawned_processes.items()):
+        try:
+            if proc.poll() is None:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    capture_output=True,
+                    timeout=10,
+                )
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    _spawned_processes.clear()
+
+
+atexit.register(_kill_all_spawned)
 
 
 def get_foreground_hwnd() -> int:
@@ -276,7 +308,8 @@ def launch_app(*, automation_prefix: str, headless_prompts: bool = True,
                keep_artifacts: bool = True,
                extra_env: dict[str, str] | None = None,
                args: list[str] | None = None,
-               cwd: Path | None = None) -> subprocess.Popen:
+               cwd: Path | None = None,
+               track: bool = True) -> subprocess.Popen:
     if not APP_EXE.exists():
         raise FileNotFoundError(f"app not found: {APP_EXE}")
 
@@ -322,11 +355,15 @@ def launch_app(*, automation_prefix: str, headless_prompts: bool = True,
         creationflags=creationflags,
         startupinfo=startupinfo,
     )
+    if track:
+        _spawned_processes[proc.pid] = proc
+
     client = AutomationClient(automation_prefix)
     deadline = time.time() + max(STARTUP_WAIT, SHORT_TIMEOUT * 2)
     last_error: Exception | None = None
     while time.time() < deadline:
         if proc.poll() is not None:
+            _spawned_processes.pop(proc.pid, None)
             raise RuntimeError(f"app exited during startup with code {proc.returncode}")
         try:
             snap = client.send("snapshot", timeout=1.0)
@@ -345,6 +382,7 @@ def launch_app(*, automation_prefix: str, headless_prompts: bool = True,
 
 
 def kill_app(proc: subprocess.Popen) -> None:
+    _spawned_processes.pop(proc.pid, None)
     try:
         subprocess.run(
             ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
@@ -3051,7 +3089,7 @@ spec.loader.exec_module(mod)
 state = []
 for tag in ('detach_test_a', 'detach_test_b', 'detach_test_c'):
     prefix = mod.make_automation_prefix(tag)
-    proc = mod.launch_app(automation_prefix=prefix, extra_env={{'WIZARD_FAKE_AGENT_DELAY_MS': '350'}})
+    proc = mod.launch_app(automation_prefix=prefix, extra_env={{'WIZARD_FAKE_AGENT_DELAY_MS': '350'}}, track=False)
     client = mod.AutomationClient(prefix)
     mod.configure_fake_backend(client)
     client.ui_set_text('prompt', f'Detach launch overlap task {{tag}}')
