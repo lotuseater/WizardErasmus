@@ -449,6 +449,7 @@ private:
     std::map<std::string, size_t> agent_state_audit_output_size_;
     bool state_audit_running_ = false;
     unsigned long long last_restore_state_persist_tick_ = 0;
+    bool erana_enabled_ = false;
     unsigned long long last_erana_periodic_comment_tick_ = 0;
     unsigned long long initial_erana_warmup_deadline_tick_ = 0;
     unsigned long long sidebar_art_frame_ = 0;

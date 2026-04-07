@@ -38,6 +38,60 @@ namespace {
 
 using json = nlohmann::json;
 
+// Replace invalid UTF-8 bytes with U+FFFD so nlohmann::json won't throw
+// type_error.316 when serializing strings from ConPTY/Codex output.
+std::string sanitizeUtf8(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    size_t i = 0;
+    while (i < s.size()) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80) {
+            out.push_back(static_cast<char>(c));
+            ++i;
+        } else if ((c & 0xE0) == 0xC0) {
+            if (i + 1 < s.size() && (static_cast<unsigned char>(s[i + 1]) & 0xC0) == 0x80) {
+                out.push_back(s[i]);
+                out.push_back(s[i + 1]);
+                i += 2;
+            } else {
+                out += "\xEF\xBF\xBD"; // U+FFFD
+                ++i;
+            }
+        } else if ((c & 0xF0) == 0xE0) {
+            if (i + 2 < s.size() &&
+                (static_cast<unsigned char>(s[i + 1]) & 0xC0) == 0x80 &&
+                (static_cast<unsigned char>(s[i + 2]) & 0xC0) == 0x80) {
+                out.push_back(s[i]);
+                out.push_back(s[i + 1]);
+                out.push_back(s[i + 2]);
+                i += 3;
+            } else {
+                out += "\xEF\xBF\xBD";
+                ++i;
+            }
+        } else if ((c & 0xF8) == 0xF0) {
+            if (i + 3 < s.size() &&
+                (static_cast<unsigned char>(s[i + 1]) & 0xC0) == 0x80 &&
+                (static_cast<unsigned char>(s[i + 2]) & 0xC0) == 0x80 &&
+                (static_cast<unsigned char>(s[i + 3]) & 0xC0) == 0x80) {
+                out.push_back(s[i]);
+                out.push_back(s[i + 1]);
+                out.push_back(s[i + 2]);
+                out.push_back(s[i + 3]);
+                i += 4;
+            } else {
+                out += "\xEF\xBF\xBD";
+                ++i;
+            }
+        } else {
+            out += "\xEF\xBF\xBD";
+            ++i;
+        }
+    }
+    return out;
+}
+
 AppWindow* g_app = nullptr;
 constexpr wchar_t kClassName[] = L"WizardTeamApp";
 constexpr size_t kMeaningfulSupervisorProgressBytes = 200;
@@ -1393,10 +1447,10 @@ TreeAgent treeAgentFromJson(const json& payload) {
 
 json workerSubplanStateToJson(const WorkerSubplanState& state) {
     return json{
-        {"assignment", state.assignment},
-        {"plan", state.plan},
-        {"erasmus_review", state.erasmus_review},
-        {"fenrus_review", state.fenrus_review},
+        {"assignment", sanitizeUtf8(state.assignment)},
+        {"plan", sanitizeUtf8(state.plan)},
+        {"erasmus_review", sanitizeUtf8(state.erasmus_review)},
+        {"fenrus_review", sanitizeUtf8(state.fenrus_review)},
         {"review_round", state.review_round},
         {"erasmus_review_complete", state.erasmus_review_complete},
         {"fenrus_review_complete", state.fenrus_review_complete},
@@ -1427,8 +1481,8 @@ json completionReviewStateToJson(const CompletionReviewState& state) {
     return json{
         {"primary_reviewer", state.primary_reviewer},
         {"secondary_reviewer", state.secondary_reviewer},
-        {"primary_review", state.primary_review},
-        {"secondary_review", state.secondary_review},
+        {"primary_review", sanitizeUtf8(state.primary_review)},
+        {"secondary_review", sanitizeUtf8(state.secondary_review)},
         {"review_round", state.review_round},
         {"primary_review_complete", state.primary_review_complete},
         {"secondary_review_complete", state.secondary_review_complete},
@@ -2249,6 +2303,10 @@ void AppWindow::onCreate(HWND hwnd) {
     shutting_down_ = false;
     if (const char* env = std::getenv("WIZARD_TEAM_APP_HEADLESS_PROMPTS")) {
         headless_prompts_ = std::string_view(env) == "1";
+    }
+    if (const char* env = std::getenv("WIZARD_TEAM_APP_ENABLE_ERANA")) {
+        std::string value = toLowerCopy(trimCopy(std::string(env)));
+        erana_enabled_ = (value == "1" || value == "true" || value == "yes" || value == "on");
     }
 
     HINSTANCE hinst = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(hwnd, GWLP_HINSTANCE));
@@ -5192,7 +5250,9 @@ bool AppWindow::agentHasActiveOrPendingTurn(const std::string& agent_id) const {
     if (proc->usesCodexExecTransport()) {
         return proc->awaitingResponse() || (proc->hasFinishedRun() && !proc->completionHandled);
     }
-    return !proc->isDone();
+    // Legacy processes: also count finished-but-unhandled as active to prevent
+    // the state audit from re-triggering work before the response is processed.
+    return !proc->isDone() || (proc->hasFinishedRun() && !proc->completionHandled);
 }
 
 std::string AppWindow::buildLeaderSupervisionProgressMarker(const std::string& leader_id) const {
@@ -5594,6 +5654,14 @@ bool AppWindow::ensureCriticalReviewTurnsActive() {
             completion_review_states_.contains(subject_id) ||
             agentHasActiveOrPendingTurn(subject_id)) {
             continue;
+        }
+        // Skip workers that are still in the subplan review flow — their
+        // last_completed_response_ holds the subplan text, not a final result.
+        if (isPrimaryWorkerId(subject_id)) {
+            auto sp_it = worker_subplan_states_.find(subject_id);
+            if (sp_it != worker_subplan_states_.end() && !sp_it->second.subworkers_launched) {
+                continue;
+            }
         }
         missing_reviews.push_back(subject_id);
     }
@@ -6321,6 +6389,7 @@ std::string AppWindow::buildOversightPrompt(const std::string& supervisor_id) {
 }
 
 void AppWindow::requestEranaWarmup() {
+    if (!erana_enabled_) return;
     if (trimCopy(current_task_utf8_).empty()) {
         return;
     }
@@ -6365,6 +6434,7 @@ void AppWindow::dispatchInitialErasmusPlanIfReady(bool force) {
 }
 
 std::string AppWindow::buildOptionalEranaAdvisory(const std::vector<std::string>& scopes) const {
+    if (!erana_enabled_) return {};
     std::vector<std::string> ordered_scopes;
     for (const auto& scope : scopes) {
         appendUniqueScope(ordered_scopes, scope);
@@ -6398,6 +6468,7 @@ void AppWindow::maybeRequestEranaCommentary(const std::string& stage_tag,
                                             const std::string& subject_label,
                                             const std::string& plan_text,
                                             const std::string& extra_context) {
+    if (!erana_enabled_) return;
     if (trimCopy(plan_text).empty()) {
         return;
     }
@@ -6427,6 +6498,7 @@ void AppWindow::maybeRequestEranaCommentary(const std::string& stage_tag,
 }
 
 bool AppWindow::maybeRunEranaAdvisoryPass() {
+    if (!erana_enabled_) return false;
     if (run_mode_ != TeamRunMode::Full || phase_ != Phase::Execution) {
         return false;
     }
@@ -7532,10 +7604,14 @@ void AppWindow::updateAgentStatus(const std::string& idPrefix, const std::string
     refreshTree();
 }
 
-void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt& prompt) {
+void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt& raw_prompt) {
     if (!proc) {
         return;
     }
+
+    // Sanitize response so that any non-UTF-8 bytes (e.g. Windows-1252 from
+    // ConPTY) are replaced before the string enters JSON-serialized state.
+    CompletedPrompt prompt{ raw_prompt.tag, sanitizeUtf8(raw_prompt.response) };
 
     const std::string base_id = resolveAgentIdForProcess(proc->id);
     last_completed_response_[base_id] = prompt.response;
@@ -8763,7 +8839,9 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     }
     tree_agents_.push_back(std::move(erasmus));
     tree_agents_.push_back({ "fenrus", L"Fenrus", "leader", "waiting", {} });
-    tree_agents_.push_back({ kEranaId, L"Erana", "overseer", "waiting", {} });
+    if (erana_enabled_) {
+        tree_agents_.push_back({ kEranaId, L"Erana", "overseer", "waiting", {} });
+    }
 
     selected_agent_id_ = "erasmus";
     selected_terminal_agent_id_ = "erasmus";
@@ -8772,7 +8850,9 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     updateTerminalSelection();
 
     addChatLine(L"System", L"Creating team for: " + task, kDimText, true);
-    addChatLine(L"System", L"Erana will add optional Gemini commentary on planning and review stages when available.", kDimText, true);
+    if (erana_enabled_) {
+        addChatLine(L"System", L"Erana will add optional Gemini commentary on planning and review stages when available.", kDimText, true);
+    }
     if (!target_project_path_.empty()) {
         addChatLine(L"System", L"Target project: " + toWide(target_project_path_), kDimText, true);
         startProjectScan();
@@ -9548,6 +9628,12 @@ std::string AppWindow::buildSnapshot() {
         });
     }
     snap["recent_restore_sessions"] = recent;
+    snap["token_metrics"] = json{
+        {"total_agent_calls", token_metrics_.total_agent_calls},
+        {"subworker_light_model_launches", token_metrics_.subworker_light_model_launches},
+        {"subworker_strong_model_launches", token_metrics_.subworker_strong_model_launches},
+        {"subworker_escalations", token_metrics_.subworker_escalations},
+    };
     return snap.dump();
 }
 
@@ -9851,17 +9937,17 @@ void AppWindow::persistRestorableSessionState(bool shutdown_snapshot) {
         {"workers_done", workers_done_},
         {"workers_errored", workers_errored_},
         {"plan_review_pending", plan_review_pending_},
-        {"erasmus_plan", erasmus_plan_},
-        {"erasmus_history", erasmus_history_},
-        {"fenrus_history", fenrus_history_},
+        {"erasmus_plan", sanitizeUtf8(erasmus_plan_)},
+        {"erasmus_history", sanitizeUtf8(erasmus_history_)},
+        {"fenrus_history", sanitizeUtf8(fenrus_history_)},
         {"deferred_follow_up_notes", deferred_follow_up_notes_},
         {"simple_execution_agent", simple_execution_agent_},
         {"simple_supervisor_agent", simple_supervisor_agent_},
         {"project_scan_status", project_scan_status_},
         {"project_scan_error", project_scan_error_},
-        {"project_summary", project_summary_},
-        {"synthesis_result", synthesis_result_},
-        {"validation_result", validation_result_},
+        {"project_summary", sanitizeUtf8(project_summary_)},
+        {"synthesis_result", sanitizeUtf8(synthesis_result_)},
+        {"validation_result", sanitizeUtf8(validation_result_)},
         {"synthesis_agent_id", synthesis_agent_id_},
         {"validation_agent_id", validation_agent_id_},
         {"mcp_status", mcp_status_},
@@ -10242,7 +10328,7 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
             tree_agents_.push_back(treeAgentFromJson(item));
         }
     }
-    if (!findTreeAgent(tree_agents_, kEranaId)) {
+    if (erana_enabled_ && !findTreeAgent(tree_agents_, kEranaId)) {
         tree_agents_.push_back({ kEranaId, L"Erana", "overseer", "waiting", {} });
     }
 
