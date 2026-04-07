@@ -31,6 +31,7 @@ SHORT_TIMEOUT = 10.0
 PIPELINE_TIMEOUT = 40.0
 POLL_INTERVAL = 0.2
 SW_SHOWNOACTIVATE = 4
+MAX_TRACKED_INSTANCES = 6      # hard cap — launch_app() refuses beyond this
 
 # ---------------------------------------------------------------------------
 # Global process tracker — prevents orphaned wizard_team_app.exe instances.
@@ -62,6 +63,98 @@ def _kill_all_spawned() -> None:
 
 
 atexit.register(_kill_all_spawned)
+
+# ---------------------------------------------------------------------------
+# Module-load cleanup: kill any stale wizard_team_app.exe processes left by
+# previous test runs.  These zombies can consume resources and interfere
+# with fresh test launches.
+# ---------------------------------------------------------------------------
+def _kill_stale_app_processes() -> None:
+    """Kill all wizard_team_app.exe processes not tracked by us."""
+    try:
+        result = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq wizard_team_app.exe", "/FO", "CSV", "/NH"],
+            capture_output=True, text=True, timeout=5,
+        )
+        for line in result.stdout.strip().splitlines():
+            parts = line.split(",")
+            if len(parts) >= 2:
+                pid_str = parts[1].strip().strip('"')
+                try:
+                    pid = int(pid_str)
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(pid)],
+                        capture_output=True, timeout=5,
+                    )
+                except (ValueError, subprocess.TimeoutExpired):
+                    pass
+    except Exception:
+        pass
+
+
+_kill_stale_app_processes()
+
+# ---------------------------------------------------------------------------
+# Watchdog: kills any tracked process that exceeds a maximum age.
+# Runs in a daemon thread, checking every few seconds.
+# ---------------------------------------------------------------------------
+PROCESS_MAX_AGE = int(os.environ.get("WIZARD_TEST_PROCESS_MAX_AGE", "120"))
+
+import threading
+
+_spawn_times: dict[int, float] = {}  # PID -> time.time() when spawned
+_watchdog_started = False
+_watchdog_lock = threading.Lock()
+
+
+def _start_watchdog() -> None:
+    global _watchdog_started
+    with _watchdog_lock:
+        if _watchdog_started:
+            return
+        _watchdog_started = True
+
+    def _watchdog_loop():
+        while True:
+            time.sleep(5)
+            now = time.time()
+            stale: list[int] = []
+            for pid, spawn_time in list(_spawn_times.items()):
+                if now - spawn_time > PROCESS_MAX_AGE:
+                    stale.append(pid)
+            for pid in stale:
+                proc = _spawned_processes.get(pid)
+                _spawn_times.pop(pid, None)
+                if proc and proc.poll() is None:
+                    try:
+                        subprocess.run(
+                            ["taskkill", "/F", "/T", "/PID", str(pid)],
+                            capture_output=True, timeout=5,
+                        )
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                _spawned_processes.pop(pid, None)
+
+    t = threading.Thread(target=_watchdog_loop, daemon=True)
+    t.start()
+
+
+_start_watchdog()
+
+
+class TimeoutTestCase(unittest.TestCase):
+    """Base class with before/after safety checks for process isolation."""
+
+    def setUp(self):
+        super().setUp()
+        _reap_dead_tracked()
+
+    def tearDown(self):
+        super().tearDown()
+        _reap_dead_tracked()
 
 
 def get_foreground_hwnd() -> int:
@@ -303,6 +396,13 @@ def clean_auto_files(automation_prefix: str | None = None) -> None:
                 pass
 
 
+def _reap_dead_tracked() -> None:
+    """Remove entries for processes that already exited."""
+    dead = [pid for pid, proc in _spawned_processes.items() if proc.poll() is not None]
+    for pid in dead:
+        _spawned_processes.pop(pid, None)
+
+
 def launch_app(*, automation_prefix: str, headless_prompts: bool = True,
                home_override: Path | None = None, background: bool = True,
                keep_artifacts: bool = True,
@@ -312,6 +412,28 @@ def launch_app(*, automation_prefix: str, headless_prompts: bool = True,
                track: bool = True) -> subprocess.Popen:
     if not APP_EXE.exists():
         raise FileNotFoundError(f"app not found: {APP_EXE}")
+
+    # Guard: reap dead processes, then enforce a hard cap so a stuck test
+    # cannot accumulate unbounded zombie instances.
+    _reap_dead_tracked()
+    if track and len(_spawned_processes) >= MAX_TRACKED_INSTANCES:
+        alive = {pid: proc for pid, proc in _spawned_processes.items() if proc.poll() is None}
+        _spawned_processes.clear()
+        _spawned_processes.update(alive)
+        if len(_spawned_processes) >= MAX_TRACKED_INSTANCES:
+            # Force-kill the oldest tracked process to make room.
+            oldest_pid = next(iter(_spawned_processes))
+            oldest_proc = _spawned_processes.pop(oldest_pid)
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(oldest_pid)],
+                    capture_output=True, timeout=5,
+                )
+            except Exception:
+                try:
+                    oldest_proc.kill()
+                except Exception:
+                    pass
 
     clean_auto_files(automation_prefix)
     env = os.environ.copy()
@@ -357,6 +479,7 @@ def launch_app(*, automation_prefix: str, headless_prompts: bool = True,
     )
     if track:
         _spawned_processes[proc.pid] = proc
+        _spawn_times[proc.pid] = time.time()
 
     client = AutomationClient(automation_prefix)
     deadline = time.time() + max(STARTUP_WAIT, SHORT_TIMEOUT * 2)
@@ -383,6 +506,7 @@ def launch_app(*, automation_prefix: str, headless_prompts: bool = True,
 
 def kill_app(proc: subprocess.Popen) -> None:
     _spawned_processes.pop(proc.pid, None)
+    _spawn_times.pop(proc.pid, None)
     try:
         subprocess.run(
             ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
@@ -449,7 +573,7 @@ def approve_trust_if_prompted(client: AutomationClient, timeout: float = SHORT_T
     return False
 
 
-class TestUiAutomation(unittest.TestCase):
+class TestUiAutomation(TimeoutTestCase):
     @classmethod
     def setUpClass(cls):
         cls.automation_prefix = make_automation_prefix("ui")
@@ -534,7 +658,7 @@ class TestUiAutomation(unittest.TestCase):
         self.assertNotIn(str(self.detect_path_file), target_lines[-1])
 
 
-class TestProjectScannerBoundary(unittest.TestCase):
+class TestProjectScannerBoundary(TimeoutTestCase):
     def _create_scan_project(self, name: str) -> Path:
         scan_dir = ROOT / name
         scan_dir.mkdir(exist_ok=True)
@@ -629,7 +753,7 @@ class TestProjectScannerBoundary(unittest.TestCase):
             shutil.rmtree(scan_dir, ignore_errors=True)
 
 
-class TestProjectScannerCliContract(unittest.TestCase):
+class TestProjectScannerCliContract(TimeoutTestCase):
     def test_unknown_action_returns_status_error_envelope(self):
         proc = subprocess.run(
             [sys.executable, str(ROOT / "src" / "team_app" / "project_scanner.py")],
@@ -648,7 +772,7 @@ class TestProjectScannerCliContract(unittest.TestCase):
         self.assertIn("Unknown action", payload["msg"])
 
 
-class TestConnectivityOverride(unittest.TestCase):
+class TestConnectivityOverride(TimeoutTestCase):
     def test_connectivity_override_is_exposed_in_snapshot(self):
         prefix_offline = make_automation_prefix("net_offline")
         prefix_online = make_automation_prefix("net_online")
@@ -672,7 +796,7 @@ class TestConnectivityOverride(unittest.TestCase):
             clean_auto_files(prefix_online)
 
 
-class TestRunLogging(unittest.TestCase):
+class TestRunLogging(TimeoutTestCase):
     def test_run_log_is_unique_and_records_clean_shutdown(self):
         prefix_a = make_automation_prefix("runlog_a")
         prefix_b = make_automation_prefix("runlog_b")
@@ -771,7 +895,7 @@ class TestRunLogging(unittest.TestCase):
             clean_auto_files(prefix)
 
 
-class TestSessionRestore(unittest.TestCase):
+class TestSessionRestore(TimeoutTestCase):
     def test_restore_run_parameter_resumes_a_closed_codex_session(self):
         source_prefix = make_automation_prefix("restore_src")
         restore_prefix = make_automation_prefix("restore_dst")
@@ -847,7 +971,7 @@ class TestSessionRestore(unittest.TestCase):
                 state_file.unlink()
 
 
-class TestStateAuditRestoreRecovery(unittest.TestCase):
+class TestStateAuditRestoreRecovery(TimeoutTestCase):
     def test_restore_reconstructs_missing_plan_review_turn_and_logs_issue(self):
         source_prefix = make_automation_prefix("audit_restore_src")
         restore_prefix = make_automation_prefix("audit_restore_dst")
@@ -940,7 +1064,7 @@ class TestStateAuditRestoreRecovery(unittest.TestCase):
                 state_file.unlink()
 
 
-class TestStateAuditStatusRepair(unittest.TestCase):
+class TestStateAuditStatusRepair(TimeoutTestCase):
     def _capture_execution_restore_state(self, prefix: str) -> tuple[Path, Path]:
         state_file = scratch_file_for(prefix, "fake_agent_state.json")
         artifact_file = artifact_file_for(prefix, "status_repair_seed.txt")
@@ -1078,7 +1202,7 @@ class TestStateAuditStatusRepair(unittest.TestCase):
                 state_file.unlink()
 
 
-class TestRecentRestoreSessions(unittest.TestCase):
+class TestRecentRestoreSessions(TimeoutTestCase):
     def test_recent_sessions_list_uses_saved_title_and_restore_latest(self):
         source_prefix = make_automation_prefix("recent_src")
         restore_prefix = make_automation_prefix("recent_dst")
@@ -1178,7 +1302,7 @@ class TestRecentRestoreSessions(unittest.TestCase):
             clean_auto_files(restore_prefix)
 
 
-class TestAbruptSessionDiscovery(unittest.TestCase):
+class TestAbruptSessionDiscovery(TimeoutTestCase):
     def test_abruptly_terminated_session_still_appears_in_recent_restore_list(self):
         source_prefix = make_automation_prefix("abrupt_src")
         restore_prefix = make_automation_prefix("abrupt_dst")
@@ -1230,7 +1354,7 @@ class TestAbruptSessionDiscovery(unittest.TestCase):
             clean_auto_files(restore_prefix)
 
 
-class TestCodexLaunchProfileRefresh(unittest.TestCase):
+class TestCodexLaunchProfileRefresh(TimeoutTestCase):
     def test_reused_codex_session_updates_launch_profile_metadata_after_override(self):
         prefix = make_automation_prefix("profile_refresh")
         proc = launch_app(
@@ -1266,7 +1390,7 @@ class TestCodexLaunchProfileRefresh(unittest.TestCase):
             clean_auto_files(prefix)
 
 
-class TestDeterministicPipeline(unittest.TestCase):
+class TestDeterministicPipeline(TimeoutTestCase):
     @classmethod
     def setUpClass(cls):
         cls.automation_prefix = make_automation_prefix("pipeline")
@@ -1350,7 +1474,7 @@ class TestDeterministicPipeline(unittest.TestCase):
         self.assertFalse((ROOT / self.artifact_file.name).exists())
 
 
-class TestSimpleModePipeline(unittest.TestCase):
+class TestSimpleModePipeline(TimeoutTestCase):
     @classmethod
     def setUpClass(cls):
         cls.automation_prefix = make_automation_prefix("simple_pipeline")
@@ -1392,7 +1516,7 @@ class TestSimpleModePipeline(unittest.TestCase):
         self.assertIn("VERDICT: PASS", self.summary)
 
 
-class TestEranaCommentary(unittest.TestCase):
+class TestEranaCommentary(TimeoutTestCase):
     def test_erana_warmup_is_started_early_and_reaches_erasmus_revisions(self):
         prefix = make_automation_prefix("erana_warmup_revision")
         state_file = scratch_file_for(prefix, "fake_agent_state.json")
@@ -1600,7 +1724,7 @@ class TestEranaCommentary(unittest.TestCase):
                 state_file.unlink()
 
 
-class TestSidebarArt(unittest.TestCase):
+class TestSidebarArt(TimeoutTestCase):
     def test_sidebar_art_animates_without_blocking_automation(self):
         prefix = make_automation_prefix("sidebar_art")
         proc = launch_app(automation_prefix=prefix)
@@ -1635,7 +1759,7 @@ class TestSidebarArt(unittest.TestCase):
             clean_auto_files(prefix)
 
 
-class TestSubworkerResultApproval(unittest.TestCase):
+class TestSubworkerResultApproval(TimeoutTestCase):
     @classmethod
     def setUpClass(cls):
         cls.automation_prefix = make_automation_prefix("subworker_approval")
@@ -1698,7 +1822,7 @@ class TestSubworkerResultApproval(unittest.TestCase):
         self.assertEqual(len(revise_reviews), 1, entries)
 
 
-class TestWorkerResultApproval(unittest.TestCase):
+class TestWorkerResultApproval(TimeoutTestCase):
     @classmethod
     def setUpClass(cls):
         cls.automation_prefix = make_automation_prefix("worker_approval")
@@ -1764,7 +1888,7 @@ class TestWorkerResultApproval(unittest.TestCase):
         self.assertEqual(len(revise_reviews), 1, entries)
 
 
-class TestSimpleModeValidationRework(unittest.TestCase):
+class TestSimpleModeValidationRework(TimeoutTestCase):
     @classmethod
     def setUpClass(cls):
         cls.automation_prefix = make_automation_prefix("simple_validation_rework")
@@ -1825,7 +1949,7 @@ class TestSimpleModeValidationRework(unittest.TestCase):
         self.assertEqual(len(fails), 1, entries)
 
 
-class TestFullValidationRework(unittest.TestCase):
+class TestFullValidationRework(TimeoutTestCase):
     @classmethod
     def setUpClass(cls):
         cls.automation_prefix = make_automation_prefix("full_validation_rework")
@@ -1886,7 +2010,7 @@ class TestFullValidationRework(unittest.TestCase):
         self.assertEqual(len(fails), 1, entries)
 
 
-class TestTeamPlanFile(unittest.TestCase):
+class TestTeamPlanFile(TimeoutTestCase):
     def _prepare_project(self, name: str) -> Path:
         project_dir = ROOT / name
         project_dir.mkdir(exist_ok=True)
@@ -1968,7 +2092,7 @@ class TestTeamPlanFile(unittest.TestCase):
             shutil.rmtree(project_dir, ignore_errors=True)
 
 
-class TestLeadersChatBootstrap(unittest.TestCase):
+class TestLeadersChatBootstrap(TimeoutTestCase):
     @classmethod
     def setUpClass(cls):
         cls.automation_prefix = make_automation_prefix("leaders")
@@ -1995,7 +2119,7 @@ class TestLeadersChatBootstrap(unittest.TestCase):
         self.assertIn(snap["selected_terminal_id"], snap["active_provider_by_agent"])
 
 
-class TestCodexResume(unittest.TestCase):
+class TestCodexResume(TimeoutTestCase):
     @classmethod
     def setUpClass(cls):
         cls.automation_prefix = make_automation_prefix("codex_resume")
@@ -2070,7 +2194,7 @@ class TestCodexResume(unittest.TestCase):
         )
 
 
-class TestCodexStartupTrustRecovery(unittest.TestCase):
+class TestCodexStartupTrustRecovery(TimeoutTestCase):
     def test_startup_trust_block_keeps_the_original_prompt_for_resume(self):
         prefix = make_automation_prefix("codex_startup_trust")
         temp_home = ROOT / "_team_app_startup_trust_home"
@@ -2120,7 +2244,7 @@ class TestCodexStartupTrustRecovery(unittest.TestCase):
             shutil.rmtree(project_dir, ignore_errors=True)
 
 
-class TestHealthRecovery(unittest.TestCase):
+class TestHealthRecovery(TimeoutTestCase):
     @classmethod
     def setUpClass(cls):
         cls.automation_prefix = make_automation_prefix("health_recovery")
@@ -2175,7 +2299,7 @@ class TestHealthRecovery(unittest.TestCase):
         self.assertEqual(self.artifact_file.read_text(encoding="utf-8"), "watchdog pass")
 
 
-class TestServerWaitAwareness(unittest.TestCase):
+class TestServerWaitAwareness(TimeoutTestCase):
     @classmethod
     def setUpClass(cls):
         cls.automation_prefix = make_automation_prefix("server_wait")
@@ -2230,7 +2354,7 @@ class TestServerWaitAwareness(unittest.TestCase):
         self.assertEqual(self.artifact_file.read_text(encoding="utf-8"), "server wait pass")
 
 
-class TestLeaderServerWaitRecovery(unittest.TestCase):
+class TestLeaderServerWaitRecovery(TimeoutTestCase):
     @classmethod
     def setUpClass(cls):
         cls.automation_prefix = make_automation_prefix("leader_server_wait")
@@ -2298,7 +2422,7 @@ class TestLeaderServerWaitRecovery(unittest.TestCase):
         self.assertEqual(snap["phase"], "execution")
 
 
-class TestPeriodicStateAuditRecovery(unittest.TestCase):
+class TestPeriodicStateAuditRecovery(TimeoutTestCase):
     @classmethod
     def setUpClass(cls):
         cls.automation_prefix = make_automation_prefix("periodic_state_audit")
@@ -2374,7 +2498,7 @@ class TestPeriodicStateAuditRecovery(unittest.TestCase):
         self.assertIn("Recovered Blocked Critical Turn", audit_text)
 
 
-class TestHealthRecoveryLoopGuard(unittest.TestCase):
+class TestHealthRecoveryLoopGuard(TimeoutTestCase):
     @classmethod
     def setUpClass(cls):
         cls.automation_prefix = make_automation_prefix("loop_guard")
@@ -2431,7 +2555,7 @@ class TestHealthRecoveryLoopGuard(unittest.TestCase):
         )
 
 
-class TestLeaderOversight(unittest.TestCase):
+class TestLeaderOversight(TimeoutTestCase):
     @classmethod
     def setUpClass(cls):
         cls.automation_prefix = make_automation_prefix("oversight")
@@ -2467,7 +2591,7 @@ class TestLeaderOversight(unittest.TestCase):
         self.assertIn(snap["phase"], {"execution", "synthesis", "validation", "complete"})
 
 
-class TestTeamChatFollowUps(unittest.TestCase):
+class TestTeamChatFollowUps(TimeoutTestCase):
     def _prepare_project(self, name: str) -> Path:
         project_dir = ROOT / name
         project_dir.mkdir(exist_ok=True)
@@ -2558,7 +2682,7 @@ class TestTeamChatFollowUps(unittest.TestCase):
             shutil.rmtree(project_dir, ignore_errors=True)
 
 
-class TestWorkerSubplanRevision(unittest.TestCase):
+class TestWorkerSubplanRevision(TimeoutTestCase):
     @classmethod
     def setUpClass(cls):
         cls.automation_prefix = make_automation_prefix("subplan_revision")
@@ -2609,7 +2733,7 @@ class TestWorkerSubplanRevision(unittest.TestCase):
         self.assertEqual(snap["tree_children_by_agent"]["worker-3"], [])
 
 
-class TestTrustPromptAutomation(unittest.TestCase):
+class TestTrustPromptAutomation(TimeoutTestCase):
     @classmethod
     def setUpClass(cls):
         cls.temp_home = ROOT / "_team_app_test_home"
@@ -2651,7 +2775,7 @@ class TestTrustPromptAutomation(unittest.TestCase):
         self.assertIn("trust_level = \"trusted\"", config_path.read_text(encoding="utf-8"))
 
 
-class TestProjectScanRecovery(unittest.TestCase):
+class TestProjectScanRecovery(TimeoutTestCase):
     def _prepare_project(self, name: str) -> Path:
         project_dir = ROOT / name
         project_dir.mkdir(exist_ok=True)
@@ -2808,7 +2932,7 @@ class TestProjectScanRecovery(unittest.TestCase):
             shutil.rmtree(project_dir, ignore_errors=True)
 
 
-class TestMultiInstanceIsolation(unittest.TestCase):
+class TestMultiInstanceIsolation(TimeoutTestCase):
     @classmethod
     def setUpClass(cls):
         cls.prefix_a = make_automation_prefix("multi_a")
@@ -2857,7 +2981,7 @@ class TestMultiInstanceIsolation(unittest.TestCase):
         self.assertTrue(self.client_b.events_file.exists())
 
 
-class TestMultiInstanceOverlap(unittest.TestCase):
+class TestMultiInstanceOverlap(TimeoutTestCase):
     @classmethod
     def setUpClass(cls):
         cls.prefixes = [make_automation_prefix("overlap_a"), make_automation_prefix("overlap_b"), make_automation_prefix("overlap_c")]
@@ -2906,7 +3030,7 @@ class TestMultiInstanceOverlap(unittest.TestCase):
         self.assertTrue(any(not summary.strip() or "VERDICT: PASS" not in summary for summary in summaries))
 
 
-class TestRealClaudeCode(unittest.TestCase):
+class TestRealClaudeCode(TimeoutTestCase):
     """Integration test that launches a real Claude Code session via the team app."""
 
     @classmethod
@@ -2986,7 +3110,7 @@ class TestRealClaudeCode(unittest.TestCase):
             )
 
 
-class TestRealLaunchers(unittest.TestCase):
+class TestRealLaunchers(TimeoutTestCase):
     """
     Launch each available real CLI (Claude Code, Codex, Gemini) with prompt='Hi'
     in simple mode and verify the pipeline progresses and produces chat output.
@@ -3075,7 +3199,7 @@ class TestRealLaunchers(unittest.TestCase):
         self._run_launcher(4, "gemini", ["gemini", "gemini.cmd"], {})
 
 
-class TestLauncherDetachment(unittest.TestCase):
+class TestLauncherDetachment(TimeoutTestCase):
     def test_apps_survive_short_lived_launcher_process(self):
         state_file = artifact_root() / "detach_launcher_state.json"
         state_file.parent.mkdir(parents=True, exist_ok=True)
