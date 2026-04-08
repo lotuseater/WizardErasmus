@@ -2242,6 +2242,22 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
         }
         return 0;
+    case WM_NETWORK_RESULT: {
+        network_probe_in_flight_ = false;
+        bool was_online = network_available_;
+        bool raw_online = (wp != 0);
+        bool now_online = applyNetworkProbeResult(was_online, raw_online, network_probe_failures_);
+        network_available_ = now_online;
+        if (now_online != was_online) {
+            addChatLine(L"System",
+                now_online ? L"Network connectivity restored." : L"Network connectivity lost.",
+                kDimText);
+        }
+        if (now_online && !pending_agent_resumes_.empty()) {
+            resumePendingAgentPrompts(L"System", true);
+        }
+        return 0;
+    }
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORSTATIC: {
         HDC hdc = reinterpret_cast<HDC>(wp);
@@ -2400,7 +2416,10 @@ void AppWindow::onCreate(HWND hwnd) {
 
     agents_.setNotifyHwnd(hwnd_);
     initAutomation();
-    network_available_ = probeNetworkAvailability();
+    // Fast non-blocking check; the full HTTP probe runs async on the first
+    // IDT_NETWORK timer tick (5 seconds later) to avoid blocking the UI thread.
+    DWORD conn_flags = 0;
+    network_available_ = InternetGetConnectedState(&conn_flags, 0) != FALSE;
     network_probe_failures_ = network_available_ ? 0 : kNetworkFailureConfirmationCount;
 
     SetTimer(hwnd_, IDT_OUTPUT_POLL, 250, nullptr);
@@ -5300,19 +5319,31 @@ int AppWindow::resumePendingAgentPrompts(const std::wstring& trigger_source, boo
 }
 
 void AppWindow::monitorConnectivityAndResume() {
-    bool was_online = network_available_;
-    bool raw_online = probeNetworkAvailability();
-    bool now_online = applyNetworkProbeResult(was_online, raw_online, network_probe_failures_);
-    network_available_ = now_online;
+    // Only probe when there's a reason to: either we think the network is down,
+    // or there are agents waiting for connectivity.  When the network is healthy
+    // and nothing is waiting, skip the (expensive) HTTP probe entirely.
+    bool have_waiting_resumes = false;
+    for (const auto& [id, pending] : pending_agent_resumes_) {
+        if (pending.wait_for_network) {
+            have_waiting_resumes = true;
+            break;
+        }
+    }
+    if (network_available_ && !have_waiting_resumes) {
+        return;
+    }
 
-    if (now_online != was_online) {
-        addChatLine(L"System",
-            now_online ? L"Network connectivity restored." : L"Network connectivity lost.",
-            kDimText);
+    // Skip if a background probe is already in flight.
+    if (network_probe_in_flight_.exchange(true)) {
+        return;
     }
-    if (now_online && !pending_agent_resumes_.empty()) {
-        resumePendingAgentPrompts(L"System", true);
-    }
+
+    HWND hwnd = hwnd_;
+    std::thread([this, hwnd]() {
+        bool raw_online = probeNetworkAvailability();
+        // Post result back to the UI thread — WPARAM carries the probe result.
+        PostMessageW(hwnd, WM_NETWORK_RESULT, raw_online ? 1 : 0, 0);
+    }).detach();
 }
 
 void AppWindow::maybeRecoverStalledAgents() {

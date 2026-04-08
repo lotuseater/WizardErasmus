@@ -440,6 +440,7 @@ private:
     std::atomic<bool> shutting_down_{ false };
     bool output_poll_in_progress_{ false };
     std::atomic<unsigned long long> project_scan_generation_{ 0 };
+    std::atomic<bool> network_probe_in_flight_{ false };
 
     int auto_last_seq_ = 0;
     std::string mcp_status_ = "not_checked";
@@ -456,7 +457,7 @@ private:
     bool background_launch_mode_ = false;
     bool network_available_ = true;
     int network_probe_failures_ = 0;
-    mutable unsigned long long last_full_network_probe_tick_ = 0;
+    mutable std::atomic<unsigned long long> last_full_network_probe_tick_{ 0 };
     std::map<std::string, unsigned long long> agent_last_stall_recovery_tick_;
     std::map<std::string, size_t> agent_stall_output_size_;
     std::map<std::string, int> agent_stall_recovery_count_;
