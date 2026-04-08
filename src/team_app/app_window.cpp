@@ -2087,6 +2087,45 @@ std::optional<FollowUpDecision> parseFollowUpDecision(const std::string& respons
     return decision;
 }
 
+enum class ReviewDecision {
+    Unknown,
+    Approve,
+    Revise,
+};
+
+ReviewDecision parseReviewDecision(std::string_view text,
+                                   std::string_view approve_token,
+                                   std::string_view revise_token) {
+    std::string lower = toLowerCopy(std::string(text));
+    if (lower.find(revise_token) != std::string::npos) {
+        return ReviewDecision::Revise;
+    }
+    if (lower.find(approve_token) != std::string::npos) {
+        return ReviewDecision::Approve;
+    }
+    if (lower.find("decision:") == std::string::npos &&
+        lower.find("revise") != std::string::npos) {
+        return ReviewDecision::Revise;
+    }
+    return ReviewDecision::Unknown;
+}
+
+bool supervisorInstructionRequestsSubworkerLaunch(std::string_view instruction) {
+    std::string lower = toLowerCopy(normalizeWhitespace(std::string(instruction)));
+    if (lower.empty()) {
+        return false;
+    }
+    return lower.find("launch subworker") != std::string::npos ||
+        lower.find("launch all three subworkers") != std::string::npos ||
+        lower.find("launch the three subworkers") != std::string::npos ||
+        lower.find("stop planning") != std::string::npos ||
+        (lower.find("execute it") != std::string::npos &&
+         lower.find("sub-plan") != std::string::npos) ||
+        (lower.find("sub-plan") != std::string::npos &&
+         lower.find("accepted") != std::string::npos &&
+         lower.find("launch") != std::string::npos);
+}
+
 size_t meaningfulOutputSize(AgentProcess* proc) {
     if (!proc) {
         return 0;
@@ -5833,6 +5872,27 @@ bool AppWindow::ensureSubplanReviewActive(const std::string& worker_id) {
         return false;
     }
 
+    ReviewDecision erasmus_decision = parseReviewDecision(
+        state.erasmus_review, "decision: approve", "decision: revise");
+    ReviewDecision fenrus_decision = parseReviewDecision(
+        state.fenrus_review, "decision: approve", "decision: revise");
+    if (state.erasmus_review_complete && erasmus_decision == ReviewDecision::Unknown) {
+        state.erasmus_review_complete = false;
+        state.erasmus_wants_revision = false;
+        appendStateAuditIssueMarkdown(
+            run_artifact_dir_,
+            "Recovered Non-Actionable Worker Subplan Review",
+            "Discarded Erasmus's saved sub-plan review for `" + worker_id + "` because it did not contain `DECISION: APPROVE` or `DECISION: REVISE`.");
+    }
+    if (state.fenrus_review_complete && fenrus_decision == ReviewDecision::Unknown) {
+        state.fenrus_review_complete = false;
+        state.fenrus_wants_revision = false;
+        appendStateAuditIssueMarkdown(
+            run_artifact_dir_,
+            "Recovered Non-Actionable Worker Subplan Review",
+            "Discarded Fenrus's saved sub-plan review for `" + worker_id + "` because it did not contain `DECISION: APPROVE` or `DECISION: REVISE`.");
+    }
+
     if (state.plan.empty()) {
         if (!agentHasActiveOrPendingTurn(worker_id)) {
             launchWorkerPlanning(worker_id);
@@ -5887,7 +5947,12 @@ bool AppWindow::ensureSubplanReviewActive(const std::string& worker_id) {
         return false;
     }
 
-    if ((state.erasmus_wants_revision || state.fenrus_wants_revision) &&
+    erasmus_decision = parseReviewDecision(
+        state.erasmus_review, "decision: approve", "decision: revise");
+    fenrus_decision = parseReviewDecision(
+        state.fenrus_review, "decision: approve", "decision: revise");
+    if ((erasmus_decision == ReviewDecision::Revise ||
+         fenrus_decision == ReviewDecision::Revise) &&
         agentHasActiveOrPendingTurn(worker_id)) {
         return false;
     }
@@ -7188,6 +7253,10 @@ int AppWindow::applySupervisorDirectives(const std::string& supervisor_id, const
         if (worker_finished_[directive.worker_id]) {
             continue;
         }
+        if (completion_review_states_.contains(directive.worker_id) &&
+            !agentHasActiveOrPendingTurn(directive.worker_id)) {
+            continue;
+        }
 
         std::wstring label = toWide(directive.worker_id);
         if (const TreeAgent* agent = findTreeAgent(tree_agents_, directive.worker_id)) {
@@ -7234,6 +7303,24 @@ int AppWindow::applySupervisorDirectives(const std::string& supervisor_id, const
                 !state_it->second.subworkers_launched &&
                 !state_it->second.synthesis_started &&
                 !worker_finished_[directive.worker_id];
+            if (needs_subplan_revision && supervisorInstructionRequestsSubworkerLaunch(instruction)) {
+                ReviewDecision erasmus_decision = parseReviewDecision(
+                    state_it->second.erasmus_review, "decision: approve", "decision: revise");
+                ReviewDecision fenrus_decision = parseReviewDecision(
+                    state_it->second.fenrus_review, "decision: approve", "decision: revise");
+                if (erasmus_decision == ReviewDecision::Approve &&
+                    fenrus_decision == ReviewDecision::Approve) {
+                    launchSubworkersFor(directive.worker_id);
+                    addChatLine(
+                        L"System",
+                        displayNameForAgentId(supervisor_id) + L" launched the approved subworkers for " +
+                            label + L".",
+                        kDimText,
+                        true);
+                    ++applied;
+                    continue;
+                }
+            }
         }
 
         if (needs_subplan_revision) {
@@ -7519,7 +7606,24 @@ void AppWindow::finishWorkerSubplanReview(const std::string& worker_id) {
         return;
     }
 
-    bool wants_revision = it->second.erasmus_wants_revision || it->second.fenrus_wants_revision;
+    if (!it->second.erasmus_review_complete || !it->second.fenrus_review_complete) {
+        updateAgentStatus(worker_id, "planning");
+        return;
+    }
+
+    ReviewDecision erasmus_decision = parseReviewDecision(
+        it->second.erasmus_review, "decision: approve", "decision: revise");
+    ReviewDecision fenrus_decision = parseReviewDecision(
+        it->second.fenrus_review, "decision: approve", "decision: revise");
+    if (erasmus_decision == ReviewDecision::Unknown ||
+        fenrus_decision == ReviewDecision::Unknown) {
+        updateAgentStatus(worker_id, "planning");
+        return;
+    }
+
+    bool wants_revision =
+        erasmus_decision == ReviewDecision::Revise ||
+        fenrus_decision == ReviewDecision::Revise;
     if (wants_revision && it->second.review_round < kMaxReviewRounds) {
         ++it->second.review_round;
         it->second.erasmus_review_complete = false;
@@ -8130,15 +8234,6 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
 
     const TreeAgent* agent = findTreeAgent(tree_agents_, base_id);
     std::wstring label = agent ? agent->label : proc->label;
-    auto wants_revision = [](const std::string& text) {
-        std::string lower = toLowerCopy(text);
-        bool revise = lower.find("decision: revise") != std::string::npos;
-        if (!revise && lower.find("decision: approve") == std::string::npos &&
-            lower.find("decision: execute") == std::string::npos) {
-            revise = lower.find("revise") != std::string::npos;
-        }
-        return revise;
-    };
     auto restoreNonLeaderStatus = [&](const std::string& agent_id) {
         restoreAgentVisibleStatus(agent_id);
     };
@@ -8189,12 +8284,24 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
         if (!worker_id.empty()) {
             auto& state = worker_subplan_states_[worker_id];
             state.erasmus_review = prompt.response;
-            state.erasmus_review_complete = true;
-            state.erasmus_wants_revision = wants_revision(prompt.response);
+            ReviewDecision decision = parseReviewDecision(
+                prompt.response, "decision: approve", "decision: revise");
+            state.erasmus_review_complete = decision != ReviewDecision::Unknown;
+            state.erasmus_wants_revision = decision == ReviewDecision::Revise;
             addChatLine(L"Erasmus", toWide(prompt.response), color, true);
+            updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
+            if (decision == ReviewDecision::Unknown) {
+                updateAgentStatus(worker_id, "planning");
+                addChatLine(
+                    L"System",
+                    L"Erasmus review for " + displayNameForAgentId(worker_id) +
+                        L" was not actionable. Keeping the worker in planning until the review returns DECISION: APPROVE or DECISION: REVISE.",
+                    kErrorColor,
+                    true);
+                return;
+            }
             std::string review_prompt = buildWorkerSubplanReviewPrompt(worker_id, "fenrus");
             routePromptToAgent("fenrus", review_prompt, L"System", false, "fenrus-review-" + worker_id + "-subplan");
-            updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
             updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
             return;
         }
@@ -8205,10 +8312,22 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
         if (!worker_id.empty()) {
             auto& state = worker_subplan_states_[worker_id];
             state.fenrus_review = prompt.response;
-            state.fenrus_review_complete = true;
-            state.fenrus_wants_revision = wants_revision(prompt.response);
+            ReviewDecision decision = parseReviewDecision(
+                prompt.response, "decision: approve", "decision: revise");
+            state.fenrus_review_complete = decision != ReviewDecision::Unknown;
+            state.fenrus_wants_revision = decision == ReviewDecision::Revise;
             addChatLine(L"Fenrus", toWide(prompt.response), color, true);
             updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
+            if (decision == ReviewDecision::Unknown) {
+                updateAgentStatus(worker_id, "planning");
+                addChatLine(
+                    L"System",
+                    L"Fenrus review for " + displayNameForAgentId(worker_id) +
+                        L" was not actionable. Keeping the worker in planning until the review returns DECISION: APPROVE or DECISION: REVISE.",
+                    kErrorColor,
+                    true);
+                return;
+            }
             finishWorkerSubplanReview(worker_id);
             return;
         }

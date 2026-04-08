@@ -3508,6 +3508,107 @@ class TestWorkerSubplanRevision(TimeoutTestCase):
         self.assertEqual(snap["tree_children_by_agent"]["worker-3"], [])
 
 
+class TestNonActionableWorkerSubplanReview(TimeoutTestCase):
+    def test_non_actionable_review_keeps_worker_in_planning(self):
+        prefix = make_automation_prefix("subplan_non_actionable")
+        proc = launch_app(
+            automation_prefix=prefix,
+            extra_env={"WIZARD_FAKE_MALFORMED_SUBPLAN_REVIEWER": "fenrus"},
+        )
+        client = AutomationClient(prefix)
+        try:
+            configure_fake_backend(client)
+            client.ui_set_text("prompt", "Non-actionable sub-plan review regression for Team App")
+            client.ui_click("go")
+            client.wait_for_chat_text("Fenrus review for Worker 3 was not actionable.", PIPELINE_TIMEOUT)
+            snap = client.snapshot()
+            self.assertEqual(snap["agent_status_by_agent"].get("worker-3"), "planning")
+            self.assertEqual(snap["tree_children_by_agent"].get("worker-3"), [])
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+
+
+class TestRestoreAuditRepairsNonActionableWorkerSubplanReview(TimeoutTestCase):
+    def test_restore_requeues_non_actionable_subplan_review(self):
+        source_prefix = make_automation_prefix("subplan_non_actionable_src")
+        restore_prefix = make_automation_prefix("subplan_non_actionable_dst")
+        proc_source = launch_app(
+            automation_prefix=source_prefix,
+            extra_env={"WIZARD_FAKE_MALFORMED_SUBPLAN_REVIEWER": "fenrus"},
+        )
+        client_source = AutomationClient(source_prefix)
+        restore_state_path = Path()
+        try:
+            configure_fake_backend(client_source)
+            client_source.ui_set_text("prompt", "Restore non-actionable sub-plan review regression for Team App")
+            client_source.ui_click("go")
+            snap = client_source.wait_for(
+                lambda current: current["phase"] == "execution"
+                and current["agent_status_by_agent"].get("worker-3") == "planning"
+                and current["tree_children_by_agent"].get("worker-3") == [],
+                PIPELINE_TIMEOUT,
+                "source run never reached worker-3 planning state",
+            )
+            restore_state_path = Path(snap["restore_state_path"])
+            client_source.ui_invoke("flush_snapshot")
+            self.assertTrue(restore_state_path.exists(), restore_state_path)
+        finally:
+            kill_app(proc_source)
+
+        payload = json.loads(restore_state_path.read_text(encoding="utf-8"))
+        payload["processes"] = []
+        payload["pending_agent_resumes"] = {}
+        payload["phase"] = "execution"
+        for key in list(payload.get("worker_finished", {}).keys()):
+            payload["worker_finished"][key] = True
+        payload["worker_finished"]["worker-3"] = False
+        payload["completion_review_states"] = {}
+        payload["worker_subplan_states"]["worker-3"]["erasmus_review"] = (
+            "Erasmus review: the sub-plan is concrete enough to execute.\nDECISION: APPROVE"
+        )
+        payload["worker_subplan_states"]["worker-3"]["erasmus_review_complete"] = True
+        payload["worker_subplan_states"]["worker-3"]["erasmus_wants_revision"] = False
+        payload["worker_subplan_states"]["worker-3"]["fenrus_review"] = (
+            "Fenrus review unavailable right now. Please retry this review later."
+        )
+        payload["worker_subplan_states"]["worker-3"]["fenrus_review_complete"] = True
+        payload["worker_subplan_states"]["worker-3"]["fenrus_wants_revision"] = False
+        payload["worker_subplan_states"]["worker-3"]["subworkers_launched"] = False
+        payload["worker_subplan_states"]["worker-3"]["synthesis_started"] = False
+        for agent in payload.get("tree_agents", []):
+            for child in agent.get("children", []):
+                if child.get("id") == "worker-3":
+                    child["status"] = "planning"
+                    child["children"] = []
+        restore_state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+        proc_restore = launch_app(
+            automation_prefix=restore_prefix,
+            extra_env={"WIZARD_FAKE_MALFORMED_SUBPLAN_REVIEWER": "fenrus"},
+            args=["--restore-run", str(restore_state_path)],
+        )
+        client_restore = AutomationClient(restore_prefix)
+        try:
+            chat = client_restore.wait_for_chat_text(
+                "Fenrus review for Worker 3 was not actionable.",
+                PIPELINE_TIMEOUT,
+            )
+            snap = client_restore.snapshot()
+            self.assertEqual(snap["agent_status_by_agent"].get("worker-3"), "planning")
+            self.assertEqual(snap["tree_children_by_agent"].get("worker-3"), [])
+            self.assertTrue(
+                any("Worker 3 was not actionable" in line.get("text", "") for line in chat),
+                chat[-10:],
+            )
+        finally:
+            kill_app(proc_restore)
+            clean_auto_files(source_prefix)
+            clean_auto_files(restore_prefix)
+            if restore_state_path.exists():
+                restore_state_path.unlink()
+
+
 class TestTrustPromptAutomation(TimeoutTestCase):
     @classmethod
     def setUpClass(cls):

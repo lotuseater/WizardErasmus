@@ -456,6 +456,8 @@ bool looksTransientCodexFailure(const std::string& diagnostic) {
              "dns",
              "429",
              "rate limit",
+             "hit your limit",
+             "switch launchers to continue",
              "too many requests",
              "502",
              "503",

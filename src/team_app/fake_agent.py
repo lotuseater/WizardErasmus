@@ -273,6 +273,9 @@ def build_response(prompt: str, state: dict) -> str:
         if env_flag("WIZARD_FAKE_REVISE_WORKER3_SUBPLAN") and "worker-3" in lower:
             time.sleep(1.0)
         reviewer = "Fenrus" if "you are fenrus" in lower else "Erasmus"
+        malformed_reviewer = os.environ.get("WIZARD_FAKE_MALFORMED_SUBPLAN_REVIEWER", "").strip().lower()
+        if malformed_reviewer and malformed_reviewer in reviewer.lower():
+            return f"{reviewer} review unavailable right now. Please retry this review later."
         return f"{reviewer} review: the sub-plan is concrete enough to execute.\nDECISION: APPROVE"
 
     if "review the completed result from" in lower and "decision: approve or decision: revise" in lower:
