@@ -9405,6 +9405,10 @@ bool AppWindow::automationInvoke(const std::string& action, std::string& error) 
         runStateConsistencyAudit(StateAuditTrigger::Periodic);
         return true;
     }
+    else if (key == "flush_snapshot") {
+        persistRestorableSessionState(false);
+        return true;
+    }
     else if (key == "restore_latest_session") {
         refreshRecentRestoreEntries();
         if (recent_restore_entries_.empty()) {
@@ -10652,6 +10656,80 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
     }
     addChatLine(L"System", restore_message, restore_color);
     appendRunLogEvent("session_restored", state_path.string());
+
+    // Post-restore repair: recover erasmus_plan_ from process output buffers
+    // if it's empty but a plan process produced substantial output.  This handles
+    // sessions where the stream-json result field only captured the last turn
+    // (e.g. "Memory saved...") instead of the full multi-turn plan.
+    if (trimCopy(erasmus_plan_).empty() && phase_ == Phase::Planning) {
+        std::string best_plan;
+        for (auto* proc : agents_.getAll()) {
+            if (!proc || proc->outputBuffer.size() < 200) {
+                continue;
+            }
+            std::string base = resolveAgentIdForProcess(proc->id);
+            if (base != "erasmus") {
+                continue;
+            }
+            // Extract the longest block of non-trace text from the output.
+            std::string current_block;
+            std::istringstream stream(proc->outputBuffer);
+            std::string line;
+            while (std::getline(stream, line)) {
+                if (startsWith(line, "[Claude] tool:") ||
+                    startsWith(line, "[Team App]")) {
+                    if (current_block.size() > best_plan.size()) {
+                        best_plan = current_block;
+                    }
+                    current_block.clear();
+                } else {
+                    if (!current_block.empty()) {
+                        current_block += '\n';
+                    }
+                    current_block += line;
+                }
+            }
+            if (current_block.size() > best_plan.size()) {
+                best_plan = current_block;
+            }
+        }
+        // Strip any trailing [Claude] tool traces that leaked into the block.
+        while (true) {
+            auto pos = best_plan.rfind("[Claude] tool:");
+            if (pos == std::string::npos) break;
+            best_plan.erase(pos);
+        }
+        best_plan = trimCopy(best_plan);
+        if (best_plan.size() > 200) {
+            erasmus_plan_ = best_plan;
+            erasmus_history_ = best_plan;
+            addChatLine(L"Erasmus", toWide(best_plan), kErasmusColor, true);
+            addChatLine(L"System", L"Recovered Erasmus plan from process output ("
+                + std::to_wstring(best_plan.size()) + L" chars).", kDimText);
+            plan_review_pending_ = true;
+            // Clear any stale erasmus pending resume — the plan is now available,
+            // so the state audit will dispatch Fenrus for review instead.
+            pending_agent_resumes_.erase("erasmus");
+            if (TreeAgent* agent = findTreeAgentMutable(tree_agents_, "erasmus")) {
+                agent->status = leaderBaselineStatus("erasmus");
+            }
+        }
+    }
+
+    // Mark restored processes as Done if they have no real OS process,
+    // no active task, and no queued work.  These are zombies from a prior
+    // session that finished but didn't get their status updated before shutdown.
+    for (auto* proc : agents_.getAll()) {
+        if (!proc) {
+            continue;
+        }
+        if (proc->status == AgentStatus::Running && !proc->hProcess &&
+            !proc->awaitingResponse() && !proc->hasFinishedRun()) {
+            std::lock_guard lock(proc->outputMutex);
+            proc->status = AgentStatus::Done;
+            proc->completionHandled = true;
+        }
+    }
 
     for (auto* proc : agents_.getAll()) {
         if (!proc) {
