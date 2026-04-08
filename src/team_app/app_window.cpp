@@ -4114,7 +4114,7 @@ void AppWindow::onTimer(UINT_PTR id) {
             }
             runStateConsistencyAudit(StateAuditTrigger::Transition);
         } else {
-            SetTimer(hwnd_, IDT_DEFERRED_RESUME, 50, nullptr);
+            SetTimer(hwnd_, IDT_DEFERRED_RESUME, 500, nullptr);
         }
         break;
     }
@@ -11254,8 +11254,10 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
     // Defer process spawning so the UI can paint the restored state first.
     // Without this, launching CLI sessions (which may run `claude mcp get`
     // etc. with 15-second timeouts) blocks the message loop and causes the
-    // "Not Responding" ghost window.
-    SetTimer(hwnd_, IDT_DEFERRED_RESUME, 50, nullptr);
+    // "Not Responding" ghost window.  Each tick spawns ONE process (which
+    // takes 100-500ms due to CreateProcessW), so 500ms spacing keeps the
+    // UI responsive between spawns.
+    SetTimer(hwnd_, IDT_DEFERRED_RESUME, 500, nullptr);
 
     persistRestorableSessionState(false);
     last_restore_state_persist_tick_ = static_cast<unsigned long long>(GetTickCount64());
