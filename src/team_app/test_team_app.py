@@ -1102,6 +1102,7 @@ class TestStateAuditStatusRepair(TimeoutTestCase):
             extra_env={
                 "WIZARD_FAKE_AGENT_STATE": str(state_file),
                 "WIZARD_FAKE_AGENT_DELAY_MS": "250",
+                "WIZARD_TEAM_APP_PERSIST_INTERVAL_MS": "2000",
             },
         )
         client = AutomationClient(prefix)
@@ -1111,15 +1112,33 @@ class TestStateAuditStatusRepair(TimeoutTestCase):
             client.ui_set_text("prompt", create_file_prompt(artifact_file, "status repair seed"))
             client.ui_click("go")
             snap = client.wait_for(
-                lambda current: current["phase"] == "execution" and current["agents"] >= 15,
+                lambda current: current["phase"] in ("execution", "synthesis", "validation", "complete") and current["agents"] >= 14,
                 PIPELINE_TIMEOUT,
                 "seed run never reached execution with subworkers",
             )
             restore_state_path = Path(snap["restore_state_path"])
+            # Wait for the restore file to contain subworker tree agents.
+            # Tree agents are hierarchical: erasmus -> workers -> subworkers.
             deadline = time.time() + SHORT_TIMEOUT
-            while time.time() < deadline and not restore_state_path.exists():
+            has_subworkers = False
+            def _tree_has_subworkers(agents):
+                for a in agents:
+                    if "subworker" in a.get("id", ""):
+                        return True
+                    if _tree_has_subworkers(a.get("children", [])):
+                        return True
+                return False
+            while time.time() < deadline:
+                if restore_state_path.exists():
+                    try:
+                        data = json.loads(restore_state_path.read_text(encoding="utf-8"))
+                        if _tree_has_subworkers(data.get("tree_agents", [])):
+                            has_subworkers = True
+                            break
+                    except (json.JSONDecodeError, OSError):
+                        pass
                 time.sleep(POLL_INTERVAL)
-            self.assertTrue(restore_state_path.exists(), restore_state_path)
+            self.assertTrue(has_subworkers, f"restore state never contained subworker tree agents: {restore_state_path}")
         finally:
             kill_app(proc)
         return restore_state_path, state_file

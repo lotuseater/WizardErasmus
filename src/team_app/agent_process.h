@@ -30,6 +30,7 @@ enum class LaunchPreset {
 enum class SessionBackend {
     ConPty,
     LegacyPipe,
+    StreamJson,
 };
 
 struct LaunchProfile {
@@ -102,6 +103,8 @@ struct AgentProcess {
     bool awaitingResponse() const;
     bool hasFinishedRun() const { return runFinished_.load(); }
     bool usesCodexExecTransport() const { return codexExecTransport_; }
+    bool usesStreamJsonTransport() const { return streamJsonTransport_; }
+    bool usesExecTransport() const { return codexExecTransport_ || streamJsonTransport_; }
     bool finalizeFinishedRun();
     std::optional<FailedRun> failedRun() const;
     void clearFailedRun();
@@ -139,20 +142,26 @@ private:
 
     bool spawnLegacy(const std::string& initialPrompt, const std::string& cwd);
     bool spawnConPty(const std::string& initialPrompt, const std::string& cwd);
+    bool spawnStreamJson(const std::string& initialPrompt, const std::string& cwd);
     void startReader();
     void appendChunk(const char* data, size_t size);
     void scanCompletedTasksLocked();
     std::optional<std::string> dispatchNextQueuedTaskLocked();
     std::string composeWrappedPrompt(const std::string& prompt, const std::string& tag) const;
     bool startCodexExecRun(const QueuedTask& task);
+    bool startStreamJsonRun(const QueuedTask& task);
     void resetChildHandles();
     bool childProcessRunning() const;
     void appendPlainLocked(const std::string& text);
     void appendCodexExecChunkLocked(const char* data, size_t size);
     void processCodexExecLineLocked(std::string line);
+    void appendStreamJsonChunkLocked(const char* data, size_t size);
+    void processStreamJsonLineLocked(std::string line);
+    std::wstring buildStreamJsonCommandLine(const std::string& systemPrompt = {}) const;
     std::wstring buildCodexExecCommandLine(const QueuedTask& task) const;
     std::wstring buildConPtyCommandLine(const std::string& cwd) const;
-    std::wstring buildLegacyCommandLine(const std::string& promptFile, const std::string& cli) const;
+    std::wstring buildLegacyCommandLine(const std::string& promptFile, const std::string& cli,
+                                        const std::string& systemPrompt = {}) const;
     std::string resolvedCommand() const;
     void appendExecTraceLocked(const QueuedTask& task, const std::wstring& cmdLine);
     std::filesystem::path artifactDir() const;
@@ -166,10 +175,12 @@ private:
     team_app::vtparse::Parser transcriptParser_;
     bool interactiveReady_ = false;
     bool codexExecTransport_ = false;
+    bool streamJsonTransport_ = false;
     std::atomic<bool> runFinished_{ false };
     std::atomic<bool> interruptRequested_{ false };
     std::string workingDirectory_;
     std::string sessionThreadId_;
+    std::string streamJsonSessionId_;
     std::string currentRunResponse_;
     std::string jsonLineBuffer_;
     std::string execLogBuffer_;

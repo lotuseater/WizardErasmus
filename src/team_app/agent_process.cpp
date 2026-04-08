@@ -515,6 +515,8 @@ std::string sessionBackendName(SessionBackend backend) {
         return "pty";
     case SessionBackend::LegacyPipe:
         return "legacy";
+    case SessionBackend::StreamJson:
+        return "stream_json";
     }
     return "legacy";
 }
@@ -524,7 +526,9 @@ SessionBackend sessionBackendFromName(std::string value) {
     std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) {
         return static_cast<char>(std::tolower(ch));
     });
-    return value == "pty" ? SessionBackend::ConPty : SessionBackend::LegacyPipe;
+    if (value == "pty") return SessionBackend::ConPty;
+    if (value == "stream_json") return SessionBackend::StreamJson;
+    return SessionBackend::LegacyPipe;
 }
 
 std::string agentStatusName(AgentStatus status) {
@@ -719,7 +723,8 @@ std::wstring AgentProcess::buildConPtyCommandLine(const std::string& cwd) const 
     return utf8ToWide(team_app::joinWindowsCommandArgsForCreateProcess(actual_args));
 }
 
-std::wstring AgentProcess::buildLegacyCommandLine(const std::string& promptFile, const std::string& cli) const {
+std::wstring AgentProcess::buildLegacyCommandLine(const std::string& promptFile, const std::string& cli,
+                                                   const std::string& systemPrompt) const {
     std::ostringstream script;
     std::vector<std::string> cmd_parts;
     appendCommandPrefix(cmd_parts, cli);
@@ -736,16 +741,22 @@ std::wstring AgentProcess::buildLegacyCommandLine(const std::string& promptFile,
     if (launch_profile.preset == LaunchPreset::ClaudeCode && launch_profile.dangerous_mode) {
         script << " --dangerously-skip-permissions";
     }
-    if (!launch_profile.model.empty()) {
+    if (!launch_profile.model.empty() && launch_profile.preset != LaunchPreset::CustomLegacy) {
         script << " --model " << quoteCmdArg(launch_profile.model);
+    }
+    // Pass protocol/role instructions as a system prompt so Claude Code treats
+    // them as trusted context rather than user-supplied "prompt injection".
+    if (!systemPrompt.empty() && launch_profile.preset == LaunchPreset::ClaudeCode) {
+        script << " --system-prompt " << quoteCmdArg(systemPrompt);
     }
     for (const auto& extra : extra_args) {
         script << ' ' << quoteCmdArg(extra);
     }
     bool has_prompt_flag =
-        std::find(extra_args.begin(), extra_args.end(), "-p") != extra_args.end();
+        std::find(extra_args.begin(), extra_args.end(), "-p") != extra_args.end() ||
+        std::find(extra_args.begin(), extra_args.end(), "--print") != extra_args.end();
     if (launch_profile.preset != LaunchPreset::CustomLegacy && !has_prompt_flag) {
-        script << " -p";
+        script << " --print";
     }
     script << "\n";
 
@@ -763,13 +774,16 @@ std::wstring AgentProcess::buildLegacyCommandLine(const std::string& promptFile,
 bool AgentProcess::spawn(const LaunchProfile& profile, const std::string& initialPrompt, const std::string& cwd) {
     launch_profile = profile;
     bool is_codex_exec = (profile.preset == LaunchPreset::Codex);
+    bool use_stream_json = (profile.interactive_backend == SessionBackend::StreamJson &&
+                            profile.preset == LaunchPreset::ClaudeCode);
     bool use_conpty =
+        !use_stream_json &&
         profile.interactive_backend == SessionBackend::ConPty &&
         (is_codex_exec || profile.preset == LaunchPreset::ClaudeCode ||
          profile.preset == LaunchPreset::CustomLegacy || profile.preset == LaunchPreset::Gemini);
-    backend = use_conpty
-        ? SessionBackend::ConPty
-        : SessionBackend::LegacyPipe;
+    backend = use_stream_json
+        ? SessionBackend::StreamJson
+        : (use_conpty ? SessionBackend::ConPty : SessionBackend::LegacyPipe);
     status = AgentStatus::Starting;
     completionHandled = false;
     exitCode = STILL_ACTIVE;
@@ -787,9 +801,11 @@ bool AgentProcess::spawn(const LaunchProfile& profile, const std::string& initia
         (profile.preset == LaunchPreset::ClaudeCode || profile.preset == LaunchPreset::Codex);
     interactiveReady_ = !needs_ready_detection;
     codexExecTransport_ = (backend == SessionBackend::ConPty && is_codex_exec);
+    streamJsonTransport_ = use_stream_json;
     runFinished_ = false;
     workingDirectory_ = resolveWorkingDir(cwd).string();
     sessionThreadId_.clear();
+    streamJsonSessionId_.clear();
     currentRunResponse_.clear();
     jsonLineBuffer_.clear();
     execLogBuffer_.clear();
@@ -804,6 +820,9 @@ bool AgentProcess::spawn(const LaunchProfile& profile, const std::string& initia
             return queuePrompt(initialPrompt, id + "-bootstrap", true);
         }
         return true;
+    }
+    if (streamJsonTransport_) {
+        return spawnStreamJson(initialPrompt, cwd);
     }
     if (backend == SessionBackend::ConPty) {
         return spawnConPty(initialPrompt, cwd);
@@ -828,9 +847,27 @@ bool AgentProcess::spawnLegacy(const std::string& initialPrompt, const std::stri
     auto resolved = resolveWorkingDir(cwd);
     auto promptPath = artifactDir() / ("_wp_" + id + ".tmp");
     auto promptFile = promptPath.string();
+
+    // For Claude Code: move the tag protocol wrapper into --system-prompt so
+    // Claude treats it as trusted context, not user-supplied "prompt injection".
+    std::string systemPrompt;
+    std::string userPrompt = initialPrompt;
+    if (launch_profile.preset == LaunchPreset::ClaudeCode) {
+        static constexpr std::string_view kProtocolPrefix = "Wizard Team App protocol: ";
+        static constexpr std::string_view kProtocolSuffix = ". Do not use those tokens anywhere else. ";
+        if (userPrompt.starts_with(kProtocolPrefix)) {
+            size_t suffix_pos = userPrompt.find(kProtocolSuffix);
+            if (suffix_pos != std::string::npos) {
+                size_t user_start = suffix_pos + kProtocolSuffix.size();
+                systemPrompt = userPrompt.substr(0, user_start);
+                userPrompt = userPrompt.substr(user_start);
+            }
+        }
+    }
+
     {
         std::ofstream out(promptFile, std::ios::binary | std::ios::trunc);
-        out << initialPrompt;
+        out << userPrompt;
     }
     transientFiles_.push_back(promptPath);
 
@@ -857,7 +894,7 @@ bool AgentProcess::spawnLegacy(const std::string& initialPrompt, const std::stri
     } else {
         auto batPath = promptPath.parent_path() / (promptPath.stem().string() + ".bat");
         transientFiles_.push_back(batPath);
-        cmdLine = buildLegacyCommandLine(promptFile, resolvedCommand());
+        cmdLine = buildLegacyCommandLine(promptFile, resolvedCommand(), systemPrompt);
     }
 
     auto wcwd = resolved.wstring();
@@ -903,6 +940,30 @@ bool AgentProcess::spawnLegacy(const std::string& initialPrompt, const std::stri
     status = AgentStatus::Running;
     CloseHandle(hInputWrite);
     hInputWrite = nullptr;
+
+    // Add startup trace so the terminal shows something immediately (not "NO SIGNAL").
+    // Sanitize tag markers from the prompt preview so extractTaggedText won't
+    // match the instruction text instead of the actual response.
+    {
+        std::lock_guard lock(outputMutex);
+        std::ostringstream trace;
+        trace << "[Team App] legacy pipe started (pid " << pi.dwProcessId << ")\n";
+        std::string flat = flattenPrompt(initialPrompt);
+        constexpr size_t kPromptPreviewChars = 240;
+        if (flat.size() > kPromptPreviewChars) {
+            flat = flat.substr(0, kPromptPreviewChars) + "...";
+        }
+        // Replace << and >> that could form tag markers in the preview.
+        for (size_t pos = 0; (pos = flat.find("<<", pos)) != std::string::npos; pos += 2) {
+            flat.replace(pos, 2, "((");
+        }
+        for (size_t pos = 0; (pos = flat.find(">>", pos)) != std::string::npos; pos += 2) {
+            flat.replace(pos, 2, "))");
+        }
+        trace << "[Team App] prompt: " << flat << "\n";
+        appendPlainLocked(trace.str());
+    }
+
     startReader();
     return true;
 }
@@ -993,6 +1054,60 @@ bool AgentProcess::spawnConPty(const std::string& initialPrompt, const std::stri
 
     if (!initialPrompt.empty()) {
         queuePrompt(initialPrompt, id + "-bootstrap", true);
+    }
+    return true;
+}
+
+std::wstring AgentProcess::buildStreamJsonCommandLine(const std::string& systemPrompt) const {
+    std::vector<std::string> args;
+    appendCommandPrefix(args, resolvedCommand());
+
+    if (launch_profile.dangerous_mode) {
+        args.push_back("--dangerously-skip-permissions");
+    }
+    if (!launch_profile.model.empty()) {
+        args.push_back("--model");
+        args.push_back(launch_profile.model);
+    }
+    args.push_back("--print");
+    args.push_back("--output-format");
+    args.push_back("stream-json");
+    args.push_back("--verbose");
+    args.push_back("--include-partial-messages");
+
+    // Pass protocol/role instructions as --system-prompt so Claude treats them
+    // as trusted context.  Must be inside the arg vector BEFORE the cmd wrapper.
+    if (!systemPrompt.empty()) {
+        args.push_back("--system-prompt");
+        args.push_back(systemPrompt);
+    }
+
+    // Resume an existing session if we have one from a prior turn.
+    if (!streamJsonSessionId_.empty()) {
+        args.push_back("--resume");
+        args.push_back(streamJsonSessionId_);
+    }
+
+    for (const auto& extra : splitResolvedCommandArgs(launch_profile.args)) {
+        args.push_back(extra);
+    }
+
+    std::vector<std::string> actual_args = args;
+    if (!actual_args.empty() && needsCmdWrapper(actual_args.front())) {
+        actual_args = { "cmd.exe", "/d", "/c", team_app::joinWindowsCommandArgsForCreateProcess(args) };
+    }
+    return utf8ToWide(team_app::joinWindowsCommandArgsForCreateProcess(actual_args));
+}
+
+bool AgentProcess::spawnStreamJson(const std::string& initialPrompt, const std::string& cwd) {
+    // Stream-json uses the exec transport pattern: one process per prompt with
+    // JSON streaming output.  The process spawns, receives text via stdin, emits
+    // JSON events on stdout, and exits when the turn is complete.
+    // Session continuity is maintained via --resume <session_id>.
+    status = AgentStatus::Running;
+    interactiveReady_ = true;
+    if (!initialPrompt.empty()) {
+        return queuePrompt(initialPrompt, id + "-bootstrap", true);
     }
     return true;
 }
@@ -1132,6 +1247,318 @@ void AgentProcess::appendCodexExecChunkLocked(const char* data, size_t size) {
         std::string line = jsonLineBuffer_.substr(0, newline);
         jsonLineBuffer_.erase(0, newline + 1);
         processCodexExecLineLocked(std::move(line));
+    }
+}
+
+bool AgentProcess::startStreamJsonRun(const QueuedTask& task) {
+    if (task.prompt.empty()) {
+        return false;
+    }
+    if (readerThread.joinable()) {
+        if (hOutputRead) {
+            CloseHandle(hOutputRead);
+            hOutputRead = nullptr;
+        }
+        readerThread.join();
+    }
+    resetChildHandles();
+    cleanupTransientFiles();
+
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, TRUE };
+    HANDLE outputWrite = nullptr;
+
+    if (!CreatePipe(&hOutputRead, &outputWrite, &sa, 0)) {
+        status = AgentStatus::Error;
+        return false;
+    }
+    SetHandleInformation(hOutputRead, HANDLE_FLAG_INHERIT, 0);
+
+    // Extract the tag protocol into --system-prompt.
+    std::string systemPrompt;
+    std::string userPrompt = task.prompt;
+    {
+        static constexpr std::string_view kProtocolPrefix = "Wizard Team App protocol: ";
+        static constexpr std::string_view kProtocolSuffix = ". Do not use those tokens anywhere else. ";
+        if (userPrompt.starts_with(kProtocolPrefix)) {
+            size_t suffix_pos = userPrompt.find(kProtocolSuffix);
+            if (suffix_pos != std::string::npos) {
+                size_t user_start = suffix_pos + kProtocolSuffix.size();
+                systemPrompt = userPrompt.substr(0, user_start);
+                userPrompt = userPrompt.substr(user_start);
+            }
+        }
+    }
+
+    // Write user prompt as text to a temp file for stdin.
+    auto stdinPath = helperTempPath("sj_stdin.txt");
+    {
+        std::ofstream out(stdinPath, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            CloseHandle(hOutputRead); hOutputRead = nullptr;
+            CloseHandle(outputWrite);
+            status = AgentStatus::Error;
+            return false;
+        }
+        out.write(userPrompt.data(), static_cast<std::streamsize>(userPrompt.size()));
+    }
+    transientFiles_.push_back(stdinPath);
+
+    HANDLE stdinHandle = CreateFileW(
+        stdinPath.wstring().c_str(),
+        GENERIC_READ, FILE_SHARE_READ, &sa,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (stdinHandle == INVALID_HANDLE_VALUE) {
+        CloseHandle(hOutputRead); hOutputRead = nullptr;
+        CloseHandle(outputWrite);
+        status = AgentStatus::Error;
+        return false;
+    }
+
+    auto cmdLine = buildStreamJsonCommandLine(systemPrompt);
+    auto wcwd = utf8ToWide(workingDirectory_);
+
+    STARTUPINFOW si = { sizeof(si) };
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.hStdOutput = outputWrite;
+    si.hStdError = outputWrite;
+    si.hStdInput = stdinHandle;
+    si.wShowWindow = SW_HIDE;
+
+    PROCESS_INFORMATION pi{};
+    BOOL ok = CreateProcessW(
+        nullptr, cmdLine.data(),
+        nullptr, nullptr, TRUE,
+        CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
+        nullptr, wcwd.c_str(),
+        &si, &pi);
+
+    CloseHandle(outputWrite);
+    CloseHandle(stdinHandle);
+
+    if (!ok) {
+        if (hOutputRead) { CloseHandle(hOutputRead); hOutputRead = nullptr; }
+        status = AgentStatus::Error;
+        return false;
+    }
+
+    hProcess = pi.hProcess;
+    CloseHandle(pi.hThread);
+    completionHandled = false;
+    runFinished_ = false;
+    interruptRequested_ = false;
+    currentRunResponse_.clear();
+    jsonLineBuffer_.clear();
+    execLogBuffer_.clear();
+    unsigned long long now = static_cast<unsigned long long>(GetTickCount64());
+    runStartTick_ = now;
+    lastOutputTick_ = now;
+    serverTurnStartedTick_ = 0;
+    serverTurnStarted_ = false;
+    awaitingServerReply_ = false;
+    lastCpuSampleTick_ = 0;
+    lastCpuSampleTotal100ns_ = 0;
+    lastCpuUsagePercent_ = 0.0;
+    activeTask_ = ActiveTask{
+        .tag = task.tag,
+        .search_pos = outputBuffer.size(),
+        .skip_echo_pair = false,
+        .resume_context = task.resume_context,
+    };
+    currentRunTask_ = task;
+    failedRun_.reset();
+    status = AgentStatus::Running;
+    {
+        std::lock_guard lock(outputMutex);
+        std::ostringstream trace;
+        trace << "[Team App] stream-json run started (pid " << pi.dwProcessId << ")";
+        if (!streamJsonSessionId_.empty()) {
+            trace << " resume=" << streamJsonSessionId_;
+        }
+        trace << "\n";
+        appendPlainLocked(trace.str());
+    }
+    startReader();
+    return true;
+}
+
+void AgentProcess::appendStreamJsonChunkLocked(const char* data, size_t size) {
+    execLogBuffer_.append(data, size);
+    jsonLineBuffer_.append(data, size);
+    size_t newline = 0;
+    while ((newline = jsonLineBuffer_.find('\n')) != std::string::npos) {
+        std::string line = jsonLineBuffer_.substr(0, newline);
+        jsonLineBuffer_.erase(0, newline + 1);
+        processStreamJsonLineLocked(std::move(line));
+    }
+}
+
+void AgentProcess::processStreamJsonLineLocked(std::string line) {
+    while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) {
+        line.pop_back();
+    }
+    if (line.empty() || line.front() != '{') {
+        return;
+    }
+
+    json event;
+    try {
+        event = json::parse(line);
+    } catch (...) {
+        return;
+    }
+
+    const std::string type = event.value("type", "");
+
+    // stream_event wraps the inner Anthropic streaming events.
+    if (type == "stream_event" && event.contains("event")) {
+        const auto& inner = event["event"];
+        const std::string inner_type = inner.value("type", "");
+
+        if (inner_type == "content_block_delta") {
+            if (inner.contains("delta")) {
+                const auto& delta = inner["delta"];
+                const std::string delta_type = delta.value("type", "");
+                if (delta_type == "text_delta") {
+                    std::string text = delta.value("text", "");
+                    if (!text.empty()) {
+                        currentRunResponse_ += text;
+                        appendPlainLocked(text);
+                    }
+                }
+            }
+            return;
+        }
+        if (inner_type == "message_start") {
+            awaitingServerReply_ = true;
+            serverTurnStarted_ = true;
+            serverTurnStartedTick_ = static_cast<unsigned long long>(GetTickCount64());
+            return;
+        }
+        if (inner_type == "message_stop") {
+            awaitingServerReply_ = false;
+            return;
+        }
+        if (inner_type == "content_block_start") {
+            // Tool use events — show a summary line.
+            if (inner.contains("content_block")) {
+                const auto& block = inner["content_block"];
+                if (block.value("type", "") == "tool_use") {
+                    appendPlainLocked("[Claude] tool: " + block.value("name", "unknown") + "\n");
+                }
+            }
+            return;
+        }
+        if (inner_type == "content_block_stop") {
+            return;
+        }
+        return;
+    }
+
+    // Result event — marks the end of a response turn.
+    if (type == "result") {
+        const std::string subtype = event.value("subtype", "");
+        const std::string session_id = event.value("session_id", "");
+        if (!session_id.empty()) {
+            streamJsonSessionId_ = session_id;
+        }
+
+        awaitingServerReply_ = false;
+        serverTurnStarted_ = false;
+        serverTurnStartedTick_ = 0;
+
+        if (subtype == "success") {
+            // When Claude uses tools, "result" only contains the LAST assistant
+            // turn, not the full multi-turn output.  Prefer accumulated deltas
+            // (which capture all turns) and only fall back to "result" if we
+            // have no deltas at all (e.g. --include-partial-messages was off).
+            if (currentRunResponse_.empty()) {
+                std::string result_text = event.value("result", "");
+                if (!result_text.empty()) {
+                    currentRunResponse_ = result_text;
+                }
+            }
+        } else {
+            // Error result — treat as a failed run.
+            std::string error_msg = event.value("error", "stream-json error: " + subtype);
+            if (activeTask_) {
+                failedRun_ = FailedRun{
+                    .prompt = currentRunTask_ ? currentRunTask_->prompt : std::string(),
+                    .tag = activeTask_->tag,
+                    .detail = error_msg,
+                    .exit_code = 0,
+                    .likely_transient = looksTransientCodexFailure(error_msg),
+                };
+                activeTask_.reset();
+                currentRunTask_.reset();
+            }
+            appendPlainLocked("\n[Team App] stream-json error: " + error_msg + "\n");
+            runFinished_ = true;
+            return;
+        }
+
+        // Complete the active task with the accumulated response.
+        if (activeTask_) {
+            std::string response = trim(currentRunResponse_);
+            if (!response.empty()) {
+                completedPrompts_.push_back({
+                    .tag = activeTask_->tag,
+                    .response = response,
+                });
+                failedRun_.reset();
+            } else {
+                failedRun_ = FailedRun{
+                    .prompt = currentRunTask_ ? currentRunTask_->prompt : std::string(),
+                    .tag = activeTask_->tag,
+                    .detail = "stream-json returned empty response",
+                    .exit_code = 0,
+                    .likely_transient = false,
+                };
+            }
+            activeTask_.reset();
+            currentRunTask_.reset();
+            currentRunResponse_.clear();
+        }
+        runFinished_ = true;
+        return;
+    }
+
+    // System init event — capture session_id for future --resume.
+    if (type == "system") {
+        const std::string subtype = event.value("subtype", "");
+        if (subtype == "init") {
+            std::string sid = event.value("session_id", "");
+            if (!sid.empty()) {
+                streamJsonSessionId_ = sid;
+                appendPlainLocked("[Team App] session: " + sid + "\n");
+            }
+        }
+        return;
+    }
+
+    // Error events.
+    if (type == "error") {
+        std::string msg = event.value("error", event.value("message", ""));
+        if (!msg.empty()) {
+            appendPlainLocked("[Claude error] " + msg + "\n");
+        }
+    }
+
+    // "assistant" events (non-partial) — show final content.
+    if (type == "assistant" && event.contains("message")) {
+        const auto& msg = event["message"];
+        if (msg.contains("content") && msg["content"].is_array()) {
+            for (const auto& block : msg["content"]) {
+                if (block.value("type", "") == "text") {
+                    std::string text = block.value("text", "");
+                    if (!text.empty()) {
+                        if (currentRunResponse_.empty() || !currentRunResponse_.ends_with(text)) {
+                            currentRunResponse_ += text;
+                            appendPlainLocked(text);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1279,7 +1706,58 @@ void AgentProcess::startReader() {
         }
         exitCode = code;
         const bool interrupted = interruptRequested_.exchange(false);
-        if (codexExecTransport_) {
+        if (streamJsonTransport_) {
+            std::lock_guard lock(outputMutex);
+            if (!jsonLineBuffer_.empty() && !interrupted) {
+                processStreamJsonLineLocked(std::move(jsonLineBuffer_));
+                jsonLineBuffer_.clear();
+            }
+            if (interrupted) {
+                activeTask_.reset();
+                currentRunResponse_.clear();
+                jsonLineBuffer_.clear();
+                execLogBuffer_.clear();
+                currentRunTask_.reset();
+                failedRun_.reset();
+                serverTurnStartedTick_ = 0;
+                serverTurnStarted_ = false;
+                awaitingServerReply_ = false;
+                // Stream-json process is dead after interrupt — mark as error
+                // so the orchestrator can re-spawn if needed.
+                status = AgentStatus::Error;
+                runFinished_ = true;
+            } else if (activeTask_) {
+                // Process exited while we had an active task — treat accumulated
+                // response as final if non-empty, otherwise it's a failure.
+                std::string response = trim(currentRunResponse_);
+                std::string diagnostic = trim(tailForDiagnostic(execLogBuffer_));
+                if (!response.empty()) {
+                    completedPrompts_.push_back({
+                        .tag = activeTask_->tag,
+                        .response = response,
+                    });
+                    failedRun_.reset();
+                } else {
+                    failedRun_ = FailedRun{
+                        .prompt = currentRunTask_ ? currentRunTask_->prompt : std::string(),
+                        .tag = activeTask_->tag,
+                        .detail = diagnostic.empty() ? "stream-json process exited" : diagnostic,
+                        .exit_code = code,
+                        .likely_transient = looksTransientCodexFailure(diagnostic),
+                    };
+                }
+                awaitingServerReply_ = false;
+                serverTurnStarted_ = false;
+                serverTurnStartedTick_ = 0;
+                activeTask_.reset();
+                currentRunTask_.reset();
+                status = (code == 0) ? AgentStatus::Done : AgentStatus::Error;
+                runFinished_ = true;
+            } else {
+                status = (code == 0 || code == STILL_ACTIVE) ? AgentStatus::Done : AgentStatus::Error;
+                runFinished_ = true;
+            }
+        } else if (codexExecTransport_) {
             std::lock_guard lock(outputMutex);
             if (!jsonLineBuffer_.empty() && !interrupted) {
                 processCodexExecLineLocked(std::move(jsonLineBuffer_));
@@ -1362,6 +1840,10 @@ void AgentProcess::appendChunk(const char* data, size_t size) {
         appendCodexExecChunkLocked(data, size);
         return;
     }
+    if (streamJsonTransport_) {
+        appendStreamJsonChunkLocked(data, size);
+        return;
+    }
 
     rawOutputBuffer.append(data, size);
     terminal.feed(std::string_view(data, size));
@@ -1421,7 +1903,7 @@ bool AgentProcess::queuePrompt(const std::string& prompt, const std::string& tag
         return false;
     }
 
-    if (codexExecTransport_ || launch_profile.preset == LaunchPreset::Gemini) {
+    if (streamJsonTransport_ || codexExecTransport_ || launch_profile.preset == LaunchPreset::Gemini) {
         if (runFinished_.load() && !finalizeFinishedRun()) {
             if (status == AgentStatus::Error) {
                 return false;
@@ -1452,7 +1934,8 @@ bool AgentProcess::queuePrompt(const std::string& prompt, const std::string& tag
                 return true;
             }
         }
-        return startCodexExecRun(QueuedTask{ prompt, tag, resume_context });
+        QueuedTask task{ prompt, tag, resume_context };
+        return streamJsonTransport_ ? startStreamJsonRun(task) : startCodexExecRun(task);
     }
 
     std::optional<std::string> to_send;
@@ -1493,7 +1976,7 @@ bool AgentProcess::queuePrompt(const std::string& prompt, const std::string& tag
 }
 
 void AgentProcess::sendInput(const std::string& text, bool append_newline) {
-    if (codexExecTransport_) {
+    if (codexExecTransport_ || streamJsonTransport_) {
         return;
     }
     if (!hInputWrite) {
@@ -1617,7 +2100,7 @@ void AgentProcess::clearFailedRun() {
 }
 
 bool AgentProcess::finalizeFinishedRun() {
-    if (!codexExecTransport_ || !runFinished_.load()) {
+    if ((!codexExecTransport_ && !streamJsonTransport_) || !runFinished_.load()) {
         return false;
     }
 
@@ -1647,11 +2130,11 @@ bool AgentProcess::finalizeFinishedRun() {
         status = AgentStatus::Running;
         return false;
     }
-    return startCodexExecRun(*next);
+    return streamJsonTransport_ ? startStreamJsonRun(*next) : startCodexExecRun(*next);
 }
 
 bool AgentProcess::interruptActiveRun(const std::string& reason) {
-    if (!codexExecTransport_ || !hProcess || !childProcessRunning()) {
+    if ((!codexExecTransport_ && !streamJsonTransport_) || !hProcess || !childProcessRunning()) {
         return false;
     }
 
@@ -1855,6 +2338,8 @@ nlohmann::json AgentProcess::snapshotState() const {
         {"output_buffer", tailBuffer(outputBuffer, 25000)},
         {"queued_tasks", queued},
         {"codex_exec_transport", codexExecTransport_},
+        {"stream_json_transport", streamJsonTransport_},
+        {"stream_json_session_id", streamJsonSessionId_},
     };
 
     if (currentRunTask_) {
@@ -1883,8 +2368,10 @@ bool AgentProcess::restoreState(const nlohmann::json& state) {
         }
         backend = sessionBackendFromName(state.value("backend", sessionBackendName(backend)));
         codexExecTransport_ = state.value("codex_exec_transport", backend == SessionBackend::ConPty);
+        streamJsonTransport_ = state.value("stream_json_transport", backend == SessionBackend::StreamJson);
+        streamJsonSessionId_ = state.value("stream_json_session_id", std::string{});
         status = agentStatusFromName(state.value("status", agentStatusName(status)));
-        if (codexExecTransport_ && status == AgentStatus::Error) {
+        if ((codexExecTransport_ || streamJsonTransport_) && status == AgentStatus::Error) {
             status = AgentStatus::Running;
         }
         exitCode = static_cast<DWORD>(state.value("exit_code", static_cast<unsigned long>(STILL_ACTIVE)));
@@ -1951,14 +2438,16 @@ bool AgentProcess::resumeRestoredQueue() {
     std::optional<QueuedTask> next;
     {
         std::lock_guard lock(outputMutex);
-        if (!codexExecTransport_ || status == AgentStatus::Error || status == AgentStatus::Done ||
+        if ((!codexExecTransport_ && !streamJsonTransport_) ||
+            status == AgentStatus::Error || status == AgentStatus::Done ||
             activeTask_.has_value() || currentRunTask_.has_value() || queuedTasks_.empty()) {
             return false;
         }
         next = std::move(queuedTasks_.front());
         queuedTasks_.pop_front();
     }
-    return next.has_value() && startCodexExecRun(*next);
+    if (!next) return false;
+    return streamJsonTransport_ ? startStreamJsonRun(*next) : startCodexExecRun(*next);
 }
 
 void AgentProcess::applyLaunchProfile(const LaunchProfile& profile) {

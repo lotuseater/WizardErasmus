@@ -1316,6 +1316,9 @@ bool isExecPreset(LaunchPreset preset) {
 }
 
 bool usesInteractiveAgentSession(const LaunchProfile& profile) {
+    if (profile.interactive_backend == SessionBackend::StreamJson && isExecPreset(profile.preset)) {
+        return true;
+    }
     return profile.interactive_backend == SessionBackend::ConPty &&
            (isExecPreset(profile.preset) || profile.preset == LaunchPreset::CustomLegacy);
 }
@@ -2297,7 +2300,7 @@ void AppWindow::onCreate(HWND hwnd) {
 
     default_profile_.preset = LaunchPreset::ClaudeCode;
     default_profile_.use_default = false;
-    default_profile_.interactive_backend = SessionBackend::LegacyPipe;
+    default_profile_.interactive_backend = SessionBackend::StreamJson;
     default_profile_.dangerous_mode = true;
     default_profile_.model = "claude-opus-4-6";
     shutting_down_ = false;
@@ -3452,11 +3455,15 @@ LaunchProfile AppWindow::buildProfileFromToolbar(bool use_default) const {
     profile.use_default = use_default;
     profile.preset = presetFromComboIndex(ComboBox_GetCurSel(launcher_combo_));
     // Codex uses ConPty (exec transport with per-prompt subprocesses).
-    // ClaudeCode uses LegacyPipe (--print mode: prompt via stdin, response on stdout).
-    // Claude Code's ink TUI absorbs Enter during paste, making ConPty unreliable.
-    profile.interactive_backend = (profile.preset == LaunchPreset::Codex)
-        ? SessionBackend::ConPty
-        : SessionBackend::LegacyPipe;
+    // ClaudeCode uses StreamJson (bidirectional JSON streaming: persistent process,
+    // real-time output, session persistence).  Fallback: LegacyPipe for custom/Gemini.
+    if (profile.preset == LaunchPreset::Codex) {
+        profile.interactive_backend = SessionBackend::ConPty;
+    } else if (profile.preset == LaunchPreset::ClaudeCode) {
+        profile.interactive_backend = SessionBackend::StreamJson;
+    } else {
+        profile.interactive_backend = SessionBackend::LegacyPipe;
+    }
     profile.dangerous_mode = Button_GetCheck(danger_check_) == BST_CHECKED;
 
     std::wstring raw_command = trimCopy(controlText(command_edit_));
@@ -3581,7 +3588,7 @@ void AppWindow::onCommand(WORD id, WORD code) {
     case IDM_AGENT_FORCE_CLAUDE_CODE: {
         LaunchProfile profile = buildProfileFromToolbar(false);
         profile.preset = LaunchPreset::ClaudeCode;
-        profile.interactive_backend = SessionBackend::LegacyPipe;
+        profile.interactive_backend = SessionBackend::StreamJson;
         applyProfileToAgent(selected_agent_id_, profile, false);
         break;
     }
@@ -4097,6 +4104,9 @@ std::string AppWindow::derivedVisibleStatus(const std::string& agent_id) const {
         return "awaiting_review";
     }
     if (isPrimaryWorkerId(agent_id)) {
+        if (!workers_launched_) {
+            return "waiting";
+        }
         if (!pendingReviewSubjectsForReviewer(agent_id).empty()) {
             return "reviewing_subworkers";
         }
@@ -5082,7 +5092,51 @@ void AppWindow::maybeRecoverStalledAgents() {
 
         const std::string& agent_id = agent->id;
         AgentProcess* proc = latestProcessForAgent(agent_id);
-        if (!proc || !proc->usesCodexExecTransport()) {
+        if (!proc || proc->isDone()) {
+            agent_last_stall_recovery_tick_.erase(agent_id);
+            agent_stall_output_size_.erase(agent_id);
+            agent_stall_recovery_count_.erase(agent_id);
+            agent_stall_recovery_scope_.erase(agent_id);
+            agent_stall_progress_marker_.erase(agent_id);
+            continue;
+        }
+        // Legacy pipe processes don't use the exec transport mechanisms
+        // (awaitingResponse, serverWait, etc.).  Apply a simple runtime-based
+        // stall check: if the process has been running longer than the runtime
+        // threshold with no output growth, consider it stalled.
+        if (!proc->usesExecTransport() && proc->backend == SessionBackend::LegacyPipe) {
+            unsigned long long run_ms = proc->runDurationMs();
+            unsigned long long idle_ms = proc->idleDurationMs();
+            if (run_ms >= runtime_threshold_ms && idle_ms >= idle_threshold_ms) {
+                auto last_tick_it = agent_last_stall_recovery_tick_.find(agent_id);
+                if (last_tick_it != agent_last_stall_recovery_tick_.end() &&
+                    (now_tick - last_tick_it->second) < cooldown_ms) {
+                    continue;
+                }
+                int recovery_count = 0;
+                if (auto it = agent_stall_recovery_count_.find(agent_id);
+                    it != agent_stall_recovery_count_.end()) {
+                    recovery_count = it->second;
+                }
+                if (recovery_count >= max_recoveries_without_progress) {
+                    continue;
+                }
+                if (proc->abortStalledRun("legacy pipe stalled: no output for " +
+                        std::to_string(idle_ms / 1000) + "s, runtime " +
+                        std::to_string(run_ms / 1000) + "s")) {
+                    agent_last_stall_recovery_tick_[agent_id] = now_tick;
+                    agent_stall_recovery_count_[agent_id] = recovery_count + 1;
+                    std::wstring label = agent->label.empty()
+                        ? displayNameForAgentId(agent_id) : agent->label;
+                    addChatLine(L"System",
+                        L"Health watchdog killed stalled legacy pipe process for " + label + L".",
+                        kErrorColor);
+                    recovered_any = true;
+                }
+            }
+            continue;
+        }
+        if (!proc->usesExecTransport()) {
             agent_last_stall_recovery_tick_.erase(agent_id);
             agent_stall_output_size_.erase(agent_id);
             agent_stall_recovery_count_.erase(agent_id);
@@ -5247,7 +5301,7 @@ bool AppWindow::agentHasActiveOrPendingTurn(const std::string& agent_id) const {
     if (!proc) {
         return false;
     }
-    if (proc->usesCodexExecTransport()) {
+    if (proc->usesExecTransport()) {
         return proc->awaitingResponse() || (proc->hasFinishedRun() && !proc->completionHandled);
     }
     // Legacy processes: also count finished-but-unhandled as active to prevent
@@ -5348,7 +5402,7 @@ bool AppWindow::restoreMissingPendingResumeState() {
     };
 
     for (auto* proc : agents_.getAll()) {
-        if (!proc || !proc->usesCodexExecTransport()) {
+        if (!proc || !proc->usesExecTransport()) {
             continue;
         }
 
@@ -6110,7 +6164,7 @@ bool AppWindow::forceRecoverBlockedState(StateAuditTrigger trigger) {
         }
         for (const auto& leader_id : executionSupervisorIds()) {
             AgentProcess* proc = latestProcessForAgent(leader_id);
-            if (proc && proc->usesCodexExecTransport() && startsWith(proc->activeTaskTag(), "oversight-")) {
+            if (proc && proc->usesExecTransport() && startsWith(proc->activeTaskTag(), "oversight-")) {
                 push_critical(leader_id);
             }
         }
@@ -6118,7 +6172,7 @@ bool AppWindow::forceRecoverBlockedState(StateAuditTrigger trigger) {
         push_critical(simple_execution_agent_);
         for (const auto& leader_id : executionSupervisorIds()) {
             AgentProcess* proc = latestProcessForAgent(leader_id);
-            if (proc && proc->usesCodexExecTransport() && startsWith(proc->activeTaskTag(), "oversight-")) {
+            if (proc && proc->usesExecTransport() && startsWith(proc->activeTaskTag(), "oversight-")) {
                 push_critical(leader_id);
             }
         }
@@ -6152,7 +6206,7 @@ bool AppWindow::forceRecoverBlockedState(StateAuditTrigger trigger) {
     bool recovered_any = false;
     for (const auto& agent_id : critical_agents) {
         AgentProcess* proc = latestProcessForAgent(agent_id);
-        if (!proc || !proc->usesCodexExecTransport()) {
+        if (!proc || !proc->usesExecTransport()) {
             agent_last_state_audit_recovery_tick_.erase(agent_id);
             agent_state_audit_output_size_.erase(agent_id);
             continue;
@@ -6739,7 +6793,7 @@ int AppWindow::applySupervisorDirectives(const std::string& supervisor_id, const
         }
 
         auto* proc = latestProcessForAgent(directive.worker_id);
-        if (proc && proc->usesCodexExecTransport() && proc->awaitingResponse()) {
+        if (proc && proc->usesExecTransport() && proc->awaitingResponse()) {
             proc->interruptActiveRun("Supervisor " + supervisor_id + " redirected this worker.");
         }
 
@@ -7966,9 +8020,11 @@ void AppWindow::handleAgentTermination(AgentProcess* proc) {
     }
 
     const std::string base_id = resolveAgentIdForProcess(proc->id);
-    if (proc->usesCodexExecTransport()) {
+    if (proc->usesExecTransport()) {
         std::optional<FailedRun> failed = proc->failedRun();
-        proc->finalizeFinishedRun();
+        if (proc->usesExecTransport()) {
+            proc->finalizeFinishedRun();
+        }
         if (proc->status == AgentStatus::Error && phase_ != Phase::Complete) {
             std::wstring label = proc->label.empty() ? displayNameForAgentId(base_id) : proc->label;
             bool online_now = applyNetworkProbeResult(
@@ -8007,7 +8063,7 @@ void AppWindow::handleAgentTermination(AgentProcess* proc) {
                 markRelevantSupervisorsDirty(base_id);
                 addChatLine(L"System", msg, kErrorColor);
             } else {
-                addChatLine(L"System", label + L" Codex session failed.", kErrorColor);
+                addChatLine(L"System", label + L" session failed.", kErrorColor);
                 updateAgentStatus(base_id, "error");
             }
         }
@@ -8036,16 +8092,58 @@ void AppWindow::handleAgentTermination(AgentProcess* proc) {
     if (proc->backend == SessionBackend::LegacyPipe) {
         auto tag_it = legacy_prompt_tags_.find(proc->id);
         if (tag_it != legacy_prompt_tags_.end()) {
+            std::string tag = tag_it->second;
+            std::string agent_id_for_proc;
+            auto agent_it = legacy_prompt_agents_.find(proc->id);
+            if (agent_it != legacy_prompt_agents_.end()) {
+                agent_id_for_proc = agent_it->second;
+            }
             std::string output;
             {
                 std::lock_guard lock(proc->outputMutex);
                 output = proc->outputBuffer;
             }
+
+            // Detect error exits: non-zero exit code and no valid tag markers.
+            bool has_tags = output.find("<<" + tag + ":BEGIN>>") != std::string::npos &&
+                            output.find("<<" + tag + ":END>>") != std::string::npos;
+            if (proc->status == AgentStatus::Error && !has_tags) {
+                std::wstring label = proc->label.empty()
+                    ? displayNameForAgentId(base_id) : proc->label;
+                std::string detail = tailExcerpt(trimCopy(output), 300);
+                addChatLine(L"System",
+                    label + L" legacy pipe process failed (exit " +
+                    std::to_wstring(proc->exitCode) + L")." +
+                    (detail.empty() ? L"" : L" Output: " + toWide(detail)),
+                    kErrorColor);
+
+                // Queue for retry via the same pending-resume mechanism as exec transport.
+                if (!agent_id_for_proc.empty() && phase_ != Phase::Complete) {
+                    unsigned long long now_tick = static_cast<unsigned long long>(GetTickCount64());
+                    PendingResume pending{
+                        .prompt = {},    // Prompt was in the temp file; we can't easily recover it.
+                        .tag = tag,
+                        .detail = detail,
+                        .wait_for_network = !network_available_,
+                        .automatic_retry = false,
+                        .resume_attempts = 0,
+                        .queued_tick = now_tick,
+                        .next_retry_tick = 0,
+                    };
+                    pending_agent_resumes_[agent_id_for_proc] = pending;
+                    updateAgentStatus(agent_id_for_proc, "paused");
+                    markRelevantSupervisorsDirty(agent_id_for_proc);
+                }
+                legacy_prompt_tags_.erase(tag_it);
+                legacy_prompt_agents_.erase(proc->id);
+                return;
+            }
+
             std::string response = output;
-            if (auto tagged = extractTaggedText(output, tag_it->second)) {
+            if (auto tagged = extractTaggedText(output, tag)) {
                 response = *tagged;
             }
-            handleCompletedPrompt(proc, CompletedPrompt{ tag_it->second, response });
+            handleCompletedPrompt(proc, CompletedPrompt{ tag, response });
             legacy_prompt_tags_.erase(tag_it);
             legacy_prompt_agents_.erase(proc->id);
             return;
@@ -8684,8 +8782,9 @@ std::wstring AppWindow::buildTerminalMetaText(const std::string& agent_id) const
         }
     }
     if (auto* proc = latestProcessForAgent(agent_id)) {
-        backend = proc->usesCodexExecTransport() ? L"CLI exec" :
-            (proc->isInteractive() ? L"PTY" : L"legacy pipe");
+        backend = proc->usesStreamJsonTransport() ? L"stream-json" :
+            (proc->usesCodexExecTransport() ? L"CLI exec" :
+            (proc->isInteractive() ? L"PTY" : L"legacy pipe"));
         active_profile = proc->launch_profile;
         if (proc->status == AgentStatus::Error) {
             status = L"error";
@@ -9339,11 +9438,25 @@ std::string AppWindow::buildAgentTranscript(const std::string& agent_id) const {
     if (agent_id.empty()) {
         return {};
     }
-    if (auto* proc = latestProcessForAgent(agent_id)) {
+    // Concatenate output from ALL processes for this agent (not just the latest).
+    // Legacy pipe creates a separate process per prompt, and oversight prompts can
+    // push the synthesis/work process out of the "latest" slot.  Showing the full
+    // history is both more correct and more useful for the terminal viewer.
+    std::string combined;
+    for (auto* proc : const_cast<AgentManager&>(agents_).getAll()) {
+        if (!proc || resolveAgentIdForProcess(proc->id) != agent_id) {
+            continue;
+        }
         std::lock_guard lock(proc->outputMutex);
-        return proc->outputBuffer;
+        if (proc->outputBuffer.empty()) {
+            continue;
+        }
+        if (!combined.empty()) {
+            combined += "\n";
+        }
+        combined += proc->outputBuffer;
     }
-    return {};
+    return combined;
 }
 
 void AppWindow::pollAutomation() {
@@ -9565,9 +9678,11 @@ std::string AppWindow::buildSnapshot() {
         for (const auto& agent : agents) {
             LaunchProfile profile = profileForAgent(agent.id);
             providers[agent.id] = providerNameForAgent(agent.id, profile);
-            backends[agent.id] = (isExecPreset(profile.preset) && profile.interactive_backend == SessionBackend::ConPty)
-                ? "pty"
-                : "legacy";
+            backends[agent.id] = (profile.interactive_backend == SessionBackend::StreamJson)
+                ? "stream_json"
+                : (isExecPreset(profile.preset) && profile.interactive_backend == SessionBackend::ConPty)
+                    ? "pty"
+                    : "legacy";
             desired_profiles[agent.id] = launchProfileToJson(profile);
             statuses[agent.id] = agent.status;
             status_reasons[agent.id] = buildAgentStatusReason(agent.id);
