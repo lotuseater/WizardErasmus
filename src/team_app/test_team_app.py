@@ -1599,6 +1599,179 @@ class TestStateAuditRestoreRecovery(TimeoutTestCase):
                 state_file.unlink()
 
 
+class TestPlanReviewRevisionLimit(TimeoutTestCase):
+    def test_plan_review_limit_does_not_launch_workers_after_revise(self):
+        prefix = make_automation_prefix("plan_review_limit")
+        restore_state_path = scratch_file_for(prefix + "_seed", "session_restore.json")
+        state_file = scratch_file_for(prefix, "fake_agent_state.json")
+        capture_path = run_artifact_dir_for(prefix) / "fake_agent_capture.jsonl"
+        restore_state_path.parent.mkdir(parents=True, exist_ok=True)
+        if restore_state_path.exists():
+            restore_state_path.unlink()
+        if state_file.exists():
+            state_file.unlink()
+        if capture_path.exists():
+            capture_path.unlink()
+
+        payload = {
+            "version": 1,
+            "session_id": "plan_review_limit_seed",
+            "session_pid": 99999,
+            "saved_at": "20260408_000000_000",
+            "shutdown_state": "abrupt",
+            "shutdown_snapshot": False,
+            "shutdown_reason": "destroy",
+            "phase": "planning",
+            "team_mode": "full",
+            "current_task": "Check plan review revision-limit handling.",
+            "session_title": "plan review limit",
+            "target_project_path": str(ROOT),
+            "prompt_edit": "",
+            "chat_input": "",
+            "terminal_input": "",
+            "current_tab": 1,
+            "current_session_chat_start_index": 0,
+            "selected_agent_id": "fenrus",
+            "selected_terminal_agent_id": "fenrus",
+            "terminal_show_low_signal": False,
+            "workers_launched": False,
+            "review_round": 3,
+            "oversight_round": 0,
+            "workers_done": 0,
+            "workers_errored": 0,
+            "plan_review_pending": True,
+            "erasmus_plan": (
+                "## Plan\n"
+                "### Worker 1\n"
+                "- Inspect the current boundary.\n"
+                "### Worker 2\n"
+                "- Implement the first safe change.\n"
+                "### Worker 3\n"
+                "- Verify integration risk."
+            ),
+            "erasmus_history": "## Plan\n### Worker 1\n- Inspect the current boundary.",
+            "fenrus_history": "",
+            "deferred_follow_up_notes": [],
+            "simple_execution_agent": "",
+            "simple_supervisor_agent": "",
+            "project_scan_status": "ok",
+            "project_scan_error": "",
+            "project_summary": "plan review limit fixture",
+            "synthesis_result": "",
+            "validation_result": "",
+            "synthesis_agent_id": "erasmus",
+            "validation_agent_id": "fenrus",
+            "mcp_status": "not_checked",
+            "mcp_detail": "",
+            "trust_status": "not_checked",
+            "pending_trust_project": "",
+            "codex_mcp_ready": False,
+            "network_available": True,
+            "network_probe_failures": 0,
+            "default_profile": {
+                "preset": "custom-legacy",
+                "use_default": False,
+                "follow_default_launcher": False,
+                "command": "python src/team_app/fake_agent.py",
+                "args": "",
+                "model": "",
+                "cwd": "",
+                "dangerous_mode": False,
+                "interactive_backend": "legacy",
+            },
+            "agent_overrides": {},
+            "tree_agents": [
+                {
+                    "id": "erasmus",
+                    "label": "Erasmus",
+                    "role": "leader",
+                    "status": "planning",
+                    "children": [
+                        {"id": "worker-1", "label": "Worker 1", "role": "worker", "status": "waiting", "children": []},
+                        {"id": "worker-2", "label": "Worker 2", "role": "worker", "status": "waiting", "children": []},
+                        {"id": "worker-3", "label": "Worker 3", "role": "worker", "status": "waiting", "children": []},
+                    ],
+                },
+                {
+                    "id": "fenrus",
+                    "label": "Fenrus",
+                    "role": "leader",
+                    "status": "reviewing",
+                    "children": [],
+                },
+            ],
+            "chat_lines": [],
+            "worker_finished": {},
+            "last_completed_response": {},
+            "worker_subplan_states": {},
+            "completion_review_states": {},
+            "worker_redirects_without_progress": {},
+            "worker_transcript_size_at_redirect": {},
+            "worker_last_redirect_instruction": {},
+            "leader_transcript_size_at_note": {},
+            "leader_last_peer_note": {},
+            "erana_advice_by_scope": {},
+            "pending_agent_resumes": {},
+            "processes": [],
+            "run_artifact_dir": "",
+            "restore_state_path": str(restore_state_path),
+            "token_metrics": {
+                "total_agent_calls": 0,
+                "preprocessed_calls": 0,
+                "local_llm_calls": 0,
+                "fallback_count": 0,
+                "estimated_tokens_saved": 0,
+                "interactive_sessions": 0,
+                "subworker_light_model_launches": 0,
+                "subworker_strong_model_launches": 0,
+                "subworker_escalations": 0,
+            },
+        }
+        restore_state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+        proc = launch_app(
+            automation_prefix=prefix,
+            extra_env={
+                "WIZARD_FAKE_AGENT_STATE": str(state_file),
+                "WIZARD_FAKE_AGENT_PLAN_REVISE_ONCE": "1",
+            },
+            args=["--restore-run", str(restore_state_path)],
+        )
+        client = AutomationClient(prefix)
+        try:
+            chat = client.wait_for_chat_text(
+                "Manual intervention is required before worker launch.",
+                PIPELINE_TIMEOUT,
+            )
+            chat_text = " ".join(line.get("text", "") for line in chat)
+            self.assertIn("DECISION: REVISE", chat_text)
+            self.assertNotIn("Workers are launching in live terminal sessions", chat_text)
+            self.assertNotIn("Dispatching the approved subtasks to Worker 1, Worker 2, and Worker 3.", chat_text)
+
+            snap = client.snapshot()
+            self.assertEqual(snap["phase"], "planning")
+            self.assertEqual(snap["agent_status_by_agent"]["erasmus"], "paused")
+
+            entries = read_jsonl(capture_path)
+            review_prompts = [
+                entry for entry in entries
+                if "reviewing erasmus's team plan" in entry.get("prompt", "").lower()
+            ]
+            self.assertTrue(review_prompts, entries)
+            revise_prompts = [
+                entry for entry in entries
+                if "Fenrus reviewed your plan and requested revisions." in entry.get("prompt", "")
+            ]
+            self.assertFalse(revise_prompts, entries)
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            if restore_state_path.exists():
+                restore_state_path.unlink()
+            if state_file.exists():
+                state_file.unlink()
+
+
 class TestStateAuditStatusRepair(TimeoutTestCase):
     def _capture_execution_restore_state(self, prefix: str) -> tuple[Path, Path]:
         state_file = scratch_file_for(prefix, "fake_agent_state.json")

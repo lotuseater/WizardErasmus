@@ -6100,6 +6100,11 @@ bool AppWindow::ensurePhaseCriticalTurnActive() {
         if (!workers_launched_) {
             int decision = latest_plan_review_decision();
             if (decision < 0) {
+                if (review_round_ >= kMaxReviewRounds) {
+                    updateAgentStatus("erasmus", "paused");
+                    updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
+                    return false;
+                }
                 if (!agentHasActiveOrPendingTurn("erasmus")) {
                     routePromptToAgent("erasmus", build_plan_revise_prompt(), L"System", false, "erasmus-adjust");
                     appendStateAuditIssueMarkdown(
@@ -8064,8 +8069,15 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
         if (!wants_revision && lower.find("decision: execute") == std::string::npos) {
             wants_revision = lower.find("revise") != std::string::npos;
         }
-        wants_revision = wants_revision && review_round_ < kMaxReviewRounds;
         if (wants_revision) {
+            if (review_round_ >= kMaxReviewRounds) {
+                updateAgentStatus("erasmus", "paused");
+                addChatLine(
+                    L"System",
+                    L"Fenrus still requests plan revisions after repeated review rounds. Manual intervention is required before worker launch.",
+                    kErrorColor);
+                return;
+            }
             ++review_round_;
             std::string revise_prompt;
             if (run_mode_ == TeamRunMode::Simple) {
