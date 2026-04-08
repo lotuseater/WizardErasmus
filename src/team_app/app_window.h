@@ -96,9 +96,15 @@ private:
     void selectAgent(const std::string& agent_id, bool switch_to_terminal = false);
     void updateTerminalSelection();
     void refreshDefaultLauncherUi();
+    void refreshFenrusLauncherUi();
     LaunchProfile buildProfileFromToolbar(bool use_default) const;
+    LaunchProfile buildProfileFromToolbarPreset(LaunchPreset preset, bool use_default) const;
     LaunchProfile profileForAgent(const std::string& agent_id) const;
     void applyProfileToAgent(const std::string& agent_id, const LaunchProfile& profile, bool use_default);
+    void setFenrusLauncherSelection(std::optional<LaunchPreset> preset,
+                                    bool sync_with_shared_profile,
+                                    bool announce);
+    void syncManagedFenrusLauncherOverride();
 
     void onGoClicked(const std::wstring& taskOverride = {});
     void launchSimpleExecution();
@@ -267,6 +273,8 @@ private:
     HWND restore_button_ = nullptr;
     HWND launcher_label_ = nullptr;
     HWND launcher_combo_ = nullptr;
+    HWND fenrus_label_ = nullptr;
+    HWND fenrus_combo_ = nullptr;
     HWND team_mode_label_ = nullptr;
     HWND team_mode_combo_ = nullptr;
     HWND danger_check_ = nullptr;
@@ -398,6 +406,7 @@ private:
 
     std::vector<TreeAgent> tree_agents_;
     std::map<std::string, LaunchProfile> agent_overrides_;
+    std::optional<LaunchPreset> fenrus_launcher_override_;
     std::vector<std::string> terminal_tab_order_;
     std::map<std::string, bool> worker_finished_;
     std::map<std::string, std::string> last_completed_response_;
@@ -434,6 +443,7 @@ private:
     bool suppress_tree_selection_ = false;
     bool suppress_terminal_tab_selection_ = false;
     bool suppress_profile_ui_sync_ = false;
+    bool fenrus_launcher_sync_with_shared_profile_ = false;
     bool recent_restore_fallback_scanned_ = false;
     bool headless_prompts_ = false;
     bool background_launch_mode_ = false;

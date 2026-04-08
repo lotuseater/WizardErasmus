@@ -680,6 +680,57 @@ class TestUiAutomation(TimeoutTestCase):
         self.assertNotIn(str(self.detect_path_file), target_lines[-1])
 
 
+class TestFenrusLauncherSelector(TimeoutTestCase):
+    def test_fenrus_launcher_can_override_or_follow_the_shared_launcher(self):
+        prefix = make_automation_prefix("fenrus_launcher")
+        proc = launch_app(automation_prefix=prefix)
+        client = AutomationClient(prefix)
+        try:
+            configure_fake_backend(client)
+            client.ui_set_text("prompt", "Warm up the team UI for Fenrus launcher selection.")
+            client.ui_click("go")
+            client.wait_for(
+                lambda snap: snap["agents"] >= 5 and "fenrus" in snap.get("desired_launch_profile_by_agent", {}),
+                PIPELINE_TIMEOUT,
+                "team never reached a state with Fenrus launch metadata",
+            )
+
+            snap = client.snapshot()
+            self.assertEqual(snap["desired_launch_profile_by_agent"]["erasmus"]["preset"], "custom-legacy")
+            self.assertEqual(snap["desired_launch_profile_by_agent"]["fenrus"]["preset"], "custom-legacy")
+            self.assertEqual(snap["fenrus_launcher_selection"], "default")
+
+            # Fenrus combo: 0=Default, 1=Claude Code, 2=Codex, 3=Claude (legacy), 4=Custom, 5=Gemini
+            self.assertEqual(client.ui_select_combo("fenrus_launcher", 3)["status"], "ok")
+            snap = client.wait_for(
+                lambda current: current["desired_launch_profile_by_agent"]["fenrus"]["preset"] == "claude-legacy",
+                SHORT_TIMEOUT,
+                "Fenrus launcher override did not switch to Claude legacy",
+            )
+            self.assertEqual(snap["desired_launch_profile_by_agent"]["erasmus"]["preset"], "custom-legacy")
+            self.assertEqual(snap["fenrus_launcher_selection"], "claude-legacy")
+
+            self.assertEqual(client.ui_select_combo("launcher", 4)["status"], "ok")
+            snap = client.wait_for(
+                lambda current: current["default_provider"] == "gemini",
+                SHORT_TIMEOUT,
+                "shared launcher did not switch to Gemini",
+            )
+            self.assertEqual(snap["desired_launch_profile_by_agent"]["erasmus"]["preset"], "gemini")
+            self.assertEqual(snap["desired_launch_profile_by_agent"]["fenrus"]["preset"], "claude-legacy")
+
+            self.assertEqual(client.ui_select_combo("fenrus_launcher", 0)["status"], "ok")
+            snap = client.wait_for(
+                lambda current: current["desired_launch_profile_by_agent"]["fenrus"]["preset"] == "gemini",
+                SHORT_TIMEOUT,
+                "Fenrus launcher did not return to the shared default",
+            )
+            self.assertEqual(snap["fenrus_launcher_selection"], "default")
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+
+
 class TestProjectScannerBoundary(TimeoutTestCase):
     def _create_scan_project(self, name: str) -> Path:
         scan_dir = ROOT / name

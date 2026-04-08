@@ -2419,6 +2419,24 @@ void AppWindow::createToolbar(HWND parent, HINSTANCE hInst) {
     ComboBox_AddString(launcher_combo_, L"Custom (legacy)");
     ComboBox_AddString(launcher_combo_, L"Gemini");
 
+    fenrus_label_ = CreateWindowExW(0, L"STATIC", L"Fenrus",
+        WS_CHILD | WS_VISIBLE,
+        0, 0, 0, 0, parent, nullptr, hInst, nullptr);
+    SendMessageW(fenrus_label_, WM_SETFONT, reinterpret_cast<WPARAM>(font_bold_), TRUE);
+
+    fenrus_combo_ = CreateWindowExW(0, WC_COMBOBOXW, L"",
+        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
+        0, 0, 0, 200, parent, reinterpret_cast<HMENU>(IDC_FENRUS_LAUNCHER_COMBO), hInst, nullptr);
+    enableDarkChrome(fenrus_combo_, L"DarkMode_CFD");
+    SendMessageW(fenrus_combo_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
+    ComboBox_AddString(fenrus_combo_, L"Default");
+    ComboBox_AddString(fenrus_combo_, L"Claude Code");
+    ComboBox_AddString(fenrus_combo_, L"Codex");
+    ComboBox_AddString(fenrus_combo_, L"Claude (legacy)");
+    ComboBox_AddString(fenrus_combo_, L"Custom (legacy)");
+    ComboBox_AddString(fenrus_combo_, L"Gemini");
+    ComboBox_SetCurSel(fenrus_combo_, 0);
+
     danger_check_ = CreateWindowExW(0, L"BUTTON", L"Dangerous mode",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
         0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_DANGER_CHECK), hInst, nullptr);
@@ -3160,6 +3178,13 @@ void AppWindow::refreshContentZOrder() {
     raise(session_title_label_);
     raise(team_mode_label_);
     raise(team_mode_combo_);
+    raise(launcher_label_);
+    raise(launcher_combo_);
+    raise(fenrus_label_);
+    raise(fenrus_combo_);
+    raise(danger_check_);
+    raise(command_label_);
+    raise(command_edit_);
     raise(sidebar_art_);
     raise(tree_view_);
     raise(tab_ctrl_);
@@ -3203,11 +3228,13 @@ void AppWindow::onSize(int w, int h) {
     MoveWindow(go_button_, w - 84, 60, 72, 68, TRUE);
     MoveWindow(team_mode_label_, 12, 136, 120, 20, TRUE);
     MoveWindow(launcher_label_, 146, 136, 120, 20, TRUE);
-    MoveWindow(command_label_, 462, 136, 190, 20, TRUE);
+    MoveWindow(fenrus_label_, 290, 136, 120, 20, TRUE);
+    MoveWindow(command_label_, 566, 136, 190, 20, TRUE);
     MoveWindow(team_mode_combo_, 12, 158, 120, 32, TRUE);
-    MoveWindow(launcher_combo_, 146, 158, 152, 32, TRUE);
-    MoveWindow(danger_check_, 312, 160, 140, 28, TRUE);
-    MoveWindow(command_edit_, 462, 158, std::max(120, w - 474), 32, TRUE);
+    MoveWindow(launcher_combo_, 146, 158, 130, 32, TRUE);
+    MoveWindow(fenrus_combo_, 290, 158, 130, 32, TRUE);
+    MoveWindow(danger_check_, 434, 160, 118, 28, TRUE);
+    MoveWindow(command_edit_, 566, 158, std::max(120, w - 578), 32, TRUE);
 
     int content_top = kToolbarHeight;
     int content_h = h - kToolbarHeight - kStatusHeight;
@@ -3448,12 +3475,28 @@ void AppWindow::refreshDefaultLauncherUi() {
     }
     SetWindowTextW(command_edit_, toWide(command_line).c_str());
     suppress_profile_ui_sync_ = false;
+    refreshFenrusLauncherUi();
 }
 
 LaunchProfile AppWindow::buildProfileFromToolbar(bool use_default) const {
+    return buildProfileFromToolbarPreset(
+        presetFromComboIndex(ComboBox_GetCurSel(launcher_combo_)),
+        use_default);
+}
+
+void AppWindow::refreshFenrusLauncherUi() {
+    if (!fenrus_combo_) {
+        return;
+    }
+    ComboBox_SetCurSel(
+        fenrus_combo_,
+        fenrus_launcher_override_ ? comboIndexForPreset(*fenrus_launcher_override_) + 1 : 0);
+}
+
+LaunchProfile AppWindow::buildProfileFromToolbarPreset(LaunchPreset preset, bool use_default) const {
     LaunchProfile profile;
     profile.use_default = use_default;
-    profile.preset = presetFromComboIndex(ComboBox_GetCurSel(launcher_combo_));
+    profile.preset = preset;
     // Codex uses ConPty (exec transport with per-prompt subprocesses).
     // ClaudeCode uses StreamJson (bidirectional JSON streaming: persistent process,
     // real-time output, session persistence).  Fallback: LegacyPipe for custom/Gemini.
@@ -3488,6 +3531,51 @@ LaunchProfile AppWindow::buildProfileFromToolbar(bool use_default) const {
     return normalizeLaunchProfileForTeamApp(profile);
 }
 
+void AppWindow::setFenrusLauncherSelection(std::optional<LaunchPreset> preset,
+                                           bool sync_with_shared_profile,
+                                           bool announce) {
+    bool changed = fenrus_launcher_override_ != preset ||
+                   fenrus_launcher_sync_with_shared_profile_ != sync_with_shared_profile;
+    fenrus_launcher_override_ = preset;
+    fenrus_launcher_sync_with_shared_profile_ = sync_with_shared_profile;
+    refreshFenrusLauncherUi();
+
+    if (!preset) {
+        agent_overrides_.erase("fenrus");
+        if (auto* current = latestProcessForAgent("fenrus"); current && !current->isDone()) {
+            current->applyLaunchProfile(profileForAgent("fenrus"));
+        }
+        if (announce && changed) {
+            addChatLine(L"System",
+                L"Fenrus launcher reset to Default and now follows the shared launcher.",
+                kDimText);
+        }
+        return;
+    }
+
+    LaunchProfile profile = buildProfileFromToolbarPreset(*preset, false);
+    agent_overrides_["fenrus"] = profile;
+    if (auto* current = latestProcessForAgent("fenrus"); current && !current->isDone()) {
+        current->applyLaunchProfile(profile);
+    }
+    if (announce && changed) {
+        addChatLine(L"System",
+            L"Fenrus launcher set to " + toWide(launchPresetName(*preset)) + L".",
+            kDimText);
+    }
+}
+
+void AppWindow::syncManagedFenrusLauncherOverride() {
+    if (!fenrus_launcher_sync_with_shared_profile_ || !fenrus_launcher_override_) {
+        return;
+    }
+    LaunchProfile profile = buildProfileFromToolbarPreset(*fenrus_launcher_override_, false);
+    agent_overrides_["fenrus"] = profile;
+    if (auto* current = latestProcessForAgent("fenrus"); current && !current->isDone()) {
+        current->applyLaunchProfile(profile);
+    }
+}
+
 LaunchProfile AppWindow::profileForAgent(const std::string& agent_id) const {
     auto it = agent_overrides_.find(agent_id);
     if (it != agent_overrides_.end() && !it->second.use_default) {
@@ -3507,6 +3595,11 @@ void AppWindow::applyProfileToAgent(const std::string& agent_id, const LaunchPro
     }
     if (use_default) {
         agent_overrides_.erase(agent_id);
+        if (agent_id == "fenrus") {
+            fenrus_launcher_override_.reset();
+            fenrus_launcher_sync_with_shared_profile_ = false;
+            refreshFenrusLauncherUi();
+        }
         if (auto* current = latestProcessForAgent(agent_id); current && !current->isDone()) {
             current->applyLaunchProfile(profileForAgent(agent_id));
         }
@@ -3517,6 +3610,11 @@ void AppWindow::applyProfileToAgent(const std::string& agent_id, const LaunchPro
     LaunchProfile resolved = profile;
     resolved.use_default = false;
     agent_overrides_[agent_id] = resolved;
+    if (agent_id == "fenrus") {
+        fenrus_launcher_override_ = resolved.preset;
+        fenrus_launcher_sync_with_shared_profile_ = false;
+        refreshFenrusLauncherUi();
+    }
     if (auto* current = latestProcessForAgent(agent_id); current && !current->isDone()) {
         current->applyLaunchProfile(resolved);
     }
@@ -3562,6 +3660,17 @@ void AppWindow::onCommand(WORD id, WORD code) {
     case IDC_LAUNCHER_COMBO:
         if (code == CBN_SELCHANGE && !suppress_profile_ui_sync_) {
             default_profile_ = buildProfileFromToolbar(false);
+            syncManagedFenrusLauncherOverride();
+        }
+        break;
+    case IDC_FENRUS_LAUNCHER_COMBO:
+        if (code == CBN_SELCHANGE && !suppress_profile_ui_sync_) {
+            int index = ComboBox_GetCurSel(fenrus_combo_);
+            if (index <= 0) {
+                setFenrusLauncherSelection(std::nullopt, false, true);
+            } else {
+                setFenrusLauncherSelection(presetFromComboIndex(index - 1), true, true);
+            }
         }
         break;
     case IDC_TEAM_MODE:
@@ -3572,11 +3681,13 @@ void AppWindow::onCommand(WORD id, WORD code) {
     case IDC_COMMAND_EDIT:
         if (code == EN_CHANGE && !suppress_profile_ui_sync_) {
             default_profile_ = buildProfileFromToolbar(false);
+            syncManagedFenrusLauncherOverride();
         }
         break;
     case IDC_DANGER_CHECK:
         if (code == BN_CLICKED && !suppress_profile_ui_sync_) {
             default_profile_ = buildProfileFromToolbar(false);
+            syncManagedFenrusLauncherOverride();
         }
         break;
     case IDM_AGENT_USE_DEFAULT:
@@ -9201,6 +9312,7 @@ HWND AppWindow::automationControl(const std::string& name) const {
     if (key == "restore" || key == "restore_button") return restore_button_;
     if (key == "team_mode" || key == "mode" || key == "mode_combo") return team_mode_combo_;
     if (key == "launcher" || key == "launcher_combo") return launcher_combo_;
+    if (key == "fenrus_launcher" || key == "fenrus_combo" || key == "fenrus_launcher_combo") return fenrus_combo_;
     if (key == "danger" || key == "danger_check") return danger_check_;
     if (key == "command" || key == "command_edit") return command_edit_;
     if (key == "tree" || key == "tree_view") return tree_view_;
@@ -9661,6 +9773,10 @@ std::string AppWindow::buildSnapshot() {
     snap["shutdown_reason"] = shutdown_reason_;
     snap["shutdown_state"] = "running";
     snap["default_provider"] = launchPresetName(default_profile_.preset);
+    snap["fenrus_launcher_selection"] = fenrus_launcher_override_
+        ? launchPresetName(*fenrus_launcher_override_)
+        : "default";
+    snap["fenrus_launcher_follows_shared_profile"] = fenrus_launcher_sync_with_shared_profile_;
     snap["codex_cli_available"] = codexCliAvailable();
     snap["codex_cli_path"] = resolveCodexCliPath();
     snap["open_incident_count"] = countOpenStateAuditIssues();
@@ -10077,6 +10193,10 @@ void AppWindow::persistRestorableSessionState(bool shutdown_snapshot) {
         {"network_available", network_available_},
         {"network_probe_failures", network_probe_failures_},
         {"default_profile", launchProfileToJson(default_profile_)},
+        {"fenrus_launcher_selection", fenrus_launcher_override_
+            ? launchPresetName(*fenrus_launcher_override_)
+            : std::string("default")},
+        {"fenrus_launcher_follows_shared_profile", fenrus_launcher_sync_with_shared_profile_},
         {"run_artifact_dir", run_artifact_dir_.u8string()},
         {"restore_state_path", restore_state_path_.u8string()},
         {"token_metrics", json{
@@ -10440,6 +10560,21 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
             }
         }
     }
+
+    fenrus_launcher_override_.reset();
+    fenrus_launcher_sync_with_shared_profile_ = false;
+    std::string fenrus_selection = toLowerCopy(trimCopy(
+        payload.value("fenrus_launcher_selection", std::string{})));
+    if (!fenrus_selection.empty() && fenrus_selection != "default") {
+        fenrus_launcher_override_ = launchPresetFromName(fenrus_selection);
+        fenrus_launcher_sync_with_shared_profile_ =
+            payload.value("fenrus_launcher_follows_shared_profile", false);
+    } else if (auto it = agent_overrides_.find("fenrus");
+               it != agent_overrides_.end() && !it->second.use_default) {
+        fenrus_launcher_override_ = it->second.preset;
+    }
+    refreshFenrusLauncherUi();
+    syncManagedFenrusLauncherOverride();
 
     tree_agents_.clear();
     if (payload.contains("tree_agents") && payload["tree_agents"].is_array()) {
