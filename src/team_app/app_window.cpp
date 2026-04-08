@@ -1299,12 +1299,26 @@ LaunchPreset launchPresetFromName(std::string value) {
 }
 
 std::string sessionBackendName(SessionBackend backend) {
-    return backend == SessionBackend::ConPty ? "pty" : "legacy";
+    switch (backend) {
+    case SessionBackend::ConPty:
+        return "pty";
+    case SessionBackend::StreamJson:
+        return "stream_json";
+    case SessionBackend::LegacyPipe:
+    default:
+        return "legacy";
+    }
 }
 
 SessionBackend sessionBackendFromName(std::string value) {
     value = toLowerCopy(trimCopy(value));
-    return value == "pty" ? SessionBackend::ConPty : SessionBackend::LegacyPipe;
+    if (value == "pty") {
+        return SessionBackend::ConPty;
+    }
+    if (value == "stream_json") {
+        return SessionBackend::StreamJson;
+    }
+    return SessionBackend::LegacyPipe;
 }
 
 LaunchProfile normalizeLaunchProfileForTeamApp(LaunchProfile profile) {
@@ -1313,6 +1327,67 @@ LaunchProfile normalizeLaunchProfileForTeamApp(LaunchProfile profile) {
 
 bool isExecPreset(LaunchPreset preset) {
     return preset == LaunchPreset::ClaudeCode || preset == LaunchPreset::Codex;
+}
+
+bool isClaudeFamilyPreset(LaunchPreset preset) {
+    return preset == LaunchPreset::ClaudeCode || preset == LaunchPreset::ClaudeLegacy;
+}
+
+bool launchProfileSharesLauncherIdentity(const LaunchProfile& lhs, const LaunchProfile& rhs) {
+    return lhs.preset == rhs.preset &&
+        lhs.command == rhs.command &&
+        lhs.args == rhs.args &&
+        lhs.dangerous_mode == rhs.dangerous_mode &&
+        lhs.interactive_backend == rhs.interactive_backend;
+}
+
+std::string normalizeModelForPreset(std::string model, LaunchPreset preset) {
+    model = trimCopy(model);
+    if (model.empty()) {
+        return model;
+    }
+    if (isClaudeFamilyPreset(preset) || preset == LaunchPreset::CustomLegacy) {
+        return model;
+    }
+    std::string lower = toLowerCopy(model);
+    if (startsWith(lower, "claude-") ||
+        lower.find("sonnet") != std::string::npos ||
+        lower.find("opus") != std::string::npos) {
+        return {};
+    }
+    return model;
+}
+
+bool shouldFollowDefaultLauncherHeuristic(const std::string& agent_id,
+                                          const LaunchProfile& override,
+                                          const LaunchProfile& reference_default) {
+    return isSubworkerId(agent_id) &&
+        !override.use_default &&
+        !override.follow_default_launcher &&
+        launchProfileSharesLauncherIdentity(override, reference_default);
+}
+
+bool launchProfileNeedsFreshSession(const LaunchProfile& current, const LaunchProfile& desired) {
+    if (!launchProfileSharesLauncherIdentity(current, desired)) {
+        return true;
+    }
+    if (current.interactive_backend == SessionBackend::StreamJson) {
+        return current.model != desired.model ||
+            current.dangerous_mode != desired.dangerous_mode;
+    }
+    return false;
+}
+
+LaunchProfile mergedLaunchProfileWithDefaultLauncher(const LaunchProfile& shared_default,
+                                                     const LaunchProfile& override) {
+    LaunchProfile merged = shared_default;
+    merged.use_default = false;
+    merged.follow_default_launcher = true;
+    merged.model = normalizeModelForPreset(override.model, merged.preset);
+    if (!override.cwd.empty()) {
+        merged.cwd = override.cwd;
+    }
+    return normalizeLaunchProfileForTeamApp(merged);
 }
 
 bool usesInteractiveAgentSession(const LaunchProfile& profile) {
@@ -1379,6 +1454,7 @@ json launchProfileToJson(const LaunchProfile& profile) {
     return json{
         {"preset", launchPresetName(normalized.preset)},
         {"use_default", normalized.use_default},
+        {"follow_default_launcher", normalized.follow_default_launcher},
         {"command", normalized.command},
         {"args", normalized.args},
         {"model", normalized.model},
@@ -1392,6 +1468,8 @@ LaunchProfile launchProfileFromJson(const json& payload) {
     LaunchProfile profile;
     profile.preset = launchPresetFromName(payload.value("preset", launchPresetName(profile.preset)));
     profile.use_default = payload.value("use_default", profile.use_default);
+    profile.follow_default_launcher =
+        payload.value("follow_default_launcher", profile.follow_default_launcher);
     profile.command = payload.value("command", std::string{});
     profile.args = payload.value("args", std::string{});
     profile.model = payload.value("model", std::string{});
@@ -3579,6 +3657,9 @@ void AppWindow::syncManagedFenrusLauncherOverride() {
 LaunchProfile AppWindow::profileForAgent(const std::string& agent_id) const {
     auto it = agent_overrides_.find(agent_id);
     if (it != agent_overrides_.end() && !it->second.use_default) {
+        if (it->second.follow_default_launcher) {
+            return mergedLaunchProfileWithDefaultLauncher(default_profile_, it->second);
+        }
         return it->second;
     }
     if (isEranaId(agent_id)) {
@@ -3587,6 +3668,22 @@ LaunchProfile AppWindow::profileForAgent(const std::string& agent_id) const {
     LaunchProfile profile = default_profile_;
     profile.use_default = true;
     return profile;
+}
+
+void AppWindow::syncOverridesWithDefaultLauncher(const LaunchProfile& previous_default) {
+    for (auto& [agent_id, profile] : agent_overrides_) {
+        if (shouldFollowDefaultLauncherHeuristic(agent_id, profile, previous_default)) {
+            profile.follow_default_launcher = true;
+        }
+    }
+}
+
+void AppWindow::handleSharedLauncherChange(const LaunchProfile& previous_default) {
+    syncOverridesWithDefaultLauncher(previous_default);
+    if (!launchProfileSharesLauncherIdentity(previous_default, default_profile_) ||
+        previous_default.model != default_profile_.model) {
+        resumePendingAgentPrompts(L"Launcher change", false);
+    }
 }
 
 void AppWindow::applyProfileToAgent(const std::string& agent_id, const LaunchProfile& profile, bool use_default) {
@@ -3609,6 +3706,9 @@ void AppWindow::applyProfileToAgent(const std::string& agent_id, const LaunchPro
 
     LaunchProfile resolved = profile;
     resolved.use_default = false;
+    if (resolved.follow_default_launcher) {
+        resolved.model = normalizeModelForPreset(resolved.model, default_profile_.preset);
+    }
     agent_overrides_[agent_id] = resolved;
     if (agent_id == "fenrus") {
         fenrus_launcher_override_ = resolved.preset;
@@ -3659,8 +3759,10 @@ void AppWindow::onCommand(WORD id, WORD code) {
         break;
     case IDC_LAUNCHER_COMBO:
         if (code == CBN_SELCHANGE && !suppress_profile_ui_sync_) {
+            LaunchProfile previous_default = default_profile_;
             default_profile_ = buildProfileFromToolbar(false);
             syncManagedFenrusLauncherOverride();
+            handleSharedLauncherChange(previous_default);
         }
         break;
     case IDC_FENRUS_LAUNCHER_COMBO:
@@ -3680,14 +3782,28 @@ void AppWindow::onCommand(WORD id, WORD code) {
         break;
     case IDC_COMMAND_EDIT:
         if (code == EN_CHANGE && !suppress_profile_ui_sync_) {
+            LaunchProfile previous_default = default_profile_;
             default_profile_ = buildProfileFromToolbar(false);
             syncManagedFenrusLauncherOverride();
+            if (default_profile_.preset == LaunchPreset::Codex &&
+                previous_default.preset == LaunchPreset::Codex) {
+                handleSharedLauncherChange(previous_default);
+            } else {
+                syncOverridesWithDefaultLauncher(previous_default);
+            }
         }
         break;
     case IDC_DANGER_CHECK:
         if (code == BN_CLICKED && !suppress_profile_ui_sync_) {
+            LaunchProfile previous_default = default_profile_;
             default_profile_ = buildProfileFromToolbar(false);
             syncManagedFenrusLauncherOverride();
+            if (default_profile_.preset == LaunchPreset::Codex &&
+                previous_default.preset == LaunchPreset::Codex) {
+                handleSharedLauncherChange(previous_default);
+            } else {
+                syncOverridesWithDefaultLauncher(previous_default);
+            }
         }
         break;
     case IDM_AGENT_USE_DEFAULT:
@@ -7023,8 +7139,18 @@ AgentProcess* AppWindow::ensureAgentSession(const std::string& id, const std::ws
 
     if (auto* current = latestProcessForAgent(id)) {
         if (!current->isDone()) {
-            current->applyLaunchProfile(profile);
-            return current;
+            if (launchProfileNeedsFreshSession(current->launch_profile, profile) &&
+                !current->awaitingResponse()) {
+                current->kill();
+                {
+                    std::lock_guard lock(current->outputMutex);
+                    current->status = AgentStatus::Done;
+                    current->completionHandled = true;
+                }
+            } else {
+                current->applyLaunchProfile(profile);
+                return current;
+            }
         }
     }
 
@@ -7499,6 +7625,7 @@ bool AppWindow::maybeEscalateSubworkerModel(
     std::string old_model = current.model;
     LaunchProfile escalated = current;
     escalated.model = kStrongModel;
+    escalated.follow_default_launcher = true;
     applyProfileToAgent(agent_id, escalated, false);
 
     ++subworker_escalation_count_[agent_id];
@@ -7552,6 +7679,7 @@ void AppWindow::launchSubworkersFor(const std::string& worker_id) {
             LaunchProfile child_profile = profileForAgent(child_id);
             if (child_profile.model != recommended) {
                 child_profile.model = recommended;
+                child_profile.follow_default_launcher = true;
                 applyProfileToAgent(child_id, child_profile, false);
             }
             bool is_light = (recommended.find("sonnet") != std::string::npos);
@@ -9796,14 +9924,18 @@ std::string AppWindow::buildSnapshot() {
     json session_profiles = json::object();
     std::function<void(const std::vector<TreeAgent>&)> append = [&](const std::vector<TreeAgent>& agents) {
         for (const auto& agent : agents) {
-            LaunchProfile profile = profileForAgent(agent.id);
-            providers[agent.id] = providerNameForAgent(agent.id, profile);
-            backends[agent.id] = (profile.interactive_backend == SessionBackend::StreamJson)
+            LaunchProfile desired_profile = profileForAgent(agent.id);
+            LaunchProfile active_profile = desired_profile;
+            desired_profiles[agent.id] = launchProfileToJson(desired_profile);
+            if (auto* proc = latestProcessForAgent(agent.id)) {
+                active_profile = proc->launch_profile;
+            }
+            providers[agent.id] = providerNameForAgent(agent.id, active_profile);
+            backends[agent.id] = (active_profile.interactive_backend == SessionBackend::StreamJson)
                 ? "stream_json"
-                : (isExecPreset(profile.preset) && profile.interactive_backend == SessionBackend::ConPty)
+                : (isExecPreset(active_profile.preset) && active_profile.interactive_backend == SessionBackend::ConPty)
                     ? "pty"
                     : "legacy";
-            desired_profiles[agent.id] = launchProfileToJson(profile);
             statuses[agent.id] = agent.status;
             status_reasons[agent.id] = buildAgentStatusReason(agent.id);
             approval_states[agent.id] = buildApprovalState(agent.id);
@@ -10560,6 +10692,7 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
             }
         }
     }
+    syncOverridesWithDefaultLauncher(default_profile_);
 
     fenrus_launcher_override_.reset();
     fenrus_launcher_sync_with_shared_profile_ = false;

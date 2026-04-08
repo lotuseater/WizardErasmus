@@ -100,6 +100,8 @@ private:
     LaunchProfile buildProfileFromToolbar(bool use_default) const;
     LaunchProfile buildProfileFromToolbarPreset(LaunchPreset preset, bool use_default) const;
     LaunchProfile profileForAgent(const std::string& agent_id) const;
+    void syncOverridesWithDefaultLauncher(const LaunchProfile& previous_default);
+    void handleSharedLauncherChange(const LaunchProfile& previous_default);
     void applyProfileToAgent(const std::string& agent_id, const LaunchProfile& profile, bool use_default);
     void setFenrusLauncherSelection(std::optional<LaunchPreset> preset,
                                     bool sync_with_shared_profile,

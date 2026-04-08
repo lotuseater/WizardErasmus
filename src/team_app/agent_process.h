@@ -36,6 +36,7 @@ enum class SessionBackend {
 struct LaunchProfile {
     LaunchPreset preset = LaunchPreset::ClaudeCode;
     bool use_default = true;
+    bool follow_default_launcher = false;
     std::string command;
     std::string args;
     std::string model;

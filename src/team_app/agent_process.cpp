@@ -567,6 +567,7 @@ json launchProfileToJson(const LaunchProfile& profile) {
     return json{
         {"preset", launchPresetName(normalized.preset)},
         {"use_default", normalized.use_default},
+        {"follow_default_launcher", normalized.follow_default_launcher},
         {"command", normalized.command},
         {"args", normalized.args},
         {"model", normalized.model},
@@ -580,6 +581,8 @@ LaunchProfile launchProfileFromJson(const json& payload) {
     LaunchProfile profile;
     profile.preset = launchPresetFromName(payload.value("preset", launchPresetName(profile.preset)));
     profile.use_default = payload.value("use_default", profile.use_default);
+    profile.follow_default_launcher =
+        payload.value("follow_default_launcher", profile.follow_default_launcher);
     profile.command = payload.value("command", std::string{});
     profile.args = payload.value("args", std::string{});
     profile.model = payload.value("model", std::string{});
