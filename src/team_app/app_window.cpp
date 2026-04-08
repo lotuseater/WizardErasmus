@@ -5196,6 +5196,13 @@ int AppWindow::resumePendingAgentPrompts(const std::wstring& trigger_source, boo
             continue;
         }
         PendingResume pending = it->second;
+        if (trimCopy(pending.prompt).empty()) {
+            it->second.automatic_retry = false;
+            it->second.wait_for_network = false;
+            it->second.next_retry_tick = 0;
+            updateAgentStatus(agent_id, "paused");
+            continue;
+        }
 
         const TreeAgent* agent = findTreeAgent(tree_agents_, agent_id);
         std::wstring label = agent ? agent->label : displayNameForAgentId(agent_id);
@@ -5656,6 +5663,31 @@ bool AppWindow::restoreMissingPendingResumeState() {
         if (proc->awaitingResponse()) {
             continue;
         }
+    }
+
+    for (const auto& [proc_id, tag] : legacy_prompt_tags_) {
+        auto agent_it = legacy_prompt_agents_.find(proc_id);
+        auto prompt_it = legacy_prompt_bodies_.find(proc_id);
+        if (agent_it == legacy_prompt_agents_.end() || prompt_it == legacy_prompt_bodies_.end()) {
+            continue;
+        }
+        AgentProcess* proc = agents_.get(proc_id);
+        if (!proc || proc->backend != SessionBackend::LegacyPipe) {
+            continue;
+        }
+        const std::string& agent_id = agent_it->second;
+        if (agent_id.empty() || tag.empty() || hasPendingResume(agent_id)) {
+            continue;
+        }
+        if (latestProcessForAgent(agent_id) != proc) {
+            continue;
+        }
+        queue_pending(
+            agent_id,
+            prompt_it->second,
+            tag,
+            "This legacy turn was interrupted when Team App closed. Continue to rerun this step.",
+            false);
     }
 
     return changed;
@@ -7204,6 +7236,7 @@ void AppWindow::routePromptToAgent(const std::string& agent_id, const std::strin
         std::string proc_id = agent_id + "-" + tag;
         legacy_prompt_tags_[proc_id] = tag;
         legacy_prompt_agents_[proc_id] = agent_id;
+        legacy_prompt_bodies_[proc_id] = prompt;
         agents_.spawn(proc_id, role, label, profile, wrapPromptForMarkers(prompt, tag), cwd);
     }
     pending_agent_resumes_.erase(agent_id);
@@ -8360,7 +8393,7 @@ void AppWindow::handleAgentTermination(AgentProcess* proc) {
                 if (!agent_id_for_proc.empty() && phase_ != Phase::Complete) {
                     unsigned long long now_tick = static_cast<unsigned long long>(GetTickCount64());
                     PendingResume pending{
-                        .prompt = {},    // Prompt was in the temp file; we can't easily recover it.
+                        .prompt = legacy_prompt_bodies_[proc->id],
                         .tag = tag,
                         .detail = detail,
                         .wait_for_network = !network_available_,
@@ -8375,6 +8408,7 @@ void AppWindow::handleAgentTermination(AgentProcess* proc) {
                 }
                 legacy_prompt_tags_.erase(tag_it);
                 legacy_prompt_agents_.erase(proc->id);
+                legacy_prompt_bodies_.erase(proc->id);
                 return;
             }
 
@@ -8385,6 +8419,7 @@ void AppWindow::handleAgentTermination(AgentProcess* proc) {
             handleCompletedPrompt(proc, CompletedPrompt{ tag, response });
             legacy_prompt_tags_.erase(tag_it);
             legacy_prompt_agents_.erase(proc->id);
+            legacy_prompt_bodies_.erase(proc->id);
             return;
         }
     }
@@ -9136,6 +9171,7 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     renderSelectedTerminalReadable();
     legacy_prompt_tags_.clear();
     legacy_prompt_agents_.clear();
+    legacy_prompt_bodies_.clear();
     pending_agent_resumes_.clear();
     agent_last_stall_recovery_tick_.clear();
     agent_stall_output_size_.clear();
@@ -10438,6 +10474,23 @@ void AppWindow::persistRestorableSessionState(bool shutdown_snapshot) {
             {"next_retry_tick", item.next_retry_tick},
         };
     }
+    json legacy_prompt_processes = json::object();
+    for (const auto& [proc_id, tag] : legacy_prompt_tags_) {
+        auto agent_it = legacy_prompt_agents_.find(proc_id);
+        auto prompt_it = legacy_prompt_bodies_.find(proc_id);
+        if (agent_it == legacy_prompt_agents_.end() || prompt_it == legacy_prompt_bodies_.end()) {
+            continue;
+        }
+        if (tag.empty() || agent_it->second.empty() || prompt_it->second.empty()) {
+            continue;
+        }
+        legacy_prompt_processes[proc_id] = json{
+            {"agent_id", agent_it->second},
+            {"tag", tag},
+            {"prompt", prompt_it->second},
+        };
+    }
+    state["legacy_prompt_processes"] = legacy_prompt_processes;
 
     json processes = json::array();
     for (auto* proc : agents_.getAll()) {
@@ -10471,6 +10524,27 @@ void AppWindow::persistRestorableSessionState(bool shutdown_snapshot) {
                     {"queued_tick", static_cast<unsigned long long>(GetTickCount64())},
                     {"next_retry_tick", 0},
                 };
+            } else if (proc->backend == SessionBackend::LegacyPipe) {
+                auto tag_it = legacy_prompt_tags_.find(proc->id);
+                auto agent_it = legacy_prompt_agents_.find(proc->id);
+                auto prompt_it = legacy_prompt_bodies_.find(proc->id);
+                if (tag_it != legacy_prompt_tags_.end() &&
+                    agent_it != legacy_prompt_agents_.end() &&
+                    prompt_it != legacy_prompt_bodies_.end() &&
+                    !tag_it->second.empty() &&
+                    !prompt_it->second.empty() &&
+                    agent_it->second == base_id) {
+                    pending[base_id] = json{
+                        {"prompt", prompt_it->second},
+                        {"tag", tag_it->second},
+                        {"detail", "This legacy turn was interrupted when Team App closed. Continue to rerun this step."},
+                        {"wait_for_network", false},
+                        {"automatic_retry", false},
+                        {"resume_attempts", 0},
+                        {"queued_tick", static_cast<unsigned long long>(GetTickCount64())},
+                        {"next_retry_tick", 0},
+                    };
+                }
             }
         }
         processes.push_back(std::move(proc_state));
@@ -10595,6 +10669,7 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
     agents_.clearAll();
     legacy_prompt_tags_.clear();
     legacy_prompt_agents_.clear();
+    legacy_prompt_bodies_.clear();
     agent_last_stall_recovery_tick_.clear();
     agent_stall_output_size_.clear();
     agent_stall_recovery_count_.clear();
@@ -10815,6 +10890,9 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
     }
 
     pending_agent_resumes_.clear();
+    legacy_prompt_tags_.clear();
+    legacy_prompt_agents_.clear();
+    legacy_prompt_bodies_.clear();
     if (payload.contains("pending_agent_resumes") && payload["pending_agent_resumes"].is_object()) {
         for (auto it = payload["pending_agent_resumes"].begin(); it != payload["pending_agent_resumes"].end(); ++it) {
             PendingResume resume;
@@ -10829,6 +10907,15 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
             resume.queued_tick = it.value().value("queued_tick", static_cast<unsigned long long>(GetTickCount64()));
             resume.next_retry_tick = 0;
             pending_agent_resumes_[it.key()] = std::move(resume);
+        }
+    }
+    if (payload.contains("legacy_prompt_processes") && payload["legacy_prompt_processes"].is_object()) {
+        for (auto it = payload["legacy_prompt_processes"].begin();
+             it != payload["legacy_prompt_processes"].end();
+             ++it) {
+            legacy_prompt_tags_[it.key()] = it.value().value("tag", std::string{});
+            legacy_prompt_agents_[it.key()] = it.value().value("agent_id", std::string{});
+            legacy_prompt_bodies_[it.key()] = it.value().value("prompt", std::string{});
         }
     }
 

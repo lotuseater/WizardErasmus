@@ -414,6 +414,7 @@ private:
     std::map<std::string, std::string> last_completed_response_;
     std::map<std::string, std::string> legacy_prompt_tags_;
     std::map<std::string, std::string> legacy_prompt_agents_;
+    std::map<std::string, std::string> legacy_prompt_bodies_;
     std::map<std::string, PendingResume> pending_agent_resumes_;
     LaunchProfile default_profile_;
     std::string automation_prefix_ = "_auto";

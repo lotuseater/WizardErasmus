@@ -732,7 +732,19 @@ class TestFenrusLauncherSelector(TimeoutTestCase):
 
 
 class TestRestoreLauncherSwitchRecovery(TimeoutTestCase):
-    def _prepare_restore_fixture(self, prefix: str) -> tuple[Path, Path]:
+    def _prepare_restore_fixture(
+        self,
+        prefix: str,
+        *,
+        pending_prompt: str | None = (
+            "Handling a live follow-up from the user inside Team App.\n\n"
+            "User follow-up:\nplease continue with the restored task."
+        ),
+        include_failed_run: bool = True,
+        include_legacy_prompt_processes: bool = False,
+        phase: str = "execution",
+        workers_launched: bool = True,
+    ) -> tuple[Path, Path]:
         restore_state_path = scratch_file_for(prefix + "_seed", "session_restore.json")
         capture_path = artifact_file_for(prefix, "restore_launcher_switch_capture.jsonl")
         restore_state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -750,7 +762,7 @@ class TestRestoreLauncherSwitchRecovery(TimeoutTestCase):
             "shutdown_state": "abrupt",
             "shutdown_snapshot": False,
             "shutdown_reason": "destroy",
-            "phase": "execution",
+            "phase": phase,
             "team_mode": "full",
             "current_task": "Investigate launcher switching after restore.",
             "session_title": "restore launcher switch",
@@ -763,7 +775,7 @@ class TestRestoreLauncherSwitchRecovery(TimeoutTestCase):
             "selected_agent_id": "erasmus",
             "selected_terminal_agent_id": "erasmus",
             "terminal_show_low_signal": False,
-            "workers_launched": True,
+            "workers_launched": workers_launched,
             "review_round": 0,
             "oversight_round": 0,
             "workers_done": 0,
@@ -858,10 +870,7 @@ class TestRestoreLauncherSwitchRecovery(TimeoutTestCase):
             "erana_advice_by_scope": {},
             "pending_agent_resumes": {
                 "erasmus": {
-                    "prompt": (
-                        "Handling a live follow-up from the user inside Team App.\n\n"
-                        "User follow-up:\nplease continue with the restored task."
-                    ),
+                    "prompt": pending_prompt or "",
                     "tag": "manual-followup-erasmus-restored",
                     "detail": "You've hit your limit · switch launchers to continue.",
                     "wait_for_network": False,
@@ -898,13 +907,6 @@ class TestRestoreLauncherSwitchRecovery(TimeoutTestCase):
                     "codex_exec_transport": False,
                     "stream_json_transport": False,
                     "stream_json_session_id": "",
-                    "failed_run": {
-                        "prompt": "stale prompt",
-                        "tag": "manual-followup-erasmus-restored",
-                        "detail": "You've hit your limit · switch launchers to continue.",
-                        "exit_code": 1,
-                        "likely_transient": False,
-                    },
                 }
             ],
             "run_artifact_dir": "",
@@ -921,6 +923,29 @@ class TestRestoreLauncherSwitchRecovery(TimeoutTestCase):
                 "subworker_escalations": 0,
             },
         }
+        if pending_prompt is None:
+            payload["pending_agent_resumes"] = {}
+        if include_failed_run:
+            payload["processes"][0]["failed_run"] = {
+                "prompt": "stale prompt",
+                "tag": "manual-followup-erasmus-restored",
+                "detail": "You've hit your limit · switch launchers to continue.",
+                "exit_code": 1,
+                "likely_transient": False,
+            }
+        if include_legacy_prompt_processes:
+            payload["legacy_prompt_processes"] = {
+                "erasmus-restored-claude": {
+                    "agent_id": "erasmus",
+                    "tag": "manual-followup-erasmus-restored",
+                    "prompt": (
+                        "Handling a live follow-up from the user inside Team App.\n\n"
+                        "User follow-up:\nplease continue with the restored task."
+                    ),
+                }
+            }
+            payload["processes"][0]["status"] = "running"
+            payload["processes"][0]["exit_code"] = 259
         restore_state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         return restore_state_path, capture_path
 
@@ -1043,6 +1068,109 @@ class TestRestoreLauncherSwitchRecovery(TimeoutTestCase):
                 and current["session_launch_profile_by_agent"]["erasmus"]["preset"] == "codex",
                 PIPELINE_TIMEOUT,
                 "paused restored work did not relaunch after fixing the codex command",
+            )
+            self.assertEqual(snap["default_provider"], "codex")
+            captures = self._read_capture_lines(capture_path)
+            self.assertTrue(captures, captures)
+            self.assertTrue(
+                any("restored task" in item.get("prompt", "").lower() for item in captures),
+                captures,
+            )
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            if restore_state_path.exists():
+                restore_state_path.unlink()
+            if capture_path.exists():
+                capture_path.unlink()
+
+    def test_launcher_switch_keeps_old_empty_restore_resume_paused(self):
+        prefix = make_automation_prefix("restore_launcher_switch_empty_prompt")
+        restore_state_path, capture_path = self._prepare_restore_fixture(
+            prefix,
+            pending_prompt="",
+            phase="planning",
+            workers_launched=False,
+        )
+
+        proc = launch_app(
+            automation_prefix=prefix,
+            extra_env={"WIZARD_FAKE_CODEX_CAPTURE_PATH": str(capture_path)},
+            args=["--restore-run", str(restore_state_path)],
+        )
+        client = AutomationClient(prefix)
+        try:
+            snap = client.wait_for(
+                lambda current: current["session_title"] == "restore launcher switch",
+                SHORT_TIMEOUT,
+                "restored app did not load the launcher-switch fixture",
+            )
+            self.assertEqual(snap["pending_resumes"], 1)
+            self.assertEqual(snap["session_launch_profile_by_agent"]["erasmus"]["preset"], "claude-code")
+
+            self._approve_restore_trust(client)
+
+            self.assertEqual(
+                client.ui_set_text("command", "python src/team_app/fake_codex_exec.py")["status"],
+                "ok",
+            )
+            self.assertEqual(client.ui_select_combo("launcher", 1)["status"], "ok")
+
+            snap = client.wait_for(
+                lambda current: current["pending_resumes"] == 1
+                and current["desired_launch_profile_by_agent"]["erasmus"]["preset"] == "codex",
+                SHORT_TIMEOUT,
+                "empty pending resume should stay paused after switching launchers",
+            )
+            self.assertEqual(snap["session_launch_profile_by_agent"]["erasmus"]["preset"], "claude-code")
+            self.assertFalse(capture_path.exists(), capture_path)
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            if restore_state_path.exists():
+                restore_state_path.unlink()
+            if capture_path.exists():
+                capture_path.unlink()
+
+    def test_restored_legacy_prompt_metadata_rebuilds_pending_resume_on_launcher_switch(self):
+        prefix = make_automation_prefix("restore_launcher_switch_legacy_prompt")
+        restore_state_path, capture_path = self._prepare_restore_fixture(
+            prefix,
+            pending_prompt=None,
+            include_failed_run=False,
+            include_legacy_prompt_processes=True,
+            phase="planning",
+            workers_launched=False,
+        )
+
+        proc = launch_app(
+            automation_prefix=prefix,
+            extra_env={"WIZARD_FAKE_CODEX_CAPTURE_PATH": str(capture_path)},
+            args=["--restore-run", str(restore_state_path)],
+        )
+        client = AutomationClient(prefix)
+        try:
+            snap = client.wait_for(
+                lambda current: current["session_title"] == "restore launcher switch"
+                and current["pending_resumes"] == 1,
+                SHORT_TIMEOUT,
+                "restored legacy prompt metadata did not rebuild a pending resume",
+            )
+            self.assertEqual(snap["session_launch_profile_by_agent"]["erasmus"]["preset"], "claude-code")
+
+            self._approve_restore_trust(client)
+
+            self.assertEqual(
+                client.ui_set_text("command", "python src/team_app/fake_codex_exec.py")["status"],
+                "ok",
+            )
+            self.assertEqual(client.ui_select_combo("launcher", 1)["status"], "ok")
+
+            snap = client.wait_for(
+                lambda current: current["pending_resumes"] == 0
+                and current["session_launch_profile_by_agent"]["erasmus"]["preset"] == "codex",
+                PIPELINE_TIMEOUT,
+                "restored legacy prompt metadata did not relaunch on codex after launcher switch",
             )
             self.assertEqual(snap["default_provider"], "codex")
             captures = self._read_capture_lines(capture_path)
