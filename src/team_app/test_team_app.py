@@ -3456,6 +3456,54 @@ class TestTeamChatFollowUps(TimeoutTestCase):
             clean_auto_files(prefix)
             shutil.rmtree(project_dir, ignore_errors=True)
 
+    def test_team_chat_preempts_a_low_priority_leader_turn_for_follow_up(self):
+        prefix = make_automation_prefix("chat_followup_preempt")
+        state_file = scratch_file_for(prefix, "fake_codex_state.json")
+        if state_file.exists():
+            state_file.unlink()
+        proc = launch_app(
+            automation_prefix=prefix,
+            extra_env={
+                "WIZARD_FAKE_CODEX_STATE": str(state_file),
+                "WIZARD_FAKE_CODEX_LEADER_SUPERVISION_DELAY_ONCE_MS": "4000",
+            },
+        )
+        client = AutomationClient(prefix)
+        try:
+            configure_fake_codex_backend(client)
+            client.ui_set_text("prompt", "Follow-up preemption regression for Team App")
+            client.ui_click("go")
+            client.wait_for(
+                lambda snap: snap["phase"] == "execution"
+                and snap["agent_status_by_agent"].get("erasmus") == "supervising",
+                PIPELINE_TIMEOUT,
+                "follow-up preemption fixture never entered supervising execution",
+            )
+            self.assertEqual(client.ui_invoke("force_oversight")["status"], "ok")
+            client.wait_for(
+                lambda snap: snap["agent_protocol_state_by_agent"].get("erasmus") == "waiting_server_reply",
+                PIPELINE_TIMEOUT,
+                "forced oversight never produced a waiting Erasmus turn",
+            )
+            self.assertEqual(
+                client.ui_set_text("chat_input", "Chrome with Instagram is already opened.")["status"],
+                "ok",
+            )
+            self.assertEqual(client.ui_click("chat_send")["status"], "ok")
+            client.wait_for_chat_text(
+                "paused a low-priority supervision turn so your follow-up can run immediately",
+                SHORT_TIMEOUT,
+            )
+            client.wait_for_chat_text(
+                "I reviewed the follow-up and the current implementation can continue unchanged.",
+                SHORT_TIMEOUT,
+            )
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            if state_file.exists():
+                state_file.unlink()
+
 
 class TestWorkerSubplanRevision(TimeoutTestCase):
     @classmethod

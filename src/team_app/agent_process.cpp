@@ -2138,9 +2138,17 @@ bool AgentProcess::finalizeFinishedRun() {
     return streamJsonTransport_ ? startStreamJsonRun(*next) : startCodexExecRun(*next);
 }
 
-bool AgentProcess::interruptActiveRun(const std::string& reason) {
+bool AgentProcess::interruptActiveRun(const std::string& reason, bool requeue_active_task) {
     if ((!codexExecTransport_ && !streamJsonTransport_) || !hProcess || !childProcessRunning()) {
         return false;
+    }
+
+    std::optional<QueuedTask> interrupted_task;
+    {
+        std::lock_guard lock(outputMutex);
+        if (requeue_active_task && currentRunTask_) {
+            interrupted_task = currentRunTask_;
+        }
     }
 
     {
@@ -2170,6 +2178,9 @@ bool AgentProcess::interruptActiveRun(const std::string& reason) {
         jsonLineBuffer_.clear();
         execLogBuffer_.clear();
         currentRunTask_.reset();
+        if (interrupted_task) {
+            queuedTasks_.push_front(*interrupted_task);
+        }
         failedRun_.reset();
         runFinished_ = false;
         status = AgentStatus::Running;

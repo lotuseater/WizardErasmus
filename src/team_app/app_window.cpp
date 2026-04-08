@@ -2126,6 +2126,10 @@ bool supervisorInstructionRequestsSubworkerLaunch(std::string_view instruction) 
          lower.find("launch") != std::string::npos);
 }
 
+bool isUserFollowUpPreemptibleLeaderTurn(const std::string& tag) {
+    return startsWith(tag, "leader-note-") || startsWith(tag, "oversight-");
+}
+
 size_t meaningfulOutputSize(AgentProcess* proc) {
     if (!proc) {
         return 0;
@@ -4273,6 +4277,26 @@ void AppWindow::sendChatToErasmus() {
         if (resumePendingAgentPrompts(L"User", false) > 0) {
             return;
         }
+    }
+
+    bool preempted_leader_turn = false;
+    if (phase_ != Phase::Planning) {
+        if (auto* proc = latestProcessForAgent("erasmus")) {
+            std::string active_tag = proc->activeTaskTag();
+            if (isUserFollowUpPreemptibleLeaderTurn(active_tag) &&
+                proc->interruptActiveRun(
+                    "User follow-up took priority over the current low-priority leader supervision turn.",
+                    true)) {
+                preempted_leader_turn = true;
+                markSupervisorDirty("erasmus");
+            }
+        }
+    }
+    if (preempted_leader_turn) {
+        addChatLine(
+            L"System",
+            L"Erasmus paused a low-priority supervision turn so your follow-up can run immediately.",
+            kDimText);
     }
 
     std::vector<std::string> directive_targets = teamChatDirectiveTargetIds();

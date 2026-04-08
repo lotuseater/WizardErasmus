@@ -109,7 +109,7 @@ struct AgentProcess {
     bool finalizeFinishedRun();
     std::optional<FailedRun> failedRun() const;
     void clearFailedRun();
-    bool interruptActiveRun(const std::string& reason = {});
+    bool interruptActiveRun(const std::string& reason = {}, bool requeue_active_task = false);
     bool abortStalledRun(const std::string& reason);
     double sampleCpuUsagePercent() const;
     nlohmann::json snapshotState() const;
