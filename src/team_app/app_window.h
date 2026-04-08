@@ -324,6 +324,7 @@ private:
     int current_tab_ = 0;
     TerminalPresentationMode terminal_mode_ = TerminalPresentationMode::Readable;
     size_t terminal_last_rendered_size_ = 0;  // output buffer size at last render
+    bool chat_display_dirty_ = false;         // deferred rebuild after restore
     TeamRunMode run_mode_ = TeamRunMode::Full;
     bool terminal_show_low_signal_ = false;
     std::vector<ChatLine> chat_lines_;

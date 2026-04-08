@@ -3437,6 +3437,11 @@ void AppWindow::showTab(int index) {
     show(chat_input_, chat);
     show(chat_send_, chat);
 
+    if (chat && chat_display_dirty_) {
+        reloadChatDisplay();
+        chat_display_dirty_ = false;
+    }
+
     show(agent_tab_ctrl_, terminals);
     show(terminal_meta_label_, terminals);
     show(terminal_mode_combo_, false);
@@ -11031,7 +11036,14 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
             payload.value("current_session_chat_start_index", static_cast<size_t>(0)),
             chat_lines_.size());
     }
-    reloadChatDisplay();
+    // Defer the expensive chat display rebuild — with hundreds of chat lines,
+    // the rich-text append loop blocks the UI thread for seconds.  Rebuild
+    // lazily the first time the Chat tab becomes visible.
+    chat_display_dirty_ = true;
+    if (current_tab_ == 0) {
+        reloadChatDisplay();
+        chat_display_dirty_ = false;
+    }
     refreshTeamPlanFile();
 
     worker_finished_.clear();
