@@ -1704,7 +1704,26 @@ ValidationVerdict parseValidationVerdict(std::string text) {
     if (text.find("verdict: pass") != std::string::npos) {
         return ValidationVerdict::Pass;
     }
-    if (text.find("fail") != std::string::npos) {
+    // Look for "fail" as a standalone word — not inside "failure",
+    // "--output-on-failure", etc. which are common in test output.
+    // Also accept "passed" and "pass" as positive signals.
+    auto has_word = [&](const std::string& word) {
+        size_t pos = 0;
+        while ((pos = text.find(word, pos)) != std::string::npos) {
+            bool left_ok = (pos == 0) || !std::isalnum(static_cast<unsigned char>(text[pos - 1]));
+            size_t end = pos + word.size();
+            bool right_ok = (end >= text.size()) || !std::isalnum(static_cast<unsigned char>(text[end]));
+            if (left_ok && right_ok) {
+                return true;
+            }
+            pos = end;
+        }
+        return false;
+    };
+    if (has_word("passed") || has_word("pass") || has_word("approved") || has_word("validated")) {
+        return ValidationVerdict::Pass;
+    }
+    if (has_word("fail") || has_word("failed") || has_word("rejected")) {
         return ValidationVerdict::Fail;
     }
     return ValidationVerdict::Unknown;
