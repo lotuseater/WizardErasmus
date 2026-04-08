@@ -3502,6 +3502,7 @@ void AppWindow::selectAgent(const std::string& agent_id, bool switch_to_terminal
 
     selected_agent_id_ = agent_id;
     selected_terminal_agent_id_ = agent_id;
+    terminal_last_rendered_size_ = 0;  // force re-render on agent change
 
     if (HTREEITEM item = findTreeItemById(tree_view_, TreeView_GetRoot(tree_view_), agent_id)) {
         suppress_tree_selection_ = true;
@@ -8929,6 +8930,14 @@ std::string AppWindow::buildTeamPlanMarkdown() const {
 }
 
 void AppWindow::refreshTeamPlanFile() {
+    // Throttle: skip if less than 5 seconds since last write.
+    // Prevents disk thrashing when addChatLine fires rapidly.
+    auto now = GetTickCount64();
+    if (now - last_team_plan_refresh_tick_ < 5000) {
+        return;
+    }
+    last_team_plan_refresh_tick_ = now;
+
     std::filesystem::path path = teamPlanPath();
     if (path.empty()) {
         return;
@@ -9253,9 +9262,27 @@ void AppWindow::renderSelectedTerminalReadable() {
         return;
     }
 
+    // Skip the full rebuild if the output buffer hasn't changed since last render.
+    // buildAgentTranscript copies and locks all process buffers, and the rich-text
+    // insertion does ~3 SendMessage calls per line — very expensive for 2000 lines.
+    if (!selected_terminal_agent_id_.empty()) {
+        size_t current_size = 0;
+        for (auto* proc : agents_.getAll()) {
+            if (proc && resolveAgentIdForProcess(proc->id) == selected_terminal_agent_id_) {
+                std::lock_guard lock(proc->outputMutex);
+                current_size += proc->outputBuffer.size();
+            }
+        }
+        if (current_size == terminal_last_rendered_size_ && current_size > 0) {
+            return;
+        }
+        terminal_last_rendered_size_ = current_size;
+    }
+
     clearRich(terminal_rich_);
     richAppend(terminal_rich_, L"READABLE TERMINAL VIEW\r\n", kAccent, true);
     if (selected_terminal_agent_id_.empty()) {
+        terminal_last_rendered_size_ = 0;
         richAppend(terminal_rich_, L"Select an agent to see the readable terminal timeline.\r\n", kDimText, false);
         finishRich(terminal_rich_);
         return;
