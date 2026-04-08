@@ -9133,6 +9133,22 @@ void AppWindow::ensureSummaryVisibleContent() {
     }
 
     bool settled = areAllTreeAgentsSettled();
+    // Also treat the run as settled when all processes are idle and there is
+    // no pending work — this recovers from stuck Synthesis/Validation phases
+    // where leader statuses never transitioned to "done" (e.g. a validation
+    // verdict false positive caused an infinite loop that exhausted agents).
+    if (!settled && phase_ != Phase::Complete && phase_ != Phase::Idle) {
+        bool all_idle = pending_agent_resumes_.empty();
+        for (auto* proc : agents_.getAll()) {
+            if (proc && (proc->awaitingResponse() || proc->hProcess)) {
+                all_idle = false;
+                break;
+            }
+        }
+        if (all_idle && !last_completed_response_.empty()) {
+            settled = true;
+        }
+    }
     if (phase_ != Phase::Complete && !settled) {
         return;
     }
