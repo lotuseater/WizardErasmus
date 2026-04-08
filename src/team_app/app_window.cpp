@@ -4062,9 +4062,7 @@ void AppWindow::onTimer(UINT_PTR id) {
         setStatusText(1, status);
         std::wstring mcp = L"MCP: " + toWide(mcp_status_) + L"  Trust: " + toWide(trust_status_);
         setStatusText(2, mcp);
-        if (current_tab_ == 2 || phase_ == Phase::Complete || areAllTreeAgentsSettled()) {
-            ensureSummaryVisibleContent();
-        }
+        ensureSummaryVisibleContent();
         unsigned long long now_tick = static_cast<unsigned long long>(GetTickCount64());
         if (last_restore_state_persist_tick_ == 0 ||
             now_tick <= last_restore_state_persist_tick_ ||
