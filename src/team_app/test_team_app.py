@@ -1600,7 +1600,7 @@ class TestStateAuditRestoreRecovery(TimeoutTestCase):
 
 
 class TestPlanReviewRevisionLimit(TimeoutTestCase):
-    def test_plan_review_limit_does_not_launch_workers_after_revise(self):
+    def test_plan_review_limit_triggers_automatic_rewrite_recovery(self):
         prefix = make_automation_prefix("plan_review_limit")
         restore_state_path = scratch_file_for(prefix + "_seed", "session_restore.json")
         state_file = scratch_file_for(prefix, "fake_agent_state.json")
@@ -1636,6 +1636,7 @@ class TestPlanReviewRevisionLimit(TimeoutTestCase):
             "terminal_show_low_signal": False,
             "workers_launched": False,
             "review_round": 3,
+            "plan_recovery_attempts": 0,
             "oversight_round": 0,
             "workers_done": 0,
             "workers_errored": 0,
@@ -1739,18 +1740,20 @@ class TestPlanReviewRevisionLimit(TimeoutTestCase):
         )
         client = AutomationClient(prefix)
         try:
-            chat = client.wait_for_chat_text(
-                "Manual intervention is required before worker launch.",
+            client.wait_for(
+                lambda _current: any(
+                    "rewrite the team plan from scratch" in entry.get("prompt", "").lower()
+                    for entry in read_jsonl(capture_path)
+                ),
                 PIPELINE_TIMEOUT,
+                "automatic from-scratch plan recovery prompt was not queued",
             )
-            chat_text = " ".join(line.get("text", "") for line in chat)
-            self.assertIn("DECISION: REVISE", chat_text)
-            self.assertNotIn("Workers are launching in live terminal sessions", chat_text)
-            self.assertNotIn("Dispatching the approved subtasks to Worker 1, Worker 2, and Worker 3.", chat_text)
-
-            snap = client.snapshot()
-            self.assertEqual(snap["phase"], "planning")
-            self.assertEqual(snap["agent_status_by_agent"]["erasmus"], "paused")
+            snap = client.wait_for(
+                lambda current: current["phase"] in {"execution", "synthesis", "validation", "complete"},
+                PIPELINE_TIMEOUT,
+                "automatic plan recovery never advanced the run beyond planning",
+            )
+            self.assertNotEqual(snap["agent_status_by_agent"]["erasmus"], "paused")
 
             entries = read_jsonl(capture_path)
             review_prompts = [
@@ -1762,7 +1765,17 @@ class TestPlanReviewRevisionLimit(TimeoutTestCase):
                 entry for entry in entries
                 if "Fenrus reviewed your plan and requested revisions." in entry.get("prompt", "")
             ]
-            self.assertFalse(revise_prompts, entries)
+            self.assertTrue(revise_prompts, entries)
+            self.assertTrue(
+                any("rewrite the team plan from scratch" in entry.get("prompt", "").lower() for entry in revise_prompts),
+                revise_prompts,
+            )
+
+            chat = client.get_chat()
+            chat_text = " ".join(line.get("text", "") for line in chat)
+            self.assertIn("DECISION: REVISE", chat_text)
+            self.assertIn("Workers are launching in live terminal sessions", chat_text)
+            self.assertNotIn("Manual intervention is required before worker launch.", chat_text)
         finally:
             kill_app(proc)
             clean_auto_files(prefix)
@@ -4205,6 +4218,63 @@ class TestSubworkerClassifierStandalone(unittest.TestCase):
             "current_model": "claude-sonnet-4-5",
         })
         self.assertTrue(result["escalate"])
+
+
+class TestMcpBootstrapSourceContracts(unittest.TestCase):
+    """Source-level guards for the typed MCP bootstrap seam."""
+
+    def _bootstrap_sources(self) -> dict[str, str]:
+        team_app_dir = ROOT / "src" / "team_app"
+        paths = {
+            "contract": team_app_dir / "mcp_bootstrap_contract.h",
+            "helper_header": team_app_dir / "mcp_bootstrap_helper.h",
+            "helper_impl": team_app_dir / "mcp_bootstrap_helper.cpp",
+            "app_window": team_app_dir / "app_window.cpp",
+        }
+        missing = [str(path.relative_to(ROOT)) for key, path in paths.items() if key != "app_window" and not path.exists()]
+        if missing:
+            self.skipTest("Typed MCP bootstrap seam not landed yet: " + ", ".join(missing))
+        return {
+            key: path.read_text(encoding="utf-8", errors="replace")
+            for key, path in paths.items()
+        }
+
+    def _ensure_codex_mcp_server_body(self, app_window: str) -> str:
+        start = app_window.find("bool AppWindow::ensureCodexMcpServer() {")
+        end = app_window.find("bool AppWindow::ensureProjectTrust(", start)
+        self.assertNotEqual(start, -1, "ensureCodexMcpServer definition not found")
+        self.assertNotEqual(end, -1, "ensureProjectTrust definition not found after ensureCodexMcpServer")
+        return app_window[start:end]
+
+    def test_helper_contract_pins_typed_bootstrap_result(self):
+        sources = self._bootstrap_sources()
+        contract = sources["contract"]
+        helper_text = sources["helper_header"] + "\n" + sources["helper_impl"]
+
+        self.assertRegex(contract, r"\bstruct\s+McpBootstrapResult\b")
+        for field in ("kind", "failed_step", "detail", "retryable", "exit_code", "stderr_excerpt"):
+            self.assertRegex(contract, rf"\b{field}\b", f"missing McpBootstrapResult field: {field}")
+        for kind in ("ready", "governor_denied", "hard_blocked", "repair_failed", "launcher_failed"):
+            self.assertRegex(contract, rf"\b{kind}\b", f"missing bootstrap kind: {kind}")
+        for failed_step in ("none", "get", "remove", "add"):
+            self.assertRegex(contract, rf"\b{failed_step}\b", f"missing failed_step value: {failed_step}")
+        self.assertNotIn("trust_pending", helper_text)
+
+    def test_app_window_consumes_helper_and_keeps_trust_pending_local(self):
+        sources = self._bootstrap_sources()
+        app_window = sources["app_window"]
+        body = self._ensure_codex_mcp_server_body(app_window)
+
+        self.assertIn("mcp_bootstrap_helper.h", app_window)
+        self.assertIn("mcp_status_", body)
+        self.assertIn("mcp_detail_", body)
+        self.assertNotIn('"mcp", "get"', body)
+        self.assertNotIn('"mcp", "remove"', body)
+        self.assertNotIn('"mcp", "add"', body)
+
+        if "trust_pending" in app_window:
+            self.assertIn('trust_status_ == "prompt_required"', app_window)
+            self.assertIn("pending_trust_project_", app_window)
 
 
 if __name__ == "__main__":

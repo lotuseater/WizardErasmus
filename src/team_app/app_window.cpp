@@ -4853,6 +4853,29 @@ std::string AppWindow::buildFenrusPlanReviewPrompt() const {
         erana_advisory;
 }
 
+std::string AppWindow::buildPlanRecoveryPrompt() const {
+    std::string erana_advisory = buildOptionalEranaAdvisory({ "task", "plan" });
+    if (run_mode_ == TeamRunMode::Simple) {
+        return
+            "Fenrus reviewed your plan and requested revisions. "
+            "Previous revision rounds did not resolve the concerns, so rewrite the plan from scratch instead of patching the last draft. "
+            "Keep it directly executable by one person, explicitly name the highest-risk assumptions that were underdefined, "
+            "and replace the prior plan with a tighter version that addresses them directly.\n\n"
+            "Return the replacement plan in this response; do not continue broad repo exploration here.\n\n"
+            "Fenrus review history:\n" + fenrus_history_ + "\n\nCurrent plan:\n" + erasmus_plan_ +
+            erana_advisory;
+    }
+
+    return
+        "Fenrus reviewed your plan and requested revisions. "
+        "Previous revision rounds did not resolve the concerns, so rewrite the team plan from scratch instead of patching the last draft. "
+        "Keep exactly three worker assignments, start with a short 'Highest-risk seams' section naming the boundaries or dependencies that were underdefined, "
+        "then give a full replacement split that resolves them concretely.\n\n"
+        "Return the replacement plan in this response; do not continue broad repo exploration here.\n\n"
+        "Fenrus review history:\n" + fenrus_history_ + "\n\nCurrent plan:\n" + erasmus_plan_ +
+        erana_advisory;
+}
+
 std::string AppWindow::buildWorkerSubplanReviewPrompt(const std::string& worker_id,
                                                       const std::string& reviewer_id) const {
     auto it = worker_subplan_states_.find(worker_id);
@@ -5937,6 +5960,38 @@ bool AppWindow::ensureCompletionReviewActive(const std::string& subject_id) {
     return true;
 }
 
+bool AppWindow::triggerAutomaticPlanRecovery(const std::wstring& reason, bool from_state_audit) {
+    if (erasmus_plan_.empty() ||
+        plan_recovery_attempts_ >= kMaxPlanRecoveryAttempts ||
+        agentHasActiveOrPendingTurn("erasmus")) {
+        return false;
+    }
+
+    std::string prompt = buildPlanRecoveryPrompt();
+    if (prompt.empty()) {
+        return false;
+    }
+
+    ++plan_recovery_attempts_;
+    review_round_ = 0;
+    addChatLine(
+        L"System",
+        L"Team App is asking Erasmus to rewrite the plan from scratch after repeated Fenrus revision requests. " + reason,
+        kDimText,
+        true);
+    routePromptToAgent("erasmus", prompt, L"System", false, "erasmus-adjust-recovery");
+    updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
+    updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
+
+    if (from_state_audit) {
+        appendStateAuditIssueMarkdown(
+            run_artifact_dir_,
+            "Recovered Blocked Plan Review",
+            "Queued a from-scratch Erasmus planning rewrite because Fenrus had already requested revisions through the review limit and no automatic recovery prompt was active.");
+    }
+    return true;
+}
+
 bool AppWindow::ensureCriticalReviewTurnsActive() {
     bool changed = false;
 
@@ -6101,6 +6156,11 @@ bool AppWindow::ensurePhaseCriticalTurnActive() {
             int decision = latest_plan_review_decision();
             if (decision < 0) {
                 if (review_round_ >= kMaxReviewRounds) {
+                    if (triggerAutomaticPlanRecovery(
+                            L"Repeated plan-review rounds hit the limit during restore recovery.",
+                            true)) {
+                        return true;
+                    }
                     updateAgentStatus("erasmus", "paused");
                     updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
                     return false;
@@ -7281,6 +7341,7 @@ void AppWindow::routePromptToAgent(const std::string& agent_id, const std::strin
 }
 void AppWindow::spawnWorkers(const std::string& erasmusPlan) {
     workers_launched_ = true;
+    plan_recovery_attempts_ = 0;
     setPhase(Phase::Execution, "workers_launched");
     workers_done_ = 0;
     workers_errored_ = 0;
@@ -8071,6 +8132,11 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
         }
         if (wants_revision) {
             if (review_round_ >= kMaxReviewRounds) {
+                if (triggerAutomaticPlanRecovery(
+                        L"Fenrus still wants revisions after the usual review rounds.",
+                        false)) {
+                    return;
+                }
                 updateAgentStatus("erasmus", "paused");
                 addChatLine(
                     L"System",
@@ -8572,6 +8638,7 @@ void AppWindow::handleBuildFailedOnStartup() {
 
 void AppWindow::launchSimpleExecution() {
     workers_launched_ = true;
+    plan_recovery_attempts_ = 0;
     setPhase(Phase::Execution, "simple_execution_started");
     oversight_round_ = 0;
 
@@ -9204,6 +9271,7 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     workers_launched_ = false;
     oversight_round_ = 0;
     review_round_ = 0;
+    plan_recovery_attempts_ = 0;
     simple_execution_agent_.clear();
     simple_supervisor_agent_.clear();
     synthesis_agent_id_ = "erasmus";
@@ -10348,6 +10416,7 @@ void AppWindow::persistRestorableSessionState(bool shutdown_snapshot) {
         {"terminal_show_low_signal", terminal_show_low_signal_},
         {"workers_launched", workers_launched_},
         {"review_round", review_round_},
+        {"plan_recovery_attempts", plan_recovery_attempts_},
         {"oversight_round", oversight_round_},
         {"workers_done", workers_done_},
         {"workers_errored", workers_errored_},
@@ -10738,6 +10807,7 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
     validation_agent_id_ = payload.value("validation_agent_id", std::string{"fenrus"});
     workers_launched_ = payload.value("workers_launched", false);
     review_round_ = payload.value("review_round", 0);
+    plan_recovery_attempts_ = payload.value("plan_recovery_attempts", 0);
     oversight_round_ = payload.value("oversight_round", 0);
     workers_done_ = payload.value("workers_done", 0);
     workers_errored_ = payload.value("workers_errored", 0);

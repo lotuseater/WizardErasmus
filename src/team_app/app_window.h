@@ -158,6 +158,7 @@ private:
     std::string synthesisAgentId() const;
     std::string validationAgentId() const;
     std::string buildFenrusPlanReviewPrompt() const;
+    std::string buildPlanRecoveryPrompt() const;
     std::string buildWorkerSubplanReviewPrompt(const std::string& worker_id,
                                                const std::string& reviewer_id) const;
     std::string buildCompletionReviewPrompt(const std::string& subject_id,
@@ -200,6 +201,7 @@ private:
     bool probeNetworkAvailability() const;
     void monitorConnectivityAndResume();
     int resumePendingAgentPrompts(const std::wstring& trigger_source, bool automatic_only);
+    bool triggerAutomaticPlanRecovery(const std::wstring& reason, bool from_state_audit);
     void showRecentRestoreMenu();
     bool restoreSessionFromPath(const std::filesystem::path& path, bool interactive_request);
     void persistRestorableSessionState(bool shutdown_snapshot);
@@ -332,6 +334,8 @@ private:
     bool workers_launched_ = false;
     int review_round_ = 0;
     static constexpr int kMaxReviewRounds = 3;
+    int plan_recovery_attempts_ = 0;
+    static constexpr int kMaxPlanRecoveryAttempts = 1;
     Phase phase_ = Phase::Idle;
     int workers_done_ = 0;
     int workers_errored_ = 0;
