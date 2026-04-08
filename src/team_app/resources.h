@@ -41,6 +41,7 @@
 #define IDT_OVERSIGHT       4       // 30000ms — periodic director oversight during execution
 #define IDT_NETWORK         5       // 5000ms — connectivity probe for resumable CLI exec failures
 #define IDT_SIDEBAR_ART     6       // 450ms — lightweight left-bar pixel art animation
+#define IDT_DEFERRED_RESUME 7       // one-shot — resume agents after restore without blocking UI
 
 // ── Custom messages ────────────────────────────────────────────────
 #define WM_AGENT_OUTPUT     (WM_APP + 1)

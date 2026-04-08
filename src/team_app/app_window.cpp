@@ -4067,6 +4067,57 @@ void AppWindow::onTimer(UINT_PTR id) {
         maybeRecoverStalledAgents();
         runStateConsistencyAudit(StateAuditTrigger::Periodic);
         break;
+    case IDT_DEFERRED_RESUME: {
+        KillTimer(hwnd_, IDT_DEFERRED_RESUME);
+        // Resume one agent per tick to keep the UI responsive.  If there are
+        // more agents left, re-arm the timer for another 50ms tick.
+        bool did_work = false;
+        for (auto* proc : agents_.getAll()) {
+            if (!proc) continue;
+            std::string base_id = resolveAgentIdForProcess(proc->id);
+            if (!pending_agent_resumes_.contains(base_id) && !proc->isDone() &&
+                !proc->hProcess && !proc->awaitingResponse()) {
+                proc->resumeRestoredQueue();
+                did_work = true;
+                break;
+            }
+        }
+        if (!did_work && !pending_agent_resumes_.empty()) {
+            // Resume one pending agent prompt per tick.
+            auto it = pending_agent_resumes_.begin();
+            if (it != pending_agent_resumes_.end() && it->second.automatic_retry) {
+                std::vector<std::string> single = { it->first };
+                const TreeAgent* agent = findTreeAgent(tree_agents_, it->first);
+                std::wstring label = agent ? agent->label : displayNameForAgentId(it->first);
+                std::string role = agent ? agent->role : "worker";
+                std::string cwd = target_project_path_.empty() ? "." : target_project_path_;
+                PendingResume pending = it->second;
+                if (!trimCopy(pending.prompt).empty()) {
+                    AgentProcess* proc = ensureAgentSession(it->first, label, role, cwd);
+                    if (proc && proc->queuePrompt(pending.prompt, pending.tag)) {
+                        ++token_metrics_.total_agent_calls;
+                        addChatLine(L"System",
+                            L"Resuming " + label + L" after session restore.", kDimText);
+                        pending_agent_resumes_.erase(it);
+                        did_work = true;
+                    }
+                }
+            }
+        }
+        if (!did_work) {
+            // All agents resumed.  Run deferred post-restore work.
+            if (!target_project_path_.empty() &&
+                project_scan_status_ == "error" &&
+                project_scan_error_ == "project scan timed out") {
+                project_scan_retry_count_ = 0;
+                startProjectScan("restored session");
+            }
+            runStateConsistencyAudit(StateAuditTrigger::Transition);
+        } else {
+            SetTimer(hwnd_, IDT_DEFERRED_RESUME, 50, nullptr);
+        }
+        break;
+    }
     case IDT_SIDEBAR_ART:
         if (sidebar_art_ && IsWindow(sidebar_art_)) {
             bool active = GetForegroundWindow() == hwnd_ && !IsIconic(hwnd_);
@@ -4090,6 +4141,7 @@ void AppWindow::onDestroy() {
     KillTimer(hwnd_, IDT_OVERSIGHT);
     KillTimer(hwnd_, IDT_NETWORK);
     KillTimer(hwnd_, IDT_SIDEBAR_ART);
+    KillTimer(hwnd_, IDT_DEFERRED_RESUME);
     shutting_down_ = true;
     ++project_scan_generation_;
 
@@ -11199,25 +11251,12 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
         }
     }
 
-    for (auto* proc : agents_.getAll()) {
-        if (!proc) {
-            continue;
-        }
-        std::string base_id = resolveAgentIdForProcess(proc->id);
-        if (!pending_agent_resumes_.contains(base_id)) {
-            proc->resumeRestoredQueue();
-        }
-    }
-    if (!pending_agent_resumes_.empty()) {
-        resumePendingAgentPrompts(L"System", true);
-    }
-    if (!target_project_path_.empty() &&
-        project_scan_status_ == "error" &&
-        project_scan_error_ == "project scan timed out") {
-        project_scan_retry_count_ = 0;
-        startProjectScan("restored session");
-    }
-    runStateConsistencyAudit(StateAuditTrigger::Transition);
+    // Defer process spawning so the UI can paint the restored state first.
+    // Without this, launching CLI sessions (which may run `claude mcp get`
+    // etc. with 15-second timeouts) blocks the message loop and causes the
+    // "Not Responding" ghost window.
+    SetTimer(hwnd_, IDT_DEFERRED_RESUME, 50, nullptr);
+
     persistRestorableSessionState(false);
     last_restore_state_persist_tick_ = static_cast<unsigned long long>(GetTickCount64());
     return true;
