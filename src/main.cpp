@@ -203,7 +203,6 @@ int main(int argc, char* argv[]) {
     std::string config_path = "config/default.yaml";
     bool verbose = false;
     bool no_server = false;
-    bool launch_gui = false;
     bool generate_cert = false;
     bool enable_tls = false;
     bool internet_mode = false;
@@ -236,8 +235,6 @@ int main(int argc, char* argv[]) {
             no_server = true;
         } else if (arg == "--server-only" || arg == "--daemon") {
             server_only = true;
-        } else if (arg == "--gui" || arg == "-g") {
-            launch_gui = true;
         } else if (arg == "--tls") {
             enable_tls = true;
         } else if (arg == "--internet") {
@@ -251,7 +248,6 @@ int main(int argc, char* argv[]) {
                       << "Options:\n"
                       << "  -c, --config <path>  Config file (default: config/default.yaml)\n"
                       << "  -v, --verbose        Verbose logging\n"
-                      << "  -g, --gui            Launch the GUI\n"
                       << "  --no-server          Disable WebSocket server\n"
                       << "  --server-only        Run server without REPL (for VS Code extension)\n"
                       << "  --tls                Enable TLS\n"
@@ -473,15 +469,6 @@ int main(int argc, char* argv[]) {
 
         // Start polling for instance state changes
         instance_mgr->startPolling();
-
-        if (launch_gui) {
-            auto exe_dir = std::filesystem::path(argv[0]).parent_path();
-            auto gui_exe = exe_dir / "wizard_erasmus_gui.exe";
-            if (!std::filesystem::exists(gui_exe)) gui_exe = "wizard_erasmus_gui.exe";
-            spdlog::info("Launching GUI: {}", gui_exe.string());
-            std::system(("start \"\" \"" + gui_exe.string() + "\"").c_str());
-            return 0;
-        }
 
         if (server_only) {
             spdlog::info("Running in server-only mode. Press Ctrl+C to stop.");

@@ -23,7 +23,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
-APP_EXE = ROOT / "build" / "src" / "team_app" / "wizard_team_app.exe"
+APP_EXE = ROOT / "build" / "wizard_team_app.exe"
 LEGACY_ROOT_ARTIFACT_PATTERNS = (
     "_auto_*",
     "_wp_*",

@@ -9223,7 +9223,7 @@ void AppWindow::scheduleSelfRebuild() {
     }
 
     // 2. Resolve paths.
-    std::filesystem::path exe_path = std::filesystem::path(repo_root) / "build" / "src" / "team_app" / "wizard_team_app.exe";
+    std::filesystem::path exe_path = std::filesystem::path(repo_root) / "build" / "wizard_team_app.exe";
     std::filesystem::path prev_exe = exe_path;
     prev_exe.replace_extension(".prev.exe");
     std::filesystem::path build_log = repo_root / "build" / "self_rebuild.log";

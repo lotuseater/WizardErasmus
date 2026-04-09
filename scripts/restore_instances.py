@@ -20,6 +20,9 @@ RUNS_ROOT = os.path.join(os.environ.get("LOCALAPPDATA", ""), "wizard_team_app", 
 
 # Locate the built executable
 EXE_CANDIDATES = [
+    os.path.join(os.path.dirname(__file__), "..", "build", "wizard_team_app.exe"),
+    os.path.join(os.path.dirname(__file__), "..", "build", "Release", "wizard_team_app.exe"),
+    os.path.join(os.path.dirname(__file__), "..", "build", "Debug", "wizard_team_app.exe"),
     os.path.join(os.path.dirname(__file__), "..", "build", "src", "team_app", "wizard_team_app.exe"),
     os.path.join(os.path.dirname(__file__), "..", "build", "src", "team_app", "Release", "wizard_team_app.exe"),
     os.path.join(os.path.dirname(__file__), "..", "build", "src", "team_app", "Debug", "wizard_team_app.exe"),
