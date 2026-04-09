@@ -209,6 +209,12 @@ def build_response(prompt: str, state: dict) -> str:
             )
         return "LEADER_NOTE | NONE"
 
+    if "handling a user follow-up after the previous team app run already completed" in lower:
+        return (
+            "REPLY | I noted the completed delivery and will start a concrete follow-up now.\n"
+            "FOLLOW_UP | START | Continue the same project and finish the remaining follow-up work."
+        )
+
     if "handling a live follow-up from the user inside team app" in lower:
         followup_match = re.search(r"user follow-up:\s*(.*)$", prompt, re.IGNORECASE | re.DOTALL)
         followup_lower = followup_match.group(1).strip().lower() if followup_match else lower
@@ -404,6 +410,18 @@ def build_response(prompt: str, state: dict) -> str:
             state["final_validation_failed_once"] = True
             save_state(state)
             return "Validation complete. The synthesis still has an unsupported gap. VERDICT: FAIL"
+        if env_flag("WIZARD_FAKE_AGENT_FINAL_VALIDATION_FOLLOW_UP_ONCE") and not state.get("final_validation_follow_up_once"):
+            state["final_validation_follow_up_once"] = True
+            save_state(state)
+            follow_up_task = os.environ.get(
+                "WIZARD_FAKE_AGENT_FINAL_VALIDATION_FOLLOW_UP_TASK",
+                "Continue the same project and finish the remaining follow-up work.",
+            ).strip()
+            return (
+                "Validation complete. The current delivery is acceptable, but a concrete follow-up should continue automatically.\n"
+                f"FOLLOW_UP: {follow_up_task}\n"
+                "VERDICT: PASS WITH NOTES"
+            )
         return "Validation complete. The synthesis matches the worker outputs and the task intent. VERDICT: PASS"
 
     if "continuing the leaders chat" in lower:

@@ -1,7 +1,5 @@
 #pragma once
 
-#include <windows.h>
-
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -12,9 +10,17 @@
 
 namespace team_app {
 
+using TerminalColor = std::uint32_t;
+
+constexpr TerminalColor rgbColor(std::uint8_t red, std::uint8_t green, std::uint8_t blue) {
+    return static_cast<TerminalColor>(red) |
+        (static_cast<TerminalColor>(green) << 8) |
+        (static_cast<TerminalColor>(blue) << 16);
+}
+
 struct TerminalStyle {
-    COLORREF fg = RGB(0, 255, 170);
-    COLORREF bg = RGB(0, 0, 0);
+    TerminalColor fg = rgbColor(0, 255, 170);
+    TerminalColor bg = rgbColor(0, 0, 0);
     bool bold = false;
 };
 

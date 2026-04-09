@@ -217,7 +217,9 @@ def output_dir_for(prefix: str) -> Path:
 
 
 def artifact_file_for(prefix: str, name: str = "ui_e2e_result.txt") -> Path:
-    return output_dir_for(prefix) / name
+    output_dir = output_dir_for(prefix)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    return output_dir / name
 
 
 def scratch_file_for(prefix: str, name: str) -> Path:
@@ -596,7 +598,7 @@ def configure_fake_backend(client: AutomationClient, *, team_mode: str = "full")
     # Index 3 = Custom (legacy): 0=Claude Code, 1=Codex, 2=Claude (legacy), 3=Custom, 4=Gemini
     resp = client.ui_select_combo("launcher", 3)
     assert resp["status"] == "ok", resp
-    resp = client.ui_set_text("command", "python src/team_app/fake_agent.py")
+    resp = client.ui_set_text("command", f"python \"{ROOT / 'src/team_app/fake_agent.py'}\"")
     assert resp["status"] == "ok", resp
     resp = client.ui_set_check("danger", False)
     assert resp["status"] == "ok", resp
@@ -607,7 +609,7 @@ def configure_fake_codex_backend(client: AutomationClient, *, team_mode: str = "
     # Index 1 = Codex: 0=Claude Code, 1=Codex, 2=Claude (legacy), 3=Custom, 4=Gemini
     resp = client.ui_select_combo("launcher", 1)
     assert resp["status"] == "ok", resp
-    resp = client.ui_set_text("command", "python src/team_app/fake_codex_exec.py")
+    resp = client.ui_set_text("command", f"python \"{ROOT / 'src/team_app/fake_codex_exec.py'}\"")
     assert resp["status"] == "ok", resp
     resp = client.ui_set_check("danger", False)
     assert resp["status"] == "ok", resp
@@ -2882,6 +2884,666 @@ class TestFullValidationRework(TimeoutTestCase):
         self.assertEqual(len(fails), 1, entries)
 
 
+class TestValidationAutoFollowUp(TimeoutTestCase):
+    def test_restored_validation_pass_with_follow_up_restarts_planning(self):
+        prefix = make_automation_prefix("validation_auto_followup_restore")
+        project_root = artifact_root() / f"{prefix}_project"
+        project_dir = ensure_clean_dir(project_root / "output")
+        restore_state_path = scratch_file_for(prefix + "_seed", "session_restore.json")
+        state_file = scratch_file_for(prefix, "fake_agent_state.json")
+        initial_artifact = project_dir / "validation_auto_followup_initial.txt"
+        follow_up_artifact = project_dir / "validation_auto_followup_next.txt"
+        restore_state_path.parent.mkdir(parents=True, exist_ok=True)
+        for path in (restore_state_path, state_file, follow_up_artifact):
+            if path.exists():
+                path.unlink()
+
+        follow_up_task = create_file_prompt(
+            follow_up_artifact,
+            "validation auto follow-up pass",
+            "This is the automatic next task after the validated delivery.",
+        )
+        initial_task = create_file_prompt(
+            initial_artifact,
+            "validation auto follow-up initial pass",
+        )
+        initial_artifact.write_text("validation auto follow-up initial pass", encoding="utf-8")
+        payload = {
+            "version": 1,
+            "session_id": "validation_auto_followup_seed",
+            "session_pid": 99999,
+            "saved_at": "20260409_000000_000",
+            "shutdown_state": "clean",
+            "shutdown_snapshot": True,
+            "shutdown_reason": "wm_close",
+            "phase": "validation",
+            "team_mode": "full",
+            "current_task": initial_task,
+            "session_title": "validation auto follow-up",
+            "target_project_path": str(project_dir),
+            "prompt_edit": "",
+            "chat_input": "",
+            "terminal_input": "",
+            "current_tab": 2,
+            "current_session_chat_start_index": 0,
+            "selected_agent_id": "fenrus",
+            "selected_terminal_agent_id": "fenrus",
+            "terminal_show_low_signal": False,
+            "workers_launched": True,
+            "review_round": 0,
+            "plan_recovery_attempts": 0,
+            "oversight_round": 0,
+            "workers_done": 3,
+            "workers_errored": 0,
+            "plan_review_pending": False,
+            "erasmus_plan": (
+                "## Plan\n"
+                "### Worker 1\n- Implement the concrete file output.\n"
+                "### Worker 2\n- Verify the artifact and task fit.\n"
+                "### Worker 3\n- Check integration and residual risk."
+            ),
+            "erasmus_history": "",
+            "fenrus_history": "",
+            "deferred_follow_up_notes": [],
+            "simple_execution_agent": "",
+            "simple_supervisor_agent": "",
+            "project_scan_status": "ok",
+            "project_scan_error": "",
+            "project_summary": "validation auto follow-up fixture",
+            "synthesis_result": "Completed the requested workflow with all three workers contributing.",
+            "validation_result": "",
+            "synthesis_agent_id": "erasmus",
+            "validation_agent_id": "fenrus",
+            "mcp_status": "not_checked",
+            "mcp_detail": "",
+            "trust_status": "not_checked",
+            "pending_trust_project": "",
+            "codex_mcp_ready": False,
+            "network_available": True,
+            "network_probe_failures": 0,
+            "default_profile": {
+                "preset": "custom-legacy",
+                "use_default": False,
+                "follow_default_launcher": False,
+                "command": "python",
+                "args": str(ROOT / "src/team_app/fake_agent.py"),
+                "model": "",
+                "cwd": "",
+                "dangerous_mode": False,
+                "interactive_backend": "legacy",
+            },
+            "agent_overrides": {},
+            "tree_agents": [
+                {
+                    "id": "erasmus",
+                    "label": "Erasmus",
+                    "role": "leader",
+                    "status": "done",
+                    "children": [
+                        {"id": "worker-1", "label": "Worker 1", "role": "worker", "status": "done", "children": []},
+                        {"id": "worker-2", "label": "Worker 2", "role": "worker", "status": "done", "children": []},
+                        {"id": "worker-3", "label": "Worker 3", "role": "worker", "status": "done", "children": []},
+                    ],
+                },
+                {"id": "fenrus", "label": "Fenrus", "role": "leader", "status": "reviewing", "children": []},
+            ],
+            "chat_lines": [],
+            "worker_finished": {"worker-1": True, "worker-2": True, "worker-3": True},
+            "last_completed_response": {
+                "worker-1": "Worker 1 complete. Created validation_auto_followup_initial.txt with requested content.",
+                "worker-2": "Worker 2 complete. Verified the artifact and task fit.",
+                "worker-3": "Worker 3 complete. Checked integration risk and found no blocker.",
+            },
+            "worker_subplan_states": {},
+            "completion_review_states": {},
+            "worker_redirects_without_progress": {},
+            "worker_transcript_size_at_redirect": {},
+            "worker_last_redirect_instruction": {},
+            "leader_transcript_size_at_note": {},
+            "leader_last_peer_note": {},
+            "erana_advice_by_scope": {},
+            "pending_agent_resumes": {},
+            "processes": [],
+            "run_artifact_dir": "",
+            "restore_state_path": str(restore_state_path),
+            "token_metrics": {
+                "total_agent_calls": 0,
+                "preprocessed_calls": 0,
+                "local_llm_calls": 0,
+                "fallback_count": 0,
+                "estimated_tokens_saved": 0,
+                "interactive_sessions": 0,
+                "subworker_light_model_launches": 0,
+                "subworker_strong_model_launches": 0,
+                "subworker_escalations": 0,
+            },
+        }
+        restore_state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+        proc = launch_app(
+            automation_prefix=prefix,
+            extra_env={
+                "WIZARD_FAKE_AGENT_STATE": str(state_file),
+                "WIZARD_FAKE_AGENT_FINAL_VALIDATION_FOLLOW_UP_ONCE": "1",
+                "WIZARD_FAKE_AGENT_FINAL_VALIDATION_FOLLOW_UP_TASK": follow_up_task,
+            },
+            args=["--restore-run", str(restore_state_path)],
+        )
+        client = AutomationClient(prefix)
+        try:
+            client.wait_for_chat_text(
+                "Validation approved the current delivery and started an automatic follow-up task.",
+                PIPELINE_TIMEOUT,
+            )
+            snap = client.wait_for(
+                lambda current: str(follow_up_artifact) in current["task"]
+                and current["phase"] in {"planning", "execution", "synthesis", "validation", "complete"},
+                PIPELINE_TIMEOUT,
+                "restored validation phase never restarted the automatic follow-up task",
+            )
+            self.assertIn(str(follow_up_artifact), snap["task"])
+            summary = client.wait_for_summary("VERDICT: PASS", PIPELINE_TIMEOUT)
+            self.assertIn("VERDICT: PASS", summary)
+            self.assertTrue(initial_artifact.exists(), initial_artifact)
+            self.assertEqual(
+                initial_artifact.read_text(encoding="utf-8"),
+                "validation auto follow-up initial pass",
+            )
+            self.assertTrue(follow_up_artifact.exists(), follow_up_artifact)
+            self.assertEqual(
+                follow_up_artifact.read_text(encoding="utf-8"),
+                "validation auto follow-up pass",
+            )
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            shutil.rmtree(project_root, ignore_errors=True)
+            if state_file.exists():
+                state_file.unlink()
+            if restore_state_path.exists():
+                restore_state_path.unlink()
+
+
+class TestValidationAutoFollowUpOnRestore(TimeoutTestCase):
+    def test_restore_of_completed_session_restarts_validation_follow_up(self):
+        prefix = make_automation_prefix("validation_followup_restore")
+        project_root = artifact_root() / f"{prefix}_project"
+        project_dir = ensure_clean_dir(project_root / "output")
+        restore_state_path = scratch_file_for(prefix + "_seed", "session_restore.json")
+        state_file = scratch_file_for(prefix, "fake_agent_state.json")
+        initial_artifact = project_dir / "validation_followup_restore_initial.txt"
+        follow_up_artifact = project_dir / "validation_followup_restore_next.txt"
+        restore_state_path.parent.mkdir(parents=True, exist_ok=True)
+        for path in (restore_state_path, state_file, initial_artifact, follow_up_artifact):
+            if path.exists():
+                path.unlink()
+
+        follow_up_task = create_file_prompt(
+            follow_up_artifact,
+            "validation follow-up restore next pass",
+            "This follow-up should start automatically after restore.",
+        )
+        initial_task = create_file_prompt(
+            initial_artifact,
+            "validation follow-up restore initial pass",
+        )
+        payload = {
+            "version": 1,
+            "session_id": "validation_followup_restore_seed",
+            "session_pid": 99999,
+            "saved_at": "20260409_000000_000",
+            "shutdown_state": "clean",
+            "shutdown_snapshot": True,
+            "shutdown_reason": "wm_close",
+            "phase": "complete",
+            "team_mode": "full",
+            "current_task": initial_task,
+            "session_title": "validation follow-up restore",
+            "target_project_path": str(project_dir),
+            "prompt_edit": "",
+            "chat_input": "",
+            "terminal_input": "",
+            "current_tab": 2,
+            "current_session_chat_start_index": 0,
+            "selected_agent_id": "fenrus",
+            "selected_terminal_id": "fenrus",
+            "selected_terminal_agent_id": "fenrus",
+            "terminal_show_low_signal": False,
+            "workers_launched": True,
+            "review_round": 0,
+            "plan_recovery_attempts": 0,
+            "oversight_round": 0,
+            "workers_done": 3,
+            "workers_errored": 0,
+            "plan_review_pending": False,
+            "erasmus_plan": (
+                "## Plan\n"
+                "### Worker 1\n- Implement the concrete file output.\n"
+                "### Worker 2\n- Verify the artifact and task fit.\n"
+                "### Worker 3\n- Check integration and residual risk."
+            ),
+            "erasmus_history": "",
+            "fenrus_history": "",
+            "deferred_follow_up_notes": [],
+            "simple_execution_agent": "",
+            "simple_supervisor_agent": "",
+            "project_scan_status": "ok",
+            "project_scan_error": "",
+            "project_summary": "validation follow-up restore fixture",
+            "synthesis_result": "Completed the requested workflow with all three workers contributing.",
+            "validation_result": (
+                "Validation complete. The current delivery is acceptable, but a concrete follow-up should continue automatically.\n"
+                f"FOLLOW_UP: {follow_up_task}\n"
+                "VERDICT: PASS WITH NOTES"
+            ),
+            "synthesis_agent_id": "erasmus",
+            "validation_agent_id": "fenrus",
+            "mcp_status": "not_checked",
+            "mcp_detail": "",
+            "trust_status": "not_checked",
+            "pending_trust_project": "",
+            "codex_mcp_ready": False,
+            "network_available": True,
+            "network_probe_failures": 0,
+            "default_profile": {
+                "preset": "custom-legacy",
+                "use_default": False,
+                "follow_default_launcher": False,
+                "command": "python",
+                "args": str(ROOT / "src/team_app/fake_agent.py"),
+                "model": "",
+                "cwd": "",
+                "dangerous_mode": False,
+                "interactive_backend": "legacy",
+            },
+            "agent_overrides": {},
+            "tree_agents": [
+                {
+                    "id": "erasmus",
+                    "label": "Erasmus",
+                    "role": "leader",
+                    "status": "done",
+                    "children": [
+                        {"id": "worker-1", "label": "Worker 1", "role": "worker", "status": "done", "children": []},
+                        {"id": "worker-2", "label": "Worker 2", "role": "worker", "status": "done", "children": []},
+                        {"id": "worker-3", "label": "Worker 3", "role": "worker", "status": "done", "children": []},
+                    ],
+                },
+                {"id": "fenrus", "label": "Fenrus", "role": "leader", "status": "done", "children": []},
+            ],
+            "chat_lines": [],
+            "worker_finished": {"worker-1": True, "worker-2": True, "worker-3": True},
+            "last_completed_response": {
+                "worker-1": "Worker 1 complete. Created validation_followup_restore_initial.txt with requested content.",
+                "worker-2": "Worker 2 complete. Verified the artifact and task fit.",
+                "worker-3": "Worker 3 complete. Checked integration risk and found no blocker.",
+            },
+            "worker_subplan_states": {},
+            "completion_review_states": {},
+            "worker_redirects_without_progress": {},
+            "worker_transcript_size_at_redirect": {},
+            "worker_last_redirect_instruction": {},
+            "leader_transcript_size_at_note": {},
+            "leader_last_peer_note": {},
+            "erana_advice_by_scope": {},
+            "pending_agent_resumes": {},
+            "processes": [],
+            "run_artifact_dir": "",
+            "restore_state_path": str(restore_state_path),
+            "token_metrics": {
+                "total_agent_calls": 0,
+                "preprocessed_calls": 0,
+                "local_llm_calls": 0,
+                "fallback_count": 0,
+                "estimated_tokens_saved": 0,
+                "interactive_sessions": 0,
+                "subworker_light_model_launches": 0,
+                "subworker_strong_model_launches": 0,
+                "subworker_escalations": 0,
+            },
+        }
+        restore_state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+        proc = launch_app(
+            automation_prefix=prefix,
+            extra_env={"WIZARD_FAKE_AGENT_STATE": str(state_file)},
+            args=["--restore-run", str(restore_state_path)],
+        )
+        client = AutomationClient(prefix)
+        try:
+            client.wait_for_chat_text(
+                "Validation approved the current delivery and started an automatic follow-up task.",
+                PIPELINE_TIMEOUT,
+            )
+            snap = client.wait_for(
+                lambda current: str(follow_up_artifact) in current["task"]
+                and current["phase"] in {"planning", "execution", "synthesis", "validation", "complete"},
+                PIPELINE_TIMEOUT,
+                "restored session never restarted the validation follow-up task",
+            )
+            self.assertIn(str(follow_up_artifact), snap["task"])
+            summary = client.wait_for_summary("VERDICT: PASS", PIPELINE_TIMEOUT)
+            self.assertIn("VERDICT: PASS", summary)
+            self.assertTrue(follow_up_artifact.exists(), follow_up_artifact)
+            self.assertEqual(
+                follow_up_artifact.read_text(encoding="utf-8"),
+                "validation follow-up restore next pass",
+            )
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            shutil.rmtree(project_root, ignore_errors=True)
+            if state_file.exists():
+                state_file.unlink()
+            if restore_state_path.exists():
+                restore_state_path.unlink()
+
+
+class TestValidationFollowUpIndicator(TimeoutTestCase):
+    def test_validation_pass_without_follow_up_persists_follow_up_none(self):
+        prefix = make_automation_prefix("validation_followup_none")
+        project_root = artifact_root() / f"{prefix}_project"
+        project_dir = ensure_clean_dir(project_root / "output")
+        restore_state_path = scratch_file_for(prefix + "_seed", "session_restore.json")
+        state_file = scratch_file_for(prefix, "fake_agent_state.json")
+        initial_artifact = project_dir / "validation_followup_none_initial.txt"
+        restore_state_path.parent.mkdir(parents=True, exist_ok=True)
+        for path in (restore_state_path, state_file, initial_artifact):
+            if path.exists():
+                path.unlink()
+
+        initial_task = create_file_prompt(
+            initial_artifact,
+            "validation follow-up none initial pass",
+        )
+        initial_artifact.write_text("validation follow-up none initial pass", encoding="utf-8")
+        payload = {
+            "version": 1,
+            "session_id": "validation_followup_none_seed",
+            "session_pid": 99999,
+            "saved_at": "20260409_000000_000",
+            "shutdown_state": "clean",
+            "shutdown_snapshot": True,
+            "shutdown_reason": "wm_close",
+            "phase": "validation",
+            "team_mode": "full",
+            "current_task": initial_task,
+            "session_title": "validation follow-up none",
+            "target_project_path": str(project_dir),
+            "prompt_edit": "",
+            "chat_input": "",
+            "terminal_input": "",
+            "current_tab": 2,
+            "current_session_chat_start_index": 0,
+            "selected_agent_id": "fenrus",
+            "selected_terminal_id": "fenrus",
+            "selected_terminal_agent_id": "fenrus",
+            "terminal_show_low_signal": False,
+            "workers_launched": True,
+            "review_round": 0,
+            "plan_recovery_attempts": 0,
+            "oversight_round": 0,
+            "workers_done": 3,
+            "workers_errored": 0,
+            "plan_review_pending": False,
+            "erasmus_plan": (
+                "## Plan\n"
+                "### Worker 1\n- Implement the concrete file output.\n"
+                "### Worker 2\n- Verify the artifact and task fit.\n"
+                "### Worker 3\n- Check integration and residual risk."
+            ),
+            "erasmus_history": "",
+            "fenrus_history": "",
+            "deferred_follow_up_notes": [],
+            "simple_execution_agent": "",
+            "simple_supervisor_agent": "",
+            "project_scan_status": "ok",
+            "project_scan_error": "",
+            "project_summary": "validation follow-up none fixture",
+            "synthesis_result": "Completed the requested workflow with all three workers contributing.",
+            "validation_result": "",
+            "synthesis_agent_id": "erasmus",
+            "validation_agent_id": "fenrus",
+            "mcp_status": "not_checked",
+            "mcp_detail": "",
+            "trust_status": "not_checked",
+            "pending_trust_project": "",
+            "codex_mcp_ready": False,
+            "network_available": True,
+            "network_probe_failures": 0,
+            "default_profile": {
+                "preset": "custom-legacy",
+                "use_default": False,
+                "follow_default_launcher": False,
+                "command": "python",
+                "args": str(ROOT / "src/team_app/fake_agent.py"),
+                "model": "",
+                "cwd": "",
+                "dangerous_mode": False,
+                "interactive_backend": "legacy",
+            },
+            "agent_overrides": {},
+            "tree_agents": [
+                {
+                    "id": "erasmus",
+                    "label": "Erasmus",
+                    "role": "leader",
+                    "status": "done",
+                    "children": [
+                        {"id": "worker-1", "label": "Worker 1", "role": "worker", "status": "done", "children": []},
+                        {"id": "worker-2", "label": "Worker 2", "role": "worker", "status": "done", "children": []},
+                        {"id": "worker-3", "label": "Worker 3", "role": "worker", "status": "done", "children": []},
+                    ],
+                },
+                {"id": "fenrus", "label": "Fenrus", "role": "leader", "status": "reviewing", "children": []},
+            ],
+            "chat_lines": [],
+            "worker_finished": {"worker-1": True, "worker-2": True, "worker-3": True},
+            "last_completed_response": {
+                "worker-1": "Worker 1 complete. Created validation_followup_none_initial.txt with requested content.",
+                "worker-2": "Worker 2 complete. Verified the artifact and task fit.",
+                "worker-3": "Worker 3 complete. Checked integration risk and found no blocker.",
+            },
+            "worker_subplan_states": {},
+            "completion_review_states": {},
+            "worker_redirects_without_progress": {},
+            "worker_transcript_size_at_redirect": {},
+            "worker_last_redirect_instruction": {},
+            "leader_transcript_size_at_note": {},
+            "leader_last_peer_note": {},
+            "erana_advice_by_scope": {},
+            "pending_agent_resumes": {},
+            "processes": [],
+            "run_artifact_dir": "",
+            "restore_state_path": str(restore_state_path),
+            "token_metrics": {
+                "total_agent_calls": 0,
+                "preprocessed_calls": 0,
+                "local_llm_calls": 0,
+                "fallback_count": 0,
+                "estimated_tokens_saved": 0,
+                "interactive_sessions": 0,
+                "subworker_light_model_launches": 0,
+                "subworker_strong_model_launches": 0,
+                "subworker_escalations": 0,
+            },
+        }
+        restore_state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+        proc = launch_app(
+            automation_prefix=prefix,
+            extra_env={"WIZARD_FAKE_AGENT_STATE": str(state_file)},
+            args=["--restore-run", str(restore_state_path)],
+        )
+        client = AutomationClient(prefix)
+        try:
+            summary = client.wait_for_summary("VERDICT: PASS", PIPELINE_TIMEOUT)
+            self.assertIn("FOLLOW_UP: NONE", summary)
+            snap = client.wait_for(
+                lambda current: current["phase"] == "complete",
+                PIPELINE_TIMEOUT,
+                "validation pass without follow-up never completed",
+            )
+            self.assertEqual(snap["phase"], "complete")
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            shutil.rmtree(project_root, ignore_errors=True)
+            if state_file.exists():
+                state_file.unlink()
+            if restore_state_path.exists():
+                restore_state_path.unlink()
+
+    def test_restore_of_completed_session_without_follow_up_normalizes_summary(self):
+        prefix = make_automation_prefix("restore_followup_none")
+        project_root = artifact_root() / f"{prefix}_project"
+        project_dir = ensure_clean_dir(project_root / "output")
+        restore_state_path = scratch_file_for(prefix + "_seed", "session_restore.json")
+        state_file = scratch_file_for(prefix, "fake_agent_state.json")
+        initial_artifact = project_dir / "restore_followup_none_initial.txt"
+        restore_state_path.parent.mkdir(parents=True, exist_ok=True)
+        for path in (restore_state_path, state_file, initial_artifact):
+            if path.exists():
+                path.unlink()
+
+        initial_task = create_file_prompt(
+            initial_artifact,
+            "restore follow-up none initial pass",
+        )
+        payload = {
+            "version": 1,
+            "session_id": "restore_followup_none_seed",
+            "session_pid": 99999,
+            "saved_at": "20260409_000000_000",
+            "shutdown_state": "clean",
+            "shutdown_snapshot": True,
+            "shutdown_reason": "wm_close",
+            "phase": "complete",
+            "team_mode": "full",
+            "current_task": initial_task,
+            "session_title": "restore follow-up none",
+            "target_project_path": str(project_dir),
+            "prompt_edit": "",
+            "chat_input": "",
+            "terminal_input": "",
+            "current_tab": 2,
+            "current_session_chat_start_index": 0,
+            "selected_agent_id": "fenrus",
+            "selected_terminal_id": "fenrus",
+            "selected_terminal_agent_id": "fenrus",
+            "terminal_show_low_signal": False,
+            "workers_launched": True,
+            "review_round": 0,
+            "plan_recovery_attempts": 0,
+            "oversight_round": 0,
+            "workers_done": 3,
+            "workers_errored": 0,
+            "plan_review_pending": False,
+            "erasmus_plan": (
+                "## Plan\n"
+                "### Worker 1\n- Implement the concrete file output.\n"
+                "### Worker 2\n- Verify the artifact and task fit.\n"
+                "### Worker 3\n- Check integration and residual risk."
+            ),
+            "erasmus_history": "",
+            "fenrus_history": "",
+            "deferred_follow_up_notes": [],
+            "simple_execution_agent": "",
+            "simple_supervisor_agent": "",
+            "project_scan_status": "ok",
+            "project_scan_error": "",
+            "project_summary": "restore follow-up none fixture",
+            "synthesis_result": "Completed the requested workflow with all three workers contributing.",
+            "validation_result": "Validation complete. The synthesis matches the worker outputs and the task intent. VERDICT: PASS",
+            "synthesis_agent_id": "erasmus",
+            "validation_agent_id": "fenrus",
+            "mcp_status": "not_checked",
+            "mcp_detail": "",
+            "trust_status": "not_checked",
+            "pending_trust_project": "",
+            "codex_mcp_ready": False,
+            "network_available": True,
+            "network_probe_failures": 0,
+            "default_profile": {
+                "preset": "custom-legacy",
+                "use_default": False,
+                "follow_default_launcher": False,
+                "command": "python",
+                "args": str(ROOT / "src/team_app/fake_agent.py"),
+                "model": "",
+                "cwd": "",
+                "dangerous_mode": False,
+                "interactive_backend": "legacy",
+            },
+            "agent_overrides": {},
+            "tree_agents": [
+                {
+                    "id": "erasmus",
+                    "label": "Erasmus",
+                    "role": "leader",
+                    "status": "done",
+                    "children": [
+                        {"id": "worker-1", "label": "Worker 1", "role": "worker", "status": "done", "children": []},
+                        {"id": "worker-2", "label": "Worker 2", "role": "worker", "status": "done", "children": []},
+                        {"id": "worker-3", "label": "Worker 3", "role": "worker", "status": "done", "children": []},
+                    ],
+                },
+                {"id": "fenrus", "label": "Fenrus", "role": "leader", "status": "done", "children": []},
+            ],
+            "chat_lines": [],
+            "worker_finished": {"worker-1": True, "worker-2": True, "worker-3": True},
+            "last_completed_response": {
+                "worker-1": "Worker 1 complete. Created restore_followup_none_initial.txt with requested content.",
+                "worker-2": "Worker 2 complete. Verified the artifact and task fit.",
+                "worker-3": "Worker 3 complete. Checked integration risk and found no blocker.",
+            },
+            "worker_subplan_states": {},
+            "completion_review_states": {},
+            "worker_redirects_without_progress": {},
+            "worker_transcript_size_at_redirect": {},
+            "worker_last_redirect_instruction": {},
+            "leader_transcript_size_at_note": {},
+            "leader_last_peer_note": {},
+            "erana_advice_by_scope": {},
+            "pending_agent_resumes": {},
+            "processes": [],
+            "run_artifact_dir": "",
+            "restore_state_path": str(restore_state_path),
+            "token_metrics": {
+                "total_agent_calls": 0,
+                "preprocessed_calls": 0,
+                "local_llm_calls": 0,
+                "fallback_count": 0,
+                "estimated_tokens_saved": 0,
+                "interactive_sessions": 0,
+                "subworker_light_model_launches": 0,
+                "subworker_strong_model_launches": 0,
+                "subworker_escalations": 0,
+            },
+        }
+        restore_state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+        proc = launch_app(
+            automation_prefix=prefix,
+            extra_env={"WIZARD_FAKE_AGENT_STATE": str(state_file)},
+            args=["--restore-run", str(restore_state_path)],
+        )
+        client = AutomationClient(prefix)
+        try:
+            summary = client.wait_for_summary("VERDICT: PASS", PIPELINE_TIMEOUT)
+            self.assertIn("FOLLOW_UP: NONE", summary)
+            snap = client.snapshot()
+            self.assertEqual(snap["phase"], "complete")
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            shutil.rmtree(project_root, ignore_errors=True)
+            if state_file.exists():
+                state_file.unlink()
+            if restore_state_path.exists():
+                restore_state_path.unlink()
+
+
 class TestTeamPlanFile(TimeoutTestCase):
     def _prepare_project(self, name: str) -> Path:
         project_dir = ensure_clean_dir(fixture_project_dir(name))
@@ -3466,6 +4128,141 @@ class TestTeamChatFollowUps(TimeoutTestCase):
         (project_dir / "README.md").write_text("# Follow-up Fixture\n", encoding="utf-8")
         return project_dir
 
+    def _prepare_completed_restore_fixture(self, prefix: str) -> tuple[Path, Path, Path]:
+        project_root = artifact_root() / f"{prefix}_project"
+        project_dir = ensure_clean_dir(project_root / "output")
+        restore_state_path = scratch_file_for(prefix + "_seed", "session_restore.json")
+        state_file = scratch_file_for(prefix, "fake_agent_state.json")
+        initial_artifact = project_dir / "completed_followup_initial.txt"
+        restore_state_path.parent.mkdir(parents=True, exist_ok=True)
+        for path in (restore_state_path, state_file, initial_artifact):
+            if path.exists():
+                path.unlink()
+
+        initial_task = create_file_prompt(
+            initial_artifact,
+            "completed follow-up initial pass",
+        )
+        initial_artifact.write_text("completed follow-up initial pass", encoding="utf-8")
+        payload = {
+            "version": 1,
+            "session_id": "completed_followup_seed",
+            "session_pid": 99999,
+            "saved_at": "20260409_000000_000",
+            "shutdown_state": "clean",
+            "shutdown_snapshot": True,
+            "shutdown_reason": "wm_close",
+            "phase": "complete",
+            "team_mode": "full",
+            "current_task": initial_task,
+            "session_title": "completed follow-up fixture",
+            "target_project_path": str(project_dir),
+            "prompt_edit": "",
+            "chat_input": "",
+            "terminal_input": "",
+            "current_tab": 2,
+            "current_session_chat_start_index": 0,
+            "selected_agent_id": "fenrus",
+            "selected_terminal_id": "fenrus",
+            "selected_terminal_agent_id": "fenrus",
+            "terminal_show_low_signal": False,
+            "workers_launched": True,
+            "review_round": 0,
+            "plan_recovery_attempts": 0,
+            "oversight_round": 0,
+            "workers_done": 3,
+            "workers_errored": 0,
+            "plan_review_pending": False,
+            "erasmus_plan": (
+                "## Plan\n"
+                "### Worker 1\n- Implement the concrete file output.\n"
+                "### Worker 2\n- Verify the artifact and task fit.\n"
+                "### Worker 3\n- Check integration and residual risk."
+            ),
+            "erasmus_history": "",
+            "fenrus_history": "",
+            "deferred_follow_up_notes": [],
+            "simple_execution_agent": "",
+            "simple_supervisor_agent": "",
+            "project_scan_status": "ok",
+            "project_scan_error": "",
+            "project_summary": "completed follow-up restore fixture",
+            "synthesis_result": "Completed the requested workflow with all three workers contributing.",
+            "validation_result": (
+                "I’m validating the claimed result against the original task and the worker summaries. "
+                "The current delivery is acceptable to close, but the remaining gap still needs concrete follow-up work. "
+                "VERDICT: PASS WITH NOTES\n"
+                "FOLLOW_UP: NONE"
+            ),
+            "synthesis_agent_id": "erasmus",
+            "validation_agent_id": "fenrus",
+            "mcp_status": "not_checked",
+            "mcp_detail": "",
+            "trust_status": "not_checked",
+            "pending_trust_project": "",
+            "codex_mcp_ready": False,
+            "network_available": True,
+            "network_probe_failures": 0,
+            "default_profile": {
+                "preset": "custom-legacy",
+                "use_default": False,
+                "follow_default_launcher": False,
+                "command": "python",
+                "args": str(ROOT / "src/team_app/fake_agent.py"),
+                "model": "",
+                "cwd": "",
+                "dangerous_mode": False,
+                "interactive_backend": "legacy",
+            },
+            "agent_overrides": {},
+            "tree_agents": [
+                {
+                    "id": "erasmus",
+                    "label": "Erasmus",
+                    "role": "leader",
+                    "status": "complete",
+                    "children": [
+                        {"id": "worker-1", "label": "Worker 1", "role": "worker", "status": "done", "children": []},
+                        {"id": "worker-2", "label": "Worker 2", "role": "worker", "status": "done", "children": []},
+                        {"id": "worker-3", "label": "Worker 3", "role": "worker", "status": "done", "children": []},
+                    ],
+                },
+                {"id": "fenrus", "label": "Fenrus", "role": "leader", "status": "complete", "children": []},
+            ],
+            "chat_lines": [],
+            "worker_finished": {"worker-1": True, "worker-2": True, "worker-3": True},
+            "last_completed_response": {
+                "worker-1": "Worker 1 complete. Created completed_followup_initial.txt with requested content.",
+                "worker-2": "Worker 2 complete. Verified the artifact and task fit.",
+                "worker-3": "Worker 3 complete. Checked integration risk and found no blocker.",
+            },
+            "worker_subplan_states": {},
+            "completion_review_states": {},
+            "worker_redirects_without_progress": {},
+            "worker_transcript_size_at_redirect": {},
+            "worker_last_redirect_instruction": {},
+            "leader_transcript_size_at_note": {},
+            "leader_last_peer_note": {},
+            "erana_advice_by_scope": {},
+            "pending_agent_resumes": {},
+            "processes": [],
+            "run_artifact_dir": "",
+            "restore_state_path": str(restore_state_path),
+            "token_metrics": {
+                "total_agent_calls": 0,
+                "preprocessed_calls": 0,
+                "local_llm_calls": 0,
+                "fallback_count": 0,
+                "estimated_tokens_saved": 0,
+                "interactive_sessions": 0,
+                "subworker_light_model_launches": 0,
+                "subworker_strong_model_launches": 0,
+                "subworker_escalations": 0,
+            },
+        }
+        restore_state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        return restore_state_path, state_file, project_root
+
     def test_team_chat_can_defer_a_follow_up_and_persist_it_in_team_plan(self):
         prefix = make_automation_prefix("chat_followup_defer")
         project_dir = self._prepare_project("_team_app_followup_defer_project")
@@ -3596,6 +4393,49 @@ class TestTeamChatFollowUps(TimeoutTestCase):
             clean_auto_files(prefix)
             if state_file.exists():
                 state_file.unlink()
+
+    def test_completed_session_chat_follow_up_starts_new_task(self):
+        prefix = make_automation_prefix("chat_followup_complete")
+        restore_state_path, state_file, project_root = self._prepare_completed_restore_fixture(prefix)
+        proc = launch_app(
+            automation_prefix=prefix,
+            extra_env={"WIZARD_FAKE_AGENT_STATE": str(state_file)},
+            args=["--restore-run", str(restore_state_path)],
+        )
+        client = AutomationClient(prefix)
+        try:
+            snap = client.wait_for(
+                lambda current: current["phase"] == "complete" and current["session_title"] == "completed follow-up fixture",
+                PIPELINE_TIMEOUT,
+                "completed follow-up fixture never restored",
+            )
+            validation = client.wait_for_summary("VERDICT: PASS", PIPELINE_TIMEOUT)
+            message = f"\"{validation.split('## fenrus Validation', 1)[-1].strip()}\" -- follow up, please do"
+            self.assertEqual(client.ui_set_text("chat_input", message)["status"], "ok")
+            self.assertEqual(client.ui_click("chat_send")["status"], "ok")
+            client.wait_for_chat_text(
+                "I noted the completed delivery and will start a concrete follow-up now.",
+                PIPELINE_TIMEOUT,
+            )
+            client.wait_for_chat_text(
+                "Erasmus started a new follow-up task from the completed session.",
+                PIPELINE_TIMEOUT,
+            )
+            followup = client.wait_for(
+                lambda current: "Continue the same project and finish the remaining follow-up work." in current["task"]
+                and current["phase"] in {"planning", "execution", "synthesis", "validation", "complete"},
+                PIPELINE_TIMEOUT,
+                "completed-session chat follow-up never started a new task",
+            )
+            self.assertNotEqual(followup["task"], snap["task"])
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            shutil.rmtree(project_root, ignore_errors=True)
+            if state_file.exists():
+                state_file.unlink()
+            if restore_state_path.exists():
+                restore_state_path.unlink()
 
 
 class TestWorkerSubplanRevision(TimeoutTestCase):
@@ -3796,6 +4636,52 @@ class TestProjectScanRecovery(TimeoutTestCase):
         (project_dir / "README.md").write_text("# Test Project\n\nProject scan recovery fixture.\n", encoding="utf-8")
         (project_dir / "main.py").write_text("print('scan fixture')\n", encoding="utf-8")
         return project_dir
+
+    def test_starting_new_run_does_not_block_on_inflight_project_scan(self):
+        prefix = make_automation_prefix("scan_overlap")
+        project_dir_a = self._prepare_project("_team_app_scan_overlap_a")
+        project_dir_b = self._prepare_project("_team_app_scan_overlap_b")
+        proc = launch_app(
+            automation_prefix=prefix,
+            extra_env={
+                "WIZARD_TEAM_APP_SCANNER_DELAY_MS": "4000",
+            },
+        )
+        client = AutomationClient(prefix)
+        try:
+            configure_fake_backend(client, team_mode="simple")
+            self.assertEqual(
+                client.send(
+                    "create_team",
+                    timeout=5.0,
+                    task=f"Please inspect {project_dir_a} and continue the work there.",
+                )["status"],
+                "ok",
+            )
+            client.wait_for(
+                lambda current: current["project_scan_status"] == "running",
+                SHORT_TIMEOUT,
+                "first project scan never entered running state",
+            )
+
+            time.sleep(0.3)
+            self.assertEqual(
+                client.send(
+                    "create_team",
+                    timeout=2.0,
+                    task=f"Please inspect {project_dir_b} and continue the work there.",
+                )["status"],
+                "ok",
+            )
+
+            snap = client.send("snapshot", timeout=2.0)
+            self.assertEqual(snap["status"], "ok")
+            self.assertEqual(snap["project_scan_status"], "running")
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            shutil.rmtree(project_dir_a, ignore_errors=True)
+            shutil.rmtree(project_dir_b, ignore_errors=True)
 
     def test_project_scan_timeout_retries_automatically(self):
         prefix = make_automation_prefix("scan_retry")

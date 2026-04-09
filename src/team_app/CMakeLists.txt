@@ -16,6 +16,9 @@ endif()
 set(team_app_windows_sources
     main.cpp
     app_window.cpp
+    app_window_layout.cpp
+    app_window_rendering.cpp
+    app_window_followup.cpp
     agent_process.cpp
     terminal_buffer.cpp
     terminal_control.cpp
@@ -95,6 +98,10 @@ if(APPLE)
 endif()
 
 target_compile_features(wizard_team_app PRIVATE cxx_std_23)
+
+if(MSVC)
+    target_compile_options(wizard_team_app PRIVATE /bigobj)
+endif()
 
 if(WIN32)
     target_compile_definitions(wizard_team_app PRIVATE

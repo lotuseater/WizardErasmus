@@ -89,6 +89,7 @@ private:
     void reloadChatDisplay();
     void refreshSessionTitleUi();
     void startProjectScan(const std::string& reason = {});
+    void abandonProjectScanThread();
 
     void showTab(int index);
     void refreshTree();
@@ -115,6 +116,8 @@ private:
     void onWorkersDone();
     bool demoteToExecutionPhase(const std::string& reason, const std::wstring& message = {});
     void onSynthesisDone(const std::string& synthesis);
+    void startAutomaticFollowUpTask(const std::string& task, const std::string& validation);
+    void startCompletedSessionFollowUpTask(const std::string& task);
     void onValidationDone(const std::string& validation);
     void updateAgentStatus(const std::string& idPrefix, const std::string& newStatus);
     void addChatLine(const std::wstring& sender, const std::wstring& text, COLORREF color, bool plan_related = false);
@@ -350,6 +353,11 @@ private:
     int current_tab_ = 0;
     TerminalPresentationMode terminal_mode_ = TerminalPresentationMode::Readable;
     size_t terminal_last_rendered_size_ = 0;  // output buffer size at last render
+    std::string terminal_last_rendered_agent_id_;
+    std::string terminal_last_rendered_transcript_;
+    std::wstring terminal_last_rendered_meta_text_;
+    bool terminal_last_rendered_truncated_ = false;
+    bool terminal_last_rendered_show_low_signal_ = false;
     bool chat_display_dirty_ = false;         // deferred rebuild after restore
     TeamRunMode run_mode_ = TeamRunMode::Full;
     bool terminal_show_low_signal_ = false;

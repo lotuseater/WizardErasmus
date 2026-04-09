@@ -1,4 +1,5 @@
 #include "agent_process.h"
+#include "python_bridge.h"
 #include "win_cmdline.h"
 
 #include <shellapi.h>
@@ -2258,6 +2259,25 @@ std::string AgentProcess::activeTaskTag() const {
     return {};
 }
 
+bool AgentProcess::hasTagActiveOrQueued(const std::string& tag_prefix) const {
+    if (tag_prefix.empty()) {
+        return false;
+    }
+    std::lock_guard lock(outputMutex);
+    if (activeTask_ && activeTask_->tag.starts_with(tag_prefix)) {
+        return true;
+    }
+    if (currentRunTask_ && currentRunTask_->tag.starts_with(tag_prefix)) {
+        return true;
+    }
+    for (const auto& task : queuedTasks_) {
+        if (task.tag.starts_with(tag_prefix)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 unsigned long long AgentProcess::runDurationMs() const {
     std::lock_guard lock(outputMutex);
     unsigned long long start = runStartTick_.load();
@@ -2593,30 +2613,16 @@ PythonResult AgentManager::runPythonScript(const std::string& script_path,
                                            int timeout_ms,
                                            const std::string& cwd) {
     PythonResult result;
-    std::filesystem::path working_dir = resolveWorkingDir(cwd);
-    std::filesystem::path resolved_script = std::filesystem::u8path(script_path);
-    if (resolved_script.is_relative()) {
-        resolved_script = std::filesystem::absolute(working_dir / resolved_script);
-    }
-    auto artifactRoot = teamAppArtifactRoot();
-    auto inputPath = artifactRoot / ("_wr_py_" +
-        std::to_string(static_cast<unsigned int>(GetCurrentProcessId())) + "_" +
-        std::to_string(static_cast<unsigned long long>(GetTickCount64())) + ".json");
-    std::string inputFile = inputPath.string();
-    {
-        std::ofstream out(inputFile, std::ios::binary | std::ios::trunc);
-        out << json_input;
-    }
-
-    std::vector<std::string> args = { "python", resolved_script.string() };
-    auto command = runCommand(args, working_dir.string(), timeout_ms, inputPath);
-    result.success = command.success;
-    result.exit_code = command.exit_code;
-    result.json_output = command.stdout_output;
-    result.stderr_output = command.stderr_output;
-    result.timed_out = command.timed_out;
-    std::error_code ec;
-    std::filesystem::remove(inputPath, ec);
+    auto bridge = team_app::runPythonScript(
+        std::filesystem::u8path(script_path),
+        json_input,
+        timeout_ms,
+        std::filesystem::u8path(cwd));
+    result.success = bridge.success;
+    result.exit_code = bridge.exit_code;
+    result.json_output = std::move(bridge.stdout_output);
+    result.stderr_output = std::move(bridge.stderr_output);
+    result.timed_out = bridge.timed_out;
     return result;
 }
 

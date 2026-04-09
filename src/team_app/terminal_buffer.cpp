@@ -10,14 +10,14 @@ TerminalLine makeBlankLine(int cols, const TerminalStyle& style) {
     return TerminalLine(static_cast<size_t>(std::max(cols, 1)), TerminalCell{L' ', style});
 }
 
-COLORREF colorForAnsi(int code, bool bright) {
-    static constexpr COLORREF base[8] = {
-        RGB(0, 0, 0),      RGB(255, 70, 70),  RGB(0, 255, 120),  RGB(255, 220, 70),
-        RGB(0, 190, 255),  RGB(255, 0, 255),  RGB(0, 255, 255),  RGB(170, 255, 255),
+TerminalColor colorForAnsi(int code, bool bright) {
+    static constexpr TerminalColor base[8] = {
+        rgbColor(0, 0, 0),      rgbColor(255, 70, 70),  rgbColor(0, 255, 120),  rgbColor(255, 220, 70),
+        rgbColor(0, 190, 255),  rgbColor(255, 0, 255),  rgbColor(0, 255, 255),  rgbColor(170, 255, 255),
     };
-    static constexpr COLORREF bright_colors[8] = {
-        RGB(88, 88, 88),    RGB(255, 120, 120), RGB(110, 255, 170), RGB(255, 240, 120),
-        RGB(110, 220, 255), RGB(255, 110, 255), RGB(110, 255, 255), RGB(230, 255, 255),
+    static constexpr TerminalColor bright_colors[8] = {
+        rgbColor(88, 88, 88),    rgbColor(255, 120, 120), rgbColor(110, 255, 170), rgbColor(255, 240, 120),
+        rgbColor(110, 220, 255), rgbColor(255, 110, 255), rgbColor(110, 255, 255), rgbColor(230, 255, 255),
     };
     int idx = std::clamp(code, 0, 7);
     return bright ? bright_colors[idx] : base[idx];
