@@ -1,6 +1,7 @@
 import json
 import os
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -42,6 +43,16 @@ def save_state(path: Path, data: dict) -> None:
     path.write_text(json.dumps(data), encoding="utf-8")
 
 
+def default_state_path() -> Path:
+    artifact_root = os.environ.get("WIZARD_TEAM_APP_TEMP_DIR", "").strip()
+    if artifact_root:
+        root = Path(artifact_root)
+    else:
+        root = Path(tempfile.gettempdir()) / "wizard_team_app" / "fake_codex"
+    root.mkdir(parents=True, exist_ok=True)
+    return root / f"fake_codex_state_{os.getpid()}.json"
+
+
 def main() -> int:
     args = sys.argv[1:]
     if args and args[0] == "--version":
@@ -56,8 +67,7 @@ def main() -> int:
     resume_mode = len(args) > 1 and args[1] == "resume"
     thread_id = args[-2] if resume_mode and len(args) >= 3 else f"fake-thread-{uuid.uuid4()}"
 
-    default_state_root = Path(os.environ.get("WIZARD_TEAM_APP_TEMP_DIR", str(Path.cwd())))
-    state_path = Path(os.environ.get("WIZARD_FAKE_CODEX_STATE", default_state_root / "fake_codex_state.json"))
+    state_path = Path(os.environ.get("WIZARD_FAKE_CODEX_STATE", default_state_path()))
     state = load_state(state_path)
     fail_once = os.environ.get("WIZARD_FAKE_CODEX_FAIL_ONCE") == "1"
     capture = {

@@ -56,6 +56,8 @@ __pycache__/
 /_wr_*
 /_ui_e2e_result.txt
 /_team_app_*
+/team_app_*.png
+/_fake_codex_state.json
 /_tmp_multi_detach_state.json
 /team_app_runs/
 /src/team_app/docs/plans/_codex_write_test.tmp

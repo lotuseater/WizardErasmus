@@ -8,7 +8,6 @@ They do not rely on DAB, OCR, focus changes, or foreground activation.
 from __future__ import annotations
 
 import atexit
-import glob
 import importlib.util
 import json
 import os
@@ -25,6 +24,17 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 APP_EXE = ROOT / "build" / "src" / "team_app" / "wizard_team_app.exe"
+LEGACY_ROOT_ARTIFACT_PATTERNS = (
+    "_auto_*",
+    "_wp_*",
+    "_wr_*",
+    "_ui_e2e_result.txt",
+    "_team_app_*",
+    "team_app_*.png",
+)
+LEGACY_ROOT_MAX_AGE_SECONDS = int(
+    os.environ.get("WIZARD_TEAM_APP_LEGACY_ROOT_MAX_AGE_SECONDS", str(6 * 60 * 60))
+)
 
 STARTUP_WAIT = 2.0
 SHORT_TIMEOUT = 10.0
@@ -178,6 +188,18 @@ def artifact_root() -> Path:
     return Path(tempfile.gettempdir()) / "wizard_team_app_tests"
 
 
+def fixture_root() -> Path:
+    return artifact_root() / "fixtures"
+
+
+def fixture_project_dir(name: str) -> Path:
+    return fixture_root() / "projects" / name
+
+
+def fixture_home_dir(name: str) -> Path:
+    return fixture_root() / "homes" / name
+
+
 def shared_run_artifact_root() -> Path:
     return artifact_root() / f"_shared_runs_{os.getpid()}"
 
@@ -200,6 +222,30 @@ def artifact_file_for(prefix: str, name: str = "ui_e2e_result.txt") -> Path:
 
 def scratch_file_for(prefix: str, name: str) -> Path:
     return artifact_root() / prefix / name
+
+
+def ensure_clean_dir(path: Path) -> Path:
+    shutil.rmtree(path, ignore_errors=True)
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def purge_legacy_root_artifacts(max_age_seconds: float | None = LEGACY_ROOT_MAX_AGE_SECONDS) -> None:
+    cutoff = None if max_age_seconds is None else time.time() - max_age_seconds
+    for pattern in LEGACY_ROOT_ARTIFACT_PATTERNS:
+        for path in ROOT.glob(pattern):
+            try:
+                if cutoff is not None and path.stat().st_mtime > cutoff:
+                    continue
+            except OSError:
+                continue
+            try:
+                if path.is_dir():
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    path.unlink()
+            except OSError:
+                pass
 
 
 def create_file_prompt(path: Path, text: str, extra: str = "") -> str:
@@ -401,16 +447,14 @@ def clean_auto_files(automation_prefix: str | None = None) -> None:
         shutil.rmtree(artifact_root() / automation_prefix, ignore_errors=True)
         return
     shutil.rmtree(artifact_root(), ignore_errors=True)
-    patterns = ("_auto_*", "_wp_*", "_wr_*", "_ui_e2e_result.txt", "_team_app_*")
-    for pattern in patterns:
-        for path in glob.glob(str(ROOT / pattern)):
-            try:
-                if os.path.isdir(path):
-                    shutil.rmtree(path, ignore_errors=True)
-                else:
-                    os.remove(path)
-            except OSError:
-                pass
+
+
+def _cleanup_test_artifacts() -> None:
+    clean_auto_files()
+
+
+purge_legacy_root_artifacts()
+atexit.register(_cleanup_test_artifacts)
 
 
 def _reap_dead_tracked() -> None:
@@ -452,6 +496,7 @@ def launch_app(*, automation_prefix: str, headless_prompts: bool = True,
                 except Exception:
                     pass
 
+    purge_legacy_root_artifacts()
     clean_auto_files(automation_prefix)
     env = os.environ.copy()
     artifact_dir = artifact_dir_for(automation_prefix)
@@ -601,8 +646,7 @@ class TestUiAutomation(TimeoutTestCase):
         cls.automation_prefix = make_automation_prefix("ui")
         cls.proc = launch_app(automation_prefix=cls.automation_prefix)
         cls.client = AutomationClient(cls.automation_prefix)
-        cls.detect_path_dir = ROOT / "_team_app_detect_path"
-        cls.detect_path_dir.mkdir(exist_ok=True)
+        cls.detect_path_dir = ensure_clean_dir(fixture_project_dir("_team_app_detect_path"))
         cls.detect_path_file = cls.detect_path_dir / "notes.md"
         cls.detect_path_file.write_text("path detection", encoding="utf-8")
 
@@ -1190,8 +1234,7 @@ class TestRestoreLauncherSwitchRecovery(TimeoutTestCase):
 
 class TestProjectScannerBoundary(TimeoutTestCase):
     def _create_scan_project(self, name: str) -> Path:
-        scan_dir = ROOT / name
-        scan_dir.mkdir(exist_ok=True)
+        scan_dir = ensure_clean_dir(fixture_project_dir(name))
         (scan_dir / "sample.py").write_text("print('scanner boundary')\n", encoding="utf-8")
         return scan_dir
 
@@ -2787,8 +2830,7 @@ class TestFullValidationRework(TimeoutTestCase):
 
 class TestTeamPlanFile(TimeoutTestCase):
     def _prepare_project(self, name: str) -> Path:
-        project_dir = ROOT / name
-        project_dir.mkdir(exist_ok=True)
+        project_dir = ensure_clean_dir(fixture_project_dir(name))
         (project_dir / "README.md").write_text("# Team Plan Fixture\n\nUsed to verify TEAM_PLAN.md output.\n", encoding="utf-8")
         (project_dir / "main.py").write_text("print('team plan fixture')\n", encoding="utf-8")
         return project_dir
@@ -2972,13 +3014,11 @@ class TestCodexResume(TimeoutTestCase):
 class TestCodexStartupTrustRecovery(TimeoutTestCase):
     def test_startup_trust_block_keeps_the_original_prompt_for_resume(self):
         prefix = make_automation_prefix("codex_startup_trust")
-        temp_home = ROOT / "_team_app_startup_trust_home"
-        project_dir = ROOT / "_team_app_startup_trust_project"
+        temp_home = fixture_home_dir("_team_app_startup_trust_home")
+        project_dir = fixture_project_dir("_team_app_startup_trust_project")
         artifact_path = project_dir / "startup_trust_result.txt"
-        if temp_home.exists():
-            shutil.rmtree(temp_home)
-        shutil.rmtree(project_dir, ignore_errors=True)
-        project_dir.mkdir(exist_ok=True)
+        ensure_clean_dir(temp_home)
+        ensure_clean_dir(project_dir)
         (project_dir / "README.md").write_text("# Startup Trust Fixture\n", encoding="utf-8")
 
         proc = launch_app(automation_prefix=prefix, home_override=temp_home)
@@ -3368,8 +3408,7 @@ class TestLeaderOversight(TimeoutTestCase):
 
 class TestTeamChatFollowUps(TimeoutTestCase):
     def _prepare_project(self, name: str) -> Path:
-        project_dir = ROOT / name
-        project_dir.mkdir(exist_ok=True)
+        project_dir = ensure_clean_dir(fixture_project_dir(name))
         (project_dir / "README.md").write_text("# Follow-up Fixture\n", encoding="utf-8")
         return project_dir
 
@@ -3660,15 +3699,13 @@ class TestRestoreAuditRepairsNonActionableWorkerSubplanReview(TimeoutTestCase):
 class TestTrustPromptAutomation(TimeoutTestCase):
     @classmethod
     def setUpClass(cls):
-        cls.temp_home = ROOT / "_team_app_test_home"
-        if cls.temp_home.exists():
-            shutil.rmtree(cls.temp_home)
+        cls.temp_home = fixture_home_dir("_team_app_test_home")
+        ensure_clean_dir(cls.temp_home)
         cls.automation_prefix = make_automation_prefix("trust")
         cls.proc = launch_app(automation_prefix=cls.automation_prefix, home_override=cls.temp_home)
         cls.client = AutomationClient(cls.automation_prefix)
         cls.client.set_headless_prompts(True)
-        cls.project_dir = ROOT / "_team_app_trust_project"
-        cls.project_dir.mkdir(exist_ok=True)
+        cls.project_dir = ensure_clean_dir(fixture_project_dir("_team_app_trust_project"))
 
     @classmethod
     def tearDownClass(cls):
@@ -3701,8 +3738,7 @@ class TestTrustPromptAutomation(TimeoutTestCase):
 
 class TestProjectScanRecovery(TimeoutTestCase):
     def _prepare_project(self, name: str) -> Path:
-        project_dir = ROOT / name
-        project_dir.mkdir(exist_ok=True)
+        project_dir = ensure_clean_dir(fixture_project_dir(name))
         (project_dir / "README.md").write_text("# Test Project\n\nProject scan recovery fixture.\n", encoding="utf-8")
         (project_dir / "main.py").write_text("print('scan fixture')\n", encoding="utf-8")
         return project_dir
@@ -3742,9 +3778,8 @@ class TestProjectScanRecovery(TimeoutTestCase):
 
     def test_trust_approval_restarts_project_scan_automatically(self):
         prefix = make_automation_prefix("scan_trust_retry")
-        temp_home = ROOT / "_team_app_scan_retry_home"
-        if temp_home.exists():
-            shutil.rmtree(temp_home)
+        temp_home = fixture_home_dir("_team_app_scan_retry_home")
+        ensure_clean_dir(temp_home)
         project_dir = self._prepare_project("_team_app_scan_trust_project")
         delay_state = artifact_root() / prefix / "scanner_delay_once.txt"
         fake_codex_state = artifact_root() / prefix / "fake_codex_state.json"
