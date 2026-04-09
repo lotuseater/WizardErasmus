@@ -38,6 +38,10 @@ namespace {
 
 using json = nlohmann::json;
 
+#ifndef CB_SETMINVISIBLE
+#define CB_SETMINVISIBLE 0x1701
+#endif
+
 // Replace invalid UTF-8 bytes with U+FFFD so nlohmann::json won't throw
 // type_error.316 when serializing strings from ConPTY/Codex output.
 std::string sanitizeUtf8(const std::string& s) {
@@ -438,6 +442,28 @@ void enableDarkChrome(HWND hwnd, const wchar_t* theme = nullptr) {
     if (theme) {
         SetWindowTheme(hwnd, theme, nullptr);
     }
+}
+
+void configureDropDownListCombo(HWND hwnd) {
+    if (!hwnd) {
+        return;
+    }
+    int count = ComboBox_GetCount(hwnd);
+    if (count > 0) {
+        SendMessageW(hwnd, CB_SETMINVISIBLE, static_cast<WPARAM>(count), 0);
+    }
+}
+
+void moveDropDownListCombo(HWND hwnd, int x, int y, int width, int closed_height) {
+    if (!hwnd) {
+        return;
+    }
+    RECT rc{};
+    int total_height = closed_height;
+    if (GetWindowRect(hwnd, &rc)) {
+        total_height = std::max(total_height, static_cast<int>(rc.bottom - rc.top));
+    }
+    MoveWindow(hwnd, x, y, width, total_height, TRUE);
 }
 
 void drawOwnerButton(const DRAWITEMSTRUCT* dis) {
@@ -2566,6 +2592,7 @@ void AppWindow::createToolbar(HWND parent, HINSTANCE hInst) {
     ComboBox_AddString(team_mode_combo_, L"Simple");
     ComboBox_AddString(team_mode_combo_, L"Full");
     ComboBox_SetCurSel(team_mode_combo_, 1);
+    configureDropDownListCombo(team_mode_combo_);
 
     launcher_combo_ = CreateWindowExW(0, WC_COMBOBOXW, L"",
         WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
@@ -2577,6 +2604,7 @@ void AppWindow::createToolbar(HWND parent, HINSTANCE hInst) {
     ComboBox_AddString(launcher_combo_, L"Claude (legacy)");
     ComboBox_AddString(launcher_combo_, L"Custom (legacy)");
     ComboBox_AddString(launcher_combo_, L"Gemini");
+    configureDropDownListCombo(launcher_combo_);
 
     fenrus_label_ = CreateWindowExW(0, L"STATIC", L"Fenrus",
         WS_CHILD | WS_VISIBLE,
@@ -2595,6 +2623,7 @@ void AppWindow::createToolbar(HWND parent, HINSTANCE hInst) {
     ComboBox_AddString(fenrus_combo_, L"Custom (legacy)");
     ComboBox_AddString(fenrus_combo_, L"Gemini");
     ComboBox_SetCurSel(fenrus_combo_, 0);
+    configureDropDownListCombo(fenrus_combo_);
 
     danger_check_ = CreateWindowExW(0, L"BUTTON", L"Dangerous mode",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
@@ -2740,6 +2769,7 @@ void AppWindow::createTabPanel(HWND parent, HINSTANCE hInst) {
     ComboBox_AddString(terminal_mode_combo_, L"Mixed");
     ComboBox_AddString(terminal_mode_combo_, L"Readable");
     ComboBox_SetCurSel(terminal_mode_combo_, 2);
+    configureDropDownListCombo(terminal_mode_combo_);
 
     terminal_trace_check_ = CreateWindowExW(0, L"BUTTON", L"Show Trace",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
@@ -2754,11 +2784,7 @@ void AppWindow::createTabPanel(HWND parent, HINSTANCE hInst) {
         if (selected_terminal_agent_id_.empty()) {
             return;
         }
-        if (auto* proc = latestProcessForAgent(selected_terminal_agent_id_)) {
-            if (!proc->isDone()) {
-                proc->sendInput(text, false);
-            }
-        }
+        sendRuntimeInput(selected_terminal_agent_id_, text, false);
     });
 
     terminal_rich_ = CreateWindowExW(WS_EX_CLIENTEDGE, MSFTEDIT_CLASS, L"",
@@ -3389,9 +3415,9 @@ void AppWindow::onSize(int w, int h) {
     MoveWindow(launcher_label_, 146, 136, 120, 20, TRUE);
     MoveWindow(fenrus_label_, 290, 136, 120, 20, TRUE);
     MoveWindow(command_label_, 566, 136, 190, 20, TRUE);
-    MoveWindow(team_mode_combo_, 12, 158, 120, 32, TRUE);
-    MoveWindow(launcher_combo_, 146, 158, 130, 32, TRUE);
-    MoveWindow(fenrus_combo_, 290, 158, 130, 32, TRUE);
+    moveDropDownListCombo(team_mode_combo_, 12, 158, 120, 32);
+    moveDropDownListCombo(launcher_combo_, 146, 158, 130, 32);
+    moveDropDownListCombo(fenrus_combo_, 290, 158, 130, 32);
     MoveWindow(danger_check_, 434, 160, 118, 28, TRUE);
     MoveWindow(command_edit_, 566, 158, std::max(120, w - 578), 32, TRUE);
 
@@ -3621,7 +3647,7 @@ void AppWindow::updateTerminalSelection() {
     if (proc && proc->isInteractive() && terminal_view_.hwnd()) {
         short cols = static_cast<short>(std::max(40, terminal_view_.visibleCols()));
         short rows = static_cast<short>(std::max(10, terminal_view_.visibleRows()));
-        proc->resizeTerminal(cols, rows);
+        resizeRuntimeSession(selected_terminal_agent_id_, cols, rows);
     }
 }
 
@@ -4057,30 +4083,24 @@ void AppWindow::onTimer(UINT_PTR id) {
     case IDT_OUTPUT_POLL: {
         // Re-entrancy guard: handleCompletedPrompt and pollAutomation can
         // post messages that recurse back into this poll case while we still
-        // hold raw pointers from agents_.getAll().
+        // hold raw pointers from runtimeSessions().
         if (output_poll_in_progress_) break;
         output_poll_in_progress_ = true;
         struct PollGuard { bool& flag; ~PollGuard() { flag = false; } } guard{ output_poll_in_progress_ };
 
         pollAutomation();
         bool state_transition = false;
-        agents_.pollOutput([this](AgentProcess* proc, const std::string&) {
-            if (proc && selected_terminal_agent_id_ == resolveAgentIdForProcess(proc->id)) {
-                if (current_tab_ == 1) {
-                    renderSelectedTerminalReadable();
-                }
-            }
-        });
+        pollRuntimeOutput();
 
-        for (auto* proc : agents_.getAll()) {
+        for (auto* proc : runtimeSessions()) {
             while (auto completed = proc->drainCompletedPrompt()) {
-                handleCompletedPrompt(proc, *completed);
+                handleCompletedPrompt(proc->id, *completed);
                 state_transition = true;
                 pollAutomation();
             }
             if (proc->hasFinishedRun() && !proc->completionHandled) {
-                handleAgentTermination(proc);
-                proc->completionHandled = proc->hasFinishedRun();
+                handleAgentTermination(proc->id);
+                markRuntimeSessionCompletionHandled(proc->id);
                 state_transition = true;
                 pollAutomation();
             }
@@ -4098,7 +4118,7 @@ void AppWindow::onTimer(UINT_PTR id) {
         break;
     case IDT_TREE_REFRESH: {
         int alive = 0;
-        for (auto* proc : agents_.getAll()) {
+        for (auto* proc : runtimeSessions()) {
             if (!proc->isDone()) {
                 ++alive;
             }
@@ -4138,13 +4158,12 @@ void AppWindow::onTimer(UINT_PTR id) {
         // Resume one agent per tick to keep the UI responsive.  If there are
         // more agents left, re-arm the timer for another 50ms tick.
         bool did_work = false;
-        for (auto* proc : agents_.getAll()) {
+        for (auto* proc : runtimeSessions()) {
             if (!proc) continue;
             std::string base_id = resolveAgentIdForProcess(proc->id);
             if (!pending_agent_resumes_.contains(base_id) && !proc->isDone() &&
                 !proc->hProcess && !proc->awaitingResponse()) {
-                proc->resumeRestoredQueue();
-                did_work = true;
+                did_work = resumeRuntimeSession(proc->id);
                 break;
             }
         }
@@ -4159,8 +4178,8 @@ void AppWindow::onTimer(UINT_PTR id) {
                 std::string cwd = target_project_path_.empty() ? "." : target_project_path_;
                 PendingResume pending = it->second;
                 if (!trimCopy(pending.prompt).empty()) {
-                    AgentProcess* proc = ensureAgentSession(it->first, label, role, cwd);
-                    if (proc && proc->queuePrompt(pending.prompt, pending.tag)) {
+                    std::string process_id = ensureAgentSession(it->first, label, role, cwd);
+                    if (!process_id.empty() && queueRuntimePrompt(process_id, pending.prompt, pending.tag)) {
                         ++token_metrics_.total_agent_calls;
                         addChatLine(L"System",
                             L"Resuming " + label + L" after session restore.", kDimText);
@@ -4215,7 +4234,7 @@ void AppWindow::onDestroy() {
     appendRunLogEvent("run_end");
     persistRestorableSessionState(true);
     shutdownAutomation();
-    agents_.clearAll();
+    clearRuntimeSessions();
 
     // Bounded wait for the project scan thread — it may be blocked on a
     // subprocess with a 15-second timeout, so we give it at most 3 seconds
@@ -4400,12 +4419,113 @@ std::string AppWindow::resolveAgentIdForProcess(const std::string& process_id) c
 
 AgentProcess* AppWindow::latestProcessForAgent(const std::string& agent_id) const {
     AgentProcess* latest = nullptr;
-    for (auto* proc : const_cast<AgentManager&>(agents_).getAll()) {
+    for (auto* proc : runtimeSessions()) {
         if (proc && resolveAgentIdForProcess(proc->id) == agent_id) {
             latest = proc;
         }
     }
     return latest;
+}
+
+std::vector<AgentProcess*> AppWindow::runtimeSessions() const {
+    return const_cast<AgentManager&>(agents_).getAll();
+}
+
+AgentProcess* AppWindow::runtimeSessionByProcessId(const std::string& process_id) const {
+    if (process_id.empty()) {
+        return nullptr;
+    }
+    for (auto* proc : runtimeSessions()) {
+        if (proc && proc->id == process_id) {
+            return proc;
+        }
+    }
+    return nullptr;
+}
+
+std::string AppWindow::spawnRuntimeSession(const std::string& process_id,
+                                           const std::string& role,
+                                           const std::wstring& label,
+                                           const LaunchProfile& profile,
+                                           const std::string& prompt,
+                                           const std::string& cwd) {
+    AgentProcess* proc = agents_.spawn(process_id, role, label, profile, prompt, cwd);
+    return proc ? proc->id : std::string{};
+}
+
+std::string AppWindow::restoreRuntimeSession(const nlohmann::json& state) {
+    AgentProcess* proc = agents_.restore(state);
+    return proc ? proc->id : std::string{};
+}
+
+void AppWindow::clearRuntimeSessions() {
+    agents_.clearAll();
+}
+
+bool AppWindow::queueRuntimePrompt(const std::string& process_id, const std::string& prompt,
+                                   const std::string& tag, bool resume_context,
+                                   bool prioritize) {
+    AgentProcess* proc = runtimeSessionByProcessId(process_id);
+    return proc ? proc->queuePrompt(prompt, tag, resume_context, prioritize) : false;
+}
+
+bool AppWindow::sendRuntimeInput(const std::string& agent_id, const std::string& text,
+                                 bool append_newline) {
+    AgentProcess* proc = latestProcessForAgent(agent_id);
+    if (!proc || proc->isDone()) {
+        return false;
+    }
+    proc->sendInput(text, append_newline);
+    return true;
+}
+
+void AppWindow::resizeRuntimeSession(const std::string& agent_id, short cols, short rows) {
+    AgentProcess* proc = latestProcessForAgent(agent_id);
+    if (proc && proc->isInteractive()) {
+        proc->resizeTerminal(cols, rows);
+    }
+}
+
+void AppWindow::pollRuntimeOutput() {
+    agents_.pollOutput([this](AgentProcess* proc, const std::string&) {
+        if (proc && selected_terminal_agent_id_ == resolveAgentIdForProcess(proc->id) &&
+            current_tab_ == 1) {
+            renderSelectedTerminalReadable();
+        }
+    });
+}
+
+std::optional<nlohmann::json> AppWindow::snapshotRuntimeSession(const std::string& process_id) const {
+    AgentProcess* proc = runtimeSessionByProcessId(process_id);
+    if (!proc) {
+        return std::nullopt;
+    }
+    return proc->snapshotState();
+}
+
+bool AppWindow::resumeRuntimeSession(const std::string& process_id) {
+    AgentProcess* proc = runtimeSessionByProcessId(process_id);
+    return proc ? proc->resumeRestoredQueue() : false;
+}
+
+bool AppWindow::interruptRuntimeSession(const std::string& agent_id, const std::string& reason,
+                                        bool requeue_active_task) {
+    AgentProcess* proc = latestProcessForAgent(agent_id);
+    if (!proc || !proc->usesExecTransport() || !proc->awaitingResponse()) {
+        return false;
+    }
+    return proc->interruptActiveRun(reason, requeue_active_task);
+}
+
+bool AppWindow::abortRuntimeSession(const std::string& agent_id, const std::string& reason) {
+    AgentProcess* proc = latestProcessForAgent(agent_id);
+    return proc ? proc->abortStalledRun(reason) : false;
+}
+
+void AppWindow::markRuntimeSessionCompletionHandled(const std::string& process_id) {
+    if (AgentProcess* proc = runtimeSessionByProcessId(process_id)) {
+        proc->completionHandled = proc->hasFinishedRun();
+    }
 }
 
 bool AppWindow::hasPendingResume(const std::string& agent_id) const {
@@ -4458,6 +4578,26 @@ std::string AppWindow::buildApprovalState(const std::string& agent_id) const {
         return "revision_requested";
     }
     return "approved";
+}
+
+bool AppWindow::completionReviewReachedLimit(const std::string& subject_id) const {
+    auto review_it = completion_review_states_.find(subject_id);
+    if (review_it == completion_review_states_.end()) {
+        return false;
+    }
+
+    const CompletionReviewState& state = review_it->second;
+    if (state.review_round < kMaxReviewRounds) {
+        return false;
+    }
+
+    auto finished_it = worker_finished_.find(subject_id);
+    if (finished_it != worker_finished_.end() && finished_it->second) {
+        return false;
+    }
+
+    return (state.primary_review_complete && state.primary_wants_revision) ||
+        (state.secondary_review_complete && state.secondary_wants_revision);
 }
 
 std::string AppWindow::derivedVisibleStatus(const std::string& agent_id) const {
@@ -5270,15 +5410,21 @@ void AppWindow::preserveCodexPromptForRetry(const std::string& agent_id, const s
         return;
     }
 
+    // Review and rework prompts should auto-retry so they do not stall the
+    // completion flow on transient launcher failures.
+    bool is_review_critical = tag.find("-review-by-") != std::string::npos ||
+        tag.find("-rework") != std::string::npos;
+    unsigned long long now_tick = static_cast<unsigned long long>(GetTickCount64());
+
     PendingResume pending{
         .prompt = prompt,
         .tag = tag,
         .detail = codexStartupPauseDetail(),
         .wait_for_network = false,
-        .automatic_retry = false,
+        .automatic_retry = is_review_critical,
         .resume_attempts = 0,
-        .queued_tick = static_cast<unsigned long long>(GetTickCount64()),
-        .next_retry_tick = 0,
+        .queued_tick = now_tick,
+        .next_retry_tick = is_review_critical ? (now_tick + automaticResumeRetryDelayMs(0)) : 0,
     };
     if (auto it = pending_agent_resumes_.find(agent_id); it != pending_agent_resumes_.end()) {
         pending.resume_attempts = it->second.resume_attempts;
@@ -5375,6 +5521,10 @@ int AppWindow::resumePendingAgentPrompts(const std::wstring& trigger_source, boo
         if (it == pending_agent_resumes_.end()) {
             continue;
         }
+        if (completionReviewReachedLimit(agent_id)) {
+            pending_agent_resumes_.erase(it);
+            continue;
+        }
         PendingResume pending = it->second;
         if (trimCopy(pending.prompt).empty()) {
             it->second.automatic_retry = false;
@@ -5388,8 +5538,8 @@ int AppWindow::resumePendingAgentPrompts(const std::wstring& trigger_source, boo
         std::wstring label = agent ? agent->label : displayNameForAgentId(agent_id);
         std::string role = agent ? agent->role : "worker";
         std::string cwd = target_project_path_.empty() ? "." : target_project_path_;
-        AgentProcess* proc = ensureAgentSession(agent_id, label, role, cwd);
-        if (!proc) {
+        std::string process_id = ensureAgentSession(agent_id, label, role, cwd);
+        if (process_id.empty()) {
             if (automatic_only) {
                 it->second.resume_attempts += 1;
                 it->second.wait_for_network = !network_available_;
@@ -5401,7 +5551,7 @@ int AppWindow::resumePendingAgentPrompts(const std::wstring& trigger_source, boo
             }
             continue;
         }
-        if (!proc->queuePrompt(pending.prompt, pending.tag)) {
+        if (!queueRuntimePrompt(process_id, pending.prompt, pending.tag)) {
             if (automatic_only) {
                 it->second.resume_attempts += 1;
                 it->second.wait_for_network = !network_available_;
@@ -5702,8 +5852,8 @@ void AppWindow::maybeRecoverStalledAgents() {
         }
 
         if (proc->hasFinishedRun() && !proc->completionHandled) {
-            handleAgentTermination(proc);
-            proc->completionHandled = proc->hasFinishedRun();
+            handleAgentTermination(proc->id);
+            markRuntimeSessionCompletionHandled(proc->id);
         }
         recovered_any = true;
     }
@@ -5800,7 +5950,8 @@ bool AppWindow::restoreMissingPendingResumeState() {
                              const std::string& tag,
                              const std::string& detail,
                              bool automatic_retry) {
-        if (agent_id.empty() || prompt.empty() || tag.empty() || hasPendingResume(agent_id)) {
+        if (agent_id.empty() || prompt.empty() || tag.empty() || hasPendingResume(agent_id) ||
+            completionReviewReachedLimit(agent_id)) {
             return;
         }
 
@@ -5836,6 +5987,10 @@ bool AppWindow::restoreMissingPendingResumeState() {
         if (agent_id.empty() || hasPendingResume(agent_id)) {
             continue;
         }
+        if (completionReviewReachedLimit(agent_id)) {
+            proc->clearFailedRun();
+            continue;
+        }
         if (latestProcessForAgent(agent_id) != proc) {
             continue;
         }
@@ -5869,6 +6024,9 @@ bool AppWindow::restoreMissingPendingResumeState() {
         }
         const std::string& agent_id = agent_it->second;
         if (agent_id.empty() || tag.empty() || hasPendingResume(agent_id)) {
+            continue;
+        }
+        if (completionReviewReachedLimit(agent_id)) {
             continue;
         }
         if (latestProcessForAgent(agent_id) != proc) {
@@ -5996,10 +6154,23 @@ bool AppWindow::ensureCompletionReviewActive(const std::string& subject_id) {
     }
     if (worker_finished_[subject_id]) {
         completion_review_states_.erase(it);
+        review_recovery_next_tick_.erase(subject_id);
+        review_recovery_attempts_.erase(subject_id);
         return true;
     }
     if (!last_completed_response_.contains(subject_id)) {
         return false;
+    }
+
+    // Exponential cooldown to avoid burning tokens on repeated recovery dispatches.
+    // Backoff: 5s → 15s → 30s → 60s → 120s (capped).
+    {
+        unsigned long long now_tick = static_cast<unsigned long long>(GetTickCount64());
+        auto next_it = review_recovery_next_tick_.find(subject_id);
+        if (next_it != review_recovery_next_tick_.end() && now_tick < next_it->second) {
+            return false;
+        }
+        // Cooldown will be updated when the recovery actually dispatches (below).
     }
 
     auto queue_rework = [&](const std::string& review_text) {
@@ -6054,6 +6225,7 @@ bool AppWindow::ensureCompletionReviewActive(const std::string& subject_id) {
 
         routePromptToAgent(subject_id, prompt, L"System", false, subject_id + "-rework");
         updateAgentStatus(subject_id, "working");
+        markRelevantSupervisorsDirty(subject_id);
         appendStateAuditIssueMarkdown(
             run_artifact_dir_,
             "Recovered Missing Rework Turn",
@@ -6064,6 +6236,8 @@ bool AppWindow::ensureCompletionReviewActive(const std::string& subject_id) {
     auto finalize_approved = [&]() {
         worker_finished_[subject_id] = true;
         completion_review_states_.erase(subject_id);
+        review_recovery_next_tick_.erase(subject_id);
+        review_recovery_attempts_.erase(subject_id);
         updateAgentStatus(subject_id, "done");
         if (isSubworkerId(subject_id)) {
             std::string parent_worker = parentWorkerIdForSubworker(subject_id);
@@ -6089,6 +6263,25 @@ bool AppWindow::ensureCompletionReviewActive(const std::string& subject_id) {
             "Finalized the already-approved result for `" + subject_id + "` because the review state had completed but the acceptance transition was missing.");
     };
 
+    auto pass_through_limit = [&](const std::string& reviewer_id, const std::string& review_text) {
+        pending_agent_resumes_.erase(subject_id);
+        addChatLine(
+            L"System",
+            displayNameForAgentId(reviewer_id) + L" still requested revisions for " +
+                displayNameForAgentId(subject_id) + L" after " +
+                std::to_wstring(kMaxReviewRounds) +
+                L" review rounds. Team App is proceeding with the latest result so supervisors can redirect later.",
+            kErrorColor);
+        appendStateAuditIssueMarkdown(
+            run_artifact_dir_,
+            "Passed Through Completion Review Limit",
+            "Accepted `" + subject_id + "` after reviewer `" + reviewer_id +
+                "` still requested revisions at the review limit.\n\nLatest review:\n" + review_text +
+                "\n\nThe result now proceeds automatically, and supervisors may still redirect later.");
+        finalize_approved();
+        return true;
+    };
+
     CompletionReviewState& state = it->second;
     if (state.primary_reviewer.empty()) {
         startCompletionReview(subject_id);
@@ -6100,7 +6293,12 @@ bool AppWindow::ensureCompletionReviewActive(const std::string& subject_id) {
     }
 
     if (!state.primary_review_complete) {
-        if (!agentHasActiveOrPendingTurn(state.primary_reviewer)) {
+        std::string review_tag = subject_id + "-review-by-" + state.primary_reviewer;
+        // Check if the review is already active or queued on the reviewer's process.
+        AgentProcess* reviewer_proc = latestProcessForAgent(state.primary_reviewer);
+        bool review_already_dispatched = reviewer_proc &&
+            reviewer_proc->hasTagActiveOrQueued(review_tag);
+        if (!review_already_dispatched && !hasPendingResume(state.primary_reviewer)) {
             std::string prompt = buildCompletionReviewPrompt(subject_id, state.primary_reviewer, &state);
             if (!prompt.empty()) {
                 routePromptToAgent(
@@ -6108,12 +6306,19 @@ bool AppWindow::ensureCompletionReviewActive(const std::string& subject_id) {
                     prompt,
                     L"System",
                     false,
-                    subject_id + "-review-by-" + state.primary_reviewer);
+                    review_tag);
                 updateAgentStatus(subject_id, "reviewing");
                 appendStateAuditIssueMarkdown(
                     run_artifact_dir_,
                     "Recovered Missing Completion Review Turn",
                     "Reconstructed the primary completion review turn for `" + subject_id + "` on reviewer `" + state.primary_reviewer + "`.");
+                // Update exponential cooldown timer.
+                {
+                    int attempts = ++review_recovery_attempts_[subject_id];
+                    constexpr unsigned long long delays[] = {5000, 15000, 30000, 60000, 120000};
+                    unsigned long long delay = delays[std::min(attempts - 1, 4)];
+                    review_recovery_next_tick_[subject_id] = static_cast<unsigned long long>(GetTickCount64()) + delay;
+                }
                 return true;
             }
         }
@@ -6121,69 +6326,68 @@ bool AppWindow::ensureCompletionReviewActive(const std::string& subject_id) {
     }
 
     if (state.primary_wants_revision) {
-        return queue_rework(state.primary_review);
+        if (state.review_round >= kMaxReviewRounds) {
+            return pass_through_limit(state.primary_reviewer, state.primary_review);
+        }
+        bool reworked = queue_rework(state.primary_review);
+        if (reworked) {
+            int attempts = ++review_recovery_attempts_[subject_id];
+            constexpr unsigned long long delays[] = {5000, 15000, 30000, 60000, 120000};
+            unsigned long long delay = delays[std::min(attempts - 1, 4)];
+            review_recovery_next_tick_[subject_id] = static_cast<unsigned long long>(GetTickCount64()) + delay;
+        }
+        return reworked;
     }
 
     if (!state.secondary_reviewer.empty()) {
         if (!state.secondary_review_complete) {
-            if (!agentHasActiveOrPendingTurn(state.secondary_reviewer)) {
+            std::string review_tag = subject_id + "-review-by-" + state.secondary_reviewer;
+            AgentProcess* reviewer_proc = latestProcessForAgent(state.secondary_reviewer);
+            bool review_already_dispatched = reviewer_proc &&
+                reviewer_proc->hasTagActiveOrQueued(review_tag);
+            if (!review_already_dispatched && !hasPendingResume(state.secondary_reviewer)) {
                 std::string prompt = buildCompletionReviewPrompt(subject_id, state.secondary_reviewer, &state);
                 if (!prompt.empty()) {
-                routePromptToAgent(
-                    state.secondary_reviewer,
+                    routePromptToAgent(
+                        state.secondary_reviewer,
                         prompt,
                         L"System",
                         false,
-                    subject_id + "-review-by-" + state.secondary_reviewer);
-                updateAgentStatus(subject_id, "reviewing");
-                appendStateAuditIssueMarkdown(
-                    run_artifact_dir_,
-                    "Recovered Missing Completion Review Turn",
-                    "Reconstructed the secondary completion review turn for `" + subject_id + "` on reviewer `" + state.secondary_reviewer + "`.");
-                return true;
+                        review_tag);
+                    updateAgentStatus(subject_id, "reviewing");
+                    appendStateAuditIssueMarkdown(
+                        run_artifact_dir_,
+                        "Recovered Missing Completion Review Turn",
+                        "Reconstructed the secondary completion review turn for `" + subject_id + "` on reviewer `" + state.secondary_reviewer + "`.");
+                    // Update exponential cooldown timer.
+                    {
+                        int attempts = ++review_recovery_attempts_[subject_id];
+                        constexpr unsigned long long delays[] = {5000, 15000, 30000, 60000, 120000};
+                        unsigned long long delay = delays[std::min(attempts - 1, 4)];
+                        review_recovery_next_tick_[subject_id] = static_cast<unsigned long long>(GetTickCount64()) + delay;
+                    }
+                    return true;
+                }
             }
-        }
             return false;
         }
 
         if (state.secondary_wants_revision) {
-            return queue_rework(state.secondary_review);
+            if (state.review_round >= kMaxReviewRounds) {
+                return pass_through_limit(state.secondary_reviewer, state.secondary_review);
+            }
+            bool reworked = queue_rework(state.secondary_review);
+            if (reworked) {
+                int attempts = ++review_recovery_attempts_[subject_id];
+                constexpr unsigned long long delays[] = {5000, 15000, 30000, 60000, 120000};
+                unsigned long long delay = delays[std::min(attempts - 1, 4)];
+                review_recovery_next_tick_[subject_id] = static_cast<unsigned long long>(GetTickCount64()) + delay;
+            }
+            return reworked;
         }
     }
 
     finalize_approved();
-    return true;
-}
-
-bool AppWindow::triggerAutomaticPlanRecovery(const std::wstring& reason, bool from_state_audit) {
-    if (erasmus_plan_.empty() ||
-        plan_recovery_attempts_ >= kMaxPlanRecoveryAttempts ||
-        agentHasActiveOrPendingTurn("erasmus")) {
-        return false;
-    }
-
-    std::string prompt = buildPlanRecoveryPrompt();
-    if (prompt.empty()) {
-        return false;
-    }
-
-    ++plan_recovery_attempts_;
-    review_round_ = 0;
-    addChatLine(
-        L"System",
-        L"Team App is asking Erasmus to rewrite the plan from scratch after repeated Fenrus revision requests. " + reason,
-        kDimText,
-        true);
-    routePromptToAgent("erasmus", prompt, L"System", false, "erasmus-adjust-recovery");
-    updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
-    updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
-
-    if (from_state_audit) {
-        appendStateAuditIssueMarkdown(
-            run_artifact_dir_,
-            "Recovered Blocked Plan Review",
-            "Queued a from-scratch Erasmus planning rewrite because Fenrus had already requested revisions through the review limit and no automatic recovery prompt was active.");
-    }
     return true;
 }
 
@@ -6193,6 +6397,28 @@ bool AppWindow::ensureCriticalReviewTurnsActive() {
     if (run_mode_ == TeamRunMode::Full && phase_ == Phase::Execution) {
         for (const auto& worker_id : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
             changed = ensureSubplanReviewActive(worker_id) || changed;
+        }
+
+        // Detect workers whose subworkers all finished but synthesis was never started.
+        for (const auto& worker_id : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+            if (worker_finished_[worker_id]) {
+                continue;
+            }
+            auto sp_it = worker_subplan_states_.find(worker_id);
+            if (sp_it == worker_subplan_states_.end() ||
+                !sp_it->second.subworkers_launched ||
+                sp_it->second.synthesis_started) {
+                continue;
+            }
+            if (areAllSubworkersDone(worker_id) && !agentHasActiveOrPendingTurn(worker_id)) {
+                onSubworkersDone(worker_id);
+                appendStateAuditIssueMarkdown(
+                    run_artifact_dir_,
+                    "Recovered Missing Worker Synthesis",
+                    "Triggered synthesis for `" + worker_id + "` because all its subworkers "
+                    "finished but synthesis was never started.");
+                changed = true;
+            }
         }
     }
 
@@ -6208,7 +6434,33 @@ bool AppWindow::ensureCriticalReviewTurnsActive() {
     }
     for (const auto& subject_id : stale_reviews) {
         completion_review_states_.erase(subject_id);
+        review_recovery_next_tick_.erase(subject_id);
+        review_recovery_attempts_.erase(subject_id);
         changed = true;
+    }
+
+    // Detect workers marked "done" while a subworker still has a pending review.
+    // This can happen when a subworker's rework completes after the parent's synthesis
+    // was already approved — the subworker re-enters review but the parent stays "done".
+    if (run_mode_ == TeamRunMode::Full) {
+        for (const auto& worker_id : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+            if (!worker_finished_[worker_id]) {
+                continue;
+            }
+            for (const auto& child_id : directChildAgentIds(worker_id)) {
+                if (completion_review_states_.contains(child_id) && !worker_finished_[child_id]) {
+                    worker_finished_[worker_id] = false;
+                    updateAgentStatus(worker_id, "reviewing_subworkers");
+                    appendStateAuditIssueMarkdown(
+                        run_artifact_dir_,
+                        "Recovered Worker-Done-But-Subworker-In-Review",
+                        "`" + worker_id + "` was marked done but `" + child_id +
+                        "` still has a pending completion review. Reset worker to reviewing_subworkers.");
+                    changed = true;
+                    break;
+                }
+            }
+        }
     }
 
     for (const auto& [subject_id, _] : last_completed_response_) {
@@ -6318,6 +6570,30 @@ bool AppWindow::ensurePhaseCriticalTurnActive() {
             }
         }
         workers_done_ = completed_workers;
+
+        if (workers_launched_ && (phase_ == Phase::Synthesis || phase_ == Phase::Validation)) {
+            bool has_open_execution_work = workers_done_ < kWorkerCount;
+            if (!has_open_execution_work) {
+                for (const auto& [subject_id, _] : completion_review_states_) {
+                    if (!worker_finished_[subject_id]) {
+                        has_open_execution_work = true;
+                        break;
+                    }
+                }
+            }
+            if (has_open_execution_work) {
+                const std::string previous_phase = currentPhaseLabel();
+                demoteToExecutionPhase(
+                    "phase_recovered_to_execution",
+                    L"Returned to execution because worker review reopened before completion.");
+                appendStateAuditIssueMarkdown(
+                    run_artifact_dir_,
+                    "Recovered Premature Synthesis Or Validation Phase",
+                    "Returned the run from `" + previous_phase +
+                        "` to execution because worker review was still open.");
+                return true;
+            }
+        }
     }
 
     switch (phase_) {
@@ -6351,14 +6627,25 @@ bool AppWindow::ensurePhaseCriticalTurnActive() {
             int decision = latest_plan_review_decision();
             if (decision < 0) {
                 if (review_round_ >= kMaxReviewRounds) {
-                    if (triggerAutomaticPlanRecovery(
-                            L"Repeated plan-review rounds hit the limit during restore recovery.",
-                            true)) {
-                        return true;
+                    addChatLine(
+                        L"System",
+                        L"Fenrus still requested revisions after " +
+                            std::to_wstring(kMaxReviewRounds) +
+                            L" plan review rounds. Team App is proceeding with the current plan so supervisors can redirect execution later.",
+                        kErrorColor,
+                        true);
+                    if (run_mode_ == TeamRunMode::Simple) {
+                        launchSimpleExecution();
+                    } else {
+                        spawnWorkers(erasmus_plan_);
                     }
-                    updateAgentStatus("erasmus", "paused");
+                    appendStateAuditIssueMarkdown(
+                        run_artifact_dir_,
+                        "Passed Through Plan Review Limit",
+                        "Advanced planning into execution after Fenrus still requested revisions at the plan review limit.");
                     updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
-                    return false;
+                    updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
+                    return true;
                 }
                 if (!agentHasActiveOrPendingTurn("erasmus")) {
                     routePromptToAgent("erasmus", build_plan_revise_prompt(), L"System", false, "erasmus-adjust");
@@ -6560,6 +6847,8 @@ bool AppWindow::repairInconsistentAgentStates(StateAuditTrigger) {
     }
     for (const auto& subject_id : stale_review_subjects) {
         completion_review_states_.erase(subject_id);
+        review_recovery_next_tick_.erase(subject_id);
+        review_recovery_attempts_.erase(subject_id);
         recovered = true;
     }
 
@@ -6784,8 +7073,8 @@ bool AppWindow::forceRecoverBlockedState(StateAuditTrigger trigger) {
             "Reason: " + reason.str());
 
         if (proc->hasFinishedRun() && !proc->completionHandled) {
-            handleAgentTermination(proc);
-            proc->completionHandled = proc->hasFinishedRun();
+            handleAgentTermination(proc->id);
+            markRuntimeSessionCompletionHandled(proc->id);
         }
         recovered_any = true;
     }
@@ -7279,6 +7568,11 @@ int AppWindow::applySupervisorDirectives(const std::string& supervisor_id, const
         }
         if (completion_review_states_.contains(directive.worker_id) &&
             !agentHasActiveOrPendingTurn(directive.worker_id)) {
+            addChatLine(L"System",
+                displayNameForAgentId(supervisor_id) + L" wanted to redirect " +
+                    displayNameForAgentId(directive.worker_id) +
+                    L" but it is awaiting completion review.",
+                kDimText, true);
             continue;
         }
 
@@ -7441,14 +7735,14 @@ bool AppWindow::applyPeerLeaderNote(const std::string& leader_id, const std::str
     return true;
 }
 
-AgentProcess* AppWindow::ensureAgentSession(const std::string& id, const std::wstring& label,
-                                            const std::string& role, const std::string& cwd) {
+std::string AppWindow::ensureAgentSession(const std::string& id, const std::wstring& label,
+                                          const std::string& role, const std::string& cwd) {
     LaunchProfile profile = profileForAgent(id);
     if (!usesInteractiveAgentSession(profile)) {
-        return nullptr;
+        return {};
     }
     if (isExecPreset(profile.preset) && !ensureCodexEnvironment(profile, cwd)) {
-        return nullptr;
+        return {};
     }
 
     if (auto* current = latestProcessForAgent(id)) {
@@ -7463,17 +7757,18 @@ AgentProcess* AppWindow::ensureAgentSession(const std::string& id, const std::ws
                 }
             } else {
                 current->applyLaunchProfile(profile);
-                return current;
+                return current->id;
             }
         }
     }
 
     std::string spawn_id = latestProcessForAgent(id) ? nextTag(id + "-session") : id;
-    AgentProcess* proc = agents_.spawn(spawn_id, role, label, profile, "", cwd);
+    std::string process_id = spawnRuntimeSession(spawn_id, role, label, profile, "", cwd);
+    AgentProcess* proc = runtimeSessionByProcessId(process_id);
     if (proc && proc->status != AgentStatus::Error && proc->isInteractive()) {
         ++token_metrics_.interactive_sessions;
     }
-    return proc;
+    return process_id;
 }
 
 void AppWindow::routePromptToAgent(const std::string& agent_id, const std::string& prompt,
@@ -7493,24 +7788,24 @@ void AppWindow::routePromptToAgent(const std::string& agent_id, const std::strin
     ++token_metrics_.total_agent_calls;
 
     if (usesInteractiveAgentSession(profile)) {
-        AgentProcess* proc = ensureAgentSession(agent_id, label, role, cwd);
-        if (!proc) {
-            if (isExecPreset(profile.preset)) {
-                preserveCodexPromptForRetry(agent_id, label, prompt, tag);
-            } else if (isEranaId(agent_id)) {
+        std::string process_id = ensureAgentSession(agent_id, label, role, cwd);
+        if (process_id.empty()) {
+            if (isEranaId(agent_id)) {
                 addChatLine(L"Erana", L"Gemini unavailable: failed to start the Gemini CLI session.", kDimText, true);
                 updateAgentStatus(agent_id, "waiting");
+            } else {
+                preserveCodexPromptForRetry(agent_id, label, prompt, tag);
             }
             return;
         }
         bool resume_context = !usesFreshReviewContext(tag);
         bool prioritize = startsWith(tag, "manual-");
-        if (!proc->queuePrompt(prompt, tag, resume_context, prioritize)) {
-            if (isExecPreset(profile.preset)) {
-                preserveCodexPromptForRetry(agent_id, label, prompt, tag);
-            } else if (isEranaId(agent_id)) {
+        if (!queueRuntimePrompt(process_id, prompt, tag, resume_context, prioritize)) {
+            if (isEranaId(agent_id)) {
                 addChatLine(L"Erana", L"Gemini unavailable: the Gemini CLI session rejected the advisory request.", kDimText, true);
                 updateAgentStatus(agent_id, "waiting");
+            } else {
+                preserveCodexPromptForRetry(agent_id, label, prompt, tag);
             }
             return;
         }
@@ -7519,7 +7814,7 @@ void AppWindow::routePromptToAgent(const std::string& agent_id, const std::strin
         legacy_prompt_tags_[proc_id] = tag;
         legacy_prompt_agents_[proc_id] = agent_id;
         legacy_prompt_bodies_[proc_id] = prompt;
-        agents_.spawn(proc_id, role, label, profile, wrapPromptForMarkers(prompt, tag), cwd);
+        spawnRuntimeSession(proc_id, role, label, profile, wrapPromptForMarkers(prompt, tag), cwd);
     }
     pending_agent_resumes_.erase(agent_id);
 
@@ -7682,6 +7977,14 @@ void AppWindow::startCompletionReview(const std::string& subject_id) {
         return;
     }
 
+    std::wstring subject_label = displayNameForAgentId(subject_id);
+    if (const TreeAgent* agent = findTreeAgent(tree_agents_, subject_id)) {
+        subject_label = agent->label;
+    }
+    demoteToExecutionPhase(
+        "completion_review_reopened",
+        subject_label + L" re-entered completion review before the run finished. Returned to execution.");
+
     CompletionReviewState& state = completion_review_states_[subject_id];
     state.primary_review.clear();
     state.secondary_review.clear();
@@ -7726,6 +8029,10 @@ void AppWindow::recordCompletionReview(const std::string& subject_id,
         return;
     }
 
+    // Clear exponential cooldown — a real review response arrived.
+    review_recovery_next_tick_.erase(subject_id);
+    review_recovery_attempts_.erase(subject_id);
+
     auto subject_label = [&]() {
         if (const TreeAgent* agent = findTreeAgent(tree_agents_, subject_id)) {
             return agent->label;
@@ -7733,14 +8040,41 @@ void AppWindow::recordCompletionReview(const std::string& subject_id,
         return displayNameForAgentId(subject_id);
     };
 
+    auto finalize_approved = [&]() {
+        worker_finished_[subject_id] = true;
+        completion_review_states_.erase(subject_id);
+        review_recovery_next_tick_.erase(subject_id);
+        review_recovery_attempts_.erase(subject_id);
+        updateAgentStatus(subject_id, "done");
+        restoreAgentVisibleStatus(reviewer_id);
+        markRelevantSupervisorsDirty(subject_id);
+        if (isSubworkerId(subject_id)) {
+            std::string parent_worker = parentWorkerIdForSubworker(subject_id);
+            if (!parent_worker.empty() && areAllSubworkersDone(parent_worker)) {
+                onSubworkersDone(parent_worker);
+            }
+            return;
+        }
+
+        if (!worker_finished_[subject_id]) {
+            return;
+        }
+        ++workers_done_;
+        if (workers_done_ >= kWorkerCount) {
+            onWorkersDone();
+        }
+    };
+
     auto request_rework = [&](const std::wstring& requester_label, const std::string& review_text) {
         CompletionReviewState& state = it->second;
         if (state.review_round >= kMaxReviewRounds) {
-            updateAgentStatus(subject_id, "paused");
+            pending_agent_resumes_.erase(subject_id);
             addChatLine(L"System",
-                requester_label + L" still does not approve " + subject_label() +
-                    L" after repeated revisions. Manual intervention is required.",
+                requester_label + L" still requested revisions for " + subject_label() +
+                    L" after " + std::to_wstring(kMaxReviewRounds) +
+                    L" review rounds. Team App is proceeding with the latest result so supervisors can redirect later.",
                 kErrorColor);
+            finalize_approved();
             return;
         }
 
@@ -7801,29 +8135,6 @@ void AppWindow::recordCompletionReview(const std::string& subject_id,
         // Escalate subworker model if review was rejected
         if (isSubworkerId(subject_id)) {
             maybeEscalateSubworkerModel(subject_id, "review_rejected", state.review_round);
-        }
-    };
-
-    auto finalize_approved = [&]() {
-        worker_finished_[subject_id] = true;
-        completion_review_states_.erase(subject_id);
-        updateAgentStatus(subject_id, "done");
-        restoreAgentVisibleStatus(reviewer_id);
-        markRelevantSupervisorsDirty(subject_id);
-        if (isSubworkerId(subject_id)) {
-            std::string parent_worker = parentWorkerIdForSubworker(subject_id);
-            if (!parent_worker.empty() && areAllSubworkersDone(parent_worker)) {
-                onSubworkersDone(parent_worker);
-            }
-            return;
-        }
-
-        if (!worker_finished_[subject_id]) {
-            return;
-        }
-        ++workers_done_;
-        if (workers_done_ >= kWorkerCount) {
-            onWorkersDone();
         }
     };
 
@@ -8048,6 +8359,11 @@ bool AppWindow::areAllSubworkersDone(const std::string& worker_id) const {
         if (it == worker_finished_.end() || !it->second) {
             return false;
         }
+        // A subworker with a pending completion review is not truly done —
+        // it may receive a revision request that resets worker_finished_.
+        if (completion_review_states_.contains(child_id)) {
+            return false;
+        }
     }
     return true;
 }
@@ -8085,6 +8401,13 @@ void AppWindow::onWorkersDone() {
         return;
     }
 
+    // Do not advance to synthesis if any worker or subworker still has a pending completion review.
+    for (const auto& [subject_id, state] : completion_review_states_) {
+        if (!worker_finished_[subject_id]) {
+            return;
+        }
+    }
+
     setPhase(Phase::Synthesis, "workers_done");
     oversight_round_ = 0;
     addChatLine(L"System", L"All worker task prompts completed. Erasmus is synthesizing the results.", kDimText);
@@ -8094,6 +8417,25 @@ void AppWindow::onWorkersDone() {
 
     std::string prompt = buildFinalSynthesisPrompt();
     routePromptToAgent("erasmus", prompt, L"System", false, "erasmus-synthesis");
+}
+
+bool AppWindow::demoteToExecutionPhase(const std::string& reason, const std::wstring& message) {
+    if (run_mode_ != TeamRunMode::Full ||
+        (phase_ != Phase::Synthesis && phase_ != Phase::Validation)) {
+        return false;
+    }
+
+    synthesis_result_.clear();
+    validation_result_.clear();
+    oversight_round_ = 0;
+    setPhase(Phase::Execution, reason);
+    setStatusText(0, L"Execution phase");
+    updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
+    updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
+    if (!message.empty()) {
+        addChatLine(L"System", message, kErrorColor);
+    }
+    return true;
 }
 
 void AppWindow::onSynthesisDone(const std::string& synthesis) {
@@ -8230,7 +8572,8 @@ void AppWindow::updateAgentStatus(const std::string& idPrefix, const std::string
     refreshTree();
 }
 
-void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt& raw_prompt) {
+void AppWindow::handleCompletedPrompt(const std::string& process_id, const CompletedPrompt& raw_prompt) {
+    AgentProcess* proc = runtimeSessionByProcessId(process_id);
     if (!proc) {
         return;
     }
@@ -8381,16 +8724,17 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
         }
         if (wants_revision) {
             if (review_round_ >= kMaxReviewRounds) {
-                if (triggerAutomaticPlanRecovery(
-                        L"Fenrus still wants revisions after the usual review rounds.",
-                        false)) {
-                    return;
-                }
-                updateAgentStatus("erasmus", "paused");
                 addChatLine(
                     L"System",
-                    L"Fenrus still requests plan revisions after repeated review rounds. Manual intervention is required before worker launch.",
+                    L"Fenrus still requested revisions after " +
+                        std::to_wstring(kMaxReviewRounds) +
+                        L" plan review rounds. Team App is proceeding with the current plan so supervisors can redirect execution later.",
                     kErrorColor);
+                if (run_mode_ == TeamRunMode::Simple) {
+                    launchSimpleExecution();
+                } else {
+                    spawnWorkers(erasmus_plan_);
+                }
                 return;
             }
             ++review_round_;
@@ -8441,7 +8785,8 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
     }
 
     if (isPrimaryWorkerId(base_id) &&
-        (startsWith(prompt.tag, base_id + "-synthesis") || startsWith(prompt.tag, base_id + "-rework"))) {
+        (startsWith(prompt.tag, base_id + "-synthesis") || startsWith(prompt.tag, base_id + "-rework") ||
+         startsWith(prompt.tag, base_id + "-redirect"))) {
         addChatLine(label, toWide(prompt.response), color);
         maybeRequestEranaCommentary(
             base_id + "-review",
@@ -8613,7 +8958,8 @@ void AppWindow::handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt&
     addChatLine(label, toWide(prompt.response), color);
 }
 
-void AppWindow::handleAgentTermination(AgentProcess* proc) {
+void AppWindow::handleAgentTermination(const std::string& process_id) {
+    AgentProcess* proc = runtimeSessionByProcessId(process_id);
     if (!proc) {
         return;
     }
@@ -8743,7 +9089,7 @@ void AppWindow::handleAgentTermination(AgentProcess* proc) {
             if (auto tagged = extractTaggedText(output, tag)) {
                 response = *tagged;
             }
-            handleCompletedPrompt(proc, CompletedPrompt{ tag, response });
+            handleCompletedPrompt(proc->id, CompletedPrompt{ tag, response });
             legacy_prompt_tags_.erase(tag_it);
             legacy_prompt_agents_.erase(proc->id);
             legacy_prompt_bodies_.erase(proc->id);
@@ -9745,6 +10091,7 @@ void AppWindow::initAutomation() {
             {"run_log_path", run_log_path_.u8string()}
         }.dump());
     appendRunLogEvent("session_start");
+    writeBeaconFile();
     refreshRecentRestoreEntries();
 }
 
@@ -9800,7 +10147,7 @@ void AppWindow::cleanupAutomationArtifactsOnExit() {
 }
 
 void AppWindow::pruneStaleArtifactDirectories() {
-    auto prune_empty_children = [](const std::filesystem::path& root) {
+    auto prune_children = [](const std::filesystem::path& root, bool remove_closed_sessions) {
         if (root.empty()) {
             return;
         }
@@ -9808,21 +10155,58 @@ void AppWindow::pruneStaleArtifactDirectories() {
         if (!std::filesystem::exists(root, ec) || !std::filesystem::is_directory(root, ec)) {
             return;
         }
+        auto now = std::filesystem::file_time_type::clock::now();
+        constexpr auto kMaxAge = std::chrono::hours(24);
+
         for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
             if (ec || !entry.is_directory(ec)) {
                 continue;
             }
             std::error_code child_ec;
+            // Always remove empty directories
             if (std::filesystem::is_empty(entry.path(), child_ec)) {
                 std::filesystem::remove(entry.path(), child_ec);
+                continue;
             }
+            if (!remove_closed_sessions) continue;
+
+            // Check if this directory has a session_end event and is old enough to prune
+            auto last_write = entry.last_write_time(child_ec);
+            if (child_ec) continue;
+            auto age = now - last_write;
+            if (age < kMaxAge) continue;
+
+            // Check if the owning process is still alive by extracting PID from dir name
+            // Format: _auto_<PID>_<timestamp>
+            std::string dirname = entry.path().filename().string();
+            DWORD dir_pid = 0;
+            if (auto first_underscore = dirname.find('_', 1); first_underscore != std::string::npos) {
+                if (auto second_underscore = dirname.find('_', first_underscore + 1); second_underscore != std::string::npos) {
+                    std::string pid_str = dirname.substr(first_underscore + 1, second_underscore - first_underscore - 1);
+                    try { dir_pid = static_cast<DWORD>(std::stoul(pid_str)); } catch (...) {}
+                }
+            }
+            // If we can't parse the PID or the process is dead, check for session_end
+            bool process_alive = false;
+            if (dir_pid > 0) {
+                HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, dir_pid);
+                if (hProc) {
+                    DWORD exit_code = 0;
+                    process_alive = GetExitCodeProcess(hProc, &exit_code) && exit_code == STILL_ACTIVE;
+                    CloseHandle(hProc);
+                }
+            }
+            if (process_alive) continue;
+
+            // Process is dead and dir is old — safe to remove
+            std::filesystem::remove_all(entry.path(), child_ec);
         }
     };
 
-    prune_empty_children(defaultRunArtifactRoot());
+    prune_children(defaultRunArtifactRoot(), false);
     std::error_code temp_ec;
     std::filesystem::path transient_root = std::filesystem::temp_directory_path(temp_ec) / "wizard_team_app" / "transient";
-    prune_empty_children(transient_root);
+    prune_children(transient_root, true);
 }
 
 void AppWindow::setPhase(Phase phase, const std::string& reason) {
@@ -10129,7 +10513,7 @@ void AppWindow::pollAutomation() {
         return;
     }
 
-    int seq = cmd.value("seq", -1);
+    long long seq = cmd.value("seq", -1LL);
     if (seq <= auto_last_seq_) {
         return;
     }
@@ -10143,6 +10527,40 @@ void AppWindow::pollAutomation() {
         std::string name = cmd.value("cmd", "");
         if (name == "snapshot") {
             resp.update(json::parse(buildSnapshot()));
+        } else if (name == "inspect") {
+            bool include_chat = cmd.value("include_chat", true);
+            bool include_summary = cmd.value("include_summary", true);
+            bool include_terminals = cmd.value("include_terminals", true);
+            resp["status"] = "ok";
+            resp["snapshot"] = json::parse(buildSnapshot());
+            if (include_chat) {
+                resp["chat"] = json::array();
+                {
+                    std::lock_guard lock(chat_mutex_);
+                    for (const auto& line : chat_lines_) {
+                        resp["chat"].push_back({
+                            {"sender", toUtf8(line.sender)},
+                            {"text", toUtf8(line.text)},
+                            {"plan_related", line.plan_related},
+                        });
+                    }
+                }
+            }
+            if (include_summary) {
+                resp["summary_text"] = toUtf8(controlText(summary_text_));
+            }
+            if (include_terminals) {
+                json terminals = json::object();
+                std::function<void(const std::vector<TreeAgent>&)> append_terminals =
+                    [&](const std::vector<TreeAgent>& agents) {
+                        for (const auto& agent : agents) {
+                            terminals[agent.id] = buildAgentTranscript(agent.id);
+                            append_terminals(agent.children);
+                        }
+                    };
+                append_terminals(tree_agents_);
+                resp["terminals_by_agent"] = std::move(terminals);
+            }
         } else if (name == "create_team") {
             SetWindowTextW(prompt_edit_, toWide(cmd.value("task", "")).c_str());
             PostMessageW(go_button_, BM_CLICK, 0, 0);
@@ -10243,6 +10661,15 @@ void AppWindow::pollAutomation() {
             if (!ok) {
                 resp["msg"] = "restore failed";
             }
+        } else if (name == "get_automation_paths") {
+            resp["status"] = "ok";
+            resp["cmd_path"] = automation_cmd_path_.u8string();
+            resp["resp_path"] = automation_resp_path_.u8string();
+            resp["events_path"] = automation_events_path_.u8string();
+            resp["artifact_dir"] = artifact_dir_.u8string();
+            resp["run_artifact_dir"] = run_artifact_dir_.u8string();
+            std::error_code bec;
+            resp["beacon_path"] = (std::filesystem::temp_directory_path(bec) / "wizard_team_app" / "active_instances.json").u8string();
         } else {
             resp["status"] = "error";
             resp["msg"] = "unknown cmd";
@@ -10301,6 +10728,12 @@ std::string AppWindow::buildSnapshot() {
     snap["pending_resume_agents"] = pending_resume_agents;
     snap["automation_prefix"] = automation_prefix_;
     snap["artifact_dir"] = artifact_dir_.u8string();
+    snap["cmd_path"] = automation_cmd_path_.u8string();
+    snap["resp_path"] = automation_resp_path_.u8string();
+    {
+        std::error_code bec;
+        snap["beacon_path"] = (std::filesystem::temp_directory_path(bec) / "wizard_team_app" / "active_instances.json").u8string();
+    }
     snap["run_artifact_dir"] = run_artifact_dir_.u8string();
     snap["run_log_path"] = run_log_path_.u8string();
     snap["restore_state_path"] = restore_state_path_.u8string();
@@ -10404,10 +10837,20 @@ std::string AppWindow::buildSnapshot() {
     snap["recent_restore_sessions"] = recent;
     snap["token_metrics"] = json{
         {"total_agent_calls", token_metrics_.total_agent_calls},
+        {"preprocessed_calls", token_metrics_.preprocessed_calls},
+        {"local_llm_calls", token_metrics_.local_llm_calls},
+        {"fallback_count", token_metrics_.fallback_count},
+        {"estimated_tokens_saved", token_metrics_.estimated_tokens_saved},
+        {"interactive_sessions", token_metrics_.interactive_sessions},
         {"subworker_light_model_launches", token_metrics_.subworker_light_model_launches},
         {"subworker_strong_model_launches", token_metrics_.subworker_strong_model_launches},
         {"subworker_escalations", token_metrics_.subworker_escalations},
     };
+    json completion_reviews = json::object();
+    for (const auto& [agent_id, review] : completion_review_states_) {
+        completion_reviews[agent_id] = completionReviewStateToJson(review);
+    }
+    snap["completion_review_states"] = completion_reviews;
     return snap.dump();
 }
 
@@ -11338,6 +11781,36 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
         }
     }
 
+    bool normalized_phase_on_restore = false;
+    if (run_mode_ == TeamRunMode::Full &&
+        workers_launched_ &&
+        (phase_ == Phase::Synthesis || phase_ == Phase::Validation)) {
+        int completed_workers = 0;
+        for (const auto& worker_id : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+            if (worker_finished_[worker_id]) {
+                ++completed_workers;
+            }
+        }
+        workers_done_ = completed_workers;
+
+        bool has_open_execution_work = workers_done_ < kWorkerCount;
+        if (!has_open_execution_work) {
+            for (const auto& [subject_id, _] : completion_review_states_) {
+                if (!worker_finished_[subject_id]) {
+                    has_open_execution_work = true;
+                    break;
+                }
+            }
+        }
+        if (has_open_execution_work) {
+            synthesis_result_.clear();
+            validation_result_.clear();
+            phase_ = Phase::Execution;
+            oversight_round_ = 0;
+            normalized_phase_on_restore = true;
+        }
+    }
+
     SetWindowTextW(prompt_edit_, toWide(payload.value("prompt_edit", std::string{})).c_str());
     SetWindowTextW(chat_input_, toWide(payload.value("chat_input", std::string{})).c_str());
     SetWindowTextW(terminal_input_, toWide(payload.value("terminal_input", std::string{})).c_str());
@@ -11390,6 +11863,12 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
         restore_message += L" Previous exit was clean.";
     }
     addChatLine(L"System", restore_message, restore_color);
+    if (normalized_phase_on_restore) {
+        addChatLine(
+            L"System",
+            L"Restore reopened worker review, so the session was returned to execution before resuming.",
+            kErrorColor);
+    }
     appendRunLogEvent("session_restored", state_path.string());
 
     // Post-restore repair: recover erasmus_plan_ from process output buffers
@@ -11489,6 +11968,90 @@ void AppWindow::shutdownAutomation() {
             {"shutdown_reason", shutdown_reason_},
             {"run_log_path", run_log_path_.u8string()}
         }.dump());
+    removeBeaconEntry();
+}
+
+void AppWindow::writeBeaconFile() {
+    std::error_code ec;
+    std::filesystem::path beacon_dir = std::filesystem::temp_directory_path(ec) / "wizard_team_app";
+    std::filesystem::create_directories(beacon_dir, ec);
+    std::filesystem::path beacon_path = beacon_dir / "active_instances.json";
+
+    json instances = json::array();
+    // Read existing entries (other running instances)
+    {
+        std::ifstream input(beacon_path, std::ios::binary);
+        if (input) {
+            std::string data((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+            input.close();
+            try {
+                json existing = json::parse(data);
+                if (existing.is_array()) {
+                    DWORD my_pid = GetCurrentProcessId();
+                    for (const auto& entry : existing) {
+                        DWORD pid = entry.value("pid", 0u);
+                        if (pid == my_pid) continue;
+                        // Check if the process is still alive
+                        HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+                        if (hProc) {
+                            DWORD exit_code = 0;
+                            if (GetExitCodeProcess(hProc, &exit_code) && exit_code == STILL_ACTIVE) {
+                                instances.push_back(entry);
+                            }
+                            CloseHandle(hProc);
+                        }
+                    }
+                }
+            } catch (...) {}
+        }
+    }
+
+    // Add our entry
+    json my_entry;
+    my_entry["pid"] = static_cast<unsigned int>(GetCurrentProcessId());
+    my_entry["hwnd"] = static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(hwnd_));
+    my_entry["session_id"] = session_id_;
+    my_entry["artifact_dir"] = artifact_dir_.u8string();
+    my_entry["cmd_path"] = automation_cmd_path_.u8string();
+    my_entry["resp_path"] = automation_resp_path_.u8string();
+    my_entry["events_path"] = automation_events_path_.u8string();
+    my_entry["run_artifact_dir"] = run_artifact_dir_.u8string();
+    my_entry["started_at"] = static_cast<unsigned long long>(GetTickCount64());
+    instances.push_back(my_entry);
+
+    std::ofstream out(beacon_path, std::ios::binary | std::ios::trunc);
+    if (out) {
+        out << instances.dump(2);
+    }
+}
+
+void AppWindow::removeBeaconEntry() {
+    std::error_code ec;
+    std::filesystem::path beacon_path = std::filesystem::temp_directory_path(ec) / "wizard_team_app" / "active_instances.json";
+    if (!std::filesystem::exists(beacon_path, ec)) return;
+
+    std::ifstream input(beacon_path, std::ios::binary);
+    if (!input) return;
+    std::string data((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    input.close();
+
+    try {
+        json existing = json::parse(data);
+        if (!existing.is_array()) return;
+
+        json remaining = json::array();
+        DWORD my_pid = GetCurrentProcessId();
+        for (const auto& entry : existing) {
+            if (entry.value("pid", 0u) != my_pid) {
+                remaining.push_back(entry);
+            }
+        }
+
+        std::ofstream out(beacon_path, std::ios::binary | std::ios::trunc);
+        if (out) {
+            out << remaining.dump(2);
+        }
+    } catch (...) {}
 }
 
 bool AppWindow::ensureCodexEnvironment(const LaunchProfile& profile, const std::string& cwd) {

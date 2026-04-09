@@ -113,6 +113,7 @@ private:
     void onSimpleExecutionDone(const std::string& executor_id, const std::string& result);
     void spawnWorkers(const std::string& erasmusPlan);
     void onWorkersDone();
+    bool demoteToExecutionPhase(const std::string& reason, const std::wstring& message = {});
     void onSynthesisDone(const std::string& synthesis);
     void onValidationDone(const std::string& validation);
     void updateAgentStatus(const std::string& idPrefix, const std::string& newStatus);
@@ -133,6 +134,7 @@ private:
     std::string derivedVisibleStatus(const std::string& agent_id) const;
     std::string buildAgentStatusReason(const std::string& agent_id) const;
     std::string buildApprovalState(const std::string& agent_id) const;
+    bool completionReviewReachedLimit(const std::string& subject_id) const;
     std::vector<std::string> pendingReviewSubjectsForReviewer(const std::string& reviewer_id) const;
     void restoreAgentVisibleStatus(const std::string& agent_id);
     void sendChatToErasmus();
@@ -146,6 +148,29 @@ private:
     std::string nextTag(const std::string& prefix);
     std::string resolveAgentIdForProcess(const std::string& process_id) const;
     AgentProcess* latestProcessForAgent(const std::string& agent_id) const;
+    std::vector<AgentProcess*> runtimeSessions() const;
+    AgentProcess* runtimeSessionByProcessId(const std::string& process_id) const;
+    std::string spawnRuntimeSession(const std::string& process_id,
+                                    const std::string& role,
+                                    const std::wstring& label,
+                                    const LaunchProfile& profile,
+                                    const std::string& prompt,
+                                    const std::string& cwd);
+    std::string restoreRuntimeSession(const nlohmann::json& state);
+    void clearRuntimeSessions();
+    bool queueRuntimePrompt(const std::string& process_id, const std::string& prompt,
+                            const std::string& tag, bool resume_context = true,
+                            bool prioritize = false);
+    bool sendRuntimeInput(const std::string& agent_id, const std::string& text,
+                          bool append_newline = true);
+    void resizeRuntimeSession(const std::string& agent_id, short cols, short rows);
+    void pollRuntimeOutput();
+    std::optional<nlohmann::json> snapshotRuntimeSession(const std::string& process_id) const;
+    bool resumeRuntimeSession(const std::string& process_id);
+    bool interruptRuntimeSession(const std::string& agent_id, const std::string& reason,
+                                 bool requeue_active_task = false);
+    bool abortRuntimeSession(const std::string& agent_id, const std::string& reason);
+    void markRuntimeSessionCompletionHandled(const std::string& process_id);
     bool hasPendingResume(const std::string& agent_id) const;
     bool agentNeedsRecoveryAttention(const std::string& agent_id) const;
     std::string buildAgentAttentionSummary(const std::string& agent_id) const;
@@ -201,7 +226,6 @@ private:
     bool probeNetworkAvailability() const;
     void monitorConnectivityAndResume();
     int resumePendingAgentPrompts(const std::wstring& trigger_source, bool automatic_only);
-    bool triggerAutomaticPlanRecovery(const std::wstring& reason, bool from_state_audit);
     void showRecentRestoreMenu();
     bool restoreSessionFromPath(const std::filesystem::path& path, bool interactive_request);
     void persistRestorableSessionState(bool shutdown_snapshot);
@@ -216,10 +240,10 @@ private:
     void handleValidationFailure(const std::string& validation);
     bool areAllSubworkersDone(const std::string& worker_id) const;
     void onSubworkersDone(const std::string& worker_id);
-    AgentProcess* ensureAgentSession(const std::string& id, const std::wstring& label,
-                                     const std::string& role, const std::string& cwd);
-    void handleCompletedPrompt(AgentProcess* proc, const CompletedPrompt& prompt);
-    void handleAgentTermination(AgentProcess* proc);
+    std::string ensureAgentSession(const std::string& id, const std::wstring& label,
+                                   const std::string& role, const std::string& cwd);
+    void handleCompletedPrompt(const std::string& process_id, const CompletedPrompt& prompt);
+    void handleAgentTermination(const std::string& process_id);
     void scheduleSelfRebuild();
     std::string classifySubworkerComplexity(const std::string& section,
                                                const std::string& worker_assignment);
@@ -231,6 +255,8 @@ private:
     void initAutomation();
     void pollAutomation();
     void shutdownAutomation();
+    void writeBeaconFile();
+    void removeBeaconEntry();
     void cleanupAutomationArtifactsOnExit();
     void pruneStaleArtifactDirectories();
     void initRunLog();
@@ -444,7 +470,7 @@ private:
     std::atomic<unsigned long long> project_scan_generation_{ 0 };
     std::atomic<bool> network_probe_in_flight_{ false };
 
-    int auto_last_seq_ = 0;
+    long long auto_last_seq_ = 0;
     std::string mcp_status_ = "not_checked";
     std::string mcp_detail_;
     std::string trust_status_ = "not_checked";
@@ -467,6 +493,8 @@ private:
     std::map<std::string, std::string> agent_stall_progress_marker_;
     std::map<std::string, unsigned long long> agent_last_state_audit_recovery_tick_;
     std::map<std::string, size_t> agent_state_audit_output_size_;
+    std::map<std::string, unsigned long long> review_recovery_next_tick_;
+    std::map<std::string, int> review_recovery_attempts_;
     bool state_audit_running_ = false;
     unsigned long long last_restore_state_persist_tick_ = 0;
     unsigned long long last_team_plan_refresh_tick_ = 0;

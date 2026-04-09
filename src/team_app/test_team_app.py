@@ -1643,7 +1643,7 @@ class TestStateAuditRestoreRecovery(TimeoutTestCase):
 
 
 class TestPlanReviewRevisionLimit(TimeoutTestCase):
-    def test_plan_review_limit_triggers_automatic_rewrite_recovery(self):
+    def test_plan_review_limit_proceeds_with_current_plan(self):
         prefix = make_automation_prefix("plan_review_limit")
         restore_state_path = scratch_file_for(prefix + "_seed", "session_restore.json")
         state_file = scratch_file_for(prefix, "fake_agent_state.json")
@@ -1783,18 +1783,10 @@ class TestPlanReviewRevisionLimit(TimeoutTestCase):
         )
         client = AutomationClient(prefix)
         try:
-            client.wait_for(
-                lambda _current: any(
-                    "rewrite the team plan from scratch" in entry.get("prompt", "").lower()
-                    for entry in read_jsonl(capture_path)
-                ),
-                PIPELINE_TIMEOUT,
-                "automatic from-scratch plan recovery prompt was not queued",
-            )
             snap = client.wait_for(
                 lambda current: current["phase"] in {"execution", "synthesis", "validation", "complete"},
                 PIPELINE_TIMEOUT,
-                "automatic plan recovery never advanced the run beyond planning",
+                "plan review limit never advanced the run beyond planning",
             )
             self.assertNotEqual(snap["agent_status_by_agent"]["erasmus"], "paused")
 
@@ -1808,15 +1800,12 @@ class TestPlanReviewRevisionLimit(TimeoutTestCase):
                 entry for entry in entries
                 if "Fenrus reviewed your plan and requested revisions." in entry.get("prompt", "")
             ]
-            self.assertTrue(revise_prompts, entries)
-            self.assertTrue(
-                any("rewrite the team plan from scratch" in entry.get("prompt", "").lower() for entry in revise_prompts),
-                revise_prompts,
-            )
+            self.assertFalse(revise_prompts, revise_prompts)
 
             chat = client.get_chat()
             chat_text = " ".join(line.get("text", "") for line in chat)
             self.assertIn("DECISION: REVISE", chat_text)
+            self.assertIn("Team App is proceeding with the current plan", chat_text)
             self.assertIn("Workers are launching in live terminal sessions", chat_text)
             self.assertNotIn("Manual intervention is required before worker launch.", chat_text)
         finally:
@@ -2010,6 +1999,71 @@ class TestStateAuditStatusRepair(TimeoutTestCase):
                     snap["agent_status_reason_by_agent"]["worker-2"],
                 )
             self.assertGreaterEqual(snap["open_incident_count"], 0)
+        finally:
+            kill_app(proc)
+            clean_auto_files(source_prefix)
+            clean_auto_files(restore_prefix)
+            if state_file.exists():
+                state_file.unlink()
+
+    def test_restore_audit_passes_through_completion_review_limit(self):
+        source_prefix = make_automation_prefix("audit_completion_limit_src")
+        restore_prefix = make_automation_prefix("audit_completion_limit_dst")
+        restore_state_path, state_file = self._capture_execution_restore_state(source_prefix)
+
+        payload = json.loads(restore_state_path.read_text(encoding="utf-8"))
+        payload["processes"] = []
+        payload["pending_agent_resumes"] = {}
+        payload["phase"] = "execution"
+        payload["workers_done"] = 2
+        payload["synthesis_result"] = ""
+        payload["validation_result"] = ""
+        for key in list(payload.get("worker_finished", {}).keys()):
+            payload["worker_finished"][key] = True
+        payload["worker_finished"]["worker-1"] = False
+        payload["last_completed_response"]["worker-1"] = "Completed worker result awaiting limit pass-through."
+        payload["completion_review_states"] = {
+            "worker-1": {
+                "primary_reviewer": "erasmus",
+                "secondary_reviewer": "fenrus",
+                "primary_review": "The worker result still needs another change before acceptance.\nDECISION: REVISE",
+                "secondary_review": "",
+                "review_round": 3,
+                "primary_review_complete": True,
+                "secondary_review_complete": False,
+                "primary_wants_revision": True,
+                "secondary_wants_revision": False,
+            }
+        }
+        for agent in payload.get("tree_agents", []):
+            for child in agent.get("children", []):
+                if child.get("id") == "worker-1":
+                    child["status"] = "awaiting_review"
+        restore_state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+        proc = launch_app(
+            automation_prefix=restore_prefix,
+            extra_env={"WIZARD_FAKE_AGENT_STATE": str(state_file)},
+            args=["--restore-run", str(restore_state_path)],
+        )
+        client = AutomationClient(restore_prefix)
+        try:
+            client.wait_for_chat_text(
+                "Team App is proceeding with the latest result so supervisors can redirect later.",
+                PIPELINE_TIMEOUT,
+            )
+            snap = client.wait_for(
+                lambda current: current["agent_status_by_agent"].get("worker-1") == "done"
+                and current["phase"] in {"synthesis", "validation", "complete"},
+                PIPELINE_TIMEOUT,
+                "state audit did not pass through the completion review limit",
+            )
+            self.assertEqual(snap["agent_status_by_agent"].get("worker-1"), "done")
+            self.assertNotEqual(snap["agent_status_by_agent"].get("worker-1"), "paused")
+            audit_log = Path(snap["run_artifact_dir"]) / "state_audit_issues.md"
+            self.assertTrue(audit_log.exists(), audit_log)
+            audit_text = audit_log.read_text(encoding="utf-8")
+            self.assertIn("Passed Through Completion Review Limit", audit_text)
         finally:
             kill_app(proc)
             clean_auto_files(source_prefix)
