@@ -448,6 +448,23 @@ void configureDropDownListCombo(HWND hwnd) {
     if (!hwnd) {
         return;
     }
+    HDC hdc = GetDC(hwnd);
+    HFONT font = reinterpret_cast<HFONT>(SendMessageW(hwnd, WM_GETFONT, 0, 0));
+    HFONT old_font = nullptr;
+    TEXTMETRICW tm{};
+    if (hdc && font) {
+        old_font = static_cast<HFONT>(SelectObject(hdc, font));
+    }
+    if (hdc) {
+        GetTextMetricsW(hdc, &tm);
+        if (old_font) {
+            SelectObject(hdc, old_font);
+        }
+        ReleaseDC(hwnd, hdc);
+    }
+    int item_height = std::max<int>(tm.tmHeight + 10, 24);
+    SendMessageW(hwnd, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), item_height);
+    SendMessageW(hwnd, CB_SETITEMHEIGHT, 0, item_height);
     int count = ComboBox_GetCount(hwnd);
     if (count > 0) {
         SendMessageW(hwnd, CB_SETMINVISIBLE, static_cast<WPARAM>(count), 0);
@@ -464,6 +481,79 @@ void moveDropDownListCombo(HWND hwnd, int x, int y, int width, int closed_height
         total_height = std::max(total_height, static_cast<int>(rc.bottom - rc.top));
     }
     MoveWindow(hwnd, x, y, width, total_height, TRUE);
+}
+
+std::wstring comboItemText(HWND hwnd, UINT item_id) {
+    if (!hwnd) {
+        return {};
+    }
+    if (item_id == static_cast<UINT>(-1)) {
+        int current = ComboBox_GetCurSel(hwnd);
+        if (current < 0) {
+            int text_len = GetWindowTextLengthW(hwnd);
+            if (text_len <= 0) {
+                return {};
+            }
+            std::wstring current_text(static_cast<size_t>(text_len + 1), L'\0');
+            int written = GetWindowTextW(hwnd, current_text.data(), text_len + 1);
+            current_text.resize(static_cast<size_t>(std::max(written, 0)));
+            return current_text;
+        }
+        item_id = static_cast<UINT>(current);
+    }
+    int len = ComboBox_GetLBTextLen(hwnd, static_cast<int>(item_id));
+    if (len <= 0) {
+        return {};
+    }
+    std::wstring text(static_cast<size_t>(len + 1), L'\0');
+    int written = ComboBox_GetLBText(hwnd, static_cast<int>(item_id), text.data());
+    text.resize(static_cast<size_t>(std::max(written, 0)));
+    return text;
+}
+
+void drawOwnerCombo(const DRAWITEMSTRUCT* dis) {
+    if (!dis || dis->CtlType != ODT_COMBOBOX || !dis->hDC) {
+        return;
+    }
+
+    RECT rc = dis->rcItem;
+    const bool disabled = (dis->itemState & ODS_DISABLED) != 0;
+    const bool selected = (dis->itemState & ODS_SELECTED) != 0;
+    const bool focus = (dis->itemState & ODS_FOCUS) != 0;
+    const bool combo_field = (dis->itemState & ODS_COMBOBOXEDIT) != 0 || dis->itemID == static_cast<UINT>(-1);
+
+    COLORREF fill = kEditBg;
+    COLORREF text = disabled ? kDimText : kTextColor;
+    if (selected && !combo_field) {
+        fill = RGB(42, 32, 0);
+        text = RGB(255, 248, 170);
+    }
+
+    fillSolidRect(dis->hDC, rc, fill);
+    InflateRect(&rc, -6, -1);
+    SetBkMode(dis->hDC, TRANSPARENT);
+    SetTextColor(dis->hDC, text);
+
+    HFONT font = reinterpret_cast<HFONT>(SendMessageW(dis->hwndItem, WM_GETFONT, 0, 0));
+    HFONT old_font = nullptr;
+    if (!font) {
+        font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+    }
+    if (font) {
+        old_font = static_cast<HFONT>(SelectObject(dis->hDC, font));
+    }
+
+    std::wstring text_value = comboItemText(dis->hwndItem, dis->itemID);
+    DrawTextW(dis->hDC, text_value.c_str(), -1, &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    if (old_font) {
+        SelectObject(dis->hDC, old_font);
+    }
+    if (focus) {
+        RECT focus_rc = dis->rcItem;
+        InflateRect(&focus_rc, -3, -3);
+        DrawFocusRect(dis->hDC, &focus_rc);
+    }
 }
 
 void drawOwnerButton(const DRAWITEMSTRUCT* dis) {
@@ -2286,8 +2376,20 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             drawOwnerButton(dis);
             return TRUE;
         }
+        if (dis && dis->CtlType == ODT_COMBOBOX) {
+            drawOwnerCombo(dis);
+            return TRUE;
+        }
         if (dis && dis->CtlType == ODT_TAB) {
             drawOwnerTab(dis);
+            return TRUE;
+        }
+        break;
+    }
+    case WM_MEASUREITEM: {
+        auto* mis = reinterpret_cast<MEASUREITEMSTRUCT*>(lp);
+        if (mis && mis->CtlType == ODT_COMBOBOX) {
+            mis->itemHeight = 24;
             return TRUE;
         }
         break;
@@ -2585,9 +2687,9 @@ void AppWindow::createToolbar(HWND parent, HINSTANCE hInst) {
     SendMessageW(team_mode_label_, WM_SETFONT, reinterpret_cast<WPARAM>(font_bold_), TRUE);
 
     team_mode_combo_ = CreateWindowExW(0, WC_COMBOBOXW, L"",
-        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
+        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_TABSTOP,
         0, 0, 0, 200, parent, reinterpret_cast<HMENU>(IDC_TEAM_MODE), hInst, nullptr);
-    enableDarkChrome(team_mode_combo_, L"DarkMode_CFD");
+    enableDarkChrome(team_mode_combo_);
     SendMessageW(team_mode_combo_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
     ComboBox_AddString(team_mode_combo_, L"Simple");
     ComboBox_AddString(team_mode_combo_, L"Full");
@@ -2595,9 +2697,9 @@ void AppWindow::createToolbar(HWND parent, HINSTANCE hInst) {
     configureDropDownListCombo(team_mode_combo_);
 
     launcher_combo_ = CreateWindowExW(0, WC_COMBOBOXW, L"",
-        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
+        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_TABSTOP,
         0, 0, 0, 200, parent, reinterpret_cast<HMENU>(IDC_LAUNCHER_COMBO), hInst, nullptr);
-    enableDarkChrome(launcher_combo_, L"DarkMode_CFD");
+    enableDarkChrome(launcher_combo_);
     SendMessageW(launcher_combo_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
     ComboBox_AddString(launcher_combo_, L"Claude Code");
     ComboBox_AddString(launcher_combo_, L"Codex");
@@ -2612,9 +2714,9 @@ void AppWindow::createToolbar(HWND parent, HINSTANCE hInst) {
     SendMessageW(fenrus_label_, WM_SETFONT, reinterpret_cast<WPARAM>(font_bold_), TRUE);
 
     fenrus_combo_ = CreateWindowExW(0, WC_COMBOBOXW, L"",
-        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
+        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_TABSTOP,
         0, 0, 0, 200, parent, reinterpret_cast<HMENU>(IDC_FENRUS_LAUNCHER_COMBO), hInst, nullptr);
-    enableDarkChrome(fenrus_combo_, L"DarkMode_CFD");
+    enableDarkChrome(fenrus_combo_);
     SendMessageW(fenrus_combo_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
     ComboBox_AddString(fenrus_combo_, L"Default");
     ComboBox_AddString(fenrus_combo_, L"Claude Code");
@@ -2761,7 +2863,7 @@ void AppWindow::createTabPanel(HWND parent, HINSTANCE hInst) {
     SendMessageW(terminal_meta_label_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
 
     terminal_mode_combo_ = CreateWindowExW(0, WC_COMBOBOXW, L"",
-        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
+        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_TABSTOP,
         0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_TERMINAL_MODE), hInst, nullptr);
     enableDarkChrome(terminal_mode_combo_);
     SendMessageW(terminal_mode_combo_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
