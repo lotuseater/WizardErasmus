@@ -2396,7 +2396,14 @@ int AppWindow::run(HINSTANCE hInstance, int nCmdShow) {
         CW_USEDEFAULT, CW_USEDEFAULT, kWindowWidth, kWindowHeight,
         nullptr, nullptr, hInstance, nullptr);
 
-    int show_cmd = background_launch_mode_ ? SW_SHOWNOACTIVATE : nCmdShow;
+    int show_cmd = nCmdShow;
+    if (background_launch_mode_) {
+        show_cmd = SW_SHOWNOACTIVATE;
+    } else if (show_cmd == SW_HIDE || show_cmd == 0) {
+        // Detached/script-driven launches often arrive with SW_HIDE even
+        // though Team App is expected to show a real interactive window.
+        show_cmd = SW_SHOWNORMAL;
+    }
     ShowWindow(hwnd, show_cmd);
     if (background_launch_mode_) {
         SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0,
