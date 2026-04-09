@@ -2434,6 +2434,13 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CREATE:
         onCreate(hwnd);
         return 0;
+    case WM_ENTERSIZEMOVE:
+        in_move_size_loop_ = true;
+        return 0;
+    case WM_EXITSIZEMOVE:
+        in_move_size_loop_ = false;
+        flushDeferredUiWorkAfterMoveSize();
+        return 0;
     case WM_SIZE:
         onSize(LOWORD(lp), HIWORD(lp));
         return 0;
@@ -3928,6 +3935,34 @@ LRESULT AppWindow::onNotify(NMHDR* nmhdr) {
 }
 
 void AppWindow::onTimer(UINT_PTR id) {
+    if (in_move_size_loop_) {
+        switch (id) {
+        case IDT_OUTPUT_POLL:
+            deferred_output_poll_ = true;
+            return;
+        case IDT_AUTOMATION:
+            deferred_automation_poll_ = true;
+            return;
+        case IDT_TREE_REFRESH:
+            deferred_tree_refresh_ = true;
+            return;
+        case IDT_OVERSIGHT:
+            deferred_oversight_poll_ = true;
+            return;
+        case IDT_NETWORK:
+            deferred_network_poll_ = true;
+            return;
+        case IDT_DEFERRED_RESUME:
+            deferred_resume_poll_ = true;
+            KillTimer(hwnd_, IDT_DEFERRED_RESUME);
+            return;
+        case IDT_SIDEBAR_ART:
+            return;
+        default:
+            break;
+        }
+    }
+
     switch (id) {
     case IDT_OUTPUT_POLL: {
         // Re-entrancy guard: handleCompletedPrompt and pollAutomation can
@@ -4066,6 +4101,33 @@ void AppWindow::onTimer(UINT_PTR id) {
         break;
     default:
         break;
+    }
+}
+
+void AppWindow::flushDeferredUiWorkAfterMoveSize() {
+    if (deferred_automation_poll_) {
+        deferred_automation_poll_ = false;
+        onTimer(IDT_AUTOMATION);
+    }
+    if (deferred_output_poll_) {
+        deferred_output_poll_ = false;
+        onTimer(IDT_OUTPUT_POLL);
+    }
+    if (deferred_tree_refresh_) {
+        deferred_tree_refresh_ = false;
+        onTimer(IDT_TREE_REFRESH);
+    }
+    if (deferred_oversight_poll_) {
+        deferred_oversight_poll_ = false;
+        onTimer(IDT_OVERSIGHT);
+    }
+    if (deferred_network_poll_) {
+        deferred_network_poll_ = false;
+        onTimer(IDT_NETWORK);
+    }
+    if (deferred_resume_poll_) {
+        deferred_resume_poll_ = false;
+        onTimer(IDT_DEFERRED_RESUME);
     }
 }
 
@@ -11071,8 +11133,10 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
     // UI responsive between spawns.
     SetTimer(hwnd_, IDT_DEFERRED_RESUME, 500, nullptr);
 
-    persistRestorableSessionState(false);
-    last_restore_state_persist_tick_ = static_cast<unsigned long long>(GetTickCount64());
+    // Let the next regular tree-refresh tick persist the restored session.
+    // Writing the full restore snapshot synchronously here can stall the UI
+    // while the window is still painting its first post-restore frame.
+    last_restore_state_persist_tick_ = 0;
     return true;
 }
 

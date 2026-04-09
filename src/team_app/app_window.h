@@ -78,6 +78,7 @@ private:
     LRESULT onNotify(NMHDR* nmhdr);
     void onTimer(UINT_PTR id);
     void onDestroy();
+    void flushDeferredUiWorkAfterMoveSize();
 
     void createToolbar(HWND parent, HINSTANCE hInst);
     void createTreeView(HWND parent, HINSTANCE hInst);
@@ -491,6 +492,13 @@ private:
     bool recent_restore_fallback_scanned_ = false;
     bool headless_prompts_ = false;
     bool background_launch_mode_ = false;
+    bool in_move_size_loop_ = false;
+    bool deferred_output_poll_ = false;
+    bool deferred_automation_poll_ = false;
+    bool deferred_tree_refresh_ = false;
+    bool deferred_oversight_poll_ = false;
+    bool deferred_network_poll_ = false;
+    bool deferred_resume_poll_ = false;
     bool network_available_ = true;
     int network_probe_failures_ = 0;
     mutable std::atomic<unsigned long long> last_full_network_probe_tick_{ 0 };
