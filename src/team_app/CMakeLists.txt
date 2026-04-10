@@ -13,6 +13,11 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     endif()
 endif()
 
+set(team_app_shared_sources
+    team_prompt_builder.cpp
+    team_workflow_controller.cpp
+)
+
 set(team_app_windows_sources
     main.cpp
     app_window.cpp
@@ -48,6 +53,7 @@ if(WIN32)
     find_package(nlohmann_json CONFIG REQUIRED)
 
     add_executable(wizard_team_app WIN32
+        ${team_app_shared_sources}
         ${team_app_windows_sources}
     )
     set_target_properties(wizard_team_app PROPERTIES
@@ -74,6 +80,7 @@ elseif(APPLE)
     enable_language(OBJCXX)
 
     add_executable(wizard_team_app MACOSX_BUNDLE
+        ${team_app_shared_sources}
         ${team_app_macos_sources}
         ${team_app_macos_support_files}
     )

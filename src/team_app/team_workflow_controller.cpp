@@ -1,0 +1,3317 @@
+// Platform-neutral workflow controller — query functions and phase transitions.
+// Delegates UI notifications to WorkflowDelegate.
+
+#include "team_workflow_controller.h"
+#include "team_workflow_delegate.h"
+#include "team_types.h"
+
+#include "team_prompt_builder.h"
+
+#include <algorithm>
+#include <cstdlib>
+#include <functional>
+#include <iomanip>
+#include <random>
+#include <set>
+#include <sstream>
+#include <string_view>
+
+using namespace team_app;
+
+namespace {
+
+// State audit constants (Step 5e — moved from app_window.cpp).
+constexpr unsigned long long kStateAuditIdleMs = 60000;
+constexpr unsigned long long kStateAuditRuntimeMs = 180000;
+constexpr unsigned long long kStateAuditServerWaitMs = 180000;
+constexpr unsigned long long kStateAuditRecoveryCooldownMs = 30000;
+
+// Supervisor directive constants (Step 5f — moved from app_window.cpp).
+constexpr std::size_t kMeaningfulSupervisorProgressBytes = 200;
+
+// Stall recovery constants (Step 5g — moved from app_window.cpp).
+constexpr unsigned long long kStalledRunRecoveryIdleMs = 120000;
+constexpr unsigned long long kStalledRunRecoveryRuntimeMs = 480000;
+constexpr unsigned long long kServerWaitRecoveryMs = 1800000;
+constexpr unsigned long long kLeaderServerWaitRecoveryMs = 600000;
+constexpr unsigned long long kStalledRunRecoveryCooldownMs = 30000;
+constexpr int kMaxStallRecoveriesWithoutProgress = 1;
+
+enum class StateAuditRuleId {
+    VisibleStatusMismatch,
+    StaleCompletionReview,
+    MissingReviewerTurn,
+    DuplicateRestoreLineage,
+};
+
+struct StateAuditIssue {
+    StateAuditRuleId id;
+    std::string subject_id;
+    std::string title;
+    std::string detail;
+};
+
+inline std::string stateAuditRuleCode(StateAuditRuleId id) {
+    switch (id) {
+    case StateAuditRuleId::VisibleStatusMismatch:
+        return "SA-STATUS-001";
+    case StateAuditRuleId::StaleCompletionReview:
+        return "SA-REVIEW-001";
+    case StateAuditRuleId::MissingReviewerTurn:
+        return "SA-REVIEW-002";
+    case StateAuditRuleId::DuplicateRestoreLineage:
+        return "SA-RESTORE-001";
+    }
+    return "SA-UNKNOWN";
+}
+
+inline unsigned long long envUnsignedLongLongOrDefault(const char* name,
+                                                       unsigned long long fallback) {
+    const char* raw = std::getenv(name);
+    if (!raw || !*raw) {
+        return fallback;
+    }
+    try {
+        return std::stoull(raw);
+    } catch (...) {
+        return fallback;
+    }
+}
+
+inline double envDoubleOrDefault(const char* name, double fallback) {
+    const char* raw = std::getenv(name);
+    if (!raw || !*raw) {
+        return fallback;
+    }
+    try {
+        return std::stod(raw);
+    } catch (...) {
+        return fallback;
+    }
+}
+
+inline bool looksLikeRecoverableCodexExecArgvBug(std::string_view detail) {
+    return detail.find("error: unexpected argument") != std::string_view::npos &&
+        (detail.find("Usage: codex exec") != std::string_view::npos ||
+         detail.find("Usage: claude exec") != std::string_view::npos);
+}
+
+}  // namespace
+
+TeamWorkflowController::TeamWorkflowController(TeamWorkflowState& state)
+    : s_(state) {}
+
+// ── Tag generation ───────────────────────────────────────────────
+
+std::string TeamWorkflowController::nextTag(const std::string& prefix) {
+    ++s_.task_counter;
+    std::ostringstream tag;
+    tag << prefix << "-" << s_.task_counter;
+    return tag.str();
+}
+
+// ── Pure queries ─────────────────────────────────────────────────
+
+std::string TeamWorkflowController::currentPhaseLabel() const {
+    switch (s_.phase) {
+    case Phase::Idle:       return "idle";
+    case Phase::Planning:   return "planning";
+    case Phase::Execution:  return "execution";
+    case Phase::Synthesis:  return "synthesis";
+    case Phase::Validation: return "validation";
+    case Phase::Complete:   return "complete";
+    }
+    return "unknown";
+}
+
+std::string TeamWorkflowController::synthesisAgentId() const {
+    return s_.synthesis_agent_id.empty() ? std::string("erasmus") : s_.synthesis_agent_id;
+}
+
+std::string TeamWorkflowController::validationAgentId() const {
+    return s_.validation_agent_id.empty() ? std::string("fenrus") : s_.validation_agent_id;
+}
+
+std::string TeamWorkflowController::leaderBaselineStatus(const std::string& leader_id) const {
+    if (!isLeaderId(leader_id)) {
+        return "waiting";
+    }
+
+    switch (s_.phase) {
+    case Phase::Planning:
+        if (leader_id == "erasmus") {
+            return "planning";
+        }
+        return s_.plan_review_pending ? "reviewing" : "waiting";
+    case Phase::Execution:
+        if (s_.run_mode == TeamRunMode::Simple) {
+            if (leader_id == s_.simple_execution_agent) {
+                auto finished_it = s_.worker_finished.find(leader_id);
+                return (finished_it != s_.worker_finished.end() && finished_it->second) ? "done" : "working";
+            }
+            if (leader_id == s_.simple_supervisor_agent) {
+                return "supervising";
+            }
+        }
+        return "supervising";
+    case Phase::Synthesis:
+        return leader_id == synthesisAgentId() ? "synthesizing" : "supervising";
+    case Phase::Validation:
+        if (s_.run_mode == TeamRunMode::Simple && leader_id == s_.simple_execution_agent) {
+            auto finished_it = s_.worker_finished.find(leader_id);
+            return (finished_it != s_.worker_finished.end() && finished_it->second) ? "done" : "awaiting_review";
+        }
+        return leader_id == validationAgentId() ? "reviewing" : "supervising";
+    case Phase::Complete:
+        return "complete";
+    case Phase::Idle:
+    default:
+        return "waiting";
+    }
+}
+
+bool TeamWorkflowController::hasPendingResume(const std::string& agent_id) const {
+    return s_.pending_agent_resumes.find(agent_id) != s_.pending_agent_resumes.end();
+}
+
+std::vector<std::string> TeamWorkflowController::pendingReviewSubjectsForReviewer(
+    const std::string& reviewer_id) const {
+    std::vector<std::string> subjects;
+    if (reviewer_id.empty()) {
+        return subjects;
+    }
+    for (const auto& [subject_id, state] : s_.completion_review_states) {
+        auto finished_it = s_.worker_finished.find(subject_id);
+        bool is_finished = finished_it != s_.worker_finished.end() && finished_it->second;
+        if (is_finished) {
+            continue;
+        }
+        if (state.primary_reviewer == reviewer_id && !state.primary_review_complete) {
+            subjects.push_back(subject_id);
+            continue;
+        }
+        if (state.secondary_reviewer == reviewer_id &&
+            state.primary_review_complete &&
+            !state.primary_wants_revision &&
+            !state.secondary_review_complete) {
+            subjects.push_back(subject_id);
+        }
+    }
+    return subjects;
+}
+
+std::string TeamWorkflowController::buildApprovalState(const std::string& agent_id) const {
+    auto review_it = s_.completion_review_states.find(agent_id);
+    if (review_it == s_.completion_review_states.end()) {
+        auto finished_it = s_.worker_finished.find(agent_id);
+        return (finished_it != s_.worker_finished.end() && finished_it->second) ? "approved" : "none";
+    }
+
+    const CompletionReviewState& state = review_it->second;
+    if (!state.primary_review_complete) {
+        return "awaiting_primary_review";
+    }
+    if (state.primary_wants_revision) {
+        return "revision_requested";
+    }
+    if (!state.secondary_reviewer.empty() && !state.secondary_review_complete) {
+        return "awaiting_secondary_review";
+    }
+    if (state.secondary_wants_revision) {
+        return "revision_requested";
+    }
+    return "approved";
+}
+
+bool TeamWorkflowController::completionReviewReachedLimit(const std::string& subject_id) const {
+    auto review_it = s_.completion_review_states.find(subject_id);
+    if (review_it == s_.completion_review_states.end()) {
+        return false;
+    }
+
+    const CompletionReviewState& state = review_it->second;
+    if (state.review_round < kMaxReviewRounds) {
+        return false;
+    }
+
+    auto finished_it = s_.worker_finished.find(subject_id);
+    if (finished_it != s_.worker_finished.end() && finished_it->second) {
+        return false;
+    }
+
+    return (state.primary_review_complete && state.primary_wants_revision) ||
+        (state.secondary_review_complete && state.secondary_wants_revision);
+}
+
+std::vector<std::string> TeamWorkflowController::directChildAgentIds(
+    const std::string& parent_id) const {
+    std::vector<std::string> ids;
+    if (const TreeAgent* parent = findTreeAgent(s_.tree_agents, parent_id)) {
+        ids.reserve(parent->children.size());
+        for (const auto& child : parent->children) {
+            ids.push_back(child.id);
+        }
+    }
+    return ids;
+}
+
+std::vector<std::string> TeamWorkflowController::teamChatDirectiveTargetIds() const {
+    std::vector<std::string> ids;
+    std::vector<const TreeAgent*> flat;
+    flattenTreeAgents(s_.tree_agents, flat);
+    ids.reserve(flat.size());
+    for (const TreeAgent* agent : flat) {
+        if (!agent || isLeaderId(agent->id) || isEranaId(agent->id)) {
+            continue;
+        }
+        ids.push_back(agent->id);
+    }
+    return ids;
+}
+
+std::vector<std::string> TeamWorkflowController::leaderExecutionWorkerIds() const {
+    std::vector<std::string> ids;
+    if (s_.run_mode == TeamRunMode::Simple) {
+        if (!s_.simple_execution_agent.empty()) {
+            auto finished_it = s_.worker_finished.find(s_.simple_execution_agent);
+            if (finished_it == s_.worker_finished.end() || !finished_it->second) {
+                ids.push_back(s_.simple_execution_agent);
+            }
+        }
+        return ids;
+    }
+    for (const std::string& worker_id : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+        auto plan_it = s_.worker_subplan_states.find(worker_id);
+        if (plan_it == s_.worker_subplan_states.end()) {
+            continue;
+        }
+        auto finished_it = s_.worker_finished.find(worker_id);
+        if (finished_it != s_.worker_finished.end() && finished_it->second) {
+            continue;
+        }
+        ids.push_back(worker_id);
+    }
+    return ids;
+}
+
+std::vector<std::string> TeamWorkflowController::executionSupervisorIds() const {
+    std::vector<std::string> ids;
+    if (s_.run_mode == TeamRunMode::Simple) {
+        if (!s_.simple_supervisor_agent.empty() && !leaderExecutionWorkerIds().empty()) {
+            ids.push_back(s_.simple_supervisor_agent);
+        }
+        return ids;
+    }
+    std::vector<std::string> leader_workers = leaderExecutionWorkerIds();
+    if (!leader_workers.empty()) {
+        ids.push_back("erasmus");
+        ids.push_back("fenrus");
+    }
+    for (const auto& worker_id : leader_workers) {
+        auto plan_it = s_.worker_subplan_states.find(worker_id);
+        if (plan_it != s_.worker_subplan_states.end() && plan_it->second.subworkers_launched) {
+            ids.push_back(worker_id);
+        }
+    }
+    return ids;
+}
+
+std::vector<std::string> TeamWorkflowController::superviseeIds(
+    const std::string& supervisor_id) const {
+    if (isLeaderId(supervisor_id)) {
+        if (s_.run_mode == TeamRunMode::Simple) {
+            if (supervisor_id == s_.simple_supervisor_agent && !s_.simple_execution_agent.empty()) {
+                return { s_.simple_execution_agent };
+            }
+            return {};
+        }
+        return leaderExecutionWorkerIds();
+    }
+    return directChildAgentIds(supervisor_id);
+}
+
+bool TeamWorkflowController::areAllTreeAgentsSettled() const {
+    std::vector<const TreeAgent*> flat;
+    flattenTreeAgents(s_.tree_agents, flat);
+    if (flat.empty()) {
+        return false;
+    }
+    for (const TreeAgent* agent : flat) {
+        if (!agent) {
+            continue;
+        }
+        if (isEranaId(agent->id)) {
+            continue;
+        }
+        if (agent->status != "done" && agent->status != "complete") {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool TeamWorkflowController::areAllSubworkersDone(const std::string& worker_id) const {
+    std::vector<std::string> children = directChildAgentIds(worker_id);
+    if (children.empty()) {
+        return false;
+    }
+    for (const auto& child_id : children) {
+        auto it = s_.worker_finished.find(child_id);
+        if (it == s_.worker_finished.end() || !it->second) {
+            return false;
+        }
+        if (s_.completion_review_states.contains(child_id)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string TeamWorkflowController::resolveAgentIdForProcess(
+    const std::string& process_id) const {
+    if (auto it = s_.legacy_prompt_agents.find(process_id); it != s_.legacy_prompt_agents.end()) {
+        return it->second;
+    }
+
+    std::vector<const TreeAgent*> flat;
+    flattenTreeAgents(s_.tree_agents, flat);
+
+    std::string best;
+    for (const TreeAgent* agent : flat) {
+        if (!agent) {
+            continue;
+        }
+        if (process_id == agent->id ||
+            startsWith(process_id, agent->id + "-") ||
+            startsWith(process_id, agent->id + " ")) {
+            if (agent->id.size() > best.size()) {
+                best = agent->id;
+            }
+        }
+    }
+    if (!best.empty()) {
+        return best;
+    }
+    return baseAgentIdFromProcess(process_id);
+}
+
+// ── Phase transitions (mutating, uses delegate) ─────────────────
+
+void TeamWorkflowController::setPhase(Phase phase, const std::string& reason) {
+    if (s_.phase == phase) {
+        return;
+    }
+    Phase old_phase = s_.phase;
+    s_.phase = phase;
+    if (delegate_) {
+        delegate_->onRunLogEvent("phase_change",
+            currentPhaseLabel() + (reason.empty() ? "" : " | " + reason));
+        delegate_->onTeamPlanRefreshNeeded();
+        delegate_->onPhaseChanged(old_phase, phase, reason);
+    }
+}
+
+void TeamWorkflowController::noteShutdownReason(const std::string& reason) {
+    if (!reason.empty()) {
+        s_.shutdown_reason = reason;
+    }
+}
+
+// ── Agent status (mutating, uses delegate) ──────────────────────
+
+void TeamWorkflowController::updateAgentStatus(const std::string& id,
+                                                const std::string& status) {
+    bool changed = false;
+    std::function<void(std::vector<TreeAgent>&)> apply =
+        [&](std::vector<TreeAgent>& agents) {
+            for (auto& agent : agents) {
+                if (agent.id == id) {
+                    if (agent.status != status) {
+                        agent.status = status;
+                        changed = true;
+                    }
+                }
+                apply(agent.children);
+            }
+        };
+    apply(s_.tree_agents);
+    if (status == "error" || status == "paused") {
+        s_.had_agent_errors = true;
+    }
+    if (changed) {
+        if (delegate_) {
+            delegate_->onRunLogEvent("agent_status", id + " -> " + status);
+        }
+        markRelevantSupervisorsDirty(id);
+        if (delegate_) {
+            delegate_->onAgentStatusChanged(id, status);
+        }
+    }
+}
+
+void TeamWorkflowController::markSupervisorDirty(const std::string& supervisor_id) {
+    if (supervisor_id.empty()) {
+        return;
+    }
+    s_.supervisor_dirty_since_tick[supervisor_id] =
+        delegate_ ? delegate_->currentTickMs() : 0;
+}
+
+void TeamWorkflowController::markRelevantSupervisorsDirty(const std::string& agent_id) {
+    if (agent_id.empty()) {
+        return;
+    }
+    if (isLeaderId(agent_id)) {
+        std::string peer_id = peerLeaderId(agent_id);
+        if (!peer_id.empty()) {
+            markSupervisorDirty(peer_id);
+        }
+        return;
+    }
+    if (isPrimaryWorkerId(agent_id)) {
+        markSupervisorDirty("erasmus");
+        markSupervisorDirty("fenrus");
+        return;
+    }
+    if (isSubworkerId(agent_id)) {
+        std::string parent_id = parentWorkerIdForSubworker(agent_id);
+        if (!parent_id.empty()) {
+            markSupervisorDirty(parent_id);
+        }
+        markSupervisorDirty("erasmus");
+        markSupervisorDirty("fenrus");
+    }
+}
+
+// ── Phase transition methods ────────────────────────────────────
+
+void TeamWorkflowController::spawnWorkers(const std::string& erasmus_plan) {
+    s_.workers_launched = true;
+    s_.plan_recovery_attempts = 0;
+    setPhase(Phase::Execution, "workers_launched");
+    s_.workers_done = 0;
+    s_.workers_errored = 0;
+    s_.oversight_round = 0;
+    s_.worker_finished.clear();
+    s_.worker_redirects_without_progress.clear();
+    s_.worker_transcript_size_at_redirect.clear();
+    s_.worker_last_redirect_instruction.clear();
+    s_.leader_transcript_size_at_note.clear();
+    s_.leader_last_peer_note.clear();
+    s_.completion_review_states.clear();
+    s_.worker_subplan_states.clear();
+    s_.subworker_escalation_count.clear();
+    s_.subworker_assigned_complexity.clear();
+
+    if (delegate_) {
+        delegate_->onChatLine(ChatLineRole::Dim, "System",
+            "Workers are launching in live terminal sessions and planning their own sub-teams.", true);
+        delegate_->onChatLine(ChatLineRole::Erasmus, "Erasmus",
+            "Dispatching the approved subtasks to Worker 1, Worker 2, and Worker 3.", true);
+        delegate_->onStatusBarUpdate(0, "Execution phase");
+    }
+    updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
+    updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
+
+    for (int index = 1; index <= 3; ++index) {
+        std::string worker_id = "worker-" + std::to_string(index);
+        std::string section = extractWorkerSection(erasmus_plan, index);
+        if (section.empty()) {
+            section =
+                "Follow the team plan and take ownership of the part that best fits " + worker_id + ". "
+                "Use the current project as your working directory.";
+        }
+        s_.worker_subplan_states[worker_id].assignment = section;
+        launchWorkerPlanning(worker_id);
+    }
+}
+
+void TeamWorkflowController::launchWorkerPlanning(const std::string& worker_id) {
+    auto it = s_.worker_subplan_states.find(worker_id);
+    if (it == s_.worker_subplan_states.end()) {
+        return;
+    }
+
+    std::string erana_advisory = buildOptionalEranaAdvisory(s_, { "task", worker_id });
+    std::string prompt =
+        "You are " + promptIdentityForAgent(worker_id) + " inside Wizard Team App. "
+        "Plan your assigned work before execution. Break your assignment into exactly three concrete subworker tasks with headings "
+        "Subworker 1, Subworker 2, and Subworker 3. "
+        "Timebox reconnaissance aggressively: inspect only the minimum needed to delegate safely, then return the first workable three-way split in this response. "
+        "Push deeper repo investigation into the subworkers instead of continuing to explore here. "
+        "Do not execute the task yet. Keep the three subworker assignments non-overlapping and focused on directly finishing your assignment.\n\n"
+        "Original task:\n" + s_.current_task_utf8 + "\n\n"
+        "Your assignment from Erasmus:\n" + it->second.assignment +
+        erana_advisory;
+    routePromptToAgent(worker_id, prompt, false, worker_id + "-plan");
+    updateAgentStatus(worker_id, "planning");
+}
+
+void TeamWorkflowController::startWorkerSubplanReview(const std::string& worker_id) {
+    auto it = s_.worker_subplan_states.find(worker_id);
+    if (it == s_.worker_subplan_states.end()) {
+        return;
+    }
+
+    std::string prompt = buildWorkerSubplanReviewPrompt(s_, worker_id, "erasmus");
+    routePromptToAgent("erasmus", prompt, false, "erasmus-review-" + worker_id + "-subplan");
+}
+
+void TeamWorkflowController::finishWorkerSubplanReview(const std::string& worker_id) {
+    auto it = s_.worker_subplan_states.find(worker_id);
+    if (it == s_.worker_subplan_states.end()) {
+        return;
+    }
+
+    if (!it->second.erasmus_review_complete || !it->second.fenrus_review_complete) {
+        updateAgentStatus(worker_id, "planning");
+        return;
+    }
+
+    ReviewDecision erasmus_decision = parseReviewDecision(
+        it->second.erasmus_review, "decision: approve", "decision: revise");
+    ReviewDecision fenrus_decision = parseReviewDecision(
+        it->second.fenrus_review, "decision: approve", "decision: revise");
+    if (erasmus_decision == ReviewDecision::Unknown ||
+        fenrus_decision == ReviewDecision::Unknown) {
+        updateAgentStatus(worker_id, "planning");
+        return;
+    }
+
+    bool wants_revision =
+        erasmus_decision == ReviewDecision::Revise ||
+        fenrus_decision == ReviewDecision::Revise;
+    if (wants_revision && it->second.review_round < kMaxReviewRounds) {
+        ++it->second.review_round;
+        it->second.erasmus_review_complete = false;
+        it->second.fenrus_review_complete = false;
+        it->second.erasmus_wants_revision = false;
+        it->second.fenrus_wants_revision = false;
+
+        std::string revise_prompt =
+            "Erasmus and Fenrus reviewed your sub-plan and want a stronger delegation structure. "
+            "Revise the plan accordingly, keep exactly three subworker assignments, and stay concrete.\n\n"
+            "Return the revised three-way split in this response; do not continue repo exploration here.\n\n"
+            "Original task:\n" + s_.current_task_utf8 + "\n\n"
+            "Your assignment from Erasmus:\n" + it->second.assignment + "\n\n"
+            "Erasmus review:\n" + it->second.erasmus_review + "\n\n"
+            "Fenrus review:\n" + it->second.fenrus_review + "\n\n"
+            "Current sub-plan:\n" + it->second.plan +
+            buildOptionalEranaAdvisory(s_, { "task", worker_id });
+        routePromptToAgent(worker_id, revise_prompt, false, worker_id + "-plan-revise");
+        updateAgentStatus(worker_id, "planning");
+        return;
+    }
+
+    launchSubworkersFor(worker_id);
+}
+
+void TeamWorkflowController::launchSubworkersFor(const std::string& worker_id) {
+    auto it = s_.worker_subplan_states.find(worker_id);
+    if (it == s_.worker_subplan_states.end()) {
+        return;
+    }
+
+    TreeAgent* worker = findTreeAgentMutable(s_.tree_agents, worker_id);
+    if (worker) {
+        worker->children.clear();
+        for (int index = 1; index <= 3; ++index) {
+            TreeAgent child;
+            child.id = subworkerIdFor(worker_id, index);
+            // Label is a wstring in TreeAgent; build from utf8 helper.
+            std::string label_utf8 = subworkerLabelForUtf8(worker_id, index);
+            child.label.assign(label_utf8.begin(), label_utf8.end());
+            child.role = "subworker";
+            child.status = "waiting";
+            worker->children.push_back(std::move(child));
+        }
+    }
+
+    it->second.subworkers_launched = true;
+    if (delegate_) {
+        delegate_->onTreeRefreshNeeded();
+        delegate_->onTerminalTabsChanged();
+    }
+    updateAgentStatus(worker_id, "supervising");
+
+    for (int index = 1; index <= 3; ++index) {
+        std::string child_id = subworkerIdFor(worker_id, index);
+        std::string section = extractSubworkerSection(it->second.plan, index);
+        if (section.empty()) {
+            section =
+                "Take ownership of the concrete part of " + worker_id +
+                "'s assignment that best matches " + child_id + ".";
+        }
+
+        // Classify task complexity and assign per-subworker model via delegate.
+        std::string recommended = classifySubworkerComplexity(section, it->second.assignment);
+        if (!recommended.empty() && delegate_) {
+            std::string current_model = delegate_->agentCurrentModel(child_id);
+            if (current_model != recommended) {
+                delegate_->setAgentModelOverride(child_id, recommended);
+            }
+            bool is_light = (recommended.find("sonnet") != std::string::npos);
+            if (is_light) {
+                ++s_.token_metrics.subworker_light_model_launches;
+            } else {
+                ++s_.token_metrics.subworker_strong_model_launches;
+            }
+        }
+
+        std::string prompt =
+            "You are " + promptIdentityForAgent(child_id) + " inside Wizard Team App. "
+            "Execute your subtask directly in the target project. "
+            "Do the work, verify the result with a direct check, then summarize the concrete changes you made. "
+            "Only claim exact properties if you explicitly verified them.\n\n"
+            "Original task:\n" + s_.current_task_utf8 + "\n\n"
+            "Your parent worker assignment:\n" + it->second.assignment + "\n\n"
+            "Approved worker sub-plan:\n" + it->second.plan + "\n\n"
+            "Your subworker section:\n" + section +
+            buildOptionalEranaAdvisory(s_, { "task", worker_id, child_id });
+        routePromptToAgent(child_id, prompt, false, child_id + "-task");
+        updateAgentStatus(child_id, "working");
+    }
+}
+
+void TeamWorkflowController::recordCompletionReview(const std::string& subject_id,
+                                                     const std::string& reviewer_id,
+                                                     const std::string& response) {
+    auto it = s_.completion_review_states.find(subject_id);
+    if (it == s_.completion_review_states.end()) {
+        return;
+    }
+
+    // Clear exponential cooldown — a real review response arrived.
+    s_.review_recovery_next_tick.erase(subject_id);
+    s_.review_recovery_attempts.erase(subject_id);
+
+    auto subject_label_utf8 = [&]() -> std::string {
+        if (const TreeAgent* agent = findTreeAgent(s_.tree_agents, subject_id)) {
+            return toUtf8(agent->label);
+        }
+        return displayNameForAgentIdUtf8(subject_id);
+    };
+
+    auto finalize_approved = [&]() {
+        s_.worker_finished[subject_id] = true;
+        s_.completion_review_states.erase(subject_id);
+        s_.review_recovery_next_tick.erase(subject_id);
+        s_.review_recovery_attempts.erase(subject_id);
+        updateAgentStatus(subject_id, "done");
+        if (delegate_) {
+            delegate_->restoreAgentVisibleStatus(reviewer_id);
+        }
+        markRelevantSupervisorsDirty(subject_id);
+        if (isSubworkerId(subject_id)) {
+            std::string parent_worker = parentWorkerIdForSubworker(subject_id);
+            if (!parent_worker.empty() && areAllSubworkersDone(parent_worker)) {
+                onSubworkersDone(parent_worker);
+            }
+            return;
+        }
+
+        if (!s_.worker_finished[subject_id]) {
+            return;
+        }
+        ++s_.workers_done;
+        if (s_.workers_done >= kWorkerCount) {
+            onWorkersDone();
+        }
+    };
+
+    auto request_rework = [&](const std::string& requester_label_utf8, const std::string& review_text) {
+        CompletionReviewState& state = it->second;
+        if (state.review_round >= kMaxReviewRounds) {
+            s_.pending_agent_resumes.erase(subject_id);
+            if (delegate_) {
+                delegate_->onChatLine(ChatLineRole::Error, "System",
+                    requester_label_utf8 + " still requested revisions for " + subject_label_utf8() +
+                        " after " + std::to_string(kMaxReviewRounds) +
+                        " review rounds. Team App is proceeding with the latest result so supervisors can redirect later.");
+            }
+            finalize_approved();
+            return;
+        }
+
+        ++state.review_round;
+        std::string prompt;
+        if (isSubworkerId(subject_id)) {
+            std::string parent_worker = parentWorkerIdForSubworker(subject_id);
+            auto plan_it = s_.worker_subplan_states.find(parent_worker);
+            std::string assignment = plan_it == s_.worker_subplan_states.end() ? std::string{} : plan_it->second.assignment;
+            std::string plan = plan_it == s_.worker_subplan_states.end() ? std::string{} : plan_it->second.plan;
+            int subworker_index = 0;
+            if (size_t dash = subject_id.rfind('-'); dash != std::string::npos) {
+                subworker_index = std::max(0, std::atoi(subject_id.substr(dash + 1).c_str()));
+            }
+            std::string section = (plan_it == s_.worker_subplan_states.end() || subworker_index <= 0)
+                ? std::string{}
+                : extractSubworkerSection(plan_it->second.plan, subworker_index);
+
+            prompt =
+                "You are " + promptIdentityForAgent(subject_id) + " inside Wizard Team App. "
+                "Execute your subtask directly in the target project again. "
+                "Your previous result was not approved. Improve the work accordingly, verify the corrected result, "
+                "and summarize only what you directly completed.\n\n"
+                "Original task:\n" + s_.current_task_utf8 + "\n\n"
+                "Your parent worker assignment:\n" + assignment + "\n\n"
+                "Approved worker sub-plan:\n" + plan + "\n\n"
+                "Your subworker section:\n" + section + "\n\n"
+                "Previous result:\n" + s_.last_completed_response[subject_id] + "\n\n"
+                "Review feedback:\n" + review_text +
+                buildOptionalEranaAdvisory(s_, { "task", parent_worker, subject_id });
+        } else {
+            auto plan_it = s_.worker_subplan_states.find(subject_id);
+            std::string assignment = plan_it == s_.worker_subplan_states.end() ? std::string{} : plan_it->second.assignment;
+            std::string plan = plan_it == s_.worker_subplan_states.end() ? std::string{} : plan_it->second.plan;
+
+            prompt =
+                "You are " + promptIdentityForAgent(subject_id) + " inside Wizard Team App. "
+                "Your current result for your worker assignment was not approved before acceptance. "
+                "Improve the work for your assignment directly as needed, verify the corrected result, "
+                "and return one concise updated result for Erasmus.\n\n"
+                "Original task:\n" + s_.current_task_utf8 + "\n\n"
+                "Your assignment from Erasmus:\n" + assignment + "\n\n"
+                "Approved worker sub-plan:\n" + plan + "\n\n"
+                "Previous result:\n" + s_.last_completed_response[subject_id] + "\n\n"
+                "Review feedback:\n" + review_text +
+                buildOptionalEranaAdvisory(s_, { "task", subject_id });
+        }
+
+        routePromptToAgent(subject_id, prompt, false, subject_id + "-rework");
+        updateAgentStatus(subject_id, "working");
+        if (delegate_) {
+            delegate_->restoreAgentVisibleStatus(reviewer_id);
+        }
+        markRelevantSupervisorsDirty(subject_id);
+        if (delegate_) {
+            delegate_->onChatLine(ChatLineRole::Error, "System",
+                requester_label_utf8 + " requested revisions before accepting " + subject_label_utf8() + ".");
+        }
+
+        // Escalate subworker model if review was rejected
+        if (isSubworkerId(subject_id)) {
+            maybeEscalateSubworkerModel(subject_id, "review_rejected", state.review_round);
+        }
+    };
+
+    CompletionReviewState& state = it->second;
+    if (reviewer_id == state.primary_reviewer) {
+        state.primary_review = response;
+        state.primary_review_complete = true;
+        state.primary_wants_revision = responseRequestsRevision(
+            response, "decision: approve", "decision: revise");
+        if (state.primary_wants_revision) {
+            request_rework(displayNameForAgentIdUtf8(reviewer_id), response);
+            return;
+        }
+        if (!state.secondary_reviewer.empty()) {
+            std::string prompt = buildCompletionReviewPrompt(s_, subject_id, state.secondary_reviewer, &state);
+            routePromptToAgent(state.secondary_reviewer, prompt, false,
+                subject_id + "-review-by-" + state.secondary_reviewer);
+            updateAgentStatus(subject_id, "awaiting_review");
+            updateAgentStatus(state.secondary_reviewer, "reviewing");
+            if (delegate_) {
+                delegate_->restoreAgentVisibleStatus(state.primary_reviewer);
+            }
+            markRelevantSupervisorsDirty(subject_id);
+            return;
+        }
+        finalize_approved();
+        return;
+    }
+
+    if (reviewer_id != state.secondary_reviewer) {
+        return;
+    }
+
+    state.secondary_review = response;
+    state.secondary_review_complete = true;
+    state.secondary_wants_revision = responseRequestsRevision(
+        response, "decision: approve", "decision: revise");
+    if (state.secondary_wants_revision) {
+        request_rework(displayNameForAgentIdUtf8(reviewer_id), response);
+        return;
+    }
+    finalize_approved();
+}
+
+bool TeamWorkflowController::maybeEscalateSubworkerModel(
+    const std::string& agent_id, const std::string& trigger, int failure_count)
+{
+    if (s_.subworker_escalation_count[agent_id] >= 1) {
+        return false;
+    }
+
+    if (!delegate_) {
+        return false;
+    }
+
+    std::string current_model = delegate_->agentCurrentModel(agent_id);
+
+    // Already on strongest model — nowhere to escalate.
+    if (current_model == kSubworkerStrongModel() ||
+        current_model.find("opus") != std::string::npos) {
+        return false;
+    }
+
+    bool should_escalate = false;
+    std::string reason;
+    if (trigger == "review_rejected") {
+        should_escalate = true;
+        reason = "review rejected";
+    } else if (trigger == "stuck" || trigger == "needs_help") {
+        should_escalate = true;
+        reason = trigger;
+    } else if (trigger == "stalled" && failure_count >= 2) {
+        should_escalate = true;
+        reason = "stalled " + std::to_string(failure_count) + " times";
+    }
+
+    if (!should_escalate) {
+        return false;
+    }
+
+    std::string old_model = current_model;
+    delegate_->setAgentModelOverride(agent_id, kSubworkerStrongModel());
+
+    ++s_.subworker_escalation_count[agent_id];
+    ++s_.token_metrics.subworker_escalations;
+
+    delegate_->onChatLine(ChatLineRole::System, "System",
+        "Escalated " + displayNameForAgentIdUtf8(agent_id) + " from " + old_model +
+            " to " + kSubworkerStrongModel() + " (" + reason + ").");
+    return true;
+}
+
+void TeamWorkflowController::onSubworkersDone(const std::string& worker_id) {
+    auto it = s_.worker_subplan_states.find(worker_id);
+    if (it == s_.worker_subplan_states.end() || it->second.synthesis_started) {
+        return;
+    }
+
+    it->second.synthesis_started = true;
+    updateAgentStatus(worker_id, "synthesizing");
+
+    std::ostringstream outputs;
+    for (const auto& child_id : directChildAgentIds(worker_id)) {
+        outputs << "=== " << child_id << " ===\n"
+                << s_.last_completed_response[child_id] << "\n\n";
+    }
+
+    std::string prompt =
+        "You are " + promptIdentityForAgent(worker_id) + " inside Wizard Team App. "
+        "Synthesize your subworker results into one concise report for Erasmus. "
+        "State what was completed for your assignment, what you directly verified, and any remaining risk. "
+        "Only claim facts supported by the subworker outputs.\n\n"
+        "Original task:\n" + s_.current_task_utf8 + "\n\n"
+        "Your assignment from Erasmus:\n" + it->second.assignment + "\n\n"
+        "Subworker outputs:\n" + outputs.str() +
+        buildOptionalEranaAdvisory(s_, { "task", worker_id });
+    routePromptToAgent(worker_id, prompt, false, worker_id + "-synthesis");
+    updateAgentStatus(worker_id, "synthesizing");
+}
+
+void TeamWorkflowController::onWorkersDone() {
+    if (s_.phase != Phase::Execution || s_.run_mode != TeamRunMode::Full || !s_.synthesis_result.empty()) {
+        return;
+    }
+
+    // Do not advance to synthesis if any worker or subworker still has a pending completion review.
+    for (const auto& [subject_id, state] : s_.completion_review_states) {
+        if (!s_.worker_finished[subject_id]) {
+            return;
+        }
+    }
+
+    setPhase(Phase::Synthesis, "workers_done");
+    s_.oversight_round = 0;
+    if (delegate_) {
+        delegate_->onChatLine(ChatLineRole::Dim, "System",
+            "All worker task prompts completed. Erasmus is synthesizing the results.");
+        delegate_->onStatusBarUpdate(0, "Synthesis phase");
+    }
+    updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
+    updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
+
+    std::string prompt = buildFinalSynthesisPrompt(s_);
+    routePromptToAgent("erasmus", prompt, false, "erasmus-synthesis");
+}
+
+bool TeamWorkflowController::demoteToExecutionPhase(const std::string& reason,
+                                                     const std::string& message_utf8) {
+    if (s_.run_mode != TeamRunMode::Full ||
+        (s_.phase != Phase::Synthesis && s_.phase != Phase::Validation)) {
+        return false;
+    }
+
+    s_.synthesis_result.clear();
+    s_.validation_result.clear();
+    s_.oversight_round = 0;
+    setPhase(Phase::Execution, reason);
+    if (delegate_) {
+        delegate_->onStatusBarUpdate(0, "Execution phase");
+    }
+    updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
+    updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
+    if (!message_utf8.empty() && delegate_) {
+        delegate_->onChatLine(ChatLineRole::Error, "System", message_utf8);
+    }
+    return true;
+}
+
+void TeamWorkflowController::onSynthesisDone(const std::string& synthesis) {
+    if (s_.phase != Phase::Synthesis) {
+        return;
+    }
+
+    setPhase(Phase::Validation, "synthesis_done");
+    s_.oversight_round = 0;
+    s_.synthesis_result = synthesis;
+    s_.synthesis_agent_id = "erasmus";
+    s_.validation_agent_id = "fenrus";
+    updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
+    updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
+    if (delegate_) {
+        delegate_->onChatLine(ChatLineRole::Dim, "System",
+            "Fenrus is validating Erasmus's synthesis against the worker output.");
+        delegate_->onStatusBarUpdate(0, "Validation phase");
+    }
+
+    std::string prompt = buildFinalValidationPrompt(s_, synthesis);
+    routePromptToAgent("fenrus", prompt, false, "fenrus-validation");
+}
+
+void TeamWorkflowController::launchSimpleExecution() {
+    s_.workers_launched = true;
+    s_.plan_recovery_attempts = 0;
+    setPhase(Phase::Execution, "simple_execution_started");
+    s_.oversight_round = 0;
+
+    static thread_local std::mt19937 rng(std::random_device{}());
+    std::uniform_int_distribution<int> toss(0, 1);
+    bool erasmus_executes = toss(rng) == 0;
+    s_.simple_execution_agent = erasmus_executes ? "erasmus" : "fenrus";
+    s_.simple_supervisor_agent = erasmus_executes ? "fenrus" : "erasmus";
+    s_.synthesis_agent_id = s_.simple_execution_agent;
+    s_.validation_agent_id = s_.simple_supervisor_agent;
+    s_.worker_finished[s_.simple_execution_agent] = false;
+    s_.worker_finished[s_.simple_supervisor_agent] = false;
+
+    updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
+    updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
+
+    std::string executor_label = s_.simple_execution_agent == "erasmus" ? "Erasmus" : "Fenrus";
+    std::string supervisor_label = s_.simple_supervisor_agent == "erasmus" ? "Erasmus" : "Fenrus";
+    if (delegate_) {
+        delegate_->onChatLine(ChatLineRole::Dim, "System",
+            "Simple mode coin flip: " + executor_label + " executes the task while " + supervisor_label + " supervises.");
+        delegate_->onStatusBarUpdate(0, "Execution phase");
+    }
+
+    std::string execution_prompt =
+        "You are " + promptIdentityForAgent(s_.simple_execution_agent) + " inside Wizard Team App simple mode. "
+        "Execute the task directly using the agreed plan. "
+        "Work end-to-end, make the necessary changes, and report only concrete completed results and direct verification. "
+        "Do not invent extra delegation. Expect supervision notes from " + s_.simple_supervisor_agent + " if adjustments are needed.\n\n"
+        "Original task:\n" + s_.current_task_utf8 + "\n\n"
+        "Agreed plan:\n" + s_.erasmus_plan +
+        buildOptionalEranaAdvisory(s_, { "task", "plan" });
+    routePromptToAgent(s_.simple_execution_agent, execution_prompt, false,
+        "simple-execution-" + s_.simple_execution_agent);
+}
+
+void TeamWorkflowController::onSimpleExecutionDone(const std::string& executor_id,
+                                                    const std::string& result) {
+    s_.synthesis_result = result;
+    s_.synthesis_agent_id = executor_id;
+    s_.worker_finished[executor_id] = false;
+    updateAgentStatus(executor_id, "awaiting_review");
+
+    setPhase(Phase::Validation, "simple_execution_done");
+    s_.oversight_round = 0;
+    s_.validation_agent_id = s_.simple_supervisor_agent;
+    updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
+    updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
+    if (delegate_) {
+        delegate_->onChatLine(ChatLineRole::Dim, "System",
+            displayNameForAgentIdUtf8(s_.simple_supervisor_agent) +
+            " is validating the executor's result in simple mode.");
+        delegate_->onStatusBarUpdate(0, "Validation phase");
+    }
+
+    std::string prompt =
+        "You are " + promptIdentityForAgent(s_.simple_supervisor_agent) + " in Wizard Team App simple mode. "
+        "Validate the executor's result against the original task and the agreed plan.\n\n"
+        "Original task:\n" + s_.current_task_utf8 + "\n\n"
+        "Agreed plan:\n" + s_.erasmus_plan + "\n\n"
+        "Executor result from " + executor_id + ":\n" + result +
+        "\n\nWhen the task involves files or code in the target project, independently inspect the relevant artifacts before deciding. "
+        "Say what you directly checked. Rate the result, note real risks, and end with VERDICT: PASS, PASS WITH NOTES, or FAIL. "
+        "Use VERDICT: FAIL only when the current run must be revised before it can finish. "
+        "If the current run is acceptable to finish but you found concrete next work that should continue automatically, add exactly one line "
+        "FOLLOW_UP: <self-contained next task>. Otherwise add FOLLOW_UP: NONE." +
+        buildOptionalEranaAdvisory(s_, { "task", "plan" });
+    routePromptToAgent(s_.simple_supervisor_agent, prompt, false,
+        s_.simple_supervisor_agent + "-validation");
+}
+
+void TeamWorkflowController::startCompletionReview(const std::string& subject_id) {
+    if (subject_id.empty()) {
+        return;
+    }
+    auto result_it = s_.last_completed_response.find(subject_id);
+    if (result_it == s_.last_completed_response.end()) {
+        return;
+    }
+
+    std::string subject_label_utf8;
+    if (const TreeAgent* agent = findTreeAgent(s_.tree_agents, subject_id)) {
+        subject_label_utf8 = toUtf8(agent->label);
+    } else {
+        subject_label_utf8 = displayNameForAgentIdUtf8(subject_id);
+    }
+    demoteToExecutionPhase(
+        "completion_review_reopened",
+        subject_label_utf8 + " re-entered completion review before the run finished. Returned to execution.");
+
+    CompletionReviewState& state = s_.completion_review_states[subject_id];
+    state.primary_review.clear();
+    state.secondary_review.clear();
+    state.primary_review_complete = false;
+    state.secondary_review_complete = false;
+    state.primary_wants_revision = false;
+    state.secondary_wants_revision = false;
+
+    if (isSubworkerId(subject_id)) {
+        state.primary_reviewer = parentWorkerIdForSubworker(subject_id);
+        state.secondary_reviewer.clear();
+        if (state.primary_reviewer.empty()) {
+            s_.completion_review_states.erase(subject_id);
+            return;
+        }
+    } else if (isPrimaryWorkerId(subject_id)) {
+        state.primary_reviewer = "erasmus";
+        state.secondary_reviewer = "fenrus";
+    } else {
+        s_.completion_review_states.erase(subject_id);
+        return;
+    }
+
+    std::string prompt = buildCompletionReviewPrompt(s_, subject_id, state.primary_reviewer, &state);
+    routePromptToAgent(state.primary_reviewer, prompt, false,
+        subject_id + "-review-by-" + state.primary_reviewer);
+    updateAgentStatus(subject_id, "awaiting_review");
+    if (isSubworkerId(subject_id)) {
+        updateAgentStatus(state.primary_reviewer, "reviewing_subworkers");
+    } else if (isLeaderId(state.primary_reviewer)) {
+        updateAgentStatus(state.primary_reviewer, "reviewing");
+    }
+    markRelevantSupervisorsDirty(subject_id);
+}
+
+// ── Prompt routing (Step 5c) ───────────────────────────────────
+
+void TeamWorkflowController::routePromptToAgent(
+    const std::string& agent_id, const std::string& prompt,
+    bool add_chat_notice, const std::string& tag_prefix) {
+    if (agent_id.empty() || trimCopy(prompt).empty() || !delegate_) {
+        return;
+    }
+
+    const TreeAgent* agent = findTreeAgent(s_.tree_agents, agent_id);
+    std::string role = agent ? agent->role : "worker";
+    std::string cwd = s_.target_project_path.empty() ? "." : s_.target_project_path;
+    std::string tag = nextTag(tag_prefix.empty() ? agent_id : tag_prefix);
+    bool fresh_context = usesFreshReviewContext(tag);
+    bool prioritize = startsWith(tag, "manual-");
+
+    ++s_.token_metrics.total_agent_calls;
+
+    bool dispatched = delegate_->dispatchPromptToRuntime(
+        agent_id, prompt, tag, role, cwd, fresh_context, prioritize);
+
+    if (!dispatched) {
+        if (isEranaId(agent_id)) {
+            delegate_->onChatLine(ChatLineRole::Dim, kEranaId,
+                "Gemini unavailable: failed to start or queue the advisory request.");
+            updateAgentStatus(agent_id, "waiting");
+        } else {
+            // Build PendingResume for retry.
+            bool is_review_critical = tag.find("-review-by-") != std::string::npos ||
+                tag.find("-rework") != std::string::npos;
+            unsigned long long now_tick = delegate_->currentTickMs();
+
+            std::string cli = s_.cli_preset_label;
+            std::string detail;
+            if (s_.trust_status == "prompt_required") {
+                detail = cli + " startup is blocked until project trust is approved.";
+            } else if (s_.trust_status == "denied") {
+                detail = cli + " startup is blocked because project trust was denied.";
+            } else if (s_.trust_status == "write_failed") {
+                detail = cli + " startup is blocked because Team App could not write the trusted project entry.";
+            } else if (s_.mcp_status == "missing_codex" || s_.mcp_status == "missing_claude") {
+                detail = cli + " CLI was not found on this system.";
+            } else {
+                detail = cli + " startup could not complete.";
+            }
+
+            PendingResume pending{
+                .prompt = prompt,
+                .tag = tag,
+                .detail = detail,
+                .wait_for_network = false,
+                .automatic_retry = is_review_critical,
+                .resume_attempts = 0,
+                .queued_tick = now_tick,
+                .next_retry_tick = is_review_critical ? (now_tick + automaticResumeRetryDelayMs(0)) : 0,
+            };
+            if (auto it = s_.pending_agent_resumes.find(agent_id); it != s_.pending_agent_resumes.end()) {
+                pending.resume_attempts = it->second.resume_attempts;
+                pending.queued_tick = it->second.queued_tick;
+            }
+            s_.pending_agent_resumes[agent_id] = std::move(pending);
+            updateAgentStatus(agent_id, "paused");
+
+            std::string label = agent ? toUtf8(agent->label) : displayNameForAgentIdUtf8(agent_id);
+            delegate_->onChatLine(ChatLineRole::Error, "System",
+                label + " paused before " + cli + " could start. " + detail);
+        }
+        return;
+    }
+
+    s_.pending_agent_resumes.erase(agent_id);
+
+    // Status updates based on agent type.
+    if (isEranaId(agent_id)) {
+        updateAgentStatus(agent_id, "commenting");
+    } else if (isLeaderId(agent_id)) {
+        updateAgentStatus(agent_id, leaderBaselineStatus(agent_id));
+    } else if (isPrimaryWorkerId(agent_id)) {
+        auto state_it = s_.worker_subplan_states.find(agent_id);
+        if (state_it != s_.worker_subplan_states.end()) {
+            if (s_.worker_finished[agent_id]) {
+                updateAgentStatus(agent_id, "done");
+            } else if (state_it->second.synthesis_started) {
+                updateAgentStatus(agent_id, "synthesizing");
+            } else if (state_it->second.subworkers_launched) {
+                updateAgentStatus(agent_id, "supervising");
+            } else {
+                updateAgentStatus(agent_id, "planning");
+            }
+        } else {
+            updateAgentStatus(agent_id, "working");
+        }
+    } else {
+        updateAgentStatus(agent_id, "working");
+    }
+
+    delegate_->onTerminalAgentRouted(agent_id);
+
+    if (add_chat_notice) {
+        std::string label = agent ? toUtf8(agent->label) : displayNameForAgentIdUtf8(agent_id);
+        delegate_->onChatLine(ChatLineRole::Dim, "System", "Routed prompt to " + label + ".");
+    }
+}
+
+// ── Completed prompt dispatch (Step 5c) ────────────────────────
+
+void TeamWorkflowController::handleCompletedPrompt(
+    const std::string& base_id, const std::string& tag, const std::string& response) {
+    s_.last_completed_response[base_id] = response;
+    s_.pending_agent_resumes.erase(base_id);
+
+    ChatLineRole color_role = ChatLineRole::Worker;
+    if (base_id == "erasmus") color_role = ChatLineRole::Erasmus;
+    else if (base_id == "fenrus") color_role = ChatLineRole::Fenrus;
+    else if (isEranaId(base_id)) color_role = ChatLineRole::Erana;
+
+    std::string label;
+    if (const TreeAgent* agent = findTreeAgent(s_.tree_agents, base_id)) {
+        label = toUtf8(agent->label);
+    } else {
+        label = displayNameForAgentIdUtf8(base_id);
+    }
+
+    // ── Tag-based dispatch ──────────────────────────────────────
+
+    if (startsWith(tag, "erasmus-plan") || startsWith(tag, "erasmus-adjust")) {
+        s_.erasmus_plan = response;
+        s_.erasmus_history += "\n" + response;
+        delegate_->onChatLine(ChatLineRole::Erasmus, "Erasmus", response, true);
+        s_.plan_review_pending = true;
+        updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
+        delegate_->requestEranaCommentary(
+            startsWith(tag, "erasmus-adjust") ? "revised-plan" : "initial-plan",
+            startsWith(tag, "erasmus-adjust") ? "Erasmus revised plan" : "Erasmus initial plan",
+            response);
+        std::string review_prompt = buildFenrusPlanReviewPrompt(s_);
+        routePromptToAgent("fenrus", review_prompt, false, "fenrus-review");
+        updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
+        return;
+    }
+
+    if ((startsWith(tag, "worker-") && tag.find("-plan") != std::string::npos) ||
+        (startsWith(tag, "worker-") && tag.find("-plan-revise") != std::string::npos)) {
+        std::string worker_id = primaryWorkerIdFromTag(tag);
+        if (!worker_id.empty()) {
+            auto& state = s_.worker_subplan_states[worker_id];
+            state.plan = response;
+            state.erasmus_review.clear();
+            state.fenrus_review.clear();
+            state.erasmus_review_complete = false;
+            state.fenrus_review_complete = false;
+            state.erasmus_wants_revision = false;
+            state.fenrus_wants_revision = false;
+            delegate_->onChatLine(color_role, label, response, true);
+            updateAgentStatus(worker_id, "planning");
+            delegate_->requestEranaCommentary(
+                worker_id + (tag.find("-plan-revise") != std::string::npos ? "-revised-subplan" : "-subplan"),
+                promptIdentityForAgent(worker_id) +
+                    (tag.find("-plan-revise") != std::string::npos ? " revised sub-plan" : " sub-plan"),
+                response,
+                "Worker assignment:\n" + state.assignment);
+            startWorkerSubplanReview(worker_id);
+            return;
+        }
+    }
+
+    if (startsWith(tag, "erasmus-review-") && tag.find("-subplan") != std::string::npos) {
+        std::string worker_id = primaryWorkerIdFromTag(tag);
+        if (!worker_id.empty()) {
+            auto& state = s_.worker_subplan_states[worker_id];
+            state.erasmus_review = response;
+            ReviewDecision decision = parseReviewDecision(
+                response, "decision: approve", "decision: revise");
+            state.erasmus_review_complete = decision != ReviewDecision::Unknown;
+            state.erasmus_wants_revision = decision == ReviewDecision::Revise;
+            delegate_->onChatLine(ChatLineRole::Erasmus, "Erasmus", response, true);
+            updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
+            if (decision == ReviewDecision::Unknown) {
+                updateAgentStatus(worker_id, "planning");
+                delegate_->onChatLine(ChatLineRole::Error, "System",
+                    "Erasmus review for " + displayNameForAgentIdUtf8(worker_id) +
+                    " was not actionable. Keeping the worker in planning until the review returns DECISION: APPROVE or DECISION: REVISE.",
+                    true);
+                return;
+            }
+            std::string review_prompt = buildWorkerSubplanReviewPrompt(s_, worker_id, "fenrus");
+            routePromptToAgent("fenrus", review_prompt, false, "fenrus-review-" + worker_id + "-subplan");
+            updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
+            return;
+        }
+    }
+
+    if (startsWith(tag, "fenrus-review-") && tag.find("-subplan") != std::string::npos) {
+        std::string worker_id = primaryWorkerIdFromTag(tag);
+        if (!worker_id.empty()) {
+            auto& state = s_.worker_subplan_states[worker_id];
+            state.fenrus_review = response;
+            ReviewDecision decision = parseReviewDecision(
+                response, "decision: approve", "decision: revise");
+            state.fenrus_review_complete = decision != ReviewDecision::Unknown;
+            state.fenrus_wants_revision = decision == ReviewDecision::Revise;
+            delegate_->onChatLine(ChatLineRole::Fenrus, "Fenrus", response, true);
+            updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
+            if (decision == ReviewDecision::Unknown) {
+                updateAgentStatus(worker_id, "planning");
+                delegate_->onChatLine(ChatLineRole::Error, "System",
+                    "Fenrus review for " + displayNameForAgentIdUtf8(worker_id) +
+                    " was not actionable. Keeping the worker in planning until the review returns DECISION: APPROVE or DECISION: REVISE.",
+                    true);
+                return;
+            }
+            finishWorkerSubplanReview(worker_id);
+            return;
+        }
+    }
+
+    if (std::string review_subject = reviewSubjectIdFromTag(tag); !review_subject.empty()) {
+        delegate_->onChatLine(color_role, label, response);
+        if (isLeaderId(base_id)) {
+            updateAgentStatus(base_id, leaderBaselineStatus(base_id));
+        } else {
+            delegate_->restoreAgentVisibleStatus(base_id);
+        }
+        recordCompletionReview(review_subject, base_id, response);
+        return;
+    }
+
+    if (startsWith(tag, "fenrus-review")) {
+        s_.fenrus_history += "\n" + response;
+        delegate_->onChatLine(ChatLineRole::Fenrus, "Fenrus", response, true);
+        s_.plan_review_pending = false;
+        updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
+
+        std::string lower = toLowerCopy(response);
+        bool wants_revision = lower.find("decision: revise") != std::string::npos;
+        if (!wants_revision && lower.find("decision: execute") == std::string::npos) {
+            wants_revision = lower.find("revise") != std::string::npos;
+        }
+        if (wants_revision) {
+            if (s_.review_round >= kMaxReviewRounds) {
+                delegate_->onChatLine(ChatLineRole::Error, "System",
+                    "Fenrus still requested revisions after " +
+                    std::to_string(kMaxReviewRounds) +
+                    " plan review rounds. Team App is proceeding with the current plan so supervisors can redirect execution later.");
+                if (s_.run_mode == TeamRunMode::Simple) {
+                    launchSimpleExecution();
+                } else {
+                    spawnWorkers(s_.erasmus_plan);
+                }
+                return;
+            }
+            ++s_.review_round;
+            std::string revise_prompt;
+            if (s_.run_mode == TeamRunMode::Simple) {
+                revise_prompt =
+                    "Fenrus reviewed your plan and requested revisions. "
+                    "Adjust the plan accordingly, keep it directly executable by one person, and do not split it into worker or subworker assignments.\n\n"
+                    "Return the revised plan in this response; do not continue broad repo exploration here.\n\n"
+                    "Fenrus review:\n" + response + "\n\nCurrent plan:\n" + s_.erasmus_plan +
+                    buildOptionalEranaAdvisory(s_, { "task", "plan" });
+            } else {
+                revise_prompt =
+                    "Fenrus reviewed your plan and requested revisions. "
+                    "Adjust the plan accordingly, keep exactly three worker assignments, and be concrete.\n\n"
+                    "Return the revised plan in this response; do not continue broad repo exploration here.\n\n"
+                    "Fenrus review:\n" + response + "\n\nCurrent plan:\n" + s_.erasmus_plan +
+                    buildOptionalEranaAdvisory(s_, { "task", "plan" });
+            }
+            routePromptToAgent("erasmus", revise_prompt, false, "erasmus-adjust");
+            updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
+        } else if (!s_.workers_launched) {
+            if (s_.run_mode == TeamRunMode::Simple) {
+                launchSimpleExecution();
+            } else {
+                spawnWorkers(s_.erasmus_plan);
+            }
+        }
+        return;
+    }
+
+    if (startsWith(tag, "simple-execution-")) {
+        delegate_->onChatLine(color_role, label, response);
+        onSimpleExecutionDone(base_id, response);
+        return;
+    }
+
+    if (isSubworkerId(base_id) && startsWith(tag, base_id + "-")) {
+        delegate_->onChatLine(color_role, label, response);
+        delegate_->requestEranaCommentary(
+            base_id + "-review",
+            promptIdentityForAgent(base_id) + " completed result under worker review",
+            response,
+            "This subworker result is entering worker review. Offer only optional optimization, code-quality, or verification suggestions.");
+        s_.worker_finished[base_id] = false;
+        startCompletionReview(base_id);
+        return;
+    }
+
+    if (isPrimaryWorkerId(base_id) &&
+        (startsWith(tag, base_id + "-synthesis") || startsWith(tag, base_id + "-rework") ||
+         startsWith(tag, base_id + "-redirect"))) {
+        delegate_->onChatLine(color_role, label, response);
+        delegate_->requestEranaCommentary(
+            base_id + "-review",
+            promptIdentityForAgent(base_id) + " completed result under leader review",
+            response,
+            "This worker result is entering leader review. Offer only optional optimization, code-quality, or verification suggestions.");
+        s_.worker_finished[base_id] = false;
+        startCompletionReview(base_id);
+        return;
+    }
+
+    if (startsWith(tag, "erasmus-synthesis")) {
+        delegate_->onChatLine(ChatLineRole::Erasmus, "Erasmus", response);
+        onSynthesisDone(response);
+        return;
+    }
+
+    if (startsWith(tag, "fenrus-validation") || startsWith(tag, "erasmus-validation")) {
+        delegate_->onChatLine(color_role, label, response);
+        s_.validation_agent_id = base_id;
+        delegate_->onValidationDone(response);
+        return;
+    }
+
+    if (startsWith(tag, "Erana-comment-")) {
+        std::string trimmed_response = trimCopy(response);
+        std::vector<std::string> scopes = eranaScopesFromCommentTag(tag);
+        bool unavailable = startsWith(toLowerCopy(trimmed_response), "gemini unavailable:");
+        if (!trimmed_response.empty() && !unavailable) {
+            for (const auto& scope : scopes) {
+                s_.erana_advice_by_scope[scope] = trimmed_response;
+                if (scope == "task" || scope == "plan" || scope == "synthesis") {
+                    markSupervisorDirty("erasmus");
+                    markSupervisorDirty("fenrus");
+                } else if (isPrimaryWorkerId(scope) || isSubworkerId(scope)) {
+                    markRelevantSupervisorsDirty(scope);
+                }
+            }
+        }
+        if (!trimmed_response.empty()) {
+            delegate_->onChatLine(unavailable ? ChatLineRole::Dim : ChatLineRole::Erana,
+                kEranaId, trimmed_response, true);
+        }
+        updateAgentStatus(kEranaId, "waiting");
+        delegate_->dispatchInitialErasmusPlanIfReady(true);
+        return;
+    }
+
+    if (startsWith(tag, "manual-followup-erasmus")) {
+        auto decision = parseFollowUpDecision(response);
+        std::string reply = decision && !trimCopy(decision->reply).empty()
+            ? decision->reply : trimCopy(response);
+        bool plan_phase = s_.phase == Phase::Planning;
+        if (!reply.empty()) {
+            delegate_->onChatLine(ChatLineRole::Erasmus, "Erasmus", reply, plan_phase);
+        }
+
+        bool peer_note_sent = false;
+        int interventions = 0;
+        if (decision) {
+            if (decision->mode == FollowUpActionMode::Start && s_.phase == Phase::Complete &&
+                !trimCopy(decision->detail).empty()) {
+                delegate_->startCompletedSessionFollowUpTask(decision->detail);
+                return;
+            } else if (decision->mode == FollowUpActionMode::Defer && !trimCopy(decision->detail).empty()) {
+                s_.deferred_follow_up_notes.push_back(decision->detail);
+                delegate_->onChatLine(ChatLineRole::Dim, "System",
+                    "Erasmus queued a deferred follow-up for after the current plan completes.", true);
+            } else if (decision->mode == FollowUpActionMode::Adjust) {
+                std::vector<std::string> targets = teamChatDirectiveTargetIds();
+                interventions = delegate_->applySupervisorDirectivesFromResponse(base_id, response, &targets);
+                peer_note_sent = delegate_->applyPeerLeaderNote(base_id, response);
+                if (interventions > 0) {
+                    delegate_->onChatLine(ChatLineRole::Dim, "System",
+                        "Erasmus adjusted the active implementation in response to the user follow-up.");
+                }
+                if (!targets.empty()) {
+                    for (const auto& target_id : targets) {
+                        markRelevantSupervisorsDirty(target_id);
+                    }
+                }
+            }
+        }
+
+        if (isLeaderId(base_id)) {
+            updateAgentStatus(base_id, leaderBaselineStatus(base_id));
+        }
+        if (decision && decision->mode == FollowUpActionMode::Adjust && interventions == 0 && !peer_note_sent) {
+            delegate_->onChatLine(ChatLineRole::Dim, "System",
+                "Erasmus kept the current implementation after reviewing the follow-up.");
+        }
+        return;
+    }
+
+    if (startsWith(tag, "manual-") || startsWith(tag, "oversight-") ||
+        startsWith(tag, "leader-note-")) {
+        bool is_oversight_turn =
+            startsWith(tag, "oversight-") &&
+            (s_.phase == Phase::Execution || s_.phase == Phase::Synthesis || s_.phase == Phase::Validation);
+        std::vector<SupervisorDirective> oversight_directives;
+        if (is_oversight_turn) {
+            oversight_directives = parseSupervisorDirectives(response, superviseeIds(base_id));
+        }
+        bool plan_related =
+            s_.phase == Phase::Planning ||
+            (isPrimaryWorkerId(base_id) &&
+             s_.worker_subplan_states.contains(base_id) &&
+             !s_.worker_subplan_states[base_id].subworkers_launched &&
+             !s_.worker_subplan_states[base_id].synthesis_started);
+        if (!plan_related && is_oversight_turn) {
+            for (const auto& directive : oversight_directives) {
+                auto state_it = s_.worker_subplan_states.find(directive.worker_id);
+                if (directive.mode != SupervisorDirectiveMode::Continue &&
+                    isPrimaryWorkerId(directive.worker_id) &&
+                    state_it != s_.worker_subplan_states.end() &&
+                    !state_it->second.subworkers_launched &&
+                    !state_it->second.synthesis_started &&
+                    !s_.worker_finished[directive.worker_id]) {
+                    plan_related = true;
+                    break;
+                }
+            }
+        }
+        delegate_->onChatLine(color_role, label, response, plan_related);
+        if (is_oversight_turn) {
+            int interventions = 0;
+            if (s_.phase == Phase::Execution) {
+                interventions = delegate_->applySupervisorDirectivesFromResponse(base_id, response);
+            }
+            bool peer_note_sent = isLeaderId(base_id) && delegate_->applyPeerLeaderNote(base_id, response);
+            if (interventions > 0) {
+                delegate_->onChatLine(ChatLineRole::Dim, "System",
+                    displayNameForAgentIdUtf8(base_id) + " issued " + std::to_string(interventions) + " supervisory correction(s).");
+            }
+            if (peer_note_sent) {
+                delegate_->onChatLine(ChatLineRole::Dim, "System",
+                    displayNameForAgentIdUtf8(base_id) + " also reviewed the other leader's work.");
+            }
+            if (!oversight_directives.empty() && interventions == 0 && !peer_note_sent) {
+                delegate_->onChatLine(ChatLineRole::Dim, "System",
+                    displayNameForAgentIdUtf8(base_id) + " supervised the run and kept all current supervisees on CONTINUE.");
+            } else if (oversight_directives.empty() && !peer_note_sent) {
+                delegate_->onChatLine(ChatLineRole::Error, "System",
+                    displayNameForAgentIdUtf8(base_id) + " supervision response was not actionable.");
+            }
+            if (isLeaderId(base_id)) {
+                updateAgentStatus(base_id, leaderBaselineStatus(base_id));
+            } else {
+                delegate_->restoreAgentVisibleStatus(base_id);
+            }
+        } else {
+            if (isLeaderId(base_id)) {
+                updateAgentStatus(base_id, leaderBaselineStatus(base_id));
+            } else {
+                delegate_->restoreAgentVisibleStatus(base_id);
+            }
+        }
+        return;
+    }
+
+    // Default: show the response as a chat line.
+    delegate_->onChatLine(color_role, label, response);
+}
+
+// ── Review automation (Step 5d) ─────────────────────────────────
+
+bool TeamWorkflowController::ensureSubplanReviewActive(const std::string& worker_id) {
+    if (!delegate_) {
+        return false;
+    }
+    auto it = s_.worker_subplan_states.find(worker_id);
+    if (it == s_.worker_subplan_states.end()) {
+        return false;
+    }
+
+    WorkerSubplanState& state = it->second;
+    if (s_.worker_finished[worker_id] || state.subworkers_launched || state.synthesis_started) {
+        return false;
+    }
+
+    ReviewDecision erasmus_decision = parseReviewDecision(
+        state.erasmus_review, "decision: approve", "decision: revise");
+    ReviewDecision fenrus_decision = parseReviewDecision(
+        state.fenrus_review, "decision: approve", "decision: revise");
+    if (state.erasmus_review_complete && erasmus_decision == ReviewDecision::Unknown) {
+        state.erasmus_review_complete = false;
+        state.erasmus_wants_revision = false;
+        delegate_->onStateAuditIssue(
+            "Recovered Non-Actionable Worker Subplan Review",
+            "Discarded Erasmus's saved sub-plan review for `" + worker_id + "` because it did not contain `DECISION: APPROVE` or `DECISION: REVISE`.");
+    }
+    if (state.fenrus_review_complete && fenrus_decision == ReviewDecision::Unknown) {
+        state.fenrus_review_complete = false;
+        state.fenrus_wants_revision = false;
+        delegate_->onStateAuditIssue(
+            "Recovered Non-Actionable Worker Subplan Review",
+            "Discarded Fenrus's saved sub-plan review for `" + worker_id + "` because it did not contain `DECISION: APPROVE` or `DECISION: REVISE`.");
+    }
+
+    if (state.plan.empty()) {
+        if (!delegate_->agentHasActiveOrPendingTurn(worker_id)) {
+            launchWorkerPlanning(worker_id);
+            delegate_->onStateAuditIssue(
+                "Recovered Missing Worker Planning Turn",
+                "Re-launched the missing planning turn for `" + worker_id + "` because execution state existed without an active or pending planning prompt.");
+            return true;
+        }
+        return false;
+    }
+
+    if (!state.erasmus_review_complete) {
+        if (!delegate_->agentHasActiveOrPendingTurn("erasmus")) {
+            std::string prompt = buildWorkerSubplanReviewPrompt(s_, worker_id, "erasmus");
+            if (!prompt.empty()) {
+                routePromptToAgent(
+                    "erasmus",
+                    prompt,
+                    false,
+                    "erasmus-review-" + worker_id + "-subplan");
+                updateAgentStatus(worker_id, "planning");
+                delegate_->onStateAuditIssue(
+                    "Recovered Missing Worker Subplan Review",
+                    "Reconstructed the Erasmus sub-plan review turn for `" + worker_id + "` because the worker sub-plan existed without a live review prompt.");
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if (!state.fenrus_review_complete) {
+        if (!delegate_->agentHasActiveOrPendingTurn("fenrus")) {
+            std::string prompt = buildWorkerSubplanReviewPrompt(s_, worker_id, "fenrus");
+            if (!prompt.empty()) {
+                routePromptToAgent(
+                    "fenrus",
+                    prompt,
+                    false,
+                    "fenrus-review-" + worker_id + "-subplan");
+                updateAgentStatus(worker_id, "planning");
+                delegate_->onStateAuditIssue(
+                    "Recovered Missing Worker Subplan Review",
+                    "Reconstructed the Fenrus sub-plan review turn for `" + worker_id + "` because Erasmus review was complete but the second review turn was missing.");
+                return true;
+            }
+        }
+        return false;
+    }
+
+    erasmus_decision = parseReviewDecision(
+        state.erasmus_review, "decision: approve", "decision: revise");
+    fenrus_decision = parseReviewDecision(
+        state.fenrus_review, "decision: approve", "decision: revise");
+    if ((erasmus_decision == ReviewDecision::Revise ||
+         fenrus_decision == ReviewDecision::Revise) &&
+        delegate_->agentHasActiveOrPendingTurn(worker_id)) {
+        return false;
+    }
+
+    finishWorkerSubplanReview(worker_id);
+    delegate_->onStateAuditIssue(
+        "Recovered Worker Subplan Transition",
+        "Completed the missing sub-plan transition for `" + worker_id + "` after both review states were already present.");
+    return true;
+}
+
+bool TeamWorkflowController::ensureCompletionReviewActive(const std::string& subject_id) {
+    if (!delegate_) {
+        return false;
+    }
+    auto it = s_.completion_review_states.find(subject_id);
+    if (it == s_.completion_review_states.end()) {
+        return false;
+    }
+    if (s_.worker_finished[subject_id]) {
+        s_.completion_review_states.erase(subject_id);
+        s_.review_recovery_next_tick.erase(subject_id);
+        s_.review_recovery_attempts.erase(subject_id);
+        return true;
+    }
+    if (!s_.last_completed_response.contains(subject_id)) {
+        return false;
+    }
+
+    // Exponential cooldown to avoid burning tokens on repeated recovery dispatches.
+    // Backoff: 5s → 15s → 30s → 60s → 120s (capped).
+    {
+        unsigned long long now_tick = delegate_->currentTickMs();
+        auto next_it = s_.review_recovery_next_tick.find(subject_id);
+        if (next_it != s_.review_recovery_next_tick.end() && now_tick < next_it->second) {
+            return false;
+        }
+        // Cooldown will be updated when the recovery actually dispatches (below).
+    }
+
+    auto bump_cooldown = [&]() {
+        int attempts = ++s_.review_recovery_attempts[subject_id];
+        constexpr unsigned long long delays[] = {5000, 15000, 30000, 60000, 120000};
+        unsigned long long delay = delays[std::min(attempts - 1, 4)];
+        s_.review_recovery_next_tick[subject_id] = delegate_->currentTickMs() + delay;
+    };
+
+    auto queue_rework = [&](const std::string& review_text) {
+        CompletionReviewState& state = it->second;
+        if (delegate_->agentHasActiveOrPendingTurn(subject_id)) {
+            return false;
+        }
+
+        std::string prompt;
+        if (isSubworkerId(subject_id)) {
+            std::string parent_worker = parentWorkerIdForSubworker(subject_id);
+            auto plan_it = s_.worker_subplan_states.find(parent_worker);
+            std::string assignment = plan_it == s_.worker_subplan_states.end() ? std::string{} : plan_it->second.assignment;
+            std::string plan = plan_it == s_.worker_subplan_states.end() ? std::string{} : plan_it->second.plan;
+            int subworker_index = 0;
+            if (size_t dash = subject_id.rfind('-'); dash != std::string::npos) {
+                subworker_index = std::max(0, std::atoi(subject_id.substr(dash + 1).c_str()));
+            }
+            std::string section = (plan_it == s_.worker_subplan_states.end() || subworker_index <= 0)
+                ? std::string{}
+                : extractSubworkerSection(plan_it->second.plan, subworker_index);
+
+            prompt =
+                "You are " + promptIdentityForAgent(subject_id) + " inside Wizard Team App. "
+                "Execute your subtask directly in the target project again. "
+                "Your previous result was not approved. Improve the work accordingly, verify the corrected result, "
+                "and summarize only what you directly completed.\n\n"
+                "Original task:\n" + s_.current_task_utf8 + "\n\n"
+                "Your parent worker assignment:\n" + assignment + "\n\n"
+                "Approved worker sub-plan:\n" + plan + "\n\n"
+                "Your subworker section:\n" + section + "\n\n"
+                "Previous result:\n" + s_.last_completed_response[subject_id] + "\n\n"
+                "Review feedback:\n" + review_text;
+        } else if (isPrimaryWorkerId(subject_id)) {
+            auto plan_it = s_.worker_subplan_states.find(subject_id);
+            std::string assignment = plan_it == s_.worker_subplan_states.end() ? std::string{} : plan_it->second.assignment;
+            std::string plan = plan_it == s_.worker_subplan_states.end() ? std::string{} : plan_it->second.plan;
+
+            prompt =
+                "You are " + promptIdentityForAgent(subject_id) + " inside Wizard Team App. "
+                "Your current result for your worker assignment was not approved before acceptance. "
+                "Improve the work for your assignment directly as needed, verify the corrected result, "
+                "and return one concise updated result for Erasmus.\n\n"
+                "Original task:\n" + s_.current_task_utf8 + "\n\n"
+                "Your assignment from Erasmus:\n" + assignment + "\n\n"
+                "Approved worker sub-plan:\n" + plan + "\n\n"
+                "Previous result:\n" + s_.last_completed_response[subject_id] + "\n\n"
+                "Review feedback:\n" + review_text;
+        } else {
+            return false;
+        }
+
+        routePromptToAgent(subject_id, prompt, false, subject_id + "-rework");
+        updateAgentStatus(subject_id, "working");
+        markRelevantSupervisorsDirty(subject_id);
+        delegate_->onStateAuditIssue(
+            "Recovered Missing Rework Turn",
+            "Reconstructed the missing revision turn for `" + subject_id + "` because review feedback requested changes but no active or pending rework prompt existed.");
+        return true;
+    };
+
+    auto finalize_approved = [&]() {
+        s_.worker_finished[subject_id] = true;
+        s_.completion_review_states.erase(subject_id);
+        s_.review_recovery_next_tick.erase(subject_id);
+        s_.review_recovery_attempts.erase(subject_id);
+        updateAgentStatus(subject_id, "done");
+        if (isSubworkerId(subject_id)) {
+            std::string parent_worker = parentWorkerIdForSubworker(subject_id);
+            if (!parent_worker.empty() && areAllSubworkersDone(parent_worker)) {
+                onSubworkersDone(parent_worker);
+            }
+            return;
+        }
+
+        int completed_workers = 0;
+        for (const auto& worker_id : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+            if (s_.worker_finished[worker_id]) {
+                ++completed_workers;
+            }
+        }
+        s_.workers_done = completed_workers;
+        if (s_.workers_done >= kWorkerCount && s_.phase == Phase::Execution) {
+            onWorkersDone();
+        }
+        delegate_->onStateAuditIssue(
+            "Recovered Completion Approval",
+            "Finalized the already-approved result for `" + subject_id + "` because the review state had completed but the acceptance transition was missing.");
+    };
+
+    auto pass_through_limit = [&](const std::string& reviewer_id, const std::string& review_text) {
+        s_.pending_agent_resumes.erase(subject_id);
+        delegate_->onChatLine(
+            ChatLineRole::Error,
+            "System",
+            displayNameForAgentIdUtf8(reviewer_id) + " still requested revisions for " +
+                displayNameForAgentIdUtf8(subject_id) + " after " +
+                std::to_string(kMaxReviewRounds) +
+                " review rounds. Team App is proceeding with the latest result so supervisors can redirect later.");
+        delegate_->onStateAuditIssue(
+            "Passed Through Completion Review Limit",
+            "Accepted `" + subject_id + "` after reviewer `" + reviewer_id +
+                "` still requested revisions at the review limit.\n\nLatest review:\n" + review_text +
+                "\n\nThe result now proceeds automatically, and supervisors may still redirect later.");
+        finalize_approved();
+        return true;
+    };
+
+    CompletionReviewState& state = it->second;
+    if (state.primary_reviewer.empty()) {
+        startCompletionReview(subject_id);
+        delegate_->onStateAuditIssue(
+            "Recovered Missing Completion Review State",
+            "Rebuilt the completion-review state for `" + subject_id + "` because a completed result existed without reviewer ownership.");
+        return true;
+    }
+
+    if (!state.primary_review_complete) {
+        std::string review_tag = subject_id + "-review-by-" + state.primary_reviewer;
+        bool review_already_dispatched = delegate_->agentHasTagActiveOrQueued(state.primary_reviewer, review_tag);
+        if (!review_already_dispatched && !hasPendingResume(state.primary_reviewer)) {
+            std::string prompt = buildCompletionReviewPrompt(s_, subject_id, state.primary_reviewer, &state);
+            if (!prompt.empty()) {
+                routePromptToAgent(
+                    state.primary_reviewer,
+                    prompt,
+                    false,
+                    review_tag);
+                updateAgentStatus(subject_id, "reviewing");
+                delegate_->onStateAuditIssue(
+                    "Recovered Missing Completion Review Turn",
+                    "Reconstructed the primary completion review turn for `" + subject_id + "` on reviewer `" + state.primary_reviewer + "`.");
+                bump_cooldown();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if (state.primary_wants_revision) {
+        if (state.review_round >= kMaxReviewRounds) {
+            return pass_through_limit(state.primary_reviewer, state.primary_review);
+        }
+        bool reworked = queue_rework(state.primary_review);
+        if (reworked) {
+            bump_cooldown();
+        }
+        return reworked;
+    }
+
+    if (!state.secondary_reviewer.empty()) {
+        if (!state.secondary_review_complete) {
+            std::string review_tag = subject_id + "-review-by-" + state.secondary_reviewer;
+            bool review_already_dispatched = delegate_->agentHasTagActiveOrQueued(state.secondary_reviewer, review_tag);
+            if (!review_already_dispatched && !hasPendingResume(state.secondary_reviewer)) {
+                std::string prompt = buildCompletionReviewPrompt(s_, subject_id, state.secondary_reviewer, &state);
+                if (!prompt.empty()) {
+                    routePromptToAgent(
+                        state.secondary_reviewer,
+                        prompt,
+                        false,
+                        review_tag);
+                    updateAgentStatus(subject_id, "reviewing");
+                    delegate_->onStateAuditIssue(
+                        "Recovered Missing Completion Review Turn",
+                        "Reconstructed the secondary completion review turn for `" + subject_id + "` on reviewer `" + state.secondary_reviewer + "`.");
+                    bump_cooldown();
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        if (state.secondary_wants_revision) {
+            if (state.review_round >= kMaxReviewRounds) {
+                return pass_through_limit(state.secondary_reviewer, state.secondary_review);
+            }
+            bool reworked = queue_rework(state.secondary_review);
+            if (reworked) {
+                bump_cooldown();
+            }
+            return reworked;
+        }
+    }
+
+    finalize_approved();
+    return true;
+}
+
+bool TeamWorkflowController::ensureCriticalReviewTurnsActive() {
+    if (!delegate_) {
+        return false;
+    }
+    bool changed = false;
+
+    if (s_.run_mode == TeamRunMode::Full && s_.phase == Phase::Execution) {
+        for (const auto& worker_id : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+            changed = ensureSubplanReviewActive(worker_id) || changed;
+        }
+
+        // Detect workers whose subworkers all finished but synthesis was never started.
+        for (const auto& worker_id : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+            if (s_.worker_finished[worker_id]) {
+                continue;
+            }
+            auto sp_it = s_.worker_subplan_states.find(worker_id);
+            if (sp_it == s_.worker_subplan_states.end() ||
+                !sp_it->second.subworkers_launched ||
+                sp_it->second.synthesis_started) {
+                continue;
+            }
+            if (areAllSubworkersDone(worker_id) && !delegate_->agentHasActiveOrPendingTurn(worker_id)) {
+                onSubworkersDone(worker_id);
+                delegate_->onStateAuditIssue(
+                    "Recovered Missing Worker Synthesis",
+                    "Triggered synthesis for `" + worker_id + "` because all its subworkers "
+                    "finished but synthesis was never started.");
+                changed = true;
+            }
+        }
+    }
+
+    std::vector<std::string> stale_reviews;
+    std::vector<std::string> missing_reviews;
+    std::vector<std::string> review_subjects;
+    review_subjects.reserve(s_.completion_review_states.size());
+    for (const auto& [subject_id, _] : s_.completion_review_states) {
+        review_subjects.push_back(subject_id);
+        if (s_.worker_finished[subject_id]) {
+            stale_reviews.push_back(subject_id);
+        }
+    }
+    for (const auto& subject_id : stale_reviews) {
+        s_.completion_review_states.erase(subject_id);
+        s_.review_recovery_next_tick.erase(subject_id);
+        s_.review_recovery_attempts.erase(subject_id);
+        changed = true;
+    }
+
+    // Detect workers marked "done" while a subworker still has a pending review.
+    if (s_.run_mode == TeamRunMode::Full) {
+        for (const auto& worker_id : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+            if (!s_.worker_finished[worker_id]) {
+                continue;
+            }
+            for (const auto& child_id : directChildAgentIds(worker_id)) {
+                if (s_.completion_review_states.contains(child_id) && !s_.worker_finished[child_id]) {
+                    s_.worker_finished[worker_id] = false;
+                    updateAgentStatus(worker_id, "reviewing_subworkers");
+                    delegate_->onStateAuditIssue(
+                        "Recovered Worker-Done-But-Subworker-In-Review",
+                        "`" + worker_id + "` was marked done but `" + child_id +
+                        "` still has a pending completion review. Reset worker to reviewing_subworkers.");
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    for (const auto& [subject_id, _] : s_.last_completed_response) {
+        if ((!isSubworkerId(subject_id) && !isPrimaryWorkerId(subject_id)) ||
+            s_.worker_finished[subject_id] ||
+            s_.completion_review_states.contains(subject_id) ||
+            delegate_->agentHasActiveOrPendingTurn(subject_id)) {
+            continue;
+        }
+        // Skip workers that are still in the subplan review flow — their
+        // last_completed_response holds the subplan text, not a final result.
+        if (isPrimaryWorkerId(subject_id)) {
+            auto sp_it = s_.worker_subplan_states.find(subject_id);
+            if (sp_it != s_.worker_subplan_states.end() && !sp_it->second.subworkers_launched) {
+                continue;
+            }
+        }
+        missing_reviews.push_back(subject_id);
+    }
+    for (const auto& subject_id : missing_reviews) {
+        startCompletionReview(subject_id);
+        delegate_->onStateAuditIssue(
+            "Recovered Missing Approval Flow",
+            "Started a missing completion review for `" + subject_id + "` because a completed result existed but no acceptance flow was active.");
+        changed = true;
+    }
+
+    review_subjects.clear();
+    for (const auto& [subject_id, _] : s_.completion_review_states) {
+        review_subjects.push_back(subject_id);
+    }
+    for (const auto& subject_id : review_subjects) {
+        changed = ensureCompletionReviewActive(subject_id) || changed;
+    }
+
+    return changed;
+}
+
+bool TeamWorkflowController::ensurePhaseCriticalTurnActive() {
+    if (!delegate_) {
+        return false;
+    }
+    if (s_.phase == Phase::Idle || s_.phase == Phase::Complete || s_.current_task_utf8.empty()) {
+        return false;
+    }
+
+    auto build_initial_plan_prompt = [&]() {
+        std::string project_note;
+        if (!s_.target_project_path.empty()) {
+            project_note =
+                "\n\nProject path: " + s_.target_project_path +
+                "\nWork inside this directory. Use relative file paths from there.";
+        }
+        if (s_.run_mode == TeamRunMode::Simple) {
+            return std::string{
+                "You are Wizard Erasmus, working with Fenrus in Team App simple mode. "
+                "Create a concrete plan for the task without splitting it into worker or subworker assignments. "
+                "Do not divide the plan for future delegation. Keep it directly actionable for one executor to carry out. "
+                "Timebox reconnaissance aggressively: inspect only the minimum needed to produce a safe, workable plan in this response. "
+                "Do not ask for permission; proceed directly. "
+                "This is the planning stage only: do not execute the task yet and do not claim the work is already complete.\n\n"
+                "Task:\n" + s_.current_task_utf8 + project_note};
+        }
+        return std::string{
+            "You are Wizard Erasmus, leading a small software team in Team App. "
+            "Create a concrete plan and break it into exactly three non-overlapping worker assignments. "
+            "Use headings for Worker 1, Worker 2, and Worker 3. "
+            "Timebox reconnaissance aggressively: inspect only the minimum needed to split the work safely, then produce the first workable plan in this response. "
+            "Do not keep exploring once you can name the three workstreams; push deeper investigation into the workers. "
+            "Do not ask for permission; proceed directly. "
+            "This is the planning stage only: do not execute the task yet and do not claim the work is already complete.\n\n"
+            "Task:\n" + s_.current_task_utf8 + project_note};
+    };
+
+    auto latest_plan_review_decision = [&]() {
+        std::string history = toLowerCopy(s_.fenrus_history);
+        size_t execute_pos = history.rfind("decision: execute");
+        size_t revise_pos = history.rfind("decision: revise");
+        if (execute_pos == std::string::npos && revise_pos == std::string::npos) {
+            return 0;
+        }
+        if (execute_pos != std::string::npos &&
+            (revise_pos == std::string::npos || execute_pos > revise_pos)) {
+            return 1;
+        }
+        return -1;
+    };
+
+    auto build_plan_revise_prompt = [&]() {
+        if (s_.run_mode == TeamRunMode::Simple) {
+            return std::string{
+                "Fenrus reviewed your plan and requested revisions. "
+                "Adjust the plan accordingly, keep it directly executable by one person, and do not split it into worker or subworker assignments.\n\n"
+                "Return the revised plan in this response; do not continue broad repo exploration here.\n\n"
+                "Fenrus review:\n" + s_.fenrus_history + "\n\nCurrent plan:\n" + s_.erasmus_plan};
+        }
+        return std::string{
+            "Fenrus reviewed your plan and requested revisions. "
+            "Adjust the plan accordingly, keep exactly three worker assignments, and be concrete.\n\n"
+            "Return the revised plan in this response; do not continue broad repo exploration here.\n\n"
+            "Fenrus review:\n" + s_.fenrus_history + "\n\nCurrent plan:\n" + s_.erasmus_plan};
+    };
+
+    if (s_.run_mode == TeamRunMode::Full) {
+        int completed_workers = 0;
+        for (const auto& worker_id : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+            if (s_.worker_finished[worker_id]) {
+                ++completed_workers;
+            }
+        }
+        s_.workers_done = completed_workers;
+
+        if (s_.workers_launched && (s_.phase == Phase::Synthesis || s_.phase == Phase::Validation)) {
+            bool has_open_execution_work = s_.workers_done < kWorkerCount;
+            if (!has_open_execution_work) {
+                for (const auto& [subject_id, _] : s_.completion_review_states) {
+                    if (!s_.worker_finished[subject_id]) {
+                        has_open_execution_work = true;
+                        break;
+                    }
+                }
+            }
+            if (has_open_execution_work) {
+                const std::string previous_phase = currentPhaseLabel();
+                demoteToExecutionPhase(
+                    "phase_recovered_to_execution",
+                    "Returned to execution because worker review reopened before completion.");
+                delegate_->onStateAuditIssue(
+                    "Recovered Premature Synthesis Or Validation Phase",
+                    "Returned the run from `" + previous_phase +
+                        "` to execution because worker review was still open.");
+                return true;
+            }
+        }
+    }
+
+    switch (s_.phase) {
+    case Phase::Planning:
+        if (s_.erasmus_plan.empty()) {
+            if (!delegate_->agentHasActiveOrPendingTurn("erasmus")) {
+                routePromptToAgent("erasmus", build_initial_plan_prompt(), false, "erasmus-plan");
+                delegate_->onStateAuditIssue(
+                    "Recovered Missing Initial Planning Turn",
+                    "Reconstructed Erasmus's initial planning turn because the run was in planning phase with no saved plan and no active planning prompt.");
+                return true;
+            }
+            return false;
+        }
+        if (s_.plan_review_pending) {
+            if (!delegate_->agentHasActiveOrPendingTurn("fenrus")) {
+                std::string prompt = buildFenrusPlanReviewPrompt(s_);
+                if (!prompt.empty()) {
+                    routePromptToAgent("fenrus", prompt, false, "fenrus-review");
+                    delegate_->onStateAuditIssue(
+                        "Recovered Missing Plan Review Turn",
+                        "Reconstructed Fenrus's plan review turn because planning state indicated an outstanding review with no active or pending reviewer prompt.");
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (!s_.workers_launched) {
+            int decision = latest_plan_review_decision();
+            if (decision < 0) {
+                if (s_.review_round >= kMaxReviewRounds) {
+                    delegate_->onChatLine(
+                        ChatLineRole::Error, "System",
+                        "Fenrus still requested revisions after " +
+                            std::to_string(kMaxReviewRounds) +
+                            " plan review rounds. Team App is proceeding with the current plan so supervisors can redirect execution later.",
+                        true);
+                    if (s_.run_mode == TeamRunMode::Simple) {
+                        launchSimpleExecution();
+                    } else {
+                        spawnWorkers(s_.erasmus_plan);
+                    }
+                    delegate_->onStateAuditIssue(
+                        "Passed Through Plan Review Limit",
+                        "Advanced planning into execution after Fenrus still requested revisions at the plan review limit.");
+                    updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
+                    updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
+                    return true;
+                }
+                if (!delegate_->agentHasActiveOrPendingTurn("erasmus")) {
+                    routePromptToAgent("erasmus", build_plan_revise_prompt(), false, "erasmus-adjust");
+                    delegate_->onStateAuditIssue(
+                        "Recovered Missing Plan Revision Turn",
+                        "Reconstructed Erasmus's plan-revision turn because Fenrus had already requested revisions but no follow-up revision prompt was active.");
+                    return true;
+                }
+                return false;
+            }
+            if (decision > 0) {
+                if (s_.run_mode == TeamRunMode::Simple) {
+                    launchSimpleExecution();
+                } else {
+                    spawnWorkers(s_.erasmus_plan);
+                }
+                delegate_->onStateAuditIssue(
+                    "Recovered Missing Planning Transition",
+                    "Advanced planning into execution because approval was already recorded but the launch transition had not run.");
+                return true;
+            }
+        }
+        return false;
+    case Phase::Execution:
+        if (s_.run_mode == TeamRunMode::Simple) {
+            if (!s_.simple_execution_agent.empty() &&
+                !s_.worker_finished[s_.simple_execution_agent] &&
+                s_.synthesis_result.empty() &&
+                !delegate_->agentHasActiveOrPendingTurn(s_.simple_execution_agent)) {
+                launchSimpleExecution();
+                delegate_->onStateAuditIssue(
+                    "Recovered Missing Simple Execution Turn",
+                    "Re-launched the simple execution turn because execution phase existed without an active executor turn.");
+                return true;
+            }
+            return false;
+        }
+        if (s_.workers_done >= kWorkerCount &&
+            s_.completion_review_states.empty() &&
+            s_.synthesis_result.empty() &&
+            !delegate_->agentHasActiveOrPendingTurn(synthesisAgentId())) {
+            onWorkersDone();
+            delegate_->onStateAuditIssue(
+                "Recovered Missing Synthesis Transition",
+                "Entered synthesis because all workers were already accepted but the synthesis transition had not executed.");
+            return true;
+        }
+        return false;
+    case Phase::Synthesis:
+        if (s_.run_mode == TeamRunMode::Full &&
+            s_.synthesis_result.empty() &&
+            s_.workers_done >= kWorkerCount &&
+            !delegate_->agentHasActiveOrPendingTurn(synthesisAgentId())) {
+            routePromptToAgent(
+                synthesisAgentId(),
+                buildFinalSynthesisPrompt(s_),
+                false,
+                "erasmus-synthesis");
+            delegate_->onStateAuditIssue(
+                "Recovered Missing Synthesis Turn",
+                "Reconstructed the final synthesis turn because synthesis phase existed without an active synthesis prompt.");
+            return true;
+        }
+        return false;
+    case Phase::Validation:
+        if (!s_.synthesis_result.empty() &&
+            s_.validation_result.empty() &&
+            !delegate_->agentHasActiveOrPendingTurn(validationAgentId())) {
+            routePromptToAgent(
+                validationAgentId(),
+                buildFinalValidationPrompt(s_, s_.synthesis_result),
+                false,
+                validationAgentId() + "-validation");
+            delegate_->onStateAuditIssue(
+                "Recovered Missing Validation Turn",
+                "Reconstructed the final validation turn because validation phase existed without an active validation prompt.");
+            return true;
+        }
+        return false;
+    case Phase::Idle:
+    case Phase::Complete:
+    default:
+        return false;
+    }
+}
+
+// ── State audit & repair (Step 5e) ──────────────────────────────────
+
+bool TeamWorkflowController::restoreMissingPendingResumeState() {
+    if (!delegate_) {
+        return false;
+    }
+    unsigned long long now_tick = delegate_->currentTickMs();
+    bool changed = false;
+
+    auto queue_pending = [&](const std::string& agent_id,
+                             const std::string& prompt,
+                             const std::string& tag,
+                             const std::string& detail,
+                             bool automatic_retry) {
+        if (agent_id.empty() || prompt.empty() || tag.empty() || hasPendingResume(agent_id) ||
+            completionReviewReachedLimit(agent_id)) {
+            return;
+        }
+
+        PendingResume pending{
+            .prompt = prompt,
+            .tag = tag,
+            .detail = detail,
+            .wait_for_network = automatic_retry && !s_.network_available,
+            .automatic_retry = automatic_retry,
+            .resume_attempts = 0,
+            .queued_tick = now_tick,
+            .next_retry_tick = (automatic_retry && s_.network_available)
+                ? (now_tick + automaticResumeRetryDelayMs(0))
+                : 0,
+        };
+        s_.pending_agent_resumes[agent_id] = std::move(pending);
+        updateAgentStatus(agent_id, "paused");
+        delegate_->onStateAuditIssue(
+            "Reconstructed Missing Pending Resume",
+            "Recovered a missing pending-resume record for `" + agent_id + "`.\n\n"
+            "Detail: " + detail + "\n"
+            "Tag: `" + tag + "`");
+        changed = true;
+    };
+
+    for (const auto& agent_id : delegate_->activeExecAgentIds()) {
+        if (agent_id.empty() || hasPendingResume(agent_id)) {
+            continue;
+        }
+        if (completionReviewReachedLimit(agent_id)) {
+            delegate_->clearAgentFailedRun(agent_id);
+            continue;
+        }
+
+        auto failed = delegate_->agentFailedRunSnapshot(agent_id);
+        if (failed.present) {
+            queue_pending(
+                agent_id,
+                failed.prompt,
+                failed.tag,
+                failed.detail,
+                failed.likely_transient ||
+                    looksLikeRecoverableCodexExecArgvBug(failed.detail));
+            delegate_->clearAgentFailedRun(agent_id);
+            continue;
+        }
+    }
+
+    for (const auto& [proc_id, tag] : s_.legacy_prompt_tags) {
+        auto agent_it = s_.legacy_prompt_agents.find(proc_id);
+        auto prompt_it = s_.legacy_prompt_bodies.find(proc_id);
+        if (agent_it == s_.legacy_prompt_agents.end() || prompt_it == s_.legacy_prompt_bodies.end()) {
+            continue;
+        }
+        const std::string& agent_id = agent_it->second;
+        if (agent_id.empty() || tag.empty() || hasPendingResume(agent_id)) {
+            continue;
+        }
+        if (completionReviewReachedLimit(agent_id)) {
+            continue;
+        }
+        if (!delegate_->legacyProcessNeedsRecovery(proc_id, agent_id)) {
+            continue;
+        }
+        queue_pending(
+            agent_id,
+            prompt_it->second,
+            tag,
+            "This legacy turn was interrupted when Team App closed. Continue to rerun this step.",
+            false);
+    }
+
+    return changed;
+}
+
+bool TeamWorkflowController::repairInconsistentAgentStates(StateAuditTrigger) {
+    if (!delegate_) {
+        return false;
+    }
+    std::vector<StateAuditIssue> issues;
+    std::vector<std::pair<std::string, std::string>> status_fixes;
+    std::vector<const TreeAgent*> flat;
+    flattenTreeAgents(s_.tree_agents, flat);
+    for (const TreeAgent* agent : flat) {
+        if (!agent) {
+            continue;
+        }
+        std::string expected = delegate_->agentDerivedVisibleStatus(agent->id);
+        if (agent->status != expected) {
+            std::ostringstream detail;
+            detail << "Rule: `" << stateAuditRuleCode(StateAuditRuleId::VisibleStatusMismatch) << "`\n\n"
+                   << "- Agent: `" << agent->id << "`\n"
+                   << "- Previous status: `" << agent->status << "`\n"
+                   << "- Expected status: `" << expected << "`\n"
+                   << "- Reason: " << delegate_->agentVisibleStatusReason(agent->id) << "\n";
+            issues.push_back({
+                StateAuditRuleId::VisibleStatusMismatch,
+                agent->id,
+                "Corrected visible agent state",
+                detail.str(),
+            });
+            status_fixes.push_back({ agent->id, expected });
+        }
+    }
+
+    for (const auto& [subject_id, state] : s_.completion_review_states) {
+        if (s_.worker_finished.contains(subject_id) && s_.worker_finished.at(subject_id)) {
+            std::ostringstream detail;
+            detail << "Rule: `" << stateAuditRuleCode(StateAuditRuleId::StaleCompletionReview) << "`\n\n"
+                   << "- Subject: `" << subject_id << "`\n"
+                   << "- Review state persisted even though the subject was already marked approved.\n";
+            issues.push_back({
+                StateAuditRuleId::StaleCompletionReview,
+                subject_id,
+                "Cleared stale completion review state",
+                detail.str(),
+            });
+            continue;
+        }
+        if (!state.primary_reviewer.empty() &&
+            !state.primary_review_complete &&
+            !delegate_->agentHasActiveOrPendingTurn(state.primary_reviewer)) {
+            std::ostringstream detail;
+            detail << "Rule: `" << stateAuditRuleCode(StateAuditRuleId::MissingReviewerTurn) << "`\n\n"
+                   << "- Subject: `" << subject_id << "`\n"
+                   << "- Missing reviewer turn for `" << state.primary_reviewer << "` while approval is still pending.\n";
+            issues.push_back({
+                StateAuditRuleId::MissingReviewerTurn,
+                subject_id,
+                "Recovered missing reviewer turn",
+                detail.str(),
+            });
+        } else if (!state.secondary_reviewer.empty() &&
+                   state.primary_review_complete &&
+                   !state.primary_wants_revision &&
+                   !state.secondary_review_complete &&
+                   !delegate_->agentHasActiveOrPendingTurn(state.secondary_reviewer)) {
+            std::ostringstream detail;
+            detail << "Rule: `" << stateAuditRuleCode(StateAuditRuleId::MissingReviewerTurn) << "`\n\n"
+                   << "- Subject: `" << subject_id << "`\n"
+                   << "- Missing reviewer turn for `" << state.secondary_reviewer << "` while secondary approval is still pending.\n";
+            issues.push_back({
+                StateAuditRuleId::MissingReviewerTurn,
+                subject_id,
+                "Recovered missing secondary reviewer turn",
+                detail.str(),
+            });
+        }
+    }
+
+    {
+        std::set<std::string> session_ids;
+        for (const auto& entry : s_.recent_restore_entries) {
+            if (entry.session_id.empty()) {
+                continue;
+            }
+            if (!session_ids.insert(entry.session_id).second) {
+                std::ostringstream detail;
+                detail << "Rule: `" << stateAuditRuleCode(StateAuditRuleId::DuplicateRestoreLineage) << "`\n\n"
+                       << "- Duplicate recent-session lineage detected for session id `" << entry.session_id << "`.\n";
+                issues.push_back({
+                    StateAuditRuleId::DuplicateRestoreLineage,
+                    entry.session_id,
+                    "Refreshed recent restore entries after duplicate lineage detection",
+                    detail.str(),
+                });
+                break;
+            }
+        }
+    }
+
+    bool recovered = false;
+    for (const auto& [agent_id, expected] : status_fixes) {
+        updateAgentStatus(agent_id, expected);
+        recovered = true;
+    }
+
+    std::vector<std::string> stale_review_subjects;
+    for (const auto& [subject_id, _] : s_.completion_review_states) {
+        if (s_.worker_finished.contains(subject_id) && s_.worker_finished.at(subject_id)) {
+            stale_review_subjects.push_back(subject_id);
+        }
+    }
+    for (const auto& subject_id : stale_review_subjects) {
+        s_.completion_review_states.erase(subject_id);
+        s_.review_recovery_next_tick.erase(subject_id);
+        s_.review_recovery_attempts.erase(subject_id);
+        recovered = true;
+    }
+
+    bool has_duplicate_lineage = false;
+    {
+        std::set<std::string> session_ids;
+        for (const auto& entry : s_.recent_restore_entries) {
+            if (entry.session_id.empty()) {
+                continue;
+            }
+            if (!session_ids.insert(entry.session_id).second) {
+                has_duplicate_lineage = true;
+                break;
+            }
+        }
+    }
+    if (has_duplicate_lineage) {
+        delegate_->refreshRecentRestoreEntries();
+        recovered = true;
+    }
+
+    for (const auto& issue : issues) {
+        delegate_->onStateAuditIssue(
+            "[" + stateAuditRuleCode(issue.id) + "] " + issue.title,
+            issue.detail);
+    }
+    return recovered;
+}
+
+int TeamWorkflowController::countOpenStateAuditIssues() const {
+    if (!delegate_) {
+        return 0;
+    }
+    int count = 0;
+    std::vector<const TreeAgent*> flat;
+    flattenTreeAgents(s_.tree_agents, flat);
+    for (const TreeAgent* agent : flat) {
+        if (!agent) {
+            continue;
+        }
+        if (agent->status != delegate_->agentDerivedVisibleStatus(agent->id)) {
+            ++count;
+        }
+    }
+    for (const auto& [subject_id, state] : s_.completion_review_states) {
+        auto finished_it = s_.worker_finished.find(subject_id);
+        bool finished = finished_it != s_.worker_finished.end() && finished_it->second;
+        if (finished) {
+            ++count;
+            continue;
+        }
+        if (!state.primary_reviewer.empty() &&
+            !state.primary_review_complete &&
+            !delegate_->agentHasActiveOrPendingTurn(state.primary_reviewer)) {
+            ++count;
+            continue;
+        }
+        if (!state.secondary_reviewer.empty() &&
+            state.primary_review_complete &&
+            !state.primary_wants_revision &&
+            !state.secondary_review_complete &&
+            !delegate_->agentHasActiveOrPendingTurn(state.secondary_reviewer)) {
+            ++count;
+        }
+    }
+    std::set<std::string> session_ids;
+    for (const auto& entry : s_.recent_restore_entries) {
+        if (entry.session_id.empty()) {
+            continue;
+        }
+        if (!session_ids.insert(entry.session_id).second) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+bool TeamWorkflowController::forceRecoverBlockedState(StateAuditTrigger trigger) {
+    if (!delegate_) {
+        return false;
+    }
+    if (trigger != StateAuditTrigger::Periodic || s_.phase == Phase::Idle || s_.phase == Phase::Complete) {
+        return false;
+    }
+
+    const unsigned long long idle_threshold_ms =
+        envUnsignedLongLongOrDefault("WIZARD_TEAM_APP_STATE_AUDIT_IDLE_MS", kStateAuditIdleMs);
+    const unsigned long long runtime_threshold_ms =
+        envUnsignedLongLongOrDefault("WIZARD_TEAM_APP_STATE_AUDIT_RUNTIME_MS", kStateAuditRuntimeMs);
+    const unsigned long long server_wait_threshold_ms =
+        envUnsignedLongLongOrDefault("WIZARD_TEAM_APP_STATE_AUDIT_SERVER_WAIT_MS", kStateAuditServerWaitMs);
+    const unsigned long long cooldown_ms =
+        envUnsignedLongLongOrDefault("WIZARD_TEAM_APP_STATE_AUDIT_COOLDOWN_MS", kStateAuditRecoveryCooldownMs);
+    unsigned long long now_tick = delegate_->currentTickMs();
+
+    std::vector<std::string> critical_agents;
+    auto push_critical = [&](const std::string& agent_id) {
+        if (agent_id.empty() ||
+            std::find(critical_agents.begin(), critical_agents.end(), agent_id) != critical_agents.end()) {
+            return;
+        }
+        critical_agents.push_back(agent_id);
+    };
+
+    if (s_.phase == Phase::Planning) {
+        if (s_.erasmus_plan.empty()) {
+            push_critical("erasmus");
+        } else if (s_.plan_review_pending) {
+            push_critical("fenrus");
+        }
+    }
+
+    if (s_.phase == Phase::Execution && s_.run_mode == TeamRunMode::Full) {
+        for (const auto& worker_id : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+            auto state_it = s_.worker_subplan_states.find(worker_id);
+            if (s_.worker_finished[worker_id] || state_it == s_.worker_subplan_states.end()) {
+                continue;
+            }
+            if (state_it->second.plan.empty()) {
+                push_critical(worker_id);
+            } else if (!state_it->second.erasmus_review_complete) {
+                push_critical("erasmus");
+            } else if (!state_it->second.fenrus_review_complete) {
+                push_critical("fenrus");
+            }
+        }
+        for (const auto& leader_id : executionSupervisorIds()) {
+            auto snap = delegate_->agentProcessSnapshot(leader_id);
+            if (snap.exists && snap.uses_exec_transport &&
+                snap.active_task_tag.rfind("oversight-", 0) == 0) {
+                push_critical(leader_id);
+            }
+        }
+    } else if (s_.phase == Phase::Execution && s_.run_mode == TeamRunMode::Simple) {
+        push_critical(s_.simple_execution_agent);
+        for (const auto& leader_id : executionSupervisorIds()) {
+            auto snap = delegate_->agentProcessSnapshot(leader_id);
+            if (snap.exists && snap.uses_exec_transport &&
+                snap.active_task_tag.rfind("oversight-", 0) == 0) {
+                push_critical(leader_id);
+            }
+        }
+    }
+
+    for (const auto& [subject_id, state] : s_.completion_review_states) {
+        if (s_.worker_finished[subject_id]) {
+            continue;
+        }
+        if (!state.primary_review_complete) {
+            push_critical(state.primary_reviewer);
+        } else if (state.primary_wants_revision) {
+            push_critical(subject_id);
+        } else if (!state.secondary_reviewer.empty() && !state.secondary_review_complete) {
+            push_critical(state.secondary_reviewer);
+        } else if (state.secondary_wants_revision) {
+            push_critical(subject_id);
+        }
+    }
+
+    if ((s_.phase == Phase::Execution || s_.phase == Phase::Synthesis) &&
+        s_.run_mode == TeamRunMode::Full &&
+        s_.workers_done >= kWorkerCount &&
+        s_.synthesis_result.empty()) {
+        push_critical(synthesisAgentId());
+    }
+    if (s_.phase == Phase::Validation && s_.validation_result.empty()) {
+        push_critical(validationAgentId());
+    }
+
+    bool recovered_any = false;
+    for (const auto& agent_id : critical_agents) {
+        auto snap = delegate_->agentProcessSnapshot(agent_id);
+        if (!snap.exists || !snap.uses_exec_transport) {
+            s_.agent_last_state_audit_recovery_tick.erase(agent_id);
+            s_.agent_state_audit_output_size.erase(agent_id);
+            continue;
+        }
+        if (hasPendingResume(agent_id) || !snap.awaiting_response) {
+            continue;
+        }
+
+        std::size_t output_size = snap.meaningful_output_size;
+        auto size_it = s_.agent_state_audit_output_size.find(agent_id);
+        if (size_it != s_.agent_state_audit_output_size.end() && output_size > size_it->second) {
+            size_it->second = output_size;
+            s_.agent_last_state_audit_recovery_tick.erase(agent_id);
+        }
+
+        bool blocked = false;
+        if (snap.waiting_for_server_reply) {
+            blocked = snap.server_wait_ms >= server_wait_threshold_ms;
+        } else {
+            blocked = snap.idle_ms >= idle_threshold_ms &&
+                snap.run_ms >= runtime_threshold_ms;
+        }
+        if (!blocked) {
+            continue;
+        }
+
+        auto cooldown_it = s_.agent_last_state_audit_recovery_tick.find(agent_id);
+        if (cooldown_it != s_.agent_last_state_audit_recovery_tick.end() &&
+            now_tick > cooldown_it->second &&
+            now_tick - cooldown_it->second < cooldown_ms) {
+            continue;
+        }
+
+        std::ostringstream reason;
+        reason << "state audit recovered a blocked critical turn after ";
+        if (snap.waiting_for_server_reply) {
+            reason << (snap.server_wait_ms / 1000ULL) << "s of server wait";
+        } else {
+            reason << (snap.idle_ms / 1000ULL) << "s of idle time";
+        }
+        if (!delegate_->abortStalledAgent(agent_id, reason.str())) {
+            continue;
+        }
+
+        s_.agent_last_state_audit_recovery_tick[agent_id] = now_tick;
+        s_.agent_state_audit_output_size[agent_id] = output_size;
+        std::string label = displayNameForAgentIdUtf8(agent_id);
+        delegate_->onChatLine(
+            ChatLineRole::Error,
+            "System",
+            "State audit restarted blocked work for " + label + ".");
+        delegate_->onStateAuditIssue(
+            "Recovered Blocked Critical Turn",
+            "Restarted blocked critical work for `" + agent_id + "` after the periodic state audit detected an unresolved critical turn.\n\n"
+            "Reason: " + reason.str());
+
+        // Re-snapshot to check whether termination needs handling.
+        auto post = delegate_->agentProcessSnapshot(agent_id);
+        if (post.exists && post.has_finished_run && !post.completion_handled) {
+            delegate_->markAgentTerminationHandled(agent_id);
+        }
+        recovered_any = true;
+    }
+
+    return recovered_any;
+}
+
+void TeamWorkflowController::runStateConsistencyAudit(StateAuditTrigger trigger) {
+    if (!delegate_) {
+        return;
+    }
+    if (s_.state_audit_running || s_.phase == Phase::Idle || s_.phase == Phase::Complete) {
+        return;
+    }
+
+    s_.state_audit_running = true;
+    bool recovered = repairInconsistentAgentStates(trigger);
+    bool should_resume = false;
+
+    if (restoreMissingPendingResumeState()) {
+        should_resume = true;
+    }
+    if (ensurePhaseCriticalTurnActive()) {
+        should_resume = true;
+    }
+    if (ensureCriticalReviewTurnsActive()) {
+        should_resume = true;
+    }
+    recovered = forceRecoverBlockedState(trigger) || recovered;
+
+    if (s_.network_available && should_resume && !s_.pending_agent_resumes.empty()) {
+        delegate_->requestResumePendingAgentPrompts("System", true);
+    }
+    if (recovered && s_.network_available && !s_.pending_agent_resumes.empty()) {
+        delegate_->requestResumePendingAgentPrompts("System", true);
+    }
+
+    s_.state_audit_running = false;
+}
+
+// ── Oversight (Step 5f) ──────────────────────────────────────────
+
+bool TeamWorkflowController::runOversight(bool forced) {
+    if (!delegate_) {
+        return false;
+    }
+
+    std::string supervisor_id;
+    bool needs_supervision = forced;
+    unsigned long long now_tick = delegate_->currentTickMs();
+    const unsigned long long dirty_debounce_ms =
+        envUnsignedLongLongOrDefault("WIZARD_TEAM_APP_SUPERVISION_DEBOUNCE_MS", 2500ULL);
+
+    auto supervisor_available = [&](const std::string& candidate_id) {
+        if (candidate_id.empty() || hasPendingResume(candidate_id)) {
+            return false;
+        }
+        auto snap = delegate_->agentProcessSnapshot(candidate_id);
+        if (snap.exists && snap.awaiting_response) {
+            return false;
+        }
+        return true;
+    };
+    auto dirty_ready = [&](const std::string& candidate_id) {
+        auto it = s_.supervisor_dirty_since_tick.find(candidate_id);
+        if (it == s_.supervisor_dirty_since_tick.end()) {
+            return false;
+        }
+        return now_tick <= it->second || now_tick - it->second >= dirty_debounce_ms;
+    };
+    auto dirty_tick = [&](const std::string& candidate_id) {
+        auto it = s_.supervisor_dirty_since_tick.find(candidate_id);
+        return it == s_.supervisor_dirty_since_tick.end() ? 0ULL : it->second;
+    };
+
+    if (s_.phase == Phase::Execution) {
+        if (!forced && s_.workers_done >= kWorkerCount) {
+            return false;
+        }
+
+        std::vector<std::string> supervisors = executionSupervisorIds();
+        if (supervisors.empty()) {
+            return false;
+        }
+
+        if (!needs_supervision) {
+            needs_supervision = (s_.oversight_round == 0);
+            for (const auto& current_supervisor : supervisors) {
+                for (const auto& child_id : superviseeIds(current_supervisor)) {
+                    auto finished_it = s_.worker_finished.find(child_id);
+                    if (finished_it != s_.worker_finished.end() && finished_it->second) {
+                        continue;
+                    }
+                    if (delegate_->agentNeedsRecoveryAttention(child_id)) {
+                        needs_supervision = true;
+                        break;
+                    }
+                }
+                if (needs_supervision) {
+                    break;
+                }
+            }
+        }
+        if (!needs_supervision) {
+            for (const auto& candidate : supervisors) {
+                if (dirty_ready(candidate)) {
+                    needs_supervision = true;
+                    break;
+                }
+            }
+        }
+        std::vector<std::string> ordered_supervisors = supervisors;
+        if (forced) {
+            std::stable_sort(
+                ordered_supervisors.begin(),
+                ordered_supervisors.end(),
+                [this](const std::string& lhs, const std::string& rhs) {
+                    int lhs_recoveries = 0;
+                    if (auto it = s_.agent_stall_recovery_count.find(lhs); it != s_.agent_stall_recovery_count.end()) {
+                        lhs_recoveries = it->second;
+                    }
+                    int rhs_recoveries = 0;
+                    if (auto it = s_.agent_stall_recovery_count.find(rhs); it != s_.agent_stall_recovery_count.end()) {
+                        rhs_recoveries = it->second;
+                    }
+                    return lhs_recoveries > rhs_recoveries;
+                });
+        } else if (std::any_of(ordered_supervisors.begin(), ordered_supervisors.end(), dirty_ready)) {
+            std::stable_sort(
+                ordered_supervisors.begin(),
+                ordered_supervisors.end(),
+                [&](const std::string& lhs, const std::string& rhs) {
+                    bool lhs_dirty = dirty_ready(lhs);
+                    bool rhs_dirty = dirty_ready(rhs);
+                    if (lhs_dirty != rhs_dirty) {
+                        return lhs_dirty;
+                    }
+                    unsigned long long lhs_tick = dirty_tick(lhs);
+                    unsigned long long rhs_tick = dirty_tick(rhs);
+                    if (lhs_tick != rhs_tick) {
+                        return lhs_tick < rhs_tick;
+                    }
+                    return false;
+                });
+        } else {
+            std::size_t start_index =
+                static_cast<std::size_t>(s_.oversight_round % static_cast<int>(ordered_supervisors.size()));
+            std::rotate(
+                ordered_supervisors.begin(),
+                ordered_supervisors.begin() + static_cast<std::ptrdiff_t>(start_index),
+                ordered_supervisors.end());
+        }
+        for (const auto& candidate : ordered_supervisors) {
+            if (supervisor_available(candidate)) {
+                supervisor_id = candidate;
+                break;
+            }
+        }
+    } else if (s_.phase == Phase::Synthesis) {
+        std::string synth_id = synthesisAgentId();
+        std::string reviewer_id = peerLeaderId(synth_id);
+        if (!needs_supervision) {
+            needs_supervision =
+                s_.oversight_round == 0 || delegate_->agentNeedsRecoveryAttention(synth_id) || dirty_ready(reviewer_id);
+        }
+        if (supervisor_available(reviewer_id)) {
+            supervisor_id = reviewer_id;
+        }
+    } else if (s_.phase == Phase::Validation) {
+        std::string validation_id = validationAgentId();
+        std::string reviewer_id = peerLeaderId(validation_id);
+        if (!needs_supervision) {
+            needs_supervision =
+                s_.oversight_round == 0 || delegate_->agentNeedsRecoveryAttention(validation_id) || dirty_ready(reviewer_id);
+        }
+        if (supervisor_available(reviewer_id)) {
+            supervisor_id = reviewer_id;
+        }
+    } else {
+        return false;
+    }
+
+    if (!needs_supervision || supervisor_id.empty()) {
+        return false;
+    }
+
+    routePromptToAgent(supervisor_id, delegate_->buildOversightPromptFor(supervisor_id), false,
+        "oversight-" + supervisor_id);
+    s_.supervisor_dirty_since_tick.erase(supervisor_id);
+    updateAgentStatus(supervisor_id,
+        isLeaderId(supervisor_id) ? leaderBaselineStatus(supervisor_id) : "supervising");
+    ++s_.oversight_round;
+    return true;
+}
+
+int TeamWorkflowController::applySupervisorDirectives(const std::string& supervisor_id,
+                                                      const std::string& response,
+                                                      const std::vector<std::string>* allowed_targets) {
+    if (!delegate_) {
+        return 0;
+    }
+
+    int applied = 0;
+    const std::vector<std::string> default_targets = superviseeIds(supervisor_id);
+    const std::vector<std::string>& targets = allowed_targets ? *allowed_targets : default_targets;
+    for (const auto& directive : parseSupervisorDirectives(response, targets)) {
+        if (directive.mode == SupervisorDirectiveMode::Continue) {
+            continue;
+        }
+        if (s_.worker_finished[directive.worker_id]) {
+            continue;
+        }
+        if (s_.completion_review_states.contains(directive.worker_id) &&
+            !delegate_->agentHasActiveOrPendingTurn(directive.worker_id)) {
+            delegate_->onChatLine(ChatLineRole::Dim, "System",
+                displayNameForAgentIdUtf8(supervisor_id) + " wanted to redirect " +
+                    displayNameForAgentIdUtf8(directive.worker_id) +
+                    " but it is awaiting completion review.",
+                true);
+            continue;
+        }
+
+        std::string label = displayNameForAgentIdUtf8(directive.worker_id);
+        if (const TreeAgent* agent = findTreeAgent(s_.tree_agents, directive.worker_id)) {
+            std::string narrowed = toUtf8(agent->label);
+            if (!narrowed.empty()) {
+                label = narrowed;
+            }
+        }
+
+        std::string instruction = directive.instruction;
+        if (instruction.empty()) {
+            instruction =
+                "Stop the current line of work, summarize the concrete progress so far, and finish the smallest useful deliverable for your assignment now.";
+        }
+        std::string normalized_instruction = normalizeSupervisorInstruction(instruction);
+        std::size_t transcript_size = delegate_->agentTranscriptSize(directive.worker_id);
+        std::size_t last_size = 0;
+        if (auto it = s_.worker_transcript_size_at_redirect.find(directive.worker_id);
+            it != s_.worker_transcript_size_at_redirect.end()) {
+            last_size = it->second;
+        }
+        bool made_meaningful_progress =
+            transcript_size >= last_size + kMeaningfulSupervisorProgressBytes;
+        bool instruction_changed =
+            s_.worker_last_redirect_instruction[directive.worker_id] != normalized_instruction;
+        if (made_meaningful_progress || instruction_changed) {
+            s_.worker_redirects_without_progress[directive.worker_id] = 0;
+        }
+        if (s_.worker_redirects_without_progress[directive.worker_id] >= kMaxRedirectsWithoutProgress) {
+            delegate_->onChatLine(ChatLineRole::Error, "System",
+                displayNameForAgentIdUtf8(supervisor_id) + " wanted to redirect " + label +
+                " again, but it has not shown meaningful new output since the last "
+                + std::to_string(kMaxRedirectsWithoutProgress) + " redirects.");
+            continue;
+        }
+
+        auto snap = delegate_->agentProcessSnapshot(directive.worker_id);
+        if (snap.exists && snap.uses_exec_transport && snap.awaiting_response) {
+            delegate_->interruptActiveAgentRun(directive.worker_id,
+                "Supervisor " + supervisor_id + " redirected this worker.");
+        }
+
+        bool needs_subplan_revision = false;
+        if (isPrimaryWorkerId(directive.worker_id)) {
+            auto state_it = s_.worker_subplan_states.find(directive.worker_id);
+            needs_subplan_revision = state_it != s_.worker_subplan_states.end() &&
+                !state_it->second.subworkers_launched &&
+                !state_it->second.synthesis_started &&
+                !s_.worker_finished[directive.worker_id];
+            if (needs_subplan_revision && supervisorInstructionRequestsSubworkerLaunch(instruction)) {
+                ReviewDecision erasmus_decision = parseReviewDecision(
+                    state_it->second.erasmus_review, "decision: approve", "decision: revise");
+                ReviewDecision fenrus_decision = parseReviewDecision(
+                    state_it->second.fenrus_review, "decision: approve", "decision: revise");
+                if (erasmus_decision == ReviewDecision::Approve &&
+                    fenrus_decision == ReviewDecision::Approve) {
+                    launchSubworkersFor(directive.worker_id);
+                    delegate_->onChatLine(
+                        ChatLineRole::Dim,
+                        "System",
+                        displayNameForAgentIdUtf8(supervisor_id) + " launched the approved subworkers for " +
+                            label + ".",
+                        true);
+                    ++applied;
+                    continue;
+                }
+            }
+        }
+
+        if (needs_subplan_revision) {
+            auto& state = s_.worker_subplan_states[directive.worker_id];
+            std::string revise_prompt =
+                "Supervisor correction from " + supervisor_id + " inside Wizard Team App.\n\n"
+                "Your current worker split is not approved for execution yet. Revise the delegation plan instead of executing the task.\n"
+                "Keep exactly three concrete, non-overlapping subworker assignments with headings Subworker 1, Subworker 2, and Subworker 3.\n"
+                "Apply this corrective instruction exactly:\n" + instruction + "\n\n"
+                "Original task:\n" + s_.current_task_utf8 + "\n\n"
+                "Your assignment from Erasmus:\n" + state.assignment + "\n\n"
+                "Current sub-plan:\n" + state.plan +
+                "\n\nReturn only the revised three-way split in this response. Do not execute the task yet.";
+            routePromptToAgent(directive.worker_id, revise_prompt, true,
+                               directive.worker_id + "-plan-revise-supervisor");
+            updateAgentStatus(directive.worker_id, "planning");
+        } else {
+            std::string corrective_prompt =
+                "Supervisor correction from " + supervisor_id + " inside Wizard Team App.\n\n"
+                "Your previous run was interrupted because the team lead wants a more direct course.\n"
+                "Follow this replacement instruction exactly:\n" + instruction + "\n\n"
+                "Original task:\n" + s_.current_task_utf8 +
+                "\n\nReport only the concrete result you directly completed and verified after following this corrected direction.";
+
+            routePromptToAgent(directive.worker_id, corrective_prompt, true,
+                               directive.worker_id + "-redirect");
+            if (isPrimaryWorkerId(directive.worker_id)) {
+                updateAgentStatus(directive.worker_id, "supervising");
+            } else {
+                updateAgentStatus(directive.worker_id, "working");
+            }
+        }
+        ++s_.worker_redirects_without_progress[directive.worker_id];
+        s_.worker_transcript_size_at_redirect[directive.worker_id] = transcript_size;
+        s_.worker_last_redirect_instruction[directive.worker_id] = normalized_instruction;
+        ++applied;
+
+        std::string message;
+        if (needs_subplan_revision) {
+            if (directive.mode == SupervisorDirectiveMode::Stop) {
+                message = displayNameForAgentIdUtf8(supervisor_id) + " sent " + label + " back for sub-plan revision.";
+            } else {
+                message = displayNameForAgentIdUtf8(supervisor_id) + " redirected " + label + "'s sub-plan.";
+            }
+        } else {
+            std::string action = directive.mode == SupervisorDirectiveMode::Stop ? "stopped and restarted" : "redirected";
+            message = displayNameForAgentIdUtf8(supervisor_id) + " " + action + " " + label + ".";
+        }
+        delegate_->onChatLine(ChatLineRole::Dim, "System", message, needs_subplan_revision);
+    }
+    return applied;
+}
+
+// ── Stall recovery (Step 5g) ─────────────────────────────────────
+
+std::string TeamWorkflowController::buildLeaderSupervisionProgressMarker(
+    const std::string& leader_id) const {
+    if (!isLeaderId(leader_id)) {
+        return {};
+    }
+
+    std::ostringstream marker;
+    marker << "phase=" << currentPhaseLabel()
+           << ";workers_done=" << s_.workers_done
+           << ";plan_pending=" << (s_.plan_review_pending ? 1 : 0)
+           << ";synthesis=" << s_.synthesis_result.size()
+           << ";validation=" << s_.validation_result.size();
+
+    auto append_subject = [&](const std::string& subject_id) {
+        bool finished = false;
+        if (auto finished_it = s_.worker_finished.find(subject_id);
+            finished_it != s_.worker_finished.end()) {
+            finished = finished_it->second;
+        }
+        marker << ";" << subject_id
+               << ":done=" << (finished ? 1 : 0)
+               << ":resume=" << (hasPendingResume(subject_id) ? 1 : 0)
+               << ":transcript=" << delegate_->agentTranscriptSize(subject_id);
+        if (auto completed_it = s_.last_completed_response.find(subject_id);
+            completed_it != s_.last_completed_response.end()) {
+            marker << ":result=" << completed_it->second.size();
+        }
+        if (auto review_it = s_.completion_review_states.find(subject_id);
+            review_it != s_.completion_review_states.end()) {
+            const auto& review = review_it->second;
+            marker << ":primary=" << (review.primary_review_complete ? 1 : 0)
+                   << ":primary_revise=" << (review.primary_wants_revision ? 1 : 0)
+                   << ":secondary=" << (review.secondary_review_complete ? 1 : 0)
+                   << ":secondary_revise=" << (review.secondary_wants_revision ? 1 : 0);
+        }
+        if (auto subplan_it = s_.worker_subplan_states.find(subject_id);
+            subplan_it != s_.worker_subplan_states.end()) {
+            const auto& subplan = subplan_it->second;
+            marker << ":plan=" << subplan.plan.size()
+                   << ":launch=" << (subplan.subworkers_launched ? 1 : 0)
+                   << ":synth=" << (subplan.synthesis_started ? 1 : 0)
+                   << ":er=" << (subplan.erasmus_review_complete ? 1 : 0)
+                   << ":fr=" << (subplan.fenrus_review_complete ? 1 : 0)
+                   << ":er_revise=" << (subplan.erasmus_wants_revision ? 1 : 0)
+                   << ":fr_revise=" << (subplan.fenrus_wants_revision ? 1 : 0);
+        }
+    };
+
+    for (const auto& subject_id : superviseeIds(leader_id)) {
+        append_subject(subject_id);
+    }
+    if (s_.phase == Phase::Planning || s_.phase == Phase::Synthesis ||
+        s_.phase == Phase::Validation) {
+        marker << ";erasmus_history=" << s_.erasmus_history.size()
+               << ";fenrus_history=" << s_.fenrus_history.size();
+    }
+    return marker.str();
+}
+
+void TeamWorkflowController::recoverStalledAgents() {
+    if (s_.phase == Phase::Idle || s_.phase == Phase::Complete) {
+        return;
+    }
+
+    const unsigned long long idle_threshold_ms = envUnsignedLongLongOrDefault(
+        "WIZARD_TEAM_APP_STALLED_IDLE_MS", kStalledRunRecoveryIdleMs);
+    const unsigned long long runtime_threshold_ms = envUnsignedLongLongOrDefault(
+        "WIZARD_TEAM_APP_STALLED_RUNTIME_MS", kStalledRunRecoveryRuntimeMs);
+    const unsigned long long server_wait_threshold_ms = envUnsignedLongLongOrDefault(
+        "WIZARD_TEAM_APP_SERVER_WAIT_RECOVERY_MS", kServerWaitRecoveryMs);
+    const unsigned long long leader_server_wait_threshold_ms = envUnsignedLongLongOrDefault(
+        "WIZARD_TEAM_APP_LEADER_SERVER_WAIT_RECOVERY_MS", kLeaderServerWaitRecoveryMs);
+    const unsigned long long cooldown_ms = envUnsignedLongLongOrDefault(
+        "WIZARD_TEAM_APP_STALLED_COOLDOWN_MS", kStalledRunRecoveryCooldownMs);
+    const double max_cpu_percent =
+        envDoubleOrDefault("WIZARD_TEAM_APP_STALLED_CPU_MAX_PERCENT", 1.0);
+    const int max_recoveries_without_progress = std::max(
+        0, static_cast<int>(envUnsignedLongLongOrDefault(
+            "WIZARD_TEAM_APP_MAX_STALL_RECOVERIES_WITHOUT_PROGRESS",
+            static_cast<unsigned long long>(kMaxStallRecoveriesWithoutProgress))));
+
+    const unsigned long long now_tick = delegate_->currentTickMs();
+    bool recovered_any = false;
+
+    std::vector<const TreeAgent*> flat;
+    flattenTreeAgents(s_.tree_agents, flat);
+    for (const TreeAgent* agent : flat) {
+        if (!agent) {
+            continue;
+        }
+
+        const std::string& agent_id = agent->id;
+        auto snap = delegate_->agentProcessSnapshot(agent_id);
+        if (!snap.exists || snap.is_done) {
+            s_.agent_last_stall_recovery_tick.erase(agent_id);
+            s_.agent_stall_output_size.erase(agent_id);
+            s_.agent_stall_recovery_count.erase(agent_id);
+            s_.agent_stall_recovery_scope.erase(agent_id);
+            s_.agent_stall_progress_marker.erase(agent_id);
+            continue;
+        }
+
+        // Legacy pipe processes don't use the exec transport mechanisms.
+        // Use a simple runtime-based stall check.
+        if (!snap.uses_exec_transport && snap.backend_is_legacy_pipe) {
+            const unsigned long long run_ms = snap.run_ms;
+            const unsigned long long idle_ms = snap.idle_ms;
+            if (run_ms >= runtime_threshold_ms && idle_ms >= idle_threshold_ms) {
+                auto last_tick_it = s_.agent_last_stall_recovery_tick.find(agent_id);
+                if (last_tick_it != s_.agent_last_stall_recovery_tick.end() &&
+                    (now_tick - last_tick_it->second) < cooldown_ms) {
+                    continue;
+                }
+                int recovery_count = 0;
+                if (auto it = s_.agent_stall_recovery_count.find(agent_id);
+                    it != s_.agent_stall_recovery_count.end()) {
+                    recovery_count = it->second;
+                }
+                if (recovery_count >= max_recoveries_without_progress) {
+                    continue;
+                }
+                std::string reason = "legacy pipe stalled: no output for " +
+                    std::to_string(idle_ms / 1000) + "s, runtime " +
+                    std::to_string(run_ms / 1000) + "s";
+                if (delegate_->abortStalledAgent(agent_id, reason)) {
+                    s_.agent_last_stall_recovery_tick[agent_id] = now_tick;
+                    s_.agent_stall_recovery_count[agent_id] = recovery_count + 1;
+                    std::string label = agent->label.empty()
+                        ? displayNameForAgentIdUtf8(agent_id) : toUtf8(agent->label);
+                    delegate_->onChatLine(
+                        ChatLineRole::Error, "System",
+                        "Health watchdog killed stalled legacy pipe process for " + label + ".");
+                    recovered_any = true;
+                }
+            }
+            continue;
+        }
+
+        if (!snap.uses_exec_transport) {
+            s_.agent_last_stall_recovery_tick.erase(agent_id);
+            s_.agent_stall_output_size.erase(agent_id);
+            s_.agent_stall_recovery_count.erase(agent_id);
+            s_.agent_stall_recovery_scope.erase(agent_id);
+            s_.agent_stall_progress_marker.erase(agent_id);
+            continue;
+        }
+
+        if (hasPendingResume(agent_id)) {
+            continue;
+        }
+
+        const bool leader_oversight_scope =
+            isLeaderId(agent_id) && startsWith(snap.active_task_tag, "oversight-");
+        const std::string progress_marker =
+            leader_oversight_scope ? buildLeaderSupervisionProgressMarker(agent_id) : std::string{};
+        const bool tracked_leader_scope =
+            s_.agent_stall_recovery_scope.find(agent_id) != s_.agent_stall_recovery_scope.end() &&
+            s_.agent_stall_recovery_scope[agent_id] == "leader-oversight";
+        bool recovered_progress = false;
+        if (tracked_leader_scope) {
+            auto marker_it = s_.agent_stall_progress_marker.find(agent_id);
+            if (marker_it != s_.agent_stall_progress_marker.end()) {
+                std::string current_marker = progress_marker.empty()
+                    ? buildLeaderSupervisionProgressMarker(agent_id)
+                    : progress_marker;
+                recovered_progress = marker_it->second != current_marker;
+            }
+        }
+
+        if (!snap.awaiting_response) {
+            const std::size_t output_size = snap.meaningful_output_size;
+            auto size_it = s_.agent_stall_output_size.find(agent_id);
+            if (recovered_progress ||
+                (size_it != s_.agent_stall_output_size.end() && output_size > size_it->second &&
+                 !tracked_leader_scope)) {
+                if (size_it != s_.agent_stall_output_size.end()) {
+                    s_.agent_stall_output_size.erase(size_it);
+                }
+                s_.agent_stall_recovery_count.erase(agent_id);
+                s_.agent_stall_recovery_scope.erase(agent_id);
+                s_.agent_stall_progress_marker.erase(agent_id);
+            }
+            s_.agent_last_stall_recovery_tick.erase(agent_id);
+            continue;
+        }
+
+        const unsigned long long idle_ms = snap.idle_ms;
+        const unsigned long long run_ms = snap.run_ms;
+        const unsigned long long server_wait_ms = snap.server_wait_ms;
+        const bool server_waiting = snap.waiting_for_server_reply;
+        unsigned long long effective_server_wait_threshold_ms = server_wait_threshold_ms;
+        if (isLeaderId(agent_id)) {
+            effective_server_wait_threshold_ms =
+                std::min(effective_server_wait_threshold_ms, leader_server_wait_threshold_ms);
+        }
+        const double cpu_percent = delegate_->agentCpuUsagePercent(agent_id);
+        bool stalled = false;
+        if (server_waiting) {
+            stalled = idle_ms >= idle_threshold_ms &&
+                server_wait_ms >= effective_server_wait_threshold_ms;
+        } else {
+            stalled = idle_ms >= idle_threshold_ms &&
+                run_ms >= runtime_threshold_ms &&
+                cpu_percent <= max_cpu_percent;
+        }
+        if (!stalled) {
+            const std::size_t output_size = snap.meaningful_output_size;
+            auto size_it = s_.agent_stall_output_size.find(agent_id);
+            if (recovered_progress ||
+                (size_it != s_.agent_stall_output_size.end() && output_size > size_it->second &&
+                 !tracked_leader_scope)) {
+                if (size_it != s_.agent_stall_output_size.end()) {
+                    s_.agent_stall_output_size.erase(size_it);
+                }
+                s_.agent_stall_recovery_count.erase(agent_id);
+                s_.agent_stall_recovery_scope.erase(agent_id);
+                s_.agent_stall_progress_marker.erase(agent_id);
+            }
+            s_.agent_last_stall_recovery_tick.erase(agent_id);
+            continue;
+        }
+
+        const std::size_t output_size = snap.meaningful_output_size;
+        auto size_it = s_.agent_stall_output_size.find(agent_id);
+        if (size_it != s_.agent_stall_output_size.end() && output_size > size_it->second &&
+            !tracked_leader_scope) {
+            size_it->second = output_size;
+            s_.agent_stall_recovery_count[agent_id] = 0;
+        }
+
+        int recovery_count = s_.agent_stall_recovery_count[agent_id];
+        if (recovery_count >= max_recoveries_without_progress) {
+            s_.agent_last_stall_recovery_tick[agent_id] = now_tick;
+            continue;
+        }
+
+        auto cooldown_it = s_.agent_last_stall_recovery_tick.find(agent_id);
+        if (cooldown_it != s_.agent_last_stall_recovery_tick.end() &&
+            now_tick > cooldown_it->second &&
+            now_tick - cooldown_it->second < cooldown_ms) {
+            continue;
+        }
+
+        std::ostringstream reason;
+        if (server_waiting) {
+            reason << "request already accepted by Codex; waiting for server reply for "
+                   << (server_wait_ms / 1000ULL) << "s with no new protocol output";
+            if (isLeaderId(agent_id) &&
+                effective_server_wait_threshold_ms < server_wait_threshold_ms) {
+                reason << " on a leader supervision turn";
+            }
+        } else if (idle_ms >= idle_threshold_ms) {
+            reason << "no output for " << (idle_ms / 1000ULL)
+                   << "s with low CPU (" << std::fixed << std::setprecision(1)
+                   << cpu_percent << "%)";
+        } else {
+            reason << "run timeout after " << (run_ms / 1000ULL)
+                   << "s with low CPU (" << std::fixed << std::setprecision(1)
+                   << cpu_percent << "%)";
+        }
+
+        if (!delegate_->abortStalledAgent(agent_id, reason.str())) {
+            continue;
+        }
+
+        s_.agent_last_stall_recovery_tick[agent_id] = now_tick;
+        s_.agent_stall_output_size[agent_id] = output_size;
+        s_.agent_stall_recovery_count[agent_id] = recovery_count + 1;
+        s_.agent_stall_recovery_scope[agent_id] =
+            leader_oversight_scope ? "leader-oversight" : "";
+        if (leader_oversight_scope) {
+            s_.agent_stall_progress_marker[agent_id] = progress_marker;
+        } else {
+            s_.agent_stall_progress_marker.erase(agent_id);
+        }
+        std::string label = agent->label.empty()
+            ? displayNameForAgentIdUtf8(agent_id) : toUtf8(agent->label);
+        delegate_->onChatLine(
+            ChatLineRole::Error, "System",
+            "Health watchdog restarted stalled work for " + label + ".");
+
+        if (isSubworkerId(agent_id)) {
+            maybeEscalateSubworkerModel(
+                agent_id, "stalled", recovery_count + 1);
+        }
+
+        // Refresh snapshot to honor finished-but-unhandled state after abort.
+        auto post_snap = delegate_->agentProcessSnapshot(agent_id);
+        if (post_snap.has_finished_run && !post_snap.completion_handled) {
+            delegate_->markAgentTerminationHandled(agent_id);
+        }
+        recovered_any = true;
+    }
+
+    if (recovered_any) {
+        if (s_.network_available && !s_.pending_agent_resumes.empty()) {
+            delegate_->requestResumePendingAgentPrompts("System", true);
+        }
+    }
+}

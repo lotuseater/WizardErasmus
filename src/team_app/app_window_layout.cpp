@@ -8,6 +8,8 @@
 
 namespace {
 
+using team_app::flattenTreeAgents;
+
 std::wstring controlText(HWND hwnd) {
     int len = GetWindowTextLengthW(hwnd);
     if (len <= 0) {
@@ -51,15 +53,10 @@ void moveDropDownListCombo(HWND hwnd, int x, int y, int width, int closed_height
     if (GetWindowRect(hwnd, &rc)) {
         total_height = std::max(total_height, static_cast<int>(rc.bottom - rc.top));
     }
-    MoveWindow(hwnd, x, y, width, total_height, TRUE);
+    MoveWindow(hwnd, x, y, width, total_height, FALSE);
 }
 
-void flattenTreeAgents(const std::vector<TreeAgent>& agents, std::vector<const TreeAgent*>& flat) {
-    for (const auto& agent : agents) {
-        flat.push_back(&agent);
-        flattenTreeAgents(agent.children, flat);
-    }
-}
+// flattenTreeAgents — now in team_types.h
 
 HTREEITEM findTreeItemById(HWND tree, HTREEITEM item, const std::string& id) {
     while (item) {
@@ -135,21 +132,25 @@ void AppWindow::onSize(int w, int h) {
         return;
     }
 
-    MoveWindow(session_title_label_, 12, 8, std::max(220, w - 24), 24, TRUE);
-    MoveWindow(task_label_, 12, 38, 180, 20, TRUE);
-    MoveWindow(task_hint_label_, std::max(220, w - 392), 38, 380, 20, TRUE);
-    MoveWindow(prompt_edit_, 12, 60, std::max(200, w - 224), 68, TRUE);
-    MoveWindow(restore_button_, w - 196, 60, 104, 68, TRUE);
-    MoveWindow(go_button_, w - 84, 60, 72, 68, TRUE);
-    MoveWindow(team_mode_label_, 12, 136, 120, 20, TRUE);
-    MoveWindow(launcher_label_, 146, 136, 120, 20, TRUE);
-    MoveWindow(fenrus_label_, 290, 136, 120, 20, TRUE);
-    MoveWindow(command_label_, 566, 136, 190, 20, TRUE);
+    // Suppress redraws while repositioning all controls, then do a single
+    // batched redraw at the end to eliminate flicker.
+    SendMessageW(hwnd_, WM_SETREDRAW, FALSE, 0);
+
+    MoveWindow(session_title_label_, 12, 8, std::max(220, w - 24), 24, FALSE);
+    MoveWindow(task_label_, 12, 38, 180, 20, FALSE);
+    MoveWindow(task_hint_label_, std::max(220, w - 392), 38, 380, 20, FALSE);
+    MoveWindow(prompt_edit_, 12, 60, std::max(200, w - 224), 68, FALSE);
+    MoveWindow(restore_button_, w - 196, 60, 104, 68, FALSE);
+    MoveWindow(go_button_, w - 84, 60, 72, 68, FALSE);
+    MoveWindow(team_mode_label_, 12, 136, 120, 20, FALSE);
+    MoveWindow(launcher_label_, 146, 136, 120, 20, FALSE);
+    MoveWindow(fenrus_label_, 290, 136, 120, 20, FALSE);
+    MoveWindow(command_label_, 566, 136, 190, 20, FALSE);
     moveDropDownListCombo(team_mode_combo_, 12, 158, 120, 32);
     moveDropDownListCombo(launcher_combo_, 146, 158, 130, 32);
     moveDropDownListCombo(fenrus_combo_, 290, 158, 130, 32);
-    MoveWindow(danger_check_, 434, 160, 118, 28, TRUE);
-    MoveWindow(command_edit_, 566, 158, std::max(120, w - 578), 32, TRUE);
+    MoveWindow(danger_check_, 434, 160, 118, 28, FALSE);
+    MoveWindow(command_edit_, 566, 158, std::max(120, w - 578), 32, FALSE);
 
     int content_top = kToolbarHeight;
     int content_h = h - kToolbarHeight - kStatusHeight;
@@ -159,11 +160,11 @@ void AppWindow::onSize(int w, int h) {
     if (sidebar_art_) {
         int art_h = std::min(kSidebarArtHeight, std::max(112, content_h / 3));
         tree_h = std::max(96, content_h - art_h);
-        MoveWindow(sidebar_art_, 0, content_top + tree_h, kTreeWidth, art_h, TRUE);
+        MoveWindow(sidebar_art_, 0, content_top + tree_h, kTreeWidth, art_h, FALSE);
     }
 
-    MoveWindow(tree_view_, 0, content_top, kTreeWidth, tree_h, TRUE);
-    MoveWindow(tab_ctrl_, right_x, content_top, right_w, content_h, TRUE);
+    MoveWindow(tree_view_, 0, content_top, kTreeWidth, tree_h, FALSE);
+    MoveWindow(tab_ctrl_, right_x, content_top, right_w, content_h, FALSE);
 
     RECT tab_rc{};
     GetClientRect(tab_ctrl_, &tab_rc);
@@ -177,12 +178,12 @@ void AppWindow::onSize(int w, int h) {
     int send_w = 76;
     int terminal_header_h = 28;
 
-    MoveWindow(chat_display_, cx, cy, cw, std::max(50, ch - input_h - hint_h - 10), TRUE);
-    MoveWindow(chat_hint_label_, cx, cy + ch - input_h - hint_h - 6, std::max(80, cw - send_w - 6), hint_h, TRUE);
-    MoveWindow(chat_input_, cx, cy + ch - input_h, std::max(50, cw - send_w - 4), input_h, TRUE);
-    MoveWindow(chat_send_, cx + cw - send_w, cy + ch - input_h, send_w, input_h, TRUE);
+    MoveWindow(chat_display_, cx, cy, cw, std::max(50, ch - input_h - hint_h - 10), FALSE);
+    MoveWindow(chat_hint_label_, cx, cy + ch - input_h - hint_h - 6, std::max(80, cw - send_w - 6), hint_h, FALSE);
+    MoveWindow(chat_input_, cx, cy + ch - input_h, std::max(50, cw - send_w - 4), input_h, FALSE);
+    MoveWindow(chat_send_, cx + cw - send_w, cy + ch - input_h, send_w, input_h, FALSE);
 
-    MoveWindow(agent_tab_ctrl_, cx, cy, cw, ch, TRUE);
+    MoveWindow(agent_tab_ctrl_, cx, cy, cw, ch, FALSE);
     RECT agent_rc{};
     GetClientRect(agent_tab_ctrl_, &agent_rc);
     TabCtrl_AdjustRect(agent_tab_ctrl_, FALSE, &agent_rc);
@@ -190,31 +191,35 @@ void AppWindow::onSize(int w, int h) {
     int tcy = cy + agent_rc.top;
     int tcw = agent_rc.right - agent_rc.left;
     int tch = agent_rc.bottom - agent_rc.top;
-    MoveWindow(terminal_meta_label_, tcx, tcy + 2, std::max(120, tcw - 128), terminal_header_h, TRUE);
-    MoveWindow(terminal_mode_combo_, tcx, tcy, 0, 0, TRUE);
-    MoveWindow(terminal_trace_check_, tcx + std::max(120, tcw - 120), tcy + 4, 116, 22, TRUE);
+    MoveWindow(terminal_meta_label_, tcx, tcy + 2, std::max(120, tcw - 128), terminal_header_h, FALSE);
+    MoveWindow(terminal_mode_combo_, tcx, tcy, 0, 0, FALSE);
+    MoveWindow(terminal_trace_check_, tcx + std::max(120, tcw - 120), tcy + 4, 116, 22, FALSE);
 
     int terminal_body_y = tcy + terminal_header_h + 6;
     int terminal_body_h = std::max(50, tch - input_h - hint_h - terminal_header_h - 16);
-    MoveWindow(terminal_view_.hwnd(), tcx, terminal_body_y, tcw, terminal_body_h, TRUE);
-    MoveWindow(terminal_rich_, tcx, terminal_body_y, tcw, terminal_body_h, TRUE);
-    MoveWindow(terminal_hint_label_, tcx, tcy + tch - input_h - hint_h - 6, std::max(80, tcw - send_w - 6), hint_h, TRUE);
-    MoveWindow(terminal_input_, tcx, tcy + tch - input_h, std::max(50, tcw - send_w - 4), input_h, TRUE);
-    MoveWindow(terminal_send_, tcx + tcw - send_w, tcy + tch - input_h, send_w, input_h, TRUE);
+    MoveWindow(terminal_view_.hwnd(), tcx, terminal_body_y, tcw, terminal_body_h, FALSE);
+    MoveWindow(terminal_rich_, tcx, terminal_body_y, tcw, terminal_body_h, FALSE);
+    MoveWindow(terminal_hint_label_, tcx, tcy + tch - input_h - hint_h - 6, std::max(80, tcw - send_w - 6), hint_h, FALSE);
+    MoveWindow(terminal_input_, tcx, tcy + tch - input_h, std::max(50, tcw - send_w - 4), input_h, FALSE);
+    MoveWindow(terminal_send_, tcx + tcw - send_w, tcy + tch - input_h, send_w, input_h, FALSE);
 
-    MoveWindow(summary_text_, cx, cy, cw, ch, TRUE);
+    MoveWindow(summary_text_, cx, cy, cw, ch, FALSE);
     int status_y = std::max(0, h - kStatusHeight);
-    MoveWindow(status_bar_, 0, status_y, w, kStatusHeight, TRUE);
-    MoveWindow(status_top_glow_, 0, status_y, w, 2, TRUE);
-    MoveWindow(status_divider_1_, 330, status_y + 6, 1, std::max(8, kStatusHeight - 12), TRUE);
-    MoveWindow(status_divider_2_, 570, status_y + 6, 1, std::max(8, kStatusHeight - 12), TRUE);
-    MoveWindow(status_primary_, 12, status_y + 6, 306, kStatusHeight - 10, TRUE);
-    MoveWindow(status_agents_, 344, status_y + 6, 214, kStatusHeight - 10, TRUE);
-    MoveWindow(status_meta_, 584, status_y + 6, std::max(120, w - 596), kStatusHeight - 10, TRUE);
+    MoveWindow(status_bar_, 0, status_y, w, kStatusHeight, FALSE);
+    MoveWindow(status_top_glow_, 0, status_y, w, 2, FALSE);
+    MoveWindow(status_divider_1_, 330, status_y + 6, 1, std::max(8, kStatusHeight - 12), FALSE);
+    MoveWindow(status_divider_2_, 570, status_y + 6, 1, std::max(8, kStatusHeight - 12), FALSE);
+    MoveWindow(status_primary_, 12, status_y + 6, 306, kStatusHeight - 10, FALSE);
+    MoveWindow(status_agents_, 344, status_y + 6, 214, kStatusHeight - 10, FALSE);
+    MoveWindow(status_meta_, 584, status_y + 6, std::max(120, w - 596), kStatusHeight - 10, FALSE);
     SendMessageW(tab_ctrl_, TCM_SETITEMSIZE, 0, MAKELPARAM(144, 32));
     SendMessageW(agent_tab_ctrl_, TCM_SETITEMSIZE, 0, MAKELPARAM(132, 30));
     refreshContentZOrder();
     updateTerminalSelection();
+
+    // Re-enable drawing and do a single full redraw pass for all children.
+    SendMessageW(hwnd_, WM_SETREDRAW, TRUE, 0);
+    RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }
 
 void AppWindow::showTab(int index) {
@@ -298,7 +303,7 @@ void AppWindow::setTerminalPresentationMode(TerminalPresentationMode mode) {
 
 void AppWindow::syncTerminalTabs() {
     std::vector<const TreeAgent*> flat;
-    flattenTreeAgents(tree_agents_, flat);
+    flattenTreeAgents(wf_.tree_agents, flat);
 
     std::vector<std::string> desired_order;
     desired_order.reserve(flat.size());
@@ -396,7 +401,7 @@ void AppWindow::updateTerminalSelection() {
 
 void AppWindow::refreshDefaultLauncherUi() {
     suppress_profile_ui_sync_ = true;
-    ComboBox_SetCurSel(team_mode_combo_, comboIndexForTeamRunMode(run_mode_));
+    ComboBox_SetCurSel(team_mode_combo_, comboIndexForTeamRunMode(wf_.run_mode));
     ComboBox_SetCurSel(launcher_combo_, comboIndexForPreset(default_profile_.preset));
     Button_SetCheck(danger_check_, default_profile_.dangerous_mode ? BST_CHECKED : BST_UNCHECKED);
 
@@ -440,7 +445,7 @@ void AppWindow::refreshTree() {
         TreeView_Expand(tree_view_, item, TVE_EXPAND);
     };
 
-    for (const auto& agent : tree_agents_) {
+    for (const auto& agent : wf_.tree_agents) {
         insert_node(TVI_ROOT, agent);
     }
 

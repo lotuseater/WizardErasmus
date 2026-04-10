@@ -1,0 +1,31 @@
+#pragma once
+
+// Platform-neutral prompt construction for the team workflow.
+// All functions are pure: they read TeamWorkflowState and produce strings.
+// Must not include <windows.h> or any platform-specific headers.
+
+#include "team_workflow_state.h"
+
+#include <string>
+#include <vector>
+
+namespace team_app {
+
+std::string readOnlyReviewRules();
+
+std::string buildFenrusPlanReviewPrompt(const TeamWorkflowState& wf);
+std::string buildPlanRecoveryPrompt(const TeamWorkflowState& wf);
+std::string buildWorkerSubplanReviewPrompt(const TeamWorkflowState& wf,
+                                           const std::string& worker_id,
+                                           const std::string& reviewer_id);
+std::string buildCompletionReviewPrompt(const TeamWorkflowState& wf,
+                                        const std::string& subject_id,
+                                        const std::string& reviewer_id,
+                                        const CompletionReviewState* review_state = nullptr);
+std::string buildWorkerResultsSummary(const TeamWorkflowState& wf);
+std::string buildFinalSynthesisPrompt(const TeamWorkflowState& wf);
+std::string buildFinalValidationPrompt(const TeamWorkflowState& wf, const std::string& synthesis);
+std::string buildOptionalEranaAdvisory(const TeamWorkflowState& wf,
+                                       const std::vector<std::string>& scopes);
+
+} // namespace team_app

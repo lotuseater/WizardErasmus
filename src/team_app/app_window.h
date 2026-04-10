@@ -14,60 +14,121 @@
 
 #include "agent_process.h"
 #include "terminal_control.h"
+#include "team_types.h"
+#include "team_workflow_controller.h"
+#include "team_workflow_delegate.h"
+#include "team_workflow_state.h"
 
-struct ChatLine {
-    std::wstring sender;
-    std::wstring text;
-    COLORREF color;
-    bool plan_related = false;
-};
+// Pull shared types into global scope for backward compatibility with existing code.
+using team_app::ChatLine;
+using team_app::ChatLineRole;
+using team_app::TreeAgent;
+using team_app::WorkerSubplanState;
+using team_app::CompletionReviewState;
+using team_app::PendingResume;
+using team_app::RecentRestoreEntry;
+using team_app::TokenMetrics;
 
-struct TreeAgent {
-    std::string id;
-    std::wstring label;
-    std::string role;
-    std::string status;
-    std::vector<TreeAgent> children;
-};
-
-struct WorkerSubplanState {
-    std::string assignment;
-    std::string plan;
-    std::string erasmus_review;
-    std::string fenrus_review;
-    int review_round = 0;
-    bool erasmus_review_complete = false;
-    bool fenrus_review_complete = false;
-    bool erasmus_wants_revision = false;
-    bool fenrus_wants_revision = false;
-    bool subworkers_launched = false;
-    bool synthesis_started = false;
-};
-
-struct CompletionReviewState {
-    std::string primary_reviewer;
-    std::string secondary_reviewer;
-    std::string primary_review;
-    std::string secondary_review;
-    int review_round = 0;
-    bool primary_review_complete = false;
-    bool secondary_review_complete = false;
-    bool primary_wants_revision = false;
-    bool secondary_wants_revision = false;
-};
-
-class AppWindow {
+class AppWindow : public team_app::WorkflowDelegate {
 public:
     void setRestoreRequestPath(const std::filesystem::path& path) { requested_restore_path_ = path; }
     void setBuildFailedLogPath(const std::filesystem::path& path) { build_failed_log_path_ = path; }
     int run(HINSTANCE hInstance, int nCmdShow);
 
+    // ── WorkflowDelegate overrides ──────────────────────────────
+    void onChatLine(team_app::ChatLineRole role,
+                    const std::string& sender_utf8,
+                    const std::string& text_utf8,
+                    bool plan_related = false) override;
+    void onRunLogEvent(const std::string& event,
+                       const std::string& detail = {}) override;
+    void onAgentStatusChanged(const std::string& agent_id,
+                              const std::string& new_status) override;
+    void onPhaseChanged(team_app::Phase old_phase, team_app::Phase new_phase,
+                        const std::string& reason) override;
+    void onStatusBarUpdate(int part, const std::string& text_utf8) override;
+    void onTreeRefreshNeeded() override;
+    void onTerminalTabsChanged() override;
+    void onTeamPlanRefreshNeeded() override;
+    std::string requestAgentSession(const std::string& id,
+                                    const std::string& label_utf8,
+                                    const std::string& role,
+                                    const team_app::LaunchProfileRef& profile,
+                                    const std::string& prompt,
+                                    const std::string& cwd) override;
+    bool requestPromptQueue(const std::string& process_id,
+                            const std::string& prompt,
+                            const std::string& tag,
+                            bool resume_context = true,
+                            bool prioritize = false) override;
+    bool requestProjectTrust(const std::string& cwd) override;
+    std::string requestAgentTranscript(const std::string& agent_id) const override;
+    unsigned long long currentTickMs() const override;
+    bool dispatchPromptToRuntime(const std::string& agent_id,
+                                 const std::string& prompt,
+                                 const std::string& tag,
+                                 const std::string& role,
+                                 const std::string& cwd,
+                                 bool fresh_context,
+                                 bool prioritize) override;
+    void onTerminalAgentRouted(const std::string& agent_id) override;
+    void requestEranaCommentary(const std::string& stage_tag,
+                                const std::string& subject_label,
+                                const std::string& content,
+                                const std::string& extra_context = {}) override;
+    void onValidationDone(const std::string& response) override;
+    void dispatchInitialErasmusPlanIfReady(bool force) override;
+    void startCompletedSessionFollowUpTask(const std::string& detail) override;
+    int applySupervisorDirectivesFromResponse(
+        const std::string& supervisor_id,
+        const std::string& response,
+        std::vector<std::string>* targets = nullptr) override;
+    bool applyPeerLeaderNote(const std::string& leader_id,
+                             const std::string& response) override;
+    void restoreAgentVisibleStatus(const std::string& agent_id) override;
+    bool agentHasActiveOrPendingTurn(const std::string& agent_id) const override;
+    bool agentHasTagActiveOrQueued(const std::string& agent_id,
+                                   const std::string& tag) const override;
+    void onStateAuditIssue(const std::string& title,
+                           const std::string& detail) override;
+
+    // Step 5e delegate overrides
+    std::vector<std::string> activeExecAgentIds() const override;
+    bool legacyProcessNeedsRecovery(const std::string& proc_id,
+                                    const std::string& agent_id) const override;
+    AgentProcessSnapshot agentProcessSnapshot(const std::string& agent_id) const override;
+    AgentFailedRunSnapshot agentFailedRunSnapshot(const std::string& agent_id) const override;
+    void clearAgentFailedRun(const std::string& agent_id) override;
+    bool abortStalledAgent(const std::string& agent_id,
+                           const std::string& reason) override;
+    void markAgentTerminationHandled(const std::string& agent_id) override;
+    std::string agentDerivedVisibleStatus(const std::string& agent_id) const override;
+    std::string agentVisibleStatusReason(const std::string& agent_id) const override;
+    void refreshRecentRestoreEntries() override;
+    void requestResumePendingAgentPrompts(const std::string& sender_utf8,
+                                          bool force_resume) override;
+
+    // Step 5f delegate overrides
+    bool agentNeedsRecoveryAttention(const std::string& agent_id) const override;
+    std::string buildOversightPromptFor(const std::string& supervisor_id) const override;
+    std::size_t agentTranscriptSize(const std::string& agent_id) const override;
+    bool interruptActiveAgentRun(const std::string& agent_id,
+                                 const std::string& reason) override;
+
+    // Step 5g delegate overrides
+    double agentCpuUsagePercent(const std::string& agent_id) const override;
+
+    // Phase A delegate overrides (profile/model management bridges)
+    std::string agentCurrentModel(const std::string& agent_id) const override;
+    void setAgentModelOverride(const std::string& agent_id,
+                               const std::string& model) override;
+
 private:
-    enum class Phase { Idle, Planning, Execution, Synthesis, Validation, Complete };
-    enum class WorkerMode { Direct, Preprocessed, Tips };
-    enum class TerminalPresentationMode { Raw, Mixed, Readable };
-    enum class TeamRunMode { Simple, Full };
-    enum class StateAuditTrigger { Transition, Periodic };
+    using Phase = team_app::Phase;
+    using WorkerMode = team_app::WorkerMode;
+    using TerminalPresentationMode = team_app::TerminalPresentationMode;
+    using TeamRunMode = team_app::TeamRunMode;
+    using StateAuditTrigger = team_app::StateAuditTrigger;
 
     static LRESULT CALLBACK wndProc(HWND, UINT, WPARAM, LPARAM);
     LRESULT handleMessage(HWND, UINT, WPARAM, LPARAM);
@@ -118,8 +179,6 @@ private:
     bool demoteToExecutionPhase(const std::string& reason, const std::wstring& message = {});
     void onSynthesisDone(const std::string& synthesis);
     void startAutomaticFollowUpTask(const std::string& task, const std::string& validation);
-    void startCompletedSessionFollowUpTask(const std::string& task);
-    void onValidationDone(const std::string& validation);
     void updateAgentStatus(const std::string& idPrefix, const std::string& newStatus);
     void addChatLine(const std::wstring& sender, const std::wstring& text, COLORREF color, bool plan_related = false);
     void renderChatLine(const ChatLine& line);
@@ -140,15 +199,11 @@ private:
     std::string buildApprovalState(const std::string& agent_id) const;
     bool completionReviewReachedLimit(const std::string& subject_id) const;
     std::vector<std::string> pendingReviewSubjectsForReviewer(const std::string& reviewer_id) const;
-    void restoreAgentVisibleStatus(const std::string& agent_id);
     void sendChatToErasmus();
     void markSupervisorDirty(const std::string& supervisor_id);
     void markRelevantSupervisorsDirty(const std::string& agent_id);
     std::vector<std::string> teamChatDirectiveTargetIds() const;
     void sendTerminalInputToSelectedAgent();
-    void routePromptToAgent(const std::string& agent_id, const std::string& prompt,
-                            const std::wstring& sender, bool add_chat_notice = false,
-                            const std::string& tag_prefix = {});
     std::string nextTag(const std::string& prefix);
     std::string resolveAgentIdForProcess(const std::string& process_id) const;
     AgentProcess* latestProcessForAgent(const std::string& agent_id) const;
@@ -176,7 +231,6 @@ private:
     bool abortRuntimeSession(const std::string& agent_id, const std::string& reason);
     void markRuntimeSessionCompletionHandled(const std::string& process_id);
     bool hasPendingResume(const std::string& agent_id) const;
-    bool agentNeedsRecoveryAttention(const std::string& agent_id) const;
     std::string buildAgentAttentionSummary(const std::string& agent_id) const;
     std::vector<std::string> directChildAgentIds(const std::string& parent_id) const;
     std::vector<std::string> leaderExecutionWorkerIds() const;
@@ -186,41 +240,12 @@ private:
     std::string leaderBaselineStatus(const std::string& leader_id) const;
     std::string synthesisAgentId() const;
     std::string validationAgentId() const;
-    std::string buildFenrusPlanReviewPrompt() const;
-    std::string buildPlanRecoveryPrompt() const;
-    std::string buildWorkerSubplanReviewPrompt(const std::string& worker_id,
-                                               const std::string& reviewer_id) const;
-    std::string buildCompletionReviewPrompt(const std::string& subject_id,
-                                            const std::string& reviewer_id,
-                                            const CompletionReviewState* state = nullptr) const;
-    std::string buildWorkerResultsSummary() const;
-    std::string buildFinalSynthesisPrompt() const;
-    std::string buildFinalValidationPrompt(const std::string& synthesis) const;
-    std::string buildOversightPrompt(const std::string& supervisor_id);
     void requestEranaWarmup();
-    void dispatchInitialErasmusPlanIfReady(bool force = false);
     void maybeRequestEranaCommentary(const std::string& stage_tag,
                                      const std::string& subject_label,
                                      const std::string& plan_text,
                                      const std::string& extra_context = {});
-    std::string buildOptionalEranaAdvisory(const std::vector<std::string>& scopes) const;
-    bool maybeRunOversight(bool forced = false);
     bool maybeRunEranaAdvisoryPass();
-    void maybeRecoverStalledAgents();
-    void runStateConsistencyAudit(StateAuditTrigger trigger);
-    bool repairInconsistentAgentStates(StateAuditTrigger trigger);
-    int countOpenStateAuditIssues() const;
-    bool restoreMissingPendingResumeState();
-    bool ensureCriticalReviewTurnsActive();
-    bool ensureSubplanReviewActive(const std::string& worker_id);
-    bool ensureCompletionReviewActive(const std::string& subject_id);
-    bool ensurePhaseCriticalTurnActive();
-    bool forceRecoverBlockedState(StateAuditTrigger trigger);
-    bool agentHasActiveOrPendingTurn(const std::string& agent_id) const;
-    std::string buildLeaderSupervisionProgressMarker(const std::string& leader_id) const;
-    int applySupervisorDirectives(const std::string& supervisor_id, const std::string& response,
-                                  const std::vector<std::string>* allowed_targets = nullptr);
-    bool applyPeerLeaderNote(const std::string& leader_id, const std::string& response);
     bool isResumeCommand(const std::wstring& text) const;
     std::string cliPresetLabel() const;
     std::string codexStartupPauseDetail() const;
@@ -233,14 +258,9 @@ private:
     void showRecentRestoreMenu();
     bool restoreSessionFromPath(const std::filesystem::path& path, bool interactive_request);
     void persistRestorableSessionState(bool shutdown_snapshot);
-    void refreshRecentRestoreEntries();
     void launchWorkerPlanning(const std::string& worker_id);
     void startWorkerSubplanReview(const std::string& worker_id);
-    void finishWorkerSubplanReview(const std::string& worker_id);
-    void launchSubworkersFor(const std::string& worker_id);
     void startCompletionReview(const std::string& subject_id);
-    void recordCompletionReview(const std::string& subject_id, const std::string& reviewer_id,
-                                const std::string& response);
     void handleValidationFailure(const std::string& validation);
     bool areAllSubworkersDone(const std::string& worker_id) const;
     void onSubworkersDone(const std::string& worker_id);
@@ -249,11 +269,6 @@ private:
     void handleCompletedPrompt(const std::string& process_id, const CompletedPrompt& prompt);
     void handleAgentTermination(const std::string& process_id);
     void scheduleSelfRebuild();
-    std::string classifySubworkerComplexity(const std::string& section,
-                                               const std::string& worker_assignment);
-    bool maybeEscalateSubworkerModel(const std::string& agent_id,
-                                     const std::string& trigger,
-                                     int failure_count);
     void handleBuildFailedOnStartup();
 
     void initAutomation();
@@ -360,103 +375,20 @@ private:
     bool terminal_last_rendered_truncated_ = false;
     bool terminal_last_rendered_show_low_signal_ = false;
     bool chat_display_dirty_ = false;         // deferred rebuild after restore
-    TeamRunMode run_mode_ = TeamRunMode::Full;
     bool terminal_show_low_signal_ = false;
-    std::vector<ChatLine> chat_lines_;
     mutable std::mutex chat_mutex_;
     size_t current_session_chat_start_index_ = 0;
     std::string selected_agent_id_;
     std::string selected_terminal_agent_id_;
-    std::string current_task_utf8_;
-    bool workers_launched_ = false;
-    int review_round_ = 0;
-    static constexpr int kMaxReviewRounds = 3;
-    int plan_recovery_attempts_ = 0;
-    static constexpr int kMaxPlanRecoveryAttempts = 1;
-    Phase phase_ = Phase::Idle;
-    int workers_done_ = 0;
-    int workers_errored_ = 0;
-    static constexpr int kWorkerCount = 3;
-    int oversight_round_ = 0;
-    int task_counter_ = 0;
 
-    struct PendingResume {
-        std::string prompt;
-        std::string tag;
-        std::string detail;
-        bool wait_for_network = false;
-        bool automatic_retry = false;
-        int resume_attempts = 0;
-        unsigned long long queued_tick = 0;
-        unsigned long long next_retry_tick = 0;
-    };
+    // ── Workflow state (platform-neutral) ────────────────────────
+    team_app::TeamWorkflowState wf_;
+    team_app::TeamWorkflowController ctrl_{wf_};
 
-    struct RecentRestoreEntry {
-        std::filesystem::path state_path;
-        std::filesystem::path run_dir;
-        std::string session_id;
-        std::string session_title;
-        std::string task_excerpt;
-        std::string phase;
-        std::string saved_at;
-        std::string project_path;
-        unsigned int session_pid = 0;
-        std::string shutdown_state;
-    };
-
-    std::string erasmus_history_;
-    std::string fenrus_history_;
-    std::string target_project_path_;
-    std::string erasmus_plan_;
-    std::string simple_execution_agent_;
-    std::string simple_supervisor_agent_;
-    std::string project_scan_status_ = "idle";
-    std::string project_scan_error_;
-    std::string project_summary_;
-    std::string synthesis_result_;
-    std::string validation_result_;
-    std::string synthesis_agent_id_ = "erasmus";
-    std::string validation_agent_id_ = "fenrus";
-    int project_scan_retry_count_ = 0;
-    bool retry_project_scan_after_trust_approval_ = false;
-    bool plan_review_pending_ = false;
-    std::map<std::string, WorkerSubplanState> worker_subplan_states_;
-    std::map<std::string, CompletionReviewState> completion_review_states_;
-    std::map<std::string, int> worker_redirects_without_progress_;
-    std::map<std::string, size_t> worker_transcript_size_at_redirect_;
-    std::map<std::string, std::string> worker_last_redirect_instruction_;
-    std::map<std::string, size_t> leader_transcript_size_at_note_;
-    std::map<std::string, std::string> leader_last_peer_note_;
-    std::map<std::string, int> subworker_escalation_count_;
-    std::map<std::string, std::string> subworker_assigned_complexity_;
-    static constexpr int kMaxRedirectsWithoutProgress = 2;
-    std::vector<std::string> deferred_follow_up_notes_;
-    std::map<std::string, unsigned long long> supervisor_dirty_since_tick_;
-    std::map<std::string, std::string> erana_advice_by_scope_;
-
-    struct TokenMetrics {
-        int total_agent_calls = 0;
-        int preprocessed_calls = 0;
-        int local_llm_calls = 0;
-        int fallback_count = 0;
-        int estimated_tokens_saved = 0;
-        int interactive_sessions = 0;
-        int subworker_light_model_launches = 0;
-        int subworker_strong_model_launches = 0;
-        int subworker_escalations = 0;
-    };
-    TokenMetrics token_metrics_;
-
-    std::vector<TreeAgent> tree_agents_;
+    // ── Win32-specific state ─────────────────────────────────────
     std::map<std::string, LaunchProfile> agent_overrides_;
     std::optional<LaunchPreset> fenrus_launcher_override_;
     std::vector<std::string> terminal_tab_order_;
-    std::map<std::string, bool> worker_finished_;
-    std::map<std::string, std::string> last_completed_response_;
-    std::map<std::string, std::string> legacy_prompt_tags_;
-    std::map<std::string, std::string> legacy_prompt_agents_;
-    std::map<std::string, std::string> legacy_prompt_bodies_;
-    std::map<std::string, PendingResume> pending_agent_resumes_;
     LaunchProfile default_profile_;
     std::string automation_prefix_ = "_auto";
     std::filesystem::path automation_cmd_path_;
@@ -468,9 +400,6 @@ private:
     std::filesystem::path requested_restore_path_;
     std::filesystem::path build_failed_log_path_;
     std::filesystem::path restore_state_path_;
-    std::string session_id_;
-    std::string session_title_;
-    std::vector<RecentRestoreEntry> recent_restore_entries_;
 
     AgentManager agents_;
     std::thread project_scan_thread_;
@@ -480,11 +409,6 @@ private:
     std::atomic<bool> network_probe_in_flight_{ false };
 
     long long auto_last_seq_ = 0;
-    std::string mcp_status_ = "not_checked";
-    std::string mcp_detail_;
-    std::string trust_status_ = "not_checked";
-    std::string pending_trust_project_;
-    bool codex_mcp_ready_ = false;
     bool suppress_tree_selection_ = false;
     bool suppress_terminal_tab_selection_ = false;
     bool suppress_profile_ui_sync_ = false;
@@ -499,31 +423,10 @@ private:
     bool deferred_oversight_poll_ = false;
     bool deferred_network_poll_ = false;
     bool deferred_resume_poll_ = false;
-    bool network_available_ = true;
-    int network_probe_failures_ = 0;
     mutable std::atomic<unsigned long long> last_full_network_probe_tick_{ 0 };
-    std::map<std::string, unsigned long long> agent_last_stall_recovery_tick_;
-    std::map<std::string, size_t> agent_stall_output_size_;
-    std::map<std::string, int> agent_stall_recovery_count_;
-    std::map<std::string, std::string> agent_stall_recovery_scope_;
-    std::map<std::string, std::string> agent_stall_progress_marker_;
-    std::map<std::string, unsigned long long> agent_last_state_audit_recovery_tick_;
-    std::map<std::string, size_t> agent_state_audit_output_size_;
-    std::map<std::string, unsigned long long> review_recovery_next_tick_;
-    std::map<std::string, int> review_recovery_attempts_;
-    bool state_audit_running_ = false;
-    unsigned long long last_restore_state_persist_tick_ = 0;
-    unsigned long long last_team_plan_refresh_tick_ = 0;
-    bool erana_enabled_ = false;
-    unsigned long long last_erana_periodic_comment_tick_ = 0;
-    unsigned long long initial_erana_warmup_deadline_tick_ = 0;
     unsigned long long sidebar_art_frame_ = 0;
     bool sidebar_art_enabled_ = true;
-    bool initial_erasmus_plan_pending_ = false;
     bool keep_automation_artifacts_ = false;
-    bool had_agent_errors_ = false;
-    std::string shutdown_reason_ = "destroy";
-    std::string pending_initial_erasmus_plan_prompt_;
     std::optional<bool> automation_trust_decision_;
 
     WNDPROC orig_prompt_proc_ = nullptr;
