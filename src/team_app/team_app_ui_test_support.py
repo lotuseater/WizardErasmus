@@ -1,0 +1,304 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[2]
+LEGACY_ROOT_ARTIFACT_PATTERNS = (
+    "_auto_*",
+    "_wp_*",
+    "_wr_*",
+    "_ui_e2e_result.txt",
+    "_team_app_*",
+    "team_app_*.png",
+)
+LEGACY_ROOT_MAX_AGE_SECONDS = int(
+    os.environ.get("WIZARD_TEAM_APP_LEGACY_ROOT_MAX_AGE_SECONDS", str(6 * 60 * 60))
+)
+
+STARTUP_WAIT = 2.0
+SHORT_TIMEOUT = 10.0
+PIPELINE_TIMEOUT = 40.0
+POLL_INTERVAL = 0.2
+
+
+def automation_paths(prefix: str) -> tuple[Path, Path, Path]:
+    artifact_dir = artifact_dir_for(prefix)
+    return (
+        artifact_dir / f"{prefix}_cmd.json",
+        artifact_dir / f"{prefix}_resp.jsonl",
+        artifact_dir / f"{prefix}_events.jsonl",
+    )
+
+
+def make_automation_prefix(tag: str) -> str:
+    return f"_auto_{tag}_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+
+
+def artifact_root() -> Path:
+    return Path(tempfile.gettempdir()) / "wizard_team_app_tests"
+
+
+def fixture_root() -> Path:
+    return artifact_root() / "fixtures"
+
+
+def fixture_project_dir(name: str) -> Path:
+    return fixture_root() / "projects" / name
+
+
+def fixture_home_dir(name: str) -> Path:
+    return fixture_root() / "homes" / name
+
+
+def shared_run_artifact_root() -> Path:
+    return artifact_root() / f"_shared_runs_{os.getpid()}"
+
+
+def shared_recent_index_path() -> Path:
+    return shared_run_artifact_root() / "recent_sessions.json"
+
+
+def artifact_dir_for(prefix: str) -> Path:
+    return artifact_root() / prefix / "transient"
+
+
+def run_artifact_dir_for(prefix: str) -> Path:
+    return artifact_root() / prefix / "runs"
+
+
+def output_dir_for(prefix: str) -> Path:
+    return artifact_root() / prefix / "output"
+
+
+def artifact_file_for(prefix: str, name: str = "ui_e2e_result.txt") -> Path:
+    output_dir = output_dir_for(prefix)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    return output_dir / name
+
+
+def scratch_file_for(prefix: str, name: str) -> Path:
+    return artifact_root() / prefix / name
+
+
+def ensure_clean_dir(path: Path) -> Path:
+    shutil.rmtree(path, ignore_errors=True)
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def purge_legacy_root_artifacts(max_age_seconds: float | None = LEGACY_ROOT_MAX_AGE_SECONDS) -> None:
+    cutoff = None if max_age_seconds is None else time.time() - max_age_seconds
+    for pattern in LEGACY_ROOT_ARTIFACT_PATTERNS:
+        for path in ROOT.glob(pattern):
+            try:
+                if cutoff is not None and path.stat().st_mtime > cutoff:
+                    continue
+            except OSError:
+                continue
+            try:
+                if path.is_dir():
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    path.unlink()
+            except OSError:
+                pass
+
+
+def reset_shared_recent_index() -> None:
+    root = shared_run_artifact_root()
+    root.mkdir(parents=True, exist_ok=True)
+    recent_index = shared_recent_index_path()
+    tmp = recent_index.with_suffix(".json.tmp")
+    tmp.write_text("[]", encoding="utf-8")
+    os.replace(tmp, recent_index)
+
+
+def read_jsonl(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    rows: list[dict] = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        rows.append(json.loads(line))
+    return rows
+
+
+class AutomationClient:
+    def __init__(self, automation_prefix: str) -> None:
+        self.automation_prefix = automation_prefix
+        self.cmd_file, self.resp_file, self.events_file = automation_paths(automation_prefix)
+        self.seq = self._max_known_seq()
+
+    def _max_known_seq(self) -> int:
+        max_seq = 0
+        if not self.resp_file.exists():
+            return max_seq
+        for line in self.resp_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                payload = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            max_seq = max(max_seq, int(payload.get("seq", 0)))
+        return max_seq
+
+    def send(self, cmd: str, timeout: float = SHORT_TIMEOUT, **kwargs) -> dict:
+        self.seq += 1
+        payload = {"seq": self.seq, "cmd": cmd, **kwargs}
+
+        tmp = self.cmd_file.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        for _ in range(20):
+            try:
+                os.replace(tmp, self.cmd_file)
+                break
+            except PermissionError:
+                time.sleep(0.05)
+        else:
+            os.replace(tmp, self.cmd_file)
+
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            time.sleep(POLL_INTERVAL)
+            response = self._find_response(self.seq)
+            if response is not None:
+                return response
+        raise TimeoutError(f"no response for {cmd} seq={self.seq}")
+
+    def _find_response(self, seq: int) -> dict | None:
+        if not self.resp_file.exists():
+            return None
+        for line in self.resp_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                payload = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if payload.get("seq") == seq:
+                return payload
+        return None
+
+    def snapshot(self) -> dict:
+        return self.send("snapshot")
+
+    def get_chat(self) -> list[dict]:
+        return self.send("get_chat").get("lines", [])
+
+    def ui_set_text(self, control: str, text: str) -> dict:
+        return self.send("ui_set_text", control=control, text=text)
+
+    def ui_click(self, control: str) -> dict:
+        return self.send("ui_click", control=control)
+
+    def ui_send_key(self, control: str, key: str, *, shift: bool = False, ctrl: bool = False,
+                    alt: bool = False) -> dict:
+        return self.send("ui_send_key", control=control, key=key, shift=shift, ctrl=ctrl, alt=alt)
+
+    def ui_select_combo(self, control: str, index: int) -> dict:
+        return self.send("ui_select_combo", control=control, index=index)
+
+    def ui_set_check(self, control: str, checked: bool) -> dict:
+        return self.send("ui_set_check", control=control, checked=checked)
+
+    def ui_select_tab(self, control: str, index: int) -> dict:
+        return self.send("ui_select_tab", control=control, index=index)
+
+    def ui_invoke(self, action: str) -> dict:
+        return self.send("ui_invoke", action=action)
+
+    def select_agent(self, agent_id: str, switch_to_terminal: bool = True) -> dict:
+        return self.send("select_agent", agent_id=agent_id, switch_to_terminal=switch_to_terminal)
+
+    def control_text(self, control: str) -> str:
+        return self.send("get_control_text", control=control).get("text", "")
+
+    def view_metrics(self, control: str) -> dict:
+        return self.send("get_view_metrics", control=control).get("metrics", {})
+
+    def terminal_text(self, agent_id: str) -> str:
+        return self.send("get_terminal_text", agent_id=agent_id).get("text", "")
+
+    def set_headless_prompts(self, enabled: bool) -> dict:
+        return self.send("set_headless_prompts", enabled=enabled)
+
+    def answer_trust_prompt(self, approved: bool) -> dict:
+        return self.send("answer_trust_prompt", approved=approved)
+
+    def request_project_trust(self, cwd: str) -> dict:
+        return self.send("request_project_trust", cwd=cwd)
+
+    def restore_session(self, path: str) -> dict:
+        return self.send("restore_session", path=path)
+
+    def wait_for(self, predicate, timeout: float, message: str):
+        deadline = time.time() + timeout
+        last = None
+        while time.time() < deadline:
+            try:
+                last = self.snapshot()
+            except TimeoutError:
+                time.sleep(POLL_INTERVAL)
+                continue
+            if predicate(last):
+                return last
+            time.sleep(POLL_INTERVAL)
+        raise TimeoutError(f"{message}: last={last}")
+
+    def wait_for_summary(self, text: str, timeout: float = PIPELINE_TIMEOUT) -> str:
+        deadline = time.time() + timeout
+        last = ""
+        while time.time() < deadline:
+            try:
+                last = self.control_text("summary")
+            except TimeoutError:
+                time.sleep(POLL_INTERVAL)
+                continue
+            if text in last:
+                return last
+            time.sleep(POLL_INTERVAL)
+        raise TimeoutError(f"summary never contained {text!r}: {last[:400]}")
+
+    def wait_for_terminal(self, agent_id: str, text: str, timeout: float = PIPELINE_TIMEOUT) -> str:
+        deadline = time.time() + timeout
+        last = ""
+        while time.time() < deadline:
+            try:
+                last = self.terminal_text(agent_id)
+            except TimeoutError:
+                time.sleep(POLL_INTERVAL)
+                continue
+            if text in last:
+                return last
+            time.sleep(POLL_INTERVAL)
+        raise TimeoutError(f"terminal {agent_id} never contained {text!r}: {last[:400]}")
+
+    def wait_for_chat_text(self, text: str, timeout: float = PIPELINE_TIMEOUT) -> list[dict]:
+        deadline = time.time() + timeout
+        last: list[dict] = []
+        while time.time() < deadline:
+            try:
+                last = self.get_chat()
+            except TimeoutError:
+                time.sleep(POLL_INTERVAL)
+                continue
+            if any(text in line.get("text", "") for line in last):
+                return last
+            time.sleep(POLL_INTERVAL)
+        raise TimeoutError(f"chat never contained {text!r}: {last[-5:] if last else last}")
+
+
+def clean_auto_files(automation_prefix: str | None = None) -> None:
+    if automation_prefix:
+        shutil.rmtree(artifact_root() / automation_prefix, ignore_errors=True)
+        return
+    shutil.rmtree(artifact_root(), ignore_errors=True)
