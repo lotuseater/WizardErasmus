@@ -92,7 +92,11 @@ def test_preflight_cache_skips_repeat_tool_calls(monkeypatch):
     )
 
     assert first["cache_hit"] is False
+    assert first["should_inject_preflight"] is False
+    assert first["preflight_block"] == ""
     assert second["cache_hit"] is True
+    assert second["should_inject_preflight"] is False
+    assert second["preflight_block"] == ""
     assert len(calls) == 1
 
 

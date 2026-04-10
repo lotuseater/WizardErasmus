@@ -1,3 +1,5 @@
+import os
+
 import codex_cli_wrapper
 
 
@@ -38,6 +40,31 @@ def test_turn_start_injects_preflight_block_and_preserves_cwd():
     assert text_item["text"].startswith("<codex-preflight>")
     assert text_item["text"].endswith("fix the build")
     assert text_item["text_elements"][0]["byteRange"]["start"] > 0
+
+
+def test_turn_start_skips_quiet_preflight_block():
+    state = codex_cli_wrapper.ProxyState()
+    state.set_thread_cwd("thread-quiet", "/repo")
+
+    message = {
+        "id": "3b",
+        "method": "turn/start",
+        "params": {
+            "threadId": "thread-quiet",
+            "input": [{"type": "text", "text": "show status"}],
+        },
+    }
+
+    rewritten = codex_cli_wrapper.maybe_rewrite_client_request(
+        message,
+        state,
+        preflight_runner=lambda **_: {
+            "should_inject_preflight": False,
+            "preflight_block": "<codex-preflight>\nquiet\n</codex-preflight>",
+        },
+    )
+
+    assert rewritten == message
 
 
 def test_turn_request_skips_slash_command():
@@ -84,6 +111,7 @@ def test_extract_file_hints_uses_mentions_and_local_images():
     items = [
         {"type": "mention", "path": r"c:\repo\src\main.cpp", "name": "main.cpp"},
         {"type": "localImage", "path": r"c:\repo\shot.png"},
+        {"type": "local_image", "path": r"c:\repo\other-shot.png"},
         {"type": "text", "text": "hello"},
     ]
 
@@ -91,3 +119,26 @@ def test_extract_file_hints_uses_mentions_and_local_images():
 
     assert r"c:\repo\src\main.cpp" in hints
     assert r"c:\repo\shot.png" in hints
+    assert r"c:\repo\other-shot.png" in hints
+
+
+def test_resolve_real_codex_executable_finds_latest_extension_binary(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    newer = home / ".vscode" / "extensions" / "openai.chatgpt-2.0.0-darwin-arm64" / "bin" / "macos-aarch64" / "codex"
+    older = home / ".cursor" / "extensions" / "openai.chatgpt-1.0.0-darwin-arm64" / "bin" / "macos-aarch64" / "codex"
+    older.parent.mkdir(parents=True, exist_ok=True)
+    older.write_text("", encoding="utf-8")
+    newer.parent.mkdir(parents=True, exist_ok=True)
+    newer.write_text("", encoding="utf-8")
+
+    older_time = 1_000_000
+    newer_time = 1_000_100
+    os.utime(older, (older_time, older_time))
+    os.utime(newer, (newer_time, newer_time))
+    monkeypatch.setattr(codex_cli_wrapper.Path, "home", lambda: home)
+    monkeypatch.setattr(codex_cli_wrapper.shutil, "which", lambda name: None)
+    monkeypatch.setattr(codex_cli_wrapper.os, "name", "posix")
+
+    resolved = codex_cli_wrapper.resolve_real_codex_executable()
+
+    assert resolved == newer

@@ -59,7 +59,9 @@ profile for a new machine. Prefer the generated rollout pack instead.
 
 ### Useful later, but not day-one global defaults
 - `codex_preflight`: useful, but enable only after the read-only bridge tools
-  are stable.
+  are stable. The wrapper now keeps it quiet on low-signal turns, so it only
+  injects prompt context when the pulse found real warnings, memories,
+  procedures, lessons, notes, or a prepare-context escalation.
 - `save_lesson`, `save_project_note`: potentially useful later, but they mutate
   memory state and should not be in the first rollout wave.
 
@@ -145,6 +147,9 @@ first so the bridge and the canary share the same SQLite knowledge base.
 - The bridge and preflight also honor `WIZARD_CODEX_CONFIG`. The rollout pack
   points that env var at `wizard.rollout.config.yaml`, which is the safe config
   you should carry to another machine.
+- The Codex wrapper now resolves the real Codex binary from `PATH` first, then
+  from VS Code, Cursor, and VS Code Insiders extension installs on Windows,
+  macOS, and Linux. If it still misses, set `WIZARD_CODEX_REAL_EXE`.
 - Generate rollout packs on the target machine. That way the paths in the pack
   match that machine instead of this one.
 - If your repos do not live under one common parent, generate the pack with one
@@ -158,6 +163,20 @@ python scripts/wizard_tool_rollout.py create-pack --enable-step kb_status \
 
 - Do not copy a fully enabled config from one machine to another and assume it
   is safe.
+
+## CLI Versus VS Code Visual Plugin
+
+- MCP tools can work in both Codex CLI and the VS Code visual plugin, as long
+  as that session loads the filtered `wizard-codex` MCP server from the rollout
+  pack.
+- Wrapper hooks such as `codex_preflight` only run when Codex itself is
+  launched through `src/mcp/codex_cli_wrapper.py`.
+- For the visual plugin, point the Codex executable path at the wrapper, not
+  the stock binary, and apply the matching `candidate.codex-wrapper.env.json`
+  for that rung.
+- If the visual plugin feels slower or starts injecting context on obviously
+  simple turns, stop there and roll back. Quiet low-signal turns are part of
+  the expected behavior now.
 
 ## Promotion Rule
 

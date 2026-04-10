@@ -6404,13 +6404,22 @@ def tool_codex_preflight(args):
             "domain": pulse.get("suggested_domain") or "general",
         })
 
+    should_inject = codex_preflight_module.should_emit_preflight_block(
+        pulse,
+        prepare_context_result,
+        [],
+        [],
+    )
+
     return {
         "status": "ok",
         "pulse": pulse,
         "prepare_context_ran": bool(prepare_context_result),
         "prepare_context": prepare_context_result,
-        "preflight_block": codex_preflight_module.format_preflight_block(
-            prompt, pulse, prepare_context_result, [], []
+        "should_inject_preflight": should_inject,
+        "preflight_block": (
+            codex_preflight_module.format_preflight_block(prompt, pulse, prepare_context_result, [], [])
+            if should_inject else ""
         ),
     }
 

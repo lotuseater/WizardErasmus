@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -36,33 +37,102 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
-def _extension_root() -> Path:
-    return Path.home() / ".vscode" / "extensions"
+def _extension_roots() -> list[Path]:
+    home = Path.home()
+    return [
+        home / ".vscode" / "extensions",
+        home / ".cursor" / "extensions",
+        home / ".vscode-insiders" / "extensions",
+    ]
 
 
 def _log(message: str):
     print(f"[wizard-codex] {message}", file=sys.stderr, flush=True)
 
 
+def _self_paths() -> set[Path]:
+    paths = {Path(__file__).resolve()}
+    argv0 = (sys.argv[0] or "").strip()
+    if argv0:
+        try:
+            paths.add(Path(argv0).expanduser().resolve())
+        except OSError:
+            pass
+    return paths
+
+
+def _is_wrapper_path(candidate: Path) -> bool:
+    try:
+        resolved = candidate.expanduser().resolve()
+    except OSError:
+        return False
+    return resolved in _self_paths()
+
+
+def _candidate_binary_names() -> tuple[str, ...]:
+    if os.name == "nt":
+        return ("codex.exe", "codex.cmd", "codex")
+    return ("codex",)
+
+
+def _search_path_for_codex() -> Path | None:
+    for name in _candidate_binary_names():
+        resolved = shutil.which(name)
+        if not resolved:
+            continue
+        candidate = Path(resolved)
+        if _is_wrapper_path(candidate):
+            continue
+        return candidate
+    return None
+
+
+def _search_editor_extension_binary() -> Path | None:
+    best_candidate: Path | None = None
+    best_mtime = float("-inf")
+    for root in _extension_roots():
+        if not root.is_dir():
+            continue
+        for entry in root.iterdir():
+            if not entry.is_dir() or not entry.name.startswith("openai.chatgpt-"):
+                continue
+            for relative_root in ("bin", os.path.join("resources", "native-binary")):
+                scan_root = entry / relative_root
+                if not scan_root.is_dir():
+                    continue
+                for candidate in scan_root.rglob("*"):
+                    if not candidate.is_file():
+                        continue
+                    if candidate.name not in _candidate_binary_names():
+                        continue
+                    if _is_wrapper_path(candidate):
+                        continue
+                    try:
+                        modified = candidate.stat().st_mtime
+                    except OSError:
+                        modified = float("-inf")
+                    if best_candidate is None or modified > best_mtime:
+                        best_candidate = candidate
+                        best_mtime = modified
+    return best_candidate
+
+
 def resolve_real_codex_executable() -> Path:
     override = os.environ.get("WIZARD_CODEX_REAL_EXE")
     if override:
-        return Path(override)
+        return Path(override).expanduser()
 
-    ext_dir = _extension_root()
-    if ext_dir.is_dir():
-        candidates = sorted(
-            ext_dir.glob("openai.chatgpt-*-win32-x64"),
-            key=lambda path: path.stat().st_mtime,
-            reverse=True,
-        )
-        for candidate in candidates:
-            exe = candidate / "bin" / "windows-x86_64" / "codex.exe"
-            if exe.exists():
-                return exe
+    path_candidate = _search_path_for_codex()
+    if path_candidate:
+        return path_candidate
+
+    extension_candidate = _search_editor_extension_binary()
+    if extension_candidate:
+        return extension_candidate
 
     raise FileNotFoundError(
-        f"codex.exe was not found under {ext_dir}. Reinstall or update the Codex VS Code extension."
+        "Codex executable was not found in PATH or under VS Code/Cursor extension installs. "
+        "Set WIZARD_CODEX_REAL_EXE to the real Codex binary if discovery fails."
     )
 
 
@@ -106,7 +176,7 @@ def _extract_file_hints(input_items: list[dict[str, Any]], cwd: str = "") -> lis
     for item in input_items:
         item_type = item.get("type")
         path = item.get("path")
-        if item_type in {"localImage", "mention", "skill"} and isinstance(path, str) and path.strip():
+        if item_type in {"localImage", "local_image", "mention", "skill"} and isinstance(path, str) and path.strip():
             candidate = path.strip()
             if _is_absolute_path_hint(candidate):
                 hints.append(candidate)
@@ -170,6 +240,42 @@ def should_run_preflight(prompt: str) -> bool:
         return False
     if os.environ.get("WIZARD_CODEX_DISABLE_PREFLIGHT") == "1":
         return False
+    return True
+
+
+def should_inject_preflight_result(result: dict[str, Any]) -> bool:
+    block = result.get("preflight_block", "")
+    if not isinstance(block, str) or not block.strip():
+        return False
+
+    explicit = result.get("should_inject_preflight")
+    if isinstance(explicit, bool):
+        return explicit
+
+    pulse = result.get("pulse")
+    if result.get("prepare_context_ran"):
+        return True
+    if isinstance(pulse, dict):
+        if pulse.get("needs_prepare_context"):
+            return True
+        if pulse.get("signals"):
+            return True
+        if pulse.get("relevant_memories"):
+            return True
+        if pulse.get("compiled_procedure"):
+            return True
+    prepare_context = result.get("prepare_context")
+    if isinstance(prepare_context, dict):
+        briefing = prepare_context.get("briefing", {})
+        if isinstance(briefing, dict):
+            for key in ("relevant_memories", "procedures", "past_impasse_resolutions"):
+                value = briefing.get(key)
+                if isinstance(value, list) and value:
+                    return True
+    for key in ("lessons", "project_notes"):
+        value = result.get(key)
+        if isinstance(value, list) and value:
+            return True
     return True
 
 
@@ -275,6 +381,11 @@ def maybe_rewrite_client_request(
         )
     except Exception as exc:
         _log(f"preflight failed for {method}: {exc}")
+        if thread_id and cwd:
+            state.set_thread_cwd(thread_id, cwd)
+        return message
+
+    if not should_inject_preflight_result(result):
         if thread_id and cwd:
             state.set_thread_cwd(thread_id, cwd)
         return message

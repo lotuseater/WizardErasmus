@@ -145,6 +145,27 @@ def _compact_notes(lessons: Any, notes: Any) -> list[str]:
     return compact[:3]
 
 
+def should_emit_preflight_block(pulse: dict[str, Any],
+                                prepare_context: dict[str, Any] | None,
+                                lessons: Any,
+                                notes: Any) -> bool:
+    if pulse.get("needs_prepare_context"):
+        return True
+    if pulse.get("signals"):
+        return True
+    if pulse.get("relevant_memories"):
+        return True
+    if pulse.get("compiled_procedure"):
+        return True
+    if _compact_memories(pulse, prepare_context or {}):
+        return True
+    if _compact_procedures(pulse, prepare_context or {}):
+        return True
+    if _compact_notes(lessons, notes):
+        return True
+    return False
+
+
 def format_preflight_block(prompt: str,
                            pulse: dict[str, Any],
                            prepare_context: dict[str, Any] | None,
@@ -244,7 +265,8 @@ def codex_preflight(prompt: str,
             except Exception:
                 notes = []
 
-    block = format_preflight_block(prompt, pulse, prepare_context, lessons, notes)
+    should_inject = should_emit_preflight_block(pulse, prepare_context, lessons, notes)
+    block = format_preflight_block(prompt, pulse, prepare_context, lessons, notes) if should_inject else ""
     result = {
         "status": "ok",
         "cache_hit": False,
@@ -253,6 +275,7 @@ def codex_preflight(prompt: str,
         "prepare_context": prepare_context,
         "lessons": lessons,
         "project_notes": notes,
+        "should_inject_preflight": should_inject,
         "preflight_block": block,
     }
 
