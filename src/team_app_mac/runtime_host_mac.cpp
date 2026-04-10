@@ -1,70 +1,46 @@
-#include "runtime_api.h"
+#include "agent_process_mac.h"
 
 #include <memory>
-#include <string>
 
 namespace team_app::runtime {
 
 namespace {
 
-UnsupportedOrGovernedResult unsupportedMacOperation(Operation operation,
-                                                    std::string code,
-                                                    std::string feature,
-                                                    std::string summary,
-                                                    std::string detail) {
-    UnsupportedOrGovernedResult issue;
-    issue.operation = operation;
-    issue.code = std::move(code);
-    issue.feature = std::move(feature);
-    issue.platform = "macOS";
-    issue.summary = std::move(summary);
-    issue.detail = std::move(detail);
-    issue.retryable = false;
-    issue.requires_user_action = true;
-    return issue;
-}
-
 class MacRuntimeHost final : public Host {
 public:
-    [[nodiscard]] SessionOpenResult createSession(const SessionCreateRequest&) override {
-        return {
-            nullptr,
-            OperationResult::unsupported(unsupportedMacOperation(
-                Operation::CreateSession,
-                "MAC_RUNTIME_NOT_IMPLEMENTED",
-                "team runtime host",
-                "Wizard Team App macOS runtime host is still a stub.",
-                "Replace src/team_app_mac/runtime_host_mac.cpp with a real Host implementation backed by macOS agent sessions.")),
-        };
+    MacRuntimeHost()
+        : manager_(team_app::mac::createSessionManager()) {}
+
+    [[nodiscard]] SessionOpenResult createSession(
+        const SessionCreateRequest& request) override {
+        return manager_->createSession(request);
     }
 
-    [[nodiscard]] SessionOpenResult restoreSession(const nlohmann::json&) override {
-        return {
-            nullptr,
-            OperationResult::unsupported(unsupportedMacOperation(
-                Operation::RestoreSession,
-                "MAC_RUNTIME_NOT_IMPLEMENTED",
-                "restored team runtime session",
-                "Wizard Team App macOS restore runtime path is still a stub.",
-                "Hook restoreSession() up to the macOS session manager before enabling resume on AppKit.")),
-        };
+    [[nodiscard]] SessionOpenResult restoreSession(const nlohmann::json& session_state) override {
+        return manager_->restoreSession(session_state);
     }
 
-    [[nodiscard]] Session* findSession(std::string_view) override {
-        return nullptr;
+    [[nodiscard]] Session* findSession(std::string_view id) override {
+        return manager_->findSession(id);
     }
 
-    [[nodiscard]] Session* findLatestSessionByPrefix(std::string_view) override {
-        return nullptr;
+    [[nodiscard]] Session* findLatestSessionByPrefix(std::string_view prefix) override {
+        return manager_->findLatestSessionByPrefix(prefix);
     }
 
     [[nodiscard]] std::vector<Session*> allSessions() override {
-        return {};
+        return manager_->allSessions();
     }
 
-    void pollOutput(const OutputCallback&) override {}
-    void killAll() override {}
-    void clearAll() override {}
+    void pollOutput(const OutputCallback& on_output) override {
+        manager_->pollOutput(on_output);
+    }
+
+    void killAll() override { manager_->killAll(); }
+    void clearAll() override { manager_->clearAll(); }
+
+private:
+    std::unique_ptr<team_app::mac::SessionManager> manager_;
 };
 
 } // namespace

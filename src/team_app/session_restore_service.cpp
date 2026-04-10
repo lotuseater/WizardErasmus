@@ -1,11 +1,10 @@
 #include "session_restore_service.h"
 
-#include <windows.h>
-
 #include <algorithm>
 #include <fstream>
 #include <set>
 
+#include "platform_utils.h"
 #include "team_types.h"
 
 using json = nlohmann::json;
@@ -14,21 +13,8 @@ namespace team_app {
 
 namespace {
 
-constexpr wchar_t kRestoreStateFileName[] = L"session_restore.json";
+constexpr char kRestoreStateFileName[] = "session_restore.json";
 constexpr size_t kMaxRecentRestoreSessions = 20;
-
-bool isProcessStillRunning(unsigned int pid) {
-    if (pid == 0) {
-        return false;
-    }
-    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
-    if (!process) {
-        return false;
-    }
-    const DWORD wait = WaitForSingleObject(process, 0);
-    CloseHandle(process);
-    return wait == WAIT_TIMEOUT;
-}
 
 std::string classifyPersistedShutdownState(std::string state,
                                            bool shutdown_snapshot,
@@ -41,26 +27,13 @@ std::string classifyPersistedShutdownState(std::string state,
         return "abrupt";
     }
     if (state.empty() || state == "running") {
-        return isProcessStillRunning(session_pid) ? "running" : "abrupt";
+        return isProcessRunningPortable(session_pid) ? "running" : "abrupt";
     }
     return state;
 }
 
 std::filesystem::path defaultRunArtifactRoot() {
-    if (const char* env = std::getenv("WIZARD_TEAM_APP_RUN_ARTIFACT_ROOT")) {
-        std::string value = trimCopy(std::string(env));
-        if (!value.empty()) {
-            return std::filesystem::u8path(value);
-        }
-    }
-    if (const char* env = std::getenv("LOCALAPPDATA")) {
-        std::string value = trimCopy(std::string(env));
-        if (!value.empty()) {
-            return std::filesystem::u8path(value) / "wizard_team_app" / "runs";
-        }
-    }
-    std::error_code ec;
-    return std::filesystem::temp_directory_path(ec) / "wizard_team_app" / "runs";
+    return defaultRunArtifactRootPortable();
 }
 
 std::filesystem::path sharedRecentSessionIndexPath() {
@@ -79,57 +52,29 @@ std::vector<std::filesystem::path> recentSessionDiscoveryRoots() {
     roots.push_back(std::filesystem::temp_directory_path(ec) / "wizard_team_app" / "runs");
 
     std::vector<std::filesystem::path> unique;
-    std::set<std::wstring> seen;
+    std::set<std::string> seen;
     for (const auto& root : roots) {
         if (root.empty()) {
             continue;
         }
-        if (seen.insert(root.native()).second) {
+        if (seen.insert(normalizedPathKeyPortable(root)).second) {
             unique.push_back(root);
         }
     }
     return unique;
 }
 
-std::string wideToUtf8Local(const std::wstring& text) {
-    if (text.empty()) {
-        return {};
-    }
-    const int len = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, nullptr, 0, nullptr, nullptr);
-    if (len <= 0) {
-        return {};
-    }
-    std::string buffer(static_cast<size_t>(len), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, buffer.data(), len, nullptr, nullptr);
-    buffer.resize(static_cast<size_t>(std::max(len - 1, 0)));
-    return buffer;
-}
-
-std::wstring utf8ToWideLocal(const std::string& text) {
-    if (text.empty()) {
-        return {};
-    }
-    const int len = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0);
-    if (len <= 0) {
-        return {};
-    }
-    std::wstring buffer(static_cast<size_t>(len), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, buffer.data(), len);
-    buffer.resize(static_cast<size_t>(std::max(len - 1, 0)));
-    return buffer;
-}
-
 json chatLineToJson(const ChatLine& line) {
-    return json{{"sender", wideToUtf8Local(line.sender)},
-                {"text", wideToUtf8Local(line.text)},
+    return json{{"sender", wideToUtf8Portable(line.sender)},
+                {"text", wideToUtf8Portable(line.text)},
                 {"color", static_cast<unsigned int>(line.color)},
                 {"plan_related", line.plan_related}};
 }
 
 ChatLine chatLineFromJson(const json& payload) {
     return ChatLine{
-        utf8ToWideLocal(payload.value("sender", std::string{})),
-        utf8ToWideLocal(payload.value("text", std::string{})),
+        utf8ToWidePortable(payload.value("sender", std::string{})),
+        utf8ToWidePortable(payload.value("text", std::string{})),
         payload.value("color", 0u),
         payload.value("plan_related", false),
     };
@@ -141,7 +86,7 @@ json treeAgentToJson(const TreeAgent& agent) {
         children.push_back(treeAgentToJson(child));
     }
     return json{{"id", agent.id},
-                {"label", wideToUtf8Local(agent.label)},
+                {"label", wideToUtf8Portable(agent.label)},
                 {"role", agent.role},
                 {"status", agent.status},
                 {"children", std::move(children)}};
@@ -150,7 +95,7 @@ json treeAgentToJson(const TreeAgent& agent) {
 TreeAgent treeAgentFromJson(const json& payload) {
     TreeAgent agent;
     agent.id = payload.value("id", std::string{});
-    agent.label = utf8ToWideLocal(payload.value("label", std::string{}));
+    agent.label = utf8ToWidePortable(payload.value("label", std::string{}));
     agent.role = payload.value("role", std::string{});
     agent.status = payload.value("status", std::string{});
     if (payload.contains("children") && payload["children"].is_array()) {
@@ -960,8 +905,7 @@ SessionRestoreService::RestoreRepairResult SessionRestoreService::repairRestored
 
 void SessionRestoreService::refreshRecentRestoreEntries(RefreshContext context) const {
     context.wf.recent_restore_entries.clear();
-    context.wf.recent_restore_entries_refresh_tick =
-        static_cast<unsigned long long>(GetTickCount64());
+    context.wf.recent_restore_entries_refresh_tick = monotonicTickMs();
 
     const auto entry_from_state_file = [&](const std::filesystem::path& state_path)
         -> std::optional<RecentRestoreEntry> {
@@ -1042,13 +986,13 @@ void SessionRestoreService::refreshRecentRestoreEntries(RefreshContext context) 
     };
 
     const auto append_if_valid = [&](const RecentRestoreEntry& candidate,
-                                     std::set<std::wstring>& seen_paths,
+                                     std::set<std::string>& seen_paths,
                                      std::map<std::string, size_t>& seen_sessions) {
         std::error_code ec;
         if (candidate.state_path.empty() || !std::filesystem::exists(candidate.state_path, ec)) {
             return;
         }
-        if (!seen_paths.insert(candidate.state_path.native()).second) {
+        if (!seen_paths.insert(normalizedPathKeyPortable(candidate.state_path)).second) {
             return;
         }
         RecentRestoreEntry entry = candidate;
@@ -1073,7 +1017,7 @@ void SessionRestoreService::refreshRecentRestoreEntries(RefreshContext context) 
         }
     };
 
-    std::set<std::wstring> seen_paths;
+    std::set<std::string> seen_paths;
     std::map<std::string, size_t> seen_sessions;
     bool index_loaded = false;
     const std::filesystem::path index_path = sharedRecentSessionIndexPath();
@@ -1153,7 +1097,7 @@ void SessionRestoreService::persistRestorableSessionState(const PersistContext& 
         std::error_code ec;
         std::filesystem::create_directories(recent_index_path.parent_path(), ec);
         auto tmp = recent_index_path;
-        tmp += L".tmp";
+        tmp += ".tmp";
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         out << entries.dump(2);
         out.close();
@@ -1199,26 +1143,10 @@ void SessionRestoreService::persistRestorableSessionState(const PersistContext& 
         return;
     }
 
-    auto current_timestamp = [] {
-        SYSTEMTIME st{};
-        GetLocalTime(&st);
-        char buffer[64];
-        std::snprintf(buffer,
-                      sizeof(buffer),
-                      "%04u%02u%02u_%02u%02u%02u",
-                      static_cast<unsigned>(st.wYear),
-                      static_cast<unsigned>(st.wMonth),
-                      static_cast<unsigned>(st.wDay),
-                      static_cast<unsigned>(st.wHour),
-                      static_cast<unsigned>(st.wMinute),
-                      static_cast<unsigned>(st.wSecond));
-        return std::string(buffer);
-    };
-
     json state{{"version", 1},
                {"session_id", context.wf.session_id},
-               {"session_pid", static_cast<unsigned int>(GetCurrentProcessId())},
-               {"saved_at", current_timestamp()},
+               {"session_pid", currentProcessIdPortable()},
+               {"saved_at", localTimestampForFilenamePortable()},
                {"shutdown_state", shutdown_snapshot ? "clean" : "running"},
                {"shutdown_snapshot", shutdown_snapshot},
                {"shutdown_reason", context.wf.shutdown_reason},
@@ -1416,7 +1344,7 @@ void SessionRestoreService::persistRestorableSessionState(const PersistContext& 
                                         {"wait_for_network", false},
                                         {"automatic_retry", true},
                                         {"resume_attempts", 0},
-                                        {"queued_tick", static_cast<unsigned long long>(GetTickCount64())},
+                                        {"queued_tick", monotonicTickMs()},
                                         {"next_retry_tick", 0}};
             } else if (session_state.contains("failed_run") &&
                        session_state["failed_run"].is_object()) {
@@ -1427,7 +1355,7 @@ void SessionRestoreService::persistRestorableSessionState(const PersistContext& 
                                         {"wait_for_network", false},
                                         {"automatic_retry", failed.value("likely_transient", false)},
                                         {"resume_attempts", 0},
-                                        {"queued_tick", static_cast<unsigned long long>(GetTickCount64())},
+                                        {"queued_tick", monotonicTickMs()},
                                         {"next_retry_tick", 0}};
             } else if (session->transport() == runtime::SessionTransport::LegacyPipe) {
                 auto tag_it = context.wf.legacy_prompt_tags.find(std::string(session->id()));
@@ -1445,7 +1373,7 @@ void SessionRestoreService::persistRestorableSessionState(const PersistContext& 
                                             {"wait_for_network", false},
                                             {"automatic_retry", false},
                                             {"resume_attempts", 0},
-                                            {"queued_tick", static_cast<unsigned long long>(GetTickCount64())},
+                                            {"queued_tick", monotonicTickMs()},
                                             {"next_retry_tick", 0}};
                 }
             }
@@ -1458,7 +1386,7 @@ void SessionRestoreService::persistRestorableSessionState(const PersistContext& 
     std::error_code ec;
     std::filesystem::create_directories(context.restore_state_path.parent_path(), ec);
     auto tmp = context.restore_state_path;
-    tmp += L".tmp";
+    tmp += ".tmp";
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         out << state.dump(2);
@@ -1491,7 +1419,7 @@ void SessionRestoreService::persistRestorableSessionState(const PersistContext& 
                         {"phase", context.current_phase_label ? context.current_phase_label() : std::string{}},
                         {"saved_at", state.value("saved_at", std::string{})},
                         {"project_path", context.wf.target_project_path},
-                        {"session_pid", static_cast<unsigned int>(GetCurrentProcessId())},
+                        {"session_pid", currentProcessIdPortable()},
                         {"shutdown_state", state.value("shutdown_state", std::string{"running"})}});
 
     std::sort(kept.begin(), kept.end(), [](const json& lhs, const json& rhs) {

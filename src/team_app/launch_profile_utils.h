@@ -1,0 +1,26 @@
+#pragma once
+
+#include "launch_profile.h"
+
+#include <string>
+
+#include <nlohmann/json.hpp>
+
+namespace team_app {
+
+[[nodiscard]] std::string launchPresetNamePortable(LaunchPreset preset);
+[[nodiscard]] LaunchPreset launchPresetFromNamePortable(std::string value);
+[[nodiscard]] std::string sessionBackendNamePortable(SessionBackend backend);
+[[nodiscard]] SessionBackend sessionBackendFromNamePortable(std::string value);
+
+[[nodiscard]] nlohmann::json serializeLaunchProfile(const LaunchProfile& profile);
+[[nodiscard]] LaunchProfile deserializeLaunchProfile(const nlohmann::json& payload);
+
+[[nodiscard]] std::string resolveCodexCliPathPortable();
+[[nodiscard]] std::string resolveClaudeCliPathPortable();
+[[nodiscard]] bool codexCliAvailablePortable();
+[[nodiscard]] bool claudeCliAvailablePortable();
+
+[[nodiscard]] std::string resolvedLaunchCommandPreviewPortable(const LaunchProfile& profile);
+
+} // namespace team_app

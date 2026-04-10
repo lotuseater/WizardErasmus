@@ -8,6 +8,8 @@
 #include "team_app/command_result.h"
 #include "team_app/environment_service.h"
 #include "team_app/launch_profile.h"
+#include "team_app/launch_profile_utils.h"
+#include "team_app/platform_utils.h"
 #include "team_app/runtime_api.h"
 #include "team_app/session_restore_service.h"
 #include "team_app/team_shell_preview.h"

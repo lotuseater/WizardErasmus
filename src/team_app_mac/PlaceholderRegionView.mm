@@ -48,8 +48,6 @@ NSColor* InnerBackgroundColor() {
 
 @interface PlaceholderRegionView ()
 
-@property(nonatomic, copy) NSString* titleText;
-@property(nonatomic, copy, nullable) NSString* detailText;
 @property(nonatomic, strong, readwrite) NSTextField* titleLabel;
 @property(nonatomic, strong, readwrite) NSTextField* detailLabel;
 @property(nonatomic, strong, readwrite) NSView* contentView;

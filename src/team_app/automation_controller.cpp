@@ -1,13 +1,12 @@
 #include "automation_controller.h"
 
-#include <windows.h>
-
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <set>
 
+#include "platform_utils.h"
 #include "team_types.h"
 
 using json = nlohmann::json;
@@ -16,23 +15,10 @@ namespace team_app {
 
 namespace {
 
-constexpr wchar_t kRestoreStateFileName[] = L"session_restore.json";
+constexpr char kRestoreStateFileName[] = "session_restore.json";
 
 std::filesystem::path defaultRunArtifactRoot() {
-    if (const char* env = std::getenv("WIZARD_TEAM_APP_RUN_ARTIFACT_ROOT")) {
-        std::string value = trimCopy(std::string(env));
-        if (!value.empty()) {
-            return std::filesystem::u8path(value);
-        }
-    }
-    if (const char* env = std::getenv("LOCALAPPDATA")) {
-        std::string value = trimCopy(std::string(env));
-        if (!value.empty()) {
-            return std::filesystem::u8path(value) / "wizard_team_app" / "runs";
-        }
-    }
-    std::error_code ec;
-    return std::filesystem::temp_directory_path(ec) / "wizard_team_app" / "runs";
+    return defaultRunArtifactRootPortable();
 }
 
 void appendFile(const std::filesystem::path& path, const std::string& line) {
@@ -58,24 +44,18 @@ std::string sanitizeFilePart(std::string value) {
 }
 
 std::string timestampForFilename() {
-    SYSTEMTIME st{};
-    GetLocalTime(&st);
-    char buffer[64];
-    std::snprintf(buffer,
-                  sizeof(buffer),
-                  "%04u%02u%02u_%02u%02u%02u",
-                  static_cast<unsigned>(st.wYear),
-                  static_cast<unsigned>(st.wMonth),
-                  static_cast<unsigned>(st.wDay),
-                  static_cast<unsigned>(st.wHour),
-                  static_cast<unsigned>(st.wMinute),
-                  static_cast<unsigned>(st.wSecond));
-    return buffer;
+    return localTimestampForFilenamePortable();
 }
 
 std::filesystem::path beaconPath() {
-    std::error_code ec;
-    return std::filesystem::temp_directory_path(ec) / "wizard_team_app" / "active_instances.json";
+    return beaconPathPortable();
+}
+
+void touchFile(const std::filesystem::path& path) {
+    if (path.empty()) {
+        return;
+    }
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
 }
 
 } // namespace
@@ -93,7 +73,7 @@ void AutomationController::init(State state,
         state.keep_automation_artifacts = std::string_view(env) == "1";
     }
     wf.session_id = state.automation_prefix + "_" +
-                    std::to_string(static_cast<unsigned int>(GetCurrentProcessId())) + "_" +
+                    std::to_string(currentProcessIdPortable()) + "_" +
                     timestampForFilename();
     pruneStaleArtifactDirectories();
 
@@ -130,30 +110,20 @@ void AutomationController::init(State state,
     std::error_code ec;
     std::filesystem::create_directories(state.artifact_dir, ec);
     std::filesystem::create_directories(state.run_artifact_dir, ec);
-    _putenv_s("WIZARD_TEAM_APP_TEMP_DIR", state.artifact_dir.string().c_str());
-    _putenv_s("WIZARD_TEAM_APP_RUN_ARTIFACT_DIR", state.run_artifact_dir.string().c_str());
+    setEnvVarPortable("WIZARD_TEAM_APP_TEMP_DIR", state.artifact_dir.string());
+    setEnvVarPortable("WIZARD_TEAM_APP_RUN_ARTIFACT_DIR", state.run_artifact_dir.string());
     state.restore_state_path = state.run_artifact_dir / kRestoreStateFileName;
     state.automation_cmd_path = state.artifact_dir / (state.automation_prefix + "_cmd.json");
     state.automation_resp_path = state.artifact_dir / (state.automation_prefix + "_resp.jsonl");
     state.automation_events_path = state.artifact_dir / (state.automation_prefix + "_events.jsonl");
     initRunLog(state, wf);
 
-    {
-        FILE* f = _wfopen(state.automation_events_path.c_str(), L"w");
-        if (f) {
-            fclose(f);
-        }
-    }
-    {
-        FILE* f = _wfopen(state.automation_resp_path.c_str(), L"w");
-        if (f) {
-            fclose(f);
-        }
-    }
+    touchFile(state.automation_events_path);
+    touchFile(state.automation_resp_path);
     appendFile(state.automation_events_path,
                json{{"ts", delegate_.currentTickMs()},
                     {"type", "session_start"},
-                    {"pid", static_cast<unsigned int>(GetCurrentProcessId())},
+                    {"pid", currentProcessIdPortable()},
                     {"automation_prefix", state.automation_prefix},
                     {"run_log_path", state.run_log_path.u8string()}}
                    .dump());
@@ -164,13 +134,10 @@ void AutomationController::init(State state,
 
 void AutomationController::initRunLog(State state, const TeamWorkflowState& wf) const {
     std::string base = "team_app_run_" + timestampForFilename() + "_pid" +
-                       std::to_string(static_cast<unsigned int>(GetCurrentProcessId())) + "_" +
+                       std::to_string(currentProcessIdPortable()) + "_" +
                        sanitizeFilePart(state.automation_prefix) + ".jsonl";
     state.run_log_path = state.run_artifact_dir / base;
-    FILE* f = _wfopen(state.run_log_path.c_str(), L"w");
-    if (f) {
-        fclose(f);
-    }
+    touchFile(state.run_log_path);
     appendRunLogEvent(state, wf, "run_start");
 }
 
@@ -183,7 +150,7 @@ void AutomationController::appendRunLogEvent(State state,
     }
     json payload{{"ts", delegate_.currentTickMs()},
                  {"event", event},
-                 {"pid", static_cast<unsigned int>(GetCurrentProcessId())},
+                 {"pid", currentProcessIdPortable()},
                  {"automation_prefix", state.automation_prefix},
                  {"phase", delegate_.currentPhaseLabel()},
                  {"shutdown_reason", wf.shutdown_reason},
@@ -251,7 +218,7 @@ void AutomationController::pruneStaleArtifactDirectories() const {
             }
 
             const std::string dirname = entry.path().filename().string();
-            DWORD dir_pid = 0;
+            unsigned int dir_pid = 0;
             if (auto first_underscore = dirname.find('_', 1);
                 first_underscore != std::string::npos) {
                 if (auto second_underscore =
@@ -261,23 +228,13 @@ void AutomationController::pruneStaleArtifactDirectories() const {
                                                                second_underscore -
                                                                    first_underscore - 1);
                     try {
-                        dir_pid = static_cast<DWORD>(std::stoul(pid_str));
+                        dir_pid = static_cast<unsigned int>(std::stoul(pid_str));
                     } catch (...) {
                     }
                 }
             }
 
-            bool process_alive = false;
-            if (dir_pid > 0) {
-                HANDLE h_process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, dir_pid);
-                if (h_process) {
-                    DWORD exit_code = 0;
-                    process_alive =
-                        GetExitCodeProcess(h_process, &exit_code) && exit_code == STILL_ACTIVE;
-                    CloseHandle(h_process);
-                }
-            }
-            if (!process_alive) {
+            if (dir_pid == 0 || !isProcessRunningPortable(dir_pid)) {
                 std::filesystem::remove_all(entry.path(), child_ec);
             }
         }
@@ -503,7 +460,7 @@ void AutomationController::shutdown(State state, const TeamWorkflowState& wf) co
     appendFile(state.automation_events_path,
                json{{"ts", delegate_.currentTickMs()},
                     {"type", "session_end"},
-                    {"pid", static_cast<unsigned int>(GetCurrentProcessId())},
+                    {"pid", currentProcessIdPortable()},
                     {"automation_prefix", state.automation_prefix},
                     {"shutdown_reason", wf.shutdown_reason},
                     {"run_log_path", state.run_log_path.u8string()}}
@@ -527,21 +484,14 @@ void AutomationController::writeBeaconFile(State state,
             try {
                 const json existing = json::parse(data);
                 if (existing.is_array()) {
-                    const DWORD my_pid = GetCurrentProcessId();
+                    const unsigned int my_pid = currentProcessIdPortable();
                     for (const auto& entry : existing) {
-                        const DWORD pid = entry.value("pid", 0u);
+                        const unsigned int pid = entry.value("pid", 0u);
                         if (pid == my_pid) {
                             continue;
                         }
-                        HANDLE h_process =
-                            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-                        if (h_process) {
-                            DWORD exit_code = 0;
-                            if (GetExitCodeProcess(h_process, &exit_code) &&
-                                exit_code == STILL_ACTIVE) {
-                                instances.push_back(entry);
-                            }
-                            CloseHandle(h_process);
+                        if (isProcessRunningPortable(pid)) {
+                            instances.push_back(entry);
                         }
                     }
                 }
@@ -550,7 +500,7 @@ void AutomationController::writeBeaconFile(State state,
         }
     }
 
-    instances.push_back(json{{"pid", static_cast<unsigned int>(GetCurrentProcessId())},
+    instances.push_back(json{{"pid", currentProcessIdPortable()},
                              {"hwnd", static_cast<unsigned long long>(hwnd_value)},
                              {"session_id", wf.session_id},
                              {"artifact_dir", state.artifact_dir.u8string()},
@@ -586,7 +536,7 @@ void AutomationController::removeBeaconEntry() const {
             return;
         }
         json remaining = json::array();
-        const DWORD my_pid = GetCurrentProcessId();
+        const unsigned int my_pid = currentProcessIdPortable();
         for (const auto& entry : existing) {
             if (entry.value("pid", 0u) != my_pid) {
                 remaining.push_back(entry);

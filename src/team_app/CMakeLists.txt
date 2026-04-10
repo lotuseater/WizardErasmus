@@ -14,6 +14,8 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 endif()
 
 set(team_app_shared_sources
+    launch_profile_utils.cpp
+    platform_utils.cpp
     team_prompt_builder.cpp
     team_shell_preview.cpp
     team_workflow_controller.cpp
@@ -35,6 +37,10 @@ set(team_app_windows_sources
 )
 
 set(team_app_macos_sources
+    automation_controller.cpp
+    environment_service.cpp
+    session_restore_service.cpp
+    terminal_buffer.cpp
     ../team_app_mac/AppDelegate.mm
     ../team_app_mac/MacShellLabels.mm
     ../team_app_mac/PlaceholderRegionView.mm
@@ -55,8 +61,11 @@ set(team_app_macos_support_files
     ../team_app_mac/Info.plist.in
 )
 
-if(WIN32)
+if(WIN32 OR APPLE)
     find_package(nlohmann_json CONFIG REQUIRED)
+endif()
+
+if(WIN32)
 
     add_executable(wizard_team_app WIN32
         ${team_app_shared_sources}
@@ -130,10 +139,13 @@ elseif(APPLE)
     )
 endif()
 
-if(WIN32)
+if(WIN32 OR APPLE)
     target_link_libraries(wizard_team_app PRIVATE
         nlohmann_json::nlohmann_json
     )
+endif()
+
+if(WIN32)
     target_link_libraries(wizard_team_app PRIVATE
         comctl32
         shell32

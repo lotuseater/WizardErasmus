@@ -118,18 +118,25 @@ if(BUILD_TESTS AND NOT WIZARD_BUILD_TEAM_APP_ONLY)
         tests/unit/htn_planner_test.cpp
         tests/integration/dab_bridge_test.cpp
     )
-    if(WIN32)
+    if(WIN32 OR APPLE)
         target_sources(wizard_tests PRIVATE
+            src/team_app/launch_profile_utils.cpp
+            src/team_app/platform_utils.cpp
             src/team_app/session_restore_service.cpp
             src/team_app/team_shell_preview.cpp
             src/team_app/team_prompt_builder.cpp
             src/team_app/team_workflow_controller.cpp
             src/team_app/terminal_buffer.cpp
+            tests/unit/launch_profile_utils_test.cpp
             tests/unit/session_restore_service_test.cpp
             tests/unit/team_app_shared_compile_guard_test.cpp
             tests/unit/team_shell_preview_test.cpp
             tests/unit/team_workflow_controller_test.cpp
             tests/unit/terminal_buffer_test.cpp
+        )
+    endif()
+    if(WIN32)
+        target_sources(wizard_tests PRIVATE
             tests/unit/team_app_win_cmdline_test.cpp
         )
     endif()
@@ -138,10 +145,12 @@ if(BUILD_TESTS AND NOT WIZARD_BUILD_TEAM_APP_ONLY)
         GTest::gtest
         GTest::gtest_main
     )
-    target_compile_definitions(wizard_tests PRIVATE
-        NOMINMAX
-        WIN32_LEAN_AND_MEAN
-    )
+    if(WIN32)
+        target_compile_definitions(wizard_tests PRIVATE
+            NOMINMAX
+            WIN32_LEAN_AND_MEAN
+        )
+    endif()
     include(GoogleTest)
     gtest_discover_tests(wizard_tests)
 endif()

@@ -127,9 +127,9 @@ std::string buildSummaryText(const SessionPreviewContext& context,
         out << "- Project: " << wf.target_project_path << "\n";
     }
     out << "\nTask\n";
-    out << trimCopy(wf.current_task_utf8).empty()
-        ? "No task has been staged yet."
-        : wf.current_task_utf8;
+    out << (trimCopy(wf.current_task_utf8).empty()
+                ? "No task has been staged yet."
+                : wf.current_task_utf8);
 
     if (!trimCopy(wf.project_summary).empty()) {
         out << "\n\nKnown Project Summary\n" << wf.project_summary;

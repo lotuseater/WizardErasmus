@@ -1,14 +1,13 @@
 #include "environment_service.h"
 
-#include <windows.h>
-
 #include <algorithm>
 #include <fstream>
 #include <sstream>
 
+#include "launch_profile_utils.h"
 #include <nlohmann/json.hpp>
 
-#include "agent_process.h"
+#include "platform_utils.h"
 #include "team_types.h"
 
 using json = nlohmann::json;
@@ -21,36 +20,8 @@ bool isExecPresetLocal(LaunchPreset preset) {
     return preset == LaunchPreset::ClaudeCode || preset == LaunchPreset::Codex;
 }
 
-bool startsWithWide(const std::wstring& text, const wchar_t* prefix) {
-    const size_t prefix_len = wcslen(prefix);
-    return text.size() >= prefix_len && text.compare(0, prefix_len, prefix) == 0;
-}
-
-std::string wideToUtf8Local(const std::wstring& text) {
-    if (text.empty()) {
-        return {};
-    }
-    const int len = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, nullptr, 0, nullptr, nullptr);
-    if (len <= 0) {
-        return {};
-    }
-    std::string buffer(static_cast<size_t>(len), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, buffer.data(), len, nullptr, nullptr);
-    buffer.resize(static_cast<size_t>(std::max(len - 1, 0)));
-    return buffer;
-}
-
 std::string normalizedPathKey(const std::filesystem::path& path) {
-    if (path.empty()) {
-        return {};
-    }
-    std::error_code ec;
-    std::filesystem::path normalized = std::filesystem::weakly_canonical(path, ec);
-    if (ec) {
-        ec.clear();
-        normalized = path.lexically_normal();
-    }
-    return toLowerCopy(normalized.generic_string());
+    return normalizedPathKeyPortable(path);
 }
 
 std::string describeCommandResult(const std::string& step, const CommandResult& result) {
@@ -88,13 +59,13 @@ EnvironmentService::EnvironmentCheckResult EnvironmentService::ensureCodexEnviro
         return result;
     }
     if (profile.preset == LaunchPreset::ClaudeCode) {
-        if (!claudeCliAvailable()) {
+        if (!claudeCliAvailablePortable()) {
             wf.mcp_status = "missing_claude";
             wf.mcp_detail =
                 "Claude Code CLI was not found in PATH and no override command resolved to claude.";
             return result;
         }
-    } else if (!codexCliAvailable()) {
+    } else if (!codexCliAvailablePortable()) {
         wf.mcp_status = "missing_codex";
         wf.mcp_detail =
             "Codex CLI was not found in PATH and no override command resolved to codex.";
@@ -122,18 +93,24 @@ bool EnvironmentService::ensureCodexMcpServer(TeamWorkflowState& wf,
     wf.mcp_detail.clear();
     const bool use_claude =
         isExecPresetLocal(default_profile.preset) && default_profile.preset == LaunchPreset::ClaudeCode;
-    const std::string codex_cli = use_claude ? resolveClaudeCliPath() : resolveCodexCliPath();
+    const std::string codex_cli =
+        use_claude ? resolveClaudeCliPathPortable() : resolveCodexCliPathPortable();
     const std::string mcp_name = use_claude ? "wizard-claude" : "wizard-codex";
     const std::string env_key = use_claude ? "WIZARD_CLAUDE_BINARY" : "WIZARD_CODEX_BINARY";
     if (codex_cli.empty()) {
         wf.mcp_status = use_claude ? "missing_claude" : "missing_codex";
-        wf.mcp_detail = use_claude ? "resolveClaudeCliPath returned an empty path."
-                                   : "resolveCodexCliPath returned an empty path.";
+        wf.mcp_detail = use_claude ? "resolveClaudeCliPathPortable returned an empty path."
+                                   : "resolveCodexCliPathPortable returned an empty path.";
         return false;
     }
 
     const std::filesystem::path repo_root = resolveRepoRoot();
-    const std::filesystem::path bridge_binary = repo_root / "build" / "wizard_erasmus.exe";
+    const std::filesystem::path bridge_binary =
+#ifdef _WIN32
+        repo_root / "build" / "wizard_erasmus.exe";
+#else
+        repo_root / "build" / "wizard_erasmus";
+#endif
     const std::filesystem::path bridge_script =
         repo_root / "src" / "mcp" / "codex_bridge_server.py";
 
@@ -141,7 +118,7 @@ bool EnvironmentService::ensureCodexMcpServer(TeamWorkflowState& wf,
         !std::filesystem::exists(bridge_script)) {
         wf.mcp_status = "missing_bridge";
         wf.mcp_detail =
-            "Could not find build/wizard_erasmus.exe and src/mcp/codex_bridge_server.py from the Team App repo root.";
+            "Could not find the Wizard bridge binary and src/mcp/codex_bridge_server.py from the Team App repo root.";
         return false;
     }
 
@@ -267,14 +244,8 @@ EnvironmentService::TrustOutcome EnvironmentService::ensureProjectTrust(
         if (target_project_path.empty()) {
             return false;
         }
-        std::wstring lhs = std::filesystem::absolute(path).lexically_normal().wstring();
-        std::wstring rhs =
-            std::filesystem::absolute(std::filesystem::u8path(target_project_path))
-                .lexically_normal()
-                .wstring();
-        std::replace(lhs.begin(), lhs.end(), L'/', L'\\');
-        std::replace(rhs.begin(), rhs.end(), L'/', L'\\');
-        return _wcsicmp(lhs.c_str(), rhs.c_str()) == 0;
+        return normalizedPathKey(path) ==
+               normalizedPathKey(std::filesystem::u8path(target_project_path));
     };
 
     const std::filesystem::path path =
@@ -341,12 +312,8 @@ EnvironmentService::TrustOutcome EnvironmentService::ensureProjectTrust(
 }
 
 bool EnvironmentService::isProjectTrusted(const std::filesystem::path& path) const {
-    std::filesystem::path config_path;
-    if (const char* user_profile = std::getenv("USERPROFILE")) {
-        config_path = std::filesystem::path(user_profile) / ".codex" / "config.toml";
-    } else if (const char* home = std::getenv("HOME")) {
-        config_path = std::filesystem::path(home) / ".codex" / "config.toml";
-    } else {
+    const std::filesystem::path config_path = codexConfigPathPortable();
+    if (config_path.empty()) {
         return false;
     }
 
@@ -357,12 +324,7 @@ bool EnvironmentService::isProjectTrusted(const std::filesystem::path& path) con
     const std::string content((std::istreambuf_iterator<char>(in)),
                               std::istreambuf_iterator<char>());
 
-    std::wstring full = std::filesystem::absolute(path).wstring();
-    std::replace(full.begin(), full.end(), L'/', L'\\');
-    if (!startsWithWide(full, L"\\\\?\\")) {
-        full = L"\\\\?\\" + full;
-    }
-    const std::string header = "[projects.'" + wideToUtf8Local(full) + "']";
+    const std::string header = trustedProjectHeaderPortable(path);
     const size_t start = content.find(header);
     if (start == std::string::npos) {
         return false;
@@ -374,12 +336,8 @@ bool EnvironmentService::isProjectTrusted(const std::filesystem::path& path) con
 }
 
 bool EnvironmentService::writeProjectTrust(const std::filesystem::path& path) const {
-    std::filesystem::path config_path;
-    if (const char* user_profile = std::getenv("USERPROFILE")) {
-        config_path = std::filesystem::path(user_profile) / ".codex" / "config.toml";
-    } else if (const char* home = std::getenv("HOME")) {
-        config_path = std::filesystem::path(home) / ".codex" / "config.toml";
-    } else {
+    const std::filesystem::path config_path = codexConfigPathPortable();
+    if (config_path.empty()) {
         return false;
     }
     std::filesystem::create_directories(config_path.parent_path());
@@ -393,12 +351,7 @@ bool EnvironmentService::writeProjectTrust(const std::filesystem::path& path) co
         }
     }
 
-    std::wstring full = std::filesystem::absolute(path).wstring();
-    std::replace(full.begin(), full.end(), L'/', L'\\');
-    if (!startsWithWide(full, L"\\\\?\\")) {
-        full = L"\\\\?\\" + full;
-    }
-    const std::string header = "[projects.'" + wideToUtf8Local(full) + "']";
+    const std::string header = trustedProjectHeaderPortable(path);
 
     bool found_section = false;
     bool wrote_trust = false;
@@ -465,19 +418,8 @@ std::filesystem::path EnvironmentService::resolveRepoRoot() const {
         return current;
     }
 
-    std::wstring module_path(MAX_PATH, L'\0');
-    DWORD len =
-        GetModuleFileNameW(nullptr, module_path.data(), static_cast<DWORD>(module_path.size()));
-    while (len != 0 && len >= module_path.size()) {
-        module_path.resize(module_path.size() * 2, L'\0');
-        len = GetModuleFileNameW(nullptr,
-                                 module_path.data(),
-                                 static_cast<DWORD>(module_path.size()));
-    }
-    if (len != 0) {
-        module_path.resize(len);
-        if (std::filesystem::path module_root =
-                search_from(std::filesystem::path(module_path).parent_path());
+    if (std::filesystem::path executable = currentExecutablePathPortable(); !executable.empty()) {
+        if (std::filesystem::path module_root = search_from(executable.parent_path());
             !module_root.empty()) {
             return module_root;
         }
