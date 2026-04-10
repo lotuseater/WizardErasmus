@@ -404,8 +404,8 @@ def _get_conversation_context(cwd: str) -> tuple[str, str, str]:
             if role == "assistant" and not last_assistant:
                 last_assistant = text
             elif role == "user" and len(user_messages) < 3:
-                # Skip very short system/interrupt messages
-                if len(text) > 3 and not text.startswith("[Request"):
+                # Skip very short system/interrupt messages and hook feedback
+                if len(text) > 3 and not text.startswith("[Request") and not text.startswith("Stop hook feedback:"):
                     user_messages.append(text)
             if last_assistant and len(user_messages) >= 2:
                 break

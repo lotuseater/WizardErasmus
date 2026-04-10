@@ -5,7 +5,7 @@ cmake --preset default
 cmake --build build --target wizard_team_app
 if %errorlevel% equ 0 (
     echo === Build OK. Starting app... ===
-    start "" "build\src\team_app\wizard_team_app.exe"
+    start "" "build\wizard_team_app.exe"
 ) else (
     echo === BUILD FAILED ===
     pause
