@@ -1,0 +1,653 @@
+#include <gtest/gtest.h>
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+
+#include <nlohmann/json.hpp>
+
+#include "team_app/session_restore_service.h"
+#include "team_app/terminal_buffer.h"
+
+namespace {
+
+using json = nlohmann::json;
+
+LaunchPreset presetFromName(std::string value) {
+    value = team_app::toLowerCopy(team_app::trimCopy(std::move(value)));
+    if (value == "codex") {
+        return LaunchPreset::Codex;
+    }
+    if (value == "claude-legacy" || value == "claude") {
+        return LaunchPreset::ClaudeLegacy;
+    }
+    if (value == "custom-legacy" || value == "custom") {
+        return LaunchPreset::CustomLegacy;
+    }
+    if (value == "gemini") {
+        return LaunchPreset::Gemini;
+    }
+    return LaunchPreset::ClaudeCode;
+}
+
+SessionBackend backendFromName(std::string value) {
+    value = team_app::toLowerCopy(team_app::trimCopy(std::move(value)));
+    if (value == "stream_json") {
+        return SessionBackend::StreamJson;
+    }
+    if (value == "pty") {
+        return SessionBackend::ConPty;
+    }
+    return SessionBackend::LegacyPipe;
+}
+
+LaunchProfile launchProfileFromJsonForTest(const json& payload) {
+    LaunchProfile profile;
+    profile.preset = presetFromName(payload.value("preset", std::string{"claude-code"}));
+    profile.use_default = payload.value("use_default", true);
+    profile.follow_default_launcher =
+        payload.value("follow_default_launcher", false);
+    profile.command = payload.value("command", std::string{});
+    profile.args = payload.value("args", std::string{});
+    profile.model = payload.value("model", std::string{});
+    profile.cwd = payload.value("cwd", std::string{});
+    profile.dangerous_mode = payload.value("dangerous_mode", true);
+    profile.interactive_backend =
+        backendFromName(payload.value("interactive_backend", std::string{"pty"}));
+    return profile;
+}
+
+class EmptyHost final : public team_app::runtime::Host {
+public:
+    [[nodiscard]] team_app::runtime::SessionOpenResult createSession(
+        const team_app::runtime::SessionCreateRequest&) override {
+        return {nullptr, team_app::runtime::OperationResult::failure("unused")};
+    }
+
+    [[nodiscard]] team_app::runtime::SessionOpenResult restoreSession(
+        const nlohmann::json&) override {
+        return {nullptr, team_app::runtime::OperationResult::failure("unused")};
+    }
+
+    [[nodiscard]] team_app::runtime::Session* findSession(std::string_view) override {
+        return nullptr;
+    }
+
+    [[nodiscard]] team_app::runtime::Session* findLatestSessionByPrefix(
+        std::string_view) override {
+        return nullptr;
+    }
+
+    [[nodiscard]] std::vector<team_app::runtime::Session*> allSessions() override {
+        return {};
+    }
+
+    void pollOutput(const team_app::runtime::OutputCallback&) override {}
+    void killAll() override {}
+    void clearAll() override {}
+};
+
+class TestSession final : public team_app::runtime::Session {
+public:
+    explicit TestSession(team_app::runtime::SessionSnapshot snapshot)
+        : snapshot_(std::move(snapshot)), buffer_(80, 25) {}
+
+    [[nodiscard]] std::string_view id() const override { return snapshot_.id; }
+    [[nodiscard]] std::string_view role() const override { return snapshot_.role; }
+    [[nodiscard]] const std::wstring& label() const override { return snapshot_.label; }
+    [[nodiscard]] const team_app::runtime::LaunchProfile& launchProfile() const override {
+        return snapshot_.launch_profile;
+    }
+    [[nodiscard]] team_app::runtime::SessionTransport transport() const override {
+        return snapshot_.transport;
+    }
+    [[nodiscard]] team_app::runtime::SessionStatus status() const override {
+        return snapshot_.status;
+    }
+    [[nodiscard]] std::uint32_t exitCode() const override { return snapshot_.exit_code; }
+    [[nodiscard]] bool isDone() const override {
+        return snapshot_.status == team_app::runtime::SessionStatus::Done ||
+               snapshot_.status == team_app::runtime::SessionStatus::Error;
+    }
+    [[nodiscard]] bool awaitingResponse() const override { return snapshot_.awaiting_response; }
+    [[nodiscard]] bool hasFinishedRun() const override { return snapshot_.has_finished_run; }
+    [[nodiscard]] bool completionHandled() const override { return snapshot_.completion_handled; }
+    [[nodiscard]] bool hasLiveProcess() const override { return snapshot_.has_live_process; }
+    [[nodiscard]] bool serverTurnStarted() const override { return snapshot_.server_turn_started; }
+    [[nodiscard]] std::string providerName() const override { return "test"; }
+    [[nodiscard]] std::uint64_t runDurationMs() const override { return 0; }
+    [[nodiscard]] std::uint64_t idleDurationMs() const override { return 0; }
+    [[nodiscard]] std::uint64_t serverWaitDurationMs() const override { return 0; }
+    [[nodiscard]] double sampleCpuUsagePercent() const override { return 0.0; }
+    [[nodiscard]] std::string activeTaskTag() const override { return {}; }
+
+    [[nodiscard]] team_app::TerminalBuffer* terminalBuffer() override { return &buffer_; }
+    [[nodiscard]] const team_app::TerminalBuffer* terminalBuffer() const override {
+        return &buffer_;
+    }
+
+    [[nodiscard]] team_app::runtime::OperationResult queuePrompt(
+        const team_app::runtime::PromptRequest&) override {
+        return team_app::runtime::OperationResult::failure("unused");
+    }
+    [[nodiscard]] team_app::runtime::OperationResult sendInput(
+        std::string_view,
+        bool) override {
+        return team_app::runtime::OperationResult::failure("unused");
+    }
+    [[nodiscard]] team_app::runtime::OperationResult resizeTerminal(int, int) override {
+        return team_app::runtime::OperationResult::failure("unused");
+    }
+    [[nodiscard]] team_app::runtime::OperationResult interruptActiveRun(
+        std::string_view,
+        bool) override {
+        return team_app::runtime::OperationResult::failure("unused");
+    }
+    [[nodiscard]] team_app::runtime::OperationResult abortStalledRun(std::string_view) override {
+        return team_app::runtime::OperationResult::failure("unused");
+    }
+    [[nodiscard]] team_app::runtime::OperationResult applyLaunchProfile(
+        const team_app::runtime::LaunchProfile&) override {
+        return team_app::runtime::OperationResult::failure("unused");
+    }
+
+    [[nodiscard]] std::string drainOutput() override { return {}; }
+    [[nodiscard]] std::optional<team_app::runtime::CompletedPrompt> drainCompletedPrompt() override {
+        return std::nullopt;
+    }
+    [[nodiscard]] std::optional<team_app::runtime::FailedTurn> failureState() const override {
+        return std::nullopt;
+    }
+    void clearFailureState() override {}
+    [[nodiscard]] bool finalizeFinishedRun() override { return true; }
+    [[nodiscard]] bool resumeRestoredQueue() override { return true; }
+    void markCompletionHandled(bool handled) override { snapshot_.completion_handled = handled; }
+    void markStatus(team_app::runtime::SessionStatus status) override { snapshot_.status = status; }
+
+    [[nodiscard]] team_app::runtime::SessionSnapshot snapshot() const override {
+        return snapshot_;
+    }
+    [[nodiscard]] nlohmann::json snapshotState() const override {
+        return {
+            {"id", snapshot_.id},
+            {"output_buffer", snapshot_.output_buffer},
+            {"raw_output_buffer", snapshot_.raw_output_buffer},
+        };
+    }
+
+private:
+    team_app::runtime::SessionSnapshot snapshot_;
+    team_app::TerminalBuffer buffer_;
+};
+
+class MutableHost final : public team_app::runtime::Host {
+public:
+    TestSession& add(team_app::runtime::SessionSnapshot snapshot) {
+        sessions_.push_back(std::make_unique<TestSession>(std::move(snapshot)));
+        return *sessions_.back();
+    }
+
+    [[nodiscard]] team_app::runtime::SessionOpenResult createSession(
+        const team_app::runtime::SessionCreateRequest&) override {
+        return {nullptr, team_app::runtime::OperationResult::failure("unused")};
+    }
+
+    [[nodiscard]] team_app::runtime::SessionOpenResult restoreSession(
+        const nlohmann::json&) override {
+        return {nullptr, team_app::runtime::OperationResult::failure("unused")};
+    }
+
+    [[nodiscard]] team_app::runtime::Session* findSession(std::string_view id) override {
+        for (auto& session : sessions_) {
+            if (session->id() == id) {
+                return session.get();
+            }
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] team_app::runtime::Session* findLatestSessionByPrefix(
+        std::string_view prefix) override {
+        for (auto it = sessions_.rbegin(); it != sessions_.rend(); ++it) {
+            if (team_app::startsWith(std::string((*it)->id()), std::string(prefix))) {
+                return it->get();
+            }
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] std::vector<team_app::runtime::Session*> allSessions() override {
+        std::vector<team_app::runtime::Session*> out;
+        out.reserve(sessions_.size());
+        for (auto& session : sessions_) {
+            out.push_back(session.get());
+        }
+        return out;
+    }
+
+    void pollOutput(const team_app::runtime::OutputCallback&) override {}
+    void killAll() override {}
+    void clearAll() override { sessions_.clear(); }
+
+private:
+    std::vector<std::unique_ptr<TestSession>> sessions_;
+};
+
+std::filesystem::path uniqueTempDir(const char* stem) {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+    auto path = std::filesystem::temp_directory_path() /
+        (std::string(stem) + "_" + std::to_string(static_cast<long long>(now)));
+    std::filesystem::create_directories(path);
+    return path;
+}
+
+TEST(SessionRestoreServiceTest, LoadRestoreStateParsesPayloadAndPreservesRestoreMetadata) {
+    const auto dir = uniqueTempDir("wizard_session_restore_service");
+    const auto state_path = dir / "session_restore.json";
+
+    const json payload = {
+        {"session_id", "sess-restore"},
+        {"current_task", "Fix the mac workflow"},
+        {"target_project_path", "C:/repo/team"},
+        {"team_mode", "full"},
+        {"phase", "planning"},
+        {"session_title", "Saved Session"},
+        {"current_tab", 2},
+        {"selected_agent_id", "erasmus"},
+        {"selected_terminal_agent_id", "worker-1"},
+        {"terminal_show_low_signal", true},
+        {"default_profile",
+         {
+             {"preset", "codex"},
+             {"interactive_backend", "stream_json"},
+             {"dangerous_mode", false},
+         }},
+        {"agent_overrides",
+         {
+             {"fenrus",
+              {
+                  {"preset", "claude-code"},
+                  {"interactive_backend", "pty"},
+                  {"use_default", false},
+              }},
+         }},
+        {"fenrus_launcher_selection", "codex"},
+        {"fenrus_launcher_follows_shared_profile", true},
+        {"tree_agents",
+         json::array({
+             {
+                 {"id", "erasmus"},
+                 {"label", "Erasmus"},
+                 {"role", "leader"},
+                 {"status", "working"},
+                 {"children", json::array()},
+             },
+         })},
+        {"chat_lines",
+         json::array({
+             {
+                 {"sender", "System"},
+                 {"text", "restored"},
+                 {"color", 7u},
+                 {"plan_related", false},
+             },
+         })},
+        {"current_session_chat_start_index", 99},
+        {"pending_agent_resumes",
+         {
+             {"erasmus",
+              {
+                  {"prompt", "resume this"},
+                  {"tag", "resume-tag"},
+                  {"detail", "error: unexpected argument\\nUsage: codex exec"},
+                  {"automatic_retry", false},
+              }},
+         }},
+        {"processes",
+         json::array({
+             {
+                 {"id", "erasmus"},
+                 {"role", "leader"},
+                 {"current_run_task",
+                  {
+                      {"prompt", "continue"},
+                      {"tag", "plan"},
+                  }},
+             },
+         })},
+        {"shutdown_state", "clean"},
+        {"prompt_edit", "prompt text"},
+        {"chat_input", "chat text"},
+        {"terminal_input", "terminal text"},
+    };
+
+    std::ofstream output(state_path, std::ios::binary);
+    output << payload.dump();
+    output.close();
+
+    team_app::SessionRestoreService service;
+    const auto restored = service.loadRestoreState({
+        .state_path = state_path,
+        .fallback_session_id = "fallback-session",
+        .current_tick_ms = 1234,
+        .erana_enabled = true,
+        .derive_session_title =
+            [](const std::string&, const std::string&) {
+                return std::string("Derived Session");
+            },
+        .launch_profile_from_json = launchProfileFromJsonForTest,
+        .is_recoverable_failed_turn =
+            [](std::string_view detail) {
+                return detail.find("unexpected argument") != std::string_view::npos;
+            },
+    });
+
+    ASSERT_TRUE(restored.has_value());
+    EXPECT_EQ(restored->restored_shutdown_state, "clean");
+    EXPECT_EQ(restored->wf.session_id, "sess-restore");
+    EXPECT_EQ(restored->wf.session_title, "Saved Session");
+    EXPECT_EQ(restored->wf.phase, team_app::Phase::Planning);
+    EXPECT_EQ(restored->current_tab, 2);
+    EXPECT_EQ(restored->selected_agent_id, "erasmus");
+    EXPECT_EQ(restored->selected_terminal_agent_id, "worker-1");
+    EXPECT_TRUE(restored->terminal_show_low_signal);
+    EXPECT_EQ(restored->current_session_chat_start_index, 1u);
+    ASSERT_EQ(restored->wf.chat_lines.size(), 1u);
+    EXPECT_EQ(restored->wf.chat_lines.front().text, L"restored");
+    ASSERT_TRUE(team_app::findTreeAgent(restored->wf.tree_agents, team_app::kEranaId));
+    ASSERT_TRUE(restored->wf.pending_agent_resumes.contains("erasmus"));
+    EXPECT_TRUE(restored->wf.pending_agent_resumes.at("erasmus").automatic_retry);
+    EXPECT_EQ(restored->wf.pending_agent_resumes.at("erasmus").queued_tick, 1234u);
+    ASSERT_TRUE(restored->fenrus_launcher_override.has_value());
+    EXPECT_EQ(restored->fenrus_launcher_override.value(), LaunchPreset::Codex);
+    EXPECT_TRUE(restored->fenrus_launcher_follows_shared_profile);
+    EXPECT_EQ(restored->default_profile.preset, LaunchPreset::Codex);
+    EXPECT_EQ(restored->default_profile.interactive_backend, SessionBackend::StreamJson);
+    EXPECT_EQ(restored->prompt_edit_text, "prompt text");
+    EXPECT_EQ(restored->chat_input_text, "chat text");
+    EXPECT_EQ(restored->terminal_input_text, "terminal text");
+    ASSERT_EQ(restored->session_states.size(), 1u);
+}
+
+TEST(SessionRestoreServiceTest, BuildSnapshotProducesStableJsonForMinimalState) {
+    team_app::SessionRestoreService service;
+    team_app::TeamWorkflowState wf;
+    wf.run_mode = team_app::TeamRunMode::Simple;
+    wf.current_task_utf8 = "Ship the port";
+    wf.project_scan_status = "ok";
+    wf.project_summary = "repo summary";
+    wf.session_title = "Port Session";
+    wf.mcp_status = "ready";
+    wf.mcp_detail = "configured";
+    wf.trust_status = "trusted";
+    wf.pending_trust_project = "C:/repo/team";
+    wf.network_available = false;
+    wf.session_id = "sess-42";
+    wf.shutdown_reason = "timer";
+
+    EmptyHost host;
+    const std::error_code ec{};
+    const auto actual = service.buildSnapshot({
+        .wf = wf,
+        .host = host,
+        .hwnd_value = 99,
+        .current_tab = 1,
+        .phase_label = "planning",
+        .prompt_text = "Prompt body",
+        .window_title = "Wizard Team App",
+        .team_plan_path = std::filesystem::path("C:/tmp/team_plan.md"),
+        .selected_agent_id = "erasmus",
+        .selected_terminal_id = "worker-1",
+        .terminal_tab_count = 0,
+        .terminal_show_low_signal = true,
+        .automation_prefix = "auto-prefix",
+        .artifact_dir = std::filesystem::path("C:/tmp/artifacts"),
+        .automation_cmd_path = std::filesystem::path("C:/tmp/cmd.json"),
+        .automation_resp_path = std::filesystem::path("C:/tmp/resp.json"),
+        .run_artifact_dir = std::filesystem::path("C:/tmp/run"),
+        .run_log_path = std::filesystem::path("C:/tmp/run/log.jsonl"),
+        .restore_state_path = std::filesystem::path("C:/tmp/run/session_restore.json"),
+        .default_profile = LaunchProfile{.preset = LaunchPreset::Codex},
+        .fenrus_launcher_override = std::nullopt,
+        .fenrus_launcher_follows_shared_profile = false,
+        .codex_cli_available = true,
+        .codex_cli_path = "C:/bin/codex.exe",
+        .open_incident_count = 3,
+        .sidebar_art_enabled = true,
+        .sidebar_art_frame = 7,
+        .profile_for_agent = [](const std::string&) { return LaunchProfile{}; },
+        .provider_for_agent = [](const std::string&, const LaunchProfile&) { return std::string("unused"); },
+        .status_reason_for_agent = [](const std::string&) { return std::string("unused"); },
+        .approval_state_for_agent = [](const std::string&) { return std::string("unused"); },
+        .launch_profile_to_json = [](const LaunchProfile&) { return json::object(); },
+    });
+
+    std::error_code beacon_ec;
+    const auto beacon_path =
+        (std::filesystem::temp_directory_path(beacon_ec) / "wizard_team_app" / "active_instances.json")
+            .u8string();
+
+    const json expected = {
+        {"active_provider_by_agent", json::object()},
+        {"agent_approval_state_by_agent", json::object()},
+        {"agent_protocol_state_by_agent", json::object()},
+        {"agent_server_wait_ms_by_agent", json::object()},
+        {"agent_status_by_agent", json::object()},
+        {"agent_status_reason_by_agent", json::object()},
+        {"agent_waiting_for_server_by_agent", json::object()},
+        {"agents", 0},
+        {"artifact_dir", "C:/tmp/artifacts"},
+        {"automation_prefix", "auto-prefix"},
+        {"background_launch_mode", false},
+        {"beacon_path", beacon_path},
+        {"chat_lines", 0},
+        {"cmd_path", "C:/tmp/cmd.json"},
+        {"codex_cli_available", true},
+        {"codex_cli_path", "C:/bin/codex.exe"},
+        {"completion_review_states", json::object()},
+        {"default_provider", "codex"},
+        {"desired_launch_profile_by_agent", json::object()},
+        {"fenrus_launcher_follows_shared_profile", false},
+        {"fenrus_launcher_selection", "default"},
+        {"headless_prompts", false},
+        {"hwnd", 99},
+        {"mcp_detail", "configured"},
+        {"mcp_status", "ready"},
+        {"network_available", false},
+        {"open_incident_count", 3},
+        {"pending_resumes", 0},
+        {"pending_resume_agents", json::array()},
+        {"pending_trust_project", "C:/repo/team"},
+        {"phase", "planning"},
+        {"project_scan_error", ""},
+        {"project_scan_status", "ok"},
+        {"project_summary", "repo summary"},
+        {"prompt", "Prompt body"},
+        {"recent_restore_sessions", json::array()},
+        {"resp_path", "C:/tmp/resp.json"},
+        {"restore_state_path", "C:/tmp/run/session_restore.json"},
+        {"run_artifact_dir", "C:/tmp/run"},
+        {"run_log_path", "C:/tmp/run/log.jsonl"},
+        {"selected_agent", "erasmus"},
+        {"selected_terminal_id", "worker-1"},
+        {"session_backend_by_agent", json::object()},
+        {"session_id", "sess-42"},
+        {"session_launch_profile_by_agent", json::object()},
+        {"session_title", "Port Session"},
+        {"shutdown_reason", "timer"},
+        {"shutdown_state", "running"},
+        {"sidebar_art_enabled", true},
+        {"sidebar_art_frame", 7},
+        {"simple_execution_agent", ""},
+        {"simple_supervisor_agent", ""},
+        {"status", "ok"},
+        {"tab", 1},
+        {"task", "Ship the port"},
+        {"team_mode", "simple"},
+        {"team_plan_path", "C:/tmp/team_plan.md"},
+        {"terminal_mode", "readable"},
+        {"terminal_show_low_signal", true},
+        {"terminal_tab_count", 0},
+        {"token_metrics",
+         {
+             {"estimated_tokens_saved", 0},
+             {"fallback_count", 0},
+             {"interactive_sessions", 0},
+             {"local_llm_calls", 0},
+             {"preprocessed_calls", 0},
+             {"subworker_escalations", 0},
+             {"subworker_light_model_launches", 0},
+             {"subworker_strong_model_launches", 0},
+             {"total_agent_calls", 0},
+         }},
+        {"tree_children_by_agent", json::object()},
+        {"trust_status", "trusted"},
+        {"window_title", "Wizard Team App"},
+    };
+
+    EXPECT_EQ(actual, expected.dump());
+}
+
+TEST(SessionRestoreServiceTest, ReplayRestoreSessionsSynthesizesPendingResumesAndNormalizesPhase) {
+    team_app::SessionRestoreService service;
+    team_app::SessionRestoreService::RestoreData data;
+    data.wf.run_mode = team_app::TeamRunMode::Full;
+    data.wf.phase = team_app::Phase::Validation;
+    data.wf.workers_launched = true;
+    data.wf.workers_done = 0;
+    data.wf.oversight_round = 4;
+    data.wf.synthesis_result = "old synthesis";
+    data.wf.validation_result = "old validation";
+    data.wf.worker_finished["worker-1"] = true;
+    data.wf.worker_finished["worker-2"] = false;
+    data.wf.tree_agents = {
+        {"erasmus", L"Erasmus", "leader", "working", {}},
+        {"worker-2", L"Worker 2", "worker", "working", {}},
+    };
+    data.session_states = {
+        json{
+            {"id", "worker-2-session"},
+            {"current_run_task",
+             {
+                 {"prompt", "continue implementation"},
+                 {"tag", "worker-step"},
+             }},
+        },
+    };
+
+    int restored_session_count = 0;
+    const auto result = service.replayRestoreSessions({
+        .data = data,
+        .current_tick_ms = 777,
+        .restore_runtime_session =
+            [&restored_session_count](const nlohmann::json& state) {
+                ++restored_session_count;
+                return state.value("id", std::string{});
+            },
+        .resolve_agent_id_for_session =
+            [](std::string_view process_id) {
+                if (process_id == "worker-2-session") {
+                    return std::string("worker-2");
+                }
+                return std::string(process_id);
+            },
+        .is_recoverable_failed_turn = [](std::string_view) { return false; },
+        .parse_validation_follow_up_task = [](std::string_view) { return std::string{}; },
+        .ensure_validation_follow_up_indicator =
+            [](std::string validation, std::string_view) { return validation; },
+    });
+
+    EXPECT_EQ(restored_session_count, 1);
+    EXPECT_TRUE(result.normalized_phase_on_restore);
+    EXPECT_TRUE(result.restored_follow_up_task.empty());
+    EXPECT_EQ(data.wf.phase, team_app::Phase::Execution);
+    EXPECT_EQ(data.wf.workers_done, 1);
+    EXPECT_EQ(data.wf.oversight_round, 0);
+    EXPECT_TRUE(data.wf.synthesis_result.empty());
+    EXPECT_TRUE(data.wf.validation_result.empty());
+    ASSERT_TRUE(data.wf.pending_agent_resumes.contains("worker-2"));
+    EXPECT_EQ(data.wf.pending_agent_resumes.at("worker-2").prompt, "continue implementation");
+    EXPECT_EQ(data.wf.pending_agent_resumes.at("worker-2").queued_tick, 777u);
+    ASSERT_NE(team_app::findTreeAgent(data.wf.tree_agents, "worker-2"), nullptr);
+    EXPECT_EQ(team_app::findTreeAgent(data.wf.tree_agents, "worker-2")->status, "paused");
+}
+
+TEST(SessionRestoreServiceTest, RepairRestoredRuntimeStateRecoversPlanAndNormalizesZombieSessions) {
+    team_app::SessionRestoreService service;
+    team_app::TeamWorkflowState wf;
+    wf.phase = team_app::Phase::Planning;
+    wf.tree_agents = {
+        {"erasmus", L"Erasmus", "leader", "paused", {}},
+        {"worker-1", L"Worker 1", "worker", "working", {}},
+    };
+    wf.pending_agent_resumes["erasmus"] = {
+        .prompt = "redo plan",
+        .tag = "erasmus-plan",
+    };
+
+    std::string recovered_plan =
+        "Implementation plan:\n"
+        "1. Extract the controller.\n"
+        "2. Move shared restore logic.\n"
+        "3. Add parity tests.\n"
+        "4. Verify both shells share the workflow core.\n"
+        "5. Keep the platform view thin.\n"
+        "6. Re-run the tests.\n";
+    while (recovered_plan.size() < 240) {
+        recovered_plan += "Additional planning detail for restore recovery.\n";
+    }
+
+    MutableHost host;
+    team_app::runtime::SessionSnapshot erasmus_snapshot;
+    erasmus_snapshot.id = "erasmus-session";
+    erasmus_snapshot.role = "leader";
+    erasmus_snapshot.label = L"Erasmus";
+    erasmus_snapshot.status = team_app::runtime::SessionStatus::Running;
+    erasmus_snapshot.output_buffer =
+        "[Team App] restore marker\n" + recovered_plan + "[Claude] tool: memory save\n";
+    erasmus_snapshot.has_live_process = true;
+    host.add(std::move(erasmus_snapshot));
+
+    team_app::runtime::SessionSnapshot zombie_snapshot;
+    zombie_snapshot.id = "worker-1-session";
+    zombie_snapshot.role = "worker";
+    zombie_snapshot.label = L"Worker 1";
+    zombie_snapshot.status = team_app::runtime::SessionStatus::Running;
+    zombie_snapshot.awaiting_response = false;
+    zombie_snapshot.has_finished_run = false;
+    zombie_snapshot.completion_handled = false;
+    zombie_snapshot.has_live_process = false;
+    TestSession& zombie = host.add(std::move(zombie_snapshot));
+
+    const auto result = service.repairRestoredRuntimeState({
+        .wf = wf,
+        .host = host,
+        .resolve_agent_id_for_session =
+            [](std::string_view process_id) {
+                if (process_id == "erasmus-session") {
+                    return std::string("erasmus");
+                }
+                if (process_id == "worker-1-session") {
+                    return std::string("worker-1");
+                }
+                return std::string(process_id);
+            },
+        .leader_baseline_status =
+            [](const std::string& agent_id) {
+                return agent_id == "erasmus" ? std::string("planning") : std::string("working");
+            },
+    });
+
+    EXPECT_EQ(result.recovered_erasmus_plan, team_app::trimCopy(recovered_plan));
+    EXPECT_EQ(result.normalized_stale_sessions, 1);
+    EXPECT_EQ(wf.erasmus_plan, team_app::trimCopy(recovered_plan));
+    EXPECT_EQ(wf.erasmus_history, team_app::trimCopy(recovered_plan));
+    EXPECT_TRUE(wf.plan_review_pending);
+    EXPECT_FALSE(wf.pending_agent_resumes.contains("erasmus"));
+    ASSERT_NE(team_app::findTreeAgent(wf.tree_agents, "erasmus"), nullptr);
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "erasmus")->status, "planning");
+    EXPECT_EQ(zombie.status(), team_app::runtime::SessionStatus::Done);
+    EXPECT_TRUE(zombie.completionHandled());
+}
+
+} // namespace

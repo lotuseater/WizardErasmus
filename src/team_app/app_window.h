@@ -6,6 +6,7 @@
 #include <atomic>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -13,6 +14,10 @@
 #include <vector>
 
 #include "agent_process.h"
+#include "automation_controller.h"
+#include "environment_service.h"
+#include "runtime_api.h"
+#include "session_restore_service.h"
 #include "terminal_control.h"
 #include "team_types.h"
 #include "team_workflow_controller.h"
@@ -29,7 +34,9 @@ using team_app::PendingResume;
 using team_app::RecentRestoreEntry;
 using team_app::TokenMetrics;
 
-class AppWindow : public team_app::WorkflowDelegate {
+class AppWindow : public team_app::WorkflowDelegate,
+                  public team_app::EnvironmentService::Delegate,
+                  public team_app::AutomationController::Delegate {
 public:
     void setRestoreRequestPath(const std::filesystem::path& path) { requested_restore_path_ = path; }
     void setBuildFailedLogPath(const std::filesystem::path& path) { build_failed_log_path_ = path; }
@@ -64,6 +71,47 @@ public:
     bool requestProjectTrust(const std::string& cwd) override;
     std::string requestAgentTranscript(const std::string& agent_id) const override;
     unsigned long long currentTickMs() const override;
+    CommandResult runCommand(const std::vector<std::string>& command_args,
+                             const std::string& cwd,
+                             int timeout_ms) override;
+    bool confirmProjectTrust(const std::wstring& message,
+                             const std::wstring& title) override;
+    std::wstring toWideText(const std::string& text) const override;
+    std::string buildSnapshotJson() override;
+    nlohmann::json buildChatSnapshot() const override;
+    std::string summaryTextUtf8() const override;
+    nlohmann::json buildTerminalSnapshots() const override;
+    void queueTeamCreation(const std::string& task) override;
+    void selectAgentForAutomation(const std::string& agent_id,
+                                  bool switch_to_terminal) override;
+    void sendTerminalForAutomation(const std::string& agent_id,
+                                   const std::string& text) override;
+    bool setControlTextForAutomation(const std::string& control,
+                                     const std::wstring& text,
+                                     std::string& error) override;
+    bool clickControlForAutomation(const std::string& control,
+                                   std::string& error) override;
+    bool sendKeyForAutomation(const std::string& control,
+                              const std::string& key,
+                              bool shift,
+                              bool ctrl,
+                              bool alt,
+                              std::string& error) override;
+    bool selectComboForAutomation(const std::string& control,
+                                  int index,
+                                  std::string& error) override;
+    bool setCheckForAutomation(const std::string& control,
+                               bool checked,
+                               std::string& error) override;
+    bool selectTabForAutomation(const std::string& control,
+                                int index,
+                                std::string& error) override;
+    bool invokeAutomationAction(const std::string& action,
+                                std::string& error) override;
+    std::string controlTextForAutomation(const std::string& control,
+                                         std::string& error) override;
+    std::string selectedAgentId() const override;
+    std::string selectedTerminalAgentId() const override;
     bool dispatchPromptToRuntime(const std::string& agent_id,
                                  const std::string& prompt,
                                  const std::string& tag,
@@ -275,10 +323,7 @@ private:
     void pollAutomation();
     void shutdownAutomation();
     void writeBeaconFile();
-    void removeBeaconEntry();
     void cleanupAutomationArtifactsOnExit();
-    void pruneStaleArtifactDirectories();
-    void initRunLog();
     void appendRunLogEvent(const std::string& event, const std::string& detail = {});
     void setPhase(Phase phase, const std::string& reason = {});
     void noteShutdownReason(const std::string& reason);
@@ -298,8 +343,6 @@ private:
     bool ensureCodexEnvironment(const LaunchProfile& profile, const std::string& cwd);
     bool ensureCodexMcpServer();
     bool ensureProjectTrust(const std::string& cwd);
-    bool isProjectTrusted(const std::filesystem::path& path) const;
-    bool writeProjectTrust(const std::filesystem::path& path);
     std::filesystem::path resolveRepoRoot() const;
     void paintSidebarArt(HDC hdc, const RECT& rc) const;
 
@@ -402,6 +445,10 @@ private:
     std::filesystem::path restore_state_path_;
 
     AgentManager agents_;
+    std::unique_ptr<team_app::runtime::Host> runtime_host_;
+    std::unique_ptr<team_app::AutomationController> automation_controller_;
+    std::unique_ptr<team_app::EnvironmentService> environment_service_;
+    std::unique_ptr<team_app::SessionRestoreService> session_restore_service_;
     std::thread project_scan_thread_;
     std::atomic<bool> shutting_down_{ false };
     bool output_poll_in_progress_{ false };

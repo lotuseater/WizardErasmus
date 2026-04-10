@@ -1,0 +1,1535 @@
+#include "session_restore_service.h"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <fstream>
+#include <set>
+
+#include "team_types.h"
+
+using json = nlohmann::json;
+
+namespace team_app {
+
+namespace {
+
+constexpr wchar_t kRestoreStateFileName[] = L"session_restore.json";
+constexpr size_t kMaxRecentRestoreSessions = 20;
+
+bool isProcessStillRunning(unsigned int pid) {
+    if (pid == 0) {
+        return false;
+    }
+    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+    if (!process) {
+        return false;
+    }
+    const DWORD wait = WaitForSingleObject(process, 0);
+    CloseHandle(process);
+    return wait == WAIT_TIMEOUT;
+}
+
+std::string classifyPersistedShutdownState(std::string state,
+                                           bool shutdown_snapshot,
+                                           unsigned int session_pid) {
+    state = toLowerCopy(trimCopy(std::move(state)));
+    if (shutdown_snapshot || state == "clean") {
+        return "clean";
+    }
+    if (state == "abrupt") {
+        return "abrupt";
+    }
+    if (state.empty() || state == "running") {
+        return isProcessStillRunning(session_pid) ? "running" : "abrupt";
+    }
+    return state;
+}
+
+std::filesystem::path defaultRunArtifactRoot() {
+    if (const char* env = std::getenv("WIZARD_TEAM_APP_RUN_ARTIFACT_ROOT")) {
+        std::string value = trimCopy(std::string(env));
+        if (!value.empty()) {
+            return std::filesystem::u8path(value);
+        }
+    }
+    if (const char* env = std::getenv("LOCALAPPDATA")) {
+        std::string value = trimCopy(std::string(env));
+        if (!value.empty()) {
+            return std::filesystem::u8path(value) / "wizard_team_app" / "runs";
+        }
+    }
+    std::error_code ec;
+    return std::filesystem::temp_directory_path(ec) / "wizard_team_app" / "runs";
+}
+
+std::filesystem::path sharedRecentSessionIndexPath() {
+    return defaultRunArtifactRoot() / "recent_sessions.json";
+}
+
+std::vector<std::filesystem::path> recentSessionDiscoveryRoots() {
+    std::vector<std::filesystem::path> roots;
+    roots.push_back(defaultRunArtifactRoot());
+    std::error_code ec;
+    if (const char* automation_prefix = std::getenv("WIZARD_TEAM_APP_AUTOMATION_PREFIX")) {
+        if (!trimCopy(std::string(automation_prefix)).empty()) {
+            roots.push_back(std::filesystem::temp_directory_path(ec) / "wizard_team_app_tests");
+        }
+    }
+    roots.push_back(std::filesystem::temp_directory_path(ec) / "wizard_team_app" / "runs");
+
+    std::vector<std::filesystem::path> unique;
+    std::set<std::wstring> seen;
+    for (const auto& root : roots) {
+        if (root.empty()) {
+            continue;
+        }
+        if (seen.insert(root.native()).second) {
+            unique.push_back(root);
+        }
+    }
+    return unique;
+}
+
+std::string wideToUtf8Local(const std::wstring& text) {
+    if (text.empty()) {
+        return {};
+    }
+    const int len = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (len <= 0) {
+        return {};
+    }
+    std::string buffer(static_cast<size_t>(len), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, buffer.data(), len, nullptr, nullptr);
+    buffer.resize(static_cast<size_t>(std::max(len - 1, 0)));
+    return buffer;
+}
+
+std::wstring utf8ToWideLocal(const std::string& text) {
+    if (text.empty()) {
+        return {};
+    }
+    const int len = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0);
+    if (len <= 0) {
+        return {};
+    }
+    std::wstring buffer(static_cast<size_t>(len), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, buffer.data(), len);
+    buffer.resize(static_cast<size_t>(std::max(len - 1, 0)));
+    return buffer;
+}
+
+json chatLineToJson(const ChatLine& line) {
+    return json{{"sender", wideToUtf8Local(line.sender)},
+                {"text", wideToUtf8Local(line.text)},
+                {"color", static_cast<unsigned int>(line.color)},
+                {"plan_related", line.plan_related}};
+}
+
+ChatLine chatLineFromJson(const json& payload) {
+    return ChatLine{
+        utf8ToWideLocal(payload.value("sender", std::string{})),
+        utf8ToWideLocal(payload.value("text", std::string{})),
+        payload.value("color", 0u),
+        payload.value("plan_related", false),
+    };
+}
+
+json treeAgentToJson(const TreeAgent& agent) {
+    json children = json::array();
+    for (const auto& child : agent.children) {
+        children.push_back(treeAgentToJson(child));
+    }
+    return json{{"id", agent.id},
+                {"label", wideToUtf8Local(agent.label)},
+                {"role", agent.role},
+                {"status", agent.status},
+                {"children", std::move(children)}};
+}
+
+TreeAgent treeAgentFromJson(const json& payload) {
+    TreeAgent agent;
+    agent.id = payload.value("id", std::string{});
+    agent.label = utf8ToWideLocal(payload.value("label", std::string{}));
+    agent.role = payload.value("role", std::string{});
+    agent.status = payload.value("status", std::string{});
+    if (payload.contains("children") && payload["children"].is_array()) {
+        for (const auto& child : payload["children"]) {
+            agent.children.push_back(treeAgentFromJson(child));
+        }
+    }
+    return agent;
+}
+
+json workerSubplanStateToJson(const WorkerSubplanState& state) {
+    return json{{"assignment", state.assignment},
+                {"plan", state.plan},
+                {"erasmus_review", state.erasmus_review},
+                {"fenrus_review", state.fenrus_review},
+                {"review_round", state.review_round},
+                {"erasmus_review_complete", state.erasmus_review_complete},
+                {"fenrus_review_complete", state.fenrus_review_complete},
+                {"erasmus_wants_revision", state.erasmus_wants_revision},
+                {"fenrus_wants_revision", state.fenrus_wants_revision},
+                {"subworkers_launched", state.subworkers_launched},
+                {"synthesis_started", state.synthesis_started}};
+}
+
+WorkerSubplanState workerSubplanStateFromJson(const json& payload) {
+    WorkerSubplanState state;
+    state.assignment = payload.value("assignment", std::string{});
+    state.plan = payload.value("plan", std::string{});
+    state.erasmus_review = payload.value("erasmus_review", std::string{});
+    state.fenrus_review = payload.value("fenrus_review", std::string{});
+    state.review_round = payload.value("review_round", 0);
+    state.erasmus_review_complete = payload.value("erasmus_review_complete", false);
+    state.fenrus_review_complete = payload.value("fenrus_review_complete", false);
+    state.erasmus_wants_revision = payload.value("erasmus_wants_revision", false);
+    state.fenrus_wants_revision = payload.value("fenrus_wants_revision", false);
+    state.subworkers_launched = payload.value("subworkers_launched", false);
+    state.synthesis_started = payload.value("synthesis_started", false);
+    return state;
+}
+
+json completionReviewStateToJson(const CompletionReviewState& state) {
+    return json{{"primary_reviewer", state.primary_reviewer},
+                {"secondary_reviewer", state.secondary_reviewer},
+                {"primary_review", state.primary_review},
+                {"secondary_review", state.secondary_review},
+                {"review_round", state.review_round},
+                {"primary_review_complete", state.primary_review_complete},
+                {"secondary_review_complete", state.secondary_review_complete},
+                {"primary_wants_revision", state.primary_wants_revision},
+                {"secondary_wants_revision", state.secondary_wants_revision}};
+}
+
+CompletionReviewState completionReviewStateFromJson(const json& payload) {
+    CompletionReviewState state;
+    state.primary_reviewer = payload.value("primary_reviewer", std::string{});
+    state.secondary_reviewer = payload.value("secondary_reviewer", std::string{});
+    state.primary_review = payload.value("primary_review", std::string{});
+    state.secondary_review = payload.value("secondary_review", std::string{});
+    state.review_round = payload.value("review_round", 0);
+    state.primary_review_complete = payload.value("primary_review_complete", false);
+    state.secondary_review_complete = payload.value("secondary_review_complete", false);
+    state.primary_wants_revision = payload.value("primary_wants_revision", false);
+    state.secondary_wants_revision = payload.value("secondary_wants_revision", false);
+    return state;
+}
+
+LaunchPreset launchPresetFromName(std::string value) {
+    value = toLowerCopy(trimCopy(value));
+    if (value == "claude-code") {
+        return LaunchPreset::ClaudeCode;
+    }
+    if (value == "codex") {
+        return LaunchPreset::Codex;
+    }
+    if (value == "claude" || value == "claude-legacy") {
+        return LaunchPreset::ClaudeLegacy;
+    }
+    if (value == "custom" || value == "custom-legacy") {
+        return LaunchPreset::CustomLegacy;
+    }
+    if (value == "gemini") {
+        return LaunchPreset::Gemini;
+    }
+    return LaunchPreset::ClaudeCode;
+}
+
+std::string launchPresetNameLocal(LaunchPreset preset) {
+    switch (preset) {
+    case LaunchPreset::Codex:
+        return "codex";
+    case LaunchPreset::ClaudeLegacy:
+        return "claude-legacy";
+    case LaunchPreset::CustomLegacy:
+        return "custom-legacy";
+    case LaunchPreset::Gemini:
+        return "gemini";
+    case LaunchPreset::ClaudeCode:
+    default:
+        return "claude-code";
+    }
+}
+
+Phase phaseFromLabel(std::string value) {
+    value = toLowerCopy(trimCopy(std::move(value)));
+    if (value == "planning") {
+        return Phase::Planning;
+    }
+    if (value == "execution") {
+        return Phase::Execution;
+    }
+    if (value == "synthesis") {
+        return Phase::Synthesis;
+    }
+    if (value == "validation") {
+        return Phase::Validation;
+    }
+    if (value == "complete") {
+        return Phase::Complete;
+    }
+    return Phase::Idle;
+}
+
+LaunchProfile launchProfileFromJson(
+    const json& payload,
+    const std::function<LaunchProfile(const json&)>& parser) {
+    if (parser) {
+        return parser(payload);
+    }
+    return {};
+}
+
+std::string transportLabel(runtime::SessionTransport transport) {
+    switch (transport) {
+    case runtime::SessionTransport::StreamJson:
+        return "stream_json";
+    case runtime::SessionTransport::LegacyPipe:
+        return "legacy";
+    case runtime::SessionTransport::InteractiveTerminal:
+    case runtime::SessionTransport::ExecSingleTurn:
+    default:
+        return "pty";
+    }
+}
+
+} // namespace
+
+std::string SessionRestoreService::buildSnapshot(const SnapshotContext& context) const {
+    json snap;
+    snap["status"] = "ok";
+    snap["hwnd"] = static_cast<unsigned long long>(context.hwnd_value);
+    snap["tab"] = context.current_tab;
+    snap["phase"] = context.phase_label;
+    snap["team_mode"] = context.wf.run_mode == TeamRunMode::Simple ? "simple" : "full";
+    snap["agents"] = countTreeAgents(context.wf.tree_agents);
+    snap["chat_lines"] = context.wf.chat_lines.size();
+    snap["prompt"] = context.prompt_text;
+    snap["task"] = context.wf.current_task_utf8;
+    snap["project_scan_status"] = context.wf.project_scan_status;
+    snap["project_scan_error"] = context.wf.project_scan_error;
+    snap["project_summary"] = context.wf.project_summary;
+    snap["session_title"] = context.wf.session_title;
+    snap["window_title"] = context.window_title;
+    snap["team_plan_path"] = context.team_plan_path.u8string();
+    snap["selected_agent"] = context.selected_agent_id;
+    snap["selected_terminal_id"] = context.selected_terminal_id;
+    snap["terminal_tab_count"] = context.terminal_tab_count;
+    snap["terminal_mode"] = "readable";
+    snap["terminal_show_low_signal"] = context.terminal_show_low_signal;
+    snap["mcp_status"] = context.wf.mcp_status;
+    snap["mcp_detail"] = context.wf.mcp_detail;
+    snap["trust_status"] = context.wf.trust_status;
+    snap["pending_trust_project"] = context.wf.pending_trust_project;
+    snap["headless_prompts"] = false;
+    snap["background_launch_mode"] = false;
+    snap["network_available"] = context.wf.network_available;
+    snap["pending_resumes"] = context.wf.pending_agent_resumes.size();
+    snap["simple_execution_agent"] = context.wf.simple_execution_agent;
+    snap["simple_supervisor_agent"] = context.wf.simple_supervisor_agent;
+
+    json pending_resume_agents = json::array();
+    for (const auto& [agent_id, pending] : context.wf.pending_agent_resumes) {
+        pending_resume_agents.push_back({
+            {"agent_id", agent_id},
+            {"wait_for_network", pending.wait_for_network},
+            {"automatic_retry", pending.automatic_retry},
+            {"resume_attempts", pending.resume_attempts},
+            {"next_retry_tick", pending.next_retry_tick},
+            {"detail", tailExcerpt(pending.detail, 240)},
+        });
+    }
+    snap["pending_resume_agents"] = pending_resume_agents;
+    snap["automation_prefix"] = context.automation_prefix;
+    snap["artifact_dir"] = context.artifact_dir.u8string();
+    snap["cmd_path"] = context.automation_cmd_path.u8string();
+    snap["resp_path"] = context.automation_resp_path.u8string();
+    {
+        std::error_code bec;
+        snap["beacon_path"] =
+            (std::filesystem::temp_directory_path(bec) / "wizard_team_app" / "active_instances.json")
+                .u8string();
+    }
+    snap["run_artifact_dir"] = context.run_artifact_dir.u8string();
+    snap["run_log_path"] = context.run_log_path.u8string();
+    snap["restore_state_path"] = context.restore_state_path.u8string();
+    snap["session_id"] = context.wf.session_id;
+    snap["shutdown_reason"] = context.wf.shutdown_reason;
+    snap["shutdown_state"] = "running";
+    snap["default_provider"] = launchPresetNameLocal(context.default_profile.preset);
+    snap["fenrus_launcher_selection"] =
+        context.fenrus_launcher_override ? launchPresetNameLocal(*context.fenrus_launcher_override)
+                                         : "default";
+    snap["fenrus_launcher_follows_shared_profile"] =
+        context.fenrus_launcher_follows_shared_profile;
+    snap["codex_cli_available"] = context.codex_cli_available;
+    snap["codex_cli_path"] = context.codex_cli_path;
+    snap["open_incident_count"] = context.open_incident_count;
+    snap["sidebar_art_enabled"] = context.sidebar_art_enabled;
+    snap["sidebar_art_frame"] = context.sidebar_art_frame;
+
+    json providers = json::object();
+    json backends = json::object();
+    json statuses = json::object();
+    json status_reasons = json::object();
+    json approval_states = json::object();
+    json children = json::object();
+    json protocol_states = json::object();
+    json waiting_for_server = json::object();
+    json server_wait_ms = json::object();
+    json desired_profiles = json::object();
+    json session_profiles = json::object();
+
+    std::function<void(const std::vector<TreeAgent>&)> append = [&](const std::vector<TreeAgent>& agents) {
+        for (const auto& agent : agents) {
+            const LaunchProfile desired_profile = context.profile_for_agent(agent.id);
+            desired_profiles[agent.id] = context.launch_profile_to_json(desired_profile);
+            statuses[agent.id] = agent.status;
+            status_reasons[agent.id] = context.status_reason_for_agent(agent.id);
+            approval_states[agent.id] = context.approval_state_for_agent(agent.id);
+            children[agent.id] = json::array();
+            for (const auto& child : agent.children) {
+                children[agent.id].push_back(child.id);
+            }
+
+            runtime::Session* session = context.host.findLatestSessionByPrefix(agent.id);
+            if (session) {
+                const json session_state = session->snapshotState();
+                providers[agent.id] = session->providerName();
+                backends[agent.id] = transportLabel(session->transport());
+                session_profiles[agent.id] = session_state.value("launch_profile", json(nullptr));
+                if (session->serverTurnStarted() && session->awaitingResponse()) {
+                    protocol_states[agent.id] = "response_in_progress";
+                } else if (session->awaitingResponse()) {
+                    protocol_states[agent.id] = "launching_request";
+                } else if (context.wf.pending_agent_resumes.contains(agent.id)) {
+                    protocol_states[agent.id] = "paused";
+                } else {
+                    protocol_states[agent.id] = "idle";
+                }
+                waiting_for_server[agent.id] = session->serverTurnStarted() && session->awaitingResponse();
+                server_wait_ms[agent.id] = session->serverWaitDurationMs();
+            } else {
+                providers[agent.id] = context.provider_for_agent(agent.id, desired_profile);
+                backends[agent.id] = (desired_profile.interactive_backend == SessionBackend::StreamJson)
+                    ? "stream_json"
+                    : ((desired_profile.preset == LaunchPreset::ClaudeCode ||
+                        desired_profile.preset == LaunchPreset::Codex) &&
+                       desired_profile.interactive_backend == SessionBackend::ConPty)
+                          ? "pty"
+                          : "legacy";
+                session_profiles[agent.id] = nullptr;
+                protocol_states[agent.id] =
+                    context.wf.pending_agent_resumes.contains(agent.id) ? "paused" : "idle";
+                waiting_for_server[agent.id] = false;
+                server_wait_ms[agent.id] = 0;
+            }
+            append(agent.children);
+        }
+    };
+    append(context.wf.tree_agents);
+
+    snap["active_provider_by_agent"] = providers;
+    snap["session_backend_by_agent"] = backends;
+    snap["agent_status_by_agent"] = statuses;
+    snap["agent_status_reason_by_agent"] = status_reasons;
+    snap["agent_approval_state_by_agent"] = approval_states;
+    snap["tree_children_by_agent"] = children;
+    snap["agent_protocol_state_by_agent"] = protocol_states;
+    snap["agent_waiting_for_server_by_agent"] = waiting_for_server;
+    snap["agent_server_wait_ms_by_agent"] = server_wait_ms;
+    snap["desired_launch_profile_by_agent"] = desired_profiles;
+    snap["session_launch_profile_by_agent"] = session_profiles;
+
+    json recent = json::array();
+    for (const auto& entry : context.wf.recent_restore_entries) {
+        recent.push_back({
+            {"state_path", entry.state_path.u8string()},
+            {"run_dir", entry.run_dir.u8string()},
+            {"session_id", entry.session_id},
+            {"session_title", entry.session_title},
+            {"task_excerpt", entry.task_excerpt},
+            {"phase", entry.phase},
+            {"saved_at", entry.saved_at},
+            {"project_path", entry.project_path},
+            {"session_pid", entry.session_pid},
+            {"shutdown_state", entry.shutdown_state},
+        });
+    }
+    snap["recent_restore_sessions"] = recent;
+    snap["token_metrics"] = json{
+        {"total_agent_calls", context.wf.token_metrics.total_agent_calls},
+        {"preprocessed_calls", context.wf.token_metrics.preprocessed_calls},
+        {"local_llm_calls", context.wf.token_metrics.local_llm_calls},
+        {"fallback_count", context.wf.token_metrics.fallback_count},
+        {"estimated_tokens_saved", context.wf.token_metrics.estimated_tokens_saved},
+        {"interactive_sessions", context.wf.token_metrics.interactive_sessions},
+        {"subworker_light_model_launches", context.wf.token_metrics.subworker_light_model_launches},
+        {"subworker_strong_model_launches", context.wf.token_metrics.subworker_strong_model_launches},
+        {"subworker_escalations", context.wf.token_metrics.subworker_escalations},
+    };
+    json completion_reviews = json::object();
+    for (const auto& [agent_id, review] : context.wf.completion_review_states) {
+        completion_reviews[agent_id] = completionReviewStateToJson(review);
+    }
+    snap["completion_review_states"] = completion_reviews;
+    return snap.dump();
+}
+
+std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRestoreState(
+    const LoadRestoreContext& context) const {
+    if (context.state_path.empty()) {
+        return std::nullopt;
+    }
+
+    std::ifstream input(context.state_path, std::ios::binary);
+    if (!input) {
+        return std::nullopt;
+    }
+
+    json payload;
+    try {
+        payload = json::parse(
+            std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>()));
+    } catch (...) {
+        return std::nullopt;
+    }
+
+    RestoreData data;
+    data.wf.erana_enabled = context.erana_enabled;
+    data.restored_shutdown_state = classifyPersistedShutdownState(
+        payload.value("shutdown_state", std::string{}),
+        payload.value("shutdown_snapshot", false),
+        payload.value("session_pid", static_cast<unsigned int>(0)));
+
+    TeamWorkflowState& wf = data.wf;
+    wf.session_id = context.fallback_session_id;
+
+    std::string restored_session_id = payload.value("session_id", wf.session_id);
+    if (!trimCopy(restored_session_id).empty()) {
+        wf.session_id = restored_session_id;
+    }
+    wf.current_task_utf8 = payload.value("current_task", std::string{});
+    wf.target_project_path = payload.value("target_project_path", std::string{});
+    if (payload.contains("session_title") && payload["session_title"].is_string()) {
+        wf.session_title = payload["session_title"].get<std::string>();
+    } else if (context.derive_session_title) {
+        wf.session_title = context.derive_session_title(wf.current_task_utf8, wf.target_project_path);
+    }
+    wf.run_mode = toLowerCopy(payload.value("team_mode", std::string{"full"})) == "full"
+        ? TeamRunMode::Full
+        : TeamRunMode::Simple;
+    wf.erasmus_plan = payload.value("erasmus_plan", std::string{});
+    wf.erasmus_history = payload.value("erasmus_history", std::string{});
+    wf.fenrus_history = payload.value("fenrus_history", std::string{});
+    wf.simple_execution_agent = payload.value("simple_execution_agent", std::string{});
+    wf.simple_supervisor_agent = payload.value("simple_supervisor_agent", std::string{});
+    wf.project_summary = payload.value("project_summary", std::string{});
+    wf.project_scan_status = payload.value(
+        "project_scan_status",
+        wf.project_summary.empty() ? std::string("idle") : std::string("ok"));
+    wf.project_scan_error = payload.value("project_scan_error", std::string{});
+    wf.synthesis_result = payload.value("synthesis_result", std::string{});
+    wf.validation_result = payload.value("validation_result", std::string{});
+    wf.synthesis_agent_id = payload.value("synthesis_agent_id", std::string{"erasmus"});
+    wf.validation_agent_id = payload.value("validation_agent_id", std::string{"fenrus"});
+    wf.workers_launched = payload.value("workers_launched", false);
+    wf.review_round = payload.value("review_round", 0);
+    wf.plan_recovery_attempts = payload.value("plan_recovery_attempts", 0);
+    wf.oversight_round = payload.value("oversight_round", 0);
+    wf.workers_done = payload.value("workers_done", 0);
+    wf.workers_errored = payload.value("workers_errored", 0);
+    wf.plan_review_pending = payload.value("plan_review_pending", false);
+    wf.mcp_status = payload.value("mcp_status", std::string{"not_checked"});
+    wf.mcp_detail = payload.value("mcp_detail", std::string{});
+    wf.trust_status = payload.value("trust_status", std::string{"not_checked"});
+    wf.pending_trust_project = payload.value("pending_trust_project", std::string{});
+    wf.codex_mcp_ready = payload.value("codex_mcp_ready", false);
+    wf.network_available = payload.value("network_available", true);
+    wf.network_probe_failures = payload.value("network_probe_failures", wf.network_available ? 0 : 2);
+    wf.phase = phaseFromLabel(payload.value("phase", std::string{"idle"}));
+
+    wf.erana_advice_by_scope.clear();
+    if (payload.contains("erana_advice_by_scope") && payload["erana_advice_by_scope"].is_object()) {
+        for (auto it = payload["erana_advice_by_scope"].begin();
+             it != payload["erana_advice_by_scope"].end();
+             ++it) {
+            if (it.value().is_string()) {
+                wf.erana_advice_by_scope[it.key()] = it.value().get<std::string>();
+            }
+        }
+    }
+
+    wf.deferred_follow_up_notes.clear();
+    if (payload.contains("deferred_follow_up_notes") &&
+        payload["deferred_follow_up_notes"].is_array()) {
+        for (const auto& item : payload["deferred_follow_up_notes"]) {
+            if (item.is_string()) {
+                wf.deferred_follow_up_notes.push_back(item.get<std::string>());
+            }
+        }
+    }
+
+    data.current_tab = payload.value("current_tab", 0);
+    data.selected_agent_id = payload.value("selected_agent_id", std::string{});
+    data.selected_terminal_agent_id =
+        payload.value("selected_terminal_agent_id", std::string{});
+    data.terminal_show_low_signal = payload.value("terminal_show_low_signal", false);
+
+    data.default_profile =
+        payload.contains("default_profile") && payload["default_profile"].is_object()
+        ? launchProfileFromJson(payload["default_profile"], context.launch_profile_from_json)
+        : LaunchProfile{};
+
+    data.agent_overrides.clear();
+    if (payload.contains("agent_overrides") && payload["agent_overrides"].is_object()) {
+        for (auto it = payload["agent_overrides"].begin();
+             it != payload["agent_overrides"].end();
+             ++it) {
+            if (it.value().is_object()) {
+                data.agent_overrides[it.key()] =
+                    launchProfileFromJson(it.value(), context.launch_profile_from_json);
+            }
+        }
+    }
+
+    std::string fenrus_selection = toLowerCopy(trimCopy(
+        payload.value("fenrus_launcher_selection", std::string{})));
+    if (!fenrus_selection.empty() && fenrus_selection != "default") {
+        data.fenrus_launcher_override = launchPresetFromName(fenrus_selection);
+        data.fenrus_launcher_follows_shared_profile =
+            payload.value("fenrus_launcher_follows_shared_profile", false);
+    } else if (auto it = data.agent_overrides.find("fenrus");
+               it != data.agent_overrides.end() && !it->second.use_default) {
+        data.fenrus_launcher_override = it->second.preset;
+    }
+
+    wf.tree_agents.clear();
+    if (payload.contains("tree_agents") && payload["tree_agents"].is_array()) {
+        for (const auto& item : payload["tree_agents"]) {
+            wf.tree_agents.push_back(treeAgentFromJson(item));
+        }
+    }
+    if (wf.erana_enabled && !findTreeAgent(wf.tree_agents, kEranaId)) {
+        wf.tree_agents.push_back({kEranaId, L"Erana", "overseer", "waiting", {}});
+    }
+
+    wf.chat_lines.clear();
+    if (payload.contains("chat_lines") && payload["chat_lines"].is_array()) {
+        for (const auto& line : payload["chat_lines"]) {
+            wf.chat_lines.push_back(chatLineFromJson(line));
+        }
+    }
+    data.current_session_chat_start_index = std::min(
+        payload.value("current_session_chat_start_index", static_cast<size_t>(0)),
+        wf.chat_lines.size());
+
+    wf.worker_finished.clear();
+    if (payload.contains("worker_finished") && payload["worker_finished"].is_object()) {
+        for (auto it = payload["worker_finished"].begin();
+             it != payload["worker_finished"].end();
+             ++it) {
+            wf.worker_finished[it.key()] = it.value().get<bool>();
+        }
+    }
+
+    wf.last_completed_response.clear();
+    if (payload.contains("last_completed_response") &&
+        payload["last_completed_response"].is_object()) {
+        for (auto it = payload["last_completed_response"].begin();
+             it != payload["last_completed_response"].end();
+             ++it) {
+            wf.last_completed_response[it.key()] = it.value().get<std::string>();
+        }
+    }
+
+    wf.worker_subplan_states.clear();
+    if (payload.contains("worker_subplan_states") &&
+        payload["worker_subplan_states"].is_object()) {
+        for (auto it = payload["worker_subplan_states"].begin();
+             it != payload["worker_subplan_states"].end();
+             ++it) {
+            wf.worker_subplan_states[it.key()] = workerSubplanStateFromJson(it.value());
+        }
+    }
+
+    wf.completion_review_states.clear();
+    if (payload.contains("completion_review_states") &&
+        payload["completion_review_states"].is_object()) {
+        for (auto it = payload["completion_review_states"].begin();
+             it != payload["completion_review_states"].end();
+             ++it) {
+            wf.completion_review_states[it.key()] = completionReviewStateFromJson(it.value());
+        }
+    }
+
+    wf.worker_redirects_without_progress.clear();
+    if (payload.contains("worker_redirects_without_progress") &&
+        payload["worker_redirects_without_progress"].is_object()) {
+        for (auto it = payload["worker_redirects_without_progress"].begin();
+             it != payload["worker_redirects_without_progress"].end();
+             ++it) {
+            wf.worker_redirects_without_progress[it.key()] = it.value().get<int>();
+        }
+    }
+
+    wf.worker_transcript_size_at_redirect.clear();
+    if (payload.contains("worker_transcript_size_at_redirect") &&
+        payload["worker_transcript_size_at_redirect"].is_object()) {
+        for (auto it = payload["worker_transcript_size_at_redirect"].begin();
+             it != payload["worker_transcript_size_at_redirect"].end();
+             ++it) {
+            wf.worker_transcript_size_at_redirect[it.key()] = it.value().get<size_t>();
+        }
+    }
+
+    wf.worker_last_redirect_instruction.clear();
+    if (payload.contains("worker_last_redirect_instruction") &&
+        payload["worker_last_redirect_instruction"].is_object()) {
+        for (auto it = payload["worker_last_redirect_instruction"].begin();
+             it != payload["worker_last_redirect_instruction"].end();
+             ++it) {
+            wf.worker_last_redirect_instruction[it.key()] = it.value().get<std::string>();
+        }
+    }
+
+    wf.leader_transcript_size_at_note.clear();
+    if (payload.contains("leader_transcript_size_at_note") &&
+        payload["leader_transcript_size_at_note"].is_object()) {
+        for (auto it = payload["leader_transcript_size_at_note"].begin();
+             it != payload["leader_transcript_size_at_note"].end();
+             ++it) {
+            wf.leader_transcript_size_at_note[it.key()] = it.value().get<size_t>();
+        }
+    }
+
+    wf.leader_last_peer_note.clear();
+    if (payload.contains("leader_last_peer_note") &&
+        payload["leader_last_peer_note"].is_object()) {
+        for (auto it = payload["leader_last_peer_note"].begin();
+             it != payload["leader_last_peer_note"].end();
+             ++it) {
+            wf.leader_last_peer_note[it.key()] = it.value().get<std::string>();
+        }
+    }
+
+    wf.token_metrics = {};
+    if (payload.contains("token_metrics") && payload["token_metrics"].is_object()) {
+        const auto& metrics = payload["token_metrics"];
+        wf.token_metrics.total_agent_calls = metrics.value("total_agent_calls", 0);
+        wf.token_metrics.preprocessed_calls = metrics.value("preprocessed_calls", 0);
+        wf.token_metrics.local_llm_calls = metrics.value("local_llm_calls", 0);
+        wf.token_metrics.fallback_count = metrics.value("fallback_count", 0);
+        wf.token_metrics.estimated_tokens_saved = metrics.value("estimated_tokens_saved", 0);
+        wf.token_metrics.interactive_sessions = metrics.value("interactive_sessions", 0);
+        wf.token_metrics.subworker_light_model_launches =
+            metrics.value("subworker_light_model_launches", 0);
+        wf.token_metrics.subworker_strong_model_launches =
+            metrics.value("subworker_strong_model_launches", 0);
+        wf.token_metrics.subworker_escalations = metrics.value("subworker_escalations", 0);
+    }
+
+    wf.pending_agent_resumes.clear();
+    wf.legacy_prompt_tags.clear();
+    wf.legacy_prompt_agents.clear();
+    wf.legacy_prompt_bodies.clear();
+    if (payload.contains("pending_agent_resumes") &&
+        payload["pending_agent_resumes"].is_object()) {
+        for (auto it = payload["pending_agent_resumes"].begin();
+             it != payload["pending_agent_resumes"].end();
+             ++it) {
+            PendingResume resume;
+            resume.prompt = it.value().value("prompt", std::string{});
+            resume.tag = it.value().value("tag", std::string{});
+            resume.detail = it.value().value("detail", std::string{});
+            resume.wait_for_network = it.value().value("wait_for_network", false);
+            resume.automatic_retry =
+                it.value().value("automatic_retry", true) ||
+                (context.is_recoverable_failed_turn &&
+                 context.is_recoverable_failed_turn(resume.detail));
+            resume.resume_attempts = it.value().value("resume_attempts", 0);
+            resume.queued_tick = it.value().value("queued_tick", context.current_tick_ms);
+            resume.next_retry_tick = 0;
+            wf.pending_agent_resumes[it.key()] = std::move(resume);
+        }
+    }
+
+    if (payload.contains("legacy_prompt_processes") &&
+        payload["legacy_prompt_processes"].is_object()) {
+        for (auto it = payload["legacy_prompt_processes"].begin();
+             it != payload["legacy_prompt_processes"].end();
+             ++it) {
+            wf.legacy_prompt_tags[it.key()] = it.value().value("tag", std::string{});
+            wf.legacy_prompt_agents[it.key()] =
+                it.value().value("agent_id", std::string{});
+            wf.legacy_prompt_bodies[it.key()] = it.value().value("prompt", std::string{});
+        }
+    }
+
+    data.session_states.clear();
+    if (payload.contains("processes") && payload["processes"].is_array()) {
+        data.session_states.reserve(payload["processes"].size());
+        for (const auto& item : payload["processes"]) {
+            data.session_states.push_back(item);
+        }
+    }
+
+    data.prompt_edit_text = payload.value("prompt_edit", std::string{});
+    data.chat_input_text = payload.value("chat_input", std::string{});
+    data.terminal_input_text = payload.value("terminal_input", std::string{});
+    return data;
+}
+
+SessionRestoreService::ReplayRestoreResult SessionRestoreService::replayRestoreSessions(
+    const ReplayRestoreContext& context) const {
+    ReplayRestoreResult result;
+    TeamWorkflowState& wf = context.data.wf;
+
+    for (const auto& item : context.data.session_states) {
+        const std::string process_id =
+            context.restore_runtime_session ? context.restore_runtime_session(item) : std::string{};
+        if (process_id.empty()) {
+            continue;
+        }
+        const std::string base_id =
+            context.resolve_agent_id_for_session
+                ? context.resolve_agent_id_for_session(process_id)
+                : process_id;
+        if (base_id.empty() || wf.pending_agent_resumes.contains(base_id)) {
+            continue;
+        }
+
+        if (item.contains("current_run_task") && item["current_run_task"].is_object()) {
+            PendingResume resume;
+            resume.prompt = item["current_run_task"].value("prompt", std::string{});
+            resume.tag = item["current_run_task"].value("tag", std::string{});
+            resume.detail =
+                "This Codex turn was interrupted when Team App closed. Continue to rerun this step.";
+            resume.automatic_retry = true;
+            resume.queued_tick = context.current_tick_ms;
+            wf.pending_agent_resumes[base_id] = std::move(resume);
+        } else if (item.contains("failed_run") && item["failed_run"].is_object()) {
+            PendingResume resume;
+            resume.prompt = item["failed_run"].value("prompt", std::string{});
+            resume.tag = item["failed_run"].value("tag", std::string{});
+            resume.detail = item["failed_run"].value("detail", std::string{});
+            resume.automatic_retry =
+                item["failed_run"].value("likely_transient", false) ||
+                (context.is_recoverable_failed_turn &&
+                 context.is_recoverable_failed_turn(resume.detail));
+            resume.queued_tick = context.current_tick_ms;
+            wf.pending_agent_resumes[base_id] = std::move(resume);
+        }
+    }
+
+    for (const auto& [agent_id, _] : wf.pending_agent_resumes) {
+        if (TreeAgent* agent = findTreeAgentMutable(wf.tree_agents, agent_id)) {
+            if (agent->status != "done" && agent->status != "complete") {
+                agent->status = "paused";
+            }
+        }
+    }
+
+    if (wf.run_mode == TeamRunMode::Full &&
+        wf.workers_launched &&
+        (wf.phase == Phase::Synthesis || wf.phase == Phase::Validation)) {
+        int completed_workers = 0;
+        for (const auto& worker_id :
+             {std::string("worker-1"), std::string("worker-2"), std::string("worker-3")}) {
+            if (wf.worker_finished[worker_id]) {
+                ++completed_workers;
+            }
+        }
+        wf.workers_done = completed_workers;
+
+        bool has_open_execution_work = wf.workers_done < kWorkerCount;
+        if (!has_open_execution_work) {
+            for (const auto& [subject_id, _] : wf.completion_review_states) {
+                if (!wf.worker_finished[subject_id]) {
+                    has_open_execution_work = true;
+                    break;
+                }
+            }
+        }
+        if (has_open_execution_work) {
+            wf.synthesis_result.clear();
+            wf.validation_result.clear();
+            wf.phase = Phase::Execution;
+            wf.oversight_round = 0;
+            result.normalized_phase_on_restore = true;
+        }
+    }
+
+    if (wf.phase == Phase::Complete &&
+        !wf.validation_result.empty() &&
+        context.parse_validation_follow_up_task &&
+        context.ensure_validation_follow_up_indicator) {
+        result.restored_follow_up_task =
+            context.parse_validation_follow_up_task(wf.validation_result);
+        wf.validation_result = context.ensure_validation_follow_up_indicator(
+            std::move(wf.validation_result),
+            result.restored_follow_up_task);
+    }
+
+    return result;
+}
+
+SessionRestoreService::RestoreRepairResult SessionRestoreService::repairRestoredRuntimeState(
+    const RestoreRepairContext& context) const {
+    RestoreRepairResult result;
+
+    if (trimCopy(context.wf.erasmus_plan).empty() && context.wf.phase == Phase::Planning) {
+        std::string best_plan;
+        for (runtime::Session* session : context.host.allSessions()) {
+            if (!session) {
+                continue;
+            }
+            const auto snapshot = session->snapshot();
+            if (snapshot.output_buffer.size() < 200) {
+                continue;
+            }
+            const std::string base_id = context.resolve_agent_id_for_session
+                ? context.resolve_agent_id_for_session(std::string(session->id()))
+                : std::string(session->id());
+            if (base_id != "erasmus") {
+                continue;
+            }
+
+            std::string current_block;
+            std::istringstream stream(snapshot.output_buffer);
+            std::string line;
+            while (std::getline(stream, line)) {
+                if (startsWith(line, "[Claude] tool:") || startsWith(line, "[Team App]")) {
+                    if (current_block.size() > best_plan.size()) {
+                        best_plan = current_block;
+                    }
+                    current_block.clear();
+                } else {
+                    if (!current_block.empty()) {
+                        current_block += '\n';
+                    }
+                    current_block += line;
+                }
+            }
+            if (current_block.size() > best_plan.size()) {
+                best_plan = current_block;
+            }
+        }
+
+        while (true) {
+            const auto pos = best_plan.rfind("[Claude] tool:");
+            if (pos == std::string::npos) {
+                break;
+            }
+            best_plan.erase(pos);
+        }
+        best_plan = trimCopy(best_plan);
+        if (best_plan.size() > 200) {
+            context.wf.erasmus_plan = best_plan;
+            context.wf.erasmus_history = best_plan;
+            context.wf.plan_review_pending = true;
+            context.wf.pending_agent_resumes.erase("erasmus");
+            if (TreeAgent* agent = findTreeAgentMutable(context.wf.tree_agents, "erasmus")) {
+                agent->status = context.leader_baseline_status
+                    ? context.leader_baseline_status("erasmus")
+                    : std::string("working");
+            }
+            result.recovered_erasmus_plan = std::move(best_plan);
+        }
+    }
+
+    for (runtime::Session* session : context.host.allSessions()) {
+        if (!session) {
+            continue;
+        }
+        const auto snapshot = session->snapshot();
+        if (snapshot.status == runtime::SessionStatus::Running &&
+            !snapshot.has_live_process &&
+            !snapshot.awaiting_response &&
+            !snapshot.has_finished_run) {
+            session->markStatus(runtime::SessionStatus::Done);
+            session->markCompletionHandled(true);
+            ++result.normalized_stale_sessions;
+        }
+    }
+
+    return result;
+}
+
+void SessionRestoreService::refreshRecentRestoreEntries(RefreshContext context) const {
+    context.wf.recent_restore_entries.clear();
+    context.wf.recent_restore_entries_refresh_tick =
+        static_cast<unsigned long long>(GetTickCount64());
+
+    const auto entry_from_state_file = [&](const std::filesystem::path& state_path)
+        -> std::optional<RecentRestoreEntry> {
+        std::ifstream input(state_path, std::ios::binary);
+        if (!input) {
+            return std::nullopt;
+        }
+        try {
+            const json state = json::parse(
+                std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>()));
+            RecentRestoreEntry entry;
+            entry.state_path = state_path;
+            entry.run_dir =
+                std::filesystem::u8path(state.value("run_artifact_dir", state_path.parent_path().u8string()));
+            entry.session_id = state.value("session_id", std::string{});
+            entry.session_title = state.value("session_title", std::string{});
+            entry.task_excerpt = tailExcerpt(state.value("current_task", std::string{}), 180);
+            entry.phase = state.value("phase", std::string{});
+            entry.saved_at = state.value("saved_at", std::string{});
+            entry.project_path = state.value("target_project_path", std::string{});
+            entry.session_pid = state.value("session_pid", static_cast<unsigned int>(0));
+            entry.shutdown_state = classifyPersistedShutdownState(
+                state.value("shutdown_state", std::string{}),
+                state.value("shutdown_snapshot", false),
+                entry.session_pid);
+            return entry;
+        } catch (...) {
+            return std::nullopt;
+        }
+    };
+
+    const auto entry_from_json = [&](const json& item) -> std::optional<RecentRestoreEntry> {
+        if (!item.is_object()) {
+            return std::nullopt;
+        }
+        RecentRestoreEntry entry;
+        entry.state_path = std::filesystem::u8path(item.value("state_path", std::string{}));
+        entry.run_dir = std::filesystem::u8path(item.value("run_dir", std::string{}));
+        entry.session_id = item.value("session_id", std::string{});
+        entry.session_title = item.value("session_title", std::string{});
+        entry.task_excerpt = item.value("task_excerpt", std::string{});
+        entry.phase = item.value("phase", std::string{});
+        entry.saved_at = item.value("saved_at", std::string{});
+        entry.project_path = item.value("project_path", std::string{});
+        entry.session_pid = item.value("session_pid", static_cast<unsigned int>(0));
+        entry.shutdown_state = classifyPersistedShutdownState(
+            item.value("shutdown_state", std::string{}),
+            item.value("shutdown_snapshot", false),
+            entry.session_pid);
+        if (entry.state_path.empty()) {
+            return std::nullopt;
+        }
+        if (auto refreshed = entry_from_state_file(entry.state_path)) {
+            if (refreshed->session_title.empty()) {
+                refreshed->session_title = entry.session_title;
+            }
+            if (refreshed->task_excerpt.empty()) {
+                refreshed->task_excerpt = entry.task_excerpt;
+            }
+            if (refreshed->phase.empty()) {
+                refreshed->phase = entry.phase;
+            }
+            if (refreshed->saved_at.empty()) {
+                refreshed->saved_at = entry.saved_at;
+            }
+            if (refreshed->project_path.empty()) {
+                refreshed->project_path = entry.project_path;
+            }
+            if (refreshed->run_dir.empty()) {
+                refreshed->run_dir = entry.run_dir;
+            }
+            if (refreshed->session_id.empty()) {
+                refreshed->session_id = entry.session_id;
+            }
+            return refreshed;
+        }
+        return entry;
+    };
+
+    const auto append_if_valid = [&](const RecentRestoreEntry& candidate,
+                                     std::set<std::wstring>& seen_paths,
+                                     std::map<std::string, size_t>& seen_sessions) {
+        std::error_code ec;
+        if (candidate.state_path.empty() || !std::filesystem::exists(candidate.state_path, ec)) {
+            return;
+        }
+        if (!seen_paths.insert(candidate.state_path.native()).second) {
+            return;
+        }
+        RecentRestoreEntry entry = candidate;
+        if (entry.session_title.empty() && context.derive_session_title) {
+            entry.session_title = context.derive_session_title(entry.task_excerpt, entry.project_path);
+        }
+        if (entry.run_dir.empty()) {
+            entry.run_dir = entry.state_path.parent_path();
+        }
+        if (!entry.session_id.empty()) {
+            if (auto it = seen_sessions.find(entry.session_id); it != seen_sessions.end()) {
+                if (entry.saved_at > context.wf.recent_restore_entries[it->second].saved_at) {
+                    context.wf.recent_restore_entries[it->second] = std::move(entry);
+                }
+                return;
+            }
+        }
+        const size_t index = context.wf.recent_restore_entries.size();
+        context.wf.recent_restore_entries.push_back(std::move(entry));
+        if (!context.wf.recent_restore_entries.back().session_id.empty()) {
+            seen_sessions[context.wf.recent_restore_entries.back().session_id] = index;
+        }
+    };
+
+    std::set<std::wstring> seen_paths;
+    std::map<std::string, size_t> seen_sessions;
+    bool index_loaded = false;
+    const std::filesystem::path index_path = sharedRecentSessionIndexPath();
+    std::ifstream input(index_path, std::ios::binary);
+    if (input) {
+        try {
+            const json entries = json::parse(
+                std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>()));
+            if (entries.is_array()) {
+                index_loaded = true;
+                for (const auto& item : entries) {
+                    if (auto entry = entry_from_json(item)) {
+                        append_if_valid(*entry, seen_paths, seen_sessions);
+                    }
+                }
+            }
+        } catch (...) {
+        }
+    }
+
+    if (!index_loaded && context.wf.recent_restore_entries.empty() &&
+        !context.recent_restore_fallback_scanned) {
+        context.recent_restore_fallback_scanned = true;
+        for (const auto& root : recentSessionDiscoveryRoots()) {
+            std::error_code ec;
+            if (root.empty() || !std::filesystem::exists(root, ec)) {
+                continue;
+            }
+            for (std::filesystem::directory_iterator it(
+                     root,
+                     std::filesystem::directory_options::skip_permission_denied,
+                     ec), end;
+                 it != end;
+                 it.increment(ec)) {
+                if (ec) {
+                    ec.clear();
+                    continue;
+                }
+                if (!it->is_directory(ec)) {
+                    if (ec) {
+                        ec.clear();
+                    }
+                    continue;
+                }
+                for (const auto& candidate :
+                     {it->path() / kRestoreStateFileName, it->path() / "runs" / kRestoreStateFileName}) {
+                    std::error_code candidate_ec;
+                    if (!std::filesystem::exists(candidate, candidate_ec)) {
+                        continue;
+                    }
+                    if (auto entry = entry_from_state_file(candidate)) {
+                        append_if_valid(*entry, seen_paths, seen_sessions);
+                    }
+                }
+            }
+        }
+    }
+
+    std::sort(context.wf.recent_restore_entries.begin(),
+              context.wf.recent_restore_entries.end(),
+              [](const RecentRestoreEntry& lhs, const RecentRestoreEntry& rhs) {
+                  return lhs.saved_at > rhs.saved_at;
+              });
+    if (context.wf.recent_restore_entries.size() > kMaxRecentRestoreSessions) {
+        context.wf.recent_restore_entries.resize(kMaxRecentRestoreSessions);
+    }
+}
+
+void SessionRestoreService::persistRestorableSessionState(const PersistContext& context,
+                                                          bool shutdown_snapshot) const {
+    if (context.restore_state_path.empty()) {
+        return;
+    }
+
+    const auto recent_index_path = sharedRecentSessionIndexPath();
+    const auto write_recent_index = [&](const json& entries) {
+        std::error_code ec;
+        std::filesystem::create_directories(recent_index_path.parent_path(), ec);
+        auto tmp = recent_index_path;
+        tmp += L".tmp";
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        out << entries.dump(2);
+        out.close();
+        std::filesystem::rename(tmp, recent_index_path, ec);
+        if (ec) {
+            std::filesystem::remove(recent_index_path, ec);
+            ec.clear();
+            std::filesystem::rename(tmp, recent_index_path, ec);
+        }
+    };
+
+    const auto load_recent_index = [&]() -> json {
+        std::ifstream input(recent_index_path, std::ios::binary);
+        if (!input) {
+            return json::array();
+        }
+        try {
+            json parsed = json::parse(
+                std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>()));
+            return parsed.is_array() ? parsed : json::array();
+        } catch (...) {
+            return json::array();
+        }
+    };
+
+    const bool has_meaningful_state =
+        !context.wf.current_task_utf8.empty() || !context.wf.tree_agents.empty();
+    if (!has_meaningful_state) {
+        std::error_code ec;
+        std::filesystem::remove(context.restore_state_path, ec);
+        json entries = load_recent_index();
+        json kept = json::array();
+        for (const auto& item : entries) {
+            if (item.value("session_id", std::string{}) == context.wf.session_id) {
+                continue;
+            }
+            kept.push_back(item);
+        }
+        write_recent_index(kept);
+        if (context.refresh_recent_restore_entries) {
+            context.refresh_recent_restore_entries();
+        }
+        return;
+    }
+
+    auto current_timestamp = [] {
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+        char buffer[64];
+        std::snprintf(buffer,
+                      sizeof(buffer),
+                      "%04u%02u%02u_%02u%02u%02u",
+                      static_cast<unsigned>(st.wYear),
+                      static_cast<unsigned>(st.wMonth),
+                      static_cast<unsigned>(st.wDay),
+                      static_cast<unsigned>(st.wHour),
+                      static_cast<unsigned>(st.wMinute),
+                      static_cast<unsigned>(st.wSecond));
+        return std::string(buffer);
+    };
+
+    json state{{"version", 1},
+               {"session_id", context.wf.session_id},
+               {"session_pid", static_cast<unsigned int>(GetCurrentProcessId())},
+               {"saved_at", current_timestamp()},
+               {"shutdown_state", shutdown_snapshot ? "clean" : "running"},
+               {"shutdown_snapshot", shutdown_snapshot},
+               {"shutdown_reason", context.wf.shutdown_reason},
+               {"phase", context.current_phase_label ? context.current_phase_label() : std::string{}},
+               {"team_mode", context.wf.run_mode == TeamRunMode::Simple ? "simple" : "full"},
+               {"current_task", context.wf.current_task_utf8},
+               {"session_title", context.wf.session_title},
+               {"target_project_path", context.wf.target_project_path},
+               {"prompt_edit", context.prompt_edit_text},
+               {"chat_input", context.chat_input_text},
+               {"terminal_input", context.terminal_input_text},
+               {"current_tab", context.current_tab},
+               {"current_session_chat_start_index", context.current_session_chat_start_index},
+               {"selected_agent_id", context.selected_agent_id},
+               {"selected_terminal_agent_id", context.selected_terminal_agent_id},
+               {"terminal_show_low_signal", context.terminal_show_low_signal},
+               {"workers_launched", context.wf.workers_launched},
+               {"review_round", context.wf.review_round},
+               {"plan_recovery_attempts", context.wf.plan_recovery_attempts},
+               {"oversight_round", context.wf.oversight_round},
+               {"workers_done", context.wf.workers_done},
+               {"workers_errored", context.wf.workers_errored},
+               {"plan_review_pending", context.wf.plan_review_pending},
+               {"erasmus_plan", sanitizeUtf8(context.wf.erasmus_plan)},
+               {"erasmus_history", sanitizeUtf8(context.wf.erasmus_history)},
+               {"fenrus_history", sanitizeUtf8(context.wf.fenrus_history)},
+               {"deferred_follow_up_notes", context.wf.deferred_follow_up_notes},
+               {"simple_execution_agent", context.wf.simple_execution_agent},
+               {"simple_supervisor_agent", context.wf.simple_supervisor_agent},
+               {"project_scan_status", context.wf.project_scan_status},
+               {"project_scan_error", context.wf.project_scan_error},
+               {"project_summary", sanitizeUtf8(context.wf.project_summary)},
+               {"synthesis_result", sanitizeUtf8(context.wf.synthesis_result)},
+               {"validation_result", sanitizeUtf8(context.wf.validation_result)},
+               {"synthesis_agent_id", context.wf.synthesis_agent_id},
+               {"validation_agent_id", context.wf.validation_agent_id},
+               {"mcp_status", context.wf.mcp_status},
+               {"mcp_detail", context.wf.mcp_detail},
+               {"trust_status", context.wf.trust_status},
+               {"pending_trust_project", context.wf.pending_trust_project},
+               {"codex_mcp_ready", context.wf.codex_mcp_ready},
+               {"network_available", context.wf.network_available},
+               {"network_probe_failures", context.wf.network_probe_failures},
+               {"default_profile", context.launch_profile_to_json(context.default_profile)},
+               {"fenrus_launcher_selection",
+                context.fenrus_launcher_override
+                    ? launchPresetNameLocal(*context.fenrus_launcher_override)
+                    : std::string("default")},
+               {"fenrus_launcher_follows_shared_profile",
+                context.fenrus_launcher_follows_shared_profile},
+               {"run_artifact_dir", context.run_artifact_dir.u8string()},
+               {"restore_state_path", context.restore_state_path.u8string()},
+               {"token_metrics",
+                json{{"total_agent_calls", context.wf.token_metrics.total_agent_calls},
+                     {"preprocessed_calls", context.wf.token_metrics.preprocessed_calls},
+                     {"local_llm_calls", context.wf.token_metrics.local_llm_calls},
+                     {"fallback_count", context.wf.token_metrics.fallback_count},
+                     {"estimated_tokens_saved", context.wf.token_metrics.estimated_tokens_saved},
+                     {"interactive_sessions", context.wf.token_metrics.interactive_sessions},
+                     {"subworker_light_model_launches",
+                      context.wf.token_metrics.subworker_light_model_launches},
+                     {"subworker_strong_model_launches",
+                      context.wf.token_metrics.subworker_strong_model_launches},
+                     {"subworker_escalations",
+                      context.wf.token_metrics.subworker_escalations}}}};
+
+    {
+        std::lock_guard lock(context.chat_mutex);
+        json chat = json::array();
+        for (const auto& line : context.wf.chat_lines) {
+            chat.push_back(chatLineToJson(line));
+        }
+        state["chat_lines"] = chat;
+    }
+
+    json tree = json::array();
+    for (const auto& agent : context.wf.tree_agents) {
+        tree.push_back(treeAgentToJson(agent));
+    }
+    state["tree_agents"] = tree;
+
+    json overrides = json::object();
+    for (const auto& [agent_id, profile] : context.agent_overrides) {
+        overrides[agent_id] = context.launch_profile_to_json(profile);
+    }
+    state["agent_overrides"] = overrides;
+
+    json worker_finished = json::object();
+    for (const auto& [agent_id, done] : context.wf.worker_finished) {
+        worker_finished[agent_id] = done;
+    }
+    state["worker_finished"] = worker_finished;
+
+    json last_completed = json::object();
+    for (const auto& [agent_id, response] : context.wf.last_completed_response) {
+        last_completed[agent_id] = response;
+    }
+    state["last_completed_response"] = last_completed;
+
+    json worker_subplans = json::object();
+    for (const auto& [agent_id, subplan] : context.wf.worker_subplan_states) {
+        worker_subplans[agent_id] = workerSubplanStateToJson(subplan);
+    }
+    state["worker_subplan_states"] = worker_subplans;
+
+    json completion_reviews = json::object();
+    for (const auto& [agent_id, review] : context.wf.completion_review_states) {
+        completion_reviews[agent_id] = completionReviewStateToJson(review);
+    }
+    state["completion_review_states"] = completion_reviews;
+
+    json redirects_without_progress = json::object();
+    for (const auto& [agent_id, count] : context.wf.worker_redirects_without_progress) {
+        redirects_without_progress[agent_id] = count;
+    }
+    state["worker_redirects_without_progress"] = redirects_without_progress;
+
+    json transcript_sizes = json::object();
+    for (const auto& [agent_id, size] : context.wf.worker_transcript_size_at_redirect) {
+        transcript_sizes[agent_id] = size;
+    }
+    state["worker_transcript_size_at_redirect"] = transcript_sizes;
+
+    json last_redirects = json::object();
+    for (const auto& [agent_id, text] : context.wf.worker_last_redirect_instruction) {
+        last_redirects[agent_id] = text;
+    }
+    state["worker_last_redirect_instruction"] = last_redirects;
+
+    json leader_sizes = json::object();
+    for (const auto& [agent_id, size] : context.wf.leader_transcript_size_at_note) {
+        leader_sizes[agent_id] = size;
+    }
+    state["leader_transcript_size_at_note"] = leader_sizes;
+
+    json leader_notes = json::object();
+    for (const auto& [agent_id, text] : context.wf.leader_last_peer_note) {
+        leader_notes[agent_id] = text;
+    }
+    state["leader_last_peer_note"] = leader_notes;
+
+    json erana_advice = json::object();
+    for (const auto& [scope, text] : context.wf.erana_advice_by_scope) {
+        erana_advice[scope] = text;
+    }
+    state["erana_advice_by_scope"] = erana_advice;
+
+    json pending = json::object();
+    for (const auto& [agent_id, item] : context.wf.pending_agent_resumes) {
+        pending[agent_id] = json{{"prompt", item.prompt},
+                                 {"tag", item.tag},
+                                 {"detail", item.detail},
+                                 {"wait_for_network", item.wait_for_network},
+                                 {"automatic_retry", item.automatic_retry},
+                                 {"resume_attempts", item.resume_attempts},
+                                 {"queued_tick", item.queued_tick},
+                                 {"next_retry_tick", item.next_retry_tick}};
+    }
+
+    json legacy_prompt_processes = json::object();
+    for (const auto& [proc_id, tag] : context.wf.legacy_prompt_tags) {
+        auto agent_it = context.wf.legacy_prompt_agents.find(proc_id);
+        auto prompt_it = context.wf.legacy_prompt_bodies.find(proc_id);
+        if (agent_it == context.wf.legacy_prompt_agents.end() ||
+            prompt_it == context.wf.legacy_prompt_bodies.end()) {
+            continue;
+        }
+        if (tag.empty() || agent_it->second.empty() || prompt_it->second.empty()) {
+            continue;
+        }
+        legacy_prompt_processes[proc_id] = json{{"agent_id", agent_it->second},
+                                                {"tag", tag},
+                                                {"prompt", prompt_it->second}};
+    }
+    state["legacy_prompt_processes"] = legacy_prompt_processes;
+
+    json processes = json::array();
+    for (runtime::Session* session : context.host.allSessions()) {
+        if (!session) {
+            continue;
+        }
+        json session_state = session->snapshotState();
+        const std::string base_id =
+            context.resolve_agent_id_for_session
+                ? context.resolve_agent_id_for_session(session->id())
+                : std::string(session->id());
+        if (!pending.contains(base_id)) {
+            if (session_state.contains("current_run_task") &&
+                session_state["current_run_task"].is_object()) {
+                const auto& task = session_state["current_run_task"];
+                pending[base_id] = json{{"prompt", task.value("prompt", std::string{})},
+                                        {"tag", task.value("tag", std::string{})},
+                                        {"detail",
+                                         "This Codex turn was interrupted when Team App closed. Restore and continue this step."},
+                                        {"wait_for_network", false},
+                                        {"automatic_retry", true},
+                                        {"resume_attempts", 0},
+                                        {"queued_tick", static_cast<unsigned long long>(GetTickCount64())},
+                                        {"next_retry_tick", 0}};
+            } else if (session_state.contains("failed_run") &&
+                       session_state["failed_run"].is_object()) {
+                const auto& failed = session_state["failed_run"];
+                pending[base_id] = json{{"prompt", failed.value("prompt", std::string{})},
+                                        {"tag", failed.value("tag", std::string{})},
+                                        {"detail", failed.value("detail", std::string{})},
+                                        {"wait_for_network", false},
+                                        {"automatic_retry", failed.value("likely_transient", false)},
+                                        {"resume_attempts", 0},
+                                        {"queued_tick", static_cast<unsigned long long>(GetTickCount64())},
+                                        {"next_retry_tick", 0}};
+            } else if (session->transport() == runtime::SessionTransport::LegacyPipe) {
+                auto tag_it = context.wf.legacy_prompt_tags.find(std::string(session->id()));
+                auto agent_it = context.wf.legacy_prompt_agents.find(std::string(session->id()));
+                auto prompt_it = context.wf.legacy_prompt_bodies.find(std::string(session->id()));
+                if (tag_it != context.wf.legacy_prompt_tags.end() &&
+                    agent_it != context.wf.legacy_prompt_agents.end() &&
+                    prompt_it != context.wf.legacy_prompt_bodies.end() &&
+                    !tag_it->second.empty() && !prompt_it->second.empty() &&
+                    agent_it->second == base_id) {
+                    pending[base_id] = json{{"prompt", prompt_it->second},
+                                            {"tag", tag_it->second},
+                                            {"detail",
+                                             "This legacy turn was interrupted when Team App closed. Continue to rerun this step."},
+                                            {"wait_for_network", false},
+                                            {"automatic_retry", false},
+                                            {"resume_attempts", 0},
+                                            {"queued_tick", static_cast<unsigned long long>(GetTickCount64())},
+                                            {"next_retry_tick", 0}};
+                }
+            }
+        }
+        processes.push_back(std::move(session_state));
+    }
+    state["pending_agent_resumes"] = pending;
+    state["processes"] = processes;
+
+    std::error_code ec;
+    std::filesystem::create_directories(context.restore_state_path.parent_path(), ec);
+    auto tmp = context.restore_state_path;
+    tmp += L".tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        out << state.dump(2);
+    }
+    std::filesystem::rename(tmp, context.restore_state_path, ec);
+    if (ec) {
+        std::filesystem::remove(context.restore_state_path, ec);
+        ec.clear();
+        std::filesystem::rename(tmp, context.restore_state_path, ec);
+    }
+
+    json entries = load_recent_index();
+    json kept = json::array();
+    for (const auto& item : entries) {
+        if (item.value("session_id", std::string{}) == context.wf.session_id) {
+            continue;
+        }
+        const std::filesystem::path item_state =
+            std::filesystem::u8path(item.value("state_path", std::string{}));
+        if (!item_state.empty() && std::filesystem::exists(item_state, ec)) {
+            kept.push_back(item);
+        }
+    }
+
+    kept.push_back(json{{"session_id", context.wf.session_id},
+                        {"state_path", context.restore_state_path.u8string()},
+                        {"run_dir", context.run_artifact_dir.u8string()},
+                        {"session_title", context.wf.session_title},
+                        {"task_excerpt", tailExcerpt(context.wf.current_task_utf8, 180)},
+                        {"phase", context.current_phase_label ? context.current_phase_label() : std::string{}},
+                        {"saved_at", state.value("saved_at", std::string{})},
+                        {"project_path", context.wf.target_project_path},
+                        {"session_pid", static_cast<unsigned int>(GetCurrentProcessId())},
+                        {"shutdown_state", state.value("shutdown_state", std::string{"running"})}});
+
+    std::sort(kept.begin(), kept.end(), [](const json& lhs, const json& rhs) {
+        return lhs.value("saved_at", std::string{}) > rhs.value("saved_at", std::string{});
+    });
+
+    while (kept.size() > kMaxRecentRestoreSessions) {
+        const json removed = kept.back();
+        kept.erase(kept.end() - 1);
+        const std::filesystem::path old_run_dir =
+            std::filesystem::u8path(removed.value("run_dir", std::string{}));
+        std::error_code remove_ec;
+        const std::filesystem::path old_state =
+            std::filesystem::u8path(removed.value("state_path", std::string{}));
+        bool safe_to_delete = false;
+        if (!old_state.empty() && std::filesystem::exists(old_state, remove_ec)) {
+            try {
+                std::ifstream old_input(old_state, std::ios::binary);
+                const json old_payload = json::parse(
+                    std::string((std::istreambuf_iterator<char>(old_input)),
+                                std::istreambuf_iterator<char>()));
+                safe_to_delete = old_payload.value("shutdown_snapshot", false);
+            } catch (...) {
+                safe_to_delete = false;
+            }
+        } else {
+            safe_to_delete = true;
+        }
+        if (shutdown_snapshot && safe_to_delete && !old_run_dir.empty() &&
+            old_run_dir != context.run_artifact_dir) {
+            std::filesystem::remove_all(old_run_dir, remove_ec);
+        }
+    }
+
+    write_recent_index(kept);
+    if (context.refresh_recent_restore_entries) {
+        context.refresh_recent_restore_entries();
+    }
+}
+
+} // namespace team_app

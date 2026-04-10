@@ -145,33 +145,6 @@ std::wstring displayNameForAgentId(std::string_view agent_id) {
 
 // promptIdentityForAgent, isEranaId — now in team_types.h
 
-bool isProcessStillRunning(unsigned int pid) {
-    if (pid == 0) {
-        return false;
-    }
-    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
-    if (!process) {
-        return false;
-    }
-    DWORD wait = WaitForSingleObject(process, 0);
-    CloseHandle(process);
-    return wait == WAIT_TIMEOUT;
-}
-
-std::string classifyPersistedShutdownState(std::string state, bool shutdown_snapshot, unsigned int session_pid) {
-    state = toLowerCopy(trimCopy(std::move(state)));
-    if (shutdown_snapshot || state == "clean") {
-        return "clean";
-    }
-    if (state == "abrupt") {
-        return "abrupt";
-    }
-    if (state.empty() || state == "running") {
-        return isProcessStillRunning(session_pid) ? "running" : "abrupt";
-    }
-    return state;
-}
-
 std::wstring shutdownStateBadge(std::string_view shutdown_state) {
     if (shutdown_state == "clean") {
         return L"[clean exit] ";
@@ -1463,15 +1436,6 @@ json chatLineToJson(const ChatLine& line) {
     };
 }
 
-ChatLine chatLineFromJson(const json& payload) {
-    return ChatLine{
-        utf8ToWideLocal(payload.value("sender", std::string{})),
-        utf8ToWideLocal(payload.value("text", std::string{})),
-        static_cast<COLORREF>(payload.value("color", 0u)),
-        payload.value("plan_related", false),
-    };
-}
-
 json treeAgentToJson(const TreeAgent& agent) {
     json children = json::array();
     for (const auto& child : agent.children) {
@@ -1484,20 +1448,6 @@ json treeAgentToJson(const TreeAgent& agent) {
         {"status", agent.status},
         {"children", children},
     };
-}
-
-TreeAgent treeAgentFromJson(const json& payload) {
-    TreeAgent agent;
-    agent.id = payload.value("id", std::string{});
-    agent.label = utf8ToWideLocal(payload.value("label", std::string{}));
-    agent.role = payload.value("role", std::string{});
-    agent.status = payload.value("status", std::string{});
-    if (payload.contains("children") && payload["children"].is_array()) {
-        for (const auto& child : payload["children"]) {
-            agent.children.push_back(treeAgentFromJson(child));
-        }
-    }
-    return agent;
 }
 
 json workerSubplanStateToJson(const WorkerSubplanState& state) {
@@ -1516,22 +1466,6 @@ json workerSubplanStateToJson(const WorkerSubplanState& state) {
     };
 }
 
-WorkerSubplanState workerSubplanStateFromJson(const json& payload) {
-    WorkerSubplanState state;
-    state.assignment = payload.value("assignment", std::string{});
-    state.plan = payload.value("plan", std::string{});
-    state.erasmus_review = payload.value("erasmus_review", std::string{});
-    state.fenrus_review = payload.value("fenrus_review", std::string{});
-    state.review_round = payload.value("review_round", 0);
-    state.erasmus_review_complete = payload.value("erasmus_review_complete", false);
-    state.fenrus_review_complete = payload.value("fenrus_review_complete", false);
-    state.erasmus_wants_revision = payload.value("erasmus_wants_revision", false);
-    state.fenrus_wants_revision = payload.value("fenrus_wants_revision", false);
-    state.subworkers_launched = payload.value("subworkers_launched", false);
-    state.synthesis_started = payload.value("synthesis_started", false);
-    return state;
-}
-
 json completionReviewStateToJson(const CompletionReviewState& state) {
     return json{
         {"primary_reviewer", state.primary_reviewer},
@@ -1544,20 +1478,6 @@ json completionReviewStateToJson(const CompletionReviewState& state) {
         {"primary_wants_revision", state.primary_wants_revision},
         {"secondary_wants_revision", state.secondary_wants_revision},
     };
-}
-
-CompletionReviewState completionReviewStateFromJson(const json& payload) {
-    CompletionReviewState state;
-    state.primary_reviewer = payload.value("primary_reviewer", std::string{});
-    state.secondary_reviewer = payload.value("secondary_reviewer", std::string{});
-    state.primary_review = payload.value("primary_review", std::string{});
-    state.secondary_review = payload.value("secondary_review", std::string{});
-    state.review_round = payload.value("review_round", 0);
-    state.primary_review_complete = payload.value("primary_review_complete", false);
-    state.secondary_review_complete = payload.value("secondary_review_complete", false);
-    state.primary_wants_revision = payload.value("primary_wants_revision", false);
-    state.secondary_wants_revision = payload.value("secondary_wants_revision", false);
-    return state;
 }
 
 // reviewSubjectIdFromTag — now in team_types.h
@@ -2089,6 +2009,10 @@ void AppWindow::onCreate(HWND hwnd) {
     refreshSessionTitleUi();
 
     agents_.setNotifyHwnd(hwnd_);
+    runtime_host_ = team_app::runtime::createRuntimeHost(agents_);
+    automation_controller_ = std::make_unique<team_app::AutomationController>(*this);
+    environment_service_ = std::make_unique<team_app::EnvironmentService>(*this);
+    session_restore_service_ = std::make_unique<team_app::SessionRestoreService>();
     initAutomation();
     // Fast non-blocking check; the full HTTP probe runs async on the first
     // IDT_NETWORK timer tick (5 seconds later) to avoid blocking the UI thread.
@@ -3646,24 +3570,55 @@ std::string AppWindow::spawnRuntimeSession(const std::string& process_id,
                                            const LaunchProfile& profile,
                                            const std::string& prompt,
                                            const std::string& cwd) {
-    AgentProcess* proc = agents_.spawn(process_id, role, label, profile, prompt, cwd);
-    return proc ? proc->id : std::string{};
+    if (!runtime_host_) {
+        return {};
+    }
+    team_app::runtime::SessionCreateRequest request;
+    request.id = process_id;
+    request.role = role;
+    request.label = label;
+    request.launch_profile.preset = profile.preset;
+    request.launch_profile.use_default = profile.use_default;
+    request.launch_profile.follow_default_launcher = profile.follow_default_launcher;
+    request.launch_profile.command = profile.command;
+    request.launch_profile.args = profile.args;
+    request.launch_profile.model = profile.model;
+    request.launch_profile.cwd = profile.cwd;
+    request.launch_profile.dangerous_mode = profile.dangerous_mode;
+    request.launch_profile.interactive_backend = profile.interactive_backend;
+    request.initial_prompt = prompt;
+    request.working_directory = cwd;
+    auto opened = runtime_host_->createSession(request);
+    return opened.ok() ? std::string(opened.session->id()) : std::string{};
 }
 
 std::string AppWindow::restoreRuntimeSession(const nlohmann::json& state) {
-    AgentProcess* proc = agents_.restore(state);
-    return proc ? proc->id : std::string{};
+    if (!runtime_host_) {
+        return {};
+    }
+    auto opened = runtime_host_->restoreSession(state);
+    return opened.ok() ? std::string(opened.session->id()) : std::string{};
 }
 
 void AppWindow::clearRuntimeSessions() {
-    agents_.clearAll();
+    if (runtime_host_) {
+        runtime_host_->clearAll();
+    } else {
+        agents_.clearAll();
+    }
 }
 
 bool AppWindow::queueRuntimePrompt(const std::string& process_id, const std::string& prompt,
                                    const std::string& tag, bool resume_context,
                                    bool prioritize) {
-    AgentProcess* proc = runtimeSessionByProcessId(process_id);
-    return proc ? proc->queuePrompt(prompt, tag, resume_context, prioritize) : false;
+    if (!runtime_host_) {
+        return false;
+    }
+    team_app::runtime::Session* session = runtime_host_->findSession(process_id);
+    if (!session) {
+        return false;
+    }
+    return session->queuePrompt({prompt, tag, resume_context, prioritize}).ok();
 }
 
 bool AppWindow::sendRuntimeInput(const std::string& agent_id, const std::string& text,
@@ -3684,8 +3639,11 @@ void AppWindow::resizeRuntimeSession(const std::string& agent_id, short cols, sh
 }
 
 void AppWindow::pollRuntimeOutput() {
-    agents_.pollOutput([this](AgentProcess* proc, const std::string&) {
-        if (proc && selected_terminal_agent_id_ == resolveAgentIdForProcess(proc->id) &&
+    if (!runtime_host_) {
+        return;
+    }
+    runtime_host_->pollOutput([this](team_app::runtime::Session& session, const std::string&) {
+        if (selected_terminal_agent_id_ == resolveAgentIdForProcess(std::string(session.id())) &&
             current_tab_ == 1) {
             renderSelectedTerminalReadable();
         }
@@ -3701,8 +3659,11 @@ std::optional<nlohmann::json> AppWindow::snapshotRuntimeSession(const std::strin
 }
 
 bool AppWindow::resumeRuntimeSession(const std::string& process_id) {
-    AgentProcess* proc = runtimeSessionByProcessId(process_id);
-    return proc ? proc->resumeRestoredQueue() : false;
+    if (!runtime_host_) {
+        return false;
+    }
+    team_app::runtime::Session* session = runtime_host_->findSession(process_id);
+    return session ? session->resumeRestoredQueue() : false;
 }
 
 bool AppWindow::interruptRuntimeSession(const std::string& agent_id, const std::string& reason,
@@ -5337,189 +5298,66 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
 }
 
 void AppWindow::initAutomation() {
-    if (const char* env = std::getenv("WIZARD_TEAM_APP_AUTOMATION_PREFIX")) {
-        std::string value = trimCopy(std::string(env));
-        if (!value.empty()) {
-            automation_prefix_ = value;
-        }
+    if (!automation_controller_) {
+        return;
     }
-    if (const char* env = std::getenv("WIZARD_TEAM_APP_KEEP_AUTOMATION_ARTIFACTS")) {
-        keep_automation_artifacts_ = std::string_view(env) == "1";
-    }
-    wf_.session_id =
-        automation_prefix_ + "_" + std::to_string(static_cast<unsigned int>(GetCurrentProcessId())) + "_" + timestampForFilename();
-    pruneStaleArtifactDirectories();
-
-    if (const char* env = std::getenv("WIZARD_TEAM_APP_TEMP_DIR")) {
-        std::string value = trimCopy(std::string(env));
-        if (!value.empty()) {
-            artifact_dir_ = std::filesystem::u8path(value);
-        }
-    }
-    if (artifact_dir_.empty()) {
-        if (const char* env = std::getenv("WIZARD_TEAM_APP_ARTIFACT_DIR")) {
-            std::string value = trimCopy(std::string(env));
-            if (!value.empty()) {
-                artifact_dir_ = std::filesystem::u8path(value);
-            }
-        }
-    }
-    if (const char* env = std::getenv("WIZARD_TEAM_APP_RUN_ARTIFACT_DIR")) {
-        std::string value = trimCopy(std::string(env));
-        if (!value.empty()) {
-            run_artifact_dir_ = std::filesystem::u8path(value);
-        }
-    }
-    if (artifact_dir_.empty()) {
-        std::error_code ec;
-        artifact_dir_ = std::filesystem::temp_directory_path(ec) /
-            "wizard_team_app" /
-            "transient" /
-            std::filesystem::u8path(wf_.session_id);
-    }
-    if (run_artifact_dir_.empty()) {
-        run_artifact_dir_ = defaultRunArtifactRoot() / std::filesystem::u8path(wf_.session_id);
-    }
-    std::error_code ec;
-    std::filesystem::create_directories(artifact_dir_, ec);
-    std::filesystem::create_directories(run_artifact_dir_, ec);
-    std::string artifact_env = artifact_dir_.string();
-    std::string run_artifact_env = run_artifact_dir_.string();
-    _putenv_s("WIZARD_TEAM_APP_TEMP_DIR", artifact_env.c_str());
-    _putenv_s("WIZARD_TEAM_APP_RUN_ARTIFACT_DIR", run_artifact_env.c_str());
-    restore_state_path_ = run_artifact_dir_ / kRestoreStateFileName;
-    automation_cmd_path_ = artifact_dir_ / (automation_prefix_ + "_cmd.json");
-    automation_resp_path_ = artifact_dir_ / (automation_prefix_ + "_resp.jsonl");
-    automation_events_path_ = artifact_dir_ / (automation_prefix_ + "_events.jsonl");
-    initRunLog();
-
-    { FILE* f = _wfopen(automation_events_path_.c_str(), L"w"); if (f) fclose(f); }
-    { FILE* f = _wfopen(automation_resp_path_.c_str(), L"w"); if (f) fclose(f); }
-    appendFile(automation_events_path_,
-        json{
-            {"ts", static_cast<unsigned long long>(GetTickCount64())},
-            {"type", "session_start"},
-            {"pid", static_cast<unsigned int>(GetCurrentProcessId())},
-            {"automation_prefix", automation_prefix_},
-            {"run_log_path", run_log_path_.u8string()}
-        }.dump());
-    appendRunLogEvent("session_start");
-    writeBeaconFile();
-    refreshRecentRestoreEntries();
-}
-
-void AppWindow::initRunLog() {
-    std::string base = "team_app_run_" + timestampForFilename() +
-        "_pid" + std::to_string(static_cast<unsigned int>(GetCurrentProcessId())) +
-        "_" + sanitizeFilePart(automation_prefix_) + ".jsonl";
-    run_log_path_ = run_artifact_dir_ / base;
-    { FILE* f = _wfopen(run_log_path_.c_str(), L"w"); if (f) fclose(f); }
-    appendRunLogEvent("run_start");
+    automation_controller_->init(
+        {automation_prefix_,
+         automation_cmd_path_,
+         automation_resp_path_,
+         automation_events_path_,
+         run_log_path_,
+         artifact_dir_,
+         run_artifact_dir_,
+         restore_state_path_,
+         auto_last_seq_,
+         keep_automation_artifacts_,
+         headless_prompts_,
+         automation_trust_decision_},
+        wf_,
+        reinterpret_cast<uintptr_t>(hwnd_));
 }
 
 void AppWindow::appendRunLogEvent(const std::string& event, const std::string& detail) {
-    if (run_log_path_.empty()) {
+    if (!automation_controller_) {
         return;
     }
-    json payload{
-        {"ts", static_cast<unsigned long long>(GetTickCount64())},
-        {"event", event},
-        {"pid", static_cast<unsigned int>(GetCurrentProcessId())},
-        {"automation_prefix", automation_prefix_},
-        {"phase", currentPhaseLabel()},
-        {"shutdown_reason", wf_.shutdown_reason},
-        {"session_title", wf_.session_title}
-    };
-    if (!detail.empty()) {
-        payload["detail"] = detail;
-    }
-    appendFile(run_log_path_, payload.dump());
+    automation_controller_->appendRunLogEvent(
+        {automation_prefix_,
+         automation_cmd_path_,
+         automation_resp_path_,
+         automation_events_path_,
+         run_log_path_,
+         artifact_dir_,
+         run_artifact_dir_,
+         restore_state_path_,
+         auto_last_seq_,
+         keep_automation_artifacts_,
+         headless_prompts_,
+         automation_trust_decision_},
+        wf_,
+        event,
+        detail);
 }
 
 void AppWindow::cleanupAutomationArtifactsOnExit() {
-    const bool keep_for_debug =
-        keep_automation_artifacts_ ||
-        wf_.had_agent_errors ||
-        !wf_.pending_agent_resumes.empty() ||
-        (wf_.phase != Phase::Idle && wf_.phase != Phase::Complete) ||
-        (wf_.shutdown_reason != "wm_close" && wf_.shutdown_reason != "destroy");
-    if (keep_for_debug) {
+    if (!automation_controller_) {
         return;
     }
-
-    std::error_code ec;
-    if (!artifact_dir_.empty()) {
-        std::filesystem::remove_all(artifact_dir_, ec);
-    }
-    if (!run_artifact_dir_.empty() && std::filesystem::is_directory(run_artifact_dir_, ec)) {
-        std::error_code empty_ec;
-        if (std::filesystem::is_empty(run_artifact_dir_, empty_ec)) {
-            std::filesystem::remove(run_artifact_dir_, empty_ec);
-        }
-    }
-}
-
-void AppWindow::pruneStaleArtifactDirectories() {
-    auto prune_children = [](const std::filesystem::path& root, bool remove_closed_sessions) {
-        if (root.empty()) {
-            return;
-        }
-        std::error_code ec;
-        if (!std::filesystem::exists(root, ec) || !std::filesystem::is_directory(root, ec)) {
-            return;
-        }
-        auto now = std::filesystem::file_time_type::clock::now();
-        constexpr auto kMaxAge = std::chrono::hours(24);
-
-        for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
-            if (ec || !entry.is_directory(ec)) {
-                continue;
-            }
-            std::error_code child_ec;
-            // Always remove empty directories
-            if (std::filesystem::is_empty(entry.path(), child_ec)) {
-                std::filesystem::remove(entry.path(), child_ec);
-                continue;
-            }
-            if (!remove_closed_sessions) continue;
-
-            // Check if this directory has a session_end event and is old enough to prune
-            auto last_write = entry.last_write_time(child_ec);
-            if (child_ec) continue;
-            auto age = now - last_write;
-            if (age < kMaxAge) continue;
-
-            // Check if the owning process is still alive by extracting PID from dir name
-            // Format: _auto_<PID>_<timestamp>
-            std::string dirname = entry.path().filename().string();
-            DWORD dir_pid = 0;
-            if (auto first_underscore = dirname.find('_', 1); first_underscore != std::string::npos) {
-                if (auto second_underscore = dirname.find('_', first_underscore + 1); second_underscore != std::string::npos) {
-                    std::string pid_str = dirname.substr(first_underscore + 1, second_underscore - first_underscore - 1);
-                    try { dir_pid = static_cast<DWORD>(std::stoul(pid_str)); } catch (...) {}
-                }
-            }
-            // If we can't parse the PID or the process is dead, check for session_end
-            bool process_alive = false;
-            if (dir_pid > 0) {
-                HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, dir_pid);
-                if (hProc) {
-                    DWORD exit_code = 0;
-                    process_alive = GetExitCodeProcess(hProc, &exit_code) && exit_code == STILL_ACTIVE;
-                    CloseHandle(hProc);
-                }
-            }
-            if (process_alive) continue;
-
-            // Process is dead and dir is old — safe to remove
-            std::filesystem::remove_all(entry.path(), child_ec);
-        }
-    };
-
-    prune_children(defaultRunArtifactRoot(), false);
-    std::error_code temp_ec;
-    std::filesystem::path transient_root = std::filesystem::temp_directory_path(temp_ec) / "wizard_team_app" / "transient";
-    prune_children(transient_root, true);
+    automation_controller_->cleanupArtifacts(
+        {automation_prefix_,
+         automation_cmd_path_,
+         automation_resp_path_,
+         automation_events_path_,
+         run_log_path_,
+         artifact_dir_,
+         run_artifact_dir_,
+         restore_state_path_,
+         auto_last_seq_,
+         keep_automation_artifacts_,
+         headless_prompts_,
+         automation_trust_decision_},
+        wf_);
 }
 
 void AppWindow::setPhase(Phase phase, const std::string& reason) {
@@ -5801,543 +5639,84 @@ std::string AppWindow::buildAgentTranscript(const std::string& agent_id) const {
 }
 
 void AppWindow::pollAutomation() {
-    std::ifstream input(automation_cmd_path_, std::ios::binary);
-    if (!input) {
+    if (!automation_controller_) {
         return;
     }
-
-    std::string data((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-    input.close();
-    if (data.empty()) {
-        return;
-    }
-
-    json cmd;
-    try {
-        cmd = json::parse(data);
-    } catch (...) {
-        return;
-    }
-
-    long long seq = cmd.value("seq", -1LL);
-    if (seq <= auto_last_seq_) {
-        return;
-    }
-    auto_last_seq_ = seq;
-
-    json resp;
-    resp["seq"] = seq;
-    resp["ts"] = static_cast<unsigned long long>(GetTickCount64());
-
-    try {
-        std::string name = cmd.value("cmd", "");
-        if (name == "snapshot") {
-            resp.update(json::parse(buildSnapshot()));
-        } else if (name == "inspect") {
-            bool include_chat = cmd.value("include_chat", true);
-            bool include_summary = cmd.value("include_summary", true);
-            bool include_terminals = cmd.value("include_terminals", true);
-            resp["status"] = "ok";
-            resp["snapshot"] = json::parse(buildSnapshot());
-            if (include_chat) {
-                resp["chat"] = json::array();
-                {
-                    std::lock_guard lock(chat_mutex_);
-                    for (const auto& line : wf_.chat_lines) {
-                        resp["chat"].push_back({
-                            {"sender", toUtf8(line.sender)},
-                            {"text", toUtf8(line.text)},
-                            {"plan_related", line.plan_related},
-                        });
-                    }
-                }
-            }
-            if (include_summary) {
-                resp["summary_text"] = toUtf8(controlText(summary_text_));
-            }
-            if (include_terminals) {
-                json terminals = json::object();
-                std::function<void(const std::vector<TreeAgent>&)> append_terminals =
-                    [&](const std::vector<TreeAgent>& agents) {
-                        for (const auto& agent : agents) {
-                            terminals[agent.id] = buildAgentTranscript(agent.id);
-                            append_terminals(agent.children);
-                        }
-                    };
-                append_terminals(wf_.tree_agents);
-                resp["terminals_by_agent"] = std::move(terminals);
-            }
-        } else if (name == "create_team") {
-            SetWindowTextW(prompt_edit_, toWide(cmd.value("task", "")).c_str());
-            PostMessageW(go_button_, BM_CLICK, 0, 0);
-            resp["status"] = "ok";
-            resp["queued"] = true;
-        } else if (name == "get_chat") {
-            resp["status"] = "ok";
-            resp["lines"] = json::array();
-            std::lock_guard lock(chat_mutex_);
-            for (const auto& line : wf_.chat_lines) {
-                resp["lines"].push_back({
-                    {"sender", toUtf8(line.sender)},
-                    {"text", toUtf8(line.text)},
-                    {"plan_related", line.plan_related},
-                });
-            }
-        } else if (name == "select_agent") {
-            std::string agent_id = cmd.value("agent_id", "");
-            bool switch_to_terminal = cmd.value("switch_to_terminal", true);
-            selectAgent(agent_id, switch_to_terminal);
-            resp["status"] = "ok";
-            resp["selected_agent"] = selected_agent_id_;
-            resp["selected_terminal_id"] = selected_terminal_agent_id_;
-        } else if (name == "send_terminal") {
-            std::string agent_id = cmd.value("agent_id", selected_terminal_agent_id_);
-            std::string text = cmd.value("text", "");
-            if (!agent_id.empty() && !text.empty()) {
-                selected_terminal_agent_id_ = agent_id;
-                SetWindowTextW(terminal_input_, toWide(text).c_str());
-                PostMessageW(terminal_send_, BM_CLICK, 0, 0);
-            }
-            resp["status"] = "ok";
-        } else if (name == "ui_set_text") {
-            std::string error;
-            resp["status"] = automationSetText(cmd.value("control", ""), toWide(cmd.value("text", "")), error) ? "ok" : "error";
-            if (!error.empty()) resp["msg"] = error;
-        } else if (name == "ui_click") {
-            std::string error;
-            resp["status"] = automationClick(cmd.value("control", ""), error) ? "ok" : "error";
-            if (!error.empty()) resp["msg"] = error;
-        } else if (name == "ui_send_key") {
-            std::string error;
-            resp["status"] = automationSendKey(
-                cmd.value("control", ""),
-                cmd.value("key", ""),
-                cmd.value("shift", false),
-                cmd.value("ctrl", false),
-                cmd.value("alt", false),
-                error) ? "ok" : "error";
-            if (!error.empty()) resp["msg"] = error;
-        } else if (name == "ui_select_combo") {
-            std::string error;
-            resp["status"] = automationSelectCombo(cmd.value("control", ""), cmd.value("index", -1), error) ? "ok" : "error";
-            if (!error.empty()) resp["msg"] = error;
-        } else if (name == "ui_set_check") {
-            std::string error;
-            resp["status"] = automationSetCheck(cmd.value("control", ""), cmd.value("checked", false), error) ? "ok" : "error";
-            if (!error.empty()) resp["msg"] = error;
-        } else if (name == "ui_select_tab") {
-            std::string error;
-            resp["status"] = automationSelectTab(cmd.value("control", ""), cmd.value("index", -1), error) ? "ok" : "error";
-            if (!error.empty()) resp["msg"] = error;
-        } else if (name == "ui_invoke") {
-            std::string error;
-            resp["status"] = automationInvoke(cmd.value("action", ""), error) ? "ok" : "error";
-            if (!error.empty()) resp["msg"] = error;
-        } else if (name == "get_control_text") {
-            std::string error;
-            std::string text = automationControlText(cmd.value("control", ""), error);
-            resp["status"] = error.empty() ? "ok" : "error";
-            if (!error.empty()) resp["msg"] = error;
-            resp["text"] = text;
-        } else if (name == "get_terminal_text") {
-            std::string agent_id = cmd.value("agent_id", selected_terminal_agent_id_);
-            resp["status"] = "ok";
-            resp["agent_id"] = agent_id;
-            resp["text"] = buildAgentTranscript(agent_id);
-        } else if (name == "set_headless_prompts") {
-            headless_prompts_ = cmd.value("enabled", false);
-            resp["status"] = "ok";
-            resp["enabled"] = headless_prompts_;
-        } else if (name == "answer_trust_prompt") {
-            automation_trust_decision_ = cmd.value("approved", false);
-            if (automation_trust_decision_.value_or(false) && !wf_.pending_trust_project.empty()) {
-                ensureProjectTrust(wf_.pending_trust_project);
-            }
-            resp["status"] = "ok";
-            resp["trust_status"] = wf_.trust_status;
-            resp["pending_trust_project"] = wf_.pending_trust_project;
-        } else if (name == "request_project_trust") {
-            resp["status"] = ensureProjectTrust(cmd.value("cwd", ".")) ? "ok" : "blocked";
-            resp["trust_status"] = wf_.trust_status;
-            resp["pending_trust_project"] = wf_.pending_trust_project;
-        } else if (name == "restore_session") {
-            std::filesystem::path path = std::filesystem::u8path(cmd.value("path", std::string{}));
-            bool ok = restoreSessionFromPath(path, false);
-            resp["status"] = ok ? "ok" : "error";
-            if (!ok) {
-                resp["msg"] = "restore failed";
-            }
-        } else if (name == "get_automation_paths") {
-            resp["status"] = "ok";
-            resp["cmd_path"] = automation_cmd_path_.u8string();
-            resp["resp_path"] = automation_resp_path_.u8string();
-            resp["events_path"] = automation_events_path_.u8string();
-            resp["artifact_dir"] = artifact_dir_.u8string();
-            resp["run_artifact_dir"] = run_artifact_dir_.u8string();
-            std::error_code bec;
-            resp["beacon_path"] = (std::filesystem::temp_directory_path(bec) / "wizard_team_app" / "active_instances.json").u8string();
-        } else {
-            resp["status"] = "error";
-            resp["msg"] = "unknown cmd";
-        }
-    } catch (const std::exception& ex) {
-        resp["status"] = "error";
-        resp["msg"] = ex.what();
-    }
-
-    appendFile(automation_resp_path_, resp.dump());
+    automation_controller_->poll(
+        {automation_prefix_,
+         automation_cmd_path_,
+         automation_resp_path_,
+         automation_events_path_,
+         run_log_path_,
+         artifact_dir_,
+         run_artifact_dir_,
+         restore_state_path_,
+         auto_last_seq_,
+         keep_automation_artifacts_,
+         headless_prompts_,
+         automation_trust_decision_},
+        wf_);
 }
 
 std::string AppWindow::buildSnapshot() {
-    json snap;
-    snap["status"] = "ok";
-    snap["hwnd"] = static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(hwnd_));
-    snap["tab"] = current_tab_;
-    snap["phase"] = currentPhaseLabel();
-    snap["team_mode"] = wf_.run_mode == TeamRunMode::Simple ? "simple" : "full";
-    snap["agents"] = countTreeAgents(wf_.tree_agents);
-    snap["chat_lines"] = wf_.chat_lines.size();
-    snap["prompt"] = toUtf8(controlText(prompt_edit_));
-    snap["task"] = wf_.current_task_utf8;
-    snap["project_scan_status"] = wf_.project_scan_status;
-    snap["project_scan_error"] = wf_.project_scan_error;
-    snap["project_summary"] = wf_.project_summary;
-    snap["session_title"] = wf_.session_title;
-    snap["window_title"] = toUtf8(controlText(hwnd_));
-    snap["team_plan_path"] = teamPlanPath().u8string();
-    snap["selected_agent"] = selected_agent_id_;
-    snap["selected_terminal_id"] = selected_terminal_agent_id_;
-    snap["terminal_tab_count"] = terminal_tab_order_.size();
-    snap["terminal_mode"] = "readable";
-    snap["terminal_show_low_signal"] = terminal_show_low_signal_;
-    snap["mcp_status"] = wf_.mcp_status;
-    snap["mcp_detail"] = wf_.mcp_detail;
-    snap["trust_status"] = wf_.trust_status;
-    snap["pending_trust_project"] = wf_.pending_trust_project;
-    snap["headless_prompts"] = headless_prompts_;
-    snap["background_launch_mode"] = background_launch_mode_;
-    snap["network_available"] = wf_.network_available;
-    snap["pending_resumes"] = wf_.pending_agent_resumes.size();
-    snap["simple_execution_agent"] = wf_.simple_execution_agent;
-    snap["simple_supervisor_agent"] = wf_.simple_supervisor_agent;
-    json pending_resume_agents = json::array();
-    for (const auto& [agent_id, pending] : wf_.pending_agent_resumes) {
-        pending_resume_agents.push_back({
-            {"agent_id", agent_id},
-            {"wait_for_network", pending.wait_for_network},
-            {"automatic_retry", pending.automatic_retry},
-            {"resume_attempts", pending.resume_attempts},
-            {"next_retry_tick", pending.next_retry_tick},
-            {"detail", tailExcerpt(pending.detail, 240)}
-        });
+    if (!session_restore_service_ || !runtime_host_) {
+        return "{}";
     }
-    snap["pending_resume_agents"] = pending_resume_agents;
-    snap["automation_prefix"] = automation_prefix_;
-    snap["artifact_dir"] = artifact_dir_.u8string();
-    snap["cmd_path"] = automation_cmd_path_.u8string();
-    snap["resp_path"] = automation_resp_path_.u8string();
-    {
-        std::error_code bec;
-        snap["beacon_path"] = (std::filesystem::temp_directory_path(bec) / "wizard_team_app" / "active_instances.json").u8string();
-    }
-    snap["run_artifact_dir"] = run_artifact_dir_.u8string();
-    snap["run_log_path"] = run_log_path_.u8string();
-    snap["restore_state_path"] = restore_state_path_.u8string();
-    snap["session_id"] = wf_.session_id;
-    snap["shutdown_reason"] = wf_.shutdown_reason;
-    snap["shutdown_state"] = "running";
-    snap["default_provider"] = launchPresetName(default_profile_.preset);
-    snap["fenrus_launcher_selection"] = fenrus_launcher_override_
-        ? launchPresetName(*fenrus_launcher_override_)
-        : "default";
-    snap["fenrus_launcher_follows_shared_profile"] = fenrus_launcher_sync_with_shared_profile_;
-    snap["codex_cli_available"] = codexCliAvailable();
-    snap["codex_cli_path"] = resolveCodexCliPath();
-    snap["open_incident_count"] = ctrl_.countOpenStateAuditIssues();
-    snap["sidebar_art_enabled"] = sidebar_art_ != nullptr;
-    snap["sidebar_art_frame"] = sidebar_art_frame_;
-
-    json providers = json::object();
-    json backends = json::object();
-    json statuses = json::object();
-    json status_reasons = json::object();
-    json approval_states = json::object();
-    json children = json::object();
-    json protocol_states = json::object();
-    json waiting_for_server = json::object();
-    json server_wait_ms = json::object();
-    json desired_profiles = json::object();
-    json session_profiles = json::object();
-    std::function<void(const std::vector<TreeAgent>&)> append = [&](const std::vector<TreeAgent>& agents) {
-        for (const auto& agent : agents) {
-            LaunchProfile desired_profile = profileForAgent(agent.id);
-            LaunchProfile active_profile = desired_profile;
-            desired_profiles[agent.id] = launchProfileToJson(desired_profile);
-            if (auto* proc = latestProcessForAgent(agent.id)) {
-                active_profile = proc->launch_profile;
-            }
-            providers[agent.id] = providerNameForAgent(agent.id, active_profile);
-            backends[agent.id] = (active_profile.interactive_backend == SessionBackend::StreamJson)
-                ? "stream_json"
-                : (isExecPreset(active_profile.preset) && active_profile.interactive_backend == SessionBackend::ConPty)
-                    ? "pty"
-                    : "legacy";
-            statuses[agent.id] = agent.status;
-            status_reasons[agent.id] = buildAgentStatusReason(agent.id);
-            approval_states[agent.id] = buildApprovalState(agent.id);
-            children[agent.id] = json::array();
-            if (auto* proc = latestProcessForAgent(agent.id)) {
-                session_profiles[agent.id] = launchProfileToJson(proc->launch_profile);
-                if (proc->waitingForServerReply()) {
-                    protocol_states[agent.id] = "waiting_server_reply";
-                } else if (proc->awaitingResponse()) {
-                    protocol_states[agent.id] = proc->serverTurnStarted()
-                        ? "response_in_progress"
-                        : "launching_request";
-                } else if (wf_.pending_agent_resumes.contains(agent.id)) {
-                    protocol_states[agent.id] = "paused";
-                } else {
-                    protocol_states[agent.id] = "idle";
-                }
-                waiting_for_server[agent.id] = proc->waitingForServerReply();
-                server_wait_ms[agent.id] = proc->serverWaitDurationMs();
-            } else {
-                session_profiles[agent.id] = nullptr;
-                protocol_states[agent.id] = wf_.pending_agent_resumes.contains(agent.id) ? "paused" : "idle";
-                waiting_for_server[agent.id] = false;
-                server_wait_ms[agent.id] = 0;
-            }
-            for (const auto& child : agent.children) {
-                children[agent.id].push_back(child.id);
-            }
-            append(agent.children);
-        }
-    };
-    append(wf_.tree_agents);
-    snap["active_provider_by_agent"] = providers;
-    snap["session_backend_by_agent"] = backends;
-    snap["agent_status_by_agent"] = statuses;
-    snap["agent_status_reason_by_agent"] = status_reasons;
-    snap["agent_approval_state_by_agent"] = approval_states;
-    snap["tree_children_by_agent"] = children;
-    snap["agent_protocol_state_by_agent"] = protocol_states;
-    snap["agent_waiting_for_server_by_agent"] = waiting_for_server;
-    snap["agent_server_wait_ms_by_agent"] = server_wait_ms;
-    snap["desired_launch_profile_by_agent"] = desired_profiles;
-    snap["session_launch_profile_by_agent"] = session_profiles;
-    json recent = json::array();
-    for (const auto& entry : wf_.recent_restore_entries) {
-        recent.push_back({
-            {"state_path", entry.state_path.u8string()},
-            {"run_dir", entry.run_dir.u8string()},
-            {"session_id", entry.session_id},
-            {"session_title", entry.session_title},
-            {"task_excerpt", entry.task_excerpt},
-            {"phase", entry.phase},
-            {"saved_at", entry.saved_at},
-            {"project_path", entry.project_path},
-            {"session_pid", entry.session_pid},
-            {"shutdown_state", entry.shutdown_state},
-        });
-    }
-    snap["recent_restore_sessions"] = recent;
-    snap["token_metrics"] = json{
-        {"total_agent_calls", wf_.token_metrics.total_agent_calls},
-        {"preprocessed_calls", wf_.token_metrics.preprocessed_calls},
-        {"local_llm_calls", wf_.token_metrics.local_llm_calls},
-        {"fallback_count", wf_.token_metrics.fallback_count},
-        {"estimated_tokens_saved", wf_.token_metrics.estimated_tokens_saved},
-        {"interactive_sessions", wf_.token_metrics.interactive_sessions},
-        {"subworker_light_model_launches", wf_.token_metrics.subworker_light_model_launches},
-        {"subworker_strong_model_launches", wf_.token_metrics.subworker_strong_model_launches},
-        {"subworker_escalations", wf_.token_metrics.subworker_escalations},
-    };
-    json completion_reviews = json::object();
-    for (const auto& [agent_id, review] : wf_.completion_review_states) {
-        completion_reviews[agent_id] = completionReviewStateToJson(review);
-    }
-    snap["completion_review_states"] = completion_reviews;
-    return snap.dump();
+    return session_restore_service_->buildSnapshot({
+        .wf = wf_,
+        .host = *runtime_host_,
+        .hwnd_value = reinterpret_cast<uintptr_t>(hwnd_),
+        .current_tab = current_tab_,
+        .phase_label = currentPhaseLabel(),
+        .prompt_text = toUtf8(controlText(prompt_edit_)),
+        .window_title = toUtf8(controlText(hwnd_)),
+        .team_plan_path = teamPlanPath(),
+        .selected_agent_id = selected_agent_id_,
+        .selected_terminal_id = selected_terminal_agent_id_,
+        .terminal_tab_count = terminal_tab_order_.size(),
+        .terminal_show_low_signal = terminal_show_low_signal_,
+        .automation_prefix = automation_prefix_,
+        .artifact_dir = artifact_dir_,
+        .automation_cmd_path = automation_cmd_path_,
+        .automation_resp_path = automation_resp_path_,
+        .run_artifact_dir = run_artifact_dir_,
+        .run_log_path = run_log_path_,
+        .restore_state_path = restore_state_path_,
+        .default_profile = default_profile_,
+        .fenrus_launcher_override = fenrus_launcher_override_,
+        .fenrus_launcher_follows_shared_profile = fenrus_launcher_sync_with_shared_profile_,
+        .codex_cli_available = codexCliAvailable(),
+        .codex_cli_path = resolveCodexCliPath(),
+        .open_incident_count = ctrl_.countOpenStateAuditIssues(),
+        .sidebar_art_enabled = sidebar_art_ != nullptr,
+        .sidebar_art_frame = sidebar_art_frame_,
+        .profile_for_agent = [this](const std::string& agent_id) { return profileForAgent(agent_id); },
+        .provider_for_agent = [](const std::string& agent_id, const LaunchProfile& profile) {
+            return providerNameForAgent(agent_id, profile);
+        },
+        .status_reason_for_agent = [this](const std::string& agent_id) {
+            return buildAgentStatusReason(agent_id);
+        },
+        .approval_state_for_agent = [this](const std::string& agent_id) {
+            return buildApprovalState(agent_id);
+        },
+        .launch_profile_to_json = [](const LaunchProfile& profile) {
+            return launchProfileToJson(profile);
+        },
+    });
 }
 
 void AppWindow::refreshRecentRestoreEntries() {
-    wf_.recent_restore_entries.clear();
-    wf_.recent_restore_entries_refresh_tick = static_cast<unsigned long long>(GetTickCount64());
-
-    auto entry_from_state_file = [&](const std::filesystem::path& state_path) -> std::optional<RecentRestoreEntry> {
-        std::ifstream input(state_path, std::ios::binary);
-        if (!input) {
-            return std::nullopt;
-        }
-        try {
-            json state = json::parse(std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>()));
-            RecentRestoreEntry entry;
-            entry.state_path = state_path;
-            entry.run_dir = std::filesystem::u8path(state.value("run_artifact_dir", state_path.parent_path().u8string()));
-            entry.session_id = state.value("session_id", std::string{});
-            entry.session_title = state.value("session_title", std::string{});
-            entry.task_excerpt = tailExcerpt(state.value("current_task", std::string{}), 180);
-            entry.phase = state.value("phase", std::string{});
-            entry.saved_at = state.value("saved_at", std::string{});
-            entry.project_path = state.value("target_project_path", std::string{});
-            entry.session_pid = state.value("session_pid", static_cast<unsigned int>(0));
-            entry.shutdown_state = classifyPersistedShutdownState(
-                state.value("shutdown_state", std::string{}),
-                state.value("shutdown_snapshot", false),
-                entry.session_pid);
-            return entry;
-        } catch (...) {
-            return std::nullopt;
-        }
-    };
-
-    auto entry_from_json = [&](const json& item) -> std::optional<RecentRestoreEntry> {
-        if (!item.is_object()) {
-            return std::nullopt;
-        }
-        RecentRestoreEntry entry;
-        entry.state_path = std::filesystem::u8path(item.value("state_path", std::string{}));
-        entry.run_dir = std::filesystem::u8path(item.value("run_dir", std::string{}));
-        entry.session_id = item.value("session_id", std::string{});
-        entry.session_title = item.value("session_title", std::string{});
-        entry.task_excerpt = item.value("task_excerpt", std::string{});
-        entry.phase = item.value("phase", std::string{});
-        entry.saved_at = item.value("saved_at", std::string{});
-        entry.project_path = item.value("project_path", std::string{});
-        entry.session_pid = item.value("session_pid", static_cast<unsigned int>(0));
-        entry.shutdown_state = classifyPersistedShutdownState(
-            item.value("shutdown_state", std::string{}),
-            item.value("shutdown_snapshot", false),
-            entry.session_pid);
-        if (entry.state_path.empty()) {
-            return std::nullopt;
-        }
-        if (auto refreshed = entry_from_state_file(entry.state_path)) {
-            if (refreshed->session_title.empty()) {
-                refreshed->session_title = entry.session_title;
-            }
-            if (refreshed->task_excerpt.empty()) {
-                refreshed->task_excerpt = entry.task_excerpt;
-            }
-            if (refreshed->phase.empty()) {
-                refreshed->phase = entry.phase;
-            }
-            if (refreshed->saved_at.empty()) {
-                refreshed->saved_at = entry.saved_at;
-            }
-            if (refreshed->project_path.empty()) {
-                refreshed->project_path = entry.project_path;
-            }
-            if (refreshed->run_dir.empty()) {
-                refreshed->run_dir = entry.run_dir;
-            }
-            if (refreshed->session_id.empty()) {
-                refreshed->session_id = entry.session_id;
-            }
-            return refreshed;
-        }
-        return entry;
-    };
-
-    auto append_if_valid = [&](const RecentRestoreEntry& candidate,
-                               std::set<std::wstring>& seen_paths,
-                               std::map<std::string, size_t>& seen_sessions) {
-        std::error_code ec;
-        if (candidate.state_path.empty() || !std::filesystem::exists(candidate.state_path, ec)) {
-            return;
-        }
-        std::wstring key = candidate.state_path.native();
-        if (!seen_paths.insert(key).second) {
-            return;
-        }
-        RecentRestoreEntry entry = candidate;
-        if (entry.session_title.empty()) {
-            entry.session_title = deriveSessionTitle(entry.task_excerpt, entry.project_path);
-        }
-        if (entry.run_dir.empty()) {
-            entry.run_dir = entry.state_path.parent_path();
-        }
-        if (!entry.session_id.empty()) {
-            if (auto it = seen_sessions.find(entry.session_id); it != seen_sessions.end()) {
-                if (entry.saved_at > wf_.recent_restore_entries[it->second].saved_at) {
-                    wf_.recent_restore_entries[it->second] = std::move(entry);
-                }
-                return;
-            }
-        }
-        size_t index = wf_.recent_restore_entries.size();
-        wf_.recent_restore_entries.push_back(std::move(entry));
-        if (!wf_.recent_restore_entries.back().session_id.empty()) {
-            seen_sessions[wf_.recent_restore_entries.back().session_id] = index;
-        }
-    };
-
-    std::set<std::wstring> seen_paths;
-    std::map<std::string, size_t> seen_sessions;
-    bool index_loaded = false;
-    std::filesystem::path index_path = sharedRecentSessionIndexPath();
-    std::ifstream input(index_path, std::ios::binary);
-    if (input) {
-        try {
-            json entries = json::parse(std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>()));
-            if (entries.is_array()) {
-                index_loaded = true;
-                for (const auto& item : entries) {
-                    if (auto entry = entry_from_json(item)) {
-                        append_if_valid(*entry, seen_paths, seen_sessions);
-                    }
-                }
-            }
-        } catch (...) {
-        }
+    if (!session_restore_service_) {
+        return;
     }
-
-    if (!index_loaded && wf_.recent_restore_entries.empty() && !recent_restore_fallback_scanned_) {
-        recent_restore_fallback_scanned_ = true;
-        for (const auto& root : recentSessionDiscoveryRoots()) {
-            std::error_code ec;
-            if (root.empty() || !std::filesystem::exists(root, ec)) {
-                continue;
-            }
-            for (std::filesystem::directory_iterator it(
-                     root,
-                     std::filesystem::directory_options::skip_permission_denied,
-                     ec), end;
-                 it != end;
-                 it.increment(ec)) {
-                if (ec) {
-                    ec.clear();
-                    continue;
-                }
-                if (!it->is_directory(ec)) {
-                    if (ec) {
-                        ec.clear();
-                    }
-                    continue;
-                }
-
-                std::filesystem::path direct_state = it->path() / kRestoreStateFileName;
-                std::filesystem::path nested_runs_state = it->path() / "runs" / kRestoreStateFileName;
-                for (const auto& candidate : { direct_state, nested_runs_state }) {
-                    std::error_code candidate_ec;
-                    if (!std::filesystem::exists(candidate, candidate_ec)) {
-                        continue;
-                    }
-                    if (auto entry = entry_from_state_file(candidate)) {
-                        append_if_valid(*entry, seen_paths, seen_sessions);
-                    }
-                }
-            }
-        }
-    }
-
-    std::sort(wf_.recent_restore_entries.begin(), wf_.recent_restore_entries.end(),
-        [](const RecentRestoreEntry& lhs, const RecentRestoreEntry& rhs) {
-            return lhs.saved_at > rhs.saved_at;
-        });
-    if (wf_.recent_restore_entries.size() > kMaxRecentRestoreSessions) {
-        wf_.recent_restore_entries.resize(kMaxRecentRestoreSessions);
-    }
+    session_restore_service_->refreshRecentRestoreEntries({
+        .wf = wf_,
+        .recent_restore_fallback_scanned = recent_restore_fallback_scanned_,
+        .derive_session_title = [](const std::string& task, const std::string& project_path) {
+            return deriveSessionTitle(task, project_path);
+        },
+    });
 }
 
 void AppWindow::showRecentRestoreMenu() {
@@ -6390,370 +5769,44 @@ void AppWindow::showRecentRestoreMenu() {
 }
 
 void AppWindow::persistRestorableSessionState(bool shutdown_snapshot) {
-    if (restore_state_path_.empty()) {
+    if (!session_restore_service_ || !runtime_host_) {
         return;
     }
-
-    auto recent_index_path = sharedRecentSessionIndexPath();
-    auto write_recent_index = [&](const json& entries) {
-        std::error_code ec;
-        std::filesystem::create_directories(recent_index_path.parent_path(), ec);
-        auto tmp = recent_index_path;
-        tmp += L".tmp";
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        out << entries.dump(2);
-        out.close();
-        std::filesystem::rename(tmp, recent_index_path, ec);
-        if (ec) {
-            std::filesystem::remove(recent_index_path, ec);
-            ec.clear();
-            std::filesystem::rename(tmp, recent_index_path, ec);
-        }
-    };
-
-    auto load_recent_index = [&]() -> json {
-        std::ifstream input(recent_index_path, std::ios::binary);
-        if (!input) {
-            return json::array();
-        }
-        try {
-            json parsed = json::parse(std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>()));
-            return parsed.is_array() ? parsed : json::array();
-        } catch (...) {
-            return json::array();
-        }
-    };
-
-    const bool has_meaningful_state = !wf_.current_task_utf8.empty() || !wf_.tree_agents.empty();
-    if (!has_meaningful_state) {
-        std::error_code ec;
-        std::filesystem::remove(restore_state_path_, ec);
-        json entries = load_recent_index();
-        json kept = json::array();
-        for (const auto& item : entries) {
-            if (item.value("session_id", std::string{}) == wf_.session_id) {
-                continue;
-            }
-            kept.push_back(item);
-        }
-        write_recent_index(kept);
-        refreshRecentRestoreEntries();
-        return;
-    }
-
-    json state{
-        {"version", 1},
-        {"session_id", wf_.session_id},
-        {"session_pid", static_cast<unsigned int>(GetCurrentProcessId())},
-        {"saved_at", timestampForFilename()},
-        {"shutdown_state", shutdown_snapshot ? "clean" : "running"},
-        {"shutdown_snapshot", shutdown_snapshot},
-        {"shutdown_reason", wf_.shutdown_reason},
-        {"phase", currentPhaseLabel()},
-        {"team_mode", wf_.run_mode == TeamRunMode::Simple ? "simple" : "full"},
-        {"current_task", wf_.current_task_utf8},
-        {"session_title", wf_.session_title},
-        {"target_project_path", wf_.target_project_path},
-        {"prompt_edit", toUtf8(controlText(prompt_edit_))},
-        {"chat_input", toUtf8(controlText(chat_input_))},
-        {"terminal_input", toUtf8(controlText(terminal_input_))},
-        {"current_tab", current_tab_},
-        {"current_session_chat_start_index", current_session_chat_start_index_},
-        {"selected_agent_id", selected_agent_id_},
-        {"selected_terminal_agent_id", selected_terminal_agent_id_},
-        {"terminal_show_low_signal", terminal_show_low_signal_},
-        {"workers_launched", wf_.workers_launched},
-        {"review_round", wf_.review_round},
-        {"plan_recovery_attempts", wf_.plan_recovery_attempts},
-        {"oversight_round", wf_.oversight_round},
-        {"workers_done", wf_.workers_done},
-        {"workers_errored", wf_.workers_errored},
-        {"plan_review_pending", wf_.plan_review_pending},
-        {"erasmus_plan", sanitizeUtf8(wf_.erasmus_plan)},
-        {"erasmus_history", sanitizeUtf8(wf_.erasmus_history)},
-        {"fenrus_history", sanitizeUtf8(wf_.fenrus_history)},
-        {"deferred_follow_up_notes", wf_.deferred_follow_up_notes},
-        {"simple_execution_agent", wf_.simple_execution_agent},
-        {"simple_supervisor_agent", wf_.simple_supervisor_agent},
-        {"project_scan_status", wf_.project_scan_status},
-        {"project_scan_error", wf_.project_scan_error},
-        {"project_summary", sanitizeUtf8(wf_.project_summary)},
-        {"synthesis_result", sanitizeUtf8(wf_.synthesis_result)},
-        {"validation_result", sanitizeUtf8(wf_.validation_result)},
-        {"synthesis_agent_id", wf_.synthesis_agent_id},
-        {"validation_agent_id", wf_.validation_agent_id},
-        {"mcp_status", wf_.mcp_status},
-        {"mcp_detail", wf_.mcp_detail},
-        {"trust_status", wf_.trust_status},
-        {"pending_trust_project", wf_.pending_trust_project},
-        {"codex_mcp_ready", wf_.codex_mcp_ready},
-        {"network_available", wf_.network_available},
-        {"network_probe_failures", wf_.network_probe_failures},
-        {"default_profile", launchProfileToJson(default_profile_)},
-        {"fenrus_launcher_selection", fenrus_launcher_override_
-            ? launchPresetName(*fenrus_launcher_override_)
-            : std::string("default")},
-        {"fenrus_launcher_follows_shared_profile", fenrus_launcher_sync_with_shared_profile_},
-        {"run_artifact_dir", run_artifact_dir_.u8string()},
-        {"restore_state_path", restore_state_path_.u8string()},
-        {"token_metrics", json{
-            {"total_agent_calls", wf_.token_metrics.total_agent_calls},
-            {"preprocessed_calls", wf_.token_metrics.preprocessed_calls},
-            {"local_llm_calls", wf_.token_metrics.local_llm_calls},
-            {"fallback_count", wf_.token_metrics.fallback_count},
-            {"estimated_tokens_saved", wf_.token_metrics.estimated_tokens_saved},
-            {"interactive_sessions", wf_.token_metrics.interactive_sessions},
-            {"subworker_light_model_launches", wf_.token_metrics.subworker_light_model_launches},
-            {"subworker_strong_model_launches", wf_.token_metrics.subworker_strong_model_launches},
-            {"subworker_escalations", wf_.token_metrics.subworker_escalations},
-        }},
-    };
-
-    {
-        std::lock_guard lock(chat_mutex_);
-        json chat = json::array();
-        for (const auto& line : wf_.chat_lines) {
-            chat.push_back(chatLineToJson(line));
-        }
-        state["chat_lines"] = chat;
-    }
-
-    json tree = json::array();
-    for (const auto& agent : wf_.tree_agents) {
-        tree.push_back(treeAgentToJson(agent));
-    }
-    state["tree_agents"] = tree;
-
-    json overrides = json::object();
-    for (const auto& [agent_id, profile] : agent_overrides_) {
-        overrides[agent_id] = launchProfileToJson(profile);
-    }
-    state["agent_overrides"] = overrides;
-
-    json worker_finished = json::object();
-    for (const auto& [agent_id, done] : wf_.worker_finished) {
-        worker_finished[agent_id] = done;
-    }
-    state["worker_finished"] = worker_finished;
-
-    json last_completed = json::object();
-    for (const auto& [agent_id, response] : wf_.last_completed_response) {
-        last_completed[agent_id] = response;
-    }
-    state["last_completed_response"] = last_completed;
-
-    json worker_subplans = json::object();
-    for (const auto& [agent_id, subplan] : wf_.worker_subplan_states) {
-        worker_subplans[agent_id] = workerSubplanStateToJson(subplan);
-    }
-    state["worker_subplan_states"] = worker_subplans;
-
-    json completion_reviews = json::object();
-    for (const auto& [agent_id, review] : wf_.completion_review_states) {
-        completion_reviews[agent_id] = completionReviewStateToJson(review);
-    }
-    state["completion_review_states"] = completion_reviews;
-
-    json redirects_without_progress = json::object();
-    for (const auto& [agent_id, count] : wf_.worker_redirects_without_progress) {
-        redirects_without_progress[agent_id] = count;
-    }
-    state["worker_redirects_without_progress"] = redirects_without_progress;
-
-    json transcript_sizes = json::object();
-    for (const auto& [agent_id, size] : wf_.worker_transcript_size_at_redirect) {
-        transcript_sizes[agent_id] = size;
-    }
-    state["worker_transcript_size_at_redirect"] = transcript_sizes;
-
-    json last_redirects = json::object();
-    for (const auto& [agent_id, text] : wf_.worker_last_redirect_instruction) {
-        last_redirects[agent_id] = text;
-    }
-    state["worker_last_redirect_instruction"] = last_redirects;
-
-    json leader_sizes = json::object();
-    for (const auto& [agent_id, size] : wf_.leader_transcript_size_at_note) {
-        leader_sizes[agent_id] = size;
-    }
-    state["leader_transcript_size_at_note"] = leader_sizes;
-
-    json leader_notes = json::object();
-    for (const auto& [agent_id, text] : wf_.leader_last_peer_note) {
-        leader_notes[agent_id] = text;
-    }
-    state["leader_last_peer_note"] = leader_notes;
-
-    json erana_advice = json::object();
-    for (const auto& [scope, text] : wf_.erana_advice_by_scope) {
-        erana_advice[scope] = text;
-    }
-    state["erana_advice_by_scope"] = erana_advice;
-
-    json pending = json::object();
-    for (const auto& [agent_id, item] : wf_.pending_agent_resumes) {
-        pending[agent_id] = json{
-            {"prompt", item.prompt},
-            {"tag", item.tag},
-            {"detail", item.detail},
-            {"wait_for_network", item.wait_for_network},
-            {"automatic_retry", item.automatic_retry},
-            {"resume_attempts", item.resume_attempts},
-            {"queued_tick", item.queued_tick},
-            {"next_retry_tick", item.next_retry_tick},
-        };
-    }
-    json legacy_prompt_processes = json::object();
-    for (const auto& [proc_id, tag] : wf_.legacy_prompt_tags) {
-        auto agent_it = wf_.legacy_prompt_agents.find(proc_id);
-        auto prompt_it = wf_.legacy_prompt_bodies.find(proc_id);
-        if (agent_it == wf_.legacy_prompt_agents.end() || prompt_it == wf_.legacy_prompt_bodies.end()) {
-            continue;
-        }
-        if (tag.empty() || agent_it->second.empty() || prompt_it->second.empty()) {
-            continue;
-        }
-        legacy_prompt_processes[proc_id] = json{
-            {"agent_id", agent_it->second},
-            {"tag", tag},
-            {"prompt", prompt_it->second},
-        };
-    }
-    state["legacy_prompt_processes"] = legacy_prompt_processes;
-
-    json processes = json::array();
-    for (auto* proc : agents_.getAll()) {
-        if (!proc) {
-            continue;
-        }
-        json proc_state = proc->snapshotState();
-        std::string base_id = resolveAgentIdForProcess(proc->id);
-        if (!pending.contains(base_id)) {
-            if (proc_state.contains("current_run_task") && proc_state["current_run_task"].is_object()) {
-                const auto& task = proc_state["current_run_task"];
-                pending[base_id] = json{
-                    {"prompt", task.value("prompt", std::string{})},
-                    {"tag", task.value("tag", std::string{})},
-                    {"detail", "This Codex turn was interrupted when Team App closed. Restore and continue this step."},
-                    {"wait_for_network", false},
-                    {"automatic_retry", true},
-                    {"resume_attempts", 0},
-                    {"queued_tick", static_cast<unsigned long long>(GetTickCount64())},
-                    {"next_retry_tick", 0},
-                };
-            } else if (proc_state.contains("failed_run") && proc_state["failed_run"].is_object()) {
-                const auto& failed = proc_state["failed_run"];
-                pending[base_id] = json{
-                    {"prompt", failed.value("prompt", std::string{})},
-                    {"tag", failed.value("tag", std::string{})},
-                    {"detail", failed.value("detail", std::string{})},
-                    {"wait_for_network", false},
-                    {"automatic_retry", failed.value("likely_transient", false)},
-                    {"resume_attempts", 0},
-                    {"queued_tick", static_cast<unsigned long long>(GetTickCount64())},
-                    {"next_retry_tick", 0},
-                };
-            } else if (proc->backend == SessionBackend::LegacyPipe) {
-                auto tag_it = wf_.legacy_prompt_tags.find(proc->id);
-                auto agent_it = wf_.legacy_prompt_agents.find(proc->id);
-                auto prompt_it = wf_.legacy_prompt_bodies.find(proc->id);
-                if (tag_it != wf_.legacy_prompt_tags.end() &&
-                    agent_it != wf_.legacy_prompt_agents.end() &&
-                    prompt_it != wf_.legacy_prompt_bodies.end() &&
-                    !tag_it->second.empty() &&
-                    !prompt_it->second.empty() &&
-                    agent_it->second == base_id) {
-                    pending[base_id] = json{
-                        {"prompt", prompt_it->second},
-                        {"tag", tag_it->second},
-                        {"detail", "This legacy turn was interrupted when Team App closed. Continue to rerun this step."},
-                        {"wait_for_network", false},
-                        {"automatic_retry", false},
-                        {"resume_attempts", 0},
-                        {"queued_tick", static_cast<unsigned long long>(GetTickCount64())},
-                        {"next_retry_tick", 0},
-                    };
-                }
-            }
-        }
-        processes.push_back(std::move(proc_state));
-    }
-    state["pending_agent_resumes"] = pending;
-    state["processes"] = processes;
-
-    std::error_code ec;
-    std::filesystem::create_directories(restore_state_path_.parent_path(), ec);
-    auto tmp = restore_state_path_;
-    tmp += L".tmp";
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        out << state.dump(2);
-    }
-    std::filesystem::rename(tmp, restore_state_path_, ec);
-    if (ec) {
-        std::filesystem::remove(restore_state_path_, ec);
-        ec.clear();
-        std::filesystem::rename(tmp, restore_state_path_, ec);
-    }
-
-    json entries = load_recent_index();
-    json kept = json::array();
-    for (const auto& item : entries) {
-        if (item.value("session_id", std::string{}) == wf_.session_id) {
-            continue;
-        }
-        std::filesystem::path item_state = std::filesystem::u8path(item.value("state_path", std::string{}));
-        if (!item_state.empty() && std::filesystem::exists(item_state, ec)) {
-            kept.push_back(item);
-        }
-    }
-
-    kept.push_back(json{
-        {"session_id", wf_.session_id},
-        {"state_path", restore_state_path_.u8string()},
-        {"run_dir", run_artifact_dir_.u8string()},
-        {"session_title", wf_.session_title},
-        {"task_excerpt", tailExcerpt(wf_.current_task_utf8, 180)},
-        {"phase", currentPhaseLabel()},
-        {"saved_at", state.value("saved_at", std::string{})},
-        {"project_path", wf_.target_project_path},
-        {"session_pid", static_cast<unsigned int>(GetCurrentProcessId())},
-        {"shutdown_state", state.value("shutdown_state", std::string{"running"})},
-    });
-
-    std::sort(kept.begin(), kept.end(), [](const json& lhs, const json& rhs) {
-        return lhs.value("saved_at", std::string{}) > rhs.value("saved_at", std::string{});
-    });
-
-    while (kept.size() > kMaxRecentRestoreSessions) {
-        json removed = kept.back();
-        kept.erase(kept.end() - 1);
-        std::filesystem::path old_run_dir = std::filesystem::u8path(removed.value("run_dir", std::string{}));
-        std::error_code remove_ec;
-        std::filesystem::path old_state = std::filesystem::u8path(removed.value("state_path", std::string{}));
-        bool safe_to_delete = false;
-        if (!old_state.empty() && std::filesystem::exists(old_state, remove_ec)) {
-            try {
-                std::ifstream old_input(old_state, std::ios::binary);
-                json old_payload = json::parse(std::string((std::istreambuf_iterator<char>(old_input)), std::istreambuf_iterator<char>()));
-                safe_to_delete = old_payload.value("shutdown_snapshot", false);
-            } catch (...) {
-                safe_to_delete = false;
-            }
-        } else {
-            safe_to_delete = true;
-        }
-        if (shutdown_snapshot && safe_to_delete && !old_run_dir.empty() && old_run_dir != run_artifact_dir_) {
-            std::filesystem::remove_all(old_run_dir, remove_ec);
-        }
-    }
-
-    write_recent_index(kept);
-    refreshRecentRestoreEntries();
+    session_restore_service_->persistRestorableSessionState({
+        .wf = wf_,
+        .host = *runtime_host_,
+        .chat_mutex = chat_mutex_,
+        .agent_overrides = agent_overrides_,
+        .fenrus_launcher_override = fenrus_launcher_override_,
+        .fenrus_launcher_follows_shared_profile = fenrus_launcher_sync_with_shared_profile_,
+        .run_artifact_dir = run_artifact_dir_,
+        .restore_state_path = restore_state_path_,
+        .default_profile = default_profile_,
+        .current_tab = current_tab_,
+        .current_session_chat_start_index = current_session_chat_start_index_,
+        .selected_agent_id = selected_agent_id_,
+        .selected_terminal_agent_id = selected_terminal_agent_id_,
+        .terminal_show_low_signal = terminal_show_low_signal_,
+        .prompt_edit_text = toUtf8(controlText(prompt_edit_)),
+        .chat_input_text = toUtf8(controlText(chat_input_)),
+        .terminal_input_text = toUtf8(controlText(terminal_input_)),
+        .current_phase_label = [this]() { return currentPhaseLabel(); },
+        .launch_profile_to_json = [](const LaunchProfile& profile) {
+            return launchProfileToJson(profile);
+        },
+        .resolve_agent_id_for_session = [this](std::string_view id) {
+            return resolveAgentIdForProcess(std::string(id));
+        },
+        .refresh_recent_restore_entries = [this]() { refreshRecentRestoreEntries(); },
+    }, shutdown_snapshot);
     wf_.last_restore_state_persist_tick = static_cast<unsigned long long>(GetTickCount64());
 }
 
 bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_path, bool interactive_request) {
+    if (!session_restore_service_ || !runtime_host_) {
+        return false;
+    }
+
     std::filesystem::path state_path = normalizedRestoreStatePath(requested_path);
     if (state_path.empty()) {
         return false;
@@ -6775,163 +5828,113 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
         }
     }
 
-    std::ifstream input(state_path, std::ios::binary);
-    if (!input) {
+    const bool erana_enabled = wf_.erana_enabled;
+    const std::string cli_preset_label = wf_.cli_preset_label;
+    auto recent_restore_entries = wf_.recent_restore_entries;
+    const unsigned long long recent_restore_entries_refresh_tick = wf_.recent_restore_entries_refresh_tick;
+    const unsigned long long last_team_plan_refresh_tick = wf_.last_team_plan_refresh_tick;
+
+    auto restored = session_restore_service_->loadRestoreState({
+        .state_path = state_path,
+        .fallback_session_id = wf_.session_id,
+        .current_tick_ms = static_cast<unsigned long long>(GetTickCount64()),
+        .erana_enabled = erana_enabled,
+        .derive_session_title =
+            [](const std::string& task, const std::string& project_path) {
+                return deriveSessionTitle(task, project_path);
+            },
+        .launch_profile_from_json =
+            [](const json& payload) {
+                return launchProfileFromJson(payload);
+            },
+        .is_recoverable_failed_turn =
+            [](std::string_view detail) {
+                return looksLikeRecoverableCodexExecArgvBug(detail);
+            },
+    });
+    if (!restored) {
         return false;
     }
 
-    json payload;
-    try {
-        payload = json::parse(std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>()));
-    } catch (...) {
-        return false;
-    }
-    std::string restored_shutdown_state = classifyPersistedShutdownState(
-        payload.value("shutdown_state", std::string{}),
-        payload.value("shutdown_snapshot", false),
-        payload.value("session_pid", static_cast<unsigned int>(0)));
+    const std::string restored_shutdown_state = restored->restored_shutdown_state;
 
     abandonProjectScanThread();
-    agents_.clearAll();
-    wf_.legacy_prompt_tags.clear();
-    wf_.legacy_prompt_agents.clear();
-    wf_.legacy_prompt_bodies.clear();
-    wf_.agent_last_stall_recovery_tick.clear();
-    wf_.agent_stall_output_size.clear();
-    wf_.agent_stall_recovery_count.clear();
-    wf_.agent_stall_recovery_scope.clear();
-    wf_.agent_stall_progress_marker.clear();
-    wf_.supervisor_dirty_since_tick.clear();
-    wf_.erana_advice_by_scope.clear();
-    wf_.subworker_escalation_count.clear();
-    wf_.subworker_assigned_complexity.clear();
-    wf_.last_erana_periodic_comment_tick = 0;
-    wf_.initial_erana_warmup_deadline_tick = 0;
-    wf_.initial_erasmus_plan_pending = false;
-    wf_.pending_initial_erasmus_plan_prompt.clear();
-    wf_.had_agent_errors = false;
+    clearRuntimeSessions();
     automation_trust_decision_.reset();
+    restored->wf.erana_enabled = erana_enabled;
+    restored->wf.cli_preset_label = cli_preset_label;
+    restored->wf.recent_restore_entries = std::move(recent_restore_entries);
+    restored->wf.recent_restore_entries_refresh_tick = recent_restore_entries_refresh_tick;
+    restored->wf.last_team_plan_refresh_tick = last_team_plan_refresh_tick;
 
-    std::string restored_session_id = payload.value("session_id", wf_.session_id);
-    if (!trimCopy(restored_session_id).empty()) {
-        wf_.session_id = restored_session_id;
-    }
-    wf_.current_task_utf8 = payload.value("current_task", std::string{});
-    wf_.target_project_path = payload.value("target_project_path", std::string{});
-    wf_.session_title = payload.value("session_title", deriveSessionTitle(wf_.current_task_utf8, wf_.target_project_path));
-    wf_.run_mode = toLowerCopy(payload.value("team_mode", std::string{"full"})) == "full"
-        ? TeamRunMode::Full
-        : TeamRunMode::Simple;
-    wf_.erasmus_plan = payload.value("erasmus_plan", std::string{});
-    wf_.erasmus_history = payload.value("erasmus_history", std::string{});
-    wf_.fenrus_history = payload.value("fenrus_history", std::string{});
-    wf_.erana_advice_by_scope.clear();
-    if (payload.contains("erana_advice_by_scope") && payload["erana_advice_by_scope"].is_object()) {
-        for (auto it = payload["erana_advice_by_scope"].begin(); it != payload["erana_advice_by_scope"].end(); ++it) {
-            if (it.value().is_string()) {
-                wf_.erana_advice_by_scope[it.key()] = it.value().get<std::string>();
-            }
-        }
-    }
-    wf_.deferred_follow_up_notes.clear();
-    if (payload.contains("deferred_follow_up_notes") && payload["deferred_follow_up_notes"].is_array()) {
-        for (const auto& item : payload["deferred_follow_up_notes"]) {
-            if (item.is_string()) {
-                wf_.deferred_follow_up_notes.push_back(item.get<std::string>());
-            }
-        }
-    }
-    wf_.simple_execution_agent = payload.value("simple_execution_agent", std::string{});
-    wf_.simple_supervisor_agent = payload.value("simple_supervisor_agent", std::string{});
-    wf_.project_summary = payload.value("project_summary", std::string{});
-    wf_.project_scan_status = payload.value("project_scan_status", wf_.project_summary.empty() ? "idle" : "ok");
-    wf_.project_scan_error = payload.value("project_scan_error", std::string{});
-    wf_.synthesis_result = payload.value("synthesis_result", std::string{});
-    wf_.validation_result = payload.value("validation_result", std::string{});
-    wf_.synthesis_agent_id = payload.value("synthesis_agent_id", std::string{"erasmus"});
-    wf_.validation_agent_id = payload.value("validation_agent_id", std::string{"fenrus"});
-    wf_.workers_launched = payload.value("workers_launched", false);
-    wf_.review_round = payload.value("review_round", 0);
-    wf_.plan_recovery_attempts = payload.value("plan_recovery_attempts", 0);
-    wf_.oversight_round = payload.value("oversight_round", 0);
-    wf_.workers_done = payload.value("workers_done", 0);
-    wf_.workers_errored = payload.value("workers_errored", 0);
-    wf_.plan_review_pending = payload.value("plan_review_pending", false);
-    wf_.mcp_status = payload.value("mcp_status", std::string{"not_checked"});
-    wf_.mcp_detail = payload.value("mcp_detail", std::string{});
-    wf_.trust_status = payload.value("trust_status", std::string{"not_checked"});
-    wf_.pending_trust_project = payload.value("pending_trust_project", std::string{});
-    wf_.codex_mcp_ready = payload.value("codex_mcp_ready", false);
-    wf_.network_available = payload.value("network_available", true);
-    wf_.network_probe_failures = payload.value("network_probe_failures", wf_.network_available ? 0 : kNetworkFailureConfirmationCount);
-    current_tab_ = payload.value("current_tab", 0);
-    selected_agent_id_ = payload.value("selected_agent_id", std::string{});
-    selected_terminal_agent_id_ = payload.value("selected_terminal_agent_id", std::string{});
-    terminal_show_low_signal_ = payload.value("terminal_show_low_signal", false);
+    current_tab_ = restored->current_tab;
+    selected_agent_id_ = restored->selected_agent_id;
+    selected_terminal_agent_id_ = restored->selected_terminal_agent_id;
+    terminal_show_low_signal_ = restored->terminal_show_low_signal;
     Button_SetCheck(terminal_trace_check_, terminal_show_low_signal_ ? BST_CHECKED : BST_UNCHECKED);
 
-    auto phase_from_label = [](std::string value) {
-        value = toLowerCopy(trimCopy(value));
-        if (value == "planning") return Phase::Planning;
-        if (value == "execution") return Phase::Execution;
-        if (value == "synthesis") return Phase::Synthesis;
-        if (value == "validation") return Phase::Validation;
-        if (value == "complete") return Phase::Complete;
-        return Phase::Idle;
-    };
-    wf_.phase = phase_from_label(payload.value("phase", std::string{"idle"}));
-
-    default_profile_ = payload.contains("default_profile") && payload["default_profile"].is_object()
-        ? launchProfileFromJson(payload["default_profile"])
-        : LaunchProfile{};
+    default_profile_ = restored->default_profile;
     refreshDefaultLauncherUi();
 
-    agent_overrides_.clear();
-    if (payload.contains("agent_overrides") && payload["agent_overrides"].is_object()) {
-        for (auto it = payload["agent_overrides"].begin(); it != payload["agent_overrides"].end(); ++it) {
-            if (it.value().is_object()) {
-                agent_overrides_[it.key()] = launchProfileFromJson(it.value());
-            }
-        }
-    }
+    agent_overrides_ = restored->agent_overrides;
     syncOverridesWithDefaultLauncher(default_profile_);
 
-    fenrus_launcher_override_.reset();
-    fenrus_launcher_sync_with_shared_profile_ = false;
-    std::string fenrus_selection = toLowerCopy(trimCopy(
-        payload.value("fenrus_launcher_selection", std::string{})));
-    if (!fenrus_selection.empty() && fenrus_selection != "default") {
-        fenrus_launcher_override_ = launchPresetFromName(fenrus_selection);
-        fenrus_launcher_sync_with_shared_profile_ =
-            payload.value("fenrus_launcher_follows_shared_profile", false);
-    } else if (auto it = agent_overrides_.find("fenrus");
-               it != agent_overrides_.end() && !it->second.use_default) {
-        fenrus_launcher_override_ = it->second.preset;
-    }
+    fenrus_launcher_override_ = restored->fenrus_launcher_override;
+    fenrus_launcher_sync_with_shared_profile_ =
+        restored->fenrus_launcher_follows_shared_profile;
     refreshFenrusLauncherUi();
     syncManagedFenrusLauncherOverride();
 
-    wf_.tree_agents.clear();
-    if (payload.contains("tree_agents") && payload["tree_agents"].is_array()) {
-        for (const auto& item : payload["tree_agents"]) {
-            wf_.tree_agents.push_back(treeAgentFromJson(item));
-        }
-    }
-    if (wf_.erana_enabled && !findTreeAgent(wf_.tree_agents, kEranaId)) {
-        wf_.tree_agents.push_back({ kEranaId, L"Erana", "overseer", "waiting", {} });
-    }
+    auto* restored_ptr = &*restored;
+    const auto replay = session_restore_service_->replayRestoreSessions({
+        .data = *restored,
+        .current_tick_ms = static_cast<unsigned long long>(GetTickCount64()),
+        .restore_runtime_session = [this](const nlohmann::json& state) {
+            return restoreRuntimeSession(state);
+        },
+        .resolve_agent_id_for_session = [restored_ptr](std::string_view process_id) {
+            if (auto it = restored_ptr->wf.legacy_prompt_agents.find(std::string(process_id));
+                it != restored_ptr->wf.legacy_prompt_agents.end()) {
+                return it->second;
+            }
 
+            std::vector<const TreeAgent*> flat;
+            flattenTreeAgents(restored_ptr->wf.tree_agents, flat);
+
+            std::string best;
+            for (const TreeAgent* agent : flat) {
+                if (!agent) {
+                    continue;
+                }
+                if (process_id == agent->id ||
+                    startsWith(process_id, agent->id + "-") ||
+                    startsWith(process_id, agent->id + " ")) {
+                    if (agent->id.size() > best.size()) {
+                        best = agent->id;
+                    }
+                }
+            }
+            return best;
+        },
+        .is_recoverable_failed_turn = [](std::string_view detail) {
+            return looksLikeRecoverableCodexExecArgvBug(detail);
+        },
+        .parse_validation_follow_up_task = [](std::string_view response) {
+            return parseValidationFollowUpTask(response);
+        },
+        .ensure_validation_follow_up_indicator =
+            [](std::string validation, std::string_view follow_up_task) {
+                return ensureValidationFollowUpIndicator(
+                    std::move(validation), follow_up_task);
+            },
+    });
+    const bool normalized_phase_on_restore = replay.normalized_phase_on_restore;
+    const std::string restored_follow_up_task = replay.restored_follow_up_task;
+
+    wf_ = std::move(restored->wf);
     {
         std::lock_guard lock(chat_mutex_);
-        wf_.chat_lines.clear();
-        if (payload.contains("chat_lines") && payload["chat_lines"].is_array()) {
-            for (const auto& line : payload["chat_lines"]) {
-                wf_.chat_lines.push_back(chatLineFromJson(line));
-            }
-        }
-        current_session_chat_start_index_ = std::min(
-            payload.value("current_session_chat_start_index", static_cast<size_t>(0)),
-            wf_.chat_lines.size());
+        current_session_chat_start_index_ = restored->current_session_chat_start_index;
     }
     // Defer the expensive chat display rebuild — with hundreds of chat lines,
     // the rich-text append loop blocks the UI thread for seconds.  Rebuild
@@ -6943,194 +5946,9 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
     }
     refreshTeamPlanFile();
 
-    wf_.worker_finished.clear();
-    if (payload.contains("worker_finished") && payload["worker_finished"].is_object()) {
-        for (auto it = payload["worker_finished"].begin(); it != payload["worker_finished"].end(); ++it) {
-            wf_.worker_finished[it.key()] = it.value().get<bool>();
-        }
-    }
-
-    wf_.last_completed_response.clear();
-    if (payload.contains("last_completed_response") && payload["last_completed_response"].is_object()) {
-        for (auto it = payload["last_completed_response"].begin(); it != payload["last_completed_response"].end(); ++it) {
-            wf_.last_completed_response[it.key()] = it.value().get<std::string>();
-        }
-    }
-
-    wf_.worker_subplan_states.clear();
-    if (payload.contains("worker_subplan_states") && payload["worker_subplan_states"].is_object()) {
-        for (auto it = payload["worker_subplan_states"].begin(); it != payload["worker_subplan_states"].end(); ++it) {
-            wf_.worker_subplan_states[it.key()] = workerSubplanStateFromJson(it.value());
-        }
-    }
-
-    wf_.completion_review_states.clear();
-    if (payload.contains("completion_review_states") && payload["completion_review_states"].is_object()) {
-        for (auto it = payload["completion_review_states"].begin(); it != payload["completion_review_states"].end(); ++it) {
-            wf_.completion_review_states[it.key()] = completionReviewStateFromJson(it.value());
-        }
-    }
-
-    wf_.worker_redirects_without_progress.clear();
-    if (payload.contains("worker_redirects_without_progress") && payload["worker_redirects_without_progress"].is_object()) {
-        for (auto it = payload["worker_redirects_without_progress"].begin(); it != payload["worker_redirects_without_progress"].end(); ++it) {
-            wf_.worker_redirects_without_progress[it.key()] = it.value().get<int>();
-        }
-    }
-
-    wf_.worker_transcript_size_at_redirect.clear();
-    if (payload.contains("worker_transcript_size_at_redirect") && payload["worker_transcript_size_at_redirect"].is_object()) {
-        for (auto it = payload["worker_transcript_size_at_redirect"].begin(); it != payload["worker_transcript_size_at_redirect"].end(); ++it) {
-            wf_.worker_transcript_size_at_redirect[it.key()] = it.value().get<size_t>();
-        }
-    }
-
-    wf_.worker_last_redirect_instruction.clear();
-    if (payload.contains("worker_last_redirect_instruction") && payload["worker_last_redirect_instruction"].is_object()) {
-        for (auto it = payload["worker_last_redirect_instruction"].begin(); it != payload["worker_last_redirect_instruction"].end(); ++it) {
-            wf_.worker_last_redirect_instruction[it.key()] = it.value().get<std::string>();
-        }
-    }
-
-    wf_.leader_transcript_size_at_note.clear();
-    if (payload.contains("leader_transcript_size_at_note") && payload["leader_transcript_size_at_note"].is_object()) {
-        for (auto it = payload["leader_transcript_size_at_note"].begin(); it != payload["leader_transcript_size_at_note"].end(); ++it) {
-            wf_.leader_transcript_size_at_note[it.key()] = it.value().get<size_t>();
-        }
-    }
-
-    wf_.leader_last_peer_note.clear();
-    if (payload.contains("leader_last_peer_note") && payload["leader_last_peer_note"].is_object()) {
-        for (auto it = payload["leader_last_peer_note"].begin(); it != payload["leader_last_peer_note"].end(); ++it) {
-            wf_.leader_last_peer_note[it.key()] = it.value().get<std::string>();
-        }
-    }
-
-    wf_.subworker_escalation_count.clear();
-    wf_.subworker_assigned_complexity.clear();
-
-    wf_.token_metrics = {};
-    if (payload.contains("token_metrics") && payload["token_metrics"].is_object()) {
-        const auto& metrics = payload["token_metrics"];
-        wf_.token_metrics.total_agent_calls = metrics.value("total_agent_calls", 0);
-        wf_.token_metrics.preprocessed_calls = metrics.value("preprocessed_calls", 0);
-        wf_.token_metrics.local_llm_calls = metrics.value("local_llm_calls", 0);
-        wf_.token_metrics.fallback_count = metrics.value("fallback_count", 0);
-        wf_.token_metrics.estimated_tokens_saved = metrics.value("estimated_tokens_saved", 0);
-        wf_.token_metrics.interactive_sessions = metrics.value("interactive_sessions", 0);
-        wf_.token_metrics.subworker_light_model_launches = metrics.value("subworker_light_model_launches", 0);
-        wf_.token_metrics.subworker_strong_model_launches = metrics.value("subworker_strong_model_launches", 0);
-        wf_.token_metrics.subworker_escalations = metrics.value("subworker_escalations", 0);
-    }
-
-    wf_.pending_agent_resumes.clear();
-    wf_.legacy_prompt_tags.clear();
-    wf_.legacy_prompt_agents.clear();
-    wf_.legacy_prompt_bodies.clear();
-    if (payload.contains("pending_agent_resumes") && payload["pending_agent_resumes"].is_object()) {
-        for (auto it = payload["pending_agent_resumes"].begin(); it != payload["pending_agent_resumes"].end(); ++it) {
-            PendingResume resume;
-            resume.prompt = it.value().value("prompt", std::string{});
-            resume.tag = it.value().value("tag", std::string{});
-            resume.detail = it.value().value("detail", std::string{});
-            resume.wait_for_network = it.value().value("wait_for_network", false);
-            resume.automatic_retry =
-                it.value().value("automatic_retry", true) ||
-                looksLikeRecoverableCodexExecArgvBug(resume.detail);
-            resume.resume_attempts = it.value().value("resume_attempts", 0);
-            resume.queued_tick = it.value().value("queued_tick", static_cast<unsigned long long>(GetTickCount64()));
-            resume.next_retry_tick = 0;
-            wf_.pending_agent_resumes[it.key()] = std::move(resume);
-        }
-    }
-    if (payload.contains("legacy_prompt_processes") && payload["legacy_prompt_processes"].is_object()) {
-        for (auto it = payload["legacy_prompt_processes"].begin();
-             it != payload["legacy_prompt_processes"].end();
-             ++it) {
-            wf_.legacy_prompt_tags[it.key()] = it.value().value("tag", std::string{});
-            wf_.legacy_prompt_agents[it.key()] = it.value().value("agent_id", std::string{});
-            wf_.legacy_prompt_bodies[it.key()] = it.value().value("prompt", std::string{});
-        }
-    }
-
-    if (payload.contains("processes") && payload["processes"].is_array()) {
-        for (const auto& item : payload["processes"]) {
-            AgentProcess* proc = agents_.restore(item);
-            if (!proc) {
-                continue;
-            }
-            std::string base_id = resolveAgentIdForProcess(proc->id);
-            if (!wf_.pending_agent_resumes.contains(base_id)) {
-                if (item.contains("current_run_task") && item["current_run_task"].is_object()) {
-                    PendingResume resume;
-                    resume.prompt = item["current_run_task"].value("prompt", std::string{});
-                    resume.tag = item["current_run_task"].value("tag", std::string{});
-                    resume.detail = "This Codex turn was interrupted when Team App closed. Continue to rerun this step.";
-                    resume.automatic_retry = true;
-                    resume.queued_tick = static_cast<unsigned long long>(GetTickCount64());
-                    wf_.pending_agent_resumes[base_id] = std::move(resume);
-                } else if (item.contains("failed_run") && item["failed_run"].is_object()) {
-                    PendingResume resume;
-                    resume.prompt = item["failed_run"].value("prompt", std::string{});
-                    resume.tag = item["failed_run"].value("tag", std::string{});
-                    resume.detail = item["failed_run"].value("detail", std::string{});
-                    resume.automatic_retry =
-                        item["failed_run"].value("likely_transient", false) ||
-                        looksLikeRecoverableCodexExecArgvBug(resume.detail);
-                    resume.queued_tick = static_cast<unsigned long long>(GetTickCount64());
-                    wf_.pending_agent_resumes[base_id] = std::move(resume);
-                }
-            }
-        }
-    }
-
-    for (const auto& [agent_id, _] : wf_.pending_agent_resumes) {
-        if (TreeAgent* agent = findTreeAgentMutable(wf_.tree_agents, agent_id)) {
-            if (agent->status != "done" && agent->status != "complete") {
-                agent->status = "paused";
-            }
-        }
-    }
-
-    bool normalized_phase_on_restore = false;
-    if (wf_.run_mode == TeamRunMode::Full &&
-        wf_.workers_launched &&
-        (wf_.phase == Phase::Synthesis || wf_.phase == Phase::Validation)) {
-        int completed_workers = 0;
-        for (const auto& worker_id : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
-            if (wf_.worker_finished[worker_id]) {
-                ++completed_workers;
-            }
-        }
-        wf_.workers_done = completed_workers;
-
-        bool has_open_execution_work = wf_.workers_done < kWorkerCount;
-        if (!has_open_execution_work) {
-            for (const auto& [subject_id, _] : wf_.completion_review_states) {
-                if (!wf_.worker_finished[subject_id]) {
-                    has_open_execution_work = true;
-                    break;
-                }
-            }
-        }
-        if (has_open_execution_work) {
-            wf_.synthesis_result.clear();
-            wf_.validation_result.clear();
-            wf_.phase = Phase::Execution;
-            wf_.oversight_round = 0;
-            normalized_phase_on_restore = true;
-        }
-    }
-
-    std::string restored_follow_up_task;
-    if (wf_.phase == Phase::Complete && !wf_.validation_result.empty()) {
-        restored_follow_up_task = parseValidationFollowUpTask(wf_.validation_result);
-        wf_.validation_result = ensureValidationFollowUpIndicator(wf_.validation_result, restored_follow_up_task);
-    }
-
-    SetWindowTextW(prompt_edit_, toWide(payload.value("prompt_edit", std::string{})).c_str());
-    SetWindowTextW(chat_input_, toWide(payload.value("chat_input", std::string{})).c_str());
-    SetWindowTextW(terminal_input_, toWide(payload.value("terminal_input", std::string{})).c_str());
+    SetWindowTextW(prompt_edit_, toWide(restored->prompt_edit_text).c_str());
+    SetWindowTextW(chat_input_, toWide(restored->chat_input_text).c_str());
+    SetWindowTextW(terminal_input_, toWide(restored->terminal_input_text).c_str());
     refreshSessionTitleUi();
 
     refreshTree();
@@ -7188,78 +6006,32 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
     }
     appendRunLogEvent("session_restored", state_path.string());
 
-    // Post-restore repair: recover wf_.erasmus_plan from process output buffers
-    // if it's empty but a plan process produced substantial output.  This handles
-    // sessions where the stream-json result field only captured the last turn
-    // (e.g. "Memory saved...") instead of the full multi-turn plan.
-    if (trimCopy(wf_.erasmus_plan).empty() && wf_.phase == Phase::Planning) {
-        std::string best_plan;
-        for (auto* proc : agents_.getAll()) {
-            if (!proc || proc->outputBuffer.size() < 200) {
-                continue;
-            }
-            std::string base = resolveAgentIdForProcess(proc->id);
-            if (base != "erasmus") {
-                continue;
-            }
-            // Extract the longest block of non-trace text from the output.
-            std::string current_block;
-            std::istringstream stream(proc->outputBuffer);
-            std::string line;
-            while (std::getline(stream, line)) {
-                if (startsWith(line, "[Claude] tool:") ||
-                    startsWith(line, "[Team App]")) {
-                    if (current_block.size() > best_plan.size()) {
-                        best_plan = current_block;
-                    }
-                    current_block.clear();
-                } else {
-                    if (!current_block.empty()) {
-                        current_block += '\n';
-                    }
-                    current_block += line;
-                }
-            }
-            if (current_block.size() > best_plan.size()) {
-                best_plan = current_block;
-            }
-        }
-        // Strip any trailing [Claude] tool traces that leaked into the block.
-        while (true) {
-            auto pos = best_plan.rfind("[Claude] tool:");
-            if (pos == std::string::npos) break;
-            best_plan.erase(pos);
-        }
-        best_plan = trimCopy(best_plan);
-        if (best_plan.size() > 200) {
-            wf_.erasmus_plan = best_plan;
-            wf_.erasmus_history = best_plan;
-            addChatLine(L"Erasmus", toWide(best_plan), kErasmusColor, true);
-            addChatLine(L"System", L"Recovered Erasmus plan from process output ("
-                + std::to_wstring(best_plan.size()) + L" chars).", kDimText);
-            wf_.plan_review_pending = true;
-            // Clear any stale erasmus pending resume — the plan is now available,
-            // so the state audit will dispatch Fenrus for review instead.
-            wf_.pending_agent_resumes.erase("erasmus");
-            if (TreeAgent* agent = findTreeAgentMutable(wf_.tree_agents, "erasmus")) {
-                agent->status = leaderBaselineStatus("erasmus");
-            }
-        }
+    const auto restore_repair = session_restore_service_->repairRestoredRuntimeState({
+        .wf = wf_,
+        .host = *runtime_host_,
+        .resolve_agent_id_for_session = [this](std::string_view process_id) {
+            return resolveAgentIdForProcess(std::string(process_id));
+        },
+        .leader_baseline_status = [this](const std::string& agent_id) {
+            return leaderBaselineStatus(agent_id);
+        },
+    });
+    if (!restore_repair.recovered_erasmus_plan.empty()) {
+        addChatLine(
+            L"Erasmus",
+            toWide(restore_repair.recovered_erasmus_plan),
+            kErasmusColor,
+            true);
+        addChatLine(
+            L"System",
+            L"Recovered Erasmus plan from process output (" +
+                std::to_wstring(restore_repair.recovered_erasmus_plan.size()) + L" chars).",
+            kDimText);
     }
-
-    // Mark restored processes as Done if they have no real OS process,
-    // no active task, and no queued work.  These are zombies from a prior
-    // session that finished but didn't get their status updated before shutdown.
-    for (auto* proc : agents_.getAll()) {
-        if (!proc) {
-            continue;
-        }
-        if (proc->status == AgentStatus::Running && !proc->hProcess &&
-            !proc->awaitingResponse() && !proc->hasFinishedRun()) {
-            std::lock_guard lock(proc->outputMutex);
-            proc->status = AgentStatus::Done;
-            proc->completionHandled = true;
-        }
+    if (restore_repair.normalized_stale_sessions > 0) {
+        appendRunLogEvent(
+            "restore_normalized_stale_sessions",
+            std::to_string(restore_repair.normalized_stale_sessions));
     }
 
     if (!restored_follow_up_task.empty()) {
@@ -7282,470 +6054,88 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
 }
 
 void AppWindow::shutdownAutomation() {
-    appendFile(automation_events_path_,
-        json{
-            {"ts", static_cast<unsigned long long>(GetTickCount64())},
-            {"type", "session_end"},
-            {"pid", static_cast<unsigned int>(GetCurrentProcessId())},
-            {"automation_prefix", automation_prefix_},
-            {"shutdown_reason", wf_.shutdown_reason},
-            {"run_log_path", run_log_path_.u8string()}
-        }.dump());
-    removeBeaconEntry();
+    if (!automation_controller_) {
+        return;
+    }
+    automation_controller_->shutdown(
+        {automation_prefix_,
+         automation_cmd_path_,
+         automation_resp_path_,
+         automation_events_path_,
+         run_log_path_,
+         artifact_dir_,
+         run_artifact_dir_,
+         restore_state_path_,
+         auto_last_seq_,
+         keep_automation_artifacts_,
+         headless_prompts_,
+         automation_trust_decision_},
+        wf_);
 }
 
 void AppWindow::writeBeaconFile() {
-    std::error_code ec;
-    std::filesystem::path beacon_dir = std::filesystem::temp_directory_path(ec) / "wizard_team_app";
-    std::filesystem::create_directories(beacon_dir, ec);
-    std::filesystem::path beacon_path = beacon_dir / "active_instances.json";
-
-    json instances = json::array();
-    // Read existing entries (other running instances)
-    {
-        std::ifstream input(beacon_path, std::ios::binary);
-        if (input) {
-            std::string data((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-            input.close();
-            try {
-                json existing = json::parse(data);
-                if (existing.is_array()) {
-                    DWORD my_pid = GetCurrentProcessId();
-                    for (const auto& entry : existing) {
-                        DWORD pid = entry.value("pid", 0u);
-                        if (pid == my_pid) continue;
-                        // Check if the process is still alive
-                        HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-                        if (hProc) {
-                            DWORD exit_code = 0;
-                            if (GetExitCodeProcess(hProc, &exit_code) && exit_code == STILL_ACTIVE) {
-                                instances.push_back(entry);
-                            }
-                            CloseHandle(hProc);
-                        }
-                    }
-                }
-            } catch (...) {}
-        }
+    if (!automation_controller_) {
+        return;
     }
-
-    // Add our entry
-    json my_entry;
-    my_entry["pid"] = static_cast<unsigned int>(GetCurrentProcessId());
-    my_entry["hwnd"] = static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(hwnd_));
-    my_entry["session_id"] = wf_.session_id;
-    my_entry["artifact_dir"] = artifact_dir_.u8string();
-    my_entry["cmd_path"] = automation_cmd_path_.u8string();
-    my_entry["resp_path"] = automation_resp_path_.u8string();
-    my_entry["events_path"] = automation_events_path_.u8string();
-    my_entry["run_artifact_dir"] = run_artifact_dir_.u8string();
-    my_entry["started_at"] = static_cast<unsigned long long>(GetTickCount64());
-    instances.push_back(my_entry);
-
-    std::ofstream out(beacon_path, std::ios::binary | std::ios::trunc);
-    if (out) {
-        out << instances.dump(2);
-    }
-}
-
-void AppWindow::removeBeaconEntry() {
-    std::error_code ec;
-    std::filesystem::path beacon_path = std::filesystem::temp_directory_path(ec) / "wizard_team_app" / "active_instances.json";
-    if (!std::filesystem::exists(beacon_path, ec)) return;
-
-    std::ifstream input(beacon_path, std::ios::binary);
-    if (!input) return;
-    std::string data((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-    input.close();
-
-    try {
-        json existing = json::parse(data);
-        if (!existing.is_array()) return;
-
-        json remaining = json::array();
-        DWORD my_pid = GetCurrentProcessId();
-        for (const auto& entry : existing) {
-            if (entry.value("pid", 0u) != my_pid) {
-                remaining.push_back(entry);
-            }
-        }
-
-        std::ofstream out(beacon_path, std::ios::binary | std::ios::trunc);
-        if (out) {
-            out << remaining.dump(2);
-        }
-    } catch (...) {}
+    automation_controller_->writeBeaconFile(
+        {automation_prefix_,
+         automation_cmd_path_,
+         automation_resp_path_,
+         automation_events_path_,
+         run_log_path_,
+         artifact_dir_,
+         run_artifact_dir_,
+         restore_state_path_,
+         auto_last_seq_,
+         keep_automation_artifacts_,
+         headless_prompts_,
+         automation_trust_decision_},
+        wf_,
+        reinterpret_cast<uintptr_t>(hwnd_));
 }
 
 bool AppWindow::ensureCodexEnvironment(const LaunchProfile& profile, const std::string& cwd) {
-    if (!isExecPreset(profile.preset)) {
-        return true;
-    }
-    if (profile.preset == LaunchPreset::ClaudeCode) {
-        if (!claudeCliAvailable()) {
-            wf_.mcp_status = "missing_claude";
-            wf_.mcp_detail = "Claude Code CLI was not found in PATH and no override command resolved to claude.";
-            return false;
-        }
-    } else {
-        if (!codexCliAvailable()) {
-            wf_.mcp_status = "missing_codex";
-            wf_.mcp_detail = "Codex CLI was not found in PATH and no override command resolved to codex.";
-            return false;
-        }
-    }
-    if (!ensureCodexMcpServer()) {
+    if (!environment_service_) {
         return false;
     }
-    return ensureProjectTrust(cwd);
+    const auto result = environment_service_->ensureCodexEnvironment(
+        wf_,
+        default_profile_,
+        profile,
+        cwd,
+        cliPresetLabel(),
+        headless_prompts_,
+        automation_trust_decision_,
+        wf_.target_project_path);
+    if (result.restart_project_scan_now) {
+        startProjectScan("trust approved");
+    }
+    return result.ok;
 }
 
 bool AppWindow::ensureCodexMcpServer() {
-    if (wf_.codex_mcp_ready) {
-        return true;
-    }
-    wf_.mcp_detail.clear();
-    bool use_claude = isExecPreset(default_profile_.preset) &&
-                      default_profile_.preset == LaunchPreset::ClaudeCode;
-    std::string codex_cli = use_claude ? resolveClaudeCliPath() : resolveCodexCliPath();
-    std::string mcp_name = use_claude ? "wizard-claude" : "wizard-codex";
-    std::string env_key = use_claude ? "WIZARD_CLAUDE_BINARY" : "WIZARD_CODEX_BINARY";
-    if (codex_cli.empty()) {
-        wf_.mcp_status = use_claude ? "missing_claude" : "missing_codex";
-        wf_.mcp_detail = use_claude
-            ? "resolveClaudeCliPath returned an empty path."
-            : "resolveCodexCliPath returned an empty path.";
-        return false;
-    }
-
-    std::filesystem::path repo_root = resolveRepoRoot();
-    std::filesystem::path bridge_binary = repo_root / "build" / "wizard_erasmus.exe";
-    std::filesystem::path bridge_script = repo_root / "src" / "mcp" / "codex_bridge_server.py";
-
-    if (repo_root.empty() || !std::filesystem::exists(bridge_binary) || !std::filesystem::exists(bridge_script)) {
-        wf_.mcp_status = "missing_bridge";
-        wf_.mcp_detail = "Could not find build/wizard_erasmus.exe and src/mcp/codex_bridge_server.py from the Team App repo root.";
-        return false;
-    }
-
-    auto mcp_entry_matches = [&](const CommandResult& get_result) {
-        try {
-            json payload = json::parse(get_result.stdout_output);
-            if (!payload.is_object() || !payload.contains("transport") || !payload["transport"].is_object()) {
-                return false;
-            }
-            const json& transport = payload["transport"];
-            std::string command = toLowerCopy(transport.value("command", std::string{}));
-            if (command.find("python") == std::string::npos) {
-                return false;
-            }
-            bool script_match = false;
-            if (transport.contains("args") && transport["args"].is_array()) {
-                for (const auto& arg : transport["args"]) {
-                    if (arg.is_string() &&
-                        normalizedPathKey(std::filesystem::u8path(arg.get<std::string>())) ==
-                            normalizedPathKey(bridge_script)) {
-                        script_match = true;
-                        break;
-                    }
-                }
-            }
-            if (!script_match || !transport.contains("env") || !transport["env"].is_object()) {
-                return false;
-            }
-            return normalizedPathKey(std::filesystem::u8path(
-                       transport["env"].value(env_key, std::string{}))) ==
-                normalizedPathKey(bridge_binary);
-        } catch (...) {
-            return false;
-        }
-    };
-
-    std::vector<std::string> get_args = { codex_cli, "mcp", "get", mcp_name };
-    if (!use_claude) {
-        get_args.push_back("--json");
-    }
-    auto get = agents_.runCommand(get_args, repo_root.string(), 15000);
-    bool needs_update = true;
-    auto text_output_matches = [&](const CommandResult& result) {
-        std::string combined = result.stdout_output + result.stderr_output;
-        return combined.find(bridge_script.filename().string()) != std::string::npos &&
-               combined.find(bridge_binary.filename().string()) != std::string::npos;
-    };
-    if (get.success) {
-        bool matches = use_claude ? text_output_matches(get) : mcp_entry_matches(get);
-        if (matches) {
-            needs_update = false;
-            wf_.mcp_detail = mcp_name + " MCP bridge verified";
-        } else {
-            auto remove = agents_.runCommand(
-                std::vector<std::string>{ codex_cli, "mcp", "remove", mcp_name },
-                repo_root.string(),
-                15000);
-            if (!remove.success) {
-                wf_.mcp_status = remove.timed_out ? "repair_timeout" : "repair_failed";
-                wf_.mcp_detail = describeCommandResult("mcp remove " + mcp_name, remove);
-                return false;
-            }
-            wf_.mcp_status = "repaired";
-            wf_.mcp_detail = mcp_name + " MCP bridge config changed and was removed before reinstall";
-        }
-    } else if (get.timed_out) {
-        wf_.mcp_status = "query_timeout";
-        wf_.mcp_detail = describeCommandResult("mcp get " + mcp_name, get);
-        return false;
-    } else if (!get.stdout_output.empty() || !get.stderr_output.empty()) {
-        wf_.mcp_detail = describeCommandResult("mcp get " + mcp_name, get);
-    }
-
-    if (needs_update) {
-        std::vector<std::string> add_args;
-        if (use_claude) {
-            // claude mcp add -e KEY=VALUE name -- python script.py
-            add_args = {
-                codex_cli, "mcp", "add",
-                "-e", env_key + "=" + bridge_binary.string(),
-                mcp_name, "--", "python", bridge_script.string(),
-            };
-        } else {
-            // codex mcp add name --env KEY=VALUE -- python script.py
-            add_args = {
-                codex_cli, "mcp", "add",
-                mcp_name, "--env", env_key + "=" + bridge_binary.string(),
-                "--", "python", bridge_script.string(),
-            };
-        }
-        auto add = agents_.runCommand(add_args, repo_root.string(), 20000);
-        if (!add.success) {
-            wf_.mcp_status = add.timed_out ? "add_timeout" : "add_failed";
-            wf_.mcp_detail = describeCommandResult("mcp add " + mcp_name, add);
-            return false;
-        }
-        if (wf_.mcp_status == "repaired") {
-            wf_.mcp_detail = mcp_name + " MCP bridge repaired";
-        } else {
-            wf_.mcp_detail = mcp_name + " MCP bridge installed";
-        }
-    }
-
-    wf_.codex_mcp_ready = true;
-    wf_.mcp_status = (wf_.mcp_status == "repaired") ? "ready_repaired" : "ready";
-    return true;
+    return environment_service_ && environment_service_->ensureCodexMcpServer(wf_, default_profile_);
 }
 
 bool AppWindow::ensureProjectTrust(const std::string& cwd) {
-    auto same_project_path = [this](const std::filesystem::path& path) {
-        if (wf_.target_project_path.empty()) {
-            return false;
-        }
-        auto lhs = std::filesystem::absolute(path).lexically_normal().wstring();
-        auto rhs = std::filesystem::absolute(std::filesystem::u8path(wf_.target_project_path)).lexically_normal().wstring();
-        std::replace(lhs.begin(), lhs.end(), L'/', L'\\');
-        std::replace(rhs.begin(), rhs.end(), L'/', L'\\');
-        return _wcsicmp(lhs.c_str(), rhs.c_str()) == 0;
-    };
-
-    std::filesystem::path path = cwd.empty() ? std::filesystem::current_path() : std::filesystem::absolute(cwd);
-    if (isProjectTrusted(path)) {
-        wf_.trust_status = "trusted";
-        wf_.pending_trust_project.clear();
-        return true;
-    }
-
-    wf_.pending_trust_project = path.string();
-
-    if (headless_prompts_) {
-        if (!automation_trust_decision_.has_value()) {
-            wf_.trust_status = "prompt_required";
-            return false;
-        }
-        bool approved = *automation_trust_decision_;
-        automation_trust_decision_.reset();
-        if (!approved) {
-            wf_.trust_status = "denied";
-            return false;
-        }
-        if (!writeProjectTrust(path)) {
-            wf_.trust_status = "write_failed";
-            return false;
-        }
-        wf_.trust_status = "trusted";
-        wf_.pending_trust_project.clear();
-        if (same_project_path(path)) {
-            if (wf_.project_scan_status == "running") {
-                wf_.retry_project_scan_after_trust_approval = true;
-            } else if (wf_.project_scan_status == "error" || wf_.project_scan_status == "idle") {
-                wf_.retry_project_scan_after_trust_approval = false;
-                wf_.project_scan_retry_count = 0;
-                startProjectScan("trust approved");
-            }
-        }
-        return true;
-    }
-
-    std::wstring cli_label = toWide(cliPresetLabel());
-    std::wstring message =
-        cli_label + L" is about to run in this project:\n\n" + path.wstring() +
-        L"\n\nTeam App needs to register it as a trusted project. Continue?";
-    int choice = MessageBoxW(hwnd_, message.c_str(), (L"Trust Project For " + cli_label).c_str(), MB_ICONQUESTION | MB_YESNO);
-    if (choice != IDYES) {
-        wf_.trust_status = "denied";
+    if (!environment_service_) {
         return false;
     }
-
-    if (!writeProjectTrust(path)) {
-        wf_.trust_status = "write_failed";
-        return false;
+    const auto outcome = environment_service_->ensureProjectTrust(
+        wf_,
+        cwd,
+        cliPresetLabel(),
+        headless_prompts_,
+        automation_trust_decision_,
+        wf_.target_project_path);
+    if (outcome.restart_project_scan_now) {
+        startProjectScan("trust approved");
     }
-
-    wf_.trust_status = "trusted";
-    wf_.pending_trust_project.clear();
-    if (same_project_path(path)) {
-        if (wf_.project_scan_status == "running") {
-            wf_.retry_project_scan_after_trust_approval = true;
-        } else if (wf_.project_scan_status == "error" || wf_.project_scan_status == "idle") {
-            wf_.retry_project_scan_after_trust_approval = false;
-            wf_.project_scan_retry_count = 0;
-            startProjectScan("trust approved");
-        }
-    }
-    return true;
-}
-
-bool AppWindow::isProjectTrusted(const std::filesystem::path& path) const {
-    std::filesystem::path config_path;
-    if (const char* user_profile = std::getenv("USERPROFILE")) {
-        config_path = std::filesystem::path(user_profile) / ".codex" / "config.toml";
-    } else if (const char* home = std::getenv("HOME")) {
-        config_path = std::filesystem::path(home) / ".codex" / "config.toml";
-    } else {
-        return false;
-    }
-
-    std::ifstream in(config_path);
-    if (!in) {
-        return false;
-    }
-    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-
-    std::wstring full = std::filesystem::absolute(path).wstring();
-    std::replace(full.begin(), full.end(), L'/', L'\\');
-    if (!startsWith(full, L"\\\\?\\")) {
-        full = L"\\\\?\\" + full;
-    }
-    std::string header = "[projects.'" + toUtf8(full) + "']";
-    size_t start = content.find(header);
-    if (start == std::string::npos) {
-        return false;
-    }
-    size_t next = content.find("\n[", start + header.size());
-    std::string section = content.substr(start, next == std::string::npos ? std::string::npos : next - start);
-    return section.find("trust_level = \"trusted\"") != std::string::npos;
-}
-
-bool AppWindow::writeProjectTrust(const std::filesystem::path& path) {
-    std::filesystem::path config_path;
-    if (const char* user_profile = std::getenv("USERPROFILE")) {
-        config_path = std::filesystem::path(user_profile) / ".codex" / "config.toml";
-    } else if (const char* home = std::getenv("HOME")) {
-        config_path = std::filesystem::path(home) / ".codex" / "config.toml";
-    } else {
-        return false;
-    }
-    std::filesystem::create_directories(config_path.parent_path());
-
-    std::vector<std::string> lines;
-    {
-        std::ifstream in(config_path);
-        std::string line;
-        while (std::getline(in, line)) {
-            lines.push_back(line);
-        }
-    }
-
-    std::wstring full = std::filesystem::absolute(path).wstring();
-    std::replace(full.begin(), full.end(), L'/', L'\\');
-    if (!startsWith(full, L"\\\\?\\")) {
-        full = L"\\\\?\\" + full;
-    }
-    std::string header = "[projects.'" + toUtf8(full) + "']";
-
-    bool found_section = false;
-    bool wrote_trust = false;
-    for (size_t i = 0; i < lines.size(); ++i) {
-        if (trimCopy(lines[i]) == header) {
-            found_section = true;
-            for (size_t j = i + 1; j < lines.size(); ++j) {
-                std::string trimmed = trimCopy(lines[j]);
-                if (!trimmed.empty() && trimmed.front() == '[') {
-                    lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(j), "trust_level = \"trusted\"");
-                    wrote_trust = true;
-                    break;
-                }
-                if (startsWith(trimmed, "trust_level")) {
-                    lines[j] = "trust_level = \"trusted\"";
-                    wrote_trust = true;
-                    break;
-                }
-            }
-            if (!wrote_trust) {
-                lines.push_back("trust_level = \"trusted\"");
-                wrote_trust = true;
-            }
-            break;
-        }
-    }
-
-    if (!found_section) {
-        if (!lines.empty() && !lines.back().empty()) {
-            lines.push_back("");
-        }
-        lines.push_back(header);
-        lines.push_back("trust_level = \"trusted\"");
-    }
-
-    std::ofstream out(config_path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        return false;
-    }
-    for (const auto& line : lines) {
-        out << line << "\n";
-    }
-    return true;
+    return outcome.ok;
 }
 
 std::filesystem::path AppWindow::resolveRepoRoot() const {
-    auto searchFrom = [](std::filesystem::path start) -> std::filesystem::path {
-        for (std::filesystem::path probe = start; !probe.empty(); probe = probe.parent_path()) {
-            if (std::filesystem::exists(probe / "src" / "mcp" / "codex_bridge_server.py") &&
-                std::filesystem::exists(probe / "src" / "team_app" / "project_scanner.py")) {
-                return probe;
-            }
-            if (probe == probe.root_path()) {
-                break;
-            }
-        }
-        return {};
-    };
-
-    if (std::filesystem::path current = searchFrom(std::filesystem::current_path()); !current.empty()) {
-        return current;
-    }
-
-    std::wstring module_path(MAX_PATH, L'\0');
-    DWORD len = GetModuleFileNameW(nullptr, module_path.data(), static_cast<DWORD>(module_path.size()));
-    while (len != 0 && len >= module_path.size()) {
-        module_path.resize(module_path.size() * 2, L'\0');
-        len = GetModuleFileNameW(nullptr, module_path.data(), static_cast<DWORD>(module_path.size()));
-    }
-    if (len != 0) {
-        module_path.resize(len);
-        if (std::filesystem::path module_root = searchFrom(std::filesystem::path(module_path).parent_path());
-            !module_root.empty()) {
-            return module_root;
-        }
-    }
-    return {};
+    return environment_service_ ? environment_service_->resolveRepoRoot() : std::filesystem::path{};
 }
 
 std::wstring AppWindow::toWide(const std::string& s) {
@@ -8131,37 +6521,156 @@ void AppWindow::onTeamPlanRefreshNeeded() {
 
 std::string AppWindow::requestAgentSession(const std::string& id,
                                            const std::string& label_utf8,
-                                           const std::string& /*role*/,
+                                           const std::string& role,
                                            const team_app::LaunchProfileRef& /*profile*/,
                                            const std::string& /*prompt*/,
-                                           const std::string& /*cwd*/) {
-    // Stub — will be wired when routePromptToAgent moves to controller (Step 5c)
-    (void)id; (void)label_utf8;
-    return {};
+                                           const std::string& cwd) {
+    return ensureAgentSession(id, toWide(label_utf8), role, cwd);
 }
 
-bool AppWindow::requestPromptQueue(const std::string& /*process_id*/,
-                                   const std::string& /*prompt*/,
-                                   const std::string& /*tag*/,
-                                   bool /*resume_context*/,
-                                   bool /*prioritize*/) {
-    // Stub — will be wired when routePromptToAgent moves to controller (Step 5c)
-    return false;
+bool AppWindow::requestPromptQueue(const std::string& process_id,
+                                   const std::string& prompt,
+                                   const std::string& tag,
+                                   bool resume_context,
+                                   bool prioritize) {
+    return queueRuntimePrompt(process_id, prompt, tag, resume_context, prioritize);
 }
 
-bool AppWindow::requestProjectTrust(const std::string& /*cwd*/) {
-    // Stub — will be wired in Step 6
-    return false;
+bool AppWindow::requestProjectTrust(const std::string& cwd) {
+    return ensureProjectTrust(cwd);
 }
 
 std::string AppWindow::requestAgentTranscript(const std::string& agent_id) const {
-    // Stub — will be fully wired when oversight moves to controller (Step 5f)
-    (void)agent_id;
-    return {};
+    return buildAgentTranscript(agent_id);
 }
 
 unsigned long long AppWindow::currentTickMs() const {
     return static_cast<unsigned long long>(GetTickCount64());
+}
+
+CommandResult AppWindow::runCommand(const std::vector<std::string>& command_args,
+                                    const std::string& cwd,
+                                    int timeout_ms) {
+    return agents_.runCommand(command_args, cwd, timeout_ms);
+}
+
+bool AppWindow::confirmProjectTrust(const std::wstring& message,
+                                    const std::wstring& title) {
+    return MessageBoxW(hwnd_, message.c_str(), title.c_str(), MB_ICONQUESTION | MB_YESNO) == IDYES;
+}
+
+std::wstring AppWindow::toWideText(const std::string& text) const {
+    return toWide(text);
+}
+
+std::string AppWindow::buildSnapshotJson() {
+    return buildSnapshot();
+}
+
+nlohmann::json AppWindow::buildChatSnapshot() const {
+    nlohmann::json chat = nlohmann::json::array();
+    std::lock_guard lock(chat_mutex_);
+    for (const auto& line : wf_.chat_lines) {
+        chat.push_back({
+            {"sender", toUtf8(line.sender)},
+            {"text", toUtf8(line.text)},
+            {"plan_related", line.plan_related},
+        });
+    }
+    return chat;
+}
+
+std::string AppWindow::summaryTextUtf8() const {
+    return toUtf8(controlText(summary_text_));
+}
+
+nlohmann::json AppWindow::buildTerminalSnapshots() const {
+    nlohmann::json terminals = nlohmann::json::object();
+    std::function<void(const std::vector<TreeAgent>&)> append =
+        [&](const std::vector<TreeAgent>& agents) {
+            for (const auto& agent : agents) {
+                terminals[agent.id] = buildAgentTranscript(agent.id);
+                append(agent.children);
+            }
+        };
+    append(wf_.tree_agents);
+    return terminals;
+}
+
+void AppWindow::queueTeamCreation(const std::string& task) {
+    SetWindowTextW(prompt_edit_, toWide(task).c_str());
+    PostMessageW(go_button_, BM_CLICK, 0, 0);
+}
+
+void AppWindow::selectAgentForAutomation(const std::string& agent_id,
+                                         bool switch_to_terminal) {
+    selectAgent(agent_id, switch_to_terminal);
+}
+
+void AppWindow::sendTerminalForAutomation(const std::string& agent_id,
+                                          const std::string& text) {
+    if (agent_id.empty() || text.empty()) {
+        return;
+    }
+    selected_terminal_agent_id_ = agent_id;
+    SetWindowTextW(terminal_input_, toWide(text).c_str());
+    PostMessageW(terminal_send_, BM_CLICK, 0, 0);
+}
+
+bool AppWindow::setControlTextForAutomation(const std::string& control,
+                                            const std::wstring& text,
+                                            std::string& error) {
+    return automationSetText(control, text, error);
+}
+
+bool AppWindow::clickControlForAutomation(const std::string& control,
+                                          std::string& error) {
+    return automationClick(control, error);
+}
+
+bool AppWindow::sendKeyForAutomation(const std::string& control,
+                                     const std::string& key,
+                                     bool shift,
+                                     bool ctrl,
+                                     bool alt,
+                                     std::string& error) {
+    return automationSendKey(control, key, shift, ctrl, alt, error);
+}
+
+bool AppWindow::selectComboForAutomation(const std::string& control,
+                                         int index,
+                                         std::string& error) {
+    return automationSelectCombo(control, index, error);
+}
+
+bool AppWindow::setCheckForAutomation(const std::string& control,
+                                      bool checked,
+                                      std::string& error) {
+    return automationSetCheck(control, checked, error);
+}
+
+bool AppWindow::selectTabForAutomation(const std::string& control,
+                                       int index,
+                                       std::string& error) {
+    return automationSelectTab(control, index, error);
+}
+
+bool AppWindow::invokeAutomationAction(const std::string& action,
+                                       std::string& error) {
+    return automationInvoke(action, error);
+}
+
+std::string AppWindow::controlTextForAutomation(const std::string& control,
+                                                std::string& error) {
+    return automationControlText(control, error);
+}
+
+std::string AppWindow::selectedAgentId() const {
+    return selected_agent_id_;
+}
+
+std::string AppWindow::selectedTerminalAgentId() const {
+    return selected_terminal_agent_id_;
 }
 
 // ── Delegate bridge methods (Step 5c) ────────────────────────────
@@ -8179,4 +6688,3 @@ int AppWindow::applySupervisorDirectivesFromResponse(
     std::vector<std::string>* targets) {
     return ctrl_.applySupervisorDirectives(supervisor_id, response, targets);
 }
-

@@ -15,6 +15,7 @@ endif()
 
 set(team_app_shared_sources
     team_prompt_builder.cpp
+    team_shell_preview.cpp
     team_workflow_controller.cpp
 )
 
@@ -25,6 +26,10 @@ set(team_app_windows_sources
     app_window_rendering.cpp
     app_window_followup.cpp
     agent_process.cpp
+    automation_controller.cpp
+    environment_service.cpp
+    runtime_host_win.cpp
+    session_restore_service.cpp
     terminal_buffer.cpp
     terminal_control.cpp
 )
@@ -37,6 +42,7 @@ set(team_app_macos_sources
     ../team_app_mac/app_window_mac.mm
     ../team_app_mac/terminal_view_mac.mm
     ../team_app_mac/agent_process_mac.cpp
+    ../team_app_mac/runtime_host_mac.cpp
 )
 
 set(team_app_macos_support_files

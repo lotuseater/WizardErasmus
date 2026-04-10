@@ -14,36 +14,12 @@
 
 #include <nlohmann/json.hpp>
 
+#include "command_result.h"
+#include "launch_profile.h"
 #include "terminal_buffer.h"
 #include "vtparse.h"
 
 enum class AgentStatus { Starting, Running, Done, Error };
-
-enum class LaunchPreset {
-    ClaudeCode,
-    Codex,
-    ClaudeLegacy,
-    CustomLegacy,
-    Gemini,
-};
-
-enum class SessionBackend {
-    ConPty,
-    LegacyPipe,
-    StreamJson,
-};
-
-struct LaunchProfile {
-    LaunchPreset preset = LaunchPreset::ClaudeCode;
-    bool use_default = true;
-    bool follow_default_launcher = false;
-    std::string command;
-    std::string args;
-    std::string model;
-    std::string cwd;
-    bool dangerous_mode = true;
-    SessionBackend interactive_backend = SessionBackend::ConPty;
-};
 
 struct CompletedPrompt {
     std::string tag;
@@ -56,16 +32,6 @@ struct FailedRun {
     std::string detail;
     DWORD exit_code = 0;
     bool likely_transient = false;
-};
-
-struct CommandResult {
-    bool success = false;
-    std::string output;
-    std::string stdout_output;
-    std::string stderr_output;
-    int exit_code = -1;
-    bool timed_out = false;
-    std::string command_preview;
 };
 
 struct AgentProcess {

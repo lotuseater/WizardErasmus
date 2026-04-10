@@ -1,5 +1,7 @@
 #pragma once
 
+#include "launch_profile.h"
+
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -14,21 +16,12 @@ namespace team_app {
 class TerminalBuffer;
 }
 
+class AgentManager;
+
 namespace team_app::runtime {
 
-enum class LaunchPreset {
-    ClaudeCode,
-    Codex,
-    ClaudeLegacy,
-    CustomLegacy,
-    Gemini,
-};
-
-enum class InteractiveBackend {
-    ConPty,
-    LegacyPipe,
-    StreamJson,
-};
+using LaunchPreset = ::LaunchPreset;
+using InteractiveBackend = ::SessionBackend;
 
 enum class SessionTransport {
     InteractiveTerminal,
@@ -294,5 +287,6 @@ public:
 };
 
 [[nodiscard]] std::unique_ptr<Host> createRuntimeHost();
+[[nodiscard]] std::unique_ptr<Host> createRuntimeHost(::AgentManager& manager);
 
 } // namespace team_app::runtime

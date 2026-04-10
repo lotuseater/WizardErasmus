@@ -1,0 +1,408 @@
+#include <gtest/gtest.h>
+
+#include <map>
+#include <optional>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "team_app/team_workflow_controller.h"
+#include "team_app/team_workflow_delegate.h"
+#include "team_app/team_types.h"
+
+namespace {
+
+using team_app::ChatLineRole;
+using team_app::CompletionReviewState;
+using team_app::PendingResume;
+using team_app::Phase;
+using team_app::RecentRestoreEntry;
+using team_app::TeamWorkflowController;
+using team_app::TeamWorkflowState;
+using team_app::TreeAgent;
+using team_app::WorkflowDelegate;
+
+TreeAgent makeAgent(std::string id,
+                    std::string label_utf8,
+                    std::string role,
+                    std::string status,
+                    std::vector<TreeAgent> children = {}) {
+    TreeAgent agent;
+    agent.id = std::move(id);
+    agent.label.assign(label_utf8.begin(), label_utf8.end());
+    agent.role = std::move(role);
+    agent.status = std::move(status);
+    agent.children = std::move(children);
+    return agent;
+}
+
+class MockWorkflowDelegate final : public WorkflowDelegate {
+public:
+    struct DispatchRecord {
+        std::string agent_id;
+        std::string prompt;
+        std::string tag;
+        std::string role;
+        std::string cwd;
+        bool fresh_context = false;
+        bool prioritize = false;
+    };
+
+    std::uint64_t now_tick = 1000;
+    bool default_dispatch_result = true;
+    int tree_refresh_count = 0;
+    int terminal_tabs_change_count = 0;
+    int team_plan_refresh_count = 0;
+    int recent_restore_refresh_count = 0;
+    std::vector<DispatchRecord> dispatches;
+    std::vector<std::pair<std::string, std::string>> status_changes;
+    std::vector<std::pair<Phase, Phase>> phase_changes;
+    std::vector<std::pair<ChatLineRole, std::string>> chat_lines;
+    std::vector<std::pair<std::string, std::string>> state_audit_reports;
+    std::vector<std::string> cleared_failed_runs;
+    std::vector<std::string> terminal_routed_agents;
+    std::map<std::string, bool> dispatch_result_by_agent;
+    std::map<std::string, bool> active_turn_by_agent;
+    std::map<std::string, AgentProcessSnapshot> process_snapshot_by_agent;
+    std::map<std::string, AgentFailedRunSnapshot> failed_run_by_agent;
+    std::map<std::string, std::string> derived_status_by_agent;
+    std::map<std::string, std::string> transcript_by_agent;
+    std::map<std::string, std::string> model_by_agent;
+    std::set<std::string> legacy_recovery_pairs;
+    std::vector<std::string> active_exec_agents;
+
+    void onChatLine(ChatLineRole role,
+                    const std::string&,
+                    const std::string& text_utf8,
+                    bool) override {
+        chat_lines.emplace_back(role, text_utf8);
+    }
+
+    void onRunLogEvent(const std::string&, const std::string&) override {}
+
+    void onAgentStatusChanged(const std::string& agent_id,
+                              const std::string& new_status) override {
+        status_changes.emplace_back(agent_id, new_status);
+    }
+
+    void onPhaseChanged(Phase old_phase,
+                        Phase new_phase,
+                        const std::string&) override {
+        phase_changes.emplace_back(old_phase, new_phase);
+    }
+
+    void onStatusBarUpdate(int, const std::string&) override {}
+    void onTreeRefreshNeeded() override { ++tree_refresh_count; }
+    void onTerminalTabsChanged() override { ++terminal_tabs_change_count; }
+    void onTeamPlanRefreshNeeded() override { ++team_plan_refresh_count; }
+
+    std::string requestAgentSession(const std::string& id,
+                                    const std::string&,
+                                    const std::string&,
+                                    const team_app::LaunchProfileRef&,
+                                    const std::string&,
+                                    const std::string&) override {
+        return id + "-session";
+    }
+
+    bool requestPromptQueue(const std::string&,
+                            const std::string&,
+                            const std::string&,
+                            bool,
+                            bool) override {
+        return true;
+    }
+
+    bool requestProjectTrust(const std::string&) override { return true; }
+
+    std::string requestAgentTranscript(const std::string& agent_id) const override {
+        if (const auto it = transcript_by_agent.find(agent_id); it != transcript_by_agent.end()) {
+            return it->second;
+        }
+        return {};
+    }
+
+    unsigned long long currentTickMs() const override { return now_tick; }
+
+    bool dispatchPromptToRuntime(const std::string& agent_id,
+                                 const std::string& prompt,
+                                 const std::string& tag,
+                                 const std::string& role,
+                                 const std::string& cwd,
+                                 bool fresh_context,
+                                 bool prioritize) override {
+        dispatches.push_back({agent_id, prompt, tag, role, cwd, fresh_context, prioritize});
+        if (const auto it = dispatch_result_by_agent.find(agent_id); it != dispatch_result_by_agent.end()) {
+            return it->second;
+        }
+        return default_dispatch_result;
+    }
+
+    void onTerminalAgentRouted(const std::string& agent_id) override {
+        terminal_routed_agents.push_back(agent_id);
+    }
+
+    void requestEranaCommentary(const std::string&,
+                                const std::string&,
+                                const std::string&,
+                                const std::string&) override {}
+    void onValidationDone(const std::string&) override {}
+    void dispatchInitialErasmusPlanIfReady(bool) override {}
+    void startCompletedSessionFollowUpTask(const std::string&) override {}
+
+    int applySupervisorDirectivesFromResponse(const std::string&,
+                                              const std::string&,
+                                              std::vector<std::string>*) override {
+        return 0;
+    }
+
+    bool applyPeerLeaderNote(const std::string&, const std::string&) override { return false; }
+    void restoreAgentVisibleStatus(const std::string&) override {}
+
+    bool agentHasActiveOrPendingTurn(const std::string& agent_id) const override {
+        if (const auto it = active_turn_by_agent.find(agent_id); it != active_turn_by_agent.end()) {
+            return it->second;
+        }
+        return false;
+    }
+
+    bool agentHasTagActiveOrQueued(const std::string&, const std::string&) const override {
+        return false;
+    }
+
+    void onStateAuditIssue(const std::string& title,
+                           const std::string& detail) override {
+        state_audit_reports.emplace_back(title, detail);
+    }
+
+    std::vector<std::string> activeExecAgentIds() const override {
+        return active_exec_agents;
+    }
+
+    bool legacyProcessNeedsRecovery(const std::string& proc_id,
+                                    const std::string& agent_id) const override {
+        return legacy_recovery_pairs.contains(proc_id + "|" + agent_id);
+    }
+
+    AgentProcessSnapshot agentProcessSnapshot(const std::string& agent_id) const override {
+        if (const auto it = process_snapshot_by_agent.find(agent_id); it != process_snapshot_by_agent.end()) {
+            return it->second;
+        }
+        return {};
+    }
+
+    AgentFailedRunSnapshot agentFailedRunSnapshot(const std::string& agent_id) const override {
+        if (const auto it = failed_run_by_agent.find(agent_id); it != failed_run_by_agent.end()) {
+            return it->second;
+        }
+        return {};
+    }
+
+    void clearAgentFailedRun(const std::string& agent_id) override {
+        cleared_failed_runs.push_back(agent_id);
+        failed_run_by_agent.erase(agent_id);
+    }
+
+    bool abortStalledAgent(const std::string&, const std::string&) override { return true; }
+    void markAgentTerminationHandled(const std::string&) override {}
+
+    std::string agentDerivedVisibleStatus(const std::string& agent_id) const override {
+        if (const auto it = derived_status_by_agent.find(agent_id); it != derived_status_by_agent.end()) {
+            return it->second;
+        }
+        return "waiting";
+    }
+
+    std::string agentVisibleStatusReason(const std::string& agent_id) const override {
+        return "expected status for " + agent_id;
+    }
+
+    void refreshRecentRestoreEntries() override { ++recent_restore_refresh_count; }
+
+    void requestResumePendingAgentPrompts(const std::string&, bool) override {}
+
+    bool agentNeedsRecoveryAttention(const std::string&) const override { return false; }
+    std::string buildOversightPromptFor(const std::string&) const override { return {}; }
+
+    std::size_t agentTranscriptSize(const std::string& agent_id) const override {
+        return requestAgentTranscript(agent_id).size();
+    }
+
+    bool interruptActiveAgentRun(const std::string&, const std::string&) override {
+        return true;
+    }
+
+    double agentCpuUsagePercent(const std::string&) const override { return 0.0; }
+
+    std::string agentCurrentModel(const std::string& agent_id) const override {
+        if (const auto it = model_by_agent.find(agent_id); it != model_by_agent.end()) {
+            return it->second;
+        }
+        return {};
+    }
+
+    void setAgentModelOverride(const std::string& agent_id,
+                               const std::string& model) override {
+        model_by_agent[agent_id] = model;
+    }
+};
+
+TEST(TeamWorkflowControllerTest, SpawnWorkersDispatchesPlanningTurnsAndTransitionsToExecution) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Planning;
+    wf.current_task_utf8 = "Port Team App to macOS.";
+    wf.target_project_path = "C:/repo/team";
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "planning"),
+        makeAgent("fenrus", "Fenrus", "leader", "waiting"),
+        makeAgent("worker-1", "Worker 1", "worker", "waiting"),
+        makeAgent("worker-2", "Worker 2", "worker", "waiting"),
+        makeAgent("worker-3", "Worker 3", "worker", "waiting"),
+    };
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.spawnWorkers(
+        "Worker 1: build the shared runtime host.\n"
+        "Worker 2: extract environment and restore services.\n"
+        "Worker 3: add parity tests for the workflow controller.");
+
+    EXPECT_EQ(wf.phase, Phase::Execution);
+    EXPECT_TRUE(wf.workers_launched);
+    EXPECT_EQ(wf.workers_done, 0);
+    EXPECT_EQ(delegate.phase_changes.size(), 1u);
+    ASSERT_EQ(delegate.dispatches.size(), 3u);
+    EXPECT_EQ(delegate.dispatches[0].agent_id, "worker-1");
+    EXPECT_EQ(delegate.dispatches[1].agent_id, "worker-2");
+    EXPECT_EQ(delegate.dispatches[2].agent_id, "worker-3");
+    EXPECT_TRUE(team_app::startsWith(delegate.dispatches[0].tag, "worker-1-plan-"));
+    EXPECT_TRUE(team_app::startsWith(delegate.dispatches[1].tag, "worker-2-plan-"));
+    EXPECT_TRUE(team_app::startsWith(delegate.dispatches[2].tag, "worker-3-plan-"));
+    EXPECT_EQ(delegate.dispatches[0].cwd, "C:/repo/team");
+    EXPECT_EQ(delegate.dispatches[0].role, "worker");
+    EXPECT_FALSE(delegate.dispatches[0].fresh_context);
+    EXPECT_EQ(wf.worker_subplan_states.at("worker-1").assignment,
+              "Worker 1: build the shared runtime host.");
+    EXPECT_EQ(wf.worker_subplan_states.at("worker-2").assignment,
+              "Worker 2: extract environment and restore services.");
+    EXPECT_EQ(wf.worker_subplan_states.at("worker-3").assignment,
+              "Worker 3: add parity tests for the workflow controller.");
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "worker-1")->status, "planning");
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "erasmus")->status, "supervising");
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "fenrus")->status, "supervising");
+}
+
+TEST(TeamWorkflowControllerTest, RoutePromptToAgentStoresPendingResumeWhenDispatchFails) {
+    TeamWorkflowState wf;
+    wf.cli_preset_label = "Codex";
+    wf.trust_status = "prompt_required";
+    wf.target_project_path = "C:/repo/team";
+    wf.tree_agents = {
+        makeAgent("worker-1", "Worker 1", "worker", "waiting"),
+    };
+
+    MockWorkflowDelegate delegate;
+    delegate.now_tick = 3210;
+    delegate.default_dispatch_result = false;
+
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.routePromptToAgent(
+        "worker-1",
+        "Review the extracted session restore logic.",
+        false,
+        "worker-1-review-by-erasmus");
+
+    ASSERT_TRUE(wf.pending_agent_resumes.contains("worker-1"));
+    const PendingResume& pending = wf.pending_agent_resumes.at("worker-1");
+    EXPECT_TRUE(pending.automatic_retry);
+    EXPECT_EQ(pending.queued_tick, 3210u);
+    EXPECT_EQ(pending.next_retry_tick, 3210u + team_app::automaticResumeRetryDelayMs(0));
+    EXPECT_NE(pending.detail.find("project trust is approved"), std::string::npos);
+    EXPECT_TRUE(wf.had_agent_errors);
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "worker-1")->status, "paused");
+    ASSERT_EQ(delegate.dispatches.size(), 1u);
+    EXPECT_TRUE(delegate.dispatches.front().fresh_context);
+    ASSERT_EQ(delegate.chat_lines.size(), 1u);
+    EXPECT_EQ(delegate.chat_lines.front().first, ChatLineRole::Error);
+}
+
+TEST(TeamWorkflowControllerTest, RepairInconsistentAgentStatesFixesStatusesAndRefreshesRestoreEntries) {
+    TeamWorkflowState wf;
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "waiting"),
+        makeAgent("worker-1", "Worker 1", "worker", "working"),
+    };
+    wf.worker_finished["worker-1"] = true;
+    wf.completion_review_states["worker-1"] = CompletionReviewState{
+        .primary_reviewer = "erasmus",
+        .secondary_reviewer = "fenrus",
+    };
+    wf.recent_restore_entries = {
+        RecentRestoreEntry{.session_id = "dup-session"},
+        RecentRestoreEntry{.session_id = "dup-session"},
+    };
+
+    MockWorkflowDelegate delegate;
+    delegate.derived_status_by_agent["erasmus"] = "supervising";
+    delegate.derived_status_by_agent["worker-1"] = "done";
+
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    const bool recovered = controller.repairInconsistentAgentStates(team_app::StateAuditTrigger::Transition);
+
+    EXPECT_TRUE(recovered);
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "erasmus")->status, "supervising");
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "worker-1")->status, "done");
+    EXPECT_FALSE(wf.completion_review_states.contains("worker-1"));
+    EXPECT_EQ(delegate.recent_restore_refresh_count, 1);
+    ASSERT_GE(delegate.state_audit_reports.size(), 4u);
+    EXPECT_TRUE(delegate.state_audit_reports[0].first.find("[SA-STATUS-001]") != std::string::npos);
+}
+
+TEST(TeamWorkflowControllerTest, RestoreMissingPendingResumeStateRecoversExecAndLegacyTurns) {
+    TeamWorkflowState wf;
+    wf.tree_agents = {
+        makeAgent("worker-1", "Worker 1", "worker", "working"),
+        makeAgent("fenrus", "Fenrus", "leader", "reviewing"),
+    };
+    wf.legacy_prompt_tags["fenrus-proc"] = "fenrus-review-5";
+    wf.legacy_prompt_agents["fenrus-proc"] = "fenrus";
+    wf.legacy_prompt_bodies["fenrus-proc"] = "Resume the plan review.";
+
+    MockWorkflowDelegate delegate;
+    delegate.now_tick = 7000;
+    delegate.active_exec_agents = {"worker-1"};
+    delegate.failed_run_by_agent["worker-1"] = WorkflowDelegate::AgentFailedRunSnapshot{
+        .present = true,
+        .prompt = "Retry the review turn.",
+        .tag = "worker-1-review-by-erasmus-9",
+        .detail = "error: unexpected argument\nUsage: codex exec",
+        .likely_transient = false,
+    };
+    delegate.legacy_recovery_pairs.insert("fenrus-proc|fenrus");
+
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    const bool recovered = controller.restoreMissingPendingResumeState();
+
+    EXPECT_TRUE(recovered);
+    ASSERT_EQ(wf.pending_agent_resumes.size(), 2u);
+    EXPECT_TRUE(wf.pending_agent_resumes.at("worker-1").automatic_retry);
+    EXPECT_FALSE(wf.pending_agent_resumes.at("fenrus").automatic_retry);
+    EXPECT_EQ(wf.pending_agent_resumes.at("worker-1").next_retry_tick,
+              7000u + team_app::automaticResumeRetryDelayMs(0));
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "worker-1")->status, "paused");
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "fenrus")->status, "paused");
+    ASSERT_EQ(delegate.cleared_failed_runs.size(), 1u);
+    EXPECT_EQ(delegate.cleared_failed_runs.front(), "worker-1");
+    EXPECT_EQ(delegate.state_audit_reports.size(), 2u);
+}
+
+} // namespace
