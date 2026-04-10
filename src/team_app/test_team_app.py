@@ -432,6 +432,394 @@ def create_large_viewer_restore_state(prefix: str) -> Path:
     return restore_state_path
 
 
+def create_restore_responsiveness_fixture(prefix: str, run_root: Path | None = None) -> Path:
+    if run_root is None:
+        restore_state_path = scratch_file_for(prefix + "_restore_resp", "session_restore.json")
+        restore_state_path.parent.mkdir(parents=True, exist_ok=True)
+        run_dir = restore_state_path.parent
+    else:
+        run_dir = ensure_clean_dir(run_root / f"{prefix}_restore_fixture")
+        restore_state_path = run_dir / "session_restore.json"
+
+    session_title = "restore responsiveness fixture"
+    target_project = str(ROOT)
+
+    chat_lines = []
+    for index in range(2200):
+        sender = "Erasmus" if index % 2 == 0 else "Fenrus"
+        color = rgb_color(128, 220, 255) if sender == "Erasmus" else rgb_color(255, 204, 128)
+        chat_lines.append({
+            "sender": sender,
+            "text": (
+                f"Restore note {index}: keep the UI responsive while loading a large saved session.\n"
+                f"- Wrapped detail line {index} exercises the chat document rebuild path.\n"
+                f"- The restore action should return quickly and leave snapshot polling alive."
+            ),
+            "color": color,
+            "plan_related": index % 5 == 0,
+        })
+
+    processes = []
+    for index in range(72):
+        process_id = "erasmus" if index == 0 else f"fenrus-session-{index}"
+        role = "leader" if index == 0 else "reviewer"
+        label = "Erasmus" if index == 0 else "Fenrus"
+        backend = "pty" if index == 0 else "stream_json"
+        output = "\n".join(
+            [
+                f"[Team App] restore process {index} line {line}",
+                (
+                    "This deliberately long transcript line exists to make the saved restore payload large enough "
+                    "to expose synchronous restore regressions in the Team App UI."
+                ),
+                f"VERDICT: PASS checkpoint {index}-{line}",
+            ][line % 3]
+            for line in range(180)
+        )
+        process_state = {
+            "id": process_id,
+            "role": role,
+            "label": label,
+            "launch_profile": {
+                "preset": "custom-legacy",
+                "use_default": False,
+                "follow_default_launcher": False,
+                "command": "python",
+                "args": str(ROOT / "src/team_app/fake_agent.py"),
+                "model": "",
+                "cwd": target_project,
+                "dangerous_mode": False,
+                "interactive_backend": "legacy" if index % 2 == 0 else "stream_json",
+            },
+            "backend": backend,
+            "status": "running" if index % 7 == 0 else ("error" if index % 5 == 0 else "done"),
+            "exit_code": 0,
+            "working_directory": target_project,
+            "session_thread_id": "" if index == 0 else f"thread-{index}",
+            "raw_output_buffer": output,
+            "output_buffer": output,
+            "queued_tasks": (
+                [{"prompt": f"resume process {index}", "tag": f"resume-{index}", "resume_context": True}]
+                if index % 9 == 0
+                else []
+            ),
+            "codex_exec_transport": False,
+            "stream_json_transport": backend == "stream_json",
+            "stream_json_session_id": "" if backend != "stream_json" else f"sj-{index}",
+        }
+        if index % 11 == 0:
+            process_state["failed_run"] = {
+                "prompt": f"repair process {index}",
+                "tag": f"repair-{index}",
+                "detail": "timed out while waiting for a streamed reply",
+                "exit_code": 1,
+                "likely_transient": True,
+            }
+        processes.append(process_state)
+
+    payload = {
+        "version": 1,
+        "session_id": f"{prefix}_restore_responsiveness_seed",
+        "session_pid": 424242,
+        "saved_at": "20260410_000000_000",
+        "shutdown_state": "clean",
+        "shutdown_snapshot": True,
+        "shutdown_reason": "wm_close",
+        "phase": "execution",
+        "team_mode": "full",
+        "current_task": "Restore a large saved Team App session without blocking the UI.",
+        "session_title": session_title,
+        "target_project_path": target_project,
+        "prompt_edit": "",
+        "chat_input": "",
+        "terminal_input": "",
+        "current_tab": 0,
+        "current_session_chat_start_index": 0,
+        "selected_agent_id": "erasmus",
+        "selected_terminal_agent_id": "erasmus",
+        "terminal_show_low_signal": False,
+        "workers_launched": True,
+        "review_round": 1,
+        "plan_recovery_attempts": 0,
+        "oversight_round": 0,
+        "workers_done": 1,
+        "workers_errored": 0,
+        "plan_review_pending": False,
+        "erasmus_plan": "Keep restore loading off the UI thread and preserve interactivity.",
+        "erasmus_history": "Earlier restore work concluded that synchronous restore application causes visible stalls.",
+        "fenrus_history": "Validation should keep snapshots and scroll interactions responsive while restore completes.",
+        "deferred_follow_up_notes": [],
+        "simple_execution_agent": "",
+        "simple_supervisor_agent": "",
+        "project_scan_status": "ok",
+        "project_scan_error": "",
+        "project_summary": "Large restore fixture for responsiveness validation.",
+        "synthesis_result": "",
+        "validation_result": "",
+        "synthesis_agent_id": "erasmus",
+        "validation_agent_id": "fenrus",
+        "mcp_status": "not_checked",
+        "mcp_detail": "",
+        "trust_status": "not_checked",
+        "pending_trust_project": "",
+        "codex_mcp_ready": False,
+        "network_available": True,
+        "network_probe_failures": 0,
+        "default_profile": {
+            "preset": "custom-legacy",
+            "use_default": False,
+            "follow_default_launcher": False,
+            "command": "python",
+            "args": str(ROOT / "src/team_app/fake_agent.py"),
+            "model": "",
+            "cwd": target_project,
+            "dangerous_mode": False,
+            "interactive_backend": "legacy",
+        },
+        "agent_overrides": {},
+        "tree_agents": [
+            {
+                "id": "erasmus",
+                "label": "Erasmus",
+                "role": "leader",
+                "status": "working",
+                "children": [
+                    {"id": "worker-1", "label": "Worker 1", "role": "worker", "status": "done", "children": []},
+                    {"id": "worker-2", "label": "Worker 2", "role": "worker", "status": "working", "children": []},
+                    {"id": "worker-3", "label": "Worker 3", "role": "worker", "status": "waiting", "children": []},
+                ],
+            },
+            {"id": "fenrus", "label": "Fenrus", "role": "leader", "status": "working", "children": []},
+        ],
+        "chat_lines": chat_lines,
+        "worker_finished": {"worker-1": True, "worker-2": False, "worker-3": False},
+        "last_completed_response": {
+            "worker-1": "Worker 1 already completed before this restore.",
+        },
+        "worker_subplan_states": {},
+        "completion_review_states": {},
+        "worker_redirects_without_progress": {},
+        "worker_transcript_size_at_redirect": {},
+        "worker_last_redirect_instruction": {},
+        "leader_transcript_size_at_note": {},
+        "leader_last_peer_note": {},
+        "erana_advice_by_scope": {},
+        "pending_agent_resumes": {},
+        "processes": processes,
+        "run_artifact_dir": str(run_dir),
+        "restore_state_path": str(restore_state_path),
+        "token_metrics": {
+            "total_agent_calls": 72,
+            "preprocessed_calls": 0,
+            "local_llm_calls": 4,
+            "fallback_count": 0,
+            "estimated_tokens_saved": 0,
+            "interactive_sessions": 12,
+            "subworker_light_model_launches": 0,
+            "subworker_strong_model_launches": 0,
+            "subworker_escalations": 0,
+        },
+    }
+
+    restore_state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return restore_state_path
+
+
+def shared_recent_index_path() -> Path:
+    return shared_run_artifact_root() / "recent_sessions.json"
+
+
+def reset_shared_recent_index() -> None:
+    root = shared_run_artifact_root()
+    root.mkdir(parents=True, exist_ok=True)
+    recent_index = shared_recent_index_path()
+    tmp = recent_index.with_suffix(".json.tmp")
+    tmp.write_text("[]", encoding="utf-8")
+    os.replace(tmp, recent_index)
+
+
+def read_jsonl(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    rows: list[dict] = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        rows.append(json.loads(line))
+    return rows
+
+
+class AutomationClient:
+    def __init__(self, automation_prefix: str) -> None:
+        self.automation_prefix = automation_prefix
+        self.cmd_file, self.resp_file, self.events_file = automation_paths(automation_prefix)
+        self.seq = self._max_known_seq()
+
+    def _max_known_seq(self) -> int:
+        max_seq = 0
+        if not self.resp_file.exists():
+            return max_seq
+        for line in self.resp_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                payload = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            max_seq = max(max_seq, int(payload.get("seq", 0)))
+        return max_seq
+
+    def send(self, cmd: str, timeout: float = SHORT_TIMEOUT, **kwargs) -> dict:
+        self.seq += 1
+        payload = {"seq": self.seq, "cmd": cmd, **kwargs}
+
+        tmp = self.cmd_file.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        for _ in range(20):
+            try:
+                os.replace(tmp, self.cmd_file)
+                break
+            except PermissionError:
+                time.sleep(0.05)
+        else:
+            os.replace(tmp, self.cmd_file)
+
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            time.sleep(POLL_INTERVAL)
+            response = self._find_response(self.seq)
+            if response is not None:
+                return response
+        raise TimeoutError(f"no response for {cmd} seq={self.seq}")
+
+    def _find_response(self, seq: int) -> dict | None:
+        if not self.resp_file.exists():
+            return None
+        for line in self.resp_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                payload = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if payload.get("seq") == seq:
+                return payload
+        return None
+
+    def snapshot(self) -> dict:
+        return self.send("snapshot")
+
+    def get_chat(self) -> list[dict]:
+        return self.send("get_chat").get("lines", [])
+
+    def ui_set_text(self, control: str, text: str) -> dict:
+        return self.send("ui_set_text", control=control, text=text)
+
+    def ui_click(self, control: str) -> dict:
+        return self.send("ui_click", control=control)
+
+    def ui_send_key(self, control: str, key: str, *, shift: bool = False, ctrl: bool = False, alt: bool = False) -> dict:
+        return self.send("ui_send_key", control=control, key=key, shift=shift, ctrl=ctrl, alt=alt)
+
+    def ui_select_combo(self, control: str, index: int) -> dict:
+        return self.send("ui_select_combo", control=control, index=index)
+
+    def ui_set_check(self, control: str, checked: bool) -> dict:
+        return self.send("ui_set_check", control=control, checked=checked)
+
+    def ui_select_tab(self, control: str, index: int) -> dict:
+        return self.send("ui_select_tab", control=control, index=index)
+
+    def ui_invoke(self, action: str) -> dict:
+        return self.send("ui_invoke", action=action)
+
+    def select_agent(self, agent_id: str, switch_to_terminal: bool = True) -> dict:
+        return self.send("select_agent", agent_id=agent_id, switch_to_terminal=switch_to_terminal)
+
+    def control_text(self, control: str) -> str:
+        return self.send("get_control_text", control=control).get("text", "")
+
+    def view_metrics(self, control: str) -> dict:
+        return self.send("get_view_metrics", control=control).get("metrics", {})
+
+    def terminal_text(self, agent_id: str) -> str:
+        return self.send("get_terminal_text", agent_id=agent_id).get("text", "")
+
+    def set_headless_prompts(self, enabled: bool) -> dict:
+        return self.send("set_headless_prompts", enabled=enabled)
+
+    def answer_trust_prompt(self, approved: bool) -> dict:
+        return self.send("answer_trust_prompt", approved=approved)
+
+    def request_project_trust(self, cwd: str) -> dict:
+        return self.send("request_project_trust", cwd=cwd)
+
+    def restore_session(self, path: str) -> dict:
+        return self.send("restore_session", path=path)
+
+    def wait_for(self, predicate, timeout: float, message: str):
+        deadline = time.time() + timeout
+        last = None
+        while time.time() < deadline:
+            try:
+                last = self.snapshot()
+            except TimeoutError:
+                # App may be temporarily overloaded — retry rather than abort.
+                time.sleep(POLL_INTERVAL)
+                continue
+            if predicate(last):
+                return last
+            time.sleep(POLL_INTERVAL)
+        raise TimeoutError(f"{message}: last={last}")
+
+    def wait_for_summary(self, text: str, timeout: float = PIPELINE_TIMEOUT) -> str:
+        deadline = time.time() + timeout
+        last = ""
+        while time.time() < deadline:
+            try:
+                last = self.control_text("summary")
+            except TimeoutError:
+                time.sleep(POLL_INTERVAL)
+                continue
+            if text in last:
+                return last
+            time.sleep(POLL_INTERVAL)
+        raise TimeoutError(f"summary never contained {text!r}: {last[:400]}")
+
+    def wait_for_terminal(self, agent_id: str, text: str, timeout: float = PIPELINE_TIMEOUT) -> str:
+        deadline = time.time() + timeout
+        last = ""
+        while time.time() < deadline:
+            try:
+                last = self.terminal_text(agent_id)
+            except TimeoutError:
+                time.sleep(POLL_INTERVAL)
+                continue
+            if text in last:
+                return last
+            time.sleep(POLL_INTERVAL)
+        raise TimeoutError(f"terminal {agent_id} never contained {text!r}: {last[:400]}")
+
+    def wait_for_chat_text(self, text: str, timeout: float = PIPELINE_TIMEOUT) -> list[dict]:
+        deadline = time.time() + timeout
+        last: list[dict] = []
+        while time.time() < deadline:
+            try:
+                last = self.get_chat()
+            except TimeoutError:
+                time.sleep(POLL_INTERVAL)
+                continue
+            if any(text in line.get("text", "") for line in last):
+                return last
+            time.sleep(POLL_INTERVAL)
+        raise TimeoutError(f"chat never contained {text!r}: {last[-5:] if last else last}")
+
+
+def clean_auto_files(automation_prefix: str | None = None) -> None:
+    if automation_prefix:
+        shutil.rmtree(artifact_root() / automation_prefix, ignore_errors=True)
+        return
+    shutil.rmtree(artifact_root(), ignore_errors=True)
 def _cleanup_test_artifacts() -> None:
     clean_auto_files()
 
@@ -4942,6 +5330,94 @@ class TestOutputViewerResponsiveness(TimeoutTestCase):
             moved = self.client.send("snapshot", timeout=2.0)
             self.assertEqual(moved["status"], "ok")
             self.assertEqual(moved["phase"], "complete")
+
+
+class TestRestoreResponsiveness(TimeoutTestCase):
+    def _wait_for_restored_session(self, client: AutomationClient, expected_title: str) -> list[dict]:
+        snapshots: list[dict] = []
+        deadline = time.time() + PIPELINE_TIMEOUT
+        while time.time() < deadline:
+            snap = client.send("snapshot", timeout=2.0)
+            snapshots.append(snap)
+            if snap.get("session_title") == expected_title:
+                return snapshots
+            time.sleep(POLL_INTERVAL)
+        self.fail(f"restored session {expected_title!r} never loaded: {snapshots[-3:] if snapshots else snapshots}")
+
+    def test_restore_session_action_returns_quickly_and_keeps_snapshots_alive(self):
+        prefix = make_automation_prefix("restore_resp_direct")
+        restore_state_path = create_restore_responsiveness_fixture(prefix)
+        proc = launch_app(
+            automation_prefix=prefix,
+            extra_env={"WIZARD_TEAM_APP_UI_TRACE": "1"},
+        )
+        client = AutomationClient(prefix)
+        try:
+            run_log_path = Path(client.snapshot()["run_log_path"])
+            started = time.time()
+            response = client.restore_session(str(restore_state_path))
+            elapsed = time.time() - started
+            self.assertEqual(response["status"], "ok", response)
+            self.assertLess(elapsed, 2.0, elapsed)
+
+            snapshots = self._wait_for_restored_session(client, "restore responsiveness fixture")
+            self.assertGreaterEqual(len(snapshots), 2)
+            self.assertTrue(all(snap["status"] == "ok" for snap in snapshots))
+
+            rows = read_jsonl(run_log_path)
+            details = [row.get("detail", "") for row in rows if row.get("event") == "ui_timing"]
+            self.assertTrue(any("section=restore_load" in detail for detail in details), details[-20:])
+            self.assertTrue(any("section=restore_apply" in detail for detail in details), details[-20:])
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            if restore_state_path.exists():
+                restore_state_path.unlink()
+
+    def test_restore_latest_session_uses_index_quickly(self):
+        prefix = make_automation_prefix("restore_resp_latest")
+        shared_root = shared_run_artifact_root()
+        shared_root.mkdir(parents=True, exist_ok=True)
+        restore_state_path = create_restore_responsiveness_fixture(prefix, shared_root)
+        recent_entry = {
+            "state_path": str(restore_state_path),
+            "run_dir": str(restore_state_path.parent),
+            "session_id": f"{prefix}_restore_responsiveness_seed",
+            "session_title": "restore responsiveness fixture",
+            "task_excerpt": "Restore a large saved Team App session without blocking the UI.",
+            "phase": "execution",
+            "saved_at": "20260410_000000_000",
+            "project_path": str(ROOT),
+            "session_pid": 0,
+            "shutdown_state": "clean",
+        }
+        shared_recent_index_path().write_text(json.dumps([recent_entry], indent=2), encoding="utf-8")
+
+        proc = launch_app(
+            automation_prefix=prefix,
+            extra_env={"WIZARD_TEAM_APP_UI_TRACE": "1"},
+        )
+        client = AutomationClient(prefix)
+        try:
+            run_log_path = Path(client.snapshot()["run_log_path"])
+            started = time.time()
+            response = client.ui_invoke("restore_latest_session")
+            elapsed = time.time() - started
+            self.assertEqual(response["status"], "ok", response)
+            self.assertLess(elapsed, 2.0, elapsed)
+
+            snapshots = self._wait_for_restored_session(client, "restore responsiveness fixture")
+            self.assertGreaterEqual(len(snapshots), 2)
+            self.assertTrue(all(snap["status"] == "ok" for snap in snapshots))
+
+            rows = read_jsonl(run_log_path)
+            details = [row.get("detail", "") for row in rows if row.get("event") == "ui_timing"]
+            self.assertTrue(any("section=restore_index_refresh" in detail for detail in details), details[-20:])
+            self.assertTrue(any("section=restore_load" in detail for detail in details), details[-20:])
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            reset_shared_recent_index()
 
 
 class TestRealClaudeCode(TimeoutTestCase):

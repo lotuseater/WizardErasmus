@@ -735,8 +735,14 @@ SessionRestoreService::ReplayRestoreResult SessionRestoreService::replayRestoreS
     TeamWorkflowState& wf = context.data.wf;
 
     for (const auto& item : context.data.session_states) {
-        const std::string process_id =
-            context.restore_runtime_session ? context.restore_runtime_session(item) : std::string{};
+        const std::string serialized_process_id = item.value("id", std::string{});
+        std::string process_id = serialized_process_id;
+        if (context.restore_runtime_session) {
+            if (const std::string restored_process_id = context.restore_runtime_session(item);
+                !restored_process_id.empty()) {
+                process_id = restored_process_id;
+            }
+        }
         if (process_id.empty()) {
             continue;
         }
@@ -960,29 +966,32 @@ void SessionRestoreService::refreshRecentRestoreEntries(RefreshContext context) 
         if (entry.state_path.empty()) {
             return std::nullopt;
         }
-        if (auto refreshed = entry_from_state_file(entry.state_path)) {
-            if (refreshed->session_title.empty()) {
-                refreshed->session_title = entry.session_title;
+        if (entry.session_title.empty() || entry.saved_at.empty() ||
+            entry.phase.empty() || entry.project_path.empty() || entry.run_dir.empty()) {
+            if (auto refreshed = entry_from_state_file(entry.state_path)) {
+                if (refreshed->session_title.empty()) {
+                    refreshed->session_title = entry.session_title;
+                }
+                if (refreshed->task_excerpt.empty()) {
+                    refreshed->task_excerpt = entry.task_excerpt;
+                }
+                if (refreshed->phase.empty()) {
+                    refreshed->phase = entry.phase;
+                }
+                if (refreshed->saved_at.empty()) {
+                    refreshed->saved_at = entry.saved_at;
+                }
+                if (refreshed->project_path.empty()) {
+                    refreshed->project_path = entry.project_path;
+                }
+                if (refreshed->run_dir.empty()) {
+                    refreshed->run_dir = entry.run_dir;
+                }
+                if (refreshed->session_id.empty()) {
+                    refreshed->session_id = entry.session_id;
+                }
+                return refreshed;
             }
-            if (refreshed->task_excerpt.empty()) {
-                refreshed->task_excerpt = entry.task_excerpt;
-            }
-            if (refreshed->phase.empty()) {
-                refreshed->phase = entry.phase;
-            }
-            if (refreshed->saved_at.empty()) {
-                refreshed->saved_at = entry.saved_at;
-            }
-            if (refreshed->project_path.empty()) {
-                refreshed->project_path = entry.project_path;
-            }
-            if (refreshed->run_dir.empty()) {
-                refreshed->run_dir = entry.run_dir;
-            }
-            if (refreshed->session_id.empty()) {
-                refreshed->session_id = entry.session_id;
-            }
-            return refreshed;
         }
         return entry;
     };

@@ -89,6 +89,18 @@ struct StateAuditIssue {
     std::string detail;
 };
 
+struct RestoreLoadCompletion {
+    unsigned long long request_id = 0;
+    std::filesystem::path state_path;
+    bool erana_enabled = false;
+    std::string cli_preset_label;
+    std::vector<RecentRestoreEntry> recent_restore_entries;
+    unsigned long long recent_restore_entries_refresh_tick = 0;
+    unsigned long long last_team_plan_refresh_tick = 0;
+    unsigned long long load_elapsed_ms = 0;
+    std::optional<team_app::SessionRestoreService::RestoreData> restored;
+};
+
 std::string stateAuditRuleCode(StateAuditRuleId id) {
     switch (id) {
     case StateAuditRuleId::VisibleStatusMismatch:
@@ -1836,6 +1848,43 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
         }
         return 0;
+    case WM_RESTORE_READY:
+        if (lp) {
+            std::unique_ptr<RestoreLoadCompletion> completion(
+                reinterpret_cast<RestoreLoadCompletion*>(lp));
+            if (completion->request_id != restore_request_generation_) {
+                return 0;
+            }
+
+            restore_in_progress_ = false;
+            EnableWindow(restore_button_, TRUE);
+            appendUiTraceTiming("restore_load", completion->load_elapsed_ms,
+                                completion->state_path.string());
+
+            if (!completion->restored) {
+                setStatusText(0, L"Restore failed");
+                addChatLine(
+                    L"System",
+                    L"Restore failed for " + completion->state_path.wstring() + L".",
+                    kErrorColor);
+                return 0;
+            }
+
+            if (!applyLoadedRestoreState(std::move(*completion->restored),
+                                         completion->state_path,
+                                         completion->erana_enabled,
+                                         std::move(completion->cli_preset_label),
+                                         std::move(completion->recent_restore_entries),
+                                         completion->recent_restore_entries_refresh_tick,
+                                         completion->last_team_plan_refresh_tick)) {
+                setStatusText(0, L"Restore failed");
+                addChatLine(
+                    L"System",
+                    L"Restore failed for " + completion->state_path.wstring() + L".",
+                    kErrorColor);
+            }
+        }
+        return 0;
     case WM_NETWORK_RESULT: {
         network_probe_in_flight_ = false;
         bool was_online = wf_.network_available;
@@ -3366,9 +3415,10 @@ void AppWindow::onTimer(UINT_PTR id) {
         break;
     case IDT_DEFERRED_RESUME: {
         KillTimer(hwnd_, IDT_DEFERRED_RESUME);
-        // Resume one agent per tick to keep the UI responsive.  If there are
-        // more agents left, re-arm the timer for another 50ms tick.
+        // Keep post-restore work sliced into short timer ticks so restore can
+        // paint promptly even when a session saved many runtime sessions.
         bool did_work = false;
+        UINT_PTR next_delay_ms = 500;
         for (auto* proc : runtimeSessions()) {
             if (!proc) continue;
             std::string base_id = resolveAgentIdForProcess(proc->id);
@@ -3402,6 +3452,12 @@ void AppWindow::onTimer(UINT_PTR id) {
             }
         }
         if (!did_work) {
+            if (deferred_restore_repair_pending_) {
+                deferred_restore_repair_pending_ = false;
+                const unsigned long long repair_start_tick = GetTickCount64();
+                applyDeferredRestoreRepair();
+                appendUiTraceTiming("restore_repair", GetTickCount64() - repair_start_tick);
+            }
             // All agents resumed.  Run deferred post-restore work.
             if (!wf_.target_project_path.empty() &&
                 wf_.project_scan_status == "error" &&
@@ -3411,7 +3467,7 @@ void AppWindow::onTimer(UINT_PTR id) {
             }
             ctrl_.runStateConsistencyAudit(StateAuditTrigger::Transition);
         } else {
-            SetTimer(hwnd_, IDT_DEFERRED_RESUME, 500, nullptr);
+            SetTimer(hwnd_, IDT_DEFERRED_RESUME, next_delay_ms, nullptr);
         }
         break;
     }
@@ -3596,6 +3652,34 @@ std::string AppWindow::restoreRuntimeSession(const nlohmann::json& state) {
     }
     auto opened = runtime_host_->restoreSession(state);
     return opened.ok() ? std::string(opened.session->id()) : std::string{};
+}
+
+void AppWindow::restoreDeferredRuntimeSessionsForAgent(const std::string& agent_id) {
+    if (agent_id.empty() || deferred_restore_session_states_.empty()) {
+        return;
+    }
+
+    const unsigned long long start_tick = GetTickCount64();
+    bool restored_any = false;
+    for (auto it = deferred_restore_session_states_.begin();
+         it != deferred_restore_session_states_.end();) {
+        const std::string process_id = it->value("id", std::string{});
+        if (resolveAgentIdForProcess(process_id) != agent_id) {
+            ++it;
+            continue;
+        }
+        restoreRuntimeSession(*it);
+        it = deferred_restore_session_states_.erase(it);
+        restored_any = true;
+    }
+
+    if (restored_any) {
+        appendUiTraceTiming("restore_session_replay",
+                            GetTickCount64() - start_tick,
+                            "agent=" + agent_id +
+                                " | remaining=" +
+                                std::to_string(deferred_restore_session_states_.size()));
+    }
 }
 
 void AppWindow::clearRuntimeSessions() {
@@ -5154,6 +5238,11 @@ void AppWindow::onSimpleExecutionDone(const std::string& executor_id, const std:
 }
 
 void AppWindow::onGoClicked(const std::wstring& taskOverride) {
+    if (restore_in_progress_) {
+        addChatLine(L"System", L"Wait for the current restore to finish before starting a new task.", kDimText);
+        return;
+    }
+
     abandonProjectScanThread();
 
     std::wstring task = taskOverride.empty() ? controlText(prompt_edit_) : taskOverride;
@@ -5769,6 +5858,7 @@ void AppWindow::refreshRecentRestoreEntries() {
     if (!session_restore_service_) {
         return;
     }
+    unsigned long long start_tick = GetTickCount64();
     session_restore_service_->refreshRecentRestoreEntries({
         .wf = wf_,
         .recent_restore_fallback_scanned = recent_restore_fallback_scanned_,
@@ -5776,6 +5866,8 @@ void AppWindow::refreshRecentRestoreEntries() {
             return deriveSessionTitle(task, project_path);
         },
     });
+    appendUiTraceTiming("restore_index_refresh", GetTickCount64() - start_tick,
+                        "entries=" + std::to_string(wf_.recent_restore_entries.size()));
 }
 
 void AppWindow::showRecentRestoreMenu() {
@@ -5862,7 +5954,7 @@ void AppWindow::persistRestorableSessionState(bool shutdown_snapshot) {
 }
 
 bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_path, bool interactive_request) {
-    if (!session_restore_service_ || !runtime_host_) {
+    if (!session_restore_service_ || !runtime_host_ || restore_in_progress_) {
         return false;
     }
 
@@ -5892,89 +5984,153 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
     auto recent_restore_entries = wf_.recent_restore_entries;
     const unsigned long long recent_restore_entries_refresh_tick = wf_.recent_restore_entries_refresh_tick;
     const unsigned long long last_team_plan_refresh_tick = wf_.last_team_plan_refresh_tick;
+    const std::string fallback_session_id = wf_.session_id;
+    const unsigned long long request_id = ++restore_request_generation_;
+    const HWND notify = hwnd_;
 
-    auto restored = session_restore_service_->loadRestoreState({
-        .state_path = state_path,
-        .fallback_session_id = wf_.session_id,
-        .current_tick_ms = static_cast<unsigned long long>(GetTickCount64()),
-        .erana_enabled = erana_enabled,
-        .derive_session_title =
-            [](const std::string& task, const std::string& project_path) {
-                return deriveSessionTitle(task, project_path);
-            },
-        .launch_profile_from_json =
-            [](const json& payload) {
-                return launchProfileFromJson(payload);
-            },
-        .is_recoverable_failed_turn =
-            [](std::string_view detail) {
-                return looksLikeRecoverableCodexExecArgvBug(detail);
-            },
-    });
-    if (!restored) {
-        return false;
-    }
+    restore_in_progress_ = true;
+    EnableWindow(restore_button_, FALSE);
+    setStatusText(0, L"Loading restore...");
+    appendRunLogEvent("restore_requested", state_path.string());
 
-    const std::string restored_shutdown_state = restored->restored_shutdown_state;
+    std::thread([notify,
+                 request_id,
+                 state_path,
+                 fallback_session_id,
+                 erana_enabled,
+                 cli_preset_label,
+                 recent_restore_entries = std::move(recent_restore_entries),
+                 recent_restore_entries_refresh_tick,
+                 last_team_plan_refresh_tick]() mutable {
+        auto completion = std::make_unique<RestoreLoadCompletion>();
+        completion->request_id = request_id;
+        completion->state_path = state_path;
+        completion->erana_enabled = erana_enabled;
+        completion->cli_preset_label = std::move(cli_preset_label);
+        completion->recent_restore_entries = std::move(recent_restore_entries);
+        completion->recent_restore_entries_refresh_tick = recent_restore_entries_refresh_tick;
+        completion->last_team_plan_refresh_tick = last_team_plan_refresh_tick;
+
+        const unsigned long long start_tick = GetTickCount64();
+        team_app::SessionRestoreService restore_service;
+        completion->restored = restore_service.loadRestoreState({
+            .state_path = state_path,
+            .fallback_session_id = fallback_session_id,
+            .current_tick_ms = static_cast<unsigned long long>(GetTickCount64()),
+            .erana_enabled = erana_enabled,
+            .derive_session_title =
+                [](const std::string& task, const std::string& project_path) {
+                    return deriveSessionTitle(task, project_path);
+                },
+            .launch_profile_from_json =
+                [](const json& payload) {
+                    return launchProfileFromJson(payload);
+                },
+            .is_recoverable_failed_turn =
+                [](std::string_view detail) {
+                    return looksLikeRecoverableCodexExecArgvBug(detail);
+                },
+        });
+        completion->load_elapsed_ms = GetTickCount64() - start_tick;
+
+        if (notify && IsWindow(notify)) {
+            PostMessageW(notify, WM_RESTORE_READY, 0, reinterpret_cast<LPARAM>(completion.release()));
+        }
+    }).detach();
+
+    return true;
+}
+
+bool AppWindow::applyLoadedRestoreState(team_app::SessionRestoreService::RestoreData restored,
+                                        const std::filesystem::path& state_path,
+                                        bool erana_enabled,
+                                        std::string cli_preset_label,
+                                        std::vector<RecentRestoreEntry> recent_restore_entries,
+                                        unsigned long long recent_restore_entries_refresh_tick,
+                                        unsigned long long last_team_plan_refresh_tick) {
+    unsigned long long start_tick = GetTickCount64();
+    const std::string restored_shutdown_state = restored.restored_shutdown_state;
 
     abandonProjectScanThread();
     clearRuntimeSessions();
     automation_trust_decision_.reset();
-    restored->wf.erana_enabled = erana_enabled;
-    restored->wf.cli_preset_label = cli_preset_label;
-    restored->wf.recent_restore_entries = std::move(recent_restore_entries);
-    restored->wf.recent_restore_entries_refresh_tick = recent_restore_entries_refresh_tick;
-    restored->wf.last_team_plan_refresh_tick = last_team_plan_refresh_tick;
+    restored.wf.erana_enabled = erana_enabled;
+    restored.wf.cli_preset_label = std::move(cli_preset_label);
+    restored.wf.recent_restore_entries = std::move(recent_restore_entries);
+    restored.wf.recent_restore_entries_refresh_tick = recent_restore_entries_refresh_tick;
+    restored.wf.last_team_plan_refresh_tick = last_team_plan_refresh_tick;
 
-    current_tab_ = restored->current_tab;
-    selected_agent_id_ = restored->selected_agent_id;
-    selected_terminal_agent_id_ = restored->selected_terminal_agent_id;
-    terminal_show_low_signal_ = restored->terminal_show_low_signal;
+    current_tab_ = restored.current_tab;
+    selected_agent_id_ = restored.selected_agent_id;
+    selected_terminal_agent_id_ = restored.selected_terminal_agent_id;
+    terminal_show_low_signal_ = restored.terminal_show_low_signal;
     Button_SetCheck(terminal_trace_check_, terminal_show_low_signal_ ? BST_CHECKED : BST_UNCHECKED);
 
-    default_profile_ = restored->default_profile;
+    default_profile_ = restored.default_profile;
     refreshDefaultLauncherUi();
 
-    agent_overrides_ = restored->agent_overrides;
+    agent_overrides_ = restored.agent_overrides;
     syncOverridesWithDefaultLauncher(default_profile_);
 
-    fenrus_launcher_override_ = restored->fenrus_launcher_override;
+    fenrus_launcher_override_ = restored.fenrus_launcher_override;
     fenrus_launcher_sync_with_shared_profile_ =
-        restored->fenrus_launcher_follows_shared_profile;
+        restored.fenrus_launcher_follows_shared_profile;
     refreshFenrusLauncherUi();
     syncManagedFenrusLauncherOverride();
 
-    auto* restored_ptr = &*restored;
+    deferred_restore_session_states_.clear();
+    deferred_restore_session_states_.reserve(restored.session_states.size());
+    deferred_restore_repair_pending_ = false;
+
+    auto* restored_ptr = &restored;
+    const auto resolve_restored_agent_id = [restored_ptr](std::string_view process_id) {
+        if (auto it = restored_ptr->wf.legacy_prompt_agents.find(std::string(process_id));
+            it != restored_ptr->wf.legacy_prompt_agents.end()) {
+            return it->second;
+        }
+
+        std::vector<const TreeAgent*> flat;
+        flattenTreeAgents(restored_ptr->wf.tree_agents, flat);
+
+        std::string best;
+        for (const TreeAgent* agent : flat) {
+            if (!agent) {
+                continue;
+            }
+            if (process_id == agent->id ||
+                startsWith(process_id, agent->id + "-") ||
+                startsWith(process_id, agent->id + " ")) {
+                if (agent->id.size() > best.size()) {
+                    best = agent->id;
+                }
+            }
+        }
+        return best;
+    };
+    const auto should_restore_runtime_session_now =
+        [&, restored_phase = restored.wf.phase,
+         selected_terminal_id = restored.selected_terminal_agent_id](const nlohmann::json& state) {
+            const std::string process_id = state.value("id", std::string{});
+            const std::string base_id = resolve_restored_agent_id(process_id);
+            if (base_id.empty()) {
+                return false;
+            }
+            if (!selected_terminal_id.empty() && base_id == selected_terminal_id) {
+                return true;
+            }
+            return restored_phase == Phase::Planning && base_id == "erasmus";
+        };
     const auto replay = session_restore_service_->replayRestoreSessions({
-        .data = *restored,
+        .data = restored,
         .current_tick_ms = static_cast<unsigned long long>(GetTickCount64()),
-        .restore_runtime_session = [this](const nlohmann::json& state) {
+        .restore_runtime_session = [this, &should_restore_runtime_session_now](const nlohmann::json& state) {
+            if (!should_restore_runtime_session_now(state)) {
+                deferred_restore_session_states_.push_back(state);
+                return std::string{};
+            }
             return restoreRuntimeSession(state);
         },
-        .resolve_agent_id_for_session = [restored_ptr](std::string_view process_id) {
-            if (auto it = restored_ptr->wf.legacy_prompt_agents.find(std::string(process_id));
-                it != restored_ptr->wf.legacy_prompt_agents.end()) {
-                return it->second;
-            }
-
-            std::vector<const TreeAgent*> flat;
-            flattenTreeAgents(restored_ptr->wf.tree_agents, flat);
-
-            std::string best;
-            for (const TreeAgent* agent : flat) {
-                if (!agent) {
-                    continue;
-                }
-                if (process_id == agent->id ||
-                    startsWith(process_id, agent->id + "-") ||
-                    startsWith(process_id, agent->id + " ")) {
-                    if (agent->id.size() > best.size()) {
-                        best = agent->id;
-                    }
-                }
-            }
-            return best;
-        },
+        .resolve_agent_id_for_session = resolve_restored_agent_id,
         .is_recoverable_failed_turn = [](std::string_view detail) {
             return looksLikeRecoverableCodexExecArgvBug(detail);
         },
@@ -5990,10 +6146,10 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
     const bool normalized_phase_on_restore = replay.normalized_phase_on_restore;
     const std::string restored_follow_up_task = replay.restored_follow_up_task;
 
-    wf_ = std::move(restored->wf);
+    wf_ = std::move(restored.wf);
     {
         std::lock_guard lock(chat_mutex_);
-        current_session_chat_start_index_ = restored->current_session_chat_start_index;
+        current_session_chat_start_index_ = restored.current_session_chat_start_index;
     }
     // Defer the expensive chat display rebuild — with hundreds of chat lines,
     // the rich-text append loop blocks the UI thread for seconds.  Rebuild
@@ -6005,9 +6161,9 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
     }
     refreshTeamPlanFile();
 
-    SetWindowTextW(prompt_edit_, toWide(restored->prompt_edit_text).c_str());
-    SetWindowTextW(chat_input_, toWide(restored->chat_input_text).c_str());
-    SetWindowTextW(terminal_input_, toWide(restored->terminal_input_text).c_str());
+    SetWindowTextW(prompt_edit_, toWide(restored.prompt_edit_text).c_str());
+    SetWindowTextW(chat_input_, toWide(restored.chat_input_text).c_str());
+    SetWindowTextW(terminal_input_, toWide(restored.terminal_input_text).c_str());
     refreshSessionTitleUi();
 
     refreshTree();
@@ -6061,6 +6217,32 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
             kErrorColor);
     }
     appendRunLogEvent("session_restored", state_path.string());
+    deferred_restore_repair_pending_ = true;
+
+    if (!restored_follow_up_task.empty()) {
+        startAutomaticFollowUpTask(restored_follow_up_task, wf_.validation_result);
+    }
+
+    // Defer process spawning so the UI can paint the restored state first.
+    // Without this, launching CLI sessions (which may run `claude mcp get`
+    // etc. with 15-second timeouts) blocks the message loop and causes the
+    // "Not Responding" ghost window.  Each tick spawns ONE process (which
+    // takes 100-500ms due to CreateProcessW), so 500ms spacing keeps the
+    // UI responsive between spawns.
+    SetTimer(hwnd_, IDT_DEFERRED_RESUME, 500, nullptr);
+
+    // Let the next regular tree-refresh tick persist the restored session.
+    // Writing the full restore snapshot synchronously here can stall the UI
+    // while the window is still painting its first post-restore frame.
+    wf_.last_restore_state_persist_tick = 0;
+    appendUiTraceTiming("restore_apply", GetTickCount64() - start_tick, state_path.string());
+    return true;
+}
+
+void AppWindow::applyDeferredRestoreRepair() {
+    if (!session_restore_service_ || !runtime_host_) {
+        return;
+    }
 
     const auto restore_repair = session_restore_service_->repairRestoredRuntimeState({
         .wf = wf_,
@@ -6089,24 +6271,6 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
             "restore_normalized_stale_sessions",
             std::to_string(restore_repair.normalized_stale_sessions));
     }
-
-    if (!restored_follow_up_task.empty()) {
-        startAutomaticFollowUpTask(restored_follow_up_task, wf_.validation_result);
-    }
-
-    // Defer process spawning so the UI can paint the restored state first.
-    // Without this, launching CLI sessions (which may run `claude mcp get`
-    // etc. with 15-second timeouts) blocks the message loop and causes the
-    // "Not Responding" ghost window.  Each tick spawns ONE process (which
-    // takes 100-500ms due to CreateProcessW), so 500ms spacing keeps the
-    // UI responsive between spawns.
-    SetTimer(hwnd_, IDT_DEFERRED_RESUME, 500, nullptr);
-
-    // Let the next regular tree-refresh tick persist the restored session.
-    // Writing the full restore snapshot synchronously here can stall the UI
-    // while the window is still painting its first post-restore frame.
-    wf_.last_restore_state_persist_tick = 0;
-    return true;
 }
 
 void AppWindow::shutdownAutomation() {

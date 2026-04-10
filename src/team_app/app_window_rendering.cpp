@@ -1213,6 +1213,9 @@ void AppWindow::renderSelectedTerminalReadable() {
     }
 
     const bool agent_changed = terminal_last_rendered_agent_id_ != selected_terminal_agent_id_;
+    if (agent_changed && !latestProcessForAgent(selected_terminal_agent_id_)) {
+        restoreDeferredRuntimeSessionsForAgent(selected_terminal_agent_id_);
+    }
     updateReadableTerminalCache(selected_terminal_agent_id_);
     refreshSelectedReadableTerminalView();
     if (agent_changed) {

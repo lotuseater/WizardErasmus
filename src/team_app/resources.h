@@ -49,6 +49,7 @@
 #define WM_TEAM_CREATED     (WM_APP + 3)
 #define WM_AUTO_CMD         (WM_APP + 4)
 #define WM_NETWORK_RESULT   (WM_APP + 5)
+#define WM_RESTORE_READY    (WM_APP + 6)
 
 // ── Window geometry ────────────────────────────────────────────────
 constexpr int kWindowWidth  = 1100;

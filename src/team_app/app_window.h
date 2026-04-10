@@ -270,6 +270,7 @@ private:
                                     const std::string& prompt,
                                     const std::string& cwd);
     std::string restoreRuntimeSession(const nlohmann::json& state);
+    void restoreDeferredRuntimeSessionsForAgent(const std::string& agent_id);
     void clearRuntimeSessions();
     bool queueRuntimePrompt(const std::string& process_id, const std::string& prompt,
                             const std::string& tag, bool resume_context = true,
@@ -311,6 +312,14 @@ private:
     int resumePendingAgentPrompts(const std::wstring& trigger_source, bool automatic_only);
     void showRecentRestoreMenu();
     bool restoreSessionFromPath(const std::filesystem::path& path, bool interactive_request);
+    bool applyLoadedRestoreState(team_app::SessionRestoreService::RestoreData restored,
+                                 const std::filesystem::path& state_path,
+                                 bool erana_enabled,
+                                 std::string cli_preset_label,
+                                 std::vector<RecentRestoreEntry> recent_restore_entries,
+                                 unsigned long long recent_restore_entries_refresh_tick,
+                                 unsigned long long last_team_plan_refresh_tick);
+    void applyDeferredRestoreRepair();
     void persistRestorableSessionState(bool shutdown_snapshot);
     void launchWorkerPlanning(const std::string& worker_id);
     void startWorkerSubplanReview(const std::string& worker_id);
@@ -446,6 +455,7 @@ private:
     bool chat_display_dirty_ = false;         // deferred rebuild after restore
     bool terminal_show_low_signal_ = false;
     bool ui_trace_enabled_ = false;
+    bool restore_in_progress_ = false;
     mutable std::mutex chat_mutex_;
     size_t current_session_chat_start_index_ = 0;
     std::string selected_agent_id_;
@@ -476,6 +486,7 @@ private:
     std::unique_ptr<team_app::AutomationController> automation_controller_;
     std::unique_ptr<team_app::EnvironmentService> environment_service_;
     std::unique_ptr<team_app::SessionRestoreService> session_restore_service_;
+    std::vector<nlohmann::json> deferred_restore_session_states_;
     std::thread project_scan_thread_;
     std::atomic<bool> shutting_down_{ false };
     bool output_poll_in_progress_{ false };
@@ -501,7 +512,9 @@ private:
     unsigned long long sidebar_art_frame_ = 0;
     bool sidebar_art_enabled_ = true;
     bool keep_automation_artifacts_ = false;
+    bool deferred_restore_repair_pending_ = false;
     std::optional<bool> automation_trust_decision_;
+    unsigned long long restore_request_generation_ = 0;
 
     struct TerminalReadableCache {
         std::string transcript;
