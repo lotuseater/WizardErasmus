@@ -3,10 +3,89 @@
 #include "platform_utils.h"
 #include "team_types.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <span>
+#include <string_view>
+#include <vector>
 
 namespace team_app {
+
+namespace {
+
+bool isClaudeFamilyPresetPortable(LaunchPreset preset) {
+    return preset == LaunchPreset::ClaudeCode || preset == LaunchPreset::ClaudeLegacy;
+}
+
+bool isClaudeModelAliasPortable(std::string_view value) {
+    return value == "best" || value == "default" || value == "opus" ||
+        value == "sonnet" || value == "haiku" || value == "opusplan";
+}
+
+bool isClaudeModelPortable(std::string_view value) {
+    return isClaudeModelAliasPortable(value) ||
+        value.starts_with("claude-") ||
+        value.find("opus") != std::string_view::npos ||
+        value.find("sonnet") != std::string_view::npos ||
+        value.find("haiku") != std::string_view::npos;
+}
+
+bool isCodexModelPortable(std::string_view value) {
+    return value.starts_with("gpt-") ||
+        value.find("codex") != std::string_view::npos ||
+        value.starts_with("o1") ||
+        value.starts_with("o3") ||
+        value.starts_with("o4");
+}
+
+std::string normalizeModelForPresetPortable(std::string model, LaunchPreset preset) {
+    model = trimCopy(std::move(model));
+    if (model.empty()) {
+        return {};
+    }
+
+    const std::string lower = toLowerCopy(model);
+    if (preset == LaunchPreset::Codex) {
+        return isClaudeModelPortable(lower) ? std::string{} : model;
+    }
+    if (isClaudeFamilyPresetPortable(preset)) {
+        return isCodexModelPortable(lower) ? std::string{} : model;
+    }
+    return model;
+}
+
+std::string normalizeReasoningEffortForPresetPortable(std::string effort, LaunchPreset preset) {
+    effort = toLowerCopy(trimCopy(std::move(effort)));
+    if (effort.empty()) {
+        return {};
+    }
+
+    if (preset == LaunchPreset::Codex) {
+        if (effort == "max") {
+            return "xhigh";
+        }
+        if (effort == "low" || effort == "medium" || effort == "high" || effort == "xhigh") {
+            return effort;
+        }
+        return {};
+    }
+
+    if (isClaudeFamilyPresetPortable(preset)) {
+        if (effort == "xhigh") {
+            return "max";
+        }
+        if (effort == "low" || effort == "medium" || effort == "high" ||
+            effort == "max" || effort == "auto") {
+            return effort;
+        }
+        return {};
+    }
+
+    return effort;
+}
+
+} // namespace
 
 std::string launchPresetNamePortable(LaunchPreset preset) {
     switch (preset) {
@@ -65,16 +144,18 @@ SessionBackend sessionBackendFromNamePortable(std::string value) {
 }
 
 nlohmann::json serializeLaunchProfile(const LaunchProfile& profile) {
+    const LaunchProfile normalized = normalizeLaunchProfileDefaultsPortable(profile);
     return nlohmann::json{
-        {"preset", launchPresetNamePortable(profile.preset)},
-        {"use_default", profile.use_default},
-        {"follow_default_launcher", profile.follow_default_launcher},
-        {"command", profile.command},
-        {"args", profile.args},
-        {"model", profile.model},
-        {"cwd", profile.cwd},
-        {"dangerous_mode", profile.dangerous_mode},
-        {"interactive_backend", sessionBackendNamePortable(profile.interactive_backend)},
+        {"preset", launchPresetNamePortable(normalized.preset)},
+        {"use_default", normalized.use_default},
+        {"follow_default_launcher", normalized.follow_default_launcher},
+        {"command", normalized.command},
+        {"args", normalized.args},
+        {"model", normalized.model},
+        {"reasoning_effort", normalized.reasoning_effort},
+        {"cwd", normalized.cwd},
+        {"dangerous_mode", normalized.dangerous_mode},
+        {"interactive_backend", sessionBackendNamePortable(normalized.interactive_backend)},
     };
 }
 
@@ -88,10 +169,53 @@ LaunchProfile deserializeLaunchProfile(const nlohmann::json& payload) {
     profile.command = payload.value("command", std::string{});
     profile.args = payload.value("args", std::string{});
     profile.model = payload.value("model", std::string{});
+    profile.reasoning_effort = payload.value("reasoning_effort", std::string{});
     profile.cwd = payload.value("cwd", std::string{});
     profile.dangerous_mode = payload.value("dangerous_mode", profile.dangerous_mode);
     profile.interactive_backend = sessionBackendFromNamePortable(
         payload.value("interactive_backend", sessionBackendNamePortable(profile.interactive_backend)));
+    return normalizeLaunchProfileDefaultsPortable(profile);
+}
+
+std::string defaultModelForPresetPortable(LaunchPreset preset) {
+    switch (preset) {
+    case LaunchPreset::Codex:
+        return "gpt-5.3-codex";
+    case LaunchPreset::ClaudeCode:
+    case LaunchPreset::ClaudeLegacy:
+        return "best";
+    case LaunchPreset::CustomLegacy:
+    case LaunchPreset::Gemini:
+    default:
+        return {};
+    }
+}
+
+std::string defaultReasoningEffortForPresetPortable(LaunchPreset preset) {
+    switch (preset) {
+    case LaunchPreset::Codex:
+        return "xhigh";
+    case LaunchPreset::ClaudeCode:
+    case LaunchPreset::ClaudeLegacy:
+        return "max";
+    case LaunchPreset::CustomLegacy:
+    case LaunchPreset::Gemini:
+    default:
+        return {};
+    }
+}
+
+LaunchProfile normalizeLaunchProfileDefaultsPortable(LaunchProfile profile) {
+    profile.model = normalizeModelForPresetPortable(std::move(profile.model), profile.preset);
+    if (profile.model.empty()) {
+        profile.model = defaultModelForPresetPortable(profile.preset);
+    }
+
+    profile.reasoning_effort =
+        normalizeReasoningEffortForPresetPortable(std::move(profile.reasoning_effort), profile.preset);
+    if (profile.reasoning_effort.empty()) {
+        profile.reasoning_effort = defaultReasoningEffortForPresetPortable(profile.preset);
+    }
     return profile;
 }
 
@@ -107,40 +231,70 @@ std::string envOverridePath(const char* name) {
     return {};
 }
 
-std::string searchVsCodeWrapper(const char* extension_prefix, const char* relative_binary) {
+std::vector<std::filesystem::path> editorExtensionRoots() {
+    std::vector<std::filesystem::path> roots;
     if (std::filesystem::path home = homeDirectoryPortable(); !home.empty()) {
-        const std::filesystem::path root = home / ".vscode" / "extensions";
+        for (const char* relative_root : {".vscode/extensions", ".cursor/extensions",
+                                          ".vscode-insiders/extensions"}) {
+            const std::filesystem::path root = home / relative_root;
+            if (std::find(roots.begin(), roots.end(), root) == roots.end()) {
+                roots.push_back(root);
+            }
+        }
+    }
+    return roots;
+}
+
+std::string searchEditorExtensionBinary(const char* extension_prefix,
+                                        std::span<const char* const> binary_names) {
+    std::filesystem::path best;
+    std::filesystem::file_time_type best_time{};
+    bool found = false;
+    for (const auto& root : editorExtensionRoots()) {
         std::error_code ec;
         if (!std::filesystem::exists(root, ec) || ec) {
-            return {};
+            continue;
         }
-        std::filesystem::path best;
-        std::filesystem::file_time_type best_time{};
         for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
             if (ec || !entry.is_directory()) {
+                ec.clear();
                 continue;
             }
             const std::string name = entry.path().filename().string();
             if (name.rfind(extension_prefix, 0) != 0) {
                 continue;
             }
-            const std::filesystem::path candidate = entry.path() / relative_binary;
-            if (!std::filesystem::exists(candidate, ec) || ec) {
-                continue;
+            for (const char* relative_root : {"bin", "resources/native-binary"}) {
+                const std::filesystem::path scan_root = entry.path() / relative_root;
+                if (!std::filesystem::exists(scan_root, ec) || ec) {
+                    ec.clear();
+                    continue;
+                }
+                for (const auto& bin_entry :
+                     std::filesystem::recursive_directory_iterator(scan_root, ec)) {
+                    if (ec || !bin_entry.is_regular_file()) {
+                        ec.clear();
+                        continue;
+                    }
+                    const std::string file_name = bin_entry.path().filename().string();
+                    if (std::find(binary_names.begin(), binary_names.end(), file_name) ==
+                        binary_names.end()) {
+                        continue;
+                    }
+                    const auto modified = std::filesystem::last_write_time(bin_entry.path(), ec);
+                    const auto candidate_time =
+                        ec ? std::filesystem::file_time_type::min() : modified;
+                    ec.clear();
+                    if (!found || candidate_time > best_time) {
+                        best = bin_entry.path();
+                        best_time = candidate_time;
+                        found = true;
+                    }
+                }
             }
-            const auto modified = std::filesystem::last_write_time(candidate, ec);
-            if (!best.empty() && !ec && modified <= best_time) {
-                continue;
-            }
-            best = candidate;
-            best_time = ec ? std::filesystem::file_time_type::min() : modified;
-            ec.clear();
-        }
-        if (!best.empty()) {
-            return best.string();
         }
     }
-    return {};
+    return found ? best.string() : std::string{};
 }
 
 std::string resolveCodexCliPathImpl() {
@@ -152,11 +306,13 @@ std::string resolveCodexCliPathImpl() {
 #else
     constexpr std::array<const char*, 1> kNames = {"codex"};
 #endif
-    if (std::string path = searchPathForExecutablePortable({kNames.begin(), kNames.end()});
+    const std::vector<std::string> path_candidates(kNames.begin(), kNames.end());
+    if (std::string path = searchPathForExecutablePortable(path_candidates);
         !path.empty()) {
         return path;
     }
-    if (std::string vscode = searchVsCodeWrapper("openai.chatgpt-", "bin/codex"); !vscode.empty()) {
+    if (std::string vscode = searchEditorExtensionBinary("openai.chatgpt-", kNames);
+        !vscode.empty()) {
         return vscode;
     }
 #ifdef _WIN32
@@ -179,11 +335,13 @@ std::string resolveClaudeCliPathImpl() {
 #else
     constexpr std::array<const char*, 1> kNames = {"claude"};
 #endif
-    if (std::string path = searchPathForExecutablePortable({kNames.begin(), kNames.end()});
+    const std::vector<std::string> path_candidates(kNames.begin(), kNames.end());
+    if (std::string path = searchPathForExecutablePortable(path_candidates);
         !path.empty()) {
         return path;
     }
-    if (std::string vscode = searchVsCodeWrapper("anthropic.claude-code-", "bin/claude"); !vscode.empty()) {
+    if (std::string vscode = searchEditorExtensionBinary("anthropic.claude-code-", kNames);
+        !vscode.empty()) {
         return vscode;
     }
     return {};

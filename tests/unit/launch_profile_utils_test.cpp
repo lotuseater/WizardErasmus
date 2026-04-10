@@ -33,6 +33,7 @@ TEST(LaunchProfileUtilsTest, SerializesAndDeserializesLaunchProfilesWithoutChang
     profile.command = "/tmp/wizard-custom";
     profile.args = "--json --safe";
     profile.model = "gpt-5.4";
+    profile.reasoning_effort = "high";
     profile.cwd = "/tmp/project";
     profile.dangerous_mode = false;
     profile.interactive_backend = SessionBackend::LegacyPipe;
@@ -42,6 +43,7 @@ TEST(LaunchProfileUtilsTest, SerializesAndDeserializesLaunchProfilesWithoutChang
     EXPECT_EQ(json.at("interactive_backend"), "legacy");
     EXPECT_EQ(json.at("command"), "/tmp/wizard-custom");
     EXPECT_EQ(json.at("model"), "gpt-5.4");
+    EXPECT_EQ(json.at("reasoning_effort"), "high");
 
     const LaunchProfile restored = team_app::deserializeLaunchProfile(json);
     EXPECT_EQ(restored.preset, profile.preset);
@@ -50,9 +52,24 @@ TEST(LaunchProfileUtilsTest, SerializesAndDeserializesLaunchProfilesWithoutChang
     EXPECT_EQ(restored.command, profile.command);
     EXPECT_EQ(restored.args, profile.args);
     EXPECT_EQ(restored.model, profile.model);
+    EXPECT_EQ(restored.reasoning_effort, profile.reasoning_effort);
     EXPECT_EQ(restored.cwd, profile.cwd);
     EXPECT_EQ(restored.dangerous_mode, profile.dangerous_mode);
     EXPECT_EQ(restored.interactive_backend, profile.interactive_backend);
+}
+
+TEST(LaunchProfileUtilsTest, AppliesBestPerPresetDefaultsWithoutUiState) {
+    LaunchProfile codex;
+    codex.preset = LaunchPreset::Codex;
+    codex = team_app::normalizeLaunchProfileDefaultsPortable(codex);
+    EXPECT_EQ(codex.model, "gpt-5.3-codex");
+    EXPECT_EQ(codex.reasoning_effort, "xhigh");
+
+    LaunchProfile claude;
+    claude.preset = LaunchPreset::ClaudeCode;
+    claude = team_app::normalizeLaunchProfileDefaultsPortable(claude);
+    EXPECT_EQ(claude.model, "best");
+    EXPECT_EQ(claude.reasoning_effort, "max");
 }
 
 TEST(LaunchProfileUtilsTest, BuildsPortableCommandPreviewWithoutPlatformSpecificRenames) {

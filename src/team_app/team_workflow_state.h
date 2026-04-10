@@ -19,6 +19,7 @@ struct LaunchProfileRef {
     std::string command;
     std::string args;
     std::string model;
+    std::string reasoning_effort;
     std::string cwd;
     bool dangerous_mode = true;
     bool use_default = true;

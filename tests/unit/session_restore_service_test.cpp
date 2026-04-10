@@ -50,6 +50,7 @@ LaunchProfile launchProfileFromJsonForTest(const json& payload) {
     profile.command = payload.value("command", std::string{});
     profile.args = payload.value("args", std::string{});
     profile.model = payload.value("model", std::string{});
+    profile.reasoning_effort = payload.value("reasoning_effort", std::string{});
     profile.cwd = payload.value("cwd", std::string{});
     profile.dangerous_mode = payload.value("dangerous_mode", true);
     profile.interactive_backend =

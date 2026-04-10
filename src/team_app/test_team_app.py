@@ -1376,7 +1376,7 @@ class TestRestoreLauncherSwitchRecovery(TimeoutTestCase):
             )
             self.assertEqual(
                 snap["desired_launch_profile_by_agent"]["worker-1-subworker-1"]["model"],
-                "",
+                "gpt-5.3-codex",
             )
             captures = self._read_capture_lines(capture_path)
             self.assertTrue(captures, captures)
@@ -5675,35 +5675,30 @@ class TestSubworkerModelAssignment(TimeoutTestCase):
         if cls.state_file.exists():
             cls.state_file.unlink()
 
-    def test_subworker_model_assignment_varies_by_complexity(self):
-        """Subworker 1 (review/format docs) should get sonnet; 2 and 3 (implement/debug) should get opus."""
+    def test_subworker_model_assignment_defaults_to_best_model(self):
+        """All subworkers should stay on the strongest Claude default now."""
         snap = self.client.snapshot()
         self.assertEqual(snap["phase"], "complete")
         self.assertIn("VERDICT: PASS", self.summary)
 
         profiles = snap.get("desired_launch_profile_by_agent", {})
-        # Subworker 1 task is "review and format docs" -> simple -> sonnet
         sw1_model = profiles.get("worker-1-subworker-1", {}).get("model", "")
-        # Subworker 2 task is "implement core logic" -> complex -> opus
         sw2_model = profiles.get("worker-1-subworker-2", {}).get("model", "")
-        # Subworker 3 task is "debug test failures" -> complex -> opus
         sw3_model = profiles.get("worker-1-subworker-3", {}).get("model", "")
 
-        self.assertIn("sonnet", sw1_model, f"Expected sonnet for review/docs task, got: {sw1_model}")
-        self.assertIn("opus", sw2_model, f"Expected opus for implement task, got: {sw2_model}")
-        self.assertIn("opus", sw3_model, f"Expected opus for debug task, got: {sw3_model}")
+        self.assertEqual(sw1_model, "best", f"Expected strongest default for docs task, got: {sw1_model}")
+        self.assertEqual(sw2_model, "best", f"Expected strongest default for implement task, got: {sw2_model}")
+        self.assertEqual(sw3_model, "best", f"Expected strongest default for debug task, got: {sw3_model}")
 
-    def test_subworker_metrics_show_model_mix(self):
+    def test_subworker_metrics_show_only_strong_defaults(self):
         snap = self.client.snapshot()
         metrics = snap.get("token_metrics", {})
-        # At least some subworkers on light model (3 workers x 1 simple subworker each)
-        self.assertGreaterEqual(metrics.get("subworker_light_model_launches", 0), 1)
-        # At least some on strong model
-        self.assertGreaterEqual(metrics.get("subworker_strong_model_launches", 0), 1)
+        self.assertEqual(metrics.get("subworker_light_model_launches", 0), 0)
+        self.assertGreaterEqual(metrics.get("subworker_strong_model_launches", 0), 3)
 
 
 class TestSubworkerEscalationOnReviewReject(TimeoutTestCase):
-    """Verify that a subworker on a lighter model gets escalated when review is rejected."""
+    """Verify rejected subworkers already start on the strongest default model."""
 
     ESCALATION_TIMEOUT = PIPELINE_TIMEOUT * 2  # extra time for classifier subprocesses
 
@@ -5720,7 +5715,7 @@ class TestSubworkerEscalationOnReviewReject(TimeoutTestCase):
             automation_prefix=cls.automation_prefix,
             extra_env={
                 "WIZARD_FAKE_AGENT_STATE": str(cls.state_file),
-                # Revise subworker-1 (the one that gets sonnet for review/docs task)
+                # Revise a subworker once; it should still stay on the strongest default.
                 "WIZARD_FAKE_AGENT_REVISE_SUBWORKER_RESULT_ONCE": "worker-1-subworker-1",
             },
         )
@@ -5731,10 +5726,6 @@ class TestSubworkerEscalationOnReviewReject(TimeoutTestCase):
             create_file_prompt(cls.artifact_file, "escalation pass"),
         )
         cls.client.ui_click("go")
-        cls.client.wait_for_chat_text(
-            "Escalated",
-            cls.ESCALATION_TIMEOUT,
-        )
         cls.summary = cls.client.wait_for_summary("VERDICT: PASS", cls.ESCALATION_TIMEOUT)
 
     @classmethod
@@ -5744,19 +5735,17 @@ class TestSubworkerEscalationOnReviewReject(TimeoutTestCase):
         if cls.state_file.exists():
             cls.state_file.unlink()
 
-    def test_subworker_escalation_on_review_rejection(self):
+    def test_subworker_review_rejection_keeps_strong_default(self):
         snap = self.client.snapshot()
         self.assertEqual(snap["phase"], "complete")
         self.assertIn("VERDICT: PASS", self.summary)
 
-        # After escalation, the subworker should now be on opus
         profiles = snap.get("desired_launch_profile_by_agent", {})
         sw1_model = profiles.get("worker-1-subworker-1", {}).get("model", "")
-        self.assertIn("opus", sw1_model, f"Expected escalation to opus, got: {sw1_model}")
+        self.assertEqual(sw1_model, "best", f"Expected strongest default to remain in place, got: {sw1_model}")
 
-        # Escalation count should be tracked in metrics
         metrics = snap.get("token_metrics", {})
-        self.assertGreaterEqual(metrics.get("subworker_escalations", 0), 1)
+        self.assertEqual(metrics.get("subworker_escalations", 0), 0)
 
 
 class TestSubworkerClassifierStandalone(unittest.TestCase):
@@ -5774,21 +5763,21 @@ class TestSubworkerClassifierStandalone(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return json.loads(proc.stdout)
 
-    def test_simple_task_gets_sonnet(self):
+    def test_simple_task_still_gets_best_model(self):
         result = self._run_classifier({
             "action": "classify_task",
             "section": "Review and format the documentation for worker-1.",
         })
         self.assertEqual(result["complexity"], "simple")
-        self.assertIn("sonnet", result["recommended_model"])
+        self.assertEqual(result["recommended_model"], "best")
 
-    def test_complex_task_gets_opus(self):
+    def test_complex_task_gets_best_model(self):
         result = self._run_classifier({
             "action": "classify_task",
             "section": "Implement the core authentication logic and fix security issues.",
         })
         self.assertEqual(result["complexity"], "complex")
-        self.assertIn("opus", result["recommended_model"])
+        self.assertEqual(result["recommended_model"], "best")
 
     def test_moderate_task_gets_default(self):
         result = self._run_classifier({
@@ -5805,9 +5794,18 @@ class TestSubworkerClassifierStandalone(unittest.TestCase):
             "current_model": "claude-sonnet-4-5",
         })
         self.assertTrue(result["escalate"])
-        self.assertIn("opus", result["new_model"])
+        self.assertEqual(result["new_model"], "best")
 
-    def test_no_escalation_when_already_on_opus(self):
+    def test_no_escalation_when_already_on_best(self):
+        result = self._run_classifier({
+            "action": "should_escalate",
+            "status": "review_rejected",
+            "stall_count": 5,
+            "current_model": "best",
+        })
+        self.assertFalse(result["escalate"])
+
+    def test_no_escalation_when_already_on_opus_alias_family(self):
         result = self._run_classifier({
             "action": "should_escalate",
             "status": "review_rejected",

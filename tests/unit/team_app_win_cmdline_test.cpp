@@ -81,6 +81,7 @@ TEST(TeamAppWinCmdlineTest, FreshCodexExecUsesDashPromptMarker) {
         "C:\\Users\\Oleh\\Documents\\GitHub\\MagicHat",
         "",
         "",
+        "",
         {},
         true,
         true,
@@ -104,12 +105,13 @@ TEST(TeamAppWinCmdlineTest, ResumeCodexExecUsesSessionIdAndDashPromptMarker) {
         "C:\\Users\\Oleh\\Documents\\GitHub\\DonutGame",
         "thread-123",
         "gpt-5.4",
+        "xhigh",
         { "--foo", "bar" },
         true,
         true,
         "-");
 
-    ASSERT_GE(args.size(), 10u);
+    ASSERT_GE(args.size(), 12u);
     EXPECT_EQ(args[0], "codex");
     EXPECT_EQ(args[1], "exec");
     EXPECT_EQ(args[2], "resume");
@@ -118,9 +120,11 @@ TEST(TeamAppWinCmdlineTest, ResumeCodexExecUsesSessionIdAndDashPromptMarker) {
     EXPECT_EQ(args[5], "--dangerously-bypass-approvals-and-sandbox");
     EXPECT_EQ(args[6], "-m");
     EXPECT_EQ(args[7], "gpt-5.4");
-    EXPECT_EQ(args[8], "--foo");
-    EXPECT_EQ(args[9], "bar");
-    EXPECT_EQ(args[10], "thread-123");
+    EXPECT_EQ(args[8], "-c");
+    EXPECT_EQ(args[9], "model_reasoning_effort=\"xhigh\"");
+    EXPECT_EQ(args[10], "--foo");
+    EXPECT_EQ(args[11], "bar");
+    EXPECT_EQ(args[12], "thread-123");
     EXPECT_EQ(args.back(), "-");
     EXPECT_EQ(std::count(args.begin(), args.end(), "-C"), 0);
 }

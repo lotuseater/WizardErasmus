@@ -1,5 +1,6 @@
 #include "app_window.h"
 #include "app_window_followup_internal.h"
+#include "launch_profile_utils.h"
 #include "team_prompt_builder.h"
 #include "win_cmdline.h"
 
@@ -1281,7 +1282,7 @@ SessionBackend sessionBackendFromName(std::string value) {
 }
 
 LaunchProfile normalizeLaunchProfileForTeamApp(LaunchProfile profile) {
-    return profile;
+    return normalizeLaunchProfileDefaultsPortable(std::move(profile));
 }
 
 bool isExecPreset(LaunchPreset preset) {
@@ -1301,18 +1302,31 @@ bool launchProfileSharesLauncherIdentity(const LaunchProfile& lhs, const LaunchP
 }
 
 std::string normalizeModelForPreset(std::string model, LaunchPreset preset) {
-    model = trimCopy(model);
+    model = trimCopy(std::move(model));
     if (model.empty()) {
-        return model;
-    }
-    if (isClaudeFamilyPreset(preset) || preset == LaunchPreset::CustomLegacy) {
-        return model;
-    }
-    std::string lower = toLowerCopy(model);
-    if (startsWith(lower, "claude-") ||
-        lower.find("sonnet") != std::string::npos ||
-        lower.find("opus") != std::string::npos) {
         return {};
+    }
+
+    const std::string lower = toLowerCopy(model);
+    if (preset == LaunchPreset::Codex) {
+        if (startsWith(lower, "claude-") || lower == "best" || lower == "default" ||
+            lower == "opus" || lower == "sonnet" || lower == "haiku" ||
+            lower.find("opus") != std::string::npos ||
+            lower.find("sonnet") != std::string::npos ||
+            lower.find("haiku") != std::string::npos) {
+            return {};
+        }
+        return model;
+    }
+
+    if (isClaudeFamilyPreset(preset)) {
+        if (startsWith(lower, "gpt-") ||
+            lower.find("codex") != std::string::npos ||
+            startsWith(lower, "o1") ||
+            startsWith(lower, "o3") ||
+            startsWith(lower, "o4")) {
+            return {};
+        }
     }
     return model;
 }
@@ -1332,6 +1346,7 @@ bool launchProfileNeedsFreshSession(const LaunchProfile& current, const LaunchPr
     }
     if (current.interactive_backend == SessionBackend::StreamJson) {
         return current.model != desired.model ||
+            current.reasoning_effort != desired.reasoning_effort ||
             current.dangerous_mode != desired.dangerous_mode;
     }
     return false;
@@ -1417,6 +1432,7 @@ json launchProfileToJson(const LaunchProfile& profile) {
         {"command", normalized.command},
         {"args", normalized.args},
         {"model", normalized.model},
+        {"reasoning_effort", normalized.reasoning_effort},
         {"cwd", normalized.cwd},
         {"dangerous_mode", normalized.dangerous_mode},
         {"interactive_backend", sessionBackendName(normalized.interactive_backend)},
@@ -1432,6 +1448,7 @@ LaunchProfile launchProfileFromJson(const json& payload) {
     profile.command = payload.value("command", std::string{});
     profile.args = payload.value("args", std::string{});
     profile.model = payload.value("model", std::string{});
+    profile.reasoning_effort = payload.value("reasoning_effort", std::string{});
     profile.cwd = payload.value("cwd", std::string{});
     profile.dangerous_mode = payload.value("dangerous_mode", profile.dangerous_mode);
     profile.interactive_backend = sessionBackendFromName(
@@ -2039,7 +2056,7 @@ void AppWindow::onCreate(HWND hwnd) {
     default_profile_.use_default = false;
     default_profile_.interactive_backend = SessionBackend::StreamJson;
     default_profile_.dangerous_mode = true;
-    default_profile_.model = "claude-opus-4-6";
+    default_profile_ = normalizeLaunchProfileForTeamApp(default_profile_);
     shutting_down_ = false;
     if (const char* env = std::getenv("WIZARD_TEAM_APP_HEADLESS_PROMPTS")) {
         headless_prompts_ = std::string_view(env) == "1";
@@ -3023,7 +3040,8 @@ void AppWindow::syncOverridesWithDefaultLauncher(const LaunchProfile& previous_d
 void AppWindow::handleSharedLauncherChange(const LaunchProfile& previous_default) {
     syncOverridesWithDefaultLauncher(previous_default);
     if (!launchProfileSharesLauncherIdentity(previous_default, default_profile_) ||
-        previous_default.model != default_profile_.model) {
+        previous_default.model != default_profile_.model ||
+        previous_default.reasoning_effort != default_profile_.reasoning_effort) {
         resumePendingAgentPrompts(L"Launcher change", false);
     }
 }
@@ -3161,6 +3179,7 @@ void AppWindow::onCommand(WORD id, WORD code) {
         LaunchProfile profile = buildProfileFromToolbar(false);
         profile.preset = LaunchPreset::ClaudeCode;
         profile.interactive_backend = SessionBackend::StreamJson;
+        profile = normalizeLaunchProfileForTeamApp(profile);
         applyProfileToAgent(selected_agent_id_, profile, false);
         break;
     }
@@ -3168,6 +3187,7 @@ void AppWindow::onCommand(WORD id, WORD code) {
         LaunchProfile profile = buildProfileFromToolbar(false);
         profile.preset = LaunchPreset::Codex;
         profile.interactive_backend = SessionBackend::ConPty;
+        profile = normalizeLaunchProfileForTeamApp(profile);
         applyProfileToAgent(selected_agent_id_, profile, false);
         break;
     }
@@ -3178,6 +3198,7 @@ void AppWindow::onCommand(WORD id, WORD code) {
         if (profile.command.empty()) {
             profile.command = "claude";
         }
+        profile = normalizeLaunchProfileForTeamApp(profile);
         applyProfileToAgent(selected_agent_id_, profile, false);
         break;
     }
@@ -3637,6 +3658,7 @@ std::string AppWindow::spawnRuntimeSession(const std::string& process_id,
     request.launch_profile.command = profile.command;
     request.launch_profile.args = profile.args;
     request.launch_profile.model = profile.model;
+    request.launch_profile.reasoning_effort = profile.reasoning_effort;
     request.launch_profile.cwd = profile.cwd;
     request.launch_profile.dangerous_mode = profile.dangerous_mode;
     request.launch_profile.interactive_backend = profile.interactive_backend;

@@ -91,6 +91,7 @@ std::vector<std::string> appendCommandPrefix(const runtime::LaunchProfile& profi
             .command = profile.command,
             .args = profile.args,
             .model = profile.model,
+            .reasoning_effort = profile.reasoning_effort,
             .cwd = profile.cwd,
             .dangerous_mode = profile.dangerous_mode,
             .interactive_backend = profile.interactive_backend,
@@ -455,6 +456,7 @@ public:
                           .command = launch_profile_.command,
                           .args = launch_profile_.args,
                           .model = launch_profile_.model,
+                          .reasoning_effort = launch_profile_.reasoning_effort,
                           .cwd = launch_profile_.cwd,
                           .dangerous_mode = launch_profile_.dangerous_mode,
                           .interactive_backend = launch_profile_.interactive_backend,
@@ -502,6 +504,7 @@ public:
                     .command = profile.command,
                     .args = profile.args,
                     .model = profile.model,
+                    .reasoning_effort = profile.reasoning_effort,
                     .cwd = profile.cwd,
                     .dangerous_mode = profile.dangerous_mode,
                     .interactive_backend = profile.interactive_backend,
@@ -654,6 +657,7 @@ private:
             working_directory_,
             session_thread_id_,
             launch_profile_.model,
+            launch_profile_.reasoning_effort,
             splitCommandString(launch_profile_.args),
             launch_profile_.dangerous_mode,
             task.resume_context,
@@ -741,6 +745,10 @@ private:
             args.push_back("--model");
             args.push_back(launch_profile_.model);
         }
+        if (!launch_profile_.reasoning_effort.empty()) {
+            args.push_back("--effort");
+            args.push_back(launch_profile_.reasoning_effort);
+        }
         args.push_back("--print");
         args.push_back("--output-format");
         args.push_back("stream-json");
@@ -812,6 +820,7 @@ private:
                 .command = launch_profile_.command,
                 .args = launch_profile_.args,
                 .model = launch_profile_.model,
+                .reasoning_effort = launch_profile_.reasoning_effort,
                 .cwd = launch_profile_.cwd,
                 .dangerous_mode = launch_profile_.dangerous_mode,
                 .interactive_backend = launch_profile_.interactive_backend,
@@ -826,6 +835,11 @@ private:
         }
         if (!launch_profile_.model.empty()) {
             shell << " --model " << shellQuote(launch_profile_.model);
+        }
+        if (!launch_profile_.reasoning_effort.empty() &&
+            (launch_profile_.preset == LaunchPreset::ClaudeCode ||
+             launch_profile_.preset == LaunchPreset::ClaudeLegacy)) {
+            shell << " --effort " << shellQuote(launch_profile_.reasoning_effort);
         }
 
         const pid_t child_pid = ::fork();
@@ -1162,6 +1176,7 @@ public:
                 .command = profile.command,
                 .args = profile.args,
                 .model = profile.model,
+                .reasoning_effort = profile.reasoning_effort,
                 .cwd = profile.cwd,
                 .dangerous_mode = profile.dangerous_mode,
                 .interactive_backend = profile.interactive_backend,

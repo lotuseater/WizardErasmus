@@ -17,9 +17,9 @@ import sys
 # ── Model tiers ──────────────────────────────────────────────────────
 
 STRONG_MODEL = os.environ.get(
-    "WIZARD_STRONG_MODEL", "claude-opus-4-6")
+    "WIZARD_STRONG_MODEL", "best")
 LIGHT_MODEL = os.environ.get(
-    "WIZARD_LIGHT_MODEL", "claude-sonnet-4-5")
+    "WIZARD_LIGHT_MODEL", STRONG_MODEL)
 DEFAULT_MODEL = os.environ.get(
     "WIZARD_DEFAULT_MODEL", STRONG_MODEL)
 
@@ -93,6 +93,11 @@ def classify_task(section: str, worker_assignment: str = "") -> dict:
     }
 
 
+def _is_strong_model(model_name: str) -> bool:
+    lower = (model_name or "").strip().lower()
+    return lower == STRONG_MODEL.lower() or lower == "best" or "opus" in lower
+
+
 def should_escalate(status: str, stall_count: int,
                     current_model: str) -> dict:
     """Decide whether to escalate a struggling subworker.
@@ -100,7 +105,7 @@ def should_escalate(status: str, stall_count: int,
     Returns: {escalate, new_model, reason}
     """
     # Already on strongest model — nowhere to go
-    if current_model == STRONG_MODEL:
+    if _is_strong_model(current_model):
         return {
             "escalate": False,
             "new_model": current_model,

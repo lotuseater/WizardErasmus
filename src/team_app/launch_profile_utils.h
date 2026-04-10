@@ -15,6 +15,9 @@ namespace team_app {
 
 [[nodiscard]] nlohmann::json serializeLaunchProfile(const LaunchProfile& profile);
 [[nodiscard]] LaunchProfile deserializeLaunchProfile(const nlohmann::json& payload);
+[[nodiscard]] std::string defaultModelForPresetPortable(LaunchPreset preset);
+[[nodiscard]] std::string defaultReasoningEffortForPresetPortable(LaunchPreset preset);
+[[nodiscard]] LaunchProfile normalizeLaunchProfileDefaultsPortable(LaunchProfile profile);
 
 [[nodiscard]] std::string resolveCodexCliPathPortable();
 [[nodiscard]] std::string resolveClaudeCliPathPortable();

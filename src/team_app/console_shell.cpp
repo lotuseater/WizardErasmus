@@ -1,6 +1,7 @@
 #include "console_shell.h"
 
 #include "app_window_followup_internal.h"
+#include "launch_profile_utils.h"
 #include "team_prompt_builder.h"
 #include "team_types.h"
 #include "terminal_buffer.h"
@@ -65,7 +66,9 @@ ConsoleShell::ConsoleShell(std::unique_ptr<runtime::Host> host)
     : host_(std::move(host)) {
     ctrl_.setDelegate(this);
     default_profile_.preset = LaunchPreset::ClaudeCode;
+    default_profile_.interactive_backend = SessionBackend::StreamJson;
     default_profile_.dangerous_mode = true;
+    default_profile_ = normalizeLaunchProfileDefaultsPortable(default_profile_);
     wf_.run_mode = TeamRunMode::Simple;
 }
 
@@ -192,6 +195,13 @@ void ConsoleShell::cmdSet(const std::string& args) {
         }
     } else if (key == "launcher") {
         default_profile_.preset = presetFromName(value);
+        default_profile_.interactive_backend =
+            default_profile_.preset == LaunchPreset::ClaudeCode
+                ? SessionBackend::StreamJson
+                : (default_profile_.preset == LaunchPreset::Codex
+                       ? SessionBackend::ConPty
+                       : SessionBackend::LegacyPipe);
+        default_profile_ = normalizeLaunchProfileDefaultsPortable(default_profile_);
         std::cout << "Launcher set to " << presetName(default_profile_.preset) << ".\n";
     } else if (key == "fenrus") {
         if (toLowerCopy(value) == "default") {
@@ -318,9 +328,10 @@ void ConsoleShell::cmdRestore(const std::string& args) {
             p.command = j.value("command", std::string{});
             p.args = j.value("args", std::string{});
             p.model = j.value("model", std::string{});
+            p.reasoning_effort = j.value("reasoning_effort", std::string{});
             p.cwd = j.value("cwd", std::string{});
             p.dangerous_mode = j.value("dangerous_mode", true);
-            return p;
+            return normalizeLaunchProfileDefaultsPortable(p);
         },
     });
 
@@ -581,10 +592,13 @@ LaunchProfile ConsoleShell::resolvedProfileForAgent(const std::string& agent_id)
         LaunchProfile profile = it->second;
         if (profile.command.empty()) profile.command = default_profile_.command;
         if (profile.model.empty()) profile.model = default_profile_.model;
+        if (profile.reasoning_effort.empty()) {
+            profile.reasoning_effort = default_profile_.reasoning_effort;
+        }
         profile.dangerous_mode = default_profile_.dangerous_mode;
-        return profile;
+        return normalizeLaunchProfileDefaultsPortable(profile);
     }
-    return default_profile_;
+    return normalizeLaunchProfileDefaultsPortable(default_profile_);
 }
 
 std::string ConsoleShell::readMultilineInput() {
@@ -666,6 +680,9 @@ std::string ConsoleShell::requestAgentSession(const std::string& id,
     lp.command = profile_ref.command.empty() ? resolved.command : profile_ref.command;
     lp.args = profile_ref.args;
     lp.model = profile_ref.model.empty() ? resolved.model : profile_ref.model;
+    lp.reasoning_effort = profile_ref.reasoning_effort.empty()
+        ? resolved.reasoning_effort
+        : profile_ref.reasoning_effort;
     lp.cwd = profile_ref.cwd.empty() ? cwd : profile_ref.cwd;
     lp.dangerous_mode = resolved.dangerous_mode;
     if (!profile_ref.use_default) {
@@ -974,7 +991,11 @@ std::string ConsoleShell::agentCurrentModel(const std::string& agent_id) const {
 }
 
 void ConsoleShell::setAgentModelOverride(const std::string& agent_id, const std::string& model) {
-    agent_overrides_[agent_id].model = model;
+    LaunchProfile& profile = agent_overrides_[agent_id];
+    profile.use_default = false;
+    profile.follow_default_launcher = true;
+    profile.model = model;
+    profile.reasoning_effort = default_profile_.reasoning_effort;
 }
 
 } // namespace team_app

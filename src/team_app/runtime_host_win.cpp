@@ -18,6 +18,7 @@ LaunchProfile toRuntimeLaunchProfile(const ::LaunchProfile& profile) {
     converted.command = profile.command;
     converted.args = profile.args;
     converted.model = profile.model;
+    converted.reasoning_effort = profile.reasoning_effort;
     converted.cwd = profile.cwd;
     converted.dangerous_mode = profile.dangerous_mode;
     converted.interactive_backend = profile.interactive_backend;
@@ -32,6 +33,7 @@ LaunchProfile toRuntimeLaunchProfile(const ::LaunchProfile& profile) {
     converted.command = profile.command;
     converted.args = profile.args;
     converted.model = profile.model;
+    converted.reasoning_effort = profile.reasoning_effort;
     converted.cwd = profile.cwd;
     converted.dangerous_mode = profile.dangerous_mode;
     converted.interactive_backend = profile.interactive_backend;

@@ -62,6 +62,7 @@ inline std::vector<std::string> buildCodexExecArgsForCreateProcess(
     const std::string& working_directory,
     const std::string& session_thread_id,
     const std::string& model,
+    const std::string& reasoning_effort,
     const std::vector<std::string>& extra_args,
     bool dangerous_mode,
     bool resume_context,
@@ -79,6 +80,10 @@ inline std::vector<std::string> buildCodexExecArgsForCreateProcess(
     if (!model.empty()) {
         args.push_back("-m");
         args.push_back(model);
+    }
+    if (!reasoning_effort.empty()) {
+        args.push_back("-c");
+        args.push_back("model_reasoning_effort=\"" + reasoning_effort + "\"");
     }
     args.insert(args.end(), extra_args.begin(), extra_args.end());
     if (!resume_context || session_thread_id.empty()) {

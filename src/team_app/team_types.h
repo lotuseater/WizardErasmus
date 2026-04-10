@@ -427,13 +427,12 @@ inline ReviewDecision parseReviewDecision(std::string_view text,
 // Inline keyword matching to pick the right model for a subworker section.
 // Mirrors subworker_classifier.py but avoids subprocess overhead.
 inline const std::string& kSubworkerStrongModel() {
-    static const std::string value = "claude-opus-4-6";
+    static const std::string value = "best";
     return value;
 }
 
 inline const std::string& kSubworkerLightModel() {
-    static const std::string value = "claude-sonnet-4-5";
-    return value;
+    return kSubworkerStrongModel();
 }
 
 inline std::string classifySubworkerComplexity(const std::string& section,

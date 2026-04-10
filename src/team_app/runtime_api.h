@@ -68,6 +68,7 @@ struct LaunchProfile {
     std::string command;
     std::string args;
     std::string model;
+    std::string reasoning_effort;
     std::string cwd;
     bool dangerous_mode = true;
     InteractiveBackend interactive_backend = InteractiveBackend::ConPty;

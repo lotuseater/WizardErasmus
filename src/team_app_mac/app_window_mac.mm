@@ -754,6 +754,7 @@ public:
         ctrl_.setDelegate(this);
         default_profile_.preset = LaunchPreset::Codex;
         default_profile_.interactive_backend = SessionBackend::ConPty;
+        default_profile_ = normalizeLaunchProfileDefaultsPortable(default_profile_);
         if (const char* env = std::getenv("WIZARD_TEAM_APP_NO_ACTIVATE")) {
             background_launch_mode_ = std::string_view(env) == "1";
         }
@@ -820,7 +821,9 @@ public:
     void setTerminalInputText(const std::string& text) { terminal_input_text_ = text; }
     void setCurrentTab(int tab) { current_tab_ = tab; }
     void setLaunchRunMode(TeamRunMode mode) { selected_run_mode_ = mode; }
-    void setLaunchProfile(LaunchProfile profile) { default_profile_ = std::move(profile); }
+    void setLaunchProfile(LaunchProfile profile) {
+        default_profile_ = normalizeLaunchProfileDefaultsPortable(std::move(profile));
+    }
     void setFenrusLauncherOverride(std::optional<LaunchPreset> preset) { fenrus_launcher_override_ = preset; }
     void setTerminalPresentationMode(TerminalPresentationMode mode) { terminal_presentation_mode_ = mode; }
     void setSelectedTerminalAgentId(const std::string& agent_id) {
@@ -871,6 +874,7 @@ public:
         }
         selected_run_mode_ = settings.run_mode;
         default_profile_ = settings.default_profile;
+        default_profile_ = normalizeLaunchProfileDefaultsPortable(default_profile_);
         fenrus_launcher_override_ = settings.fenrus_override;
         current_session_chat_start_index_ = wf_.chat_lines.size();
         wf_.current_task_utf8 = task;
@@ -976,6 +980,7 @@ public:
         runtime_host_->clearAll();
         wf_ = restored->wf;
         default_profile_ = restored->default_profile;
+        default_profile_ = normalizeLaunchProfileDefaultsPortable(default_profile_);
         agent_overrides_ = restored->agent_overrides;
         fenrus_launcher_override_ = restored->fenrus_launcher_override;
         selected_agent_id_ = restored->selected_agent_id;
@@ -1419,8 +1424,9 @@ public:
     void setAgentModelOverride(const std::string& agent_id, const std::string& model) override {
         LaunchProfile profile = profileForAgent(agent_id);
         profile.use_default = false;
+        profile.follow_default_launcher = true;
         profile.model = model;
-        agent_overrides_[agent_id] = profile;
+        agent_overrides_[agent_id] = normalizeLaunchProfileDefaultsPortable(std::move(profile));
     }
 
     // EnvironmentService::Delegate
@@ -1652,6 +1658,7 @@ public:
                     : (default_profile_.preset == LaunchPreset::Codex
                            ? SessionBackend::ConPty
                            : SessionBackend::LegacyPipe);
+            default_profile_ = normalizeLaunchProfileDefaultsPortable(default_profile_);
             if (owner_ != nil) {
                 [owner_ applyAutomationComboIndex:index forControl:controlName];
             }
@@ -1930,23 +1937,51 @@ private:
 
     LaunchProfile fromRef(const LaunchProfileRef& ref) const {
         LaunchProfile profile = default_profile_;
-        profile.preset = launchPresetFromNamePortable(ref.preset_name);
-        profile.command = ref.command;
-        profile.args = ref.args;
-        profile.model = ref.model;
-        profile.cwd = ref.cwd;
+        if (!ref.preset_name.empty()) {
+            profile.preset = launchPresetFromNamePortable(ref.preset_name);
+        }
+        if (!ref.command.empty()) {
+            profile.command = ref.command;
+        }
+        if (!ref.args.empty()) {
+            profile.args = ref.args;
+        }
+        if (!ref.model.empty()) {
+            profile.model = ref.model;
+        }
+        if (!ref.reasoning_effort.empty()) {
+            profile.reasoning_effort = ref.reasoning_effort;
+        }
+        if (!ref.cwd.empty()) {
+            profile.cwd = ref.cwd;
+        }
         profile.dangerous_mode = ref.dangerous_mode;
         profile.use_default = ref.use_default;
         profile.follow_default_launcher = ref.follow_default_launcher;
         if (profile.preset == LaunchPreset::ClaudeCode) {
             profile.interactive_backend = SessionBackend::StreamJson;
         }
-        return profile;
+        return normalizeLaunchProfileDefaultsPortable(profile);
     }
 
     LaunchProfile profileForAgent(const std::string& agent_id) const {
         if (auto it = agent_overrides_.find(agent_id); it != agent_overrides_.end()) {
-            return it->second;
+            if (!it->second.use_default && it->second.follow_default_launcher) {
+                LaunchProfile profile = default_profile_;
+                profile.use_default = false;
+                profile.follow_default_launcher = true;
+                if (!it->second.model.empty()) {
+                    profile.model = it->second.model;
+                }
+                if (!it->second.reasoning_effort.empty()) {
+                    profile.reasoning_effort = it->second.reasoning_effort;
+                }
+                if (!it->second.cwd.empty()) {
+                    profile.cwd = it->second.cwd;
+                }
+                return normalizeLaunchProfileDefaultsPortable(profile);
+            }
+            return normalizeLaunchProfileDefaultsPortable(it->second);
         }
         if (agent_id == "fenrus" && fenrus_launcher_override_) {
             LaunchProfile profile = default_profile_;
@@ -1957,9 +1992,9 @@ private:
             } else if (profile.preset == LaunchPreset::Codex) {
                 profile.interactive_backend = SessionBackend::ConPty;
             }
-            return profile;
+            return normalizeLaunchProfileDefaultsPortable(profile);
         }
-        return default_profile_;
+        return normalizeLaunchProfileDefaultsPortable(default_profile_);
     }
 
     std::string ensureAgentSession(const std::string& id,
@@ -1986,6 +2021,7 @@ private:
             .command = profile.command,
             .args = profile.args,
             .model = profile.model,
+            .reasoning_effort = profile.reasoning_effort,
             .cwd = profile.cwd,
             .dangerous_mode = profile.dangerous_mode,
             .interactive_backend = profile.interactive_backend,

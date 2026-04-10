@@ -1,4 +1,5 @@
 #include "agent_process.h"
+#include "launch_profile_utils.h"
 #include "python_bridge.h"
 #include "win_cmdline.h"
 
@@ -84,6 +85,14 @@ std::string wideToUtf8(const std::wstring& text) {
     WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, buffer.data(), len, nullptr, nullptr);
     buffer.resize(static_cast<size_t>(len - 1));
     return buffer;
+}
+
+void appendClaudeReasoningEffortArg(std::vector<std::string>& args,
+                                    const LaunchProfile& profile) {
+    if (!profile.reasoning_effort.empty()) {
+        args.push_back("--effort");
+        args.push_back(profile.reasoning_effort);
+    }
 }
 
 std::filesystem::path teamAppArtifactRoot() {
@@ -566,7 +575,7 @@ AgentStatus agentStatusFromName(std::string value) {
 }
 
 json launchProfileToJson(const LaunchProfile& profile) {
-    LaunchProfile normalized = profile;
+    LaunchProfile normalized = team_app::normalizeLaunchProfileDefaultsPortable(profile);
     return json{
         {"preset", launchPresetName(normalized.preset)},
         {"use_default", normalized.use_default},
@@ -574,6 +583,7 @@ json launchProfileToJson(const LaunchProfile& profile) {
         {"command", normalized.command},
         {"args", normalized.args},
         {"model", normalized.model},
+        {"reasoning_effort", normalized.reasoning_effort},
         {"cwd", normalized.cwd},
         {"dangerous_mode", normalized.dangerous_mode},
         {"interactive_backend", sessionBackendName(normalized.interactive_backend)},
@@ -589,11 +599,12 @@ LaunchProfile launchProfileFromJson(const json& payload) {
     profile.command = payload.value("command", std::string{});
     profile.args = payload.value("args", std::string{});
     profile.model = payload.value("model", std::string{});
+    profile.reasoning_effort = payload.value("reasoning_effort", std::string{});
     profile.cwd = payload.value("cwd", std::string{});
     profile.dangerous_mode = payload.value("dangerous_mode", profile.dangerous_mode);
     profile.interactive_backend = sessionBackendFromName(
         payload.value("interactive_backend", sessionBackendName(profile.interactive_backend)));
-    return profile;
+    return team_app::normalizeLaunchProfileDefaultsPortable(profile);
 }
 
 std::string resolveCodexCliPath() {
@@ -661,6 +672,7 @@ std::wstring AgentProcess::buildCodexExecCommandLine(const QueuedTask& task) con
         workingDirectory_,
         sessionThreadId_,
         launch_profile.model,
+        launch_profile.reasoning_effort,
         splitResolvedCommandArgs(launch_profile.args),
         launch_profile.dangerous_mode,
         task.resume_context,
@@ -707,6 +719,7 @@ std::wstring AgentProcess::buildConPtyCommandLine(const std::string& cwd) const 
             args.push_back("--model");
             args.push_back(launch_profile.model);
         }
+        appendClaudeReasoningEffortArg(args, launch_profile);
     } else if (launch_profile.preset == LaunchPreset::Codex) {
         args.push_back("-C");
         args.push_back(cwd);
@@ -716,6 +729,10 @@ std::wstring AgentProcess::buildConPtyCommandLine(const std::string& cwd) const 
         if (!launch_profile.model.empty()) {
             args.push_back("--model");
             args.push_back(launch_profile.model);
+        }
+        if (!launch_profile.reasoning_effort.empty()) {
+            args.push_back("-c");
+            args.push_back("model_reasoning_effort=\"" + launch_profile.reasoning_effort + "\"");
         }
     }
     for (const auto& extra : splitResolvedCommandArgs(launch_profile.args)) {
@@ -750,6 +767,11 @@ std::wstring AgentProcess::buildLegacyCommandLine(const std::string& promptFile,
     if (!launch_profile.model.empty() && launch_profile.preset != LaunchPreset::CustomLegacy) {
         script << " --model " << quoteCmdArg(launch_profile.model);
     }
+    if (!launch_profile.reasoning_effort.empty() &&
+        (launch_profile.preset == LaunchPreset::ClaudeCode ||
+         launch_profile.preset == LaunchPreset::ClaudeLegacy)) {
+        script << " --effort " << quoteCmdArg(launch_profile.reasoning_effort);
+    }
     // Pass protocol/role instructions as a system prompt so Claude Code treats
     // them as trusted context rather than user-supplied "prompt injection".
     if (!systemPrompt.empty() && launch_profile.preset == LaunchPreset::ClaudeCode) {
@@ -778,7 +800,7 @@ std::wstring AgentProcess::buildLegacyCommandLine(const std::string& promptFile,
 }
 
 bool AgentProcess::spawn(const LaunchProfile& profile, const std::string& initialPrompt, const std::string& cwd) {
-    launch_profile = profile;
+    launch_profile = team_app::normalizeLaunchProfileDefaultsPortable(profile);
     bool is_codex_exec = (profile.preset == LaunchPreset::Codex);
     bool use_stream_json = (profile.interactive_backend == SessionBackend::StreamJson &&
                             profile.preset == LaunchPreset::ClaudeCode);
@@ -1075,6 +1097,7 @@ std::wstring AgentProcess::buildStreamJsonCommandLine(const std::string& systemP
         args.push_back("--model");
         args.push_back(launch_profile.model);
     }
+    appendClaudeReasoningEffortArg(args, launch_profile);
     args.push_back("--print");
     args.push_back("--output-format");
     args.push_back("stream-json");
@@ -2488,7 +2511,7 @@ bool AgentProcess::resumeRestoredQueue() {
 
 void AgentProcess::applyLaunchProfile(const LaunchProfile& profile) {
     std::lock_guard lock(outputMutex);
-    launch_profile = profile;
+    launch_profile = team_app::normalizeLaunchProfileDefaultsPortable(profile);
 }
 
 void AgentProcess::kill() {
