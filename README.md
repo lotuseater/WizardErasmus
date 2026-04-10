@@ -1,51 +1,116 @@
-# Cognos: Neuro-Symbolic Cognitive Engine (C++23)
+# Wizard Erasmus
 
-Cognos is a high-performance, resource-efficient AI engine built entirely in native C++23. It implements a hybrid **Neuro-Symbolic** architecture, blending the intuitive pattern matching of Neural Networks (System 1) with the rigorous, deterministic validation of Formal Logic (System 2).
+Wizard Erasmus is a C++23 secure AI assistant and desktop orchestration platform. Its flagship user-facing component is the **Team App** — a Win32/macOS desktop application that drives teams of agent processes (Erasmus the planner, Fenrus the reviewer, and workers/subworkers) through a visual chat, terminal, and summary interface.
 
-## ?? Core Features
+This README covers the Team App: how to build it, how to use it, and where to find the binary. For architecture, protocols, and internals see [src/team_app/README.md](src/team_app/README.md).
 
-- **Native C++23 Autograd Engine**: A from-scratch differentiable tensor library inspired by `llama.cpp` and `GGML`. Supports forward/backward passes, topological sorting, and Stochastic Gradient Descent (SGD) entirely in RAM.
-- **Jaynesian Probability Bridge**: Uses E.T. Jaynes' "Probability Theory: The Logic of Science" to convert LLM logits into decibels (dB) of evidence, allowing for additive logical overrides.
-- **Advanced Tri-partite Memory**:
-  - **Episodic**: Chronological transcripts of interactions and visual observations.
-  - **Semantic**: Enduring facts, math theorems, and logic rules.
-  - **Procedural**: Actionable "how-to" plans (HTN-inspired).
-- **High-Speed Vision (VLM)**: Native 1080p screen analysis using SIMD-ready zoning and edge-density heuristics to identify UI elements and destructive actions.
-- **Impasse-Driven Learning (SOAR)**: Automatically detects logical contradictions and generates "Lessons" to prevent repeating past mistakes.
-- **Unified Consciousness**: A multi-agent "subconscious" (Planner, Validator, Executor) hidden behind a singular, polished interface.
+## What the Team App does
 
-## ?? Research Foundations
+1. You type a task in the top prompt bar and click **Go**.
+2. **Erasmus** breaks the task into a plan with subtasks.
+3. **Fenrus** reviews the plan and flags risks.
+4. **Workers** (and **subworkers**) execute the delegated subtasks in their own Codex/legacy agent sessions.
+5. **Chat** tab shows the live leader/worker/system/user timeline with rich formatting.
+6. **Terminals** tab shows one readable terminal view per agent over the live transcript.
+7. **Summary** tab renders the final report as structured rich text when the run completes.
+8. **Restore...** reopens one of the 5 most recent Team App sessions from the toolbar.
 
-This project ports and evolves concepts from the `Wizard_Erasmus` research repository:
-- **ACT-R / SOAR**: Production compilation and impasse resolution.
-- **Hebbian Learning**: "Nodes that fire together, wire together" graph memory.
-- **Spreading Activation**: Associative retrieval across the knowledge graph.
-- **RAG (Retrieval-Augmented Generation)**: High-speed C++ implementation of context injection.
+## Where to find it
 
-## ??? Build & Run
+| Platform | Binary |
+|----------|--------|
+| Windows  | [build/wizard_team_app.exe](build/wizard_team_app.exe) |
+| macOS    | `build-mac/<config>/src/team_app/wizard_team_app.app` |
 
-### Prerequisites
-- C++23 Compatible Compiler (MSVC 19.38+, GCC 13+, Clang 17+)
-- CMake 3.15+
+Neither binary is checked in — you build it locally with the steps below.
 
-### Build
-```bash
-mkdir build && cd build
-cmake ..
-cmake --build .
+## Build — Windows
+
+Requirements:
+- Visual Studio 2022 with the C++ workload (MSVC 19.38+)
+- CMake 3.20+
+- vcpkg (the default preset picks it up via `VCPKG_ROOT`)
+
+Fastest path — the helper script at [build_team_app.bat](build_team_app.bat) configures, builds, and launches the app:
+
+```bat
+build_team_app.bat
 ```
 
-### Interactive Terminal
-```bash
-./CognosTerminal.exe
+Manual equivalent from the repo root:
+
+```bat
+cmake --preset default
+cmake --build build --target wizard_team_app
+build\wizard_team_app.exe
 ```
 
-### Run Trainer
+The script kills any running `wizard_team_app.exe` before rebuilding, so it is safe to re-run while iterating.
+
+## Build — macOS
+
+Requirements:
+- Xcode command-line tools (Clang 17+)
+- CMake 3.20+
+
+Use the helper script at [build_team_app_mac.sh](build_team_app_mac.sh):
+
 ```bash
-./CognosTrainer.exe
+./build_team_app_mac.sh Debug          # configure, build, and open the .app
+./build_team_app_mac.sh Release        # release config
+./build_team_app_mac.sh Debug Clean    # wipe build-mac first
 ```
 
-## ?? Training Results
-Latest session results are stored in `data/training_log.txt`.
-Current Neural Accuracy: ~70% (Base Classifier)
-Symbolic Accuracy: 100% (Logic-Guided)
+The script verifies the required macOS sources under [src/team_app_mac/](src/team_app_mac/), runs `cmake --preset mac-debug` (or `mac-release`), builds the `wizard_team_app` target, locates the resulting `.app` bundle, and `open`s it.
+
+## Run
+
+Windows:
+
+```bat
+build\wizard_team_app.exe
+```
+
+macOS:
+
+```bash
+open build-mac/<config>/src/team_app/wizard_team_app.app
+```
+
+To restore a saved session on launch (Windows path shown; the flag works on both platforms):
+
+```bat
+build\wizard_team_app.exe --restore-run "C:\path\to\session_restore.json"
+```
+
+## Using the Team App
+
+- Type a task description into the top prompt bar.
+- Press **Enter** or click **Go**. The window title and toolbar strip will show a short session title derived from the prompt so multiple Team App windows are easy to tell apart.
+- Watch Erasmus plan and Fenrus review in the **Chat** tab.
+- Click any agent in the tree on the left to see that agent's live output in **Terminals**.
+- Use the chat input at the bottom to reply to the leaders while the run is in progress.
+- Click **Restore...** in the toolbar to pick one of the 5 most recent saved sessions and continue it in a fresh window.
+
+Restore behavior:
+- Normal launches start with a fresh empty app — restore is opt-in.
+- Each run writes `session_restore.json` into its artifact folder and the app maintains a recent-session index.
+- Tree structure, chat, summaries, launch profiles, pending resumes, worker subplans, and agent transcripts are all restored.
+- If the app was closed mid-turn, that turn is restored as a resumable incident and the app tries to continue it.
+
+## Automation / testing hook
+
+The Team App exposes a file-based IPC layer for programmatic control (used by Claude Code and tests). Command/response/event files live next to the binary under an `_auto` prefix by default; set `WIZARD_TEAM_APP_AUTOMATION_PREFIX` to run multiple instances side by side.
+
+Full protocol, command list, and architecture diagram live in [src/team_app/README.md](src/team_app/README.md).
+
+## Repo layout (relevant pieces)
+
+| Path | Purpose |
+|------|---------|
+| [src/team_app/](src/team_app/) | Team App Windows sources, automation layer, docs |
+| [src/team_app_mac/](src/team_app_mac/) | macOS AppKit port sources |
+| [src/mcp/](src/mcp/) | Python MCP server that exposes Wizard tooling to Claude Code |
+| [CMakeLists.txt](CMakeLists.txt) / [CMakePresets.json](CMakePresets.json) | Top-level build configuration |
+| [build_team_app.bat](build_team_app.bat) | Windows one-shot build-and-launch helper |
+| [build_team_app_mac.sh](build_team_app_mac.sh) | macOS one-shot build-and-launch helper |

@@ -24,18 +24,24 @@ cmake --preset default
 cmake --build build --target wizard_team_app
 ```
 
-Binary: `build/src/team_app/wizard_team_app.exe`
+Binary: `build/wizard_team_app.exe` (the target's runtime output directory is the top-level `build/`, not `build/src/team_app/`).
+
+Or run the helper script at the repo root, which configures, builds, and launches in one step:
+
+```bash
+build_team_app.bat
+```
 
 ## Run
 
 ```bash
-build/src/team_app/wizard_team_app.exe
+build/wizard_team_app.exe
 ```
 
 To restore a saved Team App session on launch:
 
 ```bash
-build/src/team_app/wizard_team_app.exe --restore-run "C:\path\to\session_restore.json"
+build/wizard_team_app.exe --restore-run "C:\path\to\session_restore.json"
 ```
 
 - Type a task description in the top prompt bar
