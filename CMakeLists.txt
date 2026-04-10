@@ -93,10 +93,8 @@ if(NOT WIZARD_BUILD_TEAM_APP_ONLY)
     target_link_libraries(wizard_erasmus PRIVATE wizard_core)
 endif()
 
-# Team App (standalone desktop app — separate from main GUI)
-if(WIN32 OR APPLE)
-    add_subdirectory(src/team_app)
-endif()
+# Team App (GUI on Windows/macOS, console on all platforms)
+add_subdirectory(src/team_app)
 
 # Tests
 option(BUILD_TESTS "Build unit tests" ON)

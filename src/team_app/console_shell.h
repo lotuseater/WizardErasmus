@@ -1,0 +1,167 @@
+#pragma once
+
+#include "launch_profile.h"
+#include "runtime_api.h"
+#include "session_restore_service.h"
+#include "team_shell_preview.h"
+#include "team_workflow_controller.h"
+#include "team_workflow_delegate.h"
+
+#include <atomic>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace team_app {
+
+class ConsoleShell final : public WorkflowDelegate {
+public:
+    explicit ConsoleShell(std::unique_ptr<runtime::Host> host);
+
+    int run(int argc, char** argv);
+    void processCommand(const std::string& line);
+
+private:
+    // ── Command handlers ─────────────────────────────────────────
+    void cmdHelp();
+    void cmdOptions();
+    void cmdSet(const std::string& args);
+    void cmdPrompt(const std::string& args);
+    void cmdFollowUp(const std::string& args);
+    void cmdRestore(const std::string& args);
+    void cmdSessions();
+    void cmdStatus();
+    void cmdAgents();
+    void cmdSelect(const std::string& args);
+    void cmdChat(const std::string& args);
+    void cmdSummary();
+    void cmdTerminal(const std::string& args);
+
+    // ── Internal helpers ─────────────────────────────────────────
+    void startTask(const std::string& task_text);
+    void pollUntilIdle();
+    void pollRuntimeOnceLocked();
+    void drainPendingWork();
+    void refreshPreviewIfDirty();
+    LaunchProfile resolvedProfileForAgent(const std::string& agent_id) const;
+    void syncPrint(const std::string& text);
+    void startBackgroundPoller();
+    void stopBackgroundPoller();
+    std::string readMultilineInput();
+    SessionPreview buildPreview();
+    void printAgentTree(const std::vector<AgentPreview>& agents, int indent);
+
+    // ── WorkflowDelegate implementation ──────────────────────────
+    void onChatLine(ChatLineRole role,
+                    const std::string& sender_utf8,
+                    const std::string& text_utf8,
+                    bool plan_related) override;
+    void onRunLogEvent(const std::string& event,
+                       const std::string& detail) override;
+    void onAgentStatusChanged(const std::string& agent_id,
+                              const std::string& new_status) override;
+    void onPhaseChanged(Phase old_phase, Phase new_phase,
+                        const std::string& reason) override;
+    void onStatusBarUpdate(int part, const std::string& text_utf8) override;
+    void onTreeRefreshNeeded() override;
+    void onTerminalTabsChanged() override;
+    void onTeamPlanRefreshNeeded() override;
+
+    std::string requestAgentSession(const std::string& id,
+                                    const std::string& label_utf8,
+                                    const std::string& role,
+                                    const LaunchProfileRef& profile,
+                                    const std::string& prompt,
+                                    const std::string& cwd) override;
+    bool requestPromptQueue(const std::string& process_id,
+                            const std::string& prompt,
+                            const std::string& tag,
+                            bool resume_context,
+                            bool prioritize) override;
+    bool requestProjectTrust(const std::string& cwd) override;
+    std::string requestAgentTranscript(const std::string& agent_id) const override;
+    unsigned long long currentTickMs() const override;
+
+    bool dispatchPromptToRuntime(const std::string& agent_id,
+                                 const std::string& prompt,
+                                 const std::string& tag,
+                                 const std::string& role,
+                                 const std::string& cwd,
+                                 bool fresh_context,
+                                 bool prioritize) override;
+    void onTerminalAgentRouted(const std::string& agent_id) override;
+
+    void requestEranaCommentary(const std::string& stage_tag,
+                                const std::string& subject_label,
+                                const std::string& content,
+                                const std::string& extra_context) override;
+    void onValidationDone(const std::string& response) override;
+    void dispatchInitialErasmusPlanIfReady(bool force) override;
+    void startCompletedSessionFollowUpTask(const std::string& detail) override;
+    int applySupervisorDirectivesFromResponse(
+        const std::string& supervisor_id,
+        const std::string& response,
+        std::vector<std::string>* targets) override;
+    bool applyPeerLeaderNote(const std::string& leader_id,
+                             const std::string& response) override;
+    void restoreAgentVisibleStatus(const std::string& agent_id) override;
+
+    bool agentHasActiveOrPendingTurn(const std::string& agent_id) const override;
+    bool agentHasTagActiveOrQueued(const std::string& agent_id,
+                                   const std::string& tag) const override;
+    void onStateAuditIssue(const std::string& title,
+                           const std::string& detail) override;
+
+    std::vector<std::string> activeExecAgentIds() const override;
+    bool legacyProcessNeedsRecovery(const std::string& proc_id,
+                                    const std::string& agent_id) const override;
+    AgentProcessSnapshot agentProcessSnapshot(const std::string& agent_id) const override;
+    AgentFailedRunSnapshot agentFailedRunSnapshot(const std::string& agent_id) const override;
+    void clearAgentFailedRun(const std::string& agent_id) override;
+    bool abortStalledAgent(const std::string& agent_id,
+                           const std::string& reason) override;
+    void markAgentTerminationHandled(const std::string& agent_id) override;
+    std::string agentDerivedVisibleStatus(const std::string& agent_id) const override;
+    std::string agentVisibleStatusReason(const std::string& agent_id) const override;
+    void refreshRecentRestoreEntries() override;
+    void requestResumePendingAgentPrompts(const std::string& sender_utf8,
+                                          bool force_resume) override;
+
+    bool agentNeedsRecoveryAttention(const std::string& agent_id) const override;
+    std::string buildOversightPromptFor(const std::string& supervisor_id) const override;
+    std::size_t agentTranscriptSize(const std::string& agent_id) const override;
+    bool interruptActiveAgentRun(const std::string& agent_id,
+                                 const std::string& reason) override;
+    double agentCpuUsagePercent(const std::string& agent_id) const override;
+    std::string agentCurrentModel(const std::string& agent_id) const override;
+    void setAgentModelOverride(const std::string& agent_id,
+                               const std::string& model) override;
+
+    // ── State ────────────────────────────────────────────────────
+    TeamWorkflowState wf_;
+    TeamWorkflowController ctrl_{wf_};
+    std::unique_ptr<runtime::Host> host_;
+    SessionRestoreService restore_service_;
+
+    LaunchProfile default_profile_;
+    std::map<std::string, LaunchProfile> agent_overrides_;
+    std::optional<LaunchPreset> fenrus_launcher_override_;
+    std::string selected_agent_id_;
+    std::string selected_terminal_agent_id_;
+    mutable std::recursive_mutex state_mutex_;
+    mutable std::mutex chat_mutex_;
+    mutable std::mutex print_mutex_;
+
+    bool running_ = false;
+    bool preview_dirty_ = true;
+    bool recent_restore_fallback_scanned_ = false;
+
+    std::atomic<bool> poll_stop_{false};
+    std::thread poll_thread_;
+};
+
+} // namespace team_app
