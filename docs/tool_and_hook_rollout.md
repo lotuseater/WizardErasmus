@@ -1,0 +1,173 @@
+# Wizard Tools And Hooks Rollout
+
+This document is the safe path for enabling Wizard tooling on another PC.
+
+Do not enable every Wizard MCP server, tool, and hook at once. That has already
+caused instability. Treat rollout as an experiment ladder: one new MCP tool or
+one new advisory hook per step, with canaries after every change.
+
+## Safe Default
+
+Use the generated rollout packs from:
+
+```bash
+python scripts/wizard_tool_rollout.py create-pack --enable-step kb_status
+```
+
+The pack contains:
+- `baseline.mcp.json`
+- `candidate.mcp.json`
+- `rollback.mcp.json`
+- `baseline.codex-wrapper.env.json`
+- `candidate.codex-wrapper.env.json`
+- `rollback.codex-wrapper.env.json`
+- `wizard.rollout.config.yaml`
+- `canaries.md`
+
+That generated YAML matters. It keeps the governor pointed at machine-local
+workspace roots instead of the Windows-only default path in `config/default.yaml`.
+
+The checked-in repo `.mcp.json` is a developer profile, not the safest first
+profile for a new machine. Prefer the generated rollout pack instead.
+
+## Safe Rollout Order
+
+### Phase 1: read-only MCP tools
+1. `kb_status`
+2. `search_symbols`
+3. `smart_context`
+4. `recall_lessons`
+
+### Phase 2: one advisory wrapper/hook
+5. `codex_preflight`
+
+### Phase 3: first real-project pilot
+- Repeat the same order in `Cognos` only after the sandbox passes.
+
+### Phase 4: broader availability
+- Promote the filtered `wizard-codex` bridge only after all four read-only tools
+  pass in both sandbox and Cognos.
+- Keep hooks project-local and opt-in until they pass their own pilots.
+
+## What Is Safe, Useful, Or Deferred
+
+### Safe first
+- `kb_status`: very low risk; proves the bridge is alive.
+- `search_symbols`: useful once the project is indexed from the same rollout runtime.
+- `smart_context`: high value for repo navigation with no mutation.
+- `recall_lessons`: read-only memory lookup.
+
+### Useful later, but not day-one global defaults
+- `codex_preflight`: useful, but enable only after the read-only bridge tools
+  are stable.
+- `save_lesson`, `save_project_note`: potentially useful later, but they mutate
+  memory state and should not be in the first rollout wave.
+
+### Keep off by default on another PC
+- Full `wizard` MCP server with broad tool surface.
+- DAB/UI automation tools.
+- Process-execution tools.
+- Multi-hook bundles.
+- Post-edit hooks such as `visual_verify_hook.py` and `edit_quality_hook.py`.
+- Control/guard hooks such as `commit_guard_hook.py`, `premature_stop_hook.py`,
+  `session_tracker_hook.py`, and `syntax_check_hook.py`.
+
+Those are not banned forever. They are simply not safe global defaults for a
+fresh machine.
+
+## Sandbox First
+
+Create the disposable mixed-language sandbox:
+
+```bash
+python scripts/wizard_tool_rollout.py create-sandbox
+```
+
+Default location:
+
+```text
+../Wizard_Tool_Sandbox
+```
+
+The sandbox includes:
+- `README.md`
+- `CMakeLists.txt`
+- `src/main.cpp`
+- `tools/helper.py`
+
+Use it for tiny, no-edit pilot tasks before touching real repos.
+
+## Canaries
+
+After every step, run the canaries in order:
+
+1. `Reply with exactly: alive`
+2. `Say one short sentence confirming you are working normally.`
+3. `What repo am I in? Answer briefly.`
+4. The step-specific new-tool canary from `canaries.md`
+5. The step-specific micro-task canary from `canaries.md`
+
+If anything stalls, gets weird, or starts using the wrong tool surface, revert
+immediately to the rollback config.
+
+Print canaries for any step with:
+
+```bash
+python scripts/wizard_tool_rollout.py print-canaries --step kb_status
+```
+
+## Direct Verification
+
+Before manual chat canaries, verify the step mechanically:
+
+```bash
+python scripts/wizard_tool_rollout.py verify-step --step kb_status
+python scripts/wizard_tool_rollout.py verify-step --step search_symbols --baseline-enabled kb_status
+python scripts/wizard_tool_rollout.py verify-step --step smart_context --baseline-enabled kb_status,search_symbols
+python scripts/wizard_tool_rollout.py verify-step --step recall_lessons --baseline-enabled kb_status,search_symbols,smart_context
+python scripts/wizard_tool_rollout.py verify-step --step codex_preflight --baseline-enabled kb_status,search_symbols,smart_context,recall_lessons
+```
+
+`verify-step` does not change your live settings. It checks the filtered bridge
+or preflight path directly, and it writes a temporary rollout config with a
+machine-local workspace allowlist under `.wizard_tool_rollout/verify/`.
+
+For `search_symbols`, the verifier also runs a guarded `index_project` prewarm
+first so the bridge and the canary share the same SQLite knowledge base.
+
+## Other-PC Notes
+
+- Build Wizard Erasmus first, or set `WIZARD_CODEX_BINARY` to the correct local
+  binary path.
+- The bridge now resolves the binary path automatically on Windows and macOS,
+  but explicit `WIZARD_CODEX_BINARY` is still fine if your build lives
+  elsewhere.
+- The bridge and preflight also honor `WIZARD_CODEX_CONFIG`. The rollout pack
+  points that env var at `wizard.rollout.config.yaml`, which is the safe config
+  you should carry to another machine.
+- Generate rollout packs on the target machine. That way the paths in the pack
+  match that machine instead of this one.
+- If your repos do not live under one common parent, generate the pack with one
+  or more explicit workspace roots:
+
+```bash
+python scripts/wizard_tool_rollout.py create-pack --enable-step kb_status \
+  --workspace-root ~/src/Wizard_Erasmus \
+  --workspace-root ~/src/Cognos
+```
+
+- Do not copy a fully enabled config from one machine to another and assume it
+  is safe.
+
+## Promotion Rule
+
+Promote a candidate only if:
+- direct verification passes
+- all chat canaries pass
+- no stall or malformed tool output appears
+- the response latency still feels normal
+
+Otherwise:
+- restore `rollback.mcp.json`
+- restore `rollback.codex-wrapper.env.json`
+- stop at that rung and debug only that single addition

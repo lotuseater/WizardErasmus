@@ -18,6 +18,9 @@ TEST(PythonProxyToolsTest, AllowlistRejectsArbitraryPythonTools) {
 }
 
 TEST(CodexProfileTest, ProfileContainsOnlyApprovedSubset) {
+    EXPECT_TRUE(isCodexApprovedTool("kb_status"));
+    EXPECT_TRUE(isCodexApprovedTool("search_symbols"));
+    EXPECT_TRUE(isCodexApprovedTool("smart_context"));
     EXPECT_TRUE(isCodexApprovedTool("cognitive_pulse"));
     EXPECT_TRUE(isCodexApprovedTool("record_procedure"));
     EXPECT_FALSE(isCodexApprovedTool("take_screenshot"));

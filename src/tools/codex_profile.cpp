@@ -6,7 +6,10 @@ namespace wizard::tools {
 
 namespace {
 
-constexpr std::array<std::string_view, 13> kCodexApprovedTools{{
+constexpr std::array<std::string_view, 16> kCodexApprovedTools{{
+    "kb_status",
+    "search_symbols",
+    "smart_context",
     "cognitive_pulse",
     "prepare_context",
     "save_memory",

@@ -94,3 +94,30 @@ def test_preflight_cache_skips_repeat_tool_calls(monkeypatch):
     assert first["cache_hit"] is False
     assert second["cache_hit"] is True
     assert len(calls) == 1
+
+
+def test_run_governed_tool_passes_config_flag(monkeypatch, tmp_path):
+    binary = tmp_path / "wizard_erasmus"
+    config = tmp_path / "wizard.rollout.config.yaml"
+    binary.write_text("", encoding="utf-8")
+    config.write_text("workspaces: []\n", encoding="utf-8")
+    monkeypatch.setenv("WIZARD_CODEX_CONFIG", str(config))
+
+    captured = {}
+
+    class _Proc:
+        returncode = 0
+        stdout = '{"success": true, "structured_data": {"ok": true}}'
+        stderr = ""
+
+    def fake_run(command, **kwargs):
+        captured["command"] = command
+        captured["kwargs"] = kwargs
+        return _Proc()
+
+    monkeypatch.setattr(codex_preflight.subprocess, "run", fake_run)
+
+    result = codex_preflight._run_governed_tool(binary, "cognitive_pulse", {"user_input": "hi"})
+
+    assert result == {"ok": True}
+    assert captured["command"][:3] == [str(binary), "--config", str(config)]

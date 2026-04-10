@@ -93,6 +93,14 @@ def _extract_prompt_text(input_items: list[dict[str, Any]]) -> str:
     return "\n\n".join(text_parts).strip()
 
 
+def _is_absolute_path_hint(candidate: str) -> bool:
+    if os.path.isabs(candidate):
+        return True
+    if len(candidate) >= 3 and candidate[1] == ":" and candidate[2] in {"\\", "/"}:
+        return True
+    return candidate.startswith("\\\\")
+
+
 def _extract_file_hints(input_items: list[dict[str, Any]], cwd: str = "") -> list[str]:
     hints: list[str] = []
     for item in input_items:
@@ -100,11 +108,11 @@ def _extract_file_hints(input_items: list[dict[str, Any]], cwd: str = "") -> lis
         path = item.get("path")
         if item_type in {"localImage", "mention", "skill"} and isinstance(path, str) and path.strip():
             candidate = path.strip()
-            if os.path.isabs(candidate):
+            if _is_absolute_path_hint(candidate):
                 hints.append(candidate)
             elif cwd:
                 joined = os.path.normpath(os.path.join(cwd, candidate))
-                if os.path.isabs(joined):
+                if _is_absolute_path_hint(joined):
                     hints.append(joined)
     deduped: list[str] = []
     seen = set()

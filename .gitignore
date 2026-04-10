@@ -51,6 +51,7 @@ __pycache__/
 .wizard-state.json
 .wizard-cmd.json
 .wizard-result.json
+.wizard_tool_rollout/
 
 # Team App automation and run artifacts
 /_auto_*

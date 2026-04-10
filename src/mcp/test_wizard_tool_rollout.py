@@ -1,0 +1,92 @@
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+
+SCRIPT_PATH = Path(__file__).resolve().parents[2] / "scripts" / "wizard_tool_rollout.py"
+SPEC = importlib.util.spec_from_file_location("wizard_tool_rollout", SCRIPT_PATH)
+assert SPEC and SPEC.loader
+MODULE = importlib.util.module_from_spec(SPEC)
+sys.modules.setdefault("wizard_tool_rollout", MODULE)
+SPEC.loader.exec_module(MODULE)
+
+
+def test_create_pack_generates_filtered_candidate(monkeypatch, tmp_path):
+    binary = tmp_path / "build-host" / "wizard_erasmus"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("", encoding="utf-8")
+    monkeypatch.setattr(MODULE, "resolve_wizard_binary_path", lambda: binary)
+
+    base_mcp = tmp_path / "base.mcp.json"
+    base_mcp.write_text(json.dumps({
+        "mcpServers": {
+            "serena": {"command": "serena", "args": ["start-mcp-server"]},
+            "wizard": {"command": "python", "args": ["src/mcp/wizard_mcp_server.py"]},
+            "wizard-codex": {"command": "python", "args": ["src/mcp/codex_bridge_server.py"]},
+        }
+    }), encoding="utf-8")
+
+    output_dir = tmp_path / "pack"
+    rc = MODULE.main([
+        "create-pack",
+        "--enable-step", "kb_status",
+        "--base-mcp", str(base_mcp),
+        "--output-dir", str(output_dir),
+    ])
+
+    assert rc == 0
+
+    baseline = json.loads((output_dir / "baseline.mcp.json").read_text(encoding="utf-8"))
+    candidate = json.loads((output_dir / "candidate.mcp.json").read_text(encoding="utf-8"))
+    wrapper_env = json.loads((output_dir / "candidate.codex-wrapper.env.json").read_text(encoding="utf-8"))
+    rollout_config = output_dir / "wizard.rollout.config.yaml"
+
+    assert "wizard" not in baseline["mcpServers"]
+    assert "wizard-codex" not in baseline["mcpServers"]
+    assert "wizard-codex-rollout" in candidate["mcpServers"]
+    assert candidate["mcpServers"]["wizard-codex-rollout"]["env"]["WIZARD_CODEX_ALLOWED_TOOLS"] == "kb_status"
+    assert candidate["mcpServers"]["wizard-codex-rollout"]["env"]["WIZARD_CODEX_CONFIG"] == str(rollout_config)
+    assert wrapper_env["WIZARD_CODEX_CONFIG"] == str(rollout_config)
+    assert wrapper_env["WIZARD_CODEX_DISABLE_PREFLIGHT"] == "1"
+    assert rollout_config.exists()
+    assert str(MODULE.REPO_ROOT.parent) in rollout_config.read_text(encoding="utf-8")
+
+
+def test_create_pack_enables_preflight_only_for_hook_step(monkeypatch, tmp_path):
+    binary = tmp_path / "build-host" / "wizard_erasmus"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("", encoding="utf-8")
+    monkeypatch.setattr(MODULE, "resolve_wizard_binary_path", lambda: binary)
+
+    output_dir = tmp_path / "hook-pack"
+    rc = MODULE.main([
+        "create-pack",
+        "--baseline-enabled", "kb_status,search_symbols,smart_context,recall_lessons",
+        "--enable-step", "codex_preflight",
+        "--output-dir", str(output_dir),
+    ])
+
+    assert rc == 0
+
+    baseline_env = json.loads((output_dir / "baseline.codex-wrapper.env.json").read_text(encoding="utf-8"))
+    candidate_env = json.loads((output_dir / "candidate.codex-wrapper.env.json").read_text(encoding="utf-8"))
+
+    assert baseline_env["WIZARD_CODEX_DISABLE_PREFLIGHT"] == "1"
+    assert "WIZARD_CODEX_DISABLE_PREFLIGHT" not in candidate_env
+    assert "WIZARD_CODEX_CONFIG" in candidate_env
+
+
+def test_create_sandbox_writes_expected_files(tmp_path):
+    sandbox = tmp_path / "Wizard_Tool_Sandbox"
+
+    rc = MODULE.main([
+        "create-sandbox",
+        "--path", str(sandbox),
+    ])
+
+    assert rc == 0
+    assert (sandbox / "README.md").exists()
+    assert (sandbox / "CMakeLists.txt").exists()
+    assert (sandbox / "src" / "main.cpp").exists()
+    assert (sandbox / "tools" / "helper.py").exists()

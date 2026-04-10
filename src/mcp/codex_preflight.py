@@ -20,17 +20,19 @@ from pathlib import Path
 from typing import Any
 
 import pulse_core
-
-
-def _repo_root() -> Path:
-    return Path(__file__).resolve().parents[2]
+from wizard_binary import (
+    REPO_ROOT,
+    resolve_binary_path as resolve_wizard_binary_path,
+    resolve_config_path as resolve_wizard_config_path,
+)
 
 
 def resolve_binary_path() -> Path:
-    env_path = os.environ.get("WIZARD_CODEX_BINARY")
-    if env_path:
-        return Path(env_path)
-    return _repo_root() / "build" / "wizard_erasmus.exe"
+    return resolve_wizard_binary_path("WIZARD_CODEX_BINARY", REPO_ROOT)
+
+
+def resolve_config_path() -> Path:
+    return resolve_wizard_config_path("WIZARD_CODEX_CONFIG", REPO_ROOT)
 
 
 def _import_hook_utils():
@@ -43,10 +45,16 @@ def _import_hook_utils():
 
 def _run_governed_tool(binary: Path, tool_name: str, arguments: dict[str, Any]) -> Any:
     proc = subprocess.run(
-        [str(binary), "--tool", tool_name, "--input", json.dumps(arguments), "--json-output"],
+        [
+            str(binary),
+            "--config", str(resolve_config_path()),
+            "--tool", tool_name,
+            "--input", json.dumps(arguments),
+            "--json-output",
+        ],
         capture_output=True,
         text=True,
-        cwd=str(_repo_root()),
+        cwd=str(REPO_ROOT),
         timeout=120,
         check=False,
     )

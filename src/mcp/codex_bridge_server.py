@@ -14,18 +14,39 @@ import json
 import os
 import subprocess
 import sys
-from pathlib import Path
 from typing import Any
 
-
-REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_BINARY = REPO_ROOT / "build" / "wizard_erasmus.exe"
+from wizard_binary import REPO_ROOT, resolve_binary_path, resolve_config_path
 
 _tool_cache: list[dict[str, Any]] | None = None
 
 
-def _binary_path() -> Path:
-    return Path(os.environ.get("WIZARD_CODEX_BINARY", str(DEFAULT_BINARY)))
+def _binary_path():
+    return resolve_binary_path("WIZARD_CODEX_BINARY", REPO_ROOT)
+
+
+def _config_path():
+    return resolve_config_path("WIZARD_CODEX_CONFIG", REPO_ROOT)
+
+
+def _allowed_tools() -> set[str] | None:
+    raw = os.environ.get("WIZARD_CODEX_ALLOWED_TOOLS", "").strip()
+    if not raw:
+        return None
+    allowed = {tool.strip() for tool in raw.split(",") if tool.strip()}
+    return allowed or None
+
+
+def _filter_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    allowed = _allowed_tools()
+    if allowed is None:
+        return tools
+    return [tool for tool in tools if tool.get("name", "") in allowed]
+
+
+def _tool_is_allowed(tool_name: str) -> bool:
+    allowed = _allowed_tools()
+    return allowed is None or tool_name in allowed
 
 
 def _read_message() -> dict[str, Any]:
@@ -80,8 +101,9 @@ def _run_binary(args: list[str]) -> dict[str, Any]:
     if not binary.exists():
         raise FileNotFoundError(f"Wizard binary not found: {binary}")
 
+    command = [str(binary), "--config", str(_config_path()), *args]
     proc = subprocess.run(
-        [str(binary), *args],
+        command,
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
@@ -110,8 +132,8 @@ def _load_tools() -> list[dict[str, Any]]:
             "description": tool.get("description", ""),
             "inputSchema": tool.get("input_schema", {}),
         })
-    _tool_cache = tool_list
-    return tool_list
+    _tool_cache = _filter_tools(tool_list)
+    return _tool_cache
 
 
 def _handle_initialize(request_id: Any):
@@ -131,6 +153,18 @@ def _handle_tools_call(request_id: Any, params: dict[str, Any]):
     arguments = params.get("arguments", {})
     if not tool_name:
         _respond(request_id, {"content": [{"type": "text", "text": "{\"error\":\"tool name required\"}"}], "isError": True})
+        return
+    if not _tool_is_allowed(tool_name):
+        _respond(request_id, {
+            "content": [{
+                "type": "text",
+                "text": json.dumps({
+                    "error": "tool_not_enabled_for_rollout_step",
+                    "tool": tool_name,
+                }),
+            }],
+            "isError": True,
+        })
         return
 
     payload = _run_binary([

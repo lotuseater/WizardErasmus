@@ -138,6 +138,7 @@ Restore behavior:
 The Team App exposes a file-based IPC layer for programmatic control (used by Claude Code and tests). Command/response/event files live next to the binary under an `_auto` prefix by default; set `WIZARD_TEAM_APP_AUTOMATION_PREFIX` to run multiple instances side by side.
 
 Full protocol, command list, and architecture diagram live in [src/team_app/README.md](src/team_app/README.md).
+Safe cross-project enablement of Wizard MCP tools and hooks is documented in [docs/tool_and_hook_rollout.md](docs/tool_and_hook_rollout.md).
 
 ## Git Checkpoint Workflow
 

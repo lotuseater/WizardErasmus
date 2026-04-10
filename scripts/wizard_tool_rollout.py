@@ -1,0 +1,620 @@
+#!/usr/bin/env python3
+"""
+Safe Wizard tool rollout helper.
+
+Creates one-step-at-a-time rollout packs, disposable sandbox projects,
+and direct bridge/preflight canaries without changing a user's live
+global settings automatically.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import os
+import shutil
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+from typing import Any
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+MCP_DIR = REPO_ROOT / "src" / "mcp"
+if str(MCP_DIR) not in sys.path:
+    sys.path.insert(0, str(MCP_DIR))
+
+import codex_preflight  # noqa: E402
+from wizard_binary import resolve_binary_path as resolve_wizard_binary_path  # noqa: E402
+
+
+WIZARD_SERVER_NAMES = {
+    "wizard",
+    "wizard-codex",
+    "wizard-codex-rollout",
+}
+LADDER_PATH = REPO_ROOT / "config" / "tool_rollout" / "ladder.json"
+
+
+def _load_json(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    with path.open("r", encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def _write_json(path: Path, payload: dict[str, Any] | list[Any]):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as handle:
+        json.dump(payload, handle, indent=2)
+        handle.write("\n")
+
+
+def _write_text(path: Path, content: str):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as handle:
+        handle.write(content)
+
+
+def _workspace_roots(raw_roots: list[str] | None, default_root: Path) -> list[Path]:
+    roots = [Path(item).expanduser().resolve() for item in (raw_roots or []) if item.strip()]
+    if not roots:
+        roots = [default_root.resolve()]
+
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for root in roots:
+        key = str(root)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(root)
+    return unique
+
+
+def _yaml_list_block(key: str, values: list[str]) -> list[str]:
+    if not values:
+        return [f"{key}: []"]
+    lines = [f"{key}:"]
+    for value in values:
+        lines.append(f"  - {json.dumps(value)}")
+    return lines
+
+
+def _rollout_config_text(workspace_roots: list[Path], audit_path: Path) -> str:
+    lines = [
+        "# Generated safe rollout config for Wizard Codex bridge/preflight.",
+        "# Keep the workspace list tight and machine-local.",
+        "",
+    ]
+    lines.extend(_yaml_list_block("workspaces", [str(root) for root in workspace_roots]))
+    lines.extend([
+        "audit:",
+        f"  path: {json.dumps(str(audit_path))}",
+        "dab:",
+        '  python: "python"',
+        f"  script: {json.dumps(str(REPO_ROOT / 'src' / 'automation' / 'python' / 'dab.py'))}",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def _write_rollout_config(path: Path, workspace_roots: list[Path]) -> Path:
+    audit_path = path.parent / "wizard-rollout.audit.log"
+    _write_text(path, _rollout_config_text(workspace_roots, audit_path))
+    return path
+
+
+def _load_ladder() -> dict[str, Any]:
+    return _load_json(LADDER_PATH)
+
+
+def _steps_by_id() -> dict[str, dict[str, Any]]:
+    ladder = _load_ladder()
+    return {
+        step["id"]: step
+        for step in ladder.get("steps", [])
+    }
+
+
+def _all_step_ids() -> list[str]:
+    ladder = _load_ladder()
+    return [step["id"] for step in ladder.get("steps", [])]
+
+
+def _parse_step_csv(raw: str) -> list[str]:
+    if not raw.strip():
+        return []
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+def _validate_progression(enabled_steps: list[str], enable_step: str):
+    all_ids = _all_step_ids()
+    seen: set[str] = set()
+    for step_id in [*enabled_steps, enable_step]:
+        if step_id not in all_ids:
+            raise ValueError(f"Unknown rollout step: {step_id}")
+        if step_id in seen:
+            raise ValueError(f"Duplicate rollout step: {step_id}")
+        seen.add(step_id)
+
+    target_index = all_ids.index(enable_step)
+    missing = [
+        step_id for step_id in all_ids[:target_index]
+        if step_id not in enabled_steps
+    ]
+    if missing:
+        raise ValueError(
+            "Enable steps in order. Missing earlier step(s): "
+            + ", ".join(missing)
+        )
+
+
+def _enabled_tool_names(enabled_steps: list[str]) -> list[str]:
+    steps = _steps_by_id()
+    tools: list[str] = []
+    for step_id in enabled_steps:
+        step = steps[step_id]
+        if step["kind"] == "mcp_tool":
+            tools.append(step["tool"])
+    return tools
+
+
+def _preflight_enabled(enabled_steps: list[str]) -> bool:
+    return "codex_preflight" in enabled_steps
+
+
+def _sanitized_base_mcp(base: dict[str, Any]) -> dict[str, Any]:
+    cleaned = copy.deepcopy(base) if base else {}
+    servers = cleaned.setdefault("mcpServers", {})
+    for name in list(servers.keys()):
+        if name in WIZARD_SERVER_NAMES:
+            servers.pop(name, None)
+    return cleaned
+
+
+def _rollout_server(tool_names: list[str], config_path: Path) -> dict[str, Any]:
+    env = {
+        "WIZARD_CODEX_ALLOWED_TOOLS": ",".join(tool_names),
+        "WIZARD_CODEX_BINARY": str(resolve_wizard_binary_path()),
+        "WIZARD_CODEX_CONFIG": str(config_path),
+    }
+    return {
+        "command": "python",
+        "args": [str(REPO_ROOT / "src" / "mcp" / "codex_bridge_server.py")],
+        "env": env,
+    }
+
+
+def _apply_rollout_server(base: dict[str, Any], tool_names: list[str], config_path: Path) -> dict[str, Any]:
+    config = _sanitized_base_mcp(base)
+    if tool_names:
+        config.setdefault("mcpServers", {})["wizard-codex-rollout"] = _rollout_server(tool_names, config_path)
+    return config
+
+
+def _wrapper_env(preflight_enabled: bool, config_path: Path) -> dict[str, str]:
+    env = {
+        "WIZARD_CODEX_BINARY": str(resolve_wizard_binary_path()),
+        "WIZARD_CODEX_CONFIG": str(config_path),
+    }
+    if not preflight_enabled:
+        env["WIZARD_CODEX_DISABLE_PREFLIGHT"] = "1"
+    return env
+
+
+def _canaries_for_step(step_id: str) -> str:
+    ladder = _load_ladder()
+    steps = _steps_by_id()
+    step = steps[step_id]
+
+    lines = ["# Canary Suite", ""]
+    for item in ladder.get("base_canaries", []):
+        lines.append(f"## {item['name']}")
+        lines.append(f"Prompt: `{item['prompt']}`")
+        lines.append(f"Expected: {item['expected']}")
+        lines.append("")
+
+    lines.append("## new_tool_or_hook")
+    lines.append(f"Prompt: `{step['new_tool_canary']}`")
+    lines.append("Expected: the newly added capability works without a stall or malformed response")
+    lines.append("")
+
+    lines.append("## micro_task")
+    lines.append(f"Prompt: `{step['micro_task_canary']}`")
+    lines.append("Expected: one tiny real task succeeds without edits")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _pack_readme(
+    step_id: str,
+    baseline_ids: list[str],
+    candidate_ids: list[str],
+    output_dir: Path,
+    config_path: Path,
+    workspace_roots: list[Path],
+) -> str:
+    step = _steps_by_id()[step_id]
+    baseline_tools = _enabled_tool_names(baseline_ids)
+    candidate_tools = _enabled_tool_names(candidate_ids)
+    workspace_summary = ", ".join(str(root) for root in workspace_roots)
+    return textwrap.dedent(
+        f"""\
+        # Wizard Rollout Pack: {step_id}
+
+        This pack is generated for a single rollout experiment.
+
+        ## Files
+        - `baseline.mcp.json`: stable MCP config before this experiment
+        - `candidate.mcp.json`: MCP config with exactly one new addition
+        - `rollback.mcp.json`: identical to baseline for fast rollback
+        - `baseline.codex-wrapper.env.json`: wrapper env before this experiment
+        - `candidate.codex-wrapper.env.json`: wrapper env with this experiment enabled
+        - `rollback.codex-wrapper.env.json`: identical to baseline wrapper env
+        - `wizard.rollout.config.yaml`: machine-local Wizard config used by this pack
+        - `canaries.md`: chat canaries to run in order
+
+        ## Step
+        - id: `{step_id}`
+        - kind: `{step['kind']}`
+        - phase: `{step['phase']}`
+
+        ## Baseline
+        - enabled steps: `{", ".join(baseline_ids) if baseline_ids else "(none)"}`
+        - enabled MCP tools: `{", ".join(baseline_tools) if baseline_tools else "(none)"}`
+        - preflight enabled: `{"yes" if _preflight_enabled(baseline_ids) else "no"}`
+
+        ## Candidate
+        - enabled steps: `{", ".join(candidate_ids)}`
+        - enabled MCP tools: `{", ".join(candidate_tools) if candidate_tools else "(none)"}`
+        - preflight enabled: `{"yes" if _preflight_enabled(candidate_ids) else "no"}`
+
+        ## Install Notes
+        - Copy the desired `.mcp.json` file into the target project as `.mcp.json`, or merge its `mcpServers` block into the local config.
+        - Use `candidate.codex-wrapper.env.json` only when launching `src/mcp/codex_cli_wrapper.py`.
+        - The bridge and wrapper both point at `{config_path.name}` so the governor sees the correct local workspace roots.
+        - Do not promote the candidate until every prompt in `canaries.md` passes.
+        - If anything feels wrong, restore `rollback.mcp.json` and `rollback.codex-wrapper.env.json`.
+
+        ## Workspace Roots
+        - {workspace_summary}
+
+        ## Generated From
+        - repo root: `{REPO_ROOT}`
+        - output dir: `{output_dir}`
+        """
+    )
+
+
+def create_pack(args: argparse.Namespace) -> int:
+    baseline_ids = _parse_step_csv(args.baseline_enabled)
+    enable_step = args.enable_step.strip()
+    _validate_progression(baseline_ids, enable_step)
+
+    candidate_ids = [*baseline_ids, enable_step]
+    base_mcp_path = Path(args.base_mcp) if args.base_mcp else (REPO_ROOT / ".mcp.json")
+    base_mcp = _load_json(base_mcp_path)
+
+    output_dir = Path(args.output_dir) if args.output_dir else (REPO_ROOT / ".wizard_tool_rollout" / enable_step)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    workspace_roots = _workspace_roots(args.workspace_root, REPO_ROOT.parent)
+    config_path = _write_rollout_config(output_dir / "wizard.rollout.config.yaml", workspace_roots)
+
+    baseline_mcp = _apply_rollout_server(base_mcp, _enabled_tool_names(baseline_ids), config_path)
+    candidate_mcp = _apply_rollout_server(base_mcp, _enabled_tool_names(candidate_ids), config_path)
+
+    _write_json(output_dir / "baseline.mcp.json", baseline_mcp)
+    _write_json(output_dir / "candidate.mcp.json", candidate_mcp)
+    _write_json(output_dir / "rollback.mcp.json", baseline_mcp)
+
+    _write_json(output_dir / "baseline.codex-wrapper.env.json", _wrapper_env(_preflight_enabled(baseline_ids), config_path))
+    _write_json(output_dir / "candidate.codex-wrapper.env.json", _wrapper_env(_preflight_enabled(candidate_ids), config_path))
+    _write_json(output_dir / "rollback.codex-wrapper.env.json", _wrapper_env(_preflight_enabled(baseline_ids), config_path))
+
+    _write_text(output_dir / "canaries.md", _canaries_for_step(enable_step))
+    _write_text(
+        output_dir / "README.md",
+        _pack_readme(enable_step, baseline_ids, candidate_ids, output_dir, config_path, workspace_roots),
+    )
+
+    print(f"Wrote rollout pack to {output_dir}")
+    return 0
+
+
+def create_sandbox(args: argparse.Namespace) -> int:
+    target = Path(args.path) if args.path else (REPO_ROOT.parent / "Wizard_Tool_Sandbox")
+    if target.exists() and any(target.iterdir()) and not args.force:
+        raise SystemExit(f"Refusing to overwrite non-empty sandbox at {target}. Use --force to replace it.")
+
+    if target.exists() and args.force:
+        shutil.rmtree(target)
+
+    (target / "src").mkdir(parents=True, exist_ok=True)
+    (target / "tools").mkdir(parents=True, exist_ok=True)
+
+    _write_text(
+        target / "README.md",
+        textwrap.dedent(
+            """\
+            # Wizard Tool Sandbox
+
+            Disposable mixed-language sandbox for one-tool-at-a-time Wizard rollout.
+
+            Use this repo for:
+            - simple canary prompts
+            - one-tool bridge verification
+            - no-edit micro tasks before touching real projects
+
+            Unique search target: `SandboxLaunchProfileDefaults`
+            """
+        ),
+    )
+    _write_text(
+        target / "CMakeLists.txt",
+        textwrap.dedent(
+            """\
+            cmake_minimum_required(VERSION 3.20)
+            project(WizardToolSandbox LANGUAGES CXX)
+
+            set(CMAKE_CXX_STANDARD 23)
+            add_executable(wizard_tool_sandbox src/main.cpp)
+            """
+        ),
+    )
+    _write_text(
+        target / "src" / "main.cpp",
+        textwrap.dedent(
+            """\
+            #include <iostream>
+            #include <string>
+
+            std::string SandboxLaunchProfileDefaults() {
+                return "sandbox-launch-profile-defaults";
+            }
+
+            int main() {
+                std::cout << "Wizard Tool Sandbox: " << SandboxLaunchProfileDefaults() << '\\n';
+                return 0;
+            }
+            """
+        ),
+    )
+    _write_text(
+        target / "tools" / "helper.py",
+        textwrap.dedent(
+            """\
+            def describe_launch_profile_defaults() -> str:
+                return "SandboxLaunchProfileDefaults keeps the rollout symbol easy to find."
+
+
+            if __name__ == "__main__":
+                print(describe_launch_profile_defaults())
+            """
+        ),
+    )
+    _write_text(
+        target / ".gitignore",
+        "__pycache__/\n*.pyc\nbuild/\n",
+    )
+
+    print(f"Created sandbox at {target}")
+    return 0
+
+
+class BridgeClient:
+    def __init__(self, allowed_tools: list[str], repo_root: Path, config_path: Path):
+        self.allowed_tools = allowed_tools
+        self.repo_root = repo_root
+        self.config_path = config_path
+        self.proc: subprocess.Popen[str] | None = None
+        self._next_id = 1
+
+    def __enter__(self):
+        env = os.environ.copy()
+        env["WIZARD_CODEX_ALLOWED_TOOLS"] = ",".join(self.allowed_tools)
+        env["WIZARD_CODEX_BINARY"] = str(resolve_wizard_binary_path())
+        env["WIZARD_CODEX_CONFIG"] = str(self.config_path)
+        self.proc = subprocess.Popen(
+            [sys.executable, str(self.repo_root / "src" / "mcp" / "codex_bridge_server.py")],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=str(self.repo_root),
+            env=env,
+            bufsize=1,
+        )
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self.proc is None:
+            return
+        try:
+            self.proc.terminate()
+            self.proc.wait(timeout=5)
+        except Exception:
+            self.proc.kill()
+            self.proc.wait(timeout=5)
+
+    def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        if self.proc is None or self.proc.stdin is None or self.proc.stdout is None:
+            raise RuntimeError("Bridge client is not running")
+
+        request_id = str(self._next_id)
+        self._next_id += 1
+        payload = {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": method,
+            "params": params or {},
+        }
+        self.proc.stdin.write(json.dumps(payload) + "\n")
+        self.proc.stdin.flush()
+
+        while True:
+            line = self.proc.stdout.readline()
+            if not line:
+                stderr = ""
+                if self.proc.stderr is not None:
+                    stderr = self.proc.stderr.read().strip()
+                raise RuntimeError(f"Bridge exited unexpectedly. stderr={stderr}")
+            message = json.loads(line)
+            if str(message.get("id")) == request_id:
+                return message
+
+
+def _run_binary_tool(tool_name: str, arguments: dict[str, Any], cwd: Path, config_path: Path):
+    binary = resolve_wizard_binary_path()
+    proc = subprocess.run(
+        [
+            str(binary),
+            "--config", str(config_path),
+            "--tool", tool_name,
+            "--input", json.dumps(arguments),
+            "--json-output",
+        ],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    payload = json.loads(proc.stdout or "{}")
+    if proc.returncode != 0 or not payload.get("success", False):
+        message = payload.get("error") or payload.get("content") or proc.stderr.strip()
+        raise RuntimeError(message or f"{tool_name} failed")
+    return payload
+
+
+def _step_tool_args(step: dict[str, Any], project_root: Path) -> dict[str, Any]:
+    args = copy.deepcopy(step.get("tool_args", {}))
+    if args.get("path") == ".":
+        args["path"] = str(project_root)
+    return args
+
+
+def _prewarm_if_needed(step: dict[str, Any], project_root: Path, config_path: Path):
+    prewarm = step.get("prewarm_tool")
+    if not prewarm:
+        return
+    args = copy.deepcopy(step.get("prewarm_args", {}))
+    if args.get("path") == ".":
+        args["path"] = str(project_root)
+    _run_binary_tool(prewarm, args, REPO_ROOT, config_path)
+
+
+def verify_step(args: argparse.Namespace) -> int:
+    steps = _steps_by_id()
+    step = steps[args.step]
+    baseline_ids = _parse_step_csv(args.baseline_enabled)
+    _validate_progression(baseline_ids, args.step)
+    candidate_ids = [*baseline_ids, args.step]
+    project_root = Path(args.project_root) if args.project_root else REPO_ROOT
+    workspace_roots = _workspace_roots(args.workspace_root, project_root)
+    runtime_dir = REPO_ROOT / ".wizard_tool_rollout" / "verify" / args.step
+    config_path = _write_rollout_config(runtime_dir / "wizard.rollout.config.yaml", workspace_roots)
+
+    print(f"Verifying rollout step {args.step} against {project_root}")
+
+    if step["kind"] == "mcp_tool":
+        allowed_tools = _enabled_tool_names(candidate_ids)
+        _prewarm_if_needed(step, project_root, config_path)
+        with BridgeClient(allowed_tools, REPO_ROOT, config_path) as client:
+            init = client.request("initialize")
+            if "result" not in init:
+                raise RuntimeError("initialize failed")
+
+            listed = client.request("tools/list")
+            tools = listed.get("result", {}).get("tools", [])
+            names = [tool.get("name", "") for tool in tools]
+            if set(names) != set(allowed_tools):
+                raise RuntimeError(f"Unexpected tool list: {names} vs {allowed_tools}")
+
+            allowed = client.request("tools/call", {
+                "name": step["tool"],
+                "arguments": _step_tool_args(step, project_root),
+            })
+            if allowed.get("result", {}).get("isError"):
+                raise RuntimeError(f"Allowed tool canary failed: {allowed}")
+
+            denied = client.request("tools/call", {
+                "name": "git_status",
+                "arguments": {"path": str(project_root)},
+            })
+            if not denied.get("result", {}).get("isError"):
+                raise RuntimeError("Disallowed tool unexpectedly succeeded")
+
+        print("Bridge canary passed.")
+    else:
+        result = codex_preflight.codex_preflight(
+            prompt=step["sample_prompt"],
+            cwd=str(project_root),
+            session_id="wizard-rollout-canary",
+            binary_path=str(resolve_wizard_binary_path()),
+        )
+        if "<codex-preflight>" not in result.get("preflight_block", ""):
+            raise RuntimeError("codex_preflight did not emit a preflight block")
+        print("Preflight canary passed.")
+
+    print()
+    print(_canaries_for_step(args.step))
+    return 0
+
+
+def print_canaries(args: argparse.Namespace) -> int:
+    print(_canaries_for_step(args.step))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Safe one-tool-at-a-time Wizard rollout helper")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    create_pack_parser = sub.add_parser("create-pack", help="Write baseline/candidate/rollback rollout files")
+    create_pack_parser.add_argument("--enable-step", required=True, choices=_all_step_ids())
+    create_pack_parser.add_argument("--baseline-enabled", default="", help="Comma-separated previously promoted step IDs")
+    create_pack_parser.add_argument("--base-mcp", default="", help="Base .mcp.json to sanitize and extend")
+    create_pack_parser.add_argument("--output-dir", default="", help="Output directory for the generated pack")
+    create_pack_parser.add_argument(
+        "--workspace-root",
+        action="append",
+        default=[],
+        help="Workspace root to allow in the generated Wizard config. Repeat to add more than one.",
+    )
+    create_pack_parser.set_defaults(func=create_pack)
+
+    sandbox_parser = sub.add_parser("create-sandbox", help="Create the disposable Wizard rollout sandbox")
+    sandbox_parser.add_argument("--path", default="", help="Sandbox destination path")
+    sandbox_parser.add_argument("--force", action="store_true", help="Replace an existing non-empty sandbox")
+    sandbox_parser.set_defaults(func=create_sandbox)
+
+    verify_parser = sub.add_parser("verify-step", help="Run a direct canary for one rollout step")
+    verify_parser.add_argument("--step", required=True, choices=_all_step_ids())
+    verify_parser.add_argument("--baseline-enabled", default="", help="Comma-separated previously promoted step IDs")
+    verify_parser.add_argument("--project-root", default="", help="Project root used for direct tool canaries")
+    verify_parser.add_argument(
+        "--workspace-root",
+        action="append",
+        default=[],
+        help="Workspace root to allow during direct verification. Defaults to --project-root.",
+    )
+    verify_parser.set_defaults(func=verify_step)
+
+    canary_parser = sub.add_parser("print-canaries", help="Print the chat canaries for one rollout step")
+    canary_parser.add_argument("--step", required=True, choices=_all_step_ids())
+    canary_parser.set_defaults(func=print_canaries)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

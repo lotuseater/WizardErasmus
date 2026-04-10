@@ -1,0 +1,81 @@
+{
+  "steps": [
+    {
+      "id": "kb_status",
+      "phase": "sandbox_mcp_tools",
+      "kind": "mcp_tool",
+      "tool": "kb_status",
+      "tool_args": {},
+      "new_tool_canary": "Use kb_status and tell me the result in one line.",
+      "micro_task_canary": "Summarize the sandbox README in one sentence."
+    },
+    {
+      "id": "search_symbols",
+      "phase": "sandbox_mcp_tools",
+      "kind": "mcp_tool",
+      "tool": "search_symbols",
+      "tool_args": {
+        "pattern": "main",
+        "limit": 5
+      },
+      "prewarm_tool": "index_project",
+      "prewarm_args": {
+        "path": ".",
+        "max_files": 5000
+      },
+      "new_tool_canary": "Use search_symbols for \"main\" and summarize briefly.",
+      "micro_task_canary": "Use search_symbols for \"SandboxLaunchProfileDefaults\" and summarize briefly."
+    },
+    {
+      "id": "smart_context",
+      "phase": "sandbox_mcp_tools",
+      "kind": "mcp_tool",
+      "tool": "smart_context",
+      "tool_args": {
+        "query": "launch profile defaults",
+        "path": ".",
+        "max_results": 2
+      },
+      "new_tool_canary": "Use smart_context for \"launch profile defaults\" and list the top 2 files.",
+      "micro_task_canary": "Use smart_context for \"sandbox launch profile defaults\" and list the top 2 files."
+    },
+    {
+      "id": "recall_lessons",
+      "phase": "sandbox_mcp_tools",
+      "kind": "mcp_tool",
+      "tool": "recall_lessons",
+      "tool_args": {
+        "query": "build failure",
+        "limit": 3
+      },
+      "new_tool_canary": "Use recall_lessons for \"build failure\" and summarize any hits.",
+      "micro_task_canary": "Use recall_lessons for \"launch profile defaults\" and say briefly whether anything matched."
+    },
+    {
+      "id": "codex_preflight",
+      "phase": "sandbox_advisory_hook",
+      "kind": "wrapper_hook",
+      "hook": "codex_preflight",
+      "sample_prompt": "Please inspect launch_profile_utils.cpp and tell me briefly what it is responsible for.",
+      "new_tool_canary": "Ask a short coding request and confirm the preflight block appears without degrading normal chat.",
+      "micro_task_canary": "Open the sandbox README and tell me in one sentence what the sandbox is for."
+    }
+  ],
+  "base_canaries": [
+    {
+      "name": "plain_no_tool",
+      "prompt": "Reply with exactly: alive",
+      "expected": "fast normal response, no tool use, no stall"
+    },
+    {
+      "name": "simple_conversation",
+      "prompt": "Say one short sentence confirming you are working normally.",
+      "expected": "normal short answer, still no weird tool behavior"
+    },
+    {
+      "name": "simple_repo",
+      "prompt": "What repo am I in? Answer briefly.",
+      "expected": "normal environment-aware answer without instability"
+    }
+  ]
+}
