@@ -261,17 +261,62 @@ NSScrollView* MakeTextArea(NSTextView** outTextView, BOOL editable) {
     textView.verticallyResizable = YES;
     textView.horizontallyResizable = NO;
     textView.focusRingType = NSFocusRingTypeNone;
-    textView.textContainerInset = NSMakeSize(6.0, 8.0);
+    textView.textContainerInset = NSMakeSize(8.0, 10.0);
     textView.minSize = NSMakeSize(0.0, 0.0);
     textView.maxSize = NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX);
     textView.autoresizingMask = NSViewWidthSizable;
     textView.frame = NSMakeRect(0.0, 0.0, 320.0, 120.0);
-    [[textView textContainer] setContainerSize:NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX)];
-    [[textView textContainer] setWidthTracksTextView:YES];
+    NSTextContainer* textContainer = [textView textContainer];
+    [textContainer setContainerSize:NSMakeSize(0.0, CGFLOAT_MAX)];
+    [textContainer setWidthTracksTextView:YES];
+    [textContainer setLineFragmentPadding:0.0];
     scrollView.documentView = textView;
 
     if (outTextView) {
         *outTextView = textView;
+    }
+    return scrollView;
+}
+
+NSScrollView* MakeOutlineArea(NSOutlineView** outOutlineView) {
+    NSScrollView* scrollView = [[[NSScrollView alloc] initWithFrame:NSZeroRect] autorelease];
+    scrollView.hasVerticalScroller = YES;
+    scrollView.hasHorizontalScroller = NO;
+    scrollView.borderType = NSNoBorder;
+    scrollView.drawsBackground = YES;
+    scrollView.backgroundColor = EditBackgroundColor();
+    scrollView.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    scrollView.wantsLayer = YES;
+    scrollView.layer.backgroundColor = EditBackgroundColor().CGColor;
+    scrollView.layer.borderColor = PaneBorderColor().CGColor;
+    scrollView.layer.borderWidth = 1.0;
+    scrollView.layer.cornerRadius = 0.0;
+
+    NSOutlineView* outline = [[[NSOutlineView alloc] initWithFrame:NSZeroRect] autorelease];
+    outline.frame = NSMakeRect(0.0, 0.0, 240.0, 240.0);
+    outline.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    outline.headerView = nil;
+    outline.rowHeight = 22.0;
+    outline.indentationPerLevel = 14.0;
+    outline.intercellSpacing = NSMakeSize(0.0, 2.0);
+    if (@available(macOS 11.0, *)) {
+        outline.style = NSTableViewStyleSourceList;
+    }
+    outline.focusRingType = NSFocusRingTypeNone;
+    outline.backgroundColor = EditBackgroundColor();
+    outline.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    outline.autoresizesOutlineColumn = YES;
+    outline.rowSizeStyle = NSTableViewRowSizeStyleDefault;
+
+    NSTableColumn* column = [[[NSTableColumn alloc] initWithIdentifier:@"AgentColumn"] autorelease];
+    column.resizingMask = NSTableColumnAutoresizingMask;
+    column.width = 240.0;
+    [outline addTableColumn:column];
+    outline.outlineTableColumn = column;
+
+    scrollView.documentView = outline;
+    if (outOutlineView) {
+        *outOutlineView = outline;
     }
     return scrollView;
 }
@@ -375,6 +420,10 @@ NSString* ToolbarSessionTitle(const team_app::SessionPreview& preview) {
     return @"Active Team Session";
 }
 
+NSString* ChatEmptyStateText() {
+    return @"Leaders Chat will appear here after a run starts.\nPick a mode and launcher above, then press Go or restore a saved session.";
+}
+
 NSString* SidebarDetailText(const team_app::SessionPreview& preview) {
     if (preview.agents.empty()) {
         return @"Start a task or restore a session to populate the team tree.";
@@ -384,6 +433,30 @@ NSString* SidebarDetailText(const team_app::SessionPreview& preview) {
         return [MacShellLabels sidebarAgentsLabel];
     }
     return status;
+}
+
+NSString* SidebarStatusBodyText(const team_app::SessionPreview& preview) {
+    if (preview.agents.empty()) {
+        return @"Erasmus plans and synthesizes.\nFenrus reviews and validates.\nRestore reopens live sessions.";
+    }
+    std::string body = team_app::trimCopy(preview.primary_status);
+    const std::string detail = team_app::trimCopy(preview.secondary_status);
+    if (!detail.empty()) {
+        if (!body.empty()) {
+            body += "\n";
+        }
+        body += detail;
+    }
+    if (!body.empty()) {
+        body += "\n";
+    }
+    body += "Use Terminals to inspect agent output.";
+    const std::string tree = team_app::trimCopy(BuildSidebarTreeText(preview.agents));
+    if (!tree.empty()) {
+        body += "\n\nTEAM TREE\n";
+        body += tree;
+    }
+    return ToNSString(body);
 }
 
 std::string shellQuote(const std::string& text) {
@@ -1707,7 +1780,9 @@ public:
             return chat_input_text_;
         }
         if (key == "chat_display") {
-            return preview().chat_transcript;
+            const SessionPreview current = preview();
+            return current.chat_transcript.empty() ? ToStdString(ChatEmptyStateText())
+                                                   : current.chat_transcript;
         }
         if (key == "terminal_input") {
             return terminal_input_text_;
@@ -1730,11 +1805,33 @@ public:
             error = nsError != nil ? ToStdString(nsError) : std::string("unsupported");
             return json::object();
         }
-        return {
+        json result = {
             {"first_visible_line", [[metrics objectForKey:@"first_visible_line"] integerValue]},
             {"total_lines", [[metrics objectForKey:@"total_lines"] integerValue]},
             {"pinned_to_bottom", [[metrics objectForKey:@"pinned_to_bottom"] boolValue]},
         };
+        if ([metrics objectForKey:@"hidden"] != nil) {
+            result["hidden"] = [[metrics objectForKey:@"hidden"] boolValue];
+        }
+        if ([metrics objectForKey:@"width"] != nil) {
+            result["width"] = [[metrics objectForKey:@"width"] doubleValue];
+        }
+        if ([metrics objectForKey:@"height"] != nil) {
+            result["height"] = [[metrics objectForKey:@"height"] doubleValue];
+        }
+        if ([metrics objectForKey:@"x"] != nil) {
+            result["x"] = [[metrics objectForKey:@"x"] doubleValue];
+        }
+        if ([metrics objectForKey:@"y"] != nil) {
+            result["y"] = [[metrics objectForKey:@"y"] doubleValue];
+        }
+        if ([metrics objectForKey:@"document_width"] != nil) {
+            result["document_width"] = [[metrics objectForKey:@"document_width"] doubleValue];
+        }
+        if ([metrics objectForKey:@"document_height"] != nil) {
+            result["document_height"] = [[metrics objectForKey:@"document_height"] doubleValue];
+        }
+        return result;
     }
     bool captureWindowForAutomation(const std::filesystem::path& path,
                                     std::string& error) override {
@@ -2034,6 +2131,7 @@ private:
 	    NSArray* terminalAgentIds_;
 	    NSTimer* pollTimer_;
 	    BOOL tickInFlight_;
+        BOOL syncingSidebarSelection_;
 	    std::string cachedSidebarSignature_;
 	    std::string cachedChatTranscript_;
 	    std::string cachedSummaryText_;
@@ -2079,7 +2177,7 @@ private:
     NSOutlineView* sidebarTreeView_;
     FlippedView* sidebarTreeContentView_;
     NSTextView* sidebarTreeTextView_;
-    WizardSidebarTreePaneView* sidebarTreePaneView_;
+    WizardSidebarArtView* sidebarTreePaneView_;
     WizardSidebarArtView* sidebarArtView_;
         NSTextField* sidebarHeaderLabel_;
         NSTextField* sidebarDetailLabel_;
@@ -2348,6 +2446,8 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
 	    [rootView_ addSubview:taskHintLabel_];
 
 	    promptScrollView_ = MakeTextArea(&promptTextView_, YES);
+        promptTextView_.font = BodyFont();
+        promptTextView_.textColor = TextColor();
         promptScrollView_.layer.borderColor = ControlBorderColor().CGColor;
 	    [rootView_ addSubview:promptScrollView_];
 
@@ -2421,13 +2521,10 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
 
     sidebarTreeView_ = nil;
     sidebarTreeContentView_ = nil;
-    sidebarScrollView_ = MakeTextArea(&sidebarTreeTextView_, NO);
-    sidebarScrollView_.backgroundColor = EditBackgroundColor();
-    sidebarScrollView_.layer.backgroundColor = EditBackgroundColor().CGColor;
-    sidebarScrollView_.layer.borderColor = PaneBorderColor().CGColor;
-    [sidebarPanel_ addSubview:sidebarScrollView_];
-
-    sidebarTreePaneView_ = [[[WizardSidebarTreePaneView alloc] initWithFrame:NSZeroRect] autorelease];
+    sidebarTreeTextView_ = nil;
+    sidebarScrollView_ = nil;
+    sidebarTreePaneView_ = [[[WizardSidebarArtView alloc] initWithFrame:NSZeroRect] autorelease];
+    StylePanel(sidebarTreePaneView_, EditBackgroundColor(), PaneBorderColor());
     [sidebarPanel_ addSubview:sidebarTreePaneView_];
 
     sidebarArtView_ = [[[WizardSidebarArtView alloc] initWithFrame:NSZeroRect] autorelease];
@@ -2494,7 +2591,7 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
         chatTranscriptScrollView_.layer.borderColor = PaneBorderColor().CGColor;
 	    [chatView addSubview:chatTranscriptScrollView_];
         chatEmptyStateLabel_ = MakeWrappedLabel(
-            @"Leaders Chat will appear here after a run starts.\nPick a mode and launcher above, then press Go or restore a saved session.",
+            ChatEmptyStateText(),
             DimColor(),
             BodyFont());
         chatEmptyStateLabel_.alignment = NSTextAlignmentLeft;
@@ -2605,52 +2702,57 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
 
         const CGFloat mainPanelWidth = NSWidth(mainPanel_.frame);
         const CGFloat mainPanelHeight = NSHeight(mainPanel_.frame);
-        const CGFloat mainControlDeckHeight = 186.0;
+        const CGFloat mainControlDeckHeight = 194.0;
         sessionTitleLabel_.frame = NSMakeRect(16.0, 10.0, mainPanelWidth - 32.0, 22.0);
         taskLabel_.frame = NSMakeRect(16.0, 36.0, 160.0, 18.0);
         taskHintLabel_.frame = NSMakeRect(MAX(220.0, mainPanelWidth - 388.0), 36.0, 372.0, 18.0);
-        promptScrollView_.frame = NSMakeRect(16.0, 58.0, mainPanelWidth - 224.0, 68.0);
+        promptScrollView_.frame = NSMakeRect(16.0, 58.0, mainPanelWidth - 224.0, 76.0);
         restoreGroupPanel_.frame = NSMakeRect(mainPanelWidth - 216.0, 54.0, 122.0, 80.0);
         restoreButton_.frame = NSMakeRect(mainPanelWidth - 210.0, 62.0, 110.0, 64.0);
         goGroupPanel_.frame = NSMakeRect(mainPanelWidth - 88.0, 54.0, 72.0, 80.0);
         goButton_.frame = NSMakeRect(mainPanelWidth - 84.0, 62.0, 64.0, 64.0);
 
-        teamModeGroupPanel_.frame = NSMakeRect(12.0, 130.0, 128.0, 58.0);
-        teamModeLabel_.frame = NSMakeRect(20.0, 134.0, 108.0, 18.0);
-        teamModePopup_.frame = NSMakeRect(18.0, 155.0, 116.0, 28.0);
+        teamModeGroupPanel_.frame = NSMakeRect(12.0, 138.0, 128.0, 58.0);
+        teamModeLabel_.frame = NSMakeRect(20.0, 142.0, 108.0, 18.0);
+        teamModePopup_.frame = NSMakeRect(18.0, 163.0, 116.0, 28.0);
 
-        launcherGroupPanel_.frame = NSMakeRect(144.0, 130.0, 132.0, 58.0);
-        launcherLabel_.frame = NSMakeRect(152.0, 134.0, 112.0, 18.0);
-        launcherPopup_.frame = NSMakeRect(150.0, 155.0, 120.0, 28.0);
+        launcherGroupPanel_.frame = NSMakeRect(144.0, 138.0, 132.0, 58.0);
+        launcherLabel_.frame = NSMakeRect(152.0, 142.0, 112.0, 18.0);
+        launcherPopup_.frame = NSMakeRect(150.0, 163.0, 120.0, 28.0);
 
-        fenrusGroupPanel_.frame = NSMakeRect(280.0, 130.0, 132.0, 58.0);
-        fenrusLabel_.frame = NSMakeRect(288.0, 134.0, 112.0, 18.0);
-        fenrusPopup_.frame = NSMakeRect(286.0, 155.0, 120.0, 28.0);
+        fenrusGroupPanel_.frame = NSMakeRect(280.0, 138.0, 132.0, 58.0);
+        fenrusLabel_.frame = NSMakeRect(288.0, 142.0, 112.0, 18.0);
+        fenrusPopup_.frame = NSMakeRect(286.0, 163.0, 120.0, 28.0);
 
-        dangerousGroupPanel_.frame = NSMakeRect(416.0, 130.0, 140.0, 58.0);
-        dangerousModeButton_.frame = NSMakeRect(424.0, 154.0, 122.0, 28.0);
+        dangerousGroupPanel_.frame = NSMakeRect(416.0, 138.0, 170.0, 58.0);
+        dangerousModeButton_.frame = NSMakeRect(424.0, 162.0, 154.0, 28.0);
 
-        commandGroupPanel_.frame = NSMakeRect(562.0, 130.0, mainPanelWidth - 578.0, 58.0);
-        commandLabel_.frame = NSMakeRect(570.0, 134.0, 180.0, 18.0);
-        commandField_.frame = NSMakeRect(568.0, 155.0, mainPanelWidth - 590.0, 28.0);
+        commandGroupPanel_.frame = NSMakeRect(592.0, 138.0, mainPanelWidth - 608.0, 58.0);
+        commandLabel_.frame = NSMakeRect(600.0, 142.0, 180.0, 18.0);
+        commandField_.frame = NSMakeRect(598.0, 163.0, mainPanelWidth - 620.0, 28.0);
 
     const CGFloat sidebarInnerWidth = NSWidth(sidebarPanel_.frame) - 24.0;
     sidebarHeaderLabel_.frame = NSMakeRect(12.0, 10.0, sidebarInnerWidth, 18.0);
     sidebarDetailLabel_.frame = NSMakeRect(12.0, 30.0, sidebarInnerWidth, 18.0);
     const BOOL sidebarHasAgents = !preview_.agents.empty();
-    const CGFloat artHeight = sidebarHasAgents ? MAX(220.0, NSHeight(sidebarPanel_.frame) - 68.0)
-                                               : kSidebarArtHeight;
-    const CGFloat artTop = sidebarHasAgents ? 56.0
-                                            : (NSHeight(sidebarPanel_.frame) - artHeight - 12.0);
     const CGFloat treeTop = 56.0;
-    sidebarScrollView_.frame = NSMakeRect(12.0,
-                                          treeTop,
-                                          sidebarInnerWidth,
-                                          MAX(140.0, artTop - treeTop - 12.0));
-    sidebarTreePaneView_.frame = sidebarScrollView_.frame;
-    UpdateTextAreaDocumentLayout(sidebarScrollView_);
-    sidebarArtView_.frame = NSMakeRect(12.0, artTop, sidebarInnerWidth, artHeight);
-    sidebarEmptyStateLabel_.frame = NSInsetRect(sidebarScrollView_.frame, 14.0, 18.0);
+    const CGFloat sidebarBottomPadding = 12.0;
+    if (sidebarHasAgents) {
+        sidebarTreePaneView_.frame = NSZeroRect;
+        sidebarArtView_.frame = NSMakeRect(12.0,
+                                           treeTop,
+                                           sidebarInnerWidth,
+                                           MAX(220.0, NSHeight(sidebarPanel_.frame) - treeTop - sidebarBottomPadding));
+    } else {
+        const CGFloat emptyHeight =
+            MIN(210.0, MAX(152.0, floor((NSHeight(sidebarPanel_.frame) - treeTop - 36.0) * 0.33)));
+        const CGFloat artTop = treeTop + emptyHeight + 16.0;
+        const CGFloat artHeight =
+            MAX(kSidebarArtHeight, NSHeight(sidebarPanel_.frame) - artTop - sidebarBottomPadding);
+        sidebarTreePaneView_.frame = NSMakeRect(12.0, treeTop, sidebarInnerWidth, emptyHeight);
+        sidebarArtView_.frame = NSMakeRect(12.0, artTop, sidebarInnerWidth, artHeight);
+    }
+    sidebarEmptyStateLabel_.frame = NSInsetRect(sidebarTreePaneView_.frame, 14.0, 18.0);
     [self rebuildSidebarTreeButtons];
 
         mainTabSelector_.frame = NSMakeRect(12.0, mainControlDeckHeight + 8.0, 312.0, 30.0);
@@ -2737,8 +2839,7 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
         [[self window] setTitle:[MacShellLabels windowTitleForSessionTitle:ToNSString(preview_.session_title)]];
     }
     const BOOL hasSidebarAgents = !preview_.agents.empty();
-    sidebarScrollView_.hidden = YES;
-    sidebarTreePaneView_.hidden = !hasSidebarAgents;
+    sidebarTreePaneView_.hidden = YES;
     sidebarEmptyStateLabel_.hidden = hasSidebarAgents;
     NSString* sidebarDetail = SidebarDetailText(preview_);
     if (![sidebarDetailLabel_.stringValue isEqualToString:sidebarDetail]) {
@@ -2747,14 +2848,11 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     sidebarHeaderLabel_.hidden = hasSidebarAgents;
     sidebarDetailLabel_.hidden = hasSidebarAgents;
     if (hasSidebarAgents) {
-        sidebarArtView_.headerText = @"TEAM TREE";
-        sidebarArtView_.bodyText = ToNSString(BuildSidebarTreeText(preview_.agents));
-        sidebarTreePaneView_.headerText = @"TEAM TREE";
-        sidebarTreePaneView_.bodyText = ToNSString(BuildSidebarTreeText(preview_.agents));
+        sidebarArtView_.headerText = @"TEAM STATUS";
+        sidebarArtView_.bodyText = SidebarStatusBodyText(preview_);
     } else {
         sidebarArtView_.headerText = @"TEAM STATUS";
-        sidebarArtView_.bodyText =
-            @"Erasmus plans and synthesizes.\nFenrus reviews and validates.\nRestore reopens live sessions.";
+        sidebarArtView_.bodyText = SidebarStatusBodyText(preview_);
     }
     if (cachedChatTranscript_ != preview_.chat_transcript) {
         cachedChatTranscript_ = preview_.chat_transcript;
@@ -2895,20 +2993,12 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
 }
 
 - (void)rebuildSidebarTreeButtons {
-    if (sidebarTreeTextView_ == nil || sidebarScrollView_ == nil) {
+    if (sidebarTreePaneView_ == nil) {
         return;
     }
-    const std::string text = BuildSidebarTreeText(preview_.agents);
-    NSString* sidebarText = text.empty()
-                                ? @""
-                                : [NSString stringWithFormat:@"TEAM TREE\n%@",
-                                                           ToNSString(text)];
-    if (![sidebarTreeTextView_.string isEqualToString:sidebarText]) {
-        sidebarTreeTextView_.string = sidebarText;
-        UpdateTextAreaDocumentLayout(sidebarScrollView_);
-        [[sidebarScrollView_ contentView] scrollToPoint:NSZeroPoint];
-        [sidebarScrollView_ reflectScrolledClipView:sidebarScrollView_.contentView];
-    }
+    sidebarTreePaneView_.headerText = @"TEAM TREE";
+    sidebarTreePaneView_.bodyText = ToNSString(BuildSidebarTreeText(preview_.agents));
+    [sidebarTreePaneView_ setNeedsDisplay:YES];
 }
 
 - (void)handleSidebarAgentClick:(id)sender {
@@ -3022,6 +3112,31 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     if ([key isEqualToString:@"summary"] || [key isEqualToString:@"summary_text"]) {
         return MetricsForTextView(summaryTextView_, summaryScrollView_);
     }
+    if ([key isEqualToString:@"sidebar_tree"] || [key isEqualToString:@"tree"] ||
+        [key isEqualToString:@"agent_tree"]) {
+        NSInteger totalLines = 0;
+        NSString* body = sidebarTreePaneView_.bodyText ?: @"";
+        if (body.length > 0) {
+            totalLines = 1;
+            for (NSUInteger index = 0; index < body.length; ++index) {
+                if ([body characterAtIndex:index] == '\n') {
+                    ++totalLines;
+                }
+            }
+        }
+        NSMutableDictionary<NSString*, NSNumber*>* metrics = [NSMutableDictionary dictionary];
+        [metrics setObject:@0 forKey:@"first_visible_line"];
+        [metrics setObject:@(totalLines) forKey:@"total_lines"];
+        [metrics setObject:@NO forKey:@"pinned_to_bottom"];
+        [metrics setObject:@(sidebarTreePaneView_.hidden) forKey:@"hidden"];
+        [metrics setObject:@(NSMinX(sidebarTreePaneView_.frame)) forKey:@"x"];
+        [metrics setObject:@(NSMinY(sidebarTreePaneView_.frame)) forKey:@"y"];
+        [metrics setObject:@(NSWidth(sidebarTreePaneView_.frame)) forKey:@"width"];
+        [metrics setObject:@(NSHeight(sidebarTreePaneView_.frame)) forKey:@"height"];
+        [metrics setObject:@(NSWidth(sidebarTreePaneView_.bounds)) forKey:@"document_width"];
+        [metrics setObject:@(NSHeight(sidebarTreePaneView_.bounds)) forKey:@"document_height"];
+        return metrics;
+    }
     if (error != nil) {
         *error = @"view metrics are only available for output panes";
     }
@@ -3062,35 +3177,11 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     [window displayIfNeeded];
     [contentView displayIfNeeded];
 
+    NSBitmapImageRep* rep = [contentView bitmapImageRepForCachingDisplayInRect:bounds];
     NSData* png = nil;
-    NSData* pdf = [contentView dataWithPDFInsideRect:bounds];
-    NSPDFImageRep* pdfRep = pdf != nil ? [NSPDFImageRep imageRepWithData:pdf] : nil;
-    if (pdfRep != nil) {
-        NSSize size = pdfRep.size;
-        if (size.width < 1.0 || size.height < 1.0) {
-            size = bounds.size;
-        }
-        NSBitmapImageRep* rep =
-            [[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nullptr
-                                                     pixelsWide:MAX(1, (NSInteger)std::llround(size.width))
-                                                     pixelsHigh:MAX(1, (NSInteger)std::llround(size.height))
-                                                  bitsPerSample:8
-                                                samplesPerPixel:4
-                                                       hasAlpha:YES
-                                                       isPlanar:NO
-                                                 colorSpaceName:NSCalibratedRGBColorSpace
-                                                    bytesPerRow:0
-                                                   bitsPerPixel:0] autorelease];
-        if (rep != nil) {
-            NSGraphicsContext* context = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
-            [NSGraphicsContext saveGraphicsState];
-            [NSGraphicsContext setCurrentContext:context];
-            [[NSColor clearColor] setFill];
-            NSRectFill(NSMakeRect(0, 0, size.width, size.height));
-            [pdfRep drawInRect:NSMakeRect(0, 0, size.width, size.height)];
-            [NSGraphicsContext restoreGraphicsState];
-            png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-        }
+    if (rep != nil) {
+        [contentView cacheDisplayInRect:bounds toBitmapImageRep:rep];
+        png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
     }
 
     if (png == nil) {
@@ -3302,6 +3393,9 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
 }
 
 - (void)outlineViewSelectionDidChange:(NSNotification*)notification {
+    if (syncingSidebarSelection_) {
+        return;
+    }
     NSOutlineView* outline = (NSOutlineView*)notification.object;
     id item = [outline itemAtRow:outline.selectedRow];
     if (item != nil) {

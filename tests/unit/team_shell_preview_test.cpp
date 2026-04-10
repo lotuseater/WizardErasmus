@@ -85,4 +85,19 @@ TEST(TeamShellPreviewTest, BuildsPortableSessionPreviewFromWorkflowState) {
     EXPECT_NE(preview.terminal_body.find("[Team App] Running terminal transcript"), std::string::npos);
 }
 
+TEST(TeamShellPreviewTest, LeavesChatTranscriptEmptyUntilConversationStarts) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Idle;
+    wf.run_mode = TeamRunMode::Simple;
+
+    const SessionPreview preview = team_app::buildSessionPreview({
+        .wf = wf,
+        .prompt_text = {},
+        .backend_label = "appkit-shell",
+    });
+
+    EXPECT_TRUE(preview.chat_transcript.empty());
+    EXPECT_FALSE(preview.summary.empty());
+}
+
 } // namespace

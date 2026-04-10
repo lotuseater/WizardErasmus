@@ -26,37 +26,7 @@ MAC_REQUIRED_FILES=(
 )
 
 usage() {
-    echo "Usage: $0 [Debug|Release] [Clean]" >&2
-}
-
-resolve_build_dir() {
-    local config_key="$1"
-    local config_name="$2"
-    local candidate=""
-
-    for candidate in \
-        "$BUILD_ROOT/$config_key" \
-        "$BUILD_ROOT/$config_name" \
-        "$BUILD_ROOT"; do
-        if [[ -f "$candidate/CMakeCache.txt" ]]; then
-            printf '%s\n' "$candidate"
-            return 0
-        fi
-    done
-
-    candidate="$(find "$BUILD_ROOT" -maxdepth 4 -type f -path "*/$config_key/CMakeCache.txt" -print -quit 2>/dev/null || true)"
-    if [[ -n "$candidate" ]]; then
-        dirname "$candidate"
-        return 0
-    fi
-
-    candidate="$(find "$BUILD_ROOT" -maxdepth 4 -type f -name CMakeCache.txt -print -quit 2>/dev/null || true)"
-    if [[ -n "$candidate" ]]; then
-        dirname "$candidate"
-        return 0
-    fi
-
-    return 1
+    echo "Usage: $0 [Release|Debug] [Clean]" >&2
 }
 
 verify_mac_sources() {
@@ -74,7 +44,7 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
     exit 1
 fi
 
-CONFIG_RAW="${1:-Debug}"
+CONFIG_RAW="${1:-Release}"
 CLEAN_RAW="${2:-}"
 
 config_key="$(printf '%s' "$CONFIG_RAW" | tr '[:upper:]' '[:lower:]')"
@@ -82,10 +52,12 @@ case "$config_key" in
     debug)
         CONFIG="Debug"
         PRESET="mac-debug"
+        BUILD_DIR="$BUILD_ROOT/debug"
         ;;
     release)
         CONFIG="Release"
         PRESET="mac-release"
+        BUILD_DIR="$BUILD_ROOT/release"
         ;;
     *)
         usage
@@ -111,25 +83,12 @@ verify_mac_sources
 echo "Configuring $PRESET..."
 cmake --preset "$PRESET"
 
-BUILD_DIR="$(resolve_build_dir "$config_key" "$CONFIG")" || {
-    echo "Configured $PRESET, but could not resolve the macOS build directory under $BUILD_ROOT." >&2
-    exit 1
-}
-
 echo "Building $TARGET_NAME ($CONFIG)..."
 cmake --build --preset "$PRESET" --target "$TARGET_NAME"
 
-APP_BUNDLE="$BUILD_DIR/src/team_app/$APP_NAME"
+APP_BUNDLE="$BUILD_DIR/$APP_NAME"
 if [[ ! -d "$APP_BUNDLE" ]]; then
-    APP_BUNDLE="$(find "$BUILD_DIR" -maxdepth 6 -type d -name "$APP_NAME" -print -quit 2>/dev/null || true)"
-fi
-
-if [[ -z "$APP_BUNDLE" || ! -d "$APP_BUNDLE" ]]; then
-    APP_BUNDLE="$(find "$BUILD_ROOT" -maxdepth 6 -type d -name "$APP_NAME" -print -quit 2>/dev/null || true)"
-fi
-
-if [[ -z "$APP_BUNDLE" || ! -d "$APP_BUNDLE" ]]; then
-    echo "Built $TARGET_NAME, but could not find $APP_NAME under $BUILD_ROOT." >&2
+    echo "Built $TARGET_NAME, but could not find the app bundle at $APP_BUNDLE." >&2
     exit 1
 fi
 

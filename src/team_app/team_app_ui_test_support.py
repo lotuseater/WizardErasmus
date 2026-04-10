@@ -306,13 +306,14 @@ class AutomationClient:
                 return payload
         return None
 
-    def snapshot(self) -> dict:
-        return self.send("snapshot")
+    def snapshot(self, timeout: float = SHORT_TIMEOUT) -> dict:
+        return self.send("snapshot", timeout=timeout)
 
     def inspect(self, *, include_chat: bool = True, include_summary: bool = True,
-                include_terminals: bool = True) -> dict:
+                include_terminals: bool = True, timeout: float = SHORT_TIMEOUT) -> dict:
         return self.send(
             "inspect",
+            timeout=timeout,
             include_chat=include_chat,
             include_summary=include_summary,
             include_terminals=include_terminals,
@@ -346,17 +347,17 @@ class AutomationClient:
     def select_agent(self, agent_id: str, switch_to_terminal: bool = True) -> dict:
         return self.send("select_agent", agent_id=agent_id, switch_to_terminal=switch_to_terminal)
 
-    def control_text(self, control: str) -> str:
-        return self.send("get_control_text", control=control).get("text", "")
+    def control_text(self, control: str, timeout: float = SHORT_TIMEOUT) -> str:
+        return self.send("get_control_text", timeout=timeout, control=control).get("text", "")
 
-    def view_metrics(self, control: str) -> dict:
-        return self.send("get_view_metrics", control=control).get("metrics", {})
+    def view_metrics(self, control: str, timeout: float = SHORT_TIMEOUT) -> dict:
+        return self.send("get_view_metrics", timeout=timeout, control=control).get("metrics", {})
 
-    def terminal_text(self, agent_id: str) -> str:
-        return self.send("get_terminal_text", agent_id=agent_id).get("text", "")
+    def terminal_text(self, agent_id: str, timeout: float = SHORT_TIMEOUT) -> str:
+        return self.send("get_terminal_text", timeout=timeout, agent_id=agent_id).get("text", "")
 
-    def capture_window(self, path: str | Path) -> dict:
-        return self.send("capture_window", path=str(path))
+    def capture_window(self, path: str | Path, timeout: float = 12.0) -> dict:
+        return self.send("capture_window", timeout=timeout, path=str(path))
 
     def set_headless_prompts(self, enabled: bool) -> dict:
         return self.send("set_headless_prompts", enabled=enabled)

@@ -26,13 +26,41 @@ SIMPLE_PROMPT = (
 
 def capture_step(client: AutomationClient, output_dir: Path, name: str, note: str, *,
                  app_pid: int) -> dict:
+    const_timeout = max(SHORT_TIMEOUT, 3.0)
     png_path = output_dir / f"{name}.png"
     internal_png_path = output_dir / f"{name}-internal.png"
     json_path = output_dir / f"{name}.json"
     capture_macos_window(png_path, pid=app_pid)
-    internal_response = client.capture_window(internal_png_path)
+    internal_response = client.capture_window(internal_png_path, timeout=max(SHORT_TIMEOUT, 12.0))
     if internal_response.get("status") != "ok" or not internal_png_path.exists():
         raise RuntimeError(f"internal capture failed for {name}: {internal_response}")
+
+    snapshot = client.snapshot(timeout=const_timeout)
+    active_tab = int(snapshot.get("tab", 0))
+    inspect = client.inspect(
+        timeout=const_timeout,
+        include_chat=active_tab == 0,
+        include_summary=active_tab == 2,
+        include_terminals=active_tab == 1,
+    )
+
+    controls = {
+        "prompt": client.control_text("prompt", timeout=const_timeout),
+        "chat_input": client.control_text("chat_input", timeout=const_timeout),
+        "command": client.control_text("command", timeout=const_timeout),
+    }
+    metrics: dict[str, dict] = {}
+    if active_tab == 0:
+        controls["chat_display"] = client.control_text("chat_display", timeout=const_timeout)
+        metrics["chat_display"] = client.view_metrics("chat_display", timeout=const_timeout)
+    elif active_tab == 1:
+        controls["terminal_meta"] = client.control_text("terminal_meta", timeout=const_timeout)
+        controls["terminal_rich"] = client.control_text("terminal_rich", timeout=max(SHORT_TIMEOUT, 6.0))
+        controls["terminal_input"] = client.control_text("terminal_input", timeout=const_timeout)
+        metrics["terminal_rich"] = client.view_metrics("terminal_rich", timeout=const_timeout)
+    elif active_tab == 2:
+        controls["summary"] = client.control_text("summary", timeout=const_timeout)
+        metrics["summary"] = client.view_metrics("summary", timeout=const_timeout)
 
     payload = {
         "name": name,
@@ -40,23 +68,10 @@ def capture_step(client: AutomationClient, output_dir: Path, name: str, note: st
         "captured_at": time.time(),
         "png_path": str(png_path),
         "internal_png_path": str(internal_png_path),
-        "snapshot": client.snapshot(),
-        "inspect": client.inspect(),
-        "controls": {
-            "prompt": client.control_text("prompt"),
-            "chat_display": client.control_text("chat_display"),
-            "chat_input": client.control_text("chat_input"),
-            "terminal_meta": client.control_text("terminal_meta"),
-            "terminal_rich": client.control_text("terminal_rich"),
-            "terminal_input": client.control_text("terminal_input"),
-            "summary": client.control_text("summary"),
-            "command": client.control_text("command"),
-        },
-        "metrics": {
-            "chat_display": client.view_metrics("chat_display"),
-            "terminal_rich": client.view_metrics("terminal_rich"),
-            "summary": client.view_metrics("summary"),
-        },
+        "snapshot": snapshot,
+        "inspect": inspect,
+        "controls": controls,
+        "metrics": metrics,
     }
     write_json(json_path, payload)
     return {

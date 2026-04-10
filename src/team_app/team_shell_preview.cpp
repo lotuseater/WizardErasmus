@@ -175,10 +175,6 @@ SessionPreview buildSessionPreview(const SessionPreviewContext& context) {
     preview.secondary_status = secondary.str();
 
     preview.chat_transcript = formatChatTranscript(context.wf);
-    if (preview.chat_transcript.empty()) {
-        preview.chat_transcript =
-            "No agent selected.\n\nWaiting for the current team run to finish.";
-    }
 
     preview.summary = buildSummaryText(context, stats, preview.session_title);
     preview.summary_detail = preview.primary_status + " | " + preview.secondary_status;
