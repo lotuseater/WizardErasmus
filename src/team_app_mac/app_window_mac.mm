@@ -140,17 +140,17 @@ void StylePanel(NSView* view, NSColor* fill, NSColor* border) {
 }
 
 NSFont* TitleFont() {
-    return [NSFont fontWithName:@"Avenir Next Condensed Demi Bold" size:18.0] ?:
-           [NSFont boldSystemFontOfSize:18.0];
+    return [NSFont fontWithName:@"Avenir Next Condensed Demi Bold" size:19.0] ?:
+           [NSFont boldSystemFontOfSize:19.0];
 }
 
 NSFont* HeaderFont() {
-    return [NSFont fontWithName:@"Avenir Next Demi Bold" size:13.0] ?:
-           [NSFont boldSystemFontOfSize:13.0];
+    return [NSFont fontWithName:@"Avenir Next Demi Bold" size:14.0] ?:
+           [NSFont boldSystemFontOfSize:14.0];
 }
 
-NSFont* BodyFont() { return [NSFont systemFontOfSize:12.0]; }
-NSFont* MonoFont() { return [NSFont monospacedSystemFontOfSize:12.0 weight:NSFontWeightRegular]; }
+NSFont* BodyFont() { return [NSFont systemFontOfSize:13.0]; }
+NSFont* MonoFont() { return [NSFont monospacedSystemFontOfSize:13.0 weight:NSFontWeightRegular]; }
 
 NSColor* ControlFillColor() { return WizardColor(17.0, 17.0, 17.0); }
 NSColor* ControlBorderColor() { return WizardColor(188.0, 188.0, 188.0, 0.9); }
@@ -447,11 +447,11 @@ std::string automationPermissionGuidance(const AutomationPermissionState& state)
     NSRectFill(NSMakeRect(0.0, 0.0, NSWidth(self.bounds), 2.0));
 
     NSDictionary* titleAttrs = @{
-        NSFontAttributeName : [NSFont monospacedSystemFontOfSize:11.0 weight:NSFontWeightSemibold],
+        NSFontAttributeName : [NSFont monospacedSystemFontOfSize:12.0 weight:NSFontWeightSemibold],
         NSForegroundColorAttributeName : AccentColor()
     };
     NSDictionary* bodyAttrs = @{
-        NSFontAttributeName : [NSFont monospacedSystemFontOfSize:10.0 weight:NSFontWeightRegular],
+        NSFontAttributeName : [NSFont monospacedSystemFontOfSize:11.0 weight:NSFontWeightRegular],
         NSForegroundColorAttributeName : DimColor()
     };
     [@"TEAM STATUS" drawAtPoint:NSMakePoint(12.0, 10.0) withAttributes:titleAttrs];

@@ -32,11 +32,21 @@ from team_app_ui_test_support import (
 APP_EXE = ROOT / "build-mac" / "src" / "team_app" / "wizard_team_app.app" / "Contents" / "MacOS" / "wizard_team_app"
 
 
+def kill_stale_team_app_processes() -> None:
+    patterns = (
+        str(APP_EXE),
+        str(ROOT / "build-host" / "src" / "team_app" / "wizard_team_app.app" / "Contents" / "MacOS" / "wizard_team_app"),
+    )
+    for pattern in patterns:
+        subprocess.run(["pkill", "-f", pattern], check=False, capture_output=True)
+
+
 def launch_app_mac(*, automation_prefix: str, extra_env: dict[str, str] | None = None,
                    args: list[str] | None = None, cwd: Path | None = None) -> subprocess.Popen:
     if not APP_EXE.exists():
         raise FileNotFoundError(f"app not found: {APP_EXE}")
 
+    kill_stale_team_app_processes()
     purge_legacy_root_artifacts()
     clean_auto_files(automation_prefix)
     env = os.environ.copy()
@@ -109,18 +119,24 @@ def run_all_scenarios() -> None:
     proc = launch_app_mac(automation_prefix=prefix)
     client = AutomationClient(prefix)
     try:
+        print(f"[mac-ui] startup shell: {prefix}", flush=True)
         assert_idle_shell_snapshot(client)
+        print("[mac-ui] main tabs", flush=True)
         assert_main_tab_switch_responsive(client)
+        print("[mac-ui] terminal idle state", flush=True)
         assert_terminal_idle_state(client)
+        print("[mac-ui] simple codex smoke", flush=True)
         run_simple_codex_smoke(
             client,
             prompt=("Add a short explanatory comment above the compile-guard test in "
                     "tests/unit/team_app_shared_compile_guard_test.cpp and stop after tests pass."),
         )
+        print("[mac-ui] full codex smoke", flush=True)
         run_full_codex_smoke(
             client,
             prompt="Summarize the repo structure and assign exactly three non-overlapping worker lanes without editing files.",
         )
+        print("[mac-ui] all shared scenarios passed", flush=True)
     finally:
         kill_app_mac(proc)
         clean_auto_files(prefix)

@@ -39,7 +39,7 @@ NSColor* WizardColor(CGFloat red, CGFloat green, CGFloat blue) {
         textView_.drawsBackground = YES;
         textView_.backgroundColor = WizardColor(0.0, 8.0, 10.0);
         textView_.textColor = WizardColor(0.0, 232.0, 232.0);
-        textView_.font = [NSFont monospacedSystemFontOfSize:12.0 weight:NSFontWeightRegular];
+        textView_.font = [NSFont monospacedSystemFontOfSize:13.0 weight:NSFontWeightRegular];
         textView_.verticallyResizable = YES;
         textView_.horizontallyResizable = NO;
         textView_.insertionPointColor = WizardColor(255.0, 253.0, 85.0);
