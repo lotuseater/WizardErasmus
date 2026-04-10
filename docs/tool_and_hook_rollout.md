@@ -248,6 +248,19 @@ python scripts/wizard_tool_rollout.py rollback-visual-pilot \
   --pack-dir .wizard_tool_rollout/codex_preflight
 ```
 
+After `apply-visual-pilot`, reload the VS Code window or reopen the Codex
+sidebar once. `chatgpt.cliExecutable` is an application-level extension setting,
+so you should not assume an already running sidebar has respawned onto the new
+wrapper path yet.
+
+To inspect whether the extension has actually respawned Codex against the pilot
+and whether recent logs show MCP or parser issues, use:
+
+```bash
+python scripts/wizard_tool_rollout.py inspect-visual-pilot \
+  --pack-dir .wizard_tool_rollout/codex_preflight
+```
+
 ## Team App Default
 
 - Team App now treats Codex launch profiles as `safe_filtered` by default.

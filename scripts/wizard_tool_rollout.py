@@ -14,11 +14,13 @@ import copy
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import textwrap
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -272,6 +274,17 @@ def _default_vscode_settings_path() -> Path:
     return home / ".config" / "Code" / "User" / "settings.json"
 
 
+def _default_vscode_logs_root() -> Path:
+    home = Path.home()
+    system = platform.system()
+    if system == "Darwin":
+        return home / "Library" / "Application Support" / "Code" / "logs"
+    if system == "Windows":
+        appdata = Path(os.environ.get("APPDATA", home / "AppData" / "Roaming"))
+        return appdata / "Code" / "logs"
+    return home / ".config" / "Code" / "logs"
+
+
 def _state_file_for_pack(pack_dir: Path) -> Path:
     return pack_dir / "live_visual_pilot_state.json"
 
@@ -291,6 +304,72 @@ def _load_settings(path: Path) -> dict[str, Any]:
 
 def _write_settings(path: Path, payload: dict[str, Any]):
     _write_json(path, payload)
+
+
+def _read_log_lines(path: Path) -> list[str]:
+    if not path.exists():
+        return []
+    return path.read_text(encoding="utf-8", errors="ignore").splitlines()
+
+
+def _extract_log_timestamp(line: str) -> datetime | None:
+    match = re.match(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", line)
+    if not match:
+        return None
+    return datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S")
+
+
+def _latest_vscode_log_dir(logs_root: Path) -> Path | None:
+    if not logs_root.exists():
+        return None
+    candidates = [path for path in logs_root.iterdir() if path.is_dir()]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda path: path.name)
+
+
+def _latest_codex_log(log_dir: Path) -> Path | None:
+    candidates = sorted(log_dir.glob("window*/exthost/openai.chatgpt/Codex*.log"))
+    if not candidates:
+        return None
+    return max(candidates, key=lambda path: path.stat().st_mtime)
+
+
+def _summarize_codex_log(path: Path, applied_at: datetime | None) -> dict[str, Any]:
+    lines = _read_log_lines(path)
+    spawn_times: list[datetime] = []
+    parse_error_count = 0
+    plugin_warning_count = 0
+    failed_fetch_tools: list[str] = []
+    cli_messages: list[str] = []
+
+    for line in lines:
+        timestamp = _extract_log_timestamp(line)
+        if "[CodexMcpConnection] Spawning codex app-server" in line and timestamp is not None:
+            spawn_times.append(timestamp)
+        if "serde error data did not match any variant of untagged enum JsonRpcMessage" in line:
+            parse_error_count += 1
+        if "plugins::manifest: ignoring interface.defaultPrompt" in line:
+            plugin_warning_count += 1
+        if "Failed to fetch tools:" in line:
+            failed_fetch_tools.append(line.strip())
+        if "[CodexMcpConnection] cli: message=" in line:
+            cli_messages.append(line.strip())
+
+    latest_spawn = spawn_times[-1] if spawn_times else None
+    post_apply_spawn = False
+    if latest_spawn is not None and applied_at is not None:
+        post_apply_spawn = latest_spawn >= applied_at
+
+    return {
+        "path": str(path),
+        "latest_spawn": latest_spawn.strftime("%Y-%m-%d %H:%M:%S") if latest_spawn else "",
+        "post_apply_spawn": post_apply_spawn,
+        "parse_error_count": parse_error_count,
+        "plugin_warning_count": plugin_warning_count,
+        "failed_fetch_tools": failed_fetch_tools[-3:],
+        "recent_cli_messages": cli_messages[-5:],
+    }
 
 
 def _canaries_for_step(step_id: str) -> str:
@@ -456,6 +535,7 @@ def apply_visual_pilot(args: argparse.Namespace) -> int:
     _write_json(repo_mcp, _load_json(candidate_mcp))
     _write_settings(settings_path, merged_settings)
     _write_json(state_path, {
+        "applied_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "repo_mcp": str(repo_mcp),
         "settings_path": str(settings_path),
         "backup_mcp": str(backup_mcp),
@@ -489,6 +569,69 @@ def rollback_visual_pilot(args: argparse.Namespace) -> int:
     print(f"Rolled back visual pilot from {pack_dir}")
     print(f"- repo MCP: {repo_mcp}")
     print(f"- VS Code settings: {settings_path}")
+    return 0
+
+
+def inspect_visual_pilot(args: argparse.Namespace) -> int:
+    pack_dir = Path(args.pack_dir).expanduser().resolve()
+    state_path = _state_file_for_pack(pack_dir)
+    if not state_path.exists():
+        raise RuntimeError(f"no applied visual pilot state found in {pack_dir}")
+
+    state = _load_json(state_path)
+    repo_mcp = Path(str(state["repo_mcp"])).expanduser().resolve()
+    settings_path = Path(str(state["settings_path"])).expanduser().resolve()
+    candidate_mcp = _load_json(pack_dir / "candidate.mcp.json")
+    candidate_settings = _load_json(pack_dir / "candidate.vscode-user-settings.json")
+    current_mcp = _load_json(repo_mcp)
+    current_settings = _load_settings(settings_path)
+    applied_at_raw = str(state.get("applied_at", "")).strip()
+    if applied_at_raw:
+        applied_at = datetime.strptime(applied_at_raw, "%Y-%m-%d %H:%M:%S")
+    else:
+        applied_at = datetime.fromtimestamp(state_path.stat().st_mtime)
+        applied_at_raw = applied_at.strftime("%Y-%m-%d %H:%M:%S")
+
+    logs_root = Path(args.logs_root).expanduser().resolve() if args.logs_root else _default_vscode_logs_root().resolve()
+    latest_log_dir = _latest_vscode_log_dir(logs_root)
+    codex_summary: dict[str, Any] | None = None
+    if latest_log_dir is not None:
+        latest_codex_log = _latest_codex_log(latest_log_dir)
+        if latest_codex_log is not None:
+            codex_summary = _summarize_codex_log(latest_codex_log, applied_at)
+
+    settings_match = current_settings.get("chatgpt.cliExecutable") == candidate_settings.get("chatgpt.cliExecutable")
+    mcp_match = current_mcp == candidate_mcp
+
+    print(f"Visual pilot state: {pack_dir}")
+    print(f"- applied_at: {applied_at_raw or '(unknown)'}")
+    print(f"- repo MCP matches candidate: {'yes' if mcp_match else 'no'}")
+    print(f"- VS Code cliExecutable matches candidate: {'yes' if settings_match else 'no'}")
+    print(f"- repo MCP path: {repo_mcp}")
+    print(f"- settings path: {settings_path}")
+
+    if latest_log_dir is None:
+        print(f"- latest VS Code log dir: not found under {logs_root}")
+        return 0
+
+    print(f"- latest VS Code log dir: {latest_log_dir}")
+    if codex_summary is None:
+        print("- Codex log: not found in the latest VS Code log dir")
+        return 0
+
+    print(f"- Codex log: {codex_summary['path']}")
+    print(f"- latest codex app-server spawn: {codex_summary['latest_spawn'] or '(none)'}")
+    print(f"- codex app-server spawned after apply: {'yes' if codex_summary['post_apply_spawn'] else 'no'}")
+    print(f"- Codex parse errors in log: {codex_summary['parse_error_count']}")
+    print(f"- Codex plugin warning lines in log: {codex_summary['plugin_warning_count']}")
+    for line in codex_summary["failed_fetch_tools"]:
+        print(f"- failed_fetch_tools: {line}")
+
+    if not codex_summary["post_apply_spawn"]:
+        print("- action: reload VS Code window or reopen the Codex sidebar to make the new cliExecutable take effect")
+    elif codex_summary["parse_error_count"]:
+        print("- action: the extension log still shows Codex parse errors; inspect recent cli messages before promoting this pilot")
+
     return 0
 
 
@@ -963,6 +1106,11 @@ def build_parser() -> argparse.ArgumentParser:
     rollback_visual_parser = sub.add_parser("rollback-visual-pilot", help="Restore VS Code settings and repo MCP config after a live visual pilot")
     rollback_visual_parser.add_argument("--pack-dir", required=True, help="Rollout pack directory that contains the pilot backup state")
     rollback_visual_parser.set_defaults(func=rollback_visual_pilot)
+
+    inspect_visual_parser = sub.add_parser("inspect-visual-pilot", help="Inspect the latest VS Code Codex log for the currently applied visual pilot")
+    inspect_visual_parser.add_argument("--pack-dir", required=True, help="Rollout pack directory that contains the pilot state file")
+    inspect_visual_parser.add_argument("--logs-root", default="", help="Optional VS Code logs root to inspect instead of the platform default")
+    inspect_visual_parser.set_defaults(func=inspect_visual_pilot)
 
     return parser
 

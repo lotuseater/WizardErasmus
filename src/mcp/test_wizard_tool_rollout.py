@@ -105,6 +105,8 @@ def test_apply_and_rollback_visual_pilot(monkeypatch, tmp_path):
     assert "wizard-codex-rollout" in applied_mcp["mcpServers"]
     assert applied_settings["window.zoomLevel"] == 1
     assert applied_settings["chatgpt.cliExecutable"] == str(output_dir / "candidate-codex-wrapper.sh")
+    pilot_state = json.loads((output_dir / "live_visual_pilot_state.json").read_text(encoding="utf-8"))
+    assert "applied_at" in pilot_state
 
     rc = MODULE.main([
         "rollback-visual-pilot",
@@ -117,6 +119,30 @@ def test_apply_and_rollback_visual_pilot(monkeypatch, tmp_path):
     assert "wizard" in rolled_back_mcp["mcpServers"]
     assert rolled_back_settings == {"window.zoomLevel": 1}
     assert not (output_dir / "live_visual_pilot_state.json").exists()
+
+
+def test_summarize_codex_log_detects_post_apply_spawn_and_errors(tmp_path):
+    log_path = tmp_path / "Codex.log"
+    log_path.write_text(
+        "\n".join([
+            "2026-04-11 01:00:00.000 [info] [CodexMcpConnection] Spawning codex app-server",
+            "2026-04-11 01:00:01.000 [error] [CodexMcpConnection] cli: message=\"plugins::manifest: ignoring interface.defaultPrompt\"",
+            "2026-04-11 01:00:02.000 [error] [CodexMcpConnection] cli: message=\"rmcp::transport::async_rw: Error reading from stream: serde error data did not match any variant of untagged enum JsonRpcMessage\"",
+            "2026-04-11 01:00:03.000 [error] MCP server failed: Failed to fetch tools: boom",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    summary = MODULE._summarize_codex_log(
+        log_path,
+        MODULE.datetime.strptime("2026-04-11 00:59:59", "%Y-%m-%d %H:%M:%S"),
+    )
+
+    assert summary["latest_spawn"] == "2026-04-11 01:00:00"
+    assert summary["post_apply_spawn"] is True
+    assert summary["parse_error_count"] == 1
+    assert summary["plugin_warning_count"] == 1
+    assert summary["failed_fetch_tools"]
 
 
 def test_create_pack_enables_preflight_only_for_hook_step(monkeypatch, tmp_path):
