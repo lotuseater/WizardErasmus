@@ -152,6 +152,20 @@ NSFont* HeaderFont() {
 NSFont* BodyFont() { return [NSFont systemFontOfSize:12.0]; }
 NSFont* MonoFont() { return [NSFont monospacedSystemFontOfSize:12.0 weight:NSFontWeightRegular]; }
 
+NSColor* ControlFillColor() { return WizardColor(17.0, 17.0, 17.0); }
+NSColor* ControlBorderColor() { return WizardColor(188.0, 188.0, 188.0, 0.9); }
+NSColor* ActionFillColor() { return WizardColor(38.0, 32.0, 10.0); }
+NSColor* ActionBorderColor() { return WizardColor(180.0, 152.0, 48.0); }
+NSColor* PaneBorderColor() { return WizardColor(0.0, 176.0, 190.0); }
+
+NSAttributedString* StyledControlTitle(NSString* text, NSColor* color, NSFont* font) {
+    return [[[NSAttributedString alloc] initWithString:text ?: @""
+                                            attributes:@{
+                                                NSForegroundColorAttributeName : color,
+                                                NSFontAttributeName : font ?: BodyFont(),
+                                            }] autorelease];
+}
+
 NSTextField* MakeLabel(NSString* text, NSColor* color, NSFont* font) {
     NSTextField* label = [NSTextField labelWithString:text ?: @""];
     label.backgroundColor = [NSColor clearColor];
@@ -166,6 +180,14 @@ NSButton* MakeActionButton(NSString* title) {
     button.title = title ?: @"";
     button.font = HeaderFont();
     button.bezelStyle = NSBezelStyleRegularSquare;
+    button.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    button.bordered = NO;
+    button.wantsLayer = YES;
+    button.layer.backgroundColor = ActionFillColor().CGColor;
+    button.layer.borderColor = ActionBorderColor().CGColor;
+    button.layer.borderWidth = 1.0;
+    button.layer.cornerRadius = 0.0;
+    button.attributedTitle = StyledControlTitle(title, AccentColor(), HeaderFont());
     return button;
 }
 
@@ -173,10 +195,19 @@ NSTextField* MakeInputField(NSString* placeholder) {
     NSTextField* field = [[[NSTextField alloc] initWithFrame:NSZeroRect] autorelease];
     field.placeholderString = placeholder ?: @"";
     field.drawsBackground = YES;
-    field.backgroundColor = EditBackgroundColor();
+    field.backgroundColor = ControlFillColor();
     field.textColor = TextColor();
     field.font = BodyFont();
-    field.bordered = YES;
+    field.bordered = NO;
+    field.bezeled = NO;
+    field.focusRingType = NSFocusRingTypeNone;
+    field.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    field.wantsLayer = YES;
+    field.layer.backgroundColor = ControlFillColor().CGColor;
+    field.layer.borderColor = ControlBorderColor().CGColor;
+    field.layer.borderWidth = 1.0;
+    field.layer.cornerRadius = 0.0;
+    field.placeholderAttributedString = StyledControlTitle(placeholder, DimColor(), BodyFont());
     return field;
 }
 
@@ -184,20 +215,28 @@ NSScrollView* MakeTextArea(NSTextView** outTextView, BOOL editable) {
     NSScrollView* scrollView = [[[NSScrollView alloc] initWithFrame:NSZeroRect] autorelease];
     scrollView.hasVerticalScroller = YES;
     scrollView.hasHorizontalScroller = NO;
-    scrollView.borderType = NSBezelBorder;
+    scrollView.borderType = NSNoBorder;
     scrollView.drawsBackground = YES;
-    scrollView.backgroundColor = EditBackgroundColor();
+    scrollView.backgroundColor = ControlFillColor();
+    scrollView.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    scrollView.wantsLayer = YES;
+    scrollView.layer.backgroundColor = ControlFillColor().CGColor;
+    scrollView.layer.borderColor = ControlBorderColor().CGColor;
+    scrollView.layer.borderWidth = 1.0;
+    scrollView.layer.cornerRadius = 0.0;
 
     NSTextView* textView = [[[NSTextView alloc] initWithFrame:NSZeroRect] autorelease];
     textView.editable = editable;
     textView.selectable = YES;
     textView.drawsBackground = YES;
-    textView.backgroundColor = EditBackgroundColor();
+    textView.backgroundColor = ControlFillColor();
     textView.textColor = TextColor();
     textView.font = MonoFont();
     textView.insertionPointColor = AccentColor();
     textView.verticallyResizable = YES;
     textView.horizontallyResizable = NO;
+    textView.focusRingType = NSFocusRingTypeNone;
+    textView.textContainerInset = NSMakeSize(6.0, 8.0);
     [[textView textContainer] setContainerSize:NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX)];
     [[textView textContainer] setWidthTracksTextView:YES];
     scrollView.documentView = textView;
@@ -206,6 +245,19 @@ NSScrollView* MakeTextArea(NSTextView** outTextView, BOOL editable) {
         *outTextView = textView;
     }
     return scrollView;
+}
+
+void StylePopupButton(NSPopUpButton* popup) {
+    popup.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    popup.font = BodyFont();
+    popup.contentTintColor = TextColor();
+    popup.bezelStyle = NSBezelStyleRegularSquare;
+}
+
+void StyleCheckButton(NSButton* button) {
+    button.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    button.contentTintColor = TextColor();
+    button.font = BodyFont();
 }
 
 NSString* ToNSString(const std::string& text) {
@@ -389,20 +441,28 @@ std::string automationPermissionGuidance(const AutomationPermissionState& state)
     [super drawRect:dirtyRect];
     [PanelBackgroundColor() setFill];
     NSRectFill(dirtyRect);
+    [[WizardColor(6.0, 14.0, 18.0) colorWithAlphaComponent:1.0] setFill];
+    NSRectFill(NSInsetRect(self.bounds, 1.0, 1.0));
     [WizardColor(0.0, 176.0, 190.0) setFill];
     NSRectFill(NSMakeRect(0.0, 0.0, NSWidth(self.bounds), 2.0));
-    [WizardColor(255.0, 110.0, 220.0) setFill];
-    NSRectFill(NSMakeRect(28.0, 48.0, 44.0, 34.0));
-    NSRectFill(NSMakeRect(38.0, 80.0, 24.0, 18.0));
-    [WizardColor(40.0, 96.0, 220.0) setFill];
-    NSRectFill(NSMakeRect(132.0, 48.0, 44.0, 28.0));
-    NSRectFill(NSMakeRect(142.0, 74.0, 24.0, 18.0));
-    NSDictionary* attrs = @{
-        NSFontAttributeName : [NSFont monospacedSystemFontOfSize:11.0 weight:NSFontWeightMedium],
+
+    NSDictionary* titleAttrs = @{
+        NSFontAttributeName : [NSFont monospacedSystemFontOfSize:11.0 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName : AccentColor()
+    };
+    NSDictionary* bodyAttrs = @{
+        NSFontAttributeName : [NSFont monospacedSystemFontOfSize:10.0 weight:NSFontWeightRegular],
         NSForegroundColorAttributeName : DimColor()
     };
-    [@"ERASMUS" drawAtPoint:NSMakePoint(20.0, 18.0) withAttributes:attrs];
-    [@"FENRUS" drawAtPoint:NSMakePoint(130.0, 18.0) withAttributes:attrs];
+    [@"TEAM STATUS" drawAtPoint:NSMakePoint(12.0, 10.0) withAttributes:titleAttrs];
+    [@"Erasmus plans and synthesizes." drawAtPoint:NSMakePoint(12.0, 30.0) withAttributes:bodyAttrs];
+    [@"Fenrus reviews and validates." drawAtPoint:NSMakePoint(12.0, 46.0) withAttributes:bodyAttrs];
+    [@"Restore reopens live sessions." drawAtPoint:NSMakePoint(12.0, 62.0) withAttributes:bodyAttrs];
+
+    [WizardColor(255.0, 0.0, 255.0) setFill];
+    NSRectFill(NSMakeRect(NSWidth(self.bounds) - 44.0, 20.0, 18.0, 18.0));
+    [WizardColor(0.0, 176.0, 190.0) setFill];
+    NSRectFill(NSMakeRect(NSWidth(self.bounds) - 24.0, 40.0, 12.0, 12.0));
 }
 
 @end
@@ -1632,6 +1692,15 @@ private:
     }
 
     std::string buildTerminalMetaForAgent(const std::string& agent_id) const {
+        if (trimCopy(agent_id).empty()) {
+            return buildTerminalMetaText(
+                wf_,
+                "terminal",
+                "No agent selected",
+                "mac-runtime",
+                "idle",
+                0);
+        }
         const TreeAgent* agent = findTreeAgent(wf_.tree_agents, agent_id);
         const std::string title = agent ? toUtf8(agent->label) : displayNameForAgentIdUtf8(agent_id);
         const std::string transcript = buildAgentTranscript(agent_id);
@@ -1645,6 +1714,11 @@ private:
 
     std::string renderAgentTerminal(const std::string& agent_id,
                                     TerminalPresentationMode mode) const {
+        if (trimCopy(agent_id).empty()) {
+            return
+                "[Team App] No agent selected.\n"
+                "[Team App] Start a team run or restore a session to populate live terminals.";
+        }
         const std::string transcript = buildAgentTranscript(agent_id);
         if (trimCopy(transcript).empty()) {
             return "[Team App] No terminal output yet for " +
@@ -1961,6 +2035,8 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     [[self window] setMinSize:NSMakeSize(980.0, 760.0)];
     [[self window] center];
     [[self window] setDelegate:self];
+    [[self window] setAppearance:[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua]];
+    [[self window] setBackgroundColor:AppBackgroundColor()];
 
 	    [self buildInterface];
 	    [self refreshFromShell];
@@ -2002,6 +2078,7 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
 	    [toolbarPanel_ addSubview:taskHintLabel_];
 
 	    promptScrollView_ = MakeTextArea(&promptTextView_, YES);
+        promptScrollView_.layer.borderColor = ControlBorderColor().CGColor;
 	    [toolbarPanel_ addSubview:promptScrollView_];
 
 	    teamModeLabel_ = MakeLabel([MacShellLabels teamModeLabel], LabelColor(), HeaderFont());
@@ -2009,6 +2086,7 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
 	    teamModePopup_ = [[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO] autorelease];
 	    [teamModePopup_ addItemsWithTitles:[MacShellLabels teamModeOptions]];
 	    [teamModePopup_ selectItemWithTitle:@"Full"];
+        StylePopupButton(teamModePopup_);
 	    [toolbarPanel_ addSubview:teamModePopup_];
 
 	    launcherLabel_ = MakeLabel([MacShellLabels launcherLabel], LabelColor(), HeaderFont());
@@ -2016,18 +2094,21 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
 	    launcherPopup_ = [[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO] autorelease];
 	    [launcherPopup_ addItemsWithTitles:[MacShellLabels launcherOptions]];
 	    [launcherPopup_ selectItemWithTitle:@"Codex"];
+        StylePopupButton(launcherPopup_);
 	    [toolbarPanel_ addSubview:launcherPopup_];
 
 	    fenrusLabel_ = MakeLabel([MacShellLabels fenrusLabel], LabelColor(), HeaderFont());
 	    [toolbarPanel_ addSubview:fenrusLabel_];
 	    fenrusPopup_ = [[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO] autorelease];
 	    [fenrusPopup_ addItemsWithTitles:[MacShellLabels fenrusLauncherOptions]];
+        StylePopupButton(fenrusPopup_);
 	    [toolbarPanel_ addSubview:fenrusPopup_];
 
     dangerousModeButton_ = [[[NSButton alloc] initWithFrame:NSZeroRect] autorelease];
     dangerousModeButton_.buttonType = NSButtonTypeSwitch;
 	    dangerousModeButton_.title = [MacShellLabels dangerousModeLabel];
 	    dangerousModeButton_.state = NSControlStateValueOn;
+        StyleCheckButton(dangerousModeButton_);
 	    [toolbarPanel_ addSubview:dangerousModeButton_];
 
 	    commandLabel_ = MakeLabel([MacShellLabels commandOverrideLabel], LabelColor(), HeaderFont());
@@ -2058,15 +2139,21 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     [sidebarTreeView_ setDelegate:self];
     [sidebarTreeView_ setDataSource:self];
     [sidebarTreeView_ setBackgroundColor:EditBackgroundColor()];
+    [sidebarTreeView_ setRowHeight:22.0];
+    [sidebarTreeView_ setIntercellSpacing:NSMakeSize(0.0, 2.0)];
     if ([sidebarTreeView_ respondsToSelector:@selector(setStyle:)]) {
         [sidebarTreeView_ setStyle:NSTableViewStyleSourceList];
     }
 
     sidebarScrollView_ = [[[NSScrollView alloc] initWithFrame:NSZeroRect] autorelease];
     sidebarScrollView_.hasVerticalScroller = YES;
-    sidebarScrollView_.borderType = NSBezelBorder;
+    sidebarScrollView_.borderType = NSNoBorder;
     sidebarScrollView_.drawsBackground = YES;
     sidebarScrollView_.backgroundColor = EditBackgroundColor();
+    sidebarScrollView_.wantsLayer = YES;
+    sidebarScrollView_.layer.backgroundColor = EditBackgroundColor().CGColor;
+    sidebarScrollView_.layer.borderColor = ControlBorderColor().CGColor;
+    sidebarScrollView_.layer.borderWidth = 1.0;
     sidebarScrollView_.documentView = sidebarTreeView_;
     [sidebarPanel_ addSubview:sidebarScrollView_];
 
@@ -2075,10 +2162,12 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     [sidebarPanel_ addSubview:sidebarArtView_];
 
 	    mainTabs_ = [[[NSTabView alloc] initWithFrame:NSZeroRect] autorelease];
+        mainTabs_.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
 	    [rootView_ addSubview:mainTabs_];
 
 	    FlippedView* chatView = [[[FlippedView alloc] initWithFrame:NSZeroRect] autorelease];
 	    chatTranscriptScrollView_ = MakeTextArea(&chatTranscriptView_, NO);
+        chatTranscriptScrollView_.layer.borderColor = PaneBorderColor().CGColor;
 	    [chatView addSubview:chatTranscriptScrollView_];
 	    chatHintLabel_ = MakeLabel([MacShellLabels chatHintLabel], DimColor(), BodyFont());
 	    [chatView addSubview:chatHintLabel_];
@@ -2106,12 +2195,14 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
 	    [terminalModePopup_ selectItemWithTitle:@"Readable"];
 	    terminalModePopup_.target = self;
 	    terminalModePopup_.action = @selector(handleTerminalModeChange:);
+        StylePopupButton(terminalModePopup_);
 	    [terminalViewContainer_ addSubview:terminalModePopup_];
     terminalTraceButton_ = [[[NSButton alloc] initWithFrame:NSZeroRect] autorelease];
     terminalTraceButton_.buttonType = NSButtonTypeSwitch;
     terminalTraceButton_.title = [MacShellLabels terminalTraceLabel];
     terminalTraceButton_.target = self;
     terminalTraceButton_.action = @selector(handleTerminalTraceToggle:);
+    StyleCheckButton(terminalTraceButton_);
     [terminalViewContainer_ addSubview:terminalTraceButton_];
 	    terminalView_ = [[[WizardTeamTerminalView alloc] initWithFrame:NSZeroRect] autorelease];
 	    [terminalViewContainer_ addSubview:terminalView_];
@@ -2133,6 +2224,7 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
                                                         detailText:[MacShellLabels summaryWaitingText]] autorelease];
     [summaryView addSubview:summaryRegion_];
     summaryScrollView_ = MakeTextArea(&summaryTextView_, NO);
+    summaryScrollView_.layer.borderColor = PaneBorderColor().CGColor;
     [summaryRegion_.contentView addSubview:summaryScrollView_];
     NSTabViewItem* summaryTab = [[[NSTabViewItem alloc] initWithIdentifier:@"summary"] autorelease];
     summaryTab.label = [MacShellLabels summaryTabLabel];

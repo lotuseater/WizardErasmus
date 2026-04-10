@@ -141,7 +141,7 @@ NSString* EllipsizeWindowCaptionTitle(NSString* title) {
 }
 
 + (NSString*)terminalHintLabel {
-    return @"Selected Agent Input  Enter sends. Shift+Enter adds a newline.";
+    return @"Terminals  Enter sends. Shift+Enter adds a newline.";
 }
 
 + (NSString*)terminalSendLabel {

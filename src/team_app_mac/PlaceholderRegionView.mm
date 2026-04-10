@@ -74,7 +74,7 @@ NSColor* InnerBackgroundColor() {
     self.layer.backgroundColor = PanelBackgroundColor().CGColor;
     self.layer.borderColor = PanelBorderColor().CGColor;
     self.layer.borderWidth = 1.0;
-    self.layer.cornerRadius = 10.0;
+    self.layer.cornerRadius = 0.0;
     self.layer.masksToBounds = YES;
 
     NSView* accentStrip = [[NSView alloc] initWithFrame:NSZeroRect];
@@ -95,7 +95,7 @@ NSColor* InnerBackgroundColor() {
     _contentView.layer.backgroundColor = InnerBackgroundColor().CGColor;
     _contentView.layer.borderColor = PanelBorderColor().CGColor;
     _contentView.layer.borderWidth = 1.0;
-    _contentView.layer.cornerRadius = 8.0;
+    _contentView.layer.cornerRadius = 0.0;
     [self addSubview:_contentView];
 
     _contentTopWithDetailConstraint =
