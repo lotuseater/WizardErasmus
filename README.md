@@ -20,7 +20,7 @@ This README covers the Team App: how to build it, how to use it, and where to fi
 | Platform | Binary |
 |----------|--------|
 | Windows  | [build/wizard_team_app.exe](build/wizard_team_app.exe) |
-| macOS    | `build-mac/<config>/src/team_app/wizard_team_app.app` |
+| macOS    | `build-mac/src/team_app/wizard_team_app.app` |
 
 Neither binary is checked in — you build it locally with the steps below.
 
@@ -63,6 +63,22 @@ Use the helper script at [build_team_app_mac.sh](build_team_app_mac.sh):
 
 The script verifies the required macOS sources under [src/team_app_mac/](src/team_app_mac/), runs `cmake --preset mac-debug` (or `mac-release`), builds the `wizard_team_app` target, locates the resulting `.app` bundle, and `open`s it.
 
+Manual equivalent from the repo root:
+
+```bash
+cmake --preset mac-debug
+cmake --build --preset mac-debug --target wizard_team_app
+open build-mac/src/team_app/wizard_team_app.app
+```
+
+Release build:
+
+```bash
+cmake --preset mac-release
+cmake --build --preset mac-release --target wizard_team_app
+open build-mac/src/team_app/wizard_team_app.app
+```
+
 ## Run
 
 Windows:
@@ -74,13 +90,32 @@ build\wizard_team_app.exe
 macOS:
 
 ```bash
-open build-mac/<config>/src/team_app/wizard_team_app.app
+open build-mac/src/team_app/wizard_team_app.app
+```
+
+Run the macOS app bundle binary directly:
+
+```bash
+build-mac/src/team_app/wizard_team_app.app/Contents/MacOS/wizard_team_app
+```
+
+Kill stale local Team App instances before relaunching:
+
+```bash
+pkill -f 'wizard_team_app.app/Contents/MacOS/wizard_team_app' || true
 ```
 
 To restore a saved session on launch (Windows path shown; the flag works on both platforms):
 
 ```bat
 build\wizard_team_app.exe --restore-run "C:\path\to\session_restore.json"
+```
+
+macOS equivalent:
+
+```bash
+build-mac/src/team_app/wizard_team_app.app/Contents/MacOS/wizard_team_app \
+  --restore-run "/absolute/path/to/session_restore.json"
 ```
 
 ## Using the Team App
@@ -103,6 +138,28 @@ Restore behavior:
 The Team App exposes a file-based IPC layer for programmatic control (used by Claude Code and tests). Command/response/event files live next to the binary under an `_auto` prefix by default; set `WIZARD_TEAM_APP_AUTOMATION_PREFIX` to run multiple instances side by side.
 
 Full protocol, command list, and architecture diagram live in [src/team_app/README.md](src/team_app/README.md).
+
+## Git Checkpoint Workflow
+
+Pull the latest `master`, commit your changes, and push them back:
+
+```bash
+git checkout master
+git pull --ff-only origin master
+git status
+git add <files>
+git commit -m "Describe the change"
+git push origin master
+```
+
+If you are already on `master`, the shortest common loop is:
+
+```bash
+git status
+git add <files>
+git commit -m "Describe the change"
+git push origin master
+```
 
 ## Repo layout (relevant pieces)
 
