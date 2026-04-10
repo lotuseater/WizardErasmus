@@ -549,11 +549,31 @@ std::string automationPermissionGuidance(const AutomationPermissionState& state)
 @end
 
 @interface WizardSidebarArtView : NSView
+
+@property(nonatomic, copy) NSString* headerText;
+@property(nonatomic, copy) NSString* bodyText;
+
 @end
 
 @implementation WizardSidebarArtView
 
 - (BOOL)isFlipped { return YES; }
+
+- (void)setHeaderText:(NSString*)headerText {
+    if ((_headerText == headerText) || [_headerText isEqualToString:headerText]) {
+        return;
+    }
+    _headerText = [headerText copy];
+    [self setNeedsDisplay:YES];
+}
+
+- (void)setBodyText:(NSString*)bodyText {
+    if ((_bodyText == bodyText) || [_bodyText isEqualToString:bodyText]) {
+        return;
+    }
+    _bodyText = [bodyText copy];
+    [self setNeedsDisplay:YES];
+}
 
 - (void)drawRect:(NSRect)dirtyRect {
     [super drawRect:dirtyRect];
@@ -572,10 +592,11 @@ std::string automationPermissionGuidance(const AutomationPermissionState& state)
         NSFontAttributeName : [NSFont monospacedSystemFontOfSize:11.0 weight:NSFontWeightRegular],
         NSForegroundColorAttributeName : DimColor()
     };
-    [@"TEAM STATUS" drawAtPoint:NSMakePoint(12.0, 10.0) withAttributes:titleAttrs];
-    [@"Erasmus plans and synthesizes." drawAtPoint:NSMakePoint(12.0, 30.0) withAttributes:bodyAttrs];
-    [@"Fenrus reviews and validates." drawAtPoint:NSMakePoint(12.0, 46.0) withAttributes:bodyAttrs];
-    [@"Restore reopens live sessions." drawAtPoint:NSMakePoint(12.0, 62.0) withAttributes:bodyAttrs];
+    NSString* header = self.headerText ?: @"TEAM STATUS";
+    NSString* body = self.bodyText ?: @"Erasmus plans and synthesizes.\nFenrus reviews and validates.\nRestore reopens live sessions.";
+    [header drawAtPoint:NSMakePoint(12.0, 10.0) withAttributes:titleAttrs];
+    [body drawInRect:NSMakeRect(12.0, 30.0, NSWidth(self.bounds) - 56.0, NSHeight(self.bounds) - 42.0)
+      withAttributes:bodyAttrs];
 
     [WizardColor(255.0, 0.0, 255.0) setFill];
     NSRectFill(NSMakeRect(NSWidth(self.bounds) - 44.0, 20.0, 18.0, 18.0));
@@ -2616,7 +2637,11 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     const CGFloat sidebarInnerWidth = NSWidth(sidebarPanel_.frame) - 24.0;
     sidebarHeaderLabel_.frame = NSMakeRect(12.0, 10.0, sidebarInnerWidth, 18.0);
     sidebarDetailLabel_.frame = NSMakeRect(12.0, 30.0, sidebarInnerWidth, 18.0);
-    const CGFloat artTop = NSHeight(sidebarPanel_.frame) - kSidebarArtHeight - 12.0;
+    const BOOL sidebarHasAgents = !preview_.agents.empty();
+    const CGFloat artHeight = sidebarHasAgents ? MAX(220.0, NSHeight(sidebarPanel_.frame) - 68.0)
+                                               : kSidebarArtHeight;
+    const CGFloat artTop = sidebarHasAgents ? 56.0
+                                            : (NSHeight(sidebarPanel_.frame) - artHeight - 12.0);
     const CGFloat treeTop = 56.0;
     sidebarScrollView_.frame = NSMakeRect(12.0,
                                           treeTop,
@@ -2624,7 +2649,7 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
                                           MAX(140.0, artTop - treeTop - 12.0));
     sidebarTreePaneView_.frame = sidebarScrollView_.frame;
     UpdateTextAreaDocumentLayout(sidebarScrollView_);
-    sidebarArtView_.frame = NSMakeRect(12.0, artTop, sidebarInnerWidth, kSidebarArtHeight);
+    sidebarArtView_.frame = NSMakeRect(12.0, artTop, sidebarInnerWidth, artHeight);
     sidebarEmptyStateLabel_.frame = NSInsetRect(sidebarScrollView_.frame, 14.0, 18.0);
     [self rebuildSidebarTreeButtons];
 
@@ -2690,6 +2715,7 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
         cachedSidebarSignature_ = sidebarSignature;
         [treeItems_ release];
         treeItems_ = BuildSidebarTree(preview_.agents);
+        [self layoutShell];
         [self rebuildSidebarTreeButtons];
     }
 
@@ -2721,8 +2747,14 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     sidebarHeaderLabel_.hidden = hasSidebarAgents;
     sidebarDetailLabel_.hidden = hasSidebarAgents;
     if (hasSidebarAgents) {
+        sidebarArtView_.headerText = @"TEAM TREE";
+        sidebarArtView_.bodyText = ToNSString(BuildSidebarTreeText(preview_.agents));
         sidebarTreePaneView_.headerText = @"TEAM TREE";
         sidebarTreePaneView_.bodyText = ToNSString(BuildSidebarTreeText(preview_.agents));
+    } else {
+        sidebarArtView_.headerText = @"TEAM STATUS";
+        sidebarArtView_.bodyText =
+            @"Erasmus plans and synthesizes.\nFenrus reviews and validates.\nRestore reopens live sessions.";
     }
     if (cachedChatTranscript_ != preview_.chat_transcript) {
         cachedChatTranscript_ = preview_.chat_transcript;
