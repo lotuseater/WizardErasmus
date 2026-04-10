@@ -32,16 +32,40 @@ from team_app_ui_test_support import (
     shared_run_artifact_root,
 )
 
+def _candidate_app_executables() -> list[Path]:
+    roots = (
+        ROOT / "build-mac" / "debug",
+        ROOT / "build-mac" / "release",
+        ROOT / "build-mac",
+        ROOT / "build-host" / "debug",
+        ROOT / "build-host" / "release",
+        ROOT / "build-host",
+    )
+    candidates: list[Path] = []
+    for root in roots:
+        candidates.append(root / "wizard_team_app.app" / "Contents" / "MacOS" / "wizard_team_app")
+        candidates.append(root / "src" / "team_app" / "wizard_team_app.app" / "Contents" / "MacOS" / "wizard_team_app")
+    return candidates
 
-APP_EXE = ROOT / "build-mac" / "src" / "team_app" / "wizard_team_app.app" / "Contents" / "MacOS" / "wizard_team_app"
+
+def resolve_app_executable() -> Path:
+    for candidate in _candidate_app_executables():
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError(
+        "app not found; looked in: " + ", ".join(str(path) for path in _candidate_app_executables())
+    )
+
+
+APP_EXE = resolve_app_executable()
 
 
 def kill_stale_team_app_processes() -> None:
-    patterns = (
-        str(APP_EXE),
-        str(ROOT / "build-host" / "src" / "team_app" / "wizard_team_app.app" / "Contents" / "MacOS" / "wizard_team_app"),
-    )
-    for pattern in patterns:
+    seen: set[str] = set()
+    for pattern in (str(path) for path in _candidate_app_executables()):
+        if pattern in seen:
+            continue
+        seen.add(pattern)
         subprocess.run(["pkill", "-f", pattern], check=False, capture_output=True)
 
 

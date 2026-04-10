@@ -20,7 +20,7 @@ This README covers the Team App: how to build it, how to use it, and where to fi
 | Platform | Binary |
 |----------|--------|
 | Windows  | [build/wizard_team_app.exe](build/wizard_team_app.exe) |
-| macOS    | `build-mac/src/team_app/wizard_team_app.app` |
+| macOS    | `build-mac/debug/wizard_team_app.app` or `build-mac/release/wizard_team_app.app` |
 
 Neither binary is checked in — you build it locally with the steps below.
 
@@ -68,7 +68,7 @@ Manual equivalent from the repo root:
 ```bash
 cmake --preset mac-debug
 cmake --build --preset mac-debug --target wizard_team_app
-open build-mac/src/team_app/wizard_team_app.app
+open build-mac/debug/wizard_team_app.app
 ```
 
 Release build:
@@ -76,7 +76,7 @@ Release build:
 ```bash
 cmake --preset mac-release
 cmake --build --preset mac-release --target wizard_team_app
-open build-mac/src/team_app/wizard_team_app.app
+open build-mac/release/wizard_team_app.app
 ```
 
 ## Run
@@ -90,13 +90,13 @@ build\wizard_team_app.exe
 macOS:
 
 ```bash
-open build-mac/src/team_app/wizard_team_app.app
+open build-mac/debug/wizard_team_app.app
 ```
 
 Run the macOS app bundle binary directly:
 
 ```bash
-build-mac/src/team_app/wizard_team_app.app/Contents/MacOS/wizard_team_app
+build-mac/debug/wizard_team_app.app/Contents/MacOS/wizard_team_app
 ```
 
 Kill stale local Team App instances before relaunching:
@@ -114,7 +114,7 @@ build\wizard_team_app.exe --restore-run "C:\path\to\session_restore.json"
 macOS equivalent:
 
 ```bash
-build-mac/src/team_app/wizard_team_app.app/Contents/MacOS/wizard_team_app \
+build-mac/debug/wizard_team_app.app/Contents/MacOS/wizard_team_app \
   --restore-run "/absolute/path/to/session_restore.json"
 ```
 
