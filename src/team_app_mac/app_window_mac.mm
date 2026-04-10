@@ -2025,6 +2025,7 @@ private:
             .cwd = profile.cwd,
             .dangerous_mode = profile.dangerous_mode,
             .interactive_backend = profile.interactive_backend,
+            .wizard_bridge_mode = profile.wizard_bridge_mode,
         };
         request.initial_prompt = prompt;
         request.working_directory = cwd;

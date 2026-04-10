@@ -324,14 +324,7 @@ void ConsoleShell::cmdRestore(const std::string& args) {
             return task.empty() ? id : normalizeWhitespace(task).substr(0, 80);
         },
         .launch_profile_from_json = [](const nlohmann::json& j) -> LaunchProfile {
-            LaunchProfile p;
-            p.command = j.value("command", std::string{});
-            p.args = j.value("args", std::string{});
-            p.model = j.value("model", std::string{});
-            p.reasoning_effort = j.value("reasoning_effort", std::string{});
-            p.cwd = j.value("cwd", std::string{});
-            p.dangerous_mode = j.value("dangerous_mode", true);
-            return normalizeLaunchProfileDefaultsPortable(p);
+            return deserializeLaunchProfile(j);
         },
     });
 
@@ -685,6 +678,8 @@ std::string ConsoleShell::requestAgentSession(const std::string& id,
         : profile_ref.reasoning_effort;
     lp.cwd = profile_ref.cwd.empty() ? cwd : profile_ref.cwd;
     lp.dangerous_mode = resolved.dangerous_mode;
+    lp.interactive_backend = resolved.interactive_backend;
+    lp.wizard_bridge_mode = resolved.wizard_bridge_mode;
     if (!profile_ref.use_default) {
         lp.preset = presetFromName(profile_ref.preset_name);
     } else {

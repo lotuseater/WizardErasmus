@@ -19,10 +19,16 @@ TEST(LaunchProfileUtilsTest, PreservesPortablePresetAndBackendWireLabels) {
     EXPECT_EQ(team_app::sessionBackendNamePortable(SessionBackend::ConPty), "pty");
     EXPECT_EQ(team_app::sessionBackendNamePortable(SessionBackend::StreamJson), "stream_json");
     EXPECT_EQ(team_app::sessionBackendNamePortable(SessionBackend::LegacyPipe), "legacy");
+    EXPECT_EQ(team_app::wizardBridgeModeNamePortable(WizardBridgeMode::SafeFiltered), "safe_filtered");
+    EXPECT_EQ(team_app::wizardBridgeModeNamePortable(WizardBridgeMode::Broad), "broad");
 
     EXPECT_EQ(team_app::sessionBackendFromNamePortable("pty"), SessionBackend::ConPty);
     EXPECT_EQ(team_app::sessionBackendFromNamePortable("stream_json"), SessionBackend::StreamJson);
     EXPECT_EQ(team_app::sessionBackendFromNamePortable("legacy"), SessionBackend::LegacyPipe);
+    EXPECT_EQ(team_app::wizardBridgeModeFromNamePortable("safe_filtered"),
+              WizardBridgeMode::SafeFiltered);
+    EXPECT_EQ(team_app::wizardBridgeModeFromNamePortable("broad"),
+              WizardBridgeMode::Broad);
 }
 
 TEST(LaunchProfileUtilsTest, SerializesAndDeserializesLaunchProfilesWithoutChangingSchema) {
@@ -37,10 +43,12 @@ TEST(LaunchProfileUtilsTest, SerializesAndDeserializesLaunchProfilesWithoutChang
     profile.cwd = "/tmp/project";
     profile.dangerous_mode = false;
     profile.interactive_backend = SessionBackend::LegacyPipe;
+    profile.wizard_bridge_mode = WizardBridgeMode::Broad;
 
     const auto json = team_app::serializeLaunchProfile(profile);
     EXPECT_EQ(json.at("preset"), "custom-legacy");
     EXPECT_EQ(json.at("interactive_backend"), "legacy");
+    EXPECT_EQ(json.at("wizard_bridge_mode"), "broad");
     EXPECT_EQ(json.at("command"), "/tmp/wizard-custom");
     EXPECT_EQ(json.at("model"), "gpt-5.4");
     EXPECT_EQ(json.at("reasoning_effort"), "high");
@@ -56,6 +64,7 @@ TEST(LaunchProfileUtilsTest, SerializesAndDeserializesLaunchProfilesWithoutChang
     EXPECT_EQ(restored.cwd, profile.cwd);
     EXPECT_EQ(restored.dangerous_mode, profile.dangerous_mode);
     EXPECT_EQ(restored.interactive_backend, profile.interactive_backend);
+    EXPECT_EQ(restored.wizard_bridge_mode, profile.wizard_bridge_mode);
 }
 
 TEST(LaunchProfileUtilsTest, AppliesBestPerPresetDefaultsWithoutUiState) {

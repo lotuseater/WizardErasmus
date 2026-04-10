@@ -16,6 +16,11 @@ enum class SessionBackend {
     StreamJson,
 };
 
+enum class WizardBridgeMode {
+    SafeFiltered,
+    Broad,
+};
+
 struct LaunchProfile {
     LaunchPreset preset = LaunchPreset::ClaudeCode;
     bool use_default = true;
@@ -27,4 +32,5 @@ struct LaunchProfile {
     std::string cwd;
     bool dangerous_mode = true;
     SessionBackend interactive_backend = SessionBackend::ConPty;
+    WizardBridgeMode wizard_bridge_mode = WizardBridgeMode::SafeFiltered;
 };

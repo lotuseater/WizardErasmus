@@ -77,6 +77,9 @@ std::string normalizedPathKey(const std::filesystem::path& path) {
     return normalizedPathKeyPortable(path);
 }
 
+constexpr std::string_view kSafeFilteredCodexTools =
+    "kb_status,search_symbols,smart_context,recall_lessons";
+
 std::string describeCommandResult(const std::string& step, const CommandResult& result) {
     std::ostringstream detail;
     detail << step;
@@ -93,6 +96,106 @@ std::string describeCommandResult(const std::string& step, const CommandResult& 
         detail << " | stdout=" << tailExcerpt(normalizeWhitespace(result.stdout_output), 240);
     }
     return detail.str();
+}
+
+std::vector<std::filesystem::path> rolloutWorkspaceRoots(const std::filesystem::path& repo_root,
+                                                         const std::string& target_project_path) {
+    std::vector<std::filesystem::path> roots;
+    auto add_root = [&](std::filesystem::path root) {
+        if (root.empty()) {
+            return;
+        }
+        std::error_code ec;
+        root = std::filesystem::weakly_canonical(root, ec);
+        if (ec) {
+            ec.clear();
+            root = root.lexically_normal();
+        }
+        const std::string key = normalizedPathKey(root);
+        for (const auto& existing : roots) {
+            if (normalizedPathKey(existing) == key) {
+                return;
+            }
+        }
+        roots.push_back(std::move(root));
+    };
+
+    add_root(repo_root);
+    if (!target_project_path.empty()) {
+        add_root(std::filesystem::u8path(target_project_path));
+    }
+    return roots;
+}
+
+std::string yamlListBlock(const char* key, const std::vector<std::filesystem::path>& values) {
+    std::ostringstream out;
+    if (values.empty()) {
+        out << key << ": []\n";
+        return out.str();
+    }
+    out << key << ":\n";
+    for (const auto& value : values) {
+        out << "  - " << json(value.string()).dump() << '\n';
+    }
+    return out.str();
+}
+
+std::string teamAppRolloutConfigText(const std::vector<std::filesystem::path>& workspace_roots,
+                                     const std::filesystem::path& repo_root,
+                                     const std::filesystem::path& audit_path) {
+    std::ostringstream out;
+    out << "# Generated safe rollout config for Team App managed Wizard Codex bridge.\n"
+        << "# Keep the workspace list tight and machine-local.\n\n"
+        << yamlListBlock("workspaces", workspace_roots)
+        << "audit:\n"
+        << "  path: " << json(audit_path.string()).dump() << "\n"
+        << "dab:\n"
+        << "  python: \"python\"\n"
+        << "  script: " << json((repo_root / "src" / "automation" / "python" / "dab.py").string()).dump()
+        << "\n";
+    return out.str();
+}
+
+bool writeTextIfChanged(const std::filesystem::path& path,
+                        const std::string& content,
+                        bool* changed) {
+    if (changed != nullptr) {
+        *changed = false;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec) {
+        return false;
+    }
+
+    std::ifstream in(path, std::ios::binary);
+    if (in) {
+        const std::string existing((std::istreambuf_iterator<char>(in)),
+                                   std::istreambuf_iterator<char>());
+        if (existing == content) {
+            return true;
+        }
+    }
+
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out.good()) {
+        return false;
+    }
+    out << content;
+    if (!out.good()) {
+        return false;
+    }
+    if (changed != nullptr) {
+        *changed = true;
+    }
+    return true;
+}
+
+std::filesystem::path teamAppRolloutConfigPath() {
+    if (const std::filesystem::path config_path = codexConfigPathPortable(); !config_path.empty()) {
+        return config_path.parent_path() / "wizard-team-app-rollout.yaml";
+    }
+    return {};
 }
 
 bool isTomlSectionHeader(std::string_view line) {
@@ -327,7 +430,7 @@ EnvironmentService::EnvironmentCheckResult EnvironmentService::ensureCodexEnviro
             "Codex CLI was not found in PATH and no override command resolved to codex.";
         return result;
     }
-    if (!ensureCodexMcpServer(wf, default_profile)) {
+    if (!ensureCodexMcpServer(wf, profile, target_project_path)) {
         return result;
     }
     TrustOutcome trust = ensureProjectTrust(wf,
@@ -342,13 +445,17 @@ EnvironmentService::EnvironmentCheckResult EnvironmentService::ensureCodexEnviro
 }
 
 bool EnvironmentService::ensureCodexMcpServer(TeamWorkflowState& wf,
-                                              const LaunchProfile& default_profile) const {
+                                              const LaunchProfile& profile,
+                                              const std::string& target_project_path) const {
     if (wf.codex_mcp_ready) {
         return true;
     }
     wf.mcp_detail.clear();
     const bool use_claude =
-        isExecPresetLocal(default_profile.preset) && default_profile.preset == LaunchPreset::ClaudeCode;
+        isExecPresetLocal(profile.preset) && profile.preset == LaunchPreset::ClaudeCode;
+    const bool safe_filtered =
+        !use_claude && profile.preset == LaunchPreset::Codex &&
+        profile.wizard_bridge_mode == WizardBridgeMode::SafeFiltered;
     const std::string codex_cli =
         use_claude ? resolveClaudeCliPathPortable() : resolveCodexCliPathPortable();
     const std::string mcp_name = use_claude ? "wizard-claude" : "wizard-codex";
@@ -373,6 +480,8 @@ bool EnvironmentService::ensureCodexMcpServer(TeamWorkflowState& wf,
     const std::filesystem::path bridge_binary = resolveWizardBridgeBinary(repo_root);
     const std::filesystem::path bridge_script =
         repo_root / "src" / "mcp" / "codex_bridge_server.py";
+    const std::filesystem::path rollout_config_path =
+        safe_filtered ? teamAppRolloutConfigPath() : std::filesystem::path{};
 
     if (repo_root.empty() || bridge_binary.empty() ||
         !std::filesystem::exists(bridge_script)) {
@@ -380,6 +489,28 @@ bool EnvironmentService::ensureCodexMcpServer(TeamWorkflowState& wf,
         wf.mcp_detail =
             "Could not find a usable Wizard bridge binary or src/mcp/codex_bridge_server.py from the Team App repo root.";
         return false;
+    }
+
+    bool rollout_config_changed = false;
+    if (safe_filtered) {
+        if (rollout_config_path.empty()) {
+            wf.mcp_status = "config_write_failed";
+            wf.mcp_detail =
+                "Could not resolve the Team App Wizard rollout config path under the Codex config directory.";
+            return false;
+        }
+        const std::vector<std::filesystem::path> workspace_roots =
+            rolloutWorkspaceRoots(repo_root, target_project_path);
+        const std::string config_text = teamAppRolloutConfigText(
+            workspace_roots,
+            repo_root,
+            rollout_config_path.parent_path() / "wizard-team-app-rollout.audit.log");
+        if (!writeTextIfChanged(rollout_config_path, config_text, &rollout_config_changed)) {
+            wf.mcp_status = "config_write_failed";
+            wf.mcp_detail =
+                "Team App could not write the safe Wizard rollout config at " + rollout_config_path.string();
+            return false;
+        }
     }
 
     const auto mcp_entry_matches = [&](const CommandResult& get_result) {
@@ -407,9 +538,22 @@ bool EnvironmentService::ensureCodexMcpServer(TeamWorkflowState& wf,
             if (!script_match || !transport.contains("env") || !transport["env"].is_object()) {
                 return false;
             }
-            return normalizedPathKey(
-                       std::filesystem::u8path(transport["env"].value(env_key, std::string{}))) ==
-                   normalizedPathKey(bridge_binary);
+            const json& env = transport["env"];
+            if (normalizedPathKey(std::filesystem::u8path(env.value(env_key, std::string{}))) !=
+                normalizedPathKey(bridge_binary)) {
+                return false;
+            }
+            if (safe_filtered) {
+                if (trimCopy(env.value("WIZARD_CODEX_ALLOWED_TOOLS", std::string{})) !=
+                    std::string(kSafeFilteredCodexTools)) {
+                    return false;
+                }
+                return normalizedPathKey(
+                           std::filesystem::u8path(env.value("WIZARD_CODEX_CONFIG", std::string{}))) ==
+                       normalizedPathKey(rollout_config_path);
+            }
+            return !env.contains("WIZARD_CODEX_ALLOWED_TOOLS") &&
+                   !env.contains("WIZARD_CODEX_CONFIG");
         } catch (...) {
             return false;
         }
@@ -429,12 +573,13 @@ bool EnvironmentService::ensureCodexMcpServer(TeamWorkflowState& wf,
     };
     if (get.success) {
         const bool matches = use_claude ? text_output_matches(get) : mcp_entry_matches(get);
-        if (matches) {
+        if (matches && !rollout_config_changed) {
             needs_update = false;
             wf.mcp_detail = repaired_project_entries
                                 ? "Repaired duplicate trusted-project entries; " + mcp_name +
-                                      " MCP bridge verified"
-                                : mcp_name + " MCP bridge verified";
+                                      (safe_filtered ? " safe MCP bridge verified" : " MCP bridge verified")
+                                : mcp_name + (safe_filtered ? " safe MCP bridge verified"
+                                                            : " MCP bridge verified");
         } else {
             const CommandResult remove = delegate_.runCommand(
                 std::vector<std::string>{codex_cli, "mcp", "remove", mcp_name},
@@ -475,10 +620,18 @@ bool EnvironmentService::ensureCodexMcpServer(TeamWorkflowState& wf,
                         "add",
                         mcp_name,
                         "--env",
-                        env_key + "=" + bridge_binary.string(),
-                        "--",
-                        "python",
-                        bridge_script.string()};
+                        env_key + "=" + bridge_binary.string()};
+            if (safe_filtered) {
+                add_args.insert(add_args.end(),
+                                {"--env",
+                                 "WIZARD_CODEX_ALLOWED_TOOLS=" + std::string(kSafeFilteredCodexTools),
+                                 "--env",
+                                 "WIZARD_CODEX_CONFIG=" + rollout_config_path.string()});
+            }
+            add_args.insert(add_args.end(),
+                            {"--",
+                             "python",
+                             bridge_script.string()});
         }
         const CommandResult add = delegate_.runCommand(add_args, repo_root.string(), 20000);
         if (!add.success) {
@@ -486,8 +639,11 @@ bool EnvironmentService::ensureCodexMcpServer(TeamWorkflowState& wf,
             wf.mcp_detail = describeCommandResult("mcp add " + mcp_name, add);
             return false;
         }
-        wf.mcp_detail = wf.mcp_status == "repaired" ? mcp_name + " MCP bridge repaired"
-                                                    : mcp_name + " MCP bridge installed";
+        wf.mcp_detail = wf.mcp_status == "repaired"
+                            ? mcp_name + (safe_filtered ? " safe MCP bridge repaired"
+                                                        : " MCP bridge repaired")
+                            : mcp_name + (safe_filtered ? " safe MCP bridge installed"
+                                                        : " MCP bridge installed");
         if (repaired_project_entries) {
             wf.mcp_detail = "Repaired duplicate trusted-project entries; " + wf.mcp_detail;
         }

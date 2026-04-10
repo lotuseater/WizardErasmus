@@ -1298,7 +1298,8 @@ bool launchProfileSharesLauncherIdentity(const LaunchProfile& lhs, const LaunchP
         lhs.command == rhs.command &&
         lhs.args == rhs.args &&
         lhs.dangerous_mode == rhs.dangerous_mode &&
-        lhs.interactive_backend == rhs.interactive_backend;
+        lhs.interactive_backend == rhs.interactive_backend &&
+        lhs.wizard_bridge_mode == rhs.wizard_bridge_mode;
 }
 
 std::string normalizeModelForPreset(std::string model, LaunchPreset preset) {
@@ -1436,6 +1437,7 @@ json launchProfileToJson(const LaunchProfile& profile) {
         {"cwd", normalized.cwd},
         {"dangerous_mode", normalized.dangerous_mode},
         {"interactive_backend", sessionBackendName(normalized.interactive_backend)},
+        {"wizard_bridge_mode", wizardBridgeModeNamePortable(normalized.wizard_bridge_mode)},
     };
 }
 
@@ -1453,6 +1455,8 @@ LaunchProfile launchProfileFromJson(const json& payload) {
     profile.dangerous_mode = payload.value("dangerous_mode", profile.dangerous_mode);
     profile.interactive_backend = sessionBackendFromName(
         payload.value("interactive_backend", sessionBackendName(profile.interactive_backend)));
+    profile.wizard_bridge_mode = wizardBridgeModeFromNamePortable(
+        payload.value("wizard_bridge_mode", wizardBridgeModeNamePortable(profile.wizard_bridge_mode)));
     return normalizeLaunchProfileForTeamApp(profile);
 }
 
@@ -3662,6 +3666,7 @@ std::string AppWindow::spawnRuntimeSession(const std::string& process_id,
     request.launch_profile.cwd = profile.cwd;
     request.launch_profile.dangerous_mode = profile.dangerous_mode;
     request.launch_profile.interactive_backend = profile.interactive_backend;
+    request.launch_profile.wizard_bridge_mode = profile.wizard_bridge_mode;
     request.initial_prompt = prompt;
     request.working_directory = cwd;
     auto opened = runtime_host_->createSession(request);
@@ -4239,6 +4244,7 @@ std::string AppWindow::codexStartupPauseDetail() const {
         return cli + " startup is blocked because the MCP bridge was not found.";
     }
     if (wf_.mcp_status == "query_timeout" ||
+        wf_.mcp_status == "config_write_failed" ||
         wf_.mcp_status == "repair_failed" ||
         wf_.mcp_status == "repair_timeout" ||
         wf_.mcp_status == "add_failed" ||
@@ -4268,6 +4274,7 @@ std::wstring AppWindow::codexStartupPauseMessage(const std::wstring& label) cons
     } else if (wf_.mcp_status == "missing_bridge") {
         message += L"The MCP bridge was not found.";
     } else if (wf_.mcp_status == "query_timeout" ||
+               wf_.mcp_status == "config_write_failed" ||
                wf_.mcp_status == "repair_failed" ||
                wf_.mcp_status == "repair_timeout" ||
                wf_.mcp_status == "add_failed" ||
@@ -6362,7 +6369,8 @@ bool AppWindow::ensureCodexEnvironment(const LaunchProfile& profile, const std::
 }
 
 bool AppWindow::ensureCodexMcpServer() {
-    return environment_service_ && environment_service_->ensureCodexMcpServer(wf_, default_profile_);
+    return environment_service_ &&
+           environment_service_->ensureCodexMcpServer(wf_, default_profile_, wf_.target_project_path);
 }
 
 bool AppWindow::ensureProjectTrust(const std::string& cwd) {

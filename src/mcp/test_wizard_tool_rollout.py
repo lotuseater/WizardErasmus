@@ -41,6 +41,8 @@ def test_create_pack_generates_filtered_candidate(monkeypatch, tmp_path):
     candidate = json.loads((output_dir / "candidate.mcp.json").read_text(encoding="utf-8"))
     wrapper_env = json.loads((output_dir / "candidate.codex-wrapper.env.json").read_text(encoding="utf-8"))
     rollout_config = output_dir / "wizard.rollout.config.yaml"
+    candidate_launcher = output_dir / "candidate-codex-wrapper.sh"
+    rollback_launcher = output_dir / "rollback-codex-wrapper.cmd"
 
     assert "wizard" not in baseline["mcpServers"]
     assert "wizard-codex" not in baseline["mcpServers"]
@@ -50,6 +52,10 @@ def test_create_pack_generates_filtered_candidate(monkeypatch, tmp_path):
     assert wrapper_env["WIZARD_CODEX_CONFIG"] == str(rollout_config)
     assert wrapper_env["WIZARD_CODEX_DISABLE_PREFLIGHT"] == "1"
     assert rollout_config.exists()
+    assert candidate_launcher.exists()
+    assert "codex_wrapper_launcher.py" in candidate_launcher.read_text(encoding="utf-8")
+    assert rollback_launcher.exists()
+    assert "rollback.codex-wrapper.env.json" in rollback_launcher.read_text(encoding="utf-8")
     assert str(MODULE.REPO_ROOT.parent) in rollout_config.read_text(encoding="utf-8")
 
 

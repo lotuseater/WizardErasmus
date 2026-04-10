@@ -58,6 +58,11 @@ def _write_text(path: Path, content: str):
         handle.write(content)
 
 
+def _write_executable_text(path: Path, content: str):
+    _write_text(path, content)
+    path.chmod(path.stat().st_mode | 0o111)
+
+
 def _workspace_roots(raw_roots: list[str] | None, default_root: Path) -> list[Path]:
     roots = [Path(item).expanduser().resolve() for item in (raw_roots or []) if item.strip()]
     if not roots:
@@ -205,6 +210,35 @@ def _wrapper_env(preflight_enabled: bool, config_path: Path) -> dict[str, str]:
     return env
 
 
+def _wrapper_shell_launcher(env_file: str) -> str:
+    launcher = REPO_ROOT / "src" / "mcp" / "codex_wrapper_launcher.py"
+    return textwrap.dedent(
+        f"""\
+        #!/usr/bin/env bash
+        set -euo pipefail
+        SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+        exec python {json.dumps(str(launcher))} --env-json "$SCRIPT_DIR/{env_file}" -- "$@"
+        """
+    )
+
+
+def _wrapper_cmd_launcher(env_file: str) -> str:
+    launcher = REPO_ROOT / "src" / "mcp" / "codex_wrapper_launcher.py"
+    return (
+        "@echo off\r\n"
+        "setlocal\r\n"
+        "set SCRIPT_DIR=%~dp0\r\n"
+        f'python "{launcher}" --env-json "%SCRIPT_DIR%{env_file}" -- %*\r\n'
+    )
+
+
+def _write_wrapper_launchers(output_dir: Path):
+    for stem in ("baseline", "candidate", "rollback"):
+        env_file = f"{stem}.codex-wrapper.env.json"
+        _write_executable_text(output_dir / f"{stem}-codex-wrapper.sh", _wrapper_shell_launcher(env_file))
+        _write_text(output_dir / f"{stem}-codex-wrapper.cmd", _wrapper_cmd_launcher(env_file))
+
+
 def _canaries_for_step(step_id: str) -> str:
     ladder = _load_ladder()
     steps = _steps_by_id()
@@ -254,6 +288,9 @@ def _pack_readme(
         - `baseline.codex-wrapper.env.json`: wrapper env before this experiment
         - `candidate.codex-wrapper.env.json`: wrapper env with this experiment enabled
         - `rollback.codex-wrapper.env.json`: identical to baseline wrapper env
+        - `baseline-codex-wrapper.sh/.cmd`: launch Codex through the Wizard wrapper with baseline env
+        - `candidate-codex-wrapper.sh/.cmd`: launch Codex through the Wizard wrapper with candidate env
+        - `rollback-codex-wrapper.sh/.cmd`: launch Codex through the Wizard wrapper with rollback env
         - `wizard.rollout.config.yaml`: machine-local Wizard config used by this pack
         - `canaries.md`: chat canaries to run in order
 
@@ -274,7 +311,7 @@ def _pack_readme(
 
         ## Install Notes
         - Copy the desired `.mcp.json` file into the target project as `.mcp.json`, or merge its `mcpServers` block into the local config.
-        - Use `candidate.codex-wrapper.env.json` only when launching `src/mcp/codex_cli_wrapper.py`.
+        - Use `candidate-codex-wrapper.sh` on macOS/Linux or `candidate-codex-wrapper.cmd` on Windows to launch Codex through the wrapper with the generated candidate env.
         - The bridge and wrapper both point at `{config_path.name}` so the governor sees the correct local workspace roots.
         - Do not promote the candidate until every prompt in `canaries.md` passes.
         - If anything feels wrong, restore `rollback.mcp.json` and `rollback.codex-wrapper.env.json`.
@@ -313,6 +350,7 @@ def create_pack(args: argparse.Namespace) -> int:
     _write_json(output_dir / "baseline.codex-wrapper.env.json", _wrapper_env(_preflight_enabled(baseline_ids), config_path))
     _write_json(output_dir / "candidate.codex-wrapper.env.json", _wrapper_env(_preflight_enabled(candidate_ids), config_path))
     _write_json(output_dir / "rollback.codex-wrapper.env.json", _wrapper_env(_preflight_enabled(baseline_ids), config_path))
+    _write_wrapper_launchers(output_dir)
 
     _write_text(output_dir / "canaries.md", _canaries_for_step(enable_step))
     _write_text(

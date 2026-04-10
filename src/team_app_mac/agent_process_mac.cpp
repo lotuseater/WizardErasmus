@@ -95,6 +95,7 @@ std::vector<std::string> appendCommandPrefix(const runtime::LaunchProfile& profi
             .cwd = profile.cwd,
             .dangerous_mode = profile.dangerous_mode,
             .interactive_backend = profile.interactive_backend,
+            .wizard_bridge_mode = profile.wizard_bridge_mode,
         });
     return splitCommandString(command);
 }
@@ -460,6 +461,7 @@ public:
                           .cwd = launch_profile_.cwd,
                           .dangerous_mode = launch_profile_.dangerous_mode,
                           .interactive_backend = launch_profile_.interactive_backend,
+                          .wizard_bridge_mode = launch_profile_.wizard_bridge_mode,
                       })},
                      {"backend",
                       sessionBackendNamePortable(
@@ -508,6 +510,7 @@ public:
                     .cwd = profile.cwd,
                     .dangerous_mode = profile.dangerous_mode,
                     .interactive_backend = profile.interactive_backend,
+                    .wizard_bridge_mode = profile.wizard_bridge_mode,
                 };
             }
             working_directory_ = state.value("working_directory", working_directory_);
@@ -824,6 +827,7 @@ private:
                 .cwd = launch_profile_.cwd,
                 .dangerous_mode = launch_profile_.dangerous_mode,
                 .interactive_backend = launch_profile_.interactive_backend,
+                .wizard_bridge_mode = launch_profile_.wizard_bridge_mode,
             });
         if (command.empty()) {
             command = "/bin/sh";
@@ -1180,6 +1184,7 @@ public:
                 .cwd = profile.cwd,
                 .dangerous_mode = profile.dangerous_mode,
                 .interactive_backend = profile.interactive_backend,
+                .wizard_bridge_mode = profile.wizard_bridge_mode,
             };
         }
         request.working_directory = session_state.value("working_directory", std::string{});

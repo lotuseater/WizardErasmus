@@ -143,6 +143,24 @@ SessionBackend sessionBackendFromNamePortable(std::string value) {
     return SessionBackend::ConPty;
 }
 
+std::string wizardBridgeModeNamePortable(WizardBridgeMode mode) {
+    switch (mode) {
+    case WizardBridgeMode::Broad:
+        return "broad";
+    case WizardBridgeMode::SafeFiltered:
+    default:
+        return "safe_filtered";
+    }
+}
+
+WizardBridgeMode wizardBridgeModeFromNamePortable(std::string value) {
+    value = toLowerCopy(trimCopy(std::move(value)));
+    if (value == "broad") {
+        return WizardBridgeMode::Broad;
+    }
+    return WizardBridgeMode::SafeFiltered;
+}
+
 nlohmann::json serializeLaunchProfile(const LaunchProfile& profile) {
     const LaunchProfile normalized = normalizeLaunchProfileDefaultsPortable(profile);
     return nlohmann::json{
@@ -156,6 +174,7 @@ nlohmann::json serializeLaunchProfile(const LaunchProfile& profile) {
         {"cwd", normalized.cwd},
         {"dangerous_mode", normalized.dangerous_mode},
         {"interactive_backend", sessionBackendNamePortable(normalized.interactive_backend)},
+        {"wizard_bridge_mode", wizardBridgeModeNamePortable(normalized.wizard_bridge_mode)},
     };
 }
 
@@ -174,6 +193,8 @@ LaunchProfile deserializeLaunchProfile(const nlohmann::json& payload) {
     profile.dangerous_mode = payload.value("dangerous_mode", profile.dangerous_mode);
     profile.interactive_backend = sessionBackendFromNamePortable(
         payload.value("interactive_backend", sessionBackendNamePortable(profile.interactive_backend)));
+    profile.wizard_bridge_mode = wizardBridgeModeFromNamePortable(
+        payload.value("wizard_bridge_mode", wizardBridgeModeNamePortable(profile.wizard_bridge_mode)));
     return normalizeLaunchProfileDefaultsPortable(profile);
 }
 

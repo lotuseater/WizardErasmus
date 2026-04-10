@@ -22,6 +22,7 @@ LaunchProfile toRuntimeLaunchProfile(const ::LaunchProfile& profile) {
     converted.cwd = profile.cwd;
     converted.dangerous_mode = profile.dangerous_mode;
     converted.interactive_backend = profile.interactive_backend;
+    converted.wizard_bridge_mode = profile.wizard_bridge_mode;
     return converted;
 }
 
@@ -37,6 +38,7 @@ LaunchProfile toRuntimeLaunchProfile(const ::LaunchProfile& profile) {
     converted.cwd = profile.cwd;
     converted.dangerous_mode = profile.dangerous_mode;
     converted.interactive_backend = profile.interactive_backend;
+    converted.wizard_bridge_mode = profile.wizard_bridge_mode;
     return converted;
 }
 

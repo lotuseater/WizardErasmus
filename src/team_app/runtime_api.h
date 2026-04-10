@@ -22,6 +22,7 @@ namespace team_app::runtime {
 
 using LaunchPreset = ::LaunchPreset;
 using InteractiveBackend = ::SessionBackend;
+using BridgeMode = ::WizardBridgeMode;
 
 enum class SessionTransport {
     InteractiveTerminal,
@@ -72,6 +73,7 @@ struct LaunchProfile {
     std::string cwd;
     bool dangerous_mode = true;
     InteractiveBackend interactive_backend = InteractiveBackend::ConPty;
+    BridgeMode wizard_bridge_mode = BridgeMode::SafeFiltered;
 };
 
 struct PromptRequest {

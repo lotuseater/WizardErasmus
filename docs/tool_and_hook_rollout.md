@@ -21,6 +21,9 @@ The pack contains:
 - `baseline.codex-wrapper.env.json`
 - `candidate.codex-wrapper.env.json`
 - `rollback.codex-wrapper.env.json`
+- `baseline-codex-wrapper.sh` / `.cmd`
+- `candidate-codex-wrapper.sh` / `.cmd`
+- `rollback-codex-wrapper.sh` / `.cmd`
 - `wizard.rollout.config.yaml`
 - `canaries.md`
 
@@ -29,6 +32,15 @@ workspace roots instead of the Windows-only default path in `config/default.yaml
 
 The checked-in repo `.mcp.json` is a developer profile, not the safest first
 profile for a new machine. Prefer the generated rollout pack instead.
+
+The generated wrapper launchers are the preferred way to pilot `codex_preflight`
+manually:
+
+- macOS/Linux: run `candidate-codex-wrapper.sh ...`
+- Windows: run `candidate-codex-wrapper.cmd ...`
+
+They load the matching wrapper env JSON automatically and then exec the Wizard
+Codex wrapper for you.
 
 ## Safe Rollout Order
 
@@ -172,11 +184,25 @@ python scripts/wizard_tool_rollout.py create-pack --enable-step kb_status \
 - Wrapper hooks such as `codex_preflight` only run when Codex itself is
   launched through `src/mcp/codex_cli_wrapper.py`.
 - For the visual plugin, point the Codex executable path at the wrapper, not
-  the stock binary, and apply the matching `candidate.codex-wrapper.env.json`
-  for that rung.
+  the stock binary, and use the matching wrapper launcher or its env JSON for
+  that rung.
 - If the visual plugin feels slower or starts injecting context on obviously
   simple turns, stop there and roll back. Quiet low-signal turns are part of
   the expected behavior now.
+
+## Team App Default
+
+- Team App now treats Codex launch profiles as `safe_filtered` by default.
+- In that mode, Team App auto-installs only the read-only Wizard Codex bridge
+  tools:
+  - `kb_status`
+  - `search_symbols`
+  - `smart_context`
+  - `recall_lessons`
+- Team App does not auto-enable `codex_preflight`, DAB, process tools, or any
+  mutation-capable Wizard tools in this rollout wave.
+- `broad` mode remains available as an opt-in launch-profile setting for Codex
+  sessions when you explicitly want the wider bridge behavior.
 
 ## Promotion Rule
 

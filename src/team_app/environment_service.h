@@ -48,7 +48,8 @@ public:
         const std::string& target_project_path) const;
 
     [[nodiscard]] bool ensureCodexMcpServer(TeamWorkflowState& wf,
-                                            const LaunchProfile& default_profile) const;
+                                            const LaunchProfile& profile,
+                                            const std::string& target_project_path) const;
 
     [[nodiscard]] TrustOutcome ensureProjectTrust(
         TeamWorkflowState& wf,

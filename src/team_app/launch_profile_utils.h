@@ -12,6 +12,8 @@ namespace team_app {
 [[nodiscard]] LaunchPreset launchPresetFromNamePortable(std::string value);
 [[nodiscard]] std::string sessionBackendNamePortable(SessionBackend backend);
 [[nodiscard]] SessionBackend sessionBackendFromNamePortable(std::string value);
+[[nodiscard]] std::string wizardBridgeModeNamePortable(WizardBridgeMode mode);
+[[nodiscard]] WizardBridgeMode wizardBridgeModeFromNamePortable(std::string value);
 
 [[nodiscard]] nlohmann::json serializeLaunchProfile(const LaunchProfile& profile);
 [[nodiscard]] LaunchProfile deserializeLaunchProfile(const nlohmann::json& payload);

@@ -2,15 +2,22 @@
 
 #include "team_app/environment_service.h"
 
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <vector>
 
 namespace {
+
+using json = nlohmann::json;
 
 class ScopedEnvVar {
 public:
@@ -79,9 +86,20 @@ private:
 
 class TestEnvironmentDelegate final : public team_app::EnvironmentService::Delegate {
 public:
-    [[nodiscard]] CommandResult runCommand(const std::vector<std::string>&,
-                                           const std::string&,
+    struct CommandCall {
+        std::vector<std::string> args;
+        std::string cwd;
+    };
+
+    [[nodiscard]] CommandResult runCommand(const std::vector<std::string>& args,
+                                           const std::string& cwd,
                                            int) override {
+        calls.push_back({args, cwd});
+        if (!responses.empty()) {
+            CommandResult next = responses.front();
+            responses.pop_front();
+            return next;
+        }
         return {};
     }
 
@@ -97,6 +115,8 @@ public:
 
     bool confirm_called = false;
     bool confirm_result = true;
+    std::deque<CommandResult> responses;
+    std::vector<CommandCall> calls;
 };
 
 std::filesystem::path configPathFor(const std::filesystem::path& home) {
@@ -127,6 +147,33 @@ int countProjectHeaders(const std::string& content, const std::string& project_p
         }
     }
     return count;
+}
+
+class ScopedCurrentPath {
+public:
+    explicit ScopedCurrentPath(std::filesystem::path path)
+        : old_(std::filesystem::current_path()) {
+        std::filesystem::current_path(std::move(path));
+    }
+
+    ~ScopedCurrentPath() {
+        std::error_code ec;
+        std::filesystem::current_path(old_, ec);
+    }
+
+private:
+    std::filesystem::path old_;
+};
+
+void writeWizardRepoSkeleton(const std::filesystem::path& root) {
+    writeText(root / "src" / "mcp" / "codex_bridge_server.py", "# bridge\n");
+    writeText(root / "src" / "team_app" / "project_scanner.py", "# scanner\n");
+    writeText(root / "src" / "automation" / "python" / "dab.py", "# dab\n");
+    writeText(root / "build-host" / "wizard_erasmus", "");
+}
+
+bool commandHasArg(const std::vector<std::string>& args, const std::string& value) {
+    return std::find(args.begin(), args.end(), value) != args.end();
 }
 
 TEST(EnvironmentServiceTest, TreatsDoubleQuotedTrustedProjectAsAlreadyTrusted) {
@@ -193,6 +240,137 @@ TEST(EnvironmentServiceTest, DeduplicatesMixedQuoteProjectSectionsWhenWritingTru
     EXPECT_EQ(countProjectHeaders(content, normalized), 1);
     EXPECT_NE(content.find("sandbox_mode = \"workspace-write\""), std::string::npos);
     EXPECT_NE(content.find("trust_level = \"trusted\""), std::string::npos);
+}
+
+TEST(EnvironmentServiceTest, InstallsSafeFilteredCodexBridgeWithRolloutConfig) {
+    ScopedTempHome temp_home;
+    const std::filesystem::path repo_root = temp_home.path() / "wizard_repo";
+    const std::filesystem::path project = temp_home.path() / "project";
+    std::filesystem::create_directories(project);
+    writeWizardRepoSkeleton(repo_root);
+    ScopedCurrentPath scoped_cwd(repo_root);
+    ScopedEnvVar codex_cli("WIZARD_CODEX_CLI", "/usr/bin/codex");
+
+    TestEnvironmentDelegate delegate;
+    delegate.responses.push_back(CommandResult{});
+    delegate.responses.push_back(CommandResult{.success = true, .stdout_output = "{\"ok\":true}", .exit_code = 0});
+
+    team_app::EnvironmentService service(delegate);
+    team_app::TeamWorkflowState wf;
+    LaunchProfile profile;
+    profile.preset = LaunchPreset::Codex;
+    profile.wizard_bridge_mode = WizardBridgeMode::SafeFiltered;
+
+    ASSERT_TRUE(service.ensureCodexMcpServer(wf, profile, project.string()));
+    ASSERT_EQ(delegate.calls.size(), 2u);
+
+    const auto& add_call = delegate.calls[1].args;
+    EXPECT_TRUE(commandHasArg(add_call, "wizard-codex"));
+    EXPECT_TRUE(commandHasArg(add_call, "--env"));
+    EXPECT_TRUE(commandHasArg(add_call,
+                              "WIZARD_CODEX_ALLOWED_TOOLS=kb_status,search_symbols,smart_context,recall_lessons"));
+
+    const std::filesystem::path rollout_config = temp_home.path() / ".codex" / "wizard-team-app-rollout.yaml";
+    EXPECT_TRUE(commandHasArg(add_call, "WIZARD_CODEX_CONFIG=" + rollout_config.string()));
+    const std::string config_text = readText(rollout_config);
+    EXPECT_NE(config_text.find(repo_root.string()), std::string::npos);
+    EXPECT_NE(config_text.find(project.string()), std::string::npos);
+}
+
+TEST(EnvironmentServiceTest, BroadCodexBridgeOmitsFilteredEnv) {
+    ScopedTempHome temp_home;
+    const std::filesystem::path repo_root = temp_home.path() / "wizard_repo";
+    writeWizardRepoSkeleton(repo_root);
+    ScopedCurrentPath scoped_cwd(repo_root);
+    ScopedEnvVar codex_cli("WIZARD_CODEX_CLI", "/usr/bin/codex");
+
+    TestEnvironmentDelegate delegate;
+    delegate.responses.push_back(CommandResult{});
+    delegate.responses.push_back(CommandResult{.success = true, .stdout_output = "{\"ok\":true}", .exit_code = 0});
+
+    team_app::EnvironmentService service(delegate);
+    team_app::TeamWorkflowState wf;
+    LaunchProfile profile;
+    profile.preset = LaunchPreset::Codex;
+    profile.wizard_bridge_mode = WizardBridgeMode::Broad;
+
+    ASSERT_TRUE(service.ensureCodexMcpServer(wf, profile, ""));
+    ASSERT_EQ(delegate.calls.size(), 2u);
+
+    const auto& add_call = delegate.calls[1].args;
+    EXPECT_FALSE(commandHasArg(add_call,
+                               "WIZARD_CODEX_ALLOWED_TOOLS=kb_status,search_symbols,smart_context,recall_lessons"));
+    EXPECT_FALSE(commandHasArg(add_call,
+                               "WIZARD_CODEX_CONFIG=" + (temp_home.path() / ".codex" / "wizard-team-app-rollout.yaml").string()));
+}
+
+TEST(EnvironmentServiceTest, SafeFilteredBridgeReinstallsWhenRolloutConfigChanges) {
+    ScopedTempHome temp_home;
+    const std::filesystem::path repo_root = temp_home.path() / "wizard_repo";
+    const std::filesystem::path project_a = temp_home.path() / "project_a";
+    const std::filesystem::path project_b = temp_home.path() / "project_b";
+    std::filesystem::create_directories(project_a);
+    std::filesystem::create_directories(project_b);
+    writeWizardRepoSkeleton(repo_root);
+    ScopedCurrentPath scoped_cwd(repo_root);
+    ScopedEnvVar codex_cli("WIZARD_CODEX_CLI", "/usr/bin/codex");
+
+    {
+        TestEnvironmentDelegate delegate;
+        delegate.responses.push_back(CommandResult{});
+        delegate.responses.push_back(CommandResult{.success = true, .stdout_output = "{\"ok\":true}", .exit_code = 0});
+
+        team_app::EnvironmentService service(delegate);
+        team_app::TeamWorkflowState wf;
+        LaunchProfile profile;
+        profile.preset = LaunchPreset::Codex;
+        profile.wizard_bridge_mode = WizardBridgeMode::SafeFiltered;
+
+        ASSERT_TRUE(service.ensureCodexMcpServer(wf, profile, project_a.string()));
+    }
+
+    const std::filesystem::path rollout_config = temp_home.path() / ".codex" / "wizard-team-app-rollout.yaml";
+    const std::filesystem::path bridge_binary = repo_root / "build-host" / "wizard_erasmus";
+    const std::filesystem::path bridge_script = repo_root / "src" / "mcp" / "codex_bridge_server.py";
+    const json installed_payload = {
+        {"transport",
+         {
+             {"command", "python"},
+             {"args", json::array({bridge_script.string()})},
+             {"env",
+              {
+                  {"WIZARD_CODEX_BINARY", bridge_binary.string()},
+                  {"WIZARD_CODEX_ALLOWED_TOOLS",
+                   "kb_status,search_symbols,smart_context,recall_lessons"},
+                  {"WIZARD_CODEX_CONFIG", rollout_config.string()},
+              }},
+         }},
+    };
+
+    TestEnvironmentDelegate delegate;
+    delegate.responses.push_back(CommandResult{
+        .success = true,
+        .stdout_output = installed_payload.dump(),
+        .exit_code = 0,
+    });
+    delegate.responses.push_back(CommandResult{.success = true, .stdout_output = "{\"removed\":true}", .exit_code = 0});
+    delegate.responses.push_back(CommandResult{.success = true, .stdout_output = "{\"ok\":true}", .exit_code = 0});
+
+    team_app::EnvironmentService service(delegate);
+    team_app::TeamWorkflowState wf;
+    LaunchProfile profile;
+    profile.preset = LaunchPreset::Codex;
+    profile.wizard_bridge_mode = WizardBridgeMode::SafeFiltered;
+
+    ASSERT_TRUE(service.ensureCodexMcpServer(wf, profile, project_b.string()));
+    ASSERT_EQ(delegate.calls.size(), 3u);
+    EXPECT_TRUE(commandHasArg(delegate.calls[1].args, "remove"));
+    EXPECT_TRUE(commandHasArg(delegate.calls[2].args,
+                              "WIZARD_CODEX_CONFIG=" + rollout_config.string()));
+
+    const std::string config_text = readText(rollout_config);
+    EXPECT_NE(config_text.find(project_b.string()), std::string::npos);
+    EXPECT_EQ(config_text.find(project_a.string()), std::string::npos);
 }
 
 } // namespace
