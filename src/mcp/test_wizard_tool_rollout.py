@@ -42,6 +42,7 @@ def test_create_pack_generates_filtered_candidate(monkeypatch, tmp_path):
     baseline = json.loads((output_dir / "baseline.mcp.json").read_text(encoding="utf-8"))
     candidate = json.loads((output_dir / "candidate.mcp.json").read_text(encoding="utf-8"))
     wrapper_env = json.loads((output_dir / "candidate.codex-wrapper.env.json").read_text(encoding="utf-8"))
+    output_dir = output_dir.resolve()
     rollout_config = output_dir / "wizard.rollout.config.yaml"
     candidate_launcher = output_dir / "candidate-codex-wrapper.sh"
     rollback_launcher = output_dir / "rollback-codex-wrapper.cmd"
@@ -61,6 +62,61 @@ def test_create_pack_generates_filtered_candidate(monkeypatch, tmp_path):
     assert "rollback.codex-wrapper.env.json" in rollback_launcher.read_text(encoding="utf-8")
     assert vscode_settings["chatgpt.cliExecutable"] == str(candidate_launcher)
     assert str(MODULE.REPO_ROOT.parent) in rollout_config.read_text(encoding="utf-8")
+
+
+def test_apply_and_rollback_visual_pilot(monkeypatch, tmp_path):
+    binary = tmp_path / "build-host" / "wizard_erasmus"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("", encoding="utf-8")
+    monkeypatch.setattr(MODULE, "resolve_wizard_binary_path", lambda: binary)
+
+    repo_mcp = tmp_path / "repo.mcp.json"
+    repo_mcp.write_text(json.dumps({
+        "mcpServers": {
+            "wizard": {"command": "python", "args": ["src/mcp/wizard_mcp_server.py"]},
+        }
+    }), encoding="utf-8")
+    settings_path = tmp_path / "settings.json"
+    settings_path.write_text(json.dumps({
+        "window.zoomLevel": 1,
+    }), encoding="utf-8")
+    output_dir = tmp_path / "pack"
+
+    rc = MODULE.main([
+        "create-pack",
+        "--baseline-enabled", "kb_status,search_symbols,smart_context,recall_lessons",
+        "--enable-step", "codex_preflight",
+        "--base-mcp", str(repo_mcp),
+        "--output-dir", str(output_dir),
+    ])
+    assert rc == 0
+
+    output_dir = output_dir.resolve()
+    rc = MODULE.main([
+        "apply-visual-pilot",
+        "--pack-dir", str(output_dir),
+        "--repo-mcp", str(repo_mcp),
+        "--settings-path", str(settings_path),
+    ])
+    assert rc == 0
+
+    applied_mcp = json.loads(repo_mcp.read_text(encoding="utf-8"))
+    applied_settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert "wizard-codex-rollout" in applied_mcp["mcpServers"]
+    assert applied_settings["window.zoomLevel"] == 1
+    assert applied_settings["chatgpt.cliExecutable"] == str(output_dir / "candidate-codex-wrapper.sh")
+
+    rc = MODULE.main([
+        "rollback-visual-pilot",
+        "--pack-dir", str(output_dir),
+    ])
+    assert rc == 0
+
+    rolled_back_mcp = json.loads(repo_mcp.read_text(encoding="utf-8"))
+    rolled_back_settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert "wizard" in rolled_back_mcp["mcpServers"]
+    assert rolled_back_settings == {"window.zoomLevel": 1}
+    assert not (output_dir / "live_visual_pilot_state.json").exists()
 
 
 def test_create_pack_enables_preflight_only_for_hook_step(monkeypatch, tmp_path):

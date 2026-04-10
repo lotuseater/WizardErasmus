@@ -229,6 +229,25 @@ python scripts/wizard_tool_rollout.py verify-visual-pilot \
 6. If anything looks wrong, restore `rollback.vscode-user-settings.json` and
    the rollback `.mcp.json`.
 
+If you want the helper to swap the live files for you and keep backups in the
+pack, use:
+
+```bash
+python scripts/wizard_tool_rollout.py apply-visual-pilot \
+  --pack-dir .wizard_tool_rollout/codex_preflight
+```
+
+That updates:
+- the target repo `.mcp.json`
+- the local VS Code user settings file
+
+When you are done with the pilot, restore both with:
+
+```bash
+python scripts/wizard_tool_rollout.py rollback-visual-pilot \
+  --pack-dir .wizard_tool_rollout/codex_preflight
+```
+
 ## Team App Default
 
 - Team App now treats Codex launch profiles as `safe_filtered` by default.

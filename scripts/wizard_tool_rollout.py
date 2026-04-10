@@ -13,6 +13,7 @@ import argparse
 import copy
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -260,6 +261,38 @@ def _write_visual_plugin_settings(output_dir: Path):
         _write_json(output_dir / f"{stem}.vscode-user-settings.json", _visual_plugin_settings(launcher))
 
 
+def _default_vscode_settings_path() -> Path:
+    home = Path.home()
+    system = platform.system()
+    if system == "Darwin":
+        return home / "Library" / "Application Support" / "Code" / "User" / "settings.json"
+    if system == "Windows":
+        appdata = Path(os.environ.get("APPDATA", home / "AppData" / "Roaming"))
+        return appdata / "Code" / "User" / "settings.json"
+    return home / ".config" / "Code" / "User" / "settings.json"
+
+
+def _state_file_for_pack(pack_dir: Path) -> Path:
+    return pack_dir / "live_visual_pilot_state.json"
+
+
+def _backup_file_for_pack(pack_dir: Path, stem: str) -> Path:
+    return pack_dir / f"live_visual_pilot.backup.{stem}.json"
+
+
+def _load_settings(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError(f"settings JSON must be an object: {path}")
+    return payload
+
+
+def _write_settings(path: Path, payload: dict[str, Any]):
+    _write_json(path, payload)
+
+
 def _canaries_for_step(step_id: str) -> str:
     ladder = _load_ladder()
     steps = _steps_by_id()
@@ -360,7 +393,11 @@ def create_pack(args: argparse.Namespace) -> int:
     base_mcp_path = Path(args.base_mcp) if args.base_mcp else (REPO_ROOT / ".mcp.json")
     base_mcp = _load_json(base_mcp_path)
 
-    output_dir = Path(args.output_dir) if args.output_dir else (REPO_ROOT / ".wizard_tool_rollout" / enable_step)
+    output_dir = (
+        Path(args.output_dir).expanduser().resolve()
+        if args.output_dir
+        else (REPO_ROOT / ".wizard_tool_rollout" / enable_step).resolve()
+    )
     output_dir.mkdir(parents=True, exist_ok=True)
     workspace_roots = _workspace_roots(args.workspace_root, REPO_ROOT.parent)
     config_path = _write_rollout_config(output_dir / "wizard.rollout.config.yaml", workspace_roots)
@@ -385,6 +422,73 @@ def create_pack(args: argparse.Namespace) -> int:
     )
 
     print(f"Wrote rollout pack to {output_dir}")
+    return 0
+
+
+def apply_visual_pilot(args: argparse.Namespace) -> int:
+    pack_dir = Path(args.pack_dir).expanduser().resolve()
+    candidate_mcp = pack_dir / "candidate.mcp.json"
+    candidate_settings = pack_dir / "candidate.vscode-user-settings.json"
+    if not candidate_mcp.exists():
+        raise RuntimeError(f"candidate MCP config is missing: {candidate_mcp}")
+    if not candidate_settings.exists():
+        raise RuntimeError(f"candidate VS Code settings snippet is missing: {candidate_settings}")
+
+    repo_mcp = Path(args.repo_mcp).expanduser().resolve() if args.repo_mcp else (REPO_ROOT / ".mcp.json").resolve()
+    settings_path = Path(args.settings_path).expanduser().resolve() if args.settings_path else _default_vscode_settings_path().resolve()
+    state_path = _state_file_for_pack(pack_dir)
+    if state_path.exists():
+        raise RuntimeError(f"visual pilot appears to be active already; rollback first: {state_path}")
+
+    current_repo_mcp = _load_json(repo_mcp)
+    current_settings = _load_settings(settings_path)
+    backup_mcp = _backup_file_for_pack(pack_dir, "mcp")
+    backup_settings = _backup_file_for_pack(pack_dir, "settings")
+    _write_json(backup_mcp, current_repo_mcp)
+    _write_json(backup_settings, current_settings)
+
+    candidate_settings_payload = _load_json(candidate_settings)
+    if not isinstance(candidate_settings_payload, dict):
+        raise RuntimeError(f"candidate settings snippet must be an object: {candidate_settings}")
+    merged_settings = dict(current_settings)
+    merged_settings.update(candidate_settings_payload)
+
+    _write_json(repo_mcp, _load_json(candidate_mcp))
+    _write_settings(settings_path, merged_settings)
+    _write_json(state_path, {
+        "repo_mcp": str(repo_mcp),
+        "settings_path": str(settings_path),
+        "backup_mcp": str(backup_mcp),
+        "backup_settings": str(backup_settings),
+    })
+
+    print(f"Applied visual pilot from {pack_dir}")
+    print(f"- repo MCP: {repo_mcp}")
+    print(f"- VS Code settings: {settings_path}")
+    return 0
+
+
+def rollback_visual_pilot(args: argparse.Namespace) -> int:
+    pack_dir = Path(args.pack_dir).expanduser().resolve()
+    state_path = _state_file_for_pack(pack_dir)
+    if not state_path.exists():
+        raise RuntimeError(f"no applied visual pilot state found in {pack_dir}")
+
+    state = _load_json(state_path)
+    repo_mcp = Path(str(state["repo_mcp"])).expanduser().resolve()
+    settings_path = Path(str(state["settings_path"])).expanduser().resolve()
+    backup_mcp = Path(str(state["backup_mcp"])).expanduser().resolve()
+    backup_settings = Path(str(state["backup_settings"])).expanduser().resolve()
+    if not backup_mcp.exists() or not backup_settings.exists():
+        raise RuntimeError("visual pilot backups are missing; refusing partial rollback")
+
+    _write_json(repo_mcp, _load_json(backup_mcp))
+    _write_settings(settings_path, _load_settings(backup_settings))
+    state_path.unlink()
+
+    print(f"Rolled back visual pilot from {pack_dir}")
+    print(f"- repo MCP: {repo_mcp}")
+    print(f"- VS Code settings: {settings_path}")
     return 0
 
 
@@ -849,6 +953,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Whether the active visual pilot should inject preflight for the high-signal canary",
     )
     visual_parser.set_defaults(func=verify_visual_pilot)
+
+    apply_visual_parser = sub.add_parser("apply-visual-pilot", help="Apply the candidate VS Code setting and repo MCP config for a live visual pilot")
+    apply_visual_parser.add_argument("--pack-dir", required=True, help="Rollout pack directory that contains candidate.* pilot files")
+    apply_visual_parser.add_argument("--repo-mcp", default="", help="Target .mcp.json path to replace for the pilot")
+    apply_visual_parser.add_argument("--settings-path", default="", help="VS Code user settings path to update for the pilot")
+    apply_visual_parser.set_defaults(func=apply_visual_pilot)
+
+    rollback_visual_parser = sub.add_parser("rollback-visual-pilot", help="Restore VS Code settings and repo MCP config after a live visual pilot")
+    rollback_visual_parser.add_argument("--pack-dir", required=True, help="Rollout pack directory that contains the pilot backup state")
+    rollback_visual_parser.set_defaults(func=rollback_visual_pilot)
 
     return parser
 
