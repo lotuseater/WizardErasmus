@@ -10,6 +10,7 @@ from team_app_ui_test_support import (
     PIPELINE_TIMEOUT,
     POLL_INTERVAL,
     SHORT_TIMEOUT,
+    capture_macos_window,
     make_automation_prefix,
     output_dir_for,
     write_json,
@@ -23,18 +24,22 @@ SIMPLE_PROMPT = (
 )
 
 
-def capture_step(client: AutomationClient, output_dir: Path, name: str, note: str) -> dict:
+def capture_step(client: AutomationClient, output_dir: Path, name: str, note: str, *,
+                 app_pid: int) -> dict:
     png_path = output_dir / f"{name}.png"
+    internal_png_path = output_dir / f"{name}-internal.png"
     json_path = output_dir / f"{name}.json"
-    response = client.capture_window(png_path)
-    if response.get("status") != "ok" or not png_path.exists():
-        raise RuntimeError(f"capture failed for {name}: {response}")
+    capture_macos_window(png_path, pid=app_pid)
+    internal_response = client.capture_window(internal_png_path)
+    if internal_response.get("status") != "ok" or not internal_png_path.exists():
+        raise RuntimeError(f"internal capture failed for {name}: {internal_response}")
 
     payload = {
         "name": name,
         "note": note,
         "captured_at": time.time(),
         "png_path": str(png_path),
+        "internal_png_path": str(internal_png_path),
         "snapshot": client.snapshot(),
         "inspect": client.inspect(),
         "controls": {
@@ -58,6 +63,7 @@ def capture_step(client: AutomationClient, output_dir: Path, name: str, note: st
         "name": name,
         "note": note,
         "png_path": str(png_path),
+        "internal_png_path": str(internal_png_path),
         "json_path": str(json_path),
     }
 
@@ -73,43 +79,64 @@ def wait_for_terminal_text(client: AutomationClient, agent_id: str, timeout: flo
 
 def run_capture_flow(output_dir: Path) -> Path:
     prefix = make_automation_prefix("mac_ui_visual")
-    proc = launch_app_mac(automation_prefix=prefix)
+    proc = launch_app_mac(
+        automation_prefix=prefix,
+        extra_env={"WIZARD_TEAM_APP_NO_ACTIVATE": "0"},
+    )
     client = AutomationClient(prefix)
     output_dir.mkdir(parents=True, exist_ok=True)
     steps: list[dict] = []
 
     try:
-        steps.append(capture_step(client, output_dir, "00_idle_chat", "Fresh app launch on the Chat tab."))
+        steps.append(capture_step(client, output_dir, "00_idle_chat",
+                                  "Fresh app launch on the Chat tab.",
+                                  app_pid=proc.pid))
 
         client.ui_select_tab("tab", 1)
-        steps.append(capture_step(client, output_dir, "01_idle_terminals", "Idle Terminals tab before any run."))
+        steps.append(capture_step(client, output_dir, "01_idle_terminals",
+                                  "Idle Terminals tab before any run.",
+                                  app_pid=proc.pid))
 
         client.ui_select_tab("tab", 2)
-        steps.append(capture_step(client, output_dir, "02_idle_summary", "Idle Summary tab before any run."))
+        steps.append(capture_step(client, output_dir, "02_idle_summary",
+                                  "Idle Summary tab before any run.",
+                                  app_pid=proc.pid))
 
         configure_fake_codex_backend(client, team_mode="simple")
         approve_trust_if_prompted(client)
         client.ui_select_tab("tab", 0)
         client.ui_set_text("prompt", SIMPLE_PROMPT)
-        steps.append(capture_step(client, output_dir, "03_simple_ready", "Simple-mode toolbar configured with a real tiny task."))
+        steps.append(capture_step(client, output_dir, "03_simple_ready",
+                                  "Simple-mode toolbar configured with a real tiny task.",
+                                  app_pid=proc.pid))
 
         client.ui_click("go")
         client.wait_for_chat_text("Erasmus is creating the initial plan.", PIPELINE_TIMEOUT)
-        steps.append(capture_step(client, output_dir, "04_after_go", "Immediately after Go, on the Chat tab."))
+        steps.append(capture_step(client, output_dir, "04_after_go",
+                                  "Immediately after Go, on the Chat tab.",
+                                  app_pid=proc.pid))
 
         client.wait_for_chat_text("Target project:", PIPELINE_TIMEOUT)
-        steps.append(capture_step(client, output_dir, "05_chat_running", "Chat tab after the run starts emitting status lines."))
+        steps.append(capture_step(client, output_dir, "05_chat_running",
+                                  "Chat tab after the run starts emitting status lines.",
+                                  app_pid=proc.pid))
 
         client.ui_select_tab("tab", 1)
         wait_for_terminal_text(client, "erasmus")
-        steps.append(capture_step(client, output_dir, "06_terminal_running", "Terminals tab while the simple run is active."))
+        steps.append(capture_step(client, output_dir, "06_terminal_running",
+                                  "Terminals tab while the simple run is active.",
+                                  app_pid=proc.pid))
 
         client.ui_select_tab("tab", 2)
         client.wait_for_summary("## Executor Result", PIPELINE_TIMEOUT)
-        steps.append(capture_step(client, output_dir, "07_summary_complete", "Summary tab after the simple run settles."))
+        steps.append(capture_step(client, output_dir, "07_summary_complete",
+                                  "Summary tab after the simple run settles.",
+                                  app_pid=proc.pid))
 
         client.ui_select_tab("tab", 0)
-        steps.append(capture_step(client, output_dir, "08_chat_complete", "Chat tab after the simple run completes."))
+        steps.append(capture_step(client, output_dir, "08_chat_complete",
+                                  "Chat tab after the simple run completes.",
+                                  app_pid=proc.pid))
     finally:
         kill_app_mac(proc)
 

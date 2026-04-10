@@ -67,6 +67,8 @@ def assert_idle_shell_snapshot(client, *, expected_team_mode: str = "full") -> d
              f"unexpected team mode: {snap.get('team_mode')}")
     _require("automation_prefix" in snap, f"snapshot missing automation_prefix: {snap}")
     _require("terminal_tab_count" in snap, f"snapshot missing terminal_tab_count: {snap}")
+    _require(snap.get("terminal_tab_count") == 0,
+             f"idle shell should not invent terminal tabs: {snap}")
     prompt = client.control_text("prompt")
     summary = client.control_text("summary")
     chat = client.control_text("chat_display")
@@ -147,6 +149,9 @@ def run_full_codex_smoke(client, *, prompt: str) -> dict:
     client.wait_for(lambda _: client.terminal_text("worker-1").strip() != "",
                     PIPELINE_TIMEOUT,
                     "worker-1 terminal stayed empty")
+    selected = client.snapshot()
+    _require(selected.get("selected_terminal_id") == "worker-1",
+             f"explicit worker terminal selection did not stick: {selected}")
     _require_ok(client.ui_select_tab("tab", 0), "switch to chat tab in full smoke")
     _require_ok(client.ui_set_text("chat_input", "Please confirm current status."), "set follow-up chat")
     _require_ok(client.ui_click("chat_send"), "send follow-up chat")
@@ -159,6 +164,9 @@ def run_full_codex_smoke(client, *, prompt: str) -> dict:
         time.sleep(POLL_INTERVAL)
     else:
         raise ScenarioFailure("follow-up chat line was not added during the full smoke")
+    persisted = client.snapshot()
+    _require(persisted.get("selected_terminal_id") == "worker-1",
+             f"worker terminal selection was lost after follow-up chat: {persisted}")
     _require_ok(client.ui_select_tab("tab", 2), "switch to summary tab in full smoke")
     summary = client.control_text("summary")
     _require("## Worker Results" in summary, f"full summary missing worker section: {summary[:400]}")

@@ -53,10 +53,12 @@ namespace {
 
 using json = nlohmann::json;
 
+std::string BuildSidebarTreeText(const std::vector<team_app::AgentPreview>& previews);
+
 constexpr CGFloat kWindowWidth = 1100.0;
 constexpr CGFloat kWindowHeight = 864.0;
 constexpr CGFloat kMargin = 18.0;
-constexpr CGFloat kToolbarHeight = 196.0;
+constexpr CGFloat kToolbarHeight = 8.0;
 constexpr CGFloat kSidebarWidth = 260.0;
 constexpr CGFloat kSidebarArtHeight = 176.0;
 constexpr CGFloat kStatusHeight = 30.0;
@@ -162,6 +164,7 @@ NSColor* ActionFillColor() { return WizardColor(38.0, 32.0, 10.0); }
 NSColor* ActionBorderColor() { return WizardColor(180.0, 152.0, 48.0); }
 NSColor* PaneBorderColor() { return WizardColor(0.0, 176.0, 190.0); }
 NSColor* TabHeaderBackgroundColor() { return WizardColor(12.0, 14.0, 18.0); }
+NSColor* ChromePanelFillColor() { return WizardColor(18.0, 18.0, 22.0); }
 NSColor* DividerColor() { return WizardColor(42.0, 84.0, 90.0); }
 
 NSAttributedString* StyledControlTitle(NSString* text, NSColor* color, NSFont* font) {
@@ -179,6 +182,22 @@ NSTextField* MakeLabel(NSString* text, NSColor* color, NSFont* font) {
     label.font = font;
     label.lineBreakMode = NSLineBreakByTruncatingTail;
     return label;
+}
+
+NSTextField* MakeWrappedLabel(NSString* text, NSColor* color, NSFont* font) {
+    NSTextField* label = [NSTextField labelWithString:text ?: @""];
+    label.backgroundColor = [NSColor clearColor];
+    label.textColor = color;
+    label.font = font;
+    label.lineBreakMode = NSLineBreakByWordWrapping;
+    label.maximumNumberOfLines = 0;
+    return label;
+}
+
+NSView* MakeChromePanel() {
+    NSView* panel = [[[NSView alloc] initWithFrame:NSZeroRect] autorelease];
+    StylePanel(panel, ChromePanelFillColor(), PaneBorderColor());
+    return panel;
 }
 
 NSButton* MakeActionButton(NSString* title) {
@@ -243,6 +262,10 @@ NSScrollView* MakeTextArea(NSTextView** outTextView, BOOL editable) {
     textView.horizontallyResizable = NO;
     textView.focusRingType = NSFocusRingTypeNone;
     textView.textContainerInset = NSMakeSize(6.0, 8.0);
+    textView.minSize = NSMakeSize(0.0, 0.0);
+    textView.maxSize = NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX);
+    textView.autoresizingMask = NSViewWidthSizable;
+    textView.frame = NSMakeRect(0.0, 0.0, 320.0, 120.0);
     [[textView textContainer] setContainerSize:NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX)];
     [[textView textContainer] setWidthTracksTextView:YES];
     scrollView.documentView = textView;
@@ -251,6 +274,37 @@ NSScrollView* MakeTextArea(NSTextView** outTextView, BOOL editable) {
         *outTextView = textView;
     }
     return scrollView;
+}
+
+void UpdateTextAreaDocumentLayout(NSScrollView* scrollView) {
+    if (scrollView == nil) {
+        return;
+    }
+    NSTextView* textView = (NSTextView*)scrollView.documentView;
+    if (textView == nil) {
+        return;
+    }
+
+    const NSSize contentSize = scrollView.contentSize;
+    if (contentSize.width <= 1.0 || contentSize.height <= 1.0) {
+        return;
+    }
+
+    NSTextContainer* textContainer = textView.textContainer;
+    NSLayoutManager* layoutManager = textView.layoutManager;
+    if (textContainer == nil || layoutManager == nil) {
+        return;
+    }
+
+    textContainer.containerSize = NSMakeSize(contentSize.width, CGFLOAT_MAX);
+    textContainer.widthTracksTextView = YES;
+    [layoutManager ensureLayoutForTextContainer:textContainer];
+
+    const NSRect usedRect = [layoutManager usedRectForTextContainer:textContainer];
+    const CGFloat desiredHeight =
+        MAX(contentSize.height,
+            ceil(NSMaxY(usedRect) + textView.textContainerInset.height * 2.0 + 4.0));
+    textView.frame = NSMakeRect(0.0, 0.0, contentSize.width, desiredHeight);
 }
 
 void RefreshPopupSelectionChrome(NSPopUpButton* popup) {
@@ -290,8 +344,9 @@ void StyleCheckButton(NSButton* button) {
 void StyleSegmentedControl(NSSegmentedControl* control, NSFont* font) {
     control.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     control.trackingMode = NSSegmentSwitchTrackingSelectOne;
-    control.segmentStyle = NSSegmentStyleSeparated;
+    control.segmentStyle = NSSegmentStyleRounded;
     control.font = font ?: BodyFont();
+    control.controlSize = NSControlSizeRegular;
 }
 
 NSView* MakeDivider() {
@@ -530,6 +585,59 @@ std::string automationPermissionGuidance(const AutomationPermissionState& state)
 
 @end
 
+@interface WizardSidebarTreePaneView : NSView
+
+@property(nonatomic, copy) NSString* headerText;
+@property(nonatomic, copy) NSString* bodyText;
+
+@end
+
+@implementation WizardSidebarTreePaneView
+
+- (BOOL)isFlipped { return YES; }
+
+- (void)setHeaderText:(NSString*)headerText {
+    if ((_headerText == headerText) || [_headerText isEqualToString:headerText]) {
+        return;
+    }
+    _headerText = [headerText copy];
+    [self setNeedsDisplay:YES];
+}
+
+- (void)setBodyText:(NSString*)bodyText {
+    if ((_bodyText == bodyText) || [_bodyText isEqualToString:bodyText]) {
+        return;
+    }
+    _bodyText = [bodyText copy];
+    [self setNeedsDisplay:YES];
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    [super drawRect:dirtyRect];
+    [EditBackgroundColor() setFill];
+    NSRectFill(dirtyRect);
+    [PaneBorderColor() setStroke];
+    NSFrameRectWithWidth(self.bounds, 1.0);
+
+    NSDictionary* headerAttrs = @{
+        NSFontAttributeName : [NSFont monospacedSystemFontOfSize:12.0 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName : AccentColor()
+    };
+    NSDictionary* bodyAttrs = @{
+        NSFontAttributeName : [NSFont monospacedSystemFontOfSize:13.0 weight:NSFontWeightRegular],
+        NSForegroundColorAttributeName : TextColor()
+    };
+
+    NSString* header = self.headerText ?: @"TEAM TREE";
+    NSString* body = self.bodyText ?: @"";
+    [header drawInRect:NSMakeRect(12.0, 10.0, NSWidth(self.bounds) - 24.0, 20.0)
+        withAttributes:headerAttrs];
+    [body drawInRect:NSMakeRect(12.0, 34.0, NSWidth(self.bounds) - 24.0, NSHeight(self.bounds) - 42.0)
+      withAttributes:bodyAttrs];
+}
+
+@end
+
 namespace team_app::mac {
 
 struct LaunchSettings {
@@ -622,11 +730,15 @@ public:
     void setFenrusLauncherOverride(std::optional<LaunchPreset> preset) { fenrus_launcher_override_ = preset; }
     void setTerminalPresentationMode(TerminalPresentationMode mode) { terminal_presentation_mode_ = mode; }
     void setSelectedTerminalAgentId(const std::string& agent_id) {
-        if (!agent_id.empty()) {
-            selected_terminal_agent_id_ = agent_id;
-            selected_agent_id_ = agent_id;
+        const std::string trimmed = trimCopy(agent_id);
+        if (trimmed.empty()) {
+            selected_terminal_agent_id_.clear();
+            return;
         }
+        selected_terminal_agent_id_ = trimmed;
+        selected_agent_id_ = trimmed;
     }
+    void noteExplicitTerminalSelection() { terminal_auto_follow_ = false; }
     void setTerminalShowLowSignal(bool enabled) { terminal_show_low_signal_ = enabled; }
 
     void tick() {
@@ -666,7 +778,6 @@ public:
         selected_run_mode_ = settings.run_mode;
         default_profile_ = settings.default_profile;
         fenrus_launcher_override_ = settings.fenrus_override;
-        prompt_text_.clear();
         current_session_chat_start_index_ = wf_.chat_lines.size();
         wf_.current_task_utf8 = task;
         wf_.cli_preset_label = cliPresetLabel(default_profile_);
@@ -699,6 +810,7 @@ public:
         wf_.tree_agents.push_back({"fenrus", L"Fenrus", "leader", "waiting", {}});
         selected_agent_id_ = "erasmus";
         selected_terminal_agent_id_ = "erasmus";
+        terminal_auto_follow_ = true;
         left_status_ = "Planning phase";
         middle_status_ = "Team booting";
         addChatLineLocal(L"System",
@@ -734,6 +846,7 @@ public:
         }
         selected_agent_id_ = agent_id;
         selected_terminal_agent_id_ = agent_id;
+        terminal_auto_follow_ = false;
         terminal_input_text_.clear();
         addChatLineLocal(L"User",
                          L"[To " + utf8ToWidePortable(displayNameForAgentIdUtf8(agent_id)) + L"] " +
@@ -773,6 +886,7 @@ public:
         fenrus_launcher_override_ = restored->fenrus_launcher_override;
         selected_agent_id_ = restored->selected_agent_id;
         selected_terminal_agent_id_ = restored->selected_terminal_agent_id;
+        terminal_auto_follow_ = trimCopy(selected_terminal_agent_id_).empty();
         terminal_show_low_signal_ = restored->terminal_show_low_signal;
         prompt_text_ = restored->prompt_edit_text;
         chat_input_text_ = restored->chat_input_text;
@@ -959,8 +1073,10 @@ public:
         return false;
     }
     void onTerminalAgentRouted(const std::string& agent_id) override {
-        selected_terminal_agent_id_ = agent_id;
-        selected_agent_id_ = agent_id;
+        if (terminal_auto_follow_ || trimCopy(selected_terminal_agent_id_).empty()) {
+            selected_terminal_agent_id_ = agent_id;
+            selected_agent_id_ = agent_id;
+        }
         markRestoreDirty();
     }
     void requestEranaCommentary(const std::string&,
@@ -1332,6 +1448,7 @@ public:
     void selectAgentForAutomation(const std::string& agent_id, bool) override {
         selected_agent_id_ = agent_id;
         selected_terminal_agent_id_ = agent_id;
+        terminal_auto_follow_ = false;
         if (owner_ != nil) {
             [owner_ applyAutomationSelectedAgentId:ToNSString(agent_id)];
         }
@@ -1550,6 +1667,9 @@ public:
     }
     std::string controlTextForAutomation(const std::string& control, std::string& error) override {
         const std::string key = toLowerCopy(trimCopy(control));
+        if (key == "sidebar_tree" || key == "tree" || key == "agent_tree") {
+            return BuildSidebarTreeText(preview().agents);
+        }
         if (key == "terminal_view" || key == "terminal_rich") {
             return renderAgentTerminal(selected_terminal_agent_id_, terminal_presentation_mode_);
         }
@@ -1872,6 +1992,7 @@ private:
     bool headless_prompts_ = false;
     std::optional<bool> automation_trust_decision_;
     bool terminal_show_low_signal_ = false;
+    bool terminal_auto_follow_ = true;
     TeamRunMode selected_run_mode_ = TeamRunMode::Full;
     TerminalPresentationMode terminal_presentation_mode_ = TerminalPresentationMode::Readable;
     int current_tab_ = 0;
@@ -1915,27 +2036,39 @@ private:
 	    NSScrollView* promptScrollView_;
 	    NSTextView* promptTextView_;
 	    NSTextField* teamModeLabel_;
+        NSView* teamModeGroupPanel_;
 	    NSPopUpButton* teamModePopup_;
 	    NSTextField* launcherLabel_;
+        NSView* launcherGroupPanel_;
 	    NSPopUpButton* launcherPopup_;
 	    NSTextField* fenrusLabel_;
+        NSView* fenrusGroupPanel_;
 	    NSPopUpButton* fenrusPopup_;
+        NSView* dangerousGroupPanel_;
 	    NSButton* dangerousModeButton_;
 	    NSTextField* commandLabel_;
+        NSView* commandGroupPanel_;
 	    NSTextField* commandField_;
+        NSView* restoreGroupPanel_;
 	    NSButton* restoreButton_;
+        NSView* goGroupPanel_;
 	    NSButton* goButton_;
 
     NSScrollView* sidebarScrollView_;
     NSOutlineView* sidebarTreeView_;
+    FlippedView* sidebarTreeContentView_;
+    NSTextView* sidebarTreeTextView_;
+    WizardSidebarTreePaneView* sidebarTreePaneView_;
     WizardSidebarArtView* sidebarArtView_;
         NSTextField* sidebarHeaderLabel_;
         NSTextField* sidebarDetailLabel_;
+        NSTextField* sidebarEmptyStateLabel_;
 
         NSSegmentedControl* mainTabSelector_;
 	    NSTabView* mainTabs_;
 	    NSScrollView* chatTranscriptScrollView_;
 	    NSTextView* chatTranscriptView_;
+        NSTextField* chatEmptyStateLabel_;
 	    NSTextField* chatHintLabel_;
 	    NSTextField* chatInputField_;
 	    NSButton* chatSendButton_;
@@ -1953,6 +2086,7 @@ private:
     PlaceholderRegionView* summaryRegion_;
     NSScrollView* summaryScrollView_;
     NSTextView* summaryTextView_;
+        NSTextField* summaryEmptyStateLabel_;
 
     NSTextField* leftStatusLabel_;
     NSTextField* middleStatusLabel_;
@@ -1965,6 +2099,8 @@ private:
 - (void)refreshFromShell;
 - (void)syncInputsToShell;
 - (void)selectMainTabIndex:(NSInteger)index;
+- (void)rebuildSidebarTreeButtons;
+- (void)handleSidebarAgentClick:(id)sender;
 - (nullable NSString*)agentIdForSelectedTerminalSegment;
 - (BOOL)confirmProjectTrustMessage:(NSString*)message title:(NSString*)title;
 - (void)tickShell:(id)sender;
@@ -1989,6 +2125,26 @@ NSArray* BuildSidebarTree(const std::vector<team_app::AgentPreview>& previews) {
         [items addObject:BuildSidebarNode(preview)];
     }
     return [[NSArray alloc] initWithArray:items];
+}
+
+struct SidebarFlatItem {
+    std::string id;
+    std::string title;
+    std::string status;
+    int depth = 0;
+};
+
+std::vector<SidebarFlatItem> FlattenSidebarItems(const std::vector<team_app::AgentPreview>& previews) {
+    std::vector<SidebarFlatItem> items;
+    std::function<void(const std::vector<team_app::AgentPreview>&, int)> append =
+        [&](const std::vector<team_app::AgentPreview>& nodes, int depth) {
+            for (const auto& node : nodes) {
+                items.push_back({node.id, node.title, node.status, depth});
+                append(node.children, depth + 1);
+            }
+        };
+    append(previews, 0);
+    return items;
 }
 
 void CollectTerminalTabLabels(const std::vector<team_app::AgentPreview>& previews,
@@ -2025,6 +2181,15 @@ std::vector<std::string> FlattenTerminalAgentIds(const std::vector<team_app::Age
         };
     append(previews);
     return ids;
+}
+
+std::string BuildSidebarTreeText(const std::vector<team_app::AgentPreview>& previews) {
+    std::ostringstream out;
+    for (const auto& item : FlattenSidebarItems(previews)) {
+        out << std::string(static_cast<std::size_t>(item.depth) * 2U, ' ')
+            << "- " << item.title << " [" << item.status << "]\n";
+    }
+    return out.str();
 }
 
 NSInteger ComboIndexForLaunchPreset(LaunchPreset preset) {
@@ -2150,65 +2315,79 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     [[self window] setContentView:rootView_];
 
 	    toolbarPanel_ = [[[FlippedView alloc] initWithFrame:NSZeroRect] autorelease];
-	    StylePanel(toolbarPanel_, PanelBackgroundColor(), PanelBorderColor());
+        toolbarPanel_.wantsLayer = NO;
 	    [rootView_ addSubview:toolbarPanel_];
 
 	    sessionTitleLabel_ = MakeLabel([MacShellLabels defaultSessionTitle], AccentColor(), TitleFont());
-	    [toolbarPanel_ addSubview:sessionTitleLabel_];
+	    [rootView_ addSubview:sessionTitleLabel_];
 	    taskLabel_ = MakeLabel([MacShellLabels taskPromptLabel], LabelColor(), HeaderFont());
-	    [toolbarPanel_ addSubview:taskLabel_];
+	    [rootView_ addSubview:taskLabel_];
 	    taskHintLabel_ = MakeLabel([MacShellLabels taskPromptHint], DimColor(), BodyFont());
 	    taskHintLabel_.alignment = NSTextAlignmentRight;
-	    [toolbarPanel_ addSubview:taskHintLabel_];
+	    [rootView_ addSubview:taskHintLabel_];
 
 	    promptScrollView_ = MakeTextArea(&promptTextView_, YES);
         promptScrollView_.layer.borderColor = ControlBorderColor().CGColor;
-	    [toolbarPanel_ addSubview:promptScrollView_];
+	    [rootView_ addSubview:promptScrollView_];
 
+        teamModeGroupPanel_ = MakeChromePanel();
+        [rootView_ addSubview:teamModeGroupPanel_];
 	    teamModeLabel_ = MakeLabel([MacShellLabels teamModeLabel], LabelColor(), HeaderFont());
-	    [toolbarPanel_ addSubview:teamModeLabel_];
+	    [rootView_ addSubview:teamModeLabel_];
 	    teamModePopup_ = [[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO] autorelease];
 	    [teamModePopup_ addItemsWithTitles:[MacShellLabels teamModeOptions]];
 	    [teamModePopup_ selectItemWithTitle:@"Full"];
         StylePopupButton(teamModePopup_);
-	    [toolbarPanel_ addSubview:teamModePopup_];
+	    [rootView_ addSubview:teamModePopup_];
 
+        launcherGroupPanel_ = MakeChromePanel();
+        [rootView_ addSubview:launcherGroupPanel_];
 	    launcherLabel_ = MakeLabel([MacShellLabels launcherLabel], LabelColor(), HeaderFont());
-	    [toolbarPanel_ addSubview:launcherLabel_];
+	    [rootView_ addSubview:launcherLabel_];
 	    launcherPopup_ = [[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO] autorelease];
 	    [launcherPopup_ addItemsWithTitles:[MacShellLabels launcherOptions]];
 	    [launcherPopup_ selectItemWithTitle:@"Codex"];
         StylePopupButton(launcherPopup_);
-	    [toolbarPanel_ addSubview:launcherPopup_];
+	    [rootView_ addSubview:launcherPopup_];
 
+        fenrusGroupPanel_ = MakeChromePanel();
+        [rootView_ addSubview:fenrusGroupPanel_];
 	    fenrusLabel_ = MakeLabel([MacShellLabels fenrusLabel], LabelColor(), HeaderFont());
-	    [toolbarPanel_ addSubview:fenrusLabel_];
+	    [rootView_ addSubview:fenrusLabel_];
 	    fenrusPopup_ = [[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO] autorelease];
 	    [fenrusPopup_ addItemsWithTitles:[MacShellLabels fenrusLauncherOptions]];
         StylePopupButton(fenrusPopup_);
-	    [toolbarPanel_ addSubview:fenrusPopup_];
+	    [rootView_ addSubview:fenrusPopup_];
 
+        dangerousGroupPanel_ = MakeChromePanel();
+        [rootView_ addSubview:dangerousGroupPanel_];
     dangerousModeButton_ = [[[NSButton alloc] initWithFrame:NSZeroRect] autorelease];
     dangerousModeButton_.buttonType = NSButtonTypeSwitch;
 	    dangerousModeButton_.title = [MacShellLabels dangerousModeLabel];
 	    dangerousModeButton_.state = NSControlStateValueOn;
         StyleCheckButton(dangerousModeButton_);
-	    [toolbarPanel_ addSubview:dangerousModeButton_];
+	    [rootView_ addSubview:dangerousModeButton_];
 
+        commandGroupPanel_ = MakeChromePanel();
+        [rootView_ addSubview:commandGroupPanel_];
 	    commandLabel_ = MakeLabel([MacShellLabels commandOverrideLabel], LabelColor(), HeaderFont());
-	    [toolbarPanel_ addSubview:commandLabel_];
+	    [rootView_ addSubview:commandLabel_];
 	    commandField_ = MakeInputField([MacShellLabels commandOverridePlaceholder]);
-	    [toolbarPanel_ addSubview:commandField_];
+	    [rootView_ addSubview:commandField_];
 
+    restoreGroupPanel_ = MakeChromePanel();
+    [rootView_ addSubview:restoreGroupPanel_];
     restoreButton_ = MakeActionButton([MacShellLabels restoreButtonLabel]);
     restoreButton_.target = self;
     restoreButton_.action = @selector(handleRestore:);
-    [toolbarPanel_ addSubview:restoreButton_];
+    [rootView_ addSubview:restoreButton_];
 
+    goGroupPanel_ = MakeChromePanel();
+    [rootView_ addSubview:goGroupPanel_];
     goButton_ = MakeActionButton([MacShellLabels goButtonLabel]);
     goButton_.target = self;
     goButton_.action = @selector(handleGo:);
-    [toolbarPanel_ addSubview:goButton_];
+    [rootView_ addSubview:goButton_];
 
     sidebarPanel_ = [[[FlippedView alloc] initWithFrame:NSZeroRect] autorelease];
     StylePanel(sidebarPanel_, PanelBackgroundColor(), PanelBorderColor());
@@ -2219,40 +2398,58 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     sidebarDetailLabel_ = MakeLabel([MacShellLabels sidebarAgentsLabel], DimColor(), BodyFont());
     [sidebarPanel_ addSubview:sidebarDetailLabel_];
 
-    sidebarTreeView_ = [[[NSOutlineView alloc] initWithFrame:NSZeroRect] autorelease];
-    NSTableColumn* column = [[[NSTableColumn alloc] initWithIdentifier:@"agents"] autorelease];
-    [column setWidth:220.0];
-    [sidebarTreeView_ addTableColumn:column];
-    [sidebarTreeView_ setOutlineTableColumn:column];
-    [sidebarTreeView_ setHeaderView:nil];
-    [sidebarTreeView_ setDelegate:self];
-    [sidebarTreeView_ setDataSource:self];
-    [sidebarTreeView_ setBackgroundColor:EditBackgroundColor()];
-    [sidebarTreeView_ setRowHeight:22.0];
-    [sidebarTreeView_ setIntercellSpacing:NSMakeSize(0.0, 2.0)];
-    if ([sidebarTreeView_ respondsToSelector:@selector(setStyle:)]) {
-        [sidebarTreeView_ setStyle:NSTableViewStyleSourceList];
-    }
-
-    sidebarScrollView_ = [[[NSScrollView alloc] initWithFrame:NSZeroRect] autorelease];
-    sidebarScrollView_.hasVerticalScroller = YES;
-    sidebarScrollView_.borderType = NSNoBorder;
-    sidebarScrollView_.drawsBackground = YES;
+    sidebarTreeView_ = nil;
+    sidebarTreeContentView_ = nil;
+    sidebarScrollView_ = MakeTextArea(&sidebarTreeTextView_, NO);
     sidebarScrollView_.backgroundColor = EditBackgroundColor();
-    sidebarScrollView_.wantsLayer = YES;
     sidebarScrollView_.layer.backgroundColor = EditBackgroundColor().CGColor;
     sidebarScrollView_.layer.borderColor = PaneBorderColor().CGColor;
-    sidebarScrollView_.layer.borderWidth = 1.0;
-    sidebarScrollView_.documentView = sidebarTreeView_;
     [sidebarPanel_ addSubview:sidebarScrollView_];
+
+    sidebarTreePaneView_ = [[[WizardSidebarTreePaneView alloc] initWithFrame:NSZeroRect] autorelease];
+    [sidebarPanel_ addSubview:sidebarTreePaneView_];
 
     sidebarArtView_ = [[[WizardSidebarArtView alloc] initWithFrame:NSZeroRect] autorelease];
     StylePanel(sidebarArtView_, WizardColor(6.0, 14.0, 18.0), PaneBorderColor());
     [sidebarPanel_ addSubview:sidebarArtView_];
+    sidebarEmptyStateLabel_ = MakeWrappedLabel(
+        @"The team tree will populate here.\nUse Task Prompt above or Restore... to begin a session.",
+        DimColor(),
+        BodyFont());
+    sidebarEmptyStateLabel_.alignment = NSTextAlignmentLeft;
+    [sidebarPanel_ addSubview:sidebarEmptyStateLabel_];
 
         mainPanel_ = [[[FlippedView alloc] initWithFrame:NSZeroRect] autorelease];
         StylePanel(mainPanel_, PanelBackgroundColor(), PaneBorderColor());
         [rootView_ addSubview:mainPanel_];
+        toolbarPanel_.hidden = YES;
+        for (NSView* view in @[
+                 sessionTitleLabel_,
+                 taskLabel_,
+                 taskHintLabel_,
+                 promptScrollView_,
+                 teamModeGroupPanel_,
+                 teamModeLabel_,
+                 teamModePopup_,
+                 launcherGroupPanel_,
+                 launcherLabel_,
+                 launcherPopup_,
+                 fenrusGroupPanel_,
+                 fenrusLabel_,
+                 fenrusPopup_,
+                 dangerousGroupPanel_,
+                 dangerousModeButton_,
+                 commandGroupPanel_,
+                 commandLabel_,
+                 commandField_,
+                 restoreGroupPanel_,
+                 restoreButton_,
+                 goGroupPanel_,
+                 goButton_,
+             ]) {
+            [view removeFromSuperview];
+            [mainPanel_ addSubview:view];
+        }
 
         mainTabSelector_ = [[[NSSegmentedControl alloc] initWithFrame:NSZeroRect] autorelease];
         [mainTabSelector_ setSegmentCount:3];
@@ -2275,6 +2472,12 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
 	    chatTranscriptScrollView_ = MakeTextArea(&chatTranscriptView_, NO);
         chatTranscriptScrollView_.layer.borderColor = PaneBorderColor().CGColor;
 	    [chatView addSubview:chatTranscriptScrollView_];
+        chatEmptyStateLabel_ = MakeWrappedLabel(
+            @"Leaders Chat will appear here after a run starts.\nPick a mode and launcher above, then press Go or restore a saved session.",
+            DimColor(),
+            BodyFont());
+        chatEmptyStateLabel_.alignment = NSTextAlignmentLeft;
+        [chatView addSubview:chatEmptyStateLabel_];
 	    chatHintLabel_ = MakeLabel([MacShellLabels chatHintLabel], DimColor(), BodyFont());
 	    [chatView addSubview:chatHintLabel_];
 	    chatInputField_ = MakeInputField(@"Type a message to the team.");
@@ -2290,10 +2493,11 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
 
     terminalViewContainer_ = [[[FlippedView alloc] initWithFrame:NSZeroRect] autorelease];
     terminalTabs_ = [[[NSSegmentedControl alloc] initWithFrame:NSZeroRect] autorelease];
-    terminalTabs_.segmentCount = 1;
+    terminalTabs_.segmentCount = 0;
     terminalTabs_.target = self;
     terminalTabs_.action = @selector(handleTerminalTabChange:);
     StyleSegmentedControl(terminalTabs_, BodyFont());
+    terminalTabs_.hidden = YES;
     [terminalViewContainer_ addSubview:terminalTabs_];
     terminalMetaLabel_ = MakeLabel([MacShellLabels terminalMetaPlaceholder], TextColor(), BodyFont());
     [terminalViewContainer_ addSubview:terminalMetaLabel_];
@@ -2332,7 +2536,14 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     [summaryView addSubview:summaryRegion_];
     summaryScrollView_ = MakeTextArea(&summaryTextView_, NO);
     summaryScrollView_.layer.borderColor = PaneBorderColor().CGColor;
+    summaryScrollView_.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     [summaryRegion_.contentView addSubview:summaryScrollView_];
+    summaryEmptyStateLabel_ = MakeWrappedLabel(
+        @"Structured plan, execution, and validation notes will appear here.\nStart a task or restore a session to populate the summary view.",
+        DimColor(),
+        BodyFont());
+    summaryEmptyStateLabel_.alignment = NSTextAlignmentLeft;
+    [summaryRegion_.contentView addSubview:summaryEmptyStateLabel_];
     NSTabViewItem* summaryTab = [[[NSTabViewItem alloc] initWithIdentifier:@"summary"] autorelease];
     summaryTab.label = [MacShellLabels summaryTabLabel];
     summaryTab.view = summaryView;
@@ -2362,7 +2573,7 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     const CGFloat height = NSHeight(bounds);
     toolbarPanel_.frame = NSMakeRect(kMargin, kMargin, width - (kMargin * 2.0), kToolbarHeight);
     statusStrip_.frame = NSMakeRect(kMargin, height - kStatusHeight - 8.0, width - (kMargin * 2.0), kStatusHeight);
-    const CGFloat contentTop = NSMaxY(toolbarPanel_.frame) + 14.0;
+    const CGFloat contentTop = NSMaxY(toolbarPanel_.frame) + 10.0;
     const CGFloat contentBottom = NSMinY(statusStrip_.frame) - 12.0;
     const CGFloat contentHeight = MAX(280.0, contentBottom - contentTop);
     sidebarPanel_.frame = NSMakeRect(kMargin, contentTop, kSidebarWidth, contentHeight);
@@ -2371,22 +2582,36 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
                                   width - NSMaxX(sidebarPanel_.frame) - (kMargin + 12.0),
                                   contentHeight);
 
-	    const CGFloat toolbarWidth = NSWidth(toolbarPanel_.frame);
-	    sessionTitleLabel_.frame = NSMakeRect(16.0, 12.0, toolbarWidth - 32.0, 22.0);
-	    taskLabel_.frame = NSMakeRect(16.0, 38.0, 160.0, 18.0);
-	    taskHintLabel_.frame = NSMakeRect(MAX(220.0, toolbarWidth - 388.0), 38.0, 372.0, 18.0);
-	    promptScrollView_.frame = NSMakeRect(16.0, 60.0, toolbarWidth - 208.0, 68.0);
-	    restoreButton_.frame = NSMakeRect(toolbarWidth - 204.0, 60.0, 112.0, 72.0);
-	    goButton_.frame = NSMakeRect(toolbarWidth - 80.0, 60.0, 64.0, 72.0);
-	    teamModeLabel_.frame = NSMakeRect(16.0, 136.0, 120.0, 18.0);
-	    launcherLabel_.frame = NSMakeRect(146.0, 136.0, 120.0, 18.0);
-	    fenrusLabel_.frame = NSMakeRect(290.0, 136.0, 120.0, 18.0);
-	    commandLabel_.frame = NSMakeRect(566.0, 136.0, 180.0, 18.0);
-	    teamModePopup_.frame = NSMakeRect(16.0, 158.0, 120.0, 28.0);
-	    launcherPopup_.frame = NSMakeRect(146.0, 158.0, 130.0, 28.0);
-	    fenrusPopup_.frame = NSMakeRect(290.0, 158.0, 130.0, 28.0);
-	    dangerousModeButton_.frame = NSMakeRect(434.0, 160.0, 118.0, 24.0);
-	    commandField_.frame = NSMakeRect(566.0, 158.0, toolbarWidth - 582.0, 28.0);
+        const CGFloat mainPanelWidth = NSWidth(mainPanel_.frame);
+        const CGFloat mainPanelHeight = NSHeight(mainPanel_.frame);
+        const CGFloat mainControlDeckHeight = 186.0;
+        sessionTitleLabel_.frame = NSMakeRect(16.0, 10.0, mainPanelWidth - 32.0, 22.0);
+        taskLabel_.frame = NSMakeRect(16.0, 36.0, 160.0, 18.0);
+        taskHintLabel_.frame = NSMakeRect(MAX(220.0, mainPanelWidth - 388.0), 36.0, 372.0, 18.0);
+        promptScrollView_.frame = NSMakeRect(16.0, 58.0, mainPanelWidth - 224.0, 68.0);
+        restoreGroupPanel_.frame = NSMakeRect(mainPanelWidth - 216.0, 54.0, 122.0, 80.0);
+        restoreButton_.frame = NSMakeRect(mainPanelWidth - 210.0, 62.0, 110.0, 64.0);
+        goGroupPanel_.frame = NSMakeRect(mainPanelWidth - 88.0, 54.0, 72.0, 80.0);
+        goButton_.frame = NSMakeRect(mainPanelWidth - 84.0, 62.0, 64.0, 64.0);
+
+        teamModeGroupPanel_.frame = NSMakeRect(12.0, 130.0, 128.0, 58.0);
+        teamModeLabel_.frame = NSMakeRect(20.0, 134.0, 108.0, 18.0);
+        teamModePopup_.frame = NSMakeRect(18.0, 155.0, 116.0, 28.0);
+
+        launcherGroupPanel_.frame = NSMakeRect(144.0, 130.0, 132.0, 58.0);
+        launcherLabel_.frame = NSMakeRect(152.0, 134.0, 112.0, 18.0);
+        launcherPopup_.frame = NSMakeRect(150.0, 155.0, 120.0, 28.0);
+
+        fenrusGroupPanel_.frame = NSMakeRect(280.0, 130.0, 132.0, 58.0);
+        fenrusLabel_.frame = NSMakeRect(288.0, 134.0, 112.0, 18.0);
+        fenrusPopup_.frame = NSMakeRect(286.0, 155.0, 120.0, 28.0);
+
+        dangerousGroupPanel_.frame = NSMakeRect(416.0, 130.0, 140.0, 58.0);
+        dangerousModeButton_.frame = NSMakeRect(424.0, 154.0, 122.0, 28.0);
+
+        commandGroupPanel_.frame = NSMakeRect(562.0, 130.0, mainPanelWidth - 578.0, 58.0);
+        commandLabel_.frame = NSMakeRect(570.0, 134.0, 180.0, 18.0);
+        commandField_.frame = NSMakeRect(568.0, 155.0, mainPanelWidth - 590.0, 28.0);
 
     const CGFloat sidebarInnerWidth = NSWidth(sidebarPanel_.frame) - 24.0;
     sidebarHeaderLabel_.frame = NSMakeRect(12.0, 10.0, sidebarInnerWidth, 18.0);
@@ -2397,12 +2622,17 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
                                           treeTop,
                                           sidebarInnerWidth,
                                           MAX(140.0, artTop - treeTop - 12.0));
+    sidebarTreePaneView_.frame = sidebarScrollView_.frame;
+    UpdateTextAreaDocumentLayout(sidebarScrollView_);
     sidebarArtView_.frame = NSMakeRect(12.0, artTop, sidebarInnerWidth, kSidebarArtHeight);
+    sidebarEmptyStateLabel_.frame = NSInsetRect(sidebarScrollView_.frame, 14.0, 18.0);
+    [self rebuildSidebarTreeButtons];
 
-        const CGFloat mainPanelWidth = NSWidth(mainPanel_.frame);
-        const CGFloat mainPanelHeight = NSHeight(mainPanel_.frame);
-        mainTabSelector_.frame = NSMakeRect(12.0, 10.0, 312.0, 30.0);
-        mainTabs_.frame = NSMakeRect(12.0, 48.0, mainPanelWidth - 24.0, mainPanelHeight - 60.0);
+        mainTabSelector_.frame = NSMakeRect(12.0, mainControlDeckHeight + 8.0, 312.0, 30.0);
+        mainTabs_.frame = NSMakeRect(12.0,
+                                     mainControlDeckHeight + 46.0,
+                                     mainPanelWidth - 24.0,
+                                     MAX(220.0, mainPanelHeight - (mainControlDeckHeight + 58.0)));
 	    NSRect tabRect = mainTabs_.bounds;
 	    NSView* chatView = [[mainTabs_ tabViewItemAtIndex:0] view];
 	    NSView* summaryView = [[mainTabs_ tabViewItemAtIndex:2] view];
@@ -2413,15 +2643,24 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
 	    const CGFloat tabWidth = NSWidth(tabRect);
 	    const CGFloat tabHeight = NSHeight(tabRect);
 	    chatTranscriptScrollView_.frame = NSMakeRect(12.0, 12.0, tabWidth - 24.0, MAX(180.0, tabHeight - 102.0));
+        chatEmptyStateLabel_.frame = NSInsetRect(chatTranscriptScrollView_.frame, 18.0, 24.0);
 	    chatHintLabel_.frame = NSMakeRect(12.0, tabHeight - 72.0, tabWidth - 108.0, 18.0);
 	    chatInputField_.frame = NSMakeRect(12.0, tabHeight - 46.0, tabWidth - 108.0, 28.0);
 	    chatSendButton_.frame = NSMakeRect(tabWidth - 84.0, tabHeight - 46.0, 72.0, 28.0);
 
-	    terminalTabs_.frame = NSMakeRect(12.0, 12.0, MAX(220.0, tabWidth - 24.0), 28.0);
-	    terminalMetaLabel_.frame = NSMakeRect(12.0, 46.0, tabWidth - 300.0, 18.0);
-	    terminalModePopup_.frame = NSMakeRect(tabWidth - 248.0, 42.0, 108.0, 26.0);
-	    terminalTraceButton_.frame = NSMakeRect(tabWidth - 128.0, 42.0, 116.0, 22.0);
-	    terminalView_.frame = NSMakeRect(12.0, 76.0, tabWidth - 24.0, MAX(180.0, tabHeight - 176.0));
+    const BOOL terminalTabsVisible = !terminalTabs_.hidden && terminalTabs_.segmentCount > 0;
+    const CGFloat terminalTabsTop = 12.0;
+    const CGFloat terminalMetaTop = terminalTabsVisible ? 46.0 : 12.0;
+    const CGFloat terminalControlsTop = terminalTabsVisible ? 42.0 : 8.0;
+    const CGFloat terminalBodyTop = terminalTabsVisible ? 76.0 : 42.0;
+	    terminalTabs_.frame = NSMakeRect(12.0, terminalTabsTop, MAX(220.0, tabWidth - 24.0), 28.0);
+	    terminalMetaLabel_.frame = NSMakeRect(12.0, terminalMetaTop, tabWidth - 300.0, 18.0);
+	    terminalModePopup_.frame = NSMakeRect(tabWidth - 248.0, terminalControlsTop, 108.0, 26.0);
+	    terminalTraceButton_.frame = NSMakeRect(tabWidth - 128.0, terminalControlsTop, 116.0, 22.0);
+	    terminalView_.frame = NSMakeRect(12.0,
+                                         terminalBodyTop,
+                                         tabWidth - 24.0,
+                                         MAX(180.0, tabHeight - (terminalBodyTop + 100.0)));
 	    terminalHintLabel_.frame = NSMakeRect(12.0, tabHeight - 72.0, tabWidth - 108.0, 18.0);
 	    terminalInputField_.frame = NSMakeRect(12.0, tabHeight - 46.0, tabWidth - 108.0, 28.0);
 	    terminalSendButton_.frame = NSMakeRect(tabWidth - 84.0, tabHeight - 46.0, 72.0, 28.0);
@@ -2429,6 +2668,7 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     summaryRegion_.frame = NSMakeRect(12.0, 12.0, tabWidth - 24.0, tabHeight - 24.0);
     [summaryRegion_ layoutSubtreeIfNeeded];
     summaryScrollView_.frame = summaryRegion_.contentView.bounds;
+    summaryEmptyStateLabel_.frame = NSInsetRect(summaryRegion_.contentView.bounds, 18.0, 20.0);
 
     const CGFloat statusWidth = NSWidth(statusStrip_.frame);
     const CGFloat leftColumnWidth = 290.0;
@@ -2450,8 +2690,7 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
         cachedSidebarSignature_ = sidebarSignature;
         [treeItems_ release];
         treeItems_ = BuildSidebarTree(preview_.agents);
-        [sidebarTreeView_ reloadData];
-        [sidebarTreeView_ expandItem:nil expandChildren:YES];
+        [self rebuildSidebarTreeButtons];
     }
 
     NSString* promptText = ToNSString(shell_->promptTextValue());
@@ -2471,18 +2710,30 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
         sessionTitleLabel_.stringValue = ToolbarSessionTitle(preview_);
         [[self window] setTitle:[MacShellLabels windowTitleForSessionTitle:ToNSString(preview_.session_title)]];
     }
+    const BOOL hasSidebarAgents = !preview_.agents.empty();
+    sidebarScrollView_.hidden = YES;
+    sidebarTreePaneView_.hidden = !hasSidebarAgents;
+    sidebarEmptyStateLabel_.hidden = hasSidebarAgents;
     NSString* sidebarDetail = SidebarDetailText(preview_);
     if (![sidebarDetailLabel_.stringValue isEqualToString:sidebarDetail]) {
         sidebarDetailLabel_.stringValue = sidebarDetail;
+    }
+    sidebarHeaderLabel_.hidden = hasSidebarAgents;
+    sidebarDetailLabel_.hidden = hasSidebarAgents;
+    if (hasSidebarAgents) {
+        sidebarTreePaneView_.headerText = @"TEAM TREE";
+        sidebarTreePaneView_.bodyText = ToNSString(BuildSidebarTreeText(preview_.agents));
     }
     if (cachedChatTranscript_ != preview_.chat_transcript) {
         cachedChatTranscript_ = preview_.chat_transcript;
         chatTranscriptView_.string = ToNSString(preview_.chat_transcript);
     }
+    chatEmptyStateLabel_.hidden = !cachedChatTranscript_.empty();
     if (cachedSummaryText_ != preview_.summary) {
         cachedSummaryText_ = preview_.summary;
         summaryTextView_.string = ToNSString(preview_.summary);
     }
+    summaryEmptyStateLabel_.hidden = !cachedSummaryText_.empty();
     if (cachedSummaryDetail_ != preview_.summary_detail) {
         cachedSummaryDetail_ = preview_.summary_detail;
         summaryRegion_.detailText = ToNSString(preview_.summary_detail);
@@ -2506,24 +2757,44 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     [terminalModePopup_ selectItemWithTitle:PopupTitleForTerminalMode(shell_->terminalPresentationModeValue())];
     RefreshPopupSelectionChrome(terminalModePopup_);
 
+    const NSInteger previousSegmentCount = terminalTabs_.segmentCount;
+    const BOOL terminalTabsWereHidden = terminalTabs_.hidden;
+    NSString* previousSelectedAgentId = nil;
+    if (terminalTabs_.selectedSegment >= 0 &&
+        terminalTabs_.selectedSegment < (NSInteger)[terminalAgentIds_ count]) {
+        previousSelectedAgentId =
+            [terminalAgentIds_ objectAtIndex:(NSUInteger)terminalTabs_.selectedSegment];
+    }
+
     NSMutableArray<NSString*>* labels = [NSMutableArray array];
     NSMutableArray<NSString*>* ids = [NSMutableArray array];
     CollectTerminalTabLabels(preview_.agents, labels, ids);
-    if ([labels count] == 0) {
-        [labels addObject:@"Erasmus"];
-        [ids addObject:@"erasmus"];
-    }
     [terminalAgentIds_ release];
     terminalAgentIds_ = [[NSArray alloc] initWithArray:ids];
     terminalTabs_.segmentCount = [labels count];
-    NSInteger selected = 0;
+    terminalTabs_.hidden = ([labels count] == 0);
+    NSInteger selected = -1;
+    NSString* selectedAgentId = ToNSString(shell_->selectedTerminalAgentIdValue());
+    if ([selectedAgentId length] == 0) {
+        selectedAgentId = previousSelectedAgentId;
+    }
     for (NSUInteger index = 0; index < [labels count]; ++index) {
         [terminalTabs_ setLabel:[labels objectAtIndex:index] forSegment:index];
-        if (ToStdString([ids objectAtIndex:index]) == shell_->selectedTerminalAgentIdValue()) {
+        if (selectedAgentId != nil && [[ids objectAtIndex:index] isEqualToString:selectedAgentId]) {
             selected = static_cast<NSInteger>(index);
         }
     }
+    if (selected < 0 && [ids count] > 0) {
+        selected = 0;
+        shell_->setSelectedTerminalAgentId(ToStdString([ids objectAtIndex:0]));
+    } else if ([ids count] == 0) {
+        shell_->setSelectedTerminalAgentId("");
+    }
     terminalTabs_.selectedSegment = selected;
+    if (terminalTabsWereHidden != terminalTabs_.hidden ||
+        previousSegmentCount != terminalTabs_.segmentCount) {
+        [self layoutShell];
+    }
     terminalTraceButton_.state = shell_->terminalShowLowSignal() ? NSControlStateValueOn
                                                                  : NSControlStateValueOff;
     const std::string terminalMeta = shell_->terminalMetaTextValue();
@@ -2549,6 +2820,7 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
         cachedStatusRight_ = shell_->rightStatus();
         rightStatusLabel_.stringValue = ToNSString(cachedStatusRight_);
     }
+    [self rebuildSidebarTreeButtons];
 }
 
 - (BOOL)confirmProjectTrustMessage:(NSString*)message title:(NSString*)title {
@@ -2588,6 +2860,39 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
         [mainTabs_ selectTabViewItemAtIndex:index];
     }
     shell_->setCurrentTab((int)index);
+}
+
+- (void)rebuildSidebarTreeButtons {
+    if (sidebarTreeTextView_ == nil || sidebarScrollView_ == nil) {
+        return;
+    }
+    const std::string text = BuildSidebarTreeText(preview_.agents);
+    NSString* sidebarText = text.empty()
+                                ? @""
+                                : [NSString stringWithFormat:@"TEAM TREE\n%@",
+                                                           ToNSString(text)];
+    if (![sidebarTreeTextView_.string isEqualToString:sidebarText]) {
+        sidebarTreeTextView_.string = sidebarText;
+        UpdateTextAreaDocumentLayout(sidebarScrollView_);
+        [[sidebarScrollView_ contentView] scrollToPoint:NSZeroPoint];
+        [sidebarScrollView_ reflectScrolledClipView:sidebarScrollView_.contentView];
+    }
+}
+
+- (void)handleSidebarAgentClick:(id)sender {
+    NSString* agentId = nil;
+    if ([sender isKindOfClass:[NSGestureRecognizer class]]) {
+        agentId = ((NSGestureRecognizer*)sender).view.identifier;
+    } else if ([sender respondsToSelector:@selector(identifier)]) {
+        agentId = [sender identifier];
+    }
+    if (agentId == nil || agentId.length == 0) {
+        return;
+    }
+    shell_->noteExplicitTerminalSelection();
+    shell_->setSelectedTerminalAgentId(ToStdString(agentId));
+    [self selectMainTabIndex:1];
+    [self refreshFromShell];
 }
 
 - (void)applyAutomationText:(NSString*)text forControl:(NSString*)control {
@@ -2649,7 +2954,10 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     }
     if ([key isEqualToString:@"agent_tab"] || [key isEqualToString:@"terminal_tab"]) {
         if (index >= 0 && index < terminalTabs_.segmentCount) {
+            shell_->noteExplicitTerminalSelection();
             terminalTabs_.selectedSegment = index;
+            shell_->setSelectedTerminalAgentId(
+                ToStdString([terminalAgentIds_ objectAtIndex:(NSUInteger)index]));
             [self selectMainTabIndex:1];
         }
     }
@@ -2661,7 +2969,9 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     }
     for (NSInteger index = 0; index < (NSInteger)[terminalAgentIds_ count]; ++index) {
         if ([[terminalAgentIds_ objectAtIndex:(NSUInteger)index] isEqualToString:agentId]) {
+            shell_->noteExplicitTerminalSelection();
             terminalTabs_.selectedSegment = index;
+            shell_->setSelectedTerminalAgentId(ToStdString(agentId));
             [self selectMainTabIndex:1];
             break;
         }
@@ -2769,7 +3079,7 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
 }
 
 - (nullable NSString*)agentIdForSelectedTerminalSegment {
-    NSInteger selected = MAX(0, terminalTabs_.selectedSegment);
+    NSInteger selected = terminalTabs_.selectedSegment;
     if (selected < 0 || selected >= (NSInteger)[terminalAgentIds_ count]) {
         return nil;
     }
@@ -2911,6 +3221,7 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
 - (void)handleTerminalTabChange:(id)sender {
     (void)sender;
     NSString* agentId = [self agentIdForSelectedTerminalSegment];
+    shell_->noteExplicitTerminalSelection();
     shell_->setSelectedTerminalAgentId(ToStdString(agentId));
     [self refreshFromShell];
 }
@@ -2962,6 +3273,7 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     NSOutlineView* outline = (NSOutlineView*)notification.object;
     id item = [outline itemAtRow:outline.selectedRow];
     if (item != nil) {
+        shell_->noteExplicitTerminalSelection();
         shell_->setSelectedTerminalAgentId(ToStdString([item agentId]));
         [self refreshFromShell];
     }

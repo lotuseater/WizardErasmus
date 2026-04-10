@@ -51,8 +51,7 @@ NSColor* InnerBackgroundColor() {
 @property(nonatomic, strong, readwrite) NSTextField* titleLabel;
 @property(nonatomic, strong, readwrite) NSTextField* detailLabel;
 @property(nonatomic, strong, readwrite) NSView* contentView;
-@property(nonatomic, strong) NSLayoutConstraint* contentTopWithDetailConstraint;
-@property(nonatomic, strong) NSLayoutConstraint* contentTopWithoutDetailConstraint;
+@property(nonatomic, strong) NSView* accentStrip;
 @property(nonatomic, assign) BOOL detailVisible;
 
 - (void)syncDetailVisibility;
@@ -69,7 +68,6 @@ NSColor* InnerBackgroundColor() {
 
     _titleText = [title copy];
     _detailText = [detailText copy];
-    self.translatesAutoresizingMaskIntoConstraints = NO;
     self.wantsLayer = YES;
     self.layer.backgroundColor = PanelBackgroundColor().CGColor;
     self.layer.borderColor = PanelBorderColor().CGColor;
@@ -77,51 +75,26 @@ NSColor* InnerBackgroundColor() {
     self.layer.cornerRadius = 0.0;
     self.layer.masksToBounds = YES;
 
-    NSView* accentStrip = [[NSView alloc] initWithFrame:NSZeroRect];
-    accentStrip.translatesAutoresizingMaskIntoConstraints = NO;
-    accentStrip.wantsLayer = YES;
-    accentStrip.layer.backgroundColor = AccentColor().CGColor;
-    [self addSubview:accentStrip];
+    _accentStrip = [[NSView alloc] initWithFrame:NSZeroRect];
+    _accentStrip.wantsLayer = YES;
+    _accentStrip.layer.backgroundColor = AccentColor().CGColor;
+    [self addSubview:_accentStrip];
 
     _titleLabel = MakeLabel(_titleText, 14.0, HeaderColor(), NSFontWeightSemibold);
+    _titleLabel.translatesAutoresizingMaskIntoConstraints = YES;
     [self addSubview:_titleLabel];
 
     _detailLabel = MakeLabel(_detailText ?: @"", 12.0, DetailColor(), NSFontWeightRegular);
+    _detailLabel.translatesAutoresizingMaskIntoConstraints = YES;
     [self addSubview:_detailLabel];
 
     _contentView = [[NSView alloc] initWithFrame:NSZeroRect];
-    _contentView.translatesAutoresizingMaskIntoConstraints = NO;
     _contentView.wantsLayer = YES;
     _contentView.layer.backgroundColor = InnerBackgroundColor().CGColor;
     _contentView.layer.borderColor = PanelBorderColor().CGColor;
     _contentView.layer.borderWidth = 1.0;
     _contentView.layer.cornerRadius = 0.0;
     [self addSubview:_contentView];
-
-    _contentTopWithDetailConstraint =
-        [_contentView.topAnchor constraintEqualToAnchor:_detailLabel.bottomAnchor constant:12.0];
-    _contentTopWithoutDetailConstraint =
-        [_contentView.topAnchor constraintEqualToAnchor:_titleLabel.bottomAnchor constant:12.0];
-
-    [NSLayoutConstraint activateConstraints:@[
-        [accentStrip.topAnchor constraintEqualToAnchor:self.topAnchor],
-        [accentStrip.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
-        [accentStrip.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
-        [accentStrip.heightAnchor constraintEqualToConstant:3.0],
-
-        [_titleLabel.topAnchor constraintEqualToAnchor:self.topAnchor constant:14.0],
-        [_titleLabel.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:16.0],
-        [_titleLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.trailingAnchor constant:-16.0],
-
-        [_detailLabel.topAnchor constraintEqualToAnchor:_titleLabel.bottomAnchor constant:4.0],
-        [_detailLabel.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:16.0],
-        [_detailLabel.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-16.0],
-
-        [_contentView.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:16.0],
-        [_contentView.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-16.0],
-        [_contentView.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-16.0],
-        [_contentView.heightAnchor constraintGreaterThanOrEqualToConstant:72.0],
-    ]];
 
     [self syncDetailVisibility];
     return self;
@@ -144,14 +117,47 @@ NSColor* InnerBackgroundColor() {
 
 - (void)syncDetailVisibility {
     const BOOL hasDetail = self.detailText.length > 0;
-    if (self.detailVisible == hasDetail) {
-        return;
-    }
     self.detailVisible = hasDetail;
     self.detailLabel.hidden = !hasDetail;
     self.detailLabel.alphaValue = hasDetail ? 1.0 : 0.0;
-    self.contentTopWithDetailConstraint.active = hasDetail;
-    self.contentTopWithoutDetailConstraint.active = !hasDetail;
+    [self setNeedsLayout:YES];
+}
+
+- (void)layout {
+    [super layout];
+
+    const CGFloat width = NSWidth(self.bounds);
+    const CGFloat height = NSHeight(self.bounds);
+    self.accentStrip.frame = NSMakeRect(0.0, 0.0, width, 3.0);
+
+    const CGFloat horizontalInset = 16.0;
+    self.titleLabel.frame = NSMakeRect(horizontalInset, 14.0, MAX(40.0, width - horizontalInset * 2.0), 20.0);
+
+    CGFloat contentTop = 46.0;
+    if (self.detailVisible) {
+        NSSize detailSize = NSZeroSize;
+        if (self.detailLabel.cell != nil) {
+            detailSize = [self.detailLabel.cell cellSizeForBounds:NSMakeRect(0.0,
+                                                                             0.0,
+                                                                             MAX(40.0, width - horizontalInset * 2.0),
+                                                                             CGFLOAT_MAX)];
+        } else {
+            detailSize = self.detailLabel.intrinsicContentSize;
+        }
+        const CGFloat detailHeight = MAX(18.0, ceil(detailSize.height));
+        self.detailLabel.frame =
+            NSMakeRect(horizontalInset, 38.0, MAX(40.0, width - horizontalInset * 2.0), detailHeight);
+        contentTop = NSMaxY(self.detailLabel.frame) + 10.0;
+    } else {
+        self.detailLabel.frame = NSZeroRect;
+    }
+
+    const CGFloat bottomInset = 16.0;
+    const CGFloat contentHeight = MAX(72.0, height - contentTop - bottomInset);
+    self.contentView.frame = NSMakeRect(horizontalInset,
+                                        contentTop,
+                                        MAX(40.0, width - horizontalInset * 2.0),
+                                        contentHeight);
 }
 
 @end

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import time
 import uuid
@@ -135,6 +136,117 @@ def write_json(path: Path, payload: object) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     return path
+
+
+def find_macos_window(*, pid: int | None = None,
+                      owner_hint: str = "Wizard Team App",
+                      title_hint: str = "Wizard Erasmus") -> dict:
+    pid_literal = "nil" if pid is None else str(pid)
+    script = f"""
+import Cocoa
+import CoreGraphics
+import Foundation
+
+let targetPid: pid_t? = {pid_literal}
+let ownerHint = {json.dumps(owner_hint)}
+let titleHint = {json.dumps(title_hint)}
+let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+
+struct Candidate {{
+    let id: Int
+    let area: Double
+    let x: Double
+    let y: Double
+    let width: Double
+    let height: Double
+    let screenWidth: Double
+    let screenHeight: Double
+}}
+
+var matches: [Candidate] = []
+let mainScreenFrame = NSScreen.main?.frame ?? .zero
+for window in windows {{
+    let owner = window[kCGWindowOwnerName as String] as? String ?? ""
+    let title = window[kCGWindowName as String] as? String ?? ""
+    let pidValue = window[kCGWindowOwnerPID as String] as? Int ?? -1
+    if let targetPid, pidValue != Int(targetPid) {{
+        continue
+    }}
+    if !owner.contains(ownerHint) && !title.contains(titleHint) && !title.contains(ownerHint) {{
+        continue
+    }}
+    guard let number = window[kCGWindowNumber as String] as? Int else {{
+        continue
+    }}
+    let bounds = window[kCGWindowBounds as String] as? [String: Any] ?? [:]
+    let width = bounds["Width"] as? Double ?? 0
+    let height = bounds["Height"] as? Double ?? 0
+    let x = bounds["X"] as? Double ?? 0
+    let y = bounds["Y"] as? Double ?? 0
+    let area = width * height
+    if area < 1 {{
+        continue
+    }}
+    matches.append(Candidate(id: number,
+                             area: area,
+                             x: x,
+                             y: y,
+                             width: width,
+                             height: height,
+                             screenWidth: mainScreenFrame.width,
+                             screenHeight: mainScreenFrame.height))
+}}
+
+if let best = matches.max(by: {{ $0.area < $1.area }}) {{
+    let payload: [String: Any] = [
+        "id": best.id,
+        "x": best.x,
+        "y": best.y,
+        "width": best.width,
+        "height": best.height,
+        "screen_width": best.screenWidth,
+        "screen_height": best.screenHeight,
+    ]
+    let data = try! JSONSerialization.data(withJSONObject: payload, options: [])
+    print(String(data: data, encoding: .utf8)!)
+}}
+"""
+    result = subprocess.run(
+        ["swift", "-"],
+        input=script,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"swift window lookup failed: {result.stderr.strip() or result.stdout.strip()}")
+    value = result.stdout.strip()
+    if not value:
+        raise RuntimeError(f"no visible macOS window matched pid={pid}")
+    return json.loads(value)
+
+
+def find_macos_window_id(*, pid: int | None = None,
+                         owner_hint: str = "Wizard Team App",
+                         title_hint: str = "Wizard Erasmus") -> int:
+    return int(find_macos_window(pid=pid, owner_hint=owner_hint, title_hint=title_hint)["id"])
+
+
+def capture_macos_window(path: str | Path, *, pid: int | None = None,
+                         owner_hint: str = "Wizard Team App",
+                         title_hint: str = "Wizard Erasmus") -> Path:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    window_id = find_macos_window_id(pid=pid, owner_hint=owner_hint, title_hint=title_hint)
+    subprocess.run(
+        ["screencapture", "-x", "-l", str(window_id), str(target)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    if not target.exists():
+        raise RuntimeError(f"screencapture did not produce {target}")
+    return target
 
 
 class AutomationClient:

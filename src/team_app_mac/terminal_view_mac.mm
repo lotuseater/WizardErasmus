@@ -24,14 +24,19 @@ NSColor* WizardColor(CGFloat red, CGFloat green, CGFloat blue) {
         titleText_ = [@"Terminal" copy];
         bodyText_ = [@"" copy];
         [self setWantsLayer:YES];
+        self.layer.backgroundColor = WizardColor(0.0, 0.0, 0.0).CGColor;
+        self.layer.borderColor = WizardColor(0.0, 168.0, 180.0).CGColor;
+        self.layer.borderWidth = 2.0;
+        self.layer.cornerRadius = 0.0;
 
         scrollView_ = [[NSScrollView alloc] initWithFrame:NSZeroRect];
-        scrollView_.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         scrollView_.hasVerticalScroller = YES;
         scrollView_.hasHorizontalScroller = NO;
         scrollView_.borderType = NSNoBorder;
         scrollView_.drawsBackground = YES;
         scrollView_.backgroundColor = WizardColor(0.0, 8.0, 10.0);
+        scrollView_.wantsLayer = YES;
+        scrollView_.layer.backgroundColor = WizardColor(0.0, 8.0, 10.0).CGColor;
 
         textView_ = [[NSTextView alloc] initWithFrame:NSZeroRect];
         textView_.editable = NO;
@@ -43,6 +48,11 @@ NSColor* WizardColor(CGFloat red, CGFloat green, CGFloat blue) {
         textView_.verticallyResizable = YES;
         textView_.horizontallyResizable = NO;
         textView_.insertionPointColor = WizardColor(255.0, 253.0, 85.0);
+        textView_.focusRingType = NSFocusRingTypeNone;
+        textView_.textContainerInset = NSMakeSize(8.0, 10.0);
+        textView_.minSize = NSMakeSize(0.0, 0.0);
+        textView_.maxSize = NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX);
+        textView_.autoresizingMask = NSViewWidthSizable;
         [[textView_ textContainer] setContainerSize:NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX)];
         [[textView_ textContainer] setWidthTracksTextView:YES];
         scrollView_.documentView = textView_;
@@ -66,11 +76,13 @@ NSColor* WizardColor(CGFloat red, CGFloat green, CGFloat blue) {
 - (void)configureWithTitle:(NSString*)titleText bodyText:(NSString*)bodyText {
     [titleText_ release];
     titleText_ = [titleText copy];
+    const BOOL wasPinnedToBottom = [[self automationMetrics][@"pinned_to_bottom"] boolValue];
     NSString* nextBodyText = [bodyText copy];
     if (![bodyText_ isEqualToString:nextBodyText]) {
         [bodyText_ release];
         bodyText_ = nextBodyText;
         textView_.string = bodyText_ ?: @"";
+        [self updateDocumentLayoutPreservingBottom:wasPinnedToBottom];
     } else {
         [nextBodyText release];
     }
@@ -122,21 +134,46 @@ NSColor* WizardColor(CGFloat red, CGFloat green, CGFloat blue) {
 
 - (void)drawRect:(NSRect)dirtyRect {
     [super drawRect:dirtyRect];
+}
 
-    [[WizardColor(0.0, 0.0, 0.0) colorWithAlphaComponent:1.0] setFill];
-    NSRectFill(dirtyRect);
+- (void)layout {
+    [super layout];
+    scrollView_.frame = NSInsetRect(self.bounds, 12.0, 12.0);
+    [self updateDocumentLayoutPreservingBottom:[[self automationMetrics][@"pinned_to_bottom"] boolValue]];
+}
 
-    NSRect bounds = self.bounds;
-    NSBezierPath* outer = [NSBezierPath bezierPathWithRect:NSInsetRect(bounds, 1.0, 1.0)];
-    [WizardColor(0.0, 168.0, 180.0) setStroke];
-    [outer setLineWidth:2.0];
-    [outer stroke];
+- (void)updateDocumentLayoutPreservingBottom:(BOOL)pinnedToBottom {
+    if (textView_ == nil || scrollView_ == nil) {
+        return;
+    }
 
-    NSRect inner = NSInsetRect(bounds, 10.0, 10.0);
-    [[WizardColor(0.0, 8.0, 10.0) colorWithAlphaComponent:1.0] setFill];
-    NSBezierPath* innerPath = [NSBezierPath bezierPathWithRect:inner];
-    [innerPath fill];
-    scrollView_.frame = NSInsetRect(inner, 8.0, 8.0);
+    const NSSize contentSize = scrollView_.contentSize;
+    if (contentSize.width <= 1.0 || contentSize.height <= 1.0) {
+        return;
+    }
+
+    NSTextContainer* textContainer = textView_.textContainer;
+    NSLayoutManager* layoutManager = textView_.layoutManager;
+    if (textContainer == nil || layoutManager == nil) {
+        return;
+    }
+
+    textContainer.containerSize = NSMakeSize(contentSize.width, CGFLOAT_MAX);
+    textContainer.widthTracksTextView = YES;
+    [layoutManager ensureLayoutForTextContainer:textContainer];
+
+    const NSRect usedRect = [layoutManager usedRectForTextContainer:textContainer];
+    const CGFloat desiredHeight =
+        MAX(contentSize.height,
+            ceil(NSMaxY(usedRect) + textView_.textContainerInset.height * 2.0 + 4.0));
+    textView_.frame = NSMakeRect(0.0, 0.0, contentSize.width, desiredHeight);
+
+    if (pinnedToBottom) {
+        NSClipView* clipView = scrollView_.contentView;
+        NSPoint point = NSMakePoint(0.0, MAX(0.0, desiredHeight - contentSize.height));
+        [clipView scrollToPoint:point];
+        [scrollView_ reflectScrolledClipView:clipView];
+    }
 }
 
 @end
