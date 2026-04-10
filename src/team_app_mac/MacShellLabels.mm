@@ -101,11 +101,11 @@ NSString* EllipsizeWindowCaptionTitle(NSString* title) {
 }
 
 + (NSString*)sidebarTitleLabel {
-    return [self defaultSessionTitle];
+    return @"Team Tree";
 }
 
 + (NSString*)sidebarAgentsLabel {
-    return [self defaultAgentStatusText];
+    return @"Select an agent to inspect terminals and live state.";
 }
 
 + (NSString*)chatTabLabel {
@@ -153,7 +153,7 @@ NSString* EllipsizeWindowCaptionTitle(NSString* title) {
 }
 
 + (NSString*)summaryWaitingText {
-    return @"Waiting for the current team run to finish.";
+    return @"Waiting for the current team run to finish. Start a task or restore a session to populate the structured summary.";
 }
 
 + (NSString*)readyStatusText {

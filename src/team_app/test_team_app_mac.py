@@ -17,6 +17,8 @@ from team_app_ui_scenarios import (
 )
 from team_app_ui_test_support import (
     AutomationClient,
+    PIPELINE_TIMEOUT,
+    POLL_INTERVAL,
     ROOT,
     SHORT_TIMEOUT,
     STARTUP_WAIT,
@@ -114,6 +116,71 @@ def kill_app_mac(proc: subprocess.Popen, *, cooldown: float = 0.5) -> None:
         time.sleep(cooldown)
 
 
+def wait_for_file(path: Path, timeout: float, label: str) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if path.exists():
+            return
+        time.sleep(POLL_INTERVAL)
+    raise TimeoutError(f"{label} did not appear: {path}")
+
+
+def run_restore_latest_smoke() -> None:
+    source_prefix = make_automation_prefix("mac_ui_restore_source")
+    source_proc = launch_app_mac(automation_prefix=source_prefix)
+    source_client = AutomationClient(source_prefix)
+    restore_state_path: Path | None = None
+    try:
+        run_full_codex_smoke(
+            source_client,
+            prompt="Summarize the repo structure and assign exactly three non-overlapping worker lanes without editing files.",
+        )
+        source_client.ui_select_tab("tab", 1)
+        source_client.select_agent("worker-1", switch_to_terminal=True)
+        source_client.ui_invoke("flush_snapshot")
+        snap = source_client.snapshot()
+        restore_state_path = Path(snap["restore_state_path"])
+        wait_for_file(restore_state_path, SHORT_TIMEOUT, "restore snapshot")
+    finally:
+        kill_app_mac(source_proc)
+
+    restore_prefix = make_automation_prefix("mac_ui_restore_latest")
+    restore_proc = launch_app_mac(automation_prefix=restore_prefix)
+    restore_client = AutomationClient(restore_prefix)
+    try:
+        restore_client.wait_for(
+            lambda snap: any(entry.get("state_path") == str(restore_state_path)
+                             for entry in snap.get("recent_restore_sessions", [])),
+            SHORT_TIMEOUT,
+            "recent restore entry did not appear",
+        )
+        response = restore_client.ui_click("restore")
+        if response.get("status") != "ok":
+            raise AssertionError(f"restore click failed: {response}")
+        restored = restore_client.wait_for(
+            lambda snap: snap.get("agents", 0) >= 5 and snap.get("selected_terminal_id") == "worker-1",
+            PIPELINE_TIMEOUT,
+            "latest restore did not reload the session",
+        )
+        if restored.get("tab") != 1:
+            raise AssertionError(f"restored shell did not reopen the terminal tab: {restored}")
+        terminal = restore_client.terminal_text("worker-1")
+        if not terminal.strip():
+            raise AssertionError("restored worker-1 terminal stayed empty")
+        summary = restore_client.control_text("summary")
+        if "## Worker Results" not in summary:
+            raise AssertionError(f"restored summary missing worker results: {summary[:400]}")
+    finally:
+        kill_app_mac(restore_proc)
+        clean_auto_files(restore_prefix)
+        clean_auto_files(source_prefix)
+        if restore_state_path is not None:
+            try:
+                restore_state_path.unlink()
+            except OSError:
+                pass
+
+
 def run_all_scenarios() -> None:
     prefix = make_automation_prefix("mac_ui_shared")
     proc = launch_app_mac(automation_prefix=prefix)
@@ -136,6 +203,8 @@ def run_all_scenarios() -> None:
             client,
             prompt="Summarize the repo structure and assign exactly three non-overlapping worker lanes without editing files.",
         )
+        print("[mac-ui] restore latest smoke", flush=True)
+        run_restore_latest_smoke()
         print("[mac-ui] all shared scenarios passed", flush=True)
     finally:
         kill_app_mac(proc)

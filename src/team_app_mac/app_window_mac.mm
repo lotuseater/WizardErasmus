@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 #import "MacShellLabels.h"
 #import "PlaceholderRegionView.h"
@@ -52,9 +53,9 @@ using json = nlohmann::json;
 constexpr CGFloat kWindowWidth = 1100.0;
 constexpr CGFloat kWindowHeight = 864.0;
 constexpr CGFloat kMargin = 18.0;
-constexpr CGFloat kToolbarHeight = 188.0;
+constexpr CGFloat kToolbarHeight = 196.0;
 constexpr CGFloat kSidebarWidth = 260.0;
-constexpr CGFloat kSidebarArtHeight = 168.0;
+constexpr CGFloat kSidebarArtHeight = 176.0;
 constexpr CGFloat kStatusHeight = 30.0;
 
 NSColor* WizardColor(CGFloat red, CGFloat green, CGFloat blue, CGFloat alpha = 1.0) {
@@ -157,6 +158,8 @@ NSColor* ControlBorderColor() { return WizardColor(188.0, 188.0, 188.0, 0.9); }
 NSColor* ActionFillColor() { return WizardColor(38.0, 32.0, 10.0); }
 NSColor* ActionBorderColor() { return WizardColor(180.0, 152.0, 48.0); }
 NSColor* PaneBorderColor() { return WizardColor(0.0, 176.0, 190.0); }
+NSColor* TabHeaderBackgroundColor() { return WizardColor(12.0, 14.0, 18.0); }
+NSColor* DividerColor() { return WizardColor(42.0, 84.0, 90.0); }
 
 NSAttributedString* StyledControlTitle(NSString* text, NSColor* color, NSFont* font) {
     return [[[NSAttributedString alloc] initWithString:text ?: @""
@@ -258,6 +261,20 @@ void StyleCheckButton(NSButton* button) {
     button.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     button.contentTintColor = TextColor();
     button.font = BodyFont();
+}
+
+void StyleSegmentedControl(NSSegmentedControl* control, NSFont* font) {
+    control.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    control.trackingMode = NSSegmentSwitchTrackingSelectOne;
+    control.segmentStyle = NSSegmentStyleSeparated;
+    control.font = font ?: BodyFont();
+}
+
+NSView* MakeDivider() {
+    NSView* divider = [[[NSView alloc] initWithFrame:NSZeroRect] autorelease];
+    divider.wantsLayer = YES;
+    divider.layer.backgroundColor = DividerColor().CGColor;
+    return divider;
 }
 
 NSString* ToNSString(const std::string& text) {
@@ -1829,6 +1846,7 @@ private:
 	    FlippedView* rootView_;
 	    FlippedView* toolbarPanel_;
 	    FlippedView* sidebarPanel_;
+        FlippedView* mainPanel_;
 	    FlippedView* statusStrip_;
 
 	    NSTextField* sessionTitleLabel_;
@@ -1851,7 +1869,10 @@ private:
     NSScrollView* sidebarScrollView_;
     NSOutlineView* sidebarTreeView_;
     WizardSidebarArtView* sidebarArtView_;
+        NSTextField* sidebarHeaderLabel_;
+        NSTextField* sidebarDetailLabel_;
 
+        NSSegmentedControl* mainTabSelector_;
 	    NSTabView* mainTabs_;
 	    NSScrollView* chatTranscriptScrollView_;
 	    NSTextView* chatTranscriptView_;
@@ -1876,11 +1897,14 @@ private:
     NSTextField* leftStatusLabel_;
     NSTextField* middleStatusLabel_;
     NSTextField* rightStatusLabel_;
+        NSView* leftStatusDivider_;
+        NSView* rightStatusDivider_;
 }
 - (void)buildInterface;
 - (void)layoutShell;
 - (void)refreshFromShell;
 - (void)syncInputsToShell;
+- (void)selectMainTabIndex:(NSInteger)index;
 - (nullable NSString*)agentIdForSelectedTerminalSegment;
 - (BOOL)confirmProjectTrustMessage:(NSString*)message title:(NSString*)title;
 - (void)tickShell:(id)sender;
@@ -2130,6 +2154,11 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     StylePanel(sidebarPanel_, PanelBackgroundColor(), PanelBorderColor());
     [rootView_ addSubview:sidebarPanel_];
 
+    sidebarHeaderLabel_ = MakeLabel([MacShellLabels sidebarTitleLabel], AccentColor(), HeaderFont());
+    [sidebarPanel_ addSubview:sidebarHeaderLabel_];
+    sidebarDetailLabel_ = MakeLabel([MacShellLabels sidebarAgentsLabel], DimColor(), BodyFont());
+    [sidebarPanel_ addSubview:sidebarDetailLabel_];
+
     sidebarTreeView_ = [[[NSOutlineView alloc] initWithFrame:NSZeroRect] autorelease];
     NSTableColumn* column = [[[NSTableColumn alloc] initWithIdentifier:@"agents"] autorelease];
     [column setWidth:220.0];
@@ -2152,18 +2181,35 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     sidebarScrollView_.backgroundColor = EditBackgroundColor();
     sidebarScrollView_.wantsLayer = YES;
     sidebarScrollView_.layer.backgroundColor = EditBackgroundColor().CGColor;
-    sidebarScrollView_.layer.borderColor = ControlBorderColor().CGColor;
+    sidebarScrollView_.layer.borderColor = PaneBorderColor().CGColor;
     sidebarScrollView_.layer.borderWidth = 1.0;
     sidebarScrollView_.documentView = sidebarTreeView_;
     [sidebarPanel_ addSubview:sidebarScrollView_];
 
     sidebarArtView_ = [[[WizardSidebarArtView alloc] initWithFrame:NSZeroRect] autorelease];
-    StylePanel(sidebarArtView_, PanelBackgroundColor(), PanelBorderColor());
+    StylePanel(sidebarArtView_, WizardColor(6.0, 14.0, 18.0), PaneBorderColor());
     [sidebarPanel_ addSubview:sidebarArtView_];
+
+        mainPanel_ = [[[FlippedView alloc] initWithFrame:NSZeroRect] autorelease];
+        StylePanel(mainPanel_, PanelBackgroundColor(), PaneBorderColor());
+        [rootView_ addSubview:mainPanel_];
+
+        mainTabSelector_ = [[[NSSegmentedControl alloc] initWithFrame:NSZeroRect] autorelease];
+        [mainTabSelector_ setSegmentCount:3];
+        [mainTabSelector_ setLabel:[MacShellLabels chatTabLabel] forSegment:0];
+        [mainTabSelector_ setLabel:[MacShellLabels terminalsTabLabel] forSegment:1];
+        [mainTabSelector_ setLabel:[MacShellLabels summaryTabLabel] forSegment:2];
+        mainTabSelector_.selectedSegment = 0;
+        mainTabSelector_.target = self;
+        mainTabSelector_.action = @selector(handleMainTabChange:);
+        StyleSegmentedControl(mainTabSelector_, HeaderFont());
+        [mainPanel_ addSubview:mainTabSelector_];
 
 	    mainTabs_ = [[[NSTabView alloc] initWithFrame:NSZeroRect] autorelease];
         mainTabs_.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-	    [rootView_ addSubview:mainTabs_];
+        mainTabs_.tabViewType = NSNoTabsNoBorder;
+        mainTabs_.drawsBackground = NO;
+	    [mainPanel_ addSubview:mainTabs_];
 
 	    FlippedView* chatView = [[[FlippedView alloc] initWithFrame:NSZeroRect] autorelease];
 	    chatTranscriptScrollView_ = MakeTextArea(&chatTranscriptView_, NO);
@@ -2187,6 +2233,7 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     terminalTabs_.segmentCount = 1;
     terminalTabs_.target = self;
     terminalTabs_.action = @selector(handleTerminalTabChange:);
+    StyleSegmentedControl(terminalTabs_, BodyFont());
     [terminalViewContainer_ addSubview:terminalTabs_];
     terminalMetaLabel_ = MakeLabel([MacShellLabels terminalMetaPlaceholder], TextColor(), BodyFont());
     [terminalViewContainer_ addSubview:terminalMetaLabel_];
@@ -2241,6 +2288,10 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     rightStatusLabel_ = MakeLabel(@"", DimColor(), BodyFont());
     rightStatusLabel_.alignment = NSTextAlignmentRight;
     [statusStrip_ addSubview:rightStatusLabel_];
+    leftStatusDivider_ = MakeDivider();
+    [statusStrip_ addSubview:leftStatusDivider_];
+    rightStatusDivider_ = MakeDivider();
+    [statusStrip_ addSubview:rightStatusDivider_];
 
     [self layoutShell];
 }
@@ -2255,18 +2306,18 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     const CGFloat contentBottom = NSMinY(statusStrip_.frame) - 12.0;
     const CGFloat contentHeight = MAX(280.0, contentBottom - contentTop);
     sidebarPanel_.frame = NSMakeRect(kMargin, contentTop, kSidebarWidth, contentHeight);
-    mainTabs_.frame = NSMakeRect(NSMaxX(sidebarPanel_.frame) + 12.0,
-                                 contentTop,
-                                 width - NSMaxX(sidebarPanel_.frame) - (kMargin + 12.0),
-                                 contentHeight);
+    mainPanel_.frame = NSMakeRect(NSMaxX(sidebarPanel_.frame) + 12.0,
+                                  contentTop,
+                                  width - NSMaxX(sidebarPanel_.frame) - (kMargin + 12.0),
+                                  contentHeight);
 
 	    const CGFloat toolbarWidth = NSWidth(toolbarPanel_.frame);
 	    sessionTitleLabel_.frame = NSMakeRect(16.0, 12.0, toolbarWidth - 32.0, 22.0);
 	    taskLabel_.frame = NSMakeRect(16.0, 38.0, 160.0, 18.0);
 	    taskHintLabel_.frame = NSMakeRect(MAX(220.0, toolbarWidth - 388.0), 38.0, 372.0, 18.0);
 	    promptScrollView_.frame = NSMakeRect(16.0, 60.0, toolbarWidth - 208.0, 68.0);
-	    restoreButton_.frame = NSMakeRect(toolbarWidth - 184.0, 60.0, 100.0, 68.0);
-	    goButton_.frame = NSMakeRect(toolbarWidth - 72.0, 60.0, 56.0, 68.0);
+	    restoreButton_.frame = NSMakeRect(toolbarWidth - 204.0, 60.0, 112.0, 72.0);
+	    goButton_.frame = NSMakeRect(toolbarWidth - 80.0, 60.0, 64.0, 72.0);
 	    teamModeLabel_.frame = NSMakeRect(16.0, 136.0, 120.0, 18.0);
 	    launcherLabel_.frame = NSMakeRect(146.0, 136.0, 120.0, 18.0);
 	    fenrusLabel_.frame = NSMakeRect(290.0, 136.0, 120.0, 18.0);
@@ -2278,11 +2329,21 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
 	    commandField_.frame = NSMakeRect(566.0, 158.0, toolbarWidth - 582.0, 28.0);
 
     const CGFloat sidebarInnerWidth = NSWidth(sidebarPanel_.frame) - 24.0;
-    const CGFloat treeHeight = MAX(180.0, NSHeight(sidebarPanel_.frame) - kSidebarArtHeight - 28.0);
-    sidebarScrollView_.frame = NSMakeRect(12.0, 12.0, sidebarInnerWidth, treeHeight);
-    sidebarArtView_.frame = NSMakeRect(12.0, NSMaxY(sidebarScrollView_.frame) + 12.0, sidebarInnerWidth, kSidebarArtHeight);
+    sidebarHeaderLabel_.frame = NSMakeRect(12.0, 10.0, sidebarInnerWidth, 18.0);
+    sidebarDetailLabel_.frame = NSMakeRect(12.0, 30.0, sidebarInnerWidth, 18.0);
+    const CGFloat artTop = NSHeight(sidebarPanel_.frame) - kSidebarArtHeight - 12.0;
+    const CGFloat treeTop = 56.0;
+    sidebarScrollView_.frame = NSMakeRect(12.0,
+                                          treeTop,
+                                          sidebarInnerWidth,
+                                          MAX(140.0, artTop - treeTop - 12.0));
+    sidebarArtView_.frame = NSMakeRect(12.0, artTop, sidebarInnerWidth, kSidebarArtHeight);
 
-	    NSRect tabRect = [mainTabs_ contentRect];
+        const CGFloat mainPanelWidth = NSWidth(mainPanel_.frame);
+        const CGFloat mainPanelHeight = NSHeight(mainPanel_.frame);
+        mainTabSelector_.frame = NSMakeRect(12.0, 10.0, 312.0, 30.0);
+        mainTabs_.frame = NSMakeRect(12.0, 48.0, mainPanelWidth - 24.0, mainPanelHeight - 60.0);
+	    NSRect tabRect = mainTabs_.bounds;
 	    NSView* chatView = [[mainTabs_ tabViewItemAtIndex:0] view];
 	    NSView* summaryView = [[mainTabs_ tabViewItemAtIndex:2] view];
     chatView.frame = tabRect;
@@ -2309,9 +2370,17 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     [summaryRegion_ layoutSubtreeIfNeeded];
     summaryScrollView_.frame = summaryRegion_.contentView.bounds;
 
-    leftStatusLabel_.frame = NSMakeRect(12.0, 6.0, 250.0, 18.0);
-    middleStatusLabel_.frame = NSMakeRect((NSWidth(statusStrip_.frame) - 220.0) * 0.5, 6.0, 220.0, 18.0);
-    rightStatusLabel_.frame = NSMakeRect(NSWidth(statusStrip_.frame) - 360.0, 6.0, 348.0, 18.0);
+    const CGFloat statusWidth = NSWidth(statusStrip_.frame);
+    const CGFloat leftColumnWidth = 290.0;
+    const CGFloat middleColumnWidth = 250.0;
+    leftStatusLabel_.frame = NSMakeRect(12.0, 6.0, leftColumnWidth - 20.0, 18.0);
+    leftStatusDivider_.frame = NSMakeRect(leftColumnWidth, 6.0, 1.0, 18.0);
+    middleStatusLabel_.frame = NSMakeRect(leftColumnWidth + 16.0, 6.0, middleColumnWidth - 32.0, 18.0);
+    rightStatusDivider_.frame = NSMakeRect(leftColumnWidth + middleColumnWidth, 6.0, 1.0, 18.0);
+    rightStatusLabel_.frame = NSMakeRect(leftColumnWidth + middleColumnWidth + 16.0,
+                                         6.0,
+                                         statusWidth - (leftColumnWidth + middleColumnWidth + 28.0),
+                                         18.0);
 }
 
 - (void)refreshFromShell {
@@ -2342,6 +2411,11 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
         sessionTitleLabel_.stringValue = ToNSString(preview_.session_title);
         [[self window] setTitle:[MacShellLabels windowTitleForSessionTitle:ToNSString(preview_.session_title)]];
     }
+    NSString* sidebarDetail = ToNSString(preview_.secondary_status.empty() ? preview_.primary_status
+                                                                           : preview_.secondary_status);
+    if (![sidebarDetailLabel_.stringValue isEqualToString:sidebarDetail]) {
+        sidebarDetailLabel_.stringValue = sidebarDetail;
+    }
     if (cachedChatTranscript_ != preview_.chat_transcript) {
         cachedChatTranscript_ = preview_.chat_transcript;
         chatTranscriptView_.string = ToNSString(preview_.chat_transcript);
@@ -2355,7 +2429,7 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
         summaryRegion_.detailText = ToNSString(preview_.summary_detail);
     }
     if (shell_->currentTabValue() >= 0 && shell_->currentTabValue() < mainTabs_.numberOfTabViewItems) {
-        [mainTabs_ selectTabViewItemAtIndex:shell_->currentTabValue()];
+        [self selectMainTabIndex:shell_->currentTabValue()];
     }
 
     [teamModePopup_ selectItemAtIndex:(shell_->launchRunModeValue() == team_app::TeamRunMode::Simple ? 0 : 1)];
@@ -2427,7 +2501,7 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     shell_->setPromptText(ToStdString(promptTextView_.string));
     shell_->setChatInputText(ToStdString(chatInputField_.stringValue));
     shell_->setTerminalInputText(ToStdString(terminalInputField_.stringValue));
-    shell_->setCurrentTab((int)[mainTabs_ indexOfTabViewItem:mainTabs_.selectedTabViewItem]);
+    shell_->setCurrentTab(MAX(0, (int)mainTabSelector_.selectedSegment));
     shell_->setLaunchRunMode(RunModeFromPopupTitle(teamModePopup_.titleOfSelectedItem));
     shell_->setLaunchProfile(LaunchProfileFromUi(launcherPopup_.titleOfSelectedItem,
                                                  commandField_.stringValue,
@@ -2438,6 +2512,19 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
         shell_->setFenrusLauncherOverride(LaunchPresetFromPopupTitle(fenrusPopup_.titleOfSelectedItem));
     }
     shell_->setTerminalPresentationMode(TerminalModeFromPopupTitle(terminalModePopup_.titleOfSelectedItem));
+}
+
+- (void)selectMainTabIndex:(NSInteger)index {
+    if (index < 0 || index >= mainTabs_.numberOfTabViewItems) {
+        return;
+    }
+    if (mainTabSelector_.selectedSegment != index) {
+        mainTabSelector_.selectedSegment = index;
+    }
+    if ([mainTabs_ indexOfTabViewItem:mainTabs_.selectedTabViewItem] != index) {
+        [mainTabs_ selectTabViewItemAtIndex:index];
+    }
+    shell_->setCurrentTab((int)index);
 }
 
 - (void)applyAutomationText:(NSString*)text forControl:(NSString*)control {
@@ -2493,14 +2580,14 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     NSString* key = [[control lowercaseString] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if ([key isEqualToString:@"tab"] || [key isEqualToString:@"main_tab"]) {
         if (index >= 0 && index < mainTabs_.numberOfTabViewItems) {
-            [mainTabs_ selectTabViewItemAtIndex:index];
+            [self selectMainTabIndex:index];
         }
         return;
     }
     if ([key isEqualToString:@"agent_tab"] || [key isEqualToString:@"terminal_tab"]) {
         if (index >= 0 && index < terminalTabs_.segmentCount) {
             terminalTabs_.selectedSegment = index;
-            [mainTabs_ selectTabViewItemAtIndex:1];
+            [self selectMainTabIndex:1];
         }
     }
 }
@@ -2512,7 +2599,7 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     for (NSInteger index = 0; index < (NSInteger)[terminalAgentIds_ count]; ++index) {
         if ([[terminalAgentIds_ objectAtIndex:(NSUInteger)index] isEqualToString:agentId]) {
             terminalTabs_.selectedSegment = index;
-            [mainTabs_ selectTabViewItemAtIndex:1];
+            [self selectMainTabIndex:1];
             break;
         }
     }
@@ -2625,7 +2712,7 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     panel.title = [MacShellLabels restoreDialogTitle];
     panel.canChooseDirectories = NO;
     panel.canChooseFiles = YES;
-    panel.allowedFileTypes = @[ @"json" ];
+    panel.allowedContentTypes = @[ UTTypeJSON ];
     if ([panel runModal] == NSModalResponseOK) {
         shell_->restoreFromPath(std::filesystem::path(ToStdString(panel.URL.path)));
         [self refreshFromShell];
@@ -2666,6 +2753,13 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     std::string target = ToStdString(agentId);
     shell_->sendTerminal(target, ToStdString(terminalInputField_.stringValue));
     terminalInputField_.stringValue = @"";
+    [self refreshFromShell];
+}
+
+- (void)handleMainTabChange:(id)sender {
+    (void)sender;
+    [self selectMainTabIndex:mainTabSelector_.selectedSegment];
+    shell_->setCurrentTab((int)mainTabSelector_.selectedSegment);
     [self refreshFromShell];
 }
 

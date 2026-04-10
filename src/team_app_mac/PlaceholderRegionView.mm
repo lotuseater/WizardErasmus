@@ -83,10 +83,10 @@ NSColor* InnerBackgroundColor() {
     accentStrip.layer.backgroundColor = AccentColor().CGColor;
     [self addSubview:accentStrip];
 
-    _titleLabel = MakeLabel(_titleText, 13.0, HeaderColor(), NSFontWeightSemibold);
+    _titleLabel = MakeLabel(_titleText, 14.0, HeaderColor(), NSFontWeightSemibold);
     [self addSubview:_titleLabel];
 
-    _detailLabel = MakeLabel(_detailText ?: @"", 11.0, DetailColor(), NSFontWeightRegular);
+    _detailLabel = MakeLabel(_detailText ?: @"", 12.0, DetailColor(), NSFontWeightRegular);
     [self addSubview:_detailLabel];
 
     _contentView = [[NSView alloc] initWithFrame:NSZeroRect];
@@ -107,7 +107,7 @@ NSColor* InnerBackgroundColor() {
         [accentStrip.topAnchor constraintEqualToAnchor:self.topAnchor],
         [accentStrip.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
         [accentStrip.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
-        [accentStrip.heightAnchor constraintEqualToConstant:2.0],
+        [accentStrip.heightAnchor constraintEqualToConstant:3.0],
 
         [_titleLabel.topAnchor constraintEqualToAnchor:self.topAnchor constant:14.0],
         [_titleLabel.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:16.0],

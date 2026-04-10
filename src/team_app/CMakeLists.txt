@@ -159,8 +159,10 @@ if(WIN32)
 elseif(APPLE)
     find_library(APPKIT_FRAMEWORK AppKit REQUIRED)
     find_library(COCOA_FRAMEWORK Cocoa REQUIRED)
+    find_library(UNIFORM_TYPE_IDENTIFIERS_FRAMEWORK UniformTypeIdentifiers REQUIRED)
     target_link_libraries(wizard_team_app PRIVATE
         ${APPKIT_FRAMEWORK}
         ${COCOA_FRAMEWORK}
+        ${UNIFORM_TYPE_IDENTIFIERS_FRAMEWORK}
     )
 endif()
