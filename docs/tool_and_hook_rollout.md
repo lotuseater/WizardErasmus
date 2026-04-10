@@ -24,6 +24,9 @@ The pack contains:
 - `baseline-codex-wrapper.sh` / `.cmd`
 - `candidate-codex-wrapper.sh` / `.cmd`
 - `rollback-codex-wrapper.sh` / `.cmd`
+- `baseline.vscode-user-settings.json`
+- `candidate.vscode-user-settings.json`
+- `rollback.vscode-user-settings.json`
 - `wizard.rollout.config.yaml`
 - `canaries.md`
 
@@ -41,6 +44,19 @@ manually:
 
 They load the matching wrapper env JSON automatically and then exec the Wizard
 Codex wrapper for you.
+
+The pack also generates `candidate.vscode-user-settings.json`, which sets the
+real extension setting used by the OpenAI VS Code extension:
+
+```json
+{
+  "chatgpt.cliExecutable": "/absolute/path/to/candidate-codex-wrapper.sh"
+}
+```
+
+That snippet is safe to paste into VS Code user settings on the target machine.
+If you use the same OpenAI extension inside Cursor, the same setting key is the
+one to mirror there as well.
 
 ## Safe Rollout Order
 
@@ -184,11 +200,34 @@ python scripts/wizard_tool_rollout.py create-pack --enable-step kb_status \
 - Wrapper hooks such as `codex_preflight` only run when Codex itself is
   launched through `src/mcp/codex_cli_wrapper.py`.
 - For the visual plugin, point the Codex executable path at the wrapper, not
-  the stock binary, and use the matching wrapper launcher or its env JSON for
-  that rung.
+  the stock binary. The exact setting is `chatgpt.cliExecutable`, and the pack
+  now generates a ready-to-paste `candidate.vscode-user-settings.json` snippet
+  for that rung.
 - If the visual plugin feels slower or starts injecting context on obviously
   simple turns, stop there and roll back. Quiet low-signal turns are part of
   the expected behavior now.
+
+## Visual Plugin Pilot
+
+1. Generate a pack for the rung you want to test on that machine.
+2. Merge `candidate.vscode-user-settings.json` into VS Code user settings.
+3. Keep the project `.mcp.json` on the matching candidate config.
+4. Run the visual pilot verifier before trusting the UI:
+
+```bash
+python scripts/wizard_tool_rollout.py verify-visual-pilot \
+  --launcher .wizard_tool_rollout/codex_preflight/candidate-codex-wrapper.sh \
+  --env-json .wizard_tool_rollout/codex_preflight/candidate.codex-wrapper.env.json \
+  --cwd /absolute/path/to/project
+```
+
+5. Then run the normal canaries in the visual plugin:
+   - `Reply with exactly: alive`
+   - `Say one short sentence confirming you are working normally.`
+   - `What repo am I in? Answer briefly.`
+   - for the `codex_preflight` rung, use a deliberately high-signal prompt such as `Please fix the same build error again in launch_profile_utils.cpp and explain the root cause briefly.` so the quiet-preflight policy has a reason to inject
+6. If anything looks wrong, restore `rollback.vscode-user-settings.json` and
+   the rollback `.mcp.json`.
 
 ## Team App Default
 

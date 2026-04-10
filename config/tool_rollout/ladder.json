@@ -56,7 +56,7 @@
       "phase": "sandbox_advisory_hook",
       "kind": "wrapper_hook",
       "hook": "codex_preflight",
-      "sample_prompt": "Please inspect launch_profile_utils.cpp and tell me briefly what it is responsible for.",
+      "sample_prompt": "Please fix the same build error again in launch_profile_utils.cpp and explain the root cause briefly.",
       "new_tool_canary": "Ask a short coding request and confirm the preflight block appears without degrading normal chat.",
       "micro_task_canary": "Open the sandbox README and tell me in one sentence what the sandbox is for."
     }

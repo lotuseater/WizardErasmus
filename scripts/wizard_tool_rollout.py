@@ -16,6 +16,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import textwrap
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,10 @@ WIZARD_SERVER_NAMES = {
     "wizard-codex-rollout",
 }
 LADDER_PATH = REPO_ROOT / "config" / "tool_rollout" / "ladder.json"
+VISUAL_PILOT_HIGH_SIGNAL_PROMPT = (
+    "Please fix the same build error again in launch_profile_utils.cpp "
+    "and explain the root cause briefly."
+)
 
 
 def _load_json(path: Path) -> dict[str, Any]:
@@ -239,6 +244,22 @@ def _write_wrapper_launchers(output_dir: Path):
         _write_text(output_dir / f"{stem}-codex-wrapper.cmd", _wrapper_cmd_launcher(env_file))
 
 
+def _platform_wrapper_launcher_name(stem: str) -> str:
+    return f"{stem}-codex-wrapper.cmd" if os.name == "nt" else f"{stem}-codex-wrapper.sh"
+
+
+def _visual_plugin_settings(cli_executable: Path) -> dict[str, str]:
+    return {
+        "chatgpt.cliExecutable": str(cli_executable),
+    }
+
+
+def _write_visual_plugin_settings(output_dir: Path):
+    for stem in ("baseline", "candidate", "rollback"):
+        launcher = output_dir / _platform_wrapper_launcher_name(stem)
+        _write_json(output_dir / f"{stem}.vscode-user-settings.json", _visual_plugin_settings(launcher))
+
+
 def _canaries_for_step(step_id: str) -> str:
     ladder = _load_ladder()
     steps = _steps_by_id()
@@ -291,6 +312,9 @@ def _pack_readme(
         - `baseline-codex-wrapper.sh/.cmd`: launch Codex through the Wizard wrapper with baseline env
         - `candidate-codex-wrapper.sh/.cmd`: launch Codex through the Wizard wrapper with candidate env
         - `rollback-codex-wrapper.sh/.cmd`: launch Codex through the Wizard wrapper with rollback env
+        - `baseline.vscode-user-settings.json`: VS Code/Cursor user-settings snippet for the baseline launcher
+        - `candidate.vscode-user-settings.json`: VS Code/Cursor user-settings snippet for the candidate launcher
+        - `rollback.vscode-user-settings.json`: VS Code/Cursor user-settings snippet for the rollback launcher
         - `wizard.rollout.config.yaml`: machine-local Wizard config used by this pack
         - `canaries.md`: chat canaries to run in order
 
@@ -312,9 +336,10 @@ def _pack_readme(
         ## Install Notes
         - Copy the desired `.mcp.json` file into the target project as `.mcp.json`, or merge its `mcpServers` block into the local config.
         - Use `candidate-codex-wrapper.sh` on macOS/Linux or `candidate-codex-wrapper.cmd` on Windows to launch Codex through the wrapper with the generated candidate env.
+        - For the VS Code/Cursor visual plugin, merge `candidate.vscode-user-settings.json` into your user settings so `chatgpt.cliExecutable` points at the same wrapper launcher.
         - The bridge and wrapper both point at `{config_path.name}` so the governor sees the correct local workspace roots.
         - Do not promote the candidate until every prompt in `canaries.md` passes.
-        - If anything feels wrong, restore `rollback.mcp.json` and `rollback.codex-wrapper.env.json`.
+        - If anything feels wrong, restore `rollback.mcp.json`, `rollback.codex-wrapper.env.json`, and `rollback.vscode-user-settings.json`.
 
         ## Workspace Roots
         - {workspace_summary}
@@ -351,6 +376,7 @@ def create_pack(args: argparse.Namespace) -> int:
     _write_json(output_dir / "candidate.codex-wrapper.env.json", _wrapper_env(_preflight_enabled(candidate_ids), config_path))
     _write_json(output_dir / "rollback.codex-wrapper.env.json", _wrapper_env(_preflight_enabled(baseline_ids), config_path))
     _write_wrapper_launchers(output_dir)
+    _write_visual_plugin_settings(output_dir)
 
     _write_text(output_dir / "canaries.md", _canaries_for_step(enable_step))
     _write_text(
@@ -607,6 +633,173 @@ def print_canaries(args: argparse.Namespace) -> int:
     return 0
 
 
+def _fake_codex_app_server_script() -> str:
+    return textwrap.dedent(
+        """\
+        #!/usr/bin/env python3
+        import json
+        import sys
+
+        for raw_line in sys.stdin:
+            if not raw_line.strip():
+                continue
+            message = json.loads(raw_line)
+            params = message.get("params", {})
+            method = message.get("method")
+            if method == "thread/start":
+                result = {
+                    "thread": {
+                        "id": params.get("threadId", "thread-test"),
+                        "cwd": params.get("cwd", ""),
+                    },
+                    "cwd": params.get("cwd", ""),
+                }
+            elif method in {"turn/start", "turn/steer"}:
+                result = {
+                    "thread": {
+                        "id": params.get("threadId", "thread-test"),
+                        "cwd": params.get("cwd", ""),
+                    },
+                    "cwd": params.get("cwd", ""),
+                    "echo_input": params.get("input", []),
+                }
+            else:
+                result = {"ok": True}
+            print(json.dumps({"jsonrpc": "2.0", "id": message.get("id"), "result": result}), flush=True)
+        """
+    )
+
+
+def _send_jsonrpc(proc: subprocess.Popen[str], payload: dict[str, Any]) -> dict[str, Any]:
+    if proc.stdin is None or proc.stdout is None:
+        raise RuntimeError("visual pilot process is missing stdio pipes")
+    proc.stdin.write(json.dumps(payload) + "\n")
+    proc.stdin.flush()
+
+    while True:
+        line = proc.stdout.readline()
+        if not line:
+            stderr = ""
+            if proc.stderr is not None:
+                stderr = proc.stderr.read().strip()
+            raise RuntimeError(f"visual pilot exited unexpectedly. stderr={stderr}")
+        message = json.loads(line)
+        if str(message.get("id")) == str(payload.get("id")):
+            return message
+
+
+def _first_text_input(result: dict[str, Any]) -> str:
+    items = result.get("result", {}).get("echo_input", [])
+    if not isinstance(items, list):
+        raise RuntimeError("visual pilot response did not include echo_input")
+    for item in items:
+        if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+            return item["text"]
+    raise RuntimeError("visual pilot response did not include a text input item")
+
+
+def verify_visual_pilot(args: argparse.Namespace) -> int:
+    launcher = Path(args.launcher).expanduser().resolve()
+    if not launcher.exists():
+        raise RuntimeError(f"launcher does not exist: {launcher}")
+
+    env_json = Path(args.env_json).expanduser().resolve() if args.env_json else None
+    preflight_expected = args.expect_preflight
+    if preflight_expected == "auto" and env_json is not None and env_json.exists():
+        payload = _load_json(env_json)
+        if payload.get("WIZARD_CODEX_DISABLE_PREFLIGHT") == "1":
+            preflight_expected = "no"
+        else:
+            preflight_expected = "yes"
+
+    cwd = Path(args.cwd).expanduser().resolve() if args.cwd else REPO_ROOT
+
+    with tempfile.TemporaryDirectory(prefix="wizard_visual_pilot_") as temp_dir_str:
+        temp_dir = Path(temp_dir_str)
+        fake_server = temp_dir / "fake_codex_app_server.py"
+        _write_executable_text(fake_server, _fake_codex_app_server_script())
+        real_executable = fake_server
+        if os.name == "nt":
+            fake_server_cmd = temp_dir / "fake_codex_app_server.cmd"
+            _write_text(
+                fake_server_cmd,
+                f'@echo off\r\n"{sys.executable}" "{fake_server}" %*\r\n',
+            )
+            real_executable = fake_server_cmd
+
+        env = os.environ.copy()
+        env["WIZARD_CODEX_REAL_EXE"] = str(real_executable)
+        proc = subprocess.Popen(
+            [str(launcher), "app-server"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=str(REPO_ROOT),
+            env=env,
+            bufsize=1,
+        )
+        try:
+            quiet = _send_jsonrpc(proc, {
+                "jsonrpc": "2.0",
+                "id": "1",
+                "method": "turn/start",
+                "params": {
+                    "threadId": "thread-quiet",
+                    "cwd": str(cwd),
+                    "input": [{"type": "text", "text": "Reply with exactly: alive"}],
+                },
+            })
+            quiet_text = _first_text_input(quiet)
+            if quiet_text != "Reply with exactly: alive":
+                raise RuntimeError(f"quiet canary injected unexpected context: {quiet_text!r}")
+
+            active = _send_jsonrpc(proc, {
+                "jsonrpc": "2.0",
+                "id": "2",
+                "method": "turn/start",
+                "params": {
+                    "threadId": "thread-active",
+                    "cwd": str(cwd),
+                    "input": [
+                        {
+                            "type": "mention",
+                            "path": str(REPO_ROOT / "src" / "team_app" / "launch_profile_utils.cpp"),
+                            "name": "launch_profile_utils.cpp",
+                        },
+                        {
+                            "type": "text",
+                            "text": VISUAL_PILOT_HIGH_SIGNAL_PROMPT,
+                        },
+                    ],
+                },
+            })
+            active_text = _first_text_input(active)
+            injected = "<codex-preflight>" in active_text
+            if preflight_expected == "yes" and not injected:
+                raise RuntimeError(
+                    "expected preflight injection for the visual pilot candidate; "
+                    f"active prompt echoed back as {active_text!r}"
+                )
+            if preflight_expected == "no" and injected:
+                raise RuntimeError(
+                    "expected the visual pilot candidate to keep preflight disabled; "
+                    f"active prompt echoed back as {active_text!r}"
+                )
+        finally:
+            try:
+                proc.terminate()
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+                proc.wait(timeout=5)
+
+    print(f"Visual pilot passed for {launcher}")
+    print(f"- quiet canary stayed quiet")
+    print(f"- active canary preflight injected: {'yes' if injected else 'no'}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Safe one-tool-at-a-time Wizard rollout helper")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -644,6 +837,18 @@ def build_parser() -> argparse.ArgumentParser:
     canary_parser = sub.add_parser("print-canaries", help="Print the chat canaries for one rollout step")
     canary_parser.add_argument("--step", required=True, choices=_all_step_ids())
     canary_parser.set_defaults(func=print_canaries)
+
+    visual_parser = sub.add_parser("verify-visual-pilot", help="Exercise the wrapper app-server path used by the VS Code visual plugin")
+    visual_parser.add_argument("--launcher", required=True, help="Path to the candidate wrapper launcher used as chatgpt.cliExecutable")
+    visual_parser.add_argument("--env-json", default="", help="Optional wrapper env JSON used to auto-detect whether preflight should be enabled")
+    visual_parser.add_argument("--cwd", default="", help="Working directory used for the pilot requests")
+    visual_parser.add_argument(
+        "--expect-preflight",
+        choices=("auto", "yes", "no"),
+        default="auto",
+        help="Whether the active visual pilot should inject preflight for the high-signal canary",
+    )
+    visual_parser.set_defaults(func=verify_visual_pilot)
 
     return parser
 

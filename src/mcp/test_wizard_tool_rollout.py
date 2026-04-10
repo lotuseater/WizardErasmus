@@ -3,6 +3,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 
 SCRIPT_PATH = Path(__file__).resolve().parents[2] / "scripts" / "wizard_tool_rollout.py"
 SPEC = importlib.util.spec_from_file_location("wizard_tool_rollout", SCRIPT_PATH)
@@ -43,6 +45,7 @@ def test_create_pack_generates_filtered_candidate(monkeypatch, tmp_path):
     rollout_config = output_dir / "wizard.rollout.config.yaml"
     candidate_launcher = output_dir / "candidate-codex-wrapper.sh"
     rollback_launcher = output_dir / "rollback-codex-wrapper.cmd"
+    vscode_settings = json.loads((output_dir / "candidate.vscode-user-settings.json").read_text(encoding="utf-8"))
 
     assert "wizard" not in baseline["mcpServers"]
     assert "wizard-codex" not in baseline["mcpServers"]
@@ -56,6 +59,7 @@ def test_create_pack_generates_filtered_candidate(monkeypatch, tmp_path):
     assert "codex_wrapper_launcher.py" in candidate_launcher.read_text(encoding="utf-8")
     assert rollback_launcher.exists()
     assert "rollback.codex-wrapper.env.json" in rollback_launcher.read_text(encoding="utf-8")
+    assert vscode_settings["chatgpt.cliExecutable"] == str(candidate_launcher)
     assert str(MODULE.REPO_ROOT.parent) in rollout_config.read_text(encoding="utf-8")
 
 
@@ -96,3 +100,27 @@ def test_create_sandbox_writes_expected_files(tmp_path):
     assert (sandbox / "CMakeLists.txt").exists()
     assert (sandbox / "src" / "main.cpp").exists()
     assert (sandbox / "tools" / "helper.py").exists()
+
+
+def test_verify_visual_pilot_uses_candidate_launcher(tmp_path):
+    binary = MODULE.resolve_wizard_binary_path()
+    if not binary.exists():
+        pytest.skip("real Wizard binary is required for the visual pilot integration test")
+
+    output_dir = tmp_path / "visual-pack"
+    rc = MODULE.main([
+        "create-pack",
+        "--baseline-enabled", "kb_status,search_symbols,smart_context,recall_lessons",
+        "--enable-step", "codex_preflight",
+        "--output-dir", str(output_dir),
+    ])
+    assert rc == 0
+
+    rc = MODULE.main([
+        "verify-visual-pilot",
+        "--launcher", str(output_dir / "candidate-codex-wrapper.sh"),
+        "--env-json", str(output_dir / "candidate.codex-wrapper.env.json"),
+        "--cwd", str(MODULE.REPO_ROOT),
+    ])
+
+    assert rc == 0
