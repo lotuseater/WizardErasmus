@@ -53,6 +53,7 @@ NSColor* InnerBackgroundColor() {
 @property(nonatomic, strong, readwrite) NSView* contentView;
 @property(nonatomic, strong) NSLayoutConstraint* contentTopWithDetailConstraint;
 @property(nonatomic, strong) NSLayoutConstraint* contentTopWithoutDetailConstraint;
+@property(nonatomic, assign) BOOL detailVisible;
 
 - (void)syncDetailVisibility;
 
@@ -143,6 +144,10 @@ NSColor* InnerBackgroundColor() {
 
 - (void)syncDetailVisibility {
     const BOOL hasDetail = self.detailText.length > 0;
+    if (self.detailVisible == hasDetail) {
+        return;
+    }
+    self.detailVisible = hasDetail;
     self.detailLabel.hidden = !hasDetail;
     self.detailLabel.alphaValue = hasDetail ? 1.0 : 0.0;
     self.contentTopWithDetailConstraint.active = hasDetail;

@@ -405,4 +405,64 @@ TEST(TeamWorkflowControllerTest, RestoreMissingPendingResumeStateRecoversExecAnd
     EXPECT_EQ(delegate.state_audit_reports.size(), 2u);
 }
 
+// Verifies simple mode advances after one revision round instead of looping reviews.
+TEST(TeamWorkflowControllerTest, SimplePlanReviewProceedsAfterSingleRevisionRound) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Planning;
+    wf.run_mode = team_app::TeamRunMode::Simple;
+    wf.current_task_utf8 =
+        "Add a short comment above the compile-guard test and run the relevant test.";
+    wf.target_project_path = "/repo";
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "planning"),
+        makeAgent("fenrus", "Fenrus", "leader", "waiting"),
+    };
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.handleCompletedPrompt(
+        "erasmus",
+        "erasmus-plan-1",
+        "1. Edit the test.\n2. Build and run the relevant test.");
+
+    ASSERT_FALSE(delegate.dispatches.empty());
+    EXPECT_EQ(delegate.dispatches.back().agent_id, "fenrus");
+    EXPECT_TRUE(team_app::startsWith(delegate.dispatches.back().tag, "fenrus-review-"));
+
+    controller.handleCompletedPrompt(
+        "fenrus",
+        "fenrus-review-2",
+        "Narrow the verification to the single relevant test.\nDECISION: REVISE");
+
+    ASSERT_GE(delegate.dispatches.size(), 2u);
+    EXPECT_EQ(delegate.dispatches.back().agent_id, "erasmus");
+    EXPECT_TRUE(team_app::startsWith(delegate.dispatches.back().tag, "erasmus-adjust-"));
+    EXPECT_EQ(wf.review_round, 1);
+    EXPECT_EQ(wf.phase, Phase::Planning);
+
+    controller.handleCompletedPrompt(
+        "erasmus",
+        "erasmus-adjust-3",
+        "1. Edit the test.\n2. Build wizard_tests.\n3. Run only TeamAppSharedCompileGuard.");
+
+    ASSERT_GE(delegate.dispatches.size(), 3u);
+    EXPECT_EQ(delegate.dispatches.back().agent_id, "fenrus");
+    EXPECT_TRUE(team_app::startsWith(delegate.dispatches.back().tag, "fenrus-review-"));
+
+    controller.handleCompletedPrompt(
+        "fenrus",
+        "fenrus-review-4",
+        "One last optional nit about wording.\nDECISION: REVISE");
+
+    EXPECT_TRUE(wf.workers_launched);
+    EXPECT_EQ(wf.phase, Phase::Execution);
+    ASSERT_FALSE(delegate.dispatches.empty());
+    EXPECT_EQ(delegate.dispatches.back().agent_id == "erasmus" ||
+                  delegate.dispatches.back().agent_id == "fenrus",
+              true);
+    EXPECT_TRUE(team_app::startsWith(delegate.dispatches.back().tag, "simple-execution-"));
+}
+
 } // namespace

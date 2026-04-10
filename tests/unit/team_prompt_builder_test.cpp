@@ -1,0 +1,70 @@
+#include <gtest/gtest.h>
+
+#include "team_app/team_prompt_builder.h"
+
+namespace {
+
+using team_app::TeamRunMode;
+using team_app::TeamWorkflowState;
+
+TEST(TeamPromptBuilderTest, InitialPlanningPromptIncludesProjectAndEnvironmentContext) {
+    TeamWorkflowState wf;
+    wf.run_mode = TeamRunMode::Full;
+    wf.current_task_utf8 = "Port the mac shell and keep behavior aligned with Windows.";
+    wf.target_project_path = "/repo";
+    wf.local_environment_note =
+        "Use build-host for shared C++ build/test verification and build-mac for the mac app. "
+        "Do not rely on build/ without verifying it first.";
+
+    const std::string prompt = team_app::buildInitialPlanningPrompt(wf);
+
+    EXPECT_NE(prompt.find("Worker 1"), std::string::npos);
+    EXPECT_NE(prompt.find("Project path: /repo"), std::string::npos);
+    EXPECT_NE(prompt.find("Local environment note"), std::string::npos);
+    EXPECT_NE(prompt.find("build-host"), std::string::npos);
+    EXPECT_NE(prompt.find("build-mac"), std::string::npos);
+}
+
+TEST(TeamPromptBuilderTest, SimpleExecutionAndValidationPromptsCarryEnvironmentGuidance) {
+    TeamWorkflowState wf;
+    wf.run_mode = TeamRunMode::Simple;
+    wf.current_task_utf8 = "Add a short compile-guard comment and run the relevant tests.";
+    wf.target_project_path = "/repo";
+    wf.local_environment_note =
+        "Use build-host for shared C++ build/test verification on this checkout.";
+    wf.erasmus_plan = "1. Edit the test.\n2. Run the relevant build-host test target.";
+    wf.simple_execution_agent = "erasmus";
+    wf.simple_supervisor_agent = "fenrus";
+
+    const std::string execution = team_app::buildSimpleExecutionPrompt(wf);
+    const std::string validation =
+        team_app::buildSimpleValidationPrompt(wf, "erasmus", "Edited the test and ran the build-host target.");
+
+    EXPECT_NE(execution.find("Local environment note"), std::string::npos);
+    EXPECT_NE(execution.find("build-host"), std::string::npos);
+    EXPECT_NE(validation.find("Local environment note"), std::string::npos);
+    EXPECT_NE(validation.find("build-host"), std::string::npos);
+    EXPECT_NE(validation.find("Executor result from erasmus"), std::string::npos);
+}
+
+TEST(TeamPromptBuilderTest, SimplePlanReviewPromptBiasesTowardScopedExecution) {
+    TeamWorkflowState wf;
+    wf.run_mode = TeamRunMode::Simple;
+    wf.current_task_utf8 = "Add a short compile-guard comment and run the relevant test.";
+    wf.target_project_path = "/repo";
+    wf.local_environment_note =
+        "Use build-host for shared C++ build/test verification on this checkout.";
+    wf.erasmus_plan =
+        "1. Add one short comment above the compile-guard test.\n"
+        "2. Build wizard_tests in build-host.\n"
+        "3. Run the single TeamAppSharedCompileGuard test.";
+
+    const std::string review_prompt = team_app::buildFenrusPlanReviewPrompt(wf);
+    const std::string revision_prompt = team_app::buildPlanRevisionPrompt(wf);
+
+    EXPECT_NE(review_prompt.find("prefer DECISION: EXECUTE"), std::string::npos);
+    EXPECT_NE(review_prompt.find("at most one more narrow read-only check"), std::string::npos);
+    EXPECT_NE(revision_prompt.find("only revision pass Team App expects"), std::string::npos);
+}
+
+} // namespace

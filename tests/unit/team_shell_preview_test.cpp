@@ -78,9 +78,11 @@ TEST(TeamShellPreviewTest, BuildsPortableSessionPreviewFromWorkflowState) {
     EXPECT_EQ(preview.agents.front().children.size(), 3u);
     EXPECT_EQ(preview.agents.front().children[2].children.front().title, "Subworker 3.1");
     EXPECT_NE(preview.chat_transcript.find("Erasmus: Shared controller is live."), std::string::npos);
+    EXPECT_NE(preview.summary.find("## Project Snapshot"), std::string::npos);
     EXPECT_NE(preview.summary.find("Shared runtime host and restore service extraction are already in place."), std::string::npos);
     EXPECT_EQ(preview.terminal_title, "Subworker 3.1");
-    EXPECT_EQ(preview.terminal_body, "[Team App] Running terminal transcript");
+    EXPECT_NE(preview.terminal_meta.find("backend: appkit-shell"), std::string::npos);
+    EXPECT_NE(preview.terminal_body.find("[Team App] Running terminal transcript"), std::string::npos);
 }
 
 } // namespace

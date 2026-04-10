@@ -1,5 +1,6 @@
 #include "team_shell_preview.h"
 
+#include "team_shell_presentation.h"
 #include "team_types.h"
 
 #include <sstream>
@@ -116,39 +117,11 @@ std::string buildSummaryText(const SessionPreviewContext& context,
     if (!trimCopy(context.summary_text).empty()) {
         return context.summary_text;
     }
-
-    const TeamWorkflowState& wf = context.wf;
-    std::ostringstream out;
-    out << "Session\n";
-    out << "- Title: " << session_title << "\n";
-    out << "- Phase: " << phaseLabel(wf.phase) << "\n";
-    out << "- Mode: " << runModeLabel(wf.run_mode) << "\n";
-    if (!trimCopy(wf.target_project_path).empty()) {
-        out << "- Project: " << wf.target_project_path << "\n";
-    }
-    out << "\nTask\n";
-    out << (trimCopy(wf.current_task_utf8).empty()
-                ? "No task has been staged yet."
-                : wf.current_task_utf8);
-
-    if (!trimCopy(wf.project_summary).empty()) {
-        out << "\n\nKnown Project Summary\n" << wf.project_summary;
-    }
-
-    out << "\n\nWorkflow\n";
-    out << "- Agents: " << stats.total << "\n";
-    out << "- Active: " << stats.active << "\n";
-    out << "- Reviewing: " << stats.reviewing << "\n";
-    out << "- Paused: " << stats.paused + static_cast<int>(wf.pending_agent_resumes.size()) << "\n";
-    out << "- Done: " << stats.done << "\n";
-    out << "- Pending completion reviews: " << wf.completion_review_states.size() << "\n";
-    out << "- Pending resumes: " << wf.pending_agent_resumes.size() << "\n";
-
-    if (!trimCopy(wf.shutdown_reason).empty() && wf.shutdown_reason != "destroy") {
-        out << "\nLast shutdown reason\n" << wf.shutdown_reason;
-    }
-
-    return out.str();
+    (void)stats;
+    (void)session_title;
+    return buildStructuredSummaryText(
+        context.wf,
+        {.provider_label_for_agent = context.provider_label_for_agent});
 }
 
 std::string buildTerminalBody(const SessionPreviewContext& context,
@@ -157,7 +130,7 @@ std::string buildTerminalBody(const SessionPreviewContext& context,
     if (context.transcript_for_agent) {
         std::string transcript = trimCopy(context.transcript_for_agent(terminal_agent_id));
         if (!transcript.empty()) {
-            return transcript;
+            return buildReadableTerminalText(transcript, context.terminal_show_low_signal);
         }
     }
 
@@ -224,6 +197,17 @@ SessionPreview buildSessionPreview(const SessionPreviewContext& context) {
     if (preview.terminal_title.empty()) {
         preview.terminal_title = displayNameForAgentIdUtf8(preview.selected_terminal_agent_id);
     }
+    const TreeAgent* terminal_agent = findTreeAgent(context.wf.tree_agents, preview.selected_terminal_agent_id);
+    const std::string transcript =
+        context.transcript_for_agent ? context.transcript_for_agent(preview.selected_terminal_agent_id)
+                                     : std::string{};
+    preview.terminal_meta = buildTerminalMetaText(
+        context.wf,
+        preview.selected_terminal_agent_id,
+        preview.terminal_title,
+        trimCopy(context.backend_label).empty() ? std::string("shared-preview") : context.backend_label,
+        terminal_agent ? terminal_agent->status : std::string("waiting"),
+        countTranscriptLines(transcript));
     preview.terminal_body = buildTerminalBody(
         context,
         preview.selected_terminal_agent_id,

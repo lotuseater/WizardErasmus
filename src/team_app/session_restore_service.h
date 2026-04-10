@@ -28,6 +28,7 @@ public:
         std::string phase_label;
         std::string prompt_text;
         std::string window_title;
+        bool background_launch_mode = false;
         std::filesystem::path team_plan_path;
         std::string selected_agent_id;
         std::string selected_terminal_id;

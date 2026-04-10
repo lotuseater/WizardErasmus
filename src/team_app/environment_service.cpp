@@ -1,7 +1,9 @@
 #include "environment_service.h"
 
 #include <algorithm>
+#include <cctype>
 #include <fstream>
+#include <map>
 #include <sstream>
 
 #include "launch_profile_utils.h"
@@ -18,6 +20,57 @@ namespace {
 
 bool isExecPresetLocal(LaunchPreset preset) {
     return preset == LaunchPreset::ClaudeCode || preset == LaunchPreset::Codex;
+}
+
+struct ConfigSection {
+    std::string header;
+    std::vector<std::string> body;
+    std::optional<std::string> project_key;
+};
+
+std::string wizardBridgeBinaryName() {
+#ifdef _WIN32
+    return "wizard_erasmus.exe";
+#else
+    return "wizard_erasmus";
+#endif
+}
+
+std::filesystem::path resolveWizardBridgeBinary(const std::filesystem::path& repo_root) {
+    std::vector<std::filesystem::path> candidates;
+    if (const char* env = std::getenv("WIZARD_TEAM_APP_BRIDGE_BINARY")) {
+        std::string value = trimCopy(std::string(env));
+        if (!value.empty()) {
+            candidates.emplace_back(std::filesystem::u8path(value));
+        }
+    }
+    if (!repo_root.empty()) {
+#ifdef _WIN32
+        candidates.push_back(repo_root / "build" / wizardBridgeBinaryName());
+#else
+        candidates.push_back(repo_root / "build-host" / wizardBridgeBinaryName());
+        candidates.push_back(repo_root / "build" / wizardBridgeBinaryName());
+        candidates.push_back(repo_root / "build-mac" / wizardBridgeBinaryName());
+#endif
+    }
+    if (std::filesystem::path executable = currentExecutablePathPortable(); !executable.empty()) {
+        for (std::filesystem::path probe = executable.parent_path(); !probe.empty();
+             probe = probe.parent_path()) {
+            candidates.push_back(probe / wizardBridgeBinaryName());
+            if (probe == probe.root_path()) {
+                break;
+            }
+        }
+    }
+
+    for (const auto& candidate : candidates) {
+        std::error_code ec;
+        if (!candidate.empty() && std::filesystem::exists(candidate, ec) &&
+            !std::filesystem::is_directory(candidate, ec)) {
+            return candidate;
+        }
+    }
+    return {};
 }
 
 std::string normalizedPathKey(const std::filesystem::path& path) {
@@ -40,6 +93,209 @@ std::string describeCommandResult(const std::string& step, const CommandResult& 
         detail << " | stdout=" << tailExcerpt(normalizeWhitespace(result.stdout_output), 240);
     }
     return detail.str();
+}
+
+bool isTomlSectionHeader(std::string_view line) {
+    const std::string trimmed = trimCopy(std::string(line));
+    return trimmed.size() >= 2 && trimmed.front() == '[' && trimmed.back() == ']';
+}
+
+std::string unescapeTomlBasicString(std::string value) {
+    std::string out;
+    out.reserve(value.size());
+    bool escaping = false;
+    for (char ch : value) {
+        if (escaping) {
+            switch (ch) {
+            case '\\':
+            case '"':
+                out.push_back(ch);
+                break;
+            case 'n':
+                out.push_back('\n');
+                break;
+            case 'r':
+                out.push_back('\r');
+                break;
+            case 't':
+                out.push_back('\t');
+                break;
+            default:
+                out.push_back(ch);
+                break;
+            }
+            escaping = false;
+            continue;
+        }
+        if (ch == '\\') {
+            escaping = true;
+            continue;
+        }
+        out.push_back(ch);
+    }
+    if (escaping) {
+        out.push_back('\\');
+    }
+    return out;
+}
+
+std::optional<std::string> parseProjectSectionKey(std::string_view line) {
+    const std::string trimmed = trimCopy(std::string(line));
+    constexpr std::string_view kPrefix = "[projects.";
+    if (!trimmed.starts_with(kPrefix) || trimmed.size() <= kPrefix.size() + 2 ||
+        trimmed.back() != ']') {
+        return std::nullopt;
+    }
+    const char quote = trimmed[kPrefix.size()];
+    if (quote != '\'' && quote != '"') {
+        return std::nullopt;
+    }
+    const std::size_t close = trimmed.rfind(quote);
+    if (close == std::string::npos || close <= kPrefix.size() || close + 2 != trimmed.size()) {
+        return std::nullopt;
+    }
+    std::string raw_path =
+        trimmed.substr(kPrefix.size() + 1, close - (kPrefix.size() + 1));
+    if (quote == '"') {
+        raw_path = unescapeTomlBasicString(std::move(raw_path));
+    }
+    return normalizedPathKey(std::filesystem::path(raw_path));
+}
+
+std::vector<std::string> readConfigLines(const std::filesystem::path& config_path) {
+    std::vector<std::string> lines;
+    std::ifstream in(config_path);
+    std::string line;
+    while (std::getline(in, line)) {
+        lines.push_back(line);
+    }
+    return lines;
+}
+
+std::vector<ConfigSection> splitConfigSections(const std::vector<std::string>& lines) {
+    std::vector<ConfigSection> sections;
+    ConfigSection current;
+    bool have_current = false;
+    for (const auto& line : lines) {
+        if (isTomlSectionHeader(line)) {
+            if (have_current || !current.body.empty() || !current.header.empty()) {
+                current.project_key = parseProjectSectionKey(current.header);
+                sections.push_back(std::move(current));
+                current = ConfigSection{};
+            }
+            current.header = line;
+            have_current = true;
+            continue;
+        }
+        current.body.push_back(line);
+    }
+    if (have_current || !current.body.empty() || !current.header.empty()) {
+        current.project_key = parseProjectSectionKey(current.header);
+        sections.push_back(std::move(current));
+    }
+    return sections;
+}
+
+std::vector<std::string> flattenConfigSections(const std::vector<ConfigSection>& sections) {
+    std::vector<std::string> lines;
+    for (const auto& section : sections) {
+        if (!section.header.empty()) {
+            lines.push_back(section.header);
+        }
+        lines.insert(lines.end(), section.body.begin(), section.body.end());
+    }
+    return lines;
+}
+
+bool sectionHasTrustedTrustLevel(const ConfigSection& section) {
+    for (const auto& line : section.body) {
+        const std::string trimmed = trimCopy(line);
+        if (startsWith(trimmed, "trust_level") &&
+            trimmed.find("\"trusted\"") != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ensureSectionTrustedTrustLevel(ConfigSection& section) {
+    for (auto& line : section.body) {
+        const std::string trimmed = trimCopy(line);
+        if (startsWith(trimmed, "trust_level")) {
+            line = "trust_level = \"trusted\"";
+            return;
+        }
+    }
+    section.body.push_back("trust_level = \"trusted\"");
+}
+
+bool normalizeTrustedProjectSections(std::vector<ConfigSection>& sections) {
+    std::map<std::string, std::size_t> first_section_by_key;
+    std::vector<ConfigSection> normalized;
+    normalized.reserve(sections.size());
+    bool changed = false;
+
+    for (auto& section : sections) {
+        if (!section.project_key.has_value()) {
+            normalized.push_back(std::move(section));
+            continue;
+        }
+
+        const std::string& key = *section.project_key;
+        if (auto it = first_section_by_key.find(key); it != first_section_by_key.end()) {
+            changed = true;
+            if (sectionHasTrustedTrustLevel(section)) {
+                ensureSectionTrustedTrustLevel(normalized[it->second]);
+            }
+            continue;
+        }
+
+        first_section_by_key[key] = normalized.size();
+        normalized.push_back(std::move(section));
+    }
+
+    if (changed) {
+        sections = std::move(normalized);
+    }
+    return changed;
+}
+
+bool writeConfigSections(const std::filesystem::path& config_path,
+                         const std::vector<ConfigSection>& sections) {
+    std::ofstream out(config_path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        return false;
+    }
+    for (const auto& line : flattenConfigSections(sections)) {
+        out << line << "\n";
+    }
+    return true;
+}
+
+bool repairDuplicateTrustedProjectEntries(const std::filesystem::path& config_path,
+                                          bool* changed = nullptr) {
+    if (changed) {
+        *changed = false;
+    }
+    if (config_path.empty()) {
+        return true;
+    }
+    std::ifstream probe(config_path);
+    if (!probe) {
+        return true;
+    }
+    std::vector<ConfigSection> sections = splitConfigSections(readConfigLines(config_path));
+    const bool normalized = normalizeTrustedProjectSections(sections);
+    if (!normalized) {
+        return true;
+    }
+    if (!writeConfigSections(config_path, sections)) {
+        return false;
+    }
+    if (changed) {
+        *changed = true;
+    }
+    return true;
 }
 
 } // namespace
@@ -104,21 +360,25 @@ bool EnvironmentService::ensureCodexMcpServer(TeamWorkflowState& wf,
         return false;
     }
 
+    bool repaired_project_entries = false;
+    const std::filesystem::path config_path = codexConfigPathPortable();
+    if (!repairDuplicateTrustedProjectEntries(config_path, &repaired_project_entries)) {
+        wf.mcp_status = "config_repair_failed";
+        wf.mcp_detail =
+            "Team App could not repair duplicate trusted-project entries in " + config_path.string();
+        return false;
+    }
+
     const std::filesystem::path repo_root = resolveRepoRoot();
-    const std::filesystem::path bridge_binary =
-#ifdef _WIN32
-        repo_root / "build" / "wizard_erasmus.exe";
-#else
-        repo_root / "build" / "wizard_erasmus";
-#endif
+    const std::filesystem::path bridge_binary = resolveWizardBridgeBinary(repo_root);
     const std::filesystem::path bridge_script =
         repo_root / "src" / "mcp" / "codex_bridge_server.py";
 
-    if (repo_root.empty() || !std::filesystem::exists(bridge_binary) ||
+    if (repo_root.empty() || bridge_binary.empty() ||
         !std::filesystem::exists(bridge_script)) {
         wf.mcp_status = "missing_bridge";
         wf.mcp_detail =
-            "Could not find the Wizard bridge binary and src/mcp/codex_bridge_server.py from the Team App repo root.";
+            "Could not find a usable Wizard bridge binary or src/mcp/codex_bridge_server.py from the Team App repo root.";
         return false;
     }
 
@@ -171,7 +431,10 @@ bool EnvironmentService::ensureCodexMcpServer(TeamWorkflowState& wf,
         const bool matches = use_claude ? text_output_matches(get) : mcp_entry_matches(get);
         if (matches) {
             needs_update = false;
-            wf.mcp_detail = mcp_name + " MCP bridge verified";
+            wf.mcp_detail = repaired_project_entries
+                                ? "Repaired duplicate trusted-project entries; " + mcp_name +
+                                      " MCP bridge verified"
+                                : mcp_name + " MCP bridge verified";
         } else {
             const CommandResult remove = delegate_.runCommand(
                 std::vector<std::string>{codex_cli, "mcp", "remove", mcp_name},
@@ -225,6 +488,9 @@ bool EnvironmentService::ensureCodexMcpServer(TeamWorkflowState& wf,
         }
         wf.mcp_detail = wf.mcp_status == "repaired" ? mcp_name + " MCP bridge repaired"
                                                     : mcp_name + " MCP bridge installed";
+        if (repaired_project_entries) {
+            wf.mcp_detail = "Repaired duplicate trusted-project entries; " + wf.mcp_detail;
+        }
     }
 
     wf.codex_mcp_ready = true;
@@ -317,22 +583,18 @@ bool EnvironmentService::isProjectTrusted(const std::filesystem::path& path) con
         return false;
     }
 
-    std::ifstream in(config_path);
-    if (!in) {
+    const std::string target_key = normalizedPathKey(path);
+    std::ifstream probe(config_path);
+    if (!probe) {
         return false;
     }
-    const std::string content((std::istreambuf_iterator<char>(in)),
-                              std::istreambuf_iterator<char>());
 
-    const std::string header = trustedProjectHeaderPortable(path);
-    const size_t start = content.find(header);
-    if (start == std::string::npos) {
-        return false;
+    for (const auto& section : splitConfigSections(readConfigLines(config_path))) {
+        if (section.project_key == target_key && sectionHasTrustedTrustLevel(section)) {
+            return true;
+        }
     }
-    const size_t next = content.find("\n[", start + header.size());
-    const std::string section =
-        content.substr(start, next == std::string::npos ? std::string::npos : next - start);
-    return section.find("trust_level = \"trusted\"") != std::string::npos;
+    return false;
 }
 
 bool EnvironmentService::writeProjectTrust(const std::filesystem::path& path) const {
@@ -342,58 +604,35 @@ bool EnvironmentService::writeProjectTrust(const std::filesystem::path& path) co
     }
     std::filesystem::create_directories(config_path.parent_path());
 
-    std::vector<std::string> lines;
-    {
-        std::ifstream in(config_path);
-        std::string line;
-        while (std::getline(in, line)) {
-            lines.push_back(line);
-        }
-    }
-
-    const std::string header = trustedProjectHeaderPortable(path);
-
+    std::vector<ConfigSection> sections = splitConfigSections(readConfigLines(config_path));
+    normalizeTrustedProjectSections(sections);
+    const std::string target_key = normalizedPathKey(path);
     bool found_section = false;
-    bool wrote_trust = false;
-    for (size_t i = 0; i < lines.size(); ++i) {
-        if (trimCopy(lines[i]) == header) {
+    for (auto& section : sections) {
+        if (section.project_key == target_key) {
+            ensureSectionTrustedTrustLevel(section);
             found_section = true;
-            for (size_t j = i + 1; j < lines.size(); ++j) {
-                const std::string trimmed = trimCopy(lines[j]);
-                if (!trimmed.empty() && trimmed.front() == '[') {
-                    lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(j),
-                                 "trust_level = \"trusted\"");
-                    wrote_trust = true;
-                    break;
-                }
-                if (startsWith(trimmed, "trust_level")) {
-                    lines[j] = "trust_level = \"trusted\"";
-                    wrote_trust = true;
-                    break;
-                }
-            }
-            if (!wrote_trust) {
-                lines.push_back("trust_level = \"trusted\"");
-                wrote_trust = true;
-            }
             break;
         }
     }
 
     if (!found_section) {
-        if (!lines.empty() && !lines.back().empty()) {
-            lines.push_back("");
+        if (!sections.empty()) {
+            ConfigSection& last = sections.back();
+            if ((!last.header.empty() || !last.body.empty()) &&
+                (last.body.empty() || !last.body.back().empty())) {
+                last.body.push_back("");
+            }
         }
-        lines.push_back(header);
-        lines.push_back("trust_level = \"trusted\"");
+        sections.push_back(ConfigSection{
+            .header = trustedProjectHeaderPortable(path),
+            .body = {"trust_level = \"trusted\""},
+            .project_key = target_key,
+        });
     }
 
-    std::ofstream out(config_path, std::ios::binary | std::ios::trunc);
-    if (!out) {
+    if (!writeConfigSections(config_path, sections)) {
         return false;
-    }
-    for (const auto& line : lines) {
-        out << line << "\n";
     }
     return true;
 }

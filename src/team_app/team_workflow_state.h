@@ -44,6 +44,7 @@ struct TeamWorkflowState {
     std::string erasmus_history;
     std::string fenrus_history;
     std::string target_project_path;
+    std::string local_environment_note;
     std::string erasmus_plan;
     std::string simple_execution_agent;
     std::string simple_supervisor_agent;

@@ -36,6 +36,7 @@ constexpr unsigned long long kServerWaitRecoveryMs = 1800000;
 constexpr unsigned long long kLeaderServerWaitRecoveryMs = 600000;
 constexpr unsigned long long kStalledRunRecoveryCooldownMs = 30000;
 constexpr int kMaxStallRecoveriesWithoutProgress = 1;
+constexpr int kMaxSimplePlanReviewRounds = 1;
 
 enum class StateAuditRuleId {
     VisibleStatusMismatch,
@@ -100,6 +101,10 @@ inline bool looksLikeRecoverableCodexExecArgvBug(std::string_view detail) {
 
 TeamWorkflowController::TeamWorkflowController(TeamWorkflowState& state)
     : s_(state) {}
+
+int TeamWorkflowController::maxPlanReviewRounds() const {
+    return s_.run_mode == TeamRunMode::Simple ? kMaxSimplePlanReviewRounds : kMaxReviewRounds;
+}
 
 // ── Tag generation ───────────────────────────────────────────────
 
@@ -1009,15 +1014,7 @@ void TeamWorkflowController::launchSimpleExecution() {
         delegate_->onStatusBarUpdate(0, "Execution phase");
     }
 
-    std::string execution_prompt =
-        "You are " + promptIdentityForAgent(s_.simple_execution_agent) + " inside Wizard Team App simple mode. "
-        "Execute the task directly using the agreed plan. "
-        "Work end-to-end, make the necessary changes, and report only concrete completed results and direct verification. "
-        "Do not invent extra delegation. Expect supervision notes from " + s_.simple_supervisor_agent + " if adjustments are needed.\n\n"
-        "Original task:\n" + s_.current_task_utf8 + "\n\n"
-        "Agreed plan:\n" + s_.erasmus_plan +
-        buildOptionalEranaAdvisory(s_, { "task", "plan" });
-    routePromptToAgent(s_.simple_execution_agent, execution_prompt, false,
+    routePromptToAgent(s_.simple_execution_agent, buildSimpleExecutionPrompt(s_), false,
         "simple-execution-" + s_.simple_execution_agent);
 }
 
@@ -1040,19 +1037,8 @@ void TeamWorkflowController::onSimpleExecutionDone(const std::string& executor_i
         delegate_->onStatusBarUpdate(0, "Validation phase");
     }
 
-    std::string prompt =
-        "You are " + promptIdentityForAgent(s_.simple_supervisor_agent) + " in Wizard Team App simple mode. "
-        "Validate the executor's result against the original task and the agreed plan.\n\n"
-        "Original task:\n" + s_.current_task_utf8 + "\n\n"
-        "Agreed plan:\n" + s_.erasmus_plan + "\n\n"
-        "Executor result from " + executor_id + ":\n" + result +
-        "\n\nWhen the task involves files or code in the target project, independently inspect the relevant artifacts before deciding. "
-        "Say what you directly checked. Rate the result, note real risks, and end with VERDICT: PASS, PASS WITH NOTES, or FAIL. "
-        "Use VERDICT: FAIL only when the current run must be revised before it can finish. "
-        "If the current run is acceptable to finish but you found concrete next work that should continue automatically, add exactly one line "
-        "FOLLOW_UP: <self-contained next task>. Otherwise add FOLLOW_UP: NONE." +
-        buildOptionalEranaAdvisory(s_, { "task", "plan" });
-    routePromptToAgent(s_.simple_supervisor_agent, prompt, false,
+    routePromptToAgent(s_.simple_supervisor_agent,
+        buildSimpleValidationPrompt(s_, executor_id, result), false,
         s_.simple_supervisor_agent + "-validation");
 }
 
@@ -1349,10 +1335,10 @@ void TeamWorkflowController::handleCompletedPrompt(
             wants_revision = lower.find("revise") != std::string::npos;
         }
         if (wants_revision) {
-            if (s_.review_round >= kMaxReviewRounds) {
+            if (s_.review_round >= maxPlanReviewRounds()) {
                 delegate_->onChatLine(ChatLineRole::Error, "System",
                     "Fenrus still requested revisions after " +
-                    std::to_string(kMaxReviewRounds) +
+                    std::to_string(maxPlanReviewRounds()) +
                     " plan review rounds. Team App is proceeding with the current plan so supervisors can redirect execution later.");
                 if (s_.run_mode == TeamRunMode::Simple) {
                     launchSimpleExecution();
@@ -1362,23 +1348,7 @@ void TeamWorkflowController::handleCompletedPrompt(
                 return;
             }
             ++s_.review_round;
-            std::string revise_prompt;
-            if (s_.run_mode == TeamRunMode::Simple) {
-                revise_prompt =
-                    "Fenrus reviewed your plan and requested revisions. "
-                    "Adjust the plan accordingly, keep it directly executable by one person, and do not split it into worker or subworker assignments.\n\n"
-                    "Return the revised plan in this response; do not continue broad repo exploration here.\n\n"
-                    "Fenrus review:\n" + response + "\n\nCurrent plan:\n" + s_.erasmus_plan +
-                    buildOptionalEranaAdvisory(s_, { "task", "plan" });
-            } else {
-                revise_prompt =
-                    "Fenrus reviewed your plan and requested revisions. "
-                    "Adjust the plan accordingly, keep exactly three worker assignments, and be concrete.\n\n"
-                    "Return the revised plan in this response; do not continue broad repo exploration here.\n\n"
-                    "Fenrus review:\n" + response + "\n\nCurrent plan:\n" + s_.erasmus_plan +
-                    buildOptionalEranaAdvisory(s_, { "task", "plan" });
-            }
-            routePromptToAgent("erasmus", revise_prompt, false, "erasmus-adjust");
+            routePromptToAgent("erasmus", buildPlanRevisionPrompt(s_), false, "erasmus-adjust");
             updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
         } else if (!s_.workers_launched) {
             if (s_.run_mode == TeamRunMode::Simple) {
@@ -2014,34 +1984,6 @@ bool TeamWorkflowController::ensurePhaseCriticalTurnActive() {
         return false;
     }
 
-    auto build_initial_plan_prompt = [&]() {
-        std::string project_note;
-        if (!s_.target_project_path.empty()) {
-            project_note =
-                "\n\nProject path: " + s_.target_project_path +
-                "\nWork inside this directory. Use relative file paths from there.";
-        }
-        if (s_.run_mode == TeamRunMode::Simple) {
-            return std::string{
-                "You are Wizard Erasmus, working with Fenrus in Team App simple mode. "
-                "Create a concrete plan for the task without splitting it into worker or subworker assignments. "
-                "Do not divide the plan for future delegation. Keep it directly actionable for one executor to carry out. "
-                "Timebox reconnaissance aggressively: inspect only the minimum needed to produce a safe, workable plan in this response. "
-                "Do not ask for permission; proceed directly. "
-                "This is the planning stage only: do not execute the task yet and do not claim the work is already complete.\n\n"
-                "Task:\n" + s_.current_task_utf8 + project_note};
-        }
-        return std::string{
-            "You are Wizard Erasmus, leading a small software team in Team App. "
-            "Create a concrete plan and break it into exactly three non-overlapping worker assignments. "
-            "Use headings for Worker 1, Worker 2, and Worker 3. "
-            "Timebox reconnaissance aggressively: inspect only the minimum needed to split the work safely, then produce the first workable plan in this response. "
-            "Do not keep exploring once you can name the three workstreams; push deeper investigation into the workers. "
-            "Do not ask for permission; proceed directly. "
-            "This is the planning stage only: do not execute the task yet and do not claim the work is already complete.\n\n"
-            "Task:\n" + s_.current_task_utf8 + project_note};
-    };
-
     auto latest_plan_review_decision = [&]() {
         std::string history = toLowerCopy(s_.fenrus_history);
         size_t execute_pos = history.rfind("decision: execute");
@@ -2054,21 +1996,6 @@ bool TeamWorkflowController::ensurePhaseCriticalTurnActive() {
             return 1;
         }
         return -1;
-    };
-
-    auto build_plan_revise_prompt = [&]() {
-        if (s_.run_mode == TeamRunMode::Simple) {
-            return std::string{
-                "Fenrus reviewed your plan and requested revisions. "
-                "Adjust the plan accordingly, keep it directly executable by one person, and do not split it into worker or subworker assignments.\n\n"
-                "Return the revised plan in this response; do not continue broad repo exploration here.\n\n"
-                "Fenrus review:\n" + s_.fenrus_history + "\n\nCurrent plan:\n" + s_.erasmus_plan};
-        }
-        return std::string{
-            "Fenrus reviewed your plan and requested revisions. "
-            "Adjust the plan accordingly, keep exactly three worker assignments, and be concrete.\n\n"
-            "Return the revised plan in this response; do not continue broad repo exploration here.\n\n"
-            "Fenrus review:\n" + s_.fenrus_history + "\n\nCurrent plan:\n" + s_.erasmus_plan};
     };
 
     if (s_.run_mode == TeamRunMode::Full) {
@@ -2108,7 +2035,7 @@ bool TeamWorkflowController::ensurePhaseCriticalTurnActive() {
     case Phase::Planning:
         if (s_.erasmus_plan.empty()) {
             if (!delegate_->agentHasActiveOrPendingTurn("erasmus")) {
-                routePromptToAgent("erasmus", build_initial_plan_prompt(), false, "erasmus-plan");
+                routePromptToAgent("erasmus", buildInitialPlanningPrompt(s_), false, "erasmus-plan");
                 delegate_->onStateAuditIssue(
                     "Recovered Missing Initial Planning Turn",
                     "Reconstructed Erasmus's initial planning turn because the run was in planning phase with no saved plan and no active planning prompt.");
@@ -2132,11 +2059,11 @@ bool TeamWorkflowController::ensurePhaseCriticalTurnActive() {
         if (!s_.workers_launched) {
             int decision = latest_plan_review_decision();
             if (decision < 0) {
-                if (s_.review_round >= kMaxReviewRounds) {
+                if (s_.review_round >= maxPlanReviewRounds()) {
                     delegate_->onChatLine(
                         ChatLineRole::Error, "System",
                         "Fenrus still requested revisions after " +
-                            std::to_string(kMaxReviewRounds) +
+                            std::to_string(maxPlanReviewRounds()) +
                             " plan review rounds. Team App is proceeding with the current plan so supervisors can redirect execution later.",
                         true);
                     if (s_.run_mode == TeamRunMode::Simple) {
@@ -2152,7 +2079,7 @@ bool TeamWorkflowController::ensurePhaseCriticalTurnActive() {
                     return true;
                 }
                 if (!delegate_->agentHasActiveOrPendingTurn("erasmus")) {
-                    routePromptToAgent("erasmus", build_plan_revise_prompt(), false, "erasmus-adjust");
+                    routePromptToAgent("erasmus", buildPlanRevisionPrompt(s_), false, "erasmus-adjust");
                     delegate_->onStateAuditIssue(
                         "Recovered Missing Plan Revision Turn",
                         "Reconstructed Erasmus's plan-revision turn because Fenrus had already requested revisions but no follow-up revision prompt was active.");

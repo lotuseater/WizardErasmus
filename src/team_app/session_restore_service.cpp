@@ -256,6 +256,7 @@ std::string SessionRestoreService::buildSnapshot(const SnapshotContext& context)
     snap["project_scan_status"] = context.wf.project_scan_status;
     snap["project_scan_error"] = context.wf.project_scan_error;
     snap["project_summary"] = context.wf.project_summary;
+    snap["local_environment_note"] = context.wf.local_environment_note;
     snap["session_title"] = context.wf.session_title;
     snap["window_title"] = context.window_title;
     snap["team_plan_path"] = context.team_plan_path.u8string();
@@ -269,7 +270,7 @@ std::string SessionRestoreService::buildSnapshot(const SnapshotContext& context)
     snap["trust_status"] = context.wf.trust_status;
     snap["pending_trust_project"] = context.wf.pending_trust_project;
     snap["headless_prompts"] = false;
-    snap["background_launch_mode"] = false;
+    snap["background_launch_mode"] = context.background_launch_mode;
     snap["network_available"] = context.wf.network_available;
     snap["pending_resumes"] = context.wf.pending_agent_resumes.size();
     snap["simple_execution_agent"] = context.wf.simple_execution_agent;
@@ -458,6 +459,7 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
     }
     wf.current_task_utf8 = payload.value("current_task", std::string{});
     wf.target_project_path = payload.value("target_project_path", std::string{});
+    wf.local_environment_note = payload.value("local_environment_note", std::string{});
     if (payload.contains("session_title") && payload["session_title"].is_string()) {
         wf.session_title = payload["session_title"].get<std::string>();
     } else if (context.derive_session_title) {
@@ -1155,6 +1157,7 @@ void SessionRestoreService::persistRestorableSessionState(const PersistContext& 
                {"current_task", context.wf.current_task_utf8},
                {"session_title", context.wf.session_title},
                {"target_project_path", context.wf.target_project_path},
+               {"local_environment_note", context.wf.local_environment_note},
                {"prompt_edit", context.prompt_edit_text},
                {"chat_input", context.chat_input_text},
                {"terminal_input", context.terminal_input_text},

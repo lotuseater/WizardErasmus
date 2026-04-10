@@ -5170,6 +5170,7 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     wf_.current_task_utf8 = toUtf8(task);
     sidebar_art_frame_ = 0;
     wf_.target_project_path = detectProjectPath(wf_.current_task_utf8);
+    wf_.local_environment_note.clear();
     wf_.session_title = deriveSessionTitle(wf_.current_task_utf8, wf_.target_project_path);
     refreshSessionTitleUi();
     wf_.project_scan_retry_count = 0;
@@ -5261,39 +5262,10 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
         "project=" + (wf_.target_project_path.empty() ? std::string("<none>") : wf_.target_project_path) +
         " | prompt_chars=" + std::to_string(wf_.current_task_utf8.size()));
 
-    std::string project_note;
-    if (!wf_.target_project_path.empty()) {
-        project_note =
-            "\n\nProject path: " + wf_.target_project_path +
-            "\nWork inside this directory. Use relative file paths from there.";
-    }
-
-    std::string erasmus_prompt;
-    if (wf_.run_mode == TeamRunMode::Simple) {
-        erasmus_prompt =
-            "You are Wizard Erasmus, working with Fenrus in Team App simple mode. "
-            "Create a concrete plan for the task without splitting it into worker or subworker assignments. "
-            "Do not divide the plan for future delegation. Keep it directly actionable for one executor to carry out. "
-            "Timebox reconnaissance aggressively: inspect only the minimum needed to produce a safe, workable plan in this response. "
-            "Do not ask for permission; proceed directly. "
-            "This is the planning stage only: do not execute the task yet and do not claim the work is already complete.\n\n"
-            "Task:\n" + wf_.current_task_utf8 + project_note;
-    } else {
-        erasmus_prompt =
-            "You are Wizard Erasmus, leading a small software team in Team App. "
-            "Create a concrete plan and break it into exactly three non-overlapping worker assignments. "
-            "Use headings for Worker 1, Worker 2, and Worker 3. "
-            "Timebox reconnaissance aggressively: inspect only the minimum needed to split the work safely, then produce the first workable plan in this response. "
-            "Do not keep exploring once you can name the three workstreams; push deeper investigation into the workers. "
-            "Do not ask for permission; proceed directly. "
-            "This is the planning stage only: do not execute the task yet and do not claim the work is already complete.\n\n"
-            "Task:\n" + wf_.current_task_utf8 + project_note;
-    }
-
     addChatLine(L"System", L"Erasmus is creating the initial plan.", kDimText, true);
     setStatusText(0, L"Planning phase");
     requestEranaWarmup();
-    wf_.pending_initial_erasmus_plan_prompt = std::move(erasmus_prompt);
+    wf_.pending_initial_erasmus_plan_prompt = buildInitialPlanningPrompt(wf_);
     wf_.initial_erasmus_plan_pending = true;
     wf_.initial_erana_warmup_deadline_tick =
         static_cast<unsigned long long>(GetTickCount64()) +

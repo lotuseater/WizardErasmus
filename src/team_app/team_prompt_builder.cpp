@@ -32,6 +32,22 @@ std::string eranaScopeLabel(const std::string& scope) {
     return displayNameUtf8(scope);
 }
 
+std::string buildProjectAndEnvironmentContext(const team_app::TeamWorkflowState& wf) {
+    std::ostringstream out;
+    if (!team_app::trimCopy(wf.target_project_path).empty()) {
+        out << "\n\nProject path: " << wf.target_project_path
+            << "\nWork inside this directory. Use relative file paths from there.";
+    }
+    if (!team_app::trimCopy(wf.local_environment_note).empty()) {
+        out << "\n\nLocal environment note:\n" << wf.local_environment_note;
+    }
+    return out.str();
+}
+
+std::string buildOriginalTaskBlock(const team_app::TeamWorkflowState& wf) {
+    return "Original task:\n" + wf.current_task_utf8 + buildProjectAndEnvironmentContext(wf);
+}
+
 } // anonymous namespace
 
 namespace team_app {
@@ -43,6 +59,79 @@ std::string readOnlyReviewRules() {
         "If a quick check is necessary, keep it read-only and minimal.";
 }
 
+std::string buildInitialPlanningPrompt(const TeamWorkflowState& wf) {
+    if (wf.run_mode == TeamRunMode::Simple) {
+        return
+            "You are Wizard Erasmus, working with Fenrus in Team App simple mode. "
+            "Create a concrete plan for the task without splitting it into worker or subworker assignments. "
+            "Do not divide the plan for future delegation. Keep it directly actionable for one executor to carry out. "
+            "Timebox reconnaissance aggressively: inspect only the minimum needed to produce a safe, workable plan in this response. "
+            "This task is intentionally small, so stop after one or two quick reads once you can name the exact edit and the exact verification command. "
+            "If the Local environment note already names the valid build or test tree, treat it as authoritative and do not spend extra turns rediscovering it. "
+            "Do not ask for permission; proceed directly. "
+            "This is the planning stage only: do not execute the task yet and do not claim the work is already complete.\n\n"
+            "Task:\n" + wf.current_task_utf8 + buildProjectAndEnvironmentContext(wf);
+    }
+
+    return
+        "You are Wizard Erasmus, leading a small software team in Team App. "
+        "Create a concrete plan and break it into exactly three non-overlapping worker assignments. "
+        "Use headings for Worker 1, Worker 2, and Worker 3. "
+        "Timebox reconnaissance aggressively: inspect only the minimum needed to split the work safely, then produce the first workable plan in this response. "
+        "Do not keep exploring once you can name the three workstreams; push deeper investigation into the workers. "
+        "Do not ask for permission; proceed directly. "
+        "This is the planning stage only: do not execute the task yet and do not claim the work is already complete.\n\n"
+        "Task:\n" + wf.current_task_utf8 + buildProjectAndEnvironmentContext(wf);
+}
+
+std::string buildPlanRevisionPrompt(const TeamWorkflowState& wf) {
+    if (wf.run_mode == TeamRunMode::Simple) {
+        return
+            "Fenrus reviewed your plan and requested revisions. "
+            "Adjust the plan accordingly, keep it directly executable by one person, and do not split it into worker or subworker assignments.\n\n"
+            "This is the only revision pass Team App expects for a small simple-mode task, so tighten the plan decisively instead of reopening discovery.\n"
+            "Treat the Local environment note as authoritative for local build or test commands unless you found direct contradictory evidence.\n\n"
+            "Return the revised plan in this response; do not continue broad repo exploration here.\n\n"
+            "Fenrus review:\n" + wf.fenrus_history + "\n\nCurrent plan:\n" + wf.erasmus_plan +
+            buildProjectAndEnvironmentContext(wf);
+    }
+
+    return
+        "Fenrus reviewed your plan and requested revisions. "
+        "Adjust the plan accordingly, keep exactly three worker assignments, and be concrete.\n\n"
+        "Return the revised plan in this response; do not continue broad repo exploration here.\n\n"
+        "Fenrus review:\n" + wf.fenrus_history + "\n\nCurrent plan:\n" + wf.erasmus_plan +
+        buildProjectAndEnvironmentContext(wf);
+}
+
+std::string buildSimpleExecutionPrompt(const TeamWorkflowState& wf) {
+    return
+        "You are " + promptIdentityForAgent(wf.simple_execution_agent) + " inside Wizard Team App simple mode. "
+        "Execute the task directly using the agreed plan. "
+        "Work end-to-end, make the necessary changes, and report only concrete completed results and direct verification. "
+        "Do not invent extra delegation. Expect supervision notes from " + wf.simple_supervisor_agent + " if adjustments are needed.\n\n"
+        + buildOriginalTaskBlock(wf) + "\n\n"
+        "Agreed plan:\n" + wf.erasmus_plan +
+        buildOptionalEranaAdvisory(wf, { "task", "plan" });
+}
+
+std::string buildSimpleValidationPrompt(const TeamWorkflowState& wf,
+                                        const std::string& executor_id,
+                                        const std::string& result) {
+    return
+        "You are " + promptIdentityForAgent(wf.simple_supervisor_agent) + " in Wizard Team App simple mode. "
+        "Validate the executor's result against the original task and the agreed plan.\n\n"
+        + buildOriginalTaskBlock(wf) + "\n\n"
+        "Agreed plan:\n" + wf.erasmus_plan + "\n\n"
+        "Executor result from " + executor_id + ":\n" + result +
+        "\n\nWhen the task involves files or code in the target project, independently inspect the relevant artifacts before deciding. "
+        "Say what you directly checked. Rate the result, note real risks, and end with VERDICT: PASS, PASS WITH NOTES, or FAIL. "
+        "Use VERDICT: FAIL only when the current run must be revised before it can finish. "
+        "If the current run is acceptable to finish but you found concrete next work that should continue automatically, add exactly one line "
+        "FOLLOW_UP: <self-contained next task>. Otherwise add FOLLOW_UP: NONE." +
+        buildOptionalEranaAdvisory(wf, { "task", "plan" });
+}
+
 std::string buildFenrusPlanReviewPrompt(const TeamWorkflowState& wf) {
     std::string erana_advisory = buildOptionalEranaAdvisory(wf, { "task", "plan" });
     if (wf.run_mode == TeamRunMode::Simple) {
@@ -50,10 +139,12 @@ std::string buildFenrusPlanReviewPrompt(const TeamWorkflowState& wf) {
             "You are Fenrus, reviewing Erasmus's simple-mode plan. "
             "Call out concrete flaws. Decide whether the plan should execute now or must be revised first. "
             "Do not ask for worker or subworker breakdowns; the plan should stay directly executable by one person. "
-            "Start with the highest-risk assumptions you can verify quickly. If that is not enough for a clear decision, do one more narrow read-only check, then decide. Do not re-audit the whole repository before answering. "
+            "For a tiny or comment-only task, prefer DECISION: EXECUTE as soon as the plan names the exact edit point and a scoped verification command. "
+            "Request DECISION: REVISE only for a concrete blocker that would likely make execution fail or validate the wrong thing. "
+            "Start with the highest-risk assumptions you can verify quickly. If that is not enough for a clear decision, do at most one more narrow read-only check, then decide. Do not re-audit the whole repository before answering. "
             + readOnlyReviewRules() + " "
             "End with exactly one line: DECISION: EXECUTE or DECISION: REVISE.\n\n"
-            "Original task:\n" + wf.current_task_utf8 + "\n\n"
+            + buildOriginalTaskBlock(wf) + "\n\n"
             "Plan:\n" + wf.erasmus_plan +
             erana_advisory;
     }
@@ -64,7 +155,7 @@ std::string buildFenrusPlanReviewPrompt(const TeamWorkflowState& wf) {
         "Start with the highest-risk assumptions you can verify quickly. If that is not enough for a clear decision, do one more narrow read-only check, then decide. Do not re-audit the whole repository before answering. "
         + readOnlyReviewRules() + " "
         "End with exactly one line: DECISION: EXECUTE or DECISION: REVISE.\n\n"
-        "Original task:\n" + wf.current_task_utf8 + "\n\n"
+        + buildOriginalTaskBlock(wf) + "\n\n"
         "Plan:\n" + wf.erasmus_plan +
         erana_advisory;
 }
@@ -79,6 +170,7 @@ std::string buildPlanRecoveryPrompt(const TeamWorkflowState& wf) {
             "and replace the prior plan with a tighter version that addresses them directly.\n\n"
             "Return the replacement plan in this response; do not continue broad repo exploration here.\n\n"
             "Fenrus review history:\n" + wf.fenrus_history + "\n\nCurrent plan:\n" + wf.erasmus_plan +
+            buildProjectAndEnvironmentContext(wf) +
             erana_advisory;
     }
 
@@ -89,6 +181,7 @@ std::string buildPlanRecoveryPrompt(const TeamWorkflowState& wf) {
         "then give a full replacement split that resolves them concretely.\n\n"
         "Return the replacement plan in this response; do not continue broad repo exploration here.\n\n"
         "Fenrus review history:\n" + wf.fenrus_history + "\n\nCurrent plan:\n" + wf.erasmus_plan +
+        buildProjectAndEnvironmentContext(wf) +
         erana_advisory;
 }
 
@@ -108,7 +201,7 @@ std::string buildWorkerSubplanReviewPrompt(const TeamWorkflowState& wf,
             "Start with the highest-risk gap you can verify quickly. If that is not enough for a clear decision, do one more narrow read-only check, then decide. Do not re-research the whole repository here. "
             "Call out missing coverage, overlap, or weak verification. " + readOnlyReviewRules() + " "
             "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
-            "Original task:\n" + wf.current_task_utf8 + "\n\n"
+            + buildOriginalTaskBlock(wf) + "\n\n"
             "Worker assignment:\n" + it->second.assignment + "\n\n"
             "Worker sub-plan:\n" + it->second.plan +
             erana_advisory;
@@ -121,7 +214,7 @@ std::string buildWorkerSubplanReviewPrompt(const TeamWorkflowState& wf,
             "Start with the highest-risk implementation gap you can verify quickly. If that is not enough for a clear decision, do one more narrow read-only check, then decide. Do not re-research the whole repository here. "
             "Call out missing coverage, overlap, or weak verification. " + readOnlyReviewRules() + " "
             "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
-            "Original task:\n" + wf.current_task_utf8 + "\n\n"
+            + buildOriginalTaskBlock(wf) + "\n\n"
             "Worker assignment:\n" + it->second.assignment + "\n\n"
             "Worker sub-plan:\n" + it->second.plan + "\n\n"
             "Erasmus review:\n" + it->second.erasmus_review +
@@ -167,7 +260,7 @@ std::string buildCompletionReviewPrompt(const TeamWorkflowState& wf,
             "Do not approve it merely because the subworker returned text; require a concrete completed artifact or a direct verification you can defend. "
             + readOnlyReviewRules() + " "
             "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
-            "Original task:\n" + wf.current_task_utf8 + "\n\n"
+            + buildOriginalTaskBlock(wf) + "\n\n"
             "Your assignment from Erasmus:\n" + assignment + "\n\n"
             "Approved worker sub-plan:\n" + plan + "\n\n"
             "Subworker section:\n" + section + "\n\n"
@@ -192,7 +285,7 @@ std::string buildCompletionReviewPrompt(const TeamWorkflowState& wf,
             "Do not approve it merely because the worker returned text; require a concrete completed artifact or a direct verification you can defend. "
             + readOnlyReviewRules() + " "
             "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
-            "Original task:\n" + wf.current_task_utf8 + "\n\n"
+            + buildOriginalTaskBlock(wf) + "\n\n"
             "Worker assignment:\n" + assignment + "\n\n"
             "Approved worker sub-plan:\n" + plan + "\n\n"
             "Completed worker result:\n" + result_it->second +
@@ -207,7 +300,7 @@ std::string buildCompletionReviewPrompt(const TeamWorkflowState& wf,
             "Do not approve it merely because the worker returned text; require a concrete completed artifact or a direct verification you can defend. "
             + readOnlyReviewRules() + " "
             "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
-            "Original task:\n" + wf.current_task_utf8 + "\n\n"
+            + buildOriginalTaskBlock(wf) + "\n\n"
             "Worker assignment:\n" + assignment + "\n\n"
             "Approved worker sub-plan:\n" + plan + "\n\n"
             "Completed worker result:\n" + result_it->second + "\n\n"
@@ -232,7 +325,7 @@ std::string buildFinalSynthesisPrompt(const TeamWorkflowState& wf) {
     std::string erana_advisory = buildOptionalEranaAdvisory(wf, { "task", "synthesis" });
     return
         "You are Wizard Erasmus. Synthesize the worker results into one concise delivery summary.\n\n"
-        "Original task:\n" + wf.current_task_utf8 + "\n\n"
+        + buildOriginalTaskBlock(wf) + "\n\n"
         "Worker results:\n" + buildWorkerResultsSummary(wf) +
         "\nState what was completed, what remains risky, and what the user should know next. "
         "Only claim facts supported by the worker outputs. Do not introduce extra requirements or unsupported verification claims." +
@@ -243,7 +336,7 @@ std::string buildFinalValidationPrompt(const TeamWorkflowState& wf, const std::s
     std::string erana_advisory = buildOptionalEranaAdvisory(wf, { "task", "synthesis" });
     return
         "You are Fenrus. Validate the final result against the original task and the worker outputs.\n\n"
-        "Original task:\n" + wf.current_task_utf8 + "\n\n"
+        + buildOriginalTaskBlock(wf) + "\n\n"
         "Erasmus synthesis:\n" + synthesis + "\n\n"
         "Worker outputs:\n" + buildWorkerResultsSummary(wf) +
         "\nWhen the task involves files or code in the target project, independently inspect the relevant artifacts before deciding. "

@@ -12,6 +12,12 @@
 namespace team_app {
 
 std::string readOnlyReviewRules();
+std::string buildInitialPlanningPrompt(const TeamWorkflowState& wf);
+std::string buildPlanRevisionPrompt(const TeamWorkflowState& wf);
+std::string buildSimpleExecutionPrompt(const TeamWorkflowState& wf);
+std::string buildSimpleValidationPrompt(const TeamWorkflowState& wf,
+                                        const std::string& executor_id,
+                                        const std::string& result);
 
 std::string buildFenrusPlanReviewPrompt(const TeamWorkflowState& wf);
 std::string buildPlanRecoveryPrompt(const TeamWorkflowState& wf);

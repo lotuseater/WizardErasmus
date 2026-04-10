@@ -4,6 +4,7 @@
 #include "platform_utils.h"
 #include "team_types.h"
 #include "terminal_buffer.h"
+#include "win_cmdline.h"
 
 #include <fcntl.h>
 #include <signal.h>
@@ -147,6 +148,24 @@ std::string shellQuote(std::string_view arg) {
     }
     quoted.push_back('\'');
     return quoted;
+}
+
+std::string summarizeShellCommand(const std::vector<std::string>& args, std::size_t max_chars = 220) {
+    std::ostringstream command;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        if (i) {
+            command << ' ';
+        }
+        command << shellQuote(args[i]);
+    }
+    std::string text = command.str();
+    if (text.size() <= max_chars) {
+        return text;
+    }
+    if (max_chars <= 3) {
+        return text.substr(0, max_chars);
+    }
+    return text.substr(0, max_chars - 3) + "...";
 }
 
 std::vector<char*> toArgv(std::vector<std::string>& args) {
@@ -619,42 +638,48 @@ private:
     }
 
     bool spawnCodexExec(const PendingTurn& task) {
-        std::vector<std::string> args = appendCommandPrefix(launch_profile_);
+        int stdout_pipe[2] = {-1, -1};
+        int stdin_pipe[2] = {-1, -1};
+        if (::pipe(stdout_pipe) != 0 || ::pipe(stdin_pipe) != 0) {
+            closeIfValid(stdout_pipe[0]);
+            closeIfValid(stdout_pipe[1]);
+            closeIfValid(stdin_pipe[0]);
+            closeIfValid(stdin_pipe[1]);
+            last_error_ = std::strerror(errno);
+            return false;
+        }
+
+        std::vector<std::string> args = buildCodexExecArgsForCreateProcess(
+            appendCommandPrefix(launch_profile_),
+            working_directory_,
+            session_thread_id_,
+            launch_profile_.model,
+            splitCommandString(launch_profile_.args),
+            launch_profile_.dangerous_mode,
+            task.resume_context,
+            "-");
         if (args.empty()) {
-            args.push_back("codex");
+            args = {"codex", "exec", "--json", "--skip-git-repo-check", "-"};
         }
-        args.push_back("exec");
-        if (task.resume_context && !session_thread_id_.empty()) {
-            args.push_back("resume");
-        }
-        args.push_back("--json");
-        args.push_back("--skip-git-repo-check");
-        if (launch_profile_.dangerous_mode) {
-            args.push_back("--dangerously-bypass-approvals-and-sandbox");
-        }
-        if (!launch_profile_.model.empty()) {
-            args.push_back("-m");
-            args.push_back(launch_profile_.model);
-        }
-        for (const auto& extra : splitCommandString(launch_profile_.args)) {
-            args.push_back(extra);
-        }
-        if (task.resume_context && !session_thread_id_.empty()) {
-            args.push_back(session_thread_id_);
-        } else if (!working_directory_.empty()) {
-            args.push_back("-C");
-            args.push_back(working_directory_);
-        }
-        args.push_back(task.prompt);
 
         std::vector<char*> argv = toArgv(args);
-        pid_t child_pid = -1;
-        const int master = ::forkpty(&child_pid, nullptr, nullptr, nullptr);
-        if (master < 0 || child_pid < 0) {
+        const pid_t child_pid = ::fork();
+        if (child_pid < 0) {
+            closeIfValid(stdout_pipe[0]);
+            closeIfValid(stdout_pipe[1]);
+            closeIfValid(stdin_pipe[0]);
+            closeIfValid(stdin_pipe[1]);
             last_error_ = std::strerror(errno);
             return false;
         }
         if (child_pid == 0) {
+            ::dup2(stdin_pipe[0], STDIN_FILENO);
+            ::dup2(stdout_pipe[1], STDOUT_FILENO);
+            ::dup2(stdout_pipe[1], STDERR_FILENO);
+            closeIfValid(stdout_pipe[0]);
+            closeIfValid(stdout_pipe[1]);
+            closeIfValid(stdin_pipe[0]);
+            closeIfValid(stdin_pipe[1]);
             if (!working_directory_.empty()) {
                 ::chdir(working_directory_.c_str());
             }
@@ -663,19 +688,19 @@ private:
         }
 
         pid_ = child_pid;
-        master_fd_ = master;
-        setNonBlocking(master_fd_);
+        read_fd_ = stdout_pipe[0];
+        write_fd_ = stdin_pipe[1];
+        closeIfValid(stdout_pipe[1]);
+        closeIfValid(stdin_pipe[0]);
+        setNonBlocking(read_fd_);
         has_live_process_ = true;
-        appendPlain("[Team App] fresh turn tag=" + task.tag + "\n");
+        const ssize_t prompt_written = ::write(write_fd_, task.prompt.data(), task.prompt.size());
+        (void)prompt_written;
+        closeIfValid(write_fd_);
+        appendPlain("[Team App] " + std::string(task.resume_context ? "resume" : "fresh") +
+                    " turn tag=" + task.tag + "\n");
         appendPlain("[Team App] cwd: " + working_directory_ + "\n");
-        std::ostringstream cmd;
-        for (std::size_t i = 0; i < args.size(); ++i) {
-            if (i) {
-                cmd << ' ';
-            }
-            cmd << shellQuote(args[i]);
-        }
-        appendPlain("[Team App] command: " + tailExcerpt(cmd.str(), 220) + "\n");
+        appendPlain("[Team App] command: " + summarizeShellCommand(args) + "\n");
         appendPlain("[Team App] prompt: " + tailExcerpt(normalizeWhitespace(task.prompt), 240) + "\n");
         return true;
     }

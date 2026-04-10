@@ -14,6 +14,8 @@
 #include "launch_profile_utils.h"
 #include "platform_utils.h"
 #include "session_restore_service.h"
+#include "team_prompt_builder.h"
+#include "team_shell_presentation.h"
 #include "team_shell_preview.h"
 #include "team_types.h"
 #include "team_workflow_controller.h"
@@ -32,6 +34,16 @@
 #include <vector>
 
 @class TeamAppWindowController;
+
+@interface TeamAppWindowController (AutomationSync)
+- (void)applyAutomationText:(NSString*)text forControl:(NSString*)control;
+- (void)applyAutomationComboIndex:(NSInteger)index forControl:(NSString*)control;
+- (void)applyAutomationCheckState:(BOOL)checked forControl:(NSString*)control;
+- (void)applyAutomationTabIndex:(NSInteger)index forControl:(NSString*)control;
+- (void)applyAutomationSelectedAgentId:(NSString*)agentId;
+- (NSDictionary<NSString*, NSNumber*>*)automationViewMetricsForControl:(NSString*)control
+                                                                 error:(NSString* _Nullable * _Nullable)error;
+@end
 
 namespace {
 
@@ -61,6 +73,63 @@ NSColor* LabelColor() { return WizardColor(255.0, 0.0, 255.0); }
 NSColor* TextColor() { return WizardColor(0.0, 232.0, 232.0); }
 NSColor* DimColor() { return WizardColor(150.0, 150.0, 118.0); }
 NSColor* StatusBackgroundColor() { return WizardColor(8.0, 16.0, 18.0); }
+
+std::string BuildAgentPreviewSignature(const std::vector<team_app::AgentPreview>& previews);
+std::vector<std::string> FlattenTerminalAgentIds(const std::vector<team_app::AgentPreview>& previews);
+NSInteger ComboIndexForLaunchPreset(LaunchPreset preset);
+NSInteger ComboIndexForFenrusOverride(const std::optional<LaunchPreset>& preset);
+team_app::TeamRunMode RunModeFromPopupTitle(NSString* title);
+team_app::TerminalPresentationMode TerminalModeFromPopupTitle(NSString* title);
+NSString* PopupTitleForTerminalMode(team_app::TerminalPresentationMode mode);
+
+NSDictionary<NSString*, NSNumber*>* MetricsForTextView(NSTextView* textView, NSScrollView* scrollView) {
+    if (textView == nil || scrollView == nil) {
+        return @{
+            @"first_visible_line" : @0,
+            @"total_lines" : @0,
+            @"pinned_to_bottom" : @YES,
+        };
+    }
+
+    NSLayoutManager* layoutManager = textView.layoutManager;
+    NSTextContainer* textContainer = textView.textContainer;
+    NSString* content = textView.string ?: @"";
+    NSUInteger totalLines = 0;
+    if ([content length] != 0) {
+        totalLines = 1;
+        for (NSUInteger i = 0; i < [content length]; ++i) {
+            if ([content characterAtIndex:i] == '\n') {
+                ++totalLines;
+            }
+        }
+    }
+
+    NSUInteger firstVisibleLine = 0;
+    if (layoutManager != nil && textContainer != nil) {
+        const NSRect visibleRect = [[scrollView contentView] documentVisibleRect];
+        const NSRange glyphRange =
+            [layoutManager glyphRangeForBoundingRect:visibleRect inTextContainer:textContainer];
+        const NSRange charRange =
+            [layoutManager characterRangeForGlyphRange:glyphRange actualGlyphRange:nullptr];
+        const NSUInteger prefixLength = MIN(charRange.location, [content length]);
+        for (NSUInteger i = 0; i < prefixLength; ++i) {
+            if ([content characterAtIndex:i] == '\n') {
+                ++firstVisibleLine;
+            }
+        }
+    }
+
+    const NSRect visibleRect = [[scrollView contentView] documentVisibleRect];
+    const CGFloat visibleBottom = NSMaxY(visibleRect);
+    const CGFloat contentBottom = NSMaxY(textView.bounds);
+    const BOOL pinnedToBottom = contentBottom <= 0.0 || (contentBottom - visibleBottom) <= 2.0;
+
+    return @{
+        @"first_visible_line" : @(firstVisibleLine),
+        @"total_lines" : @(totalLines),
+        @"pinned_to_bottom" : @(pinnedToBottom),
+    };
+}
 
 void StylePanel(NSView* view, NSColor* fill, NSColor* border) {
     view.wantsLayer = YES;
@@ -158,6 +227,60 @@ std::string shellQuote(const std::string& text) {
     }
     quoted.push_back('\'');
     return quoted;
+}
+
+std::string readSmallTextFile(const std::filesystem::path& path, std::size_t max_bytes = 4096) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input.good()) {
+        return {};
+    }
+    std::string text;
+    text.resize(max_bytes);
+    input.read(text.data(), static_cast<std::streamsize>(max_bytes));
+    text.resize(static_cast<std::size_t>(input.gcount()));
+    return text;
+}
+
+bool buildTreeLooksWindowsGenerated(const std::filesystem::path& build_dir) {
+    const std::string text = readSmallTextFile(build_dir / "wizard_tests[1]_include.cmake");
+    if (text.empty()) {
+        return false;
+    }
+    return text.find("C:/") != std::string::npos ||
+           text.find("C:\\") != std::string::npos ||
+           text.find("\\\\?\\") != std::string::npos;
+}
+
+std::string detectLocalEnvironmentNote(const std::filesystem::path& repo_root) {
+    const bool has_build_host = std::filesystem::exists(repo_root / "build-host");
+    const bool has_build_mac = std::filesystem::exists(repo_root / "build-mac");
+    const bool stale_build = buildTreeLooksWindowsGenerated(repo_root / "build");
+
+    std::vector<std::string> notes;
+    if (has_build_host && has_build_mac) {
+        notes.push_back(
+            "Use `build-host` for shared C++ build/test verification and `build-mac` for the mac app on this checkout.");
+    } else if (has_build_host) {
+        notes.push_back("Use `build-host` for shared C++ build/test verification on this checkout.");
+    } else if (has_build_mac) {
+        notes.push_back("Use `build-mac` for the mac app build on this checkout.");
+    }
+    if (stale_build) {
+        notes.push_back("`build/` appears to be a stale Windows-generated tree here. Do not rely on it unless you verify it first.");
+    }
+
+    if (notes.empty()) {
+        return {};
+    }
+
+    std::ostringstream out;
+    for (std::size_t i = 0; i < notes.size(); ++i) {
+        if (i != 0) {
+            out << ' ';
+        }
+        out << notes[i];
+    }
+    return out.str();
 }
 
 struct AutomationPermissionState {
@@ -306,6 +429,16 @@ public:
         ctrl_.setDelegate(this);
         default_profile_.preset = LaunchPreset::Codex;
         default_profile_.interactive_backend = SessionBackend::ConPty;
+        if (const char* env = std::getenv("WIZARD_TEAM_APP_NO_ACTIVATE")) {
+            background_launch_mode_ = std::string_view(env) == "1";
+        }
+        if (const char* env = std::getenv("WIZARD_TEAM_APP_HEADLESS_PROMPTS")) {
+            headless_prompts_ = std::string_view(env) == "1";
+        }
+        if (const char* env = std::getenv("WIZARD_TEAM_APP_ENABLE_ERANA")) {
+            std::string value = toLowerCopy(trimCopy(std::string(env)));
+            wf_.erana_enabled = (value == "1" || value == "true" || value == "yes" || value == "on");
+        }
         automation_controller_.init(automationState(),
                                     wf_,
                                     0);
@@ -329,8 +462,13 @@ public:
              .summary_text = {},
              .selected_agent_id = selected_agent_id_,
              .selected_terminal_agent_id = selected_terminal_agent_id_,
+             .terminal_show_low_signal = terminal_show_low_signal_,
              .transcript_for_agent =
-                 [this](const std::string& agent_id) { return buildAgentTranscript(agent_id); }});
+                 [this](const std::string& agent_id) { return buildAgentTranscript(agent_id); },
+             .provider_label_for_agent =
+                 [this](const std::string& agent_id) {
+                     return launchPresetNamePortable(profileForAgent(agent_id).preset);
+                 }});
     }
 
     const std::string& leftStatus() const { return left_status_; }
@@ -342,11 +480,24 @@ public:
     const std::string& selectedTerminalAgentIdValue() const { return selected_terminal_agent_id_; }
     bool terminalShowLowSignal() const { return terminal_show_low_signal_; }
     int currentTabValue() const { return current_tab_; }
+    TeamRunMode launchRunModeValue() const { return selected_run_mode_; }
+    LaunchProfile launchProfileValue() const { return default_profile_; }
+    std::optional<LaunchPreset> fenrusLauncherOverrideValue() const { return fenrus_launcher_override_; }
+    TerminalPresentationMode terminalPresentationModeValue() const { return terminal_presentation_mode_; }
+    const std::vector<RecentRestoreEntry>& recentRestoreEntries() const { return wf_.recent_restore_entries; }
+    std::string terminalMetaTextValue() const { return buildTerminalMetaForAgent(selected_terminal_agent_id_); }
+    std::string terminalRenderedTextValue() const {
+        return renderAgentTerminal(selected_terminal_agent_id_, terminal_presentation_mode_);
+    }
 
     void setPromptText(const std::string& text) { prompt_text_ = text; }
     void setChatInputText(const std::string& text) { chat_input_text_ = text; }
     void setTerminalInputText(const std::string& text) { terminal_input_text_ = text; }
     void setCurrentTab(int tab) { current_tab_ = tab; }
+    void setLaunchRunMode(TeamRunMode mode) { selected_run_mode_ = mode; }
+    void setLaunchProfile(LaunchProfile profile) { default_profile_ = std::move(profile); }
+    void setFenrusLauncherOverride(std::optional<LaunchPreset> preset) { fenrus_launcher_override_ = preset; }
+    void setTerminalPresentationMode(TerminalPresentationMode mode) { terminal_presentation_mode_ = mode; }
     void setSelectedTerminalAgentId(const std::string& agent_id) {
         if (!agent_id.empty()) {
             selected_terminal_agent_id_ = agent_id;
@@ -357,7 +508,10 @@ public:
 
     void tick() {
         automation_controller_.poll(automationState(), wf_);
-        runtime_host_->pollOutput([](runtime::Session&, const std::string&) {});
+        bool output_changed = false;
+        runtime_host_->pollOutput([&](runtime::Session&, const std::string&) {
+            output_changed = true;
+        });
         for (runtime::Session* session : runtime_host_->allSessions()) {
             if (!session) {
                 continue;
@@ -367,31 +521,44 @@ public:
                     ctrl_.resolveAgentIdForProcess(std::string(session->id())),
                     completed->tag,
                     completed->response);
+                markRestoreDirty();
             }
             if (session->hasFinishedRun() && !session->completionHandled()) {
                 handleAgentTermination(std::string(session->id()));
                 session->markCompletionHandled(session->hasFinishedRun());
+                markRestoreDirty();
             }
         }
+        if (output_changed) {
+            markRestoreDirty();
+        }
         refreshStatusBar();
+        maybePersistRestoreState();
     }
 
-    void startTask(const LaunchSettings& settings, const std::string& task) {
+    void startTask(const LaunchSettings& settings, std::string task) {
         if (trimCopy(task).empty()) {
             return;
         }
+        selected_run_mode_ = settings.run_mode;
         default_profile_ = settings.default_profile;
         fenrus_launcher_override_ = settings.fenrus_override;
         prompt_text_.clear();
         current_session_chat_start_index_ = wf_.chat_lines.size();
         wf_.current_task_utf8 = task;
+        wf_.cli_preset_label = cliPresetLabel(default_profile_);
         wf_.run_mode = settings.run_mode;
         wf_.target_project_path = std::filesystem::current_path().string();
+        wf_.local_environment_note =
+            detectLocalEnvironmentNote(std::filesystem::current_path());
         wf_.session_title = deriveSessionTitle(task, wf_.target_project_path);
         wf_.phase = Phase::Planning;
         wf_.erasmus_plan.clear();
         wf_.synthesis_result.clear();
         wf_.validation_result.clear();
+        wf_.project_scan_status = "idle";
+        wf_.project_scan_error.clear();
+        wf_.project_summary.clear();
         wf_.worker_finished.clear();
         wf_.worker_subplan_states.clear();
         wf_.completion_review_states.clear();
@@ -411,35 +578,21 @@ public:
         selected_terminal_agent_id_ = "erasmus";
         left_status_ = "Planning phase";
         middle_status_ = "Team booting";
-        addChatLineLocal(L"System", L"Creating team for the new task.", 0, true);
-
-        std::optional<bool> trust_decision = automation_trust_decision_;
-        const auto env = environment_service_.ensureCodexEnvironment(
-            wf_,
-            default_profile_,
-            default_profile_,
-            wf_.target_project_path,
-            cliPresetLabel(default_profile_),
-            headless_prompts_,
-            trust_decision,
-            wf_.target_project_path);
-        automation_trust_decision_ = trust_decision;
-        refreshStatusBar();
-        if (!env.ok) {
+        addChatLineLocal(L"System",
+                         utf8ToWidePortable("Creating team for: " + task),
+                         0,
+                         true);
+        if (!wf_.target_project_path.empty()) {
             addChatLineLocal(L"System",
-                             utf8ToWidePortable("Environment blocked: " + wf_.mcp_detail),
+                             utf8ToWidePortable("Target project: " + wf_.target_project_path),
                              0,
                              true);
-            return;
         }
 
-        const std::string prompt =
-            settings.run_mode == TeamRunMode::Simple
-                ? "You are Wizard Erasmus working in Team App simple mode. Produce a concrete execution plan without worker splitting.\n\nTask:\n" +
-                      task + "\n\nProject path:\n" + wf_.target_project_path
-                : "You are Wizard Erasmus leading Team App. Produce a concrete plan split into exactly three non-overlapping workers: Worker 1, Worker 2, and Worker 3.\n\nTask:\n" +
-                      task + "\n\nProject path:\n" + wf_.target_project_path;
-        ctrl_.routePromptToAgent("erasmus", prompt, true, "erasmus-plan");
+        wf_.pending_initial_erasmus_plan_prompt = buildInitialPlanningPrompt(wf_);
+        wf_.initial_erasmus_plan_pending = true;
+        addChatLineLocal(L"System", L"Erasmus is creating the initial plan.", 0, true);
+        dispatchInitialErasmusPlanIfReady(true);
         persistRestoreState(false);
     }
 
@@ -502,6 +655,7 @@ public:
         chat_input_text_ = restored->chat_input_text;
         terminal_input_text_ = restored->terminal_input_text;
         current_tab_ = restored->current_tab;
+        selected_run_mode_ = wf_.run_mode;
 
         auto replay = restore_service_.replayRestoreSessions(
             {.data = *restored,
@@ -526,6 +680,17 @@ public:
         refreshStatusBar();
         persistRestoreState(false);
         return true;
+    }
+
+    bool restoreLatestSession(bool interactive_request) {
+        refreshRecentRestoreEntries();
+        if (wf_.recent_restore_entries.empty()) {
+            if (interactive_request) {
+                middle_status_ = "No recent sessions";
+            }
+            return false;
+        }
+        return restoreFromPath(wf_.recent_restore_entries.front().state_path, interactive_request);
     }
 
     void persistRestoreState(bool shutdown_snapshot) {
@@ -555,6 +720,8 @@ public:
                  [this](std::string_view id) { return ctrl_.resolveAgentIdForProcess(std::string(id)); },
              .refresh_recent_restore_entries = [this]() { refreshRecentRestoreEntries(); }},
             shutdown_snapshot);
+        restore_dirty_ = false;
+        last_restore_persist_tick_ms_ = monotonicTickMs();
     }
 
     // WorkflowDelegate
@@ -568,11 +735,13 @@ public:
     void onRunLogEvent(const std::string&, const std::string& detail) override {
         if (!detail.empty()) {
             middle_status_ = tailExcerpt(detail, 80);
+            markRestoreDirty();
         }
     }
     void onAgentStatusChanged(const std::string& agent_id, const std::string& new_status) override {
         if (TreeAgent* agent = findTreeAgentMutable(wf_.tree_agents, agent_id)) {
             agent->status = new_status;
+            markRestoreDirty();
         }
     }
     void onPhaseChanged(Phase, Phase new_phase, const std::string&) override {
@@ -584,6 +753,7 @@ public:
         case Phase::Complete: left_status_ = "Complete"; break;
         case Phase::Idle: default: left_status_ = "Ready"; break;
         }
+        markRestoreDirty();
     }
     void onStatusBarUpdate(int part, const std::string& text_utf8) override {
         if (part == 0) left_status_ = text_utf8;
@@ -612,14 +782,32 @@ public:
         return false;
     }
     bool requestProjectTrust(const std::string& cwd) override {
-        std::optional<bool> trust_decision;
         const auto result = environment_service_.ensureProjectTrust(
             wf_,
             cwd,
             cliPresetLabel(default_profile_),
             headless_prompts_,
-            trust_decision,
+            automation_trust_decision_,
             cwd);
+        if (result.ok && !wf_.pending_agent_resumes.empty()) {
+            requestResumePendingAgentPrompts("System", true);
+        }
+        refreshStatusBar();
+        return result.ok;
+    }
+    bool ensureCodexEnvironmentForProfile(const LaunchProfile& profile,
+                                          const std::string& cwd) {
+        std::optional<bool> trust_decision = automation_trust_decision_;
+        const auto result = environment_service_.ensureCodexEnvironment(
+            wf_,
+            default_profile_,
+            profile,
+            cwd,
+            cliPresetLabel(profile),
+            headless_prompts_,
+            trust_decision,
+            wf_.target_project_path);
+        automation_trust_decision_ = trust_decision;
         refreshStatusBar();
         return result.ok;
     }
@@ -650,13 +838,45 @@ public:
     void onTerminalAgentRouted(const std::string& agent_id) override {
         selected_terminal_agent_id_ = agent_id;
         selected_agent_id_ = agent_id;
+        markRestoreDirty();
     }
-    void requestEranaCommentary(const std::string&, const std::string&, const std::string&, const std::string&) override {}
+    void requestEranaCommentary(const std::string&,
+                                const std::string& subject_label,
+                                const std::string& content,
+                                const std::string& extra_context) override {
+        if (!wf_.erana_enabled || trimCopy(content).empty()) {
+            return;
+        }
+        if (!findTreeAgent(wf_.tree_agents, "erana") || agentHasActiveOrPendingTurn("erana")) {
+            return;
+        }
+        std::ostringstream prompt;
+        prompt << "You are Erana, a non-blocking optional advisor in Wizard Team App.\n"
+               << "Provide concise advisory commentary only. Do not block the work and do not ask the team to stop.\n"
+               << "Keep the answer to at most three short bullets.\n\n"
+               << "Task:\n" << wf_.current_task_utf8 << "\n\n"
+               << "Subject:\n" << subject_label << "\n\n"
+               << "Content:\n" << content << "\n";
+        if (!trimCopy(extra_context).empty()) {
+            prompt << "\nExtra context:\n" << extra_context << "\n";
+        }
+        ctrl_.routePromptToAgent("erana", prompt.str(), false, "erana-commentary");
+    }
     void onValidationDone(const std::string& response) override {
         wf_.validation_result = response;
+        markRestoreDirty();
         ctrl_.setPhase(Phase::Complete, "validation_done");
     }
-    void dispatchInitialErasmusPlanIfReady(bool) override {}
+    void dispatchInitialErasmusPlanIfReady(bool) override {
+        if (!wf_.initial_erasmus_plan_pending || trimCopy(wf_.pending_initial_erasmus_plan_prompt).empty()) {
+            return;
+        }
+        std::string prompt = wf_.pending_initial_erasmus_plan_prompt +
+                             buildOptionalEranaAdvisory(wf_, {"task", "plan"});
+        wf_.pending_initial_erasmus_plan_prompt.clear();
+        wf_.initial_erasmus_plan_pending = false;
+        ctrl_.routePromptToAgent("erasmus", prompt, false, "erasmus-plan");
+    }
     void startCompletedSessionFollowUpTask(const std::string& detail) override {
         if (!trimCopy(detail).empty()) {
             wf_.deferred_follow_up_notes.push_back(detail);
@@ -921,10 +1141,11 @@ public:
              .phase_label = ctrl_.currentPhaseLabel(),
              .prompt_text = prompt_text_,
              .window_title = wf_.session_title,
+             .background_launch_mode = background_launch_mode_,
              .team_plan_path = {},
              .selected_agent_id = selected_agent_id_,
              .selected_terminal_id = selected_terminal_agent_id_,
-             .terminal_tab_count = 0,
+             .terminal_tab_count = FlattenTerminalAgentIds(preview().agents).size(),
              .terminal_show_low_signal = terminal_show_low_signal_,
              .automation_prefix = automation_prefix_,
              .artifact_dir = artifact_dir_,
@@ -975,16 +1196,22 @@ public:
             if (!agent) {
                 continue;
             }
-            terminals[agent->id] = buildAgentTranscript(agent->id);
+            terminals[agent->id] = renderAgentTerminal(agent->id, terminal_presentation_mode_);
         }
         return terminals;
     }
     void queueTeamCreation(const std::string& task) override {
-        startTask({.run_mode = TeamRunMode::Full, .default_profile = default_profile_}, task);
+        startTask({.run_mode = selected_run_mode_,
+                   .default_profile = default_profile_,
+                   .fenrus_override = fenrus_launcher_override_},
+                  task);
     }
     void selectAgentForAutomation(const std::string& agent_id, bool) override {
         selected_agent_id_ = agent_id;
         selected_terminal_agent_id_ = agent_id;
+        if (owner_ != nil) {
+            [owner_ applyAutomationSelectedAgentId:ToNSString(agent_id)];
+        }
     }
     void sendTerminalForAutomation(const std::string& agent_id, const std::string& text) override {
         sendTerminal(agent_id, text);
@@ -992,24 +1219,64 @@ public:
     bool setControlTextForAutomation(const std::string& control,
                                      const std::wstring& text,
                                      std::string& error) override {
+        NSString* controlName = ToNSString(control);
+        NSString* controlText = ToNSString(wideToUtf8Portable(text));
         if (control == "prompt") {
             prompt_text_ = wideToUtf8Portable(text);
+            if (owner_ != nil) {
+                [owner_ applyAutomationText:controlText forControl:controlName];
+            }
             return true;
         }
         if (control == "chat_input") {
             chat_input_text_ = wideToUtf8Portable(text);
+            if (owner_ != nil) {
+                [owner_ applyAutomationText:controlText forControl:controlName];
+            }
             return true;
         }
         if (control == "terminal_input") {
             terminal_input_text_ = wideToUtf8Portable(text);
+            if (owner_ != nil) {
+                [owner_ applyAutomationText:controlText forControl:controlName];
+            }
+            return true;
+        }
+        if (control == "command") {
+            default_profile_.command = wideToUtf8Portable(text);
+            if (owner_ != nil) {
+                [owner_ applyAutomationText:controlText forControl:controlName];
+            }
             return true;
         }
         error = "unsupported control";
         return false;
     }
     bool clickControlForAutomation(const std::string& control, std::string& error) override {
-        if (control == "go_button") {
-            startTask({.run_mode = wf_.run_mode, .default_profile = default_profile_}, prompt_text_);
+        const std::string key = toLowerCopy(trimCopy(control));
+        if (key == "go" || key == "go_button") {
+            startTask({.run_mode = selected_run_mode_,
+                       .default_profile = default_profile_,
+                       .fenrus_override = fenrus_launcher_override_},
+                      prompt_text_);
+            return true;
+        }
+        if (key == "chat_send") {
+            const std::string text = chat_input_text_;
+            sendChat(text);
+            return true;
+        }
+        if (key == "terminal_send") {
+            const std::string agent_id = selected_terminal_agent_id_;
+            const std::string text = terminal_input_text_;
+            sendTerminal(agent_id, text);
+            return true;
+        }
+        if (key == "restore" || key == "restore_button") {
+            return restoreLatestSession(false);
+        }
+        if (key == "terminal_trace") {
+            terminal_show_low_signal_ = !terminal_show_low_signal_;
             return true;
         }
         error = "unsupported control";
@@ -1019,36 +1286,191 @@ public:
         error = automationPermissionGuidance(queryAutomationPermissionState());
         return false;
     }
-    bool selectComboForAutomation(const std::string&, int, std::string& error) override {
-        error = "unsupported";
-        return false;
-    }
-    bool setCheckForAutomation(const std::string& control, bool checked, std::string& error) override {
-        if (control == "terminal_trace") {
-            terminal_show_low_signal_ = checked;
+    bool selectComboForAutomation(const std::string& control, int index, std::string& error) override {
+        const std::string key = toLowerCopy(trimCopy(control));
+        NSString* controlName = ToNSString(control);
+        if (key == "team_mode" || key == "mode") {
+            if (index < 0 || index > 1) {
+                error = "combo index out of range";
+                return false;
+            }
+            selected_run_mode_ = index == 0 ? TeamRunMode::Simple : TeamRunMode::Full;
+            if (owner_ != nil) {
+                [owner_ applyAutomationComboIndex:index forControl:controlName];
+            }
+            return true;
+        }
+        if (key == "launcher") {
+            if (index < 0 || index > 4) {
+                error = "combo index out of range";
+                return false;
+            }
+            switch (index) {
+            case 0: default_profile_.preset = LaunchPreset::ClaudeCode; break;
+            case 1: default_profile_.preset = LaunchPreset::Codex; break;
+            case 2: default_profile_.preset = LaunchPreset::ClaudeLegacy; break;
+            case 3: default_profile_.preset = LaunchPreset::CustomLegacy; break;
+            case 4: default_profile_.preset = LaunchPreset::Gemini; break;
+            }
+            default_profile_.interactive_backend =
+                default_profile_.preset == LaunchPreset::ClaudeCode
+                    ? SessionBackend::StreamJson
+                    : (default_profile_.preset == LaunchPreset::Codex
+                           ? SessionBackend::ConPty
+                           : SessionBackend::LegacyPipe);
+            if (owner_ != nil) {
+                [owner_ applyAutomationComboIndex:index forControl:controlName];
+            }
+            return true;
+        }
+        if (key == "fenrus_launcher" || key == "fenrus_combo") {
+            if (index < 0 || index > 5) {
+                error = "combo index out of range";
+                return false;
+            }
+            if (index == 0) {
+                fenrus_launcher_override_.reset();
+            } else {
+                switch (index - 1) {
+                case 0: fenrus_launcher_override_ = LaunchPreset::ClaudeCode; break;
+                case 1: fenrus_launcher_override_ = LaunchPreset::Codex; break;
+                case 2: fenrus_launcher_override_ = LaunchPreset::ClaudeLegacy; break;
+                case 3: fenrus_launcher_override_ = LaunchPreset::CustomLegacy; break;
+                case 4: fenrus_launcher_override_ = LaunchPreset::Gemini; break;
+                default:
+                    error = "combo index out of range";
+                    return false;
+                }
+            }
+            if (owner_ != nil) {
+                [owner_ applyAutomationComboIndex:index forControl:controlName];
+            }
+            return true;
+        }
+        if (key == "terminal_mode") {
+            if (index < 0 || index > 2) {
+                error = "combo index out of range";
+                return false;
+            }
+            terminal_presentation_mode_ = index == 0 ? TerminalPresentationMode::Raw
+                                                     : (index == 1 ? TerminalPresentationMode::Mixed
+                                                                   : TerminalPresentationMode::Readable);
+            if (owner_ != nil) {
+                [owner_ applyAutomationComboIndex:index forControl:controlName];
+            }
             return true;
         }
         error = "unsupported";
         return false;
     }
-    bool selectTabForAutomation(const std::string&, int index, std::string& error) override {
-        current_tab_ = index;
-        if (index < 0) {
-            error = "invalid tab";
-            return false;
+    bool setCheckForAutomation(const std::string& control, bool checked, std::string& error) override {
+        const std::string key = toLowerCopy(trimCopy(control));
+        if (key == "terminal_trace") {
+            terminal_show_low_signal_ = checked;
+            if (owner_ != nil) {
+                [owner_ applyAutomationCheckState:checked forControl:ToNSString(control)];
+            }
+            return true;
         }
-        return true;
+        if (key == "danger" || key == "danger_check") {
+            default_profile_.dangerous_mode = checked;
+            if (owner_ != nil) {
+                [owner_ applyAutomationCheckState:checked forControl:ToNSString(control)];
+            }
+            return true;
+        }
+        error = "unsupported";
+        return false;
     }
-    bool invokeAutomationAction(const std::string&, std::string& error) override {
+    bool selectTabForAutomation(const std::string& control, int index, std::string& error) override {
+        const std::string key = toLowerCopy(trimCopy(control));
+        NSString* controlName = ToNSString(control);
+        if (key == "tab" || key == "main_tab") {
+            if (index < 0 || index > 2) {
+                error = "tab index out of range";
+                return false;
+            }
+            current_tab_ = index;
+            if (owner_ != nil) {
+                [owner_ applyAutomationTabIndex:index forControl:controlName];
+            }
+            return true;
+        }
+        if (key == "agent_tab" || key == "terminal_tab") {
+            std::vector<std::string> ids = FlattenTerminalAgentIds(preview().agents);
+            if (index < 0 || index >= static_cast<int>(ids.size())) {
+                error = "tab index out of range";
+                return false;
+            }
+            selected_terminal_agent_id_ = ids[static_cast<std::size_t>(index)];
+            selected_agent_id_ = selected_terminal_agent_id_;
+            current_tab_ = 1;
+            if (owner_ != nil) {
+                [owner_ applyAutomationTabIndex:index forControl:controlName];
+            }
+            return true;
+        }
+        error = "unsupported";
+        return false;
+    }
+    bool invokeAutomationAction(const std::string& action, std::string& error) override {
+        const std::string key = toLowerCopy(trimCopy(action));
+        if (key == "restore_latest_session") {
+            return restoreLatestSession(false);
+        }
+        if (key == "flush_snapshot") {
+            persistRestoreState(false);
+            return true;
+        }
         error = automationPermissionGuidance(queryAutomationPermissionState());
         return false;
     }
     std::string controlTextForAutomation(const std::string& control, std::string& error) override {
-        if (control == "terminal_view") {
-            return buildAgentTranscript(selected_terminal_agent_id_);
+        const std::string key = toLowerCopy(trimCopy(control));
+        if (key == "terminal_view" || key == "terminal_rich") {
+            return renderAgentTerminal(selected_terminal_agent_id_, terminal_presentation_mode_);
+        }
+        if (key == "terminal_meta") {
+            return buildTerminalMetaForAgent(selected_terminal_agent_id_);
+        }
+        if (key == "summary" || key == "summary_text") {
+            return summaryTextUtf8();
+        }
+        if (key == "prompt") {
+            return prompt_text_;
+        }
+        if (key == "chat_input") {
+            return chat_input_text_;
+        }
+        if (key == "chat_display") {
+            return preview().chat_transcript;
+        }
+        if (key == "terminal_input") {
+            return terminal_input_text_;
+        }
+        if (key == "command") {
+            return default_profile_.command;
         }
         error = "unsupported";
         return {};
+    }
+    json viewMetricsForAutomation(const std::string& control, std::string& error) override {
+        if (owner_ == nil) {
+            error = "window unavailable";
+            return json::object();
+        }
+        NSString* nsError = nil;
+        NSDictionary<NSString*, NSNumber*>* metrics =
+            [owner_ automationViewMetricsForControl:ToNSString(control) error:&nsError];
+        if (metrics == nil) {
+            error = nsError != nil ? ToStdString(nsError) : std::string("unsupported");
+            return json::object();
+        }
+        return {
+            {"first_visible_line", [[metrics objectForKey:@"first_visible_line"] integerValue]},
+            {"total_lines", [[metrics objectForKey:@"total_lines"] integerValue]},
+            {"pinned_to_bottom", [[metrics objectForKey:@"pinned_to_bottom"] boolValue]},
+        };
     }
     std::string selectedAgentId() const override { return selected_agent_id_; }
     std::string selectedTerminalAgentId() const override { return selected_terminal_agent_id_; }
@@ -1079,6 +1501,20 @@ private:
                           bool plan_related) {
         std::lock_guard lock(chat_mutex_);
         wf_.chat_lines.push_back(ChatLine{sender, text, color, plan_related});
+        markRestoreDirty();
+    }
+
+    void markRestoreDirty() { restore_dirty_ = true; }
+
+    void maybePersistRestoreState() {
+        if (!restore_dirty_) {
+            return;
+        }
+        const std::uint64_t now = monotonicTickMs();
+        if (now - last_restore_persist_tick_ms_ < 250) {
+            return;
+        }
+        persistRestoreState(false);
     }
 
     void refreshStatusBar() {
@@ -1157,6 +1593,10 @@ private:
                                    const LaunchProfile& profile,
                                    const std::string& prompt,
                                    const std::string& cwd) {
+        if ((profile.preset == LaunchPreset::Codex || profile.preset == LaunchPreset::ClaudeCode) &&
+            !ensureCodexEnvironmentForProfile(profile, cwd)) {
+            return {};
+        }
         if (runtime::Session* session = runtime_host_->findLatestSessionByPrefix(id)) {
             return std::string(session->id());
         }
@@ -1189,6 +1629,37 @@ private:
             return session->snapshot().output_buffer;
         }
         return {};
+    }
+
+    std::string buildTerminalMetaForAgent(const std::string& agent_id) const {
+        const TreeAgent* agent = findTreeAgent(wf_.tree_agents, agent_id);
+        const std::string title = agent ? toUtf8(agent->label) : displayNameForAgentIdUtf8(agent_id);
+        const std::string transcript = buildAgentTranscript(agent_id);
+        return buildTerminalMetaText(wf_,
+                                     agent_id,
+                                     title,
+                                     "mac-runtime",
+                                     agent ? agent->status : std::string("waiting"),
+                                     countTranscriptLines(transcript));
+    }
+
+    std::string renderAgentTerminal(const std::string& agent_id,
+                                    TerminalPresentationMode mode) const {
+        const std::string transcript = buildAgentTranscript(agent_id);
+        if (trimCopy(transcript).empty()) {
+            return "[Team App] No terminal output yet for " +
+                   displayNameForAgentIdUtf8(agent_id) + ".";
+        }
+        const std::string readable = buildReadableTerminalText(transcript, terminal_show_low_signal_);
+        switch (mode) {
+        case TerminalPresentationMode::Raw:
+            return transcript;
+        case TerminalPresentationMode::Mixed:
+            return readable + "\n\n---- Raw Transcript ----\n" + transcript;
+        case TerminalPresentationMode::Readable:
+            return readable;
+        }
+        return readable;
     }
 
     void handleAgentTermination(const std::string& process_id) {
@@ -1246,59 +1717,83 @@ private:
     std::string automation_prefix_ = "wizard_team_app_mac";
     long long auto_last_seq_ = 0;
     bool keep_automation_artifacts_ = false;
+    bool background_launch_mode_ = false;
     bool headless_prompts_ = false;
     std::optional<bool> automation_trust_decision_;
     bool terminal_show_low_signal_ = false;
+    TeamRunMode selected_run_mode_ = TeamRunMode::Full;
+    TerminalPresentationMode terminal_presentation_mode_ = TerminalPresentationMode::Readable;
     int current_tab_ = 0;
     std::size_t current_session_chat_start_index_ = 0;
     bool recent_restore_fallback_scanned_ = false;
     bool automation_permission_guidance_announced_ = false;
+    bool restore_dirty_ = true;
+    std::uint64_t last_restore_persist_tick_ms_ = 0;
 };
 
 } // namespace team_app::mac
 
 @interface TeamAppWindowController () <NSWindowDelegate, NSOutlineViewDataSource, NSOutlineViewDelegate> {
-@private
-    team_app::mac::SessionPreview preview_;
-    std::unique_ptr<team_app::mac::ShellAdapter> shell_;
-    NSArray* treeItems_;
-    NSArray* terminalAgentIds_;
-    NSTimer* pollTimer_;
+	@private
+	    team_app::mac::SessionPreview preview_;
+	    std::unique_ptr<team_app::mac::ShellAdapter> shell_;
+	    NSArray* treeItems_;
+	    NSArray* terminalAgentIds_;
+	    NSTimer* pollTimer_;
+	    BOOL tickInFlight_;
+	    std::string cachedSidebarSignature_;
+	    std::string cachedChatTranscript_;
+	    std::string cachedSummaryText_;
+	    std::string cachedSummaryDetail_;
+	    std::string cachedTerminalMeta_;
+	    std::string cachedTerminalBody_;
+	    std::string cachedSessionTitle_;
+	    std::string cachedStatusLeft_;
+	    std::string cachedStatusMiddle_;
+	    std::string cachedStatusRight_;
 
-    FlippedView* rootView_;
-    FlippedView* toolbarPanel_;
-    FlippedView* sidebarPanel_;
-    FlippedView* statusStrip_;
+	    FlippedView* rootView_;
+	    FlippedView* toolbarPanel_;
+	    FlippedView* sidebarPanel_;
+	    FlippedView* statusStrip_;
 
-    NSTextField* sessionTitleLabel_;
-    NSScrollView* promptScrollView_;
-    NSTextView* promptTextView_;
-    NSPopUpButton* teamModePopup_;
-    NSPopUpButton* launcherPopup_;
-    NSPopUpButton* fenrusPopup_;
-    NSButton* dangerousModeButton_;
-    NSTextField* commandField_;
-    NSButton* restoreButton_;
-    NSButton* goButton_;
+	    NSTextField* sessionTitleLabel_;
+	    NSTextField* taskLabel_;
+	    NSTextField* taskHintLabel_;
+	    NSScrollView* promptScrollView_;
+	    NSTextView* promptTextView_;
+	    NSTextField* teamModeLabel_;
+	    NSPopUpButton* teamModePopup_;
+	    NSTextField* launcherLabel_;
+	    NSPopUpButton* launcherPopup_;
+	    NSTextField* fenrusLabel_;
+	    NSPopUpButton* fenrusPopup_;
+	    NSButton* dangerousModeButton_;
+	    NSTextField* commandLabel_;
+	    NSTextField* commandField_;
+	    NSButton* restoreButton_;
+	    NSButton* goButton_;
 
     NSScrollView* sidebarScrollView_;
     NSOutlineView* sidebarTreeView_;
     WizardSidebarArtView* sidebarArtView_;
 
-    NSTabView* mainTabs_;
-    NSScrollView* chatTranscriptScrollView_;
-    NSTextView* chatTranscriptView_;
-    NSTextField* chatInputField_;
-    NSButton* chatSendButton_;
+	    NSTabView* mainTabs_;
+	    NSScrollView* chatTranscriptScrollView_;
+	    NSTextView* chatTranscriptView_;
+	    NSTextField* chatHintLabel_;
+	    NSTextField* chatInputField_;
+	    NSButton* chatSendButton_;
 
     FlippedView* terminalViewContainer_;
     NSSegmentedControl* terminalTabs_;
     NSTextField* terminalMetaLabel_;
-    NSPopUpButton* terminalModePopup_;
-    NSButton* terminalTraceButton_;
-    WizardTeamTerminalView* terminalView_;
-    NSTextField* terminalInputField_;
-    NSButton* terminalSendButton_;
+	    NSPopUpButton* terminalModePopup_;
+	    NSButton* terminalTraceButton_;
+	    WizardTeamTerminalView* terminalView_;
+	    NSTextField* terminalHintLabel_;
+	    NSTextField* terminalInputField_;
+	    NSButton* terminalSendButton_;
 
     PlaceholderRegionView* summaryRegion_;
     NSScrollView* summaryScrollView_;
@@ -1342,13 +1837,76 @@ void CollectTerminalTabLabels(const std::vector<team_app::AgentPreview>& preview
                               NSMutableArray<NSString*>* labels,
                               NSMutableArray<NSString*>* ids) {
     for (const auto& preview : previews) {
-        if ([labels count] >= 6) {
-            return;
-        }
         [labels addObject:ToNSString(preview.title)];
         [ids addObject:ToNSString(preview.id)];
         CollectTerminalTabLabels(preview.children, labels, ids);
     }
+}
+
+std::string BuildAgentPreviewSignature(const std::vector<team_app::AgentPreview>& previews) {
+    std::ostringstream out;
+    std::function<void(const std::vector<team_app::AgentPreview>&, int)> append =
+        [&](const std::vector<team_app::AgentPreview>& nodes, int depth) {
+            for (const auto& node : nodes) {
+                out << depth << "|" << node.id << "|" << node.title << "|" << node.status << "\n";
+                append(node.children, depth + 1);
+            }
+        };
+    append(previews, 0);
+    return out.str();
+}
+
+std::vector<std::string> FlattenTerminalAgentIds(const std::vector<team_app::AgentPreview>& previews) {
+    std::vector<std::string> ids;
+    std::function<void(const std::vector<team_app::AgentPreview>&)> append =
+        [&](const std::vector<team_app::AgentPreview>& nodes) {
+            for (const auto& node : nodes) {
+                ids.push_back(node.id);
+                append(node.children);
+            }
+        };
+    append(previews);
+    return ids;
+}
+
+NSInteger ComboIndexForLaunchPreset(LaunchPreset preset) {
+    switch (preset) {
+    case LaunchPreset::ClaudeCode: return 0;
+    case LaunchPreset::Codex: return 1;
+    case LaunchPreset::ClaudeLegacy: return 2;
+    case LaunchPreset::CustomLegacy: return 3;
+    case LaunchPreset::Gemini: return 4;
+    }
+    return 1;
+}
+
+NSInteger ComboIndexForFenrusOverride(const std::optional<LaunchPreset>& preset) {
+    return preset ? ComboIndexForLaunchPreset(*preset) + 1 : 0;
+}
+
+team_app::TeamRunMode RunModeFromPopupTitle(NSString* title) {
+    return [title isEqualToString:@"Simple"] ? team_app::TeamRunMode::Simple
+                                             : team_app::TeamRunMode::Full;
+}
+
+team_app::TerminalPresentationMode TerminalModeFromPopupTitle(NSString* title) {
+    const std::string text = ToStdString(title);
+    if (text == "Raw") {
+        return team_app::TerminalPresentationMode::Raw;
+    }
+    if (text == "Mixed") {
+        return team_app::TerminalPresentationMode::Mixed;
+    }
+    return team_app::TerminalPresentationMode::Readable;
+}
+
+NSString* PopupTitleForTerminalMode(team_app::TerminalPresentationMode mode) {
+    switch (mode) {
+    case team_app::TerminalPresentationMode::Raw: return @"Raw";
+    case team_app::TerminalPresentationMode::Mixed: return @"Mixed";
+    case team_app::TerminalPresentationMode::Readable: return @"Readable";
+    }
+    return @"Readable";
 }
 
 LaunchPreset LaunchPresetFromPopupTitle(NSString* title) {
@@ -1404,16 +1962,18 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     [[self window] center];
     [[self window] setDelegate:self];
 
-    [self buildInterface];
-    [self refreshFromShell];
+	    [self buildInterface];
+	    [self refreshFromShell];
 
-    pollTimer_ = [[NSTimer scheduledTimerWithTimeInterval:0.25
-                                                   target:self
-                                                 selector:@selector(tickShell:)
-                                                 userInfo:nil
-                                                  repeats:YES] retain];
-    return self;
-}
+	    tickInFlight_ = NO;
+	    pollTimer_ = [[NSTimer timerWithTimeInterval:0.25
+	                                         target:self
+	                                       selector:@selector(tickShell:)
+	                                       userInfo:nil
+	                                        repeats:YES] retain];
+	    [[NSRunLoop mainRunLoop] addTimer:pollTimer_ forMode:NSRunLoopCommonModes];
+	    return self;
+	}
 
 - (void)dealloc {
     [pollTimer_ invalidate];
@@ -1429,38 +1989,51 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     StylePanel(rootView_, AppBackgroundColor(), AppBackgroundColor());
     [[self window] setContentView:rootView_];
 
-    toolbarPanel_ = [[[FlippedView alloc] initWithFrame:NSZeroRect] autorelease];
-    StylePanel(toolbarPanel_, PanelBackgroundColor(), PanelBorderColor());
-    [rootView_ addSubview:toolbarPanel_];
+	    toolbarPanel_ = [[[FlippedView alloc] initWithFrame:NSZeroRect] autorelease];
+	    StylePanel(toolbarPanel_, PanelBackgroundColor(), PanelBorderColor());
+	    [rootView_ addSubview:toolbarPanel_];
 
-    sessionTitleLabel_ = MakeLabel([MacShellLabels defaultSessionTitle], AccentColor(), TitleFont());
-    [toolbarPanel_ addSubview:sessionTitleLabel_];
+	    sessionTitleLabel_ = MakeLabel([MacShellLabels defaultSessionTitle], AccentColor(), TitleFont());
+	    [toolbarPanel_ addSubview:sessionTitleLabel_];
+	    taskLabel_ = MakeLabel([MacShellLabels taskPromptLabel], LabelColor(), HeaderFont());
+	    [toolbarPanel_ addSubview:taskLabel_];
+	    taskHintLabel_ = MakeLabel([MacShellLabels taskPromptHint], DimColor(), BodyFont());
+	    taskHintLabel_.alignment = NSTextAlignmentRight;
+	    [toolbarPanel_ addSubview:taskHintLabel_];
 
-    promptScrollView_ = MakeTextArea(&promptTextView_, YES);
-    [toolbarPanel_ addSubview:promptScrollView_];
+	    promptScrollView_ = MakeTextArea(&promptTextView_, YES);
+	    [toolbarPanel_ addSubview:promptScrollView_];
 
-    teamModePopup_ = [[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO] autorelease];
-    [teamModePopup_ addItemsWithTitles:[MacShellLabels teamModeOptions]];
-    [teamModePopup_ selectItemWithTitle:@"Full"];
-    [toolbarPanel_ addSubview:teamModePopup_];
+	    teamModeLabel_ = MakeLabel([MacShellLabels teamModeLabel], LabelColor(), HeaderFont());
+	    [toolbarPanel_ addSubview:teamModeLabel_];
+	    teamModePopup_ = [[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO] autorelease];
+	    [teamModePopup_ addItemsWithTitles:[MacShellLabels teamModeOptions]];
+	    [teamModePopup_ selectItemWithTitle:@"Full"];
+	    [toolbarPanel_ addSubview:teamModePopup_];
 
-    launcherPopup_ = [[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO] autorelease];
-    [launcherPopup_ addItemsWithTitles:[MacShellLabels launcherOptions]];
-    [launcherPopup_ selectItemWithTitle:@"Codex"];
-    [toolbarPanel_ addSubview:launcherPopup_];
+	    launcherLabel_ = MakeLabel([MacShellLabels launcherLabel], LabelColor(), HeaderFont());
+	    [toolbarPanel_ addSubview:launcherLabel_];
+	    launcherPopup_ = [[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO] autorelease];
+	    [launcherPopup_ addItemsWithTitles:[MacShellLabels launcherOptions]];
+	    [launcherPopup_ selectItemWithTitle:@"Codex"];
+	    [toolbarPanel_ addSubview:launcherPopup_];
 
-    fenrusPopup_ = [[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO] autorelease];
-    [fenrusPopup_ addItemsWithTitles:[MacShellLabels fenrusLauncherOptions]];
-    [toolbarPanel_ addSubview:fenrusPopup_];
+	    fenrusLabel_ = MakeLabel([MacShellLabels fenrusLabel], LabelColor(), HeaderFont());
+	    [toolbarPanel_ addSubview:fenrusLabel_];
+	    fenrusPopup_ = [[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO] autorelease];
+	    [fenrusPopup_ addItemsWithTitles:[MacShellLabels fenrusLauncherOptions]];
+	    [toolbarPanel_ addSubview:fenrusPopup_];
 
     dangerousModeButton_ = [[[NSButton alloc] initWithFrame:NSZeroRect] autorelease];
     dangerousModeButton_.buttonType = NSButtonTypeSwitch;
-    dangerousModeButton_.title = [MacShellLabels dangerousModeLabel];
-    dangerousModeButton_.state = NSControlStateValueOn;
-    [toolbarPanel_ addSubview:dangerousModeButton_];
+	    dangerousModeButton_.title = [MacShellLabels dangerousModeLabel];
+	    dangerousModeButton_.state = NSControlStateValueOn;
+	    [toolbarPanel_ addSubview:dangerousModeButton_];
 
-    commandField_ = MakeInputField([MacShellLabels commandOverridePlaceholder]);
-    [toolbarPanel_ addSubview:commandField_];
+	    commandLabel_ = MakeLabel([MacShellLabels commandOverrideLabel], LabelColor(), HeaderFont());
+	    [toolbarPanel_ addSubview:commandLabel_];
+	    commandField_ = MakeInputField([MacShellLabels commandOverridePlaceholder]);
+	    [toolbarPanel_ addSubview:commandField_];
 
     restoreButton_ = MakeActionButton([MacShellLabels restoreButtonLabel]);
     restoreButton_.target = self;
@@ -1501,15 +2074,17 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     StylePanel(sidebarArtView_, PanelBackgroundColor(), PanelBorderColor());
     [sidebarPanel_ addSubview:sidebarArtView_];
 
-    mainTabs_ = [[[NSTabView alloc] initWithFrame:NSZeroRect] autorelease];
-    [rootView_ addSubview:mainTabs_];
+	    mainTabs_ = [[[NSTabView alloc] initWithFrame:NSZeroRect] autorelease];
+	    [rootView_ addSubview:mainTabs_];
 
-    FlippedView* chatView = [[[FlippedView alloc] initWithFrame:NSZeroRect] autorelease];
-    chatTranscriptScrollView_ = MakeTextArea(&chatTranscriptView_, NO);
-    [chatView addSubview:chatTranscriptScrollView_];
-    chatInputField_ = MakeInputField(@"Type a message to the team.");
-    [chatView addSubview:chatInputField_];
-    chatSendButton_ = MakeActionButton([MacShellLabels chatSendLabel]);
+	    FlippedView* chatView = [[[FlippedView alloc] initWithFrame:NSZeroRect] autorelease];
+	    chatTranscriptScrollView_ = MakeTextArea(&chatTranscriptView_, NO);
+	    [chatView addSubview:chatTranscriptScrollView_];
+	    chatHintLabel_ = MakeLabel([MacShellLabels chatHintLabel], DimColor(), BodyFont());
+	    [chatView addSubview:chatHintLabel_];
+	    chatInputField_ = MakeInputField(@"Type a message to the team.");
+	    [chatView addSubview:chatInputField_];
+	    chatSendButton_ = MakeActionButton([MacShellLabels chatSendLabel]);
     chatSendButton_.target = self;
     chatSendButton_.action = @selector(handleChatSend:);
     [chatView addSubview:chatSendButton_];
@@ -1526,20 +2101,24 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     [terminalViewContainer_ addSubview:terminalTabs_];
     terminalMetaLabel_ = MakeLabel([MacShellLabels terminalMetaPlaceholder], TextColor(), BodyFont());
     [terminalViewContainer_ addSubview:terminalMetaLabel_];
-    terminalModePopup_ = [[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO] autorelease];
-    [terminalModePopup_ addItemsWithTitles:[MacShellLabels terminalModeOptions]];
-    [terminalModePopup_ selectItemWithTitle:@"Readable"];
-    [terminalViewContainer_ addSubview:terminalModePopup_];
+	    terminalModePopup_ = [[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO] autorelease];
+	    [terminalModePopup_ addItemsWithTitles:[MacShellLabels terminalModeOptions]];
+	    [terminalModePopup_ selectItemWithTitle:@"Readable"];
+	    terminalModePopup_.target = self;
+	    terminalModePopup_.action = @selector(handleTerminalModeChange:);
+	    [terminalViewContainer_ addSubview:terminalModePopup_];
     terminalTraceButton_ = [[[NSButton alloc] initWithFrame:NSZeroRect] autorelease];
     terminalTraceButton_.buttonType = NSButtonTypeSwitch;
     terminalTraceButton_.title = [MacShellLabels terminalTraceLabel];
     terminalTraceButton_.target = self;
     terminalTraceButton_.action = @selector(handleTerminalTraceToggle:);
     [terminalViewContainer_ addSubview:terminalTraceButton_];
-    terminalView_ = [[[WizardTeamTerminalView alloc] initWithFrame:NSZeroRect] autorelease];
-    [terminalViewContainer_ addSubview:terminalView_];
-    terminalInputField_ = MakeInputField(@"Send a follow-up to the selected agent.");
-    [terminalViewContainer_ addSubview:terminalInputField_];
+	    terminalView_ = [[[WizardTeamTerminalView alloc] initWithFrame:NSZeroRect] autorelease];
+	    [terminalViewContainer_ addSubview:terminalView_];
+	    terminalHintLabel_ = MakeLabel([MacShellLabels terminalHintLabel], DimColor(), BodyFont());
+	    [terminalViewContainer_ addSubview:terminalHintLabel_];
+	    terminalInputField_ = MakeInputField(@"Send a follow-up to the selected agent.");
+	    [terminalViewContainer_ addSubview:terminalInputField_];
     terminalSendButton_ = MakeActionButton([MacShellLabels terminalSendLabel]);
     terminalSendButton_.target = self;
     terminalSendButton_.action = @selector(handleTerminalSend:);
@@ -1589,42 +2168,50 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
                                  width - NSMaxX(sidebarPanel_.frame) - (kMargin + 12.0),
                                  contentHeight);
 
-    const CGFloat toolbarWidth = NSWidth(toolbarPanel_.frame);
-    sessionTitleLabel_.frame = NSMakeRect(16.0, 12.0, toolbarWidth - 32.0, 22.0);
-    promptScrollView_.frame = NSMakeRect(16.0, 48.0, toolbarWidth - 208.0, 72.0);
-    restoreButton_.frame = NSMakeRect(toolbarWidth - 184.0, 48.0, 100.0, 72.0);
-    goButton_.frame = NSMakeRect(toolbarWidth - 72.0, 48.0, 56.0, 72.0);
-    teamModePopup_.frame = NSMakeRect(16.0, 138.0, 110.0, 28.0);
-    launcherPopup_.frame = NSMakeRect(138.0, 138.0, 126.0, 28.0);
-    fenrusPopup_.frame = NSMakeRect(276.0, 138.0, 126.0, 28.0);
-    dangerousModeButton_.frame = NSMakeRect(416.0, 140.0, 140.0, 24.0);
-    commandField_.frame = NSMakeRect(568.0, 138.0, toolbarWidth - 584.0, 28.0);
+	    const CGFloat toolbarWidth = NSWidth(toolbarPanel_.frame);
+	    sessionTitleLabel_.frame = NSMakeRect(16.0, 12.0, toolbarWidth - 32.0, 22.0);
+	    taskLabel_.frame = NSMakeRect(16.0, 38.0, 160.0, 18.0);
+	    taskHintLabel_.frame = NSMakeRect(MAX(220.0, toolbarWidth - 388.0), 38.0, 372.0, 18.0);
+	    promptScrollView_.frame = NSMakeRect(16.0, 60.0, toolbarWidth - 208.0, 68.0);
+	    restoreButton_.frame = NSMakeRect(toolbarWidth - 184.0, 60.0, 100.0, 68.0);
+	    goButton_.frame = NSMakeRect(toolbarWidth - 72.0, 60.0, 56.0, 68.0);
+	    teamModeLabel_.frame = NSMakeRect(16.0, 136.0, 120.0, 18.0);
+	    launcherLabel_.frame = NSMakeRect(146.0, 136.0, 120.0, 18.0);
+	    fenrusLabel_.frame = NSMakeRect(290.0, 136.0, 120.0, 18.0);
+	    commandLabel_.frame = NSMakeRect(566.0, 136.0, 180.0, 18.0);
+	    teamModePopup_.frame = NSMakeRect(16.0, 158.0, 120.0, 28.0);
+	    launcherPopup_.frame = NSMakeRect(146.0, 158.0, 130.0, 28.0);
+	    fenrusPopup_.frame = NSMakeRect(290.0, 158.0, 130.0, 28.0);
+	    dangerousModeButton_.frame = NSMakeRect(434.0, 160.0, 118.0, 24.0);
+	    commandField_.frame = NSMakeRect(566.0, 158.0, toolbarWidth - 582.0, 28.0);
 
     const CGFloat sidebarInnerWidth = NSWidth(sidebarPanel_.frame) - 24.0;
     const CGFloat treeHeight = MAX(180.0, NSHeight(sidebarPanel_.frame) - kSidebarArtHeight - 28.0);
     sidebarScrollView_.frame = NSMakeRect(12.0, 12.0, sidebarInnerWidth, treeHeight);
     sidebarArtView_.frame = NSMakeRect(12.0, NSMaxY(sidebarScrollView_.frame) + 12.0, sidebarInnerWidth, kSidebarArtHeight);
 
-    NSRect tabRect = [mainTabs_ contentRect];
-    NSView* chatView = [[mainTabs_ tabViewItemAtIndex:0] view];
-    NSView* summaryView = [[mainTabs_ tabViewItemAtIndex:2] view];
+	    NSRect tabRect = [mainTabs_ contentRect];
+	    NSView* chatView = [[mainTabs_ tabViewItemAtIndex:0] view];
+	    NSView* summaryView = [[mainTabs_ tabViewItemAtIndex:2] view];
     chatView.frame = tabRect;
     terminalViewContainer_.frame = tabRect;
     summaryView.frame = tabRect;
 
-    const CGFloat tabWidth = NSWidth(tabRect);
-    const CGFloat tabHeight = NSHeight(tabRect);
-    chatTranscriptScrollView_.frame = NSMakeRect(12.0, 12.0, tabWidth - 24.0, MAX(180.0, tabHeight - 92.0));
-    chatInputField_.frame = NSMakeRect(12.0, tabHeight - 46.0, tabWidth - 108.0, 28.0);
-    chatSendButton_.frame = NSMakeRect(tabWidth - 84.0, tabHeight - 46.0, 72.0, 28.0);
+	    const CGFloat tabWidth = NSWidth(tabRect);
+	    const CGFloat tabHeight = NSHeight(tabRect);
+	    chatTranscriptScrollView_.frame = NSMakeRect(12.0, 12.0, tabWidth - 24.0, MAX(180.0, tabHeight - 102.0));
+	    chatHintLabel_.frame = NSMakeRect(12.0, tabHeight - 72.0, tabWidth - 108.0, 18.0);
+	    chatInputField_.frame = NSMakeRect(12.0, tabHeight - 46.0, tabWidth - 108.0, 28.0);
+	    chatSendButton_.frame = NSMakeRect(tabWidth - 84.0, tabHeight - 46.0, 72.0, 28.0);
 
-    terminalTabs_.frame = NSMakeRect(12.0, 12.0, MIN(460.0, tabWidth - 220.0), 28.0);
-    terminalMetaLabel_.frame = NSMakeRect(12.0, 46.0, tabWidth - 300.0, 18.0);
-    terminalModePopup_.frame = NSMakeRect(tabWidth - 248.0, 42.0, 108.0, 26.0);
-    terminalTraceButton_.frame = NSMakeRect(tabWidth - 128.0, 42.0, 116.0, 22.0);
-    terminalView_.frame = NSMakeRect(12.0, 76.0, tabWidth - 24.0, MAX(180.0, tabHeight - 162.0));
-    terminalInputField_.frame = NSMakeRect(12.0, tabHeight - 46.0, tabWidth - 108.0, 28.0);
-    terminalSendButton_.frame = NSMakeRect(tabWidth - 84.0, tabHeight - 46.0, 72.0, 28.0);
+	    terminalTabs_.frame = NSMakeRect(12.0, 12.0, MAX(220.0, tabWidth - 24.0), 28.0);
+	    terminalMetaLabel_.frame = NSMakeRect(12.0, 46.0, tabWidth - 300.0, 18.0);
+	    terminalModePopup_.frame = NSMakeRect(tabWidth - 248.0, 42.0, 108.0, 26.0);
+	    terminalTraceButton_.frame = NSMakeRect(tabWidth - 128.0, 42.0, 116.0, 22.0);
+	    terminalView_.frame = NSMakeRect(12.0, 76.0, tabWidth - 24.0, MAX(180.0, tabHeight - 176.0));
+	    terminalHintLabel_.frame = NSMakeRect(12.0, tabHeight - 72.0, tabWidth - 108.0, 18.0);
+	    terminalInputField_.frame = NSMakeRect(12.0, tabHeight - 46.0, tabWidth - 108.0, 28.0);
+	    terminalSendButton_.frame = NSMakeRect(tabWidth - 84.0, tabHeight - 46.0, 72.0, 28.0);
 
     summaryRegion_.frame = NSMakeRect(12.0, 12.0, tabWidth - 24.0, tabHeight - 24.0);
     [summaryRegion_ layoutSubtreeIfNeeded];
@@ -1637,10 +2224,14 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
 
 - (void)refreshFromShell {
     preview_ = shell_->preview();
-    [treeItems_ release];
-    treeItems_ = BuildSidebarTree(preview_.agents);
-    [sidebarTreeView_ reloadData];
-    [sidebarTreeView_ expandItem:nil expandChildren:YES];
+    const std::string sidebarSignature = BuildAgentPreviewSignature(preview_.agents);
+    if (cachedSidebarSignature_ != sidebarSignature) {
+        cachedSidebarSignature_ = sidebarSignature;
+        [treeItems_ release];
+        treeItems_ = BuildSidebarTree(preview_.agents);
+        [sidebarTreeView_ reloadData];
+        [sidebarTreeView_ expandItem:nil expandChildren:YES];
+    }
 
     NSString* promptText = ToNSString(shell_->promptTextValue());
     if (![promptTextView_.string isEqualToString:promptText]) {
@@ -1654,14 +2245,37 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     if (![terminalInputField_.stringValue isEqualToString:terminalInputText]) {
         terminalInputField_.stringValue = terminalInputText;
     }
-    sessionTitleLabel_.stringValue = ToNSString(preview_.session_title);
-    [[self window] setTitle:[MacShellLabels windowTitleForSessionTitle:ToNSString(preview_.session_title)]];
-    chatTranscriptView_.string = ToNSString(preview_.chat_transcript);
-    summaryTextView_.string = ToNSString(preview_.summary);
-    summaryRegion_.detailText = ToNSString(preview_.summary_detail);
+    if (cachedSessionTitle_ != preview_.session_title) {
+        cachedSessionTitle_ = preview_.session_title;
+        sessionTitleLabel_.stringValue = ToNSString(preview_.session_title);
+        [[self window] setTitle:[MacShellLabels windowTitleForSessionTitle:ToNSString(preview_.session_title)]];
+    }
+    if (cachedChatTranscript_ != preview_.chat_transcript) {
+        cachedChatTranscript_ = preview_.chat_transcript;
+        chatTranscriptView_.string = ToNSString(preview_.chat_transcript);
+    }
+    if (cachedSummaryText_ != preview_.summary) {
+        cachedSummaryText_ = preview_.summary;
+        summaryTextView_.string = ToNSString(preview_.summary);
+    }
+    if (cachedSummaryDetail_ != preview_.summary_detail) {
+        cachedSummaryDetail_ = preview_.summary_detail;
+        summaryRegion_.detailText = ToNSString(preview_.summary_detail);
+    }
     if (shell_->currentTabValue() >= 0 && shell_->currentTabValue() < mainTabs_.numberOfTabViewItems) {
         [mainTabs_ selectTabViewItemAtIndex:shell_->currentTabValue()];
     }
+
+    [teamModePopup_ selectItemAtIndex:(shell_->launchRunModeValue() == team_app::TeamRunMode::Simple ? 0 : 1)];
+    [launcherPopup_ selectItemAtIndex:ComboIndexForLaunchPreset(shell_->launchProfileValue().preset)];
+    [fenrusPopup_ selectItemAtIndex:ComboIndexForFenrusOverride(shell_->fenrusLauncherOverrideValue())];
+    dangerousModeButton_.state = shell_->launchProfileValue().dangerous_mode ? NSControlStateValueOn
+                                                                             : NSControlStateValueOff;
+    NSString* commandText = ToNSString(shell_->launchProfileValue().command);
+    if (![commandField_.stringValue isEqualToString:commandText]) {
+        commandField_.stringValue = commandText;
+    }
+    [terminalModePopup_ selectItemWithTitle:PopupTitleForTerminalMode(shell_->terminalPresentationModeValue())];
 
     NSMutableArray<NSString*>* labels = [NSMutableArray array];
     NSMutableArray<NSString*>* ids = [NSMutableArray array];
@@ -1683,14 +2297,29 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     terminalTabs_.selectedSegment = selected;
     terminalTraceButton_.state = shell_->terminalShowLowSignal() ? NSControlStateValueOn
                                                                  : NSControlStateValueOff;
-    terminalMetaLabel_.stringValue = [NSString stringWithFormat:@"%@  |  backend: %@",
-                                      ToNSString(preview_.terminal_title),
-                                      ToNSString(preview_.backend)];
-    [terminalView_ configureWithTitle:ToNSString(preview_.terminal_title)
-                             bodyText:ToNSString(preview_.terminal_body)];
-    leftStatusLabel_.stringValue = ToNSString(shell_->leftStatus());
-    middleStatusLabel_.stringValue = ToNSString(shell_->middleStatus());
-    rightStatusLabel_.stringValue = ToNSString(shell_->rightStatus());
+    const std::string terminalMeta = shell_->terminalMetaTextValue();
+    const std::string terminalBody = shell_->terminalRenderedTextValue();
+    if (cachedTerminalMeta_ != terminalMeta) {
+        cachedTerminalMeta_ = terminalMeta;
+        terminalMetaLabel_.stringValue = ToNSString(terminalMeta);
+    }
+    if (cachedTerminalBody_ != terminalBody) {
+        cachedTerminalBody_ = terminalBody;
+        [terminalView_ configureWithTitle:ToNSString(preview_.terminal_title)
+                                 bodyText:ToNSString(terminalBody)];
+    }
+    if (cachedStatusLeft_ != shell_->leftStatus()) {
+        cachedStatusLeft_ = shell_->leftStatus();
+        leftStatusLabel_.stringValue = ToNSString(cachedStatusLeft_);
+    }
+    if (cachedStatusMiddle_ != shell_->middleStatus()) {
+        cachedStatusMiddle_ = shell_->middleStatus();
+        middleStatusLabel_.stringValue = ToNSString(cachedStatusMiddle_);
+    }
+    if (cachedStatusRight_ != shell_->rightStatus()) {
+        cachedStatusRight_ = shell_->rightStatus();
+        rightStatusLabel_.stringValue = ToNSString(cachedStatusRight_);
+    }
 }
 
 - (BOOL)confirmProjectTrustMessage:(NSString*)message title:(NSString*)title {
@@ -1707,6 +2336,112 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     shell_->setChatInputText(ToStdString(chatInputField_.stringValue));
     shell_->setTerminalInputText(ToStdString(terminalInputField_.stringValue));
     shell_->setCurrentTab((int)[mainTabs_ indexOfTabViewItem:mainTabs_.selectedTabViewItem]);
+    shell_->setLaunchRunMode(RunModeFromPopupTitle(teamModePopup_.titleOfSelectedItem));
+    shell_->setLaunchProfile(LaunchProfileFromUi(launcherPopup_.titleOfSelectedItem,
+                                                 commandField_.stringValue,
+                                                 dangerousModeButton_.state == NSControlStateValueOn));
+    if ([fenrusPopup_.titleOfSelectedItem isEqualToString:@"Default"]) {
+        shell_->setFenrusLauncherOverride(std::nullopt);
+    } else {
+        shell_->setFenrusLauncherOverride(LaunchPresetFromPopupTitle(fenrusPopup_.titleOfSelectedItem));
+    }
+    shell_->setTerminalPresentationMode(TerminalModeFromPopupTitle(terminalModePopup_.titleOfSelectedItem));
+}
+
+- (void)applyAutomationText:(NSString*)text forControl:(NSString*)control {
+    NSString* key = [[control lowercaseString] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if ([key isEqualToString:@"prompt"]) {
+        promptTextView_.string = text ?: @"";
+        return;
+    }
+    if ([key isEqualToString:@"chat_input"]) {
+        chatInputField_.stringValue = text ?: @"";
+        return;
+    }
+    if ([key isEqualToString:@"terminal_input"]) {
+        terminalInputField_.stringValue = text ?: @"";
+        return;
+    }
+    if ([key isEqualToString:@"command"]) {
+        commandField_.stringValue = text ?: @"";
+    }
+}
+
+- (void)applyAutomationComboIndex:(NSInteger)index forControl:(NSString*)control {
+    NSString* key = [[control lowercaseString] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if ([key isEqualToString:@"team_mode"] || [key isEqualToString:@"mode"]) {
+        [teamModePopup_ selectItemAtIndex:index];
+        return;
+    }
+    if ([key isEqualToString:@"launcher"]) {
+        [launcherPopup_ selectItemAtIndex:index];
+        return;
+    }
+    if ([key isEqualToString:@"fenrus_launcher"] || [key isEqualToString:@"fenrus_combo"]) {
+        [fenrusPopup_ selectItemAtIndex:index];
+        return;
+    }
+    if ([key isEqualToString:@"terminal_mode"]) {
+        [terminalModePopup_ selectItemAtIndex:index];
+    }
+}
+
+- (void)applyAutomationCheckState:(BOOL)checked forControl:(NSString*)control {
+    NSString* key = [[control lowercaseString] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if ([key isEqualToString:@"terminal_trace"]) {
+        terminalTraceButton_.state = checked ? NSControlStateValueOn : NSControlStateValueOff;
+        return;
+    }
+    if ([key isEqualToString:@"danger"] || [key isEqualToString:@"danger_check"]) {
+        dangerousModeButton_.state = checked ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+}
+
+- (void)applyAutomationTabIndex:(NSInteger)index forControl:(NSString*)control {
+    NSString* key = [[control lowercaseString] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if ([key isEqualToString:@"tab"] || [key isEqualToString:@"main_tab"]) {
+        if (index >= 0 && index < mainTabs_.numberOfTabViewItems) {
+            [mainTabs_ selectTabViewItemAtIndex:index];
+        }
+        return;
+    }
+    if ([key isEqualToString:@"agent_tab"] || [key isEqualToString:@"terminal_tab"]) {
+        if (index >= 0 && index < terminalTabs_.segmentCount) {
+            terminalTabs_.selectedSegment = index;
+            [mainTabs_ selectTabViewItemAtIndex:1];
+        }
+    }
+}
+
+- (void)applyAutomationSelectedAgentId:(NSString*)agentId {
+    if (agentId == nil || [agentId length] == 0) {
+        return;
+    }
+    for (NSInteger index = 0; index < (NSInteger)[terminalAgentIds_ count]; ++index) {
+        if ([[terminalAgentIds_ objectAtIndex:(NSUInteger)index] isEqualToString:agentId]) {
+            terminalTabs_.selectedSegment = index;
+            [mainTabs_ selectTabViewItemAtIndex:1];
+            break;
+        }
+    }
+}
+
+- (NSDictionary<NSString*, NSNumber*>*)automationViewMetricsForControl:(NSString*)control
+                                                                 error:(NSString* _Nullable * _Nullable)error {
+    NSString* key = [[control lowercaseString] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if ([key isEqualToString:@"chat_display"]) {
+        return MetricsForTextView(chatTranscriptView_, chatTranscriptScrollView_);
+    }
+    if ([key isEqualToString:@"terminal_view"] || [key isEqualToString:@"terminal_rich"]) {
+        return [terminalView_ automationMetrics];
+    }
+    if ([key isEqualToString:@"summary"] || [key isEqualToString:@"summary_text"]) {
+        return MetricsForTextView(summaryTextView_, summaryScrollView_);
+    }
+    if (error != nil) {
+        *error = @"view metrics are only available for output panes";
+    }
+    return nil;
 }
 
 - (nullable NSString*)agentIdForSelectedTerminalSegment {
@@ -1719,9 +2454,14 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
 
 - (void)tickShell:(id)sender {
     (void)sender;
+    if (tickInFlight_) {
+        return;
+    }
+    tickInFlight_ = YES;
     [self syncInputsToShell];
     shell_->tick();
     [self refreshFromShell];
+    tickInFlight_ = NO;
 }
 
 - (void)windowDidResize:(NSNotification*)notification {
@@ -1735,6 +2475,59 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
 }
 
 - (void)handleRestore:(id)sender {
+    (void)sender;
+    [self syncInputsToShell];
+    const auto& recentEntries = shell_->recentRestoreEntries();
+    if (!recentEntries.empty()) {
+        NSMenu* menu = [[[NSMenu alloc] initWithTitle:@"Restore"] autorelease];
+        const std::size_t maxEntries = std::min<std::size_t>(5, recentEntries.size());
+        for (std::size_t index = 0; index < maxEntries; ++index) {
+            const auto& entry = recentEntries[index];
+            std::string label;
+            if (!entry.saved_at.empty()) {
+                label += entry.saved_at + "  ";
+            }
+            if (!entry.phase.empty()) {
+                label += "[" + entry.phase + "] ";
+            }
+            if (!entry.session_title.empty()) {
+                label += entry.session_title;
+            } else if (!entry.task_excerpt.empty()) {
+                label += entry.task_excerpt;
+            } else {
+                label += "(untitled session)";
+            }
+            NSMenuItem* item = [[[NSMenuItem alloc] initWithTitle:ToNSString(label)
+                                                           action:@selector(handleRestoreMenuItem:)
+                                                    keyEquivalent:@""] autorelease];
+            item.tag = static_cast<NSInteger>(index);
+            item.target = self;
+            [menu addItem:item];
+        }
+        [menu addItem:[NSMenuItem separatorItem]];
+        NSMenuItem* browseItem = [[[NSMenuItem alloc] initWithTitle:@"Browse..."
+                                                             action:@selector(handleRestoreBrowse:)
+                                                      keyEquivalent:@""] autorelease];
+        browseItem.target = self;
+        [menu addItem:browseItem];
+        [menu popUpMenuPositioningItem:nil
+                            atLocation:NSMakePoint(0.0, NSHeight(restoreButton_.bounds))
+                                inView:restoreButton_];
+        return;
+    }
+    [self handleRestoreBrowse:sender];
+}
+
+- (void)handleRestoreMenuItem:(id)sender {
+    NSInteger index = [sender tag];
+    const auto& recentEntries = shell_->recentRestoreEntries();
+    if (index >= 0 && index < (NSInteger)recentEntries.size()) {
+        shell_->restoreFromPath(recentEntries[static_cast<std::size_t>(index)].state_path, true);
+        [self refreshFromShell];
+    }
+}
+
+- (void)handleRestoreBrowse:(id)sender {
     (void)sender;
     NSOpenPanel* panel = [NSOpenPanel openPanel];
     panel.title = [MacShellLabels restoreDialogTitle];
@@ -1794,6 +2587,12 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
 - (void)handleTerminalTraceToggle:(id)sender {
     (void)sender;
     shell_->setTerminalShowLowSignal(terminalTraceButton_.state == NSControlStateValueOn);
+    [self refreshFromShell];
+}
+
+- (void)handleTerminalModeChange:(id)sender {
+    (void)sender;
+    shell_->setTerminalPresentationMode(TerminalModeFromPopupTitle(terminalModePopup_.titleOfSelectedItem));
     [self refreshFromShell];
 }
 

@@ -5,6 +5,7 @@
 
 @interface WizardTeamTerminalView : NSView
 - (void)configureWithTitle:(NSString*)titleText bodyText:(NSString*)bodyText;
+- (NSDictionary<NSString*, NSNumber*>*)automationMetrics;
 @end
 
 #endif

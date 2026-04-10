@@ -119,6 +119,8 @@ public:
     std::vector<std::string> pendingReviewSubjectsForReviewer(const std::string& reviewer_id) const;
 
 private:
+    int maxPlanReviewRounds() const;
+
     TeamWorkflowState& s_;
     WorkflowDelegate* delegate_ = nullptr;
 };

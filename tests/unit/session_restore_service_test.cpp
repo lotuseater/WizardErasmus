@@ -376,6 +376,7 @@ TEST(SessionRestoreServiceTest, BuildSnapshotProducesStableJsonForMinimalState) 
     wf.current_task_utf8 = "Ship the port";
     wf.project_scan_status = "ok";
     wf.project_summary = "repo summary";
+    wf.local_environment_note = "Use build-host for shared C++ checks on this checkout.";
     wf.session_title = "Port Session";
     wf.mcp_status = "ready";
     wf.mcp_detail = "configured";
@@ -451,6 +452,7 @@ TEST(SessionRestoreServiceTest, BuildSnapshotProducesStableJsonForMinimalState) 
         {"fenrus_launcher_selection", "default"},
         {"headless_prompts", false},
         {"hwnd", 99},
+        {"local_environment_note", "Use build-host for shared C++ checks on this checkout."},
         {"mcp_detail", "configured"},
         {"mcp_status", "ready"},
         {"network_available", false},
