@@ -400,6 +400,13 @@ void AutomationController::poll(State state, TeamWorkflowState& wf) const {
                 resp["msg"] = error;
             }
             resp["text"] = text;
+        } else if (name == "get_view_metrics") {
+            std::string error;
+            resp["metrics"] = delegate_.viewMetricsForAutomation(cmd.value("control", ""), error);
+            resp["status"] = error.empty() ? "ok" : "error";
+            if (!error.empty()) {
+                resp["msg"] = error;
+            }
         } else if (name == "get_terminal_text") {
             const std::string agent_id =
                 cmd.value("agent_id", delegate_.selectedTerminalAgentId());

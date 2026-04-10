@@ -27,6 +27,8 @@ set(team_app_windows_sources
     app_window_layout.cpp
     app_window_rendering.cpp
     app_window_followup.cpp
+    document_model.cpp
+    document_view.cpp
     agent_process.cpp
     automation_controller.cpp
     environment_service.cpp

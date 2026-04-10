@@ -18,6 +18,7 @@ import tempfile
 import time
 import unittest
 import ctypes
+from ctypes import wintypes
 import uuid
 from pathlib import Path
 
@@ -171,6 +172,16 @@ def get_foreground_hwnd() -> int:
     return int(ctypes.windll.user32.GetForegroundWindow())
 
 
+def move_window(hwnd: int, dx: int = 40, dy: int = 30, dw: int = 40, dh: int = 20) -> None:
+    rect = wintypes.RECT()
+    if not ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        raise OSError(f"GetWindowRect failed for hwnd={hwnd}")
+    width = max(200, (rect.right - rect.left) + dw)
+    height = max(160, (rect.bottom - rect.top) + dh)
+    if not ctypes.windll.user32.MoveWindow(hwnd, rect.left + dx, rect.top + dy, width, height, True):
+        raise OSError(f"MoveWindow failed for hwnd={hwnd}")
+
+
 def automation_paths(prefix: str) -> tuple[Path, Path, Path]:
     artifact_dir = artifact_dir_for(prefix)
     return (
@@ -255,6 +266,232 @@ def create_file_prompt(path: Path, text: str, extra: str = "") -> str:
     if extra:
         prompt += "\n" + extra
     return prompt
+
+
+def rgb_color(r: int, g: int, b: int) -> int:
+    return (r & 0xFF) | ((g & 0xFF) << 8) | ((b & 0xFF) << 16)
+
+
+def create_large_viewer_restore_state(prefix: str) -> Path:
+    restore_state_path = scratch_file_for(prefix + "_seed", "session_restore.json")
+    restore_state_path.parent.mkdir(parents=True, exist_ok=True)
+
+    chat_lines = []
+    for index in range(160):
+        sender = "Erasmus" if index % 3 == 0 else ("Fenrus" if index % 3 == 1 else "Worker 1")
+        color = (
+            rgb_color(128, 220, 255) if sender == "Erasmus"
+            else rgb_color(255, 204, 128) if sender == "Fenrus"
+            else rgb_color(180, 255, 180)
+        )
+        chat_lines.append({
+            "sender": sender,
+            "text": (
+                f"### Iteration {index}\n"
+                f"- Captured a long planning note for {sender.lower()}.\n"
+                f"- This line is intentionally verbose to force wrapping inside the output viewer and stress layout updates during tab switches.\n"
+                f"- Follow-up checkpoint {index}: verify the custom document surface keeps responding while the transcript grows."
+            ),
+            "color": color,
+            "plan_related": index % 4 == 0,
+        })
+
+    worker_output_lines = []
+    for index in range(2600):
+        worker_output_lines.append(f"[Team App] queued prompt {index}")
+        worker_output_lines.append(f"[Team App] turn started {index}")
+        worker_output_lines.append(
+            f"worker-1 visible line {index}: investigating a deliberately wide line to exercise wrapping, scrolling, and redraw behavior in the custom readable terminal view."
+        )
+        worker_output_lines.append(f"- verification bullet {index}: keep the UI responsive while snapshots and button clicks continue.")
+        worker_output_lines.append(f"VERDICT: PASS checkpoint {index}")
+    worker_output = "\n".join(worker_output_lines)
+
+    secondary_output = "\n".join(
+        f"worker-2 log {index}: completed a smaller support step for the restored responsiveness fixture."
+        for index in range(220)
+    )
+
+    payload = {
+        "version": 1,
+        "session_id": "viewer_responsiveness_seed",
+        "session_pid": 99999,
+        "saved_at": "20260410_000000_000",
+        "shutdown_state": "clean",
+        "shutdown_snapshot": True,
+        "shutdown_reason": "wm_close",
+        "phase": "complete",
+        "team_mode": "full",
+        "current_task": "Stress the Team App output panes with a large restored session.",
+        "session_title": "viewer responsiveness fixture",
+        "target_project_path": str(ROOT),
+        "prompt_edit": "",
+        "chat_input": "",
+        "terminal_input": "",
+        "current_tab": 2,
+        "current_session_chat_start_index": 0,
+        "selected_agent_id": "worker-1",
+        "selected_terminal_agent_id": "worker-1",
+        "terminal_show_low_signal": False,
+        "workers_launched": True,
+        "review_round": 0,
+        "plan_recovery_attempts": 0,
+        "oversight_round": 0,
+        "workers_done": 3,
+        "workers_errored": 0,
+        "plan_review_pending": False,
+        "erasmus_plan": (
+            "## Plan\n"
+            "### Worker 1\n- Keep the primary terminal transcript readable.\n"
+            "### Worker 2\n- Verify tab switching and summary rendering.\n"
+            "### Worker 3\n- Capture residual UI risks after the large restore."
+        ),
+        "erasmus_history": "",
+        "fenrus_history": "",
+        "deferred_follow_up_notes": [],
+        "simple_execution_agent": "",
+        "simple_supervisor_agent": "",
+        "project_scan_status": "ok",
+        "project_scan_error": "",
+        "project_summary": (
+            "Large restore fixture used to validate the custom output viewer. "
+            "This summary block is intentionally long enough to wrap across many rows and to exercise the summary view's scroll state."
+        ),
+        "synthesis_result": (
+            "### Synthesis\n"
+            "- The custom viewer now owns chat, readable terminal, and summary output.\n"
+            "- Repeated snapshots, tab switches, and scroll interactions should remain responsive even with large restored payloads.\n"
+            "- The document model caches the logical text so automation no longer depends on GetWindowText for output panes."
+        ),
+        "validation_result": (
+            "VERDICT: PASS\n"
+            "- Viewer responsiveness fixture restored successfully.\n"
+            "- No blocking RichEdit rebuild should occur when revealing chat, terminals, or summary."
+        ),
+        "synthesis_agent_id": "erasmus",
+        "validation_agent_id": "fenrus",
+        "mcp_status": "not_checked",
+        "mcp_detail": "",
+        "trust_status": "not_checked",
+        "pending_trust_project": "",
+        "codex_mcp_ready": False,
+        "network_available": True,
+        "network_probe_failures": 0,
+        "default_profile": {
+            "preset": "custom-legacy",
+            "use_default": False,
+            "follow_default_launcher": False,
+            "command": "python",
+            "args": str(ROOT / "src/team_app/fake_agent.py"),
+            "model": "",
+            "cwd": "",
+            "dangerous_mode": False,
+            "interactive_backend": "legacy",
+        },
+        "agent_overrides": {},
+        "tree_agents": [
+            {
+                "id": "erasmus",
+                "label": "Erasmus",
+                "role": "leader",
+                "status": "done",
+                "children": [
+                    {"id": "worker-1", "label": "Worker 1", "role": "worker", "status": "done", "children": []},
+                    {"id": "worker-2", "label": "Worker 2", "role": "worker", "status": "done", "children": []},
+                    {"id": "worker-3", "label": "Worker 3", "role": "worker", "status": "done", "children": []},
+                ],
+            },
+            {"id": "fenrus", "label": "Fenrus", "role": "leader", "status": "done", "children": []},
+        ],
+        "chat_lines": chat_lines,
+        "worker_finished": {"worker-1": True, "worker-2": True, "worker-3": True},
+        "last_completed_response": {
+            "worker-1": "Worker 1 complete. Preserved responsiveness in the large restored terminal view.",
+            "worker-2": "Worker 2 complete. Verified tab switching and summary rendering paths.",
+            "worker-3": "Worker 3 complete. Checked residual UI risk and found no blocking issue.",
+        },
+        "worker_subplan_states": {},
+        "completion_review_states": {},
+        "worker_redirects_without_progress": {},
+        "worker_transcript_size_at_redirect": {},
+        "worker_last_redirect_instruction": {},
+        "leader_transcript_size_at_note": {},
+        "leader_last_peer_note": {},
+        "erana_advice_by_scope": {},
+        "pending_agent_resumes": {},
+        "processes": [
+            {
+                "id": "worker-1-restored",
+                "role": "worker",
+                "label": "Worker 1",
+                "launch_profile": {
+                    "preset": "custom-legacy",
+                    "use_default": False,
+                    "follow_default_launcher": False,
+                    "command": "python",
+                    "args": str(ROOT / "src/team_app/fake_agent.py"),
+                    "model": "",
+                    "cwd": str(ROOT),
+                    "dangerous_mode": False,
+                    "interactive_backend": "legacy",
+                },
+                "backend": "legacy",
+                "status": "done",
+                "exit_code": 0,
+                "working_directory": str(ROOT),
+                "session_thread_id": "",
+                "raw_output_buffer": worker_output,
+                "output_buffer": worker_output,
+                "queued_tasks": [],
+                "codex_exec_transport": False,
+                "stream_json_transport": False,
+                "stream_json_session_id": "",
+            },
+            {
+                "id": "worker-2-restored",
+                "role": "worker",
+                "label": "Worker 2",
+                "launch_profile": {
+                    "preset": "custom-legacy",
+                    "use_default": False,
+                    "follow_default_launcher": False,
+                    "command": "python",
+                    "args": str(ROOT / "src/team_app/fake_agent.py"),
+                    "model": "",
+                    "cwd": str(ROOT),
+                    "dangerous_mode": False,
+                    "interactive_backend": "legacy",
+                },
+                "backend": "legacy",
+                "status": "done",
+                "exit_code": 0,
+                "working_directory": str(ROOT),
+                "session_thread_id": "",
+                "raw_output_buffer": secondary_output,
+                "output_buffer": secondary_output,
+                "queued_tasks": [],
+                "codex_exec_transport": False,
+                "stream_json_transport": False,
+                "stream_json_session_id": "",
+            },
+        ],
+        "run_artifact_dir": "",
+        "restore_state_path": str(restore_state_path),
+        "token_metrics": {
+            "total_agent_calls": 18,
+            "preprocessed_calls": 0,
+            "local_llm_calls": 3,
+            "fallback_count": 0,
+            "estimated_tokens_saved": 0,
+            "interactive_sessions": 2,
+            "subworker_light_model_launches": 0,
+            "subworker_strong_model_launches": 0,
+            "subworker_escalations": 0,
+        },
+    }
+
+    restore_state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return restore_state_path
 
 
 def shared_recent_index_path() -> Path:
@@ -370,6 +607,9 @@ class AutomationClient:
 
     def control_text(self, control: str) -> str:
         return self.send("get_control_text", control=control).get("text", "")
+
+    def view_metrics(self, control: str) -> dict:
+        return self.send("get_view_metrics", control=control).get("metrics", {})
 
     def terminal_text(self, agent_id: str) -> str:
         return self.send("get_terminal_text", agent_id=agent_id).get("text", "")
@@ -4927,6 +5167,99 @@ class TestMultiInstanceOverlap(TimeoutTestCase):
 
         summaries = [client.control_text("summary") for client in self.clients]
         self.assertTrue(any(not summary.strip() or "VERDICT: PASS" not in summary for summary in summaries))
+
+
+class TestOutputViewerResponsiveness(TimeoutTestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.automation_prefix = make_automation_prefix("viewer_resp")
+        cls.restore_state_path = create_large_viewer_restore_state(cls.automation_prefix)
+        cls.proc = launch_app(
+            automation_prefix=cls.automation_prefix,
+            extra_env={"WIZARD_TEAM_APP_UI_TRACE": "1"},
+            args=["--restore-run", str(cls.restore_state_path)],
+        )
+        cls.client = AutomationClient(cls.automation_prefix)
+        cls.client.wait_for(
+            lambda snap: snap["phase"] == "complete" and snap["tab"] == 2 and snap["selected_terminal_id"] == "worker-1",
+            SHORT_TIMEOUT,
+            "large viewer restore fixture did not load",
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        kill_app(cls.proc)
+        clean_auto_files(cls.automation_prefix)
+
+    def test_large_tab_switches_keep_snapshot_responsive(self):
+        expected_controls = {
+            0: "chat_display",
+            1: "terminal_rich",
+            2: "summary",
+        }
+        for index in (0, 1, 2, 1):
+            response = self.client.ui_select_tab("tab", index)
+            self.assertEqual(response["status"], "ok", response)
+            snap = self.client.send("snapshot", timeout=2.0)
+            self.assertEqual(snap["tab"], index)
+            self.assertEqual(snap["status"], "ok")
+            text = self.client.control_text(expected_controls[index])
+            self.assertTrue(text.strip(), expected_controls[index])
+            for _ in range(3):
+                follow_up = self.client.send("snapshot", timeout=2.0)
+                self.assertEqual(follow_up["status"], "ok")
+
+    def test_terminal_trace_toggle_uses_cached_view_and_preserves_scroll_state(self):
+        self.assertEqual(self.client.ui_select_tab("tab", 1)["status"], "ok")
+        self.assertEqual(self.client.select_agent("worker-1", switch_to_terminal=True)["status"], "ok")
+        self.assertEqual(self.client.ui_set_check("terminal_trace", False)["status"], "ok")
+
+        start = self.client.view_metrics("terminal_rich")
+        self.assertTrue(start["pinned_to_bottom"])
+        for _ in range(4):
+            self.assertEqual(self.client.ui_send_key("terminal_rich", "pageup")["status"], "ok")
+        scrolled = self.client.view_metrics("terminal_rich")
+        self.assertFalse(scrolled["pinned_to_bottom"])
+        self.assertLess(scrolled["first_visible_line"], start["first_visible_line"])
+
+        hidden_view_text = self.client.control_text("terminal_rich")
+        self.assertNotIn("[Team App] queued prompt", hidden_view_text)
+        self.assertIn("low-signal session lines hidden", hidden_view_text.lower())
+
+        self.assertEqual(self.client.ui_set_check("terminal_trace", True)["status"], "ok")
+        traced = self.client.view_metrics("terminal_rich")
+        self.assertFalse(traced["pinned_to_bottom"])
+        self.assertGreater(traced["total_lines"], scrolled["total_lines"])
+        traced_text = self.client.control_text("terminal_rich")
+        self.assertIn("[Team App] queued prompt", traced_text)
+        self.assertEqual(self.client.send("snapshot", timeout=2.0)["status"], "ok")
+
+    def test_terminal_scroll_metrics_change_and_return_to_bottom(self):
+        self.assertEqual(self.client.ui_select_tab("tab", 1)["status"], "ok")
+        self.assertEqual(self.client.select_agent("worker-1", switch_to_terminal=True)["status"], "ok")
+        self.assertEqual(self.client.ui_set_check("terminal_trace", False)["status"], "ok")
+        self.assertEqual(self.client.ui_send_key("terminal_rich", "end")["status"], "ok")
+
+        start = self.client.view_metrics("terminal_rich")
+        self.assertTrue(start["pinned_to_bottom"])
+        for _ in range(6):
+            self.assertEqual(self.client.ui_send_key("terminal_rich", "pageup")["status"], "ok")
+        scrolled = self.client.view_metrics("terminal_rich")
+        self.assertFalse(scrolled["pinned_to_bottom"])
+        self.assertLess(scrolled["first_visible_line"], start["first_visible_line"])
+
+        self.assertEqual(self.client.ui_send_key("terminal_rich", "end")["status"], "ok")
+        end_metrics = self.client.view_metrics("terminal_rich")
+        self.assertTrue(end_metrics["pinned_to_bottom"])
+
+    def test_move_window_does_not_block_follow_up_snapshots(self):
+        snap = self.client.snapshot()
+        self.assertTrue(snap["hwnd"], snap)
+        move_window(snap["hwnd"], dx=48, dy=36, dw=60, dh=30)
+        for _ in range(5):
+            moved = self.client.send("snapshot", timeout=2.0)
+            self.assertEqual(moved["status"], "ok")
+            self.assertEqual(moved["phase"], "complete")
 
 
 class TestRealClaudeCode(TimeoutTestCase):

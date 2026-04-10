@@ -223,6 +223,7 @@ void AppWindow::onSize(int w, int h) {
 }
 
 void AppWindow::showTab(int index) {
+    unsigned long long start_tick = GetTickCount64();
     current_tab_ = index;
     if (TabCtrl_GetCurSel(tab_ctrl_) != index) {
         TabCtrl_SetCurSel(tab_ctrl_, index);
@@ -274,6 +275,8 @@ void AppWindow::showTab(int index) {
     InvalidateRect(agent_tab_ctrl_, nullptr, TRUE);
     InvalidateRect(status_bar_, nullptr, TRUE);
     refreshContentZOrder();
+    appendUiTraceTiming("tab_switch", GetTickCount64() - start_tick,
+        "tab=" + std::to_string(index));
 }
 
 void AppWindow::refreshTerminalPresentationVisibility() {

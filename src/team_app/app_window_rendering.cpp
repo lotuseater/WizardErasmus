@@ -341,6 +341,101 @@ void appendStructuredRichText(HWND rich,
     flush_hidden();
 }
 
+std::vector<team_app::DocumentRun> structuredRunsForLine(std::wstring_view line,
+                                                         COLORREF base_color,
+                                                         StructuredLineKind kind) {
+    COLORREF color = base_color;
+    bool bold = false;
+    switch (kind) {
+    case StructuredLineKind::Heading:
+        color = kAccent;
+        bold = true;
+        break;
+    case StructuredLineKind::Subheading:
+        color = RGB(255, 110, 220);
+        bold = true;
+        break;
+    case StructuredLineKind::Bullet:
+        color = RGB(150, 255, 225);
+        break;
+    case StructuredLineKind::Directive:
+        color = RGB(255, 213, 72);
+        bold = true;
+        break;
+    case StructuredLineKind::Verdict:
+        color = RGB(255, 244, 120);
+        bold = true;
+        break;
+    case StructuredLineKind::Command:
+        color = RGB(255, 168, 72);
+        bold = true;
+        break;
+    case StructuredLineKind::Tool:
+        color = RGB(124, 201, 255);
+        break;
+    case StructuredLineKind::Error:
+        color = kErrorColor;
+        bold = true;
+        break;
+    case StructuredLineKind::Dim:
+        color = kDimText;
+        break;
+    case StructuredLineKind::Plain:
+        break;
+    }
+    return { team_app::DocumentRun{ std::wstring(line), color, bold } };
+}
+
+std::vector<team_app::DocumentRun> hiddenTracePlaceholderRuns(int hidden_lines) {
+    std::wostringstream msg;
+    msg << L"... " << hidden_lines << L" low-signal session line";
+    if (hidden_lines != 1) {
+        msg << L"s";
+    }
+    msg << L" hidden. Enable Show Trace to reveal them.";
+    return { team_app::DocumentRun{ msg.str(), kDimText, false } };
+}
+
+void appendStructuredDocumentLine(team_app::DocumentModel& document,
+                                  std::wstring_view line,
+                                  COLORREF base_color,
+                                  StructuredLineKind kind) {
+    document.appendLine(structuredRunsForLine(line, base_color, kind));
+}
+
+void appendStructuredDocument(team_app::DocumentModel& document,
+                              const std::wstring& text,
+                              COLORREF base_color,
+                              bool collapse_low_signal = false,
+                              bool show_low_signal = true) {
+    std::wistringstream in(text);
+    std::wstring line;
+    int hidden_lines = 0;
+    auto flush_hidden = [&]() {
+        if (hidden_lines <= 0) {
+            return;
+        }
+        document.appendLine(hiddenTracePlaceholderRuns(hidden_lines));
+        hidden_lines = 0;
+    };
+
+    while (std::getline(in, line)) {
+        line = normalizeRichLine(trimCopy(line));
+        if (collapse_low_signal && !show_low_signal && isLowSignalReadableLine(line)) {
+            ++hidden_lines;
+            continue;
+        }
+        flush_hidden();
+        if (line.empty()) {
+            document.appendBlankLine();
+            continue;
+        }
+        appendStructuredDocumentLine(document, line, base_color, classifyStructuredLine(line));
+    }
+
+    flush_hidden();
+}
+
 std::string markdownFence(std::string text) {
     text = trimCopy(std::move(text));
     if (text.empty()) {
@@ -420,31 +515,27 @@ std::string providerNameForAgent(std::string_view agent_id, const LaunchProfile&
 }  // namespace
 
 void AppWindow::renderChatLine(const ChatLine& line) {
-    if (!chat_display_) {
-        return;
+    if (chat_document_.lineCount() > 0) {
+        chat_document_.appendBlankLine();
     }
-    if (SendMessageW(chat_display_, WM_GETTEXTLENGTH, 0, 0) > 0) {
-        richAppend(chat_display_, L"\r\n", kDimText, false);
-    }
-
     std::wstring sender = toUpperCopy(line.sender);
-    richAppend(chat_display_, L"[" + sender + L"]\r\n", line.color, true);
-    appendStructuredRichText(chat_display_, line.text, line.color, false, true);
+    chat_document_.appendLine(L"[" + sender + L"]", line.color, true);
+    appendStructuredDocument(chat_document_, line.text, line.color, false, true);
 }
 
 void AppWindow::reloadChatDisplay() {
-    if (!chat_display_) {
-        return;
-    }
-    clearRich(chat_display_);
+    unsigned long long start_tick = GetTickCount64();
+    chat_document_.clear();
     {
         std::lock_guard lock(chat_mutex_);
         for (const auto& line : wf_.chat_lines) {
             renderChatLine(line);
         }
     }
-    finishRich(chat_display_);
-    SendMessageW(chat_display_, WM_VSCROLL, SB_BOTTOM, 0);
+    chat_view_.setModel(&chat_document_);
+    chat_view_.scrollToBottom();
+    appendUiTraceTiming("chat_update", GetTickCount64() - start_tick,
+        "lines=" + std::to_string(chat_document_.lineCount()));
 }
 
 std::filesystem::path AppWindow::teamPlanPath() const {
@@ -606,34 +697,35 @@ void AppWindow::refreshTeamPlanFile() {
 }
 
 void AppWindow::renderSummaryView() {
-    if (!summary_text_) {
-        return;
-    }
-
-    clearRich(summary_text_);
-    richAppend(summary_text_, L"SUMMARY\r\n", kAccent, true);
+    unsigned long long start_tick = GetTickCount64();
+    summary_document_.clear();
+    summary_document_.appendLine(L"SUMMARY", kAccent, true);
     if (wf_.run_mode == TeamRunMode::Simple) {
-        richAppend(summary_text_, L"Outcome, executor result, validation, and run metrics.\r\n\r\n", kDimText, false);
+        summary_document_.appendLine(L"Outcome, executor result, validation, and run metrics.", kDimText, false);
     } else {
-        richAppend(summary_text_, L"Outcome, worker results, validation, and run metrics.\r\n\r\n", kDimText, false);
+        summary_document_.appendLine(L"Outcome, worker results, validation, and run metrics.", kDimText, false);
     }
+    summary_document_.appendBlankLine();
 
-    richAppend(summary_text_, L"## Task\r\n", kAccent, true);
-    appendStructuredRichText(summary_text_, toWide(wf_.current_task_utf8) + L"\r\n", kTextColor, false, true);
+    summary_document_.appendLine(L"## Task", kAccent, true);
+    appendStructuredDocument(summary_document_, toWide(wf_.current_task_utf8), kTextColor, false, true);
     if (!wf_.target_project_path.empty()) {
-        richAppend(summary_text_, L"\r\n## Target Project\r\n", kAccent, true);
-        appendStructuredRichText(summary_text_, toWide(wf_.target_project_path) + L"\r\n", kDimText, false, true);
+        summary_document_.appendBlankLine();
+        summary_document_.appendLine(L"## Target Project", kAccent, true);
+        appendStructuredDocument(summary_document_, toWide(wf_.target_project_path), kDimText, false, true);
         std::filesystem::path planning_path = teamPlanPath();
-        appendStructuredRichText(summary_text_, L"Planning transcript: " + planning_path.wstring() + L"\r\n", kDimText, false, true);
+        appendStructuredDocument(summary_document_, L"Planning transcript: " + planning_path.wstring(), kDimText, false, true);
         std::filesystem::path plan_path = std::filesystem::u8path(wf_.target_project_path) / "FINAL_TEAM_PLAN.md";
-        appendStructuredRichText(summary_text_, L"Plan path: " + plan_path.wstring() + L"\r\n", kDimText, false, true);
+        appendStructuredDocument(summary_document_, L"Plan path: " + plan_path.wstring(), kDimText, false, true);
     }
     if (!wf_.project_summary.empty()) {
-        richAppend(summary_text_, L"\r\n## Project Snapshot\r\n", RGB(255, 110, 220), true);
-        appendStructuredRichText(summary_text_, toWide(wf_.project_summary) + L"\r\n", kTextColor, false, true);
+        summary_document_.appendBlankLine();
+        summary_document_.appendLine(L"## Project Snapshot", RGB(255, 110, 220), true);
+        appendStructuredDocument(summary_document_, toWide(wf_.project_summary), kTextColor, false, true);
     }
 
-    richAppend(summary_text_, L"\r\n## Providers\r\n", kAccent, true);
+    summary_document_.appendBlankLine();
+    summary_document_.appendLine(L"## Providers", kAccent, true);
     std::vector<const TreeAgent*> flat_agents;
     flattenTreeAgents(wf_.tree_agents, flat_agents);
     for (const TreeAgent* agent : flat_agents) {
@@ -644,65 +736,83 @@ void AppWindow::renderSummaryView() {
         if (!agent->status.empty()) {
             line += L"  [" + toWide(agent->status) + L"]";
         }
-        richAppend(summary_text_, line + L"\r\n", kTextColor, false);
+        summary_document_.appendLine(line, kTextColor, false);
     }
 
     if (wf_.run_mode == TeamRunMode::Simple) {
         std::string executor_id = synthesisAgentId();
-        richAppend(summary_text_, L"\r\n## Executor Result\r\n", kAccent, true);
-        richAppend(summary_text_, L"### " + toWide(executor_id) + L"\r\n", RGB(255, 110, 220), true);
+        summary_document_.appendBlankLine();
+        summary_document_.appendLine(L"## Executor Result", kAccent, true);
+        summary_document_.appendLine(L"### " + toWide(executor_id), RGB(255, 110, 220), true);
         std::wstring executor_text = toWide(wf_.last_completed_response[executor_id]);
         if (trimCopy(executor_text).empty()) {
             executor_text = L"No executor completion summary was captured.";
         }
-        appendStructuredRichText(summary_text_, executor_text + L"\r\n\r\n", kTextColor, false, true);
+        appendStructuredDocument(summary_document_, executor_text, kTextColor, false, true);
     } else {
-        richAppend(summary_text_, L"\r\n## Worker Results\r\n", kAccent, true);
+        summary_document_.appendBlankLine();
+        summary_document_.appendLine(L"## Worker Results", kAccent, true);
         for (const auto& worker : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
-            richAppend(summary_text_, L"### " + toWide(worker) + L"\r\n", RGB(255, 110, 220), true);
+            summary_document_.appendLine(L"### " + toWide(worker), RGB(255, 110, 220), true);
             std::wstring worker_text = toWide(wf_.last_completed_response[worker]);
             if (trimCopy(worker_text).empty()) {
                 worker_text = L"No worker completion summary was captured for this lane.";
             }
-            appendStructuredRichText(summary_text_, worker_text + L"\r\n", kTextColor, false, true);
-            richAppend(summary_text_, L"\r\n", kTextColor, false);
+            appendStructuredDocument(summary_document_, worker_text, kTextColor, false, true);
+            summary_document_.appendBlankLine();
         }
     }
 
-    richAppend(summary_text_, L"## " + toWide(synthesisAgentId()) +
-        (wf_.run_mode == TeamRunMode::Simple ? L" Execution Summary\r\n" : L" Synthesis\r\n"), kAccent, true);
+    summary_document_.appendLine(L"## " + toWide(synthesisAgentId()) +
+        (wf_.run_mode == TeamRunMode::Simple ? L" Execution Summary" : L" Synthesis"), kAccent, true);
     std::wstring synthesis_text = toWide(wf_.synthesis_result);
     if (trimCopy(synthesis_text).empty()) {
         synthesis_text = L"No synthesis summary was captured. The app reconstructed this summary from the available agent outputs.";
     }
-    appendStructuredRichText(summary_text_, synthesis_text + L"\r\n",
-        synthesisAgentId() == "fenrus" ? kFenrusColor : kErasmusColor, false, true);
+    appendStructuredDocument(summary_document_, synthesis_text,
+        synthesisAgentId() == "fenrus" ? kFenrusColor : kErasmusColor,
+        false,
+        true);
 
-    richAppend(summary_text_, L"\r\n## " + toWide(validationAgentId()) + L" Validation\r\n", kAccent, true);
+    summary_document_.appendBlankLine();
+    summary_document_.appendLine(L"## " + toWide(validationAgentId()) + L" Validation", kAccent, true);
     std::wstring validation_text = toWide(wf_.validation_result);
     if (trimCopy(validation_text).empty()) {
         validation_text = L"No validation summary was captured. The app reconstructed this summary from the available agent outputs.";
     }
-    appendStructuredRichText(summary_text_, validation_text + L"\r\n",
-        validationAgentId() == "erasmus" ? kErasmusColor : kFenrusColor, false, true);
+    appendStructuredDocument(summary_document_, validation_text,
+        validationAgentId() == "erasmus" ? kErasmusColor : kFenrusColor,
+        false,
+        true);
 
-    richAppend(summary_text_, L"\r\n## Metrics\r\n", kAccent, true);
+    summary_document_.appendBlankLine();
+    summary_document_.appendLine(L"## Metrics", kAccent, true);
     std::wostringstream metrics;
-    metrics << L"- agent launches: " << wf_.token_metrics.total_agent_calls << L"\r\n"
-            << L"- interactive sessions: " << wf_.token_metrics.interactive_sessions << L"\r\n"
-            << L"- local preprocessing: " << wf_.token_metrics.local_llm_calls << L"\r\n"
-            << L"- fallbacks: " << wf_.token_metrics.fallback_count << L"\r\n";
+    metrics << L"- agent launches: " << wf_.token_metrics.total_agent_calls << L"\n"
+            << L"- interactive sessions: " << wf_.token_metrics.interactive_sessions << L"\n"
+            << L"- local preprocessing: " << wf_.token_metrics.local_llm_calls << L"\n"
+            << L"- fallbacks: " << wf_.token_metrics.fallback_count << L"\n";
     if (wf_.token_metrics.subworker_light_model_launches + wf_.token_metrics.subworker_strong_model_launches > 0) {
-        metrics << L"- subworker light model: " << wf_.token_metrics.subworker_light_model_launches << L"\r\n"
-                << L"- subworker strong model: " << wf_.token_metrics.subworker_strong_model_launches << L"\r\n";
+        metrics << L"- subworker light model: " << wf_.token_metrics.subworker_light_model_launches << L"\n"
+                << L"- subworker strong model: " << wf_.token_metrics.subworker_strong_model_launches << L"\n";
         if (wf_.token_metrics.subworker_escalations > 0) {
-            metrics << L"- model escalations: " << wf_.token_metrics.subworker_escalations << L"\r\n";
+            metrics << L"- model escalations: " << wf_.token_metrics.subworker_escalations << L"\n";
         }
     }
-    appendStructuredRichText(summary_text_, metrics.str(), kTextColor, false, true);
+    appendStructuredDocument(summary_document_, metrics.str(), kTextColor, false, true);
 
-    finishRich(summary_text_);
-    SendMessageW(summary_text_, WM_VSCROLL, SB_TOP, 0);
+    summary_view_.setModel(&summary_document_);
+    summary_view_.scrollToTop();
+    appendUiTraceTiming("summary_update", GetTickCount64() - start_tick,
+        "lines=" + std::to_string(summary_document_.lineCount()));
+}
+
+void AppWindow::setSummaryPlaceholderText(const std::wstring& detail) {
+    summary_document_.clear();
+    summary_document_.appendLine(L"SUMMARY", kAccent, true);
+    summary_document_.appendLine(detail, kDimText, false);
+    summary_view_.setModel(&summary_document_);
+    summary_view_.scrollToTop();
 }
 
 bool AppWindow::areAllTreeAgentsSettled() const {
@@ -710,10 +820,7 @@ bool AppWindow::areAllTreeAgentsSettled() const {
 }
 
 bool AppWindow::summaryNeedsRefresh() const {
-    if (!summary_text_) {
-        return false;
-    }
-    std::wstring text = trimCopy(controlText(summary_text_));
+    std::wstring text = trimCopy(summary_document_.plainText());
     if (text.empty()) {
         return true;
     }
@@ -883,102 +990,259 @@ std::wstring AppWindow::buildTerminalMetaText(const std::string& agent_id) const
     return meta;
 }
 
-void AppWindow::renderSelectedTerminalReadable() {
-    if (!terminal_rich_) {
+void AppWindow::rebuildReadableTerminalCache(const std::string& agent_id,
+                                             const std::string& transcript,
+                                             const std::wstring& meta_text,
+                                             bool truncated) {
+    auto& cache = terminal_readable_cache_[agent_id];
+    cache.transcript = transcript;
+    cache.meta_text = meta_text;
+    cache.truncated = truncated;
+    cache.filtered_hidden_lines = 0;
+    cache.filtered_placeholder_pending = false;
+    cache.filtered_document.clear();
+    cache.trace_document.clear();
+
+    auto init_document = [&](team_app::DocumentModel& document) {
+        document.appendLine(L"READABLE TERMINAL VIEW", kAccent, true);
+        appendStructuredDocument(document, meta_text, kDimText, false, true);
+        document.appendBlankLine();
+    };
+
+    init_document(cache.filtered_document);
+    init_document(cache.trace_document);
+
+    if (transcript.empty()) {
+        const std::wstring empty_text = L"NO SIGNAL\nSelect an agent terminal to watch the live session or wait for output.";
+        appendStructuredDocument(cache.filtered_document, empty_text, kDimText, false, true);
+        appendStructuredDocument(cache.trace_document, empty_text, kDimText, false, true);
         return;
     }
+
+    constexpr size_t kMaxLines = 2000;
+    size_t total_lines = countTranscriptLines(transcript);
+    size_t skipped_lines = 0;
+    std::string_view visible = transcript;
+    if (total_lines > kMaxLines) {
+        skipped_lines = total_lines - kMaxLines;
+        size_t start = 0;
+        size_t remaining_to_skip = skipped_lines;
+        while (remaining_to_skip > 0) {
+            size_t newline = transcript.find('\n', start);
+            if (newline == std::string::npos) {
+                break;
+            }
+            start = newline + 1;
+            --remaining_to_skip;
+        }
+        visible = std::string_view(transcript).substr(start);
+    }
+
+    if (skipped_lines > 0) {
+        std::wostringstream skipped;
+        skipped << L"... [earlier session output truncated (" << skipped_lines << L" lines)] ...";
+        cache.filtered_document.appendLine(skipped.str(), kDimText, false);
+        cache.trace_document.appendLine(skipped.str(), kDimText, false);
+    }
+
+    std::wistringstream in(utf8ToWideLocal(std::string(visible)));
+    std::wstring line;
+    int hidden_lines = 0;
+    while (std::getline(in, line)) {
+        line = normalizeReadableTerminalLine(std::move(line));
+        const StructuredLineKind kind = classifyStructuredLine(line);
+        if (line.empty()) {
+            if (hidden_lines > 0) {
+                cache.filtered_document.appendLine(hiddenTracePlaceholderRuns(hidden_lines));
+                hidden_lines = 0;
+            }
+            cache.filtered_document.appendBlankLine();
+            cache.trace_document.appendBlankLine();
+            continue;
+        }
+
+        appendStructuredDocumentLine(cache.trace_document, line, kTextColor, kind);
+        if (isLowSignalReadableLine(line)) {
+            ++hidden_lines;
+            continue;
+        }
+        if (hidden_lines > 0) {
+            cache.filtered_document.appendLine(hiddenTracePlaceholderRuns(hidden_lines));
+            hidden_lines = 0;
+        }
+        appendStructuredDocumentLine(cache.filtered_document, line, kTextColor, kind);
+    }
+
+    if (hidden_lines > 0) {
+        cache.filtered_document.appendLine(hiddenTracePlaceholderRuns(hidden_lines));
+        cache.filtered_hidden_lines = hidden_lines;
+        cache.filtered_placeholder_pending = true;
+    }
+}
+
+void AppWindow::appendReadableTerminalDelta(const std::string& agent_id,
+                                            std::string_view delta) {
+    auto it = terminal_readable_cache_.find(agent_id);
+    if (it == terminal_readable_cache_.end() || delta.empty()) {
+        return;
+    }
+
+    auto& cache = it->second;
+    std::wistringstream in(utf8ToWideLocal(std::string(delta)));
+    std::wstring line;
+    while (std::getline(in, line)) {
+        line = normalizeReadableTerminalLine(std::move(line));
+        const StructuredLineKind kind = classifyStructuredLine(line);
+        if (line.empty()) {
+            cache.trace_document.appendBlankLine();
+            if (cache.filtered_hidden_lines > 0) {
+                cache.filtered_hidden_lines = 0;
+                cache.filtered_placeholder_pending = false;
+            }
+            cache.filtered_document.appendBlankLine();
+            continue;
+        }
+
+        appendStructuredDocumentLine(cache.trace_document, line, kTextColor, kind);
+        if (isLowSignalReadableLine(line)) {
+            ++cache.filtered_hidden_lines;
+            if (cache.filtered_placeholder_pending) {
+                cache.filtered_document.replaceLastLine(hiddenTracePlaceholderRuns(cache.filtered_hidden_lines));
+            } else {
+                cache.filtered_document.appendLine(hiddenTracePlaceholderRuns(cache.filtered_hidden_lines));
+                cache.filtered_placeholder_pending = true;
+            }
+            continue;
+        }
+
+        cache.filtered_hidden_lines = 0;
+        cache.filtered_placeholder_pending = false;
+        appendStructuredDocumentLine(cache.filtered_document, line, kTextColor, kind);
+    }
+}
+
+void AppWindow::updateReadableTerminalCache(const std::string& agent_id) {
+    if (agent_id.empty()) {
+        return;
+    }
+
+    unsigned long long start_tick = GetTickCount64();
+    std::wstring meta_text = buildTerminalMetaText(agent_id);
+    std::string transcript = buildAgentTranscript(agent_id);
+    constexpr size_t kMaxLines = 2000;
+    const bool truncated = countTranscriptLines(transcript) > kMaxLines;
+
+    auto it = terminal_readable_cache_.find(agent_id);
+    if (it == terminal_readable_cache_.end()) {
+        rebuildReadableTerminalCache(agent_id, transcript, meta_text, truncated);
+        appendUiTraceTiming("terminal_update", GetTickCount64() - start_tick,
+            "agent=" + agent_id + " | mode=rebuild");
+        return;
+    }
+
+    auto& cache = it->second;
+    const bool meta_changed = cache.meta_text != meta_text;
+    const bool transcript_shrank = transcript.size() < cache.transcript.size();
+    const bool transcript_rewritten =
+        !cache.transcript.empty() &&
+        transcript.size() >= cache.transcript.size() &&
+        !transcript.starts_with(cache.transcript);
+    const bool can_append =
+        !meta_changed &&
+        !cache.truncated &&
+        !truncated &&
+        !cache.transcript.empty() &&
+        !transcript_shrank &&
+        !transcript_rewritten &&
+        transcript.size() > cache.transcript.size() &&
+        cache.transcript.back() == '\n';
+
+    if (!meta_changed &&
+        cache.truncated == truncated &&
+        transcript.size() == cache.transcript.size() &&
+        !transcript_rewritten) {
+        return;
+    }
+
+    if (can_append) {
+        appendReadableTerminalDelta(agent_id, std::string_view(transcript).substr(cache.transcript.size()));
+        cache.transcript = std::move(transcript);
+        appendUiTraceTiming("terminal_update", GetTickCount64() - start_tick,
+            "agent=" + agent_id + " | mode=append");
+        return;
+    }
+
+    rebuildReadableTerminalCache(agent_id, transcript, meta_text, truncated);
+    appendUiTraceTiming("terminal_update", GetTickCount64() - start_tick,
+        "agent=" + agent_id + " | mode=rebuild");
+}
+
+const team_app::DocumentModel* AppWindow::selectedReadableTerminalDocument() const {
     if (selected_terminal_agent_id_.empty()) {
+        return &terminal_placeholder_document_;
+    }
+    auto it = terminal_readable_cache_.find(selected_terminal_agent_id_);
+    if (it == terminal_readable_cache_.end()) {
+        return &terminal_placeholder_document_;
+    }
+    return terminal_show_low_signal_ ? &it->second.trace_document : &it->second.filtered_document;
+}
+
+std::string AppWindow::readableTerminalTextForSelectedAgent() const {
+    const team_app::DocumentModel* document = selectedReadableTerminalDocument();
+    return document ? toUtf8(document->plainText()) : std::string{};
+}
+
+void AppWindow::refreshSelectedReadableTerminalView() {
+    readable_terminal_view_.setModel(selectedReadableTerminalDocument());
+}
+
+void AppWindow::renderSelectedTerminalReadable() {
+    if (selected_terminal_agent_id_.empty()) {
+        terminal_placeholder_document_.clear();
+        terminal_placeholder_document_.appendLine(L"READABLE TERMINAL VIEW", kAccent, true);
+        terminal_placeholder_document_.appendLine(L"Select an agent to see the readable terminal timeline.", kDimText, false);
+        readable_terminal_view_.setModel(&terminal_placeholder_document_);
+        readable_terminal_view_.scrollToBottom();
         terminal_last_rendered_size_ = 0;
         terminal_last_rendered_agent_id_.clear();
         terminal_last_rendered_transcript_.clear();
         terminal_last_rendered_meta_text_.clear();
         terminal_last_rendered_truncated_ = false;
-        clearRich(terminal_rich_);
-        richAppend(terminal_rich_, L"READABLE TERMINAL VIEW\r\n", kAccent, true);
-        richAppend(terminal_rich_, L"Select an agent to see the readable terminal timeline.\r\n", kDimText, false);
-        finishRich(terminal_rich_);
         return;
     }
 
-    std::wstring meta_text = buildTerminalMetaText(selected_terminal_agent_id_);
-    std::string transcript = buildAgentTranscript(selected_terminal_agent_id_);
-    constexpr size_t kMaxLines = 2000;
-    size_t total_lines = countTranscriptLines(transcript);
-    bool truncated = total_lines > kMaxLines;
-
-    bool agent_changed = terminal_last_rendered_agent_id_ != selected_terminal_agent_id_;
-    bool meta_changed = terminal_last_rendered_meta_text_ != meta_text;
-    bool mode_changed = terminal_last_rendered_show_low_signal_ != terminal_show_low_signal_;
-    bool transcript_shrank = transcript.size() < terminal_last_rendered_transcript_.size();
-    bool transcript_rewritten =
-        !terminal_last_rendered_transcript_.empty() &&
-        transcript.size() >= terminal_last_rendered_transcript_.size() &&
-        !transcript.starts_with(terminal_last_rendered_transcript_);
-    bool can_incrementally_append =
-        !agent_changed &&
-        !meta_changed &&
-        !mode_changed &&
-        !terminal_last_rendered_truncated_ &&
-        !truncated &&
-        !terminal_last_rendered_transcript_.empty() &&
-        !transcript_shrank &&
-        !transcript_rewritten &&
-        transcript.size() > terminal_last_rendered_transcript_.size() &&
-        terminal_last_rendered_transcript_.back() == '\n';
-
-    if (!agent_changed &&
-        !meta_changed &&
-        !mode_changed &&
-        !transcript_rewritten &&
-        transcript.size() == terminal_last_rendered_transcript_.size()) {
-        return;
+    const bool agent_changed = terminal_last_rendered_agent_id_ != selected_terminal_agent_id_;
+    updateReadableTerminalCache(selected_terminal_agent_id_);
+    refreshSelectedReadableTerminalView();
+    if (agent_changed) {
+        readable_terminal_view_.scrollToBottom();
     }
 
-    if (can_incrementally_append) {
-        std::string delta = transcript.substr(terminal_last_rendered_transcript_.size());
-        std::wstring appended = buildReadableTerminalSegment(delta, terminal_show_low_signal_);
-        if (!appended.empty()) {
-            appendStructuredRichText(
-                terminal_rich_,
-                appended,
-                kTextColor,
-                true,
-                terminal_show_low_signal_);
-            SendMessageW(terminal_rich_, WM_VSCROLL, SB_BOTTOM, 0);
-        }
+    const auto cache_it = terminal_readable_cache_.find(selected_terminal_agent_id_);
+    if (cache_it != terminal_readable_cache_.end()) {
+        terminal_last_rendered_size_ = cache_it->second.transcript.size();
+        terminal_last_rendered_transcript_ = cache_it->second.transcript;
+        terminal_last_rendered_meta_text_ = cache_it->second.meta_text;
+        terminal_last_rendered_truncated_ = cache_it->second.truncated;
     } else {
-        clearRich(terminal_rich_);
-        richAppend(terminal_rich_, L"READABLE TERMINAL VIEW\r\n", kAccent, true);
-        appendStructuredRichText(
-            terminal_rich_,
-            meta_text + L"\r\n\r\n",
-            kDimText,
-            false,
-            true);
-        appendStructuredRichText(
-            terminal_rich_,
-            buildReadableTerminalTranscript(selected_terminal_agent_id_, terminal_show_low_signal_),
-            kTextColor,
-            true,
-            terminal_show_low_signal_);
-        finishRich(terminal_rich_);
-        SendMessageW(terminal_rich_, WM_VSCROLL, SB_BOTTOM, 0);
+        terminal_last_rendered_size_ = 0;
+        terminal_last_rendered_transcript_.clear();
+        terminal_last_rendered_meta_text_.clear();
+        terminal_last_rendered_truncated_ = false;
     }
-
-    terminal_last_rendered_size_ = transcript.size();
     terminal_last_rendered_agent_id_ = selected_terminal_agent_id_;
-    terminal_last_rendered_transcript_ = std::move(transcript);
-    terminal_last_rendered_meta_text_ = std::move(meta_text);
-    terminal_last_rendered_truncated_ = truncated;
     terminal_last_rendered_show_low_signal_ = terminal_show_low_signal_;
 }
 
 void AppWindow::addChatLine(const std::wstring& sender, const std::wstring& text, COLORREF color, bool plan_related) {
+    ChatLine line;
     {
         std::lock_guard lock(chat_mutex_);
         wf_.chat_lines.push_back({ sender, text, color, plan_related });
-        renderChatLine(wf_.chat_lines.back());
+        line = wf_.chat_lines.back();
     }
-    SendMessageW(chat_display_, WM_VSCROLL, SB_BOTTOM, 0);
+    renderChatLine(line);
+    chat_view_.setModel(&chat_document_);
     refreshTeamPlanFile();
 }

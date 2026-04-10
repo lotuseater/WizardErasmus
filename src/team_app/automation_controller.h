@@ -67,6 +67,8 @@ public:
                                                           std::string& error) = 0;
         [[nodiscard]] virtual std::string controlTextForAutomation(const std::string& control,
                                                                    std::string& error) = 0;
+        [[nodiscard]] virtual nlohmann::json viewMetricsForAutomation(const std::string& control,
+                                                                      std::string& error) = 0;
         [[nodiscard]] virtual std::string selectedAgentId() const = 0;
         [[nodiscard]] virtual std::string selectedTerminalAgentId() const = 0;
         [[nodiscard]] virtual bool ensureProjectTrust(const std::string& cwd) = 0;

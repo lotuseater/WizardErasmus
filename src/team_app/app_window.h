@@ -10,6 +10,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -18,6 +19,8 @@
 #include "environment_service.h"
 #include "runtime_api.h"
 #include "session_restore_service.h"
+#include "document_model.h"
+#include "document_view.h"
 #include "terminal_control.h"
 #include "team_types.h"
 #include "team_workflow_controller.h"
@@ -110,6 +113,8 @@ public:
                                 std::string& error) override;
     std::string controlTextForAutomation(const std::string& control,
                                          std::string& error) override;
+    nlohmann::json viewMetricsForAutomation(const std::string& control,
+                                            std::string& error) override;
     std::string selectedAgentId() const override;
     std::string selectedTerminalAgentId() const override;
     bool dispatchPromptToRuntime(const std::string& agent_id,
@@ -231,6 +236,7 @@ private:
     void addChatLine(const std::wstring& sender, const std::wstring& text, COLORREF color, bool plan_related = false);
     void renderChatLine(const ChatLine& line);
     void renderSummaryView();
+    void setSummaryPlaceholderText(const std::wstring& detail);
     void ensureSummaryVisibleContent();
     bool areAllTreeAgentsSettled() const;
     bool summaryNeedsRefresh() const;
@@ -338,7 +344,21 @@ private:
     bool automationSelectTab(const std::string& control, int index, std::string& error);
     bool automationInvoke(const std::string& action, std::string& error);
     std::string automationControlText(const std::string& control, std::string& error);
+    nlohmann::json automationViewMetrics(const std::string& control, std::string& error);
     std::string buildAgentTranscript(const std::string& agent_id) const;
+    void updateReadableTerminalCache(const std::string& agent_id);
+    void rebuildReadableTerminalCache(const std::string& agent_id,
+                                      const std::string& transcript,
+                                      const std::wstring& meta_text,
+                                      bool truncated);
+    void appendReadableTerminalDelta(const std::string& agent_id,
+                                     std::string_view delta);
+    void refreshSelectedReadableTerminalView();
+    const team_app::DocumentModel* selectedReadableTerminalDocument() const;
+    std::string readableTerminalTextForSelectedAgent() const;
+    void appendUiTraceTiming(const std::string& section,
+                             unsigned long long elapsed_ms,
+                             const std::string& detail = {});
 
     bool ensureCodexEnvironment(const LaunchProfile& profile, const std::string& cwd);
     bool ensureCodexMcpServer();
@@ -396,7 +416,13 @@ private:
     HWND status_divider_2_ = nullptr;
     HWND status_top_glow_ = nullptr;
 
+    team_app::DocumentView chat_view_;
+    team_app::DocumentView readable_terminal_view_;
+    team_app::DocumentView summary_view_;
     team_app::TerminalControl terminal_view_;
+    team_app::DocumentModel chat_document_;
+    team_app::DocumentModel terminal_placeholder_document_;
+    team_app::DocumentModel summary_document_;
 
     HFONT font_ui_ = nullptr;
     HFONT font_title_ = nullptr;
@@ -419,6 +445,7 @@ private:
     bool terminal_last_rendered_show_low_signal_ = false;
     bool chat_display_dirty_ = false;         // deferred rebuild after restore
     bool terminal_show_low_signal_ = false;
+    bool ui_trace_enabled_ = false;
     mutable std::mutex chat_mutex_;
     size_t current_session_chat_start_index_ = 0;
     std::string selected_agent_id_;
@@ -475,6 +502,17 @@ private:
     bool sidebar_art_enabled_ = true;
     bool keep_automation_artifacts_ = false;
     std::optional<bool> automation_trust_decision_;
+
+    struct TerminalReadableCache {
+        std::string transcript;
+        std::wstring meta_text;
+        team_app::DocumentModel filtered_document;
+        team_app::DocumentModel trace_document;
+        bool truncated = false;
+        bool filtered_placeholder_pending = false;
+        int filtered_hidden_lines = 0;
+    };
+    std::map<std::string, TerminalReadableCache> terminal_readable_cache_;
 
     WNDPROC orig_prompt_proc_ = nullptr;
     WNDPROC orig_chat_proc_ = nullptr;

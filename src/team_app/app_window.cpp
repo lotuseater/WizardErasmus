@@ -1995,6 +1995,9 @@ void AppWindow::onCreate(HWND hwnd) {
     if (const char* env = std::getenv("WIZARD_TEAM_APP_HEADLESS_PROMPTS")) {
         headless_prompts_ = std::string_view(env) == "1";
     }
+    if (const char* env = std::getenv("WIZARD_TEAM_APP_UI_TRACE")) {
+        ui_trace_enabled_ = std::string_view(env) == "1";
+    }
     if (const char* env = std::getenv("WIZARD_TEAM_APP_ENABLE_ERANA")) {
         std::string value = toLowerCopy(trimCopy(std::string(env)));
         wf_.erana_enabled = (value == "1" || value == "true" || value == "yes" || value == "on");
@@ -2235,11 +2238,10 @@ void AppWindow::createTabPanel(HWND parent, HINSTANCE hInst) {
     ti.pszText = const_cast<wchar_t*>(L"Summary");
     TabCtrl_InsertItem(tab_ctrl_, 2, &ti);
 
-    chat_display_ = CreateWindowExW(WS_EX_CLIENTEDGE, MSFTEDIT_CLASS, L"",
-        WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
-        0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_CHAT_DISPLAY), hInst, nullptr);
-    SendMessageW(chat_display_, WM_SETFONT, reinterpret_cast<WPARAM>(font_mono_), TRUE);
-    SendMessageW(chat_display_, EM_SETBKGNDCOLOR, 0, static_cast<LPARAM>(kEditBg));
+    chat_display_ = chat_view_.create(parent, hInst, IDC_CHAT_DISPLAY);
+    chat_view_.setUiFont(font_mono_);
+    chat_view_.setBoldFont(font_mono_bold_);
+    chat_view_.setModel(&chat_document_);
 
     chat_hint_label_ = CreateWindowExW(0, L"STATIC", L"Chat  Enter sends. Shift+Enter adds a newline.",
         WS_CHILD | WS_VISIBLE,
@@ -2297,11 +2299,9 @@ void AppWindow::createTabPanel(HWND parent, HINSTANCE hInst) {
         sendRuntimeInput(selected_terminal_agent_id_, text, false);
     });
 
-    terminal_rich_ = CreateWindowExW(WS_EX_CLIENTEDGE, MSFTEDIT_CLASS, L"",
-        WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
-        0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_TERMINAL_RICH), hInst, nullptr);
-    SendMessageW(terminal_rich_, WM_SETFONT, reinterpret_cast<WPARAM>(font_mono_), TRUE);
-    SendMessageW(terminal_rich_, EM_SETBKGNDCOLOR, 0, static_cast<LPARAM>(kEditBg));
+    terminal_rich_ = readable_terminal_view_.create(parent, hInst, IDC_TERMINAL_RICH);
+    readable_terminal_view_.setUiFont(font_mono_);
+    readable_terminal_view_.setBoldFont(font_mono_bold_);
 
     terminal_hint_label_ = CreateWindowExW(0, L"STATIC", L"Selected Agent Input  Enter sends. Shift+Enter adds a newline.",
         WS_CHILD | WS_VISIBLE,
@@ -2321,22 +2321,17 @@ void AppWindow::createTabPanel(HWND parent, HINSTANCE hInst) {
         0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_TERMINAL_SEND), hInst, nullptr);
     SendMessageW(terminal_send_, WM_SETFONT, reinterpret_cast<WPARAM>(font_bold_), TRUE);
 
-    summary_text_ = CreateWindowExW(WS_EX_CLIENTEDGE, MSFTEDIT_CLASS, L"",
-        WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
-        0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_SUMMARY_TEXT), hInst, nullptr);
-    enableDarkChrome(summary_text_);
-    SendMessageW(summary_text_, WM_SETFONT, reinterpret_cast<WPARAM>(font_mono_), TRUE);
-    SendMessageW(summary_text_, EM_SETBKGNDCOLOR, 0, static_cast<LPARAM>(kEditBg));
+    summary_text_ = summary_view_.create(parent, hInst, IDC_SUMMARY_TEXT);
+    summary_view_.setUiFont(font_mono_);
+    summary_view_.setBoldFont(font_mono_bold_);
+    summary_view_.setModel(&summary_document_);
 
     orig_chat_proc_ = reinterpret_cast<WNDPROC>(
         SetWindowLongPtrW(chat_input_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(chatSubclass)));
     orig_terminal_proc_ = reinterpret_cast<WNDPROC>(
         SetWindowLongPtrW(terminal_input_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(terminalSubclass)));
 
-    clearRich(summary_text_);
-    richAppend(summary_text_, L"Summary\r\n", kAccent, true);
-    richAppend(summary_text_, L"Waiting for the current team run to finish.\r\n", kDimText, false);
-    finishRich(summary_text_);
+    setSummaryPlaceholderText(L"Waiting for the current team run to finish.");
 
     showTab(0);
 }
@@ -3050,9 +3045,12 @@ void AppWindow::onCommand(WORD id, WORD code) {
         break;
     case IDC_TERMINAL_TRACE:
         if (code == BN_CLICKED) {
+            unsigned long long start_tick = GetTickCount64();
             terminal_show_low_signal_ = Button_GetCheck(terminal_trace_check_) == BST_CHECKED;
             renderSelectedTerminalReadable();
             refreshTerminalPresentationVisibility();
+            appendUiTraceTiming("trace_toggle", GetTickCount64() - start_tick,
+                std::string("enabled=") + (terminal_show_low_signal_ ? "1" : "0"));
         }
         break;
     case IDC_LAUNCHER_COMBO:
@@ -3642,12 +3640,20 @@ void AppWindow::pollRuntimeOutput() {
     if (!runtime_host_) {
         return;
     }
+    unsigned long long start_tick = GetTickCount64();
     runtime_host_->pollOutput([this](team_app::runtime::Session& session, const std::string&) {
-        if (selected_terminal_agent_id_ == resolveAgentIdForProcess(std::string(session.id())) &&
-            current_tab_ == 1) {
-            renderSelectedTerminalReadable();
+        const std::string agent_id = resolveAgentIdForProcess(std::string(session.id()));
+        if (agent_id.empty()) {
+            return;
+        }
+        if (selected_terminal_agent_id_ == agent_id || terminal_readable_cache_.contains(agent_id)) {
+            updateReadableTerminalCache(agent_id);
+        }
+        if (selected_terminal_agent_id_ == agent_id && current_tab_ == 1) {
+            refreshSelectedReadableTerminalView();
         }
     });
+    appendUiTraceTiming("output_poll", GetTickCount64() - start_tick);
 }
 
 std::optional<nlohmann::json> AppWindow::snapshotRuntimeSession(const std::string& process_id) const {
@@ -5183,11 +5189,9 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     selected_agent_id_.clear();
     selected_terminal_agent_id_.clear();
     terminal_tab_order_.clear();
+    terminal_readable_cache_.clear();
     wf_.last_restore_state_persist_tick = 0;
-    clearRich(summary_text_);
-    richAppend(summary_text_, L"SUMMARY\r\n", kAccent, true);
-    richAppend(summary_text_, L"Waiting for the current team run to finish.\r\n", kDimText, false);
-    finishRich(summary_text_);
+    setSummaryPlaceholderText(L"Waiting for the current team run to finish.");
     renderSelectedTerminalReadable();
     wf_.legacy_prompt_tags.clear();
     wf_.legacy_prompt_agents.clear();
@@ -5340,6 +5344,20 @@ void AppWindow::appendRunLogEvent(const std::string& event, const std::string& d
         detail);
 }
 
+void AppWindow::appendUiTraceTiming(const std::string& section,
+                                    unsigned long long elapsed_ms,
+                                    const std::string& detail) {
+    if (!ui_trace_enabled_) {
+        return;
+    }
+    std::ostringstream trace;
+    trace << "section=" << section << " | ms=" << elapsed_ms;
+    if (!detail.empty()) {
+        trace << " | " << detail;
+    }
+    appendRunLogEvent("ui_timing", trace.str());
+}
+
 void AppWindow::cleanupAutomationArtifactsOnExit() {
     if (!automation_controller_) {
         return;
@@ -5484,6 +5502,25 @@ bool AppWindow::automationSendKey(const std::string& control, const std::string&
         }
     }
 
+    if (hwnd == chat_display_ || hwnd == terminal_rich_ || hwnd == summary_text_) {
+        if (ctrl && !shift && !alt && normalized == "c") {
+            SendMessageW(hwnd, WM_COPY, 0, 0);
+            return true;
+        }
+
+        WPARAM vk = 0;
+        if (normalized == "up") vk = VK_UP;
+        else if (normalized == "down") vk = VK_DOWN;
+        else if (normalized == "pageup" || normalized == "prior") vk = VK_PRIOR;
+        else if (normalized == "pagedown" || normalized == "next") vk = VK_NEXT;
+        else if (normalized == "home") vk = VK_HOME;
+        else if (normalized == "end") vk = VK_END;
+        if (vk != 0) {
+            SendMessageW(hwnd, WM_KEYDOWN, vk, 0);
+            return true;
+        }
+    }
+
     if (hwnd == terminal_view_.hwnd()) {
         WPARAM vk = 0;
         if (normalized == "backspace") vk = VK_BACK;
@@ -5607,10 +5644,55 @@ std::string AppWindow::automationControlText(const std::string& control, std::st
         error = "unknown control";
         return {};
     }
+    if (hwnd == chat_display_) {
+        return toUtf8(chat_document_.plainText());
+    }
+    if (hwnd == terminal_rich_) {
+        return readableTerminalTextForSelectedAgent();
+    }
+    if (hwnd == summary_text_) {
+        return toUtf8(summary_document_.plainText());
+    }
     if (hwnd == terminal_view_.hwnd()) {
         return buildAgentTranscript(selected_terminal_agent_id_);
     }
     return toUtf8(controlText(hwnd));
+}
+
+nlohmann::json AppWindow::automationViewMetrics(const std::string& control, std::string& error) {
+    HWND hwnd = automationControl(control);
+    if (!hwnd) {
+        error = "unknown control";
+        return nlohmann::json::object();
+    }
+
+    if (hwnd == chat_display_) {
+        auto metrics = chat_view_.metrics();
+        return {
+            {"first_visible_line", metrics.first_visible_line},
+            {"total_lines", metrics.total_lines},
+            {"pinned_to_bottom", metrics.pinned_to_bottom},
+        };
+    }
+    if (hwnd == terminal_rich_) {
+        auto metrics = readable_terminal_view_.metrics();
+        return {
+            {"first_visible_line", metrics.first_visible_line},
+            {"total_lines", metrics.total_lines},
+            {"pinned_to_bottom", metrics.pinned_to_bottom},
+        };
+    }
+    if (hwnd == summary_text_) {
+        auto metrics = summary_view_.metrics();
+        return {
+            {"first_visible_line", metrics.first_visible_line},
+            {"total_lines", metrics.total_lines},
+            {"pinned_to_bottom", metrics.pinned_to_bottom},
+        };
+    }
+
+    error = "view metrics are only available for output panes";
+    return nlohmann::json::object();
 }
 
 std::string AppWindow::buildAgentTranscript(const std::string& agent_id) const {
@@ -5642,6 +5724,7 @@ void AppWindow::pollAutomation() {
     if (!automation_controller_) {
         return;
     }
+    unsigned long long start_tick = GetTickCount64();
     automation_controller_->poll(
         {automation_prefix_,
          automation_cmd_path_,
@@ -5656,13 +5739,15 @@ void AppWindow::pollAutomation() {
          headless_prompts_,
          automation_trust_decision_},
         wf_);
+    appendUiTraceTiming("automation_poll", GetTickCount64() - start_tick);
 }
 
 std::string AppWindow::buildSnapshot() {
     if (!session_restore_service_ || !runtime_host_) {
         return "{}";
     }
-    return session_restore_service_->buildSnapshot({
+    unsigned long long start_tick = GetTickCount64();
+    std::string snapshot = session_restore_service_->buildSnapshot({
         .wf = wf_,
         .host = *runtime_host_,
         .hwnd_value = reinterpret_cast<uintptr_t>(hwnd_),
@@ -5704,6 +5789,8 @@ std::string AppWindow::buildSnapshot() {
             return launchProfileToJson(profile);
         },
     });
+    appendUiTraceTiming("snapshot_build", GetTickCount64() - start_tick);
+    return snapshot;
 }
 
 void AppWindow::refreshRecentRestoreEntries() {
@@ -5962,10 +6049,7 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
     if (wf_.phase == Phase::Complete) {
         renderSummaryView();
     } else {
-        clearRich(summary_text_);
-        richAppend(summary_text_, L"SUMMARY\r\n", kAccent, true);
-        richAppend(summary_text_, L"Restored session. Final summary will refresh when the resumed run settles.\r\n", kDimText, false);
-        finishRich(summary_text_);
+        setSummaryPlaceholderText(L"Restored session. Final summary will refresh when the resumed run settles.");
     }
     switch (wf_.phase) {
     case Phase::Planning:
@@ -6581,7 +6665,7 @@ nlohmann::json AppWindow::buildChatSnapshot() const {
 }
 
 std::string AppWindow::summaryTextUtf8() const {
-    return toUtf8(controlText(summary_text_));
+    return toUtf8(summary_document_.plainText());
 }
 
 nlohmann::json AppWindow::buildTerminalSnapshots() const {
@@ -6663,6 +6747,11 @@ bool AppWindow::invokeAutomationAction(const std::string& action,
 std::string AppWindow::controlTextForAutomation(const std::string& control,
                                                 std::string& error) {
     return automationControlText(control, error);
+}
+
+nlohmann::json AppWindow::viewMetricsForAutomation(const std::string& control,
+                                                   std::string& error) {
+    return automationViewMetrics(control, error);
 }
 
 std::string AppWindow::selectedAgentId() const {
