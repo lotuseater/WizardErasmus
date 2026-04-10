@@ -22,6 +22,7 @@
 #include "team_workflow_controller.h"
 #include "team_workflow_delegate.h"
 
+#include <cmath>
 #include <filesystem>
 #include <cstdio>
 #include <fstream>
@@ -42,6 +43,8 @@
 - (void)applyAutomationCheckState:(BOOL)checked forControl:(NSString*)control;
 - (void)applyAutomationTabIndex:(NSInteger)index forControl:(NSString*)control;
 - (void)applyAutomationSelectedAgentId:(NSString*)agentId;
+- (BOOL)captureAutomationWindowToPath:(NSString*)path
+                                error:(NSString* _Nullable * _Nullable)error;
 - (NSDictionary<NSString*, NSNumber*>*)automationViewMetricsForControl:(NSString*)control
                                                                  error:(NSString* _Nullable * _Nullable)error;
 @end
@@ -141,8 +144,8 @@ void StylePanel(NSView* view, NSColor* fill, NSColor* border) {
 }
 
 NSFont* TitleFont() {
-    return [NSFont fontWithName:@"Avenir Next Condensed Demi Bold" size:19.0] ?:
-           [NSFont boldSystemFontOfSize:19.0];
+    return [NSFont fontWithName:@"Avenir Next Condensed Demi Bold" size:18.0] ?:
+           [NSFont boldSystemFontOfSize:18.0];
 }
 
 NSFont* HeaderFont() {
@@ -250,11 +253,32 @@ NSScrollView* MakeTextArea(NSTextView** outTextView, BOOL editable) {
     return scrollView;
 }
 
+void RefreshPopupSelectionChrome(NSPopUpButton* popup) {
+    if (popup == nil) {
+        return;
+    }
+    for (NSMenuItem* item in popup.itemArray) {
+        if (item.separatorItem) {
+            continue;
+        }
+        item.attributedTitle = StyledControlTitle(item.title, TextColor(), BodyFont());
+    }
+    NSString* title = popup.selectedItem.title ?: popup.title ?: @"";
+    popup.attributedTitle = StyledControlTitle(title, TextColor(), BodyFont());
+}
+
 void StylePopupButton(NSPopUpButton* popup) {
     popup.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     popup.font = BodyFont();
     popup.contentTintColor = TextColor();
     popup.bezelStyle = NSBezelStyleRegularSquare;
+    popup.bordered = NO;
+    popup.wantsLayer = YES;
+    popup.layer.backgroundColor = ControlFillColor().CGColor;
+    popup.layer.borderColor = ControlBorderColor().CGColor;
+    popup.layer.borderWidth = 1.0;
+    popup.layer.cornerRadius = 0.0;
+    RefreshPopupSelectionChrome(popup);
 }
 
 void StyleCheckButton(NSButton* button) {
@@ -283,6 +307,28 @@ NSString* ToNSString(const std::string& text) {
 
 std::string ToStdString(NSString* text) {
     return text ? std::string([text UTF8String]) : std::string{};
+}
+
+NSString* ToolbarSessionTitle(const team_app::SessionPreview& preview) {
+    if (preview.session_title.empty() || preview.agents.empty()) {
+        return [MacShellLabels defaultSessionTitle];
+    }
+    NSString* primaryStatus = ToNSString(preview.primary_status);
+    if ([primaryStatus localizedCaseInsensitiveContainsString:@"complete"]) {
+        return @"Completed Team Session";
+    }
+    return @"Active Team Session";
+}
+
+NSString* SidebarDetailText(const team_app::SessionPreview& preview) {
+    if (preview.agents.empty()) {
+        return @"Start a task or restore a session to populate the team tree.";
+    }
+    NSString* status = ToNSString(preview.primary_status);
+    if (status.length == 0) {
+        return [MacShellLabels sidebarAgentsLabel];
+    }
+    return status;
 }
 
 std::string shellQuote(const std::string& text) {
@@ -1549,6 +1595,20 @@ public:
             {"pinned_to_bottom", [[metrics objectForKey:@"pinned_to_bottom"] boolValue]},
         };
     }
+    bool captureWindowForAutomation(const std::filesystem::path& path,
+                                    std::string& error) override {
+        if (owner_ == nil) {
+            error = "window unavailable";
+            return false;
+        }
+        NSString* nsError = nil;
+        const BOOL ok = [owner_ captureAutomationWindowToPath:ToNSString(path.string())
+                                                        error:&nsError];
+        if (!ok && nsError != nil) {
+            error = ToStdString(nsError);
+        }
+        return ok;
+    }
     std::string selectedAgentId() const override { return selected_agent_id_; }
     std::string selectedTerminalAgentId() const override { return selected_terminal_agent_id_; }
     bool ensureProjectTrust(const std::string& cwd) override { return requestProjectTrust(cwd); }
@@ -2408,11 +2468,10 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     }
     if (cachedSessionTitle_ != preview_.session_title) {
         cachedSessionTitle_ = preview_.session_title;
-        sessionTitleLabel_.stringValue = ToNSString(preview_.session_title);
+        sessionTitleLabel_.stringValue = ToolbarSessionTitle(preview_);
         [[self window] setTitle:[MacShellLabels windowTitleForSessionTitle:ToNSString(preview_.session_title)]];
     }
-    NSString* sidebarDetail = ToNSString(preview_.secondary_status.empty() ? preview_.primary_status
-                                                                           : preview_.secondary_status);
+    NSString* sidebarDetail = SidebarDetailText(preview_);
     if (![sidebarDetailLabel_.stringValue isEqualToString:sidebarDetail]) {
         sidebarDetailLabel_.stringValue = sidebarDetail;
     }
@@ -2435,6 +2494,9 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     [teamModePopup_ selectItemAtIndex:(shell_->launchRunModeValue() == team_app::TeamRunMode::Simple ? 0 : 1)];
     [launcherPopup_ selectItemAtIndex:ComboIndexForLaunchPreset(shell_->launchProfileValue().preset)];
     [fenrusPopup_ selectItemAtIndex:ComboIndexForFenrusOverride(shell_->fenrusLauncherOverrideValue())];
+    RefreshPopupSelectionChrome(teamModePopup_);
+    RefreshPopupSelectionChrome(launcherPopup_);
+    RefreshPopupSelectionChrome(fenrusPopup_);
     dangerousModeButton_.state = shell_->launchProfileValue().dangerous_mode ? NSControlStateValueOn
                                                                              : NSControlStateValueOff;
     NSString* commandText = ToNSString(shell_->launchProfileValue().command);
@@ -2442,6 +2504,7 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
         commandField_.stringValue = commandText;
     }
     [terminalModePopup_ selectItemWithTitle:PopupTitleForTerminalMode(shell_->terminalPresentationModeValue())];
+    RefreshPopupSelectionChrome(terminalModePopup_);
 
     NSMutableArray<NSString*>* labels = [NSMutableArray array];
     NSMutableArray<NSString*>* ids = [NSMutableArray array];
@@ -2621,6 +2684,88 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
         *error = @"view metrics are only available for output panes";
     }
     return nil;
+}
+
+- (BOOL)captureAutomationWindowToPath:(NSString*)path
+                                error:(NSString* _Nullable * _Nullable)error {
+    if (path == nil || [path length] == 0) {
+        if (error != nil) {
+            *error = @"missing path";
+        }
+        return NO;
+    }
+
+    NSWindow* window = self.window;
+    NSView* contentView = window.contentView;
+    if (window == nil || contentView == nil) {
+        if (error != nil) {
+            *error = @"window unavailable";
+        }
+        return NO;
+    }
+
+    const NSRect bounds = contentView.bounds;
+    if (NSIsEmptyRect(bounds)) {
+        if (error != nil) {
+            *error = @"window bounds are empty";
+        }
+        return NO;
+    }
+
+    [[NSFileManager defaultManager] createDirectoryAtPath:[path stringByDeletingLastPathComponent]
+                              withIntermediateDirectories:YES
+                                               attributes:nil
+                                                    error:nil];
+
+    [window displayIfNeeded];
+    [contentView displayIfNeeded];
+
+    NSData* png = nil;
+    NSData* pdf = [contentView dataWithPDFInsideRect:bounds];
+    NSPDFImageRep* pdfRep = pdf != nil ? [NSPDFImageRep imageRepWithData:pdf] : nil;
+    if (pdfRep != nil) {
+        NSSize size = pdfRep.size;
+        if (size.width < 1.0 || size.height < 1.0) {
+            size = bounds.size;
+        }
+        NSBitmapImageRep* rep =
+            [[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nullptr
+                                                     pixelsWide:MAX(1, (NSInteger)std::llround(size.width))
+                                                     pixelsHigh:MAX(1, (NSInteger)std::llround(size.height))
+                                                  bitsPerSample:8
+                                                samplesPerPixel:4
+                                                       hasAlpha:YES
+                                                       isPlanar:NO
+                                                 colorSpaceName:NSCalibratedRGBColorSpace
+                                                    bytesPerRow:0
+                                                   bitsPerPixel:0] autorelease];
+        if (rep != nil) {
+            NSGraphicsContext* context = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+            [NSGraphicsContext saveGraphicsState];
+            [NSGraphicsContext setCurrentContext:context];
+            [[NSColor clearColor] setFill];
+            NSRectFill(NSMakeRect(0, 0, size.width, size.height));
+            [pdfRep drawInRect:NSMakeRect(0, 0, size.width, size.height)];
+            [NSGraphicsContext restoreGraphicsState];
+            png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        }
+    }
+
+    if (png == nil) {
+        if (error != nil) {
+            *error = @"failed to capture a composed window image";
+        }
+        return NO;
+    }
+
+    NSError* writeError = nil;
+    const BOOL ok = [png writeToURL:[NSURL fileURLWithPath:path]
+                            options:NSDataWritingAtomic
+                              error:&writeError];
+    if (!ok && error != nil) {
+        *error = writeError.localizedDescription ?: @"failed to write png";
+    }
+    return ok;
 }
 
 - (nullable NSString*)agentIdForSelectedTerminalSegment {

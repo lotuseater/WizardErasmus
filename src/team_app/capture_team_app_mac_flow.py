@@ -1,0 +1,144 @@
+from __future__ import annotations
+
+import argparse
+import time
+from pathlib import Path
+
+from team_app_ui_scenarios import approve_trust_if_prompted, configure_fake_codex_backend
+from team_app_ui_test_support import (
+    AutomationClient,
+    PIPELINE_TIMEOUT,
+    POLL_INTERVAL,
+    SHORT_TIMEOUT,
+    make_automation_prefix,
+    output_dir_for,
+    write_json,
+)
+from test_team_app_mac import kill_app_mac, launch_app_mac
+
+
+SIMPLE_PROMPT = (
+    "Add a short explanatory comment above the compile-guard test in "
+    "tests/unit/team_app_shared_compile_guard_test.cpp and stop after tests pass."
+)
+
+
+def capture_step(client: AutomationClient, output_dir: Path, name: str, note: str) -> dict:
+    png_path = output_dir / f"{name}.png"
+    json_path = output_dir / f"{name}.json"
+    response = client.capture_window(png_path)
+    if response.get("status") != "ok" or not png_path.exists():
+        raise RuntimeError(f"capture failed for {name}: {response}")
+
+    payload = {
+        "name": name,
+        "note": note,
+        "captured_at": time.time(),
+        "png_path": str(png_path),
+        "snapshot": client.snapshot(),
+        "inspect": client.inspect(),
+        "controls": {
+            "prompt": client.control_text("prompt"),
+            "chat_display": client.control_text("chat_display"),
+            "chat_input": client.control_text("chat_input"),
+            "terminal_meta": client.control_text("terminal_meta"),
+            "terminal_rich": client.control_text("terminal_rich"),
+            "terminal_input": client.control_text("terminal_input"),
+            "summary": client.control_text("summary"),
+            "command": client.control_text("command"),
+        },
+        "metrics": {
+            "chat_display": client.view_metrics("chat_display"),
+            "terminal_rich": client.view_metrics("terminal_rich"),
+            "summary": client.view_metrics("summary"),
+        },
+    }
+    write_json(json_path, payload)
+    return {
+        "name": name,
+        "note": note,
+        "png_path": str(png_path),
+        "json_path": str(json_path),
+    }
+
+
+def wait_for_terminal_text(client: AutomationClient, agent_id: str, timeout: float = PIPELINE_TIMEOUT) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if client.terminal_text(agent_id).strip():
+            return
+        time.sleep(POLL_INTERVAL)
+    raise TimeoutError(f"terminal {agent_id} stayed empty")
+
+
+def run_capture_flow(output_dir: Path) -> Path:
+    prefix = make_automation_prefix("mac_ui_visual")
+    proc = launch_app_mac(automation_prefix=prefix)
+    client = AutomationClient(prefix)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    steps: list[dict] = []
+
+    try:
+        steps.append(capture_step(client, output_dir, "00_idle_chat", "Fresh app launch on the Chat tab."))
+
+        client.ui_select_tab("tab", 1)
+        steps.append(capture_step(client, output_dir, "01_idle_terminals", "Idle Terminals tab before any run."))
+
+        client.ui_select_tab("tab", 2)
+        steps.append(capture_step(client, output_dir, "02_idle_summary", "Idle Summary tab before any run."))
+
+        configure_fake_codex_backend(client, team_mode="simple")
+        approve_trust_if_prompted(client)
+        client.ui_select_tab("tab", 0)
+        client.ui_set_text("prompt", SIMPLE_PROMPT)
+        steps.append(capture_step(client, output_dir, "03_simple_ready", "Simple-mode toolbar configured with a real tiny task."))
+
+        client.ui_click("go")
+        client.wait_for_chat_text("Erasmus is creating the initial plan.", PIPELINE_TIMEOUT)
+        steps.append(capture_step(client, output_dir, "04_after_go", "Immediately after Go, on the Chat tab."))
+
+        client.wait_for_chat_text("Target project:", PIPELINE_TIMEOUT)
+        steps.append(capture_step(client, output_dir, "05_chat_running", "Chat tab after the run starts emitting status lines."))
+
+        client.ui_select_tab("tab", 1)
+        wait_for_terminal_text(client, "erasmus")
+        steps.append(capture_step(client, output_dir, "06_terminal_running", "Terminals tab while the simple run is active."))
+
+        client.ui_select_tab("tab", 2)
+        client.wait_for_summary("## Executor Result", PIPELINE_TIMEOUT)
+        steps.append(capture_step(client, output_dir, "07_summary_complete", "Summary tab after the simple run settles."))
+
+        client.ui_select_tab("tab", 0)
+        steps.append(capture_step(client, output_dir, "08_chat_complete", "Chat tab after the simple run completes."))
+    finally:
+        kill_app_mac(proc)
+
+    write_json(
+        output_dir / "capture_index.json",
+        {
+            "automation_prefix": prefix,
+            "output_dir": str(output_dir),
+            "prompt": SIMPLE_PROMPT,
+            "steps": steps,
+        },
+    )
+    return output_dir
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Capture a visual macOS Team App simple-task flow")
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="Directory for PNG and JSON capture artifacts",
+    )
+    args = parser.parse_args()
+    output_dir = args.output_dir or (output_dir_for(make_automation_prefix("mac_ui_visual_report")) / "visual-flow")
+    final_dir = run_capture_flow(output_dir)
+    print(final_dir)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -131,6 +131,12 @@ def read_jsonl(path: Path) -> list[dict]:
     return rows
 
 
+def write_json(path: Path, payload: object) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
 class AutomationClient:
     def __init__(self, automation_prefix: str) -> None:
         self.automation_prefix = automation_prefix
@@ -191,6 +197,15 @@ class AutomationClient:
     def snapshot(self) -> dict:
         return self.send("snapshot")
 
+    def inspect(self, *, include_chat: bool = True, include_summary: bool = True,
+                include_terminals: bool = True) -> dict:
+        return self.send(
+            "inspect",
+            include_chat=include_chat,
+            include_summary=include_summary,
+            include_terminals=include_terminals,
+        )
+
     def get_chat(self) -> list[dict]:
         return self.send("get_chat").get("lines", [])
 
@@ -227,6 +242,9 @@ class AutomationClient:
 
     def terminal_text(self, agent_id: str) -> str:
         return self.send("get_terminal_text", agent_id=agent_id).get("text", "")
+
+    def capture_window(self, path: str | Path) -> dict:
+        return self.send("capture_window", path=str(path))
 
     def set_headless_prompts(self, enabled: bool) -> dict:
         return self.send("set_headless_prompts", enabled=enabled)

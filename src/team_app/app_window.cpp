@@ -5756,6 +5756,12 @@ nlohmann::json AppWindow::automationViewMetrics(const std::string& control, std:
     return nlohmann::json::object();
 }
 
+bool AppWindow::captureWindowForAutomation(const std::filesystem::path&,
+                                           std::string& error) {
+    error = "capture_window is not implemented for the Win32 shell";
+    return false;
+}
+
 std::string AppWindow::buildAgentTranscript(const std::string& agent_id) const {
     if (agent_id.empty()) {
         return {};

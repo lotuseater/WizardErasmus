@@ -25,6 +25,7 @@ from team_app_ui_test_support import (
     artifact_dir_for,
     clean_auto_files,
     make_automation_prefix,
+    output_dir_for,
     purge_legacy_root_artifacts,
     run_artifact_dir_for,
     shared_run_artifact_root,
@@ -188,6 +189,10 @@ def run_all_scenarios() -> None:
     try:
         print(f"[mac-ui] startup shell: {prefix}", flush=True)
         assert_idle_shell_snapshot(client)
+        startup_capture = output_dir_for(prefix) / "startup-shell.png"
+        response = client.capture_window(startup_capture)
+        if response.get("status") != "ok" or not startup_capture.exists():
+            raise AssertionError(f"startup capture failed: {response}")
         print("[mac-ui] main tabs", flush=True)
         assert_main_tab_switch_responsive(client)
         print("[mac-ui] terminal idle state", flush=True)

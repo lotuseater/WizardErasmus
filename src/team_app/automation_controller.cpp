@@ -407,6 +407,20 @@ void AutomationController::poll(State state, TeamWorkflowState& wf) const {
             if (!error.empty()) {
                 resp["msg"] = error;
             }
+        } else if (name == "capture_window") {
+            const std::filesystem::path path =
+                std::filesystem::u8path(cmd.value("path", std::string{}));
+            std::string error;
+            if (path.empty()) {
+                error = "missing path";
+                resp["status"] = "error";
+            } else {
+                resp["status"] = delegate_.captureWindowForAutomation(path, error) ? "ok" : "error";
+                resp["path"] = path.u8string();
+            }
+            if (!error.empty()) {
+                resp["msg"] = error;
+            }
         } else if (name == "get_terminal_text") {
             const std::string agent_id =
                 cmd.value("agent_id", delegate_.selectedTerminalAgentId());

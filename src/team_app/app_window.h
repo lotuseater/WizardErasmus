@@ -115,6 +115,8 @@ public:
                                          std::string& error) override;
     nlohmann::json viewMetricsForAutomation(const std::string& control,
                                             std::string& error) override;
+    bool captureWindowForAutomation(const std::filesystem::path& path,
+                                    std::string& error) override;
     std::string selectedAgentId() const override;
     std::string selectedTerminalAgentId() const override;
     bool dispatchPromptToRuntime(const std::string& agent_id,
