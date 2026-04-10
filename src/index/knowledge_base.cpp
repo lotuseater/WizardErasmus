@@ -18,6 +18,25 @@ namespace wizard::index {
 
 namespace fs = std::filesystem;
 
+namespace {
+
+bool regexSearchNoThrow(const std::string& line,
+                        std::smatch& match,
+                        const std::regex& pattern,
+                        const std::string& rel_path,
+                        int line_num,
+                        std::string_view pattern_name) {
+    try {
+        return std::regex_search(line, match, pattern);
+    } catch (const std::regex_error& e) {
+        spdlog::warn("Skipping {} regex on {}:{} due to std::regex_error: {}",
+                     pattern_name, rel_path, line_num, e.what());
+        return false;
+    }
+}
+
+} // anonymous namespace
+
 std::string symbolKindStr(SymbolKind kind) {
     switch (kind) {
         case SymbolKind::Function:   return "function";
@@ -329,20 +348,20 @@ void KnowledgeBase::extractCppSymbols(const std::string& rel_path,
         line_num++;
         std::smatch m;
 
-        if (std::regex_search(line, m, class_re)) {
+        if (regexSearchNoThrow(line, m, class_re, rel_path, line_num, "cpp_class")) {
             current_class = m[1].str();
             auto qn = current_ns.empty() ? current_class : current_ns + "::" + current_class;
             insertSymbol({m[1].str(), qn,
                           line.find("struct") != std::string::npos ? SymbolKind::Struct : SymbolKind::Class,
                           "cpp", rel_path, line_num, "", current_ns});
-        } else if (std::regex_search(line, m, enum_re)) {
+        } else if (regexSearchNoThrow(line, m, enum_re, rel_path, line_num, "cpp_enum")) {
             insertSymbol({m[1].str(), "", SymbolKind::Enum, "cpp", rel_path, line_num, "", current_ns});
-        } else if (std::regex_search(line, m, ns_re)) {
+        } else if (regexSearchNoThrow(line, m, ns_re, rel_path, line_num, "cpp_namespace")) {
             current_ns = m[1].str();
-        } else if (std::regex_search(line, m, define_re)) {
+        } else if (regexSearchNoThrow(line, m, define_re, rel_path, line_num, "cpp_define")) {
             std::string sig = m[2].matched ? "(" + m[2].str() + ")" : "";
             insertSymbol({m[1].str(), "", SymbolKind::Macro, "cpp", rel_path, line_num, sig, ""});
-        } else if (std::regex_search(line, m, fn_re)) {
+        } else if (regexSearchNoThrow(line, m, fn_re, rel_path, line_num, "cpp_function")) {
             auto name = m[1].str();
             if (!skip_names.contains(name)) {
                 auto kind = current_class.empty() ? SymbolKind::Function : SymbolKind::Method;
@@ -369,12 +388,12 @@ void KnowledgeBase::extractPythonSymbols(const std::string& rel_path,
         line_num++;
         std::smatch m;
 
-        if (std::regex_search(line, m, class_re)) {
+        if (regexSearchNoThrow(line, m, class_re, rel_path, line_num, "python_class")) {
             current_class = m[1].str();
             std::string bases = m[2].matched ? "(" + m[2].str() + ")" : "";
             insertSymbol({m[1].str(), m[1].str(), SymbolKind::Class,
                           "python", rel_path, line_num, bases, ""});
-        } else if (std::regex_search(line, m, fn_re)) {
+        } else if (regexSearchNoThrow(line, m, fn_re, rel_path, line_num, "python_function")) {
             auto kind = current_class.empty() ? SymbolKind::Function : SymbolKind::Method;
             auto qn = current_class.empty() ? m[1].str() : current_class + "." + m[1].str();
             insertSymbol({m[1].str(), qn, kind, "python", rel_path, line_num,
@@ -396,9 +415,11 @@ void KnowledgeBase::extractIncludes(const std::string& rel_path,
         static const std::regex inc_re(R"(^\s*#include\s*[<"]([^>"]+)[>"])");
         std::istringstream iss(content);
         std::string line;
+        int line_num = 0;
         while (std::getline(iss, line)) {
+            line_num++;
             std::smatch m;
-            if (std::regex_search(line, m, inc_re)) {
+            if (regexSearchNoThrow(line, m, inc_re, rel_path, line_num, "cpp_include")) {
                 insertRelation({rel_path, m[1].str(), "includes", rel_path, 1});
             }
         }
@@ -406,9 +427,11 @@ void KnowledgeBase::extractIncludes(const std::string& rel_path,
         static const std::regex imp_re(R"(^\s*(?:from\s+([\w.]+)\s+)?import\s+([\w., ]+))");
         std::istringstream iss(content);
         std::string line;
+        int line_num = 0;
         while (std::getline(iss, line)) {
+            line_num++;
             std::smatch m;
-            if (std::regex_search(line, m, imp_re)) {
+            if (regexSearchNoThrow(line, m, imp_re, rel_path, line_num, "python_import")) {
                 std::string module = m[1].matched ? m[1].str() : m[2].str();
                 insertRelation({rel_path, module, "imports", rel_path, 1});
             }

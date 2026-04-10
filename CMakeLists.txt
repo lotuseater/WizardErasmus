@@ -109,6 +109,7 @@ if(BUILD_TESTS AND NOT WIZARD_BUILD_TEAM_APP_ONLY)
         tests/unit/protocol_test.cpp
         tests/unit/conversation_test.cpp
         tests/unit/filesystem_tool_test.cpp
+        tests/unit/knowledge_base_test.cpp
         tests/unit/process_tool_test.cpp
         tests/unit/python_proxy_tools_test.cpp
         tests/unit/tool_dispatch_temp_test.cpp
