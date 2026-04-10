@@ -1,5 +1,7 @@
 # Build
 build/
+build-host/
+build-mac/
 build_verify/
 build_verify_msvc/
 build_verify_ninja/
