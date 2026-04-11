@@ -2,6 +2,7 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -148,6 +149,43 @@ def test_summarize_codex_log_detects_post_apply_spawn_and_errors(tmp_path):
     assert summary["post_apply_plugin_warning_count"] == 1
     assert summary["failed_fetch_tools"]
     assert summary["post_apply_failed_fetch_tools"]
+
+
+def test_latest_vscode_log_dir_with_codex_ignores_newer_empty_sessions(tmp_path):
+    older = tmp_path / "20260410T224750" / "window2" / "exthost" / "openai.chatgpt"
+    older.mkdir(parents=True)
+    (older / "Codex.log").write_text("2026-04-10 22:47:51.872 [info] [CodexMcpConnection] Spawning codex app-server\n", encoding="utf-8")
+    newer = tmp_path / "20260411T031718"
+    newer.mkdir()
+
+    assert MODULE._latest_vscode_log_dir(tmp_path).name == "20260411T031718"
+    assert MODULE._latest_vscode_log_dir_with_codex(tmp_path).name == "20260410T224750"
+
+
+def test_active_codex_app_server_reports_wrapper_env(monkeypatch):
+    def fake_run(argv, capture_output, text, check):
+        if argv == ["ps", "axww", "-o", "pid=", "-o", "command="]:
+            return SimpleNamespace(
+                stdout=(
+                    " 4141 /Users/oleh/.vscode/extensions/openai.chatgpt/bin/macos-aarch64/"
+                    "codex app-server --analytics-default-enabled PATH=/tmp\n"
+                    " 4142 /bin/bash /tmp/candidate-codex-wrapper.sh app-server "
+                    "--analytics-default-enabled WIZARD_CODEX_CONFIG=/tmp/wizard.yaml "
+                    "WIZARD_CODEX_BINARY=/tmp/wizard\n"
+                ),
+                returncode=0,
+            )
+        raise AssertionError(f"unexpected subprocess call: {argv}")
+
+    monkeypatch.setattr(MODULE.subprocess, "run", fake_run)
+
+    info = MODULE._active_codex_app_server()
+
+    assert info is not None
+    assert info["pid"] == 4142
+    assert info["uses_wrapper_path"] is True
+    assert info["has_wizard_wrapper_env"] is True
+    assert info["uses_stock_extension_binary"] is False
 
 
 def test_create_pack_readme_mentions_shared_safe_filtered_tiers(monkeypatch, tmp_path):

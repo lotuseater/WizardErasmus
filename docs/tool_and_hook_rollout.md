@@ -272,6 +272,12 @@ python scripts/wizard_tool_rollout.py inspect-visual-pilot \
   --pack-dir .wizard_tool_rollout/codex_preflight
 ```
 
+The inspector prefers the newest VS Code session that actually contains a
+Codex log, because helper commands such as `code --status` can create newer
+empty log directories with no Codex activity. It also reports the active
+`codex app-server` process so you can tell whether the live window is still on
+the stock extension binary or has picked up the wrapper env.
+
 ## Team App Default
 
 - Team App now treats Codex launch profiles as `safe_filtered` by default.

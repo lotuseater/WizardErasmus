@@ -364,10 +364,28 @@ def _extract_log_timestamp(line: str) -> datetime | None:
 def _latest_vscode_log_dir(logs_root: Path) -> Path | None:
     if not logs_root.exists():
         return None
-    candidates = [path for path in logs_root.iterdir() if path.is_dir()]
+    candidates = sorted(
+        (path for path in logs_root.iterdir() if path.is_dir()),
+        key=lambda path: path.name,
+        reverse=True,
+    )
     if not candidates:
         return None
-    return max(candidates, key=lambda path: path.name)
+    return candidates[0]
+
+
+def _latest_vscode_log_dir_with_codex(logs_root: Path) -> Path | None:
+    if not logs_root.exists():
+        return None
+    candidates = sorted(
+        (path for path in logs_root.iterdir() if path.is_dir()),
+        key=lambda path: path.name,
+        reverse=True,
+    )
+    for candidate in candidates:
+        if _latest_codex_log(candidate) is not None:
+            return candidate
+    return None
 
 
 def _latest_codex_log(log_dir: Path) -> Path | None:
@@ -375,6 +393,69 @@ def _latest_codex_log(log_dir: Path) -> Path | None:
     if not candidates:
         return None
     return max(candidates, key=lambda path: path.stat().st_mtime)
+
+
+def _shorten_command(command: str, limit: int = 200) -> str:
+    normalized = re.sub(r"\s+", " ", command).strip()
+    if len(normalized) <= limit:
+        return normalized
+    return normalized[: limit - 3] + "..."
+
+
+def _active_codex_app_server() -> dict[str, Any] | None:
+    try:
+        ps_listing = subprocess.run(
+            ["ps", "axww", "-o", "pid=", "-o", "command="],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
+
+    active: list[dict[str, Any]] = []
+    for line in ps_listing.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        match = re.match(r"^\s*(\d+)\s+(.*)$", line, re.DOTALL)
+        if not match:
+            continue
+
+        command = match.group(2).strip()
+        if "app-server" not in command:
+            continue
+        if (
+            "codex" not in command
+            and "codex-wrapper" not in command
+            and "codex_wrapper_launcher.py" not in command
+        ):
+            continue
+
+        active.append({
+            "pid": int(match.group(1)),
+            "command": command,
+            "command_display": _shorten_command(command),
+            "uses_wrapper_path": (
+                "candidate-codex-wrapper" in command
+                or "baseline-codex-wrapper" in command
+                or "rollback-codex-wrapper" in command
+                or "codex_wrapper_launcher.py" in command
+            ),
+            "has_wizard_wrapper_env": (
+                "WIZARD_CODEX_CONFIG=" in command
+                or "WIZARD_CODEX_BINARY=" in command
+                or "WIZARD_CODEX_DISABLE_PREFLIGHT=" in command
+            ),
+            "uses_stock_extension_binary": (
+                "openai.chatgpt" in command
+                and "/bin/macos-aarch64/codex app-server" in command
+            ),
+        })
+
+    if not active:
+        return None
+    return max(active, key=lambda item: item["pid"])
 
 
 def _summarize_codex_log(path: Path, applied_at: datetime | None) -> dict[str, Any]:
@@ -668,11 +749,13 @@ def inspect_visual_pilot(args: argparse.Namespace) -> int:
 
     logs_root = Path(args.logs_root).expanduser().resolve() if args.logs_root else _default_vscode_logs_root().resolve()
     latest_log_dir = _latest_vscode_log_dir(logs_root)
+    latest_log_dir_with_codex = _latest_vscode_log_dir_with_codex(logs_root)
     codex_summary: dict[str, Any] | None = None
-    if latest_log_dir is not None:
-        latest_codex_log = _latest_codex_log(latest_log_dir)
+    if latest_log_dir_with_codex is not None:
+        latest_codex_log = _latest_codex_log(latest_log_dir_with_codex)
         if latest_codex_log is not None:
             codex_summary = _summarize_codex_log(latest_codex_log, applied_at)
+    active_codex = _active_codex_app_server()
 
     settings_match = current_settings.get("chatgpt.cliExecutable") == candidate_settings.get("chatgpt.cliExecutable")
     mcp_match = current_mcp == candidate_mcp
@@ -693,11 +776,26 @@ def inspect_visual_pilot(args: argparse.Namespace) -> int:
 
     if latest_log_dir is None:
         print(f"- latest VS Code log dir: not found under {logs_root}")
+        if active_codex is not None:
+            print(f"- active codex app-server pid: {active_codex['pid']}")
+            print(f"- active codex app-server command: {active_codex['command_display']}")
+            print(f"- active codex app-server wrapper env present: {'yes' if active_codex['has_wizard_wrapper_env'] else 'no'}")
+            print(f"- active codex app-server uses stock extension binary: {'yes' if active_codex['uses_stock_extension_binary'] else 'no'}")
         return 0
 
     print(f"- latest VS Code log dir: {latest_log_dir}")
+    if latest_log_dir_with_codex is not None and latest_log_dir_with_codex != latest_log_dir:
+        print(f"- latest VS Code log dir with Codex log: {latest_log_dir_with_codex}")
+    if active_codex is not None:
+        print(f"- active codex app-server pid: {active_codex['pid']}")
+        print(f"- active codex app-server command: {active_codex['command_display']}")
+        print(f"- active codex app-server wrapper env present: {'yes' if active_codex['has_wizard_wrapper_env'] else 'no'}")
+        print(f"- active codex app-server uses stock extension binary: {'yes' if active_codex['uses_stock_extension_binary'] else 'no'}")
     if codex_summary is None:
-        print("- Codex log: not found in the latest VS Code log dir")
+        if latest_log_dir_with_codex is None:
+            print("- Codex log: not found in any recent VS Code log dir")
+        else:
+            print("- Codex log: not found in the latest VS Code log dir")
         return 0
 
     print(f"- Codex log: {codex_summary['path']}")
