@@ -15,6 +15,7 @@ async function flushAsync(rounds = 3): Promise<void> {
 function loadExtensionWithMocks() {
     const commandHandlers = new Map<string, (...args: unknown[]) => unknown>();
     const configurationListeners: Array<(event: { affectsConfiguration: (section: string) => boolean }) => void> = [];
+    const configurationValues = new Map<string, unknown>([['refreshIntervalSeconds', 15]]);
     const infoMessages: string[] = [];
     const warningMessages: string[] = [];
     const errorMessages: string[] = [];
@@ -196,6 +197,9 @@ function loadExtensionWithMocks() {
                 configurationListeners.push(listener);
                 return noopDisposable;
             },
+            getConfiguration: (_section?: string) => ({
+                get: <T>(key: string, fallback: T) => (configurationValues.has(key) ? configurationValues.get(key) : fallback) as T,
+            }),
             workspaceFolders: [],
             openTextDocument: async (options: unknown) => {
                 openDocuments.push(options);
@@ -263,6 +267,7 @@ function loadExtensionWithMocks() {
                 },
             },
         },
+        configurationValues,
         get client() {
             assert.equal(FakeTeamAppClient.instances.length, 1, 'Expected one TeamAppClient instance.');
             return FakeTeamAppClient.instances[0];
@@ -425,6 +430,41 @@ describe('extension integration', () => {
 
         assert.equal(harness.client.reconfigureCalls, 1);
         assert.equal(harness.treeProvider.refreshCalls, 1);
+    });
+
+    it('schedules background refresh using the configured interval', () => {
+        const harness = loadExtensionWithMocks();
+        harness.configurationValues.set('refreshIntervalSeconds', 9);
+
+        const originalSetInterval = global.setInterval;
+        const originalClearInterval = global.clearInterval;
+        const scheduled: Array<{ callback: () => void; ms: number }> = [];
+        const cleared: unknown[] = [];
+        global.setInterval = ((callback: (...args: unknown[]) => void, ms?: number) => {
+            const handle = {
+                callback: () => callback(),
+                ms: Number(ms || 0),
+                unref() {},
+            };
+            scheduled.push({ callback: handle.callback, ms: handle.ms });
+            return handle as unknown as ReturnType<typeof setInterval>;
+        }) as typeof setInterval;
+        global.clearInterval = ((handle: unknown) => {
+            cleared.push(handle);
+        }) as typeof clearInterval;
+
+        try {
+            harness.extension.activate(harness.context as never);
+        } finally {
+            global.setInterval = originalSetInterval;
+            global.clearInterval = originalClearInterval;
+        }
+
+        assert.equal(scheduled.length, 1);
+        assert.equal(scheduled[0]?.ms, 9000);
+        void scheduled[0]?.callback();
+        assert.deepEqual(harness.client.refreshCalls, [{ autoLaunch: false }]);
+        assert.equal(cleared.length, 0);
     });
 
     it('opens health check and snapshot documents', async () => {

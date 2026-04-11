@@ -59,6 +59,7 @@ export function activate(context: vscode.ExtensionContext) {
     const client = new TeamAppClient(context, output);
     treeProvider = new TeamAppSessionTreeProvider(client);
     const shellProvider = new TeamAppShellViewProvider(client, context.extensionUri);
+    let refreshTimer: ReturnType<typeof setInterval> | undefined;
 
     const registerCommand = (command: string, handler: (...args: unknown[]) => Promise<unknown> | unknown) =>
         vscode.commands.registerCommand(command, async (...args: unknown[]) => {
@@ -71,6 +72,36 @@ export function activate(context: vscode.ExtensionContext) {
                 return undefined;
             }
         });
+
+    const refreshIntervalSeconds = (): number => {
+        const configured = vscode.workspace
+            .getConfiguration('wizard-erasmus')
+            .get<number>('refreshIntervalSeconds', 15);
+        if (typeof configured !== 'number' || !Number.isFinite(configured)) {
+            return 15;
+        }
+        return Math.min(300, Math.max(3, Math.round(configured)));
+    };
+
+    const scheduleAutoRefresh = (): void => {
+        if (refreshTimer) {
+            clearInterval(refreshTimer);
+            refreshTimer = undefined;
+        }
+        const intervalMs = refreshIntervalSeconds() * 1000;
+        refreshTimer = setInterval(() => {
+            void client.refresh({ autoLaunch: false }).catch((error) => {
+                output.appendLine(
+                    `[wizard-erasmus] background refresh failed: ${error instanceof Error ? error.message : String(error)}`,
+                );
+            });
+        }, intervalMs);
+        if (typeof (refreshTimer as { unref?: () => void }).unref === 'function') {
+            (refreshTimer as { unref: () => void }).unref();
+        }
+    };
+
+    scheduleAutoRefresh();
 
     const beginBackgroundAction = (
         label: string,
@@ -166,6 +197,7 @@ export function activate(context: vscode.ExtensionContext) {
         client,
         treeProvider,
         shellProvider,
+        { dispose: () => refreshTimer && clearInterval(refreshTimer) },
         vscode.window.createTreeView('wizard-erasmus.teams', {
             treeDataProvider: treeProvider,
             showCollapseAll: false,
@@ -173,6 +205,7 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.window.registerWebviewViewProvider(TEAM_APP_SHELL_VIEW_ID, shellProvider),
         vscode.workspace.onDidChangeConfiguration(async (event) => {
             if (event.affectsConfiguration('wizard-erasmus') || event.affectsConfiguration('python.defaultInterpreterPath')) {
+                scheduleAutoRefresh();
                 await client.reconfigure();
                 treeProvider?.refresh();
             }
