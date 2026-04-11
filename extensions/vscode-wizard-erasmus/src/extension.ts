@@ -35,6 +35,12 @@ const AGENT_SCOPED_RUNTIME_ACTIONS = new Set([
     'agent_force_claude',
     'agent_force_claude_code',
 ]);
+const NOISY_RUNTIME_ACTIONS = new Set([
+    'resume_pending_agents',
+    'restore_latest_session',
+    'flush_snapshot',
+]);
+const DUPLICATE_RUNTIME_ACTION_WINDOW_MS = 10_000;
 
 function resolveAgentId(candidate: unknown): string {
     if (typeof candidate === 'string') {
@@ -71,6 +77,8 @@ export function activate(context: vscode.ExtensionContext) {
     treeProvider = new TeamAppSessionTreeProvider(client);
     const shellProvider = new TeamAppShellViewProvider(client, context.extensionUri, uiErrors.show);
     let refreshTimer: ReturnType<typeof setInterval> | undefined;
+    const inFlightRuntimeActions = new Set<string>();
+    const lastFailedRuntimeActionAt = new Map<string, number>();
 
     const registerCommand = (command: string, handler: (...args: unknown[]) => Promise<unknown> | unknown) =>
         vscode.commands.registerCommand(command, async (...args: unknown[]) => {
@@ -227,11 +235,33 @@ export function activate(context: vscode.ExtensionContext) {
 
     const invokeRuntimeAction = async (action: string, candidate?: unknown): Promise<unknown> => {
         await shellProvider.open();
+        const now = Date.now();
+        if (inFlightRuntimeActions.has(action)) {
+            output.appendLine(`[wizard-erasmus] ignored duplicate in-flight runtime action "${action}"`);
+            return client.getState();
+        }
+        if (NOISY_RUNTIME_ACTIONS.has(action)) {
+            const lastFailure = lastFailedRuntimeActionAt.get(action) || 0;
+            if (now - lastFailure < DUPLICATE_RUNTIME_ACTION_WINDOW_MS) {
+                output.appendLine(`[wizard-erasmus] suppressed repeated noisy runtime action "${action}" after a recent failure`);
+                return client.getState();
+            }
+        }
         const agentId = resolveAgentId(candidate);
         if (agentId && AGENT_SCOPED_RUNTIME_ACTIONS.has(action)) {
             await client.selectAgent(agentId, true);
         }
-        return client.invokeRuntimeAction(action, action === 'health_check' ? 20_000 : undefined);
+        inFlightRuntimeActions.add(action);
+        try {
+            const result = await client.invokeRuntimeAction(action, action === 'health_check' ? 20_000 : undefined);
+            lastFailedRuntimeActionAt.delete(action);
+            return result;
+        } catch (error) {
+            lastFailedRuntimeActionAt.set(action, Date.now());
+            throw error;
+        } finally {
+            inFlightRuntimeActions.delete(action);
+        }
     };
 
     const launchRuntimeShell = async (): Promise<void> => {
