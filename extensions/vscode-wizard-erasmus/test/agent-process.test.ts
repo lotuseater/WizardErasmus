@@ -143,9 +143,29 @@ describe('AgentProcessRegistry', () => {
     });
 
     it('spawn creates and tracks a process', () => {
-        const { AgentProcessRegistry } = loadWithMockVscode();
+        class FakeWritable extends EventEmitter {
+            writable = true;
+            destroyed = false;
+            writableEnded = false;
+            write() { return true; }
+            end() { this.writableEnded = true; }
+        }
+        class FakeReadable extends EventEmitter {}
+        class FakeChildProcess extends EventEmitter {
+            stdin = new FakeWritable();
+            stdout = new FakeReadable();
+            stderr = new FakeReadable();
+            killed = false;
+            kill() {
+                this.killed = true;
+                return true;
+            }
+        }
+
+        const { AgentProcessRegistry } = loadWithMockVscode({
+            spawn: () => new FakeChildProcess(),
+        });
         const registry = new AgentProcessRegistry();
-        // Spawning with a nonexistent CLI will error but still register
         const proc = registry.spawn('test-1', {
             cli: 'echo', args: ['-p', 'hello'], cwd: '.', role: 'worker', subtask: 'test',
         });
@@ -159,7 +179,28 @@ describe('AgentProcessRegistry', () => {
     });
 
     it('spawn replaces existing process with same id', () => {
-        const { AgentProcessRegistry } = loadWithMockVscode();
+        class FakeWritable extends EventEmitter {
+            writable = true;
+            destroyed = false;
+            writableEnded = false;
+            write() { return true; }
+            end() { this.writableEnded = true; }
+        }
+        class FakeReadable extends EventEmitter {}
+        class FakeChildProcess extends EventEmitter {
+            stdin = new FakeWritable();
+            stdout = new FakeReadable();
+            stderr = new FakeReadable();
+            killed = false;
+            kill() {
+                this.killed = true;
+                return true;
+            }
+        }
+
+        const { AgentProcessRegistry } = loadWithMockVscode({
+            spawn: () => new FakeChildProcess(),
+        });
         const registry = new AgentProcessRegistry();
         const first = registry.spawn('dup', {
             cli: 'echo', args: [], cwd: '.', role: 'worker', subtask: 'first',
@@ -173,14 +214,36 @@ describe('AgentProcessRegistry', () => {
         registry.dispose();
     });
 
-    it('killAll kills all processes without removing them', () => {
-        const { AgentProcessRegistry } = loadWithMockVscode();
+    it('killAll removes tracked processes immediately', () => {
+        class FakeWritable extends EventEmitter {
+            writable = true;
+            destroyed = false;
+            writableEnded = false;
+            write() { return true; }
+            end() { this.writableEnded = true; }
+        }
+        class FakeReadable extends EventEmitter {}
+        class FakeChildProcess extends EventEmitter {
+            stdin = new FakeWritable();
+            stdout = new FakeReadable();
+            stderr = new FakeReadable();
+            killed = false;
+            kill() {
+                this.killed = true;
+                return true;
+            }
+        }
+
+        const { AgentProcessRegistry } = loadWithMockVscode({
+            spawn: () => new FakeChildProcess(),
+        });
         const registry = new AgentProcessRegistry();
         registry.spawn('a', { cli: 'echo', args: [], cwd: '.', role: 'worker', subtask: 'a' });
         registry.spawn('b', { cli: 'echo', args: [], cwd: '.', role: 'worker', subtask: 'b' });
-        // killAll should not throw
         registry.killAll();
-        assert.equal(registry.getAll().length, 2); // still tracked, just killed
+        assert.equal(registry.getAll().length, 0);
+        assert.equal(registry.get('a'), undefined);
+        assert.equal(registry.get('b'), undefined);
         registry.dispose();
     });
 
@@ -203,6 +266,8 @@ describe('AgentProcess properties', () => {
         });
         assert.equal(proc.role, 'reviewer');
         assert.equal(proc.subtask, 'review code');
+        assert.deepEqual(proc.args, ['-p', 'hello']);
+        assert.equal(proc.cwd, '.');
         assert.equal(typeof proc.startedAt, 'number');
         assert.ok(proc.startedAt > 0);
         assert.equal(typeof proc.output, 'string');
@@ -308,6 +373,51 @@ describe('AgentProcess properties', () => {
         await new Promise((resolve) => setImmediate(resolve));
 
         assert.equal(proc.status, 'running');
+        registry.dispose();
+    });
+
+    it('marks an intentionally killed process as stopped and removes it from the registry', async () => {
+        class FakeWritable extends EventEmitter {
+            writable = true;
+            destroyed = false;
+            writableEnded = false;
+            write() { return true; }
+            end() { this.writableEnded = true; }
+        }
+
+        class FakeReadable extends EventEmitter {}
+        class FakeChildProcess extends EventEmitter {
+            stdin = new FakeWritable();
+            stdout = new FakeReadable();
+            stderr = new FakeReadable();
+            killed = false;
+            kill() {
+                this.killed = true;
+                return true;
+            }
+        }
+
+        const child = new FakeChildProcess();
+        const { AgentProcessRegistry } = loadWithMockVscode({
+            spawn: () => child,
+        });
+        const registry = new AgentProcessRegistry();
+        const proc = registry.spawn('stopped-worker', {
+            cli: 'fake-cli',
+            args: ['prompt'],
+            cwd: '.',
+            role: 'worker',
+            subtask: 'prompt',
+        });
+
+        proc.kill();
+        child.emit('close', 143);
+
+        await new Promise((resolve) => setImmediate(resolve));
+
+        assert.equal(proc.status, 'stopped');
+        assert.equal(proc.requestedStopReason, 'manual');
+        assert.equal(registry.get('stopped-worker'), undefined);
         registry.dispose();
     });
 });

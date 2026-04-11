@@ -757,6 +757,7 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
     assert validation["runtime_actions_ok"] is True
     assert validation["close_runtime_state_ok"] is True
     assert validation["restore_runtime_state_ok"] is True
+    assert validation["intentional_shutdown_noise_ok"] is True
 
 
 def test_validate_suite_results_rejects_nonlocal_wizard_instance(tmp_path):
@@ -772,6 +773,8 @@ def test_validate_suite_results_rejects_nonlocal_wizard_instance(tmp_path):
                         "runtimeMode": "standalone",
                         "terminalShowLowSignal": False,
                         "selectedTerminalAgentId": "",
+                        "recentResultSummary": "worker-1 error",
+                        "lastActivityEvent": "worker_failed",
                         "activeInstances": [
                             {
                                 "artifact_dir": "/tmp/wizard_team_app/transient/foreign",
@@ -874,6 +877,7 @@ def test_validate_suite_results_rejects_nonlocal_wizard_instance(tmp_path):
     assert validation["runtime_actions_ok"] is False
     assert validation["close_runtime_state_ok"] is False
     assert validation["restore_runtime_state_ok"] is False
+    assert validation["intentional_shutdown_noise_ok"] is False
 
 
 def test_command_smoke_control_team_app_uses_snapshot_and_inspect(monkeypatch, tmp_path):

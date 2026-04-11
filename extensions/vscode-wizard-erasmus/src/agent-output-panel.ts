@@ -117,8 +117,8 @@ export class AgentOutputPanel implements vscode.Disposable {
         // Respawn the process with the same parameters
         const newProc = this.registry.spawn(this.proc.id, {
             cli: this.proc.cli,
-            args: ['-p', this.agent.subtask || 'Continue your work.'],
-            cwd: this.agent.project_path || '.',
+            args: [...this.proc.args],
+            cwd: this.proc.cwd || this.agent.project_path || '.',
             role: this.proc.role,
             subtask: this.proc.subtask,
         });
@@ -155,7 +155,15 @@ export class AgentOutputPanel implements vscode.Disposable {
 
     private buildTitle(status?: AgentStatus): string {
         const s = status || this.proc.status;
-        const icon = s === 'running' ? '\u25B6' : s === 'done' ? '\u2713' : s === 'error' ? '\u2717' : '\u23F3';
+        const icon = s === 'running'
+            ? '\u25B6'
+            : s === 'done'
+                ? '\u2713'
+                : s === 'error'
+                    ? '\u2717'
+                    : s === 'stopped'
+                        ? '\u25A0'
+                        : '\u23F3';
         const name = this.agent.project_name || getAgentId(this.agent);
         return `${icon} ${name}`;
     }
@@ -186,7 +194,7 @@ body{background:var(--vscode-editor-background,#1e1e1e);color:var(--vscode-foreg
 .header-meta{display:flex;align-items:center;flex-wrap:wrap;gap:6px;font-size:12px;color:var(--vscode-descriptionForeground,#888)}
 .header-meta .sep{opacity:.4}
 .header-meta .status{font-weight:600;transition:color .2s ease}
-.status-running{color:var(--vscode-testing-runAction,#4ec9b0)}.status-done{color:var(--vscode-terminal-ansiGreen,#4ec9b0)}.status-error{color:var(--vscode-errorForeground,#f44747)}.status-starting{color:var(--vscode-terminal-ansiYellow,#dcdcaa)}
+.status-running{color:var(--vscode-testing-runAction,#4ec9b0)}.status-done{color:var(--vscode-terminal-ansiGreen,#4ec9b0)}.status-error{color:var(--vscode-errorForeground,#f44747)}.status-stopped{color:var(--vscode-descriptionForeground,#888)}.status-starting{color:var(--vscode-terminal-ansiYellow,#dcdcaa)}
 .subtask{margin-top:6px;font-size:12px;color:var(--vscode-foreground,#ccc);opacity:.85}
 .toolbar{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
 .toolbar button{padding:4px 12px;border:1px solid var(--vscode-widget-border,#3c3c3c);border-radius:4px;background:var(--vscode-sideBar-background,#252526);color:var(--vscode-foreground,#ccc);cursor:pointer;font-size:12px}
@@ -269,7 +277,7 @@ ${styleBlock}
             statusEl.textContent = msg.status;
             statusEl.className = 'status status-' + msg.status;
             if (msg.elapsed) { elapsedEl.textContent = msg.elapsed; }
-            if (msg.status === 'done' || msg.status === 'error') {
+            if (msg.status === 'done' || msg.status === 'error' || msg.status === 'stopped') {
                 const suffix = msg.exitCode !== null ? ' (exit ' + msg.exitCode + ')' : '';
                 elapsedEl.textContent = msg.elapsed + suffix;
             }

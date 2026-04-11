@@ -551,6 +551,9 @@ export class WizardService {
     ensureLocalAgentProcess(agent: AgentInfo, options: EnsureLocalAgentProcessOptions = {}) {
         const agentId = getAgentId(agent);
         let proc = this.processRegistry.get(agentId);
+        if (proc && proc.status !== 'starting' && proc.status !== 'running') {
+            proc = undefined;
+        }
         if (!proc) {
             // Spawn on-demand for agents registered in DB but not running locally
             const runtime = this.getRuntimeConfig();
@@ -720,14 +723,18 @@ export class WizardService {
 
     private watchProcessCompletion(proc: import('./agent-process').AgentProcess, teamId: string, instanceId: string): void {
         const sub = proc.onStatusChange((status) => {
-            if (status !== 'done' && status !== 'error') {
+            if (status !== 'done' && status !== 'error' && status !== 'stopped') {
                 return;
             }
             sub.dispose();
 
             // Persist final output and status to DB (best-effort)
             const output = proc.getOutputLines().join('\n');
-            const state = status === 'done' ? 'completed' : 'error';
+            const state = status === 'done'
+                ? 'completed'
+                : status === 'stopped'
+                    ? 'stopped'
+                    : 'error';
             const runtime = this.getRuntimeConfig();
             void runPythonFunction<void>({
                 pythonPath: runtime.pythonPath,
@@ -738,6 +745,10 @@ export class WizardService {
                 kwargs: { instance_id: instanceId, state, last_output: output.slice(-2000) },
                 timeoutMs: 10000,
             }).catch(() => { /* best-effort persistence */ });
+
+            if (status === 'stopped') {
+                return;
+            }
 
             void runPythonFunction<void>({
                 pythonPath: runtime.pythonPath,

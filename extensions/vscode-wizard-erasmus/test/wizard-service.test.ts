@@ -10,6 +10,7 @@ function loadWizardService(options?: {
     teamAppMode?: string;
     artifactRoot?: string;
     globalStoragePath?: string;
+    runPythonFunction?: (request: Record<string, unknown>) => Promise<unknown>;
 }) {
     moduleCtor._load = function patchedLoad(request: unknown, parent: unknown, isMain: unknown) {
         if (request === 'vscode') {
@@ -25,6 +26,11 @@ function loadWizardService(options?: {
                     openTextDocument: async () => ({}),
                     showTextDocument: async () => undefined,
                 },
+            };
+        }
+        if (request === './python-bridge') {
+            return {
+                runPythonFunction: options?.runPythonFunction || (async () => undefined),
             };
         }
         if (request === './team-app-resolver') {
@@ -43,7 +49,7 @@ function loadWizardService(options?: {
     };
 
     for (const key of Object.keys(require.cache)) {
-        if (key.includes('wizard-service') || key.includes('team-app-resolver')) {
+        if (key.includes('wizard-service') || key.includes('team-app-resolver') || key.includes('python-bridge')) {
             delete require.cache[key];
         }
     }
@@ -175,6 +181,73 @@ describe('WizardService runtime config', () => {
 
         assert.equal(runtime.dbPath, path.join(runtime.projectRoot, 'wizard_state.db'));
         assert.notEqual(runtime.dbPath, path.join(os.tmpdir(), 'wizard_extension_state.db'));
+    });
+
+    it('records a stopped worker without appending a failure event', () => {
+        const calls: Array<Record<string, unknown>> = [];
+        const { wizardService, context } = loadWizardService({
+            runPythonFunction: async (request) => {
+                calls.push(request);
+                return undefined;
+            },
+        });
+
+        const service = new wizardService.WizardService(context as never) as any;
+        let listener: ((status: string) => void) | undefined;
+        const proc = {
+            exitCode: 143,
+            getOutputLines: () => [],
+            onStatusChange(callback: (status: string) => void) {
+                listener = callback;
+                return { dispose() {} };
+            },
+        };
+
+        service.watchProcessCompletion(proc, 'team-1', 'worker-1');
+        listener?.('stopped');
+
+        assert.equal(calls.length, 1);
+        assert.equal(calls[0]?.functionName, 'update_instance');
+        assert.deepEqual(calls[0]?.kwargs, {
+            instance_id: 'worker-1',
+            state: 'stopped',
+            last_output: '',
+        });
+    });
+
+    it('still appends worker_failed for real runtime errors', () => {
+        const calls: Array<Record<string, unknown>> = [];
+        const { wizardService, context } = loadWizardService({
+            runPythonFunction: async (request) => {
+                calls.push(request);
+                return undefined;
+            },
+        });
+
+        const service = new wizardService.WizardService(context as never) as any;
+        let listener: ((status: string) => void) | undefined;
+        const proc = {
+            exitCode: 1,
+            getOutputLines: () => ['boom'],
+            onStatusChange(callback: (status: string) => void) {
+                listener = callback;
+                return { dispose() {} };
+            },
+        };
+
+        service.watchProcessCompletion(proc, 'team-1', 'worker-1');
+        listener?.('error');
+
+        assert.equal(calls.length, 2);
+        assert.equal(calls[0]?.functionName, 'update_instance');
+        assert.equal(calls[1]?.functionName, 'append_team_event');
+        assert.deepEqual(calls[1]?.kwargs, {
+            team_id: 'team-1',
+            event_type: 'worker_failed',
+            severity: 'warning',
+            summary: 'worker-1 error',
+            details_json: JSON.stringify({ exit_code: 1, output_lines: 1 }),
+        });
     });
 });
 

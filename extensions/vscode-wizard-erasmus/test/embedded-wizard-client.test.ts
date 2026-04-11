@@ -723,4 +723,60 @@ describe('embedded wizard client', () => {
         moduleCtor._load = moduleLoad;
         removeArtifactRoot(artifactRoot);
     });
+
+    it('does not keep stale process ids after closing the in-editor runtime', async () => {
+        const artifactRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-embedded-close-state-'));
+        const mod = loadModule(artifactRoot);
+        const liveIds = ['worker-1', 'worker-2'];
+        const service = {
+            getRuntimeConfig: () => ({
+                projectRoot: '/repo',
+                fenrus: { projectName: 'Fenrus' },
+                recovery: { staleMinutes: 8 },
+                team: { workerLaunchCommand: 'claude' },
+            }),
+            loadSnapshot: async () => ({
+                generatedAt: 1,
+                teams: [],
+                instances: [],
+                soloInstances: [],
+                events: [],
+                alerts: [],
+                stats: {
+                    rootTeams: 0,
+                    totalTeams: 0,
+                    totalMembers: 0,
+                    staleWorkers: 0,
+                    stuckWorkers: 0,
+                    soloInstances: 0,
+                    fenrusPresent: false,
+                },
+            }),
+            createTeam: async () => ({ team_id: 'unused' }),
+            sendTeamReminder: async () => undefined,
+            loadResumePacket: async () => undefined,
+            runHealthCheck: async () => ({ ok: true }),
+            ensureLocalAgentProcess: () => ({ output: '', sendInput() {}, kill() {} }),
+            processRegistry: {
+                get: () => undefined,
+                getAll: () => liveIds.map((id) => ({ id })),
+                killAll() {
+                    liveIds.splice(0, liveIds.length);
+                },
+            },
+        };
+        const client = new mod.EmbeddedWizardClient(makeContext() as never, { appendLine() {} } as never, service as never);
+
+        await client.launchRuntime();
+        await client.closeRuntime();
+        const payload = await client.exportInspectPayload();
+        const diagnostics = payload.runtimeDiagnostics as { processRegistryIds?: string[] };
+        const state = payload.state as { connected?: boolean };
+
+        assert.deepEqual(diagnostics.processRegistryIds, []);
+        assert.equal(state.connected, false);
+
+        moduleCtor._load = moduleLoad;
+        removeArtifactRoot(artifactRoot);
+    });
 });

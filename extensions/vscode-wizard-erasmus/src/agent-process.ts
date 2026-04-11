@@ -3,7 +3,8 @@ import * as vscode from 'vscode';
 
 // ── Types ───────────────────────────────────────────────────────────
 
-export type AgentStatus = 'starting' | 'running' | 'done' | 'error';
+export type AgentStatus = 'starting' | 'running' | 'done' | 'error' | 'stopped';
+export type AgentStopReason = 'manual' | 'dispose' | 'replace';
 
 export interface AgentProcessOptions {
     cli: string;
@@ -70,12 +71,15 @@ export class AgentProcess implements vscode.Disposable {
     readonly role: string;
     readonly subtask: string;
     readonly cli: string;
+    readonly args: string[];
+    readonly cwd: string;
     readonly startedAt = Date.now();
 
     private _status: AgentStatus = 'starting';
     private _exitCode: number | null = null;
     private child: ChildProcess | null = null;
     private readonly buffer = new OutputBuffer();
+    private stopReason: AgentStopReason | undefined;
 
     private readonly _onOutput = new vscode.EventEmitter<string>();
     readonly onOutput = this._onOutput.event;
@@ -88,6 +92,8 @@ export class AgentProcess implements vscode.Disposable {
         this.role = options.role;
         this.subtask = options.subtask;
         this.cli = options.cli;
+        this.args = [...options.args];
+        this.cwd = options.cwd;
 
         this.doSpawn(options);
     }
@@ -96,6 +102,7 @@ export class AgentProcess implements vscode.Disposable {
     get exitCode(): number | null { return this._exitCode; }
     get output(): string { return this.buffer.getText(); }
     get lineCount(): number { return this.buffer.lineCount(); }
+    get requestedStopReason(): AgentStopReason | undefined { return this.stopReason; }
 
     getOutputLines(): string[] {
         return this.buffer.getAll();
@@ -106,14 +113,15 @@ export class AgentProcess implements vscode.Disposable {
         this.writeToStdin(text, false);
     }
 
-    kill(): void {
+    kill(reason: AgentStopReason = 'manual'): void {
+        this.stopReason = this.stopReason || reason;
         if (this.child && !this.child.killed) {
             this.child.kill();
         }
     }
 
-    dispose(): void {
-        this.kill();
+    dispose(reason: AgentStopReason = 'dispose'): void {
+        this.kill(reason);
         this._onOutput.dispose();
         this._onStatusChange.dispose();
     }
@@ -158,7 +166,11 @@ export class AgentProcess implements vscode.Disposable {
                 if (flushed.length > 0) {
                     this._onOutput.fire(flushed.join('\n'));
                 }
-                this.setStatus(code === 0 ? 'done' : 'error');
+                if (this.stopReason) {
+                    this.setStatus('stopped');
+                } else {
+                    this.setStatus(code === 0 ? 'done' : 'error');
+                }
             });
         } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
@@ -226,11 +238,20 @@ export class AgentProcessRegistry implements vscode.Disposable {
         // Kill existing process with same ID
         const existing = this.processes.get(id);
         if (existing) {
-            existing.dispose();
+            existing.dispose('replace');
         }
 
         const proc = new AgentProcess(id, options);
         this.processes.set(id, proc);
+        const sub = proc.onStatusChange((status) => {
+            if (status !== 'done' && status !== 'error' && status !== 'stopped') {
+                return;
+            }
+            sub.dispose();
+            if (this.processes.get(id) === proc) {
+                this.processes.delete(id);
+            }
+        });
         return proc;
     }
 
@@ -243,15 +264,18 @@ export class AgentProcessRegistry implements vscode.Disposable {
     }
 
     killAll(): void {
-        for (const proc of this.processes.values()) {
-            proc.kill();
+        const procs = [...this.processes.values()];
+        this.processes.clear();
+        for (const proc of procs) {
+            proc.kill('manual');
         }
     }
 
     dispose(): void {
-        for (const proc of this.processes.values()) {
-            proc.dispose();
-        }
+        const procs = [...this.processes.values()];
         this.processes.clear();
+        for (const proc of procs) {
+            proc.dispose('dispose');
+        }
     }
 }

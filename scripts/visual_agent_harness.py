@@ -969,7 +969,9 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
     )
     local_worker_count = len(local_process_worker_ids(live_worker_state))
     running_local_workers_ok = running_local_worker_count(live_worker_state) >= 3
-    worker_process_registry = runtime_diagnostics.get("processRegistryIds", [])
+    worker_process_registry = live_worker_diagnostics.get("processRegistryIds", [])
+    if not isinstance(worker_process_registry, list) or not worker_process_registry:
+        worker_process_registry = runtime_diagnostics.get("processRegistryIds", [])
     worker_process_registry_ok = isinstance(worker_process_registry, list) and len(worker_process_registry) >= 3
     worker_processes_match_state = (
         worker_process_registry_ok
@@ -1190,6 +1192,13 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         and item.get("payload", {}).get("result", {}).get("accepted") is True
     )
     follow_up_ok = follow_up_count >= 2
+    recent_result_summary = str(state.get("recentResultSummary", "") or "").strip().lower()
+    last_activity_event = str(state.get("lastActivityEvent", "") or "").strip().lower()
+    intentional_shutdown_noise_ok = not (
+        "worker-" in recent_result_summary
+        and " error" in recent_result_summary
+        and last_activity_event == "worker_failed"
+    )
     return {
         "ok": (
             workers_wait_ok
@@ -1235,6 +1244,7 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
             and restored_session_visible
             and close_runtime_state_ok
             and restore_runtime_state_ok
+            and intentional_shutdown_noise_ok
         ),
         "workers_wait_ok": workers_wait_ok,
         "restore_wait_ok": restore_wait_ok,
@@ -1280,6 +1290,9 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         "runtime_actions_ok": runtime_actions_ok,
         "close_runtime_state_ok": close_runtime_state_ok,
         "restore_runtime_state_ok": restore_runtime_state_ok,
+        "intentional_shutdown_noise_ok": intentional_shutdown_noise_ok,
+        "recent_result_summary": state.get("recentResultSummary", ""),
+        "last_activity_event": state.get("lastActivityEvent", ""),
         "active_instance_count": len(active_instances) if isinstance(active_instances, list) else 0,
     }
 
