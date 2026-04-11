@@ -125,6 +125,7 @@ def test_summarize_codex_log_detects_post_apply_spawn_and_errors(tmp_path):
     log_path = tmp_path / "Codex.log"
     log_path.write_text(
         "\n".join([
+            "2026-04-11 00:59:58.000 [error] [CodexMcpConnection] cli: message=\"rmcp::transport::async_rw: Error reading from stream: serde error data did not match any variant of untagged enum JsonRpcMessage\"",
             "2026-04-11 01:00:00.000 [info] [CodexMcpConnection] Spawning codex app-server",
             "2026-04-11 01:00:01.000 [error] [CodexMcpConnection] cli: message=\"plugins::manifest: ignoring interface.defaultPrompt\"",
             "2026-04-11 01:00:02.000 [error] [CodexMcpConnection] cli: message=\"rmcp::transport::async_rw: Error reading from stream: serde error data did not match any variant of untagged enum JsonRpcMessage\"",
@@ -139,10 +140,41 @@ def test_summarize_codex_log_detects_post_apply_spawn_and_errors(tmp_path):
     )
 
     assert summary["latest_spawn"] == "2026-04-11 01:00:00"
+    assert summary["latest_post_apply_spawn"] == "2026-04-11 01:00:00"
     assert summary["post_apply_spawn"] is True
-    assert summary["parse_error_count"] == 1
+    assert summary["parse_error_count"] == 2
+    assert summary["post_apply_parse_error_count"] == 1
     assert summary["plugin_warning_count"] == 1
+    assert summary["post_apply_plugin_warning_count"] == 1
     assert summary["failed_fetch_tools"]
+    assert summary["post_apply_failed_fetch_tools"]
+
+
+def test_create_pack_readme_mentions_shared_safe_filtered_tiers(monkeypatch, tmp_path):
+    binary = tmp_path / "build-host" / "wizard_erasmus"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("", encoding="utf-8")
+    monkeypatch.setattr(MODULE, "resolve_wizard_binary_path", lambda: binary)
+
+    ladder = json.loads(MODULE.LADDER_PATH.read_text(encoding="utf-8"))
+    ladder["safe_filtered_default_tools"] = ["kb_status", "search_symbols"]
+    ladder["safe_filtered_promotion_candidate_tools"] = ["kb_status", "tool_usage_stats"]
+    custom_ladder = tmp_path / "ladder.json"
+    custom_ladder.write_text(json.dumps(ladder), encoding="utf-8")
+    monkeypatch.setattr(MODULE, "LADDER_PATH", custom_ladder)
+
+    output_dir = tmp_path / "pack"
+    rc = MODULE.main([
+        "create-pack",
+        "--enable-step", "kb_status",
+        "--output-dir", str(output_dir),
+    ])
+
+    assert rc == 0
+    readme = (output_dir / "README.md").read_text(encoding="utf-8")
+    assert "current Team App `SafeFiltered` default: `kb_status, search_symbols`" in readme
+    assert "pending broadened read-mostly tier after verified visual UI proof: `kb_status, tool_usage_stats`" in readme
+    assert "read-mostly rather than strictly read-only" in readme
 
 
 def test_create_pack_enables_preflight_only_for_hook_step(monkeypatch, tmp_path):

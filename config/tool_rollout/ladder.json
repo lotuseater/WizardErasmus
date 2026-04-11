@@ -1,4 +1,22 @@
 {
+  "safe_filtered_default_tools": [
+    "kb_status",
+    "search_symbols",
+    "smart_context",
+    "recall_lessons"
+  ],
+  "safe_filtered_promotion_candidate_tools": [
+    "kb_status",
+    "search_symbols",
+    "smart_context",
+    "recall_lessons",
+    "get_project_notes",
+    "recall_procedure",
+    "cognitive_pulse",
+    "prepare_context",
+    "error_diagnosis",
+    "tool_usage_stats"
+  ],
   "steps": [
     {
       "id": "kb_status",

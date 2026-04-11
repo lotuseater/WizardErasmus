@@ -44,6 +44,24 @@ VISUAL_PILOT_HIGH_SIGNAL_PROMPT = (
     "Please fix the same build error again in launch_profile_utils.cpp "
     "and explain the root cause briefly."
 )
+FALLBACK_SAFE_FILTERED_DEFAULT_TOOLS = [
+    "kb_status",
+    "search_symbols",
+    "smart_context",
+    "recall_lessons",
+]
+FALLBACK_SAFE_FILTERED_PROMOTION_CANDIDATE_TOOLS = [
+    "kb_status",
+    "search_symbols",
+    "smart_context",
+    "recall_lessons",
+    "get_project_notes",
+    "recall_procedure",
+    "cognitive_pulse",
+    "prepare_context",
+    "error_diagnosis",
+    "tool_usage_stats",
+]
 
 
 def _load_json(path: Path) -> dict[str, Any]:
@@ -122,6 +140,30 @@ def _write_rollout_config(path: Path, workspace_roots: list[Path]) -> Path:
 
 def _load_ladder() -> dict[str, Any]:
     return _load_json(LADDER_PATH)
+
+
+def _tool_list_from_ladder(key: str, fallback: list[str]) -> list[str]:
+    ladder = _load_ladder()
+    raw = ladder.get(key, [])
+    if isinstance(raw, list):
+        values = [str(item).strip() for item in raw if str(item).strip()]
+        if values:
+            return values
+    return list(fallback)
+
+
+def _current_safe_filtered_tools() -> list[str]:
+    return _tool_list_from_ladder(
+        "safe_filtered_default_tools",
+        FALLBACK_SAFE_FILTERED_DEFAULT_TOOLS,
+    )
+
+
+def _promotion_candidate_safe_filtered_tools() -> list[str]:
+    return _tool_list_from_ladder(
+        "safe_filtered_promotion_candidate_tools",
+        FALLBACK_SAFE_FILTERED_PROMOTION_CANDIDATE_TOOLS,
+    )
 
 
 def _steps_by_id() -> dict[str, dict[str, Any]]:
@@ -338,37 +380,62 @@ def _latest_codex_log(log_dir: Path) -> Path | None:
 def _summarize_codex_log(path: Path, applied_at: datetime | None) -> dict[str, Any]:
     lines = _read_log_lines(path)
     spawn_times: list[datetime] = []
+    post_apply_spawn_times: list[datetime] = []
     parse_error_count = 0
+    post_apply_parse_error_count = 0
     plugin_warning_count = 0
+    post_apply_plugin_warning_count = 0
     failed_fetch_tools: list[str] = []
+    post_apply_failed_fetch_tools: list[str] = []
     cli_messages: list[str] = []
+    post_apply_cli_messages: list[str] = []
 
     for line in lines:
         timestamp = _extract_log_timestamp(line)
+        after_apply = (
+            applied_at is not None and timestamp is not None and timestamp >= applied_at
+        )
         if "[CodexMcpConnection] Spawning codex app-server" in line and timestamp is not None:
             spawn_times.append(timestamp)
+            if after_apply:
+                post_apply_spawn_times.append(timestamp)
         if "serde error data did not match any variant of untagged enum JsonRpcMessage" in line:
             parse_error_count += 1
+            if after_apply:
+                post_apply_parse_error_count += 1
         if "plugins::manifest: ignoring interface.defaultPrompt" in line:
             plugin_warning_count += 1
+            if after_apply:
+                post_apply_plugin_warning_count += 1
         if "Failed to fetch tools:" in line:
             failed_fetch_tools.append(line.strip())
+            if after_apply:
+                post_apply_failed_fetch_tools.append(line.strip())
         if "[CodexMcpConnection] cli: message=" in line:
             cli_messages.append(line.strip())
+            if after_apply:
+                post_apply_cli_messages.append(line.strip())
 
     latest_spawn = spawn_times[-1] if spawn_times else None
-    post_apply_spawn = False
-    if latest_spawn is not None and applied_at is not None:
-        post_apply_spawn = latest_spawn >= applied_at
+    latest_post_apply_spawn = post_apply_spawn_times[-1] if post_apply_spawn_times else None
+    post_apply_spawn = bool(post_apply_spawn_times)
 
     return {
         "path": str(path),
         "latest_spawn": latest_spawn.strftime("%Y-%m-%d %H:%M:%S") if latest_spawn else "",
+        "latest_post_apply_spawn": (
+            latest_post_apply_spawn.strftime("%Y-%m-%d %H:%M:%S")
+            if latest_post_apply_spawn else ""
+        ),
         "post_apply_spawn": post_apply_spawn,
         "parse_error_count": parse_error_count,
+        "post_apply_parse_error_count": post_apply_parse_error_count,
         "plugin_warning_count": plugin_warning_count,
+        "post_apply_plugin_warning_count": post_apply_plugin_warning_count,
         "failed_fetch_tools": failed_fetch_tools[-3:],
+        "post_apply_failed_fetch_tools": post_apply_failed_fetch_tools[-3:],
         "recent_cli_messages": cli_messages[-5:],
+        "post_apply_recent_cli_messages": post_apply_cli_messages[-5:],
     }
 
 
@@ -408,6 +475,8 @@ def _pack_readme(
     baseline_tools = _enabled_tool_names(baseline_ids)
     candidate_tools = _enabled_tool_names(candidate_ids)
     workspace_summary = ", ".join(str(root) for root in workspace_roots)
+    current_safe_filtered = ", ".join(_current_safe_filtered_tools())
+    promotion_candidate = ", ".join(_promotion_candidate_safe_filtered_tools())
     return textwrap.dedent(
         f"""\
         # Wizard Rollout Pack: {step_id}
@@ -444,6 +513,11 @@ def _pack_readme(
         - enabled steps: `{", ".join(candidate_ids)}`
         - enabled MCP tools: `{", ".join(candidate_tools) if candidate_tools else "(none)"}`
         - preflight enabled: `{"yes" if _preflight_enabled(candidate_ids) else "no"}`
+
+        ## Shared Safe Filtered Tiers
+        - current Team App `SafeFiltered` default: `{current_safe_filtered}`
+        - pending broadened read-mostly tier after verified visual UI proof: `{promotion_candidate}`
+        - note: `recall_lessons`, `cognitive_pulse`, and `prepare_context` refresh usage/access metadata, so the broadened tier is read-mostly rather than strictly read-only
 
         ## Install Notes
         - Copy the desired `.mcp.json` file into the target project as `.mcp.json`, or merge its `mcpServers` block into the local config.
@@ -602,6 +676,13 @@ def inspect_visual_pilot(args: argparse.Namespace) -> int:
 
     settings_match = current_settings.get("chatgpt.cliExecutable") == candidate_settings.get("chatgpt.cliExecutable")
     mcp_match = current_mcp == candidate_mcp
+    proof_prereqs_met = (
+        settings_match and
+        mcp_match and
+        codex_summary is not None and
+        codex_summary["post_apply_spawn"] and
+        codex_summary["post_apply_parse_error_count"] == 0
+    )
 
     print(f"Visual pilot state: {pack_dir}")
     print(f"- applied_at: {applied_at_raw or '(unknown)'}")
@@ -621,16 +702,24 @@ def inspect_visual_pilot(args: argparse.Namespace) -> int:
 
     print(f"- Codex log: {codex_summary['path']}")
     print(f"- latest codex app-server spawn: {codex_summary['latest_spawn'] or '(none)'}")
+    print(f"- latest post-apply spawn: {codex_summary['latest_post_apply_spawn'] or '(none)'}")
     print(f"- codex app-server spawned after apply: {'yes' if codex_summary['post_apply_spawn'] else 'no'}")
     print(f"- Codex parse errors in log: {codex_summary['parse_error_count']}")
+    print(f"- post-apply parse errors in log: {codex_summary['post_apply_parse_error_count']}")
     print(f"- Codex plugin warning lines in log: {codex_summary['plugin_warning_count']}")
+    print(f"- post-apply plugin warning lines in log: {codex_summary['post_apply_plugin_warning_count']}")
     for line in codex_summary["failed_fetch_tools"]:
         print(f"- failed_fetch_tools: {line}")
+    for line in codex_summary["post_apply_failed_fetch_tools"]:
+        print(f"- post_apply_failed_fetch_tools: {line}")
+    print(f"- visual proof prerequisites met: {'yes' if proof_prereqs_met else 'no'}")
 
     if not codex_summary["post_apply_spawn"]:
         print("- action: reload VS Code window or reopen the Codex sidebar to make the new cliExecutable take effect")
-    elif codex_summary["parse_error_count"]:
-        print("- action: the extension log still shows Codex parse errors; inspect recent cli messages before promoting this pilot")
+    elif codex_summary["post_apply_parse_error_count"]:
+        print("- action: the extension log still shows post-apply Codex parse errors; inspect recent cli messages before promoting this pilot")
+    else:
+        print("- action: log-based proof is clean; run the actual visual-plugin canaries before promoting the broader safe tier")
 
     return 0
 

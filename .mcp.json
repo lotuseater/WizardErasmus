@@ -2,18 +2,23 @@
   "mcpServers": {
     "serena": {
       "command": "serena",
-      "args": ["start-mcp-server"],
+      "args": [
+        "start-mcp-server"
+      ],
       "env": {
         "PYTHONWARNINGS": "ignore::UserWarning"
       }
     },
-    "wizard-codex": {
+    "wizard-codex-rollout": {
       "command": "python",
-      "args": ["src/mcp/codex_bridge_server.py"]
-    },
-    "wizard": {
-      "command": "python",
-      "args": ["src/mcp/wizard_mcp_server.py"]
+      "args": [
+        "/Users/oleh/Documents/GitHub/Wizard_Erasmus/src/mcp/codex_bridge_server.py"
+      ],
+      "env": {
+        "WIZARD_CODEX_ALLOWED_TOOLS": "kb_status,search_symbols,smart_context,recall_lessons",
+        "WIZARD_CODEX_BINARY": "/Users/oleh/Documents/GitHub/Wizard_Erasmus/build-host/wizard_erasmus",
+        "WIZARD_CODEX_CONFIG": "/Users/oleh/Documents/GitHub/Wizard_Erasmus/.wizard_tool_rollout/codex_preflight/wizard.rollout.config.yaml"
+      }
     }
   }
 }

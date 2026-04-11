@@ -165,11 +165,40 @@ private:
     std::filesystem::path old_;
 };
 
-void writeWizardRepoSkeleton(const std::filesystem::path& root) {
+std::vector<std::string> splitCsv(const std::string& raw) {
+    std::vector<std::string> values;
+    std::stringstream stream(raw);
+    std::string item;
+    while (std::getline(stream, item, ',')) {
+        if (!item.empty()) {
+            values.push_back(item);
+        }
+    }
+    return values;
+}
+
+std::string defaultSafeFilteredToolsCsv() {
+    return "kb_status,search_symbols,smart_context,recall_lessons";
+}
+
+std::string promotionCandidateSafeFilteredToolsCsv() {
+    return "kb_status,search_symbols,smart_context,recall_lessons,get_project_notes,"
+           "recall_procedure,cognitive_pulse,prepare_context,error_diagnosis,tool_usage_stats";
+}
+
+void writeWizardRepoSkeleton(const std::filesystem::path& root,
+                             const std::string& safe_filtered_tools_csv = defaultSafeFilteredToolsCsv()) {
     writeText(root / "src" / "mcp" / "codex_bridge_server.py", "# bridge\n");
     writeText(root / "src" / "team_app" / "project_scanner.py", "# scanner\n");
     writeText(root / "src" / "automation" / "python" / "dab.py", "# dab\n");
     writeText(root / "build-host" / "wizard_erasmus", "");
+    json ladder{
+        {"safe_filtered_default_tools", splitCsv(safe_filtered_tools_csv)},
+        {"safe_filtered_promotion_candidate_tools", splitCsv(promotionCandidateSafeFilteredToolsCsv())},
+        {"steps", json::array()},
+        {"base_canaries", json::array()},
+    };
+    writeText(root / "config" / "tool_rollout" / "ladder.json", ladder.dump(2) + "\n");
 }
 
 bool commandHasArg(const std::vector<std::string>& args, const std::string& value) {
@@ -268,7 +297,7 @@ TEST(EnvironmentServiceTest, InstallsSafeFilteredCodexBridgeWithRolloutConfig) {
     EXPECT_TRUE(commandHasArg(add_call, "wizard-codex"));
     EXPECT_TRUE(commandHasArg(add_call, "--env"));
     EXPECT_TRUE(commandHasArg(add_call,
-                              "WIZARD_CODEX_ALLOWED_TOOLS=kb_status,search_symbols,smart_context,recall_lessons"));
+                              "WIZARD_CODEX_ALLOWED_TOOLS=" + defaultSafeFilteredToolsCsv()));
 
     const std::filesystem::path rollout_config = temp_home.path() / ".codex" / "wizard-team-app-rollout.yaml";
     EXPECT_TRUE(commandHasArg(add_call, "WIZARD_CODEX_CONFIG=" + rollout_config.string()));
@@ -299,7 +328,7 @@ TEST(EnvironmentServiceTest, BroadCodexBridgeOmitsFilteredEnv) {
 
     const auto& add_call = delegate.calls[1].args;
     EXPECT_FALSE(commandHasArg(add_call,
-                               "WIZARD_CODEX_ALLOWED_TOOLS=kb_status,search_symbols,smart_context,recall_lessons"));
+                               "WIZARD_CODEX_ALLOWED_TOOLS=" + defaultSafeFilteredToolsCsv()));
     EXPECT_FALSE(commandHasArg(add_call,
                                "WIZARD_CODEX_CONFIG=" + (temp_home.path() / ".codex" / "wizard-team-app-rollout.yaml").string()));
 }
@@ -341,7 +370,7 @@ TEST(EnvironmentServiceTest, SafeFilteredBridgeReinstallsWhenRolloutConfigChange
               {
                   {"WIZARD_CODEX_BINARY", bridge_binary.string()},
                   {"WIZARD_CODEX_ALLOWED_TOOLS",
-                   "kb_status,search_symbols,smart_context,recall_lessons"},
+                   defaultSafeFilteredToolsCsv()},
                   {"WIZARD_CODEX_CONFIG", rollout_config.string()},
               }},
          }},
@@ -371,6 +400,35 @@ TEST(EnvironmentServiceTest, SafeFilteredBridgeReinstallsWhenRolloutConfigChange
     const std::string config_text = readText(rollout_config);
     EXPECT_NE(config_text.find(project_b.string()), std::string::npos);
     EXPECT_EQ(config_text.find(project_a.string()), std::string::npos);
+}
+
+TEST(EnvironmentServiceTest, SafeFilteredBridgeUsesSharedToolListFromRolloutLadder) {
+    ScopedTempHome temp_home;
+    const std::filesystem::path repo_root = temp_home.path() / "wizard_repo";
+    const std::filesystem::path project = temp_home.path() / "project";
+    std::filesystem::create_directories(project);
+    const std::string custom_tools = "kb_status,tool_usage_stats";
+    writeWizardRepoSkeleton(repo_root, custom_tools);
+    ScopedCurrentPath scoped_cwd(repo_root);
+    ScopedEnvVar codex_cli("WIZARD_CODEX_CLI", "/usr/bin/codex");
+
+    TestEnvironmentDelegate delegate;
+    delegate.responses.push_back(CommandResult{});
+    delegate.responses.push_back(CommandResult{.success = true, .stdout_output = "{\"ok\":true}", .exit_code = 0});
+
+    team_app::EnvironmentService service(delegate);
+    team_app::TeamWorkflowState wf;
+    LaunchProfile profile;
+    profile.preset = LaunchPreset::Codex;
+    profile.wizard_bridge_mode = WizardBridgeMode::SafeFiltered;
+
+    ASSERT_TRUE(service.ensureCodexMcpServer(wf, profile, project.string()));
+    ASSERT_EQ(delegate.calls.size(), 2u);
+
+    const auto& add_call = delegate.calls[1].args;
+    EXPECT_TRUE(commandHasArg(add_call, "WIZARD_CODEX_ALLOWED_TOOLS=" + custom_tools));
+    EXPECT_FALSE(commandHasArg(add_call,
+                               "WIZARD_CODEX_ALLOWED_TOOLS=" + defaultSafeFilteredToolsCsv()));
 }
 
 } // namespace

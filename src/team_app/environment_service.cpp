@@ -77,8 +77,57 @@ std::string normalizedPathKey(const std::filesystem::path& path) {
     return normalizedPathKeyPortable(path);
 }
 
-constexpr std::string_view kSafeFilteredCodexTools =
+constexpr std::string_view kFallbackSafeFilteredCodexTools =
     "kb_status,search_symbols,smart_context,recall_lessons";
+
+std::string safeFilteredCodexToolsCsv(const std::filesystem::path& repo_root) {
+    if (repo_root.empty()) {
+        return std::string(kFallbackSafeFilteredCodexTools);
+    }
+
+    const std::filesystem::path ladder_path =
+        repo_root / "config" / "tool_rollout" / "ladder.json";
+    std::ifstream input(ladder_path, std::ios::binary);
+    if (!input.good()) {
+        return std::string(kFallbackSafeFilteredCodexTools);
+    }
+
+    try {
+        json payload = json::parse(input, nullptr, false);
+        if (!payload.is_object()) {
+            return std::string(kFallbackSafeFilteredCodexTools);
+        }
+        const auto it = payload.find("safe_filtered_default_tools");
+        if (it == payload.end() || !it->is_array()) {
+            return std::string(kFallbackSafeFilteredCodexTools);
+        }
+
+        std::vector<std::string> tools;
+        for (const auto& item : *it) {
+            if (!item.is_string()) {
+                continue;
+            }
+            std::string value = trimCopy(item.get<std::string>());
+            if (!value.empty()) {
+                tools.push_back(std::move(value));
+            }
+        }
+        if (tools.empty()) {
+            return std::string(kFallbackSafeFilteredCodexTools);
+        }
+
+        std::ostringstream joined;
+        for (size_t i = 0; i < tools.size(); ++i) {
+            if (i > 0) {
+                joined << ',';
+            }
+            joined << tools[i];
+        }
+        return joined.str();
+    } catch (...) {
+        return std::string(kFallbackSafeFilteredCodexTools);
+    }
+}
 
 std::string describeCommandResult(const std::string& step, const CommandResult& result) {
     std::ostringstream detail;
@@ -482,6 +531,8 @@ bool EnvironmentService::ensureCodexMcpServer(TeamWorkflowState& wf,
         repo_root / "src" / "mcp" / "codex_bridge_server.py";
     const std::filesystem::path rollout_config_path =
         safe_filtered ? teamAppRolloutConfigPath() : std::filesystem::path{};
+    const std::string safe_filtered_tools_csv =
+        safe_filtered ? safeFilteredCodexToolsCsv(repo_root) : std::string{};
 
     if (repo_root.empty() || bridge_binary.empty() ||
         !std::filesystem::exists(bridge_script)) {
@@ -545,7 +596,7 @@ bool EnvironmentService::ensureCodexMcpServer(TeamWorkflowState& wf,
             }
             if (safe_filtered) {
                 if (trimCopy(env.value("WIZARD_CODEX_ALLOWED_TOOLS", std::string{})) !=
-                    std::string(kSafeFilteredCodexTools)) {
+                    safe_filtered_tools_csv) {
                     return false;
                 }
                 return normalizedPathKey(
@@ -624,7 +675,7 @@ bool EnvironmentService::ensureCodexMcpServer(TeamWorkflowState& wf,
             if (safe_filtered) {
                 add_args.insert(add_args.end(),
                                 {"--env",
-                                 "WIZARD_CODEX_ALLOWED_TOOLS=" + std::string(kSafeFilteredCodexTools),
+                                 "WIZARD_CODEX_ALLOWED_TOOLS=" + safe_filtered_tools_csv,
                                  "--env",
                                  "WIZARD_CODEX_CONFIG=" + rollout_config_path.string()});
             }

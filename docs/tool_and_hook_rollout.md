@@ -6,6 +6,11 @@ Do not enable every Wizard MCP server, tool, and hook at once. That has already
 caused instability. Treat rollout as an experiment ladder: one new MCP tool or
 one new advisory hook per step, with canaries after every change.
 
+The shared Team App safe-tier definitions live in
+`config/tool_rollout/ladder.json`. Today the shared `SafeFiltered` default is
+still the original 4-tool tier. The broader 10-tool read-mostly tier is only a
+promotion candidate until the real visual plugin path proves it is clean.
+
 ## Safe Default
 
 Use the generated rollout packs from:
@@ -60,7 +65,7 @@ one to mirror there as well.
 
 ## Safe Rollout Order
 
-### Phase 1: read-only MCP tools
+### Phase 1: initial MCP tools
 1. `kb_status`
 2. `search_symbols`
 3. `smart_context`
@@ -83,7 +88,13 @@ one to mirror there as well.
 - `kb_status`: very low risk; proves the bridge is alive.
 - `search_symbols`: useful once the project is indexed from the same rollout runtime.
 - `smart_context`: high value for repo navigation with no mutation.
-- `recall_lessons`: read-only memory lookup.
+- `recall_lessons`: safe first-tier lesson lookup, even though it increments lesson usage metadata.
+
+### Pending broadened safe tier after verified visual UI proof
+- Target tier: `kb_status`, `search_symbols`, `smart_context`, `recall_lessons`, `get_project_notes`, `recall_procedure`, `cognitive_pulse`, `prepare_context`, `error_diagnosis`, `tool_usage_stats`
+- This tier is intentionally read-mostly, not strictly read-only.
+- `cognitive_pulse` and `prepare_context` may refresh access or tool-usage metadata.
+- Do not promote this tier into Team App `SafeFiltered` or rollout defaults until `inspect-visual-pilot` shows a post-apply `app-server` spawn and zero post-apply parse errors, then the actual visual-plugin canaries also pass.
 
 ### Useful later, but not day-one global defaults
 - `codex_preflight`: useful, but enable only after the read-only bridge tools
@@ -264,12 +275,14 @@ python scripts/wizard_tool_rollout.py inspect-visual-pilot \
 ## Team App Default
 
 - Team App now treats Codex launch profiles as `safe_filtered` by default.
-- In that mode, Team App auto-installs only the read-only Wizard Codex bridge
-  tools:
+- In that mode today, Team App auto-installs only the shared 4-tool Wizard
+  Codex bridge default:
   - `kb_status`
   - `search_symbols`
   - `smart_context`
   - `recall_lessons`
+- The broader 10-tool read-mostly tier is not promoted yet. Keep it local until
+  the visual-plugin proof is clean.
 - Team App does not auto-enable `codex_preflight`, DAB, process tools, or any
   mutation-capable Wizard tools in this rollout wave.
 - `broad` mode remains available as an opt-in launch-profile setting for Codex
@@ -280,6 +293,8 @@ python scripts/wizard_tool_rollout.py inspect-visual-pilot \
 Promote a candidate only if:
 - direct verification passes
 - all chat canaries pass
+- `inspect-visual-pilot` shows a post-apply `app-server` spawn
+- `inspect-visual-pilot` shows zero post-apply parse errors
 - no stall or malformed tool output appears
 - the response latency still feels normal
 
