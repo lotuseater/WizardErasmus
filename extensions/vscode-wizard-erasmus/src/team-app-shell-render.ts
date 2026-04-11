@@ -37,6 +37,11 @@ export interface TeamAppShellPresentation {
     summaryHasContent: boolean;
     summaryPlaceholderVisible: boolean;
     summarySnippet: string;
+    hasLiveProgressPanel: boolean;
+    completedAgentCount: number;
+    blockedAgentCount: number;
+    waitingAgentCount: number;
+    liveProgressSnippet: string;
     hasTerminalPanel: boolean;
     terminalHasContent: boolean;
     terminalPlaceholderVisible: boolean;
@@ -51,6 +56,7 @@ export interface TeamAppRenderedHtmlSummary {
     hasChatSection: boolean;
     hasSummarySection: boolean;
     hasHealthRecoverySection: boolean;
+    hasLiveProgressSection: boolean;
     hasTerminalSection: boolean;
     hasPrimaryLaunchControl: boolean;
     hasSecondaryLaunchControl: boolean;
@@ -60,10 +66,22 @@ export interface TeamAppRenderedHtmlSummary {
     showsSelectedTerminalAgent: boolean;
     showsLatestChatSnippet: boolean;
     showsSummarySnippet: boolean;
+    showsLiveProgressSnippet: boolean;
     showsTerminalSnippet: boolean;
     showsSelectedAgentAssignmentSnippet: boolean;
     showsSelectedAgentReviewSnippet: boolean;
     contentEvidenceCount: number;
+}
+
+interface LiveProgressSnapshot {
+    completedCount: number;
+    blockedCount: number;
+    waitingCount: number;
+    completedLines: string[];
+    blockerLines: string[];
+    riskLines: string[];
+    latestVerifiedText: string;
+    evidenceSnippet: string;
 }
 
 function escapeHtml(value: string): string {
@@ -113,6 +131,30 @@ function flattenAgents(agents: TeamAppAgentNode[]): TeamAppAgentNode[] {
     };
     visit(agents);
     return flattened;
+}
+
+function normalizeStatus(status: string): string {
+    return status.trim().toLowerCase();
+}
+
+function isCompletedStatus(status: string): boolean {
+    return new Set(['done', 'completed', 'complete', 'finished']).has(normalizeStatus(status));
+}
+
+function isBlockedStatus(status: string): boolean {
+    return new Set(['paused', 'error', 'blocked', 'stuck', 'failed']).has(normalizeStatus(status));
+}
+
+function isActiveStatus(status: string): boolean {
+    return new Set([
+        'working',
+        'running',
+        'reviewing',
+        'supervising',
+        'synthesizing',
+        'assigned',
+        'planning',
+    ]).has(normalizeStatus(status));
 }
 
 function terminalAgentButtons(state: TeamAppShellState): string {
@@ -256,6 +298,66 @@ function snippet(value: string, maxLength = 140): string {
     return `${trimmed.slice(0, maxLength - 3)}...`;
 }
 
+function listRows(items: string[], emptyText: string): string {
+    if (items.length === 0) {
+        return `<p class="muted">${escapeHtml(emptyText)}</p>`;
+    }
+    return items.slice(0, 5).map((item) => `<pre class="content-block">${escapeHtml(item)}</pre>`).join('');
+}
+
+function buildLiveProgressSnapshot(state: TeamAppShellState): LiveProgressSnapshot {
+    const agents = flattenAgents(state.agents);
+    const completedAgents = agents.filter((agent) => isCompletedStatus(agent.status));
+    const blockedAgents = agents.filter((agent) => agent.needsAttention || isBlockedStatus(agent.status));
+    const waitingAgents = agents.filter((agent) => agent.waitingForServer);
+    const pendingResumeAgentIds = new Set(state.pendingResumeAgents.map((entry) => entry.agentId));
+    const completedLines = completedAgents.map((agent) =>
+        `${agent.title}: ${agent.statusReason || agent.status || 'completed'}`);
+    const blockerLines = [
+        ...state.pendingResumeAgents.map((entry) =>
+            `${entry.agentId}: ${[
+                entry.waitForNetwork ? 'waiting for network' : '',
+                entry.automaticRetry ? `auto-retry ${entry.resumeAttempts}` : '',
+                entry.detail,
+            ].filter(Boolean).join(' · ')}`),
+        ...blockedAgents
+            .filter((agent) => !pendingResumeAgentIds.has(agent.id))
+            .map((agent) => `${agent.title}: ${agent.statusReason || agent.status || 'needs attention'}`),
+    ];
+    const riskLines = [
+        !state.networkAvailable
+            ? `Network is degraded${state.networkProbeFailures > 0 ? ` (${state.networkProbeFailures} failed probes)` : ''}.`
+            : '',
+        state.openIncidentCount > 0
+            ? `${state.openIncidentCount} runtime incident${state.openIncidentCount === 1 ? '' : 's'} still need review.`
+            : '',
+        waitingAgents.length > 0
+            ? `${waitingAgents.length} agent${waitingAgents.length === 1 ? '' : 's'} ${waitingAgents.length === 1 ? 'is' : 'are'} waiting on provider responses.`
+            : '',
+        state.stateAuditRunning ? 'State audit is still running.' : '',
+    ].filter(Boolean);
+    const latestVerifiedText = snippet(
+        state.recentResultSummary
+        || state.selectedAgentDetails?.latestReview
+        || state.summaryText,
+        180,
+    );
+    const evidenceSnippet = blockerLines[0]
+        || riskLines[0]
+        || completedLines[0]
+        || latestVerifiedText;
+    return {
+        completedCount: completedAgents.length,
+        blockedCount: Math.max(blockerLines.length, blockedAgents.length),
+        waitingCount: waitingAgents.length,
+        completedLines,
+        blockerLines,
+        riskLines,
+        latestVerifiedText,
+        evidenceSnippet,
+    };
+}
+
 function countAgents(agents: TeamAppAgentNode[]): number {
     let total = 0;
     const visit = (items: TeamAppAgentNode[]) => {
@@ -320,6 +422,7 @@ export function describeTeamAppShellPresentation(state: TeamAppShellState): Team
     const flattenedAgents = flattenAgents(state.agents);
     const latestChatLine = state.chat.length > 0 ? state.chat[state.chat.length - 1] : undefined;
     const labels = launchLabels(state.runtimeMode);
+    const liveProgress = buildLiveProgressSnapshot(state);
     return {
         sessionTitle: state.sessionTitle,
         runtimeMode: state.runtimeMode,
@@ -355,6 +458,11 @@ export function describeTeamAppShellPresentation(state: TeamAppShellState): Team
         summaryHasContent: Boolean(state.summaryText.trim()),
         summaryPlaceholderVisible: !state.summaryText.trim(),
         summarySnippet: snippet(state.summaryText),
+        hasLiveProgressPanel: true,
+        completedAgentCount: liveProgress.completedCount,
+        blockedAgentCount: liveProgress.blockedCount,
+        waitingAgentCount: liveProgress.waitingCount,
+        liveProgressSnippet: liveProgress.evidenceSnippet,
         hasTerminalPanel: true,
         terminalHasContent: Boolean(state.terminalBody.trim()),
         terminalPlaceholderVisible: !state.terminalBody.trim(),
@@ -373,6 +481,7 @@ export function summarizeRenderedTeamAppShell(
     const contentEvidence = [
         includesEscapedValue(html, presentation.latestChatSnippet),
         includesEscapedValue(html, presentation.summarySnippet),
+        includesEscapedValue(html, presentation.liveProgressSnippet),
         includesEscapedValue(html, presentation.terminalSnippet),
         includesEscapedValue(html, presentation.selectedAgentAssignmentSnippet),
         includesEscapedValue(html, presentation.selectedAgentReviewSnippet),
@@ -385,6 +494,7 @@ export function summarizeRenderedTeamAppShell(
         hasChatSection: html.includes('data-shell-section="chat"'),
         hasSummarySection: html.includes('data-shell-section="summary"'),
         hasHealthRecoverySection: html.includes('data-shell-section="health-recovery"'),
+        hasLiveProgressSection: html.includes('data-shell-section="live-progress"'),
         hasTerminalSection: html.includes('data-shell-section="terminal"'),
         hasPrimaryLaunchControl: html.includes('data-shell-control="launch-primary"'),
         hasSecondaryLaunchControl: html.includes('data-shell-control="launch-secondary"'),
@@ -395,9 +505,10 @@ export function summarizeRenderedTeamAppShell(
             && html.includes(`data-agent="${escapeHtml(presentation.selectedTerminalAgentId)}"`),
         showsLatestChatSnippet: contentEvidence[0],
         showsSummarySnippet: contentEvidence[1],
-        showsTerminalSnippet: contentEvidence[2],
-        showsSelectedAgentAssignmentSnippet: contentEvidence[3],
-        showsSelectedAgentReviewSnippet: contentEvidence[4],
+        showsLiveProgressSnippet: contentEvidence[2],
+        showsTerminalSnippet: contentEvidence[3],
+        showsSelectedAgentAssignmentSnippet: contentEvidence[4],
+        showsSelectedAgentReviewSnippet: contentEvidence[5],
         contentEvidenceCount: contentEvidence.filter(Boolean).length,
     };
 }
@@ -410,6 +521,7 @@ export function renderTeamAppShell(
     const sharedCss = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'media', 'styles', 'shared.css'));
     const shellCss = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'media', 'styles', 'team-app-shell.css'));
     const nonce = String(Date.now());
+    const liveProgress = buildLiveProgressSnapshot(state);
     const launcherOptions = [
         { value: 'claude-code', label: 'Claude Code' },
         { value: 'codex', label: 'Codex' },
@@ -582,9 +694,22 @@ export function renderTeamAppShell(
                 <button class="btn btn-ghost" data-command="flush-snapshot">Flush Snapshot</button>
             </div>
         </div>
-        <div class="panel-section">
-            <h2>Paused Resumes</h2>
-            <div class="scroll-panel">${pendingResumeRows(state.pendingResumeAgents)}</div>
+        <div class="panel-section" data-shell-section="live-progress">
+            <h2>Live Progress</h2>
+            <div class="chip-grid">
+                <span class="badge">Completed: ${escapeHtml(String(liveProgress.completedCount))}</span>
+                <span class="badge">Blocked: ${escapeHtml(String(liveProgress.blockedCount))}</span>
+                <span class="badge">Waiting: ${escapeHtml(String(liveProgress.waitingCount))}</span>
+            </div>
+            ${liveProgress.latestVerifiedText
+                ? `<p class="muted"><strong>Latest verified output</strong></p><pre class="content-block">${escapeHtml(liveProgress.latestVerifiedText)}</pre>`
+                : '<p class="muted">Verified output excerpts will appear here once the runtime has something concrete to report.</p>'}
+            <p class="muted"><strong>Current blockers</strong></p>
+            ${listRows(liveProgress.blockerLines, 'No paused agents or blocking issues are visible right now.')}
+            <p class="muted"><strong>Completed recently</strong></p>
+            ${listRows(liveProgress.completedLines, 'Completed agent updates will appear here as work lands.')}
+            <p class="muted"><strong>Open risks</strong></p>
+            ${listRows(liveProgress.riskLines, 'No extra runtime risks are currently highlighted.')}
         </div>
     </section>
 

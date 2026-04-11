@@ -219,6 +219,11 @@ describe('team-app shell state', () => {
         assert.equal(presentation.sessionTitle, 'Session B');
         assert.equal(presentation.runtimeMode, 'console');
         assert.equal(presentation.showsAttachLatestControl, true);
+        assert.equal(presentation.hasLiveProgressPanel, true);
+        assert.equal(presentation.completedAgentCount, 0);
+        assert.equal(presentation.blockedAgentCount, 0);
+        assert.equal(presentation.waitingAgentCount, 0);
+        assert.equal(presentation.liveProgressSnippet, 'Summary body');
         assert.equal(presentation.hasTerminalSelector, true);
         assert.equal(presentation.terminalSelectableCount, 1);
         assert.equal(presentation.hasStartupPanel, true);
@@ -255,6 +260,7 @@ describe('team-app shell state', () => {
         assert.equal(renderedSummary.hasChatSection, true);
         assert.equal(renderedSummary.hasSummarySection, true);
         assert.equal(renderedSummary.hasHealthRecoverySection, true);
+        assert.equal(renderedSummary.hasLiveProgressSection, true);
         assert.equal(renderedSummary.hasTerminalSection, true);
         assert.equal(renderedSummary.hasPrimaryLaunchControl, true);
         assert.equal(renderedSummary.hasSecondaryLaunchControl, true);
@@ -264,6 +270,7 @@ describe('team-app shell state', () => {
         assert.equal(renderedSummary.showsSelectedTerminalAgent, true);
         assert.equal(renderedSummary.showsLatestChatSnippet, true);
         assert.equal(renderedSummary.showsSummarySnippet, true);
+        assert.equal(renderedSummary.showsLiveProgressSnippet, true);
         assert.equal(renderedSummary.showsTerminalSnippet, true);
         assert.equal(renderedSummary.contentEvidenceCount >= 3, true);
     });

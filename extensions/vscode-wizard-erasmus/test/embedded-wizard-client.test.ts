@@ -73,6 +73,15 @@ function loadModule(artifactRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard
     return require('../src/embedded-wizard-client') as typeof import('../src/embedded-wizard-client');
 }
 
+function removeArtifactRoot(artifactRoot: string): void {
+    fs.rmSync(artifactRoot, {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 25,
+    });
+}
+
 describe('embedded wizard client', () => {
     it('builds extension-local shell state from the local snapshot and process registry', async () => {
         const artifactRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-embedded-state-'));
@@ -171,7 +180,7 @@ describe('embedded wizard client', () => {
         assert.deepEqual(ensured, []);
 
         moduleCtor._load = moduleLoad;
-        fs.rmSync(artifactRoot, { recursive: true, force: true });
+        removeArtifactRoot(artifactRoot);
     });
 
     it('records operator prompts locally when starting and continuing a session', async () => {
@@ -297,7 +306,7 @@ describe('embedded wizard client', () => {
         assert.equal(followed.chat[1].sender, 'Operator');
 
         moduleCtor._load = moduleLoad;
-        fs.rmSync(artifactRoot, { recursive: true, force: true });
+        removeArtifactRoot(artifactRoot);
     });
 
     it('spawns a local process on demand for stored-state terminals', async () => {
@@ -396,7 +405,7 @@ describe('embedded wizard client', () => {
         assert.deepEqual(sent, ['tail -n 20 build.log']);
 
         moduleCtor._load = moduleLoad;
-        fs.rmSync(artifactRoot, { recursive: true, force: true });
+        removeArtifactRoot(artifactRoot);
     });
 
     it('restores the latest embedded session snapshot after a fresh extension-local reload', async () => {
@@ -573,7 +582,7 @@ describe('embedded wizard client', () => {
         assert.deepEqual(reminders, ['Please continue the restore plan.']);
 
         moduleCtor._load = moduleLoad;
-        fs.rmSync(artifactRoot, { recursive: true, force: true });
+        removeArtifactRoot(artifactRoot);
     });
 
     it('kills managed processes when the embedded client is disposed', async () => {
@@ -624,6 +633,6 @@ describe('embedded wizard client', () => {
         assert.equal(killAllCount, 1);
 
         moduleCtor._load = moduleLoad;
-        fs.rmSync(artifactRoot, { recursive: true, force: true });
+        removeArtifactRoot(artifactRoot);
     });
 });
