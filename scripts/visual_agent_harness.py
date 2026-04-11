@@ -834,6 +834,32 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         )
         for action in required_runtime_actions
     )
+    close_runtime_result = next(
+        (item for item in results if item.get("action") == "closeWizardRuntime"),
+        None,
+    )
+    restore_latest_result = next(
+        (item for item in results if item.get("action") == "restoreLatestWizardSession"),
+        None,
+    )
+    close_runtime_state = (
+        close_runtime_result.get("payload", {}).get("result", {})
+        if isinstance(close_runtime_result, dict)
+        else {}
+    )
+    restore_runtime_state = (
+        restore_latest_result.get("payload", {}).get("result", {})
+        if isinstance(restore_latest_result, dict)
+        else {}
+    )
+    close_runtime_state_ok = isinstance(close_runtime_state, dict) and (
+        close_runtime_state.get("connected") is False
+        and bool(close_runtime_state.get("statusLine"))
+    )
+    restore_runtime_state_ok = isinstance(restore_runtime_state, dict) and (
+        restore_runtime_state.get("connected") is True
+        and bool(restore_runtime_state.get("sessionTitle"))
+    )
     tree_primary_actions = [
         item for item in results
         if item.get("action") == "invokeWizardTreePrimaryAction"
@@ -895,6 +921,8 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
             and tree_restores_ok
             and tree_restore_action_ok
             and restored_session_visible
+            and close_runtime_state_ok
+            and restore_runtime_state_ok
         ),
         "actual_runtime_mode": state.get("runtimeMode", ""),
         "runtime_mode_ok": runtime_mode_ok,
@@ -928,6 +956,8 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         "restored_session_visible": restored_session_visible,
         "harness_local_instance": harness_local_instance,
         "runtime_actions_ok": runtime_actions_ok,
+        "close_runtime_state_ok": close_runtime_state_ok,
+        "restore_runtime_state_ok": restore_runtime_state_ok,
         "active_instance_count": len(active_instances) if isinstance(active_instances, list) else 0,
     }
 

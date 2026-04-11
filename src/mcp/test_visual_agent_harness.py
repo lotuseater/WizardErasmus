@@ -276,7 +276,11 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
             "status": "ok",
             "payload": {
                 "executed": "wizard-erasmus.closeInstance",
-                "result": None,
+                "result": {
+                    "connected": False,
+                    "statusLine": "The in-editor Wizard runtime is paused.",
+                    "runtimeMode": "extension",
+                },
             },
         },
         {
@@ -284,7 +288,11 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
             "status": "ok",
             "payload": {
                 "executed": "wizard-erasmus.restoreLatestSession",
-                "result": None,
+                "result": {
+                    "connected": True,
+                    "sessionTitle": "Runtime Session",
+                    "runtimeMode": "extension",
+                },
             },
         },
         {
@@ -495,6 +503,8 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
     assert validation["restored_session_visible"] is True
     assert validation["harness_local_instance"] is True
     assert validation["runtime_actions_ok"] is True
+    assert validation["close_runtime_state_ok"] is True
+    assert validation["restore_runtime_state_ok"] is True
 
 
 def test_validate_suite_results_rejects_nonlocal_wizard_instance(tmp_path):
@@ -610,6 +620,8 @@ def test_validate_suite_results_rejects_nonlocal_wizard_instance(tmp_path):
     assert validation["tree_agent_action_ok"] is False
     assert validation["tree_instance_action_ok"] is False
     assert validation["runtime_actions_ok"] is False
+    assert validation["close_runtime_state_ok"] is False
+    assert validation["restore_runtime_state_ok"] is False
 
 
 def test_command_smoke_control_team_app_uses_snapshot_and_inspect(monkeypatch, tmp_path):
