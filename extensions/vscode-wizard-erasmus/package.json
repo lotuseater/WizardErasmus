@@ -48,13 +48,13 @@
       },
       {
         "view": "wizard-erasmus.teams",
-        "contents": "No Wizard session is selected yet.\n[Open Runtime Shell](command:wizard-erasmus.openMainView)"
+        "contents": "No Wizard session is selected yet.\n[Open In-Editor Runtime Shell](command:wizard-erasmus.openMainView)"
       }
     ],
     "commands": [
       {
         "command": "wizard-erasmus.openMainView",
-        "title": "Wizard: Open Runtime Shell",
+        "title": "Wizard: Open In-Editor Runtime Shell",
         "icon": "$(home)"
       },
       {
@@ -69,11 +69,11 @@
       },
       {
         "command": "wizard-erasmus.launchAdditionalInstance",
-        "title": "Wizard: Start Parallel Runtime"
+        "title": "Wizard: Start Additional In-Editor Runtime"
       },
       {
         "command": "wizard-erasmus.attachActiveInstance",
-        "title": "Wizard: Attach Active Runtime Instance"
+        "title": "Wizard: Attach Active Runtime"
       },
       {
         "command": "wizard-erasmus.closeInstance",
@@ -167,7 +167,7 @@
       },
       {
         "command": "wizard-erasmus.openAutomationPanel",
-        "title": "Wizard: Open Runtime Shell"
+        "title": "Wizard: Open In-Editor Runtime Shell"
       },
       {
         "command": "wizard-erasmus.selfTest",

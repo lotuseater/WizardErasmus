@@ -180,6 +180,7 @@ accepts high-level actions via `request.json`. Responses are appended to
 - `focusClaude`
 - `openWizardShell`
 - `launchWizardRuntime`
+- `launchAdditionalWizardRuntime`
 - `refreshWizardShell`
 - `attachLatestWizardInstance`
 - `closeWizardRuntime`

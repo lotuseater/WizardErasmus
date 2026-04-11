@@ -72,7 +72,7 @@ class SessionNode extends vscode.TreeItem {
         this.description = summarizeSession(state);
         this.tooltip = sessionTooltip(state);
         this.iconPath = new vscode.ThemeIcon('hubot');
-        this.command = { command: 'wizard-erasmus.openMainView', title: 'Open Runtime Shell' };
+        this.command = { command: 'wizard-erasmus.openMainView', title: 'Open In-Editor Runtime Shell' };
         this.contextValue = 'wizard-session-root';
     }
 }

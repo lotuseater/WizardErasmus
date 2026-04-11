@@ -70,6 +70,10 @@ async function performAction(action, args) {
             const result = await vscode.commands.executeCommand('wizard-erasmus.launchRuntime');
             return { executed: 'wizard-erasmus.launchRuntime', result: result ?? null };
         }
+        case 'launchAdditionalWizardRuntime': {
+            const result = await vscode.commands.executeCommand('wizard-erasmus.launchAdditionalInstance');
+            return { executed: 'wizard-erasmus.launchAdditionalInstance', result: result ?? null };
+        }
         case 'refreshWizardShell': {
             const result = await vscode.commands.executeCommand('wizard-erasmus.refreshTeams');
             return { executed: 'wizard-erasmus.refreshTeams', result: result ?? null };
@@ -313,6 +317,7 @@ function activate(context) {
         vscode.commands.registerCommand('wizard-harness.focusClaude', () => performAction('focusClaude', {})),
         vscode.commands.registerCommand('wizard-harness.openWizardShell', () => performAction('openWizardShell', {})),
         vscode.commands.registerCommand('wizard-harness.launchWizardRuntime', () => performAction('launchWizardRuntime', {})),
+        vscode.commands.registerCommand('wizard-harness.launchAdditionalWizardRuntime', () => performAction('launchAdditionalWizardRuntime', {})),
         vscode.commands.registerCommand('wizard-harness.refreshWizardShell', () => performAction('refreshWizardShell', {})),
         vscode.commands.registerCommand('wizard-harness.attachLatestWizardInstance', () => performAction('attachLatestWizardInstance', {})),
         vscode.commands.registerCommand('wizard-harness.closeWizardRuntime', () => performAction('closeWizardRuntime', {})),

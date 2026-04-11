@@ -45,6 +45,10 @@
         "title": "Wizard Harness: Launch Wizard Runtime"
       },
       {
+        "command": "wizard-harness.launchAdditionalWizardRuntime",
+        "title": "Wizard Harness: Launch Additional Wizard Runtime"
+      },
+      {
         "command": "wizard-harness.refreshWizardShell",
         "title": "Wizard Harness: Refresh Wizard Shell"
       },
