@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 
 import { TeamAppResolvedRuntime } from './team-app-types';
-import { TeamAppSessionTreeProvider } from './team-app-session-tree';
+import { AgentTreeFilter, TeamAppSessionTreeProvider } from './team-app-session-tree';
 import { TeamAppShellViewProvider, TEAM_APP_SHELL_VIEW_ID } from './team-app-shell-view';
 import { describeTeamAppShellPresentation } from './team-app-shell-render';
 import { resolveTeamAppRuntime } from './team-app-resolver';
@@ -74,7 +74,8 @@ export function activate(context: vscode.ExtensionContext) {
     const output = vscode.window.createOutputChannel('Wizard Erasmus');
     const uiErrors = createUiErrorNotifier(output);
     const client = createWizardShellClient(context, output);
-    treeProvider = new TeamAppSessionTreeProvider(client);
+    const initialAgentTreeFilter = context.workspaceState.get<AgentTreeFilter>('wizard-erasmus.agentTreeFilter', 'all');
+    treeProvider = new TeamAppSessionTreeProvider(client, initialAgentTreeFilter);
     const shellProvider = new TeamAppShellViewProvider(client, context.extensionUri, uiErrors.show);
     let refreshTimer: ReturnType<typeof setInterval> | undefined;
     const inFlightRuntimeActions = new Set<string>();
@@ -231,6 +232,12 @@ export function activate(context: vscode.ExtensionContext) {
             reasoningEffort:
                 typeof payload.reasoningEffort === 'string' ? payload.reasoningEffort : undefined,
         });
+    };
+
+    const setAgentTreeFilter = async (filter: AgentTreeFilter): Promise<unknown> => {
+        treeProvider?.setAgentFilter(filter);
+        await context.workspaceState.update('wizard-erasmus.agentTreeFilter', filter);
+        return treeProvider?.inspectSnapshot();
     };
 
     const invokeRuntimeAction = async (action: string, candidate?: unknown): Promise<unknown> => {
@@ -408,6 +415,9 @@ export function activate(context: vscode.ExtensionContext) {
         registerCommand('wizard-erasmus.restoreSessionFromEntry', async (...args: unknown[]) =>
             restoreSession(typeof args[0] === 'string' ? args[0] : undefined)),
         registerCommand('wizard-erasmus.refreshTeams', async () => client.refresh({ autoLaunch: false })),
+        registerCommand('wizard-erasmus.showAllAgents', async () => setAgentTreeFilter('all')),
+        registerCommand('wizard-erasmus.showActiveAgents', async () => setAgentTreeFilter('active')),
+        registerCommand('wizard-erasmus.showAttentionAgents', async () => setAgentTreeFilter('attention')),
         registerCommand('wizard-erasmus.inspectState', async () => client.exportInspectPayload()),
         registerCommand('wizard-erasmus.inspectShellPresentation', async () => {
             await shellProvider.open();

@@ -3,6 +3,8 @@ import * as vscode from 'vscode';
 import { TeamAppActiveInstance, TeamAppAgentNode, TeamAppRecentRestoreEntry, TeamAppShellState } from './team-app-types';
 import { WizardShellClient } from './wizard-shell-client';
 
+export type AgentTreeFilter = 'all' | 'active' | 'attention';
+
 function flattenAgents(agents: TeamAppAgentNode[]): TeamAppAgentNode[] {
     const flattened: TeamAppAgentNode[] = [];
     const visit = (items: TeamAppAgentNode[]) => {
@@ -29,6 +31,49 @@ function isBlockedStatus(status: string): boolean {
 
 function isActiveStatus(status: string): boolean {
     return new Set(['working', 'running', 'reviewing', 'supervising', 'synthesizing', 'planning']).has(normalizeStatus(status));
+}
+
+function filterLabel(filter: AgentTreeFilter): string {
+    if (filter === 'active') {
+        return 'Active Agents';
+    }
+    if (filter === 'attention') {
+        return 'Needs Attention';
+    }
+    return 'Agents';
+}
+
+function matchesAgentFilter(agent: TeamAppAgentNode, filter: AgentTreeFilter): boolean {
+    if (filter === 'attention') {
+        return agent.needsAttention || isBlockedStatus(agent.status);
+    }
+    if (filter === 'active') {
+        return (
+            isActiveStatus(agent.status)
+            || agent.waitingForServer
+            || agent.approvalState === 'starting locally'
+            || normalizeStatus(agent.protocolState).includes('waiting')
+            || normalizeStatus(agent.protocolState).includes('progress')
+        );
+    }
+    return true;
+}
+
+function filterAgentTree(agents: TeamAppAgentNode[], filter: AgentTreeFilter): TeamAppAgentNode[] {
+    if (filter === 'all') {
+        return agents;
+    }
+    const filtered: TeamAppAgentNode[] = [];
+    for (const agent of agents) {
+        const childMatches = filterAgentTree(agent.children, filter);
+        if (matchesAgentFilter(agent, filter) || childMatches.length > 0) {
+            filtered.push({
+                ...agent,
+                children: childMatches,
+            });
+        }
+    }
+    return filtered;
 }
 
 function progressCounts(agents: TeamAppAgentNode[]) {
@@ -178,8 +223,8 @@ class SessionNode extends vscode.TreeItem {
 }
 
 class AgentSectionNode extends vscode.TreeItem {
-    constructor(public readonly agents: TeamAppAgentNode[]) {
-        super('Agents', vscode.TreeItemCollapsibleState.Expanded);
+    constructor(public readonly agents: TeamAppAgentNode[], public readonly filter: AgentTreeFilter) {
+        super(filterLabel(filter), vscode.TreeItemCollapsibleState.Expanded);
         const attention = countAttention(agents);
         const counts = progressCounts(agents);
         const parts = [`${counts.total}`];
@@ -197,6 +242,9 @@ class AgentSectionNode extends vscode.TreeItem {
         }
         if (counts.waiting > 0) {
             parts.push(`${counts.waiting} waiting`);
+        }
+        if (filter !== 'all') {
+            parts.push(filter === 'active' ? 'active only' : 'attention only');
         }
         this.description = parts.join(' · ');
         this.iconPath = new vscode.ThemeIcon('organization');
@@ -288,8 +336,10 @@ class RestoreNode extends vscode.TreeItem {
 export class TeamAppSessionTreeProvider implements vscode.TreeDataProvider<TreeNode>, vscode.Disposable {
     private readonly didChangeTreeData = new vscode.EventEmitter<TreeNode | undefined | void>();
     private readonly subscription: vscode.Disposable;
+    private agentFilter: AgentTreeFilter;
 
-    constructor(private readonly client: WizardShellClient) {
+    constructor(private readonly client: WizardShellClient, initialFilter: AgentTreeFilter = 'all') {
+        this.agentFilter = initialFilter;
         this.subscription = client.onDidChangeState(() => this.refresh());
     }
 
@@ -302,6 +352,18 @@ export class TeamAppSessionTreeProvider implements vscode.TreeDataProvider<TreeN
 
     refresh(): void {
         this.didChangeTreeData.fire();
+    }
+
+    getAgentFilter(): AgentTreeFilter {
+        return this.agentFilter;
+    }
+
+    setAgentFilter(filter: AgentTreeFilter): void {
+        if (this.agentFilter === filter) {
+            return;
+        }
+        this.agentFilter = filter;
+        this.refresh();
     }
 
     getTreeItem(element: TreeNode): vscode.TreeItem {
@@ -337,6 +399,7 @@ export class TeamAppSessionTreeProvider implements vscode.TreeDataProvider<TreeN
         const agentSection = rootItems.find((item): item is AgentSectionNode => item instanceof AgentSectionNode);
         const restoreSection = rootItems.find((item): item is RestoreSectionNode => item instanceof RestoreSectionNode);
         return {
+            agentFilter: this.agentFilter,
             rootItems: rootSnapshots,
             session: sessionNode ? snapshots([sessionNode])[0] : null,
             activeInstances: activeSection ? snapshots((this.getChildren(activeSection) as TreeNode[]) || [], 0, true) : [],
@@ -347,6 +410,7 @@ export class TeamAppSessionTreeProvider implements vscode.TreeDataProvider<TreeN
 
     getChildren(element?: TreeNode): vscode.ProviderResult<TreeNode[]> {
         const state = this.client.getState();
+        const filteredAgents = filterAgentTree(state.agents, this.agentFilter);
         if (!element) {
             const items: TreeNode[] = [
                 new SessionNode(state),
@@ -355,7 +419,7 @@ export class TeamAppSessionTreeProvider implements vscode.TreeDataProvider<TreeN
                 items.push(new ActiveInstanceSectionNode(state.activeInstances));
             }
             if (state.agents.length > 0) {
-                items.push(new AgentSectionNode(state.agents));
+                items.push(new AgentSectionNode(filteredAgents, this.agentFilter));
             }
             if (state.recentRestoreSessions.length > 0) {
                 items.push(new RestoreSectionNode(state.recentRestoreSessions.slice(0, 8)));

@@ -233,6 +233,25 @@ describe('team-app-session-tree', () => {
         assert.match(String(workerChildren[0].tooltip), /erasmus: Pause here until the restore state is confirmed\./i);
     });
 
+    it('filters the tree to attention-only lanes when requested', () => {
+        const mod = loadModule();
+        const client = makeClient();
+        const provider = new mod.TeamAppSessionTreeProvider(client as never, 'attention');
+
+        const roots = provider.getChildren() as unknown as Array<Record<string, unknown>>;
+        assert.equal(roots[2].label, 'Needs Attention');
+        assert.match(String(roots[2].description), /attention only/);
+
+        const agentChildren = provider.getChildren(roots[2] as never) as unknown as Array<Record<string, unknown>>;
+        assert.equal(agentChildren.length, 1);
+        assert.equal(agentChildren[0].label, 'Erasmus');
+
+        const workerChildren = provider.getChildren(agentChildren[0] as never) as unknown as Array<Record<string, unknown>>;
+        assert.equal(workerChildren.length, 1);
+        assert.equal(workerChildren[0].label, 'worker 1');
+        assert.equal(workerChildren[0].description, 'blocked · needs action');
+    });
+
     it('builds a structured inspection snapshot for harness callers', () => {
         const mod = loadModule();
         const client = makeClient();
@@ -243,6 +262,7 @@ describe('team-app-session-tree', () => {
         const agents = snapshot.agents as Array<Record<string, unknown>>;
         const activeInstances = snapshot.activeInstances as Array<Record<string, unknown>>;
 
+        assert.equal(snapshot.agentFilter, 'all');
         assert.equal(rootItems.length, 4);
         assert.equal(rootItems[0]?.contextValue, 'wizard-session-root');
         assert.equal(rootItems[0]?.command, 'wizard-erasmus.openMainView');

@@ -229,24 +229,45 @@ function loadExtensionWithMocks() {
     class FakeTeamAppSessionTreeProvider {
         static instances: FakeTeamAppSessionTreeProvider[] = [];
         refreshCalls = 0;
-        constructor(_client: FakeTeamAppClient) {
+        agentFilter: 'all' | 'active' | 'attention' = 'all';
+        constructor(private readonly client: FakeTeamAppClient) {
             FakeTeamAppSessionTreeProvider.instances.push(this);
         }
         dispose(): void {}
         refresh(): void {
             this.refreshCalls += 1;
         }
+        setAgentFilter(filter: 'all' | 'active' | 'attention'): void {
+            this.agentFilter = filter;
+            this.refresh();
+        }
         inspectSnapshot() {
+            const rootItems = [
+                {
+                    label: 'Shell Session',
+                    description: 'idle · console',
+                    contextValue: 'wizard-session-root',
+                    tooltip: 'Runtime status: Disconnected',
+                    childCount: 0,
+                },
+            ];
+            const agents = this.client.getState().agents as Array<Record<string, unknown>>;
+            if (Array.isArray(agents) && agents.length > 0) {
+                rootItems.push({
+                    label: this.agentFilter === 'attention'
+                        ? 'Needs Attention'
+                        : (this.agentFilter === 'active' ? 'Active Agents' : 'Agents'),
+                    description: this.agentFilter === 'attention'
+                        ? '1 · attention only'
+                        : (this.agentFilter === 'active' ? '1 · active only' : '1'),
+                    contextValue: 'wizard-agent-section',
+                    tooltip: '',
+                    childCount: 1,
+                });
+            }
             return {
-                rootItems: [
-                    {
-                        label: 'Shell Session',
-                        description: 'idle · console',
-                        contextValue: 'wizard-session-root',
-                        tooltip: 'Runtime status: Disconnected',
-                        childCount: 0,
-                    },
-                ],
+                agentFilter: this.agentFilter,
+                rootItems,
                 session: {
                     label: 'Shell Session',
                     description: 'idle · console',
@@ -492,6 +513,9 @@ describe('extension integration', () => {
             'wizard-erasmus.flushRuntimeSnapshot',
             'wizard-erasmus.restoreSession',
             'wizard-erasmus.refreshTeams',
+            'wizard-erasmus.showAllAgents',
+            'wizard-erasmus.showActiveAgents',
+            'wizard-erasmus.showAttentionAgents',
             'wizard-erasmus.inspectState',
             'wizard-erasmus.inspectShellPresentation',
             'wizard-erasmus.inspectSessionTree',
@@ -764,6 +788,7 @@ describe('extension integration', () => {
         const result = await harness.commandHandlers.get('wizard-erasmus.inspectSessionTree')?.();
 
         assert.deepEqual(result, {
+            agentFilter: 'all',
             rootItems: [
                 {
                     label: 'Shell Session',
@@ -784,6 +809,49 @@ describe('extension integration', () => {
             agents: [],
             restores: [],
         });
+    });
+
+    it('switches the Sessions tree into the needs-attention filter', async () => {
+        const harness = loadExtensionWithMocks();
+        harness.extension.activate(harness.context as never);
+        harness.client.stateOverrides.agents = [
+            {
+                id: 'erasmus',
+                title: 'Erasmus',
+                status: 'running',
+                statusReason: '',
+                needsAttention: false,
+                provider: 'codex',
+                backend: 'pty',
+                approvalState: '',
+                protocolState: '',
+                waitingForServer: false,
+                serverWaitMs: 0,
+                children: [
+                    {
+                        id: 'worker-1',
+                        title: 'worker 1',
+                        status: 'blocked',
+                        statusReason: 'Needs review',
+                        needsAttention: true,
+                        provider: 'codex',
+                        backend: 'pty',
+                        approvalState: '',
+                        protocolState: '',
+                        waitingForServer: false,
+                        serverWaitMs: 0,
+                        children: [],
+                    },
+                ],
+            },
+        ];
+
+        await harness.commandHandlers.get('wizard-erasmus.showAttentionAgents')?.();
+        const result = await harness.commandHandlers.get('wizard-erasmus.inspectSessionTree')?.() as Record<string, unknown>;
+
+        assert.equal(result.agentFilter, 'attention');
+        const rootItems = result.rootItems as Array<Record<string, unknown>>;
+        assert.equal(rootItems[1]?.label, 'Needs Attention');
     });
 
     it('routes runtime-native recovery actions through the Team App client', async () => {

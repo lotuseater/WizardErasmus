@@ -162,6 +162,18 @@
         "icon": "$(refresh)"
       },
       {
+        "command": "wizard-erasmus.showAllAgents",
+        "title": "Wizard: Show All Agents"
+      },
+      {
+        "command": "wizard-erasmus.showActiveAgents",
+        "title": "Wizard: Show Active Agents"
+      },
+      {
+        "command": "wizard-erasmus.showAttentionAgents",
+        "title": "Wizard: Show Needs-Attention Agents"
+      },
+      {
         "command": "wizard-erasmus.focusAgent",
         "title": "Wizard: Focus Agent"
       },
@@ -223,6 +235,21 @@
           "command": "wizard-erasmus.restoreLatestSession",
           "when": "view == wizard-erasmus.shell || view == wizard-erasmus.teams",
           "group": "navigation@8"
+        },
+        {
+          "command": "wizard-erasmus.showAllAgents",
+          "when": "view == wizard-erasmus.teams",
+          "group": "navigation@9"
+        },
+        {
+          "command": "wizard-erasmus.showActiveAgents",
+          "when": "view == wizard-erasmus.teams",
+          "group": "navigation@10"
+        },
+        {
+          "command": "wizard-erasmus.showAttentionAgents",
+          "when": "view == wizard-erasmus.teams",
+          "group": "navigation@11"
         }
       ],
       "view/item/context": [
