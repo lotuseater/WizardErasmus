@@ -346,16 +346,19 @@ describe('embedded wizard client', () => {
         fs.rmSync(artifactRoot, { recursive: true, force: true });
     });
 
-    it('restores the latest embedded session snapshot without an external runtime', async () => {
+    it('restores the latest embedded session snapshot after a fresh extension-local reload', async () => {
         const artifactRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-embedded-restore-'));
         const mod = loadModule(artifactRoot);
         let snapshotPhase: 'empty' | 'created' = 'empty';
-        const service = {
+        const runtimeConfig = {
+            projectRoot: '/repo',
+            fenrus: { projectName: 'Fenrus' },
+            recovery: { staleMinutes: 8 },
+            team: { workerLaunchCommand: 'claude' },
+        };
+        const liveService = {
             getRuntimeConfig: () => ({
-                projectRoot: '/repo',
-                fenrus: { projectName: 'Fenrus' },
-                recovery: { staleMinutes: 8 },
-                team: { workerLaunchCommand: 'claude' },
+                ...runtimeConfig,
             }),
             loadSnapshot: async () => snapshotPhase === 'empty'
                 ? {
@@ -417,17 +420,74 @@ describe('embedded wizard client', () => {
                 killAll() {},
             },
         };
+        const ensured: Array<{ launchCommand?: string; prompt?: string }> = [];
+        const sent: string[] = [];
+        const reminders: string[] = [];
+        const idleService = {
+            getRuntimeConfig: () => ({
+                ...runtimeConfig,
+            }),
+            loadSnapshot: async () => ({
+                generatedAt: 3,
+                teams: [],
+                instances: [],
+                soloInstances: [],
+                events: [],
+                alerts: [],
+                stats: {
+                    rootTeams: 0,
+                    totalTeams: 0,
+                    totalMembers: 0,
+                    staleWorkers: 0,
+                    stuckWorkers: 0,
+                    soloInstances: 0,
+                    fenrusPresent: false,
+                },
+            }),
+            createTeam: async () => ({ team_id: 'unused' }),
+            sendTeamReminder: async (_team: unknown, message: string) => {
+                reminders.push(message);
+            },
+            sendWorkerReminder: async () => undefined,
+            loadResumePacket: async () => undefined,
+            runHealthCheck: async () => ({ ok: true }),
+            ensureLocalAgentProcess: (_agent: unknown, options?: { launchCommand?: string; prompt?: string }) => {
+                ensured.push(options || {});
+                return {
+                    output: 'restored terminal',
+                    sendInput(text: string) {
+                        sent.push(text);
+                    },
+                    kill() {},
+                };
+            },
+            processRegistry: {
+                get: () => undefined,
+                getAll: () => [],
+                killAll() {},
+            },
+        };
         const context = makeContext();
-        const client = new mod.EmbeddedWizardClient(context as never, { appendLine() {} } as never, service as never);
+        const client = new mod.EmbeddedWizardClient(context as never, { appendLine() {} } as never, liveService as never);
 
         await client.submitInitialPrompt('Restore local state');
         const paused = await client.closeRuntime();
-        const restored = await client.invokeRuntimeAction('restore_latest_session');
+
+        const restoredClient = new mod.EmbeddedWizardClient(makeContext() as never, { appendLine() {} } as never, idleService as never);
+        const restored = await restoredClient.invokeRuntimeAction('restore_latest_session');
 
         assert.equal(paused.connected, false);
         assert.equal(restored.connected, true);
         assert.equal(restored.sessionTitle, 'restoreable session');
         assert.ok(restored.recentRestoreSessions.length >= 1);
+        assert.match(restored.summaryText, /Restore local state/);
+        assert.equal(restored.selectedAgentDetails?.agentId, 'erasmus');
+
+        await restoredClient.sendTerminalText('status update', 'erasmus');
+        await restoredClient.submitFollowUp('Please continue the restore plan.');
+        assert.deepEqual(ensured, [{ launchCommand: 'claude', prompt: 'Coordinate restore' }]);
+        assert.deepEqual(sent, ['status update']);
+        assert.deepEqual(reminders, ['Please continue the restore plan.']);
 
         moduleCtor._load = moduleLoad;
         fs.rmSync(artifactRoot, { recursive: true, force: true });

@@ -18,7 +18,7 @@ const TERMINAL_TRACE_KEY = 'wizard-erasmus.embedded.terminalShowLowSignal';
 const STARTUP_PROFILE_KEY = 'wizard-erasmus.embedded.startupProfile';
 const MODEL_OVERRIDES_KEY = 'wizard-erasmus.embedded.modelOverrides';
 const LAUNCHER_OVERRIDES_KEY = 'wizard-erasmus.embedded.launcherOverrides';
-const PERSISTED_SESSION_VERSION = 1;
+const PERSISTED_SESSION_VERSION = 2;
 
 type LauncherOverride = 'default' | 'codex' | 'claude' | 'claude-code';
 
@@ -51,6 +51,7 @@ interface EmbeddedBuildResult {
     currentTeamId: string;
     selectedAgentId: string;
     selectedTerminalAgentId: string;
+    terminalsByAgent: Record<string, string>;
 }
 
 interface PersistedEmbeddedSession {
@@ -69,6 +70,8 @@ interface PersistedEmbeddedSession {
     modelOverrides: Record<string, string>;
     launcherOverrides: Record<string, LauncherOverride>;
     localChat: TeamAppChatLine[];
+    snapshot: TeamSnapshot;
+    terminalsByAgent: Record<string, string>;
 }
 
 interface EmbeddedSnapshotOptions {
@@ -84,6 +87,7 @@ interface EmbeddedSnapshotOptions {
     launcherOverrides: Record<string, LauncherOverride>;
     localChat: TeamAppChatLine[];
     recentRestoreEntries: TeamAppRecentRestoreEntry[];
+    persistedTerminalsByAgent?: Record<string, string>;
     service: EmbeddedWizardService;
 }
 
@@ -273,9 +277,10 @@ function processOutput(
     service: EmbeddedWizardService,
     member: AgentInfo,
     showLowSignal: boolean,
+    persistedOutput = '',
 ): string {
     const process = service.processRegistry.get(getAgentId(member));
-    const raw = process?.output || stringValue(member.last_output);
+    const raw = process?.output || stringValue(member.last_output) || persistedOutput;
     if (showLowSignal) {
         return raw;
     }
@@ -441,7 +446,12 @@ function buildEmbeddedInspect(snapshot: TeamSnapshot, options: EmbeddedSnapshotO
             erasmus_review: latestEvent?.summary || '',
             fenrus_review: '',
         };
-        terminalsByAgent[agentId] = processOutput(options.service, member, options.terminalShowLowSignal);
+        terminalsByAgent[agentId] = processOutput(
+            options.service,
+            member,
+            options.terminalShowLowSignal,
+            stringValue(options.persistedTerminalsByAgent?.[agentId]),
+        );
         if (needsAttention) {
             pendingResumeAgents.push({
                 agent_id: agentId,
@@ -557,6 +567,7 @@ function buildEmbeddedInspect(snapshot: TeamSnapshot, options: EmbeddedSnapshotO
         currentTeamId,
         selectedAgentId: state.selectedAgentId,
         selectedTerminalAgentId: state.selectedTerminalAgentId,
+        terminalsByAgent,
     };
 }
 
@@ -572,6 +583,10 @@ export class EmbeddedWizardClient implements WizardShellClient {
     private startupProfile: TeamAppStartupProfile;
     private modelOverrides: Record<string, string>;
     private launcherOverrides: Record<string, LauncherOverride>;
+    private restoredSnapshot: TeamSnapshot | undefined;
+    private restoredTerminalsByAgent: Record<string, string> = {};
+    private lastSnapshot: TeamSnapshot | undefined;
+    private lastTerminalsByAgent: Record<string, string> = {};
     private lastPersistedSignature = '';
     private activated = false;
     private manuallyDetached = false;
@@ -646,9 +661,9 @@ export class EmbeddedWizardClient implements WizardShellClient {
             this.manuallyDetached = false;
         }
         const runtime = this.service.getRuntimeConfig();
-        let snapshot: TeamSnapshot;
+        let liveSnapshot: TeamSnapshot;
         try {
-            snapshot = await this.service.loadSnapshot();
+            liveSnapshot = await this.service.loadSnapshot();
         } catch (error) {
             const fallback = disconnectedShellState(
                 runtime.projectRoot,
@@ -659,6 +674,8 @@ export class EmbeddedWizardClient implements WizardShellClient {
             fallback.lastError = error instanceof Error ? error.message : String(error);
             return this.updateState(fallback);
         }
+        const snapshot = this.snapshotForRefresh(liveSnapshot);
+        const usingRestoredSnapshot = snapshot === this.restoredSnapshot;
 
         const activeInstances = buildSyntheticActiveInstances(
             snapshot,
@@ -704,8 +721,11 @@ export class EmbeddedWizardClient implements WizardShellClient {
             launcherOverrides: this.launcherOverrides,
             localChat,
             recentRestoreEntries,
+            persistedTerminalsByAgent: usingRestoredSnapshot ? this.restoredTerminalsByAgent : undefined,
             service: this.service,
         });
+        this.lastSnapshot = snapshot;
+        this.lastTerminalsByAgent = built.terminalsByAgent;
         this.selectedTeamId = built.currentTeamId;
         this.selectedAgentId = built.selectedAgentId;
         this.selectedTerminalAgentId = built.selectedTerminalAgentId;
@@ -720,6 +740,8 @@ export class EmbeddedWizardClient implements WizardShellClient {
     async submitInitialPrompt(prompt: string): Promise<TeamAppShellState> {
         this.activated = true;
         this.manuallyDetached = false;
+        this.restoredSnapshot = undefined;
+        this.restoredTerminalsByAgent = {};
         const runtime = this.service.getRuntimeConfig();
         const created = await this.service.createTeam(buildTeamName(prompt), prompt, {
             workerLaunchCommand: workerLaunchCommand(this.startupProfile, runtime.team.workerLaunchCommand || 'claude'),
@@ -735,7 +757,7 @@ export class EmbeddedWizardClient implements WizardShellClient {
     }
 
     async submitFollowUp(prompt: string): Promise<TeamAppShellState> {
-        const snapshot = await this.service.loadSnapshot();
+        const snapshot = await this.loadAvailableSnapshot();
         const team = findTeamById(snapshot.teams, this.selectedTeamId) || snapshot.teams[0];
         if (!team) {
             return this.submitInitialPrompt(prompt);
@@ -779,7 +801,7 @@ export class EmbeddedWizardClient implements WizardShellClient {
         if (!targetId) {
             throw new Error('Select a local agent before sending terminal input.');
         }
-        const snapshot = await this.service.loadSnapshot();
+        const snapshot = await this.loadAvailableSnapshot();
         const team = findTeamById(snapshot.teams, this.selectedTeamId) || snapshot.teams[0];
         const member = team ? collectTeamMembers(team).find((candidate) => getAgentId(candidate) === targetId) : undefined;
         const runtime = this.service.getRuntimeConfig();
@@ -832,7 +854,7 @@ export class EmbeddedWizardClient implements WizardShellClient {
     }
 
     async invokeRuntimeAction(action: string, _timeoutMs?: number): Promise<TeamAppShellState> {
-        const snapshot = await this.service.loadSnapshot();
+        const snapshot = await this.loadAvailableSnapshot();
         const team = findTeamById(snapshot.teams, this.selectedTeamId) || snapshot.teams[0];
         const members = team ? collectTeamMembers(team) : [];
 
@@ -1042,7 +1064,7 @@ export class EmbeddedWizardClient implements WizardShellClient {
     }
 
     private async persistEmbeddedSession(state: TeamAppShellState): Promise<void> {
-        if (!state.connected || !this.selectedTeamId) {
+        if (!state.connected || !this.selectedTeamId || !this.lastSnapshot) {
             return;
         }
         const signature = this.persistSignature(state);
@@ -1068,6 +1090,8 @@ export class EmbeddedWizardClient implements WizardShellClient {
             modelOverrides: this.modelOverrides,
             launcherOverrides: this.launcherOverrides,
             localChat: this.localChatByTeam.get(this.selectedTeamId) || [],
+            snapshot: this.lastSnapshot,
+            terminalsByAgent: this.lastTerminalsByAgent,
         };
         await fsp.writeFile(targetPath, JSON.stringify(payload, null, 2), 'utf-8');
         this.lastPersistedSignature = signature;
@@ -1085,6 +1109,10 @@ export class EmbeddedWizardClient implements WizardShellClient {
         this.startupProfile = mergedStartupProfile(this.service.getRuntimeConfig(), parsed.startupProfile);
         this.modelOverrides = parsed.modelOverrides || {};
         this.launcherOverrides = parsed.launcherOverrides || {};
+        this.restoredSnapshot = parsed.snapshot;
+        this.restoredTerminalsByAgent = parsed.terminalsByAgent || {};
+        this.lastSnapshot = parsed.snapshot;
+        this.lastTerminalsByAgent = parsed.terminalsByAgent || {};
         if (this.selectedTeamId) {
             this.localChatByTeam.set(this.selectedTeamId, Array.isArray(parsed.localChat) ? parsed.localChat.slice(-12) : []);
         }
@@ -1097,6 +1125,20 @@ export class EmbeddedWizardClient implements WizardShellClient {
             this.context.workspaceState.update(MODEL_OVERRIDES_KEY, this.modelOverrides),
             this.context.workspaceState.update(LAUNCHER_OVERRIDES_KEY, this.launcherOverrides),
         ]);
+    }
+
+    private snapshotForRefresh(liveSnapshot: TeamSnapshot): TeamSnapshot {
+        if (liveSnapshot.teams.length > 0 || liveSnapshot.instances.length > 0 || liveSnapshot.soloInstances.length > 0) {
+            return liveSnapshot;
+        }
+        if (this.restoredSnapshot?.teams.length) {
+            return this.restoredSnapshot;
+        }
+        return liveSnapshot;
+    }
+
+    private async loadAvailableSnapshot(): Promise<TeamSnapshot> {
+        return this.snapshotForRefresh(await this.service.loadSnapshot());
     }
 
     private updateState(next: TeamAppShellState): TeamAppShellState {
