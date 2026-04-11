@@ -64,7 +64,7 @@
       },
       {
         "command": "wizard-erasmus.launchTeamApp",
-        "title": "Wizard: Start In-Editor Runtime (Legacy Alias)",
+        "title": "Wizard: Start In-Editor Runtime (Compatibility Alias)",
         "icon": "$(play)"
       },
       {
@@ -175,71 +175,11 @@
       },
       {
         "command": "wizard-erasmus.openAutomationPanel",
-        "title": "Wizard: Open In-Editor Runtime Shell"
+        "title": "Wizard: Open In-Editor Runtime Shell (Compatibility Alias)"
       },
       {
         "command": "wizard-erasmus.selfTest",
         "title": "Wizard: Self-Test"
-      },
-      {
-        "command": "wizard-erasmus.sendReminder",
-        "title": "Wizard: Send Reminder (Legacy)"
-      },
-      {
-        "command": "wizard-erasmus.restartWorker",
-        "title": "Wizard: Restart Worker (Legacy)"
-      },
-      {
-        "command": "wizard-erasmus.replaceWorker",
-        "title": "Wizard: Replace Worker (Legacy)"
-      },
-      {
-        "command": "wizard-erasmus.reassignSubtask",
-        "title": "Wizard: Reassign Subtask (Legacy)"
-      },
-      {
-        "command": "wizard-erasmus.escalateToFenrus",
-        "title": "Wizard: Escalate to Fenrus (Legacy)"
-      },
-      {
-        "command": "wizard-erasmus.readWorkerOutput",
-        "title": "Wizard: Read Output (Legacy)"
-      },
-      {
-        "command": "wizard-erasmus.pauseRecovery",
-        "title": "Wizard: Pause Recovery (Legacy)"
-      },
-      {
-        "command": "wizard-erasmus.addFenrusHelper",
-        "title": "Wizard: Add Fenrus (Legacy)"
-      },
-      {
-        "command": "wizard-erasmus.exportClaudeConversationInsights",
-        "title": "Wizard: Claude Insights (Legacy)"
-      },
-      {
-        "command": "wizard-erasmus.applyTeamworkProtocol",
-        "title": "Wizard: Apply Protocol (Legacy)"
-      },
-      {
-        "command": "wizard-erasmus.bootstrapTeam",
-        "title": "Wizard: Bootstrap Team (Legacy)"
-      },
-      {
-        "command": "wizard-erasmus.updateBeliefCard",
-        "title": "Wizard: Update Belief (Legacy)"
-      },
-      {
-        "command": "wizard-erasmus.setDependency",
-        "title": "Wizard: Set Dependency (Legacy)"
-      },
-      {
-        "command": "wizard-erasmus.seedDemoTeam",
-        "title": "Wizard: Seed Demo (Legacy)"
-      },
-      {
-        "command": "wizard-erasmus.toggleAutomationHints",
-        "title": "Wizard: Toggle Hints (Legacy)"
       }
     ],
     "menus": {
