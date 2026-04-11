@@ -85,6 +85,7 @@ def test_suite_requests_for_returns_expected_steps():
         "flushWizardSnapshot",
         "inspectWizardState",
         "inspectWizardShellPresentation",
+        "inspectWizardSessionTree",
         "getWindowState",
     ]
     assert json.loads(wizard_steps[3][1])["prompt"]
@@ -315,6 +316,49 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                 },
             },
         },
+        {
+            "action": "inspectWizardSessionTree",
+            "payload": {
+                "executed": "wizard-erasmus.inspectSessionTree",
+                "result": {
+                    "rootItems": [
+                        {
+                            "label": "Runtime Session",
+                            "description": "running · console",
+                            "contextValue": "wizard-session-root",
+                            "tooltip": "Runtime status: Connected",
+                            "childCount": 0,
+                        },
+                    ],
+                    "session": {
+                        "label": "Runtime Session",
+                        "description": "running · console",
+                        "contextValue": "wizard-session-root",
+                        "tooltip": "Runtime status: Connected",
+                        "childCount": 0,
+                    },
+                    "activeInstances": [
+                        {
+                            "label": "instance-1",
+                            "description": "console · running",
+                            "contextValue": "wizard-active-instance",
+                            "tooltip": "/tmp/cmd.json",
+                            "childCount": 0,
+                        },
+                    ],
+                    "agents": [
+                        {
+                            "label": "Erasmus",
+                            "description": "running",
+                            "contextValue": "wizard-agent",
+                            "tooltip": "",
+                            "childCount": 0,
+                        },
+                    ],
+                    "restores": [],
+                },
+            },
+        },
     ])
 
     assert validation["ok"] is True
@@ -331,6 +375,10 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
     assert validation["rendered_content_evidence_ok"] is True
     assert validation["rendered_terminal_lane_ok"] is True
     assert validation["meaningful_shell_content"] is True
+    assert validation["tree_root_ok"] is True
+    assert validation["tree_agents_ok"] is True
+    assert validation["tree_active_instances_ok"] is True
+    assert validation["tree_session_summary_ok"] is True
     assert validation["harness_local_instance"] is True
     assert validation["runtime_actions_ok"] is True
 
@@ -411,6 +459,19 @@ def test_validate_suite_results_rejects_nonlocal_wizard_instance(tmp_path):
                 },
             },
         },
+        {
+            "action": "inspectWizardSessionTree",
+            "payload": {
+                "executed": "wizard-erasmus.inspectSessionTree",
+                "result": {
+                    "rootItems": [],
+                    "session": None,
+                    "activeInstances": [],
+                    "agents": [],
+                    "restores": [],
+                },
+            },
+        },
     ])
 
     assert validation["ok"] is False
@@ -423,6 +484,10 @@ def test_validate_suite_results_rejects_nonlocal_wizard_instance(tmp_path):
     assert validation["rendered_terminal_selector_ok"] is True
     assert validation["rendered_content_evidence_ok"] is False
     assert validation["rendered_terminal_lane_ok"] is True
+    assert validation["tree_root_ok"] is False
+    assert validation["tree_agents_ok"] is False
+    assert validation["tree_active_instances_ok"] is False
+    assert validation["tree_session_summary_ok"] is False
     assert validation["runtime_actions_ok"] is False
 
 

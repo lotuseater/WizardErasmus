@@ -210,6 +210,29 @@ function loadExtensionWithMocks() {
         refresh(): void {
             this.refreshCalls += 1;
         }
+        inspectSnapshot() {
+            return {
+                rootItems: [
+                    {
+                        label: 'Shell Session',
+                        description: 'idle · console',
+                        contextValue: 'wizard-session-root',
+                        tooltip: 'Runtime status: Disconnected',
+                        childCount: 0,
+                    },
+                ],
+                session: {
+                    label: 'Shell Session',
+                    description: 'idle · console',
+                    contextValue: 'wizard-session-root',
+                    tooltip: 'Runtime status: Disconnected',
+                    childCount: 0,
+                },
+                activeInstances: [],
+                agents: [],
+                restores: [],
+            };
+        }
     }
 
     class FakeTeamAppShellViewProvider {
@@ -425,6 +448,7 @@ describe('extension integration', () => {
             'wizard-erasmus.refreshTeams',
             'wizard-erasmus.inspectState',
             'wizard-erasmus.inspectShellPresentation',
+            'wizard-erasmus.inspectSessionTree',
             'wizard-erasmus.getShellState',
             'wizard-erasmus.focusAgent',
             'wizard-erasmus.runHealthCheck',
@@ -652,6 +676,35 @@ describe('extension integration', () => {
             },
         });
         assert.equal(harness.shellProvider.openCalls, 1);
+    });
+
+    it('returns a structured session tree snapshot for harness callers', async () => {
+        const harness = loadExtensionWithMocks();
+        harness.extension.activate(harness.context as never);
+
+        const result = await harness.commandHandlers.get('wizard-erasmus.inspectSessionTree')?.();
+
+        assert.deepEqual(result, {
+            rootItems: [
+                {
+                    label: 'Shell Session',
+                    description: 'idle · console',
+                    contextValue: 'wizard-session-root',
+                    tooltip: 'Runtime status: Disconnected',
+                    childCount: 0,
+                },
+            ],
+            session: {
+                label: 'Shell Session',
+                description: 'idle · console',
+                contextValue: 'wizard-session-root',
+                tooltip: 'Runtime status: Disconnected',
+                childCount: 0,
+            },
+            activeInstances: [],
+            agents: [],
+            restores: [],
+        });
     });
 
     it('routes runtime-native recovery actions through the Team App client', async () => {

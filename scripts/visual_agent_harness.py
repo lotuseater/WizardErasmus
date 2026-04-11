@@ -606,6 +606,7 @@ def suite_requests_for(suite: str) -> list[tuple[str, str]]:
             ("flushWizardSnapshot", ""),
             ("inspectWizardState", ""),
             ("inspectWizardShellPresentation", ""),
+            ("inspectWizardSessionTree", ""),
             ("getWindowState", ""),
         ]
     if suite == "codex":
@@ -671,6 +672,20 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
             "reason": "missing wizard inspectShellPresentation result",
         }
 
+    tree_result = next(
+        (
+            item for item in results
+            if item.get("action") == "inspectWizardSessionTree"
+            and item.get("payload", {}).get("executed") == "wizard-erasmus.inspectSessionTree"
+        ),
+        None,
+    )
+    if tree_result is None:
+        return {
+            "ok": False,
+            "reason": "missing wizard inspectSessionTree result",
+        }
+
     state = inspect_result.get("payload", {}).get("result", {}).get("state", {})
     runtime_mode_ok = state.get("runtimeMode") in {"console", "standalone"}
     terminal_trace_enabled = bool(state.get("terminalShowLowSignal"))
@@ -727,6 +742,26 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         "summaryHasContent",
         "terminalHasContent",
     ))
+    tree_payload = tree_result.get("payload", {}).get("result", {})
+    root_items = tree_payload.get("rootItems", [])
+    tree_root_ok = any(
+        isinstance(entry, dict)
+        and entry.get("contextValue") == "wizard-session-root"
+        and entry.get("label")
+        for entry in root_items
+    )
+    tree_agents_ok = any(
+        isinstance(entry, dict)
+        and entry.get("contextValue") == "wizard-agent"
+        for entry in tree_payload.get("agents", [])
+    )
+    tree_active_instances_ok = any(
+        isinstance(entry, dict)
+        and entry.get("contextValue") == "wizard-active-instance"
+        for entry in tree_payload.get("activeInstances", [])
+    )
+    session_summary = tree_payload.get("session", {})
+    tree_session_summary_ok = isinstance(session_summary, dict) and bool(session_summary.get("description"))
     harness_root = (run_root / "team-app").resolve()
     active_instances = state.get("activeInstances", [])
     harness_local_instance = any(
@@ -772,6 +807,10 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
             and summary_panel_ok
             and terminal_panel_ok
             and meaningful_shell_content
+            and tree_root_ok
+            and tree_agents_ok
+            and tree_active_instances_ok
+            and tree_session_summary_ok
         ),
         "actual_runtime_mode": state.get("runtimeMode", ""),
         "runtime_mode_ok": runtime_mode_ok,
@@ -791,6 +830,10 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         "summary_panel_ok": summary_panel_ok,
         "terminal_panel_ok": terminal_panel_ok,
         "meaningful_shell_content": meaningful_shell_content,
+        "tree_root_ok": tree_root_ok,
+        "tree_agents_ok": tree_agents_ok,
+        "tree_active_instances_ok": tree_active_instances_ok,
+        "tree_session_summary_ok": tree_session_summary_ok,
         "harness_local_instance": harness_local_instance,
         "runtime_actions_ok": runtime_actions_ok,
         "active_instance_count": len(active_instances) if isinstance(active_instances, list) else 0,

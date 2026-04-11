@@ -196,6 +196,23 @@ describe('team-app-session-tree', () => {
         assert.match(String(restoreChildren[0].description), /saved/);
         assert.match(String(restoreChildren[0].tooltip), /Resume the review lane\./);
     });
+
+    it('builds a structured inspection snapshot for harness callers', () => {
+        const mod = loadModule();
+        const client = makeClient();
+        const provider = new mod.TeamAppSessionTreeProvider(client as never);
+
+        const snapshot = provider.inspectSnapshot() as Record<string, unknown>;
+        const rootItems = snapshot.rootItems as Array<Record<string, unknown>>;
+        const agents = snapshot.agents as Array<Record<string, unknown>>;
+        const activeInstances = snapshot.activeInstances as Array<Record<string, unknown>>;
+
+        assert.equal(rootItems.length, 4);
+        assert.equal(rootItems[0]?.contextValue, 'wizard-session-root');
+        assert.equal((snapshot.session as Record<string, unknown>).description, 'running · console · 2 pending · 1 incidents');
+        assert.equal(agents[0]?.contextValue, 'wizard-agent');
+        assert.equal(activeInstances[0]?.contextValue, 'wizard-active-instance');
+    });
 });
 
 moduleCtor._load = moduleLoad;

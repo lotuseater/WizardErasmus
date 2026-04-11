@@ -125,6 +125,14 @@
         "title": "Wizard Harness: Inspect Wizard State"
       },
       {
+        "command": "wizard-harness.inspectWizardShellPresentation",
+        "title": "Wizard Harness: Inspect Wizard Shell Presentation"
+      },
+      {
+        "command": "wizard-harness.inspectWizardSessionTree",
+        "title": "Wizard Harness: Inspect Wizard Session Tree"
+      },
+      {
         "command": "wizard-harness.restoreWizardSession",
         "title": "Wizard Harness: Restore Wizard Session"
       },

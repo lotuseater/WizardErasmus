@@ -148,7 +148,7 @@ python scripts/visual_agent_harness.py run-suite \
 
 Current suite flows are:
 
-- `wizard`: `ping`, `openWizardShell`, `launchWizardRuntime`, `refreshWizardShell`, `startWizardSession`, `sendWizardFollowUp`, `setWizardTerminalTrace`, `selectWizardTerminalAgent`, `forceWizardOversight`, `runWizardHealthSweep`, `flushWizardSnapshot`, `inspectWizardState`, `inspectWizardShellPresentation`, `getWindowState`
+- `wizard`: `ping`, `openWizardShell`, `launchWizardRuntime`, `refreshWizardShell`, `startWizardSession`, `sendWizardFollowUp`, `setWizardTerminalTrace`, `selectWizardTerminalAgent`, `forceWizardOversight`, `runWizardHealthSweep`, `flushWizardSnapshot`, `inspectWizardState`, `inspectWizardShellPresentation`, `inspectWizardSessionTree`, `getWindowState`
 - `codex`: `ping`, `openCodexSidebar`, `newCodexChat`, `getWindowState`
 - `claude`: `ping`, `openClaudeSidebar`, `newClaudeConversation`, `focusClaude`, `getWindowState`
 - `team-app`: `snapshot`, `inspect`
@@ -170,6 +170,10 @@ The shell inspector now also returns a `renderedHtmlSummary` block derived from
 stable render markers in the actual webview HTML. Harness validation uses that
 to confirm the in-editor shell sections and content snippets are really present,
 instead of trusting state-only flags.
+
+The `wizard` suite also inspects the Sessions tree so the harness can verify
+that the tree mirrors the live runtime shell summary instead of only checking
+the main webview.
 
 ## Control Channel
 
@@ -209,6 +213,7 @@ accepts high-level actions via `request.json`. Responses are appended to
 - `focusWizardAgent`
 - `inspectWizardState`
 - `inspectWizardShellPresentation`
+- `inspectWizardSessionTree`
 - `restoreWizardSession`
 - `getWindowState`
 - `executeCommand`

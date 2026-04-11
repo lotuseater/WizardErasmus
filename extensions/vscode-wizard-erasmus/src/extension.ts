@@ -375,6 +375,12 @@ export function activate(context: vscode.ExtensionContext) {
                 presentation: describeTeamAppShellPresentation(client.getState()),
             };
         }),
+        registerCommand('wizard-erasmus.inspectSessionTree', async () => {
+            await client.refresh({ autoLaunch: false });
+            return treeProvider && typeof (treeProvider as { inspectSnapshot?: () => Record<string, unknown> }).inspectSnapshot === 'function'
+                ? (treeProvider as { inspectSnapshot: () => Record<string, unknown> }).inspectSnapshot()
+                : { rootItems: [], session: null, activeInstances: [], agents: [], restores: [] };
+        }),
         registerCommand('wizard-erasmus.getShellState', async () => {
             await client.refresh({ autoLaunch: false });
             return client.getState();

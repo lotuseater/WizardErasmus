@@ -218,6 +218,10 @@ async function performAction(action, args) {
             const result = await vscode.commands.executeCommand('wizard-erasmus.inspectShellPresentation');
             return { executed: 'wizard-erasmus.inspectShellPresentation', result: result ?? null };
         }
+        case 'inspectWizardSessionTree': {
+            const result = await vscode.commands.executeCommand('wizard-erasmus.inspectSessionTree');
+            return { executed: 'wizard-erasmus.inspectSessionTree', result: result ?? null };
+        }
         case 'restoreWizardSession': {
             const targetPath = typeof args.path === 'string' ? args.path : '';
             if (!targetPath.trim()) {
@@ -338,6 +342,7 @@ function activate(context) {
         vscode.commands.registerCommand('wizard-harness.focusWizardAgent', (args) => performAction('focusWizardAgent', args || {})),
         vscode.commands.registerCommand('wizard-harness.inspectWizardState', () => performAction('inspectWizardState', {})),
         vscode.commands.registerCommand('wizard-harness.inspectWizardShellPresentation', () => performAction('inspectWizardShellPresentation', {})),
+        vscode.commands.registerCommand('wizard-harness.inspectWizardSessionTree', () => performAction('inspectWizardSessionTree', {})),
         vscode.commands.registerCommand('wizard-harness.restoreWizardSession', (args) => performAction('restoreWizardSession', args || {})),
         vscode.commands.registerCommand('wizard-harness.getWindowState', () => collectWindowState()),
     ];
