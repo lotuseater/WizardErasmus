@@ -42,6 +42,13 @@ function errorMessage(error: unknown): string {
     return String(error);
 }
 
+function isMissingInstanceError(error: unknown): boolean {
+    const message = errorMessage(error).toLowerCase();
+    return message.includes('instance not found')
+        || message.includes('target instance_id not found')
+        || message.includes('target instance not found');
+}
+
 function instanceIdFromResponse(response: TeamAppAutomationResponseEnvelope): string | undefined {
     return typeof response.instance_id === 'string'
         ? response.instance_id
@@ -115,6 +122,12 @@ export class TeamAppClient implements WizardShellClient {
 
     private async rememberConnection(): Promise<void> {
         await this.context.workspaceState.update(ACTIVE_CONNECTION_KEY, this.connection ?? null);
+    }
+
+    private async clearConnection(): Promise<void> {
+        this.connection = undefined;
+        this.lastSeq = 0;
+        await this.context.workspaceState.update(ACTIVE_CONNECTION_KEY, null);
     }
 
     private async restoreSavedConnection(): Promise<TeamAppStoredConnection | undefined> {
@@ -303,8 +316,7 @@ export class TeamAppClient implements WizardShellClient {
         } catch (error) {
             this.output.appendLine(`[wizard-erasmus] close_instance failed: ${errorMessage(error)}`);
         }
-        this.connection = undefined;
-        await this.context.workspaceState.update(ACTIVE_CONNECTION_KEY, null);
+        await this.clearConnection();
         const runtime = this.tryResolveRuntime();
         return this.updateState(withActiveInstances(
             disconnectedShellState(
@@ -463,8 +475,7 @@ export class TeamAppClient implements WizardShellClient {
     }
 
     async reconfigure(): Promise<void> {
-        this.connection = undefined;
-        await this.context.workspaceState.update(ACTIVE_CONNECTION_KEY, null);
+        await this.clearConnection();
         await this.refresh({ autoLaunch: false });
     }
 
@@ -475,10 +486,41 @@ export class TeamAppClient implements WizardShellClient {
             : typeof rawSnapshot.session_id === 'string'
                 ? rawSnapshot.session_id
                 : this.connection?.instanceId;
+        if (direct && state.activeInstances.some((entry) => entry.instance_id === direct || entry.session_id === direct)) {
+            return direct;
+        }
+        if (state.activeInstances.length === 1) {
+            return state.activeInstances[0].instance_id || state.activeInstances[0].session_id;
+        }
         if (!direct) {
             throw new Error('No Wizard runtime instance is connected yet.');
         }
         return direct;
+    }
+
+    private async handleMissingInstance(command: string, originalError: unknown): Promise<never> {
+        this.output.appendLine(
+            `[wizard-erasmus] ${command} targeted a missing instance; disconnecting stale attachment: ${errorMessage(originalError)}`,
+        );
+        await this.clearConnection();
+        const runtime = this.tryResolveRuntime();
+        const activeInstances = this.listActiveInstances();
+        this.updateState(withActiveInstances(
+            disconnectedShellState(
+                runtime?.repoRoot || this.currentState.repoRoot,
+                runtime?.mode || 'unresolved',
+                runtime?.executablePath || '',
+                activeInstances.length > 0
+                    ? 'The previously connected Wizard session is gone. Attach one of the remaining live sessions below, or start a new one.'
+                    : 'The previously connected Wizard session is gone. Start a new Wizard session or runtime to continue.',
+            ),
+            activeInstances,
+        ));
+        throw new Error(
+            activeInstances.length > 0
+                ? 'The selected Wizard session is no longer available. The extension refreshed the live session list. Attach a live session and retry the action if needed.'
+                : 'The selected Wizard session is no longer available. The extension disconnected from the stale run. Start a new session and retry the action if needed.',
+        );
     }
 
     private async waitUntilReady(): Promise<void> {
@@ -533,12 +575,14 @@ export class TeamAppClient implements WizardShellClient {
         try {
             return await execute();
         } catch (error) {
+            if (isMissingInstanceError(error)) {
+                await this.handleMissingInstance(cmd, error);
+            }
             if (!autoLaunch) {
                 throw error;
             }
             this.output.appendLine(`[wizard-erasmus] ${cmd} failed against current runtime, relaunching: ${errorMessage(error)}`);
-            this.connection = undefined;
-            await this.context.workspaceState.update(ACTIVE_CONNECTION_KEY, null);
+            await this.clearConnection();
             await this.launchRuntime();
             return execute();
         }

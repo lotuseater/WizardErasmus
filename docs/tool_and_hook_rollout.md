@@ -2,6 +2,9 @@
 
 This document is the safe path for enabling Wizard tooling on another PC.
 
+For the Windows-specific Team App and VS Code extension behavior summary, see
+[team_app_windows_tools_and_hooks.md](./team_app_windows_tools_and_hooks.md).
+
 Do not enable every Wizard MCP server, tool, and hook at once. That has already
 caused instability. Treat rollout as an experiment ladder: one new MCP tool or
 one new advisory hook per step, with canaries after every change.

@@ -67,6 +67,14 @@ function makeConnection(root: string, name: string) {
     };
 }
 
+function beaconTimestamps(ageMs = 100, activityAgeMs = Math.max(0, ageMs - 25)) {
+    const now = Date.now();
+    return {
+        heartbeat_ts: now - ageMs,
+        last_activity_ts: now - activityAgeMs,
+    };
+}
+
 async function respondOnce(cmdPath: string, respPath: string, payload: object): Promise<void> {
     const deadline = Date.now() + 5000;
     while (Date.now() < deadline) {
@@ -80,6 +88,33 @@ async function respondOnce(cmdPath: string, respPath: string, payload: object): 
         await delay(25);
     }
     throw new Error(`timed out waiting for request file ${cmdPath}`);
+}
+
+async function respondWhen(
+    cmdPath: string,
+    respPath: string,
+    predicate: (request: Record<string, unknown>) => boolean,
+    payload: Record<string, unknown>,
+): Promise<void> {
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+        if (fs.existsSync(cmdPath)) {
+            const content = fs.readFileSync(cmdPath, 'utf-8');
+            if (content.trim()) {
+                const request = JSON.parse(content) as Record<string, unknown>;
+                if (predicate(request)) {
+                    const response = {
+                        ...payload,
+                        seq: typeof payload.seq === 'number' ? payload.seq : request.seq,
+                    };
+                    fs.appendFileSync(respPath, `${JSON.stringify(response)}\n`, 'utf-8');
+                    return;
+                }
+            }
+        }
+        await delay(25);
+    }
+    throw new Error(`timed out waiting for matching request file ${cmdPath}`);
 }
 
 function loadTeamAppClientModule(overrides: {
@@ -160,8 +195,7 @@ describe('team-app client', () => {
             run_artifact_dir: connection.runArtifactDir,
             run_log_path: path.join(connection.runArtifactDir, 'run.log'),
             restore_state_path: path.join(connection.runArtifactDir, 'restore.json'),
-            heartbeat_ts: 50,
-            last_activity_ts: 60,
+            ...beaconTimestamps(50, 40),
         }];
 
         const mod = loadTeamAppClientModule({
@@ -223,8 +257,7 @@ describe('team-app client', () => {
                 run_artifact_dir: first.runArtifactDir,
                 run_log_path: path.join(first.runArtifactDir, 'run.log'),
                 restore_state_path: path.join(first.runArtifactDir, 'restore.json'),
-                heartbeat_ts: 10,
-                last_activity_ts: 10,
+                ...beaconTimestamps(120, 110),
             },
             {
                 runtime_mode: 'standalone' as const,
@@ -241,8 +274,7 @@ describe('team-app client', () => {
                 run_artifact_dir: second.runArtifactDir,
                 run_log_path: path.join(second.runArtifactDir, 'run.log'),
                 restore_state_path: path.join(second.runArtifactDir, 'restore.json'),
-                heartbeat_ts: 20,
-                last_activity_ts: 20,
+                ...beaconTimestamps(80, 70),
             },
         ];
 
@@ -296,8 +328,7 @@ describe('team-app client', () => {
             run_artifact_dir: connection.runArtifactDir,
             run_log_path: path.join(connection.runArtifactDir, 'run.log'),
             restore_state_path: path.join(connection.runArtifactDir, 'restore.json'),
-            heartbeat_ts: 30,
-            last_activity_ts: 30,
+            ...beaconTimestamps(60, 50),
         }];
 
         const mod = loadTeamAppClientModule({
@@ -402,8 +433,7 @@ describe('team-app client', () => {
                 run_artifact_dir: connection.runArtifactDir,
                 run_log_path: path.join(connection.runArtifactDir, 'run.log'),
                 restore_state_path: path.join(connection.runArtifactDir, 'restore.json'),
-                heartbeat_ts: 10,
-                last_activity_ts: 20,
+                ...beaconTimestamps(70, 55),
             }],
         });
 
@@ -505,8 +535,7 @@ describe('team-app client', () => {
                 run_artifact_dir: foreignConnection.runArtifactDir,
                 run_log_path: path.join(foreignConnection.runArtifactDir, 'run.log'),
                 restore_state_path: path.join(foreignConnection.runArtifactDir, 'restore.json'),
-                heartbeat_ts: 30,
-                last_activity_ts: 30,
+                ...beaconTimestamps(100, 85),
             },
             {
                 runtime_mode: 'console' as const,
@@ -523,8 +552,7 @@ describe('team-app client', () => {
                 run_artifact_dir: harnessConnection.runArtifactDir,
                 run_log_path: path.join(harnessConnection.runArtifactDir, 'run.log'),
                 restore_state_path: path.join(harnessConnection.runArtifactDir, 'restore.json'),
-                heartbeat_ts: 40,
-                last_activity_ts: 40,
+                ...beaconTimestamps(75, 65),
             },
         ];
 
@@ -580,8 +608,7 @@ describe('team-app client', () => {
                 run_artifact_dir: connection.runArtifactDir,
                 run_log_path: path.join(connection.runArtifactDir, 'run.log'),
                 restore_state_path: path.join(connection.runArtifactDir, 'restore.json'),
-                heartbeat_ts: 50,
-                last_activity_ts: 60,
+                ...beaconTimestamps(50, 40),
             }],
         });
 
@@ -669,8 +696,7 @@ describe('team-app client', () => {
                 run_artifact_dir: connection.runArtifactDir,
                 run_log_path: path.join(connection.runArtifactDir, 'run.log'),
                 restore_state_path: path.join(connection.runArtifactDir, 'restore.json'),
-                heartbeat_ts: 10,
-                last_activity_ts: 20,
+                ...beaconTimestamps(90, 75),
             }],
         });
 
@@ -736,8 +762,7 @@ describe('team-app client', () => {
                 run_artifact_dir: connection.runArtifactDir,
                 run_log_path: path.join(connection.runArtifactDir, 'run.log'),
                 restore_state_path: path.join(connection.runArtifactDir, 'restore.json'),
-                heartbeat_ts: 10,
-                last_activity_ts: 20,
+                ...beaconTimestamps(90, 75),
             }],
         });
 
@@ -810,8 +835,7 @@ describe('team-app client', () => {
                 run_artifact_dir: connection.runArtifactDir,
                 run_log_path: path.join(connection.runArtifactDir, 'run.log'),
                 restore_state_path: path.join(connection.runArtifactDir, 'restore.json'),
-                heartbeat_ts: 10,
-                last_activity_ts: 20,
+                ...beaconTimestamps(90, 75),
             }],
         });
 
@@ -916,8 +940,7 @@ describe('team-app client', () => {
                 run_artifact_dir: connection.runArtifactDir,
                 run_log_path: path.join(connection.runArtifactDir, 'run.log'),
                 restore_state_path: path.join(connection.runArtifactDir, 'restore.json'),
-                heartbeat_ts: 50,
-                last_activity_ts: 60,
+                ...beaconTimestamps(50, 40),
             }],
         });
 
@@ -960,6 +983,95 @@ describe('team-app client', () => {
         assert.equal(sent.instance_id, 'runtime-instance');
         assert.equal(sent.action, 'force_oversight');
         assert.equal((state as { watchdogState?: string }).watchdogState, 'healthy');
+
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+        moduleCtor._load = moduleLoad;
+    });
+
+    it('disconnects from a stale instance when a runtime action reports instance not found', async () => {
+        const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-team-app-client-'));
+        const connection = makeConnection(tempRoot, 'runtime-stale');
+        const store = new Map<string, unknown>([[ACTIVE_CONNECTION_KEY, connection]]);
+        const context = makeContext(store);
+        const outputLines: string[] = [];
+        const output = { appendLine(message: string) { outputLines.push(message); } };
+
+        const activeInstances = [{
+            runtime_mode: 'console' as const,
+            instance_id: 'replacement-instance',
+            session_id: 'replacement-instance',
+            automation_prefix: 'runtime-stale',
+            pid: 111,
+            hwnd: 222,
+            phase: 'running',
+            cmd_path: connection.cmdPath,
+            resp_path: connection.respPath,
+            events_path: connection.eventsPath,
+            artifact_dir: connection.artifactDir,
+            run_artifact_dir: connection.runArtifactDir,
+            run_log_path: path.join(connection.runArtifactDir, 'run.log'),
+            restore_state_path: path.join(connection.runArtifactDir, 'restore.json'),
+            ...beaconTimestamps(50, 40),
+        }];
+
+        const mod = loadTeamAppClientModule({
+            readActiveInstances: () => activeInstances,
+        });
+
+        const client = new mod.TeamAppClient(context as never, output as never);
+        const inspectResponder = respondOnce(connection.cmdPath, connection.respPath, {
+            seq: 1,
+            status: 'ok',
+            instance_id: 'stale-instance',
+            snapshot: {
+                session_title: 'Runtime Action Session',
+                phase: 'running',
+                active_provider_by_agent: {},
+                session_backend_by_agent: {},
+                agent_status_by_agent: {},
+                tree_children_by_agent: {},
+            },
+            terminals_by_agent: {},
+        });
+        await client.refresh({ autoLaunch: false });
+        await inspectResponder;
+        fs.writeFileSync(connection.cmdPath, '', 'utf-8');
+
+        const refreshResponder = respondWhen(connection.cmdPath, connection.respPath, (request) => (
+            request.cmd === 'inspect' && request.seq === 2
+        ), {
+            status: 'ok',
+            instance_id: 'stale-instance',
+            snapshot: {
+                session_title: 'Runtime Action Session',
+                phase: 'running',
+                active_provider_by_agent: {},
+                session_backend_by_agent: {},
+                agent_status_by_agent: {},
+                tree_children_by_agent: {},
+            },
+            terminals_by_agent: {},
+        });
+        const actionResponder = respondWhen(connection.cmdPath, connection.respPath, (request) => (
+            request.cmd === 'ui_invoke' && request.seq === 3
+        ), {
+            status: 'error',
+            error: { message: 'Recovery action failed: Instance not found' },
+        });
+
+        await assert.rejects(
+            () => client.invokeRuntimeAction('resume_pending_agents'),
+            /The selected Wizard session is no longer available/,
+        );
+        await refreshResponder;
+        await actionResponder;
+
+        const state = client.getState();
+        assert.equal(state.connected, false);
+        assert.equal(state.activeInstances.length, 1);
+        assert.equal(state.activeInstances[0]?.instance_id, 'replacement-instance');
+        assert.equal(store.get(ACTIVE_CONNECTION_KEY), null);
+        assert.equal(outputLines.some((line) => line.includes('targeted a missing instance')), true);
 
         fs.rmSync(tempRoot, { recursive: true, force: true });
         moduleCtor._load = moduleLoad;

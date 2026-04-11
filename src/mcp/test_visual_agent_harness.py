@@ -105,6 +105,7 @@ def test_suite_requests_for_returns_expected_steps():
         "launchWizardRuntime",
         "refreshWizardShell",
         "startWizardSession",
+        "waitForWizardCondition",
         "inspectWizardState",
         "sendWizardFollowUp",
         "selectWizardFirstWorkerAgent",
@@ -117,6 +118,7 @@ def test_suite_requests_for_returns_expected_steps():
         "inspectWizardState",
         "closeWizardRuntime",
         "restoreLatestWizardSession",
+        "waitForWizardCondition",
         "inspectWizardState",
         "sendWizardFollowUp",
         "sendWizardTerminalText",
@@ -129,15 +131,18 @@ def test_suite_requests_for_returns_expected_steps():
         "getWindowState",
     ]
     assert json.loads(wizard_steps[3][1])["prompt"]
-    assert json.loads(wizard_steps[5][1])["prompt"]
-    assert wizard_steps[6][1] == ""
-    assert json.loads(wizard_steps[7][1])["text"] == "status from selected worker"
-    assert json.loads(wizard_steps[9][1])["enabled"] is True
-    assert json.loads(wizard_steps[17][1])["prompt"]
-    assert json.loads(wizard_steps[18][1])["text"] == "status after restore"
-    assert json.loads(wizard_steps[22][1])["contextValue"] == "wizard-agent"
-    assert json.loads(wizard_steps[23][1])["contextValue"] == "wizard-active-instance"
-    assert json.loads(wizard_steps[24][1])["contextValue"] == "wizard-restore"
+    assert json.loads(wizard_steps[4][1])["condition"] == "workers_ready"
+    assert json.loads(wizard_steps[6][1])["prompt"]
+    assert wizard_steps[7][1] == ""
+    assert json.loads(wizard_steps[8][1])["text"] == "status from selected worker"
+    assert json.loads(wizard_steps[10][1])["enabled"] is True
+    assert wizard_steps[16][0] == "restoreLatestWizardSession"
+    assert json.loads(wizard_steps[17][1])["condition"] == "restore_ready"
+    assert json.loads(wizard_steps[19][1])["prompt"]
+    assert json.loads(wizard_steps[20][1])["text"] == "status after restore"
+    assert json.loads(wizard_steps[24][1])["contextValue"] == "wizard-agent"
+    assert json.loads(wizard_steps[25][1])["contextValue"] == "wizard-active-instance"
+    assert json.loads(wizard_steps[26][1])["contextValue"] == "wizard-restore"
     assert [action for action, _ in MODULE.suite_requests_for("codex")] == ["openCodexSidebar", "newCodexChat", "getWindowState"]
     assert [action for action, _ in MODULE.suite_requests_for("claude")] == ["openClaudeSidebar", "newClaudeConversation", "focusClaude", "getWindowState"]
     assert [action for action, _ in MODULE.suite_requests_for("team-app")] == ["snapshot", "inspect"]
@@ -259,6 +264,112 @@ def test_command_run_suite_executes_ping_then_suite_actions(monkeypatch, tmp_pat
     assert saved["last_request_seq"] == 4
 
 
+def test_wait_for_wizard_condition_polls_until_workers_are_ready(monkeypatch, tmp_path):
+    run_root = tmp_path / "wizard-run"
+    run_root.mkdir(parents=True)
+    request_path = run_root / "control" / "request.json"
+    response_path = run_root / "control" / "responses.jsonl"
+    attempts = []
+
+    def fake_send_request(run_root_arg, request_path_arg, response_path_arg, next_seq, action, args_json, timeout):
+        attempts.append((next_seq, action, args_json))
+        payload = {
+            "status": "ok",
+            "seq": next_seq,
+            "action": action,
+            "payload": {
+                "executed": "wizard-erasmus.inspectState",
+                "result": {
+                    "state": {
+                        "connected": True,
+                        "sessionTitle": "Runtime Session",
+                        "agents": [],
+                        "recentRestoreSessions": [],
+                    },
+                    "runtimeDiagnostics": {
+                        "processRegistryIds": [],
+                    },
+                },
+            },
+        }
+        if len(attempts) >= 2:
+            payload["payload"]["result"]["state"]["agents"] = [
+                {"id": "worker-1"},
+                {"id": "worker-2"},
+                {"id": "worker-3"},
+            ]
+            payload["payload"]["result"]["runtimeDiagnostics"]["processRegistryIds"] = [
+                "worker-1",
+                "worker-2",
+                "worker-3",
+            ]
+        return payload
+
+    monkeypatch.setattr(MODULE, "_send_request", fake_send_request)
+    monkeypatch.setattr(MODULE.time, "sleep", lambda _: None)
+
+    next_seq, result = MODULE._wait_for_wizard_condition(
+        run_root,
+        request_path,
+        response_path,
+        4,
+        2.0,
+        "workers_ready",
+    )
+
+    assert next_seq == 6
+    assert result["status"] == "ok"
+    assert result["payload"]["condition"] == "workers_ready"
+    assert result["payload"]["result"]["workerIds"] == ["worker-1", "worker-2", "worker-3"]
+    assert [call[1] for call in attempts] == ["inspectWizardState", "inspectWizardState"]
+
+
+def test_command_run_suite_handles_wizard_wait_steps(monkeypatch, tmp_path):
+    run_root = tmp_path / "wizard-run"
+    run_root.mkdir(parents=True)
+    MODULE.write_json(run_root / "state.json", {
+        "suite": "wizard",
+        "last_request_seq": 0,
+    })
+
+    calls = []
+
+    def fake_send_request(run_root_arg, request_path, response_path, next_seq, action, args_json, timeout):
+        calls.append((next_seq, action, args_json))
+        return {
+            "status": "ok",
+            "seq": next_seq,
+            "action": action,
+            "payload": {"executed": action, "result": {}},
+        }
+
+    def fake_wait(run_root_arg, request_path, response_path, next_seq, timeout, condition):
+        calls.append((next_seq + 1, "waitForWizardCondition", condition))
+        return next_seq + 1, {
+            "status": "ok",
+            "seq": next_seq + 1,
+            "action": "waitForWizardCondition",
+            "payload": {
+                "executed": "wizard-wait-condition",
+                "condition": condition,
+                "result": {},
+            },
+        }
+
+    monkeypatch.setattr(MODULE, "_send_request", fake_send_request)
+    monkeypatch.setattr(MODULE, "_wait_for_wizard_condition", fake_wait)
+    monkeypatch.setattr(MODULE, "validate_suite_results", lambda run_root_arg, suite, results: {"ok": True})
+
+    rc = MODULE.command_run_suite(SimpleNamespace(run_root=str(run_root), timeout=1.0))
+
+    saved = MODULE.load_state(run_root)
+    assert rc == 0
+    assert calls[0] == (1, "ping", "")
+    assert any(call[1] == "waitForWizardCondition" and call[2] == "workers_ready" for call in calls)
+    assert any(call[1] == "waitForWizardCondition" and call[2] == "restore_ready" for call in calls)
+    assert saved["last_request_seq"] == len(calls)
+
+
 def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
     run_root = tmp_path / "wizard-run"
     team_app_root = run_root / "team-app"
@@ -274,6 +385,17 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                 "result": {
                     "accepted": True,
                     "action": "start-session",
+                },
+            },
+        },
+        {
+            "action": "waitForWizardCondition",
+            "status": "ok",
+            "payload": {
+                "executed": "wizard-wait-condition",
+                "condition": "workers_ready",
+                "result": {
+                    "workerIds": ["worker-1", "worker-2", "worker-3"],
                 },
             },
         },
@@ -400,6 +522,17 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                     "connected": True,
                     "sessionTitle": "Runtime Session",
                     "runtimeMode": "extension",
+                },
+            },
+        },
+        {
+            "action": "waitForWizardCondition",
+            "status": "ok",
+            "payload": {
+                "executed": "wizard-wait-condition",
+                "condition": "restore_ready",
+                "result": {
+                    "recentRestoreCount": 1,
                 },
             },
         },
@@ -585,6 +718,8 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
     ])
 
     assert validation["ok"] is True
+    assert validation["workers_wait_ok"] is True
+    assert validation["restore_wait_ok"] is True
     assert validation["runtime_mode_ok"] is True
     assert validation["terminal_trace_enabled"] is True
     assert validation["selected_terminal_ok"] is True

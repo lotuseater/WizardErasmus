@@ -54,6 +54,14 @@ function loadRuntimeHostModule(overrides: {
     return require('../src/team-app-runtime-host') as typeof import('../src/team-app-runtime-host');
 }
 
+function beaconTimestamps(ageMs = 100, activityAgeMs = Math.max(0, ageMs - 25)) {
+    const now = Date.now();
+    return {
+        heartbeat_ts: now - ageMs,
+        last_activity_ts: now - activityAgeMs,
+    };
+}
+
 describe('team-app runtime host', () => {
     it('filters and sorts active instances by the configured artifact root', () => {
         const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-runtime-host-'));
@@ -85,8 +93,7 @@ describe('team-app runtime host', () => {
                     run_artifact_dir: path.join(foreignRoot, 'runs'),
                     run_log_path: path.join(foreignRoot, 'runs', 'run.log'),
                     restore_state_path: path.join(foreignRoot, 'runs', 'restore.json'),
-                    heartbeat_ts: 10,
-                    last_activity_ts: 10,
+                    ...beaconTimestamps(120, 110),
                 },
                 {
                     runtime_mode: 'console',
@@ -103,8 +110,7 @@ describe('team-app runtime host', () => {
                     run_artifact_dir: path.join(harnessRoot, 'older', 'runs'),
                     run_log_path: path.join(harnessRoot, 'older', 'runs', 'run.log'),
                     restore_state_path: path.join(harnessRoot, 'older', 'runs', 'restore.json'),
-                    heartbeat_ts: 20,
-                    last_activity_ts: 20,
+                    ...beaconTimestamps(80, 70),
                 },
                 {
                     runtime_mode: 'console',
@@ -121,8 +127,7 @@ describe('team-app runtime host', () => {
                     run_artifact_dir: path.join(harnessRoot, 'newer', 'runs'),
                     run_log_path: path.join(harnessRoot, 'newer', 'runs', 'run.log'),
                     restore_state_path: path.join(harnessRoot, 'newer', 'runs', 'restore.json'),
-                    heartbeat_ts: 30,
-                    last_activity_ts: 30,
+                    ...beaconTimestamps(40, 30),
                 },
             ],
         });
@@ -134,6 +139,66 @@ describe('team-app runtime host', () => {
             'harness-instance-newer',
             'harness-instance-older',
         ]);
+
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+        moduleCtor._load = moduleLoad;
+    });
+
+    it('drops stale beacon entries before presenting active instances', () => {
+        const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-runtime-host-'));
+        const harnessRoot = path.join(tempRoot, 'harness');
+        const mod = loadRuntimeHostModule({
+            loadTeamAppSettings: () => ({
+                artifactRoot: harnessRoot,
+            }),
+            resolveTeamAppRuntime: () => ({
+                repoRoot: '/repo',
+                mode: 'console',
+                executablePath: '/repo/build-host/wizard_team_app_console',
+                artifactRoot: harnessRoot,
+            }),
+            readActiveInstances: () => [
+                {
+                    runtime_mode: 'console',
+                    instance_id: 'stale-instance',
+                    session_id: 'stale-session',
+                    automation_prefix: 'stale',
+                    pid: 1,
+                    hwnd: 0,
+                    phase: 'running',
+                    cmd_path: path.join(harnessRoot, 'stale', 'transient', 'cmd.json'),
+                    resp_path: path.join(harnessRoot, 'stale', 'transient', 'resp.jsonl'),
+                    events_path: path.join(harnessRoot, 'stale', 'transient', 'events.jsonl'),
+                    artifact_dir: path.join(harnessRoot, 'stale', 'transient'),
+                    run_artifact_dir: path.join(harnessRoot, 'stale', 'runs'),
+                    run_log_path: path.join(harnessRoot, 'stale', 'runs', 'run.log'),
+                    restore_state_path: path.join(harnessRoot, 'stale', 'runs', 'restore.json'),
+                    ...beaconTimestamps(20_000, 19_000),
+                },
+                {
+                    runtime_mode: 'console',
+                    instance_id: 'fresh-instance',
+                    session_id: 'fresh-session',
+                    automation_prefix: 'fresh',
+                    pid: 2,
+                    hwnd: 0,
+                    phase: 'running',
+                    cmd_path: path.join(harnessRoot, 'fresh', 'transient', 'cmd.json'),
+                    resp_path: path.join(harnessRoot, 'fresh', 'transient', 'resp.jsonl'),
+                    events_path: path.join(harnessRoot, 'fresh', 'transient', 'events.jsonl'),
+                    artifact_dir: path.join(harnessRoot, 'fresh', 'transient'),
+                    run_artifact_dir: path.join(harnessRoot, 'fresh', 'runs'),
+                    run_log_path: path.join(harnessRoot, 'fresh', 'runs', 'run.log'),
+                    restore_state_path: path.join(harnessRoot, 'fresh', 'runs', 'restore.json'),
+                    ...beaconTimestamps(300, 250),
+                },
+            ],
+        });
+
+        const host = new mod.FileTeamAppRuntimeHost({} as never);
+        const entries = host.listActiveInstances();
+
+        assert.deepEqual(entries.map((entry) => entry.instance_id), ['fresh-instance']);
 
         fs.rmSync(tempRoot, { recursive: true, force: true });
         moduleCtor._load = moduleLoad;

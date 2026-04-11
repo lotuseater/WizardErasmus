@@ -16,6 +16,28 @@ import {
     TeamAppStoredConnection,
 } from './team-app-types';
 
+const DEFAULT_BEACON_STALE_MS = 15_000;
+
+function beaconStaleMs(): number {
+    const raw = (process.env.WIZARD_TEAM_APP_BEACON_STALE_MS || '').trim();
+    if (!raw) {
+        return DEFAULT_BEACON_STALE_MS;
+    }
+    const parsed = Number.parseInt(raw, 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_BEACON_STALE_MS;
+}
+
+function isFreshBeaconEntry(entry: TeamAppActiveInstance, nowMs: number, staleMs: number): boolean {
+    const heartbeat = entry.heartbeat_ts || 0;
+    if (heartbeat <= 0) {
+        return true;
+    }
+    if (nowMs <= heartbeat) {
+        return true;
+    }
+    return nowMs - heartbeat <= staleMs;
+}
+
 export interface TeamAppRuntimeHost {
     artifactRootOverride(): string | undefined;
     resolveRuntime(): TeamAppResolvedRuntime;
@@ -39,10 +61,14 @@ export class FileTeamAppRuntimeHost implements TeamAppRuntimeHost {
     }
 
     listActiveInstances(): TeamAppActiveInstance[] {
+        const nowMs = Date.now();
+        const staleMs = beaconStaleMs();
         return filterActiveInstancesForArtifactRoot(
             readActiveInstances(),
             this.artifactRootOverride(),
-        ).sort((left, right) => (right.heartbeat_ts || 0) - (left.heartbeat_ts || 0));
+        )
+            .filter((entry) => isFreshBeaconEntry(entry, nowMs, staleMs))
+            .sort((left, right) => (right.heartbeat_ts || 0) - (left.heartbeat_ts || 0));
     }
 
     async launchRuntime(): Promise<TeamAppStoredConnection> {

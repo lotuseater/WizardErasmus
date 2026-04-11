@@ -618,7 +618,141 @@ def _send_request(
 
 
 def wizard_suite_prompt() -> str:
-    return "Summarize the repo structure and assign exactly three worker lanes without editing files."
+    return (
+        "Inspect the repo, create exactly three worker lanes, have each lane report progress once, "
+        "then summarize the current state without editing files."
+    )
+
+
+def _wizard_state_from_response(payload: dict) -> dict:
+    if not isinstance(payload, dict):
+        return {}
+    result = payload.get("result", {})
+    if not isinstance(result, dict):
+        return {}
+    state = result.get("state", {})
+    return state if isinstance(state, dict) else {}
+
+
+def _wizard_diagnostics_from_response(payload: dict) -> dict:
+    if not isinstance(payload, dict):
+        return {}
+    result = payload.get("result", {})
+    if not isinstance(result, dict):
+        return {}
+    diagnostics = result.get("runtimeDiagnostics", {})
+    return diagnostics if isinstance(diagnostics, dict) else {}
+
+
+def _flatten_agent_nodes(items: list[dict]) -> list[dict]:
+    flattened: list[dict] = []
+    stack = list(items)
+    while stack:
+        current = stack.pop(0)
+        if not isinstance(current, dict):
+            continue
+        flattened.append(current)
+        children = current.get("children", [])
+        if isinstance(children, list):
+            stack[0:0] = [child for child in children if isinstance(child, dict)]
+    return flattened
+
+
+def _wizard_worker_ids_from_state(state: dict) -> list[str]:
+    agents = state.get("agents", [])
+    if not isinstance(agents, list):
+        return []
+    worker_ids: list[str] = []
+    for agent in _flatten_agent_nodes(agents):
+        agent_id = str(agent.get("id", "")).strip()
+        if agent_id.startswith("worker-"):
+            worker_ids.append(agent_id)
+    return worker_ids
+
+
+def _wait_for_wizard_condition(
+    run_root: Path,
+    request_path: Path,
+    response_path: Path,
+    next_seq: int,
+    timeout: float,
+    condition: str,
+) -> tuple[int, dict]:
+    deadline = time.time() + timeout
+    attempts = 0
+    last_payload: dict = {}
+    while time.time() < deadline:
+        next_seq += 1
+        attempts += 1
+        payload = _send_request(
+            run_root,
+            request_path,
+            response_path,
+            next_seq,
+            "inspectWizardState",
+            "",
+            max(2.0, min(timeout, 20.0)),
+        )
+        last_payload = payload
+        state = _wizard_state_from_response(payload.get("payload", {}))
+        diagnostics = _wizard_diagnostics_from_response(payload.get("payload", {}))
+        worker_ids = _wizard_worker_ids_from_state(state)
+        process_registry_ids = diagnostics.get("processRegistryIds", [])
+        ready = False
+        details: dict[str, object] = {
+            "workerIds": worker_ids,
+            "processRegistryIds": process_registry_ids if isinstance(process_registry_ids, list) else [],
+            "connected": bool(state.get("connected")),
+            "sessionTitle": state.get("sessionTitle", ""),
+            "recentRestoreCount": len(state.get("recentRestoreSessions", []))
+                if isinstance(state.get("recentRestoreSessions"), list) else 0,
+            "selectedTerminalAgentId": state.get("selectedTerminalAgentId", ""),
+        }
+        if condition == "workers_ready":
+            ready = (
+                state.get("connected") is True
+                and len(worker_ids) >= 3
+                and isinstance(process_registry_ids, list)
+                and len([entry for entry in process_registry_ids if str(entry).startswith("worker-")]) >= 3
+            )
+        elif condition == "restore_ready":
+            ready = (
+                state.get("connected") is True
+                and bool(state.get("sessionTitle"))
+                and isinstance(state.get("recentRestoreSessions"), list)
+                and len(state.get("recentRestoreSessions")) > 0
+            )
+        else:
+            raise ValueError(f"unsupported wizard wait condition: {condition}")
+        if ready:
+            return next_seq, {
+                "status": "ok",
+                "seq": next_seq,
+                "action": "waitForWizardCondition",
+                "payload": {
+                    "executed": "wizard-wait-condition",
+                    "condition": condition,
+                    "attempts": attempts,
+                    "result": details,
+                },
+            }
+        time.sleep(0.5)
+
+    return next_seq, {
+        "status": "error",
+        "seq": next_seq,
+        "action": "waitForWizardCondition",
+        "payload": {
+            "executed": "wizard-wait-condition",
+            "condition": condition,
+            "attempts": attempts,
+            "result": {
+                "connected": bool(_wizard_state_from_response(last_payload.get("payload", {})).get("connected")),
+                "lastPayload": last_payload,
+            },
+        },
+        "error": f"Timed out waiting for wizard condition: {condition}",
+    }
 
 
 def suite_requests_for(suite: str) -> list[tuple[str, str]]:
@@ -629,6 +763,9 @@ def suite_requests_for(suite: str) -> list[tuple[str, str]]:
             ("refreshWizardShell", ""),
             ("startWizardSession", json.dumps({
                 "prompt": wizard_suite_prompt(),
+            })),
+            ("waitForWizardCondition", json.dumps({
+                "condition": "workers_ready",
             })),
             ("inspectWizardState", ""),
             ("sendWizardFollowUp", json.dumps({
@@ -648,6 +785,9 @@ def suite_requests_for(suite: str) -> list[tuple[str, str]]:
             ("inspectWizardState", ""),
             ("closeWizardRuntime", ""),
             ("restoreLatestWizardSession", ""),
+            ("waitForWizardCondition", json.dumps({
+                "condition": "restore_ready",
+            })),
             ("inspectWizardState", ""),
             ("sendWizardFollowUp", json.dumps({
                 "prompt": "Continue the restored session and summarize the current recovery state.",
@@ -742,6 +882,22 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
             "ok": False,
             "reason": "missing wizard inspectSessionTree result",
         }
+
+    wait_results = [
+        item for item in results
+        if item.get("action") == "waitForWizardCondition"
+        and item.get("payload", {}).get("executed") == "wizard-wait-condition"
+    ]
+    workers_wait_ok = any(
+        item.get("status") == "ok"
+        and item.get("payload", {}).get("condition") == "workers_ready"
+        for item in wait_results
+    )
+    restore_wait_ok = any(
+        item.get("status") == "ok"
+        and item.get("payload", {}).get("condition") == "restore_ready"
+        for item in wait_results
+    )
 
     def state_from(item: dict) -> dict:
         result = item.get("payload", {}).get("result", {})
@@ -1036,7 +1192,9 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
     follow_up_ok = follow_up_count >= 2
     return {
         "ok": (
-            runtime_mode_ok
+            workers_wait_ok
+            and restore_wait_ok
+            and runtime_mode_ok
             and terminal_trace_enabled
             and selected_terminal_ok
             and start_session_ok
@@ -1078,6 +1236,8 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
             and close_runtime_state_ok
             and restore_runtime_state_ok
         ),
+        "workers_wait_ok": workers_wait_ok,
+        "restore_wait_ok": restore_wait_ok,
         "actual_runtime_mode": state.get("runtimeMode", ""),
         "runtime_mode_ok": runtime_mode_ok,
         "terminal_trace_enabled": terminal_trace_enabled,
@@ -1169,10 +1329,23 @@ def command_run_suite(args: argparse.Namespace) -> int:
     results = []
     next_seq = base_seq
     for action, args_json in steps:
-        next_seq += 1
         if suite == "team-app":
+            next_seq += 1
             results.append(send_team_app_request(state, next_seq, action, args_json, args.timeout))
+        elif suite == "wizard" and action == "waitForWizardCondition":
+            args_payload = json.loads(args_json) if args_json else {}
+            condition = str(args_payload.get("condition", "")).strip()
+            next_seq, result = _wait_for_wizard_condition(
+                run_root,
+                request_path,
+                response_path,
+                next_seq,
+                args.timeout,
+                condition,
+            )
+            results.append(result)
         else:
+            next_seq += 1
             results.append(_send_request(run_root, request_path, response_path, next_seq, action, args_json, args.timeout))
     state["last_request_seq"] = next_seq
     write_json(run_root / "state.json", state)
