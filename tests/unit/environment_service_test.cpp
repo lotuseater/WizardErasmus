@@ -431,4 +431,36 @@ TEST(EnvironmentServiceTest, SafeFilteredBridgeUsesSharedToolListFromRolloutLadd
                                "WIZARD_CODEX_ALLOWED_TOOLS=" + defaultSafeFilteredToolsCsv()));
 }
 
+TEST(EnvironmentServiceTest, ClaudeBridgePlacesServerNameBeforeEnvFlags) {
+    ScopedTempHome temp_home;
+    const std::filesystem::path repo_root = temp_home.path() / "wizard_repo";
+    writeWizardRepoSkeleton(repo_root);
+    ScopedCurrentPath scoped_cwd(repo_root);
+    ScopedEnvVar claude_cli("WIZARD_CLAUDE_CLI", "/usr/bin/claude");
+
+    TestEnvironmentDelegate delegate;
+    delegate.responses.push_back(CommandResult{});
+    delegate.responses.push_back(CommandResult{.success = true, .stdout_output = "added", .exit_code = 0});
+
+    team_app::EnvironmentService service(delegate);
+    team_app::TeamWorkflowState wf;
+    LaunchProfile profile;
+    profile.preset = LaunchPreset::ClaudeCode;
+
+    ASSERT_TRUE(service.ensureCodexMcpServer(wf, profile, ""));
+    ASSERT_EQ(delegate.calls.size(), 2u);
+
+    const auto& add_call = delegate.calls[1].args;
+    ASSERT_GE(add_call.size(), 9u);
+    EXPECT_EQ(add_call[0], "/usr/bin/claude");
+    EXPECT_EQ(add_call[1], "mcp");
+    EXPECT_EQ(add_call[2], "add");
+    EXPECT_EQ(add_call[3], "wizard-claude");
+    EXPECT_EQ(add_call[4], "-e");
+    EXPECT_EQ(add_call[5], "WIZARD_CLAUDE_BINARY=" + (repo_root / "build-host" / "wizard_erasmus").string());
+    EXPECT_EQ(add_call[6], "--");
+    EXPECT_EQ(add_call[7], "python");
+    EXPECT_EQ(add_call[8], (repo_root / "src" / "mcp" / "codex_bridge_server.py").string());
+}
+
 } // namespace

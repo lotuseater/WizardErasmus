@@ -154,6 +154,16 @@ std::optional<std::filesystem::path> searchPathForExecutable(const wchar_t* name
     return std::filesystem::path(buffer);
 }
 
+std::optional<std::filesystem::path> executableOverridePath(const char* env_name) {
+    if (const char* value = std::getenv(env_name)) {
+        std::string trimmed = trim(std::string(value));
+        if (!trimmed.empty()) {
+            return std::filesystem::path(trimmed);
+        }
+    }
+    return std::nullopt;
+}
+
 std::optional<std::filesystem::path> discoverVsCodeCodexExecutable() {
     std::vector<std::filesystem::path> roots;
     if (const char* user_profile = std::getenv("USERPROFILE")) {
@@ -219,17 +229,20 @@ std::optional<std::filesystem::path> discoverDotnetCodexWrapper() {
 }
 
 std::optional<std::filesystem::path> discoverCodexCliPathImpl() {
-    if (auto direct = searchPathForExecutable(L"codex.exe")) {
-        return direct;
-    }
-    if (auto vscode = discoverVsCodeCodexExecutable()) {
-        return vscode;
+    if (auto override_path = executableOverridePath("WIZARD_CODEX_CLI")) {
+        return override_path;
     }
     if (auto wrapper = searchPathForExecutable(L"codex.cmd")) {
         return wrapper;
     }
     if (auto dotnet = discoverDotnetCodexWrapper()) {
         return dotnet;
+    }
+    if (auto direct = searchPathForExecutable(L"codex.exe")) {
+        return direct;
+    }
+    if (auto vscode = discoverVsCodeCodexExecutable()) {
+        return vscode;
     }
     return std::nullopt;
 }
@@ -296,6 +309,9 @@ std::optional<std::filesystem::path> discoverNpmClaudeWrapper() {
 }
 
 std::optional<std::filesystem::path> discoverClaudeCliPathImpl() {
+    if (auto override_path = executableOverridePath("WIZARD_CLAUDE_CLI")) {
+        return override_path;
+    }
     if (auto direct = searchPathForExecutable(L"claude.exe")) {
         return direct;
     }

@@ -355,7 +355,7 @@ std::string resolveCodexCliPathImpl() {
         return override_path;
     }
 #ifdef _WIN32
-    constexpr std::array<const char*, 2> kNames = {"codex.exe", "codex.cmd"};
+    constexpr std::array<const char*, 2> kNames = {"codex.cmd", "codex.exe"};
 #else
     constexpr std::array<const char*, 1> kNames = {"codex"};
 #endif
@@ -363,10 +363,6 @@ std::string resolveCodexCliPathImpl() {
     if (std::string path = searchPathForExecutablePortable(path_candidates);
         !path.empty()) {
         return path;
-    }
-    if (std::string vscode = searchEditorExtensionBinary("openai.chatgpt-", kNames);
-        !vscode.empty()) {
-        return vscode;
     }
 #ifdef _WIN32
     if (std::filesystem::path home = homeDirectoryPortable(); !home.empty()) {
@@ -376,6 +372,10 @@ std::string resolveCodexCliPathImpl() {
         }
     }
 #endif
+    if (std::string vscode = searchEditorExtensionBinary("openai.chatgpt-", kNames);
+        !vscode.empty()) {
+        return vscode;
+    }
     return {};
 }
 
