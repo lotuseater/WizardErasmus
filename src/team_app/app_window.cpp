@@ -2552,9 +2552,10 @@ void AppWindow::onCreate(HWND hwnd) {
     status_brush_ = CreateSolidBrush(RGB(8, 16, 18));
     status_divider_brush_ = CreateSolidBrush(RGB(0, 176, 190));
 
-    default_profile_.preset = LaunchPreset::ClaudeCode;
+    default_profile_.preset = LaunchPreset::Codex;
     default_profile_.use_default = false;
-    default_profile_.interactive_backend = SessionBackend::StreamJson;
+    default_profile_.interactive_backend =
+        defaultSessionBackendForPresetPortable(default_profile_.preset);
     default_profile_.dangerous_mode = true;
     default_profile_ = normalizeLaunchProfileForTeamApp(default_profile_);
     shutting_down_ = false;

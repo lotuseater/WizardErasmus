@@ -576,6 +576,10 @@ TEST(TeamAppProcessContractTest, ConsoleAutomationActionsMirrorRuntimeShellContr
 
     const json snapshot = sendAutomationRequest(cmd_path, resp_path, 1, {{"cmd", "snapshot"}});
     ASSERT_EQ(snapshot.value("status", std::string{}), "ok");
+    EXPECT_EQ(snapshot.value("default_provider", std::string{}), "codex");
+    ASSERT_TRUE(snapshot.contains("default_profile"));
+    EXPECT_EQ(snapshot["default_profile"].value("preset", std::string{}), "codex");
+    EXPECT_EQ(snapshot["default_profile"].value("wizard_bridge_mode", std::string{}), "safe_filtered");
     const std::filesystem::path restore_state_path =
         std::filesystem::u8path(snapshot.value("restore_state_path", std::string{}));
     ASSERT_FALSE(restore_state_path.empty());

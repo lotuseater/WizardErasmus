@@ -165,8 +165,9 @@ bool parseRunModeField(const nlohmann::json& payload,
 ConsoleShell::ConsoleShell(std::unique_ptr<runtime::Host> host)
     : host_(std::move(host)) {
     ctrl_.setDelegate(this);
-    default_profile_.preset = LaunchPreset::ClaudeCode;
-    default_profile_.interactive_backend = SessionBackend::StreamJson;
+    default_profile_.preset = LaunchPreset::Codex;
+    default_profile_.interactive_backend =
+        defaultSessionBackendForPresetPortable(default_profile_.preset);
     default_profile_.dangerous_mode = true;
     default_profile_ = normalizeLaunchProfileDefaultsPortable(default_profile_);
     wf_.run_mode = TeamRunMode::Simple;
