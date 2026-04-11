@@ -30,14 +30,24 @@ interface EmbeddedWizardService {
         team: { workerLaunchCommand: string };
     };
     loadSnapshot(): Promise<TeamSnapshot>;
-    createTeam(name: string, task: string, options?: { workerLaunchCommand?: string; fenrusLaunchCommand?: string }): Promise<{ team_id: string }>;
+    createTeam(
+        name: string,
+        task: string,
+        options?: {
+            workerLaunchCommand?: string;
+            fenrusLaunchCommand?: string;
+            workerModel?: string;
+            workerReasoningEffort?: string;
+            dangerousMode?: boolean;
+        },
+    ): Promise<{ team_id: string }>;
     sendTeamReminder(team: TeamData, message: string): Promise<void>;
     sendWorkerReminder(team: TeamData, member: AgentInfo, message?: string, autoApplied?: boolean): Promise<unknown>;
     loadResumePacket(team: TeamData, member: AgentInfo): Promise<Record<string, unknown> | undefined>;
     runHealthCheck(): Promise<unknown>;
     ensureLocalAgentProcess(
         agent: AgentInfo,
-        options?: { launchCommand?: string; prompt?: string },
+        options?: { launchCommand?: string; prompt?: string; model?: string; reasoningEffort?: string; dangerousMode?: boolean },
     ): { output: string; sendInput(text: string): void; kill(): void };
     readonly processRegistry: {
         get(id: string): { output: string; sendInput(text: string): void; kill(): void } | undefined;
@@ -261,6 +271,14 @@ function workerLaunchCommand(
     fallback: string,
 ): string {
     return commandForPreset(startupProfile.launcherPreset, startupProfile.command, fallback);
+}
+
+function agentModel(
+    agentId: string,
+    startupProfile: TeamAppStartupProfile,
+    overrides: Record<string, string>,
+): string {
+    return stringValue(overrides[agentId]) || startupProfile.model;
 }
 
 function fenrusLaunchCommand(
@@ -746,6 +764,9 @@ export class EmbeddedWizardClient implements WizardShellClient {
         const created = await this.service.createTeam(buildTeamName(prompt), prompt, {
             workerLaunchCommand: workerLaunchCommand(this.startupProfile, runtime.team.workerLaunchCommand || 'claude'),
             fenrusLaunchCommand: fenrusLaunchCommand(this.startupProfile, runtime.team.workerLaunchCommand || 'claude'),
+            workerModel: this.startupProfile.model,
+            workerReasoningEffort: this.startupProfile.reasoningEffort,
+            dangerousMode: this.startupProfile.dangerousMode,
         });
         this.selectedTeamId = created.team_id;
         this.appendLocalChat(created.team_id, {
@@ -815,6 +836,9 @@ export class EmbeddedWizardClient implements WizardShellClient {
                         runtime.team.workerLaunchCommand || 'claude',
                     ),
                     prompt: member.subtask || 'Report your current status.',
+                    model: agentModel(targetId, this.startupProfile, this.modelOverrides),
+                    reasoningEffort: this.startupProfile.reasoningEffort,
+                    dangerousMode: this.startupProfile.dangerousMode,
                 })
                 : undefined);
         if (!process) {
@@ -979,6 +1003,9 @@ export class EmbeddedWizardClient implements WizardShellClient {
                         runtime.team.workerLaunchCommand || 'claude',
                     ),
                     prompt: instruction,
+                    model: agentModel(agentId, this.startupProfile, this.modelOverrides),
+                    reasoningEffort: this.startupProfile.reasoningEffort,
+                    dangerousMode: this.startupProfile.dangerousMode,
                 });
         }
     }

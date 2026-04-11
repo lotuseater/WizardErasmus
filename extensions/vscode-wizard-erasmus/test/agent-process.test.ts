@@ -211,7 +211,54 @@ describe('AgentProcess properties', () => {
         registry.dispose();
     });
 
-    it('ignores EPIPE from stdin when a prompt-backed CLI exits immediately', async () => {
+    it('passes launcher-specific args through to the child process unchanged', () => {
+        const spawnCalls: Array<{ cli: string; args: string[] }> = [];
+
+        class FakeWritable extends EventEmitter {
+            writable = true;
+            destroyed = false;
+            writableEnded = false;
+            write() { return true; }
+            end() { this.writableEnded = true; }
+        }
+
+        class FakeReadable extends EventEmitter {}
+        class FakeChildProcess extends EventEmitter {
+            stdin = new FakeWritable();
+            stdout = new FakeReadable();
+            stderr = new FakeReadable();
+            killed = false;
+            kill() {
+                this.killed = true;
+                return true;
+            }
+        }
+
+        const { AgentProcessRegistry } = loadWithMockVscode({
+            spawn: (...spawnArgs: unknown[]) => {
+                const cli = String(spawnArgs[0]);
+                const args = Array.isArray(spawnArgs[1]) ? spawnArgs[1].map((value) => String(value)) : [];
+                spawnCalls.push({ cli, args });
+                return new FakeChildProcess();
+            },
+        });
+        const registry = new AgentProcessRegistry();
+        registry.spawn('codex-worker', {
+            cli: 'codex',
+            args: ['--model', 'gpt-5.3-codex', '-c', 'model_reasoning_effort=\"xhigh\"', 'Ship it'],
+            cwd: '.',
+            role: 'worker',
+            subtask: 'Ship it',
+        });
+
+        assert.deepEqual(spawnCalls, [{
+            cli: 'codex',
+            args: ['--model', 'gpt-5.3-codex', '-c', 'model_reasoning_effort=\"xhigh\"', 'Ship it'],
+        }]);
+        registry.dispose();
+    });
+
+    it('ignores EPIPE from stdin when a running CLI rejects a follow-up write', async () => {
         class FakeWritable extends EventEmitter {
             writable = true;
             destroyed = false;
@@ -255,6 +302,8 @@ describe('AgentProcess properties', () => {
             role: 'worker',
             subtask: 'prompt',
         });
+
+        proc.sendInput('follow up');
 
         await new Promise((resolve) => setImmediate(resolve));
 

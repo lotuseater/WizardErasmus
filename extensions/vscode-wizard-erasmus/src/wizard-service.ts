@@ -43,11 +43,17 @@ interface TeamCreateResult {
 export interface TeamCreateOptions {
     workerLaunchCommand?: string;
     fenrusLaunchCommand?: string;
+    workerModel?: string;
+    workerReasoningEffort?: string;
+    dangerousMode?: boolean;
 }
 
 export interface EnsureLocalAgentProcessOptions {
     launchCommand?: string;
     prompt?: string;
+    model?: string;
+    reasoningEffort?: string;
+    dangerousMode?: boolean;
 }
 
 interface InstanceCreateResult {
@@ -233,6 +239,59 @@ function parseCommandBinary(command: string): string {
     return firstSpace === -1 ? trimmed : trimmed.slice(0, firstSpace);
 }
 
+interface LocalAgentLaunchSpec {
+    cli: string;
+    args: string[];
+}
+
+function buildLocalAgentLaunchSpec(options: {
+    cli: string;
+    prompt: string;
+    model?: string;
+    reasoningEffort?: string;
+    dangerousMode?: boolean;
+}): LocalAgentLaunchSpec {
+    const cli = options.cli.trim() || 'claude';
+    const binary = parseCommandBinary(cli).toLowerCase();
+    const model = options.model?.trim() || '';
+    const reasoningEffort = options.reasoningEffort?.trim() || '';
+    const args: string[] = [];
+
+    if (binary === 'claude') {
+        if (options.dangerousMode) {
+            args.push('--dangerously-skip-permissions');
+        }
+        if (model) {
+            args.push('--model', model);
+        }
+        if (reasoningEffort) {
+            args.push('--effort', reasoningEffort);
+        }
+        args.push('-p', options.prompt);
+        return { cli, args };
+    }
+
+    if (binary === 'codex') {
+        if (options.dangerousMode) {
+            args.push('--dangerously-bypass-approvals-and-sandbox');
+        }
+        if (model) {
+            args.push('--model', model);
+        }
+        if (reasoningEffort) {
+            args.push('-c', `model_reasoning_effort="${reasoningEffort}"`);
+        }
+        args.push(options.prompt);
+        return { cli, args };
+    }
+
+    if (binary === 'gemini' && model) {
+        args.push('--model', model);
+    }
+    args.push(options.prompt);
+    return { cli, args };
+}
+
 export class WizardService {
     private readonly commandAvailabilityCache = new Map<string, { value: boolean; checkedAt: number }>();
     private claudeInsightsCache: { key: string; value: ClaudeConversationInsights; checkedAt: number } | undefined;
@@ -394,9 +453,16 @@ export class WizardService {
         const launchedWorkers: Array<{ id: string; subtask: string }> = [];
         for (let i = 0; i < subtasks.length; i++) {
             const workerId = `worker-${result.team_id}-${i}`;
-            const proc = this.processRegistry.spawn(workerId, {
+            const launch = buildLocalAgentLaunchSpec({
                 cli: workerCli,
-                args: ['-p', subtasks[i]],
+                prompt: subtasks[i],
+                model: options.workerModel,
+                reasoningEffort: options.workerReasoningEffort,
+                dangerousMode: options.dangerousMode,
+            });
+            const proc = this.processRegistry.spawn(workerId, {
+                cli: launch.cli,
+                args: launch.args,
                 cwd: projectPath,
                 role: 'worker',
                 subtask: subtasks[i],
@@ -440,11 +506,16 @@ export class WizardService {
                         maxRounds: runtime.fenrus.maxRounds,
                         maxBulletsPerTurn: runtime.fenrus.maxBulletsPerTurn,
                     });
-                    // Collapse instruction to single line for -p flag
-                    const oneLineInstruction = fenrusInstruction.replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim();
-                    this.processRegistry.spawn('fenrus', {
+                    const launch = buildLocalAgentLaunchSpec({
                         cli: resolved.command,
-                        args: ['-p', oneLineInstruction],
+                        prompt: fenrusInstruction.replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim(),
+                        model: options.workerModel,
+                        reasoningEffort: options.workerReasoningEffort,
+                        dangerousMode: options.dangerousMode,
+                    });
+                    this.processRegistry.spawn('fenrus', {
+                        cli: launch.cli,
+                        args: launch.args,
                         cwd: projectPath,
                         role: 'reviewer',
                         subtask: 'Co-director oversight',
@@ -473,11 +544,17 @@ export class WizardService {
         if (!proc) {
             // Spawn on-demand for agents registered in DB but not running locally
             const runtime = this.getRuntimeConfig();
-            const cli = (options.launchCommand || agent.launch_command || runtime.team.workerLaunchCommand || 'claude').trim() || 'claude';
+            const launch = buildLocalAgentLaunchSpec({
+                cli: (options.launchCommand || agent.launch_command || runtime.team.workerLaunchCommand || 'claude').trim() || 'claude',
+                prompt: options.prompt || agent.subtask || 'Report your current status.',
+                model: options.model,
+                reasoningEffort: options.reasoningEffort,
+                dangerousMode: options.dangerousMode,
+            });
             const cwd = agent.project_path || firstWorkspaceFolder() || runtime.projectRoot;
             proc = this.processRegistry.spawn(agentId, {
-                cli,
-                args: ['-p', options.prompt || agent.subtask || 'Report your current status.'],
+                cli: launch.cli,
+                args: launch.args,
                 cwd,
                 role: agent.role || 'worker',
                 subtask: agent.subtask || '',
@@ -622,9 +699,13 @@ export class WizardService {
         // Spawn processes for workers launched by DAB-based bootstrap
         for (const worker of result.workers || []) {
             if (worker.instance_id && !this.processRegistry.get(worker.instance_id)) {
-                this.processRegistry.spawn(worker.instance_id, {
+                const launch = buildLocalAgentLaunchSpec({
                     cli: worker.launch_command || runtime.team.workerLaunchCommand,
-                    args: ['-p', worker.subtask || ''],
+                    prompt: worker.subtask || '',
+                });
+                this.processRegistry.spawn(worker.instance_id, {
+                    cli: launch.cli,
+                    args: launch.args,
                     cwd: projectPath,
                     role: worker.role || 'worker',
                     subtask: worker.subtask || '',
@@ -1118,10 +1199,13 @@ export class WizardService {
         });
 
         // Spawn Fenrus as a managed process
-        const oneLineInstruction = initialInstruction.replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim();
-        this.processRegistry.spawn('fenrus-legacy', {
+        const launch = buildLocalAgentLaunchSpec({
             cli: actualLaunchCommand,
-            args: ['-p', oneLineInstruction],
+            prompt: initialInstruction.replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim(),
+        });
+        this.processRegistry.spawn('fenrus-legacy', {
+            cli: launch.cli,
+            args: launch.args,
             cwd: projectPath,
             role: 'reviewer',
             subtask: 'Co-director oversight',

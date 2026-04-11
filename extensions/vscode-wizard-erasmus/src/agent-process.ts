@@ -122,13 +122,9 @@ export class AgentProcess implements vscode.Disposable {
 
     private doSpawn(options: AgentProcessOptions): void {
         try {
-            // On Windows, npm-installed CLIs are .cmd stubs that need shell: true.
-            // The prompt is piped via stdin to avoid shell quoting issues.
-            // args[0] should be '-p' (print mode), args[1] is the prompt text.
-            const prompt = options.args.length >= 2 ? options.args[1] : undefined;
-            const cliArgs = prompt ? ['-p'] : options.args;
-
-            this.child = spawn(options.cli, cliArgs, {
+            // On Windows, npm-installed CLIs are often .cmd stubs, so we keep shell: true.
+            // Callers are responsible for shaping args per launcher family.
+            this.child = spawn(options.cli, options.args, {
                 cwd: options.cwd,
                 stdio: ['pipe', 'pipe', 'pipe'],
                 windowsHide: true,
@@ -138,11 +134,6 @@ export class AgentProcess implements vscode.Disposable {
             this.installStdinGuard();
 
             this.setStatus('running');
-
-            // Pipe the prompt to stdin and close it so claude reads it
-            if (prompt) {
-                this.writeToStdin(prompt, true);
-            }
 
             this.child.stdout?.on('data', (chunk: Buffer) => {
                 this.handleChunk(chunk.toString('utf8'));

@@ -178,7 +178,13 @@ describe('embedded wizard client', () => {
         const artifactRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-embedded-prompts-'));
         const mod = loadModule(artifactRoot);
         const createdPrompts: string[] = [];
-        const createdOptions: Array<{ workerLaunchCommand?: string; fenrusLaunchCommand?: string }> = [];
+        const createdOptions: Array<{
+            workerLaunchCommand?: string;
+            fenrusLaunchCommand?: string;
+            workerModel?: string;
+            workerReasoningEffort?: string;
+            dangerousMode?: boolean;
+        }> = [];
         const reminders: string[] = [];
         let snapshotPhase: 'empty' | 'created' = 'empty';
         const service = {
@@ -233,7 +239,17 @@ describe('embedded wizard client', () => {
                         fenrusPresent: false,
                     },
                 },
-            createTeam: async (_name: string, task: string, options?: { workerLaunchCommand?: string; fenrusLaunchCommand?: string }) => {
+            createTeam: async (
+                _name: string,
+                task: string,
+                options?: {
+                    workerLaunchCommand?: string;
+                    fenrusLaunchCommand?: string;
+                    workerModel?: string;
+                    workerReasoningEffort?: string;
+                    dangerousMode?: boolean;
+                },
+            ) => {
                 createdPrompts.push(task);
                 createdOptions.push(options || {});
                 snapshotPhase = 'created';
@@ -251,6 +267,16 @@ describe('embedded wizard client', () => {
             },
         };
         const context = makeContext();
+        await context.workspaceState.update('wizard-erasmus.embedded.startupProfile', {
+            teamMode: 'full',
+            launcherPreset: 'codex',
+            fenrusLauncherSelection: 'default',
+            fenrusLauncherFollowsSharedProfile: true,
+            dangerousMode: false,
+            command: 'codex',
+            model: 'gpt-5.3-codex',
+            reasoningEffort: 'xhigh',
+        });
         const client = new mod.EmbeddedWizardClient(context as never, { appendLine() {} } as never, service as never);
 
         const started = await client.submitInitialPrompt('Ship the shell');
@@ -260,6 +286,9 @@ describe('embedded wizard client', () => {
         assert.deepEqual(createdOptions, [{
             workerLaunchCommand: 'codex',
             fenrusLaunchCommand: 'codex',
+            workerModel: 'gpt-5.3-codex',
+            workerReasoningEffort: 'xhigh',
+            dangerousMode: false,
         }]);
         assert.deepEqual(reminders, ['Also summarize the blockers']);
         assert.equal(started.runtimeMode, 'extension');
@@ -274,7 +303,13 @@ describe('embedded wizard client', () => {
     it('spawns a local process on demand for stored-state terminals', async () => {
         const artifactRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-embedded-terminal-'));
         const mod = loadModule(artifactRoot);
-        const ensured: Array<{ launchCommand?: string; prompt?: string }> = [];
+        const ensured: Array<{
+            launchCommand?: string;
+            prompt?: string;
+            model?: string;
+            reasoningEffort?: string;
+            dangerousMode?: boolean;
+        }> = [];
         const sent: string[] = [];
         const service = {
             getRuntimeConfig: () => ({
@@ -315,7 +350,16 @@ describe('embedded wizard client', () => {
             sendWorkerReminder: async () => undefined,
             loadResumePacket: async () => undefined,
             runHealthCheck: async () => ({ ok: true }),
-            ensureLocalAgentProcess: (_agent: unknown, options?: { launchCommand?: string; prompt?: string }) => {
+            ensureLocalAgentProcess: (
+                _agent: unknown,
+                options?: {
+                    launchCommand?: string;
+                    prompt?: string;
+                    model?: string;
+                    reasoningEffort?: string;
+                    dangerousMode?: boolean;
+                },
+            ) => {
                 ensured.push(options || {});
                 return {
                     output: '',
@@ -333,12 +377,21 @@ describe('embedded wizard client', () => {
         const client = new mod.EmbeddedWizardClient(context as never, { appendLine() {} } as never, service as never);
 
         await client.launchRuntime();
+        await client.setStartupProfile({
+            model: 'gpt-5.4',
+            reasoningEffort: 'high',
+            dangerousMode: false,
+        });
+        await client.setAgentModelOverride('gpt-5.4-mini', 'worker-7');
         await client.selectTerminalAgent('worker-7');
         await client.sendTerminalText('tail -n 20 build.log');
 
         assert.deepEqual(ensured, [{
             launchCommand: 'codex',
             prompt: 'Inspect tests',
+            model: 'gpt-5.4-mini',
+            reasoningEffort: 'high',
+            dangerousMode: false,
         }]);
         assert.deepEqual(sent, ['tail -n 20 build.log']);
 
@@ -420,7 +473,13 @@ describe('embedded wizard client', () => {
                 killAll() {},
             },
         };
-        const ensured: Array<{ launchCommand?: string; prompt?: string }> = [];
+        const ensured: Array<{
+            launchCommand?: string;
+            prompt?: string;
+            model?: string;
+            reasoningEffort?: string;
+            dangerousMode?: boolean;
+        }> = [];
         const sent: string[] = [];
         const reminders: string[] = [];
         const idleService = {
@@ -451,7 +510,16 @@ describe('embedded wizard client', () => {
             sendWorkerReminder: async () => undefined,
             loadResumePacket: async () => undefined,
             runHealthCheck: async () => ({ ok: true }),
-            ensureLocalAgentProcess: (_agent: unknown, options?: { launchCommand?: string; prompt?: string }) => {
+            ensureLocalAgentProcess: (
+                _agent: unknown,
+                options?: {
+                    launchCommand?: string;
+                    prompt?: string;
+                    model?: string;
+                    reasoningEffort?: string;
+                    dangerousMode?: boolean;
+                },
+            ) => {
                 ensured.push(options || {});
                 return {
                     output: 'restored terminal',
@@ -483,9 +551,20 @@ describe('embedded wizard client', () => {
         assert.match(restored.summaryText, /Restore local state/);
         assert.equal(restored.selectedAgentDetails?.agentId, 'erasmus');
 
+        await restoredClient.setStartupProfile({
+            model: 'claude-3-7-sonnet',
+            reasoningEffort: 'max',
+            dangerousMode: false,
+        });
         await restoredClient.sendTerminalText('status update', 'erasmus');
         await restoredClient.submitFollowUp('Please continue the restore plan.');
-        assert.deepEqual(ensured, [{ launchCommand: 'claude', prompt: 'Coordinate restore' }]);
+        assert.deepEqual(ensured, [{
+            launchCommand: 'claude',
+            prompt: 'Coordinate restore',
+            model: 'claude-3-7-sonnet',
+            reasoningEffort: 'max',
+            dangerousMode: false,
+        }]);
         assert.deepEqual(sent, ['status update']);
         assert.deepEqual(reminders, ['Please continue the restore plan.']);
 
