@@ -7,6 +7,7 @@ export interface PythonBridgeRequest {
     functionName: string;
     args?: unknown[];
     kwargs?: Record<string, unknown>;
+    env?: Record<string, string | undefined>;
     timeoutMs?: number;
 }
 
@@ -43,7 +44,11 @@ async function runPythonFunctionOnce<T>(request: PythonBridgeRequest): Promise<T
         const child = spawn(request.pythonPath, ['-c', PYTHON_BRIDGE_CODE], {
             windowsHide: true,
             stdio: ['pipe', 'pipe', 'pipe'],
-            env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+            env: {
+                ...process.env,
+                ...request.env,
+                PYTHONIOENCODING: 'utf-8',
+            },
         });
 
         let stdout = '';
