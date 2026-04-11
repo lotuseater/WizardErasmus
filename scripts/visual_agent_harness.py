@@ -598,6 +598,12 @@ def suite_requests_for(suite: str) -> list[tuple[str, str]]:
             ("setWizardTerminalTrace", json.dumps({
                 "enabled": True,
             })),
+            ("selectWizardTerminalAgent", json.dumps({
+                "agentId": "erasmus",
+            })),
+            ("forceWizardOversight", ""),
+            ("runWizardHealthSweep", ""),
+            ("flushWizardSnapshot", ""),
             ("inspectWizardState", ""),
             ("inspectWizardShellPresentation", ""),
             ("getWindowState", ""),
@@ -668,6 +674,7 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
     state = inspect_result.get("payload", {}).get("result", {}).get("state", {})
     runtime_mode_ok = state.get("runtimeMode") in {"console", "standalone"}
     terminal_trace_enabled = bool(state.get("terminalShowLowSignal"))
+    selected_terminal_ok = state.get("selectedTerminalAgentId") == "erasmus"
     presentation_payload = presentation_result.get("payload", {}).get("result", {})
     presentation = presentation_payload.get("presentation", {})
     shell_view_resolved = bool(presentation_payload.get("viewResolved"))
@@ -700,11 +707,28 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         )
         for entry in active_instances
     )
+    required_runtime_actions = (
+        "forceWizardOversight",
+        "runWizardHealthSweep",
+        "flushWizardSnapshot",
+    )
+    runtime_actions_ok = all(
+        any(
+            item.get("action") == action
+            and item.get("status") == "ok"
+            and isinstance(item.get("payload"), dict)
+            and item["payload"].get("executed")
+            for item in results
+        )
+        for action in required_runtime_actions
+    )
     return {
         "ok": (
             runtime_mode_ok
             and terminal_trace_enabled
+            and selected_terminal_ok
             and harness_local_instance
+            and runtime_actions_ok
             and shell_view_resolved
             and rendered_html_length > 0
             and startup_panel_ok
@@ -718,6 +742,7 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         "actual_runtime_mode": state.get("runtimeMode", ""),
         "runtime_mode_ok": runtime_mode_ok,
         "terminal_trace_enabled": terminal_trace_enabled,
+        "selected_terminal_ok": selected_terminal_ok,
         "shell_view_resolved": shell_view_resolved,
         "rendered_html_length": rendered_html_length,
         "startup_panel_ok": startup_panel_ok,
@@ -728,6 +753,7 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         "terminal_panel_ok": terminal_panel_ok,
         "meaningful_shell_content": meaningful_shell_content,
         "harness_local_instance": harness_local_instance,
+        "runtime_actions_ok": runtime_actions_ok,
         "active_instance_count": len(active_instances) if isinstance(active_instances, list) else 0,
     }
 

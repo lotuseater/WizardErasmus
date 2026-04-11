@@ -148,7 +148,7 @@ python scripts/visual_agent_harness.py run-suite \
 
 Current suite flows are:
 
-- `wizard`: `ping`, `openWizardShell`, `launchWizardRuntime`, `refreshWizardShell`, `startWizardSession`, `sendWizardFollowUp`, `setWizardTerminalTrace`, `inspectWizardState`, `inspectWizardShellPresentation`, `getWindowState`
+- `wizard`: `ping`, `openWizardShell`, `launchWizardRuntime`, `refreshWizardShell`, `startWizardSession`, `sendWizardFollowUp`, `setWizardTerminalTrace`, `selectWizardTerminalAgent`, `forceWizardOversight`, `runWizardHealthSweep`, `flushWizardSnapshot`, `inspectWizardState`, `inspectWizardShellPresentation`, `getWindowState`
 - `codex`: `ping`, `openCodexSidebar`, `newCodexChat`, `getWindowState`
 - `claude`: `ping`, `openClaudeSidebar`, `newClaudeConversation`, `focusClaude`, `getWindowState`
 - `team-app`: `snapshot`, `inspect`
@@ -157,11 +157,13 @@ The `wizard` suite is stricter than a pure UI smoke now. It returns non-zero if
 the inspected shell state does not show a supported runtime (`console` by
 default, `standalone` when explicitly configured) with at least one active Team
 App instance rooted under `<run-root>/team-app/`, or if the shell did not
-accept the harness terminal-trace toggle. It also requires a resolved shell
-view with rendered HTML, a visible startup-defaults section, a visible
-terminal-lane selector, plus valid chat, summary, and terminal sections, with
-at least one of those sections containing live content instead of only
-placeholders.
+accept the harness terminal-trace toggle. It also requires the shell to switch
+the terminal lane to `erasmus`, successfully answer key Team App-style runtime
+controls (`forceWizardOversight`, `runWizardHealthSweep`, `flushWizardSnapshot`),
+a resolved shell view with rendered HTML, a visible startup-defaults section, a
+visible terminal-lane selector, plus valid chat, summary, and terminal
+sections, with at least one of those sections containing live content instead
+of only placeholders.
 
 ## Control Channel
 

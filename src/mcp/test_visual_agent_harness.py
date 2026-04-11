@@ -79,6 +79,10 @@ def test_suite_requests_for_returns_expected_steps():
         "startWizardSession",
         "sendWizardFollowUp",
         "setWizardTerminalTrace",
+        "selectWizardTerminalAgent",
+        "forceWizardOversight",
+        "runWizardHealthSweep",
+        "flushWizardSnapshot",
         "inspectWizardState",
         "inspectWizardShellPresentation",
         "getWindowState",
@@ -86,6 +90,7 @@ def test_suite_requests_for_returns_expected_steps():
     assert json.loads(wizard_steps[3][1])["prompt"]
     assert json.loads(wizard_steps[4][1])["prompt"]
     assert json.loads(wizard_steps[5][1])["enabled"] is True
+    assert json.loads(wizard_steps[6][1])["agentId"] == "erasmus"
     assert [action for action, _ in MODULE.suite_requests_for("codex")] == ["openCodexSidebar", "newCodexChat", "getWindowState"]
     assert [action for action, _ in MODULE.suite_requests_for("claude")] == ["openClaudeSidebar", "newClaudeConversation", "focusClaude", "getWindowState"]
     assert [action for action, _ in MODULE.suite_requests_for("team-app")] == ["snapshot", "inspect"]
@@ -222,6 +227,7 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                     "state": {
                         "runtimeMode": "console",
                         "terminalShowLowSignal": True,
+                        "selectedTerminalAgentId": "erasmus",
                         "activeInstances": [
                             {
                                 "artifact_dir": str(harness_instance),
@@ -233,6 +239,30 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                         ],
                     },
                 },
+            },
+        },
+        {
+            "action": "forceWizardOversight",
+            "status": "ok",
+            "payload": {
+                "executed": "wizard-erasmus.forceOversight",
+                "result": None,
+            },
+        },
+        {
+            "action": "runWizardHealthSweep",
+            "status": "ok",
+            "payload": {
+                "executed": "wizard-erasmus.runRuntimeHealthSweep",
+                "result": None,
+            },
+        },
+        {
+            "action": "flushWizardSnapshot",
+            "status": "ok",
+            "payload": {
+                "executed": "wizard-erasmus.flushRuntimeSnapshot",
+                "result": None,
             },
         },
         {
@@ -265,12 +295,14 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
     assert validation["ok"] is True
     assert validation["runtime_mode_ok"] is True
     assert validation["terminal_trace_enabled"] is True
+    assert validation["selected_terminal_ok"] is True
     assert validation["shell_view_resolved"] is True
     assert validation["startup_panel_ok"] is True
     assert validation["startup_launcher_present"] is True
     assert validation["terminal_selector_ok"] is True
     assert validation["meaningful_shell_content"] is True
     assert validation["harness_local_instance"] is True
+    assert validation["runtime_actions_ok"] is True
 
 
 def test_validate_suite_results_rejects_nonlocal_wizard_instance(tmp_path):
@@ -285,6 +317,7 @@ def test_validate_suite_results_rejects_nonlocal_wizard_instance(tmp_path):
                     "state": {
                         "runtimeMode": "standalone",
                         "terminalShowLowSignal": False,
+                        "selectedTerminalAgentId": "",
                         "activeInstances": [
                             {
                                 "artifact_dir": "/tmp/wizard_team_app/transient/foreign",
@@ -327,8 +360,10 @@ def test_validate_suite_results_rejects_nonlocal_wizard_instance(tmp_path):
 
     assert validation["ok"] is False
     assert validation["terminal_trace_enabled"] is False
+    assert validation["selected_terminal_ok"] is False
     assert validation["shell_view_resolved"] is False
     assert validation["harness_local_instance"] is False
+    assert validation["runtime_actions_ok"] is False
 
 
 def test_command_smoke_control_team_app_uses_snapshot_and_inspect(monkeypatch, tmp_path):
