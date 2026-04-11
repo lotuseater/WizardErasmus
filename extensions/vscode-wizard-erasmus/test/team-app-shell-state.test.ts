@@ -218,6 +218,7 @@ describe('team-app shell state', () => {
 
         assert.equal(presentation.sessionTitle, 'Session B');
         assert.equal(presentation.runtimeMode, 'console');
+        assert.equal(presentation.showsAttachLatestControl, true);
         assert.equal(presentation.hasTerminalSelector, true);
         assert.equal(presentation.terminalSelectableCount, 1);
         assert.equal(presentation.hasStartupPanel, true);
@@ -257,6 +258,7 @@ describe('team-app shell state', () => {
         assert.equal(renderedSummary.hasTerminalSection, true);
         assert.equal(renderedSummary.hasPrimaryLaunchControl, true);
         assert.equal(renderedSummary.hasSecondaryLaunchControl, true);
+        assert.equal(renderedSummary.hasAttachLatestControl, true);
         assert.equal(renderedSummary.hasTerminalSelectorControl, true);
         assert.equal(renderedSummary.showsRuntimeModeLabel, true);
         assert.equal(renderedSummary.showsSelectedTerminalAgent, true);
@@ -264,5 +266,27 @@ describe('team-app shell state', () => {
         assert.equal(renderedSummary.showsSummarySnippet, true);
         assert.equal(renderedSummary.showsTerminalSnippet, true);
         assert.equal(renderedSummary.contentEvidenceCount >= 3, true);
+    });
+
+    it('hides the redundant attach-latest control in extension mode', () => {
+        const state = disconnectedShellState('/repo', 'extension', '/repo/extensions/vscode-wizard-erasmus', 'Start it');
+        const presentation = describeTeamAppShellPresentation(state);
+
+        const html = renderTeamAppShell(
+            state,
+            {
+                asWebviewUri(uri: { toString(): string }) {
+                    return { toString: () => uri.toString() };
+                },
+            } as never,
+            {
+                path: '/tmp/extension',
+            } as never,
+        );
+        const renderedSummary = summarizeRenderedTeamAppShell(html, presentation);
+
+        assert.equal(presentation.showsAttachLatestControl, false);
+        assert.equal(renderedSummary.hasAttachLatestControl, false);
+        assert.doesNotMatch(html, /Attach Latest/);
     });
 });

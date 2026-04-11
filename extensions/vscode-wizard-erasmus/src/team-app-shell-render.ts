@@ -9,6 +9,7 @@ export interface TeamAppShellPresentation {
     prefersInEditorShell: boolean;
     primaryLaunchLabel: string;
     secondaryLaunchLabel: string;
+    showsAttachLatestControl: boolean;
     selectedAgentId: string;
     selectedTerminalAgentId: string;
     selectedAgentTitle: string;
@@ -53,6 +54,7 @@ export interface TeamAppRenderedHtmlSummary {
     hasTerminalSection: boolean;
     hasPrimaryLaunchControl: boolean;
     hasSecondaryLaunchControl: boolean;
+    hasAttachLatestControl: boolean;
     hasTerminalSelectorControl: boolean;
     showsRuntimeModeLabel: boolean;
     showsSelectedTerminalAgent: boolean;
@@ -325,6 +327,7 @@ export function describeTeamAppShellPresentation(state: TeamAppShellState): Team
         prefersInEditorShell: state.runtimeMode === 'console' || state.runtimeMode === 'extension',
         primaryLaunchLabel: labels.primary,
         secondaryLaunchLabel: labels.secondary,
+        showsAttachLatestControl: state.runtimeMode !== 'extension',
         selectedAgentId: state.selectedAgentId,
         selectedTerminalAgentId: state.selectedTerminalAgentId,
         selectedAgentTitle,
@@ -385,6 +388,7 @@ export function summarizeRenderedTeamAppShell(
         hasTerminalSection: html.includes('data-shell-section="terminal"'),
         hasPrimaryLaunchControl: html.includes('data-shell-control="launch-primary"'),
         hasSecondaryLaunchControl: html.includes('data-shell-control="launch-secondary"'),
+        hasAttachLatestControl: html.includes('data-shell-control="attach-latest"'),
         hasTerminalSelectorControl: html.includes('data-shell-control="terminal-selector"'),
         showsRuntimeModeLabel: includesEscapedValue(html, presentation.runtimeModeLabel),
         showsSelectedTerminalAgent: Boolean(presentation.selectedTerminalAgentId)
@@ -447,7 +451,9 @@ export function renderTeamAppShell(
         <div class="toolbar responsive-grid responsive-2col">
             <button class="btn" data-command="launch" data-shell-control="launch-primary">${escapeHtml(presentation.primaryLaunchLabel)}</button>
             <button class="btn btn-secondary" data-command="launch-window" data-shell-control="launch-secondary">${escapeHtml(presentation.secondaryLaunchLabel)}</button>
-            <button class="btn btn-secondary" data-command="attach-latest">Attach Latest</button>
+            ${presentation.showsAttachLatestControl
+                ? '<button class="btn btn-secondary" data-command="attach-latest" data-shell-control="attach-latest">Attach Latest</button>'
+                : ''}
             <button class="btn btn-secondary" data-command="restore-latest">Restore Latest</button>
             <button class="btn btn-danger" data-command="close-runtime">Close Runtime</button>
             <button class="btn btn-secondary" data-command="refresh">Refresh</button>
