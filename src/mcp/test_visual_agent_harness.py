@@ -1,0 +1,185 @@
+import importlib.util
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+
+SCRIPT_PATH = Path(__file__).resolve().parents[2] / "scripts" / "visual_agent_harness.py"
+SPEC = importlib.util.spec_from_file_location("visual_agent_harness", SCRIPT_PATH)
+assert SPEC and SPEC.loader
+MODULE = importlib.util.module_from_spec(SPEC)
+sys.modules.setdefault("visual_agent_harness", MODULE)
+SPEC.loader.exec_module(MODULE)
+
+
+def test_resolve_vscode_launch_binary_prefers_cli_on_macos(monkeypatch):
+    cli = Path("/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code")
+    monkeypatch.setattr(MODULE.sys, "platform", "darwin")
+
+    resolved = MODULE.resolve_vscode_launch_binary(cli)
+
+    assert resolved == cli.resolve()
+
+
+def test_matching_vscode_processes_filters_for_isolated_user_data_dir(monkeypatch):
+    user_data_dir = "/tmp/harness/user-data"
+
+    def fake_run(argv, capture_output, text, check):
+        assert argv == ["ps", "axww", "-o", "pid=", "-o", "command="]
+        return SimpleNamespace(
+            stdout=(
+                f" 4100 /Applications/Visual Studio Code.app/Contents/MacOS/Code "
+                f"--user-data-dir {user_data_dir} --extensions-dir /tmp/ext\n"
+                " 4101 /Applications/Visual Studio Code.app/Contents/MacOS/Code "
+                "--user-data-dir /Users/oleh/Library/Application Support/Code\n"
+                f" 4102 helper --user-data-dir={user_data_dir} --type=renderer\n"
+            ),
+            returncode=0,
+        )
+
+    monkeypatch.setattr(MODULE.subprocess, "run", fake_run)
+
+    matches = MODULE.matching_vscode_processes(user_data_dir)
+
+    assert [item["pid"] for item in matches] == [4100, 4102]
+
+
+def test_extension_sources_for_suite_are_scoped(monkeypatch, tmp_path):
+    local_one = tmp_path / "wizard-erasmus"
+    local_two = tmp_path / "wizard-harness-control"
+    openai = tmp_path / "openai.chatgpt-1.2.3"
+    claude = tmp_path / "anthropic.claude-code-9.8.7"
+    for path in (local_one, local_two, openai, claude):
+        path.mkdir()
+    monkeypatch.setattr(MODULE, "LOCAL_EXTENSIONS", [local_one, local_two])
+    monkeypatch.setattr(
+        MODULE,
+        "latest_matching_extension",
+        lambda pattern: openai if pattern == MODULE.OPENAI_EXTENSION_GLOB else claude,
+    )
+
+    wizard_sources = MODULE.extension_sources_for_suite("wizard")
+    codex_sources = MODULE.extension_sources_for_suite("codex")
+    claude_sources = MODULE.extension_sources_for_suite("claude")
+    team_app_sources = MODULE.extension_sources_for_suite("team-app")
+
+    assert wizard_sources == [local_one, local_two]
+    assert codex_sources == [local_one, local_two, openai]
+    assert claude_sources == [local_one, local_two, claude]
+    assert team_app_sources == [local_one, local_two]
+
+
+def test_suite_requests_for_returns_expected_steps():
+    assert [action for action, _ in MODULE.suite_requests_for("wizard")] == ["openWizardShell", "getWindowState"]
+    assert [action for action, _ in MODULE.suite_requests_for("codex")] == ["openCodexSidebar", "newCodexChat", "getWindowState"]
+    assert [action for action, _ in MODULE.suite_requests_for("claude")] == ["openClaudeSidebar", "newClaudeConversation", "focusClaude", "getWindowState"]
+
+
+def test_command_launch_records_processes_and_control_state(monkeypatch, tmp_path):
+    run_root = tmp_path / "wizard-run"
+    (run_root / "logs").mkdir(parents=True)
+    state = {
+        "run_root": str(run_root),
+        "workspace_file": str(run_root / "workspace" / "session.code-workspace"),
+        "user_data_dir": str(run_root / "user-data"),
+        "extensions_dir": str(run_root / "extensions"),
+        "vscode_cli": "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code",
+    }
+    (run_root / "workspace").mkdir()
+    (run_root / "user-data").mkdir()
+    (run_root / "extensions").mkdir()
+    MODULE.write_json(run_root / "state.json", state)
+
+    class DummyProcess:
+        def __init__(self, pid):
+            self.pid = pid
+
+    monkeypatch.setattr(
+        MODULE.subprocess,
+        "Popen",
+        lambda *args, **kwargs: DummyProcess(4242),
+    )
+    monkeypatch.setattr(
+        MODULE,
+        "wait_for_launch_state",
+        lambda run_root_arg, state_arg, timeout: {
+            "processes": [{"pid": 5001, "command": "Code --user-data-dir /tmp"}],
+            "control_state": {"status": "ready"},
+            "control_ready": True,
+        },
+    )
+
+    rc = MODULE.command_launch(SimpleNamespace(run_root=str(run_root), timeout=0.5))
+
+    saved = MODULE.load_state(run_root)
+    assert rc == 0
+    assert saved["launch_pid"] == 4242
+    assert saved["launch_control_ready"] is True
+    assert saved["launch_control_state"]["status"] == "ready"
+    assert saved["launch_detected_processes"][0]["pid"] == 5001
+    assert saved["launch_command"][0] == state["vscode_cli"]
+    assert Path(saved["launch_stdout_path"]).exists()
+    assert Path(saved["launch_stderr_path"]).exists()
+
+
+def test_command_run_suite_executes_ping_then_suite_actions(monkeypatch, tmp_path):
+    run_root = tmp_path / "wizard-run"
+    run_root.mkdir(parents=True)
+    MODULE.write_json(run_root / "state.json", {
+        "suite": "codex",
+        "last_request_seq": 0,
+    })
+
+    calls = []
+
+    def fake_send_request(run_root_arg, request_path, response_path, next_seq, action, args_json, timeout):
+        calls.append((next_seq, action, args_json))
+        return {
+            "status": "ok",
+            "seq": next_seq,
+            "action": action,
+        }
+
+    monkeypatch.setattr(MODULE, "_send_request", fake_send_request)
+
+    rc = MODULE.command_run_suite(SimpleNamespace(run_root=str(run_root), timeout=1.0))
+
+    saved = MODULE.load_state(run_root)
+    assert rc == 0
+    assert calls == [
+        (1, "ping", ""),
+        (2, "openCodexSidebar", ""),
+        (3, "newCodexChat", ""),
+        (4, "getWindowState", ""),
+    ]
+    assert saved["last_request_seq"] == 4
+
+
+def test_command_teardown_terminates_matching_processes(monkeypatch, tmp_path):
+    run_root = tmp_path / "wizard-run"
+    run_root.mkdir(parents=True)
+    MODULE.write_json(run_root / "state.json", {
+        "user_data_dir": "/tmp/harness/user-data",
+    })
+    calls = {"count": 0}
+
+    def fake_matching(user_data_dir):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return [
+                {"pid": 6100, "command": "Code --user-data-dir /tmp/harness/user-data"},
+                {"pid": 6101, "command": "Code Helper --user-data-dir /tmp/harness/user-data"},
+            ]
+        return []
+
+    monkeypatch.setattr(MODULE, "matching_vscode_processes", fake_matching)
+    killed = []
+    monkeypatch.setattr(MODULE.os, "kill", lambda pid, sig: killed.append((pid, sig)))
+    monkeypatch.setattr(MODULE.time, "sleep", lambda _seconds: None)
+
+    rc = MODULE.command_teardown(SimpleNamespace(run_root=str(run_root)))
+
+    assert rc == 0
+    assert [pid for pid, _sig in killed] == [6101, 6100]
+    assert not run_root.exists()

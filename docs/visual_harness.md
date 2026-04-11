@@ -32,12 +32,13 @@ That creates a new run root under `.wizard_visual_harness/<run-id>/` with:
 - `control/`
 - `state.json`
 
-The staged extensions include:
+The staged extensions are suite-scoped:
 
-- the local `extensions/vscode-wizard-erasmus`
-- the local `extensions/vscode-wizard-harness-control`
-- the latest installed OpenAI VS Code extension, when present
-- the latest installed Anthropic VS Code extension, when present
+- all suites stage the local `extensions/vscode-wizard-erasmus`
+- all suites stage the local `extensions/vscode-wizard-harness-control`
+- `codex` also stages the latest installed OpenAI VS Code extension, when present
+- `claude` also stages the latest installed Anthropic VS Code extension, when present
+- `wizard` and `team-app` stay lean and do not auto-stage Codex or Claude extensions
 
 ## Launch
 
@@ -47,7 +48,10 @@ python scripts/visual_agent_harness.py launch \
 ```
 
 The harness launch sets `WIZARD_HARNESS_RUN_ROOT` so the companion extension can
-activate only inside that isolated run.
+activate only inside that isolated run. On macOS, the harness launches through
+the `code` CLI with the isolated `--user-data-dir` and `--extensions-dir`
+rather than `open`, because that is the path that reliably preserves the
+isolated profile.
 
 ## Inspect
 
@@ -61,6 +65,7 @@ This prints:
 - the staged harness state
 - the companion extension control state, if the isolated window has activated
 - the request/response file paths used by the companion extension
+- tails of the harness launch stdout/stderr logs for quick failure diagnosis
 
 ## Send One Action
 
@@ -96,6 +101,22 @@ That performs:
 and prints both responses. It is the quickest way to prove that the isolated
 window is actually listening on the harness control channel before you start
 Codex, Claude, or Wizard-specific visual canaries.
+
+## Run The Default Suite Smoke
+
+Once a run is launched, you can execute the built-in suite-specific smoke flow:
+
+```bash
+python scripts/visual_agent_harness.py run-suite \
+  --run-root .wizard_visual_harness/<run-id>
+```
+
+Current suite flows are:
+
+- `wizard`: `ping`, `openWizardShell`, `getWindowState`
+- `codex`: `ping`, `openCodexSidebar`, `newCodexChat`, `getWindowState`
+- `claude`: `ping`, `openClaudeSidebar`, `newClaudeConversation`, `focusClaude`, `getWindowState`
+- `team-app`: `ping`, `openWizardShell`, `getWindowState`
 
 ## Control Channel
 
