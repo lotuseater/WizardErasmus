@@ -1,0 +1,164 @@
+import * as vscode from 'vscode';
+
+import { TeamAppAgentNode, TeamAppRecentRestoreEntry, TeamAppShellState } from './team-app-types';
+
+function escapeHtml(value: string): string {
+    return value
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function agentButtons(agents: TeamAppAgentNode[]): string {
+    const render = (agent: TeamAppAgentNode, depth = 0): string => {
+        const indent = '&nbsp;'.repeat(depth * 4);
+        return `
+            <button class="agent-chip" data-command="select-agent" data-agent="${escapeHtml(agent.id)}">
+                ${indent}${escapeHtml(agent.title)} <span class="chip-status">${escapeHtml(agent.status)}</span>
+            </button>
+            ${agent.children.map((child) => render(child, depth + 1)).join('')}
+        `;
+    };
+    return agents.map((agent) => render(agent)).join('');
+}
+
+function restoreButtons(restores: TeamAppRecentRestoreEntry[]): string {
+    return restores.slice(0, 6).map((entry) => `
+        <button class="restore-chip" data-command="restore-path" data-path="${escapeHtml(entry.statePath)}">
+            <span>${escapeHtml(entry.sessionTitle || 'Restored session')}</span>
+            <span class="muted">${escapeHtml(entry.phase || 'saved')}</span>
+        </button>
+    `).join('');
+}
+
+function chatRows(state: TeamAppShellState): string {
+    if (state.chat.length === 0) {
+        return '<p class="muted">No chat transcript is available yet.</p>';
+    }
+    return state.chat.slice(-24).map((line) => `
+        <div class="chat-row">
+            <div class="chat-sender">${escapeHtml(line.sender || 'Wizard')}</div>
+            <pre class="chat-text">${escapeHtml(line.text || '')}</pre>
+        </div>
+    `).join('');
+}
+
+export function renderTeamAppShell(
+    state: TeamAppShellState,
+    webview: vscode.Webview,
+    extensionUri: vscode.Uri,
+): string {
+    const sharedCss = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'media', 'styles', 'shared.css'));
+    const shellCss = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'media', 'styles', 'team-app-shell.css'));
+    const nonce = String(Date.now());
+
+    return `<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${webview.cspSource} https: data:; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link href="${sharedCss}" rel="stylesheet" />
+    <link href="${shellCss}" rel="stylesheet" />
+    <title>Wizard Erasmus</title>
+</head>
+<body class="shell">
+    <header class="hero card fade-in">
+        <div>
+            <p class="eyebrow">Wizard Erasmus</p>
+            <h1>${escapeHtml(state.sessionTitle)}</h1>
+            <p class="muted">${escapeHtml(state.statusLine)}</p>
+        </div>
+        <div class="hero-meta">
+            <span class="badge">${escapeHtml(state.runtimeStatus)}</span>
+            <span class="badge">${escapeHtml(state.runtimeMode)}</span>
+            ${state.automationPrefix ? `<span class="badge">${escapeHtml(state.automationPrefix)}</span>` : ''}
+        </div>
+    </header>
+
+    <section class="panel-section fade-in">
+        <div class="toolbar responsive-grid responsive-2col">
+            <button class="btn" data-command="launch">Launch Team App</button>
+            <button class="btn btn-secondary" data-command="refresh">Refresh</button>
+            <button class="btn btn-secondary" data-command="export">Export Snapshot</button>
+            <button class="btn btn-ghost" data-command="pick-restore">Restore Session</button>
+        </div>
+        <div class="runtime-note">
+            <div><strong>Runtime:</strong> ${escapeHtml(state.runtimePath || 'unresolved')}</div>
+            <div><strong>Repo:</strong> ${escapeHtml(state.repoRoot || 'unresolved')}</div>
+        </div>
+        ${state.lastError ? `<p class="error-box">${escapeHtml(state.lastError)}</p>` : ''}
+    </section>
+
+    <section class="panel-section fade-in">
+        <h2>Prompt</h2>
+        <p class="muted">Start a fresh Team App session or continue the current one without dropping into the old worker-management flow.</p>
+        <textarea id="startPrompt" class="field" placeholder="Describe the task for Team App...">${escapeHtml(state.promptText)}</textarea>
+        <div class="action-row">
+            <button class="btn" data-command="start-session">Start Session</button>
+        </div>
+        <textarea id="followUpPrompt" class="field" placeholder="Send a follow-up to the current session..."></textarea>
+        <div class="action-row">
+            <button class="btn btn-secondary" data-command="send-follow-up">Send Follow-Up</button>
+        </div>
+    </section>
+
+    <section class="grid responsive-grid responsive-2col fade-in">
+        <div class="panel-section">
+            <h2>Agents</h2>
+            ${state.agents.length > 0 ? `<div class="chip-grid">${agentButtons(state.agents)}</div>` : '<p class="muted">No agent tree yet.</p>'}
+        </div>
+        <div class="panel-section">
+            <h2>Recent Restores</h2>
+            ${state.recentRestoreSessions.length > 0 ? `<div class="chip-grid">${restoreButtons(state.recentRestoreSessions)}</div>` : '<p class="muted">No saved sessions have been observed yet.</p>'}
+        </div>
+    </section>
+
+    <section class="grid responsive-grid responsive-2col fade-in">
+        <div class="panel-section">
+            <h2>Chat</h2>
+            <div class="scroll-panel">${chatRows(state)}</div>
+        </div>
+        <div class="panel-section">
+            <h2>Summary</h2>
+            ${state.summaryText ? `<pre class="content-block">${escapeHtml(state.summaryText)}</pre>` : '<p class="muted">Summary becomes available after Team App has something meaningful to report.</p>'}
+            ${state.summaryDetail ? `<p class="muted">${escapeHtml(state.summaryDetail)}</p>` : ''}
+        </div>
+    </section>
+
+    <section class="panel-section fade-in">
+        <h2>${escapeHtml(state.terminalTitle)}</h2>
+        ${state.terminalMeta ? `<p class="muted">${escapeHtml(state.terminalMeta)}</p>` : ''}
+        ${state.terminalBody ? `<pre class="content-block">${escapeHtml(state.terminalBody)}</pre>` : '<p class="muted">Select an agent to inspect its terminal transcript.</p>'}
+    </section>
+
+    <script nonce="${nonce}">
+        const vscode = acquireVsCodeApi();
+        const valueFor = (id) => {
+            const element = document.getElementById(id);
+            return element && 'value' in element ? element.value : '';
+        };
+        document.body.addEventListener('click', (event) => {
+            const target = event.target.closest('[data-command]');
+            if (!target) {
+                return;
+            }
+            const command = target.getAttribute('data-command');
+            const payload = { command };
+            if (command === 'start-session') {
+                payload.prompt = valueFor('startPrompt');
+            } else if (command === 'send-follow-up') {
+                payload.prompt = valueFor('followUpPrompt');
+            } else if (command === 'select-agent') {
+                payload.agentId = target.getAttribute('data-agent');
+            } else if (command === 'restore-path') {
+                payload.path = target.getAttribute('data-path');
+            }
+            vscode.postMessage(payload);
+        });
+    </script>
+</body>
+</html>`;
+}

@@ -1,0 +1,123 @@
+import * as vscode from 'vscode';
+
+import { TeamAppClient } from './team-app-client';
+import { renderTeamAppShell } from './team-app-shell-render';
+
+export const TEAM_APP_SHELL_VIEW_ID = 'wizard-erasmus.shell';
+export const WIZARD_CONTAINER_COMMAND = 'workbench.view.extension.wizard-erasmus';
+
+export class TeamAppShellViewProvider implements vscode.WebviewViewProvider, vscode.Disposable {
+    private view: vscode.WebviewView | undefined;
+    private readonly subscription: vscode.Disposable;
+
+    constructor(
+        private readonly client: TeamAppClient,
+        private readonly extensionUri: vscode.Uri,
+    ) {
+        this.subscription = this.client.onDidChangeState(() => {
+            this.render();
+        });
+    }
+
+    dispose(): void {
+        this.subscription.dispose();
+    }
+
+    async open(): Promise<void> {
+        await vscode.commands.executeCommand(WIZARD_CONTAINER_COMMAND);
+    }
+
+    async resolveWebviewView(view: vscode.WebviewView): Promise<void> {
+        this.view = view;
+        view.webview.options = {
+            enableScripts: true,
+            localResourceRoots: [vscode.Uri.joinPath(this.extensionUri, 'media')],
+        };
+        view.webview.onDidReceiveMessage(async (message) => {
+            try {
+                await this.handleMessage(message);
+            } catch (error) {
+                await vscode.window.showErrorMessage(
+                    error instanceof Error ? error.message : String(error),
+                );
+            }
+        });
+        this.render();
+    }
+
+    private render(): void {
+        if (!this.view) {
+            return;
+        }
+        this.view.webview.html = renderTeamAppShell(
+            this.client.getState(),
+            this.view.webview,
+            this.extensionUri,
+        );
+    }
+
+    private async handleMessage(message: Record<string, unknown>): Promise<void> {
+        const command = typeof message.command === 'string' ? message.command : '';
+        switch (command) {
+            case 'launch':
+                await this.client.launchRuntime();
+                await this.client.refresh({ autoLaunch: false });
+                return;
+            case 'refresh':
+                await this.client.refresh({ autoLaunch: false });
+                return;
+            case 'export': {
+                const payload = await this.client.exportInspectPayload();
+                const document = await vscode.workspace.openTextDocument({
+                    language: 'json',
+                    content: JSON.stringify(payload, null, 2),
+                });
+                await vscode.window.showTextDocument(document, { preview: false });
+                return;
+            }
+            case 'start-session': {
+                const prompt = typeof message.prompt === 'string' ? message.prompt.trim() : '';
+                if (!prompt) {
+                    throw new Error('Enter a prompt before starting a Team App session.');
+                }
+                await this.client.submitInitialPrompt(prompt);
+                return;
+            }
+            case 'send-follow-up': {
+                const prompt = typeof message.prompt === 'string' ? message.prompt.trim() : '';
+                if (!prompt) {
+                    throw new Error('Enter a follow-up prompt before sending it.');
+                }
+                await this.client.submitFollowUp(prompt);
+                return;
+            }
+            case 'select-agent': {
+                const agentId = typeof message.agentId === 'string' ? message.agentId : '';
+                if (agentId) {
+                    await this.client.selectAgent(agentId, true);
+                }
+                return;
+            }
+            case 'pick-restore': {
+                const uri = await vscode.window.showOpenDialog({
+                    canSelectMany: false,
+                    openLabel: 'Restore Team App Session',
+                    filters: { 'JSON': ['json'] },
+                });
+                if (uri && uri[0]) {
+                    await this.client.restoreSession(uri[0].fsPath);
+                }
+                return;
+            }
+            case 'restore-path': {
+                const targetPath = typeof message.path === 'string' ? message.path : '';
+                if (targetPath) {
+                    await this.client.restoreSession(targetPath);
+                }
+                return;
+            }
+            default:
+                return;
+        }
+    }
+}

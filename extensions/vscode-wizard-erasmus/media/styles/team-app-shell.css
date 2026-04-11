@@ -1,0 +1,136 @@
+.shell {
+    padding: 14px;
+    background:
+        radial-gradient(circle at top right, rgba(102, 153, 255, 0.18), transparent 36%),
+        radial-gradient(circle at bottom left, rgba(60, 180, 140, 0.14), transparent 34%),
+        var(--vscode-sideBar-background, #252526);
+}
+
+.shell h1 {
+    font-size: 20px;
+    line-height: 1.2;
+    margin-bottom: 4px;
+}
+
+.shell h2 {
+    font-size: 14px;
+    margin-bottom: 10px;
+}
+
+.eyebrow {
+    margin-bottom: 8px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--vscode-descriptionForeground, #999);
+    font-size: 11px;
+}
+
+.hero,
+.panel-section {
+    margin-bottom: 14px;
+}
+
+.hero {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    align-items: flex-start;
+}
+
+.hero-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    justify-content: flex-end;
+}
+
+.toolbar {
+    margin-bottom: 10px;
+}
+
+.runtime-note {
+    display: grid;
+    gap: 6px;
+    word-break: break-word;
+    font-size: 12px;
+}
+
+.error-box {
+    margin-top: 10px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--vscode-errorForeground, #f44747);
+    background: var(--vscode-inputValidation-errorBackground, rgba(244, 71, 71, 0.12));
+    color: var(--vscode-errorForeground, #f44747);
+}
+
+.action-row {
+    display: flex;
+    gap: 10px;
+    margin-top: 10px;
+}
+
+.grid {
+    margin-bottom: 14px;
+}
+
+.chip-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.agent-chip,
+.restore-chip {
+    width: 100%;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--vscode-widget-border, #3c3c3c);
+    background: color-mix(in srgb, var(--vscode-editor-background, #1e1e1e) 84%, transparent);
+    color: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+
+.agent-chip:hover,
+.restore-chip:hover {
+    background: var(--vscode-list-hoverBackground, rgba(255, 255, 255, 0.05));
+}
+
+.chip-status {
+    color: var(--vscode-descriptionForeground, #999);
+}
+
+.scroll-panel {
+    max-height: 320px;
+    overflow: auto;
+    display: grid;
+    gap: 10px;
+}
+
+.chat-row {
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--vscode-widget-border, #3c3c3c);
+}
+
+.chat-sender {
+    margin-bottom: 6px;
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--vscode-textLink-foreground, #4daafc);
+}
+
+.chat-text,
+.content-block {
+    white-space: pre-wrap;
+    margin: 0;
+    padding: 12px;
+    border-radius: 8px;
+    border: 1px solid var(--vscode-widget-border, #3c3c3c);
+    background: color-mix(in srgb, var(--vscode-editor-background, #1e1e1e) 88%, transparent);
+    overflow: auto;
+}

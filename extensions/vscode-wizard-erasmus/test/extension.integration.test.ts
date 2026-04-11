@@ -6,28 +6,6 @@ const moduleLoad = moduleCtor._load.bind(moduleCtor);
 
 interface MockDisposable { dispose(): void }
 
-interface MockVscodeModule {
-    commands: {
-        registerCommand: (command: string, handler: (...args: unknown[]) => unknown) => MockDisposable;
-        executeCommand: (command: string) => Promise<void>;
-    };
-    window: {
-        createTreeView: (viewId: string, options: Record<string, unknown>) => MockDisposable;
-        registerWebviewViewProvider: (viewId: string, provider: unknown) => MockDisposable;
-        showErrorMessage: (message: string) => Promise<void>;
-        showInformationMessage: (message: string) => Promise<void>;
-        createOutputChannel: (name: string) => { appendLine: (msg: string) => void; dispose: () => void };
-    };
-    workspace: {
-        onDidChangeConfiguration: (listener: (event: { affectsConfiguration: (section: string) => boolean }) => void) => MockDisposable;
-        workspaceFolders: unknown[];
-        openTextDocument: (opts: unknown) => Promise<unknown>;
-    };
-    Uri?: {
-        joinPath: (...args: unknown[]) => unknown;
-    };
-}
-
 async function flushAsync(rounds = 3): Promise<void> {
     for (let index = 0; index < rounds; index += 1) {
         await new Promise<void>((resolve) => setImmediate(resolve));
@@ -38,80 +16,132 @@ function loadExtensionWithMocks() {
     const commandHandlers = new Map<string, (...args: unknown[]) => unknown>();
     const configurationListeners: Array<(event: { affectsConfiguration: (section: string) => boolean }) => void> = [];
     const infoMessages: string[] = [];
+    const warningMessages: string[] = [];
     const errorMessages: string[] = [];
     const treeViews: Array<{ viewId: string; options: Record<string, unknown> }> = [];
+    const webviewProviders: string[] = [];
+    const openDocuments: unknown[] = [];
+    const openedCommands: string[] = [];
 
-    class FakeWizardService {
-        static instances: FakeWizardService[] = [];
+    class FakeTeamAppClient {
+        static instances: FakeTeamAppClient[] = [];
 
-        clearRuntimeCachesCalls = 0;
-        processRegistry = {
-            spawn() { return { id: 'mock', status: 'running', onOutput: { event() {} }, onStatusChange: { event() {} }, dispose() {} }; },
-            get() { return undefined; },
-            getAll() { return []; },
-            killAll() {},
-            dispose() {},
-        };
+        refreshCalls: Array<{ autoLaunch?: boolean }> = [];
+        launchCalls = 0;
+        reconfigureCalls = 0;
+        submitInitialPrompts: string[] = [];
+        followUps: string[] = [];
+        restored: string[] = [];
+        selectedAgents: string[] = [];
+        healthChecks = 0;
+        exports = 0;
+        private readonly listeners = new Set<() => void>();
 
-        constructor(private readonly context: { extension: { packageJSON: { version?: string } } }) {
-            FakeWizardService.instances.push(this);
+        constructor(_context: unknown, _output: unknown) {
+            FakeTeamAppClient.instances.push(this);
         }
 
-        clearRuntimeCaches(): void {
-            this.clearRuntimeCachesCalls += 1;
-        }
-
-        initCliBridge(): { dispose(): void } {
-            return { dispose() {} };
-        }
-
-        getRuntimeConfig() {
-            return {
-                projectRoot: 'C:/wizard',
-                mcpDir: 'C:/wizard/src/mcp',
-                pythonPath: 'python',
-                refreshIntervalMs: 15000,
-                fenrus: { enabled: true, projectName: 'Fenrus', launchCommand: 'codex', role: 'reviewer', maxRounds: 2, maxBulletsPerTurn: 3, autoProvisionOnTeamCreate: true },
-                team: { autoLaunchWorkersOnCreate: true, workerLaunchCommand: 'claude', notifyFenrusOnBootstrap: true },
-                recovery: { enabled: true, mode: 'autonomous', staleMinutes: 8, noProgressRefreshes: 4, notificationTimeoutMs: 90000, autoReplaceAfterFailedRestart: true },
-                automation: { overlayEnabled: false, hintsVisible: false, statusBarEnabled: false },
-                claude: { enabled: false, logsPath: '' },
-            };
-        }
-    }
-
-    class FakeTeamTreeProvider {
-        static instances: FakeTeamTreeProvider[] = [];
-
-        refreshCalls = 0;
-        resetRefreshLoopCalls = 0;
-
-        constructor(private readonly service: FakeWizardService) {
-            FakeTeamTreeProvider.instances.push(this);
+        onDidChangeState(listener: () => void): MockDisposable {
+            this.listeners.add(listener);
+            return { dispose: () => this.listeners.delete(listener) };
         }
 
         dispose(): void {}
 
-        resetRefreshLoop(): void {
-            this.resetRefreshLoopCalls += 1;
+        getState() {
+            return {
+                sessionTitle: 'Shell Session',
+                phase: 'idle',
+                agents: [],
+                recentRestoreSessions: [],
+                runtimeStatus: 'Disconnected',
+                runtimeMode: 'standalone',
+                runtimePath: '/tmp/wizard_team_app',
+                repoRoot: '/tmp/Wizard_Erasmus',
+                statusLine: 'idle',
+            };
         }
 
-        async refresh(): Promise<void> {
+        async refresh(options: { autoLaunch?: boolean } = {}) {
+            this.refreshCalls.push(options);
+            return this.getState();
+        }
+
+        async launchRuntime() {
+            this.launchCalls += 1;
+            return {};
+        }
+
+        async submitInitialPrompt(prompt: string) {
+            this.submitInitialPrompts.push(prompt);
+            return this.getState();
+        }
+
+        async submitFollowUp(prompt: string) {
+            this.followUps.push(prompt);
+            return this.getState();
+        }
+
+        async restoreSession(restorePath: string) {
+            this.restored.push(restorePath);
+            return this.getState();
+        }
+
+        async selectAgent(agentId: string) {
+            this.selectedAgents.push(agentId);
+            return this.getState();
+        }
+
+        async exportInspectPayload() {
+            this.exports += 1;
+            return { ok: true };
+        }
+
+        async runHealthCheck() {
+            this.healthChecks += 1;
+            return { ok: true };
+        }
+
+        async reconfigure() {
+            this.reconfigureCalls += 1;
+        }
+    }
+
+    class FakeTeamAppSessionTreeProvider {
+        static instances: FakeTeamAppSessionTreeProvider[] = [];
+        refreshCalls = 0;
+        constructor(_client: FakeTeamAppClient) {
+            FakeTeamAppSessionTreeProvider.instances.push(this);
+        }
+        dispose(): void {}
+        refresh(): void {
             this.refreshCalls += 1;
         }
+    }
 
-        getTeams() { return []; }
+    class FakeTeamAppShellViewProvider {
+        static instances: FakeTeamAppShellViewProvider[] = [];
+        openCalls = 0;
+        constructor(_client: FakeTeamAppClient, _extensionUri: unknown) {
+            FakeTeamAppShellViewProvider.instances.push(this);
+        }
+        dispose(): void {}
+        async open() {
+            this.openCalls += 1;
+        }
     }
 
     const noopDisposable: MockDisposable = { dispose() {} };
-    const webviewViewProviders: Array<{ viewId: string }> = [];
-    const mockVscode: MockVscodeModule = {
+    const workspaceState = new Map<string, unknown>();
+    const mockVscode = {
         commands: {
             registerCommand: (command: string, handler: (...args: unknown[]) => unknown) => {
                 commandHandlers.set(command, handler);
                 return noopDisposable;
             },
-            executeCommand: async () => {},
+            executeCommand: async (command: string) => {
+                openedCommands.push(command);
+            },
         },
         window: {
             createTreeView: (viewId: string, options: Record<string, unknown>) => {
@@ -119,24 +149,33 @@ function loadExtensionWithMocks() {
                 return noopDisposable;
             },
             registerWebviewViewProvider: (viewId: string) => {
-                webviewViewProviders.push({ viewId });
+                webviewProviders.push(viewId);
                 return noopDisposable;
             },
             showErrorMessage: async (message: string) => {
                 errorMessages.push(message);
             },
+            showWarningMessage: async (message: string) => {
+                warningMessages.push(message);
+            },
             showInformationMessage: async (message: string) => {
                 infoMessages.push(message);
             },
+            showInputBox: async () => 'Do the thing',
+            showOpenDialog: async () => [{ fsPath: '/tmp/session.json' }],
             createOutputChannel: () => ({ appendLine() {}, dispose() {} }),
+            showTextDocument: async () => {},
         },
         workspace: {
-            onDidChangeConfiguration: (listener) => {
+            onDidChangeConfiguration: (listener: (event: { affectsConfiguration: (section: string) => boolean }) => void) => {
                 configurationListeners.push(listener);
                 return noopDisposable;
             },
             workspaceFolders: [],
-            openTextDocument: async () => ({}),
+            openTextDocument: async (options: unknown) => {
+                openDocuments.push(options);
+                return {};
+            },
         },
     };
 
@@ -144,36 +183,36 @@ function loadExtensionWithMocks() {
         if (request === 'vscode') {
             return mockVscode;
         }
-        if (request === './wizard-service') {
-            return { WizardService: FakeWizardService };
+        if (request === './team-app-client') {
+            return { TeamAppClient: FakeTeamAppClient };
         }
-        if (request === './team-tree-view') {
+        if (request === './team-app-session-tree') {
+            return { TeamAppSessionTreeProvider: FakeTeamAppSessionTreeProvider };
+        }
+        if (request === './team-app-shell-view') {
             return {
-                TeamTreeProvider: FakeTeamTreeProvider,
-                promptCreateTeam: async () => undefined,
+                TEAM_APP_SHELL_VIEW_ID: 'wizard-erasmus.shell',
+                TeamAppShellViewProvider: FakeTeamAppShellViewProvider,
             };
         }
-        if (request === './claude-conversation-insights') {
-            return { buildClaudeInsightsMarkdown: () => '' };
-        }
-        if (request === './automation-panel') {
+        if (request === './team-app-resolver') {
             return {
-                AUTOMATION_VIEW_ID: 'wizard-erasmus.automation',
-                AutomationPanelController: class {
-                    dispose() {}
-                    async open() {}
-                },
+                resolveTeamAppRuntime: () => ({
+                    repoRoot: '/tmp/Wizard_Erasmus',
+                    mode: 'standalone',
+                    executablePath: '/tmp/wizard_team_app',
+                }),
             };
         }
         return moduleLoad(request, parent, isMain);
     };
 
-    // Clear cached modules so our monkey-patched _load takes effect
     for (const key of Object.keys(require.cache)) {
-        if (key.includes('extension.js') || key.includes('wizard-service.js') || key.includes('team-tree-view.js') || key.includes('claude-conversation') || key.includes('automation-panel')) {
+        if (key.includes('extensions/vscode-wizard-erasmus') && key.endsWith('.js')) {
             delete require.cache[key];
         }
     }
+
     const extension = require('../src/extension') as typeof import('../src/extension');
 
     return {
@@ -181,167 +220,136 @@ function loadExtensionWithMocks() {
         commandHandlers,
         configurationListeners,
         infoMessages,
+        warningMessages,
         errorMessages,
         treeViews,
-        get service() {
-            assert.equal(FakeWizardService.instances.length, 1, 'Expected one WizardService instance.');
-            return FakeWizardService.instances[0];
+        webviewProviders,
+        openDocuments,
+        openedCommands,
+        context: {
+            extensionPath: 'C:/wizard/extensions/vscode-wizard-erasmus',
+            extensionUri: { fsPath: 'C:/wizard/extensions/vscode-wizard-erasmus' },
+            extension: { packageJSON: { version: '3.1.0' } },
+            subscriptions: [] as unknown[],
+            workspaceState: {
+                get: <T>(key: string, fallback: T) => (workspaceState.has(key) ? workspaceState.get(key) : fallback) as T,
+                update: async (key: string, value: unknown) => {
+                    workspaceState.set(key, value);
+                },
+            },
+        },
+        get client() {
+            assert.equal(FakeTeamAppClient.instances.length, 1, 'Expected one TeamAppClient instance.');
+            return FakeTeamAppClient.instances[0];
         },
         get treeProvider() {
-            assert.equal(FakeTeamTreeProvider.instances.length, 1, 'Expected one TeamTreeProvider instance.');
-            return FakeTeamTreeProvider.instances[0];
+            assert.equal(FakeTeamAppSessionTreeProvider.instances.length, 1, 'Expected one TeamAppSessionTreeProvider instance.');
+            return FakeTeamAppSessionTreeProvider.instances[0];
+        },
+        get shellProvider() {
+            assert.equal(FakeTeamAppShellViewProvider.instances.length, 1, 'Expected one TeamAppShellViewProvider instance.');
+            return FakeTeamAppShellViewProvider.instances[0];
         },
     };
 }
 
 describe('extension integration', () => {
-    it('registers tree view and core commands on activation', async () => {
+    it('registers the Team App tree and shell views on activation', () => {
         const harness = loadExtensionWithMocks();
-        const context = {
-            extensionPath: 'C:/wizard/extensions/vscode-wizard-erasmus',
-            extension: { packageJSON: { version: '3.1.0' } },
-            subscriptions: [] as unknown[],
-        };
+        harness.extension.activate(harness.context as never);
 
-        harness.extension.activate(context as never);
-
-        // Tree view created
         assert.equal(harness.treeViews.length, 1);
         assert.equal(harness.treeViews[0].viewId, 'wizard-erasmus.teams');
-
-        // Core commands registered
-        assert.ok(harness.commandHandlers.has('wizard-erasmus.createTeam'));
-        assert.ok(harness.commandHandlers.has('wizard-erasmus.refreshTeams'));
-        assert.ok(harness.commandHandlers.has('wizard-erasmus.focusAgent'));
-        assert.ok(harness.commandHandlers.has('wizard-erasmus.sendReminder'));
-        assert.ok(harness.commandHandlers.has('wizard-erasmus.restartWorker'));
-
-        // No errors
+        assert.deepEqual(harness.webviewProviders, ['wizard-erasmus.shell']);
         assert.deepEqual(harness.errorMessages, []);
     });
 
-    it('registers all expected commands', async () => {
+    it('registers core Team App commands and legacy redirects', () => {
         const harness = loadExtensionWithMocks();
-        const context = {
-            extensionPath: 'C:/wizard/extensions/vscode-wizard-erasmus',
-            extension: { packageJSON: { version: '3.1.0' } },
-            subscriptions: [] as unknown[],
-        };
+        harness.extension.activate(harness.context as never);
 
-        harness.extension.activate(context as never);
-
-        const expectedCommands = [
+        const expected = [
+            'wizard-erasmus.openMainView',
+            'wizard-erasmus.launchTeamApp',
             'wizard-erasmus.createTeam',
+            'wizard-erasmus.startSession',
+            'wizard-erasmus.sendFollowUp',
+            'wizard-erasmus.restoreSession',
             'wizard-erasmus.refreshTeams',
             'wizard-erasmus.focusAgent',
             'wizard-erasmus.runHealthCheck',
             'wizard-erasmus.exportTeamSnapshot',
-            'wizard-erasmus.exportClaudeConversationInsights',
-            'wizard-erasmus.applyTeamworkProtocol',
-            'wizard-erasmus.addFenrusHelper',
-            'wizard-erasmus.bootstrapTeam',
-            'wizard-erasmus.readWorkerOutput',
-            'wizard-erasmus.sendReminder',
-            'wizard-erasmus.restartWorker',
-            'wizard-erasmus.replaceWorker',
-            'wizard-erasmus.reassignSubtask',
-            'wizard-erasmus.pauseRecovery',
-            'wizard-erasmus.escalateToFenrus',
-            'wizard-erasmus.updateBeliefCard',
-            'wizard-erasmus.setDependency',
-            'wizard-erasmus.seedDemoTeam',
-            'wizard-erasmus.selfTest',
             'wizard-erasmus.openAutomationPanel',
-            'wizard-erasmus.toggleAutomationHints',
+            'wizard-erasmus.selfTest',
+            'wizard-erasmus.sendReminder',
         ];
 
-        for (const cmd of expectedCommands) {
-            assert.ok(harness.commandHandlers.has(cmd), `Missing command: ${cmd}`);
+        for (const command of expected) {
+            assert.ok(harness.commandHandlers.has(command), `Missing command ${command}`);
         }
     });
 
-    it('registers the automation webview view provider', async () => {
+    it('starts a Team App session from the createTeam compatibility command', async () => {
         const harness = loadExtensionWithMocks();
-        const context = {
-            extensionPath: 'C:/wizard/extensions/vscode-wizard-erasmus',
-            extension: { packageJSON: { version: '3.1.0' } },
-            subscriptions: [] as unknown[],
-        };
+        harness.extension.activate(harness.context as never);
 
-        harness.extension.activate(context as never);
+        await harness.commandHandlers.get('wizard-erasmus.createTeam')?.();
 
-        // The activate function registers subscriptions
-        assert.ok(context.subscriptions.length > 0, 'Should have registered subscriptions');
+        assert.equal(harness.shellProvider.openCalls, 1);
+        assert.deepEqual(harness.client.submitInitialPrompts, ['Do the thing']);
     });
 
-    it('deactivate cleans up treeProvider', () => {
+    it('routes restore command through Team App restore flow', async () => {
         const harness = loadExtensionWithMocks();
-        const context = {
-            extensionPath: 'C:/wizard/extensions/vscode-wizard-erasmus',
-            extension: { packageJSON: { version: '3.1.0' } },
-            subscriptions: [] as unknown[],
-        };
+        harness.extension.activate(harness.context as never);
 
-        harness.extension.activate(context as never);
-        // deactivate should not throw
-        harness.extension.deactivate();
+        await harness.commandHandlers.get('wizard-erasmus.restoreSession')?.();
+
+        assert.deepEqual(harness.client.restored, ['/tmp/session.json']);
     });
 
-    it('does not clear caches for unrelated config changes', async () => {
+    it('focuses the selected agent in the Team App client', async () => {
         const harness = loadExtensionWithMocks();
-        const context = {
-            extensionPath: 'C:/wizard/extensions/vscode-wizard-erasmus',
-            extension: { packageJSON: { version: '3.1.0' } },
-            subscriptions: [] as unknown[],
-        };
+        harness.extension.activate(harness.context as never);
 
-        harness.extension.activate(context as never);
+        await harness.commandHandlers.get('wizard-erasmus.focusAgent')?.('worker-2');
 
-        harness.configurationListeners[0]({
-            affectsConfiguration: (section: string) => section === 'editor.fontSize',
-        });
-        await flushAsync();
-
-        assert.equal(harness.service.clearRuntimeCachesCalls, 0);
-        assert.equal(harness.treeProvider.resetRefreshLoopCalls, 0);
+        assert.deepEqual(harness.client.selectedAgents, ['worker-2']);
     });
 
-    it('refreshes tree when python.defaultInterpreterPath changes', async () => {
+    it('reconfigures the client when wizard settings change', async () => {
         const harness = loadExtensionWithMocks();
-        const context = {
-            extensionPath: 'C:/wizard/extensions/vscode-wizard-erasmus',
-            extension: { packageJSON: { version: '3.1.0' } },
-            subscriptions: [] as unknown[],
-        };
-
-        harness.extension.activate(context as never);
-
-        harness.configurationListeners[0]({
-            affectsConfiguration: (section: string) => section === 'python.defaultInterpreterPath',
-        });
-        await flushAsync();
-
-        assert.equal(harness.service.clearRuntimeCachesCalls, 1);
-        assert.equal(harness.treeProvider.resetRefreshLoopCalls, 1);
-    });
-
-    it('refreshes tree when wizard settings change', async () => {
-        const harness = loadExtensionWithMocks();
-        const context = {
-            extensionPath: 'C:/wizard/extensions/vscode-wizard-erasmus',
-            extension: { packageJSON: { version: '3.1.0' } },
-            subscriptions: [] as unknown[],
-        };
-
-        harness.extension.activate(context as never);
-        assert.equal(harness.configurationListeners.length, 1);
+        harness.extension.activate(harness.context as never);
 
         harness.configurationListeners[0]({
             affectsConfiguration: (section: string) => section === 'wizard-erasmus',
         });
         await flushAsync();
 
-        assert.equal(harness.service.clearRuntimeCachesCalls, 1);
-        assert.equal(harness.treeProvider.resetRefreshLoopCalls, 1);
+        assert.equal(harness.client.reconfigureCalls, 1);
+        assert.equal(harness.treeProvider.refreshCalls, 1);
+    });
+
+    it('opens health check and snapshot documents', async () => {
+        const harness = loadExtensionWithMocks();
+        harness.extension.activate(harness.context as never);
+
+        await harness.commandHandlers.get('wizard-erasmus.runHealthCheck')?.();
+        await harness.commandHandlers.get('wizard-erasmus.exportTeamSnapshot')?.();
+
+        assert.equal(harness.client.healthChecks, 1);
+        assert.equal(harness.client.exports, 1);
+        assert.equal(harness.openDocuments.length, 2);
+    });
+
+    it('redirects legacy commands with a warning instead of running worker management', async () => {
+        const harness = loadExtensionWithMocks();
+        harness.extension.activate(harness.context as never);
+
+        await harness.commandHandlers.get('wizard-erasmus.sendReminder')?.();
+
+        assert.equal(harness.shellProvider.openCalls, 1);
+        assert.equal(harness.warningMessages.length, 1);
+        assert.match(harness.warningMessages[0], /legacy/i);
     });
 });

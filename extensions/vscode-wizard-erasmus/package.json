@@ -1,7 +1,7 @@
 {
   "name": "wizard-erasmus",
-  "displayName": "Wizard Erasmus — Agent Teams",
-  "description": "Create an agent team from a task description. Click any agent to see their output.",
+  "displayName": "Wizard Erasmus",
+  "description": "Team App-backed shell, session restore, and agent inspection for VS Code.",
   "version": "3.1.0",
   "publisher": "wizard-erasmus",
   "engines": {
@@ -29,28 +29,55 @@
     "views": {
       "wizard-erasmus": [
         {
-          "id": "wizard-erasmus.teams",
-          "name": "Agents"
+          "id": "wizard-erasmus.shell",
+          "type": "webview",
+          "name": "Team App",
+          "visibility": "visible"
         },
         {
-          "id": "wizard-erasmus.automation",
-          "type": "webview",
-          "name": "Automation",
+          "id": "wizard-erasmus.teams",
+          "name": "Sessions",
           "visibility": "collapsed"
         }
       ]
     },
     "viewsWelcome": [
       {
+        "view": "wizard-erasmus.shell",
+        "contents": "Launch or attach to Team App from this shell.\n[Launch Team App](command:wizard-erasmus.launchTeamApp)\n[Start Session](command:wizard-erasmus.startSession)"
+      },
+      {
         "view": "wizard-erasmus.teams",
-        "contents": "No active agent team.\n[Create Team](command:wizard-erasmus.createTeam)\nDescribe a task and agents are launched automatically."
+        "contents": "No Team App session is selected yet.\n[Open Team App Shell](command:wizard-erasmus.openMainView)"
       }
     ],
     "commands": [
       {
+        "command": "wizard-erasmus.openMainView",
+        "title": "Wizard: Open Team App Shell",
+        "icon": "$(home)"
+      },
+      {
+        "command": "wizard-erasmus.launchTeamApp",
+        "title": "Wizard: Launch Team App",
+        "icon": "$(play)"
+      },
+      {
         "command": "wizard-erasmus.createTeam",
-        "title": "Wizard: Create Team",
+        "title": "Wizard: Start Session",
         "icon": "$(add)"
+      },
+      {
+        "command": "wizard-erasmus.startSession",
+        "title": "Wizard: Start Session"
+      },
+      {
+        "command": "wizard-erasmus.sendFollowUp",
+        "title": "Wizard: Send Follow-Up"
+      },
+      {
+        "command": "wizard-erasmus.restoreSession",
+        "title": "Wizard: Restore Session"
       },
       {
         "command": "wizard-erasmus.refreshTeams",
@@ -66,131 +93,99 @@
         "title": "Wizard: Health Check"
       },
       {
-        "command": "wizard-erasmus.sendReminder",
-        "title": "Wizard: Send Reminder"
-      },
-      {
-        "command": "wizard-erasmus.restartWorker",
-        "title": "Wizard: Restart Worker"
-      },
-      {
-        "command": "wizard-erasmus.replaceWorker",
-        "title": "Wizard: Replace Worker"
-      },
-      {
-        "command": "wizard-erasmus.reassignSubtask",
-        "title": "Wizard: Reassign Subtask"
-      },
-      {
-        "command": "wizard-erasmus.escalateToFenrus",
-        "title": "Wizard: Escalate to Fenrus"
-      },
-      {
-        "command": "wizard-erasmus.readWorkerOutput",
-        "title": "Wizard: Read Output"
-      },
-      {
-        "command": "wizard-erasmus.pauseRecovery",
-        "title": "Wizard: Pause Recovery"
-      },
-      {
-        "command": "wizard-erasmus.addFenrusHelper",
-        "title": "Wizard: Add Fenrus"
-      },
-      {
         "command": "wizard-erasmus.exportTeamSnapshot",
         "title": "Wizard: Export Snapshot"
       },
       {
-        "command": "wizard-erasmus.exportClaudeConversationInsights",
-        "title": "Wizard: Claude Insights"
-      },
-      {
-        "command": "wizard-erasmus.applyTeamworkProtocol",
-        "title": "Wizard: Apply Protocol"
-      },
-      {
-        "command": "wizard-erasmus.bootstrapTeam",
-        "title": "Wizard: Bootstrap Team"
-      },
-      {
-        "command": "wizard-erasmus.updateBeliefCard",
-        "title": "Wizard: Update Belief"
-      },
-      {
-        "command": "wizard-erasmus.setDependency",
-        "title": "Wizard: Set Dependency"
-      },
-      {
         "command": "wizard-erasmus.openAutomationPanel",
-        "title": "Wizard: Automation Panel"
-      },
-      {
-        "command": "wizard-erasmus.seedDemoTeam",
-        "title": "Wizard: Seed Demo"
-      },
-      {
-        "command": "wizard-erasmus.toggleAutomationHints",
-        "title": "Wizard: Toggle Hints"
+        "title": "Wizard: Open Team App Shell"
       },
       {
         "command": "wizard-erasmus.selfTest",
         "title": "Wizard: Self-Test"
+      },
+      {
+        "command": "wizard-erasmus.sendReminder",
+        "title": "Wizard: Send Reminder (Legacy)"
+      },
+      {
+        "command": "wizard-erasmus.restartWorker",
+        "title": "Wizard: Restart Worker (Legacy)"
+      },
+      {
+        "command": "wizard-erasmus.replaceWorker",
+        "title": "Wizard: Replace Worker (Legacy)"
+      },
+      {
+        "command": "wizard-erasmus.reassignSubtask",
+        "title": "Wizard: Reassign Subtask (Legacy)"
+      },
+      {
+        "command": "wizard-erasmus.escalateToFenrus",
+        "title": "Wizard: Escalate to Fenrus (Legacy)"
+      },
+      {
+        "command": "wizard-erasmus.readWorkerOutput",
+        "title": "Wizard: Read Output (Legacy)"
+      },
+      {
+        "command": "wizard-erasmus.pauseRecovery",
+        "title": "Wizard: Pause Recovery (Legacy)"
+      },
+      {
+        "command": "wizard-erasmus.addFenrusHelper",
+        "title": "Wizard: Add Fenrus (Legacy)"
+      },
+      {
+        "command": "wizard-erasmus.exportClaudeConversationInsights",
+        "title": "Wizard: Claude Insights (Legacy)"
+      },
+      {
+        "command": "wizard-erasmus.applyTeamworkProtocol",
+        "title": "Wizard: Apply Protocol (Legacy)"
+      },
+      {
+        "command": "wizard-erasmus.bootstrapTeam",
+        "title": "Wizard: Bootstrap Team (Legacy)"
+      },
+      {
+        "command": "wizard-erasmus.updateBeliefCard",
+        "title": "Wizard: Update Belief (Legacy)"
+      },
+      {
+        "command": "wizard-erasmus.setDependency",
+        "title": "Wizard: Set Dependency (Legacy)"
+      },
+      {
+        "command": "wizard-erasmus.seedDemoTeam",
+        "title": "Wizard: Seed Demo (Legacy)"
+      },
+      {
+        "command": "wizard-erasmus.toggleAutomationHints",
+        "title": "Wizard: Toggle Hints (Legacy)"
       }
     ],
     "menus": {
       "view/title": [
         {
+          "command": "wizard-erasmus.launchTeamApp",
+          "when": "view == wizard-erasmus.shell || view == wizard-erasmus.teams",
+          "group": "navigation@1"
+        },
+        {
           "command": "wizard-erasmus.createTeam",
-          "when": "view == wizard-erasmus.teams",
-          "group": "navigation"
+          "when": "view == wizard-erasmus.shell || view == wizard-erasmus.teams",
+          "group": "navigation@2"
+        },
+        {
+          "command": "wizard-erasmus.restoreSession",
+          "when": "view == wizard-erasmus.shell || view == wizard-erasmus.teams",
+          "group": "navigation@3"
         },
         {
           "command": "wizard-erasmus.refreshTeams",
-          "when": "view == wizard-erasmus.teams",
-          "group": "navigation"
-        }
-      ],
-      "view/item/context": [
-        {
-          "command": "wizard-erasmus.sendReminder",
-          "when": "view == wizard-erasmus.teams && viewItem == wizard-team",
-          "group": "team@1"
-        },
-        {
-          "command": "wizard-erasmus.addFenrusHelper",
-          "when": "view == wizard-erasmus.teams && viewItem == wizard-team",
-          "group": "team@2"
-        },
-        {
-          "command": "wizard-erasmus.readWorkerOutput",
-          "when": "view == wizard-erasmus.teams && viewItem == wizard-member",
-          "group": "inline"
-        },
-        {
-          "command": "wizard-erasmus.sendReminder",
-          "when": "view == wizard-erasmus.teams && viewItem == wizard-member",
-          "group": "worker@1"
-        },
-        {
-          "command": "wizard-erasmus.restartWorker",
-          "when": "view == wizard-erasmus.teams && viewItem == wizard-member",
-          "group": "worker@2"
-        },
-        {
-          "command": "wizard-erasmus.replaceWorker",
-          "when": "view == wizard-erasmus.teams && viewItem == wizard-member",
-          "group": "worker@3"
-        },
-        {
-          "command": "wizard-erasmus.reassignSubtask",
-          "when": "view == wizard-erasmus.teams && viewItem == wizard-member",
-          "group": "worker@4"
-        },
-        {
-          "command": "wizard-erasmus.escalateToFenrus",
-          "when": "view == wizard-erasmus.teams && viewItem == wizard-member",
-          "group": "worker@5"
+          "when": "view == wizard-erasmus.shell || view == wizard-erasmus.teams",
+          "group": "navigation@4"
         }
       ]
     },
@@ -207,129 +202,171 @@
           "default": "python",
           "description": "Python executable for MCP calls."
         },
+        "wizard-erasmus.teamApp.mode": {
+          "type": "string",
+          "default": "auto",
+          "enum": ["auto", "standalone", "console"],
+          "description": "Preferred Team App runtime mode. Auto prefers the standalone app and falls back to the console runtime."
+        },
+        "wizard-erasmus.teamApp.standalonePath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional explicit path to the Team App standalone executable."
+        },
+        "wizard-erasmus.teamApp.consolePath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional explicit path to the Team App console executable."
+        },
+        "wizard-erasmus.teamApp.harnessArtifactRoot": {
+          "type": "string",
+          "default": "",
+          "description": "Optional isolated artifact root used by Team App shell and visual harness runs."
+        },
         "wizard-erasmus.refreshIntervalSeconds": {
           "type": "number",
           "default": 15,
           "minimum": 3,
           "maximum": 300,
-          "description": "Refresh interval for team state polling."
+          "description": "Legacy team polling interval retained for compatibility."
         },
         "wizard-erasmus.fenrus.enabled": {
           "type": "boolean",
           "default": true,
-          "description": "Enable Fenrus co-director. Falls back to Claude if Codex is unavailable."
+          "description": "Legacy setting retained for compatibility.",
+          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
         },
         "wizard-erasmus.fenrus.autoProvisionOnTeamCreate": {
           "type": "boolean",
           "default": true,
-          "description": "Auto-attach Fenrus when a team is created."
+          "description": "Legacy setting retained for compatibility.",
+          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
         },
         "wizard-erasmus.fenrus.launchCommand": {
           "type": "string",
           "default": "codex",
-          "description": "CLI for Fenrus (falls back to claude if unavailable)."
+          "description": "Legacy setting retained for compatibility.",
+          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
         },
         "wizard-erasmus.fenrus.projectName": {
           "type": "string",
           "default": "Fenrus",
-          "description": "Display name for Fenrus."
+          "description": "Legacy setting retained for compatibility.",
+          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
         },
         "wizard-erasmus.fenrus.role": {
           "type": "string",
           "default": "reviewer",
           "enum": ["reviewer", "tester", "worker"],
-          "description": "Fenrus team role."
+          "description": "Legacy setting retained for compatibility.",
+          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
         },
         "wizard-erasmus.fenrus.maxRounds": {
           "type": "number",
           "default": 2,
           "minimum": 1,
           "maximum": 4,
-          "description": "Max Wizard/Fenrus planning rounds."
+          "description": "Legacy setting retained for compatibility.",
+          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
         },
         "wizard-erasmus.fenrus.maxBulletsPerTurn": {
           "type": "number",
           "default": 3,
           "minimum": 1,
           "maximum": 5,
-          "description": "Max bullets per planning turn."
+          "description": "Legacy setting retained for compatibility.",
+          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
         },
         "wizard-erasmus.team.autoLaunchWorkersOnCreate": {
           "type": "boolean",
           "default": true,
-          "description": "Auto-launch workers when team is created."
+          "description": "Legacy setting retained for compatibility.",
+          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
         },
         "wizard-erasmus.team.workerLaunchCommand": {
           "type": "string",
           "default": "claude",
-          "description": "CLI for worker instances."
+          "description": "Legacy setting retained for compatibility.",
+          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
         },
         "wizard-erasmus.team.notifyFenrusOnBootstrap": {
           "type": "boolean",
           "default": true,
-          "description": "Send plan to Fenrus after workers launch."
+          "description": "Legacy setting retained for compatibility.",
+          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
         },
         "wizard-erasmus.recovery.enabled": {
           "type": "boolean",
           "default": true,
-          "description": "Enable automated recovery."
+          "description": "Legacy setting retained for compatibility.",
+          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
         },
         "wizard-erasmus.recovery.mode": {
           "type": "string",
           "default": "autonomous",
           "enum": ["autonomous", "manual"],
-          "description": "Recovery mode."
+          "description": "Legacy setting retained for compatibility.",
+          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
         },
         "wizard-erasmus.recovery.staleMinutes": {
           "type": "number",
           "default": 8,
           "minimum": 1,
           "maximum": 120,
-          "description": "Minutes before a worker is flagged stale."
+          "description": "Legacy setting retained for compatibility.",
+          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
         },
         "wizard-erasmus.recovery.noProgressRefreshes": {
           "type": "number",
           "default": 4,
           "minimum": 1,
           "maximum": 20,
-          "description": "Refreshes without progress before escalation."
+          "description": "Legacy setting retained for compatibility.",
+          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
         },
         "wizard-erasmus.recovery.autoReplaceAfterFailedRestart": {
           "type": "boolean",
           "default": true,
-          "description": "Replace worker after failed restart."
+          "description": "Legacy setting retained for compatibility.",
+          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
         },
         "wizard-erasmus.recovery.notificationTimeoutSeconds": {
           "type": "number",
           "default": 90,
           "minimum": 5,
           "maximum": 600,
-          "description": "Recovery prompt timeout."
+          "description": "Legacy setting retained for compatibility.",
+          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
         },
         "wizard-erasmus.automation.overlayEnabled": {
           "type": "boolean",
           "default": false,
-          "description": "Enable automation overlay (advanced)."
+          "description": "Legacy setting retained for compatibility.",
+          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
         },
         "wizard-erasmus.automation.hintsVisible": {
           "type": "boolean",
           "default": false,
-          "description": "Show automation hints (advanced)."
+          "description": "Legacy setting retained for compatibility.",
+          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
         },
         "wizard-erasmus.automation.statusBarEnabled": {
           "type": "boolean",
           "default": false,
-          "description": "Show automation status bar item."
+          "description": "Legacy setting retained for compatibility.",
+          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
         },
         "wizard-erasmus.claude.enabled": {
           "type": "boolean",
           "default": false,
-          "description": "Scan Claude logs for insights (advanced)."
+          "description": "Legacy setting retained for compatibility.",
+          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
         },
         "wizard-erasmus.claude.logsPath": {
           "type": "string",
           "default": "",
-          "description": "Path to Claude conversation logs."
+          "description": "Legacy setting retained for compatibility.",
+          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
         }
       }
     }
@@ -338,7 +375,7 @@
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
     "compile:test": "tsc -p ./tsconfig.test.json",
-    "test": "npm run compile:test && node --test out-test/test/paths.test.js out-test/test/team-model.test.js out-test/test/fenrus.test.js out-test/test/teamwork-protocol.test.js out-test/test/claude-conversation-insights.test.js out-test/test/recovery.test.js out-test/test/automation-panel-render.test.js out-test/test/automation-panel-controller.test.js out-test/test/extension.integration.test.js out-test/test/agent-process.test.js out-test/test/agent-terminals.test.js out-test/test/agent-output-panel.test.js out-test/test/team-tree-view.test.js"
+    "test": "npm run compile:test && node --test out-test/test/paths.test.js out-test/test/team-app-resolver.test.js out-test/test/team-app-shell-state.test.js out-test/test/team-model.test.js out-test/test/fenrus.test.js out-test/test/teamwork-protocol.test.js out-test/test/claude-conversation-insights.test.js out-test/test/recovery.test.js out-test/test/automation-panel-render.test.js out-test/test/automation-panel-controller.test.js out-test/test/extension.integration.test.js out-test/test/agent-process.test.js out-test/test/agent-terminals.test.js out-test/test/agent-output-panel.test.js out-test/test/team-tree-view.test.js"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",

@@ -1,0 +1,132 @@
+export type TeamAppModeSetting = 'auto' | 'standalone' | 'console';
+export type TeamAppRuntimeMode = 'standalone' | 'console';
+
+export interface TeamAppResolvedRuntime {
+    repoRoot: string;
+    mode: TeamAppRuntimeMode;
+    executablePath: string;
+    standalonePath?: string;
+    consolePath?: string;
+    artifactRoot?: string;
+}
+
+export interface TeamAppAutomationPaths {
+    automationPrefix: string;
+    rootDir: string;
+    artifactDir: string;
+    runArtifactDir: string;
+    sharedRunArtifactRoot: string;
+    cmdPath: string;
+    respPath: string;
+    eventsPath: string;
+}
+
+export interface TeamAppStoredConnection extends TeamAppAutomationPaths {
+    repoRoot: string;
+    runtimeMode: TeamAppRuntimeMode;
+    runtimePath: string;
+    pid?: number;
+    instanceId?: string;
+}
+
+export interface TeamAppChatLine {
+    sender: string;
+    text: string;
+    planRelated?: boolean;
+    plan_related?: boolean;
+}
+
+export interface TeamAppRecentRestoreEntry {
+    statePath: string;
+    runDir: string;
+    sessionId: string;
+    sessionTitle: string;
+    taskExcerpt: string;
+    phase: string;
+    savedAt: number;
+    projectPath: string;
+    sessionPid: number;
+    shutdownState: string;
+}
+
+export interface TeamAppAgentNode {
+    id: string;
+    title: string;
+    status: string;
+    statusReason: string;
+    provider: string;
+    backend: string;
+    approvalState: string;
+    protocolState: string;
+    waitingForServer: boolean;
+    serverWaitMs: number;
+    children: TeamAppAgentNode[];
+}
+
+export interface TeamAppSnapshot {
+    [key: string]: unknown;
+}
+
+export interface TeamAppInspectResponse {
+    status?: string;
+    snapshot?: TeamAppSnapshot;
+    chat?: TeamAppChatLine[];
+    summary_text?: string;
+    terminals_by_agent?: Record<string, string>;
+    [key: string]: unknown;
+}
+
+export interface TeamAppShellState {
+    connected: boolean;
+    canLaunch: boolean;
+    runtimeStatus: string;
+    runtimeMode: string;
+    runtimePath: string;
+    repoRoot: string;
+    automationPrefix: string;
+    sessionTitle: string;
+    phase: string;
+    promptText: string;
+    teamMode: string;
+    statusLine: string;
+    summaryText: string;
+    summaryDetail: string;
+    chat: TeamAppChatLine[];
+    agents: TeamAppAgentNode[];
+    selectedAgentId: string;
+    selectedTerminalAgentId: string;
+    terminalTitle: string;
+    terminalMeta: string;
+    terminalBody: string;
+    recentRestoreSessions: TeamAppRecentRestoreEntry[];
+    activeInstanceCount: number;
+    rawSnapshot?: TeamAppSnapshot;
+    rawInspect?: TeamAppInspectResponse;
+    lastError?: string;
+}
+
+export const EMPTY_SHELL_STATE: TeamAppShellState = {
+    connected: false,
+    canLaunch: true,
+    runtimeStatus: 'Idle',
+    runtimeMode: 'unresolved',
+    runtimePath: '',
+    repoRoot: '',
+    automationPrefix: '',
+    sessionTitle: 'No Team App session',
+    phase: 'idle',
+    promptText: '',
+    teamMode: 'full',
+    statusLine: 'Attach to an existing Team App session or launch a new one.',
+    summaryText: '',
+    summaryDetail: '',
+    chat: [],
+    agents: [],
+    selectedAgentId: '',
+    selectedTerminalAgentId: '',
+    terminalTitle: 'Terminal',
+    terminalMeta: '',
+    terminalBody: '',
+    recentRestoreSessions: [],
+    activeInstanceCount: 0,
+};
