@@ -183,6 +183,69 @@ describe('embedded wizard client', () => {
         removeArtifactRoot(artifactRoot);
     });
 
+    it('stays detached from stored-state sessions until the user starts or attaches one explicitly', async () => {
+        const artifactRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-embedded-detached-'));
+        const mod = loadModule(artifactRoot);
+        const service = {
+            getRuntimeConfig: () => ({
+                projectRoot: '/repo',
+                fenrus: { projectName: 'Fenrus' },
+                recovery: { staleMinutes: 8 },
+                team: { workerLaunchCommand: 'claude' },
+            }),
+            loadSnapshot: async () => ({
+                generatedAt: 100,
+                teams: [{
+                    id: 'team-stored',
+                    name: 'Stored Session',
+                    task: 'Do not auto-attach to me',
+                    status: 'running',
+                    depth: 0,
+                    parent_team_id: null,
+                    members: [
+                        { instance_id: 'wizard-main', role: 'overseer', status: 'assigned', subtask: 'Coordinate' },
+                        { instance_id: 'worker-1', role: 'worker', status: 'assigned', subtask: 'Inspect files' },
+                    ],
+                    context: [],
+                    sub_teams: [],
+                }],
+                instances: [],
+                soloInstances: [],
+                events: [],
+                alerts: [],
+                stats: {
+                    rootTeams: 1,
+                    totalTeams: 1,
+                    totalMembers: 2,
+                    staleWorkers: 0,
+                    stuckWorkers: 0,
+                    soloInstances: 0,
+                    fenrusPresent: false,
+                },
+            }),
+            createTeam: async () => ({ team_id: 'team-stored' }),
+            sendTeamReminder: async () => undefined,
+            loadResumePacket: async () => undefined,
+            runHealthCheck: async () => ({ ok: true }),
+            ensureLocalAgentProcess: () => ({ output: '', sendInput() {}, kill() {} }),
+            processRegistry: {
+                get: () => undefined,
+                getAll: () => [],
+                killAll() {},
+            },
+        };
+        const client = new mod.EmbeddedWizardClient(makeContext() as never, { appendLine() {} } as never, service as never);
+
+        const state = await client.launchRuntime();
+
+        assert.equal(state.connected, false);
+        assert.equal(state.activeInstanceCount, 1);
+        assert.match(state.statusLine, /Start a new in-editor Wizard session or attach/);
+
+        moduleCtor._load = moduleLoad;
+        removeArtifactRoot(artifactRoot);
+    });
+
     it('records operator prompts locally when starting and continuing a session', async () => {
         const artifactRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-embedded-prompts-'));
         const mod = loadModule(artifactRoot);

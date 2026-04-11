@@ -749,7 +749,8 @@ export class EmbeddedWizardClient implements WizardShellClient {
             path.resolve(loadTeamAppSettings(this.context).artifactRoot || runtime.projectRoot),
         );
         const recentRestoreEntries = await this.readRecentRestoreEntries();
-        const hasEmbeddedState = snapshot.teams.length > 0 || this.service.processRegistry.getAll().length > 0;
+        const liveProcessCount = this.service.processRegistry.getAll().length;
+        const hasEmbeddedState = snapshot.teams.length > 0 || liveProcessCount > 0;
         if (this.manuallyDetached && !options.autoLaunch) {
             return this.updateState(withActiveInstances(
                 disconnectedShellState(
@@ -768,6 +769,21 @@ export class EmbeddedWizardClient implements WizardShellClient {
                     'extension',
                     this.runtimePath,
                     'Start the in-editor Wizard runtime to keep chat, summary, and terminals inside VS Code.',
+                ),
+                activeInstances,
+            ));
+        }
+        if (this.activated
+            && !usingRestoredSnapshot
+            && !this.selectedTeamId
+            && liveProcessCount == 0
+            && snapshot.teams.length > 0) {
+            return this.updateState(withActiveInstances(
+                disconnectedShellState(
+                    runtime.projectRoot,
+                    'extension',
+                    this.runtimePath,
+                    'Start a new in-editor Wizard session or attach one of the available local sessions below.',
                 ),
                 activeInstances,
             ));
