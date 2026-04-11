@@ -148,7 +148,7 @@ python scripts/visual_agent_harness.py run-suite \
 
 Current suite flows are:
 
-- `wizard`: `ping`, `openWizardShell`, `launchWizardRuntime`, `refreshWizardShell`, `startWizardSession`, `sendWizardFollowUp`, `inspectWizardState`, `getWindowState`
+- `wizard`: `ping`, `openWizardShell`, `launchWizardRuntime`, `refreshWizardShell`, `startWizardSession`, `sendWizardFollowUp`, `setWizardTerminalTrace`, `inspectWizardState`, `getWindowState`
 - `codex`: `ping`, `openCodexSidebar`, `newCodexChat`, `getWindowState`
 - `claude`: `ping`, `openClaudeSidebar`, `newClaudeConversation`, `focusClaude`, `getWindowState`
 - `team-app`: `snapshot`, `inspect`
@@ -156,7 +156,8 @@ Current suite flows are:
 The `wizard` suite is stricter than a pure UI smoke now. It returns non-zero if
 the inspected shell state does not show a supported runtime (`console` by
 default, `standalone` when explicitly configured) with at least one active Team
-App instance rooted under `<run-root>/team-app/`.
+App instance rooted under `<run-root>/team-app/`, or if the shell did not
+accept the harness terminal-trace toggle.
 
 ## Control Channel
 

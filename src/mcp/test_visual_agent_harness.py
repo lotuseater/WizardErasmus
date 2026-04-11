@@ -78,11 +78,13 @@ def test_suite_requests_for_returns_expected_steps():
         "refreshWizardShell",
         "startWizardSession",
         "sendWizardFollowUp",
+        "setWizardTerminalTrace",
         "inspectWizardState",
         "getWindowState",
     ]
     assert json.loads(wizard_steps[3][1])["prompt"]
     assert json.loads(wizard_steps[4][1])["prompt"]
+    assert json.loads(wizard_steps[5][1])["enabled"] is True
     assert [action for action, _ in MODULE.suite_requests_for("codex")] == ["openCodexSidebar", "newCodexChat", "getWindowState"]
     assert [action for action, _ in MODULE.suite_requests_for("claude")] == ["openClaudeSidebar", "newClaudeConversation", "focusClaude", "getWindowState"]
     assert [action for action, _ in MODULE.suite_requests_for("team-app")] == ["snapshot", "inspect"]
@@ -218,6 +220,7 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                 "result": {
                     "state": {
                         "runtimeMode": "console",
+                        "terminalShowLowSignal": True,
                         "activeInstances": [
                             {
                                 "artifact_dir": str(harness_instance),
@@ -235,6 +238,7 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
 
     assert validation["ok"] is True
     assert validation["runtime_mode_ok"] is True
+    assert validation["terminal_trace_enabled"] is True
     assert validation["harness_local_instance"] is True
 
 
@@ -249,6 +253,7 @@ def test_validate_suite_results_rejects_nonlocal_wizard_instance(tmp_path):
                 "result": {
                     "state": {
                         "runtimeMode": "standalone",
+                        "terminalShowLowSignal": False,
                         "activeInstances": [
                             {
                                 "artifact_dir": "/tmp/wizard_team_app/transient/foreign",
@@ -265,6 +270,7 @@ def test_validate_suite_results_rejects_nonlocal_wizard_instance(tmp_path):
     ])
 
     assert validation["ok"] is False
+    assert validation["terminal_trace_enabled"] is False
     assert validation["harness_local_instance"] is False
 
 

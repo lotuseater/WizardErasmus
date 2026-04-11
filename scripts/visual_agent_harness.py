@@ -595,6 +595,9 @@ def suite_requests_for(suite: str) -> list[tuple[str, str]]:
             ("sendWizardFollowUp", json.dumps({
                 "prompt": "Keep the same three lanes, then summarize the current state in one paragraph.",
             })),
+            ("setWizardTerminalTrace", json.dumps({
+                "enabled": True,
+            })),
             ("inspectWizardState", ""),
             ("getWindowState", ""),
         ]
@@ -649,6 +652,7 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
 
     state = inspect_result.get("payload", {}).get("result", {}).get("state", {})
     runtime_mode_ok = state.get("runtimeMode") in {"console", "standalone"}
+    terminal_trace_enabled = bool(state.get("terminalShowLowSignal"))
     harness_root = (run_root / "team-app").resolve()
     active_instances = state.get("activeInstances", [])
     harness_local_instance = any(
@@ -659,9 +663,10 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         for entry in active_instances
     )
     return {
-        "ok": runtime_mode_ok and harness_local_instance,
+        "ok": runtime_mode_ok and harness_local_instance and terminal_trace_enabled,
         "actual_runtime_mode": state.get("runtimeMode", ""),
         "runtime_mode_ok": runtime_mode_ok,
+        "terminal_trace_enabled": terminal_trace_enabled,
         "harness_local_instance": harness_local_instance,
         "active_instance_count": len(active_instances) if isinstance(active_instances, list) else 0,
     }
