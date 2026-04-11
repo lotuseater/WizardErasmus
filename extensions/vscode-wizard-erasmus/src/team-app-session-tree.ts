@@ -63,9 +63,13 @@ class AgentNode extends vscode.TreeItem {
         super(agent.title, agent.children.length > 0
             ? vscode.TreeItemCollapsibleState.Collapsed
             : vscode.TreeItemCollapsibleState.None);
-        this.description = agent.status;
+        this.description = agent.needsAttention ? `${agent.status} · needs attention` : agent.status;
         this.tooltip = [agent.statusReason, agent.provider, agent.backend].filter(Boolean).join(' · ');
-        this.iconPath = new vscode.ThemeIcon(agent.waitingForServer ? 'sync~spin' : 'terminal');
+        this.iconPath = new vscode.ThemeIcon(
+            agent.needsAttention
+                ? 'warning'
+                : (agent.waitingForServer ? 'sync~spin' : 'terminal'),
+        );
         this.command = {
             command: 'wizard-erasmus.focusAgent',
             title: 'Focus Agent',

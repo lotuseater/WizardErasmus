@@ -7388,8 +7388,18 @@ std::string AppWindow::agentCurrentModel(const std::string& agent_id) const {
 void AppWindow::setAgentModelOverride(const std::string& agent_id,
                                       const std::string& model) {
     LaunchProfile profile = profileForAgent(agent_id);
+    const LaunchPreset previous_preset = profile.preset;
+    const LaunchPreset target_preset =
+        inferredPresetForModelOverridePortable(model, profile.preset);
+    profile.preset = target_preset;
+    profile.interactive_backend = defaultSessionBackendForPresetPortable(target_preset);
     profile.model = model;
-    profile.follow_default_launcher = true;
+    profile.follow_default_launcher = target_preset == default_profile_.preset;
+    if (target_preset != previous_preset) {
+        profile.command.clear();
+        profile.args.clear();
+        profile.reasoning_effort = defaultReasoningEffortForPresetPortable(target_preset);
+    }
     applyProfileToAgent(agent_id, profile, false);
 }
 
@@ -7526,6 +7536,25 @@ void AppWindow::sendTerminalForAutomation(const std::string& agent_id,
     selected_terminal_agent_id_ = agent_id;
     SetWindowTextW(terminal_input_, toWide(text).c_str());
     PostMessageW(terminal_send_, BM_CLICK, 0, 0);
+}
+
+bool AppWindow::setAgentModelOverrideForAutomation(const std::string& agent_id,
+                                                   const std::string& model,
+                                                   std::string& error) {
+    const std::string resolved_agent = trimCopy(agent_id).empty()
+        ? trimCopy(selected_agent_id_)
+        : trimCopy(agent_id);
+    const std::string resolved_model = trimCopy(model);
+    if (resolved_agent.empty()) {
+        error = "no selected agent";
+        return false;
+    }
+    if (resolved_model.empty()) {
+        error = "missing model";
+        return false;
+    }
+    setAgentModelOverride(resolved_agent, resolved_model);
+    return true;
 }
 
 bool AppWindow::setControlTextForAutomation(const std::string& control,

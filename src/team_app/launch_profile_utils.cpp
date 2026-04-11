@@ -226,6 +226,38 @@ std::string defaultReasoningEffortForPresetPortable(LaunchPreset preset) {
     }
 }
 
+SessionBackend defaultSessionBackendForPresetPortable(LaunchPreset preset) {
+    switch (preset) {
+    case LaunchPreset::Codex:
+        return SessionBackend::ConPty;
+    case LaunchPreset::ClaudeCode:
+        return SessionBackend::StreamJson;
+    case LaunchPreset::ClaudeLegacy:
+    case LaunchPreset::CustomLegacy:
+    case LaunchPreset::Gemini:
+    default:
+        return SessionBackend::LegacyPipe;
+    }
+}
+
+LaunchPreset inferredPresetForModelOverridePortable(std::string_view model,
+                                                    LaunchPreset fallback_preset) {
+    const std::string trimmed = toLowerCopy(trimCopy(std::string(model)));
+    if (trimmed.empty()) {
+        return fallback_preset;
+    }
+    if (isCodexModelPortable(trimmed)) {
+        return LaunchPreset::Codex;
+    }
+    if (isClaudeModelPortable(trimmed)) {
+        if (fallback_preset == LaunchPreset::ClaudeLegacy) {
+            return LaunchPreset::ClaudeLegacy;
+        }
+        return LaunchPreset::ClaudeCode;
+    }
+    return fallback_preset;
+}
+
 LaunchProfile normalizeLaunchProfileDefaultsPortable(LaunchProfile profile) {
     profile.model = normalizeModelForPresetPortable(std::move(profile.model), profile.preset);
     if (profile.model.empty()) {

@@ -202,6 +202,26 @@ public:
         sent_terminal_text = text;
     }
 
+    [[nodiscard]] bool setAgentModelOverrideForAutomation(const std::string& agent_id,
+                                                          const std::string& model,
+                                                          std::string& error) override {
+        const std::string resolved_agent = team_app::trimCopy(agent_id).empty()
+            ? selected_agent
+            : team_app::trimCopy(agent_id);
+        const std::string resolved_model = team_app::trimCopy(model);
+        if (resolved_agent.empty()) {
+            error = "no selected agent";
+            return false;
+        }
+        if (resolved_model.empty()) {
+            error = "missing model";
+            return false;
+        }
+        model_override_agent = resolved_agent;
+        model_override_value = resolved_model;
+        return true;
+    }
+
     [[nodiscard]] bool setControlTextForAutomation(const std::string&,
                                                    const std::wstring&,
                                                    std::string&) override {
@@ -295,6 +315,8 @@ public:
     std::string selected_agent = "erasmus";
     std::string sent_terminal_agent;
     std::string sent_terminal_text;
+    std::string model_override_agent;
+    std::string model_override_value;
     bool switched_to_terminal = false;
     bool ensure_project_trust_ok = true;
     bool restore_ok = true;
@@ -495,6 +517,38 @@ TEST(TeamAppAutomationControllerTest, DifferentPrefixesUseIsolatedCommandAndResp
     ASSERT_FALSE(resp_b.empty());
     EXPECT_EQ(resp_a.back().value("seq", -1), 1);
     EXPECT_EQ(resp_b.back().value("seq", -1), 1);
+}
+
+TEST(TeamAppAutomationControllerTest, SetAgentModelOverrideUsesSelectedAgentWhenPayloadOmitsId) {
+    ScopedTempDir sandbox("wizard_team_app_auto_model_override");
+    const std::filesystem::path tmp_root = sandbox.path() / "tmp";
+    std::filesystem::create_directories(tmp_root);
+
+    const ScopedEnvVar tmpdir("TMPDIR", tmp_root.string());
+    const ScopedEnvVar temp("TEMP", tmp_root.string());
+    const ScopedEnvVar tmp("TMP", tmp_root.string());
+
+    TestAutomationDelegate delegate;
+    delegate.selected_agent = "worker-7";
+    team_app::AutomationController controller(delegate);
+    team_app::TeamWorkflowState wf;
+    ControllerStateStorage storage;
+
+    controller.init(storage.asState(), wf, static_cast<uintptr_t>(0x777));
+
+    writeFile(
+        storage.automation_cmd_path,
+        json{{"seq", 1}, {"cmd", "set_agent_model_override"}, {"model", "gpt-5.4"}}.dump());
+
+    controller.poll(storage.asState(), wf);
+
+    const auto responses = loadJsonLines(storage.automation_resp_path);
+    ASSERT_FALSE(responses.empty());
+    EXPECT_EQ(responses.back().value("status", std::string{}), "ok");
+    EXPECT_EQ(responses.back().value("agent_id", std::string{}), "worker-7");
+    EXPECT_EQ(responses.back().value("model", std::string{}), "gpt-5.4");
+    EXPECT_EQ(delegate.model_override_agent, "worker-7");
+    EXPECT_EQ(delegate.model_override_value, "gpt-5.4");
 }
 
 TEST(TeamAppAutomationControllerTest, ContractSchemaAndReadmeContainV1CommandSurfaceWhenPresent) {

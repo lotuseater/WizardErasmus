@@ -805,6 +805,19 @@ void AutomationController::poll(State state, TeamWorkflowState& wf) const {
                 delegate_.sendTerminalForAutomation(agent_id, text);
             }
             resp["status"] = "ok";
+        } else if (name == "set_agent_model_override" || name == "set_agent_model") {
+            const std::string agent_id =
+                cmd.value("agent_id", delegate_.selectedAgentId());
+            const std::string model = cmd.value("model", "");
+            std::string error;
+            resp["status"] = delegate_.setAgentModelOverrideForAutomation(agent_id, model, error)
+                ? "ok"
+                : "error";
+            if (!error.empty()) {
+                resp["msg"] = error;
+            }
+            resp["agent_id"] = agent_id;
+            resp["model"] = model;
         } else if (name == "ui_set_text") {
             std::string error;
             resp["status"] =

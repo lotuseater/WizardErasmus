@@ -1129,6 +1129,25 @@ void ConsoleShell::sendTerminalForAutomation(const std::string& agent_id,
     }
 }
 
+bool ConsoleShell::setAgentModelOverrideForAutomation(const std::string& agent_id,
+                                                      const std::string& model,
+                                                      std::string& error) {
+    const std::string resolved_agent = trimCopy(agent_id).empty()
+        ? trimCopy(selected_agent_id_)
+        : trimCopy(agent_id);
+    const std::string resolved_model = trimCopy(model);
+    if (resolved_agent.empty()) {
+        error = "no selected agent";
+        return false;
+    }
+    if (resolved_model.empty()) {
+        error = "missing model";
+        return false;
+    }
+    setAgentModelOverride(resolved_agent, resolved_model);
+    return true;
+}
+
 bool ConsoleShell::setControlTextForAutomation(const std::string&,
                                                const std::wstring&,
                                                std::string& error) {
@@ -1659,13 +1678,21 @@ std::string ConsoleShell::agentCurrentModel(const std::string& agent_id) const {
 
 void ConsoleShell::setAgentModelOverride(const std::string& agent_id, const std::string& model) {
     const LaunchProfile resolved = resolvedProfileForAgent(agent_id);
-    LaunchProfile& profile = agent_overrides_[agent_id];
+    const LaunchPreset target_preset =
+        inferredPresetForModelOverridePortable(model, resolved.preset);
+
+    LaunchProfile profile = resolved;
     profile.use_default = false;
-    profile.follow_default_launcher = true;
-    profile.preset = resolved.preset;
-    profile.interactive_backend = resolved.interactive_backend;
+    profile.follow_default_launcher = target_preset == default_profile_.preset;
+    profile.preset = target_preset;
+    profile.interactive_backend = defaultSessionBackendForPresetPortable(target_preset);
     profile.model = model;
-    profile.reasoning_effort = default_profile_.reasoning_effort;
+    if (target_preset != resolved.preset) {
+        profile.command.clear();
+        profile.args.clear();
+        profile.reasoning_effort = defaultReasoningEffortForPresetPortable(target_preset);
+    }
+    agent_overrides_[agent_id] = normalizeLaunchProfileDefaultsPortable(std::move(profile));
 }
 
 } // namespace team_app

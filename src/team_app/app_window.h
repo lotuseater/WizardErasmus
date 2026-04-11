@@ -102,6 +102,9 @@ public:
                                   bool switch_to_terminal) override;
     void sendTerminalForAutomation(const std::string& agent_id,
                                    const std::string& text) override;
+    bool setAgentModelOverrideForAutomation(const std::string& agent_id,
+                                            const std::string& model,
+                                            std::string& error) override;
     bool setControlTextForAutomation(const std::string& control,
                                      const std::wstring& text,
                                      std::string& error) override;

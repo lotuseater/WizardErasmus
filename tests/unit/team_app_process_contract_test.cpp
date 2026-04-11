@@ -691,25 +691,49 @@ TEST(TeamAppProcessContractTest, ConsoleAutomationActionsMirrorRuntimeShellContr
     EXPECT_TRUE(
         default_snapshot["desired_launch_profile_by_agent"]["worker-1"].value("use_default", false));
 
+    const json set_model = sendAutomationRequest(
+        cmd_path,
+        resp_path,
+        9,
+        {{"cmd", "set_agent_model_override"}, {"agent_id", "worker-1"}, {"model", "gpt-5.4"}});
+    EXPECT_EQ(set_model.value("status", std::string{}), "ok");
+
+    const json inspect_model = sendAutomationRequest(
+        cmd_path,
+        resp_path,
+        10,
+        {{"cmd", "inspect"}, {"include_chat", false}, {"include_summary", false}, {"include_terminals", false}});
+    ASSERT_EQ(inspect_model.value("status", std::string{}), "ok");
+    const json model_snapshot = inspect_model.value("snapshot", json::object());
+    ASSERT_TRUE(model_snapshot.contains("desired_launch_profile_by_agent"));
+    ASSERT_TRUE(model_snapshot["desired_launch_profile_by_agent"].is_object());
+    ASSERT_TRUE(model_snapshot["desired_launch_profile_by_agent"].contains("worker-1"));
+    EXPECT_EQ(
+        model_snapshot["desired_launch_profile_by_agent"]["worker-1"].value("preset", std::string{}),
+        "codex");
+    EXPECT_EQ(
+        model_snapshot["desired_launch_profile_by_agent"]["worker-1"].value("model", std::string{}),
+        "gpt-5.4");
+
     const json interrupt = sendAutomationRequest(
-        cmd_path, resp_path, 9, {{"cmd", "ui_invoke"}, {"action", "interrupt_selected_agent"}});
+        cmd_path, resp_path, 11, {{"cmd", "ui_invoke"}, {"action", "interrupt_selected_agent"}});
     EXPECT_EQ(interrupt.value("status", std::string{}), "error");
     EXPECT_NE(interrupt.value("msg", std::string{}).find("no active run"), std::string::npos);
 
     const json oversight = sendAutomationRequest(
-        cmd_path, resp_path, 10, {{"cmd", "ui_invoke"}, {"action", "force_oversight"}});
+        cmd_path, resp_path, 12, {{"cmd", "ui_invoke"}, {"action", "force_oversight"}});
     EXPECT_EQ(oversight.value("status", std::string{}), "ok");
 
     const json health = sendAutomationRequest(
-        cmd_path, resp_path, 11, {{"cmd", "ui_invoke"}, {"action", "health_check"}});
+        cmd_path, resp_path, 13, {{"cmd", "ui_invoke"}, {"action", "health_check"}});
     EXPECT_EQ(health.value("status", std::string{}), "ok");
 
     const json resume = sendAutomationRequest(
-        cmd_path, resp_path, 12, {{"cmd", "ui_invoke"}, {"action", "resume_pending_agents"}});
+        cmd_path, resp_path, 14, {{"cmd", "ui_invoke"}, {"action", "resume_pending_agents"}});
     EXPECT_EQ(resume.value("status", std::string{}), "ok");
 
     const json flush = sendAutomationRequest(
-        cmd_path, resp_path, 13, {{"cmd", "ui_invoke"}, {"action", "flush_snapshot"}});
+        cmd_path, resp_path, 15, {{"cmd", "ui_invoke"}, {"action", "flush_snapshot"}});
     EXPECT_EQ(flush.value("status", std::string{}), "ok");
 
     bool saw_recent_restore = false;
@@ -717,7 +741,7 @@ TEST(TeamAppProcessContractTest, ConsoleAutomationActionsMirrorRuntimeShellContr
         const json inspect = sendAutomationRequest(
             cmd_path,
             resp_path,
-            20 + attempt,
+            30 + attempt,
             {{"cmd", "inspect"}, {"include_chat", false}, {"include_summary", false}, {"include_terminals", false}});
         const auto restore_refs = inspect.contains("snapshot") && inspect["snapshot"].is_object()
             ? inspect["snapshot"].value("restore_refs", json::object())
@@ -731,11 +755,11 @@ TEST(TeamAppProcessContractTest, ConsoleAutomationActionsMirrorRuntimeShellContr
     EXPECT_TRUE(saw_recent_restore);
 
     const json restore_latest = sendAutomationRequest(
-        cmd_path, resp_path, 30, {{"cmd", "ui_invoke"}, {"action", "restore_latest_session"}});
+        cmd_path, resp_path, 60, {{"cmd", "ui_invoke"}, {"action", "restore_latest_session"}});
     EXPECT_EQ(restore_latest.value("status", std::string{}), "ok");
 
     const json close = sendAutomationRequest(
-        cmd_path, resp_path, 31, {{"cmd", "ui_invoke"}, {"action", "close_app"}});
+        cmd_path, resp_path, 61, {{"cmd", "ui_invoke"}, {"action", "close_app"}});
     EXPECT_EQ(close.value("status", std::string{}), "ok");
 
     const auto exit_code = runtime->waitForExit(5000);

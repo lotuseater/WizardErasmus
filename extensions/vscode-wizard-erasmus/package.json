@@ -97,6 +97,10 @@
         "title": "Wizard: Send Terminal Input"
       },
       {
+        "command": "wizard-erasmus.setSelectedAgentModel",
+        "title": "Wizard: Set Selected Agent Model"
+      },
+      {
         "command": "wizard-erasmus.forceOversight",
         "title": "Wizard: Force Oversight"
       },

@@ -158,6 +158,25 @@ export function activate(context: vscode.ExtensionContext) {
         return client.sendTerminalText(text, agentId || undefined);
     };
 
+    const setSelectedAgentModel = async (candidateModel?: unknown, candidateAgentId?: unknown): Promise<unknown> => {
+        await shellProvider.open();
+        const currentState = client.getState();
+        const selectedAgentId = resolveAgentId(candidateAgentId) || currentState.selectedAgentDetails?.agentId || '';
+        if (!selectedAgentId) {
+            throw new Error('Select an agent before setting a model override.');
+        }
+        const providedModel = resolvePromptArgument(candidateModel);
+        const model = providedModel || (await vscode.window.showInputBox({
+            prompt: `Model override for ${currentState.selectedAgentDetails?.title || selectedAgentId}`,
+            ignoreFocusOut: true,
+            value: currentState.selectedAgentDetails?.model || '',
+        }))?.trim() || '';
+        if (!model) {
+            return;
+        }
+        return client.setAgentModelOverride(model, selectedAgentId);
+    };
+
     const invokeRuntimeAction = async (action: string): Promise<unknown> => {
         await shellProvider.open();
         return client.invokeRuntimeAction(action, action === 'health_check' ? 20_000 : undefined);
@@ -251,6 +270,8 @@ export function activate(context: vscode.ExtensionContext) {
         registerCommand('wizard-erasmus.sendFollowUp', sendFollowUp),
         registerCommand('wizard-erasmus.sendTerminalText', async (...args: unknown[]) =>
             sendTerminalText(args[0], args[1])),
+        registerCommand('wizard-erasmus.setSelectedAgentModel', async (...args: unknown[]) =>
+            setSelectedAgentModel(args[0], args[1])),
         registerCommand('wizard-erasmus.forceOversight', async () =>
             invokeRuntimeAction('force_oversight')),
         registerCommand('wizard-erasmus.runRuntimeHealthSweep', async () =>

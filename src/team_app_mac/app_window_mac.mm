@@ -1636,9 +1636,19 @@ public:
     }
     void setAgentModelOverride(const std::string& agent_id, const std::string& model) override {
         LaunchProfile profile = profileForAgent(agent_id);
+        const LaunchPreset target_preset =
+            inferredPresetForModelOverridePortable(model, profile.preset);
+        const LaunchPreset previous_preset = profile.preset;
+        profile.preset = target_preset;
+        profile.interactive_backend = defaultSessionBackendForPresetPortable(target_preset);
         profile.use_default = false;
-        profile.follow_default_launcher = true;
+        profile.follow_default_launcher = target_preset == default_profile_.preset;
         profile.model = model;
+        if (target_preset != previous_preset) {
+            profile.command.clear();
+            profile.args.clear();
+            profile.reasoning_effort = defaultReasoningEffortForPresetPortable(target_preset);
+        }
         agent_overrides_[agent_id] = normalizeLaunchProfileDefaultsPortable(std::move(profile));
     }
 
@@ -1771,6 +1781,25 @@ public:
 	        sendTerminal(agent_id, text);
 	        refreshAutomationStatusAfterInteraction(true);
 	    }
+    bool setAgentModelOverrideForAutomation(const std::string& agent_id,
+                                            const std::string& model,
+                                            std::string& error) override {
+        const std::string resolved_agent = trimCopy(agent_id).empty()
+            ? trimCopy(selected_agent_id_)
+            : trimCopy(agent_id);
+        const std::string resolved_model = trimCopy(model);
+        if (resolved_agent.empty()) {
+            error = "no selected agent";
+            return false;
+        }
+        if (resolved_model.empty()) {
+            error = "missing model";
+            return false;
+        }
+        setAgentModelOverride(resolved_agent, resolved_model);
+        refreshAutomationStatusAfterInteraction(true);
+        return true;
+    }
     bool setControlTextForAutomation(const std::string& control,
                                      const std::wstring& text,
                                      std::string& error) override {

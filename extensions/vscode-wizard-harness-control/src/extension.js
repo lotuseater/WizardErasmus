@@ -157,6 +157,19 @@ async function performAction(action, args) {
             );
             return { executed: 'wizard-erasmus.sendTerminalText', text, agentId, result: result ?? null };
         }
+        case 'setWizardSelectedAgentModel': {
+            const model = typeof args.model === 'string' ? args.model : '';
+            const agentId = typeof args.agentId === 'string' ? args.agentId : '';
+            if (!model.trim()) {
+                throw new Error('setWizardSelectedAgentModel requires model');
+            }
+            const result = await vscode.commands.executeCommand(
+                'wizard-erasmus.setSelectedAgentModel',
+                model,
+                agentId || undefined,
+            );
+            return { executed: 'wizard-erasmus.setSelectedAgentModel', model, agentId, result: result ?? null };
+        }
         case 'focusWizardAgent': {
             const agentId = typeof args.agentId === 'string' ? args.agentId : '';
             if (!agentId.trim()) {
@@ -283,6 +296,7 @@ function activate(context) {
         vscode.commands.registerCommand('wizard-harness.startWizardSession', (args) => performAction('startWizardSession', args || {})),
         vscode.commands.registerCommand('wizard-harness.sendWizardFollowUp', (args) => performAction('sendWizardFollowUp', args || {})),
         vscode.commands.registerCommand('wizard-harness.sendWizardTerminalText', (args) => performAction('sendWizardTerminalText', args || {})),
+        vscode.commands.registerCommand('wizard-harness.setWizardSelectedAgentModel', (args) => performAction('setWizardSelectedAgentModel', args || {})),
         vscode.commands.registerCommand('wizard-harness.focusWizardAgent', (args) => performAction('focusWizardAgent', args || {})),
         vscode.commands.registerCommand('wizard-harness.inspectWizardState', () => performAction('inspectWizardState', {})),
         vscode.commands.registerCommand('wizard-harness.restoreWizardSession', (args) => performAction('restoreWizardSession', args || {})),

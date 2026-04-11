@@ -3,6 +3,7 @@
 #include "launch_profile.h"
 
 #include <string>
+#include <string_view>
 
 #include <nlohmann/json.hpp>
 
@@ -19,6 +20,9 @@ namespace team_app {
 [[nodiscard]] LaunchProfile deserializeLaunchProfile(const nlohmann::json& payload);
 [[nodiscard]] std::string defaultModelForPresetPortable(LaunchPreset preset);
 [[nodiscard]] std::string defaultReasoningEffortForPresetPortable(LaunchPreset preset);
+[[nodiscard]] SessionBackend defaultSessionBackendForPresetPortable(LaunchPreset preset);
+[[nodiscard]] LaunchPreset inferredPresetForModelOverridePortable(std::string_view model,
+                                                                  LaunchPreset fallback_preset);
 [[nodiscard]] LaunchProfile normalizeLaunchProfileDefaultsPortable(LaunchProfile profile);
 
 [[nodiscard]] std::string resolveCodexCliPathPortable();

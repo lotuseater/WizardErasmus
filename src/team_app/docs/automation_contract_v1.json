@@ -303,6 +303,29 @@
       }
     },
     {
+      "name": "set_agent_model_override",
+      "request": {
+        "required": [
+          "seq",
+          "cmd",
+          "model"
+        ],
+        "optional": [
+          "agent_id"
+        ],
+        "defaults": {
+          "agent_id": "currently selected agent"
+        }
+      },
+      "response": {
+        "status": "ok|error",
+        "payload": {
+          "agent_id": "string",
+          "model": "string"
+        }
+      }
+    },
+    {
       "name": "ui_set_text|ui_click|ui_send_key|ui_select_combo|ui_set_check|ui_select_tab|ui_invoke|get_control_text|get_view_metrics|capture_window|get_terminal_text|set_headless_prompts|answer_trust_prompt|request_project_trust|get_automation_paths",
       "request": {
         "required": [

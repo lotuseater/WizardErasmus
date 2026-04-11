@@ -51,6 +51,10 @@ public:
                                               bool switch_to_terminal) = 0;
         virtual void sendTerminalForAutomation(const std::string& agent_id,
                                                const std::string& text) = 0;
+        [[nodiscard]] virtual bool setAgentModelOverrideForAutomation(
+            const std::string& agent_id,
+            const std::string& model,
+            std::string& error) = 0;
         [[nodiscard]] virtual bool setControlTextForAutomation(const std::string& control,
                                                                const std::wstring& text,
                                                                std::string& error) = 0;

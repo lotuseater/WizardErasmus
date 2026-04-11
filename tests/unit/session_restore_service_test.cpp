@@ -457,7 +457,9 @@ TEST(SessionRestoreServiceTest, BuildSnapshotProducesStableJsonForMinimalState) 
 
     const json expected = {
         {"active_provider_by_agent", json::object()},
+        {"agent_attention_summary_by_agent", json::object()},
         {"agent_approval_state_by_agent", json::object()},
+        {"agent_needs_attention_by_agent", json::object()},
         {"agent_protocol_state_by_agent", json::object()},
         {"agent_server_wait_ms_by_agent", json::object()},
         {"agent_status_by_agent", json::object()},

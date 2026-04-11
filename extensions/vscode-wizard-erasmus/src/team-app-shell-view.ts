@@ -85,6 +85,21 @@ export class TeamAppShellViewProvider implements vscode.WebviewViewProvider, vsc
             case 'resume-pending':
                 await this.client.invokeRuntimeAction('resume_pending_agents');
                 return;
+            case 'set-selected-agent-model': {
+                const selected = this.client.getState().selectedAgentDetails;
+                const model = (await vscode.window.showInputBox({
+                    prompt: selected
+                        ? `Model override for ${selected.title}`
+                        : 'Model override for the selected Wizard agent',
+                    ignoreFocusOut: true,
+                    value: selected?.model || '',
+                }))?.trim() || '';
+                if (!model) {
+                    return;
+                }
+                await this.client.setAgentModelOverride(model, selected?.agentId);
+                return;
+            }
             case 'interrupt-selected-agent':
                 await this.client.invokeRuntimeAction('interrupt_selected_agent');
                 return;

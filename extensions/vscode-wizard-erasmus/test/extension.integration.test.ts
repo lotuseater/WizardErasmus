@@ -35,6 +35,7 @@ function loadExtensionWithMocks() {
         submitInitialPrompts: string[] = [];
         followUps: string[] = [];
         terminalInputs: Array<{ text: string; agentId?: string }> = [];
+        modelOverrides: Array<{ model: string; agentId?: string }> = [];
         restored: string[] = [];
         selectedAgents: string[] = [];
         attachedInstances: string[] = [];
@@ -96,6 +97,11 @@ function loadExtensionWithMocks() {
 
         async sendTerminalText(text: string, agentId?: string) {
             this.terminalInputs.push({ text, agentId });
+            return this.getState();
+        }
+
+        async setAgentModelOverride(model: string, agentId?: string) {
+            this.modelOverrides.push({ model, agentId });
             return this.getState();
         }
 
@@ -319,6 +325,7 @@ describe('extension integration', () => {
             'wizard-erasmus.sendFollowUpWithPrompt',
             'wizard-erasmus.beginFollowUpWithPrompt',
             'wizard-erasmus.sendTerminalText',
+            'wizard-erasmus.setSelectedAgentModel',
             'wizard-erasmus.forceOversight',
             'wizard-erasmus.runRuntimeHealthSweep',
             'wizard-erasmus.resumePendingAgents',
@@ -434,6 +441,15 @@ describe('extension integration', () => {
         await harness.commandHandlers.get('wizard-erasmus.sendTerminalText')?.('tail -n 20 build.log', 'erasmus');
 
         assert.deepEqual(harness.client.terminalInputs, [{ text: 'tail -n 20 build.log', agentId: 'erasmus' }]);
+    });
+
+    it('sets the selected agent model through the Team App client', async () => {
+        const harness = loadExtensionWithMocks();
+        harness.extension.activate(harness.context as never);
+
+        await harness.commandHandlers.get('wizard-erasmus.setSelectedAgentModel')?.('gpt-5.4', 'worker-2');
+
+        assert.deepEqual(harness.client.modelOverrides, [{ model: 'gpt-5.4', agentId: 'worker-2' }]);
     });
 
     it('routes runtime-native recovery actions through the Team App client', async () => {

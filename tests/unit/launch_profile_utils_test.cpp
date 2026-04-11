@@ -81,6 +81,23 @@ TEST(LaunchProfileUtilsTest, AppliesBestPerPresetDefaultsWithoutUiState) {
     EXPECT_EQ(claude.reasoning_effort, "max");
 }
 
+TEST(LaunchProfileUtilsTest, InfersLauncherFamilyFromExplicitModelOverrides) {
+    EXPECT_EQ(
+        team_app::inferredPresetForModelOverridePortable("gpt-5.4", LaunchPreset::ClaudeLegacy),
+        LaunchPreset::Codex);
+    EXPECT_EQ(
+        team_app::inferredPresetForModelOverridePortable("claude-3.7-sonnet", LaunchPreset::Codex),
+        LaunchPreset::ClaudeCode);
+    EXPECT_EQ(
+        team_app::inferredPresetForModelOverridePortable("opus", LaunchPreset::ClaudeLegacy),
+        LaunchPreset::ClaudeLegacy);
+
+    EXPECT_EQ(team_app::defaultSessionBackendForPresetPortable(LaunchPreset::Codex),
+              SessionBackend::ConPty);
+    EXPECT_EQ(team_app::defaultSessionBackendForPresetPortable(LaunchPreset::ClaudeCode),
+              SessionBackend::StreamJson);
+}
+
 TEST(LaunchProfileUtilsTest, BuildsPortableCommandPreviewWithoutPlatformSpecificRenames) {
     LaunchProfile profile;
     profile.command = "/opt/custom/bin/wizard";

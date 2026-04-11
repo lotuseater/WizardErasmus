@@ -555,6 +555,88 @@ describe('team-app client', () => {
         moduleCtor._load = moduleLoad;
     });
 
+    it('sends model override requests through the automation files', async () => {
+        const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-team-app-client-'));
+        const connection = makeConnection(tempRoot, 'model');
+        const store = new Map<string, unknown>([[ACTIVE_CONNECTION_KEY, connection]]);
+        const context = makeContext(store);
+        const output = { appendLine() {} };
+        const waitForSeq = async (seq: number): Promise<void> => {
+            const deadline = Date.now() + 5000;
+            while (Date.now() < deadline) {
+                if (fs.existsSync(connection.cmdPath)) {
+                    const content = fs.readFileSync(connection.cmdPath, 'utf-8').trim();
+                    if (content) {
+                        const payload = JSON.parse(content);
+                        if (payload.seq === seq) {
+                            return;
+                        }
+                    }
+                }
+                await delay(25);
+            }
+            throw new Error(`timed out waiting for request seq=${seq}`);
+        };
+
+        const mod = loadTeamAppClientModule({
+            readActiveInstances: () => [{
+                instance_id: 'model-instance',
+                session_id: 'model-session',
+                automation_prefix: 'model',
+                pid: 333,
+                hwnd: 0,
+                phase: 'running',
+                cmd_path: connection.cmdPath,
+                resp_path: connection.respPath,
+                events_path: connection.eventsPath,
+                artifact_dir: connection.artifactDir,
+                run_artifact_dir: connection.runArtifactDir,
+                run_log_path: path.join(connection.runArtifactDir, 'run.log'),
+                restore_state_path: path.join(connection.runArtifactDir, 'restore.json'),
+                heartbeat_ts: 10,
+                last_activity_ts: 20,
+            }],
+        });
+
+        const responder = (async () => {
+            await waitForSeq(1);
+            fs.appendFileSync(connection.respPath, `${JSON.stringify({
+                seq: 1,
+                status: 'ok',
+                agent_id: 'worker-1',
+                model: 'gpt-5.4',
+            })}\n`, 'utf-8');
+            await waitForSeq(2);
+            fs.appendFileSync(connection.respPath, `${JSON.stringify({
+                seq: 2,
+                status: 'ok',
+                instance_id: 'model-instance',
+                snapshot: {
+                    instance_id: 'model-instance',
+                    session_title: 'Model Session',
+                    selected_agent: 'worker-1',
+                    active_provider_by_agent: { 'worker-1': 'codex' },
+                    session_backend_by_agent: { 'worker-1': 'stream_json' },
+                    agent_status_by_agent: { 'worker-1': 'running' },
+                    desired_launch_profile_by_agent: {
+                        'worker-1': { preset: 'codex', model: 'gpt-5.4', use_default: false },
+                    },
+                    tree_children_by_agent: { 'worker-1': [] },
+                },
+            })}\n`, 'utf-8');
+        })();
+
+        const client = new mod.TeamAppClient(context as never, output as never);
+        const state = await client.setAgentModelOverride('gpt-5.4', 'worker-1');
+        await responder;
+
+        assert.equal(state.selectedAgentDetails?.model, 'gpt-5.4');
+        assert.equal(state.selectedAgentDetails?.usesDefaultProfile, false);
+
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+        moduleCtor._load = moduleLoad;
+    });
+
     it('invokes runtime actions through ui_invoke and refreshes state', async () => {
         const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-team-app-client-'));
         const connection = makeConnection(tempRoot, 'runtime-action');

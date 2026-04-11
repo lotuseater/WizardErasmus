@@ -160,6 +160,9 @@ private:
                                   bool switch_to_terminal) override;
     void sendTerminalForAutomation(const std::string& agent_id,
                                    const std::string& text) override;
+    bool setAgentModelOverrideForAutomation(const std::string& agent_id,
+                                            const std::string& model,
+                                            std::string& error) override;
     [[nodiscard]] bool restoreSessionFromPath(const std::filesystem::path& path,
                                               bool interactive_request) override;
     bool setControlTextForAutomation(const std::string& control,

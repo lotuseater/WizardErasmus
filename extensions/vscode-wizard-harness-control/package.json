@@ -109,6 +109,10 @@
         "title": "Wizard Harness: Send Wizard Terminal Text"
       },
       {
+        "command": "wizard-harness.setWizardSelectedAgentModel",
+        "title": "Wizard Harness: Set Selected Wizard Agent Model"
+      },
+      {
         "command": "wizard-harness.focusWizardAgent",
         "title": "Wizard Harness: Focus Wizard Agent"
       },

@@ -475,6 +475,14 @@ export class TeamAppClient implements vscode.Disposable {
         return this.refresh({ autoLaunch: false });
     }
 
+    async setAgentModelOverride(model: string, agentId?: string): Promise<TeamAppShellState> {
+        await this.request('set_agent_model_override', {
+            agent_id: agentId,
+            model,
+        }, DEFAULT_TIMEOUT_MS, false);
+        return this.refresh({ autoLaunch: false });
+    }
+
     async invokeRuntimeAction(action: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<TeamAppShellState> {
         const current = await this.refresh({ autoLaunch: true });
         const instanceId = this.activeInstanceId(current);

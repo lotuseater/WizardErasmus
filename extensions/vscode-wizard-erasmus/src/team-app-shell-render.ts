@@ -136,6 +136,7 @@ function selectedAgentPanel(state: TeamAppShellState): string {
         ${assignment}
         ${latestReview}
         <div class="action-row wrap">
+            <button class="btn btn-secondary" data-command="set-selected-agent-model">Set Model</button>
             <button class="btn btn-secondary" data-command="interrupt-selected-agent">Interrupt Run</button>
             <button class="btn btn-ghost" data-command="selected-agent-default">Use Default</button>
             <button class="btn btn-ghost" data-command="selected-agent-codex">Force Codex</button>
