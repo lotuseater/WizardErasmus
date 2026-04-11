@@ -1120,6 +1120,7 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
     rendered_html_summary_ok = all(bool(rendered_summary.get(key)) for key in (
         "hasHeroSection",
         "hasRuntimeToolbar",
+        "hasRuntimeGuidanceSection",
         "hasStartupDefaultsSection",
         "hasPromptSection",
         "hasChatSection",
@@ -1129,6 +1130,9 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         "hasPrimaryLaunchControl",
         "hasSecondaryLaunchControl",
         "showsRuntimeModeLabel",
+        "showsGuidanceStatusSnippet",
+        "showsGuidanceNextActionSnippet",
+        "showsGuidanceRecoverySnippet",
     ))
     rendered_terminal_selector_ok = (
         not terminal_selector_ok

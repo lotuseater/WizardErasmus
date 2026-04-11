@@ -30,6 +30,24 @@
     margin-bottom: 14px;
 }
 
+.guidance-strip {
+    background:
+        linear-gradient(135deg, color-mix(in srgb, var(--vscode-editor-background, #1e1e1e) 90%, transparent), transparent),
+        var(--vscode-sideBar-background, #252526);
+}
+
+.guidance-strip.guidance-healthy {
+    border-color: color-mix(in srgb, var(--vscode-testing-runAction, #4ec9b0) 45%, var(--vscode-widget-border, #3c3c3c));
+}
+
+.guidance-strip.guidance-watch {
+    border-color: color-mix(in srgb, var(--vscode-terminal-ansiYellow, #dcdcaa) 55%, var(--vscode-widget-border, #3c3c3c));
+}
+
+.guidance-strip.guidance-attention {
+    border-color: color-mix(in srgb, var(--vscode-errorForeground, #f44747) 60%, var(--vscode-widget-border, #3c3c3c));
+}
+
 .hero {
     display: flex;
     justify-content: space-between;

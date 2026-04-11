@@ -163,6 +163,14 @@ describe('team-app shell state', () => {
         assert.equal(state.startupProfile.command, 'codex --cd /repo');
         assert.equal(state.startupProfile.model, 'gpt-5.3-codex');
         assert.equal(state.startupProfile.reasoningEffort, 'high');
+
+        const presentation = describeTeamAppShellPresentation(state);
+
+        assert.equal(presentation.hasRuntimeGuidance, true);
+        assert.equal(presentation.guidanceSeverity, 'watch');
+        assert.match(presentation.guidanceStatusSnippet, /worker-2 paused/i);
+        assert.match(presentation.guidanceNextActionSnippet, /auto-retry|resume paused work/i);
+        assert.match(presentation.guidanceRecoverySnippet, /automatic/i);
     });
 
     it('builds a disconnected shell state with the runtime hint', () => {
@@ -233,6 +241,11 @@ describe('team-app shell state', () => {
         assert.equal(presentation.startupFenrusLauncherSelection, 'default');
         assert.equal(presentation.startupDangerousMode, true);
         assert.match(presentation.startupCommandSnippet, /claude/);
+        assert.equal(presentation.hasRuntimeGuidance, true);
+        assert.equal(presentation.guidanceSeverity, 'healthy');
+        assert.match(presentation.guidanceStatusSnippet, /latest verified output|session b is active/i);
+        assert.match(presentation.guidanceNextActionSnippet, /follow-up|no action is needed/i);
+        assert.match(presentation.guidanceRecoverySnippet, /no recovery|automatic/i);
         assert.equal(presentation.chatHasContent, true);
         assert.equal(presentation.summaryHasContent, true);
         assert.equal(presentation.terminalHasContent, true);
@@ -256,6 +269,7 @@ describe('team-app shell state', () => {
 
         assert.equal(renderedSummary.hasHeroSection, true);
         assert.equal(renderedSummary.hasRuntimeToolbar, true);
+        assert.equal(renderedSummary.hasRuntimeGuidanceSection, true);
         assert.equal(renderedSummary.hasStartupDefaultsSection, true);
         assert.equal(renderedSummary.hasPromptSection, true);
         assert.equal(renderedSummary.hasChatSection, true);
@@ -271,6 +285,9 @@ describe('team-app shell state', () => {
         assert.equal(renderedSummary.liveLaneCardCount, 1);
         assert.equal(renderedSummary.showsLiveLaneAssignments, true);
         assert.equal(renderedSummary.showsRuntimeModeLabel, true);
+        assert.equal(renderedSummary.showsGuidanceStatusSnippet, true);
+        assert.equal(renderedSummary.showsGuidanceNextActionSnippet, true);
+        assert.equal(renderedSummary.showsGuidanceRecoverySnippet, true);
         assert.equal(renderedSummary.showsSelectedTerminalAgent, true);
         assert.equal(renderedSummary.showsLatestChatSnippet, true);
         assert.equal(renderedSummary.showsSummarySnippet, true);
@@ -298,7 +315,9 @@ describe('team-app shell state', () => {
 
         assert.equal(presentation.showsAttachLatestControl, false);
         assert.equal(presentation.liveLaneCount, 0);
+        assert.equal(presentation.hasRuntimeGuidance, true);
         assert.equal(renderedSummary.hasAttachLatestControl, false);
+        assert.equal(renderedSummary.hasRuntimeGuidanceSection, true);
         assert.equal(renderedSummary.hasLiveLaneCards, false);
         assert.equal(renderedSummary.liveLaneCardCount, 0);
         assert.equal(renderedSummary.showsLiveLaneAssignments, false);

@@ -24,6 +24,11 @@ export interface TeamAppShellPresentation {
     startupFenrusLauncherSelection: string;
     startupDangerousMode: boolean;
     startupCommandSnippet: string;
+    hasRuntimeGuidance: boolean;
+    guidanceSeverity: string;
+    guidanceStatusSnippet: string;
+    guidanceNextActionSnippet: string;
+    guidanceRecoverySnippet: string;
     terminalTraceVisible: boolean;
     agentCount: number;
     activeInstanceCount: number;
@@ -52,6 +57,7 @@ export interface TeamAppShellPresentation {
 export interface TeamAppRenderedHtmlSummary {
     hasHeroSection: boolean;
     hasRuntimeToolbar: boolean;
+    hasRuntimeGuidanceSection: boolean;
     hasStartupDefaultsSection: boolean;
     hasPromptSection: boolean;
     hasChatSection: boolean;
@@ -67,6 +73,9 @@ export interface TeamAppRenderedHtmlSummary {
     liveLaneCardCount: number;
     showsLiveLaneAssignments: boolean;
     showsRuntimeModeLabel: boolean;
+    showsGuidanceStatusSnippet: boolean;
+    showsGuidanceNextActionSnippet: boolean;
+    showsGuidanceRecoverySnippet: boolean;
     showsSelectedTerminalAgent: boolean;
     showsLatestChatSnippet: boolean;
     showsSummarySnippet: boolean;
@@ -94,6 +103,21 @@ interface LiveProgressSnapshot {
     riskLines: string[];
     latestVerifiedText: string;
     evidenceSnippet: string;
+}
+
+interface RuntimeGuidance {
+    severity: 'healthy' | 'watch' | 'attention';
+    statusText: string;
+    nextActionText: string;
+    recoveryText: string;
+    primaryAction?: {
+        command: string;
+        label: string;
+    };
+    secondaryAction?: {
+        command: string;
+        label: string;
+    };
 }
 
 function escapeHtml(value: string): string {
@@ -400,6 +424,140 @@ function buildLiveProgressSnapshot(state: TeamAppShellState): LiveProgressSnapsh
     };
 }
 
+function buildRuntimeGuidance(state: TeamAppShellState, liveProgress: LiveProgressSnapshot): RuntimeGuidance {
+    const agents = flattenAgents(state.agents);
+    const blockedAgent = agents.find((agent) => agent.needsAttention || isBlockedStatus(agent.status));
+    const firstPendingResume = state.pendingResumeAgents[0];
+
+    if (firstPendingResume) {
+        const statusText = `${firstPendingResume.agentId} paused${firstPendingResume.detail ? `: ${firstPendingResume.detail}` : '.'}`;
+        const automaticRecovery = firstPendingResume.automaticRetry || firstPendingResume.waitForNetwork;
+        return {
+            severity: automaticRecovery ? 'watch' : 'attention',
+            statusText,
+            nextActionText: automaticRecovery
+                ? (firstPendingResume.waitForNetwork
+                    ? 'No action is needed right now; this lane will auto-retry when the network recovers.'
+                    : 'No action is needed right now; the runtime already has an automatic retry queued.')
+                : 'Use Resume Paused Work to retry the blocked lane, then inspect the affected terminal if it pauses again.',
+            recoveryText: automaticRecovery ? 'Recovery is automatic unless the same lane fails repeatedly.' : 'Recovery is manual until the paused lane resumes successfully.',
+            primaryAction: {
+                command: 'resume-pending',
+                label: `Resume Paused Work${state.pendingResumeCount > 1 ? ` (${state.pendingResumeCount})` : ''}`,
+            },
+            secondaryAction: {
+                command: 'health-sweep',
+                label: 'Run Health Sweep',
+            },
+        };
+    }
+
+    if (blockedAgent) {
+        return {
+            severity: 'attention',
+            statusText: `${blockedAgent.title} needs attention${blockedAgent.statusReason ? `: ${blockedAgent.statusReason}` : '.'}`,
+            nextActionText: 'Open the blocked lane terminal or run Force Oversight before continuing the session.',
+            recoveryText: 'Recovery is manual because the runtime has flagged a lane for operator review.',
+            primaryAction: {
+                command: 'force-oversight',
+                label: 'Force Oversight',
+            },
+            secondaryAction: {
+                command: 'health-sweep',
+                label: 'Run Health Sweep',
+            },
+        };
+    }
+
+    if (state.openIncidentCount > 0) {
+        return {
+            severity: 'watch',
+            statusText: `${state.openIncidentCount} runtime incident${state.openIncidentCount === 1 ? '' : 's'} need review.`,
+            nextActionText: 'Run Health Sweep to refresh the recovery view and confirm whether the incidents can be auto-resolved.',
+            recoveryText: 'Recovery is guided: the runtime can suggest repairs, but you should review the incident summary.',
+            primaryAction: {
+                command: 'health-sweep',
+                label: 'Run Health Sweep',
+            },
+            secondaryAction: {
+                command: 'force-oversight',
+                label: 'Force Oversight',
+            },
+        };
+    }
+
+    if (!state.networkAvailable) {
+        return {
+            severity: 'watch',
+            statusText: `Network is degraded${state.networkProbeFailures > 0 ? ` after ${state.networkProbeFailures} failed probe${state.networkProbeFailures === 1 ? '' : 's'}` : ''}.`,
+            nextActionText: 'No action is needed right now; the runtime will keep waiting and retry once connectivity returns.',
+            recoveryText: 'Recovery is automatic while the network stays degraded.',
+            primaryAction: {
+                command: 'refresh',
+                label: 'Refresh',
+            },
+            secondaryAction: {
+                command: 'health-sweep',
+                label: 'Run Health Sweep',
+            },
+        };
+    }
+
+    if (liveProgress.waitingCount > 0) {
+        return {
+            severity: 'watch',
+            statusText: `${liveProgress.waitingCount} lane${liveProgress.waitingCount === 1 ? ' is' : 's are'} waiting on provider responses.`,
+            nextActionText: 'No action is needed right now; keep the shell open and inspect the active lane terminal only if it stalls.',
+            recoveryText: 'Recovery is automatic while the runtime waits for provider responses.',
+            primaryAction: {
+                command: 'refresh',
+                label: 'Refresh',
+            },
+        };
+    }
+
+    if (state.recentResultSummary.trim()) {
+        return {
+            severity: 'healthy',
+            statusText: 'Latest verified output is available.',
+            nextActionText: 'Review the live progress and send a follow-up when you want to steer the next step.',
+            recoveryText: 'No recovery is needed right now.',
+            primaryAction: {
+                command: 'refresh',
+                label: 'Refresh',
+            },
+            secondaryAction: {
+                command: 'flush-snapshot',
+                label: 'Flush Snapshot',
+            },
+        };
+    }
+
+    if (normalizeStatus(state.phase) === 'idle') {
+        return {
+            severity: 'healthy',
+            statusText: 'The in-editor runtime is idle and ready for work.',
+            nextActionText: 'Start Session to launch a new run in this shell.',
+            recoveryText: 'No recovery is needed because the runtime is idle.',
+            primaryAction: {
+                command: 'start-session',
+                label: 'Start Session',
+            },
+        };
+    }
+
+    return {
+        severity: 'healthy',
+        statusText: `${state.sessionTitle || 'Current session'} is active across ${Math.max(liveProgress.laneCards.length, 1)} lane${liveProgress.laneCards.length === 1 ? '' : 's'}.`,
+        nextActionText: 'No action is needed right now; monitor the current lanes or send a follow-up to steer the run.',
+        recoveryText: 'Recovery remains automatic unless a lane is flagged for attention.',
+        primaryAction: {
+            command: 'refresh',
+            label: 'Refresh',
+        },
+    };
+}
+
 function countAgents(agents: TeamAppAgentNode[]): number {
     let total = 0;
     const visit = (items: TeamAppAgentNode[]) => {
@@ -465,6 +623,7 @@ export function describeTeamAppShellPresentation(state: TeamAppShellState): Team
     const latestChatLine = state.chat.length > 0 ? state.chat[state.chat.length - 1] : undefined;
     const labels = launchLabels(state.runtimeMode);
     const liveProgress = buildLiveProgressSnapshot(state);
+    const guidance = buildRuntimeGuidance(state, liveProgress);
     return {
         sessionTitle: state.sessionTitle,
         runtimeMode: state.runtimeMode,
@@ -487,6 +646,11 @@ export function describeTeamAppShellPresentation(state: TeamAppShellState): Team
         startupFenrusLauncherSelection: state.startupProfile.fenrusLauncherSelection,
         startupDangerousMode: state.startupProfile.dangerousMode,
         startupCommandSnippet: snippet(state.startupProfile.command, 80),
+        hasRuntimeGuidance: true,
+        guidanceSeverity: guidance.severity,
+        guidanceStatusSnippet: snippet(guidance.statusText),
+        guidanceNextActionSnippet: snippet(guidance.nextActionText),
+        guidanceRecoverySnippet: snippet(guidance.recoveryText),
         terminalTraceVisible: state.terminalShowLowSignal,
         agentCount: countAgents(state.agents),
         activeInstanceCount: state.activeInstances.length,
@@ -522,6 +686,9 @@ export function summarizeRenderedTeamAppShell(
     presentation: TeamAppShellPresentation,
 ): TeamAppRenderedHtmlSummary {
     const contentEvidence = [
+        includesEscapedValue(html, presentation.guidanceStatusSnippet),
+        includesEscapedValue(html, presentation.guidanceNextActionSnippet),
+        includesEscapedValue(html, presentation.guidanceRecoverySnippet),
         includesEscapedValue(html, presentation.latestChatSnippet),
         includesEscapedValue(html, presentation.summarySnippet),
         includesEscapedValue(html, presentation.liveProgressSnippet),
@@ -532,6 +699,7 @@ export function summarizeRenderedTeamAppShell(
     return {
         hasHeroSection: html.includes('data-shell-section="hero"'),
         hasRuntimeToolbar: html.includes('data-shell-section="runtime-toolbar"'),
+        hasRuntimeGuidanceSection: html.includes('data-shell-section="runtime-guidance"'),
         hasStartupDefaultsSection: html.includes('data-shell-section="startup-defaults"'),
         hasPromptSection: html.includes('data-shell-section="prompt"'),
         hasChatSection: html.includes('data-shell-section="chat"'),
@@ -547,14 +715,17 @@ export function summarizeRenderedTeamAppShell(
         liveLaneCardCount: html.match(/data-live-progress-agent="/g)?.length ?? 0,
         showsLiveLaneAssignments: html.includes('data-live-progress-agent="') && html.includes('Current lanes'),
         showsRuntimeModeLabel: includesEscapedValue(html, presentation.runtimeModeLabel),
+        showsGuidanceStatusSnippet: contentEvidence[0],
+        showsGuidanceNextActionSnippet: contentEvidence[1],
+        showsGuidanceRecoverySnippet: contentEvidence[2],
         showsSelectedTerminalAgent: Boolean(presentation.selectedTerminalAgentId)
             && html.includes(`data-agent="${escapeHtml(presentation.selectedTerminalAgentId)}"`),
-        showsLatestChatSnippet: contentEvidence[0],
-        showsSummarySnippet: contentEvidence[1],
-        showsLiveProgressSnippet: contentEvidence[2],
-        showsTerminalSnippet: contentEvidence[3],
-        showsSelectedAgentAssignmentSnippet: contentEvidence[4],
-        showsSelectedAgentReviewSnippet: contentEvidence[5],
+        showsLatestChatSnippet: contentEvidence[3],
+        showsSummarySnippet: contentEvidence[4],
+        showsLiveProgressSnippet: contentEvidence[5],
+        showsTerminalSnippet: contentEvidence[6],
+        showsSelectedAgentAssignmentSnippet: contentEvidence[7],
+        showsSelectedAgentReviewSnippet: contentEvidence[8],
         contentEvidenceCount: contentEvidence.filter(Boolean).length,
     };
 }
@@ -580,6 +751,15 @@ export function renderTeamAppShell(
         ...launcherOptions,
     ];
     const presentation = describeTeamAppShellPresentation(state);
+    const guidance = buildRuntimeGuidance(state, liveProgress);
+    const guidanceButtons = [guidance.primaryAction, guidance.secondaryAction]
+        .filter((entry): entry is NonNullable<typeof entry> => Boolean(entry))
+        .map((entry, index) => `
+            <button class="btn${index === 0 ? '' : ' btn-secondary'}" data-command="${escapeHtml(entry.command)}">
+                ${escapeHtml(entry.label)}
+            </button>
+        `)
+        .join('');
 
     return `<!DOCTYPE html>
 <html lang="en">
@@ -604,6 +784,14 @@ export function renderTeamAppShell(
             ${state.automationPrefix ? `<span class="badge">${escapeHtml(state.automationPrefix)}</span>` : ''}
         </div>
     </header>
+
+    <section class="panel-section fade-in guidance-strip guidance-${escapeHtml(guidance.severity)}" data-shell-section="runtime-guidance">
+        <p class="eyebrow">Runtime Guidance</p>
+        <p><strong>${escapeHtml(guidance.statusText)}</strong></p>
+        <p class="muted"><strong>Next action:</strong> ${escapeHtml(guidance.nextActionText)}</p>
+        <p class="muted"><strong>Recovery:</strong> ${escapeHtml(guidance.recoveryText)}</p>
+        ${guidanceButtons ? `<div class="action-row wrap">${guidanceButtons}</div>` : ''}
+    </section>
 
     <section class="panel-section fade-in" data-shell-section="runtime-toolbar">
         <div class="toolbar responsive-grid responsive-2col">

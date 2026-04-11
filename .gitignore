@@ -1,6 +1,7 @@
 # Build
 build/
 build-host/
+build-local/
 build-mac/
 build-mac-tests/
 build_verify/
