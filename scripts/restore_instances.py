@@ -142,6 +142,11 @@ def normalized_str(path_value: str | None) -> str:
         return str(path_value)
 
 
+def is_console_instance(entry: dict) -> bool:
+    prefix = str(entry.get("automation_prefix", "")).strip()
+    return prefix.startswith("_console")
+
+
 def find_running_instance_for_state(state_path: Path) -> dict | None:
     target_path = normalized_str(str(state_path))
     try:
@@ -153,7 +158,9 @@ def find_running_instance_for_state(state_path: Path) -> dict | None:
     for entry in load_active_instances():
         restore_state = normalized_str(entry.get("restore_state_path"))
         latest_restore = normalized_str(entry.get("latest_recent_restore_state_path"))
-        if target_path and (restore_state == target_path or latest_restore == target_path):
+        if target_path and restore_state == target_path:
+            return entry
+        if target_path and latest_restore == target_path and not is_console_instance(entry):
             return entry
         if target_session_id and str(entry.get("session_id", "")).strip() == target_session_id:
             return entry

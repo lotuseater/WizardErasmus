@@ -1,8 +1,11 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
+#include <optional>
 
 #include <nlohmann/json.hpp>
 
@@ -241,6 +244,29 @@ std::filesystem::path uniqueTempDir(const char* stem) {
     std::filesystem::create_directories(path);
     return path;
 }
+
+class ScopedEnvVar {
+public:
+    ScopedEnvVar(const char* name, std::string value)
+        : name_(name) {
+        if (const char* existing = std::getenv(name_)) {
+            original_ = existing;
+        }
+        ::setenv(name_, value.c_str(), 1);
+    }
+
+    ~ScopedEnvVar() {
+        if (original_) {
+            ::setenv(name_, original_->c_str(), 1);
+        } else {
+            ::unsetenv(name_);
+        }
+    }
+
+private:
+    const char* name_;
+    std::optional<std::string> original_;
+};
 
 TEST(SessionRestoreServiceTest, LoadRestoreStateParsesPayloadAndPreservesRestoreMetadata) {
     const auto dir = uniqueTempDir("wizard_session_restore_service");
@@ -510,6 +536,95 @@ TEST(SessionRestoreServiceTest, BuildSnapshotProducesStableJsonForMinimalState) 
     };
 
     EXPECT_EQ(actual, expected.dump());
+}
+
+TEST(SessionRestoreServiceTest, PersistRestorableSessionStateSanitizesInvalidUtf8BeforeDump) {
+    const auto dir = uniqueTempDir("wizard_session_restore_persist");
+    const ScopedEnvVar run_root_env("WIZARD_TEAM_APP_RUN_ARTIFACT_ROOT", dir.string());
+    const auto run_dir = dir / "runs" / "session";
+    const auto state_path = run_dir / "session_restore.json";
+    const auto recent_index_path = dir / "recent_sessions.json";
+
+    std::string invalid_utf8 = "before-bytes ";
+    invalid_utf8.push_back(static_cast<char>(0x80));
+    invalid_utf8 += " after";
+    const std::string sanitized = team_app::sanitizeUtf8(invalid_utf8);
+
+    team_app::SessionRestoreService service;
+    team_app::TeamWorkflowState wf;
+    wf.session_id = "sess-invalid";
+    wf.current_task_utf8 = "Persist restored session";
+    wf.session_title = invalid_utf8;
+    wf.last_completed_response["worker-3"] = invalid_utf8;
+    wf.deferred_follow_up_notes.push_back(invalid_utf8);
+
+    team_app::runtime::SessionSnapshot snapshot;
+    snapshot.id = "worker-3-session";
+    snapshot.role = "worker";
+    snapshot.label = L"Worker 3";
+    snapshot.status = team_app::runtime::SessionStatus::Running;
+    snapshot.output_buffer = invalid_utf8;
+    snapshot.raw_output_buffer = invalid_utf8;
+
+    MutableHost host;
+    host.add(std::move(snapshot));
+
+    std::mutex chat_mutex;
+    const std::map<std::string, LaunchProfile> agent_overrides;
+    const std::optional<LaunchPreset> fenrus_launcher_override = std::nullopt;
+    const LaunchProfile default_profile{};
+    EXPECT_NO_THROW(service.persistRestorableSessionState({
+        .wf = wf,
+        .host = host,
+        .chat_mutex = chat_mutex,
+        .agent_overrides = agent_overrides,
+        .fenrus_launcher_override = fenrus_launcher_override,
+        .fenrus_launcher_follows_shared_profile = false,
+        .run_artifact_dir = run_dir,
+        .restore_state_path = state_path,
+        .default_profile = default_profile,
+        .current_tab = 0,
+        .current_session_chat_start_index = 0,
+        .selected_agent_id = "worker-3",
+        .selected_terminal_agent_id = "worker-3",
+        .terminal_show_low_signal = false,
+        .prompt_edit_text = invalid_utf8,
+        .chat_input_text = invalid_utf8,
+        .terminal_input_text = invalid_utf8,
+        .current_phase_label = [] { return std::string("execution"); },
+        .launch_profile_to_json = [](const LaunchProfile&) { return json::object(); },
+        .resolve_agent_id_for_session = [](std::string_view session_id) {
+            return std::string(session_id);
+        },
+        .refresh_recent_restore_entries = [] {},
+    }, false));
+
+    std::ifstream state_input(state_path, std::ios::binary);
+    ASSERT_TRUE(state_input.is_open());
+    const json persisted = json::parse(
+        std::string((std::istreambuf_iterator<char>(state_input)),
+                    std::istreambuf_iterator<char>()));
+    EXPECT_EQ(persisted.value("session_title", std::string{}), sanitized);
+    EXPECT_EQ(persisted.value("prompt_edit", std::string{}), sanitized);
+    ASSERT_TRUE(persisted.contains("deferred_follow_up_notes"));
+    ASSERT_TRUE(persisted["deferred_follow_up_notes"].is_array());
+    ASSERT_FALSE(persisted["deferred_follow_up_notes"].empty());
+    EXPECT_EQ(persisted["deferred_follow_up_notes"].front().get<std::string>(), sanitized);
+    EXPECT_EQ(persisted["last_completed_response"]["worker-3"].get<std::string>(), sanitized);
+    ASSERT_TRUE(persisted.contains("processes"));
+    ASSERT_TRUE(persisted["processes"].is_array());
+    ASSERT_EQ(persisted["processes"].size(), 1u);
+    EXPECT_EQ(persisted["processes"][0]["output_buffer"].get<std::string>(), sanitized);
+    EXPECT_EQ(persisted["processes"][0]["raw_output_buffer"].get<std::string>(), sanitized);
+
+    std::ifstream recent_input(recent_index_path, std::ios::binary);
+    ASSERT_TRUE(recent_input.is_open());
+    const json recent = json::parse(
+        std::string((std::istreambuf_iterator<char>(recent_input)),
+                    std::istreambuf_iterator<char>()));
+    ASSERT_TRUE(recent.is_array());
+    ASSERT_EQ(recent.size(), 1u);
+    EXPECT_EQ(recent[0].value("session_title", std::string{}), sanitized);
 }
 
 TEST(SessionRestoreServiceTest, ReplayRestoreSessionsSynthesizesPendingResumesAndNormalizesPhase) {
