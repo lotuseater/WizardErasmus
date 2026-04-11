@@ -79,7 +79,11 @@ export class TeamAppShellViewProvider implements vscode.WebviewViewProvider, vsc
                 await this.client.refresh({ autoLaunch: false });
                 return;
             case 'launch-window':
-                await this.client.launchInstance();
+                if (this.client.getState().runtimeMode === 'extension') {
+                    await this.client.attachToActiveInstance();
+                } else {
+                    await this.client.launchInstance();
+                }
                 await this.client.refresh({ autoLaunch: false });
                 return;
             case 'attach-latest':

@@ -26,6 +26,7 @@ function loadExtensionWithMocks() {
 
     class FakeTeamAppClient {
         static instances: FakeTeamAppClient[] = [];
+        stateOverrides: Record<string, unknown> = {};
 
         refreshCalls: Array<{ autoLaunch?: boolean }> = [];
         launchCalls = 0;
@@ -59,7 +60,7 @@ function loadExtensionWithMocks() {
         dispose(): void {}
 
         getState() {
-            return {
+            const state = {
                 sessionTitle: 'Shell Session',
                 phase: 'idle',
                 agents: [],
@@ -91,6 +92,10 @@ function loadExtensionWithMocks() {
                 teamMode: 'simple',
                 terminalShowLowSignal: false,
                 statusLine: 'idle',
+            };
+            return {
+                ...state,
+                ...this.stateOverrides,
             };
         }
 
@@ -543,6 +548,17 @@ describe('extension integration', () => {
         await harness.commandHandlers.get('wizard-erasmus.launchAdditionalInstance')?.();
 
         assert.equal(harness.client.launchInstanceCalls, 1);
+    });
+
+    it('attaches the local session instead of launching another runtime in extension mode', async () => {
+        const harness = loadExtensionWithMocks();
+        harness.extension.activate(harness.context as never);
+        harness.client.stateOverrides.runtimeMode = 'extension';
+
+        await harness.commandHandlers.get('wizard-erasmus.launchAdditionalInstance')?.();
+
+        assert.equal(harness.client.launchInstanceCalls, 0);
+        assert.deepEqual(harness.client.attachedInstances, ['']);
     });
 
     it('focuses the selected agent in the Team App client', async () => {

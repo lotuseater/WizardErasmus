@@ -69,7 +69,7 @@
       },
       {
         "command": "wizard-erasmus.launchAdditionalInstance",
-        "title": "Wizard: Start Additional In-Editor Runtime"
+        "title": "Wizard: Start Additional Runtime / Attach Local Session"
       },
       {
         "command": "wizard-erasmus.attachActiveInstance",

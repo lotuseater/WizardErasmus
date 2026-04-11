@@ -240,6 +240,16 @@ export function activate(context: vscode.ExtensionContext) {
         await client.refresh({ autoLaunch: false });
     };
 
+    const launchSecondaryRuntime = async (): Promise<void> => {
+        await shellProvider.open();
+        if (client.getState().runtimeMode === 'extension') {
+            await client.attachToActiveInstance();
+        } else {
+            await client.launchInstance();
+        }
+        await client.refresh({ autoLaunch: false });
+    };
+
     const restoreSession = async (pathFromCommand?: string): Promise<void> => {
         let targetPath = pathFromCommand;
         if (!targetPath) {
@@ -303,11 +313,7 @@ export function activate(context: vscode.ExtensionContext) {
         }),
         registerCommand('wizard-erasmus.launchRuntime', launchRuntimeShell),
         registerCommand('wizard-erasmus.launchTeamApp', launchRuntimeShell),
-        registerCommand('wizard-erasmus.launchAdditionalInstance', async () => {
-            await shellProvider.open();
-            await client.launchInstance();
-            await client.refresh({ autoLaunch: false });
-        }),
+        registerCommand('wizard-erasmus.launchAdditionalInstance', launchSecondaryRuntime),
         registerCommand('wizard-erasmus.attachActiveInstance', async (...args: unknown[]) => {
             await shellProvider.open();
             const instanceId = typeof args[0] === 'string' ? args[0] : undefined;
