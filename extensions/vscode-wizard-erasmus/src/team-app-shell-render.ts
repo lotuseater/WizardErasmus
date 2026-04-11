@@ -5,6 +5,10 @@ import { TeamAppActiveInstance, TeamAppAgentNode, TeamAppPendingResumeAgent, Tea
 export interface TeamAppShellPresentation {
     sessionTitle: string;
     runtimeMode: string;
+    runtimeModeLabel: string;
+    prefersInEditorShell: boolean;
+    primaryLaunchLabel: string;
+    secondaryLaunchLabel: string;
     selectedAgentId: string;
     selectedTerminalAgentId: string;
     selectedAgentTitle: string;
@@ -237,6 +241,35 @@ function countAgents(agents: TeamAppAgentNode[]): number {
     return total;
 }
 
+function runtimeModeLabel(runtimeMode: string): string {
+    if (runtimeMode === 'console') {
+        return 'in-editor console runtime';
+    }
+    if (runtimeMode === 'standalone') {
+        return 'standalone Team App runtime';
+    }
+    return runtimeMode || 'runtime unresolved';
+}
+
+function launchLabels(runtimeMode: string): { primary: string; secondary: string } {
+    if (runtimeMode === 'console') {
+        return {
+            primary: 'Start In-Editor Runtime',
+            secondary: 'Start Additional In-Editor Runtime',
+        };
+    }
+    if (runtimeMode === 'standalone') {
+        return {
+            primary: 'Start Standalone Runtime',
+            secondary: 'Start Additional Standalone Runtime',
+        };
+    }
+    return {
+        primary: 'Start Runtime',
+        secondary: 'Start Additional Runtime',
+    };
+}
+
 export function describeTeamAppShellPresentation(state: TeamAppShellState): TeamAppShellPresentation {
     const selectedAgentTitle = state.selectedAgentDetails?.title
         || state.agents[0]?.title
@@ -244,9 +277,14 @@ export function describeTeamAppShellPresentation(state: TeamAppShellState): Team
         || '';
     const flattenedAgents = flattenAgents(state.agents);
     const latestChatLine = state.chat.length > 0 ? state.chat[state.chat.length - 1] : undefined;
+    const labels = launchLabels(state.runtimeMode);
     return {
         sessionTitle: state.sessionTitle,
         runtimeMode: state.runtimeMode,
+        runtimeModeLabel: runtimeModeLabel(state.runtimeMode),
+        prefersInEditorShell: state.runtimeMode === 'console',
+        primaryLaunchLabel: labels.primary,
+        secondaryLaunchLabel: labels.secondary,
         selectedAgentId: state.selectedAgentId,
         selectedTerminalAgentId: state.selectedTerminalAgentId,
         selectedAgentTitle,
@@ -297,6 +335,7 @@ export function renderTeamAppShell(
         { value: 'default', label: 'Default' },
         ...launcherOptions,
     ];
+    const presentation = describeTeamAppShellPresentation(state);
 
     return `<!DOCTYPE html>
 <html lang="en">
@@ -324,8 +363,8 @@ export function renderTeamAppShell(
 
     <section class="panel-section fade-in">
         <div class="toolbar responsive-grid responsive-2col">
-            <button class="btn" data-command="launch">Start In-Editor Runtime</button>
-            <button class="btn btn-secondary" data-command="launch-window">Start Parallel Runtime</button>
+            <button class="btn" data-command="launch">${escapeHtml(presentation.primaryLaunchLabel)}</button>
+            <button class="btn btn-secondary" data-command="launch-window">${escapeHtml(presentation.secondaryLaunchLabel)}</button>
             <button class="btn btn-secondary" data-command="attach-latest">Attach Latest</button>
             <button class="btn btn-secondary" data-command="restore-latest">Restore Latest</button>
             <button class="btn btn-danger" data-command="close-runtime">Close Runtime</button>
@@ -337,8 +376,11 @@ export function renderTeamAppShell(
             <div><strong>Runtime:</strong> ${escapeHtml(state.runtimePath || 'unresolved')}</div>
             <div><strong>Repo:</strong> ${escapeHtml(state.repoRoot || 'unresolved')}</div>
             <div><strong>Active instances:</strong> ${escapeHtml(String(state.activeInstanceCount))}</div>
-            <div><strong>Mode:</strong> ${escapeHtml(state.runtimeMode === 'console' ? 'in-editor console runtime' : state.runtimeMode)}</div>
+            <div><strong>Mode:</strong> ${escapeHtml(presentation.runtimeModeLabel)}</div>
         </div>
+        ${presentation.prefersInEditorShell
+            ? '<p class="muted">This shell stays inside VS Code and reuses Team App automation and state without opening a separate app window by default.</p>'
+            : ''}
         ${state.lastError ? `<p class="error-box">${escapeHtml(state.lastError)}</p>` : ''}
     </section>
 

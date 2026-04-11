@@ -160,10 +160,11 @@ App instance rooted under `<run-root>/team-app/`, or if the shell did not
 accept the harness terminal-trace toggle. It also requires the shell to switch
 the terminal lane to `erasmus`, successfully answer key Team App-style runtime
 controls (`forceWizardOversight`, `runWizardHealthSweep`, `flushWizardSnapshot`),
-a resolved shell view with rendered HTML, a visible startup-defaults section, a
-visible terminal-lane selector, plus valid chat, summary, and terminal
-sections, with at least one of those sections containing live content instead
-of only placeholders.
+a resolved shell view with rendered HTML, console-first launch labels when the
+runtime mode is `console`, a visible startup-defaults section, a visible
+terminal-lane selector, plus valid chat, summary, and terminal sections, with
+at least one of those sections containing live content instead of only
+placeholders.
 
 ## Control Channel
 

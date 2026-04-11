@@ -572,6 +572,10 @@ describe('extension integration', () => {
             presentation: {
                 sessionTitle: 'Shell Session',
                 runtimeMode: 'console',
+                runtimeModeLabel: 'in-editor console runtime',
+                prefersInEditorShell: true,
+                primaryLaunchLabel: 'Start In-Editor Runtime',
+                secondaryLaunchLabel: 'Start Additional In-Editor Runtime',
                 selectedAgentId: 'erasmus',
                 selectedTerminalAgentId: 'erasmus',
                 selectedAgentTitle: 'Erasmus',

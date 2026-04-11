@@ -273,6 +273,10 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                     "viewResolved": True,
                     "renderedHtmlLength": 3200,
                     "presentation": {
+                        "runtimeModeLabel": "in-editor console runtime",
+                        "prefersInEditorShell": True,
+                        "primaryLaunchLabel": "Start In-Editor Runtime",
+                        "secondaryLaunchLabel": "Start Additional In-Editor Runtime",
                         "hasStartupPanel": True,
                         "startupLauncherPreset": "claude-code",
                         "hasTerminalSelector": True,
@@ -299,6 +303,7 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
     assert validation["shell_view_resolved"] is True
     assert validation["startup_panel_ok"] is True
     assert validation["startup_launcher_present"] is True
+    assert validation["console_launch_labels_ok"] is True
     assert validation["terminal_selector_ok"] is True
     assert validation["meaningful_shell_content"] is True
     assert validation["harness_local_instance"] is True
@@ -339,6 +344,10 @@ def test_validate_suite_results_rejects_nonlocal_wizard_instance(tmp_path):
                     "viewResolved": False,
                     "renderedHtmlLength": 0,
                     "presentation": {
+                        "runtimeModeLabel": "standalone",
+                        "prefersInEditorShell": False,
+                        "primaryLaunchLabel": "Start Runtime",
+                        "secondaryLaunchLabel": "Start Additional Runtime",
                         "hasStartupPanel": False,
                         "startupLauncherPreset": "",
                         "hasTerminalSelector": False,
@@ -363,6 +372,7 @@ def test_validate_suite_results_rejects_nonlocal_wizard_instance(tmp_path):
     assert validation["selected_terminal_ok"] is False
     assert validation["shell_view_resolved"] is False
     assert validation["harness_local_instance"] is False
+    assert validation["console_launch_labels_ok"] is True
     assert validation["runtime_actions_ok"] is False
 
 

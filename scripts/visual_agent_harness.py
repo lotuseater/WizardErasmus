@@ -681,6 +681,12 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
     rendered_html_length = int(presentation_payload.get("renderedHtmlLength", 0) or 0)
     startup_panel_ok = bool(presentation.get("hasStartupPanel"))
     startup_launcher_present = bool(presentation.get("startupLauncherPreset"))
+    console_launch_labels_ok = state.get("runtimeMode") != "console" or (
+        presentation.get("runtimeModeLabel") == "in-editor console runtime"
+        and presentation.get("primaryLaunchLabel") == "Start In-Editor Runtime"
+        and presentation.get("secondaryLaunchLabel") == "Start Additional In-Editor Runtime"
+        and bool(presentation.get("prefersInEditorShell"))
+    )
     terminal_selector_ok = bool(presentation.get("hasTerminalSelector")) and int(
         presentation.get("terminalSelectableCount", 0) or 0
     ) >= 1
@@ -733,6 +739,7 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
             and rendered_html_length > 0
             and startup_panel_ok
             and startup_launcher_present
+            and console_launch_labels_ok
             and terminal_selector_ok
             and chat_panel_ok
             and summary_panel_ok
@@ -747,6 +754,7 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         "rendered_html_length": rendered_html_length,
         "startup_panel_ok": startup_panel_ok,
         "startup_launcher_present": startup_launcher_present,
+        "console_launch_labels_ok": console_launch_labels_ok,
         "terminal_selector_ok": terminal_selector_ok,
         "chat_panel_ok": chat_panel_ok,
         "summary_panel_ok": summary_panel_ok,
