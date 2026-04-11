@@ -388,8 +388,13 @@ def _latest_vscode_log_dir_with_codex(logs_root: Path) -> Path | None:
     return None
 
 
-def _latest_codex_log(log_dir: Path) -> Path | None:
+def _codex_logs(log_dir: Path) -> list[Path]:
     candidates = sorted(log_dir.glob("window*/exthost/openai.chatgpt/Codex*.log"))
+    return sorted(candidates, key=lambda path: (path.stat().st_mtime, path.name))
+
+
+def _latest_codex_log(log_dir: Path) -> Path | None:
+    candidates = _codex_logs(log_dir)
     if not candidates:
         return None
     return max(candidates, key=lambda path: path.stat().st_mtime)
@@ -458,8 +463,72 @@ def _active_codex_app_server() -> dict[str, Any] | None:
     return max(active, key=lambda item: item["pid"])
 
 
-def _summarize_codex_log(path: Path, applied_at: datetime | None) -> dict[str, Any]:
-    lines = _read_log_lines(path)
+def _active_codex_process_tree() -> dict[str, Any] | None:
+    try:
+        ps_listing = subprocess.run(
+            ["ps", "axww", "-o", "pid=", "-o", "ppid=", "-o", "command="],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
+
+    wrappers: list[dict[str, Any]] = []
+    app_servers: list[dict[str, Any]] = []
+    for line in ps_listing.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        match = re.match(r"^\s*(\d+)\s+(\d+)\s+(.*)$", line, re.DOTALL)
+        if not match:
+            continue
+        pid = int(match.group(1))
+        ppid = int(match.group(2))
+        command = match.group(3).strip()
+        if "app-server" not in command:
+            continue
+        command_display = _shorten_command(command)
+        if "codex_cli_wrapper.py" in command:
+            wrappers.append({
+                "pid": pid,
+                "ppid": ppid,
+                "command": command,
+                "command_display": command_display,
+            })
+        elif "openai.chatgpt" in command and "/bin/macos-aarch64/codex app-server" in command:
+            app_servers.append({
+                "pid": pid,
+                "ppid": ppid,
+                "command": command,
+                "command_display": command_display,
+            })
+
+    if not wrappers and not app_servers:
+        return None
+
+    wrappers_by_pid = {item["pid"]: item for item in wrappers}
+    wrapped_app_servers = []
+    for item in app_servers:
+        wrapper = wrappers_by_pid.get(item["ppid"])
+        if wrapper is None:
+            continue
+        wrapped_app_servers.append({
+            "wrapper_pid": wrapper["pid"],
+            "wrapper_command_display": wrapper["command_display"],
+            "app_server_pid": item["pid"],
+            "app_server_command_display": item["command_display"],
+        })
+
+    return {
+        "wrappers": wrappers,
+        "app_servers": app_servers,
+        "wrapped_app_servers": wrapped_app_servers,
+        "wrapper_parent_proof": bool(wrapped_app_servers),
+    }
+
+
+def _summarize_codex_log_lines(lines: list[str], applied_at: datetime | None) -> dict[str, Any]:
     spawn_times: list[datetime] = []
     post_apply_spawn_times: list[datetime] = []
     parse_error_count = 0
@@ -502,7 +571,6 @@ def _summarize_codex_log(path: Path, applied_at: datetime | None) -> dict[str, A
     post_apply_spawn = bool(post_apply_spawn_times)
 
     return {
-        "path": str(path),
         "latest_spawn": latest_spawn.strftime("%Y-%m-%d %H:%M:%S") if latest_spawn else "",
         "latest_post_apply_spawn": (
             latest_post_apply_spawn.strftime("%Y-%m-%d %H:%M:%S")
@@ -518,6 +586,25 @@ def _summarize_codex_log(path: Path, applied_at: datetime | None) -> dict[str, A
         "recent_cli_messages": cli_messages[-5:],
         "post_apply_recent_cli_messages": post_apply_cli_messages[-5:],
     }
+
+
+def _summarize_codex_log(path: Path, applied_at: datetime | None) -> dict[str, Any]:
+    summary = _summarize_codex_log_lines(_read_log_lines(path), applied_at)
+    summary["path"] = str(path)
+    return summary
+
+
+def _summarize_codex_logs(paths: list[Path], applied_at: datetime | None) -> dict[str, Any] | None:
+    if not paths:
+        return None
+    combined_lines: list[str] = []
+    for path in paths:
+        combined_lines.extend(_read_log_lines(path))
+    summary = _summarize_codex_log_lines(combined_lines, applied_at)
+    summary["path"] = str(max(paths, key=lambda path: path.stat().st_mtime))
+    summary["paths"] = [str(path) for path in paths]
+    summary["log_count"] = len(paths)
+    return summary
 
 
 def _canaries_for_step(step_id: str) -> str:
@@ -752,10 +839,10 @@ def inspect_visual_pilot(args: argparse.Namespace) -> int:
     latest_log_dir_with_codex = _latest_vscode_log_dir_with_codex(logs_root)
     codex_summary: dict[str, Any] | None = None
     if latest_log_dir_with_codex is not None:
-        latest_codex_log = _latest_codex_log(latest_log_dir_with_codex)
-        if latest_codex_log is not None:
-            codex_summary = _summarize_codex_log(latest_codex_log, applied_at)
+        latest_codex_logs = _codex_logs(latest_log_dir_with_codex)
+        codex_summary = _summarize_codex_logs(latest_codex_logs, applied_at)
     active_codex = _active_codex_app_server()
+    process_tree = _active_codex_process_tree()
 
     settings_match = current_settings.get("chatgpt.cliExecutable") == candidate_settings.get("chatgpt.cliExecutable")
     mcp_match = current_mcp == candidate_mcp
@@ -766,6 +853,7 @@ def inspect_visual_pilot(args: argparse.Namespace) -> int:
         codex_summary["post_apply_spawn"] and
         codex_summary["post_apply_parse_error_count"] == 0
     )
+    wrapper_parent_proof = process_tree is not None and process_tree["wrapper_parent_proof"]
 
     print(f"Visual pilot state: {pack_dir}")
     print(f"- applied_at: {applied_at_raw or '(unknown)'}")
@@ -781,6 +869,8 @@ def inspect_visual_pilot(args: argparse.Namespace) -> int:
             print(f"- active codex app-server command: {active_codex['command_display']}")
             print(f"- active codex app-server wrapper env present: {'yes' if active_codex['has_wizard_wrapper_env'] else 'no'}")
             print(f"- active codex app-server uses stock extension binary: {'yes' if active_codex['uses_stock_extension_binary'] else 'no'}")
+        if process_tree is not None:
+            print(f"- wrapper parent proof: {'yes' if process_tree['wrapper_parent_proof'] else 'no'}")
         return 0
 
     print(f"- latest VS Code log dir: {latest_log_dir}")
@@ -791,6 +881,11 @@ def inspect_visual_pilot(args: argparse.Namespace) -> int:
         print(f"- active codex app-server command: {active_codex['command_display']}")
         print(f"- active codex app-server wrapper env present: {'yes' if active_codex['has_wizard_wrapper_env'] else 'no'}")
         print(f"- active codex app-server uses stock extension binary: {'yes' if active_codex['uses_stock_extension_binary'] else 'no'}")
+    if process_tree is not None:
+        print(f"- wrapper parent proof: {'yes' if process_tree['wrapper_parent_proof'] else 'no'}")
+        if process_tree["wrapped_app_servers"]:
+            pair = process_tree["wrapped_app_servers"][-1]
+            print(f"- wrapper/app-server pair: wrapper pid {pair['wrapper_pid']} -> app-server pid {pair['app_server_pid']}")
     if codex_summary is None:
         if latest_log_dir_with_codex is None:
             print("- Codex log: not found in any recent VS Code log dir")
@@ -799,6 +894,8 @@ def inspect_visual_pilot(args: argparse.Namespace) -> int:
         return 0
 
     print(f"- Codex log: {codex_summary['path']}")
+    if codex_summary.get("log_count", 0) > 1:
+        print(f"- Codex logs scanned in that session: {codex_summary['log_count']}")
     print(f"- latest codex app-server spawn: {codex_summary['latest_spawn'] or '(none)'}")
     print(f"- latest post-apply spawn: {codex_summary['latest_post_apply_spawn'] or '(none)'}")
     print(f"- codex app-server spawned after apply: {'yes' if codex_summary['post_apply_spawn'] else 'no'}")
@@ -812,7 +909,9 @@ def inspect_visual_pilot(args: argparse.Namespace) -> int:
         print(f"- post_apply_failed_fetch_tools: {line}")
     print(f"- visual proof prerequisites met: {'yes' if proof_prereqs_met else 'no'}")
 
-    if not codex_summary["post_apply_spawn"]:
+    if not codex_summary["post_apply_spawn"] and wrapper_parent_proof:
+        print("- action: process proof is present, but this VS Code build still lacks a clean post-apply spawn line; run the actual visual canaries before promoting the broader safe tier")
+    elif not codex_summary["post_apply_spawn"]:
         print("- action: reload VS Code window or reopen the Codex sidebar to make the new cliExecutable take effect")
     elif codex_summary["post_apply_parse_error_count"]:
         print("- action: the extension log still shows post-apply Codex parse errors; inspect recent cli messages before promoting this pilot")

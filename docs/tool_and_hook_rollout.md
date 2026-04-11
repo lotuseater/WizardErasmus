@@ -276,7 +276,11 @@ The inspector prefers the newest VS Code session that actually contains a
 Codex log, because helper commands such as `code --status` can create newer
 empty log directories with no Codex activity. It also reports the active
 `codex app-server` process so you can tell whether the live window is still on
-the stock extension binary or has picked up the wrapper env.
+the stock extension binary or has picked up the wrapper env. When the current
+VS Code build launches `codex` through `codex_cli_wrapper.py`, the inspector
+also treats a `wrapper pid -> app-server pid` parent/child pair as partial
+transport proof even if the extension log does not emit a fresh post-apply
+`Spawning codex app-server` line.
 
 ## Team App Default
 
@@ -303,6 +307,12 @@ Promote a candidate only if:
 - `inspect-visual-pilot` shows zero post-apply parse errors
 - no stall or malformed tool output appears
 - the response latency still feels normal
+
+If the current extension build shows wrapper-parent process proof but still
+omits a fresh post-apply spawn line:
+- treat that as partial evidence that the wrapper path is wired correctly
+- do not promote the broader tier yet
+- finish the actual visual chat canaries first
 
 Otherwise:
 - restore `rollback.mcp.json`

@@ -151,6 +151,33 @@ def test_summarize_codex_log_detects_post_apply_spawn_and_errors(tmp_path):
     assert summary["post_apply_failed_fetch_tools"]
 
 
+def test_summarize_codex_logs_combines_rotated_files(tmp_path):
+    older = tmp_path / "Codex.1.log"
+    older.write_text(
+        "\n".join([
+            "2026-04-11 01:00:00.000 [info] [CodexMcpConnection] Spawning codex app-server",
+            "2026-04-11 01:00:01.000 [error] [CodexMcpConnection] cli: message=\"plugins::manifest: ignoring interface.defaultPrompt\"",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    newer = tmp_path / "Codex.log"
+    newer.write_text(
+        "2026-04-11 01:00:02.000 [error] MCP server failed: Failed to fetch tools: boom\n",
+        encoding="utf-8",
+    )
+
+    summary = MODULE._summarize_codex_logs(
+        [older, newer],
+        MODULE.datetime.strptime("2026-04-11 00:59:59", "%Y-%m-%d %H:%M:%S"),
+    )
+
+    assert summary is not None
+    assert summary["log_count"] == 2
+    assert summary["latest_post_apply_spawn"] == "2026-04-11 01:00:00"
+    assert summary["post_apply_plugin_warning_count"] == 1
+    assert summary["post_apply_failed_fetch_tools"]
+
+
 def test_latest_vscode_log_dir_with_codex_ignores_newer_empty_sessions(tmp_path):
     older = tmp_path / "20260410T224750" / "window2" / "exthost" / "openai.chatgpt"
     older.mkdir(parents=True)
@@ -186,6 +213,31 @@ def test_active_codex_app_server_reports_wrapper_env(monkeypatch):
     assert info["uses_wrapper_path"] is True
     assert info["has_wizard_wrapper_env"] is True
     assert info["uses_stock_extension_binary"] is False
+
+
+def test_active_codex_process_tree_reports_wrapper_parent_proof(monkeypatch):
+    def fake_run(argv, capture_output, text, check):
+        if argv == ["ps", "axww", "-o", "pid=", "-o", "ppid=", "-o", "command="]:
+            return SimpleNamespace(
+                stdout=(
+                    " 41565 41507 /opt/homebrew/bin/python "
+                    "/Users/oleh/Documents/GitHub/Wizard_Erasmus/src/mcp/codex_cli_wrapper.py "
+                    "app-server --analytics-default-enabled\n"
+                    " 41572 41565 /Users/oleh/.vscode/extensions/openai.chatgpt/bin/macos-aarch64/"
+                    "codex app-server --analytics-default-enabled\n"
+                ),
+                returncode=0,
+            )
+        raise AssertionError(f"unexpected subprocess call: {argv}")
+
+    monkeypatch.setattr(MODULE.subprocess, "run", fake_run)
+
+    tree = MODULE._active_codex_process_tree()
+
+    assert tree is not None
+    assert tree["wrapper_parent_proof"] is True
+    assert tree["wrapped_app_servers"][0]["wrapper_pid"] == 41565
+    assert tree["wrapped_app_servers"][0]["app_server_pid"] == 41572
 
 
 def test_create_pack_readme_mentions_shared_safe_filtered_tiers(monkeypatch, tmp_path):
