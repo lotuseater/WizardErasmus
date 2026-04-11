@@ -74,6 +74,7 @@ describe('embedded wizard client', () => {
     it('builds extension-local shell state from the local snapshot and process registry', async () => {
         const mod = loadModule();
         const inputs: string[] = [];
+        const ensured: Array<{ launchCommand?: string; prompt?: string }> = [];
         const service = {
             getRuntimeConfig: () => ({
                 projectRoot: '/repo',
@@ -126,6 +127,14 @@ describe('embedded wizard client', () => {
             sendWorkerReminder: async () => undefined,
             loadResumePacket: async () => undefined,
             runHealthCheck: async () => ({ ok: true }),
+            ensureLocalAgentProcess: (_agent: unknown, options?: { launchCommand?: string; prompt?: string }) => {
+                ensured.push(options || {});
+                return {
+                    output: 'local terminal output',
+                    sendInput(text: string) { inputs.push(text); },
+                    kill() {},
+                };
+            },
             processRegistry: {
                 get: (id: string) => id === 'erasmus'
                     ? {
@@ -155,6 +164,7 @@ describe('embedded wizard client', () => {
 
         await client.sendTerminalText('status?');
         assert.deepEqual(inputs, ['status?']);
+        assert.deepEqual(ensured, []);
 
         moduleCtor._load = moduleLoad;
     });
@@ -162,6 +172,7 @@ describe('embedded wizard client', () => {
     it('records operator prompts locally when starting and continuing a session', async () => {
         const mod = loadModule();
         const createdPrompts: string[] = [];
+        const createdOptions: Array<{ workerLaunchCommand?: string; fenrusLaunchCommand?: string }> = [];
         const reminders: string[] = [];
         let snapshotPhase: 'empty' | 'created' = 'empty';
         const service = {
@@ -216,8 +227,9 @@ describe('embedded wizard client', () => {
                         fenrusPresent: false,
                     },
                 },
-            createTeam: async (_name: string, task: string) => {
+            createTeam: async (_name: string, task: string, options?: { workerLaunchCommand?: string; fenrusLaunchCommand?: string }) => {
                 createdPrompts.push(task);
+                createdOptions.push(options || {});
                 snapshotPhase = 'created';
                 return { team_id: 'team-started' };
             },
@@ -225,6 +237,7 @@ describe('embedded wizard client', () => {
             sendWorkerReminder: async () => undefined,
             loadResumePacket: async () => undefined,
             runHealthCheck: async () => ({ ok: true }),
+            ensureLocalAgentProcess: () => ({ output: '', sendInput() {}, kill() {} }),
             processRegistry: {
                 get: () => undefined,
                 getAll: () => [],
@@ -238,11 +251,88 @@ describe('embedded wizard client', () => {
         const followed = await client.submitFollowUp('Also summarize the blockers');
 
         assert.deepEqual(createdPrompts, ['Ship the shell']);
+        assert.deepEqual(createdOptions, [{
+            workerLaunchCommand: 'codex',
+            fenrusLaunchCommand: 'codex',
+        }]);
         assert.deepEqual(reminders, ['Also summarize the blockers']);
         assert.equal(started.runtimeMode, 'extension');
         assert.equal(followed.chat.length, 2);
         assert.equal(followed.chat[0].sender, 'Operator');
         assert.equal(followed.chat[1].sender, 'Operator');
+
+        moduleCtor._load = moduleLoad;
+    });
+
+    it('spawns a local process on demand for stored-state terminals', async () => {
+        const mod = loadModule();
+        const ensured: Array<{ launchCommand?: string; prompt?: string }> = [];
+        const sent: string[] = [];
+        const service = {
+            getRuntimeConfig: () => ({
+                projectRoot: '/repo',
+                fenrus: { projectName: 'Fenrus' },
+                recovery: { staleMinutes: 8 },
+                team: { workerLaunchCommand: 'claude' },
+            }),
+            loadSnapshot: async () => ({
+                generatedAt: 5,
+                teams: [{
+                    id: 'team-on-demand',
+                    name: 'On demand',
+                    task: 'Keep the shell local',
+                    status: 'running',
+                    depth: 0,
+                    parent_team_id: null,
+                    members: [{ instance_id: 'worker-7', role: 'worker', status: 'assigned', subtask: 'Inspect tests', launch_command: 'codex' }],
+                    context: [],
+                    sub_teams: [],
+                }],
+                instances: [],
+                soloInstances: [],
+                events: [],
+                alerts: [],
+                stats: {
+                    rootTeams: 1,
+                    totalTeams: 1,
+                    totalMembers: 1,
+                    staleWorkers: 0,
+                    stuckWorkers: 0,
+                    soloInstances: 0,
+                    fenrusPresent: false,
+                },
+            }),
+            createTeam: async () => ({ team_id: 'team-on-demand' }),
+            sendTeamReminder: async () => undefined,
+            sendWorkerReminder: async () => undefined,
+            loadResumePacket: async () => undefined,
+            runHealthCheck: async () => ({ ok: true }),
+            ensureLocalAgentProcess: (_agent: unknown, options?: { launchCommand?: string; prompt?: string }) => {
+                ensured.push(options || {});
+                return {
+                    output: '',
+                    sendInput(text: string) { sent.push(text); },
+                    kill() {},
+                };
+            },
+            processRegistry: {
+                get: () => undefined,
+                getAll: () => [],
+                killAll() {},
+            },
+        };
+        const context = makeContext();
+        const client = new mod.EmbeddedWizardClient(context as never, { appendLine() {} } as never, service as never);
+
+        await client.launchRuntime();
+        await client.selectTerminalAgent('worker-7');
+        await client.sendTerminalText('tail -n 20 build.log');
+
+        assert.deepEqual(ensured, [{
+            launchCommand: 'codex',
+            prompt: 'Inspect tests',
+        }]);
+        assert.deepEqual(sent, ['tail -n 20 build.log']);
 
         moduleCtor._load = moduleLoad;
     });

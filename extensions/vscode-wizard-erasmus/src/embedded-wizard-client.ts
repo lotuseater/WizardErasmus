@@ -26,11 +26,15 @@ interface EmbeddedWizardService {
         team: { workerLaunchCommand: string };
     };
     loadSnapshot(): Promise<TeamSnapshot>;
-    createTeam(name: string, task: string): Promise<{ team_id: string }>;
+    createTeam(name: string, task: string, options?: { workerLaunchCommand?: string; fenrusLaunchCommand?: string }): Promise<{ team_id: string }>;
     sendTeamReminder(team: TeamData, message: string): Promise<void>;
     sendWorkerReminder(team: TeamData, member: AgentInfo, message?: string, autoApplied?: boolean): Promise<unknown>;
     loadResumePacket(team: TeamData, member: AgentInfo): Promise<Record<string, unknown> | undefined>;
     runHealthCheck(): Promise<unknown>;
+    ensureLocalAgentProcess(
+        agent: AgentInfo,
+        options?: { launchCommand?: string; prompt?: string },
+    ): { output: string; sendInput(text: string): void; kill(): void };
     readonly processRegistry: {
         get(id: string): { output: string; sendInput(text: string): void; kill(): void } | undefined;
         getAll(): Array<{ id: string }>;
@@ -201,6 +205,47 @@ function launcherPreset(member: AgentInfo, startupProfile: TeamAppStartupProfile
     return binary || startupProfile.launcherPreset;
 }
 
+function commandForPreset(
+    preset: string,
+    commandOverride: string,
+    fallback: string,
+): string {
+    const trimmedOverride = commandOverride.trim();
+    if (trimmedOverride) {
+        return trimmedOverride;
+    }
+    switch (preset) {
+        case 'codex':
+            return 'codex';
+        case 'claude-code':
+        case 'claude-legacy':
+            return 'claude';
+        case 'gemini':
+            return 'gemini';
+        case 'custom-legacy':
+            return fallback;
+        default:
+            return preset || fallback;
+    }
+}
+
+function workerLaunchCommand(
+    startupProfile: TeamAppStartupProfile,
+    fallback: string,
+): string {
+    return commandForPreset(startupProfile.launcherPreset, startupProfile.command, fallback);
+}
+
+function fenrusLaunchCommand(
+    startupProfile: TeamAppStartupProfile,
+    fallback: string,
+): string {
+    if (startupProfile.fenrusLauncherSelection === 'default') {
+        return workerLaunchCommand(startupProfile, fallback);
+    }
+    return commandForPreset(startupProfile.fenrusLauncherSelection, '', fallback);
+}
+
 function processOutput(
     service: EmbeddedWizardService,
     member: AgentInfo,
@@ -215,6 +260,22 @@ function processOutput(
         .split(/\r?\n/)
         .filter((line) => line.trim())
         .join('\n');
+}
+
+function agentLaunchCommand(
+    member: AgentInfo,
+    startupProfile: TeamAppStartupProfile,
+    override: LauncherOverride | undefined,
+    fallback: string,
+): string {
+    if (override && override !== 'default') {
+        return commandForPreset(override, '', fallback);
+    }
+    const existing = stringValue(member.launch_command).trim();
+    if (existing) {
+        return existing;
+    }
+    return workerLaunchCommand(startupProfile, fallback);
 }
 
 function senderForEvent(event: TeamEvent): string {
@@ -620,7 +681,11 @@ export class EmbeddedWizardClient implements WizardShellClient {
     async submitInitialPrompt(prompt: string): Promise<TeamAppShellState> {
         this.activated = true;
         this.manuallyDetached = false;
-        const created = await this.service.createTeam(buildTeamName(prompt), prompt);
+        const runtime = this.service.getRuntimeConfig();
+        const created = await this.service.createTeam(buildTeamName(prompt), prompt, {
+            workerLaunchCommand: workerLaunchCommand(this.startupProfile, runtime.team.workerLaunchCommand || 'claude'),
+            fenrusLaunchCommand: fenrusLaunchCommand(this.startupProfile, runtime.team.workerLaunchCommand || 'claude'),
+        });
         this.selectedTeamId = created.team_id;
         this.appendLocalChat(created.team_id, {
             sender: 'Operator',
@@ -672,7 +737,22 @@ export class EmbeddedWizardClient implements WizardShellClient {
         if (!targetId) {
             throw new Error('Select a local agent before sending terminal input.');
         }
-        const process = this.service.processRegistry.get(targetId);
+        const snapshot = await this.service.loadSnapshot();
+        const team = findTeamById(snapshot.teams, this.selectedTeamId) || snapshot.teams[0];
+        const member = team ? collectTeamMembers(team).find((candidate) => getAgentId(candidate) === targetId) : undefined;
+        const runtime = this.service.getRuntimeConfig();
+        const process = this.service.processRegistry.get(targetId)
+            || (member
+                ? this.service.ensureLocalAgentProcess(member, {
+                    launchCommand: agentLaunchCommand(
+                        member,
+                        this.startupProfile,
+                        this.launcherOverrides[targetId],
+                        runtime.team.workerLaunchCommand || 'claude',
+                    ),
+                    prompt: member.subtask || 'Report your current status.',
+                })
+                : undefined);
         if (!process) {
             throw new Error(`No live local terminal is attached to "${targetId}" yet.`);
         }
@@ -804,6 +884,7 @@ export class EmbeddedWizardClient implements WizardShellClient {
     }
 
     private async resumePendingAgents(team: TeamData, members: AgentInfo[]): Promise<void> {
+        const runtime = this.service.getRuntimeConfig();
         for (const member of members) {
             if (!agentNeedsAttention(member, this.service.getRuntimeConfig().recovery.staleMinutes * 60 * 1000)) {
                 continue;
@@ -811,12 +892,20 @@ export class EmbeddedWizardClient implements WizardShellClient {
             const packet = await this.service.loadResumePacket(team, member).catch(() => undefined);
             const instruction = stringValue(packet?.instruction) || `Resume work on: ${stringValue(member.subtask) || 'your current assignment'}.`;
             const agentId = getAgentId(member);
-            const process = this.service.processRegistry.get(agentId);
-            if (process) {
-                process.sendInput(instruction);
-            } else {
-                await this.service.sendWorkerReminder(team, member, instruction, true).catch(() => undefined);
+            const existingProcess = this.service.processRegistry.get(agentId);
+            if (existingProcess) {
+                existingProcess.sendInput(instruction);
+                continue;
             }
+            this.service.ensureLocalAgentProcess(member, {
+                    launchCommand: agentLaunchCommand(
+                        member,
+                        this.startupProfile,
+                        this.launcherOverrides[agentId],
+                        runtime.team.workerLaunchCommand || 'claude',
+                    ),
+                    prompt: instruction,
+                });
         }
     }
 

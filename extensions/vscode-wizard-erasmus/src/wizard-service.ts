@@ -40,6 +40,16 @@ interface TeamCreateResult {
     };
 }
 
+export interface TeamCreateOptions {
+    workerLaunchCommand?: string;
+    fenrusLaunchCommand?: string;
+}
+
+export interface EnsureLocalAgentProcessOptions {
+    launchCommand?: string;
+    prompt?: string;
+}
+
 interface InstanceCreateResult {
     status: string;
     instance_id: string;
@@ -367,7 +377,7 @@ export class WizardService {
         });
     }
 
-    async createTeam(name: string, task: string): Promise<TeamCreateResult & {
+    async createTeam(name: string, task: string, options: TeamCreateOptions = {}): Promise<TeamCreateResult & {
         fenrus?: FenrusAttachResult;
         bootstrap?: TeamBootstrapResult;
     }> {
@@ -380,7 +390,7 @@ export class WizardService {
         const projectPath = firstWorkspaceFolder() || runtime.projectRoot;
 
         // Spawn worker processes directly — no terminals, no DAB, no shell escaping
-        const workerCli = runtime.team.workerLaunchCommand || 'claude';
+        const workerCli = (options.workerLaunchCommand || runtime.team.workerLaunchCommand || 'claude').trim() || 'claude';
         const launchedWorkers: Array<{ id: string; subtask: string }> = [];
         for (let i = 0; i < subtasks.length; i++) {
             const workerId = `worker-${result.team_id}-${i}`;
@@ -416,7 +426,10 @@ export class WizardService {
         let fenrus: FenrusAttachResult | undefined;
         if (runtime.fenrus.enabled && runtime.fenrus.autoProvisionOnTeamCreate && subtasks.length > 0) {
             try {
-                const resolved = await this.resolveFenrusLaunchCommand(runtime);
+                const preferredFenrus = (options.fenrusLaunchCommand || '').trim();
+                const resolved = preferredFenrus
+                    ? { command: preferredFenrus, fallback: false }
+                    : await this.resolveFenrusLaunchCommand(runtime);
                 if (resolved.command) {
                     const fenrusInstruction = buildFenrusInitialInstruction({
                         teamId: result.team_id,
@@ -454,6 +467,25 @@ export class WizardService {
         return { ...result, fenrus, bootstrap };
     }
 
+    ensureLocalAgentProcess(agent: AgentInfo, options: EnsureLocalAgentProcessOptions = {}) {
+        const agentId = getAgentId(agent);
+        let proc = this.processRegistry.get(agentId);
+        if (!proc) {
+            // Spawn on-demand for agents registered in DB but not running locally
+            const runtime = this.getRuntimeConfig();
+            const cli = (options.launchCommand || agent.launch_command || runtime.team.workerLaunchCommand || 'claude').trim() || 'claude';
+            const cwd = agent.project_path || firstWorkspaceFolder() || runtime.projectRoot;
+            proc = this.processRegistry.spawn(agentId, {
+                cli,
+                args: ['-p', options.prompt || agent.subtask || 'Report your current status.'],
+                cwd,
+                role: agent.role || 'worker',
+                subtask: agent.subtask || '',
+            });
+        }
+        return proc;
+    }
+
     async focusAgent(agent: AgentInfo): Promise<void> {
         const agentId = getAgentId(agent);
 
@@ -462,21 +494,7 @@ export class WizardService {
             return;
         }
 
-        // Get or create the process
-        let proc = this.processRegistry.get(agentId);
-        if (!proc) {
-            // Spawn on-demand for agents registered in DB but not running locally
-            const runtime = this.getRuntimeConfig();
-            const cli = agent.launch_command || runtime.team.workerLaunchCommand || 'claude';
-            const cwd = agent.project_path || firstWorkspaceFolder() || runtime.projectRoot;
-            proc = this.processRegistry.spawn(agentId, {
-                cli,
-                args: ['-p', agent.subtask || 'Report your current status.'],
-                cwd,
-                role: agent.role || 'worker',
-                subtask: agent.subtask || '',
-            });
-        }
+        const proc = this.ensureLocalAgentProcess(agent);
 
         // Open the webview panel
         AgentOutputPanel.open(this.context, agent, proc, this.processRegistry);
