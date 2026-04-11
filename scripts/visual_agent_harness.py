@@ -31,6 +31,13 @@ def write_json(path: Path, payload: object) -> None:
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
+def write_json_atomic(path: Path, payload: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def latest_matching_extension(glob_pattern: str) -> Path | None:
     root = Path.home() / ".vscode" / "extensions"
     matches = sorted(root.glob(glob_pattern), key=lambda item: item.stat().st_mtime, reverse=True)
@@ -122,6 +129,43 @@ def resolve_vscode_app_bundle(vscode_cli: Path) -> Path | None:
     return None
 
 
+def team_app_candidate_roots(repo_root: Path) -> list[Path]:
+    return [
+        repo_root / "build-mac" / "debug",
+        repo_root / "build-mac" / "release",
+        repo_root / "build-mac",
+        repo_root / "build-host" / "debug",
+        repo_root / "build-host" / "release",
+        repo_root / "build-host",
+        repo_root / "build",
+    ]
+
+
+def standalone_team_app_candidates(repo_root: Path) -> list[Path]:
+    if sys.platform == "darwin":
+        candidates: list[Path] = []
+        for root in team_app_candidate_roots(repo_root):
+            candidates.append(root / "wizard_team_app.app" / "Contents" / "MacOS" / "wizard_team_app")
+            candidates.append(root / "src" / "team_app" / "wizard_team_app.app" / "Contents" / "MacOS" / "wizard_team_app")
+        return candidates
+    base = "wizard_team_app.exe" if os.name == "nt" else "wizard_team_app"
+    candidates = []
+    for root in team_app_candidate_roots(repo_root):
+        candidates.append(root / base)
+        candidates.append(root / "src" / "team_app" / base)
+    return candidates
+
+
+def resolve_team_app_executable(repo_root: Path = ROOT) -> Path:
+    for candidate in standalone_team_app_candidates(repo_root):
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError(
+        "Could not resolve a standalone Team App executable. Looked in: "
+        + ", ".join(str(candidate) for candidate in standalone_team_app_candidates(repo_root))
+    )
+
+
 def stage_extension(source: Path, destination_root: Path) -> Path:
     target = destination_root / extension_dir_name(source)
     if target.exists():
@@ -163,7 +207,7 @@ def prepare_settings(run_root: Path, extra_settings: dict[str, object] | None = 
 
 
 def build_state(run_root: Path, *, suite: str, workspace_file: Path, extensions: list[Path], vscode_cli: Path) -> dict:
-    return {
+    state = {
         "run_root": str(run_root),
         "suite": suite,
         "prepared_at": time.time(),
@@ -178,6 +222,23 @@ def build_state(run_root: Path, *, suite: str, workspace_file: Path, extensions:
         "vscode_app_bundle": str(resolve_vscode_app_bundle(vscode_cli) or ""),
         "staged_extensions": [str(item) for item in extensions],
     }
+    if suite == "team-app":
+        automation_prefix = f"_harness_{run_root.name.replace('-', '_')}"
+        team_app_root = run_root / "team-app"
+        artifact_dir = team_app_root / "transient"
+        run_artifact_dir = team_app_root / "runs"
+        shared_run_root = team_app_root / "shared_runs"
+        state.update({
+            "team_app_executable": str(resolve_team_app_executable(ROOT)),
+            "team_app_automation_prefix": automation_prefix,
+            "team_app_artifact_dir": str(artifact_dir),
+            "team_app_run_artifact_dir": str(run_artifact_dir),
+            "team_app_shared_run_root": str(shared_run_root),
+            "team_app_cmd_path": str(artifact_dir / f"{automation_prefix}_cmd.json"),
+            "team_app_resp_path": str(artifact_dir / f"{automation_prefix}_resp.jsonl"),
+            "team_app_events_path": str(artifact_dir / f"{automation_prefix}_events.jsonl"),
+        })
+    return state
 
 
 def command_prepare(args: argparse.Namespace) -> int:
@@ -186,6 +247,8 @@ def command_prepare(args: argparse.Namespace) -> int:
     if run_root.exists():
         shutil.rmtree(run_root)
     for subdir in ("workspace", "user-data", "extensions", "captures", "logs", "control"):
+        (run_root / subdir).mkdir(parents=True, exist_ok=True)
+    for subdir in ("team-app/transient", "team-app/runs", "team-app/shared_runs"):
         (run_root / subdir).mkdir(parents=True, exist_ok=True)
 
     workspace_path = Path(args.workspace_path).resolve()
@@ -299,9 +362,116 @@ def process_is_alive(pid: int) -> bool:
     return True
 
 
+def team_app_response_for(resp_path: Path, seq: int) -> dict | None:
+    if not resp_path.exists():
+        return None
+    for line in resp_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        payload = json.loads(line)
+        if int(payload.get("seq", 0)) == seq:
+            return payload
+    return None
+
+
+def send_team_app_request(state: dict, next_seq: int, action: str, args_json: str, timeout: float) -> dict:
+    cmd_path = Path(state["team_app_cmd_path"])
+    resp_path = Path(state["team_app_resp_path"])
+    payload = {"seq": next_seq, "cmd": action}
+    if args_json:
+        payload.update(json.loads(args_json))
+    write_json_atomic(cmd_path, payload)
+
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        response = team_app_response_for(resp_path, next_seq)
+        if response is not None:
+            return response
+        time.sleep(0.2)
+    raise TimeoutError(f"no Team App response for seq={next_seq} cmd={action}")
+
+
+def launch_team_app(run_root: Path, state: dict, timeout: float) -> tuple[subprocess.Popen, dict]:
+    cmd = [state["team_app_executable"]]
+    env = os.environ.copy()
+    env["WIZARD_TEAM_APP_AUTOMATION_PREFIX"] = state["team_app_automation_prefix"]
+    env["WIZARD_TEAM_APP_HEADLESS_PROMPTS"] = "1"
+    env["WIZARD_TEAM_APP_NO_ACTIVATE"] = "1"
+    env["WIZARD_TEAM_APP_KEEP_AUTOMATION_ARTIFACTS"] = "1"
+    env["WIZARD_TEAM_APP_TEMP_DIR"] = state["team_app_artifact_dir"]
+    env["WIZARD_TEAM_APP_RUN_ARTIFACT_DIR"] = state["team_app_run_artifact_dir"]
+    env["WIZARD_TEAM_APP_RUN_ARTIFACT_ROOT"] = state["team_app_shared_run_root"]
+    env.setdefault(
+        "WIZARD_FAKE_AGENT_CAPTURE_PATH",
+        str(Path(state["team_app_run_artifact_dir"]) / "fake_agent_capture.jsonl"),
+    )
+    env.setdefault("WIZARD_TEAM_APP_GEMINI_COMMAND", "python src/team_app/fake_gemini_headless.py")
+    env.setdefault(
+        "WIZARD_FAKE_GEMINI_CAPTURE_PATH",
+        str(Path(state["team_app_run_artifact_dir"]) / "fake_gemini_capture.jsonl"),
+    )
+
+    stdout_path = run_root / "logs" / "launch.stdout.log"
+    stderr_path = run_root / "logs" / "launch.stderr.log"
+    with stdout_path.open("ab") as stdout_handle, stderr_path.open("ab") as stderr_handle:
+        process = subprocess.Popen(
+            cmd,
+            cwd=str(ROOT),
+            env=env,
+            stdout=stdout_handle,
+            stderr=stderr_handle,
+            start_new_session=True,
+        )
+
+    deadline = time.time() + max(timeout, 0.1)
+    last_error: Exception | None = None
+    seq = int(state.get("last_request_seq", 0))
+    while time.time() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError(f"Team App exited during startup with code {process.returncode}")
+        seq += 1
+        try:
+            snapshot = send_team_app_request(state, seq, "snapshot", "", min(1.0, max(deadline - time.time(), 0.2)))
+            state["last_request_seq"] = seq
+            return process, {
+                "launch_command": cmd,
+                "detected_processes": [{"pid": process.pid, "command": state["team_app_executable"]}],
+                "control_ready": snapshot.get("status") == "ok",
+                "launch_snapshot": snapshot,
+                "stdout_log": str(stdout_path),
+                "stderr_log": str(stderr_path),
+            }
+        except TimeoutError as exc:
+            last_error = exc
+            time.sleep(0.2)
+    raise TimeoutError(f"Team App did not become automation-ready: {last_error}")
+
+
 def command_launch(args: argparse.Namespace) -> int:
     run_root = Path(args.run_root).resolve()
     state = load_state(run_root)
+    suite = state.get("suite", "codex")
+    if suite == "team-app":
+        launched_at = time.time()
+        process, result = launch_team_app(run_root, state, args.timeout)
+        state["launch_pid"] = process.pid
+        state["launched_at"] = launched_at
+        state["launch_command"] = result["launch_command"]
+        state["launch_stdout_path"] = result["stdout_log"]
+        state["launch_stderr_path"] = result["stderr_log"]
+        state["launch_detected_processes"] = result["detected_processes"]
+        state["launch_control_ready"] = result["control_ready"]
+        state["launch_control_state"] = result["launch_snapshot"]
+        write_json(run_root / "state.json", state)
+        print(json.dumps({
+            "launch_pid": process.pid,
+            "launch_command": result["launch_command"],
+            "detected_processes": result["detected_processes"],
+            "control_ready": result["control_ready"],
+            "stdout_log": result["stdout_log"],
+            "stderr_log": result["stderr_log"],
+        }, indent=2))
+        return 0
     cmd = build_launch_command(state)
     env = os.environ.copy()
     env["WIZARD_HARNESS_RUN_ROOT"] = str(run_root)
@@ -366,7 +536,10 @@ def command_request(args: argparse.Namespace) -> int:
     state["last_request_seq"] = next_seq
     write_json(run_root / "state.json", state)
 
-    payload = _send_request(run_root, request_path, response_path, next_seq, args.action, args.args_json, args.timeout)
+    if state.get("suite") == "team-app":
+        payload = send_team_app_request(state, next_seq, args.action, args.args_json, args.timeout)
+    else:
+        payload = _send_request(run_root, request_path, response_path, next_seq, args.action, args.args_json, args.timeout)
     print(json.dumps(payload, indent=2))
     return 0 if payload.get("status") == "ok" else 2
 
@@ -421,8 +594,8 @@ def suite_requests_for(suite: str) -> list[tuple[str, str]]:
         ]
     if suite == "team-app":
         return [
-            ("openWizardShell", ""),
-            ("getWindowState", ""),
+            ("snapshot", ""),
+            ("inspect", ""),
         ]
     raise ValueError(f"unsupported suite: {suite}")
 
@@ -432,6 +605,18 @@ def command_smoke_control(args: argparse.Namespace) -> int:
     request_path = run_root / "control" / "request.json"
     response_path = run_root / "control" / "responses.jsonl"
     state = load_state(run_root)
+
+    if state.get("suite") == "team-app":
+        base_seq = int(state.get("last_request_seq", 0))
+        snapshot = send_team_app_request(state, base_seq + 1, "snapshot", "", args.timeout)
+        inspect = send_team_app_request(state, base_seq + 2, "inspect", "", args.timeout)
+        state["last_request_seq"] = base_seq + 2
+        write_json(run_root / "state.json", state)
+        print(json.dumps({
+            "snapshot": snapshot,
+            "inspect": inspect,
+        }, indent=2))
+        return 0
 
     base_seq = int(state.get("last_request_seq", 0))
     ping = _send_request(run_root, request_path, response_path, base_seq + 1, "ping", "", args.timeout)
@@ -450,21 +635,25 @@ def command_run_suite(args: argparse.Namespace) -> int:
     request_path = run_root / "control" / "request.json"
     response_path = run_root / "control" / "responses.jsonl"
     state = load_state(run_root)
+    suite = state.get("suite", "codex")
 
     base_seq = int(state.get("last_request_seq", 0))
-    steps = [
+    steps = suite_requests_for(suite) if suite == "team-app" else [
         ("ping", ""),
-        *suite_requests_for(state["suite"]),
+        *suite_requests_for(suite),
     ]
     results = []
     next_seq = base_seq
     for action, args_json in steps:
         next_seq += 1
-        results.append(_send_request(run_root, request_path, response_path, next_seq, action, args_json, args.timeout))
+        if suite == "team-app":
+            results.append(send_team_app_request(state, next_seq, action, args_json, args.timeout))
+        else:
+            results.append(_send_request(run_root, request_path, response_path, next_seq, action, args_json, args.timeout))
     state["last_request_seq"] = next_seq
     write_json(run_root / "state.json", state)
     print(json.dumps({
-        "suite": state["suite"],
+        "suite": suite,
         "steps": results,
     }, indent=2))
     return 0
@@ -477,7 +666,11 @@ def command_teardown(args: argparse.Namespace) -> int:
     except FileNotFoundError:
         state = None
     if state is not None:
-        processes = matching_vscode_processes(state["user_data_dir"])
+        suite = state.get("suite", "codex")
+        if suite == "team-app":
+            processes = [{"pid": int(state.get("launch_pid", 0)), "command": state.get("team_app_executable", "")}] if state.get("launch_pid") else []
+        else:
+            processes = matching_vscode_processes(state["user_data_dir"])
         for process in reversed(processes):
             pid = int(process["pid"])
             try:
@@ -488,11 +681,18 @@ def command_teardown(args: argparse.Namespace) -> int:
                 continue
         deadline = time.time() + 5.0
         while time.time() < deadline:
-            live = matching_vscode_processes(state["user_data_dir"])
+            if suite == "team-app":
+                live = [{"pid": int(state["launch_pid"])}] if state.get("launch_pid") and process_is_alive(int(state["launch_pid"])) else []
+            else:
+                live = matching_vscode_processes(state["user_data_dir"])
             if not live:
                 break
             time.sleep(0.2)
-        for process in reversed(matching_vscode_processes(state["user_data_dir"])):
+        if suite == "team-app":
+            remaining = [{"pid": int(state["launch_pid"])}] if state.get("launch_pid") and process_is_alive(int(state["launch_pid"])) else []
+        else:
+            remaining = matching_vscode_processes(state["user_data_dir"])
+        for process in reversed(remaining):
             pid = int(process["pid"])
             if not process_is_alive(pid):
                 continue
@@ -502,7 +702,11 @@ def command_teardown(args: argparse.Namespace) -> int:
                 continue
             except PermissionError:
                 continue
-        if matching_vscode_processes(state["user_data_dir"]):
+        if suite == "team-app":
+            still_live = bool(state.get("launch_pid")) and process_is_alive(int(state["launch_pid"]))
+        else:
+            still_live = bool(matching_vscode_processes(state["user_data_dir"]))
+        if still_live:
             time.sleep(0.5)
     if run_root.exists():
         last_error: OSError | None = None

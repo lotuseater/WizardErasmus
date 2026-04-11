@@ -2,7 +2,9 @@
 
 `scripts/visual_agent_harness.py` creates an isolated VS Code profile for visual
 validation without touching the live user profile, live repo `.mcp.json`, or a
-live Codex composer.
+live Codex composer. For the `team-app` suite, it instead launches the
+standalone Team App binary with isolated automation artifacts under the harness
+run root.
 
 ## Goals
 
@@ -51,7 +53,9 @@ The harness launch sets `WIZARD_HARNESS_RUN_ROOT` so the companion extension can
 activate only inside that isolated run. On macOS, the harness launches through
 the `code` CLI with the isolated `--user-data-dir` and `--extensions-dir`
 rather than `open`, because that is the path that reliably preserves the
-isolated profile.
+isolated profile. The `team-app` suite is different: it launches the standalone
+Team App app/runtime directly and waits for the automation contract to answer
+`snapshot`.
 
 ## Inspect
 
@@ -82,6 +86,15 @@ python scripts/visual_agent_harness.py request \
   --run-root .wizard_visual_harness/<run-id> \
   --action executeCommand \
   --args-json '{"command":"chatgpt.openSidebar"}'
+```
+
+For the `team-app` suite, `request` sends an automation-contract command name
+instead of a companion-extension action, for example:
+
+```bash
+python scripts/visual_agent_harness.py request \
+  --run-root .wizard_visual_harness/<run-id> \
+  --action inspect
 ```
 
 ## Companion Smoke Check
@@ -116,7 +129,7 @@ Current suite flows are:
 - `wizard`: `ping`, `openWizardShell`, `getWindowState`
 - `codex`: `ping`, `openCodexSidebar`, `newCodexChat`, `getWindowState`
 - `claude`: `ping`, `openClaudeSidebar`, `newClaudeConversation`, `focusClaude`, `getWindowState`
-- `team-app`: `ping`, `openWizardShell`, `getWindowState`
+- `team-app`: `snapshot`, `inspect`
 
 ## Control Channel
 
@@ -133,6 +146,13 @@ accepts high-level actions via `request.json`. Responses are appended to
 - `openWizardShell`
 - `getWindowState`
 - `executeCommand`
+
+The `team-app` suite does not use the companion extension control channel for
+requests. It reuses the Team App automation contract files inside the run root:
+
+- `<run-root>/team-app/transient/<prefix>_cmd.json`
+- `<run-root>/team-app/transient/<prefix>_resp.jsonl`
+- `<run-root>/team-app/transient/<prefix>_events.jsonl`
 
 ## Safety Notes
 

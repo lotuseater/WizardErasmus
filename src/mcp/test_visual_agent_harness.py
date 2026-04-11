@@ -74,6 +74,7 @@ def test_suite_requests_for_returns_expected_steps():
     assert [action for action, _ in MODULE.suite_requests_for("wizard")] == ["openWizardShell", "getWindowState"]
     assert [action for action, _ in MODULE.suite_requests_for("codex")] == ["openCodexSidebar", "newCodexChat", "getWindowState"]
     assert [action for action, _ in MODULE.suite_requests_for("claude")] == ["openClaudeSidebar", "newClaudeConversation", "focusClaude", "getWindowState"]
+    assert [action for action, _ in MODULE.suite_requests_for("team-app")] == ["snapshot", "inspect"]
 
 
 def test_command_launch_records_processes_and_control_state(monkeypatch, tmp_path):
@@ -123,6 +124,42 @@ def test_command_launch_records_processes_and_control_state(monkeypatch, tmp_pat
     assert Path(saved["launch_stderr_path"]).exists()
 
 
+def test_command_launch_dispatches_team_app_lane(monkeypatch, tmp_path):
+    run_root = tmp_path / "team-app-run"
+    run_root.mkdir(parents=True)
+    MODULE.write_json(run_root / "state.json", {
+        "suite": "team-app",
+    })
+
+    class DummyProcess:
+        def __init__(self, pid):
+            self.pid = pid
+
+    monkeypatch.setattr(
+        MODULE,
+        "launch_team_app",
+        lambda run_root_arg, state_arg, timeout: (
+            DummyProcess(5150),
+            {
+                "launch_command": ["/tmp/wizard_team_app"],
+                "detected_processes": [{"pid": 5150, "command": "/tmp/wizard_team_app"}],
+                "control_ready": True,
+                "launch_snapshot": {"status": "ok"},
+                "stdout_log": str(run_root / "logs" / "launch.stdout.log"),
+                "stderr_log": str(run_root / "logs" / "launch.stderr.log"),
+            },
+        ),
+    )
+
+    rc = MODULE.command_launch(SimpleNamespace(run_root=str(run_root), timeout=1.0))
+
+    saved = MODULE.load_state(run_root)
+    assert rc == 0
+    assert saved["launch_pid"] == 5150
+    assert saved["launch_control_state"]["status"] == "ok"
+    assert saved["launch_detected_processes"][0]["pid"] == 5150
+
+
 def test_command_run_suite_executes_ping_then_suite_actions(monkeypatch, tmp_path):
     run_root = tmp_path / "wizard-run"
     run_root.mkdir(parents=True)
@@ -154,6 +191,60 @@ def test_command_run_suite_executes_ping_then_suite_actions(monkeypatch, tmp_pat
         (4, "getWindowState", ""),
     ]
     assert saved["last_request_seq"] == 4
+
+
+def test_command_smoke_control_team_app_uses_snapshot_and_inspect(monkeypatch, tmp_path):
+    run_root = tmp_path / "team-app-run"
+    run_root.mkdir(parents=True)
+    MODULE.write_json(run_root / "state.json", {
+        "suite": "team-app",
+        "last_request_seq": 0,
+    })
+
+    calls = []
+
+    def fake_send(state, seq, action, args_json, timeout):
+        calls.append((seq, action, args_json))
+        return {"status": "ok", "seq": seq, "action": action}
+
+    monkeypatch.setattr(MODULE, "send_team_app_request", fake_send)
+
+    rc = MODULE.command_smoke_control(SimpleNamespace(run_root=str(run_root), timeout=1.0))
+
+    saved = MODULE.load_state(run_root)
+    assert rc == 0
+    assert calls == [
+        (1, "snapshot", ""),
+        (2, "inspect", ""),
+    ]
+    assert saved["last_request_seq"] == 2
+
+
+def test_command_run_suite_team_app_skips_ping(monkeypatch, tmp_path):
+    run_root = tmp_path / "team-app-run"
+    run_root.mkdir(parents=True)
+    MODULE.write_json(run_root / "state.json", {
+        "suite": "team-app",
+        "last_request_seq": 0,
+    })
+
+    calls = []
+
+    def fake_send(state, seq, action, args_json, timeout):
+        calls.append((seq, action, args_json))
+        return {"status": "ok", "seq": seq, "action": action}
+
+    monkeypatch.setattr(MODULE, "send_team_app_request", fake_send)
+
+    rc = MODULE.command_run_suite(SimpleNamespace(run_root=str(run_root), timeout=1.0))
+
+    saved = MODULE.load_state(run_root)
+    assert rc == 0
+    assert calls == [
+        (1, "snapshot", ""),
+        (2, "inspect", ""),
+    ]
+    assert saved["last_request_seq"] == 2
 
 
 def test_command_teardown_terminates_matching_processes(monkeypatch, tmp_path):
