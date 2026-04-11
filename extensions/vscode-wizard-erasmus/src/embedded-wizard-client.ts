@@ -1,8 +1,11 @@
+import * as fs from 'fs';
+import * as fsp from 'fs/promises';
+import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 
 import { AgentInfo, getAgentId, isStaleAgent, TeamData, TeamEvent, TeamSnapshot, summarizeCriticalPath } from './team-model';
-import { TeamAppChatLine, TeamAppInspectResponse, TeamAppShellState, TeamAppStartupProfile, TeamAppStartupProfileUpdate } from './team-app-types';
+import { TeamAppChatLine, TeamAppInspectResponse, TeamAppRecentRestoreEntry, TeamAppShellState, TeamAppStartupProfile, TeamAppStartupProfileUpdate } from './team-app-types';
 import { disconnectedShellState, shellStateFromInspect, withActiveInstances } from './team-app-shell-state';
 import { loadTeamAppSettings } from './team-app-resolver';
 import { WizardService } from './wizard-service';
@@ -15,6 +18,7 @@ const TERMINAL_TRACE_KEY = 'wizard-erasmus.embedded.terminalShowLowSignal';
 const STARTUP_PROFILE_KEY = 'wizard-erasmus.embedded.startupProfile';
 const MODEL_OVERRIDES_KEY = 'wizard-erasmus.embedded.modelOverrides';
 const LAUNCHER_OVERRIDES_KEY = 'wizard-erasmus.embedded.launcherOverrides';
+const PERSISTED_SESSION_VERSION = 1;
 
 type LauncherOverride = 'default' | 'codex' | 'claude' | 'claude-code';
 
@@ -49,6 +53,24 @@ interface EmbeddedBuildResult {
     selectedTerminalAgentId: string;
 }
 
+interface PersistedEmbeddedSession {
+    version: number;
+    savedAt: number;
+    sessionId: string;
+    sessionTitle: string;
+    taskExcerpt: string;
+    phase: string;
+    projectPath: string;
+    selectedTeamId: string;
+    selectedAgentId: string;
+    selectedTerminalAgentId: string;
+    terminalShowLowSignal: boolean;
+    startupProfile: TeamAppStartupProfile;
+    modelOverrides: Record<string, string>;
+    launcherOverrides: Record<string, LauncherOverride>;
+    localChat: TeamAppChatLine[];
+}
+
 interface EmbeddedSnapshotOptions {
     repoRoot: string;
     runtimePath: string;
@@ -61,6 +83,7 @@ interface EmbeddedSnapshotOptions {
     modelOverrides: Record<string, string>;
     launcherOverrides: Record<string, LauncherOverride>;
     localChat: TeamAppChatLine[];
+    recentRestoreEntries: TeamAppRecentRestoreEntry[];
     service: EmbeddedWizardService;
 }
 
@@ -474,6 +497,18 @@ function buildEmbeddedInspect(snapshot: TeamSnapshot, options: EmbeddedSnapshotO
             desired_launch_profile_by_agent: desiredLaunchProfileByAgent,
             worker_subplan_states: workerSubplanStates,
             completion_review_states: {},
+            recent_restore_sessions: options.recentRestoreEntries.map((entry) => ({
+                state_path: entry.statePath,
+                run_dir: entry.runDir,
+                session_id: entry.sessionId,
+                session_title: entry.sessionTitle,
+                task_excerpt: entry.taskExcerpt,
+                phase: entry.phase,
+                saved_at: entry.savedAt,
+                project_path: entry.projectPath,
+                session_pid: entry.sessionPid,
+                shutdown_state: entry.shutdownState,
+            })),
             pending_resumes: pendingResumeAgents.length,
             pending_resume_agents: pendingResumeAgents,
             open_incident_count: openIncidentCount,
@@ -537,6 +572,7 @@ export class EmbeddedWizardClient implements WizardShellClient {
     private startupProfile: TeamAppStartupProfile;
     private modelOverrides: Record<string, string>;
     private launcherOverrides: Record<string, LauncherOverride>;
+    private lastPersistedSignature = '';
     private activated = false;
     private manuallyDetached = false;
 
@@ -591,6 +627,7 @@ export class EmbeddedWizardClient implements WizardShellClient {
     }
 
     async closeRuntime(_force = false): Promise<TeamAppShellState> {
+        await this.persistEmbeddedSession(this.currentState).catch(() => undefined);
         const runtime = this.service.getRuntimeConfig();
         this.manuallyDetached = true;
         this.activated = false;
@@ -627,6 +664,7 @@ export class EmbeddedWizardClient implements WizardShellClient {
             snapshot,
             path.resolve(loadTeamAppSettings(this.context).artifactRoot || runtime.projectRoot),
         );
+        const recentRestoreEntries = await this.readRecentRestoreEntries();
         const hasEmbeddedState = snapshot.teams.length > 0 || this.service.processRegistry.getAll().length > 0;
         if (this.manuallyDetached && !options.autoLaunch) {
             return this.updateState(withActiveInstances(
@@ -665,6 +703,7 @@ export class EmbeddedWizardClient implements WizardShellClient {
             modelOverrides: this.modelOverrides,
             launcherOverrides: this.launcherOverrides,
             localChat,
+            recentRestoreEntries,
             service: this.service,
         });
         this.selectedTeamId = built.currentTeamId;
@@ -711,7 +750,10 @@ export class EmbeddedWizardClient implements WizardShellClient {
     }
 
     async restoreSession(_statePath: string): Promise<TeamAppShellState> {
-        throw new Error('Session restore is currently available only in console or standalone runtime modes.');
+        await this.restoreEmbeddedSession(_statePath);
+        this.activated = true;
+        this.manuallyDetached = false;
+        return this.refresh({ autoLaunch: false });
     }
 
     async selectAgent(agentId: string, switchToTerminal = true): Promise<TeamAppShellState> {
@@ -840,9 +882,19 @@ export class EmbeddedWizardClient implements WizardShellClient {
                 await this.setLauncherOverride(this.selectedAgentId || this.selectedTerminalAgentId, 'claude-code');
                 break;
             case 'flush_snapshot':
+                await this.persistEmbeddedSession(this.currentState);
                 break;
             case 'restore_latest_session':
-                throw new Error('Restore latest session is only available in console or standalone runtime modes.');
+                {
+                    const recent = await this.readRecentRestoreEntries();
+                    if (recent.length === 0) {
+                        throw new Error('No embedded Wizard session snapshots are available yet.');
+                    }
+                    await this.restoreEmbeddedSession(recent[0].statePath);
+                    this.activated = true;
+                    this.manuallyDetached = false;
+                }
+                break;
             default:
                 this.output.appendLine(`[wizard-erasmus] embedded runtime ignored unsupported action "${action}"`);
                 break;
@@ -923,9 +975,136 @@ export class EmbeddedWizardClient implements WizardShellClient {
         this.localChatByTeam.set(teamId, entries.slice(-12));
     }
 
+    private sessionStoreRoot(): string {
+        const runtime = this.service.getRuntimeConfig();
+        const artifactRoot = loadTeamAppSettings(this.context).artifactRoot;
+        if (artifactRoot) {
+            return path.join(path.resolve(artifactRoot), 'embedded-sessions');
+        }
+        if (this.context.globalStorageUri?.fsPath) {
+            return path.join(this.context.globalStorageUri.fsPath, 'embedded-sessions');
+        }
+        return path.join(os.tmpdir(), 'wizard_vscode_shell', sanitizeFileStem(runtime.projectRoot));
+    }
+
+    private sessionSnapshotPath(sessionId: string): string {
+        return path.join(this.sessionStoreRoot(), `${sanitizeFileStem(sessionId)}.json`);
+    }
+
+    private persistSignature(state: TeamAppShellState): string {
+        return JSON.stringify({
+            sessionTitle: state.sessionTitle,
+            phase: state.phase,
+            selectedTeamId: this.selectedTeamId,
+            selectedAgentId: this.selectedAgentId,
+            selectedTerminalAgentId: this.selectedTerminalAgentId,
+            terminalShowLowSignal: this.terminalShowLowSignal,
+            startupProfile: this.startupProfile,
+            modelOverrides: this.modelOverrides,
+            launcherOverrides: this.launcherOverrides,
+            localChat: this.selectedTeamId ? (this.localChatByTeam.get(this.selectedTeamId) || []) : [],
+        });
+    }
+
+    private async readRecentRestoreEntries(): Promise<TeamAppRecentRestoreEntry[]> {
+        const root = this.sessionStoreRoot();
+        if (!fs.existsSync(root)) {
+            return [];
+        }
+        const results: TeamAppRecentRestoreEntry[] = [];
+        for (const name of await fsp.readdir(root)) {
+            if (!name.endsWith('.json')) {
+                continue;
+            }
+            const filePath = path.join(root, name);
+            try {
+                const parsed = JSON.parse(await fsp.readFile(filePath, 'utf-8')) as PersistedEmbeddedSession;
+                if (!parsed || parsed.version !== PERSISTED_SESSION_VERSION) {
+                    continue;
+                }
+                results.push({
+                    statePath: filePath,
+                    runDir: root,
+                    sessionId: parsed.sessionId,
+                    sessionTitle: parsed.sessionTitle,
+                    taskExcerpt: parsed.taskExcerpt,
+                    phase: parsed.phase,
+                    savedAt: parsed.savedAt,
+                    projectPath: parsed.projectPath,
+                    sessionPid: process.pid,
+                    shutdownState: 'saved',
+                });
+            } catch {
+                continue;
+            }
+        }
+        return results.sort((left, right) => right.savedAt - left.savedAt).slice(0, 8);
+    }
+
+    private async persistEmbeddedSession(state: TeamAppShellState): Promise<void> {
+        if (!state.connected || !this.selectedTeamId) {
+            return;
+        }
+        const signature = this.persistSignature(state);
+        const targetPath = this.sessionSnapshotPath(this.selectedTeamId);
+        if (signature === this.lastPersistedSignature && fs.existsSync(targetPath)) {
+            return;
+        }
+        const root = this.sessionStoreRoot();
+        await fsp.mkdir(root, { recursive: true });
+        const payload: PersistedEmbeddedSession = {
+            version: PERSISTED_SESSION_VERSION,
+            savedAt: Date.now(),
+            sessionId: this.selectedTeamId,
+            sessionTitle: state.sessionTitle,
+            taskExcerpt: state.promptText.slice(0, 240),
+            phase: state.phase,
+            projectPath: state.repoRoot,
+            selectedTeamId: this.selectedTeamId,
+            selectedAgentId: this.selectedAgentId,
+            selectedTerminalAgentId: this.selectedTerminalAgentId,
+            terminalShowLowSignal: this.terminalShowLowSignal,
+            startupProfile: this.startupProfile,
+            modelOverrides: this.modelOverrides,
+            launcherOverrides: this.launcherOverrides,
+            localChat: this.localChatByTeam.get(this.selectedTeamId) || [],
+        };
+        await fsp.writeFile(targetPath, JSON.stringify(payload, null, 2), 'utf-8');
+        this.lastPersistedSignature = signature;
+    }
+
+    private async restoreEmbeddedSession(statePath: string): Promise<void> {
+        const parsed = JSON.parse(await fsp.readFile(statePath, 'utf-8')) as PersistedEmbeddedSession;
+        if (!parsed || parsed.version !== PERSISTED_SESSION_VERSION) {
+            throw new Error('Unsupported embedded Wizard session snapshot.');
+        }
+        this.selectedTeamId = parsed.selectedTeamId || parsed.sessionId;
+        this.selectedAgentId = parsed.selectedAgentId || '';
+        this.selectedTerminalAgentId = parsed.selectedTerminalAgentId || '';
+        this.terminalShowLowSignal = Boolean(parsed.terminalShowLowSignal);
+        this.startupProfile = mergedStartupProfile(this.service.getRuntimeConfig(), parsed.startupProfile);
+        this.modelOverrides = parsed.modelOverrides || {};
+        this.launcherOverrides = parsed.launcherOverrides || {};
+        if (this.selectedTeamId) {
+            this.localChatByTeam.set(this.selectedTeamId, Array.isArray(parsed.localChat) ? parsed.localChat.slice(-12) : []);
+        }
+        await Promise.all([
+            this.context.workspaceState.update(CURRENT_TEAM_KEY, this.selectedTeamId || null),
+            this.context.workspaceState.update(SELECTED_AGENT_KEY, this.selectedAgentId || null),
+            this.context.workspaceState.update(SELECTED_TERMINAL_AGENT_KEY, this.selectedTerminalAgentId || null),
+            this.context.workspaceState.update(TERMINAL_TRACE_KEY, this.terminalShowLowSignal),
+            this.context.workspaceState.update(STARTUP_PROFILE_KEY, this.startupProfile),
+            this.context.workspaceState.update(MODEL_OVERRIDES_KEY, this.modelOverrides),
+            this.context.workspaceState.update(LAUNCHER_OVERRIDES_KEY, this.launcherOverrides),
+        ]);
+    }
+
     private updateState(next: TeamAppShellState): TeamAppShellState {
         this.currentState = next;
         this.stateEmitter.fire(next);
+        void this.persistEmbeddedSession(next).catch((error) => {
+            this.output.appendLine(`[wizard-erasmus] embedded session persistence failed: ${error instanceof Error ? error.message : String(error)}`);
+        });
         return next;
     }
 }

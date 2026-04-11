@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, it } from 'node:test';
 
 const moduleCtor = require('module') as { _load: (...args: unknown[]) => unknown };
@@ -35,7 +38,7 @@ function makeContext() {
     };
 }
 
-function loadModule() {
+function loadModule(artifactRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-embedded-test-'))) {
     const mockVscode = {
         EventEmitter: makeEmitterClass(),
     };
@@ -54,7 +57,7 @@ function loadModule() {
                     mode: 'extension',
                     standalonePath: undefined,
                     consolePath: undefined,
-                    artifactRoot: '/tmp/wizard-harness',
+                    artifactRoot,
                 }),
             };
         }
@@ -72,7 +75,8 @@ function loadModule() {
 
 describe('embedded wizard client', () => {
     it('builds extension-local shell state from the local snapshot and process registry', async () => {
-        const mod = loadModule();
+        const artifactRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-embedded-state-'));
+        const mod = loadModule(artifactRoot);
         const inputs: string[] = [];
         const ensured: Array<{ launchCommand?: string; prompt?: string }> = [];
         const service = {
@@ -167,10 +171,12 @@ describe('embedded wizard client', () => {
         assert.deepEqual(ensured, []);
 
         moduleCtor._load = moduleLoad;
+        fs.rmSync(artifactRoot, { recursive: true, force: true });
     });
 
     it('records operator prompts locally when starting and continuing a session', async () => {
-        const mod = loadModule();
+        const artifactRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-embedded-prompts-'));
+        const mod = loadModule(artifactRoot);
         const createdPrompts: string[] = [];
         const createdOptions: Array<{ workerLaunchCommand?: string; fenrusLaunchCommand?: string }> = [];
         const reminders: string[] = [];
@@ -262,10 +268,12 @@ describe('embedded wizard client', () => {
         assert.equal(followed.chat[1].sender, 'Operator');
 
         moduleCtor._load = moduleLoad;
+        fs.rmSync(artifactRoot, { recursive: true, force: true });
     });
 
     it('spawns a local process on demand for stored-state terminals', async () => {
-        const mod = loadModule();
+        const artifactRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-embedded-terminal-'));
+        const mod = loadModule(artifactRoot);
         const ensured: Array<{ launchCommand?: string; prompt?: string }> = [];
         const sent: string[] = [];
         const service = {
@@ -335,5 +343,93 @@ describe('embedded wizard client', () => {
         assert.deepEqual(sent, ['tail -n 20 build.log']);
 
         moduleCtor._load = moduleLoad;
+        fs.rmSync(artifactRoot, { recursive: true, force: true });
+    });
+
+    it('restores the latest embedded session snapshot without an external runtime', async () => {
+        const artifactRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-embedded-restore-'));
+        const mod = loadModule(artifactRoot);
+        let snapshotPhase: 'empty' | 'created' = 'empty';
+        const service = {
+            getRuntimeConfig: () => ({
+                projectRoot: '/repo',
+                fenrus: { projectName: 'Fenrus' },
+                recovery: { staleMinutes: 8 },
+                team: { workerLaunchCommand: 'claude' },
+            }),
+            loadSnapshot: async () => snapshotPhase === 'empty'
+                ? {
+                    generatedAt: 1,
+                    teams: [],
+                    instances: [],
+                    soloInstances: [],
+                    events: [],
+                    alerts: [],
+                    stats: {
+                        rootTeams: 0,
+                        totalTeams: 0,
+                        totalMembers: 0,
+                        staleWorkers: 0,
+                        stuckWorkers: 0,
+                        soloInstances: 0,
+                        fenrusPresent: false,
+                    },
+                }
+                : {
+                    generatedAt: 2,
+                    teams: [{
+                        id: 'team-restore',
+                        name: 'restoreable session',
+                        task: 'Restore local state',
+                        status: 'running',
+                        depth: 0,
+                        parent_team_id: null,
+                        members: [{ instance_id: 'erasmus', role: 'overseer', status: 'running', subtask: 'Coordinate restore' }],
+                        context: [],
+                        sub_teams: [],
+                    }],
+                    instances: [],
+                    soloInstances: [],
+                    events: [],
+                    alerts: [],
+                    stats: {
+                        rootTeams: 1,
+                        totalTeams: 1,
+                        totalMembers: 1,
+                        staleWorkers: 0,
+                        stuckWorkers: 0,
+                        soloInstances: 0,
+                        fenrusPresent: false,
+                    },
+                },
+            createTeam: async () => {
+                snapshotPhase = 'created';
+                return { team_id: 'team-restore' };
+            },
+            sendTeamReminder: async () => undefined,
+            sendWorkerReminder: async () => undefined,
+            loadResumePacket: async () => undefined,
+            runHealthCheck: async () => ({ ok: true }),
+            ensureLocalAgentProcess: () => ({ output: '', sendInput() {}, kill() {} }),
+            processRegistry: {
+                get: () => undefined,
+                getAll: () => [],
+                killAll() {},
+            },
+        };
+        const context = makeContext();
+        const client = new mod.EmbeddedWizardClient(context as never, { appendLine() {} } as never, service as never);
+
+        await client.submitInitialPrompt('Restore local state');
+        const paused = await client.closeRuntime();
+        const restored = await client.invokeRuntimeAction('restore_latest_session');
+
+        assert.equal(paused.connected, false);
+        assert.equal(restored.connected, true);
+        assert.equal(restored.sessionTitle, 'restoreable session');
+        assert.ok(restored.recentRestoreSessions.length >= 1);
+
+        moduleCtor._load = moduleLoad;
+        fs.rmSync(artifactRoot, { recursive: true, force: true });
     });
 });
