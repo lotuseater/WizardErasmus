@@ -86,12 +86,16 @@ def test_suite_requests_for_returns_expected_steps():
         "inspectWizardState",
         "inspectWizardShellPresentation",
         "inspectWizardSessionTree",
+        "invokeWizardTreePrimaryAction",
+        "invokeWizardTreePrimaryAction",
         "getWindowState",
     ]
     assert json.loads(wizard_steps[3][1])["prompt"]
     assert json.loads(wizard_steps[4][1])["prompt"]
     assert json.loads(wizard_steps[5][1])["enabled"] is True
     assert json.loads(wizard_steps[6][1])["agentId"] == "erasmus"
+    assert json.loads(wizard_steps[13][1])["contextValue"] == "wizard-agent"
+    assert json.loads(wizard_steps[14][1])["contextValue"] == "wizard-active-instance"
     assert [action for action, _ in MODULE.suite_requests_for("codex")] == ["openCodexSidebar", "newCodexChat", "getWindowState"]
     assert [action for action, _ in MODULE.suite_requests_for("claude")] == ["openClaudeSidebar", "newClaudeConversation", "focusClaude", "getWindowState"]
     assert [action for action, _ in MODULE.suite_requests_for("team-app")] == ["snapshot", "inspect"]
@@ -329,6 +333,9 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                             "description": "running · console",
                             "contextValue": "wizard-session-root",
                             "tooltip": "Runtime status: Connected",
+                            "command": "wizard-erasmus.openMainView",
+                            "commandTitle": "Open In-Editor Runtime Shell",
+                            "commandArguments": [],
                             "depth": 0,
                             "childCount": 0,
                         },
@@ -338,6 +345,9 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                         "description": "running · console",
                         "contextValue": "wizard-session-root",
                         "tooltip": "Runtime status: Connected",
+                        "command": "wizard-erasmus.openMainView",
+                        "commandTitle": "Open In-Editor Runtime Shell",
+                        "commandArguments": [],
                         "depth": 0,
                         "childCount": 0,
                     },
@@ -347,6 +357,9 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                             "description": "console · running",
                             "contextValue": "wizard-active-instance",
                             "tooltip": "/tmp/cmd.json",
+                            "command": "wizard-erasmus.attachActiveInstance",
+                            "commandTitle": "Attach Active Instance",
+                            "commandArguments": ["instance-1"],
                             "depth": 0,
                             "childCount": 0,
                         },
@@ -357,6 +370,9 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                             "description": "running",
                             "contextValue": "wizard-agent",
                             "tooltip": "",
+                            "command": "wizard-erasmus.focusAgent",
+                            "commandTitle": "Focus Agent",
+                            "commandArguments": ["erasmus"],
                             "depth": 0,
                             "childCount": 1,
                         },
@@ -365,12 +381,39 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                             "description": "blocked · needs attention",
                             "contextValue": "wizard-agent",
                             "tooltip": "Needs review",
+                            "command": "wizard-erasmus.focusAgent",
+                            "commandTitle": "Focus Agent",
+                            "commandArguments": ["worker-1"],
                             "depth": 1,
                             "childCount": 0,
                         },
                     ],
                     "restores": [],
                 },
+            },
+        },
+        {
+            "action": "invokeWizardTreePrimaryAction",
+            "status": "ok",
+            "payload": {
+                "executed": "wizard-tree-primary-action",
+                "sourceContextValue": "wizard-agent",
+                "sourceLabel": "Erasmus",
+                "sourceCommand": "wizard-erasmus.focusAgent",
+                "sourceCommandArguments": ["erasmus"],
+                "result": None,
+            },
+        },
+        {
+            "action": "invokeWizardTreePrimaryAction",
+            "status": "ok",
+            "payload": {
+                "executed": "wizard-tree-primary-action",
+                "sourceContextValue": "wizard-active-instance",
+                "sourceLabel": "instance-1",
+                "sourceCommand": "wizard-erasmus.attachActiveInstance",
+                "sourceCommandArguments": ["instance-1"],
+                "result": None,
             },
         },
     ])
@@ -396,6 +439,8 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
     assert validation["tree_session_matches_shell"] is True
     assert validation["tree_active_count_matches_shell"] is True
     assert validation["tree_selected_agent_visible"] is True
+    assert validation["tree_agent_action_ok"] is True
+    assert validation["tree_instance_action_ok"] is True
     assert validation["harness_local_instance"] is True
     assert validation["runtime_actions_ok"] is True
 
@@ -510,6 +555,8 @@ def test_validate_suite_results_rejects_nonlocal_wizard_instance(tmp_path):
     assert validation["tree_session_matches_shell"] is False
     assert validation["tree_active_count_matches_shell"] is False
     assert validation["tree_selected_agent_visible"] is True
+    assert validation["tree_agent_action_ok"] is False
+    assert validation["tree_instance_action_ok"] is False
     assert validation["runtime_actions_ok"] is False
 
 

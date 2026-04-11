@@ -117,6 +117,14 @@
         "title": "Wizard Harness: Set Selected Wizard Agent Model"
       },
       {
+        "command": "wizard-harness.setWizardTerminalTrace",
+        "title": "Wizard Harness: Set Wizard Terminal Trace"
+      },
+      {
+        "command": "wizard-harness.selectWizardTerminalAgent",
+        "title": "Wizard Harness: Select Wizard Terminal Agent"
+      },
+      {
         "command": "wizard-harness.focusWizardAgent",
         "title": "Wizard Harness: Focus Wizard Agent"
       },
@@ -131,6 +139,10 @@
       {
         "command": "wizard-harness.inspectWizardSessionTree",
         "title": "Wizard Harness: Inspect Wizard Session Tree"
+      },
+      {
+        "command": "wizard-harness.invokeWizardTreePrimaryAction",
+        "title": "Wizard Harness: Invoke Wizard Tree Primary Action"
       },
       {
         "command": "wizard-harness.restoreWizardSession",

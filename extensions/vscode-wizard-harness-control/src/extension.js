@@ -222,6 +222,48 @@ async function performAction(action, args) {
             const result = await vscode.commands.executeCommand('wizard-erasmus.inspectSessionTree');
             return { executed: 'wizard-erasmus.inspectSessionTree', result: result ?? null };
         }
+        case 'invokeWizardTreePrimaryAction': {
+            const contextValue = typeof args.contextValue === 'string' ? args.contextValue : '';
+            const labelContains = typeof args.labelContains === 'string' ? args.labelContains.trim().toLowerCase() : '';
+            if (!contextValue) {
+                throw new Error('invokeWizardTreePrimaryAction requires a contextValue');
+            }
+            const tree = await vscode.commands.executeCommand('wizard-erasmus.inspectSessionTree');
+            const buckets = [
+                ...(Array.isArray(tree?.rootItems) ? tree.rootItems : []),
+                ...(Array.isArray(tree?.activeInstances) ? tree.activeInstances : []),
+                ...(Array.isArray(tree?.agents) ? tree.agents : []),
+                ...(Array.isArray(tree?.restores) ? tree.restores : []),
+            ];
+            const target = buckets.find((entry) => {
+                if (!entry || typeof entry !== 'object') {
+                    return false;
+                }
+                if (entry.contextValue !== contextValue) {
+                    return false;
+                }
+                if (!labelContains) {
+                    return true;
+                }
+                return String(entry.label || '').toLowerCase().includes(labelContains);
+            });
+            if (!target) {
+                throw new Error(`No tree item matched contextValue=${contextValue}`);
+            }
+            if (typeof target.command !== 'string' || !target.command) {
+                throw new Error(`Tree item ${String(target.label || contextValue)} has no primary command`);
+            }
+            const commandArguments = Array.isArray(target.commandArguments) ? target.commandArguments : [];
+            const result = await vscode.commands.executeCommand(target.command, ...commandArguments);
+            return {
+                executed: 'wizard-tree-primary-action',
+                sourceContextValue: contextValue,
+                sourceLabel: String(target.label || ''),
+                sourceCommand: target.command,
+                sourceCommandArguments: commandArguments,
+                result: result ?? null,
+            };
+        }
         case 'restoreWizardSession': {
             const targetPath = typeof args.path === 'string' ? args.path : '';
             if (!targetPath.trim()) {
@@ -339,10 +381,12 @@ function activate(context) {
         vscode.commands.registerCommand('wizard-harness.sendWizardTerminalText', (args) => performAction('sendWizardTerminalText', args || {})),
         vscode.commands.registerCommand('wizard-harness.setWizardSelectedAgentModel', (args) => performAction('setWizardSelectedAgentModel', args || {})),
         vscode.commands.registerCommand('wizard-harness.setWizardTerminalTrace', (args) => performAction('setWizardTerminalTrace', args || {})),
+        vscode.commands.registerCommand('wizard-harness.selectWizardTerminalAgent', (args) => performAction('selectWizardTerminalAgent', args || {})),
         vscode.commands.registerCommand('wizard-harness.focusWizardAgent', (args) => performAction('focusWizardAgent', args || {})),
         vscode.commands.registerCommand('wizard-harness.inspectWizardState', () => performAction('inspectWizardState', {})),
         vscode.commands.registerCommand('wizard-harness.inspectWizardShellPresentation', () => performAction('inspectWizardShellPresentation', {})),
         vscode.commands.registerCommand('wizard-harness.inspectWizardSessionTree', () => performAction('inspectWizardSessionTree', {})),
+        vscode.commands.registerCommand('wizard-harness.invokeWizardTreePrimaryAction', (args) => performAction('invokeWizardTreePrimaryAction', args || {})),
         vscode.commands.registerCommand('wizard-harness.restoreWizardSession', (args) => performAction('restoreWizardSession', args || {})),
         vscode.commands.registerCommand('wizard-harness.getWindowState', () => collectWindowState()),
     ];

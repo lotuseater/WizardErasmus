@@ -607,6 +607,13 @@ def suite_requests_for(suite: str) -> list[tuple[str, str]]:
             ("inspectWizardState", ""),
             ("inspectWizardShellPresentation", ""),
             ("inspectWizardSessionTree", ""),
+            ("invokeWizardTreePrimaryAction", json.dumps({
+                "contextValue": "wizard-agent",
+                "labelContains": "erasmus",
+            })),
+            ("invokeWizardTreePrimaryAction", json.dumps({
+                "contextValue": "wizard-active-instance",
+            })),
             ("getWindowState", ""),
         ]
     if suite == "codex":
@@ -799,6 +806,23 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         )
         for action in required_runtime_actions
     )
+    tree_primary_actions = [
+        item for item in results
+        if item.get("action") == "invokeWizardTreePrimaryAction"
+        and item.get("status") == "ok"
+        and isinstance(item.get("payload"), dict)
+        and item["payload"].get("executed") == "wizard-tree-primary-action"
+    ]
+    tree_agent_action_ok = any(
+        item.get("payload", {}).get("sourceContextValue") == "wizard-agent"
+        and item.get("payload", {}).get("sourceCommand") == "wizard-erasmus.focusAgent"
+        for item in tree_primary_actions
+    )
+    tree_instance_action_ok = any(
+        item.get("payload", {}).get("sourceContextValue") == "wizard-active-instance"
+        and item.get("payload", {}).get("sourceCommand") == "wizard-erasmus.attachActiveInstance"
+        for item in tree_primary_actions
+    )
     return {
         "ok": (
             runtime_mode_ok
@@ -827,6 +851,8 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
             and tree_session_matches_shell
             and tree_active_count_matches_shell
             and tree_selected_agent_visible
+            and tree_agent_action_ok
+            and tree_instance_action_ok
         ),
         "actual_runtime_mode": state.get("runtimeMode", ""),
         "runtime_mode_ok": runtime_mode_ok,
@@ -853,6 +879,8 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         "tree_session_matches_shell": tree_session_matches_shell,
         "tree_active_count_matches_shell": tree_active_count_matches_shell,
         "tree_selected_agent_visible": tree_selected_agent_visible,
+        "tree_agent_action_ok": tree_agent_action_ok,
+        "tree_instance_action_ok": tree_instance_action_ok,
         "harness_local_instance": harness_local_instance,
         "runtime_actions_ok": runtime_actions_ok,
         "active_instance_count": len(active_instances) if isinstance(active_instances, list) else 0,
