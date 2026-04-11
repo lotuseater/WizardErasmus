@@ -90,6 +90,10 @@ async function performAction(action, args) {
             const result = await vscode.commands.executeCommand('wizard-erasmus.runRuntimeHealthSweep');
             return { executed: 'wizard-erasmus.runRuntimeHealthSweep', result: result ?? null };
         }
+        case 'resumeWizardPendingAgents': {
+            const result = await vscode.commands.executeCommand('wizard-erasmus.resumePendingAgents');
+            return { executed: 'wizard-erasmus.resumePendingAgents', result: result ?? null };
+        }
         case 'restoreLatestWizardSession': {
             const result = await vscode.commands.executeCommand('wizard-erasmus.restoreLatestSession');
             return { executed: 'wizard-erasmus.restoreLatestSession', result: result ?? null };

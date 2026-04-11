@@ -230,6 +230,7 @@ export function renderTeamAppShell(
             <div class="action-row">
                 <button class="btn btn-secondary" data-command="force-oversight">Force Oversight</button>
                 <button class="btn btn-secondary" data-command="health-sweep">Run Health Sweep</button>
+                <button class="btn btn-secondary" data-command="resume-pending">Resume Paused Work${state.pendingResumeCount > 0 ? ` (${escapeHtml(String(state.pendingResumeCount))})` : ''}</button>
                 <button class="btn btn-ghost" data-command="flush-snapshot">Flush Snapshot</button>
             </div>
         </div>

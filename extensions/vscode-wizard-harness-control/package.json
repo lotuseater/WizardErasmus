@@ -65,6 +65,10 @@
         "title": "Wizard Harness: Run Wizard Health Sweep"
       },
       {
+        "command": "wizard-harness.resumeWizardPendingAgents",
+        "title": "Wizard Harness: Resume Wizard Paused Work"
+      },
+      {
         "command": "wizard-harness.restoreLatestWizardSession",
         "title": "Wizard Harness: Restore Latest Wizard Session"
       },

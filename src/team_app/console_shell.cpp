@@ -17,6 +17,8 @@ namespace team_app {
 
 namespace {
 
+constexpr unsigned long long kConsoleRestoreStatePersistIntervalMs = 30000ULL;
+
 unsigned long long steadyTickMs() {
     return static_cast<unsigned long long>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -39,6 +41,20 @@ std::string restAfterToken(const std::string& text) {
     size_t rest = text.find_first_not_of(" \t", end);
     if (rest == std::string::npos) return {};
     return text.substr(rest);
+}
+
+unsigned long long envUnsignedLongLongOrDefault(const char* name,
+                                                unsigned long long fallback) {
+    if (const char* env = std::getenv(name)) {
+        std::string value = trimCopy(std::string(env));
+        if (!value.empty()) {
+            try {
+                return static_cast<unsigned long long>(std::stoull(value));
+            } catch (...) {
+            }
+        }
+    }
+    return fallback;
 }
 
 LaunchPreset presetFromName(const std::string& name) {
@@ -134,6 +150,13 @@ int ConsoleShell::run(int argc, char** argv) {
 
     automation_controller_.init(automationState(), wf_, 0);
 
+    auto shutdown_runtime = [this]() {
+        persistRestorableSessionState(true);
+        stopBackgroundPoller();
+        automation_controller_.shutdown(automationState(), wf_);
+        if (host_) host_->killAll();
+    };
+
     if (!restore_path.empty()) {
         if (restoreSessionFromPath(std::filesystem::path(restore_path), false)) {
             std::cout << "Session restored. Phase: " << ctrl_.currentPhaseLabel()
@@ -151,9 +174,7 @@ int ConsoleShell::run(int argc, char** argv) {
             processCommand(cmd);
         }
         drainPendingWork();
-        stopBackgroundPoller();
-        automation_controller_.shutdown(automationState(), wf_);
-        if (host_) host_->killAll();
+        shutdown_runtime();
         return 0;
     }
 
@@ -165,9 +186,7 @@ int ConsoleShell::run(int argc, char** argv) {
         while (running_) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
-        stopBackgroundPoller();
-        automation_controller_.shutdown(automationState(), wf_);
-        if (host_) host_->killAll();
+        shutdown_runtime();
         return 0;
     }
 
@@ -183,9 +202,7 @@ int ConsoleShell::run(int argc, char** argv) {
         processCommand(trimmed);
     }
 
-    stopBackgroundPoller();
-    automation_controller_.shutdown(automationState(), wf_);
-    if (host_) host_->killAll();
+    shutdown_runtime();
     return 0;
 }
 
@@ -461,6 +478,8 @@ void ConsoleShell::startTask(const std::string& task_text) {
     wf_.chat_lines.clear();
     wf_.synthesis_result.clear();
     wf_.validation_result.clear();
+    wf_.recent_result_summary.clear();
+    wf_.last_restore_state_persist_tick = 0;
     wf_.erasmus_plan.clear();
     wf_.plan_review_pending = false;
     wf_.workers_launched = false;
@@ -572,11 +591,47 @@ bool ConsoleShell::restoreSessionFromPath(const std::filesystem::path& path,
     wf_ = std::move(data->wf);
     default_profile_ = data->default_profile;
     agent_overrides_ = std::move(data->agent_overrides);
+    fenrus_launcher_override_ = data->fenrus_launcher_override;
     selected_agent_id_ = data->selected_agent_id;
     selected_terminal_agent_id_ = data->selected_terminal_agent_id;
+    wf_.last_restore_state_persist_tick = 0;
     preview_dirty_ = true;
     refreshRecentRestoreEntries();
     return true;
+}
+
+void ConsoleShell::persistRestorableSessionState(bool shutdown_snapshot) {
+    if (!host_ || restore_state_path_.empty()) {
+        return;
+    }
+    restore_service_.persistRestorableSessionState({
+        .wf = wf_,
+        .host = *host_,
+        .chat_mutex = chat_mutex_,
+        .agent_overrides = agent_overrides_,
+        .fenrus_launcher_override = fenrus_launcher_override_,
+        .fenrus_launcher_follows_shared_profile = !fenrus_launcher_override_.has_value(),
+        .run_artifact_dir = run_artifact_dir_,
+        .restore_state_path = restore_state_path_,
+        .default_profile = default_profile_,
+        .current_tab = 0,
+        .current_session_chat_start_index = 0,
+        .selected_agent_id = selected_agent_id_,
+        .selected_terminal_agent_id = selected_terminal_agent_id_,
+        .terminal_show_low_signal = false,
+        .prompt_edit_text = wf_.current_task_utf8,
+        .chat_input_text = {},
+        .terminal_input_text = {},
+        .current_phase_label = [this]() { return currentPhaseLabel(); },
+        .launch_profile_to_json = [](const LaunchProfile& profile) {
+            return serializeLaunchProfile(profile);
+        },
+        .resolve_agent_id_for_session = [this](std::string_view id) {
+            return ctrl_.resolveAgentIdForProcess(std::string(id));
+        },
+        .refresh_recent_restore_entries = [this]() { refreshRecentRestoreEntries(); },
+    }, shutdown_snapshot);
+    wf_.last_restore_state_persist_tick = steadyTickMs();
 }
 
 void ConsoleShell::pollUntilIdle() {
@@ -672,6 +727,17 @@ void ConsoleShell::startBackgroundPoller() {
                         }
                     }
                 }
+            }
+            const unsigned long long now_tick = steadyTickMs();
+            if ((!trimCopy(wf_.current_task_utf8).empty() || !wf_.tree_agents.empty() ||
+                 !wf_.chat_lines.empty()) &&
+                (wf_.last_restore_state_persist_tick == 0 ||
+                 now_tick <= wf_.last_restore_state_persist_tick ||
+                 now_tick - wf_.last_restore_state_persist_tick >=
+                     envUnsignedLongLongOrDefault(
+                         "WIZARD_TEAM_APP_PERSIST_INTERVAL_MS",
+                         kConsoleRestoreStatePersistIntervalMs))) {
+                persistRestorableSessionState(false);
             }
             automation_controller_.poll(automationState(), wf_);
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -1017,9 +1083,38 @@ bool ConsoleShell::selectTabForAutomation(const std::string&,
 
 bool ConsoleShell::invokeAutomationAction(const std::string& action,
                                           std::string& error) {
-    if (action == "close_app") {
+    const std::string key = toLowerCopy(trimCopy(action));
+    if (key == "close_app") {
         running_ = false;
         return true;
+    }
+    if (key == "force_oversight" || key == "trigger_oversight") {
+        ctrl_.runOversight(true);
+        return true;
+    }
+    if (key == "health_check" || key == "trigger_health_check") {
+        ctrl_.recoverStalledAgents();
+        ctrl_.runStateConsistencyAudit(StateAuditTrigger::Periodic);
+        if (wf_.network_available && !wf_.pending_agent_resumes.empty()) {
+            requestResumePendingAgentPrompts("System", true);
+        }
+        return true;
+    }
+    if (key == "resume_pending_agents" || key == "resume_paused_agents") {
+        requestResumePendingAgentPrompts("System", true);
+        return true;
+    }
+    if (key == "flush_snapshot") {
+        persistRestorableSessionState(false);
+        return true;
+    }
+    if (key == "restore_latest_session") {
+        refreshRecentRestoreEntries();
+        if (wf_.recent_restore_entries.empty()) {
+            error = "no recent sessions";
+            return false;
+        }
+        return restoreSessionFromPath(wf_.recent_restore_entries.front().state_path, false);
     }
     error = "console runtime does not support generic automation actions";
     return false;

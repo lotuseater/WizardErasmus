@@ -374,6 +374,43 @@ describe('team-app client', () => {
         moduleCtor._load = moduleLoad;
     });
 
+    it('launches an isolated console runtime for additional console-mode sessions', async () => {
+        const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-team-app-client-'));
+        const connection = {
+            ...makeConnection(tempRoot, 'console-child'),
+            runtimeMode: 'console' as const,
+            runtimePath: '/repo/build-host/wizard_team_app_console',
+        };
+        const client = new (loadTeamAppClientModule({
+            resolveTeamAppRuntime: () => ({
+                repoRoot: '/repo',
+                mode: 'console',
+                executablePath: '/repo/build-host/wizard_team_app_console',
+                artifactRoot: tempRoot,
+            }),
+        }).TeamAppClient)(makeContext(new Map()) as never, { appendLine() {} } as never);
+
+        let launchCalls = 0;
+        (client as unknown as {
+            launchRuntime: () => Promise<unknown>;
+            connection: unknown;
+        }).launchRuntime = async () => {
+            launchCalls += 1;
+            (client as unknown as { connection: unknown }).connection = connection;
+            return connection;
+        };
+
+        const result = await client.launchInstance();
+
+        assert.equal(launchCalls, 1);
+        assert.equal(result.status, 'ok');
+        assert.equal(result.launched_runtime, true);
+        assert.equal(fs.readFileSync(connection.cmdPath, 'utf-8'), '');
+
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+        moduleCtor._load = moduleLoad;
+    });
+
     it('filters active instances to the configured harness artifact root', async () => {
         const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-team-app-client-'));
         const harnessRoot = path.join(tempRoot, 'harness-root');

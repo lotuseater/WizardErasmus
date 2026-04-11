@@ -82,6 +82,9 @@ export class TeamAppShellViewProvider implements vscode.WebviewViewProvider, vsc
             case 'health-sweep':
                 await this.client.invokeRuntimeAction('health_check');
                 return;
+            case 'resume-pending':
+                await this.client.invokeRuntimeAction('resume_pending_agents');
+                return;
             case 'restore-latest':
                 await this.client.invokeRuntimeAction('restore_latest_session', 20_000);
                 return;

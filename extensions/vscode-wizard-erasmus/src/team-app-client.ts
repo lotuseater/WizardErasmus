@@ -280,6 +280,23 @@ export class TeamAppClient implements vscode.Disposable {
     }
 
     async launchInstance(target?: string): Promise<AutomationResponseEnvelope> {
+        const runtime = (() => {
+            try {
+                return resolveTeamAppRuntime(this.context);
+            } catch {
+                return undefined;
+            }
+        })();
+        const currentMode = this.connection?.runtimeMode || runtime?.mode;
+        if (currentMode === 'console' && !target) {
+            const launched = await this.launchRuntime();
+            return {
+                status: 'ok',
+                launched_runtime: true,
+                instance_id: launched.instanceId,
+                pid: launched.pid,
+            };
+        }
         return this.request('launch_instance', {
             target,
             automation_prefix: makeAutomationPrefix('child'),

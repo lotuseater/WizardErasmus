@@ -177,6 +177,7 @@ accepts high-level actions via `request.json`. Responses are appended to
 - `closeWizardRuntime`
 - `forceWizardOversight`
 - `runWizardHealthSweep`
+- `resumeWizardPendingAgents`
 - `restoreLatestWizardSession`
 - `flushWizardSnapshot`
 - `startWizardSession`

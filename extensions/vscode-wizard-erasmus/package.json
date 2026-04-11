@@ -105,6 +105,10 @@
         "title": "Wizard: Run Runtime Health Sweep"
       },
       {
+        "command": "wizard-erasmus.resumePendingAgents",
+        "title": "Wizard: Resume Paused Work"
+      },
+      {
         "command": "wizard-erasmus.restoreLatestSession",
         "title": "Wizard: Restore Latest Session"
       },
@@ -235,9 +239,14 @@
           "group": "navigation@6"
         },
         {
-          "command": "wizard-erasmus.restoreLatestSession",
+          "command": "wizard-erasmus.resumePendingAgents",
           "when": "view == wizard-erasmus.shell || view == wizard-erasmus.teams",
           "group": "navigation@7"
+        },
+        {
+          "command": "wizard-erasmus.restoreLatestSession",
+          "when": "view == wizard-erasmus.shell || view == wizard-erasmus.teams",
+          "group": "navigation@8"
         }
       ]
     },

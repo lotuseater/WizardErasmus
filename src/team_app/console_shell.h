@@ -48,6 +48,7 @@ private:
     [[nodiscard]] AutomationController::State automationState();
     void startTask(const std::string& task_text);
     [[nodiscard]] bool dispatchFollowUpText(const std::string& text);
+    void persistRestorableSessionState(bool shutdown_snapshot);
     void pollUntilIdle();
     void pollRuntimeOnceLocked();
     void drainPendingWork();

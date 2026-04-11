@@ -6343,6 +6343,10 @@ bool AppWindow::automationInvoke(const std::string& action, std::string& error) 
         persistRestorableSessionState(false);
         return true;
     }
+    else if (key == "resume_pending_agents" || key == "resume_paused_agents") {
+        requestResumePendingAgentPrompts("System", true);
+        return true;
+    }
     else if (key == "restore_latest_session") {
         refreshRecentRestoreEntries();
         if (wf_.recent_restore_entries.empty()) {

@@ -255,6 +255,8 @@ export function activate(context: vscode.ExtensionContext) {
             invokeRuntimeAction('force_oversight')),
         registerCommand('wizard-erasmus.runRuntimeHealthSweep', async () =>
             invokeRuntimeAction('health_check')),
+        registerCommand('wizard-erasmus.resumePendingAgents', async () =>
+            invokeRuntimeAction('resume_pending_agents')),
         registerCommand('wizard-erasmus.restoreLatestSession', async () =>
             invokeRuntimeAction('restore_latest_session')),
         registerCommand('wizard-erasmus.flushRuntimeSnapshot', async () =>

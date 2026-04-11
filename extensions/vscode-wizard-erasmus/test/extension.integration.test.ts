@@ -321,6 +321,7 @@ describe('extension integration', () => {
             'wizard-erasmus.sendTerminalText',
             'wizard-erasmus.forceOversight',
             'wizard-erasmus.runRuntimeHealthSweep',
+            'wizard-erasmus.resumePendingAgents',
             'wizard-erasmus.restoreLatestSession',
             'wizard-erasmus.flushRuntimeSnapshot',
             'wizard-erasmus.restoreSession',
@@ -436,14 +437,15 @@ describe('extension integration', () => {
 
         await harness.commandHandlers.get('wizard-erasmus.forceOversight')?.();
         await harness.commandHandlers.get('wizard-erasmus.runRuntimeHealthSweep')?.();
+        await harness.commandHandlers.get('wizard-erasmus.resumePendingAgents')?.();
         await harness.commandHandlers.get('wizard-erasmus.restoreLatestSession')?.();
         await harness.commandHandlers.get('wizard-erasmus.flushRuntimeSnapshot')?.();
 
         assert.deepEqual(
             harness.client.runtimeActions,
-            ['force_oversight', 'health_check', 'restore_latest_session', 'flush_snapshot'],
+            ['force_oversight', 'health_check', 'resume_pending_agents', 'restore_latest_session', 'flush_snapshot'],
         );
-        assert.equal(harness.shellProvider.openCalls, 4);
+        assert.equal(harness.shellProvider.openCalls, 5);
     });
 
     it('reconfigures the client when wizard settings change', async () => {

@@ -7,6 +7,8 @@
 #include <filesystem>
 #include <fstream>
 #include <optional>
+#include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -244,7 +246,9 @@ public:
         return std::nullopt;
     }
 
-    static std::optional<RunningConsoleInstance> launch(const std::filesystem::path& binary) {
+    static std::optional<RunningConsoleInstance> launch(
+        const std::filesystem::path& binary,
+        const std::vector<std::pair<std::string, std::string>>& env_overrides = {}) {
         int stdin_pipe[2] = {-1, -1};
         int stdout_pipe[2] = {-1, -1};
         if (::pipe(stdin_pipe) != 0 || ::pipe(stdout_pipe) != 0) {
@@ -288,6 +292,10 @@ public:
                 (void)::chdir(root.c_str());
             }
 
+            for (const auto& [key, value] : env_overrides) {
+                ::setenv(key.c_str(), value.c_str(), 1);
+            }
+
             std::vector<std::string> argv_storage{binary.string()};
             std::vector<char*> argv;
             argv.reserve(argv_storage.size() + 1);
@@ -323,6 +331,66 @@ private:
     int stdin_fd_ = -1;
     int stdout_fd_ = -1;
 };
+
+bool waitForPath(const std::filesystem::path& path, int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(timeout_ms);
+    std::error_code ec;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (std::filesystem::exists(path, ec)) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    return std::filesystem::exists(path, ec);
+}
+
+std::optional<json> responseForSeq(const std::filesystem::path& path, int seq) {
+    std::ifstream in(path, std::ios::binary);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.empty()) {
+            continue;
+        }
+        try {
+            const json payload = json::parse(line);
+            if (payload.value("seq", 0) == seq) {
+                return std::optional<json>{payload};
+            }
+        } catch (...) {
+            continue;
+        }
+    }
+    return std::nullopt;
+}
+
+json sendAutomationRequest(const std::filesystem::path& cmd_path,
+                           const std::filesystem::path& resp_path,
+                           int seq,
+                           json payload,
+                           int timeout_ms = 5000) {
+    payload["seq"] = seq;
+    const std::filesystem::path tmp_path = cmd_path.string() + ".tmp";
+    std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!out.good()) {
+        throw std::runtime_error("failed to write automation request");
+    }
+    out << payload.dump();
+    out.close();
+    std::filesystem::rename(tmp_path, cmd_path);
+
+    const auto deadline = std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (auto response = responseForSeq(resp_path, seq)) {
+            return *response;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    std::ostringstream message;
+    message << "timed out waiting for automation response seq=" << seq;
+    throw std::runtime_error(message.str());
+}
 
 #endif // defined(__APPLE__) || defined(__linux__)
 
@@ -469,6 +537,124 @@ TEST(TeamAppProcessContractTest, RestoreRoundTripAcrossSpawnedInstances) {
     EXPECT_EQ(restore_result.exit_code, 0);
     EXPECT_NE(restore_result.output.find("Session restored."), std::string::npos)
         << restore_result.output;
+
+    std::error_code ec;
+    std::filesystem::remove_all(temp_root, ec);
+}
+
+TEST(TeamAppProcessContractTest, ConsoleAutomationActionsMirrorRuntimeShellControls) {
+    const std::filesystem::path binary = resolveConsoleBinaryPath();
+    if (binary.empty() || !std::filesystem::exists(binary)) {
+        GTEST_SKIP() << "console Team App binary not found: " << binary;
+    }
+
+    const std::filesystem::path temp_root = std::filesystem::temp_directory_path() /
+        ("team_app_console_automation_" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const std::filesystem::path artifact_dir = temp_root / "transient";
+    const std::filesystem::path run_artifact_dir = temp_root / "runs";
+    const std::filesystem::path shared_run_root = temp_root / "shared_runs";
+    std::filesystem::create_directories(artifact_dir);
+    std::filesystem::create_directories(run_artifact_dir);
+    std::filesystem::create_directories(shared_run_root);
+
+    constexpr const char* prefix = "_console_contract";
+    const std::filesystem::path cmd_path = artifact_dir / (std::string(prefix) + "_cmd.json");
+    const std::filesystem::path resp_path = artifact_dir / (std::string(prefix) + "_resp.jsonl");
+
+    auto runtime = RunningConsoleInstance::launch(binary, {
+        {"WIZARD_TEAM_APP_AUTOMATION_PREFIX", prefix},
+        {"WIZARD_TEAM_APP_HEADLESS_PROMPTS", "1"},
+        {"WIZARD_TEAM_APP_NO_ACTIVATE", "1"},
+        {"WIZARD_TEAM_APP_KEEP_AUTOMATION_ARTIFACTS", "1"},
+        {"WIZARD_TEAM_APP_TEMP_DIR", artifact_dir.string()},
+        {"WIZARD_TEAM_APP_RUN_ARTIFACT_DIR", run_artifact_dir.string()},
+        {"WIZARD_TEAM_APP_RUN_ARTIFACT_ROOT", shared_run_root.string()},
+    });
+    ASSERT_TRUE(runtime.has_value());
+    ASSERT_TRUE(waitForPath(resp_path, 5000));
+
+    const json snapshot = sendAutomationRequest(cmd_path, resp_path, 1, {{"cmd", "snapshot"}});
+    ASSERT_EQ(snapshot.value("status", std::string{}), "ok");
+    const std::filesystem::path restore_state_path =
+        std::filesystem::u8path(snapshot.value("restore_state_path", std::string{}));
+    ASSERT_FALSE(restore_state_path.empty());
+
+    const std::filesystem::path seed_restore_path = temp_root / "seed_restore.json";
+    const json seed_restore_payload = {
+        {"version", 1},
+        {"session_id", "console-shell-seed"},
+        {"current_task", "Validate runtime-shell restore coverage"},
+        {"team_mode", "simple"},
+        {"phase", "complete"},
+        {"session_title", "Console Shell Seed"},
+        {"chat_lines", json::array({json{{"sender", "System"}, {"text", "seeded"}, {"plan_related", true}}})},
+        {"tree_agents", json::array({json{
+            {"id", "erasmus"},
+            {"title", "Erasmus"},
+            {"role", "leader"},
+            {"status", "complete"},
+            {"children", json::array()},
+        }})},
+    };
+    {
+        std::ofstream out(seed_restore_path, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.good());
+        out << seed_restore_payload.dump(2);
+    }
+
+    const json restored = sendAutomationRequest(
+        cmd_path,
+        resp_path,
+        2,
+        {{"cmd", "restore_session"}, {"path", seed_restore_path.u8string()}});
+    ASSERT_EQ(restored.value("status", std::string{}), "ok");
+
+    const json oversight = sendAutomationRequest(
+        cmd_path, resp_path, 3, {{"cmd", "ui_invoke"}, {"action", "force_oversight"}});
+    EXPECT_EQ(oversight.value("status", std::string{}), "ok");
+
+    const json health = sendAutomationRequest(
+        cmd_path, resp_path, 4, {{"cmd", "ui_invoke"}, {"action", "health_check"}});
+    EXPECT_EQ(health.value("status", std::string{}), "ok");
+
+    const json resume = sendAutomationRequest(
+        cmd_path, resp_path, 5, {{"cmd", "ui_invoke"}, {"action", "resume_pending_agents"}});
+    EXPECT_EQ(resume.value("status", std::string{}), "ok");
+
+    const json flush = sendAutomationRequest(
+        cmd_path, resp_path, 6, {{"cmd", "ui_invoke"}, {"action", "flush_snapshot"}});
+    EXPECT_EQ(flush.value("status", std::string{}), "ok");
+
+    bool saw_recent_restore = false;
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        const json inspect = sendAutomationRequest(
+            cmd_path,
+            resp_path,
+            7 + attempt,
+            {{"cmd", "inspect"}, {"include_chat", false}, {"include_summary", false}, {"include_terminals", false}});
+        const auto restore_refs = inspect.contains("snapshot") && inspect["snapshot"].is_object()
+            ? inspect["snapshot"].value("restore_refs", json::object())
+            : json::object();
+        if (restore_refs.value("latest_recent_restore_state_path", std::string{}) == restore_state_path.u8string()) {
+            saw_recent_restore = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    EXPECT_TRUE(saw_recent_restore);
+
+    const json restore_latest = sendAutomationRequest(
+        cmd_path, resp_path, 30, {{"cmd", "ui_invoke"}, {"action", "restore_latest_session"}});
+    EXPECT_EQ(restore_latest.value("status", std::string{}), "ok");
+
+    const json close = sendAutomationRequest(
+        cmd_path, resp_path, 31, {{"cmd", "ui_invoke"}, {"action", "close_app"}});
+    EXPECT_EQ(close.value("status", std::string{}), "ok");
+
+    const auto exit_code = runtime->waitForExit(5000);
+    ASSERT_TRUE(exit_code.has_value());
+    EXPECT_EQ(*exit_code, 0);
 
     std::error_code ec;
     std::filesystem::remove_all(temp_root, ec);
