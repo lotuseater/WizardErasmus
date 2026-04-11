@@ -18,7 +18,7 @@ moduleCtor._load = function patchedLoad(request: unknown, parent: unknown, isMai
 };
 
 import { disconnectedShellState, shellStateFromInspect } from '../src/team-app-shell-state';
-import { describeTeamAppShellPresentation } from '../src/team-app-shell-render';
+import { describeTeamAppShellPresentation, renderTeamAppShell, summarizeRenderedTeamAppShell } from '../src/team-app-shell-render';
 
 moduleCtor._load = moduleLoad;
 
@@ -233,5 +233,36 @@ describe('team-app shell state', () => {
         assert.match(presentation.latestChatSnippet, /hello from chat/);
         assert.match(presentation.summarySnippet, /Summary body/);
         assert.match(presentation.terminalSnippet, /terminal output/);
+
+        const html = renderTeamAppShell(
+            state,
+            {
+                asWebviewUri(uri: { toString(): string }) {
+                    return { toString: () => uri.toString() };
+                },
+            } as never,
+            {
+                path: '/tmp/extension',
+            } as never,
+        );
+        const renderedSummary = summarizeRenderedTeamAppShell(html, presentation);
+
+        assert.equal(renderedSummary.hasHeroSection, true);
+        assert.equal(renderedSummary.hasRuntimeToolbar, true);
+        assert.equal(renderedSummary.hasStartupDefaultsSection, true);
+        assert.equal(renderedSummary.hasPromptSection, true);
+        assert.equal(renderedSummary.hasChatSection, true);
+        assert.equal(renderedSummary.hasSummarySection, true);
+        assert.equal(renderedSummary.hasHealthRecoverySection, true);
+        assert.equal(renderedSummary.hasTerminalSection, true);
+        assert.equal(renderedSummary.hasPrimaryLaunchControl, true);
+        assert.equal(renderedSummary.hasSecondaryLaunchControl, true);
+        assert.equal(renderedSummary.hasTerminalSelectorControl, true);
+        assert.equal(renderedSummary.showsRuntimeModeLabel, true);
+        assert.equal(renderedSummary.showsSelectedTerminalAgent, true);
+        assert.equal(renderedSummary.showsLatestChatSnippet, true);
+        assert.equal(renderedSummary.showsSummarySnippet, true);
+        assert.equal(renderedSummary.showsTerminalSnippet, true);
+        assert.equal(renderedSummary.contentEvidenceCount >= 3, true);
     });
 });

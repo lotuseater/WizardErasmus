@@ -677,6 +677,7 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
     selected_terminal_ok = state.get("selectedTerminalAgentId") == "erasmus"
     presentation_payload = presentation_result.get("payload", {}).get("result", {})
     presentation = presentation_payload.get("presentation", {})
+    rendered_summary = presentation_payload.get("renderedHtmlSummary", {})
     shell_view_resolved = bool(presentation_payload.get("viewResolved"))
     rendered_html_length = int(presentation_payload.get("renderedHtmlLength", 0) or 0)
     startup_panel_ok = bool(presentation.get("hasStartupPanel"))
@@ -690,6 +691,28 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
     terminal_selector_ok = bool(presentation.get("hasTerminalSelector")) and int(
         presentation.get("terminalSelectableCount", 0) or 0
     ) >= 1
+    rendered_html_summary_ok = all(bool(rendered_summary.get(key)) for key in (
+        "hasHeroSection",
+        "hasRuntimeToolbar",
+        "hasStartupDefaultsSection",
+        "hasPromptSection",
+        "hasChatSection",
+        "hasSummarySection",
+        "hasHealthRecoverySection",
+        "hasTerminalSection",
+        "hasPrimaryLaunchControl",
+        "hasSecondaryLaunchControl",
+        "showsRuntimeModeLabel",
+    ))
+    rendered_terminal_selector_ok = (
+        not terminal_selector_ok
+        or bool(rendered_summary.get("hasTerminalSelectorControl"))
+    )
+    rendered_content_evidence_ok = int(rendered_summary.get("contentEvidenceCount", 0) or 0) >= 2
+    rendered_terminal_lane_ok = (
+        not selected_terminal_ok
+        or bool(rendered_summary.get("showsSelectedTerminalAgent"))
+    )
     chat_panel_ok = bool(presentation.get("hasChatPanel")) and (
         bool(presentation.get("chatHasContent")) or bool(presentation.get("chatPlaceholderVisible"))
     )
@@ -741,6 +764,10 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
             and startup_launcher_present
             and console_launch_labels_ok
             and terminal_selector_ok
+            and rendered_html_summary_ok
+            and rendered_terminal_selector_ok
+            and rendered_content_evidence_ok
+            and rendered_terminal_lane_ok
             and chat_panel_ok
             and summary_panel_ok
             and terminal_panel_ok
@@ -756,6 +783,10 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         "startup_launcher_present": startup_launcher_present,
         "console_launch_labels_ok": console_launch_labels_ok,
         "terminal_selector_ok": terminal_selector_ok,
+        "rendered_html_summary_ok": rendered_html_summary_ok,
+        "rendered_terminal_selector_ok": rendered_terminal_selector_ok,
+        "rendered_content_evidence_ok": rendered_content_evidence_ok,
+        "rendered_terminal_lane_ok": rendered_terminal_lane_ok,
         "chat_panel_ok": chat_panel_ok,
         "summary_panel_ok": summary_panel_ok,
         "terminal_panel_ok": terminal_panel_ok,

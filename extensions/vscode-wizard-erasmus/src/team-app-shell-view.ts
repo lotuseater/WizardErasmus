@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 
 import { TeamAppClient } from './team-app-client';
-import { describeTeamAppShellPresentation, renderTeamAppShell } from './team-app-shell-render';
+import { describeTeamAppShellPresentation, renderTeamAppShell, summarizeRenderedTeamAppShell } from './team-app-shell-render';
 
 export const TEAM_APP_SHELL_VIEW_ID = 'wizard-erasmus.shell';
 export const WIZARD_CONTAINER_COMMAND = 'workbench.view.extension.wizard-erasmus';
@@ -10,6 +10,7 @@ export class TeamAppShellViewProvider implements vscode.WebviewViewProvider, vsc
     private view: vscode.WebviewView | undefined;
     private readonly subscription: vscode.Disposable;
     private lastRenderedHtmlLength = 0;
+    private lastRenderedHtml = '';
 
     constructor(
         private readonly client: TeamAppClient,
@@ -55,15 +56,18 @@ export class TeamAppShellViewProvider implements vscode.WebviewViewProvider, vsc
             this.view.webview,
             this.extensionUri,
         );
+        this.lastRenderedHtml = html;
         this.lastRenderedHtmlLength = html.length;
         this.view.webview.html = html;
     }
 
     inspectPresentation(): Record<string, unknown> {
+        const presentation = describeTeamAppShellPresentation(this.client.getState());
         return {
             viewResolved: Boolean(this.view),
             renderedHtmlLength: this.lastRenderedHtmlLength,
-            presentation: describeTeamAppShellPresentation(this.client.getState()),
+            renderedHtmlSummary: summarizeRenderedTeamAppShell(this.lastRenderedHtml, presentation),
+            presentation,
         };
     }
 

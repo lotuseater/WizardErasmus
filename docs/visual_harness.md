@@ -166,6 +166,11 @@ terminal-lane selector, plus valid chat, summary, and terminal sections, with
 at least one of those sections containing live content instead of only
 placeholders.
 
+The shell inspector now also returns a `renderedHtmlSummary` block derived from
+stable render markers in the actual webview HTML. Harness validation uses that
+to confirm the in-editor shell sections and content snippets are really present,
+instead of trusting state-only flags.
+
 ## Control Channel
 
 The companion extension watches `.wizard_visual_harness/<run-id>/control/` and

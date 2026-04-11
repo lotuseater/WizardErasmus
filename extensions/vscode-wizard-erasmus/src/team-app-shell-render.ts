@@ -12,6 +12,9 @@ export interface TeamAppShellPresentation {
     selectedAgentId: string;
     selectedTerminalAgentId: string;
     selectedAgentTitle: string;
+    selectedAgentNeedsAttention: boolean;
+    selectedAgentAssignmentSnippet: string;
+    selectedAgentReviewSnippet: string;
     hasTerminalSelector: boolean;
     terminalSelectableCount: number;
     hasStartupPanel: boolean;
@@ -37,6 +40,28 @@ export interface TeamAppShellPresentation {
     terminalHasContent: boolean;
     terminalPlaceholderVisible: boolean;
     terminalSnippet: string;
+}
+
+export interface TeamAppRenderedHtmlSummary {
+    hasHeroSection: boolean;
+    hasRuntimeToolbar: boolean;
+    hasStartupDefaultsSection: boolean;
+    hasPromptSection: boolean;
+    hasChatSection: boolean;
+    hasSummarySection: boolean;
+    hasHealthRecoverySection: boolean;
+    hasTerminalSection: boolean;
+    hasPrimaryLaunchControl: boolean;
+    hasSecondaryLaunchControl: boolean;
+    hasTerminalSelectorControl: boolean;
+    showsRuntimeModeLabel: boolean;
+    showsSelectedTerminalAgent: boolean;
+    showsLatestChatSnippet: boolean;
+    showsSummarySnippet: boolean;
+    showsTerminalSnippet: boolean;
+    showsSelectedAgentAssignmentSnippet: boolean;
+    showsSelectedAgentReviewSnippet: boolean;
+    contentEvidenceCount: number;
 }
 
 function escapeHtml(value: string): string {
@@ -275,6 +300,12 @@ export function describeTeamAppShellPresentation(state: TeamAppShellState): Team
         || state.agents[0]?.title
         || state.selectedAgentId
         || '';
+    const selectedAgentAssignmentSnippet = state.selectedAgentDetails?.assignment
+        ? snippet(state.selectedAgentDetails.assignment)
+        : '';
+    const selectedAgentReviewSnippet = state.selectedAgentDetails?.latestReview
+        ? snippet(state.selectedAgentDetails.latestReview)
+        : '';
     const flattenedAgents = flattenAgents(state.agents);
     const latestChatLine = state.chat.length > 0 ? state.chat[state.chat.length - 1] : undefined;
     const labels = launchLabels(state.runtimeMode);
@@ -288,6 +319,9 @@ export function describeTeamAppShellPresentation(state: TeamAppShellState): Team
         selectedAgentId: state.selectedAgentId,
         selectedTerminalAgentId: state.selectedTerminalAgentId,
         selectedAgentTitle,
+        selectedAgentNeedsAttention: Boolean(state.selectedAgentDetails?.needsAttention),
+        selectedAgentAssignmentSnippet,
+        selectedAgentReviewSnippet,
         hasTerminalSelector: flattenedAgents.length > 0,
         terminalSelectableCount: flattenedAgents.length,
         hasStartupPanel: true,
@@ -313,6 +347,45 @@ export function describeTeamAppShellPresentation(state: TeamAppShellState): Team
         terminalHasContent: Boolean(state.terminalBody.trim()),
         terminalPlaceholderVisible: !state.terminalBody.trim(),
         terminalSnippet: snippet(state.terminalBody),
+    };
+}
+
+function includesEscapedValue(html: string, value: string): boolean {
+    return Boolean(value) && html.includes(escapeHtml(value));
+}
+
+export function summarizeRenderedTeamAppShell(
+    html: string,
+    presentation: TeamAppShellPresentation,
+): TeamAppRenderedHtmlSummary {
+    const contentEvidence = [
+        includesEscapedValue(html, presentation.latestChatSnippet),
+        includesEscapedValue(html, presentation.summarySnippet),
+        includesEscapedValue(html, presentation.terminalSnippet),
+        includesEscapedValue(html, presentation.selectedAgentAssignmentSnippet),
+        includesEscapedValue(html, presentation.selectedAgentReviewSnippet),
+    ];
+    return {
+        hasHeroSection: html.includes('data-shell-section="hero"'),
+        hasRuntimeToolbar: html.includes('data-shell-section="runtime-toolbar"'),
+        hasStartupDefaultsSection: html.includes('data-shell-section="startup-defaults"'),
+        hasPromptSection: html.includes('data-shell-section="prompt"'),
+        hasChatSection: html.includes('data-shell-section="chat"'),
+        hasSummarySection: html.includes('data-shell-section="summary"'),
+        hasHealthRecoverySection: html.includes('data-shell-section="health-recovery"'),
+        hasTerminalSection: html.includes('data-shell-section="terminal"'),
+        hasPrimaryLaunchControl: html.includes('data-shell-control="launch-primary"'),
+        hasSecondaryLaunchControl: html.includes('data-shell-control="launch-secondary"'),
+        hasTerminalSelectorControl: html.includes('data-shell-control="terminal-selector"'),
+        showsRuntimeModeLabel: includesEscapedValue(html, presentation.runtimeModeLabel),
+        showsSelectedTerminalAgent: Boolean(presentation.selectedTerminalAgentId)
+            && html.includes(`data-agent="${escapeHtml(presentation.selectedTerminalAgentId)}"`),
+        showsLatestChatSnippet: contentEvidence[0],
+        showsSummarySnippet: contentEvidence[1],
+        showsTerminalSnippet: contentEvidence[2],
+        showsSelectedAgentAssignmentSnippet: contentEvidence[3],
+        showsSelectedAgentReviewSnippet: contentEvidence[4],
+        contentEvidenceCount: contentEvidence.filter(Boolean).length,
     };
 }
 
@@ -348,7 +421,7 @@ export function renderTeamAppShell(
     <title>Wizard Erasmus</title>
 </head>
 <body class="shell">
-    <header class="hero card fade-in">
+    <header class="hero card fade-in" data-shell-section="hero">
         <div>
             <p class="eyebrow">Wizard Erasmus</p>
             <h1>${escapeHtml(state.sessionTitle)}</h1>
@@ -361,10 +434,10 @@ export function renderTeamAppShell(
         </div>
     </header>
 
-    <section class="panel-section fade-in">
+    <section class="panel-section fade-in" data-shell-section="runtime-toolbar">
         <div class="toolbar responsive-grid responsive-2col">
-            <button class="btn" data-command="launch">${escapeHtml(presentation.primaryLaunchLabel)}</button>
-            <button class="btn btn-secondary" data-command="launch-window">${escapeHtml(presentation.secondaryLaunchLabel)}</button>
+            <button class="btn" data-command="launch" data-shell-control="launch-primary">${escapeHtml(presentation.primaryLaunchLabel)}</button>
+            <button class="btn btn-secondary" data-command="launch-window" data-shell-control="launch-secondary">${escapeHtml(presentation.secondaryLaunchLabel)}</button>
             <button class="btn btn-secondary" data-command="attach-latest">Attach Latest</button>
             <button class="btn btn-secondary" data-command="restore-latest">Restore Latest</button>
             <button class="btn btn-danger" data-command="close-runtime">Close Runtime</button>
@@ -384,7 +457,7 @@ export function renderTeamAppShell(
         ${state.lastError ? `<p class="error-box">${escapeHtml(state.lastError)}</p>` : ''}
     </section>
 
-    <section class="panel-section fade-in">
+    <section class="panel-section fade-in" data-shell-section="startup-defaults">
         <h2>Startup Defaults</h2>
         <p class="muted">These mirror Team App startup controls and apply to new or resumed work launched from this shell.</p>
         <div class="settings-grid responsive-grid responsive-2col">
@@ -434,7 +507,7 @@ export function renderTeamAppShell(
         </div>
     </section>
 
-    <section class="panel-section fade-in">
+    <section class="panel-section fade-in" data-shell-section="prompt">
         <h2>Prompt</h2>
         <p class="muted">Start a fresh Wizard session or continue the current one without dropping into the old worker-management flow.</p>
         <textarea id="startPrompt" class="field" placeholder="Describe the task for the Wizard runtime...">${escapeHtml(state.promptText)}</textarea>
@@ -448,15 +521,15 @@ export function renderTeamAppShell(
     </section>
 
     <section class="grid responsive-grid responsive-2col fade-in">
-        <div class="panel-section">
+        <div class="panel-section" data-shell-section="chat">
             <h2>Agents</h2>
             ${state.agents.length > 0 ? `<div class="chip-grid">${agentButtons(state.agents)}</div>` : '<p class="muted">No agent tree yet.</p>'}
         </div>
-        <div class="panel-section">
+        <div class="panel-section" data-shell-section="summary">
             <h2>Active Instances</h2>
             ${state.activeInstances.length > 0 ? `<div class="chip-grid">${activeInstanceButtons(state.activeInstances)}</div>` : '<p class="muted">No active Wizard runtime instances are visible in the automation beacon right now.</p>'}
         </div>
-        <div class="panel-section">
+        <div class="panel-section" data-shell-section="health-recovery">
             <h2>Recent Restores</h2>
             ${state.recentRestoreSessions.length > 0 ? `<div class="chip-grid">${restoreButtons(state.recentRestoreSessions)}</div>` : '<p class="muted">No saved sessions have been observed yet.</p>'}
         </div>
@@ -496,11 +569,11 @@ export function renderTeamAppShell(
         </div>
     </section>
 
-    <section class="panel-section fade-in">
+    <section class="panel-section fade-in" data-shell-section="terminal">
         <h2>${escapeHtml(state.terminalTitle)}</h2>
         ${state.terminalMeta ? `<p class="muted">${escapeHtml(state.terminalMeta)}</p>` : ''}
         ${state.agents.length > 0 ? `
-            <div class="chip-grid terminal-selector">
+            <div class="chip-grid terminal-selector" data-shell-control="terminal-selector">
                 ${terminalAgentButtons(state)}
             </div>
         ` : ''}
