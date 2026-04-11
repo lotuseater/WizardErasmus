@@ -1,3 +1,4 @@
+import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 
@@ -13,6 +14,7 @@ import {
 } from './fenrus';
 import { defaultWizardSearchRoots, findWizardRoot } from './paths';
 import { runPythonFunction } from './python-bridge';
+import { loadTeamAppSettings } from './team-app-resolver';
 import { AgentInfo, buildTeamSnapshot, getAgentId, TeamData, TeamEvent, TeamSnapshot, withRuntimeStatus } from './team-model';
 import { buildTeamworkProtocolEntries } from './teamwork-protocol';
 
@@ -91,6 +93,7 @@ export interface WizardRuntimeConfig {
     projectRoot: string;
     mcpDir: string;
     pythonPath: string;
+    dbPath: string;
     refreshIntervalMs: number;
     fenrus: FenrusSettings;
     claude: {
@@ -173,6 +176,11 @@ function firstWorkspaceFolder(): string | undefined {
 
 function clampInt(value: number, minimum: number, maximum: number): number {
     return Math.min(maximum, Math.max(minimum, Math.round(value)));
+}
+
+function safeDbStem(projectRoot: string): string {
+    const stem = path.basename(projectRoot) || 'wizard';
+    return stem.replace(/[^a-zA-Z0-9._-]+/g, '-');
 }
 
 function parseCommandBinary(command: string): string {
@@ -348,6 +356,7 @@ export class WizardService {
 
     getRuntimeConfig(): WizardRuntimeConfig {
         const config = vscode.workspace.getConfiguration(CONFIG_SECTION);
+        const settings = loadTeamAppSettings(this.context);
         const explicitRoot = config.get<string>('projectRoot')?.trim();
         const workspaceFolders = vscode.workspace.workspaceFolders?.map((folder) => folder.uri.fsPath) || [];
         const projectRoot = findWizardRoot(defaultWizardSearchRoots(this.context.extensionPath, workspaceFolders, explicitRoot))
@@ -357,6 +366,15 @@ export class WizardService {
             || process.env.PYTHON
             || 'python';
         const refreshIntervalMs = clampInt(config.get<number>('refreshIntervalSeconds', 15), 3, 300) * 1000;
+        const extensionLocalDbRoot = settings.artifactRoot
+            ? path.resolve(settings.artifactRoot)
+            : this.context.globalStorageUri?.fsPath
+                ? this.context.globalStorageUri.fsPath
+                : path.join(os.tmpdir(), 'wizard_erasmus_vscode_db', safeDbStem(projectRoot));
+        const isolatedExtensionDbPath = path.join(extensionLocalDbRoot, 'wizard_extension_state.db');
+        const dbPath = settings.mode === 'extension' || settings.mode === 'auto'
+            ? isolatedExtensionDbPath
+            : (process.env.WIZARD_DB || path.join(projectRoot, 'wizard_state.db'));
         const fenrus: FenrusSettings = {
             enabled: config.get<boolean>('fenrus.enabled', true),
             autoProvisionOnTeamCreate: config.get<boolean>('fenrus.autoProvisionOnTeamCreate', true),
@@ -386,6 +404,7 @@ export class WizardService {
             projectRoot,
             mcpDir: path.join(projectRoot, 'src', 'mcp'),
             pythonPath,
+            dbPath,
             refreshIntervalMs,
             fenrus,
             claude,
@@ -406,6 +425,7 @@ export class WizardService {
                 modulePath: runtime.mcpDir,
                 moduleName: 'wizard_db',
                 functionName: 'get_extension_snapshot',
+                env: this.pythonEnv(runtime),
                 timeoutMs: 15000,
             }),
         ]);
@@ -462,13 +482,14 @@ export class WizardService {
             // Register in DB (best-effort)
             try {
                 await runPythonFunction<void>({
-                    pythonPath: runtime.pythonPath,
-                    modulePath: runtime.mcpDir,
-                    moduleName: 'wizard_db',
-                    functionName: 'add_team_member',
-                    kwargs: {
-                        team_id: result.team_id,
-                        instance_id: workerId,
+                pythonPath: runtime.pythonPath,
+                modulePath: runtime.mcpDir,
+                moduleName: 'wizard_db',
+                functionName: 'add_team_member',
+                env: this.pythonEnv(runtime),
+                kwargs: {
+                    team_id: result.team_id,
+                    instance_id: workerId,
                         role: 'worker',
                         subtask: subtasks[i],
                     },
@@ -616,7 +637,7 @@ export class WizardService {
             mcpDir: runtime.mcpDir,
             pythonPath: runtime.pythonPath,
             refreshIntervalMs: runtime.refreshIntervalMs,
-            dbPath: process.env.WIZARD_DB || path.join(runtime.projectRoot, 'wizard_state.db'),
+            dbPath: runtime.dbPath,
             fenrus: {
                 enabled: runtime.fenrus.enabled,
                 autoProvisionOnTeamCreate: runtime.fenrus.autoProvisionOnTeamCreate,
@@ -649,6 +670,7 @@ export class WizardService {
             modulePath: runtime.mcpDir,
             moduleName: 'wizard_db',
             functionName: 'build_resume_packet',
+            env: this.pythonEnv(runtime),
             kwargs: {
                 team_id: team.id,
                 instance_id: member.instance_id || member.id,
@@ -684,6 +706,7 @@ export class WizardService {
             modulePath: runtime.mcpDir,
             moduleName: 'wizard_db',
             functionName: 'set_team_context',
+            env: this.pythonEnv(runtime),
             kwargs: {
                 team_id: teamId,
                 key,
@@ -711,6 +734,7 @@ export class WizardService {
                 modulePath: runtime.mcpDir,
                 moduleName: 'wizard_db',
                 functionName: 'update_instance',
+                env: this.pythonEnv(runtime),
                 kwargs: { instance_id: instanceId, state, last_output: output.slice(-2000) },
                 timeoutMs: 10000,
             }).catch(() => { /* best-effort persistence */ });
@@ -720,6 +744,7 @@ export class WizardService {
                 modulePath: runtime.mcpDir,
                 moduleName: 'wizard_db',
                 functionName: 'append_team_event',
+                env: this.pythonEnv(runtime),
                 kwargs: {
                     team_id: teamId,
                     event_type: status === 'done' ? 'worker_completed' : 'worker_failed',
@@ -761,6 +786,7 @@ export class WizardService {
             modulePath: runtime.mcpDir,
             moduleName: 'shutil',
             functionName: 'which',
+            env: this.pythonEnv(runtime),
             args: [command],
             timeoutMs: 10000,
         });
@@ -789,8 +815,15 @@ export class WizardService {
             modulePath: runtime.mcpDir,
             moduleName: 'wizard_mcp_server',
             functionName,
+            env: this.pythonEnv(runtime),
             kwargs: { args },
             timeoutMs,
         });
+    }
+
+    private pythonEnv(runtime: WizardRuntimeConfig): Record<string, string> {
+        return {
+            WIZARD_DB: runtime.dbPath,
+        };
     }
 }

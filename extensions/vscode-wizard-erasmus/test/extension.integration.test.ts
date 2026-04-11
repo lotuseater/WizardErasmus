@@ -808,6 +808,7 @@ describe('extension integration', () => {
         await harness.commandHandlers.get('wizard-erasmus.resumePendingAgents')?.();
 
         assert.deepEqual(harness.errorMessages, ['Recovery action failed: Instance not found']);
+        assert.deepEqual(harness.client.runtimeActions, ['resume_pending_agents']);
     });
 
     it('preselects the clicked agent for agent-scoped runtime actions', async () => {
