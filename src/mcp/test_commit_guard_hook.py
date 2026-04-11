@@ -1,0 +1,84 @@
+"""Tests for commit_guard_hook.py — commit/push blocking without prior review."""
+
+import os
+import sys
+import time
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from commit_guard_hook import _is_commit_command, _has_recent_review, _command_segments
+
+
+class TestCommandSegments:
+    def test_simple_command(self):
+        assert _command_segments("git commit -m 'test'") == ["git commit -m 'test'"]
+
+    def test_piped_commands(self):
+        segs = _command_segments("git status | grep modified")
+        assert len(segs) == 2
+
+    def test_chained_commands(self):
+        segs = _command_segments("git add . && git commit -m 'test'")
+        assert len(segs) == 2
+
+    def test_semicolon_separated(self):
+        segs = _command_segments("echo hello; git push")
+        assert len(segs) == 2
+
+
+class TestIsCommitCommand:
+    def test_git_commit(self):
+        assert _is_commit_command("git commit -m 'fix bug'") is True
+
+    def test_git_push(self):
+        assert _is_commit_command("git push origin main") is True
+
+    def test_git_commit_chained(self):
+        assert _is_commit_command("git add . && git commit -m 'msg'") is True
+
+    def test_git_status_not_commit(self):
+        assert _is_commit_command("git status") is False
+
+    def test_git_diff_not_commit(self):
+        assert _is_commit_command("git diff --staged") is False
+
+    def test_echo_git_commit_not_detected(self):
+        assert _is_commit_command("echo 'git commit -m test'") is False
+
+    def test_python_git_commit_not_detected(self):
+        assert _is_commit_command("python -c 'git commit'") is False
+
+    def test_git_log_not_commit(self):
+        assert _is_commit_command("git log --oneline") is False
+
+    def test_empty_command(self):
+        assert _is_commit_command("") is False
+
+    def test_git_c_commit(self):
+        assert _is_commit_command("git -c commit.gpgsign=false commit -m 'test'") is True
+
+
+class TestHasRecentReview:
+    def test_recent_review_passes(self):
+        now = time.time()
+        state = {"analyze_git_diff": now - 60}
+        assert _has_recent_review(state, now) is True
+
+    def test_old_review_fails(self):
+        now = time.time()
+        state = {"analyze_git_diff": now - 3600}
+        assert _has_recent_review(state, now) is False
+
+    def test_no_review(self):
+        assert _has_recent_review({}, time.time()) is False
+
+    def test_git_review_alternative(self):
+        now = time.time()
+        state = {"git_review": now - 100}
+        assert _has_recent_review(state, now) is True
+
+    def test_both_reviews_uses_max(self):
+        now = time.time()
+        state = {"analyze_git_diff": now - 3600, "git_review": now - 30}
+        assert _has_recent_review(state, now) is True

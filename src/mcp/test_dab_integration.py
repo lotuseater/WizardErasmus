@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import wizard_mcp_server
 
 
+@unittest.skipUnless(sys.platform == "win32", "DAB desktop tests require Windows")
 class TestDabRealDesktop(unittest.TestCase):
     """Integration tests that call real dab.py commands on the desktop."""
 
@@ -50,6 +51,7 @@ class TestDabRealDesktop(unittest.TestCase):
             self.assertEqual(len(windows), 0)
 
 
+@unittest.skipUnless(sys.platform == "win32", "DAB Notepad tests require Windows")
 class TestDabNotepadInteraction(unittest.TestCase):
     """Integration tests using Notepad as a target window."""
 

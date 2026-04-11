@@ -13,6 +13,17 @@ import json
 import tempfile
 import pytest
 
+_prolog_available = False
+try:
+    import pytholog
+    _prolog_available = True
+except ImportError:
+    pass
+
+skip_no_prolog = pytest.mark.skipif(
+    not _prolog_available, reason="pytholog not installed"
+)
+
 # Use a temp DB for tests
 TEST_DB = os.path.join(tempfile.gettempdir(), "wizard_test_cognitive.db")
 
@@ -365,6 +376,7 @@ class TestReflection:
 #  Scenario: Multi-step dependency inference
 # ═══════════════════════════════════════════════════════════════════════
 
+@skip_no_prolog
 class TestPrologReasoning:
     """Wizard should use Prolog for deterministic multi-step reasoning."""
 
@@ -1174,6 +1186,7 @@ class TestBrainMemory:
 #  Auto-analysis, security validation, task scheduling
 # ═══════════════════════════════════════════════════════════════════════
 
+@skip_no_prolog
 class TestProactivePrologTools:
     """Test proactive Prolog usage for dependency analysis, security, scheduling."""
 

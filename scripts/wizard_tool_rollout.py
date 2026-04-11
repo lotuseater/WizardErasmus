@@ -684,8 +684,8 @@ def _pack_readme(
 
         ## Shared Safe Filtered Tiers
         - current Team App `SafeFiltered` default: `{current_safe_filtered}`
-        - pending broadened read-mostly tier after verified visual UI proof: `{promotion_candidate}`
-        - note: `recall_lessons`, `cognitive_pulse`, and `prepare_context` refresh usage/access metadata, so the broadened tier is read-mostly rather than strictly read-only
+        - broader read-mostly tier verified earlier in rollout work: `{promotion_candidate}`
+        - note: `recall_lessons`, `cognitive_pulse`, and `prepare_context` refresh usage/access metadata, so the shared safe tier is read-mostly rather than strictly read-only
 
         ## Install Notes
         - Copy the desired `.mcp.json` file into the target project as `.mcp.json`, or merge its `mcpServers` block into the local config.
