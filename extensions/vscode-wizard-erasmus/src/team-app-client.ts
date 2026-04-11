@@ -507,6 +507,10 @@ export class TeamAppClient implements vscode.Disposable {
         return this.refresh({ autoLaunch: false });
     }
 
+    async selectTerminalAgent(agentId: string): Promise<TeamAppShellState> {
+        return this.selectAgent(agentId, true);
+    }
+
     async sendTerminalText(text: string, agentId?: string): Promise<TeamAppShellState> {
         await this.request('send_terminal', {
             agent_id: agentId,

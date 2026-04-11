@@ -187,6 +187,15 @@ export function activate(context: vscode.ExtensionContext) {
         return client.setTerminalLowSignal(enabled);
     };
 
+    const selectTerminalAgent = async (candidate?: unknown): Promise<unknown> => {
+        await shellProvider.open();
+        const agentId = resolveAgentId(candidate);
+        if (!agentId) {
+            throw new Error('Select an agent before switching the terminal lane.');
+        }
+        return client.selectTerminalAgent(agentId);
+    };
+
     const updateStartupProfile = async (candidate?: unknown): Promise<unknown> => {
         await shellProvider.open();
         const payload = candidate && typeof candidate === 'object'
@@ -305,6 +314,8 @@ export function activate(context: vscode.ExtensionContext) {
             setSelectedAgentModel(args[0], args[1])),
         registerCommand('wizard-erasmus.setStartupProfile', async (...args: unknown[]) =>
             updateStartupProfile(args[0])),
+        registerCommand('wizard-erasmus.selectTerminalAgent', async (...args: unknown[]) =>
+            selectTerminalAgent(args[0])),
         registerCommand('wizard-erasmus.toggleTerminalTrace', async (...args: unknown[]) =>
             setTerminalTraceVisible(args[0])),
         registerCommand('wizard-erasmus.forceOversight', async () =>

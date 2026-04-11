@@ -187,6 +187,17 @@ async function performAction(action, args) {
             );
             return { executed: 'wizard-erasmus.toggleTerminalTrace', enabled: args.enabled, result: result ?? null };
         }
+        case 'selectWizardTerminalAgent': {
+            const agentId = typeof args.agentId === 'string' ? args.agentId : '';
+            if (!agentId.trim()) {
+                throw new Error('selectWizardTerminalAgent requires an agentId');
+            }
+            const result = await vscode.commands.executeCommand(
+                'wizard-erasmus.selectTerminalAgent',
+                agentId,
+            );
+            return { executed: 'wizard-erasmus.selectTerminalAgent', agentId, result: result ?? null };
+        }
         case 'focusWizardAgent': {
             const agentId = typeof args.agentId === 'string' ? args.agentId : '';
             if (!agentId.trim()) {

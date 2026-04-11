@@ -674,6 +674,9 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
     rendered_html_length = int(presentation_payload.get("renderedHtmlLength", 0) or 0)
     startup_panel_ok = bool(presentation.get("hasStartupPanel"))
     startup_launcher_present = bool(presentation.get("startupLauncherPreset"))
+    terminal_selector_ok = bool(presentation.get("hasTerminalSelector")) and int(
+        presentation.get("terminalSelectableCount", 0) or 0
+    ) >= 1
     chat_panel_ok = bool(presentation.get("hasChatPanel")) and (
         bool(presentation.get("chatHasContent")) or bool(presentation.get("chatPlaceholderVisible"))
     )
@@ -706,6 +709,7 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
             and rendered_html_length > 0
             and startup_panel_ok
             and startup_launcher_present
+            and terminal_selector_ok
             and chat_panel_ok
             and summary_panel_ok
             and terminal_panel_ok
@@ -718,6 +722,7 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         "rendered_html_length": rendered_html_length,
         "startup_panel_ok": startup_panel_ok,
         "startup_launcher_present": startup_launcher_present,
+        "terminal_selector_ok": terminal_selector_ok,
         "chat_panel_ok": chat_panel_ok,
         "summary_panel_ok": summary_panel_ok,
         "terminal_panel_ok": terminal_panel_ok,

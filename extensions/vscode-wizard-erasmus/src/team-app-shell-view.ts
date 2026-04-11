@@ -180,6 +180,13 @@ export class TeamAppShellViewProvider implements vscode.WebviewViewProvider, vsc
                 }
                 return;
             }
+            case 'select-terminal-agent': {
+                const agentId = typeof message.agentId === 'string' ? message.agentId : '';
+                if (agentId) {
+                    await this.client.selectTerminalAgent(agentId);
+                }
+                return;
+            }
             case 'send-terminal': {
                 const text = typeof message.text === 'string' ? message.text.trim() : '';
                 const agentId = typeof message.agentId === 'string' ? message.agentId : '';

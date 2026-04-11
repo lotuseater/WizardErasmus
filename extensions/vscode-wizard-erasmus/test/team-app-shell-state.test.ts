@@ -218,6 +218,8 @@ describe('team-app shell state', () => {
 
         assert.equal(presentation.sessionTitle, 'Session B');
         assert.equal(presentation.runtimeMode, 'console');
+        assert.equal(presentation.hasTerminalSelector, true);
+        assert.equal(presentation.terminalSelectableCount, 1);
         assert.equal(presentation.hasStartupPanel, true);
         assert.equal(presentation.startupTeamMode, 'simple');
         assert.equal(presentation.startupLauncherPreset, 'claude-code');

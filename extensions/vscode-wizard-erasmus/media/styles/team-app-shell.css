@@ -121,6 +121,15 @@
     background: var(--vscode-list-hoverBackground, rgba(255, 255, 255, 0.05));
 }
 
+.terminal-selector {
+    margin-bottom: 10px;
+}
+
+.agent-chip.selected {
+    border-color: var(--vscode-focusBorder, #4daafc);
+    box-shadow: 0 0 0 1px var(--vscode-focusBorder, #4daafc);
+}
+
 .agent-chip.attention {
     border-color: color-mix(in srgb, var(--vscode-errorForeground, #f44747) 60%, var(--vscode-widget-border, #3c3c3c));
 }

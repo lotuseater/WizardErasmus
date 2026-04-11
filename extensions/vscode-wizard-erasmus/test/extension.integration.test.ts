@@ -38,6 +38,7 @@ function loadExtensionWithMocks() {
         modelOverrides: Array<{ model: string; agentId?: string }> = [];
         startupProfiles: Array<Record<string, unknown>> = [];
         terminalTraceValues: boolean[] = [];
+        selectedTerminalAgents: string[] = [];
         restored: string[] = [];
         selectedAgents: string[] = [];
         attachedInstances: string[] = [];
@@ -147,6 +148,15 @@ function loadExtensionWithMocks() {
             return {
                 ...this.getState(),
                 terminalShowLowSignal: enabled,
+            };
+        }
+
+        async selectTerminalAgent(agentId: string) {
+            this.selectedTerminalAgents.push(agentId);
+            return {
+                ...this.getState(),
+                selectedAgentId: agentId,
+                selectedTerminalAgentId: agentId,
             };
         }
 
@@ -378,6 +388,7 @@ describe('extension integration', () => {
             'wizard-erasmus.sendTerminalText',
             'wizard-erasmus.setSelectedAgentModel',
             'wizard-erasmus.setStartupProfile',
+            'wizard-erasmus.selectTerminalAgent',
             'wizard-erasmus.toggleTerminalTrace',
             'wizard-erasmus.forceOversight',
             'wizard-erasmus.runRuntimeHealthSweep',
@@ -540,6 +551,15 @@ describe('extension integration', () => {
         assert.deepEqual(harness.client.terminalTraceValues, [true]);
     });
 
+    it('switches the visible terminal lane through the Team App client', async () => {
+        const harness = loadExtensionWithMocks();
+        harness.extension.activate(harness.context as never);
+
+        await harness.commandHandlers.get('wizard-erasmus.selectTerminalAgent')?.('worker-2');
+
+        assert.deepEqual(harness.client.selectedTerminalAgents, ['worker-2']);
+    });
+
     it('returns a structured shell presentation snapshot for harness callers', async () => {
         const harness = loadExtensionWithMocks();
         harness.extension.activate(harness.context as never);
@@ -555,6 +575,8 @@ describe('extension integration', () => {
                 selectedAgentId: 'erasmus',
                 selectedTerminalAgentId: 'erasmus',
                 selectedAgentTitle: 'Erasmus',
+                hasTerminalSelector: false,
+                terminalSelectableCount: 0,
                 hasStartupPanel: true,
                 startupTeamMode: 'simple',
                 startupLauncherPreset: 'claude-code',

@@ -8,6 +8,8 @@ export interface TeamAppShellPresentation {
     selectedAgentId: string;
     selectedTerminalAgentId: string;
     selectedAgentTitle: string;
+    hasTerminalSelector: boolean;
+    terminalSelectableCount: number;
     hasStartupPanel: boolean;
     startupTeamMode: string;
     startupLauncherPreset: string;
@@ -68,6 +70,33 @@ function agentButtons(agents: TeamAppAgentNode[]): string {
         `;
     };
     return agents.map((agent) => render(agent)).join('');
+}
+
+function flattenAgents(agents: TeamAppAgentNode[]): TeamAppAgentNode[] {
+    const flattened: TeamAppAgentNode[] = [];
+    const visit = (items: TeamAppAgentNode[]) => {
+        for (const item of items) {
+            flattened.push(item);
+            visit(item.children);
+        }
+    };
+    visit(agents);
+    return flattened;
+}
+
+function terminalAgentButtons(state: TeamAppShellState): string {
+    return flattenAgents(state.agents).map((agent) => `
+        <button
+            class="agent-chip${agent.id === state.selectedTerminalAgentId ? ' selected' : ''}${agent.needsAttention ? ' attention' : ''}"
+            data-command="select-terminal-agent"
+            data-agent="${escapeHtml(agent.id)}">
+            <span>${escapeHtml(agent.title)}</span>
+            <span class="chip-meta">
+                <span class="chip-status">${escapeHtml(agent.status)}</span>
+                ${agent.id === state.selectedTerminalAgentId ? '<span class="attention-pill">Terminal</span>' : ''}
+            </span>
+        </button>
+    `).join('');
 }
 
 function restoreButtons(restores: TeamAppRecentRestoreEntry[]): string {
@@ -213,6 +242,7 @@ export function describeTeamAppShellPresentation(state: TeamAppShellState): Team
         || state.agents[0]?.title
         || state.selectedAgentId
         || '';
+    const flattenedAgents = flattenAgents(state.agents);
     const latestChatLine = state.chat.length > 0 ? state.chat[state.chat.length - 1] : undefined;
     return {
         sessionTitle: state.sessionTitle,
@@ -220,6 +250,8 @@ export function describeTeamAppShellPresentation(state: TeamAppShellState): Team
         selectedAgentId: state.selectedAgentId,
         selectedTerminalAgentId: state.selectedTerminalAgentId,
         selectedAgentTitle,
+        hasTerminalSelector: flattenedAgents.length > 0,
+        terminalSelectableCount: flattenedAgents.length,
         hasStartupPanel: true,
         startupTeamMode: state.startupProfile.teamMode,
         startupLauncherPreset: state.startupProfile.launcherPreset,
@@ -425,6 +457,11 @@ export function renderTeamAppShell(
     <section class="panel-section fade-in">
         <h2>${escapeHtml(state.terminalTitle)}</h2>
         ${state.terminalMeta ? `<p class="muted">${escapeHtml(state.terminalMeta)}</p>` : ''}
+        ${state.agents.length > 0 ? `
+            <div class="chip-grid terminal-selector">
+                ${terminalAgentButtons(state)}
+            </div>
+        ` : ''}
         ${state.terminalBody ? `<pre class="content-block">${escapeHtml(state.terminalBody)}</pre>` : '<p class="muted">Select an agent to inspect its terminal transcript.</p>'}
         <textarea id="terminalPrompt" class="field" placeholder="Send terminal input to ${escapeHtml(state.selectedTerminalAgentId || 'the selected agent')}..."></textarea>
         <div class="action-row">
@@ -463,6 +500,8 @@ export function renderTeamAppShell(
             } else if (command === 'send-follow-up') {
                 payload.prompt = valueFor('followUpPrompt');
             } else if (command === 'select-agent') {
+                payload.agentId = target.getAttribute('data-agent');
+            } else if (command === 'select-terminal-agent') {
                 payload.agentId = target.getAttribute('data-agent');
             } else if (command === 'send-terminal') {
                 payload.agentId = target.getAttribute('data-agent');
