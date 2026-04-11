@@ -162,6 +162,13 @@ export class TeamAppShellViewProvider implements vscode.WebviewViewProvider, vsc
                 await this.client.sendTerminalText(text, agentId || undefined);
                 return;
             }
+            case 'toggle-terminal-trace': {
+                const enabled = typeof message.enabled === 'boolean'
+                    ? message.enabled
+                    : !this.client.getState().terminalShowLowSignal;
+                await this.client.setTerminalLowSignal(enabled);
+                return;
+            }
             case 'attach-instance': {
                 const instanceId = typeof message.instanceId === 'string' ? message.instanceId : '';
                 if (instanceId) {

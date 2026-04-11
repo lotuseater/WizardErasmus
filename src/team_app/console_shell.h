@@ -54,6 +54,9 @@ private:
     void drainPendingWork();
     void refreshPreviewIfDirty();
     std::string buildAgentAttentionSummary(const std::string& agent_id) const;
+    std::string rawAgentTranscript(const std::string& agent_id) const;
+    std::string readableAgentTranscript(const std::string& agent_id,
+                                        bool show_low_signal) const;
     LaunchProfile resolvedProfileForAgent(const std::string& agent_id) const;
     void clearSelectedAgentOverride();
     void setSelectedAgentLauncherPreset(LaunchPreset preset);
@@ -226,6 +229,7 @@ private:
     std::optional<LaunchPreset> fenrus_launcher_override_;
     std::string selected_agent_id_;
     std::string selected_terminal_agent_id_;
+    bool terminal_show_low_signal_ = false;
     std::string automation_prefix_ = "_console";
     std::filesystem::path automation_cmd_path_;
     std::filesystem::path automation_resp_path_;

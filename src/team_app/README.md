@@ -116,7 +116,7 @@ Inspection/discovery:
 
 Legacy-compatible commands retained in v1:
 
-- `create_team`, `get_chat`, `select_agent`, `send_terminal`
+- `create_team`, `get_chat`, `select_agent`, `send_terminal`, `set_terminal_low_signal`
 - `ui_set_text`, `ui_click`, `ui_send_key`, `ui_select_combo`, `ui_set_check`, `ui_select_tab`, `ui_invoke`
 - `get_control_text`, `get_view_metrics`, `capture_window`, `get_terminal_text`
 - `set_headless_prompts`, `answer_trust_prompt`, `request_project_trust`, `get_automation_paths`

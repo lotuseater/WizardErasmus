@@ -18,6 +18,7 @@ describe('team-app shell state', () => {
                     phase: 'running',
                     team_mode: 'full',
                     prompt: 'Ship the feature',
+                    terminal_show_low_signal: true,
                     open_incident_count: 2,
                     pending_resumes: 1,
                     network_available: false,
@@ -98,8 +99,10 @@ describe('team-app shell state', () => {
         assert.equal(state.phase, 'running');
         assert.equal(state.selectedAgentId, 'worker-1');
         assert.equal(state.selectedTerminalAgentId, 'worker-1');
+        assert.equal(state.terminalShowLowSignal, true);
         assert.equal(state.terminalBody, 'terminal output');
         assert.match(state.terminalMeta, /claude/);
+        assert.match(state.terminalMeta, /trace shown/);
         assert.equal(state.chat.length, 2);
         assert.equal(state.agents.length, 1);
         assert.equal(state.agents[0].children[0].id, 'worker-1');

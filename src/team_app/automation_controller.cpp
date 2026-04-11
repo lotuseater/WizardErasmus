@@ -820,6 +820,16 @@ void AutomationController::poll(State state, TeamWorkflowState& wf) const {
             }
             resp["agent_id"] = agent_id;
             resp["model"] = model;
+        } else if (name == "set_terminal_low_signal") {
+            std::string error;
+            const bool enabled = cmd.value("enabled", false);
+            resp["status"] =
+                delegate_.setCheckForAutomation("terminal_trace", enabled, error) ? "ok"
+                                                                                  : "error";
+            if (!error.empty()) {
+                resp["msg"] = error;
+            }
+            resp["enabled"] = enabled;
         } else if (name == "ui_set_text") {
             std::string error;
             resp["status"] =

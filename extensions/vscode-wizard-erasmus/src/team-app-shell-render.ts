@@ -267,6 +267,7 @@ export function renderTeamAppShell(
         ${state.terminalBody ? `<pre class="content-block">${escapeHtml(state.terminalBody)}</pre>` : '<p class="muted">Select an agent to inspect its terminal transcript.</p>'}
         <textarea id="terminalPrompt" class="field" placeholder="Send terminal input to ${escapeHtml(state.selectedTerminalAgentId || 'the selected agent')}..."></textarea>
         <div class="action-row">
+            <button class="btn btn-ghost" data-command="toggle-terminal-trace" data-enabled="${state.terminalShowLowSignal ? 'false' : 'true'}">${state.terminalShowLowSignal ? 'Hide Low-Signal Trace' : 'Show Low-Signal Trace'}</button>
             <button class="btn btn-secondary" data-command="send-terminal" data-agent="${escapeHtml(state.selectedTerminalAgentId)}">Send To Terminal</button>
         </div>
     </section>
@@ -293,6 +294,8 @@ export function renderTeamAppShell(
             } else if (command === 'send-terminal') {
                 payload.agentId = target.getAttribute('data-agent');
                 payload.text = valueFor('terminalPrompt');
+            } else if (command === 'toggle-terminal-trace') {
+                payload.enabled = target.getAttribute('data-enabled') === 'true';
             } else if (command === 'attach-instance') {
                 payload.instanceId = target.getAttribute('data-instance-id');
             } else if (command === 'restore-path') {

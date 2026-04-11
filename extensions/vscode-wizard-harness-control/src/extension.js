@@ -170,6 +170,16 @@ async function performAction(action, args) {
             );
             return { executed: 'wizard-erasmus.setSelectedAgentModel', model, agentId, result: result ?? null };
         }
+        case 'setWizardTerminalTrace': {
+            if (typeof args.enabled !== 'boolean') {
+                throw new Error('setWizardTerminalTrace requires an enabled boolean');
+            }
+            const result = await vscode.commands.executeCommand(
+                'wizard-erasmus.toggleTerminalTrace',
+                args.enabled,
+            );
+            return { executed: 'wizard-erasmus.toggleTerminalTrace', enabled: args.enabled, result: result ?? null };
+        }
         case 'focusWizardAgent': {
             const agentId = typeof args.agentId === 'string' ? args.agentId : '';
             if (!agentId.trim()) {
@@ -297,6 +307,7 @@ function activate(context) {
         vscode.commands.registerCommand('wizard-harness.sendWizardFollowUp', (args) => performAction('sendWizardFollowUp', args || {})),
         vscode.commands.registerCommand('wizard-harness.sendWizardTerminalText', (args) => performAction('sendWizardTerminalText', args || {})),
         vscode.commands.registerCommand('wizard-harness.setWizardSelectedAgentModel', (args) => performAction('setWizardSelectedAgentModel', args || {})),
+        vscode.commands.registerCommand('wizard-harness.setWizardTerminalTrace', (args) => performAction('setWizardTerminalTrace', args || {})),
         vscode.commands.registerCommand('wizard-harness.focusWizardAgent', (args) => performAction('focusWizardAgent', args || {})),
         vscode.commands.registerCommand('wizard-harness.inspectWizardState', () => performAction('inspectWizardState', {})),
         vscode.commands.registerCommand('wizard-harness.restoreWizardSession', (args) => performAction('restoreWizardSession', args || {})),

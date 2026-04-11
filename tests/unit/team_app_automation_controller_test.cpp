@@ -248,9 +248,11 @@ public:
         return true;
     }
 
-    [[nodiscard]] bool setCheckForAutomation(const std::string&,
-                                             bool,
+    [[nodiscard]] bool setCheckForAutomation(const std::string& control,
+                                             bool checked,
                                              std::string&) override {
+        last_set_check_control = control;
+        last_set_check_value = checked;
         return true;
     }
 
@@ -317,6 +319,8 @@ public:
     std::string sent_terminal_text;
     std::string model_override_agent;
     std::string model_override_value;
+    std::string last_set_check_control;
+    bool last_set_check_value = false;
     bool switched_to_terminal = false;
     bool ensure_project_trust_ok = true;
     bool restore_ok = true;
@@ -550,6 +554,36 @@ TEST(TeamAppAutomationControllerTest, SetAgentModelOverrideUsesSelectedAgentWhen
     EXPECT_EQ(responses.back().value("model", std::string{}), "gpt-5.4");
     EXPECT_EQ(delegate.model_override_agent, "worker-7");
     EXPECT_EQ(delegate.model_override_value, "gpt-5.4");
+}
+
+TEST(TeamAppAutomationControllerTest, SetTerminalLowSignalUsesCheckboxAutomation) {
+    ScopedTempDir sandbox("wizard_team_app_auto_terminal_low_signal");
+    const std::filesystem::path tmp_root = sandbox.path() / "tmp";
+    std::filesystem::create_directories(tmp_root);
+
+    const ScopedEnvVar tmpdir("TMPDIR", tmp_root.string());
+    const ScopedEnvVar temp("TEMP", tmp_root.string());
+    const ScopedEnvVar tmp("TMP", tmp_root.string());
+
+    TestAutomationDelegate delegate;
+    team_app::AutomationController controller(delegate);
+    team_app::TeamWorkflowState wf;
+    ControllerStateStorage storage;
+
+    controller.init(storage.asState(), wf, static_cast<uintptr_t>(0x778));
+
+    writeFile(
+        storage.automation_cmd_path,
+        json{{"seq", 1}, {"cmd", "set_terminal_low_signal"}, {"enabled", true}}.dump());
+
+    controller.poll(storage.asState(), wf);
+
+    const auto responses = loadJsonLines(storage.automation_resp_path);
+    ASSERT_FALSE(responses.empty());
+    EXPECT_EQ(responses.back().value("status", std::string{}), "ok");
+    EXPECT_TRUE(responses.back().value("enabled", false));
+    EXPECT_EQ(delegate.last_set_check_control, "terminal_trace");
+    EXPECT_TRUE(delegate.last_set_check_value);
 }
 
 TEST(TeamAppAutomationControllerTest, ContractSchemaAndReadmeContainV1CommandSurfaceWhenPresent) {

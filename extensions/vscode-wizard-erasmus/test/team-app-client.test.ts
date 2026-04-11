@@ -646,6 +646,80 @@ describe('team-app client', () => {
         moduleCtor._load = moduleLoad;
     });
 
+    it('sends terminal trace visibility requests through the automation files', async () => {
+        const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-team-app-client-'));
+        const connection = makeConnection(tempRoot, 'terminal-trace');
+        const store = new Map<string, unknown>([[ACTIVE_CONNECTION_KEY, connection]]);
+        const context = makeContext(store);
+        const output = { appendLine() {} };
+
+        const mod = loadTeamAppClientModule({
+            readActiveInstances: () => [{
+                runtime_mode: 'console' as const,
+                instance_id: 'terminal-trace-instance',
+                session_id: 'terminal-trace-session',
+                automation_prefix: 'terminal-trace',
+                pid: 444,
+                hwnd: 0,
+                phase: 'running',
+                cmd_path: connection.cmdPath,
+                resp_path: connection.respPath,
+                events_path: connection.eventsPath,
+                artifact_dir: connection.artifactDir,
+                run_artifact_dir: connection.runArtifactDir,
+                run_log_path: path.join(connection.runArtifactDir, 'run.log'),
+                restore_state_path: path.join(connection.runArtifactDir, 'restore.json'),
+                heartbeat_ts: 10,
+                last_activity_ts: 20,
+            }],
+        });
+
+        const inspectResponder = respondOnce(connection.cmdPath, connection.respPath, {
+            seq: 1,
+            status: 'ok',
+            instance_id: 'terminal-trace-instance',
+            snapshot: {
+                session_title: 'Terminal Trace Session',
+                phase: 'running',
+                selected_agent: 'erasmus',
+                selected_terminal_id: 'erasmus',
+                terminal_show_low_signal: false,
+                active_provider_by_agent: { erasmus: 'codex' },
+                session_backend_by_agent: { erasmus: 'pty' },
+                agent_status_by_agent: { erasmus: 'running' },
+                tree_children_by_agent: { erasmus: [] },
+            },
+            terminals_by_agent: { erasmus: 'before' },
+        });
+        const client = new mod.TeamAppClient(context as never, output as never);
+        await client.refresh({ autoLaunch: false });
+        await inspectResponder;
+        fs.writeFileSync(connection.cmdPath, '', 'utf-8');
+
+        const requestResponder = respondOnce(connection.cmdPath, connection.respPath, {
+            seq: 2,
+            status: 'ok',
+            enabled: true,
+        });
+        (client as unknown as { refresh: (options?: { autoLaunch?: boolean }) => Promise<unknown> }).refresh =
+            async () => ({
+                ...client.getState(),
+                terminalShowLowSignal: true,
+                terminalMeta: 'codex · pty · trace shown',
+            });
+
+        const state = await client.setTerminalLowSignal(true);
+        await requestResponder;
+
+        const sent = JSON.parse(fs.readFileSync(connection.cmdPath, 'utf-8'));
+        assert.equal(sent.cmd, 'set_terminal_low_signal');
+        assert.equal(sent.enabled, true);
+        assert.equal(state.terminalShowLowSignal, true);
+
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+        moduleCtor._load = moduleLoad;
+    });
+
     it('invokes runtime actions through ui_invoke and refreshes state', async () => {
         const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-team-app-client-'));
         const connection = makeConnection(tempRoot, 'runtime-action');

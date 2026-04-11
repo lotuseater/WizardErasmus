@@ -4,6 +4,7 @@
 #include "launch_profile_utils.h"
 #include "platform_utils.h"
 #include "team_prompt_builder.h"
+#include "team_shell_presentation.h"
 #include "team_types.h"
 #include "terminal_buffer.h"
 
@@ -594,6 +595,7 @@ bool ConsoleShell::restoreSessionFromPath(const std::filesystem::path& path,
     fenrus_launcher_override_ = data->fenrus_launcher_override;
     selected_agent_id_ = data->selected_agent_id;
     selected_terminal_agent_id_ = data->selected_terminal_agent_id;
+    terminal_show_low_signal_ = data->terminal_show_low_signal;
     wf_.last_restore_state_persist_tick = 0;
     preview_dirty_ = true;
     refreshRecentRestoreEntries();
@@ -618,7 +620,7 @@ void ConsoleShell::persistRestorableSessionState(bool shutdown_snapshot) {
         .current_session_chat_start_index = 0,
         .selected_agent_id = selected_agent_id_,
         .selected_terminal_agent_id = selected_terminal_agent_id_,
-        .terminal_show_low_signal = false,
+        .terminal_show_low_signal = terminal_show_low_signal_,
         .prompt_edit_text = wf_.current_task_utf8,
         .chat_input_text = {},
         .terminal_input_text = {},
@@ -828,6 +830,40 @@ std::string ConsoleShell::buildAgentAttentionSummary(const std::string& agent_id
     return joined.str();
 }
 
+std::string ConsoleShell::rawAgentTranscript(const std::string& agent_id) const {
+    if (!host_) {
+        return {};
+    }
+    runtime::Session* session = host_->findLatestSessionByPrefix(agent_id);
+    if (!session) {
+        return {};
+    }
+    const auto* buf = session->terminalBuffer();
+    if (!buf) {
+        return {};
+    }
+    auto snap = buf->snapshot();
+    std::string result;
+    for (const auto& line : snap.lines) {
+        for (const auto& cell : line) {
+            result.push_back(cell.ch < 128 ? static_cast<char>(cell.ch) : '?');
+        }
+        while (!result.empty() && result.back() == ' ') {
+            result.pop_back();
+        }
+        result.push_back('\n');
+    }
+    while (!result.empty() && result.back() == '\n') {
+        result.pop_back();
+    }
+    return result;
+}
+
+std::string ConsoleShell::readableAgentTranscript(const std::string& agent_id,
+                                                  bool show_low_signal) const {
+    return buildReadableTerminalText(rawAgentTranscript(agent_id), show_low_signal);
+}
+
 void ConsoleShell::clearSelectedAgentOverride() {
     if (selected_agent_id_.empty()) {
         return;
@@ -872,8 +908,9 @@ SessionPreview ConsoleShell::buildPreview() {
         .summary_text = {},
         .selected_agent_id = selected_agent_id_,
         .selected_terminal_agent_id = selected_terminal_agent_id_,
+        .terminal_show_low_signal = terminal_show_low_signal_,
         .transcript_for_agent = [this](const std::string& agent_id) -> std::string {
-            return requestAgentTranscript(agent_id);
+            return rawAgentTranscript(agent_id);
         },
     });
 }
@@ -980,22 +1017,7 @@ bool ConsoleShell::requestProjectTrust(const std::string& cwd) {
 }
 
 std::string ConsoleShell::requestAgentTranscript(const std::string& agent_id) const {
-    if (!host_) return {};
-    runtime::Session* session = host_->findLatestSessionByPrefix(agent_id);
-    if (!session) return {};
-    const auto* buf = session->terminalBuffer();
-    if (!buf) return {};
-    auto snap = buf->snapshot();
-    std::string result;
-    for (const auto& line : snap.lines) {
-        for (const auto& cell : line) {
-            result.push_back(cell.ch < 128 ? static_cast<char>(cell.ch) : '?');
-        }
-        while (!result.empty() && result.back() == ' ') result.pop_back();
-        result.push_back('\n');
-    }
-    while (!result.empty() && result.back() == '\n') result.pop_back();
-    return result;
+    return readableAgentTranscript(agent_id, terminal_show_low_signal_);
 }
 
 unsigned long long ConsoleShell::currentTickMs() const {
@@ -1027,7 +1049,7 @@ std::string ConsoleShell::buildSnapshotJson() {
         .selected_agent_id = selected_agent_id_,
         .selected_terminal_id = selected_terminal_agent_id_,
         .terminal_tab_count = countTreeAgents(wf_.tree_agents),
-        .terminal_show_low_signal = false,
+        .terminal_show_low_signal = terminal_show_low_signal_,
         .automation_prefix = automation_prefix_,
         .artifact_dir = artifact_dir_,
         .automation_cmd_path = automation_cmd_path_,
@@ -1088,8 +1110,9 @@ std::string ConsoleShell::summaryTextUtf8() const {
         .summary_text = trimCopy(wf_.recent_result_summary).empty() ? std::string{} : wf_.recent_result_summary,
         .selected_agent_id = selected_agent_id_,
         .selected_terminal_agent_id = selected_terminal_agent_id_,
+        .terminal_show_low_signal = terminal_show_low_signal_,
         .transcript_for_agent = [this](const std::string& agent_id) -> std::string {
-            return requestAgentTranscript(agent_id);
+            return rawAgentTranscript(agent_id);
         },
     });
     return preview.summary;
@@ -1182,10 +1205,16 @@ bool ConsoleShell::selectComboForAutomation(const std::string&,
     return false;
 }
 
-bool ConsoleShell::setCheckForAutomation(const std::string&,
-                                         bool,
+bool ConsoleShell::setCheckForAutomation(const std::string& control,
+                                         bool checked,
                                          std::string& error) {
-    error = "console runtime does not expose checkbox automation";
+    const std::string normalized_control = toLowerCopy(trimCopy(control));
+    if (normalized_control == "terminal_trace" || normalized_control == "terminal_trace_check") {
+        terminal_show_low_signal_ = checked;
+        preview_dirty_ = true;
+        return true;
+    }
+    error = "console runtime only exposes terminal_trace checkbox automation";
     return false;
 }
 
@@ -1279,9 +1308,15 @@ bool ConsoleShell::invokeAutomationAction(const std::string& action,
     return false;
 }
 
-std::string ConsoleShell::controlTextForAutomation(const std::string&,
+std::string ConsoleShell::controlTextForAutomation(const std::string& control,
                                                    std::string& error) {
-    error = "console runtime does not expose UI control text";
+    const std::string normalized_control = toLowerCopy(trimCopy(control));
+    if (normalized_control == "terminal_view" || normalized_control == "terminal_trace" ||
+        normalized_control == "terminal_trace_check") {
+        error.clear();
+        return requestAgentTranscript(selected_terminal_agent_id_);
+    }
+    error = "console runtime only exposes terminal_view control text";
     return {};
 }
 

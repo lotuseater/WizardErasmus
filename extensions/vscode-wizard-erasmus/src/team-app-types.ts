@@ -146,6 +146,7 @@ export interface TeamAppShellState {
     agents: TeamAppAgentNode[];
     selectedAgentId: string;
     selectedTerminalAgentId: string;
+    terminalShowLowSignal: boolean;
     terminalTitle: string;
     terminalMeta: string;
     terminalBody: string;
@@ -187,6 +188,7 @@ export const EMPTY_SHELL_STATE: TeamAppShellState = {
     agents: [],
     selectedAgentId: '',
     selectedTerminalAgentId: '',
+    terminalShowLowSignal: false,
     terminalTitle: 'Terminal',
     terminalMeta: '',
     terminalBody: '',

@@ -275,7 +275,7 @@ function buildSelectedAgentDetails(
     };
 }
 
-function terminalMeta(snapshot: TeamAppSnapshot, selectedId: string): string {
+function terminalMeta(snapshot: TeamAppSnapshot, selectedId: string, showLowSignal: boolean): string {
     if (!selectedId) {
         return '';
     }
@@ -291,6 +291,7 @@ function terminalMeta(snapshot: TeamAppSnapshot, selectedId: string): string {
     if (waits[selectedId] > 0) {
         parts.push(`wait ${Math.round(waits[selectedId] / 100) / 10}s`);
     }
+    parts.push(showLowSignal ? 'trace shown' : 'trace filtered');
     return parts.join(' · ');
 }
 
@@ -402,6 +403,7 @@ export function shellStateFromInspect(
     );
     const lastActivityEvent = stringValue(snapshot.last_activity_event);
     const lastActivityDetail = stringValue(snapshot.last_activity_detail);
+    const terminalShowLowSignal = booleanValue(snapshot.terminal_show_low_signal);
 
     return {
         connected: true,
@@ -422,8 +424,9 @@ export function shellStateFromInspect(
         agents,
         selectedAgentId,
         selectedTerminalAgentId,
+        terminalShowLowSignal,
         terminalTitle: terminalTitle(selectedTerminalAgentId),
-        terminalMeta: terminalMeta(snapshot, selectedTerminalAgentId),
+        terminalMeta: terminalMeta(snapshot, selectedTerminalAgentId, terminalShowLowSignal),
         terminalBody,
         selectedAgentDetails: buildSelectedAgentDetails(snapshot, agents, selectedAgentId),
         openIncidentCount,

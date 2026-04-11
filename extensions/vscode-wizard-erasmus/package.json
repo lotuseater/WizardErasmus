@@ -101,6 +101,10 @@
         "title": "Wizard: Set Selected Agent Model"
       },
       {
+        "command": "wizard-erasmus.toggleTerminalTrace",
+        "title": "Wizard: Toggle Terminal Trace"
+      },
+      {
         "command": "wizard-erasmus.forceOversight",
         "title": "Wizard: Force Oversight"
       },

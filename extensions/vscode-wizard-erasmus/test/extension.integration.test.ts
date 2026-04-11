@@ -36,6 +36,7 @@ function loadExtensionWithMocks() {
         followUps: string[] = [];
         terminalInputs: Array<{ text: string; agentId?: string }> = [];
         modelOverrides: Array<{ model: string; agentId?: string }> = [];
+        terminalTraceValues: boolean[] = [];
         restored: string[] = [];
         selectedAgents: string[] = [];
         attachedInstances: string[] = [];
@@ -66,6 +67,7 @@ function loadExtensionWithMocks() {
                 runtimeMode: 'console',
                 runtimePath: '/tmp/wizard_team_app_console',
                 repoRoot: '/tmp/Wizard_Erasmus',
+                terminalShowLowSignal: false,
                 statusLine: 'idle',
             };
         }
@@ -103,6 +105,14 @@ function loadExtensionWithMocks() {
         async setAgentModelOverride(model: string, agentId?: string) {
             this.modelOverrides.push({ model, agentId });
             return this.getState();
+        }
+
+        async setTerminalLowSignal(enabled: boolean) {
+            this.terminalTraceValues.push(enabled);
+            return {
+                ...this.getState(),
+                terminalShowLowSignal: enabled,
+            };
         }
 
         async restoreSession(restorePath: string) {
@@ -326,6 +336,7 @@ describe('extension integration', () => {
             'wizard-erasmus.beginFollowUpWithPrompt',
             'wizard-erasmus.sendTerminalText',
             'wizard-erasmus.setSelectedAgentModel',
+            'wizard-erasmus.toggleTerminalTrace',
             'wizard-erasmus.forceOversight',
             'wizard-erasmus.runRuntimeHealthSweep',
             'wizard-erasmus.resumePendingAgents',
@@ -450,6 +461,15 @@ describe('extension integration', () => {
         await harness.commandHandlers.get('wizard-erasmus.setSelectedAgentModel')?.('gpt-5.4', 'worker-2');
 
         assert.deepEqual(harness.client.modelOverrides, [{ model: 'gpt-5.4', agentId: 'worker-2' }]);
+    });
+
+    it('toggles terminal trace visibility through the Team App client', async () => {
+        const harness = loadExtensionWithMocks();
+        harness.extension.activate(harness.context as never);
+
+        await harness.commandHandlers.get('wizard-erasmus.toggleTerminalTrace')?.(true);
+
+        assert.deepEqual(harness.client.terminalTraceValues, [true]);
     });
 
     it('routes runtime-native recovery actions through the Team App client', async () => {

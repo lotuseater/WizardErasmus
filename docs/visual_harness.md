@@ -189,6 +189,7 @@ accepts high-level actions via `request.json`. Responses are appended to
 - `sendWizardFollowUp`
 - `sendWizardTerminalText`
 - `setWizardSelectedAgentModel`
+- `setWizardTerminalTrace`
 - `focusWizardAgent`
 - `inspectWizardState`
 - `restoreWizardSession`

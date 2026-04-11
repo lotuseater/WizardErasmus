@@ -487,6 +487,13 @@ export class TeamAppClient implements vscode.Disposable {
         return this.refresh({ autoLaunch: false });
     }
 
+    async setTerminalLowSignal(enabled: boolean): Promise<TeamAppShellState> {
+        await this.request('set_terminal_low_signal', {
+            enabled,
+        }, DEFAULT_TIMEOUT_MS, false);
+        return this.refresh({ autoLaunch: false });
+    }
+
     async invokeRuntimeAction(action: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<TeamAppShellState> {
         const current = await this.refresh({ autoLaunch: true });
         const instanceId = this.activeInstanceId(current);

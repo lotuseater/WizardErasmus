@@ -177,6 +177,15 @@ export function activate(context: vscode.ExtensionContext) {
         return client.setAgentModelOverride(model, selectedAgentId);
     };
 
+    const setTerminalTraceVisible = async (candidateEnabled?: unknown): Promise<unknown> => {
+        await shellProvider.open();
+        const currentState = client.getState();
+        const enabled = typeof candidateEnabled === 'boolean'
+            ? candidateEnabled
+            : !currentState.terminalShowLowSignal;
+        return client.setTerminalLowSignal(enabled);
+    };
+
     const invokeRuntimeAction = async (action: string): Promise<unknown> => {
         await shellProvider.open();
         return client.invokeRuntimeAction(action, action === 'health_check' ? 20_000 : undefined);
@@ -272,6 +281,8 @@ export function activate(context: vscode.ExtensionContext) {
             sendTerminalText(args[0], args[1])),
         registerCommand('wizard-erasmus.setSelectedAgentModel', async (...args: unknown[]) =>
             setSelectedAgentModel(args[0], args[1])),
+        registerCommand('wizard-erasmus.toggleTerminalTrace', async (...args: unknown[]) =>
+            setTerminalTraceVisible(args[0])),
         registerCommand('wizard-erasmus.forceOversight', async () =>
             invokeRuntimeAction('force_oversight')),
         registerCommand('wizard-erasmus.runRuntimeHealthSweep', async () =>
