@@ -19,7 +19,7 @@ channel for high-level UI actions.
 
 - it should not be enabled in a normal user profile
 - it should not be used as a general VS Code automation backdoor
-- it should not replace the product extension or the standalone Team App
+- it should not replace the product extension or the standalone Wizard runtime window
 
 ## Main Reference
 

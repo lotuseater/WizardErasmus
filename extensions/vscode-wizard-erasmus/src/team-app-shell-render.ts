@@ -378,7 +378,7 @@ function runtimeModeLabel(runtimeMode: string): string {
         return 'in-editor console runtime';
     }
     if (runtimeMode === 'standalone') {
-        return 'standalone Team App runtime';
+        return 'standalone Wizard runtime window';
     }
     return runtimeMode || 'runtime unresolved';
 }
@@ -582,7 +582,7 @@ export function renderTeamAppShell(
             ? `<p class="muted">${
                 state.runtimeMode === 'extension'
                     ? 'This shell stays inside VS Code and uses the extension-local Wizard runtime so chat, summary, and terminals remain in one place.'
-                    : 'This shell stays inside VS Code and reuses Team App automation and state without opening a separate app window by default.'
+                    : 'This shell stays inside VS Code and reuses the shared Wizard runtime contract without opening a separate window by default.'
             }</p>`
             : ''}
         ${state.lastError ? `<p class="error-box">${escapeHtml(state.lastError)}</p>` : ''}
@@ -590,7 +590,7 @@ export function renderTeamAppShell(
 
     <section class="panel-section fade-in" data-shell-section="startup-defaults">
         <h2>Startup Defaults</h2>
-        <p class="muted">These mirror Team App startup controls and apply to new or resumed work launched from this shell.</p>
+        <p class="muted">These mirror the shared Wizard runtime startup controls and apply to new or resumed work launched from this shell.</p>
         <div class="settings-grid responsive-grid responsive-2col">
             <label class="settings-field">
                 <span class="muted">Team Mode</span>

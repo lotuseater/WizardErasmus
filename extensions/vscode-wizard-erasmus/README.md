@@ -11,10 +11,12 @@ selection, and terminal transcripts inside VS Code.
 - starts a fresh Wizard session from the sidebar shell
 - keeps the live chat transcript in VS Code
 - shows the active summary and recent result snippets
+- adds a live-progress view so completed lanes, blockers, and open risks are visible mid-run
 - lets you switch between agent terminal lanes without leaving the editor
 - exposes recovery and runtime controls such as `Force Oversight`,
   `Run Health Sweep`, `Resume Paused Work`, `Flush Snapshot`, and
   `Restore Latest`
+- uses the **Sessions** tree as both a navigation surface and a compact progress summary
 - persists embedded sessions so a VS Code reload can restore them
 
 ## Runtime Modes
@@ -24,9 +26,9 @@ Use `wizard-erasmus.teamApp.mode` to choose the runtime path:
 - `extension`
   Default. Runs the Wizard shell inside VS Code with an extension-local runtime.
 - `console`
-  Uses the shared Team App console runtime, still inside VS Code.
+  Uses the shared Wizard console runtime, still inside VS Code.
 - `standalone`
-  Intentionally launches the external Team App window.
+  Intentionally opens the standalone Wizard runtime window.
 - `auto`
   Compatibility mode that resolves to the best available runtime.
 

@@ -19,6 +19,7 @@ This README focuses on the Team App plus the modern in-editor shell. For archite
 
 - keeps the Wizard runtime inside VS Code by default through the extension-local shell
 - shows chat, summary, and per-agent terminals in one in-editor view
+- adds a live-progress panel and tree counters so blocked, active, and completed lanes stay obvious mid-run
 - exposes the same core runtime controls you use in Team App, including restore, health sweep, oversight, terminal trace, launcher forcing, and model override
 - uses the **Sessions** tree as both a status view and a control surface
 
@@ -134,7 +135,7 @@ build-mac/debug/wizard_team_app.app/Contents/MacOS/wizard_team_app \
 - Watch Erasmus plan and Fenrus review in the **Chat** tab.
 - Click any agent in the tree on the left to see that agent's live output in **Terminals**.
 - In the VS Code `Wizard Erasmus` extension, the default path is now the **extension-local in-editor runtime**: chat, summary, and agent terminals stay inside VS Code without opening the standalone Team App window unless you explicitly switch the runtime mode.
-- Use the **Sessions** tree the same way there: clicking an agent focuses it in the in-editor runtime shell, and the tree item context menu exposes agent-scoped actions like interrupt, launcher reset, and model-family forcing.
+- Use the **Sessions** tree the same way there: clicking an agent focuses it in the in-editor runtime shell, and the tree item context menu exposes agent-scoped actions like interrupt, launcher reset, and model-family forcing. The tree root also mirrors active, blocked, and pending-lane counts so the shell and tree stay in sync.
 - For isolated visual testing of the extension, use [docs/visual_harness.md](docs/visual_harness.md) instead of the live profile.
 - Use the chat input at the bottom to reply to the leaders while the run is in progress.
 - Click **Restore...** in the toolbar to pick one of the 5 most recent saved sessions and continue it in a fresh window.
