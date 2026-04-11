@@ -1,0 +1,201 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+
+const moduleCtor = require('module') as { _load: (...args: unknown[]) => unknown };
+const moduleLoad = moduleCtor._load.bind(moduleCtor);
+
+const TreeItemCollapsibleState = { None: 0, Collapsed: 1, Expanded: 2 };
+
+class FakeTreeItem {
+    label: string;
+    description?: string;
+    tooltip?: string;
+    collapsibleState?: number;
+    iconPath?: unknown;
+    contextValue?: string;
+    command?: unknown;
+
+    constructor(label: string, collapsibleState?: number) {
+        this.label = label;
+        this.collapsibleState = collapsibleState;
+    }
+}
+
+class FakeThemeIcon {
+    constructor(public id: string) {}
+}
+
+class FakeEventEmitter<T> {
+    private listeners: Array<(event: T) => void> = [];
+    readonly event = (listener: (event: T) => void) => {
+        this.listeners.push(listener);
+        return { dispose: () => {} };
+    };
+    fire(event: T): void {
+        for (const listener of this.listeners) {
+            listener(event);
+        }
+    }
+    dispose(): void {
+        this.listeners = [];
+    }
+}
+
+function loadModule() {
+    const mockVscode = {
+        TreeItem: FakeTreeItem,
+        TreeItemCollapsibleState,
+        ThemeIcon: FakeThemeIcon,
+        EventEmitter: FakeEventEmitter,
+    };
+
+    moduleCtor._load = function patchedLoad(request: unknown, parent: unknown, isMain: unknown) {
+        if (request === 'vscode') {
+            return mockVscode;
+        }
+        return moduleLoad(request, parent, isMain);
+    };
+
+    for (const key of Object.keys(require.cache)) {
+        if (key.includes('team-app-session-tree')) {
+            delete require.cache[key];
+        }
+    }
+
+    return require('../src/team-app-session-tree') as typeof import('../src/team-app-session-tree');
+}
+
+function makeClient() {
+    const listeners: Array<() => void> = [];
+    return {
+        onDidChangeState(listener: () => void) {
+            listeners.push(listener);
+            return { dispose() {} };
+        },
+        getState() {
+            return {
+                sessionTitle: 'Runtime Session',
+                phase: 'running',
+                runtimeStatus: 'Connected',
+                runtimeMode: 'console',
+                runtimePath: '/repo/build-host/wizard_team_app_console',
+                selectedAgentId: 'fenrus',
+                selectedTerminalAgentId: 'erasmus',
+                pendingResumeCount: 2,
+                openIncidentCount: 1,
+                activeInstanceCount: 1,
+                activeInstances: [
+                    {
+                        runtime_mode: 'console',
+                        instance_id: 'instance-1',
+                        session_id: 'session-1',
+                        automation_prefix: 'wizard',
+                        pid: 4242,
+                        hwnd: 0,
+                        phase: 'running',
+                        cmd_path: '/tmp/wizard_cmd.json',
+                        resp_path: '/tmp/wizard_resp.jsonl',
+                        events_path: '/tmp/wizard_events.jsonl',
+                        artifact_dir: '/tmp/wizard_artifacts',
+                        run_artifact_dir: '/tmp/wizard_runs',
+                        run_log_path: '/tmp/wizard_runs/run.log',
+                        restore_state_path: '/tmp/wizard_runs/restore.json',
+                        heartbeat_ts: 10,
+                        last_activity_ts: 11,
+                    },
+                ],
+                agents: [
+                    {
+                        id: 'erasmus',
+                        title: 'Erasmus',
+                        status: 'running',
+                        statusReason: '',
+                        needsAttention: false,
+                        provider: 'codex',
+                        backend: 'pty',
+                        approvalState: '',
+                        protocolState: '',
+                        waitingForServer: false,
+                        serverWaitMs: 0,
+                        children: [
+                            {
+                                id: 'worker-1',
+                                title: 'worker 1',
+                                status: 'blocked',
+                                statusReason: 'Needs review',
+                                needsAttention: true,
+                                provider: 'codex',
+                                backend: 'pty',
+                                approvalState: '',
+                                protocolState: '',
+                                waitingForServer: false,
+                                serverWaitMs: 0,
+                                children: [],
+                            },
+                        ],
+                    },
+                ],
+                recentRestoreSessions: [
+                    {
+                        statePath: '/tmp/restore-a.json',
+                        runDir: '/tmp/run-a',
+                        sessionId: 'restore-a',
+                        sessionTitle: 'Restore A',
+                        taskExcerpt: 'Resume the review lane.',
+                        phase: 'saved',
+                        savedAt: 1712800000000,
+                        projectPath: '/repo',
+                        sessionPid: 0,
+                        shutdownState: 'clean',
+                    },
+                ],
+            };
+        },
+        emit() {
+            listeners.forEach((listener) => listener());
+        },
+    };
+}
+
+describe('team-app-session-tree', () => {
+    it('summarizes live shell state in the root and section nodes', () => {
+        const mod = loadModule();
+        const client = makeClient();
+        const provider = new mod.TeamAppSessionTreeProvider(client as never);
+
+        const roots = provider.getChildren() as unknown as Array<Record<string, unknown>>;
+        assert.equal(roots.length, 4);
+        assert.equal(roots[0].label, 'Runtime Session');
+        assert.equal(roots[0].description, 'running · console · 2 pending · 1 incidents');
+        assert.match(String(roots[0].tooltip), /Selected agent: fenrus/);
+        assert.match(String(roots[0].tooltip), /Terminal lane: erasmus/);
+
+        const agentSection = roots[2];
+        assert.equal(agentSection.label, 'Agents');
+        assert.equal(agentSection.description, '1 · 1 attention');
+
+        const restoreSection = roots[3];
+        assert.equal(restoreSection.label, 'Recent Restores');
+        assert.equal(restoreSection.description, '1');
+    });
+
+    it('shows richer instance and restore details in child nodes', () => {
+        const mod = loadModule();
+        const client = makeClient();
+        const provider = new mod.TeamAppSessionTreeProvider(client as never);
+
+        const roots = provider.getChildren() as unknown as Array<Record<string, unknown>>;
+        const activeChildren = provider.getChildren(roots[1] as never) as unknown as Array<Record<string, unknown>>;
+        assert.equal(activeChildren.length, 1);
+        assert.equal(activeChildren[0].description, 'console · running');
+        assert.match(String(activeChildren[0].tooltip), /restore \/tmp\/wizard_runs\/restore\.json/);
+
+        const restoreChildren = provider.getChildren(roots[3] as never) as unknown as Array<Record<string, unknown>>;
+        assert.equal(restoreChildren.length, 1);
+        assert.equal(restoreChildren[0].label, 'Restore A');
+        assert.match(String(restoreChildren[0].description), /saved/);
+        assert.match(String(restoreChildren[0].tooltip), /Resume the review lane\./);
+    });
+});
+
+moduleCtor._load = moduleLoad;
