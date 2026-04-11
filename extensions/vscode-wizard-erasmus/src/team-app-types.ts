@@ -62,6 +62,22 @@ export interface TeamAppPendingResumeAgent {
     detail: string;
 }
 
+export interface TeamAppSelectedAgentDetails {
+    agentId: string;
+    title: string;
+    status: string;
+    statusReason: string;
+    provider: string;
+    backend: string;
+    approvalState: string;
+    protocolState: string;
+    waitingForServer: boolean;
+    serverWaitMs: number;
+    assignment: string;
+    latestReview: string;
+    latestReviewSource: string;
+}
+
 export interface TeamAppRecentRestoreEntry {
     statePath: string;
     runDir: string;
@@ -124,6 +140,7 @@ export interface TeamAppShellState {
     terminalTitle: string;
     terminalMeta: string;
     terminalBody: string;
+    selectedAgentDetails?: TeamAppSelectedAgentDetails;
     openIncidentCount: number;
     pendingResumeCount: number;
     pendingResumeAgents: TeamAppPendingResumeAgent[];

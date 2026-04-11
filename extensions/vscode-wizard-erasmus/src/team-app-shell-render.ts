@@ -83,6 +83,49 @@ function healthBadges(state: TeamAppShellState): string {
     return badges.map((label) => `<span class="badge">${escapeHtml(label)}</span>`).join('');
 }
 
+function selectedAgentBadges(state: TeamAppShellState): string {
+    const selected = state.selectedAgentDetails;
+    if (!selected) {
+        return '';
+    }
+    const badges = [
+        `Status: ${selected.status}`,
+        selected.approvalState ? `Approval: ${selected.approvalState}` : '',
+        selected.protocolState ? `Protocol: ${selected.protocolState}` : '',
+        selected.provider ? `Provider: ${selected.provider}` : '',
+        selected.backend ? `Backend: ${selected.backend}` : '',
+        selected.waitingForServer && selected.serverWaitMs > 0
+            ? `Waiting: ${Math.round(selected.serverWaitMs / 100) / 10}s`
+            : '',
+    ].filter(Boolean);
+    return badges.map((label) => `<span class="badge">${escapeHtml(label)}</span>`).join('');
+}
+
+function selectedAgentPanel(state: TeamAppShellState): string {
+    const selected = state.selectedAgentDetails;
+    if (!selected) {
+        return '<p class="muted">Select an agent to see its current assignment and latest review context.</p>';
+    }
+    const assignment = selected.assignment
+        ? `<pre class="content-block">${escapeHtml(selected.assignment)}</pre>`
+        : '<p class="muted">No explicit assignment has been captured for this agent yet.</p>';
+    const latestReview = selected.latestReview
+        ? `<div><p class="muted"><strong>${escapeHtml(selected.latestReviewSource || 'Latest review')}:</strong></p><pre class="content-block">${escapeHtml(selected.latestReview)}</pre></div>`
+        : '<p class="muted">No supervisor review note is captured for this agent yet.</p>';
+    const reason = selected.statusReason
+        ? `<p class="muted"><strong>Status reason:</strong> ${escapeHtml(selected.statusReason)}</p>`
+        : '<p class="muted">No detailed status reason is currently available.</p>';
+
+    return `
+        <p><strong>${escapeHtml(selected.title)}</strong> <span class="muted">(${escapeHtml(selected.agentId)})</span></p>
+        <div class="chip-grid">${selectedAgentBadges(state)}</div>
+        ${reason}
+        <p class="muted"><strong>Current assignment</strong></p>
+        ${assignment}
+        ${latestReview}
+    `;
+}
+
 export function renderTeamAppShell(
     state: TeamAppShellState,
     webview: vscode.Webview,
@@ -170,6 +213,7 @@ export function renderTeamAppShell(
         </div>
         <div class="panel-section">
             <h2>Summary</h2>
+            <div class="content-block">${selectedAgentPanel(state)}</div>
             ${state.summaryText ? `<pre class="content-block">${escapeHtml(state.summaryText)}</pre>` : '<p class="muted">Summary becomes available after the Wizard runtime has something meaningful to report.</p>'}
             ${state.summaryDetail ? `<p class="muted">${escapeHtml(state.summaryDetail)}</p>` : ''}
         </div>

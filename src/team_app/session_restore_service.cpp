@@ -456,6 +456,11 @@ std::string SessionRestoreService::buildSnapshot(const SnapshotContext& context)
         {"subworker_strong_model_launches", context.wf.token_metrics.subworker_strong_model_launches},
         {"subworker_escalations", context.wf.token_metrics.subworker_escalations},
     };
+    json worker_subplans = json::object();
+    for (const auto& [agent_id, subplan] : context.wf.worker_subplan_states) {
+        worker_subplans[agent_id] = workerSubplanStateToJson(subplan);
+    }
+    snap["worker_subplan_states"] = worker_subplans;
     json completion_reviews = json::object();
     for (const auto& [agent_id, review] : context.wf.completion_review_states) {
         completion_reviews[agent_id] = completionReviewStateToJson(review);

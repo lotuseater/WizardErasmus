@@ -44,6 +44,19 @@ describe('team-app shell state', () => {
                     agent_waiting_for_server_by_agent: { 'worker-1': true },
                     agent_server_wait_ms_by_agent: { 'worker-1': 4200 },
                     tree_children_by_agent: { erasmus: ['worker-1'], 'worker-1': [] },
+                    worker_subplan_states: {
+                        'worker-1': {
+                            assignment: 'Review the launch profile defaults and verify the shared config path.',
+                            erasmus_review: 'Tighten the repro steps before changing defaults.',
+                            fenrus_review: 'Looks safe once the verification lane is explicit.',
+                        },
+                    },
+                    completion_review_states: {
+                        'worker-1': {
+                            primary_reviewer: 'erasmus',
+                            primary_review: 'Primary review says the worker can proceed.',
+                        },
+                    },
                     recent_restore_sessions: [
                         {
                             state_path: '/tmp/restore.json',
@@ -89,6 +102,10 @@ describe('team-app shell state', () => {
         assert.equal(state.lastActivityEvent, 'prompt_completed');
         assert.match(state.recentResultSummary, /review is complete/i);
         assert.match(state.statusLine, /Incidents: 2/);
+        assert.equal(state.selectedAgentDetails?.agentId, 'worker-1');
+        assert.match(state.selectedAgentDetails?.assignment || '', /launch profile defaults/i);
+        assert.match(state.selectedAgentDetails?.latestReview || '', /Primary review says/i);
+        assert.equal(state.selectedAgentDetails?.latestReviewSource, 'erasmus');
     });
 
     it('builds a disconnected shell state with the runtime hint', () => {

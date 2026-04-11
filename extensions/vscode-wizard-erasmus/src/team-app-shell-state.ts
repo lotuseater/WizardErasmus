@@ -6,6 +6,7 @@ import {
     TeamAppInspectResponse,
     TeamAppPendingResumeAgent,
     TeamAppRecentRestoreEntry,
+    TeamAppSelectedAgentDetails,
     TeamAppShellState,
     TeamAppSnapshot,
     TeamAppStoredConnection,
@@ -195,6 +196,72 @@ function firstAgentId(nodes: TeamAppAgentNode[]): string {
     return firstAgentId(nodes[0].children);
 }
 
+function findAgentNode(nodes: TeamAppAgentNode[], agentId: string): TeamAppAgentNode | undefined {
+    for (const node of nodes) {
+        if (node.id === agentId) {
+            return node;
+        }
+        const child = findAgentNode(node.children, agentId);
+        if (child) {
+            return child;
+        }
+    }
+    return undefined;
+}
+
+function buildSelectedAgentDetails(
+    snapshot: TeamAppSnapshot,
+    agents: TeamAppAgentNode[],
+    selectedAgentId: string,
+): TeamAppSelectedAgentDetails | undefined {
+    if (!selectedAgentId) {
+        return undefined;
+    }
+    const agent = findAgentNode(agents, selectedAgentId);
+    if (!agent) {
+        return undefined;
+    }
+    const workerSubplans = objectValue(snapshot.worker_subplan_states);
+    const subplan = objectValue(workerSubplans[selectedAgentId]);
+    const completionReviews = objectValue(snapshot.completion_review_states);
+    const completion = objectValue(completionReviews[selectedAgentId]);
+    const reviewCandidates = [
+        {
+            text: stringValue(completion.secondary_review),
+            source: stringValue(completion.secondary_reviewer, 'secondary review'),
+        },
+        {
+            text: stringValue(completion.primary_review),
+            source: stringValue(completion.primary_reviewer, 'primary review'),
+        },
+        {
+            text: stringValue(subplan.fenrus_review),
+            source: 'Fenrus review',
+        },
+        {
+            text: stringValue(subplan.erasmus_review),
+            source: 'Erasmus review',
+        },
+    ];
+    const latestReview = reviewCandidates.find((candidate) => candidate.text.trim());
+
+    return {
+        agentId: agent.id,
+        title: agent.title,
+        status: agent.status,
+        statusReason: agent.statusReason,
+        provider: agent.provider,
+        backend: agent.backend,
+        approvalState: agent.approvalState,
+        protocolState: agent.protocolState,
+        waitingForServer: agent.waitingForServer,
+        serverWaitMs: agent.serverWaitMs,
+        assignment: stringValue(subplan.assignment),
+        latestReview: latestReview?.text || '',
+        latestReviewSource: latestReview?.source || '',
+    };
+}
+
 function terminalMeta(snapshot: TeamAppSnapshot, selectedId: string): string {
     if (!selectedId) {
         return '';
@@ -345,6 +412,7 @@ export function shellStateFromInspect(
         terminalTitle: terminalTitle(selectedTerminalAgentId),
         terminalMeta: terminalMeta(snapshot, selectedTerminalAgentId),
         terminalBody,
+        selectedAgentDetails: buildSelectedAgentDetails(snapshot, agents, selectedAgentId),
         openIncidentCount,
         pendingResumeCount,
         pendingResumeAgents,

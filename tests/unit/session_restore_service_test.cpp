@@ -506,6 +506,7 @@ TEST(SessionRestoreServiceTest, BuildSnapshotProducesStableJsonForMinimalState) 
         {"tree_children_by_agent", json::object()},
         {"trust_status", "trusted"},
         {"window_title", "Wizard Team App"},
+        {"worker_subplan_states", json::object()},
     };
 
     EXPECT_EQ(actual, expected.dump());
