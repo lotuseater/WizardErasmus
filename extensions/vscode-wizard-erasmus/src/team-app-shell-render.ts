@@ -42,6 +42,7 @@ export interface TeamAppShellPresentation {
     blockedAgentCount: number;
     waitingAgentCount: number;
     liveProgressSnippet: string;
+    liveLaneCount: number;
     hasTerminalPanel: boolean;
     terminalHasContent: boolean;
     terminalPlaceholderVisible: boolean;
@@ -62,6 +63,9 @@ export interface TeamAppRenderedHtmlSummary {
     hasSecondaryLaunchControl: boolean;
     hasAttachLatestControl: boolean;
     hasTerminalSelectorControl: boolean;
+    hasLiveLaneCards: boolean;
+    liveLaneCardCount: number;
+    showsLiveLaneAssignments: boolean;
     showsRuntimeModeLabel: boolean;
     showsSelectedTerminalAgent: boolean;
     showsLatestChatSnippet: boolean;
@@ -77,6 +81,14 @@ interface LiveProgressSnapshot {
     completedCount: number;
     blockedCount: number;
     waitingCount: number;
+    laneCards: Array<{
+        agentId: string;
+        title: string;
+        status: string;
+        meta: string;
+        assignmentSnippet: string;
+        detailSnippet: string;
+    }>;
     completedLines: string[];
     blockerLines: string[];
     riskLines: string[];
@@ -305,12 +317,39 @@ function listRows(items: string[], emptyText: string): string {
     return items.slice(0, 5).map((item) => `<pre class="content-block">${escapeHtml(item)}</pre>`).join('');
 }
 
+function liveProgressLaneRows(lanes: LiveProgressSnapshot['laneCards']): string {
+    if (lanes.length === 0) {
+        return '<p class="muted">Worker lanes will appear here once the runtime has assigned them.</p>';
+    }
+    return lanes.map((lane) => `
+        <div class="chat-row" data-live-progress-agent="${escapeHtml(lane.agentId)}">
+            <div class="chat-sender">${escapeHtml(lane.title)}</div>
+            <pre class="chat-text">${escapeHtml(
+                [lane.status, lane.meta, lane.assignmentSnippet, lane.detailSnippet]
+                    .filter(Boolean)
+                    .join(' · '),
+            )}</pre>
+        </div>
+    `).join('');
+}
+
 function buildLiveProgressSnapshot(state: TeamAppShellState): LiveProgressSnapshot {
     const agents = flattenAgents(state.agents);
+    const workerAgents = agents.filter((agent) => !new Set(['wizard-main', 'erasmus', 'fenrus']).has(agent.id));
     const completedAgents = agents.filter((agent) => isCompletedStatus(agent.status));
     const blockedAgents = agents.filter((agent) => agent.needsAttention || isBlockedStatus(agent.status));
     const waitingAgents = agents.filter((agent) => agent.waitingForServer);
     const pendingResumeAgentIds = new Set(state.pendingResumeAgents.map((entry) => entry.agentId));
+    const laneCards = workerAgents.map((agent) => ({
+        agentId: agent.id,
+        title: agent.title,
+        status: agent.status || 'idle',
+        meta: [agent.provider, agent.backend, agent.waitingForServer ? `waiting ${Math.round(agent.serverWaitMs / 100) / 10}s` : '']
+            .filter(Boolean)
+            .join(' · '),
+        assignmentSnippet: snippet(agent.assignment || '', 120),
+        detailSnippet: snippet(agent.statusReason || agent.latestReview || '', 140),
+    }));
     const completedLines = completedAgents.map((agent) =>
         `${agent.title}: ${agent.statusReason || agent.status || 'completed'}`);
     const blockerLines = [
@@ -345,11 +384,14 @@ function buildLiveProgressSnapshot(state: TeamAppShellState): LiveProgressSnapsh
     const evidenceSnippet = blockerLines[0]
         || riskLines[0]
         || completedLines[0]
+        || laneCards[0]?.detailSnippet
+        || laneCards[0]?.assignmentSnippet
         || latestVerifiedText;
     return {
         completedCount: completedAgents.length,
         blockedCount: Math.max(blockerLines.length, blockedAgents.length),
         waitingCount: waitingAgents.length,
+        laneCards,
         completedLines,
         blockerLines,
         riskLines,
@@ -463,6 +505,7 @@ export function describeTeamAppShellPresentation(state: TeamAppShellState): Team
         blockedAgentCount: liveProgress.blockedCount,
         waitingAgentCount: liveProgress.waitingCount,
         liveProgressSnippet: liveProgress.evidenceSnippet,
+        liveLaneCount: liveProgress.laneCards.length,
         hasTerminalPanel: true,
         terminalHasContent: Boolean(state.terminalBody.trim()),
         terminalPlaceholderVisible: !state.terminalBody.trim(),
@@ -500,6 +543,9 @@ export function summarizeRenderedTeamAppShell(
         hasSecondaryLaunchControl: html.includes('data-shell-control="launch-secondary"'),
         hasAttachLatestControl: html.includes('data-shell-control="attach-latest"'),
         hasTerminalSelectorControl: html.includes('data-shell-control="terminal-selector"'),
+        hasLiveLaneCards: html.includes('data-live-progress-agent="'),
+        liveLaneCardCount: html.match(/data-live-progress-agent="/g)?.length ?? 0,
+        showsLiveLaneAssignments: html.includes('data-live-progress-agent="') && html.includes('Current lanes'),
         showsRuntimeModeLabel: includesEscapedValue(html, presentation.runtimeModeLabel),
         showsSelectedTerminalAgent: Boolean(presentation.selectedTerminalAgentId)
             && html.includes(`data-agent="${escapeHtml(presentation.selectedTerminalAgentId)}"`),
@@ -701,6 +747,8 @@ export function renderTeamAppShell(
                 <span class="badge">Blocked: ${escapeHtml(String(liveProgress.blockedCount))}</span>
                 <span class="badge">Waiting: ${escapeHtml(String(liveProgress.waitingCount))}</span>
             </div>
+            <p class="muted"><strong>Current lanes</strong></p>
+            ${liveProgressLaneRows(liveProgress.laneCards)}
             ${liveProgress.latestVerifiedText
                 ? `<p class="muted"><strong>Latest verified output</strong></p><pre class="content-block">${escapeHtml(liveProgress.latestVerifiedText)}</pre>`
                 : '<p class="muted">Verified output excerpts will appear here once the runtime has something concrete to report.</p>'}

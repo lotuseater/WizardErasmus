@@ -600,14 +600,19 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                         "hasChatSection": True,
                         "hasSummarySection": True,
                         "hasHealthRecoverySection": True,
+                        "hasLiveProgressSection": True,
                         "hasTerminalSection": True,
                         "hasPrimaryLaunchControl": True,
                         "hasSecondaryLaunchControl": True,
                         "hasTerminalSelectorControl": True,
+                        "hasLiveLaneCards": True,
+                        "liveLaneCardCount": 3,
+                        "showsLiveLaneAssignments": True,
                         "showsRuntimeModeLabel": True,
                         "showsSelectedTerminalAgent": True,
                         "showsLatestChatSnippet": True,
                         "showsSummarySnippet": True,
+                        "showsLiveProgressSnippet": True,
                         "showsTerminalSnippet": True,
                         "showsSelectedAgentAssignmentSnippet": False,
                         "showsSelectedAgentReviewSnippet": False,
@@ -627,9 +632,11 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                         "hasChatPanel": True,
                         "chatHasContent": True,
                         "chatPlaceholderVisible": False,
-                        "hasSummaryPanel": True,
-                        "summaryHasContent": True,
-                        "summaryPlaceholderVisible": False,
+                            "hasSummaryPanel": True,
+                            "summaryHasContent": True,
+                            "summaryPlaceholderVisible": False,
+                            "hasLiveProgressPanel": True,
+                            "liveLaneCount": 3,
                             "hasTerminalPanel": True,
                             "terminalHasContent": True,
                             "terminalPlaceholderVisible": False,
@@ -778,6 +785,8 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
     assert validation["in_editor_launch_labels_ok"] is True
     assert validation["terminal_selector_ok"] is True
     assert validation["rendered_html_summary_ok"] is True
+    assert validation["live_lane_cards_ok"] is True
+    assert validation["live_lane_assignments_ok"] is True
     assert validation["rendered_terminal_selector_ok"] is True
     assert validation["rendered_content_evidence_ok"] is True
     assert validation["rendered_terminal_lane_ok"] is True

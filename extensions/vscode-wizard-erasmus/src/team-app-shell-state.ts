@@ -143,6 +143,36 @@ function buildAgentTree(snapshot: TeamAppSnapshot): TeamAppAgentNode[] {
     const protocols = objectOfStrings(snapshot.agent_protocol_state_by_agent);
     const waits = objectOfBooleans(snapshot.agent_waiting_for_server_by_agent);
     const waitMs = objectOfNumbers(snapshot.agent_server_wait_ms_by_agent);
+    const workerSubplans = objectValue(snapshot.worker_subplan_states);
+    const completionReviews = objectValue(snapshot.completion_review_states);
+
+    const latestReviewForAgent = (agentId: string): { text: string; source: string } => {
+        const subplan = objectValue(workerSubplans[agentId]);
+        const completion = objectValue(completionReviews[agentId]);
+        const reviewCandidates = [
+            {
+                text: stringValue(completion.secondary_review),
+                source: stringValue(completion.secondary_reviewer, 'secondary review'),
+            },
+            {
+                text: stringValue(completion.primary_review),
+                source: stringValue(completion.primary_reviewer, 'primary review'),
+            },
+            {
+                text: stringValue(subplan.fenrus_review),
+                source: 'Fenrus review',
+            },
+            {
+                text: stringValue(subplan.erasmus_review),
+                source: 'Erasmus review',
+            },
+        ];
+        const latestReview = reviewCandidates.find((candidate) => candidate.text.trim());
+        return {
+            text: latestReview?.text || '',
+            source: latestReview?.source || '',
+        };
+    };
 
     const allIds = new Set<string>([
         ...Object.keys(statuses),
@@ -164,6 +194,8 @@ function buildAgentTree(snapshot: TeamAppSnapshot): TeamAppAgentNode[] {
         const childIdsForAgent = Array.isArray(childrenByAgent[agentId])
             ? (childrenByAgent[agentId] as unknown[]).filter((value): value is string => typeof value === 'string')
             : [];
+        const subplan = objectValue(workerSubplans[agentId]);
+        const latestReview = latestReviewForAgent(agentId);
         return {
             id: agentId,
             title: agentId === 'erasmus'
@@ -173,6 +205,9 @@ function buildAgentTree(snapshot: TeamAppSnapshot): TeamAppAgentNode[] {
                     : agentId.replace(/[-_]/g, ' '),
             status: statuses[agentId] || 'idle',
             statusReason: statusReasons[agentId] || '',
+            assignment: stringValue(subplan.assignment),
+            latestReview: latestReview.text,
+            latestReviewSource: latestReview.source,
             needsAttention: needsAttention[agentId] || false,
             provider: providers[agentId] || '',
             backend: backends[agentId] || '',
@@ -269,9 +304,9 @@ function buildSelectedAgentDetails(
         reasoningEffort: stringValue(desiredProfile.reasoning_effort),
         usesDefaultProfile: booleanValue(desiredProfile.use_default, true),
         followsDefaultLauncher: booleanValue(desiredProfile.follow_default_launcher),
-        assignment: stringValue(subplan.assignment),
-        latestReview: latestReview?.text || '',
-        latestReviewSource: latestReview?.source || '',
+        assignment: agent.assignment || stringValue(subplan.assignment),
+        latestReview: agent.latestReview || latestReview?.text || '',
+        latestReviewSource: agent.latestReviewSource || latestReview?.source || '',
     };
 }
 

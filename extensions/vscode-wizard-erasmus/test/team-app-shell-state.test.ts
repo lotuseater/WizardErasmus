@@ -224,6 +224,7 @@ describe('team-app shell state', () => {
         assert.equal(presentation.blockedAgentCount, 0);
         assert.equal(presentation.waitingAgentCount, 0);
         assert.equal(presentation.liveProgressSnippet, 'Summary body');
+        assert.equal(presentation.liveLaneCount, 1);
         assert.equal(presentation.hasTerminalSelector, true);
         assert.equal(presentation.terminalSelectableCount, 1);
         assert.equal(presentation.hasStartupPanel, true);
@@ -266,6 +267,9 @@ describe('team-app shell state', () => {
         assert.equal(renderedSummary.hasSecondaryLaunchControl, true);
         assert.equal(renderedSummary.hasAttachLatestControl, true);
         assert.equal(renderedSummary.hasTerminalSelectorControl, true);
+        assert.equal(renderedSummary.hasLiveLaneCards, true);
+        assert.equal(renderedSummary.liveLaneCardCount, 1);
+        assert.equal(renderedSummary.showsLiveLaneAssignments, true);
         assert.equal(renderedSummary.showsRuntimeModeLabel, true);
         assert.equal(renderedSummary.showsSelectedTerminalAgent, true);
         assert.equal(renderedSummary.showsLatestChatSnippet, true);
@@ -293,7 +297,11 @@ describe('team-app shell state', () => {
         const renderedSummary = summarizeRenderedTeamAppShell(html, presentation);
 
         assert.equal(presentation.showsAttachLatestControl, false);
+        assert.equal(presentation.liveLaneCount, 0);
         assert.equal(renderedSummary.hasAttachLatestControl, false);
+        assert.equal(renderedSummary.hasLiveLaneCards, false);
+        assert.equal(renderedSummary.liveLaneCardCount, 0);
+        assert.equal(renderedSummary.showsLiveLaneAssignments, false);
         assert.doesNotMatch(html, /Attach Latest/);
     });
 });

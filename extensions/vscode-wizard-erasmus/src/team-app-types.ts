@@ -125,6 +125,9 @@ export interface TeamAppAgentNode {
     title: string;
     status: string;
     statusReason: string;
+    assignment?: string;
+    latestReview?: string;
+    latestReviewSource?: string;
     needsAttention: boolean;
     provider: string;
     backend: string;
