@@ -71,7 +71,10 @@ def test_extension_sources_for_suite_are_scoped(monkeypatch, tmp_path):
 
 
 def test_suite_requests_for_returns_expected_steps():
-    assert [action for action, _ in MODULE.suite_requests_for("wizard")] == ["openWizardShell", "getWindowState"]
+    wizard_steps = MODULE.suite_requests_for("wizard")
+    assert [action for action, _ in wizard_steps] == ["openWizardShell", "executeCommand", "executeCommand", "getWindowState"]
+    assert json.loads(wizard_steps[1][1])["command"] == "wizard-erasmus.beginSessionWithPrompt"
+    assert json.loads(wizard_steps[2][1])["command"] == "wizard-erasmus.inspectState"
     assert [action for action, _ in MODULE.suite_requests_for("codex")] == ["openCodexSidebar", "newCodexChat", "getWindowState"]
     assert [action for action, _ in MODULE.suite_requests_for("claude")] == ["openClaudeSidebar", "newClaudeConversation", "focusClaude", "getWindowState"]
     assert [action for action, _ in MODULE.suite_requests_for("team-app")] == ["snapshot", "inspect"]
@@ -191,6 +194,70 @@ def test_command_run_suite_executes_ping_then_suite_actions(monkeypatch, tmp_pat
         (4, "getWindowState", ""),
     ]
     assert saved["last_request_seq"] == 4
+
+
+def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
+    run_root = tmp_path / "wizard-run"
+    team_app_root = run_root / "team-app"
+    harness_instance = team_app_root / "_wizard_ext_abc" / "transient"
+    harness_instance.mkdir(parents=True)
+
+    validation = MODULE.validate_suite_results(run_root, "wizard", [
+        {
+            "action": "executeCommand",
+            "payload": {
+                "executed": "wizard-erasmus.inspectState",
+                "result": {
+                    "state": {
+                        "runtimeMode": "standalone",
+                        "activeInstances": [
+                            {
+                                "artifact_dir": str(harness_instance),
+                                "cmd_path": str(harness_instance / "cmd.json"),
+                                "resp_path": str(harness_instance / "resp.jsonl"),
+                                "events_path": str(harness_instance / "events.jsonl"),
+                                "run_artifact_dir": str(team_app_root / "_wizard_ext_abc" / "runs"),
+                            },
+                        ],
+                    },
+                },
+            },
+        },
+    ])
+
+    assert validation["ok"] is True
+    assert validation["runtime_mode_ok"] is True
+    assert validation["harness_local_instance"] is True
+
+
+def test_validate_suite_results_rejects_nonlocal_wizard_instance(tmp_path):
+    run_root = tmp_path / "wizard-run"
+
+    validation = MODULE.validate_suite_results(run_root, "wizard", [
+        {
+            "action": "executeCommand",
+            "payload": {
+                "executed": "wizard-erasmus.inspectState",
+                "result": {
+                    "state": {
+                        "runtimeMode": "standalone",
+                        "activeInstances": [
+                            {
+                                "artifact_dir": "/tmp/wizard_team_app/transient/foreign",
+                                "cmd_path": "/tmp/wizard_team_app/transient/foreign/cmd.json",
+                                "resp_path": "/tmp/wizard_team_app/transient/foreign/resp.jsonl",
+                                "events_path": "/tmp/wizard_team_app/transient/foreign/events.jsonl",
+                                "run_artifact_dir": "/tmp/wizard_team_app/runs/foreign",
+                            },
+                        ],
+                    },
+                },
+            },
+        },
+    ])
+
+    assert validation["ok"] is False
+    assert validation["harness_local_instance"] is False
 
 
 def test_command_smoke_control_team_app_uses_snapshot_and_inspect(monkeypatch, tmp_path):

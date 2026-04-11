@@ -8,6 +8,8 @@ import { disconnectedShellState, shellStateFromInspect, withActiveInstances } fr
 import {
     activeBeaconPath,
     buildAutomationPaths,
+    filterActiveInstancesForArtifactRoot,
+    loadTeamAppSettings,
     makeAutomationPrefix,
     readActiveInstances,
     resolveTeamAppRuntime,
@@ -53,6 +55,14 @@ function instanceIdFromResponse(response: AutomationResponseEnvelope): string | 
         : typeof response.session_id === 'string'
             ? response.session_id
             : undefined;
+}
+
+function artifactRootOverride(context: vscode.ExtensionContext): string | undefined {
+    try {
+        return resolveTeamAppRuntime(context).artifactRoot;
+    } catch {
+        return loadTeamAppSettings(context).artifactRoot;
+    }
 }
 
 export class TeamAppClient implements vscode.Disposable {
@@ -109,7 +119,7 @@ export class TeamAppClient implements vscode.Disposable {
             }
         })();
 
-        const entries = readActiveInstances()
+        const entries = this.listActiveInstances()
             .filter((entry) => fs.existsSync(entry.cmd_path) && fs.existsSync(path.dirname(entry.cmd_path)))
             .sort((left, right) => (right.heartbeat_ts || 0) - (left.heartbeat_ts || 0));
 
@@ -236,7 +246,10 @@ export class TeamAppClient implements vscode.Disposable {
     }
 
     listActiveInstances(): TeamAppActiveInstance[] {
-        return readActiveInstances()
+        return filterActiveInstancesForArtifactRoot(
+            readActiveInstances(),
+            artifactRootOverride(this.context),
+        )
             .sort((left, right) => (right.heartbeat_ts || 0) - (left.heartbeat_ts || 0));
     }
 
@@ -393,7 +406,7 @@ export class TeamAppClient implements vscode.Disposable {
             state,
             runtime,
             activeBeaconPath: activeBeaconPath(),
-            activeInstances: readActiveInstances(),
+            activeInstances: this.listActiveInstances(),
             storedConnection: this.connection || null,
         };
     }

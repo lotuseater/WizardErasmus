@@ -75,6 +75,32 @@ function firstExisting(candidates: string[]): string | undefined {
     return undefined;
 }
 
+function pathWithinRoot(candidatePath: string | undefined, rootPath: string): boolean {
+    if (!candidatePath) {
+        return false;
+    }
+    const relative = path.relative(rootPath, path.resolve(candidatePath));
+    return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+}
+
+export function filterActiveInstancesForArtifactRoot(
+    entries: TeamAppActiveInstance[],
+    artifactRoot?: string,
+): TeamAppActiveInstance[] {
+    if (!artifactRoot) {
+        return entries;
+    }
+    const resolvedRoot = path.resolve(artifactRoot);
+    return entries.filter((entry) => (
+        pathWithinRoot(entry.artifact_dir, resolvedRoot)
+        || pathWithinRoot(entry.cmd_path, resolvedRoot)
+        || pathWithinRoot(entry.resp_path, resolvedRoot)
+        || pathWithinRoot(entry.events_path, resolvedRoot)
+        || pathWithinRoot(entry.run_artifact_dir, resolvedRoot)
+        || pathWithinRoot(entry.restore_state_path, resolvedRoot)
+    ));
+}
+
 export function loadTeamAppSettings(context: vscode.ExtensionContext): TeamAppExtensionSettings {
     const config = vscode.workspace.getConfiguration('wizard-erasmus');
     return {

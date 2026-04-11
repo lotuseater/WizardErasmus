@@ -42,6 +42,16 @@ The staged extensions are suite-scoped:
 - `claude` also stages the latest installed Anthropic VS Code extension, when present
 - `wizard` and `team-app` stay lean and do not auto-stage Codex or Claude extensions
 
+For the `wizard` suite, `prepare` also writes isolated Team App settings into
+the disposable VS Code profile:
+
+- `wizard-erasmus.teamApp.mode = standalone`
+- `wizard-erasmus.teamApp.harnessArtifactRoot = <run-root>/team-app`
+
+That keeps the modernized Wizard extension pointed at the standalone Team App
+runtime while scoping its automation artifacts and visible active instances to
+the harness run root.
+
 ## Launch
 
 ```bash
@@ -137,10 +147,14 @@ python scripts/visual_agent_harness.py run-suite \
 
 Current suite flows are:
 
-- `wizard`: `ping`, `openWizardShell`, `getWindowState`
+- `wizard`: `ping`, `openWizardShell`, `beginSessionWithPrompt`, `inspectState`, `getWindowState`
 - `codex`: `ping`, `openCodexSidebar`, `newCodexChat`, `getWindowState`
 - `claude`: `ping`, `openClaudeSidebar`, `newClaudeConversation`, `focusClaude`, `getWindowState`
 - `team-app`: `snapshot`, `inspect`
+
+The `wizard` suite is stricter than a pure UI smoke now. It returns non-zero if
+the inspected shell state does not show a `standalone` runtime with at least one
+active Team App instance rooted under `<run-root>/team-app/`.
 
 ## Control Channel
 

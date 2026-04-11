@@ -253,7 +253,13 @@ def command_prepare(args: argparse.Namespace) -> int:
 
     workspace_path = Path(args.workspace_path).resolve()
     workspace_file = prepare_workspace(run_root, workspace_path)
-    settings_path = prepare_settings(run_root)
+    extra_settings: dict[str, object] = {}
+    if args.suite == "wizard":
+        extra_settings.update({
+            "wizard-erasmus.teamApp.mode": "standalone",
+            "wizard-erasmus.teamApp.harnessArtifactRoot": str((run_root / "team-app").resolve()),
+        })
+    settings_path = prepare_settings(run_root, extra_settings or None)
     extensions_dir = run_root / "extensions"
 
     staged: list[Path] = []
@@ -573,10 +579,21 @@ def _send_request(
     raise TimeoutError(f"no harness response for seq={next_seq} action={action}")
 
 
+def wizard_suite_prompt() -> str:
+    return "Summarize the repo structure and assign exactly three worker lanes without editing files."
+
+
 def suite_requests_for(suite: str) -> list[tuple[str, str]]:
     if suite == "wizard":
         return [
             ("openWizardShell", ""),
+            ("executeCommand", json.dumps({
+                "command": "wizard-erasmus.beginSessionWithPrompt",
+                "args": [wizard_suite_prompt()],
+            })),
+            ("executeCommand", json.dumps({
+                "command": "wizard-erasmus.inspectState",
+            })),
             ("getWindowState", ""),
         ]
     if suite == "codex":
@@ -598,6 +615,53 @@ def suite_requests_for(suite: str) -> list[tuple[str, str]]:
             ("inspect", ""),
         ]
     raise ValueError(f"unsupported suite: {suite}")
+
+
+def _path_within_root(candidate: str, root: Path) -> bool:
+    if not candidate:
+        return False
+    try:
+        Path(candidate).resolve().relative_to(root.resolve())
+        return True
+    except Exception:
+        return False
+
+
+def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> dict[str, object]:
+    if suite != "wizard":
+        return {"ok": True}
+
+    inspect_result = next(
+        (
+            item for item in results
+            if item.get("action") == "executeCommand"
+            and item.get("payload", {}).get("executed") == "wizard-erasmus.inspectState"
+        ),
+        None,
+    )
+    if inspect_result is None:
+        return {
+            "ok": False,
+            "reason": "missing wizard inspectState result",
+        }
+
+    state = inspect_result.get("payload", {}).get("result", {}).get("state", {})
+    runtime_mode_ok = state.get("runtimeMode") == "standalone"
+    harness_root = (run_root / "team-app").resolve()
+    active_instances = state.get("activeInstances", [])
+    harness_local_instance = any(
+        isinstance(entry, dict) and any(
+            isinstance(entry.get(key), str) and _path_within_root(entry.get(key), harness_root)
+            for key in ("artifact_dir", "cmd_path", "resp_path", "events_path", "run_artifact_dir")
+        )
+        for entry in active_instances
+    )
+    return {
+        "ok": runtime_mode_ok and harness_local_instance,
+        "runtime_mode_ok": runtime_mode_ok,
+        "harness_local_instance": harness_local_instance,
+        "active_instance_count": len(active_instances) if isinstance(active_instances, list) else 0,
+    }
 
 
 def command_smoke_control(args: argparse.Namespace) -> int:
@@ -652,11 +716,13 @@ def command_run_suite(args: argparse.Namespace) -> int:
             results.append(_send_request(run_root, request_path, response_path, next_seq, action, args_json, args.timeout))
     state["last_request_seq"] = next_seq
     write_json(run_root / "state.json", state)
+    validation = validate_suite_results(run_root, suite, results)
     print(json.dumps({
         "suite": suite,
         "steps": results,
+        "validation": validation,
     }, indent=2))
-    return 0
+    return 0 if validation.get("ok", True) else 2
 
 
 def command_teardown(args: argparse.Namespace) -> int:

@@ -86,6 +86,7 @@ function loadTeamAppClientModule(overrides: {
     readActiveInstances?: () => unknown[];
     resolveTeamAppRuntime?: () => unknown;
     spawn?: () => { pid?: number; unref: () => void };
+    artifactRoot?: string;
 }) {
     const mockVscode = {
         EventEmitter: makeEmitterClass(),
@@ -100,12 +101,22 @@ function loadTeamAppClientModule(overrides: {
             return {
                 activeBeaconPath: () => '/tmp/active_instances.json',
                 buildAutomationPaths: actualResolver.buildAutomationPaths,
+                filterActiveInstancesForArtifactRoot: actualResolver.filterActiveInstancesForArtifactRoot,
+                loadTeamAppSettings: () => ({
+                    projectRoot: undefined,
+                    pythonPath: 'python',
+                    mode: 'auto',
+                    standalonePath: undefined,
+                    consolePath: undefined,
+                    artifactRoot: overrides.artifactRoot,
+                }),
                 makeAutomationPrefix: actualResolver.makeAutomationPrefix,
                 readActiveInstances: overrides.readActiveInstances || (() => []),
                 resolveTeamAppRuntime: overrides.resolveTeamAppRuntime || (() => ({
                     repoRoot: '/repo',
                     mode: 'standalone',
                     executablePath: '/repo/build-host/wizard_team_app',
+                    artifactRoot: overrides.artifactRoot,
                 })),
             };
         }
@@ -301,6 +312,63 @@ describe('team-app client', () => {
 
         assert.equal(launchCalls, 1);
         assert.equal(state.sessionTitle, 'Launched Session');
+
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+        moduleCtor._load = moduleLoad;
+    });
+
+    it('filters active instances to the configured harness artifact root', async () => {
+        const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-team-app-client-'));
+        const harnessRoot = path.join(tempRoot, 'harness-root');
+        const harnessConnection = makeConnection(harnessRoot, 'harness');
+        const foreignConnection = makeConnection(path.join(tempRoot, 'foreign-root'), 'foreign');
+
+        const activeInstances = [
+            {
+                instance_id: 'foreign-instance',
+                session_id: 'foreign-session',
+                automation_prefix: 'foreign',
+                pid: 200,
+                hwnd: 0,
+                phase: 'running',
+                cmd_path: foreignConnection.cmdPath,
+                resp_path: foreignConnection.respPath,
+                events_path: foreignConnection.eventsPath,
+                artifact_dir: foreignConnection.artifactDir,
+                run_artifact_dir: foreignConnection.runArtifactDir,
+                run_log_path: path.join(foreignConnection.runArtifactDir, 'run.log'),
+                restore_state_path: path.join(foreignConnection.runArtifactDir, 'restore.json'),
+                heartbeat_ts: 30,
+                last_activity_ts: 30,
+            },
+            {
+                instance_id: 'harness-instance',
+                session_id: 'harness-session',
+                automation_prefix: 'harness',
+                pid: 201,
+                hwnd: 0,
+                phase: 'running',
+                cmd_path: harnessConnection.cmdPath,
+                resp_path: harnessConnection.respPath,
+                events_path: harnessConnection.eventsPath,
+                artifact_dir: harnessConnection.artifactDir,
+                run_artifact_dir: harnessConnection.runArtifactDir,
+                run_log_path: path.join(harnessConnection.runArtifactDir, 'run.log'),
+                restore_state_path: path.join(harnessConnection.runArtifactDir, 'restore.json'),
+                heartbeat_ts: 40,
+                last_activity_ts: 40,
+            },
+        ];
+
+        const mod = loadTeamAppClientModule({
+            readActiveInstances: () => activeInstances,
+            artifactRoot: harnessRoot,
+        });
+        const client = new mod.TeamAppClient(makeContext(new Map()) as never, { appendLine() {} } as never);
+        const state = await client.refresh({ autoLaunch: false });
+
+        assert.equal(state.activeInstances.length, 1);
+        assert.equal(state.activeInstances[0]?.instance_id, 'harness-instance');
 
         fs.rmSync(tempRoot, { recursive: true, force: true });
         moduleCtor._load = moduleLoad;
