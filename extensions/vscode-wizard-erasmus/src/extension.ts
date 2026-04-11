@@ -258,7 +258,7 @@ export function activate(context: vscode.ExtensionContext) {
     const retired = async (command: string): Promise<void> => {
         await shellProvider.open();
         await vscode.window.showWarningMessage(
-            `The legacy "${command}" workflow is retired. Use the Wizard runtime shell or the standalone Wizard app for orchestration and recovery actions.`,
+            `The legacy "${command}" workflow is retired. Use the in-editor Wizard runtime shell for normal orchestration and recovery work. Reach for the standalone app only when you intentionally want a separate window.`,
         );
     };
 

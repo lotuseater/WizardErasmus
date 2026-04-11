@@ -138,7 +138,7 @@ export function resolveTeamAppRuntime(context: vscode.ExtensionContext): TeamApp
 
     if (useMode === 'standalone') {
         if (!detectedStandalone) {
-            throw new Error('The standalone Wizard app was requested but no executable was found.');
+            throw new Error('The standalone Wizard runtime was requested but no executable was found.');
         }
         return {
             repoRoot,
