@@ -148,7 +148,7 @@ python scripts/visual_agent_harness.py run-suite \
 
 Current suite flows are:
 
-- `wizard`: `ping`, `openWizardShell`, `launchWizardRuntime`, `refreshWizardShell`, `startWizardSession`, `sendWizardFollowUp`, `setWizardTerminalTrace`, `selectWizardTerminalAgent`, `forceWizardOversight`, `runWizardHealthSweep`, `flushWizardSnapshot`, `inspectWizardState`, `inspectWizardShellPresentation`, `inspectWizardSessionTree`, `getWindowState`
+- `wizard`: `ping`, `openWizardShell`, `launchWizardRuntime`, `refreshWizardShell`, `startWizardSession`, `sendWizardFollowUp`, `setWizardTerminalTrace`, `selectWizardTerminalAgent`, `forceWizardOversight`, `runWizardHealthSweep`, `flushWizardSnapshot`, `inspectWizardState`, `inspectWizardShellPresentation`, `inspectWizardSessionTree`, `invokeWizardTreePrimaryAction` for an agent node, `invokeWizardTreePrimaryAction` for an active-instance node, `getWindowState`
 - `codex`: `ping`, `openCodexSidebar`, `newCodexChat`, `getWindowState`
 - `claude`: `ping`, `openClaudeSidebar`, `newClaudeConversation`, `focusClaude`, `getWindowState`
 - `team-app`: `snapshot`, `inspect`
@@ -173,7 +173,9 @@ instead of trusting state-only flags.
 
 The `wizard` suite also inspects the Sessions tree so the harness can verify
 that the tree mirrors the live runtime shell summary instead of only checking
-the main webview.
+the main webview. It now also invokes primary actions from that tree, so the
+isolated lane verifies that the product extension can use the Sessions tree as
+a real control surface rather than a passive status list.
 
 ## Control Channel
 
@@ -214,6 +216,7 @@ accepts high-level actions via `request.json`. Responses are appended to
 - `inspectWizardState`
 - `inspectWizardShellPresentation`
 - `inspectWizardSessionTree`
+- `invokeWizardTreePrimaryAction`
 - `restoreWizardSession`
 - `getWindowState`
 - `executeCommand`

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { describe, it } from 'node:test';
 
 const moduleCtor = require('module') as { _load: (...args: unknown[]) => unknown };
@@ -16,10 +17,13 @@ class FakeEventEmitter<T> {
     dispose(): void { this.listeners = []; }
 }
 
-function loadWithMockVscode() {
+function loadWithMockVscode(overrides: { spawn?: (...args: unknown[]) => unknown } = {}) {
     moduleCtor._load = function patchedLoad(request: unknown, parent: unknown, isMain: unknown) {
         if (request === 'vscode') {
             return { EventEmitter: FakeEventEmitter };
+        }
+        if (request === 'child_process' && overrides.spawn) {
+            return { spawn: overrides.spawn };
         }
         return moduleLoad(request, parent, isMain);
     };
@@ -204,6 +208,57 @@ describe('AgentProcess properties', () => {
         assert.equal(typeof proc.output, 'string');
         assert.equal(typeof proc.lineCount, 'number');
         assert.ok(Array.isArray(proc.getOutputLines()));
+        registry.dispose();
+    });
+
+    it('ignores EPIPE from stdin when a prompt-backed CLI exits immediately', async () => {
+        class FakeWritable extends EventEmitter {
+            writable = true;
+            destroyed = false;
+            writableEnded = false;
+
+            write() {
+                queueMicrotask(() => {
+                    const error = new Error('write EPIPE') as NodeJS.ErrnoException;
+                    error.code = 'EPIPE';
+                    this.emit('error', error);
+                });
+                return true;
+            }
+
+            end() {
+                this.writableEnded = true;
+            }
+        }
+
+        class FakeReadable extends EventEmitter {}
+        class FakeChildProcess extends EventEmitter {
+            stdin = new FakeWritable();
+            stdout = new FakeReadable();
+            stderr = new FakeReadable();
+            killed = false;
+            kill() {
+                this.killed = true;
+                return true;
+            }
+        }
+
+        const child = new FakeChildProcess();
+        const { AgentProcessRegistry } = loadWithMockVscode({
+            spawn: () => child,
+        });
+        const registry = new AgentProcessRegistry();
+        const proc = registry.spawn('stdin-epipe', {
+            cli: 'fake-cli',
+            args: ['-p', 'prompt text'],
+            cwd: '.',
+            role: 'worker',
+            subtask: 'prompt',
+        });
+
+        await new Promise((resolve) => setImmediate(resolve));
+
+        assert.equal(proc.status, 'running');
         registry.dispose();
     });
 });

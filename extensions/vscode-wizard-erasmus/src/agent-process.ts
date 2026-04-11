@@ -103,9 +103,7 @@ export class AgentProcess implements vscode.Disposable {
 
     /** Send text to the agent's stdin (for follow-up questions). */
     sendInput(text: string): void {
-        if (this.child?.stdin?.writable) {
-            this.child.stdin.write(text + '\n');
-        }
+        this.writeToStdin(text, false);
     }
 
     kill(): void {
@@ -137,13 +135,13 @@ export class AgentProcess implements vscode.Disposable {
                 shell: true,
                 env: { ...process.env, FORCE_COLOR: '0' },
             });
+            this.installStdinGuard();
 
             this.setStatus('running');
 
             // Pipe the prompt to stdin and close it so claude reads it
-            if (prompt && this.child.stdin) {
-                this.child.stdin.write(prompt + '\n');
-                this.child.stdin.end();
+            if (prompt) {
+                this.writeToStdin(prompt, true);
             }
 
             this.child.stdout?.on('data', (chunk: Buffer) => {
@@ -183,6 +181,42 @@ export class AgentProcess implements vscode.Disposable {
         if (newLines.length > 0) {
             this._onOutput.fire(newLines.join('\n') + '\n');
         }
+    }
+
+    private installStdinGuard(): void {
+        this.child?.stdin?.on('error', (error: NodeJS.ErrnoException) => {
+            if (this.isIgnorableStdinError(error)) {
+                return;
+            }
+            this.handleChunk(`\n[stdin error: ${error.message}]\n`);
+            this.setStatus('error');
+        });
+    }
+
+    private writeToStdin(text: string, closeAfterWrite: boolean): void {
+        const stdin = this.child?.stdin;
+        if (!stdin || !stdin.writable || stdin.destroyed || stdin.writableEnded) {
+            return;
+        }
+        try {
+            stdin.write(text + '\n');
+            if (closeAfterWrite) {
+                stdin.end();
+            }
+        } catch (error) {
+            if (!this.isIgnorableStdinError(error)) {
+                throw error;
+            }
+        }
+    }
+
+    private isIgnorableStdinError(error: unknown): boolean {
+        const err = error as NodeJS.ErrnoException | undefined;
+        const message = err?.message || String(error);
+        return err?.code === 'EPIPE'
+            || message.includes('EPIPE')
+            || message.includes('write after end')
+            || message.includes('stream is closed');
     }
 
     private setStatus(status: AgentStatus): void {
