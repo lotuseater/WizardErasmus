@@ -123,6 +123,9 @@ function makeClient() {
                                 title: 'worker 1',
                                 status: 'blocked',
                                 statusReason: 'Needs review',
+                                assignment: 'Verify the restore path for the blocked lane.',
+                                latestReview: 'Pause here until the restore state is confirmed.',
+                                latestReviewSource: 'erasmus',
                                 needsAttention: true,
                                 provider: 'codex',
                                 backend: 'pty',
@@ -222,6 +225,12 @@ describe('team-app-session-tree', () => {
             title: 'Focus Agent',
             arguments: ['erasmus'],
         });
+
+        const workerChildren = provider.getChildren(agentChildren[0] as never) as unknown as Array<Record<string, unknown>>;
+        assert.equal(workerChildren.length, 1);
+        assert.equal(workerChildren[0].description, 'blocked · needs action');
+        assert.match(String(workerChildren[0].tooltip), /Assignment: Verify the restore path/i);
+        assert.match(String(workerChildren[0].tooltip), /erasmus: Pause here until the restore state is confirmed\./i);
     });
 
     it('builds a structured inspection snapshot for harness callers', () => {

@@ -57,6 +57,9 @@ function summarizeSession(state: TeamAppShellState): string {
     if (counts.completed > 0) {
         parts.push(`${counts.completed} done`);
     }
+    if (counts.waiting > 0) {
+        parts.push(`${counts.waiting} waiting`);
+    }
     if (state.pendingResumeCount > 0) {
         parts.push(`${state.pendingResumeCount} pending`);
     }
@@ -64,6 +67,36 @@ function summarizeSession(state: TeamAppShellState): string {
         parts.push(`${state.openIncidentCount} incidents`);
     }
     return parts.join(' · ');
+}
+
+function agentDescription(agent: TeamAppAgentNode): string {
+    const parts = [agent.status || 'idle'];
+    if (agent.needsAttention) {
+        parts.push('needs action');
+    } else if (agent.waitingForServer) {
+        const seconds = agent.serverWaitMs > 0 ? Math.round(agent.serverWaitMs / 100) / 10 : 0;
+        parts.push(seconds > 0 ? `waiting ${seconds}s` : 'waiting');
+    } else if (agent.approvalState) {
+        parts.push(agent.approvalState);
+    } else if (agent.protocolState && agent.protocolState !== agent.status) {
+        parts.push(agent.protocolState);
+    }
+    return parts.filter(Boolean).join(' · ');
+}
+
+function agentTooltip(agent: TeamAppAgentNode): string {
+    const lines = [
+        agent.assignment ? `Assignment: ${agent.assignment}` : '',
+        agent.statusReason ? `Status reason: ${agent.statusReason}` : '',
+        agent.latestReview ? `${agent.latestReviewSource || 'Latest review'}: ${agent.latestReview}` : '',
+        [agent.provider, agent.backend].filter(Boolean).join(' · '),
+        agent.approvalState ? `Approval: ${agent.approvalState}` : '',
+        agent.protocolState ? `Protocol: ${agent.protocolState}` : '',
+        agent.waitingForServer && agent.serverWaitMs > 0
+            ? `Provider wait: ${Math.round(agent.serverWaitMs / 100) / 10}s`
+            : '',
+    ].filter(Boolean);
+    return lines.join('\n');
 }
 
 function sessionTooltip(state: TeamAppShellState): string {
@@ -162,6 +195,9 @@ class AgentSectionNode extends vscode.TreeItem {
         if (counts.completed > 0) {
             parts.push(`${counts.completed} done`);
         }
+        if (counts.waiting > 0) {
+            parts.push(`${counts.waiting} waiting`);
+        }
         this.description = parts.join(' · ');
         this.iconPath = new vscode.ThemeIcon('organization');
         this.contextValue = 'wizard-agent-section';
@@ -202,12 +238,16 @@ class AgentNode extends vscode.TreeItem {
         super(agent.title, agent.children.length > 0
             ? vscode.TreeItemCollapsibleState.Collapsed
             : vscode.TreeItemCollapsibleState.None);
-        this.description = agent.needsAttention ? `${agent.status} · needs attention` : agent.status;
-        this.tooltip = [agent.statusReason, agent.provider, agent.backend].filter(Boolean).join(' · ');
+        this.description = agentDescription(agent);
+        this.tooltip = agentTooltip(agent);
         this.iconPath = new vscode.ThemeIcon(
             agent.needsAttention
                 ? 'warning'
-                : (agent.waitingForServer ? 'sync~spin' : 'terminal'),
+                : (agent.waitingForServer
+                    ? 'sync~spin'
+                    : (isCompletedStatus(agent.status)
+                        ? 'pass'
+                        : (isActiveStatus(agent.status) ? 'play' : 'terminal'))),
         );
         this.command = {
             command: 'wizard-erasmus.focusAgent',
