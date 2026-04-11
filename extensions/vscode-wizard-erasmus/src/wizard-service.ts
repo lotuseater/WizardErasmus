@@ -195,18 +195,80 @@ interface LocalAgentLaunchSpec {
     args: string[];
 }
 
-function buildLocalAgentLaunchSpec(options: {
+interface ParsedCommandInvocation {
+    executable: string;
+    args: string[];
+}
+
+function parseCommandInvocation(command: string): ParsedCommandInvocation {
+    const trimmed = command.trim();
+    if (!trimmed) {
+        return { executable: '', args: [] };
+    }
+
+    const tokens: string[] = [];
+    let current = '';
+    let quote: '"' | "'" | '' = '';
+
+    for (let index = 0; index < trimmed.length; index += 1) {
+        const char = trimmed[index];
+
+        if (quote) {
+            if (char === quote) {
+                quote = '';
+            } else {
+                current += char;
+            }
+            continue;
+        }
+
+        if (char === '"' || char === '\'') {
+            quote = char;
+            continue;
+        }
+
+        if (/\s/.test(char)) {
+            if (current) {
+                tokens.push(current);
+                current = '';
+            }
+            continue;
+        }
+
+        current += char;
+    }
+
+    if (current) {
+        tokens.push(current);
+    }
+
+    return {
+        executable: tokens[0] || '',
+        args: tokens.slice(1),
+    };
+}
+
+function launcherFamily(command: string): string {
+    const parsed = parseCommandInvocation(command);
+    const executable = parsed.executable || parseCommandBinary(command);
+    const portableBase = executable.replace(/\\/g, '/').split('/').pop() || executable;
+    const normalized = portableBase.replace(/\.[^.]+$/, '') || portableBase;
+    return normalized.trim().toLowerCase();
+}
+
+export function buildLocalAgentLaunchSpec(options: {
     cli: string;
     prompt: string;
     model?: string;
     reasoningEffort?: string;
     dangerousMode?: boolean;
 }): LocalAgentLaunchSpec {
-    const cli = options.cli.trim() || 'claude';
-    const binary = parseCommandBinary(cli).toLowerCase();
+    const parsed = parseCommandInvocation(options.cli);
+    const cli = parsed.executable || options.cli.trim() || 'claude';
+    const binary = launcherFamily(options.cli);
     const model = options.model?.trim() || '';
     const reasoningEffort = options.reasoningEffort?.trim() || '';
-    const args: string[] = [];
+    const args: string[] = [...parsed.args];
 
     if (binary === 'claude') {
         if (options.dangerousMode) {
