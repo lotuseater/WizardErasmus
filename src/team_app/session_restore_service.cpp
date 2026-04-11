@@ -1,6 +1,7 @@
 #include "session_restore_service.h"
 
 #include "local_environment_note.h"
+#include "task_project_path.h"
 
 #include <algorithm>
 #include <fstream>
@@ -263,18 +264,23 @@ std::string transportLabel(runtime::SessionTransport transport) {
     }
 }
 
-json activeInstancesFromBeacon(unsigned int self_pid) {
-    json active = json::array();
+struct BeaconSnapshotData {
+    json active_instances = json::array();
+    std::string self_instance_id;
+};
+
+BeaconSnapshotData activeInstancesFromBeacon(unsigned int self_pid) {
+    BeaconSnapshotData result;
     std::ifstream input(beaconPathPortable(), std::ios::binary);
     if (!input) {
-        return active;
+        return result;
     }
     try {
         const json payload = json::parse(
             std::string((std::istreambuf_iterator<char>(input)),
                         std::istreambuf_iterator<char>()));
         if (!payload.is_array()) {
-            return active;
+            return result;
         }
         for (const auto& entry : payload) {
             if (!entry.is_object()) {
@@ -284,8 +290,13 @@ json activeInstancesFromBeacon(unsigned int self_pid) {
             if (pid == 0 || !isProcessRunningPortable(pid)) {
                 continue;
             }
-            active.push_back(json{
-                {"instance_id", entry.value("session_id", std::string{})},
+            const std::string instance_id = trimCopy(
+                entry.value("instance_id", entry.value("session_id", std::string{})));
+            if (pid == self_pid && result.self_instance_id.empty()) {
+                result.self_instance_id = instance_id;
+            }
+            result.active_instances.push_back(json{
+                {"instance_id", instance_id},
                 {"session_id", entry.value("session_id", std::string{})},
                 {"pid", pid},
                 {"hwnd", entry.value("hwnd", 0ULL)},
@@ -300,7 +311,7 @@ json activeInstancesFromBeacon(unsigned int self_pid) {
         }
     } catch (...) {
     }
-    return active;
+    return result;
 }
 
 } // namespace
@@ -508,10 +519,16 @@ std::string SessionRestoreService::buildSnapshot(const SnapshotContext& context)
         !trimCopy(context.wf.recent_result_summary).empty();
     if (has_v1_runtime_metadata) {
         const unsigned int pid = currentProcessIdPortable();
+        const BeaconSnapshotData beacon_snapshot = activeInstancesFromBeacon(pid);
+        const std::string instance_id =
+            !beacon_snapshot.self_instance_id.empty()
+                ? beacon_snapshot.self_instance_id
+                : context.wf.session_id;
         snap["contract_version"] = "1.0.0";
-        snap["instance_id"] = context.wf.session_id;
+        snap["instance_id"] = instance_id;
         snap["pid"] = pid;
         snap["process_identity"] = json{
+            {"instance_id", instance_id},
             {"pid", pid},
             {"hwnd", static_cast<unsigned long long>(context.hwnd_value)},
             {"session_id", context.wf.session_id},
@@ -547,9 +564,8 @@ std::string SessionRestoreService::buildSnapshot(const SnapshotContext& context)
             {"network_probe_failures", context.wf.network_probe_failures},
             {"pending_resumes", context.wf.pending_agent_resumes.size()},
         };
-        json active_instances = activeInstancesFromBeacon(pid);
-        if (!active_instances.empty()) {
-            snap["active_instances"] = std::move(active_instances);
+        if (!beacon_snapshot.active_instances.empty()) {
+            snap["active_instances"] = beacon_snapshot.active_instances;
             snap["active_instance_count"] =
                 snap["active_instances"].is_array() ? snap["active_instances"].size() : 0;
         }
@@ -596,7 +612,9 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
         wf.session_id = restored_session_id;
     }
     wf.current_task_utf8 = payload.value("current_task", std::string{});
-    wf.target_project_path = payload.value("target_project_path", std::string{});
+    wf.target_project_path = inferTaskProjectPath(
+        wf.current_task_utf8,
+        payload.value("target_project_path", std::string{}));
     wf.local_environment_note = payload.value("local_environment_note", std::string{});
     if (!wf.target_project_path.empty()) {
         const std::string detected_note =

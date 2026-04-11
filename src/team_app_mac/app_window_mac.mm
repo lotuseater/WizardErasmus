@@ -16,6 +16,7 @@
 #include "local_environment_note.h"
 #include "platform_utils.h"
 #include "session_restore_service.h"
+#include "task_project_path.h"
 #include "team_prompt_builder.h"
 #include "team_shell_presentation.h"
 #include "team_shell_preview.h"
@@ -1045,9 +1046,11 @@ public:
         wf_.current_task_utf8 = task;
         wf_.cli_preset_label = cliPresetLabel(default_profile_);
         wf_.run_mode = settings.run_mode;
-        wf_.target_project_path = std::filesystem::current_path().string();
+        wf_.target_project_path = team_app::inferTaskProjectPath(
+            task,
+            std::filesystem::current_path());
         wf_.local_environment_note =
-            detectLocalEnvironmentNote(std::filesystem::current_path());
+            detectLocalEnvironmentNote(std::filesystem::path(wf_.target_project_path));
         wf_.session_title = deriveSessionTitle(task, wf_.target_project_path);
         wf_.phase = Phase::Planning;
         wf_.erasmus_plan.clear();

@@ -32,6 +32,20 @@ std::string eranaScopeLabel(const std::string& scope) {
     return displayNameUtf8(scope);
 }
 
+bool localEnvironmentIndicatesUnbornHead(const team_app::TeamWorkflowState& wf) {
+    const std::string lower = team_app::toLowerCopy(wf.local_environment_note);
+    return lower.find("head` is unborn") != std::string::npos ||
+           lower.find("head is unborn") != std::string::npos ||
+           lower.find("no initial git commit") != std::string::npos;
+}
+
+bool localEnvironmentIndicatesGateBootstrap(const team_app::TeamWorkflowState& wf) {
+    const std::string lower = team_app::toLowerCopy(wf.local_environment_note);
+    return lower.find("contract markers") != std::string::npos ||
+           lower.find("cannot be treated as branchable git gates") != std::string::npos ||
+           lower.find("_contract_sha") != std::string::npos;
+}
+
 std::string buildProjectAndEnvironmentContext(const team_app::TeamWorkflowState& wf) {
     std::ostringstream out;
     if (!team_app::trimCopy(wf.target_project_path).empty()) {
@@ -40,6 +54,18 @@ std::string buildProjectAndEnvironmentContext(const team_app::TeamWorkflowState&
     }
     if (!team_app::trimCopy(wf.local_environment_note).empty()) {
         out << "\n\nLocal environment note:\n" << wf.local_environment_note;
+    }
+    if (localEnvironmentIndicatesUnbornHead(wf)) {
+        out << "\n\nGreenfield git bootstrap guidance:\n"
+            << "If the task clearly creates or initializes this project, treat repo bootstrap as normal execution work. "
+            << "Create the repo if needed, run `git init`, make the first commit once the initial scaffold is coherent, "
+            << "and then repin any contract or gate files to real commit SHAs. Do not stall in review just because git history starts empty.";
+    }
+    if (localEnvironmentIndicatesUnbornHead(wf) && localEnvironmentIndicatesGateBootstrap(wf)) {
+        out << "\n\nBootstrap gate guidance:\n"
+            << "If reviewers notice `GATE_*_CONTRACT_SHA` is not a real branchable commit before the first commit exists, "
+            << "treat that as bootstrap work to fix immediately: make the first coherent commit, rewrite the gate file to the real `HEAD` commit SHA, "
+            << "and continue. Do not spend more review rounds re-reporting the same pre-bootstrap gate mismatch.";
     }
     return out.str();
 }

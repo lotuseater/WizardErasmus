@@ -93,4 +93,28 @@ TEST(TeamPromptBuilderTest, WorkerSubplanReviewPromptCarriesEnvironmentAndExecut
     EXPECT_NE(fenrus_prompt.find("one subworker clear ownership"), std::string::npos);
 }
 
+TEST(TeamPromptBuilderTest, UnbornHeadEnvironmentNoteAddsGitBootstrapGuidance) {
+    TeamWorkflowState wf;
+    wf.run_mode = TeamRunMode::Simple;
+    wf.current_task_utf8 = "Create a new repo and start the first implementation slice.";
+    wf.target_project_path = "/repo/MagicHat";
+    wf.local_environment_note =
+        "Project preflight: this repository has no initial git commit yet (`HEAD` is unborn). "
+        "Project preflight: GATE_1_CONTRACT_SHA cannot be treated as branchable git gates yet. "
+        "Treat them as contract markers unless you first create an initial commit and repin them to real commit SHAs.";
+    wf.erasmus_plan = "1. Create the repo.\n2. Add the initial scaffold.\n3. Verify the first slice.";
+    wf.simple_execution_agent = "erasmus";
+    wf.simple_supervisor_agent = "fenrus";
+
+    const std::string prompt = team_app::buildSimpleExecutionPrompt(wf);
+
+    EXPECT_NE(prompt.find("Greenfield git bootstrap guidance"), std::string::npos);
+    EXPECT_NE(prompt.find("run `git init`"), std::string::npos);
+    EXPECT_NE(prompt.find("make the first commit"), std::string::npos);
+    EXPECT_NE(prompt.find("Do not stall in review"), std::string::npos);
+    EXPECT_NE(prompt.find("Bootstrap gate guidance"), std::string::npos);
+    EXPECT_NE(prompt.find("rewrite the gate file to the real `HEAD` commit SHA"), std::string::npos);
+    EXPECT_NE(prompt.find("Do not spend more review rounds"), std::string::npos);
+}
+
 } // namespace

@@ -14,10 +14,15 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 
-BEACON_PATH = os.path.join(os.environ.get("TEMP", ""), "wizard_team_app", "active_instances.json")
+BEACON_PATH = os.path.join(
+    os.environ.get("TEMP") or tempfile.gettempdir(),
+    "wizard_team_app",
+    "active_instances.json",
+)
 
 
 def load_beacon():

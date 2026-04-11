@@ -9,6 +9,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "team_app/platform_utils.h"
 #include "team_app/session_restore_service.h"
 #include "team_app/terminal_buffer.h"
 
@@ -627,6 +628,84 @@ TEST(SessionRestoreServiceTest, PersistRestorableSessionStateSanitizesInvalidUtf
     ASSERT_TRUE(recent.is_array());
     ASSERT_EQ(recent.size(), 1u);
     EXPECT_EQ(recent[0].value("session_title", std::string{}), sanitized);
+}
+
+TEST(SessionRestoreServiceTest, SnapshotUsesBeaconInstanceIdsForSelfAndActiveInstances) {
+    const auto temp_root = uniqueTempDir("wizard_session_restore_beacon");
+    const ScopedEnvVar tmpdir_env("TMPDIR", temp_root.string());
+
+    const auto beacon_dir = temp_root / "wizard_team_app";
+    std::filesystem::create_directories(beacon_dir);
+    const auto beacon_path = beacon_dir / "active_instances.json";
+
+    const unsigned int self_pid = team_app::currentProcessIdPortable();
+    const json beacon = json::array({
+        {
+            {"instance_id", "wizard_team_app_mac_self_123"},
+            {"session_id", "sess-self"},
+            {"pid", self_pid},
+            {"hwnd", 44},
+            {"started_at", 12345},
+            {"cmd_path", "/tmp/self-cmd.json"},
+            {"resp_path", "/tmp/self-resp.jsonl"},
+            {"events_path", "/tmp/self-events.jsonl"},
+            {"run_artifact_dir", "/tmp/self-run"},
+            {"artifact_dir", "/tmp/self-artifacts"}
+        }
+    });
+    {
+        std::ofstream out(beacon_path);
+        ASSERT_TRUE(out.good());
+        out << beacon.dump(2);
+    }
+
+    team_app::SessionRestoreService service;
+    team_app::TeamWorkflowState wf;
+    wf.session_id = "sess-self";
+    wf.current_task_utf8 = "Inspect live state";
+    wf.session_title = "Live Session";
+    wf.startup_tick = 11;
+    wf.last_activity_tick = 22;
+
+    EmptyHost host;
+    const json actual = json::parse(service.buildSnapshot({
+        .wf = wf,
+        .host = host,
+        .hwnd_value = 44,
+        .current_tab = 0,
+        .phase_label = "execution",
+        .prompt_text = "Prompt",
+        .window_title = "Wizard Team App",
+        .automation_prefix = "wizard_team_app_mac",
+        .artifact_dir = std::filesystem::path("/tmp/self-artifacts"),
+        .automation_cmd_path = std::filesystem::path("/tmp/self-cmd.json"),
+        .automation_resp_path = std::filesystem::path("/tmp/self-resp.jsonl"),
+        .run_artifact_dir = std::filesystem::path("/tmp/self-run"),
+        .run_log_path = std::filesystem::path("/tmp/self-run/log.jsonl"),
+        .restore_state_path = std::filesystem::path("/tmp/self-run/session_restore.json"),
+        .default_profile = LaunchProfile{.preset = LaunchPreset::Codex},
+        .profile_for_agent = [](const std::string&) { return LaunchProfile{}; },
+        .provider_for_agent = [](const std::string&, const LaunchProfile&) { return std::string("unused"); },
+        .status_reason_for_agent = [](const std::string&) { return std::string("unused"); },
+        .approval_state_for_agent = [](const std::string&) { return std::string("unused"); },
+        .launch_profile_to_json = [](const LaunchProfile&) { return json::object(); },
+    }));
+
+    EXPECT_EQ(actual.value("instance_id", std::string{}), "wizard_team_app_mac_self_123");
+    ASSERT_TRUE(actual.contains("process_identity"));
+    ASSERT_TRUE(actual["process_identity"].is_object());
+    EXPECT_EQ(actual["process_identity"].value("instance_id", std::string{}),
+              "wizard_team_app_mac_self_123");
+    ASSERT_TRUE(actual.contains("active_instances"));
+    ASSERT_TRUE(actual["active_instances"].is_array());
+    ASSERT_EQ(actual["active_instances"].size(), 1u);
+    EXPECT_EQ(actual["active_instances"][0].value("instance_id", std::string{}),
+              "wizard_team_app_mac_self_123");
+    EXPECT_EQ(actual["active_instances"][0].value("session_id", std::string{}), "sess-self");
+    EXPECT_TRUE(actual["active_instances"][0].value("is_self", false));
+
+    std::error_code ec;
+    std::filesystem::remove_all(temp_root, ec);
 }
 
 TEST(SessionRestoreServiceTest, ReplayRestoreSessionsSynthesizesPendingResumesAndNormalizesPhase) {

@@ -126,6 +126,7 @@ if(BUILD_TESTS AND NOT WIZARD_BUILD_TEAM_APP_ONLY)
             src/team_app/local_environment_note.cpp
             src/team_app/platform_utils.cpp
             src/team_app/session_restore_service.cpp
+            src/team_app/task_project_path.cpp
             src/team_app/team_shell_presentation.cpp
             src/team_app/team_shell_preview.cpp
             src/team_app/team_prompt_builder.cpp
@@ -141,6 +142,7 @@ if(BUILD_TESTS AND NOT WIZARD_BUILD_TEAM_APP_ONLY)
             tests/unit/team_prompt_builder_test.cpp
             tests/unit/team_shell_presentation_test.cpp
             tests/unit/team_shell_preview_test.cpp
+            tests/unit/task_project_path_test.cpp
             tests/unit/team_workflow_controller_test.cpp
             tests/unit/terminal_buffer_test.cpp
         )

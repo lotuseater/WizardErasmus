@@ -2,6 +2,7 @@
 #include "app_window_followup_internal.h"
 #include "launch_profile_utils.h"
 #include "local_environment_note.h"
+#include "task_project_path.h"
 #include "team_prompt_builder.h"
 #include "win_cmdline.h"
 
@@ -237,6 +238,7 @@ struct ActiveTeamAppInstance {
     unsigned int pid = 0;
     unsigned long long hwnd = 0;
     unsigned long long started_at = 0;
+    std::string instance_id;
     std::string session_id;
     std::filesystem::path cmd_path;
     std::filesystem::path resp_path;
@@ -258,6 +260,7 @@ std::optional<ActiveTeamAppInstance> parseActiveInstance(const json& entry) {
     out.pid = entry.value("pid", 0u);
     out.hwnd = entry.value("hwnd", 0ULL);
     out.started_at = entry.value("started_at", 0ULL);
+    out.instance_id = entry.value("instance_id", std::string{});
     out.session_id = entry.value("session_id", std::string{});
     out.cmd_path = std::filesystem::u8path(entry.value("cmd_path", std::string{}));
     out.resp_path = std::filesystem::u8path(entry.value("resp_path", std::string{}));
@@ -271,6 +274,14 @@ std::optional<ActiveTeamAppInstance> parseActiveInstance(const json& entry) {
         return std::nullopt;
     }
     return out;
+}
+
+std::string effectiveInstanceId(const ActiveTeamAppInstance& instance) {
+    const std::string instance_id = trimCopy(instance.instance_id);
+    if (!instance_id.empty()) {
+        return instance_id;
+    }
+    return trimCopy(instance.session_id);
 }
 
 std::vector<ActiveTeamAppInstance> readActiveTeamAppInstances() {
@@ -306,6 +317,7 @@ std::vector<ActiveTeamAppInstance> readActiveTeamAppInstances() {
 
 void ensureSelfInstanceInList(std::vector<ActiveTeamAppInstance>& instances,
                               unsigned int self_pid,
+                              const std::string& instance_id,
                               const std::string& session_id,
                               const std::filesystem::path& cmd_path,
                               const std::filesystem::path& resp_path) {
@@ -315,6 +327,9 @@ void ensureSelfInstanceInList(std::vector<ActiveTeamAppInstance>& instances,
                                return instance.pid == self_pid;
                            });
     if (it != instances.end()) {
+        if (it->instance_id.empty()) {
+            it->instance_id = instance_id;
+        }
         if (it->session_id.empty()) {
             it->session_id = session_id;
         }
@@ -328,6 +343,7 @@ void ensureSelfInstanceInList(std::vector<ActiveTeamAppInstance>& instances,
     }
     ActiveTeamAppInstance self;
     self.pid = self_pid;
+    self.instance_id = instance_id;
     self.session_id = session_id;
     self.cmd_path = cmd_path;
     self.resp_path = resp_path;
@@ -510,9 +526,26 @@ std::optional<ActiveTeamAppInstance> resolveTargetInstance(
         return std::nullopt;
     }
 
+    const std::string instance_id = jsonStringField(
+        payload,
+        {"instance_id", "target_instance_id"});
+    if (!instance_id.empty()) {
+        auto it = std::find_if(instances.begin(),
+                               instances.end(),
+                               [&](const ActiveTeamAppInstance& instance) {
+                                   return effectiveInstanceId(instance) == instance_id ||
+                                          instance.session_id == instance_id;
+                               });
+        if (it != instances.end()) {
+            return *it;
+        }
+        error = "target instance_id not found";
+        return std::nullopt;
+    }
+
     const std::string session_id = jsonStringField(
         payload,
-        {"session_id", "instance_id", "target_instance_id", "target_session_id"});
+        {"session_id", "target_session_id"});
     if (!session_id.empty()) {
         auto it = std::find_if(instances.begin(),
                                instances.end(),
@@ -1487,57 +1520,7 @@ bool updateTreeItemText(HWND tree, const std::string& id, const std::wstring& te
 }
 
 std::string detectProjectPath(const std::string& text) {
-    auto normalizePath = [](std::string raw) -> std::string {
-        raw = trimCopy(raw);
-        if (raw.empty()) {
-            return {};
-        }
-
-        std::error_code ec;
-        std::filesystem::path path = std::filesystem::path(raw).lexically_normal();
-        if (std::filesystem::exists(path, ec)) {
-            if (std::filesystem::is_regular_file(path, ec)) {
-                path = path.parent_path();
-            }
-        } else if (path.has_extension()) {
-            std::filesystem::path parent = path.parent_path();
-            if (!parent.empty()) {
-                path = parent;
-            }
-        }
-        return path.string();
-    };
-
-    auto findPath = [&](const std::string& prefix) -> std::string {
-        size_t pos = text.find(prefix);
-        if (pos == std::string::npos) {
-            return {};
-        }
-        size_t end = pos;
-        while (end < text.size()) {
-            char ch = text[end];
-            if (ch == ' ' || ch == '"' || ch == '\'' || ch == '\r' || ch == '\n' || ch == ',' || ch == ')') {
-                break;
-            }
-            ++end;
-        }
-        while (end > pos && (text[end - 1] == '.' || text[end - 1] == '!' || text[end - 1] == ';')) {
-            --end;
-        }
-        return normalizePath(text.substr(pos, end - pos));
-    };
-
-    for (char drive = 'A'; drive <= 'Z'; ++drive) {
-        std::string path = findPath(std::string() + drive + ":\\");
-        if (!path.empty() && path.size() > 5) {
-            return path;
-        }
-        path = findPath(std::string() + drive + ":/");
-        if (!path.empty() && path.size() > 5) {
-            return path;
-        }
-    }
-    return findPath("/home/");
+    return team_app::inferTaskProjectPath(text);
 }
 
 std::filesystem::path resolvePlanFileProjectRoot(std::filesystem::path start) {
@@ -1622,6 +1605,20 @@ std::optional<bool> connectivityOverrideFromEnv() {
         return false;
     }
     return std::nullopt;
+}
+
+std::string resolveSelfInstanceIdForResponse(const std::vector<ActiveTeamAppInstance>& instances,
+                                             unsigned int self_pid,
+                                             const std::string& fallback_session_id) {
+    auto it = std::find_if(instances.begin(),
+                           instances.end(),
+                           [&](const ActiveTeamAppInstance& instance) {
+                               return instance.pid == self_pid;
+                           });
+    if (it != instances.end()) {
+        return effectiveInstanceId(*it);
+    }
+    return fallback_session_id;
 }
 
 unsigned long long envUnsignedLongLongOrDefault(const char* name, unsigned long long fallback) {
@@ -7841,7 +7838,9 @@ bool AppWindow::closeInstanceForAutomation(const nlohmann::json& request,
     std::vector<ActiveTeamAppInstance> instances = readActiveTeamAppInstances();
     const unsigned int self_pid = currentProcessIdPortable();
     ensureSelfInstanceInList(
-        instances, self_pid, wf_.session_id, automation_cmd_path_, automation_resp_path_);
+        instances, self_pid, {}, wf_.session_id, automation_cmd_path_, automation_resp_path_);
+    const std::string self_instance_id =
+        resolveSelfInstanceIdForResponse(instances, self_pid, wf_.session_id);
 
     std::string resolve_error;
     auto target = resolveTargetInstance(instances, self_pid, request, resolve_error);
@@ -7857,7 +7856,8 @@ bool AppWindow::closeInstanceForAutomation(const nlohmann::json& request,
         appendRunLogEvent("instance_close_requested", "pid=self");
         response_payload = nlohmann::json{
             {"pid", self_pid},
-            {"instance_id", wf_.session_id},
+            {"instance_id", self_instance_id},
+            {"session_id", wf_.session_id},
             {"requested_force", force},
             {"queued_close", true},
         };
@@ -7891,7 +7891,8 @@ bool AppWindow::closeInstanceForAutomation(const nlohmann::json& request,
                       "pid=" + std::to_string(target->pid));
     response_payload = nlohmann::json{
         {"pid", target->pid},
-        {"instance_id", target->session_id},
+        {"instance_id", effectiveInstanceId(*target)},
+        {"session_id", target->session_id},
         {"requested_force", force},
         {"queued_close", true},
     };
@@ -7928,7 +7929,7 @@ bool AppWindow::submitInitialPromptForAutomation(const nlohmann::json& request,
     std::vector<ActiveTeamAppInstance> instances = readActiveTeamAppInstances();
     const unsigned int self_pid = currentProcessIdPortable();
     ensureSelfInstanceInList(
-        instances, self_pid, wf_.session_id, automation_cmd_path_, automation_resp_path_);
+        instances, self_pid, {}, wf_.session_id, automation_cmd_path_, automation_resp_path_);
 
     std::string resolve_error;
     auto target = resolveTargetInstance(instances, self_pid, request, resolve_error);
@@ -7972,7 +7973,8 @@ bool AppWindow::submitInitialPromptForAutomation(const nlohmann::json& request,
             " | chars=" + std::to_string(prompt.size()));
 
     response_payload = nlohmann::json{
-        {"instance_id", target->session_id},
+        {"instance_id", effectiveInstanceId(*target)},
+        {"session_id", target->session_id},
         {"pid", target->pid},
         {"prompt_chars", prompt.size()},
         {"queued", true},
@@ -8012,7 +8014,7 @@ bool AppWindow::submitFollowUpForAutomation(const nlohmann::json& request,
     std::vector<ActiveTeamAppInstance> instances = readActiveTeamAppInstances();
     const unsigned int self_pid = currentProcessIdPortable();
     ensureSelfInstanceInList(
-        instances, self_pid, wf_.session_id, automation_cmd_path_, automation_resp_path_);
+        instances, self_pid, {}, wf_.session_id, automation_cmd_path_, automation_resp_path_);
 
     std::string resolve_error;
     auto target = resolveTargetInstance(instances, self_pid, request, resolve_error);
@@ -8070,7 +8072,8 @@ bool AppWindow::submitFollowUpForAutomation(const nlohmann::json& request,
             " | chars=" + std::to_string(prompt.size()));
 
     response_payload = nlohmann::json{
-        {"instance_id", target->session_id},
+        {"instance_id", effectiveInstanceId(*target)},
+        {"session_id", target->session_id},
         {"pid", target->pid},
         {"prompt_chars", prompt.size()},
         {"queued", true},
@@ -8210,9 +8213,14 @@ bool AppWindow::setStartupProfileForAutomation(const nlohmann::json& request,
         return false;
     }
 
+    const unsigned int self_pid = currentProcessIdPortable();
+    std::vector<ActiveTeamAppInstance> instances = readActiveTeamAppInstances();
+    ensureSelfInstanceInList(
+        instances, self_pid, {}, wf_.session_id, automation_cmd_path_, automation_resp_path_);
     response_payload = nlohmann::json{
-        {"instance_id", wf_.session_id},
-        {"pid", currentProcessIdPortable()},
+        {"instance_id", resolveSelfInstanceIdForResponse(instances, self_pid, wf_.session_id)},
+        {"session_id", wf_.session_id},
+        {"pid", self_pid},
         {"team_mode", wf_.run_mode == TeamRunMode::Simple ? "simple" : "full"},
         {"default_profile", launchProfileToJson(default_profile_)},
         {"fenrus_launcher_selection",
@@ -8293,7 +8301,11 @@ bool AppWindow::restoreSessionForAutomation(const nlohmann::json& request,
         response_payload = nlohmann::json{
             {"path", restore_utf8},
             {"interactive_request", interactive_request},
-            {"instance_id", wf_.session_id},
+            {"instance_id", resolveSelfInstanceIdForResponse(
+                                readActiveTeamAppInstances(),
+                                currentProcessIdPortable(),
+                                wf_.session_id)},
+            {"session_id", wf_.session_id},
             {"pid", currentProcessIdPortable()},
         };
         return true;
@@ -8302,7 +8314,9 @@ bool AppWindow::restoreSessionForAutomation(const nlohmann::json& request,
     std::vector<ActiveTeamAppInstance> instances = readActiveTeamAppInstances();
     const unsigned int self_pid = currentProcessIdPortable();
     ensureSelfInstanceInList(
-        instances, self_pid, wf_.session_id, automation_cmd_path_, automation_resp_path_);
+        instances, self_pid, {}, wf_.session_id, automation_cmd_path_, automation_resp_path_);
+    const std::string self_instance_id =
+        resolveSelfInstanceIdForResponse(instances, self_pid, wf_.session_id);
 
     std::string resolve_error;
     auto target = resolveTargetInstance(instances, self_pid, request, resolve_error);
@@ -8324,7 +8338,8 @@ bool AppWindow::restoreSessionForAutomation(const nlohmann::json& request,
         response_payload = nlohmann::json{
             {"path", restore_utf8},
             {"interactive_request", interactive_request},
-            {"instance_id", wf_.session_id},
+            {"instance_id", self_instance_id},
+            {"session_id", wf_.session_id},
             {"pid", self_pid},
         };
         return true;
@@ -8362,7 +8377,8 @@ bool AppWindow::restoreSessionForAutomation(const nlohmann::json& request,
     response_payload = nlohmann::json{
         {"path", restore_utf8},
         {"interactive_request", interactive_request},
-        {"instance_id", target->session_id},
+        {"instance_id", effectiveInstanceId(*target)},
+        {"session_id", target->session_id},
         {"pid", target->pid},
     };
     return true;
