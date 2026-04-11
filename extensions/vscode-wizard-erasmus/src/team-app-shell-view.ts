@@ -15,6 +15,7 @@ export class TeamAppShellViewProvider implements vscode.WebviewViewProvider, vsc
     constructor(
         private readonly client: WizardShellClient,
         private readonly extensionUri: vscode.Uri,
+        private readonly showError: (message: string) => Promise<unknown> | Thenable<unknown> = (message) => vscode.window.showErrorMessage(message),
     ) {
         this.subscription = this.client.onDidChangeState(() => {
             this.render();
@@ -39,9 +40,7 @@ export class TeamAppShellViewProvider implements vscode.WebviewViewProvider, vsc
             try {
                 await this.handleMessage(message);
             } catch (error) {
-                await vscode.window.showErrorMessage(
-                    error instanceof Error ? error.message : String(error),
-                );
+                await this.showError(error instanceof Error ? error.message : String(error));
             }
         });
         this.render();

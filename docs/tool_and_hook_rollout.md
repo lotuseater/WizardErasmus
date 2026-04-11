@@ -7,9 +7,9 @@ caused instability. Treat rollout as an experiment ladder: one new MCP tool or
 one new advisory hook per step, with canaries after every change.
 
 The shared Team App safe-tier definitions live in
-`config/tool_rollout/ladder.json`. Today the shared `SafeFiltered` default is
-still the original 4-tool tier. The broader 10-tool read-mostly tier is only a
-promotion candidate until the real visual plugin path proves it is clean.
+`config/tool_rollout/ladder.json`. The shared `SafeFiltered` default is now the
+verified 10-tool read-mostly tier, and Team App uses that same list when it
+provisions the safe Codex bridge.
 
 ## Safe Default
 
@@ -78,8 +78,8 @@ one to mirror there as well.
 - Repeat the same order in `Cognos` only after the sandbox passes.
 
 ### Phase 4: broader availability
-- Promote the filtered `wizard-codex` bridge only after all four read-only tools
-  pass in both sandbox and Cognos.
+- The filtered `wizard-codex` bridge now defaults to the verified 10-tool
+  read-mostly tier for Team App and rollout packs.
 - Keep hooks project-local and opt-in until they pass their own pilots.
 
 ## What Is Safe, Useful, Or Deferred
@@ -90,11 +90,11 @@ one to mirror there as well.
 - `smart_context`: high value for repo navigation with no mutation.
 - `recall_lessons`: safe first-tier lesson lookup, even though it increments lesson usage metadata.
 
-### Pending broadened safe tier after verified visual UI proof
-- Target tier: `kb_status`, `search_symbols`, `smart_context`, `recall_lessons`, `get_project_notes`, `recall_procedure`, `cognitive_pulse`, `prepare_context`, `error_diagnosis`, `tool_usage_stats`
+### Safe read-mostly default
+- `kb_status`, `search_symbols`, `smart_context`, `recall_lessons`, `get_project_notes`, `recall_procedure`, `cognitive_pulse`, `prepare_context`, `error_diagnosis`, `tool_usage_stats`
 - This tier is intentionally read-mostly, not strictly read-only.
-- `cognitive_pulse` and `prepare_context` may refresh access or tool-usage metadata.
-- Do not promote this tier into Team App `SafeFiltered` or rollout defaults until `inspect-visual-pilot` shows a post-apply `app-server` spawn and zero post-apply parse errors, then the actual visual-plugin canaries also pass.
+- `recall_lessons`, `cognitive_pulse`, and `prepare_context` may refresh access or tool-usage metadata.
+- This is the default `SafeFiltered` tier for Team App and generated rollout packs.
 
 ### Useful later, but not day-one global defaults
 - `codex_preflight`: useful, but enable only after the read-only bridge tools
@@ -293,14 +293,21 @@ transport proof even if the extension log does not emit a fresh post-apply
 ## Team App Default
 
 - Team App now treats Codex launch profiles as `safe_filtered` by default.
-- In that mode today, Team App auto-installs only the shared 4-tool Wizard
-  Codex bridge default:
+- In that mode today, Team App auto-installs the shared 10-tool Wizard Codex
+  bridge default:
   - `kb_status`
   - `search_symbols`
   - `smart_context`
   - `recall_lessons`
-- The broader 10-tool read-mostly tier is not promoted yet. Keep it local until
-  the visual-plugin proof is clean.
+  - `get_project_notes`
+  - `recall_procedure`
+  - `cognitive_pulse`
+  - `prepare_context`
+  - `error_diagnosis`
+  - `tool_usage_stats`
+- The quiet `codex_preflight` wrapper hook stays on the VS Code wrapper pilot
+  path for now; Team App does not auto-wrap Codex launches with it in this
+  rollout wave.
 - Team App does not auto-enable `codex_preflight`, DAB, process tools, or any
   mutation-capable Wizard tools in this rollout wave.
 - `broad` mode remains available as an opt-in launch-profile setting for Codex

@@ -443,25 +443,38 @@ describe('embedded wizard client', () => {
                 }
                 : {
                     generatedAt: 2,
-                    teams: [{
-                        id: 'team-restore',
-                        name: 'restoreable session',
-                        task: 'Restore local state',
-                        status: 'running',
-                        depth: 0,
-                        parent_team_id: null,
-                        members: [{ instance_id: 'erasmus', role: 'overseer', status: 'running', subtask: 'Coordinate restore' }],
-                        context: [],
-                        sub_teams: [],
-                    }],
+                    teams: [
+                        {
+                            id: 'team-restore',
+                            name: 'restoreable session',
+                            task: 'Restore local state',
+                            status: 'running',
+                            depth: 0,
+                            parent_team_id: null,
+                            members: [{ instance_id: 'erasmus', role: 'overseer', status: 'running', subtask: 'Coordinate restore' }],
+                            context: [],
+                            sub_teams: [],
+                        },
+                        {
+                            id: 'team-unrelated',
+                            name: 'unrelated session',
+                            task: 'Do not bleed into restore view',
+                            status: 'running',
+                            depth: 0,
+                            parent_team_id: null,
+                            members: [{ instance_id: 'worker-other', role: 'worker', status: 'working', subtask: 'Other task' }],
+                            context: [],
+                            sub_teams: [],
+                        },
+                    ],
                     instances: [],
                     soloInstances: [],
                     events: [],
                     alerts: [],
                     stats: {
-                        rootTeams: 1,
-                        totalTeams: 1,
-                        totalMembers: 1,
+                        rootTeams: 2,
+                        totalTeams: 2,
+                        totalMembers: 2,
                         staleWorkers: 0,
                         stuckWorkers: 0,
                         soloInstances: 0,
@@ -500,15 +513,25 @@ describe('embedded wizard client', () => {
             }),
             loadSnapshot: async () => ({
                 generatedAt: 3,
-                teams: [],
+                teams: [{
+                    id: 'team-live-other',
+                    name: 'live unrelated session',
+                    task: 'Should not replace restored session',
+                    status: 'running',
+                    depth: 0,
+                    parent_team_id: null,
+                    members: [{ instance_id: 'worker-live', role: 'worker', status: 'working', subtask: 'Stay isolated' }],
+                    context: [],
+                    sub_teams: [],
+                }],
                 instances: [],
                 soloInstances: [],
                 events: [],
                 alerts: [],
                 stats: {
-                    rootTeams: 0,
-                    totalTeams: 0,
-                    totalMembers: 0,
+                    rootTeams: 1,
+                    totalTeams: 1,
+                    totalMembers: 1,
                     staleWorkers: 0,
                     stuckWorkers: 0,
                     soloInstances: 0,
@@ -560,6 +583,8 @@ describe('embedded wizard client', () => {
         assert.equal(killedDuringClose, 1);
         assert.equal(restored.connected, true);
         assert.equal(restored.sessionTitle, 'restoreable session');
+        assert.equal(restored.activeInstanceCount, 1);
+        assert.deepEqual(restored.activeInstances.map((entry) => entry.instance_id), ['team-restore']);
         assert.ok(restored.recentRestoreSessions.length >= 1);
         assert.match(restored.summaryText, /Restore local state/);
         assert.equal(restored.selectedAgentDetails?.agentId, 'erasmus');

@@ -46,6 +46,7 @@ function loadExtensionWithMocks() {
         healthChecks = 0;
         exports = 0;
         runtimeActions: string[] = [];
+        runtimeActionFailures = new Map<string, string>();
         private readonly listeners = new Set<() => void>();
 
         constructor(_context: unknown, _output: unknown) {
@@ -213,6 +214,10 @@ function loadExtensionWithMocks() {
 
         async invokeRuntimeAction(action: string) {
             this.runtimeActions.push(action);
+            const failure = this.runtimeActionFailures.get(action);
+            if (failure) {
+                throw new Error(failure);
+            }
             return this.getState();
         }
 
@@ -792,6 +797,17 @@ describe('extension integration', () => {
             ],
         );
         assert.equal(harness.shellProvider.openCalls, 10);
+    });
+
+    it('suppresses duplicate recovery error popups for repeated failures', async () => {
+        const harness = loadExtensionWithMocks();
+        harness.extension.activate(harness.context as never);
+        harness.client.runtimeActionFailures.set('resume_pending_agents', 'Recovery action failed: Instance not found');
+
+        await harness.commandHandlers.get('wizard-erasmus.resumePendingAgents')?.();
+        await harness.commandHandlers.get('wizard-erasmus.resumePendingAgents')?.();
+
+        assert.deepEqual(harness.errorMessages, ['Recovery action failed: Instance not found']);
     });
 
     it('preselects the clicked agent for agent-scoped runtime actions', async () => {

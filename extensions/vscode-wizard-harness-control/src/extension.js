@@ -44,6 +44,23 @@ function collectWindowState() {
     };
 }
 
+async function firstWizardWorkerAgent() {
+    const inspect = await vscode.commands.executeCommand('wizard-erasmus.inspectState');
+    const agents = Array.isArray(inspect?.state?.agents) ? inspect.state.agents : [];
+    const worker = agents.find((entry) => {
+        if (!entry || typeof entry !== 'object') {
+            return false;
+        }
+        const backend = String(entry.backend || '');
+        const id = String(entry.id || '');
+        return backend === 'local-process' || id.startsWith('worker-');
+    });
+    if (!worker || typeof worker.id !== 'string' || !worker.id) {
+        throw new Error('No live Wizard worker agent is available yet.');
+    }
+    return worker;
+}
+
 async function performAction(action, args) {
     switch (action) {
         case 'ping':
@@ -83,8 +100,9 @@ async function performAction(action, args) {
             return { executed: 'wizard-erasmus.attachActiveInstance', result: result ?? null };
         }
         case 'closeWizardRuntime': {
-            const result = await vscode.commands.executeCommand('wizard-erasmus.closeInstance');
-            return { executed: 'wizard-erasmus.closeInstance', result: result ?? null };
+            await vscode.commands.executeCommand('wizard-erasmus.closeInstance');
+            const state = await vscode.commands.executeCommand('wizard-erasmus.inspectState');
+            return { executed: 'wizard-erasmus.closeInstance', result: state ?? null };
         }
         case 'forceWizardOversight': {
             const result = await vscode.commands.executeCommand('wizard-erasmus.forceOversight');
@@ -202,6 +220,21 @@ async function performAction(action, args) {
             );
             return { executed: 'wizard-erasmus.selectTerminalAgent', agentId, result: result ?? null };
         }
+        case 'selectWizardFirstWorkerAgent': {
+            const worker = await firstWizardWorkerAgent();
+            await vscode.commands.executeCommand('wizard-erasmus.focusAgent', worker.id);
+            const result = await vscode.commands.executeCommand(
+                'wizard-erasmus.selectTerminalAgent',
+                worker.id,
+            );
+            return {
+                executed: 'wizard-erasmus.selectTerminalAgent',
+                agentId: worker.id,
+                label: String(worker.title || worker.id),
+                backend: String(worker.backend || ''),
+                result: result ?? null,
+            };
+        }
         case 'focusWizardAgent': {
             const agentId = typeof args.agentId === 'string' ? args.agentId : '';
             if (!agentId.trim()) {
@@ -228,25 +261,31 @@ async function performAction(action, args) {
             if (!contextValue) {
                 throw new Error('invokeWizardTreePrimaryAction requires a contextValue');
             }
-            const tree = await vscode.commands.executeCommand('wizard-erasmus.inspectSessionTree');
-            const buckets = [
-                ...(Array.isArray(tree?.rootItems) ? tree.rootItems : []),
-                ...(Array.isArray(tree?.activeInstances) ? tree.activeInstances : []),
-                ...(Array.isArray(tree?.agents) ? tree.agents : []),
-                ...(Array.isArray(tree?.restores) ? tree.restores : []),
-            ];
-            const target = buckets.find((entry) => {
-                if (!entry || typeof entry !== 'object') {
-                    return false;
+            let target;
+            for (let attempt = 0; attempt < 4 && !target; attempt += 1) {
+                const tree = await vscode.commands.executeCommand('wizard-erasmus.inspectSessionTree');
+                const buckets = [
+                    ...(Array.isArray(tree?.rootItems) ? tree.rootItems : []),
+                    ...(Array.isArray(tree?.activeInstances) ? tree.activeInstances : []),
+                    ...(Array.isArray(tree?.agents) ? tree.agents : []),
+                    ...(Array.isArray(tree?.restores) ? tree.restores : []),
+                ];
+                target = buckets.find((entry) => {
+                    if (!entry || typeof entry !== 'object') {
+                        return false;
+                    }
+                    if (entry.contextValue !== contextValue) {
+                        return false;
+                    }
+                    if (!labelContains) {
+                        return true;
+                    }
+                    return String(entry.label || '').toLowerCase().includes(labelContains);
+                });
+                if (!target && attempt < 3) {
+                    await new Promise((resolve) => setTimeout(resolve, 150));
                 }
-                if (entry.contextValue !== contextValue) {
-                    return false;
-                }
-                if (!labelContains) {
-                    return true;
-                }
-                return String(entry.label || '').toLowerCase().includes(labelContains);
-            });
+            }
             if (!target) {
                 throw new Error(`No tree item matched contextValue=${contextValue}`);
             }
@@ -382,6 +421,7 @@ function activate(context) {
         vscode.commands.registerCommand('wizard-harness.setWizardSelectedAgentModel', (args) => performAction('setWizardSelectedAgentModel', args || {})),
         vscode.commands.registerCommand('wizard-harness.setWizardTerminalTrace', (args) => performAction('setWizardTerminalTrace', args || {})),
         vscode.commands.registerCommand('wizard-harness.selectWizardTerminalAgent', (args) => performAction('selectWizardTerminalAgent', args || {})),
+        vscode.commands.registerCommand('wizard-harness.selectWizardFirstWorkerAgent', () => performAction('selectWizardFirstWorkerAgent', {})),
         vscode.commands.registerCommand('wizard-harness.focusWizardAgent', (args) => performAction('focusWizardAgent', args || {})),
         vscode.commands.registerCommand('wizard-harness.inspectWizardState', () => performAction('inspectWizardState', {})),
         vscode.commands.registerCommand('wizard-harness.inspectWizardShellPresentation', () => performAction('inspectWizardShellPresentation', {})),

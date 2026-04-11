@@ -5,6 +5,7 @@ import { TeamAppSessionTreeProvider } from './team-app-session-tree';
 import { TeamAppShellViewProvider, TEAM_APP_SHELL_VIEW_ID } from './team-app-shell-view';
 import { describeTeamAppShellPresentation } from './team-app-shell-render';
 import { resolveTeamAppRuntime } from './team-app-resolver';
+import { createUiErrorNotifier } from './ui-error-notifier';
 import { createWizardShellClient } from './wizard-shell-client-factory';
 
 let treeProvider: TeamAppSessionTreeProvider | undefined;
@@ -65,9 +66,10 @@ async function openJsonDocument(payload: unknown, title: string): Promise<void> 
 
 export function activate(context: vscode.ExtensionContext) {
     const output = vscode.window.createOutputChannel('Wizard Erasmus');
+    const uiErrors = createUiErrorNotifier(output);
     const client = createWizardShellClient(context, output);
     treeProvider = new TeamAppSessionTreeProvider(client);
-    const shellProvider = new TeamAppShellViewProvider(client, context.extensionUri);
+    const shellProvider = new TeamAppShellViewProvider(client, context.extensionUri, uiErrors.show);
     let refreshTimer: ReturnType<typeof setInterval> | undefined;
 
     const registerCommand = (command: string, handler: (...args: unknown[]) => Promise<unknown> | unknown) =>
@@ -75,9 +77,7 @@ export function activate(context: vscode.ExtensionContext) {
             try {
                 return await handler(...args);
             } catch (error) {
-                await vscode.window.showErrorMessage(
-                    error instanceof Error ? error.message : String(error),
-                );
+                await uiErrors.show(error instanceof Error ? error.message : String(error));
                 return undefined;
             }
         });

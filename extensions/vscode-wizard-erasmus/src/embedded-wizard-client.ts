@@ -4,7 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 
-import { AgentInfo, getAgentId, isStaleAgent, TeamData, TeamEvent, TeamSnapshot, summarizeCriticalPath } from './team-model';
+import { AgentInfo, getAgentId, isStaleAgent, TeamData, TeamEvent, TeamSnapshot, summarizeCriticalPath, summarizeTeam } from './team-model';
 import { TeamAppChatLine, TeamAppInspectResponse, TeamAppRecentRestoreEntry, TeamAppShellState, TeamAppStartupProfile, TeamAppStartupProfileUpdate } from './team-app-types';
 import { disconnectedShellState, shellStateFromInspect, withActiveInstances } from './team-app-shell-state';
 import { loadTeamAppSettings } from './team-app-resolver';
@@ -198,6 +198,17 @@ function collectTeamMembers(team: TeamData): AgentInfo[] {
     return members;
 }
 
+function cloneTeam(team: TeamData): TeamData {
+    return {
+        ...team,
+        members: (team.members || []).map((member) => ({ ...member })),
+        beliefs: (team.beliefs || []).map((belief) => ({ ...belief })),
+        dependencies: (team.dependencies || []).map((dependency) => ({ ...dependency })),
+        context: (team.context || []).map((item) => ({ ...item })),
+        sub_teams: (team.sub_teams || []).map((child) => cloneTeam(child)),
+    };
+}
+
 function latestTeamTimestamp(team: TeamData): number {
     let latest = 0;
     const visit = (current: TeamData) => {
@@ -210,6 +221,43 @@ function latestTeamTimestamp(team: TeamData): number {
     };
     visit(team);
     return latest;
+}
+
+function sliceSnapshotToTeam(
+    snapshot: TeamSnapshot,
+    teamId: string,
+    staleAfterMs = 5 * 60 * 1000,
+): TeamSnapshot {
+    const selectedTeam = teamId ? findTeamById(snapshot.teams, teamId) : undefined;
+    if (!selectedTeam) {
+        return snapshot;
+    }
+
+    const clonedTeam = cloneTeam(selectedTeam);
+    const teamIds = collectTeamIds(clonedTeam);
+    const memberIds = new Set(collectTeamMembers(clonedTeam).map((member) => getAgentId(member)));
+    const metrics = summarizeTeam(clonedTeam, {
+        now: snapshot.generatedAt,
+        staleAfterMs,
+    });
+
+    return {
+        ...snapshot,
+        teams: [clonedTeam],
+        instances: snapshot.instances.filter((instance) => memberIds.has(getAgentId(instance))),
+        soloInstances: snapshot.soloInstances.filter((instance) => memberIds.has(getAgentId(instance))),
+        events: snapshot.events.filter((event) => teamIds.has(event.team_id)),
+        alerts: snapshot.alerts.filter((alert) => !alert.teamId || teamIds.has(alert.teamId)),
+        stats: {
+            rootTeams: 1,
+            totalTeams: metrics.totalTeams,
+            totalMembers: collectTeamMembers(clonedTeam).length,
+            staleWorkers: metrics.staleWorkers,
+            stuckWorkers: metrics.stuckWorkers,
+            soloInstances: 0,
+            fenrusPresent: metrics.helperCount > 0,
+        },
+    };
 }
 
 function agentReason(member: AgentInfo): string {
@@ -952,6 +1000,7 @@ export class EmbeddedWizardClient implements WizardShellClient {
 
     async exportInspectPayload(): Promise<Record<string, unknown>> {
         const state = await this.refresh({ autoLaunch: false });
+        const recentRestoreEntries = await this.readRecentRestoreEntries();
         return {
             mode: 'extension',
             state,
@@ -960,6 +1009,17 @@ export class EmbeddedWizardClient implements WizardShellClient {
             startupProfile: this.startupProfile,
             modelOverrides: this.modelOverrides,
             launcherOverrides: this.launcherOverrides,
+            runtimeDiagnostics: {
+                activated: this.activated,
+                manuallyDetached: this.manuallyDetached,
+                sessionStoreRoot: this.sessionStoreRoot(),
+                processRegistryIds: this.service.processRegistry.getAll().map((entry) => entry.id),
+                recentRestoreEntries,
+                persistedSessionPaths: recentRestoreEntries.map((entry) => entry.statePath),
+                selectedTeamId: this.selectedTeamId,
+                selectedAgentId: this.selectedAgentId,
+                selectedTerminalAgentId: this.selectedTerminalAgentId,
+            },
         };
     }
 
@@ -1102,6 +1162,7 @@ export class EmbeddedWizardClient implements WizardShellClient {
         }
         const root = this.sessionStoreRoot();
         await fsp.mkdir(root, { recursive: true });
+        const staleAfterMs = this.service.getRuntimeConfig().recovery.staleMinutes * 60 * 1000;
         const payload: PersistedEmbeddedSession = {
             version: PERSISTED_SESSION_VERSION,
             savedAt: Date.now(),
@@ -1118,7 +1179,7 @@ export class EmbeddedWizardClient implements WizardShellClient {
             modelOverrides: this.modelOverrides,
             launcherOverrides: this.launcherOverrides,
             localChat: this.localChatByTeam.get(this.selectedTeamId) || [],
-            snapshot: this.lastSnapshot,
+            snapshot: sliceSnapshotToTeam(this.lastSnapshot, this.selectedTeamId, staleAfterMs),
             terminalsByAgent: this.lastTerminalsByAgent,
         };
         await fsp.writeFile(targetPath, JSON.stringify(payload, null, 2), 'utf-8');
@@ -1137,9 +1198,14 @@ export class EmbeddedWizardClient implements WizardShellClient {
         this.startupProfile = mergedStartupProfile(this.service.getRuntimeConfig(), parsed.startupProfile);
         this.modelOverrides = parsed.modelOverrides || {};
         this.launcherOverrides = parsed.launcherOverrides || {};
-        this.restoredSnapshot = parsed.snapshot;
+        const staleAfterMs = this.service.getRuntimeConfig().recovery.staleMinutes * 60 * 1000;
+        this.restoredSnapshot = sliceSnapshotToTeam(
+            parsed.snapshot,
+            parsed.selectedTeamId || parsed.sessionId,
+            staleAfterMs,
+        );
         this.restoredTerminalsByAgent = parsed.terminalsByAgent || {};
-        this.lastSnapshot = parsed.snapshot;
+        this.lastSnapshot = this.restoredSnapshot;
         this.lastTerminalsByAgent = parsed.terminalsByAgent || {};
         if (this.selectedTeamId) {
             this.localChatByTeam.set(this.selectedTeamId, Array.isArray(parsed.localChat) ? parsed.localChat.slice(-12) : []);
@@ -1156,6 +1222,16 @@ export class EmbeddedWizardClient implements WizardShellClient {
     }
 
     private snapshotForRefresh(liveSnapshot: TeamSnapshot): TeamSnapshot {
+        const staleAfterMs = this.service.getRuntimeConfig().recovery.staleMinutes * 60 * 1000;
+        if (this.selectedTeamId) {
+            const liveSelected = findTeamById(liveSnapshot.teams, this.selectedTeamId);
+            if (liveSelected) {
+                return sliceSnapshotToTeam(liveSnapshot, this.selectedTeamId, staleAfterMs);
+            }
+            if (this.restoredSnapshot?.teams.length && findTeamById(this.restoredSnapshot.teams, this.selectedTeamId)) {
+                return sliceSnapshotToTeam(this.restoredSnapshot, this.selectedTeamId, staleAfterMs);
+            }
+        }
         if (liveSnapshot.teams.length > 0 || liveSnapshot.instances.length > 0 || liveSnapshot.soloInstances.length > 0) {
             return liveSnapshot;
         }

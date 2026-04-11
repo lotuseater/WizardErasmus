@@ -70,6 +70,34 @@ def test_extension_sources_for_suite_are_scoped(monkeypatch, tmp_path):
     assert team_app_sources == [local_one, local_two]
 
 
+def test_prepare_local_extensions_for_staging_compiles_local_typescript_extensions(monkeypatch, tmp_path):
+    local_extension = tmp_path / "wizard-erasmus"
+    local_extension.mkdir()
+    (local_extension / "package.json").write_text(json.dumps({
+        "scripts": {
+            "compile": "tsc -p ./",
+        },
+    }), encoding="utf-8")
+    other_extension = tmp_path / "wizard-harness-control"
+    other_extension.mkdir()
+    (other_extension / "package.json").write_text(json.dumps({}), encoding="utf-8")
+    monkeypatch.setattr(MODULE, "LOCAL_EXTENSIONS", [local_extension, other_extension])
+    monkeypatch.setattr(MODULE.shutil, "which", lambda name: "/opt/homebrew/bin/npm" if name == "npm" else None)
+    calls = []
+
+    def fake_run(argv, cwd, check, capture_output, text):
+        calls.append((tuple(argv), cwd, check, capture_output, text))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(MODULE.subprocess, "run", fake_run)
+
+    MODULE.prepare_local_extensions_for_staging([local_extension, other_extension])
+
+    assert calls == [
+        (("/opt/homebrew/bin/npm", "run", "compile"), str(local_extension), True, True, True),
+    ]
+
+
 def test_suite_requests_for_returns_expected_steps():
     wizard_steps = MODULE.suite_requests_for("wizard")
     assert [action for action, _ in wizard_steps] == [
@@ -77,14 +105,19 @@ def test_suite_requests_for_returns_expected_steps():
         "launchWizardRuntime",
         "refreshWizardShell",
         "startWizardSession",
+        "inspectWizardState",
         "sendWizardFollowUp",
+        "selectWizardFirstWorkerAgent",
+        "sendWizardTerminalText",
+        "inspectWizardState",
         "setWizardTerminalTrace",
-        "selectWizardTerminalAgent",
         "forceWizardOversight",
         "runWizardHealthSweep",
         "flushWizardSnapshot",
+        "inspectWizardState",
         "closeWizardRuntime",
         "restoreLatestWizardSession",
+        "inspectWizardState",
         "sendWizardFollowUp",
         "sendWizardTerminalText",
         "inspectWizardState",
@@ -96,14 +129,15 @@ def test_suite_requests_for_returns_expected_steps():
         "getWindowState",
     ]
     assert json.loads(wizard_steps[3][1])["prompt"]
-    assert json.loads(wizard_steps[4][1])["prompt"]
-    assert json.loads(wizard_steps[5][1])["enabled"] is True
-    assert json.loads(wizard_steps[6][1])["agentId"] == "erasmus"
-    assert json.loads(wizard_steps[12][1])["prompt"]
-    assert json.loads(wizard_steps[13][1])["agentId"] == "erasmus"
-    assert json.loads(wizard_steps[17][1])["contextValue"] == "wizard-agent"
-    assert json.loads(wizard_steps[18][1])["contextValue"] == "wizard-active-instance"
-    assert json.loads(wizard_steps[19][1])["contextValue"] == "wizard-restore"
+    assert json.loads(wizard_steps[5][1])["prompt"]
+    assert wizard_steps[6][1] == ""
+    assert json.loads(wizard_steps[7][1])["text"] == "status from selected worker"
+    assert json.loads(wizard_steps[9][1])["enabled"] is True
+    assert json.loads(wizard_steps[17][1])["prompt"]
+    assert json.loads(wizard_steps[18][1])["text"] == "status after restore"
+    assert json.loads(wizard_steps[22][1])["contextValue"] == "wizard-agent"
+    assert json.loads(wizard_steps[23][1])["contextValue"] == "wizard-active-instance"
+    assert json.loads(wizard_steps[24][1])["contextValue"] == "wizard-restore"
     assert [action for action, _ in MODULE.suite_requests_for("codex")] == ["openCodexSidebar", "newCodexChat", "getWindowState"]
     assert [action for action, _ in MODULE.suite_requests_for("claude")] == ["openClaudeSidebar", "newClaudeConversation", "focusClaude", "getWindowState"]
     assert [action for action, _ in MODULE.suite_requests_for("team-app")] == ["snapshot", "inspect"]
@@ -233,17 +267,65 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
 
     validation = MODULE.validate_suite_results(run_root, "wizard", [
         {
+            "action": "startWizardSession",
+            "status": "ok",
+            "payload": {
+                "executed": "wizard-erasmus.beginSessionWithPrompt",
+                "result": {
+                    "accepted": True,
+                    "action": "start-session",
+                },
+            },
+        },
+        {
+            "action": "sendWizardFollowUp",
+            "status": "ok",
+            "payload": {
+                "executed": "wizard-erasmus.beginFollowUpWithPrompt",
+                "result": {
+                    "accepted": True,
+                    "action": "send-follow-up",
+                },
+            },
+        },
+        {
+            "action": "sendWizardFollowUp",
+            "status": "ok",
+            "payload": {
+                "executed": "wizard-erasmus.beginFollowUpWithPrompt",
+                "result": {
+                    "accepted": True,
+                    "action": "send-follow-up",
+                },
+            },
+        },
+        {
+            "action": "selectWizardFirstWorkerAgent",
+            "status": "ok",
+            "payload": {
+                "executed": "wizard-erasmus.selectTerminalAgent",
+                "agentId": "worker-1",
+                "backend": "local-process",
+                "result": None,
+            },
+        },
+        {
             "action": "inspectWizardState",
             "payload": {
                 "executed": "wizard-erasmus.inspectState",
                 "result": {
-                    "state": {
-                        "runtimeMode": "extension",
-                        "terminalShowLowSignal": True,
-                        "selectedTerminalAgentId": "erasmus",
-                        "activeInstances": [
-                            {
-                                "artifact_dir": str(harness_instance),
+                        "state": {
+                            "runtimeMode": "extension",
+                            "terminalShowLowSignal": True,
+                            "selectedTerminalAgentId": "worker-1",
+                            "recentRestoreSessions": [
+                                {
+                                    "statePath": str(team_app_root / "embedded-sessions" / "session.json"),
+                                },
+                            ],
+                            "activeInstances": [
+                                {
+                                    "artifact_dir": str(harness_instance),
                                 "cmd_path": str(harness_instance / "cmd.json"),
                                 "resp_path": str(harness_instance / "resp.jsonl"),
                                 "events_path": str(harness_instance / "events.jsonl"),
@@ -251,6 +333,32 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                             },
                         ],
                         "recentRestoreCount": 1,
+                        "agents": [
+                            {
+                                "id": "wizard-main",
+                                "backend": "stored-state",
+                                "approvalState": "",
+                            },
+                            {
+                                "id": "worker-1",
+                                "backend": "local-process",
+                                "approvalState": "running locally",
+                            },
+                            {
+                                "id": "worker-2",
+                                "backend": "local-process",
+                                "approvalState": "running locally",
+                            },
+                            {
+                                "id": "worker-3",
+                                "backend": "local-process",
+                                "approvalState": "running locally",
+                            },
+                        ],
+                    },
+                    "runtimeDiagnostics": {
+                        "processRegistryIds": ["worker-1", "worker-2", "worker-3"],
+                        "persistedSessionPaths": [str(team_app_root / "embedded-sessions" / "session.json")],
                     },
                 },
             },
@@ -331,13 +439,13 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                         "showsSelectedAgentReviewSnippet": False,
                         "contentEvidenceCount": 3,
                     },
-                    "presentation": {
-                        "sessionTitle": "Runtime Session",
-                        "runtimeModeLabel": "in-editor extension runtime",
+                        "presentation": {
+                            "sessionTitle": "Runtime Session",
+                            "runtimeModeLabel": "in-editor extension runtime",
                         "prefersInEditorShell": True,
                         "primaryLaunchLabel": "Start In-Editor Runtime",
                         "secondaryLaunchLabel": "Attach Local Session",
-                        "selectedAgentTitle": "Erasmus",
+                        "selectedAgentTitle": "worker 1",
                         "hasStartupPanel": True,
                         "startupLauncherPreset": "claude-code",
                         "hasTerminalSelector": True,
@@ -348,12 +456,13 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                         "hasSummaryPanel": True,
                         "summaryHasContent": True,
                         "summaryPlaceholderVisible": False,
-                        "hasTerminalPanel": True,
-                        "terminalHasContent": True,
-                        "terminalPlaceholderVisible": False,
+                            "hasTerminalPanel": True,
+                            "terminalHasContent": True,
+                            "terminalPlaceholderVisible": False,
+                            "recentRestoreCount": 1,
+                        },
                     },
                 },
-            },
         },
         {
             "action": "inspectWizardSessionTree",
@@ -479,6 +588,14 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
     assert validation["runtime_mode_ok"] is True
     assert validation["terminal_trace_enabled"] is True
     assert validation["selected_terminal_ok"] is True
+    assert validation["start_session_ok"] is True
+    assert validation["follow_up_ok"] is True
+    assert validation["select_first_worker_ok"] is True
+    assert validation["local_worker_count"] == 3
+    assert validation["running_local_workers_ok"] is True
+    assert validation["worker_process_registry_ok"] is True
+    assert validation["worker_processes_match_state"] is True
+    assert validation["persisted_snapshot_ok"] is True
     assert validation["shell_view_resolved"] is True
     assert validation["startup_panel_ok"] is True
     assert validation["startup_launcher_present"] is True

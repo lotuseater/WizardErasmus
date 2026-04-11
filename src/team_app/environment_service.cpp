@@ -78,7 +78,8 @@ std::string normalizedPathKey(const std::filesystem::path& path) {
 }
 
 constexpr std::string_view kFallbackSafeFilteredCodexTools =
-    "kb_status,search_symbols,smart_context,recall_lessons";
+    "kb_status,search_symbols,smart_context,recall_lessons,get_project_notes,"
+    "recall_procedure,cognitive_pulse,prepare_context,error_diagnosis,tool_usage_stats";
 
 std::string safeFilteredCodexToolsCsv(const std::filesystem::path& repo_root) {
     if (repo_root.empty()) {

@@ -75,6 +75,35 @@ def extension_dir_name(source: Path) -> str:
     return source.name
 
 
+def maybe_compile_local_extension(source: Path) -> None:
+    package_json = source / "package.json"
+    if not package_json.exists():
+        return
+    try:
+        payload = json.loads(package_json.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    scripts = payload.get("scripts", {})
+    if not isinstance(scripts, dict) or "compile" not in scripts:
+        return
+    npm = shutil.which("npm")
+    if not npm:
+        raise FileNotFoundError(f"Could not find npm while preparing local extension {source}.")
+    subprocess.run(
+        [npm, "run", "compile"],
+        cwd=str(source),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def prepare_local_extensions_for_staging(sources: list[Path]) -> None:
+    for source in sources:
+        if source in LOCAL_EXTENSIONS:
+            maybe_compile_local_extension(source)
+
+
 def resolve_vscode_cli() -> Path:
     env_candidates = [
         os.environ.get("VISUAL_STUDIO_CODE_CLI", "").strip(),
@@ -261,9 +290,11 @@ def command_prepare(args: argparse.Namespace) -> int:
         })
     settings_path = prepare_settings(run_root, extra_settings or None)
     extensions_dir = run_root / "extensions"
+    sources = extension_sources_for_suite(args.suite)
+    prepare_local_extensions_for_staging(sources)
 
     staged: list[Path] = []
-    for source in extension_sources_for_suite(args.suite):
+    for source in sources:
         staged.append(stage_extension(source, extensions_dir))
 
     vscode_cli = resolve_vscode_cli()
@@ -576,7 +607,14 @@ def _send_request(
                     return payload
         time.sleep(0.2)
 
-    raise TimeoutError(f"no harness response for seq={next_seq} action={action}")
+    control_state = read_json_if_exists(run_root / "control" / STATE_FILE)
+    response_tail = _tail_text(response_path, max_lines=8)
+    raise TimeoutError(
+        "no harness response for "
+        f"seq={next_seq} action={action}; "
+        f"control_state={json.dumps(control_state or {}, ensure_ascii=True)}; "
+        f"response_tail={response_tail!r}"
+    )
 
 
 def wizard_suite_prompt() -> str:
@@ -592,25 +630,29 @@ def suite_requests_for(suite: str) -> list[tuple[str, str]]:
             ("startWizardSession", json.dumps({
                 "prompt": wizard_suite_prompt(),
             })),
+            ("inspectWizardState", ""),
             ("sendWizardFollowUp", json.dumps({
                 "prompt": "Keep the same three lanes, then summarize the current state in one paragraph.",
             })),
+            ("selectWizardFirstWorkerAgent", ""),
+            ("sendWizardTerminalText", json.dumps({
+                "text": "status from selected worker",
+            })),
+            ("inspectWizardState", ""),
             ("setWizardTerminalTrace", json.dumps({
                 "enabled": True,
-            })),
-            ("selectWizardTerminalAgent", json.dumps({
-                "agentId": "erasmus",
             })),
             ("forceWizardOversight", ""),
             ("runWizardHealthSweep", ""),
             ("flushWizardSnapshot", ""),
+            ("inspectWizardState", ""),
             ("closeWizardRuntime", ""),
             ("restoreLatestWizardSession", ""),
+            ("inspectWizardState", ""),
             ("sendWizardFollowUp", json.dumps({
                 "prompt": "Continue the restored session and summarize the current recovery state.",
             })),
             ("sendWizardTerminalText", json.dumps({
-                "agentId": "erasmus",
                 "text": "status after restore",
             })),
             ("inspectWizardState", ""),
@@ -618,7 +660,6 @@ def suite_requests_for(suite: str) -> list[tuple[str, str]]:
             ("inspectWizardSessionTree", ""),
             ("invokeWizardTreePrimaryAction", json.dumps({
                 "contextValue": "wizard-agent",
-                "labelContains": "erasmus",
             })),
             ("invokeWizardTreePrimaryAction", json.dumps({
                 "contextValue": "wizard-active-instance",
@@ -663,15 +704,12 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
     if suite != "wizard":
         return {"ok": True}
 
-    inspect_result = next(
-        (
-            item for item in results
-            if item.get("action") == "inspectWizardState"
-            and item.get("payload", {}).get("executed") == "wizard-erasmus.inspectState"
-        ),
-        None,
-    )
-    if inspect_result is None:
+    inspect_results = [
+        item for item in results
+        if item.get("action") == "inspectWizardState"
+        and item.get("payload", {}).get("executed") == "wizard-erasmus.inspectState"
+    ]
+    if not inspect_results:
         return {
             "ok": False,
             "reason": "missing wizard inspectState result",
@@ -705,11 +743,82 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
             "reason": "missing wizard inspectSessionTree result",
         }
 
-    state = inspect_result.get("payload", {}).get("result", {}).get("state", {})
+    def state_from(item: dict) -> dict:
+        result = item.get("payload", {}).get("result", {})
+        return result.get("state", {}) if isinstance(result, dict) else {}
+
+    def diagnostics_from(item: dict) -> dict:
+        result = item.get("payload", {}).get("result", {})
+        return result.get("runtimeDiagnostics", {}) if isinstance(result, dict) else {}
+
+    def worker_ids(state: dict) -> list[str]:
+        agents = state.get("agents", [])
+        if not isinstance(agents, list):
+            return []
+        worker_agent_ids: list[str] = []
+        for entry in agents:
+            if not isinstance(entry, dict):
+                continue
+            agent_id = str(entry.get("id", "") or "")
+            if agent_id.startswith("worker-"):
+                worker_agent_ids.append(agent_id)
+        return worker_agent_ids
+
+    def local_process_worker_ids(state: dict) -> list[str]:
+        agents = state.get("agents", [])
+        if not isinstance(agents, list):
+            return []
+        local_ids: list[str] = []
+        for entry in agents:
+            if not isinstance(entry, dict):
+                continue
+            agent_id = str(entry.get("id", "") or "")
+            backend = str(entry.get("backend", "") or "")
+            if agent_id.startswith("worker-") and backend == "local-process":
+                local_ids.append(agent_id)
+        return local_ids
+
+    def running_local_worker_count(state: dict) -> int:
+        agents = state.get("agents", [])
+        if not isinstance(agents, list):
+            return 0
+        count = 0
+        for entry in agents:
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get("backend", "") or "") == "local-process" and str(entry.get("approvalState", "") or "") == "running locally":
+                count += 1
+        return count
+
+    def live_worker_score(item: dict) -> tuple[int, int, int]:
+        state = state_from(item)
+        return (
+            running_local_worker_count(state),
+            len(local_process_worker_ids(state)),
+            int(str(state.get("selectedTerminalAgentId", "") or "").startswith("worker-")),
+        )
+
+    live_worker_result = max(inspect_results, key=live_worker_score)
+    live_worker_state = state_from(live_worker_result)
+    live_worker_diagnostics = diagnostics_from(live_worker_result)
+    state = state_from(inspect_results[-1])
+    final_diagnostics = diagnostics_from(inspect_results[-1])
+    runtime_diagnostics = final_diagnostics or live_worker_diagnostics
     runtime_mode = state.get("runtimeMode")
     runtime_mode_ok = runtime_mode in {"extension", "console", "standalone"}
     terminal_trace_enabled = bool(state.get("terminalShowLowSignal"))
-    selected_terminal_ok = state.get("selectedTerminalAgentId") == "erasmus"
+    selected_terminal_ok = any(
+        str(state_from(item).get("selectedTerminalAgentId", "") or "").startswith("worker-")
+        for item in inspect_results
+    )
+    local_worker_count = len(local_process_worker_ids(live_worker_state))
+    running_local_workers_ok = running_local_worker_count(live_worker_state) >= 3
+    worker_process_registry = runtime_diagnostics.get("processRegistryIds", [])
+    worker_process_registry_ok = isinstance(worker_process_registry, list) and len(worker_process_registry) >= 3
+    worker_processes_match_state = (
+        worker_process_registry_ok
+        and set(local_process_worker_ids(live_worker_state)).issubset(set(str(item) for item in worker_process_registry))
+    )
     presentation_payload = presentation_result.get("payload", {}).get("result", {})
     presentation = presentation_payload.get("presentation", {})
     rendered_summary = presentation_payload.get("renderedHtmlSummary", {})
@@ -847,6 +956,8 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         if isinstance(close_runtime_result, dict)
         else {}
     )
+    if isinstance(close_runtime_state, dict) and isinstance(close_runtime_state.get("state"), dict):
+        close_runtime_state = close_runtime_state.get("state", {})
     restore_runtime_state = (
         restore_latest_result.get("payload", {}).get("result", {})
         if isinstance(restore_latest_result, dict)
@@ -887,12 +998,55 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         and item.get("payload", {}).get("sourceCommand") == "wizard-erasmus.restoreSessionFromEntry"
         for item in tree_primary_actions
     )
-    restored_session_visible = int(state.get("recentRestoreCount", 0) or 0) > 0
+    restored_session_visible = (
+        any(
+            isinstance(state_from(item).get("recentRestoreSessions"), list)
+            and len(state_from(item).get("recentRestoreSessions", [])) > 0
+            for item in inspect_results
+        )
+        or int(presentation.get("recentRestoreCount", 0) or 0) > 0
+    )
+    persisted_session_paths = runtime_diagnostics.get("persistedSessionPaths", [])
+    persisted_snapshot_ok = isinstance(persisted_session_paths, list) and any(
+        isinstance(entry, str) and _path_within_root(entry, harness_root)
+        for entry in persisted_session_paths
+    )
+    select_first_worker_result = next(
+        (item for item in results if item.get("action") == "selectWizardFirstWorkerAgent"),
+        None,
+    )
+    select_first_worker_ok = (
+        isinstance(select_first_worker_result, dict)
+        and select_first_worker_result.get("status") == "ok"
+        and str(select_first_worker_result.get("payload", {}).get("agentId", "")).startswith("worker-")
+    )
+    start_session_ok = any(
+        item.get("action") == "startWizardSession"
+        and item.get("status") == "ok"
+        and item.get("payload", {}).get("result", {}).get("accepted") is True
+        for item in results
+    )
+    follow_up_count = sum(
+        1
+        for item in results
+        if item.get("action") == "sendWizardFollowUp"
+        and item.get("status") == "ok"
+        and item.get("payload", {}).get("result", {}).get("accepted") is True
+    )
+    follow_up_ok = follow_up_count >= 2
     return {
         "ok": (
             runtime_mode_ok
             and terminal_trace_enabled
             and selected_terminal_ok
+            and start_session_ok
+            and follow_up_ok
+            and select_first_worker_ok
+            and local_worker_count >= 3
+            and running_local_workers_ok
+            and worker_process_registry_ok
+            and worker_processes_match_state
+            and persisted_snapshot_ok
             and harness_local_instance
             and runtime_actions_ok
             and shell_view_resolved
@@ -928,6 +1082,14 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         "runtime_mode_ok": runtime_mode_ok,
         "terminal_trace_enabled": terminal_trace_enabled,
         "selected_terminal_ok": selected_terminal_ok,
+        "start_session_ok": start_session_ok,
+        "follow_up_ok": follow_up_ok,
+        "select_first_worker_ok": select_first_worker_ok,
+        "local_worker_count": local_worker_count,
+        "running_local_workers_ok": running_local_workers_ok,
+        "worker_process_registry_ok": worker_process_registry_ok,
+        "worker_processes_match_state": worker_processes_match_state,
+        "persisted_snapshot_ok": persisted_snapshot_ok,
         "shell_view_resolved": shell_view_resolved,
         "rendered_html_length": rendered_html_length,
         "startup_panel_ok": startup_panel_ok,
