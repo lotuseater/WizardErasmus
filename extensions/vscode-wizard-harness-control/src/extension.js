@@ -73,8 +73,9 @@ async function performAction(action, args) {
             if (!command) {
                 throw new Error('executeCommand requires a command string');
             }
-            await vscode.commands.executeCommand(command);
-            return { executed: command };
+            const commandArgs = Array.isArray(args.args) ? args.args : [];
+            const result = await vscode.commands.executeCommand(command, ...commandArgs);
+            return { executed: command, args: commandArgs, result: result ?? null };
         }
         default:
             throw new Error(`Unknown harness action: ${action}`);

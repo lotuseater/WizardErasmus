@@ -42,6 +42,10 @@ function resolveAgentId(candidate: unknown): string {
     return '';
 }
 
+function resolvePromptArgument(candidate: unknown): string {
+    return typeof candidate === 'string' ? candidate.trim() : '';
+}
+
 async function openJsonDocument(payload: unknown, title: string): Promise<void> {
     const document = await vscode.workspace.openTextDocument({
         language: title.endsWith('.md') ? 'markdown' : 'json',
@@ -68,28 +72,45 @@ export function activate(context: vscode.ExtensionContext) {
             }
         });
 
-    const startSession = async (): Promise<void> => {
-        await shellProvider.open();
-        const prompt = await vscode.window.showInputBox({
-            prompt: 'Describe the task for Team App',
-            ignoreFocusOut: true,
+    const beginBackgroundAction = (
+        label: string,
+        task: Promise<unknown>,
+        extra: Record<string, unknown> = {},
+    ): Record<string, unknown> => {
+        void task.catch((error) => {
+            output.appendLine(`[wizard-erasmus] ${label} failed: ${error instanceof Error ? error.message : String(error)}`);
         });
-        if (!prompt?.trim()) {
-            return;
-        }
-        await client.submitInitialPrompt(prompt.trim());
+        return {
+            accepted: true,
+            action: label,
+            ...extra,
+        };
     };
 
-    const sendFollowUp = async (): Promise<void> => {
+    const startSession = async (candidatePrompt?: unknown): Promise<unknown> => {
         await shellProvider.open();
-        const prompt = await vscode.window.showInputBox({
-            prompt: 'Follow-up prompt for the active Team App session',
+        const providedPrompt = resolvePromptArgument(candidatePrompt);
+        const prompt = providedPrompt || (await vscode.window.showInputBox({
+            prompt: 'Describe the task for Team App',
             ignoreFocusOut: true,
-        });
-        if (!prompt?.trim()) {
+        }))?.trim() || '';
+        if (!prompt) {
             return;
         }
-        await client.submitFollowUp(prompt.trim());
+        return client.submitInitialPrompt(prompt);
+    };
+
+    const sendFollowUp = async (candidatePrompt?: unknown): Promise<unknown> => {
+        await shellProvider.open();
+        const providedPrompt = resolvePromptArgument(candidatePrompt);
+        const prompt = providedPrompt || (await vscode.window.showInputBox({
+            prompt: 'Follow-up prompt for the active Team App session',
+            ignoreFocusOut: true,
+        }))?.trim() || '';
+        if (!prompt) {
+            return;
+        }
+        return client.submitFollowUp(prompt);
     };
 
     const restoreSession = async (pathFromCommand?: string): Promise<void> => {
@@ -173,10 +194,33 @@ export function activate(context: vscode.ExtensionContext) {
         registerCommand('wizard-erasmus.createTeam', startSession),
         registerCommand('wizard-erasmus.startSession', startSession),
         registerCommand('wizard-erasmus.sendFollowUp', sendFollowUp),
+        registerCommand('wizard-erasmus.startSessionWithPrompt', async (...args: unknown[]) => startSession(args[0])),
+        registerCommand('wizard-erasmus.sendFollowUpWithPrompt', async (...args: unknown[]) => sendFollowUp(args[0])),
+        registerCommand('wizard-erasmus.beginSessionWithPrompt', async (...args: unknown[]) => {
+            const prompt = resolvePromptArgument(args[0]);
+            if (!prompt) {
+                throw new Error('beginSessionWithPrompt requires a prompt string.');
+            }
+            await shellProvider.open();
+            return beginBackgroundAction('start-session', client.submitInitialPrompt(prompt), { prompt });
+        }),
+        registerCommand('wizard-erasmus.beginFollowUpWithPrompt', async (...args: unknown[]) => {
+            const prompt = resolvePromptArgument(args[0]);
+            if (!prompt) {
+                throw new Error('beginFollowUpWithPrompt requires a prompt string.');
+            }
+            await shellProvider.open();
+            return beginBackgroundAction('send-follow-up', client.submitFollowUp(prompt), { prompt });
+        }),
         registerCommand('wizard-erasmus.restoreSession', async () => restoreSession()),
         registerCommand('wizard-erasmus.restoreSessionFromEntry', async (...args: unknown[]) =>
             restoreSession(typeof args[0] === 'string' ? args[0] : undefined)),
         registerCommand('wizard-erasmus.refreshTeams', async () => client.refresh({ autoLaunch: false })),
+        registerCommand('wizard-erasmus.inspectState', async () => client.exportInspectPayload()),
+        registerCommand('wizard-erasmus.getShellState', async () => {
+            await client.refresh({ autoLaunch: false });
+            return client.getState();
+        }),
         registerCommand('wizard-erasmus.focusAgent', async (candidate?: unknown) => {
             const agentId = resolveAgentId(candidate);
             if (!agentId) {

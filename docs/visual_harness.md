@@ -97,6 +97,17 @@ python scripts/visual_agent_harness.py request \
   --action inspect
 ```
 
+For the `wizard` suite, the companion can also proxy VS Code commands with
+arguments. That is the safest way to drive the modernized Team App-backed
+extension without scraping its webview DOM. Example:
+
+```bash
+python scripts/visual_agent_harness.py request \
+  --run-root .wizard_visual_harness/<run-id> \
+  --action executeCommand \
+  --args-json '{"command":"wizard-erasmus.beginSessionWithPrompt","args":["Summarize the repo structure without editing files."]}'
+```
+
 ## Companion Smoke Check
 
 Once the isolated window is open and the companion extension has activated, run:

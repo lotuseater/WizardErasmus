@@ -295,9 +295,15 @@ describe('extension integration', () => {
             'wizard-erasmus.closeInstance',
             'wizard-erasmus.createTeam',
             'wizard-erasmus.startSession',
+            'wizard-erasmus.startSessionWithPrompt',
+            'wizard-erasmus.beginSessionWithPrompt',
             'wizard-erasmus.sendFollowUp',
+            'wizard-erasmus.sendFollowUpWithPrompt',
+            'wizard-erasmus.beginFollowUpWithPrompt',
             'wizard-erasmus.restoreSession',
             'wizard-erasmus.refreshTeams',
+            'wizard-erasmus.inspectState',
+            'wizard-erasmus.getShellState',
             'wizard-erasmus.focusAgent',
             'wizard-erasmus.runHealthCheck',
             'wizard-erasmus.exportTeamSnapshot',
@@ -319,6 +325,39 @@ describe('extension integration', () => {
 
         assert.equal(harness.shellProvider.openCalls, 1);
         assert.deepEqual(harness.client.submitInitialPrompts, ['Do the thing']);
+    });
+
+    it('supports prompt-driven session commands for harness callers', async () => {
+        const harness = loadExtensionWithMocks();
+        harness.extension.activate(harness.context as never);
+
+        await harness.commandHandlers.get('wizard-erasmus.startSessionWithPrompt')?.('Ship the harness update');
+        await harness.commandHandlers.get('wizard-erasmus.sendFollowUpWithPrompt')?.('Also attach to the latest runtime');
+
+        assert.deepEqual(harness.client.submitInitialPrompts, ['Ship the harness update']);
+        assert.deepEqual(harness.client.followUps, ['Also attach to the latest runtime']);
+    });
+
+    it('supports async prompt-driven session commands for harness callers', async () => {
+        const harness = loadExtensionWithMocks();
+        harness.extension.activate(harness.context as never);
+
+        const start = await harness.commandHandlers.get('wizard-erasmus.beginSessionWithPrompt')?.('Launch a background session');
+        const followUp = await harness.commandHandlers.get('wizard-erasmus.beginFollowUpWithPrompt')?.('Queue a background follow-up');
+        await flushAsync();
+
+        assert.deepEqual(start, {
+            accepted: true,
+            action: 'start-session',
+            prompt: 'Launch a background session',
+        });
+        assert.deepEqual(followUp, {
+            accepted: true,
+            action: 'send-follow-up',
+            prompt: 'Queue a background follow-up',
+        });
+        assert.deepEqual(harness.client.submitInitialPrompts, ['Launch a background session']);
+        assert.deepEqual(harness.client.followUps, ['Queue a background follow-up']);
     });
 
     it('routes restore command through Team App restore flow', async () => {
@@ -382,6 +421,17 @@ describe('extension integration', () => {
         assert.equal(harness.client.healthChecks, 1);
         assert.equal(harness.client.exports, 1);
         assert.equal(harness.openDocuments.length, 2);
+    });
+
+    it('returns structured inspect and shell state for automation callers', async () => {
+        const harness = loadExtensionWithMocks();
+        harness.extension.activate(harness.context as never);
+
+        const inspect = await harness.commandHandlers.get('wizard-erasmus.inspectState')?.();
+        const shellState = await harness.commandHandlers.get('wizard-erasmus.getShellState')?.();
+
+        assert.deepEqual(inspect, { ok: true });
+        assert.equal((shellState as { sessionTitle?: string }).sessionTitle, 'Shell Session');
     });
 
     it('redirects legacy commands with a warning instead of running worker management', async () => {
