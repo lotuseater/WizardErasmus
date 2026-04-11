@@ -64,9 +64,30 @@ std::vector<std::filesystem::path> recentSessionDiscoveryRoots() {
     return unique;
 }
 
+json sanitizeJsonForDump(const json& value) {
+    if (value.is_string()) {
+        return sanitizeUtf8(value.get<std::string>());
+    }
+    if (value.is_array()) {
+        json sanitized = json::array();
+        for (const auto& item : value) {
+            sanitized.push_back(sanitizeJsonForDump(item));
+        }
+        return sanitized;
+    }
+    if (value.is_object()) {
+        json sanitized = json::object();
+        for (auto it = value.begin(); it != value.end(); ++it) {
+            sanitized[sanitizeUtf8(it.key())] = sanitizeJsonForDump(it.value());
+        }
+        return sanitized;
+    }
+    return value;
+}
+
 json chatLineToJson(const ChatLine& line) {
-    return json{{"sender", wideToUtf8Portable(line.sender)},
-                {"text", wideToUtf8Portable(line.text)},
+    return json{{"sender", sanitizeUtf8(wideToUtf8Portable(line.sender))},
+                {"text", sanitizeUtf8(wideToUtf8Portable(line.text))},
                 {"color", static_cast<unsigned int>(line.color)},
                 {"plan_related", line.plan_related}};
 }
@@ -85,10 +106,10 @@ json treeAgentToJson(const TreeAgent& agent) {
     for (const auto& child : agent.children) {
         children.push_back(treeAgentToJson(child));
     }
-    return json{{"id", agent.id},
-                {"label", wideToUtf8Portable(agent.label)},
-                {"role", agent.role},
-                {"status", agent.status},
+    return json{{"id", sanitizeUtf8(agent.id)},
+                {"label", sanitizeUtf8(wideToUtf8Portable(agent.label))},
+                {"role", sanitizeUtf8(agent.role)},
+                {"status", sanitizeUtf8(agent.status)},
                 {"children", std::move(children)}};
 }
 
@@ -107,10 +128,10 @@ TreeAgent treeAgentFromJson(const json& payload) {
 }
 
 json workerSubplanStateToJson(const WorkerSubplanState& state) {
-    return json{{"assignment", state.assignment},
-                {"plan", state.plan},
-                {"erasmus_review", state.erasmus_review},
-                {"fenrus_review", state.fenrus_review},
+    return json{{"assignment", sanitizeUtf8(state.assignment)},
+                {"plan", sanitizeUtf8(state.plan)},
+                {"erasmus_review", sanitizeUtf8(state.erasmus_review)},
+                {"fenrus_review", sanitizeUtf8(state.fenrus_review)},
                 {"review_round", state.review_round},
                 {"erasmus_review_complete", state.erasmus_review_complete},
                 {"fenrus_review_complete", state.fenrus_review_complete},
@@ -137,10 +158,10 @@ WorkerSubplanState workerSubplanStateFromJson(const json& payload) {
 }
 
 json completionReviewStateToJson(const CompletionReviewState& state) {
-    return json{{"primary_reviewer", state.primary_reviewer},
-                {"secondary_reviewer", state.secondary_reviewer},
-                {"primary_review", state.primary_review},
-                {"secondary_review", state.secondary_review},
+    return json{{"primary_reviewer", sanitizeUtf8(state.primary_reviewer)},
+                {"secondary_reviewer", sanitizeUtf8(state.secondary_reviewer)},
+                {"primary_review", sanitizeUtf8(state.primary_review)},
+                {"secondary_review", sanitizeUtf8(state.secondary_review)},
                 {"review_round", state.review_round},
                 {"primary_review_complete", state.primary_review_complete},
                 {"secondary_review_complete", state.secondary_review_complete},
@@ -360,6 +381,8 @@ std::string SessionRestoreService::buildSnapshot(const SnapshotContext& context)
     json backends = json::object();
     json statuses = json::object();
     json status_reasons = json::object();
+    json needs_attention = json::object();
+    json attention_summaries = json::object();
     json approval_states = json::object();
     json children = json::object();
     json protocol_states = json::object();
@@ -374,6 +397,13 @@ std::string SessionRestoreService::buildSnapshot(const SnapshotContext& context)
             desired_profiles[agent.id] = context.launch_profile_to_json(desired_profile);
             statuses[agent.id] = agent.status;
             status_reasons[agent.id] = context.status_reason_for_agent(agent.id);
+            const bool attention_needed = context.recovery_attention_for_agent
+                ? context.recovery_attention_for_agent(agent.id)
+                : false;
+            needs_attention[agent.id] = attention_needed;
+            attention_summaries[agent.id] = context.attention_summary_for_agent
+                ? context.attention_summary_for_agent(agent.id)
+                : std::string{};
             approval_states[agent.id] = context.approval_state_for_agent(agent.id);
             children[agent.id] = json::array();
             for (const auto& child : agent.children) {
@@ -421,6 +451,8 @@ std::string SessionRestoreService::buildSnapshot(const SnapshotContext& context)
     snap["session_backend_by_agent"] = backends;
     snap["agent_status_by_agent"] = statuses;
     snap["agent_status_reason_by_agent"] = status_reasons;
+    snap["agent_needs_attention_by_agent"] = needs_attention;
+    snap["agent_attention_summary_by_agent"] = attention_summaries;
     snap["agent_approval_state_by_agent"] = approval_states;
     snap["tree_children_by_agent"] = children;
     snap["agent_protocol_state_by_agent"] = protocol_states;
@@ -520,7 +552,7 @@ std::string SessionRestoreService::buildSnapshot(const SnapshotContext& context)
                 snap["active_instances"].is_array() ? snap["active_instances"].size() : 0;
         }
     }
-    return snap.dump();
+    return sanitizeJsonForDump(snap).dump();
 }
 
 std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRestoreState(
@@ -1219,7 +1251,7 @@ void SessionRestoreService::persistRestorableSessionState(const PersistContext& 
         auto tmp = recent_index_path;
         tmp += ".tmp";
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        out << entries.dump(2);
+        out << sanitizeJsonForDump(entries).dump(2);
         out.close();
         std::filesystem::rename(tmp, recent_index_path, ec);
         if (ec) {
@@ -1513,9 +1545,10 @@ void SessionRestoreService::persistRestorableSessionState(const PersistContext& 
     std::filesystem::create_directories(context.restore_state_path.parent_path(), ec);
     auto tmp = context.restore_state_path;
     tmp += ".tmp";
+    const json sanitized_state = sanitizeJsonForDump(state);
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        out << state.dump(2);
+        out << sanitized_state.dump(2);
     }
     std::filesystem::rename(tmp, context.restore_state_path, ec);
     if (ec) {
@@ -1543,10 +1576,10 @@ void SessionRestoreService::persistRestorableSessionState(const PersistContext& 
                         {"session_title", context.wf.session_title},
                         {"task_excerpt", tailExcerpt(context.wf.current_task_utf8, 180)},
                         {"phase", context.current_phase_label ? context.current_phase_label() : std::string{}},
-                        {"saved_at", state.value("saved_at", std::string{})},
+                        {"saved_at", sanitized_state.value("saved_at", std::string{})},
                         {"project_path", context.wf.target_project_path},
                         {"session_pid", currentProcessIdPortable()},
-                        {"shutdown_state", state.value("shutdown_state", std::string{"running"})}});
+                        {"shutdown_state", sanitized_state.value("shutdown_state", std::string{"running"})}});
 
     std::sort(kept.begin(), kept.end(), [](const json& lhs, const json& rhs) {
         return lhs.value("saved_at", std::string{}) > rhs.value("saved_at", std::string{});

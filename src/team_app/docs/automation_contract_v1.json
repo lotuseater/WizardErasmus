@@ -314,7 +314,20 @@
       "response": {
         "status": "ok|error|blocked",
         "payload": "legacy payload preserved; envelope fields added"
-      }
+      },
+      "notable_ui_invoke_actions": [
+        "force_oversight",
+        "health_check",
+        "resume_pending_agents",
+        "interrupt_selected_agent",
+        "agent_use_default",
+        "agent_force_codex",
+        "agent_force_claude",
+        "agent_force_claude_code",
+        "flush_snapshot",
+        "restore_latest_session",
+        "close_app"
+      ]
     }
   ],
   "snapshot_schema": {
@@ -394,6 +407,20 @@
         "stale_timeout_ms"
       ]
     },
+    "per_agent_runtime_fields": [
+      "active_provider_by_agent",
+      "session_backend_by_agent",
+      "agent_status_by_agent",
+      "agent_status_reason_by_agent",
+      "agent_needs_attention_by_agent",
+      "agent_attention_summary_by_agent",
+      "agent_approval_state_by_agent",
+      "agent_protocol_state_by_agent",
+      "agent_waiting_for_server_by_agent",
+      "agent_server_wait_ms_by_agent",
+      "desired_launch_profile_by_agent",
+      "session_launch_profile_by_agent"
+    ],
     "legacy_passthrough": "delegate snapshot keys remain present for backward compatibility"
   },
   "inspect_schema": {

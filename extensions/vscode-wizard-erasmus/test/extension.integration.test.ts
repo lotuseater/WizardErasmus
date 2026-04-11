@@ -322,6 +322,11 @@ describe('extension integration', () => {
             'wizard-erasmus.forceOversight',
             'wizard-erasmus.runRuntimeHealthSweep',
             'wizard-erasmus.resumePendingAgents',
+            'wizard-erasmus.interruptSelectedAgent',
+            'wizard-erasmus.useSelectedAgentDefault',
+            'wizard-erasmus.forceSelectedAgentCodex',
+            'wizard-erasmus.forceSelectedAgentClaude',
+            'wizard-erasmus.forceSelectedAgentClaudeCode',
             'wizard-erasmus.restoreLatestSession',
             'wizard-erasmus.flushRuntimeSnapshot',
             'wizard-erasmus.restoreSession',
@@ -438,14 +443,30 @@ describe('extension integration', () => {
         await harness.commandHandlers.get('wizard-erasmus.forceOversight')?.();
         await harness.commandHandlers.get('wizard-erasmus.runRuntimeHealthSweep')?.();
         await harness.commandHandlers.get('wizard-erasmus.resumePendingAgents')?.();
+        await harness.commandHandlers.get('wizard-erasmus.interruptSelectedAgent')?.();
+        await harness.commandHandlers.get('wizard-erasmus.useSelectedAgentDefault')?.();
+        await harness.commandHandlers.get('wizard-erasmus.forceSelectedAgentCodex')?.();
+        await harness.commandHandlers.get('wizard-erasmus.forceSelectedAgentClaude')?.();
+        await harness.commandHandlers.get('wizard-erasmus.forceSelectedAgentClaudeCode')?.();
         await harness.commandHandlers.get('wizard-erasmus.restoreLatestSession')?.();
         await harness.commandHandlers.get('wizard-erasmus.flushRuntimeSnapshot')?.();
 
         assert.deepEqual(
             harness.client.runtimeActions,
-            ['force_oversight', 'health_check', 'resume_pending_agents', 'restore_latest_session', 'flush_snapshot'],
+            [
+                'force_oversight',
+                'health_check',
+                'resume_pending_agents',
+                'interrupt_selected_agent',
+                'agent_use_default',
+                'agent_force_codex',
+                'agent_force_claude',
+                'agent_force_claude_code',
+                'restore_latest_session',
+                'flush_snapshot',
+            ],
         );
-        assert.equal(harness.shellProvider.openCalls, 5);
+        assert.equal(harness.shellProvider.openCalls, 10);
     });
 
     it('reconfigures the client when wizard settings change', async () => {

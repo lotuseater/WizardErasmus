@@ -67,12 +67,19 @@ export interface TeamAppSelectedAgentDetails {
     title: string;
     status: string;
     statusReason: string;
+    needsAttention: boolean;
+    attentionSummary: string;
     provider: string;
     backend: string;
     approvalState: string;
     protocolState: string;
     waitingForServer: boolean;
     serverWaitMs: number;
+    launcherPreset: string;
+    model: string;
+    reasoningEffort: string;
+    usesDefaultProfile: boolean;
+    followsDefaultLauncher: boolean;
     assignment: string;
     latestReview: string;
     latestReviewSource: string;
@@ -96,6 +103,7 @@ export interface TeamAppAgentNode {
     title: string;
     status: string;
     statusReason: string;
+    needsAttention: boolean;
     provider: string;
     backend: string;
     approvalState: string;

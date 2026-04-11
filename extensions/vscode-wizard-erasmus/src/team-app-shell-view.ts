@@ -85,6 +85,21 @@ export class TeamAppShellViewProvider implements vscode.WebviewViewProvider, vsc
             case 'resume-pending':
                 await this.client.invokeRuntimeAction('resume_pending_agents');
                 return;
+            case 'interrupt-selected-agent':
+                await this.client.invokeRuntimeAction('interrupt_selected_agent');
+                return;
+            case 'selected-agent-default':
+                await this.client.invokeRuntimeAction('agent_use_default');
+                return;
+            case 'selected-agent-codex':
+                await this.client.invokeRuntimeAction('agent_force_codex');
+                return;
+            case 'selected-agent-claude':
+                await this.client.invokeRuntimeAction('agent_force_claude');
+                return;
+            case 'selected-agent-claude-code':
+                await this.client.invokeRuntimeAction('agent_force_claude_code');
+                return;
             case 'restore-latest':
                 await this.client.invokeRuntimeAction('restore_latest_session', 20_000);
                 return;

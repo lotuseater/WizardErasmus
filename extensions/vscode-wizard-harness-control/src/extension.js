@@ -94,6 +94,26 @@ async function performAction(action, args) {
             const result = await vscode.commands.executeCommand('wizard-erasmus.resumePendingAgents');
             return { executed: 'wizard-erasmus.resumePendingAgents', result: result ?? null };
         }
+        case 'interruptWizardSelectedAgent': {
+            const result = await vscode.commands.executeCommand('wizard-erasmus.interruptSelectedAgent');
+            return { executed: 'wizard-erasmus.interruptSelectedAgent', result: result ?? null };
+        }
+        case 'useWizardSelectedAgentDefault': {
+            const result = await vscode.commands.executeCommand('wizard-erasmus.useSelectedAgentDefault');
+            return { executed: 'wizard-erasmus.useSelectedAgentDefault', result: result ?? null };
+        }
+        case 'forceWizardSelectedAgentCodex': {
+            const result = await vscode.commands.executeCommand('wizard-erasmus.forceSelectedAgentCodex');
+            return { executed: 'wizard-erasmus.forceSelectedAgentCodex', result: result ?? null };
+        }
+        case 'forceWizardSelectedAgentClaude': {
+            const result = await vscode.commands.executeCommand('wizard-erasmus.forceSelectedAgentClaude');
+            return { executed: 'wizard-erasmus.forceSelectedAgentClaude', result: result ?? null };
+        }
+        case 'forceWizardSelectedAgentClaudeCode': {
+            const result = await vscode.commands.executeCommand('wizard-erasmus.forceSelectedAgentClaudeCode');
+            return { executed: 'wizard-erasmus.forceSelectedAgentClaudeCode', result: result ?? null };
+        }
         case 'restoreLatestWizardSession': {
             const result = await vscode.commands.executeCommand('wizard-erasmus.restoreLatestSession');
             return { executed: 'wizard-erasmus.restoreLatestSession', result: result ?? null };
@@ -254,6 +274,11 @@ function activate(context) {
         vscode.commands.registerCommand('wizard-harness.forceWizardOversight', () => performAction('forceWizardOversight', {})),
         vscode.commands.registerCommand('wizard-harness.runWizardHealthSweep', () => performAction('runWizardHealthSweep', {})),
         vscode.commands.registerCommand('wizard-harness.restoreLatestWizardSession', () => performAction('restoreLatestWizardSession', {})),
+        vscode.commands.registerCommand('wizard-harness.interruptWizardSelectedAgent', () => performAction('interruptWizardSelectedAgent', {})),
+        vscode.commands.registerCommand('wizard-harness.useWizardSelectedAgentDefault', () => performAction('useWizardSelectedAgentDefault', {})),
+        vscode.commands.registerCommand('wizard-harness.forceWizardSelectedAgentCodex', () => performAction('forceWizardSelectedAgentCodex', {})),
+        vscode.commands.registerCommand('wizard-harness.forceWizardSelectedAgentClaude', () => performAction('forceWizardSelectedAgentClaude', {})),
+        vscode.commands.registerCommand('wizard-harness.forceWizardSelectedAgentClaudeCode', () => performAction('forceWizardSelectedAgentClaudeCode', {})),
         vscode.commands.registerCommand('wizard-harness.flushWizardSnapshot', () => performAction('flushWizardSnapshot', {})),
         vscode.commands.registerCommand('wizard-harness.startWizardSession', (args) => performAction('startWizardSession', args || {})),
         vscode.commands.registerCommand('wizard-harness.sendWizardFollowUp', (args) => performAction('sendWizardFollowUp', args || {})),

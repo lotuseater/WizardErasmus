@@ -39,10 +39,21 @@ describe('team-app shell state', () => {
                     session_backend_by_agent: { erasmus: 'pty', 'worker-1': 'stream_json' },
                     agent_status_by_agent: { erasmus: 'running', 'worker-1': 'reviewing' },
                     agent_status_reason_by_agent: { 'worker-1': 'waiting on review' },
+                    agent_needs_attention_by_agent: { 'worker-1': true },
+                    agent_attention_summary_by_agent: { 'worker-1': 'waiting for operator intervention after a stalled review turn' },
                     agent_approval_state_by_agent: { 'worker-1': 'approved' },
                     agent_protocol_state_by_agent: { 'worker-1': 'response_in_progress' },
                     agent_waiting_for_server_by_agent: { 'worker-1': true },
                     agent_server_wait_ms_by_agent: { 'worker-1': 4200 },
+                    desired_launch_profile_by_agent: {
+                        'worker-1': {
+                            preset: 'codex',
+                            use_default: false,
+                            follow_default_launcher: false,
+                            model: 'gpt-5.3-codex',
+                            reasoning_effort: 'high',
+                        },
+                    },
                     tree_children_by_agent: { erasmus: ['worker-1'], 'worker-1': [] },
                     worker_subplan_states: {
                         'worker-1': {
@@ -92,6 +103,7 @@ describe('team-app shell state', () => {
         assert.equal(state.chat.length, 2);
         assert.equal(state.agents.length, 1);
         assert.equal(state.agents[0].children[0].id, 'worker-1');
+        assert.equal(state.agents[0].children[0].needsAttention, true);
         assert.equal(state.recentRestoreSessions[0].statePath, '/tmp/restore.json');
         assert.equal(state.openIncidentCount, 2);
         assert.equal(state.pendingResumeCount, 1);
@@ -103,6 +115,11 @@ describe('team-app shell state', () => {
         assert.match(state.recentResultSummary, /review is complete/i);
         assert.match(state.statusLine, /Incidents: 2/);
         assert.equal(state.selectedAgentDetails?.agentId, 'worker-1');
+        assert.equal(state.selectedAgentDetails?.needsAttention, true);
+        assert.match(state.selectedAgentDetails?.attentionSummary || '', /operator intervention/i);
+        assert.equal(state.selectedAgentDetails?.launcherPreset, 'codex');
+        assert.equal(state.selectedAgentDetails?.model, 'gpt-5.3-codex');
+        assert.equal(state.selectedAgentDetails?.usesDefaultProfile, false);
         assert.match(state.selectedAgentDetails?.assignment || '', /launch profile defaults/i);
         assert.match(state.selectedAgentDetails?.latestReview || '', /Primary review says/i);
         assert.equal(state.selectedAgentDetails?.latestReviewSource, 'erasmus');

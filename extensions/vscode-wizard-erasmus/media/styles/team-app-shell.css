@@ -70,6 +70,10 @@
     margin-top: 10px;
 }
 
+.action-row.wrap {
+    flex-wrap: wrap;
+}
+
 .grid {
     margin-bottom: 14px;
 }
@@ -101,8 +105,27 @@
     background: var(--vscode-list-hoverBackground, rgba(255, 255, 255, 0.05));
 }
 
+.agent-chip.attention {
+    border-color: color-mix(in srgb, var(--vscode-errorForeground, #f44747) 60%, var(--vscode-widget-border, #3c3c3c));
+}
+
+.chip-meta {
+    display: inline-flex;
+    gap: 8px;
+    align-items: center;
+}
+
 .chip-status {
     color: var(--vscode-descriptionForeground, #999);
+}
+
+.attention-pill {
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--vscode-errorForeground, #f44747) 60%, transparent);
+    color: var(--vscode-errorForeground, #f44747);
+    font-size: 11px;
+    white-space: nowrap;
 }
 
 .scroll-panel {

@@ -53,7 +53,10 @@ private:
     void pollRuntimeOnceLocked();
     void drainPendingWork();
     void refreshPreviewIfDirty();
+    std::string buildAgentAttentionSummary(const std::string& agent_id) const;
     LaunchProfile resolvedProfileForAgent(const std::string& agent_id) const;
+    void clearSelectedAgentOverride();
+    void setSelectedAgentLauncherPreset(LaunchPreset preset);
     void syncPrint(const std::string& text);
     void startBackgroundPoller();
     void stopBackgroundPoller();

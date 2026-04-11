@@ -69,6 +69,26 @@
         "title": "Wizard Harness: Resume Wizard Paused Work"
       },
       {
+        "command": "wizard-harness.interruptWizardSelectedAgent",
+        "title": "Wizard Harness: Interrupt Selected Wizard Agent"
+      },
+      {
+        "command": "wizard-harness.useWizardSelectedAgentDefault",
+        "title": "Wizard Harness: Use Default Launcher For Selected Wizard Agent"
+      },
+      {
+        "command": "wizard-harness.forceWizardSelectedAgentCodex",
+        "title": "Wizard Harness: Force Selected Wizard Agent To Codex"
+      },
+      {
+        "command": "wizard-harness.forceWizardSelectedAgentClaude",
+        "title": "Wizard Harness: Force Selected Wizard Agent To Claude"
+      },
+      {
+        "command": "wizard-harness.forceWizardSelectedAgentClaudeCode",
+        "title": "Wizard Harness: Force Selected Wizard Agent To Claude Code"
+      },
+      {
         "command": "wizard-harness.restoreLatestWizardSession",
         "title": "Wizard Harness: Restore Latest Wizard Session"
       },

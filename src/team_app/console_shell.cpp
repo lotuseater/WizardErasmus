@@ -765,6 +765,92 @@ LaunchProfile ConsoleShell::resolvedProfileForAgent(const std::string& agent_id)
     return normalizeLaunchProfileDefaultsPortable(default_profile_);
 }
 
+std::string ConsoleShell::buildAgentAttentionSummary(const std::string& agent_id) const {
+    if (agent_id.empty()) {
+        return {};
+    }
+
+    std::vector<std::string> notes;
+    if (auto pending_it = wf_.pending_agent_resumes.find(agent_id);
+        pending_it != wf_.pending_agent_resumes.end()) {
+        const PendingResume& pending = pending_it->second;
+        std::ostringstream note;
+        note << "paused after a CLI exec failure";
+        if (pending.wait_for_network && !wf_.network_available) {
+            note << "; waiting for network before automatic retry";
+        } else if (pending.automatic_retry) {
+            note << "; automatic retry";
+            const unsigned long long now_tick = steadyTickMs();
+            if (pending.next_retry_tick > now_tick) {
+                note << " in " << ((pending.next_retry_tick - now_tick + 999ULL) / 1000ULL) << "s";
+            } else {
+                note << " due now";
+            }
+        } else {
+            note << "; waiting for manual resume or redirection";
+        }
+        if (pending.resume_attempts > 0) {
+            note << " (resume attempts=" << pending.resume_attempts << ")";
+        }
+        notes.push_back(note.str());
+        if (!trimCopy(pending.detail).empty()) {
+            notes.push_back("failure_detail: " + pending.detail.substr(0, 240));
+        }
+    }
+
+    const AgentProcessSnapshot snap = agentProcessSnapshot(agent_id);
+    if (snap.exists) {
+        if (snap.waiting_for_server_reply && snap.server_wait_ms > 0) {
+            notes.push_back("request accepted by agent CLI; waiting_for_server_reply_seconds=" +
+                std::to_string(snap.server_wait_ms / 1000ULL));
+        } else if (snap.awaiting_response) {
+            notes.push_back("agent CLI accepted this turn and response output has started");
+        }
+        if (snap.idle_ms >= 120000ULL) {
+            notes.push_back("idle_without_progress_seconds=" + std::to_string(snap.idle_ms / 1000ULL));
+        }
+        if (snap.has_finished_run && !snap.completion_handled) {
+            notes.push_back("finished run is waiting for completion handling");
+        }
+    }
+
+    if (notes.empty()) {
+        return agentVisibleStatusReason(agent_id);
+    }
+
+    std::ostringstream joined;
+    for (size_t index = 0; index < notes.size(); ++index) {
+        if (index > 0) {
+            joined << "; ";
+        }
+        joined << notes[index];
+    }
+    return joined.str();
+}
+
+void ConsoleShell::clearSelectedAgentOverride() {
+    if (selected_agent_id_.empty()) {
+        return;
+    }
+    agent_overrides_.erase(selected_agent_id_);
+}
+
+void ConsoleShell::setSelectedAgentLauncherPreset(LaunchPreset preset) {
+    if (selected_agent_id_.empty()) {
+        return;
+    }
+
+    LaunchProfile profile = resolvedProfileForAgent(selected_agent_id_);
+    profile.use_default = false;
+    profile.follow_default_launcher = false;
+    profile.preset = preset;
+    profile.interactive_backend =
+        preset == LaunchPreset::ClaudeCode
+            ? SessionBackend::StreamJson
+            : (preset == LaunchPreset::Codex ? SessionBackend::ConPty : SessionBackend::LegacyPipe);
+    agent_overrides_[selected_agent_id_] = normalizeLaunchProfileDefaultsPortable(profile);
+}
+
 std::string ConsoleShell::readMultilineInput() {
     std::ostringstream buffer;
     std::string line;
@@ -962,6 +1048,12 @@ std::string ConsoleShell::buildSnapshotJson() {
         .status_reason_for_agent = [this](const std::string& agent_id) {
             return agentVisibleStatusReason(agent_id);
         },
+        .recovery_attention_for_agent = [this](const std::string& agent_id) {
+            return agentNeedsRecoveryAttention(agent_id);
+        },
+        .attention_summary_for_agent = [this](const std::string& agent_id) {
+            return buildAgentAttentionSummary(agent_id);
+        },
         .approval_state_for_agent = [this](const std::string& agent_id) {
             return ctrl_.buildApprovalState(agent_id);
         },
@@ -1102,6 +1194,50 @@ bool ConsoleShell::invokeAutomationAction(const std::string& action,
     }
     if (key == "resume_pending_agents" || key == "resume_paused_agents") {
         requestResumePendingAgentPrompts("System", true);
+        return true;
+    }
+    if (key == "interrupt_selected_agent" || key == "interrupt_current_agent" || key == "interrupt_agent") {
+        if (selected_agent_id_.empty()) {
+            error = "no selected agent";
+            return false;
+        }
+        if (!interruptActiveAgentRun(selected_agent_id_,
+                                     "Manual interruption requested from the VS Code Wizard shell.")) {
+            error = "selected agent has no active run to interrupt";
+            return false;
+        }
+        return true;
+    }
+    if (key == "agent_use_default") {
+        if (selected_agent_id_.empty()) {
+            error = "no selected agent";
+            return false;
+        }
+        clearSelectedAgentOverride();
+        return true;
+    }
+    if (key == "agent_force_codex") {
+        if (selected_agent_id_.empty()) {
+            error = "no selected agent";
+            return false;
+        }
+        setSelectedAgentLauncherPreset(LaunchPreset::Codex);
+        return true;
+    }
+    if (key == "agent_force_claude") {
+        if (selected_agent_id_.empty()) {
+            error = "no selected agent";
+            return false;
+        }
+        setSelectedAgentLauncherPreset(LaunchPreset::ClaudeLegacy);
+        return true;
+    }
+    if (key == "agent_force_claude_code") {
+        if (selected_agent_id_.empty()) {
+            error = "no selected agent";
+            return false;
+        }
+        setSelectedAgentLauncherPreset(LaunchPreset::ClaudeCode);
         return true;
     }
     if (key == "flush_snapshot") {
@@ -1460,8 +1596,35 @@ void ConsoleShell::requestResumePendingAgentPrompts(const std::string&, bool) {
 }
 
 bool ConsoleShell::agentNeedsRecoveryAttention(const std::string& agent_id) const {
+    if (agent_id.empty()) {
+        return false;
+    }
+    if (wf_.pending_agent_resumes.contains(agent_id)) {
+        return true;
+    }
+
+    const TreeAgent* found = nullptr;
+    std::function<void(const std::vector<TreeAgent>&)> scan = [&](const std::vector<TreeAgent>& agents) {
+        for (const auto& agent : agents) {
+            if (agent.id == agent_id) {
+                found = &agent;
+                return;
+            }
+            scan(agent.children);
+            if (found) {
+                return;
+            }
+        }
+    };
+    scan(wf_.tree_agents);
+    if (found && (found->status == "paused" || found->status == "error")) {
+        return true;
+    }
+
     auto snap = agentProcessSnapshot(agent_id);
-    if (!snap.exists) return false;
+    if (!snap.exists) {
+        return false;
+    }
     return snap.idle_ms > 120000 || (snap.has_finished_run && !snap.completion_handled);
 }
 
@@ -1495,9 +1658,12 @@ std::string ConsoleShell::agentCurrentModel(const std::string& agent_id) const {
 }
 
 void ConsoleShell::setAgentModelOverride(const std::string& agent_id, const std::string& model) {
+    const LaunchProfile resolved = resolvedProfileForAgent(agent_id);
     LaunchProfile& profile = agent_overrides_[agent_id];
     profile.use_default = false;
     profile.follow_default_launcher = true;
+    profile.preset = resolved.preset;
+    profile.interactive_backend = resolved.interactive_backend;
     profile.model = model;
     profile.reasoning_effort = default_profile_.reasoning_effort;
 }

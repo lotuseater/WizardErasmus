@@ -6347,6 +6347,18 @@ bool AppWindow::automationInvoke(const std::string& action, std::string& error) 
         requestResumePendingAgentPrompts("System", true);
         return true;
     }
+    else if (key == "interrupt_selected_agent" || key == "interrupt_current_agent" || key == "interrupt_agent") {
+        if (trimCopy(selected_agent_id_).empty()) {
+            error = "no selected agent";
+            return false;
+        }
+        if (!interruptActiveAgentRun(selected_agent_id_,
+                                     "Manual interruption requested from the VS Code Wizard shell.")) {
+            error = "selected agent has no active run to interrupt";
+            return false;
+        }
+        return true;
+    }
     else if (key == "restore_latest_session") {
         refreshRecentRestoreEntries();
         if (wf_.recent_restore_entries.empty()) {
@@ -6514,6 +6526,12 @@ std::string AppWindow::buildSnapshot() {
         },
         .status_reason_for_agent = [this](const std::string& agent_id) {
             return buildAgentStatusReason(agent_id);
+        },
+        .recovery_attention_for_agent = [this](const std::string& agent_id) {
+            return agentNeedsRecoveryAttention(agent_id);
+        },
+        .attention_summary_for_agent = [this](const std::string& agent_id) {
+            return buildAgentAttentionSummary(agent_id);
         },
         .approval_state_for_agent = [this](const std::string& agent_id) {
             return buildApprovalState(agent_id);

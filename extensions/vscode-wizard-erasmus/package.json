@@ -109,6 +109,26 @@
         "title": "Wizard: Resume Paused Work"
       },
       {
+        "command": "wizard-erasmus.interruptSelectedAgent",
+        "title": "Wizard: Interrupt Selected Agent"
+      },
+      {
+        "command": "wizard-erasmus.useSelectedAgentDefault",
+        "title": "Wizard: Use Default Launcher For Selected Agent"
+      },
+      {
+        "command": "wizard-erasmus.forceSelectedAgentCodex",
+        "title": "Wizard: Force Selected Agent To Codex"
+      },
+      {
+        "command": "wizard-erasmus.forceSelectedAgentClaude",
+        "title": "Wizard: Force Selected Agent To Claude"
+      },
+      {
+        "command": "wizard-erasmus.forceSelectedAgentClaudeCode",
+        "title": "Wizard: Force Selected Agent To Claude Code"
+      },
+      {
         "command": "wizard-erasmus.restoreLatestSession",
         "title": "Wizard: Restore Latest Session"
       },

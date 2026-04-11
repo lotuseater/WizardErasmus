@@ -52,6 +52,8 @@ public:
         std::function<LaunchProfile(const std::string&)> profile_for_agent;
         std::function<std::string(const std::string&, const LaunchProfile&)> provider_for_agent;
         std::function<std::string(const std::string&)> status_reason_for_agent;
+        std::function<bool(const std::string&)> recovery_attention_for_agent;
+        std::function<std::string(const std::string&)> attention_summary_for_agent;
         std::function<std::string(const std::string&)> approval_state_for_agent;
         std::function<nlohmann::json(const LaunchProfile&)> launch_profile_to_json;
     };

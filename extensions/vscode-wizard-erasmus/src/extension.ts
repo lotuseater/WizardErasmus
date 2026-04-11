@@ -257,6 +257,16 @@ export function activate(context: vscode.ExtensionContext) {
             invokeRuntimeAction('health_check')),
         registerCommand('wizard-erasmus.resumePendingAgents', async () =>
             invokeRuntimeAction('resume_pending_agents')),
+        registerCommand('wizard-erasmus.interruptSelectedAgent', async () =>
+            invokeRuntimeAction('interrupt_selected_agent')),
+        registerCommand('wizard-erasmus.useSelectedAgentDefault', async () =>
+            invokeRuntimeAction('agent_use_default')),
+        registerCommand('wizard-erasmus.forceSelectedAgentCodex', async () =>
+            invokeRuntimeAction('agent_force_codex')),
+        registerCommand('wizard-erasmus.forceSelectedAgentClaude', async () =>
+            invokeRuntimeAction('agent_force_claude')),
+        registerCommand('wizard-erasmus.forceSelectedAgentClaudeCode', async () =>
+            invokeRuntimeAction('agent_force_claude_code')),
         registerCommand('wizard-erasmus.restoreLatestSession', async () =>
             invokeRuntimeAction('restore_latest_session')),
         registerCommand('wizard-erasmus.flushRuntimeSnapshot', async () =>

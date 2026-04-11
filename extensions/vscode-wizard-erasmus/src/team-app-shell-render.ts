@@ -15,8 +15,12 @@ function agentButtons(agents: TeamAppAgentNode[]): string {
     const render = (agent: TeamAppAgentNode, depth = 0): string => {
         const indent = '&nbsp;'.repeat(depth * 4);
         return `
-            <button class="agent-chip" data-command="select-agent" data-agent="${escapeHtml(agent.id)}">
-                ${indent}${escapeHtml(agent.title)} <span class="chip-status">${escapeHtml(agent.status)}</span>
+            <button class="agent-chip${agent.needsAttention ? ' attention' : ''}" data-command="select-agent" data-agent="${escapeHtml(agent.id)}">
+                <span>${indent}${escapeHtml(agent.title)}</span>
+                <span class="chip-meta">
+                    <span class="chip-status">${escapeHtml(agent.status)}</span>
+                    ${agent.needsAttention ? '<span class="attention-pill">Needs attention</span>' : ''}
+                </span>
             </button>
             ${agent.children.map((child) => render(child, depth + 1)).join('')}
         `;
@@ -92,6 +96,10 @@ function selectedAgentBadges(state: TeamAppShellState): string {
         `Status: ${selected.status}`,
         selected.approvalState ? `Approval: ${selected.approvalState}` : '',
         selected.protocolState ? `Protocol: ${selected.protocolState}` : '',
+        selected.launcherPreset ? `Launcher: ${selected.launcherPreset}` : '',
+        selected.model ? `Model: ${selected.model}` : '',
+        selected.usesDefaultProfile ? 'Profile: shared default' : 'Profile: per-agent override',
+        selected.followsDefaultLauncher ? 'Launcher follows shared profile' : '',
         selected.provider ? `Provider: ${selected.provider}` : '',
         selected.backend ? `Backend: ${selected.backend}` : '',
         selected.waitingForServer && selected.serverWaitMs > 0
@@ -115,14 +123,25 @@ function selectedAgentPanel(state: TeamAppShellState): string {
     const reason = selected.statusReason
         ? `<p class="muted"><strong>Status reason:</strong> ${escapeHtml(selected.statusReason)}</p>`
         : '<p class="muted">No detailed status reason is currently available.</p>';
+    const attention = selected.needsAttention
+        ? `<p class="error-box"><strong>Needs attention:</strong> ${escapeHtml(selected.attentionSummary || selected.statusReason || 'This agent should be reviewed by the operator.')}</p>`
+        : '';
 
     return `
         <p><strong>${escapeHtml(selected.title)}</strong> <span class="muted">(${escapeHtml(selected.agentId)})</span></p>
         <div class="chip-grid">${selectedAgentBadges(state)}</div>
+        ${attention}
         ${reason}
         <p class="muted"><strong>Current assignment</strong></p>
         ${assignment}
         ${latestReview}
+        <div class="action-row wrap">
+            <button class="btn btn-secondary" data-command="interrupt-selected-agent">Interrupt Run</button>
+            <button class="btn btn-ghost" data-command="selected-agent-default">Use Default</button>
+            <button class="btn btn-ghost" data-command="selected-agent-codex">Force Codex</button>
+            <button class="btn btn-ghost" data-command="selected-agent-claude">Force Claude</button>
+            <button class="btn btn-ghost" data-command="selected-agent-claude-code">Force Claude Code</button>
+        </div>
     `;
 }
 

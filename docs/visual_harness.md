@@ -178,6 +178,11 @@ accepts high-level actions via `request.json`. Responses are appended to
 - `forceWizardOversight`
 - `runWizardHealthSweep`
 - `resumeWizardPendingAgents`
+- `interruptWizardSelectedAgent`
+- `useWizardSelectedAgentDefault`
+- `forceWizardSelectedAgentCodex`
+- `forceWizardSelectedAgentClaude`
+- `forceWizardSelectedAgentClaudeCode`
 - `restoreLatestWizardSession`
 - `flushWizardSnapshot`
 - `startWizardSession`

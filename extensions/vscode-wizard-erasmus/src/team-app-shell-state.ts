@@ -136,6 +136,7 @@ function buildAgentTree(snapshot: TeamAppSnapshot): TeamAppAgentNode[] {
     const childrenByAgent = objectValue(snapshot.tree_children_by_agent);
     const statuses = objectOfStrings(snapshot.agent_status_by_agent);
     const statusReasons = objectOfStrings(snapshot.agent_status_reason_by_agent);
+    const needsAttention = objectOfBooleans(snapshot.agent_needs_attention_by_agent);
     const providers = objectOfStrings(snapshot.active_provider_by_agent);
     const backends = objectOfStrings(snapshot.session_backend_by_agent);
     const approvals = objectOfStrings(snapshot.agent_approval_state_by_agent);
@@ -172,6 +173,7 @@ function buildAgentTree(snapshot: TeamAppSnapshot): TeamAppAgentNode[] {
                     : agentId.replace(/[-_]/g, ' '),
             status: statuses[agentId] || 'idle',
             statusReason: statusReasons[agentId] || '',
+            needsAttention: needsAttention[agentId] || false,
             provider: providers[agentId] || '',
             backend: backends[agentId] || '',
             approvalState: approvals[agentId] || '',
@@ -225,6 +227,10 @@ function buildSelectedAgentDetails(
     const subplan = objectValue(workerSubplans[selectedAgentId]);
     const completionReviews = objectValue(snapshot.completion_review_states);
     const completion = objectValue(completionReviews[selectedAgentId]);
+    const attentionSummaries = objectOfStrings(snapshot.agent_attention_summary_by_agent);
+    const needsAttention = objectOfBooleans(snapshot.agent_needs_attention_by_agent);
+    const desiredProfiles = objectValue(snapshot.desired_launch_profile_by_agent);
+    const desiredProfile = objectValue(desiredProfiles[selectedAgentId]);
     const reviewCandidates = [
         {
             text: stringValue(completion.secondary_review),
@@ -250,12 +256,19 @@ function buildSelectedAgentDetails(
         title: agent.title,
         status: agent.status,
         statusReason: agent.statusReason,
+        needsAttention: needsAttention[selectedAgentId] || false,
+        attentionSummary: attentionSummaries[selectedAgentId] || '',
         provider: agent.provider,
         backend: agent.backend,
         approvalState: agent.approvalState,
         protocolState: agent.protocolState,
         waitingForServer: agent.waitingForServer,
         serverWaitMs: agent.serverWaitMs,
+        launcherPreset: stringValue(desiredProfile.preset),
+        model: stringValue(desiredProfile.model),
+        reasoningEffort: stringValue(desiredProfile.reasoning_effort),
+        usesDefaultProfile: booleanValue(desiredProfile.use_default, true),
+        followsDefaultLauncher: booleanValue(desiredProfile.follow_default_launcher),
         assignment: stringValue(subplan.assignment),
         latestReview: latestReview?.text || '',
         latestReviewSource: latestReview?.source || '',
