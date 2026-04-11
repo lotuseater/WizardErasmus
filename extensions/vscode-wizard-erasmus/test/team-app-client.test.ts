@@ -379,6 +379,73 @@ describe('team-app client', () => {
         moduleCtor._load = moduleLoad;
     });
 
+    it('uses the injected transport boundary for inspect requests', async () => {
+        const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-team-app-client-'));
+        const connection = makeConnection(tempRoot, 'transport');
+        const store = new Map<string, unknown>([[ACTIVE_CONNECTION_KEY, connection]]);
+        const context = makeContext(store);
+        const output = { appendLine() {} };
+
+        const mod = loadTeamAppClientModule({
+            readActiveInstances: () => [{
+                runtime_mode: 'standalone' as const,
+                instance_id: 'transport-instance',
+                session_id: 'transport-session',
+                automation_prefix: 'transport',
+                pid: 321,
+                hwnd: 0,
+                phase: 'running',
+                cmd_path: connection.cmdPath,
+                resp_path: connection.respPath,
+                events_path: connection.eventsPath,
+                artifact_dir: connection.artifactDir,
+                run_artifact_dir: connection.runArtifactDir,
+                run_log_path: path.join(connection.runArtifactDir, 'run.log'),
+                restore_state_path: path.join(connection.runArtifactDir, 'restore.json'),
+                heartbeat_ts: 10,
+                last_activity_ts: 20,
+            }],
+        });
+
+        const requests: Array<{ seq: number; cmd: string; include_chat?: boolean }> = [];
+        const transport = {
+            async maxKnownSeq() {
+                return 4;
+            },
+            async sendRequest(_: unknown, request: { seq: number; cmd: string; include_chat?: boolean }) {
+                requests.push(request);
+                return {
+                    seq: request.seq,
+                    status: 'ok',
+                    instance_id: 'transport-instance',
+                    snapshot: {
+                        session_title: 'Transport Inspect Session',
+                        phase: 'running',
+                        active_provider_by_agent: {},
+                        session_backend_by_agent: {},
+                        agent_status_by_agent: {},
+                        tree_children_by_agent: {},
+                    },
+                    chat: [{ sender: 'Erasmus', text: 'transport path' }],
+                    terminals_by_agent: {},
+                };
+            },
+        };
+
+        const client = new mod.TeamAppClient(context as never, output as never, transport as never);
+        const state = await client.refresh({ autoLaunch: false });
+
+        assert.equal(requests.length, 1);
+        assert.equal(requests[0]?.cmd, 'inspect');
+        assert.equal(requests[0]?.seq, 5);
+        assert.equal(requests[0]?.include_chat, true);
+        assert.equal(state.sessionTitle, 'Transport Inspect Session');
+        assert.equal(state.chat[0]?.text, 'transport path');
+
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+        moduleCtor._load = moduleLoad;
+    });
+
     it('launches an isolated console runtime for additional console-mode sessions', async () => {
         const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-team-app-client-'));
         const connection = {

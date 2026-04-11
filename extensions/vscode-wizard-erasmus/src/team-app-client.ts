@@ -21,22 +21,16 @@ import {
     TeamAppShellState,
     TeamAppStoredConnection,
 } from './team-app-types';
+import {
+    FileTeamAppTransport,
+    TeamAppAutomationResponseEnvelope,
+    TeamAppTransport,
+} from './team-app-transport';
 
 const ACTIVE_CONNECTION_KEY = 'wizard-erasmus.teamApp.activeConnection';
 const DEFAULT_TIMEOUT_MS = 10_000;
 const STARTUP_TIMEOUT_MS = 20_000;
 const POLL_INTERVAL_MS = 200;
-
-interface AutomationResponseEnvelope {
-    seq?: number;
-    status?: string;
-    error?: {
-        code?: string;
-        message?: string;
-    };
-    msg?: string;
-    [key: string]: unknown;
-}
 
 export interface TeamAppStartupProfileUpdate {
     teamMode?: string;
@@ -59,7 +53,7 @@ function errorMessage(error: unknown): string {
     return String(error);
 }
 
-function instanceIdFromResponse(response: AutomationResponseEnvelope): string | undefined {
+function instanceIdFromResponse(response: TeamAppAutomationResponseEnvelope): string | undefined {
     return typeof response.instance_id === 'string'
         ? response.instance_id
         : typeof response.session_id === 'string'
@@ -110,6 +104,7 @@ export class TeamAppClient implements vscode.Disposable {
     constructor(
         private readonly context: vscode.ExtensionContext,
         private readonly output: vscode.OutputChannel,
+        private readonly transport: TeamAppTransport = new FileTeamAppTransport(),
     ) {}
 
     readonly onDidChangeState = this.stateEmitter.event;
@@ -146,7 +141,7 @@ export class TeamAppClient implements vscode.Disposable {
             runtimeMode: saved.runtimeMode || 'console',
             runtimePath: saved.runtimePath || '',
         };
-        this.lastSeq = await this.maxKnownSeq(saved.respPath);
+        this.lastSeq = await this.transport.maxKnownSeq(saved);
         return saved;
     }
 
@@ -183,7 +178,7 @@ export class TeamAppClient implements vscode.Disposable {
             pid: entry.pid || undefined,
             instanceId: entry.instance_id || entry.session_id || undefined,
         };
-        this.lastSeq = await this.maxKnownSeq(this.connection.respPath);
+        this.lastSeq = await this.transport.maxKnownSeq(this.connection);
         await this.rememberConnection();
         return this.connection;
     }
@@ -202,32 +197,6 @@ export class TeamAppClient implements vscode.Disposable {
             return undefined;
         }
         return this.launchRuntime();
-    }
-
-    private async maxKnownSeq(respPath: string): Promise<number> {
-        if (!fs.existsSync(respPath)) {
-            return 0;
-        }
-        try {
-            const content = await fsp.readFile(respPath, 'utf-8');
-            let maxSeq = 0;
-            for (const line of content.split(/\r?\n/)) {
-                if (!line.trim()) {
-                    continue;
-                }
-                try {
-                    const payload = JSON.parse(line) as AutomationResponseEnvelope;
-                    if (typeof payload.seq === 'number') {
-                        maxSeq = Math.max(maxSeq, payload.seq);
-                    }
-                } catch {
-                    continue;
-                }
-            }
-            return maxSeq;
-        } catch {
-            return 0;
-        }
     }
 
     private async waitForActiveInstance(match: {
@@ -319,7 +288,7 @@ export class TeamAppClient implements vscode.Disposable {
         return this.connection;
     }
 
-    async launchInstance(target?: string): Promise<AutomationResponseEnvelope> {
+    async launchInstance(target?: string): Promise<TeamAppAutomationResponseEnvelope> {
         const runtime = (() => {
             try {
                 return resolveTeamAppRuntime(this.context);
@@ -343,7 +312,7 @@ export class TeamAppClient implements vscode.Disposable {
         }, STARTUP_TIMEOUT_MS, true);
     }
 
-    async closeInstance(force = false): Promise<AutomationResponseEnvelope> {
+    async closeInstance(force = false): Promise<TeamAppAutomationResponseEnvelope> {
         return this.request('close_instance', { force }, DEFAULT_TIMEOUT_MS, false);
     }
 
@@ -388,7 +357,7 @@ export class TeamAppClient implements vscode.Disposable {
             pid: target.pid || undefined,
             instanceId: target.instance_id || target.session_id || undefined,
         };
-        this.lastSeq = await this.maxKnownSeq(this.connection.respPath);
+        this.lastSeq = await this.transport.maxKnownSeq(this.connection);
         await this.rememberConnection();
         return this.refresh({ autoLaunch: false });
     }
@@ -622,22 +591,18 @@ export class TeamAppClient implements vscode.Disposable {
         payload: Record<string, unknown>,
         timeoutMs: number,
         autoLaunch: boolean,
-    ): Promise<AutomationResponseEnvelope> {
+    ): Promise<TeamAppAutomationResponseEnvelope> {
         const connection = await this.ensureConnection(autoLaunch);
         if (!connection) {
             throw new Error('No Wizard runtime is available.');
         }
 
-        const execute = async (): Promise<AutomationResponseEnvelope> => {
-            this.lastSeq = Math.max(this.lastSeq, await this.maxKnownSeq(connection.respPath));
+        const execute = async (): Promise<TeamAppAutomationResponseEnvelope> => {
+            this.lastSeq = Math.max(this.lastSeq, await this.transport.maxKnownSeq(connection));
             const seq = this.lastSeq + 1;
             this.lastSeq = seq;
             const requestPayload = { seq, cmd, ...payload };
-            const tempPath = `${connection.cmdPath}.tmp`;
-            await fsp.mkdir(path.dirname(connection.cmdPath), { recursive: true });
-            await fsp.writeFile(tempPath, JSON.stringify(requestPayload), 'utf-8');
-            await fsp.rename(tempPath, connection.cmdPath);
-            const response = await this.waitForResponse(connection.respPath, seq, timeoutMs);
+            const response = await this.transport.sendRequest(connection, requestPayload, timeoutMs);
             if (typeof response.instance_id === 'string' || typeof response.session_id === 'string') {
                 connection.instanceId = instanceIdFromResponse(response);
                 await this.rememberConnection();
@@ -660,29 +625,5 @@ export class TeamAppClient implements vscode.Disposable {
             await this.launchRuntime();
             return execute();
         }
-    }
-
-    private async waitForResponse(respPath: string, seq: number, timeoutMs: number): Promise<AutomationResponseEnvelope> {
-        const deadline = Date.now() + timeoutMs;
-        while (Date.now() < deadline) {
-            if (fs.existsSync(respPath)) {
-                const content = await fsp.readFile(respPath, 'utf-8');
-                for (const line of content.split(/\r?\n/)) {
-                    if (!line.trim()) {
-                        continue;
-                    }
-                    try {
-                        const payload = JSON.parse(line) as AutomationResponseEnvelope;
-                        if (payload.seq === seq) {
-                            return payload;
-                        }
-                    } catch {
-                        continue;
-                    }
-                }
-            }
-            await delay(POLL_INTERVAL_MS);
-        }
-        throw new Error(`Timed out waiting for Wizard runtime response to seq=${seq}`);
     }
 }
