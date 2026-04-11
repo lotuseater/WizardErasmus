@@ -36,6 +36,16 @@ describe('team-app shell state', () => {
                     session_title: 'Session A',
                     phase: 'running',
                     team_mode: 'full',
+                    default_profile: {
+                        preset: 'codex',
+                        dangerous_mode: false,
+                        command: 'codex',
+                        args: '--cd /repo',
+                        model: 'gpt-5.3-codex',
+                        reasoning_effort: 'high',
+                    },
+                    fenrus_launcher_selection: 'claude-code',
+                    fenrus_launcher_follows_shared_profile: false,
                     prompt: 'Ship the feature',
                     terminal_show_low_signal: true,
                     open_incident_count: 2,
@@ -145,6 +155,14 @@ describe('team-app shell state', () => {
         assert.match(state.selectedAgentDetails?.assignment || '', /launch profile defaults/i);
         assert.match(state.selectedAgentDetails?.latestReview || '', /Primary review says/i);
         assert.equal(state.selectedAgentDetails?.latestReviewSource, 'erasmus');
+        assert.equal(state.startupProfile.teamMode, 'full');
+        assert.equal(state.startupProfile.launcherPreset, 'codex');
+        assert.equal(state.startupProfile.fenrusLauncherSelection, 'claude-code');
+        assert.equal(state.startupProfile.fenrusLauncherFollowsSharedProfile, false);
+        assert.equal(state.startupProfile.dangerousMode, false);
+        assert.equal(state.startupProfile.command, 'codex --cd /repo');
+        assert.equal(state.startupProfile.model, 'gpt-5.3-codex');
+        assert.equal(state.startupProfile.reasoningEffort, 'high');
     });
 
     it('builds a disconnected shell state with the runtime hint', () => {
@@ -169,6 +187,15 @@ describe('team-app shell state', () => {
                 snapshot: {
                     session_title: 'Session B',
                     phase: 'running',
+                    team_mode: 'simple',
+                    default_profile: {
+                        preset: 'claude-code',
+                        dangerous_mode: true,
+                        command: 'claude',
+                        model: 'best',
+                        reasoning_effort: 'max',
+                    },
+                    fenrus_launcher_selection: 'default',
                     selected_agent: 'worker-1',
                     selected_terminal_id: 'worker-1',
                     terminal_show_low_signal: false,
@@ -191,6 +218,12 @@ describe('team-app shell state', () => {
 
         assert.equal(presentation.sessionTitle, 'Session B');
         assert.equal(presentation.runtimeMode, 'console');
+        assert.equal(presentation.hasStartupPanel, true);
+        assert.equal(presentation.startupTeamMode, 'simple');
+        assert.equal(presentation.startupLauncherPreset, 'claude-code');
+        assert.equal(presentation.startupFenrusLauncherSelection, 'default');
+        assert.equal(presentation.startupDangerousMode, true);
+        assert.match(presentation.startupCommandSnippet, /claude/);
         assert.equal(presentation.chatHasContent, true);
         assert.equal(presentation.summaryHasContent, true);
         assert.equal(presentation.terminalHasContent, true);

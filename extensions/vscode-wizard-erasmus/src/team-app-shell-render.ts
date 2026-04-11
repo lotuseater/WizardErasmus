@@ -8,6 +8,12 @@ export interface TeamAppShellPresentation {
     selectedAgentId: string;
     selectedTerminalAgentId: string;
     selectedAgentTitle: string;
+    hasStartupPanel: boolean;
+    startupTeamMode: string;
+    startupLauncherPreset: string;
+    startupFenrusLauncherSelection: string;
+    startupDangerousMode: boolean;
+    startupCommandSnippet: string;
     terminalTraceVisible: boolean;
     agentCount: number;
     activeInstanceCount: number;
@@ -34,6 +40,17 @@ function escapeHtml(value: string): string {
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&#39;');
+}
+
+function selectOptions(
+    options: Array<{ value: string; label: string }>,
+    selectedValue: string,
+): string {
+    return options.map((option) => `
+        <option value="${escapeHtml(option.value)}"${option.value === selectedValue ? ' selected' : ''}>
+            ${escapeHtml(option.label)}
+        </option>
+    `).join('');
 }
 
 function agentButtons(agents: TeamAppAgentNode[]): string {
@@ -203,6 +220,12 @@ export function describeTeamAppShellPresentation(state: TeamAppShellState): Team
         selectedAgentId: state.selectedAgentId,
         selectedTerminalAgentId: state.selectedTerminalAgentId,
         selectedAgentTitle,
+        hasStartupPanel: true,
+        startupTeamMode: state.startupProfile.teamMode,
+        startupLauncherPreset: state.startupProfile.launcherPreset,
+        startupFenrusLauncherSelection: state.startupProfile.fenrusLauncherSelection,
+        startupDangerousMode: state.startupProfile.dangerousMode,
+        startupCommandSnippet: snippet(state.startupProfile.command, 80),
         terminalTraceVisible: state.terminalShowLowSignal,
         agentCount: countAgents(state.agents),
         activeInstanceCount: state.activeInstances.length,
@@ -231,6 +254,17 @@ export function renderTeamAppShell(
     const sharedCss = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'media', 'styles', 'shared.css'));
     const shellCss = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'media', 'styles', 'team-app-shell.css'));
     const nonce = String(Date.now());
+    const launcherOptions = [
+        { value: 'claude-code', label: 'Claude Code' },
+        { value: 'codex', label: 'Codex' },
+        { value: 'claude-legacy', label: 'Claude (legacy)' },
+        { value: 'custom-legacy', label: 'Custom (legacy)' },
+        { value: 'gemini', label: 'Gemini' },
+    ];
+    const fenrusOptions = [
+        { value: 'default', label: 'Default' },
+        ...launcherOptions,
+    ];
 
     return `<!DOCTYPE html>
 <html lang="en">
@@ -274,6 +308,56 @@ export function renderTeamAppShell(
             <div><strong>Mode:</strong> ${escapeHtml(state.runtimeMode === 'console' ? 'in-editor console runtime' : state.runtimeMode)}</div>
         </div>
         ${state.lastError ? `<p class="error-box">${escapeHtml(state.lastError)}</p>` : ''}
+    </section>
+
+    <section class="panel-section fade-in">
+        <h2>Startup Defaults</h2>
+        <p class="muted">These mirror Team App startup controls and apply to new or resumed work launched from this shell.</p>
+        <div class="settings-grid responsive-grid responsive-2col">
+            <label class="settings-field">
+                <span class="muted">Team Mode</span>
+                <select id="startupTeamMode" class="field">
+                    ${selectOptions(
+                        [
+                            { value: 'simple', label: 'Simple' },
+                            { value: 'full', label: 'Full' },
+                        ],
+                        state.startupProfile.teamMode,
+                    )}
+                </select>
+            </label>
+            <label class="settings-field">
+                <span class="muted">Shared Launcher</span>
+                <select id="startupLauncherPreset" class="field">
+                    ${selectOptions(launcherOptions, state.startupProfile.launcherPreset)}
+                </select>
+            </label>
+            <label class="settings-field">
+                <span class="muted">Fenrus Launcher</span>
+                <select id="startupFenrusLauncher" class="field">
+                    ${selectOptions(fenrusOptions, state.startupProfile.fenrusLauncherSelection)}
+                </select>
+            </label>
+            <label class="settings-field">
+                <span class="muted">Command Override</span>
+                <input id="startupCommand" class="field" value="${escapeHtml(state.startupProfile.command)}" placeholder="Optional launcher command override" />
+            </label>
+            <label class="settings-field">
+                <span class="muted">Model Override</span>
+                <input id="startupModel" class="field" value="${escapeHtml(state.startupProfile.model)}" placeholder="Leave blank for the launcher default" />
+            </label>
+            <label class="settings-field">
+                <span class="muted">Reasoning Effort</span>
+                <input id="startupReasoningEffort" class="field" value="${escapeHtml(state.startupProfile.reasoningEffort)}" placeholder="Leave blank for the launcher default" />
+            </label>
+        </div>
+        <label class="checkbox-row">
+            <input id="startupDangerousMode" type="checkbox"${state.startupProfile.dangerousMode ? ' checked' : ''} />
+            <span>Dangerous mode for the shared launcher</span>
+        </label>
+        <div class="action-row">
+            <button class="btn btn-secondary" data-command="apply-startup-profile">Apply Startup Defaults</button>
+        </div>
     </section>
 
     <section class="panel-section fade-in">
@@ -355,6 +439,10 @@ export function renderTeamAppShell(
             const element = document.getElementById(id);
             return element && 'value' in element ? element.value : '';
         };
+        const checkedFor = (id) => {
+            const element = document.getElementById(id);
+            return Boolean(element && 'checked' in element && element.checked);
+        };
         document.body.addEventListener('click', (event) => {
             const target = event.target.closest('[data-command]');
             if (!target) {
@@ -362,7 +450,15 @@ export function renderTeamAppShell(
             }
             const command = target.getAttribute('data-command');
             const payload = { command };
-            if (command === 'start-session') {
+            if (command === 'apply-startup-profile') {
+                payload.teamMode = valueFor('startupTeamMode');
+                payload.launcherPreset = valueFor('startupLauncherPreset');
+                payload.fenrusLauncherSelection = valueFor('startupFenrusLauncher');
+                payload.commandText = valueFor('startupCommand');
+                payload.model = valueFor('startupModel');
+                payload.reasoningEffort = valueFor('startupReasoningEffort');
+                payload.dangerousMode = checkedFor('startupDangerousMode');
+            } else if (command === 'start-session') {
                 payload.prompt = valueFor('startPrompt');
             } else if (command === 'send-follow-up') {
                 payload.prompt = valueFor('followUpPrompt');

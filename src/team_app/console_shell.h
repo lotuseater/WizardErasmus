@@ -215,6 +215,11 @@ private:
                                      nlohmann::json& response_payload,
                                      std::string& error_code,
                                      std::string& error_message) override;
+    bool setStartupProfileForAutomation(const nlohmann::json& request,
+                                        nlohmann::json& response_payload,
+                                        std::string& error_code,
+                                        std::string& error_message) override;
+    [[nodiscard]] nlohmann::json startupProfileSnapshotForAutomation() const override;
     std::wstring toWideText(const std::string& text) const override;
 
     // ── State ────────────────────────────────────────────────────

@@ -107,6 +107,7 @@ Primary product actions:
 - `close_instance`
 - `submit_initial_prompt`
 - `submit_follow_up`
+- `set_startup_profile`
 - `restore_session`
 
 Inspection/discovery:

@@ -170,6 +170,13 @@ async function performAction(action, args) {
             );
             return { executed: 'wizard-erasmus.setSelectedAgentModel', model, agentId, result: result ?? null };
         }
+        case 'setWizardStartupProfile': {
+            const result = await vscode.commands.executeCommand(
+                'wizard-erasmus.setStartupProfile',
+                args && typeof args === 'object' ? args : {},
+            );
+            return { executed: 'wizard-erasmus.setStartupProfile', args, result: result ?? null };
+        }
         case 'setWizardTerminalTrace': {
             if (typeof args.enabled !== 'boolean') {
                 throw new Error('setWizardTerminalTrace requires an enabled boolean');

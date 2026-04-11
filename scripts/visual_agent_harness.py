@@ -672,6 +672,8 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
     presentation = presentation_payload.get("presentation", {})
     shell_view_resolved = bool(presentation_payload.get("viewResolved"))
     rendered_html_length = int(presentation_payload.get("renderedHtmlLength", 0) or 0)
+    startup_panel_ok = bool(presentation.get("hasStartupPanel"))
+    startup_launcher_present = bool(presentation.get("startupLauncherPreset"))
     chat_panel_ok = bool(presentation.get("hasChatPanel")) and (
         bool(presentation.get("chatHasContent")) or bool(presentation.get("chatPlaceholderVisible"))
     )
@@ -702,6 +704,8 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
             and harness_local_instance
             and shell_view_resolved
             and rendered_html_length > 0
+            and startup_panel_ok
+            and startup_launcher_present
             and chat_panel_ok
             and summary_panel_ok
             and terminal_panel_ok
@@ -712,6 +716,8 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         "terminal_trace_enabled": terminal_trace_enabled,
         "shell_view_resolved": shell_view_resolved,
         "rendered_html_length": rendered_html_length,
+        "startup_panel_ok": startup_panel_ok,
+        "startup_launcher_present": startup_launcher_present,
         "chat_panel_ok": chat_panel_ok,
         "summary_panel_ok": summary_panel_ok,
         "terminal_panel_ok": terminal_panel_ok,

@@ -187,6 +187,27 @@ export function activate(context: vscode.ExtensionContext) {
         return client.setTerminalLowSignal(enabled);
     };
 
+    const updateStartupProfile = async (candidate?: unknown): Promise<unknown> => {
+        await shellProvider.open();
+        const payload = candidate && typeof candidate === 'object'
+            ? candidate as Record<string, unknown>
+            : {};
+        return client.setStartupProfile({
+            teamMode: typeof payload.teamMode === 'string' ? payload.teamMode : undefined,
+            launcherPreset: typeof payload.launcherPreset === 'string' ? payload.launcherPreset : undefined,
+            fenrusLauncherSelection:
+                typeof payload.fenrusLauncherSelection === 'string'
+                    ? payload.fenrusLauncherSelection
+                    : undefined,
+            dangerousMode:
+                typeof payload.dangerousMode === 'boolean' ? payload.dangerousMode : undefined,
+            command: typeof payload.command === 'string' ? payload.command : undefined,
+            model: typeof payload.model === 'string' ? payload.model : undefined,
+            reasoningEffort:
+                typeof payload.reasoningEffort === 'string' ? payload.reasoningEffort : undefined,
+        });
+    };
+
     const invokeRuntimeAction = async (action: string): Promise<unknown> => {
         await shellProvider.open();
         return client.invokeRuntimeAction(action, action === 'health_check' ? 20_000 : undefined);
@@ -282,6 +303,8 @@ export function activate(context: vscode.ExtensionContext) {
             sendTerminalText(args[0], args[1])),
         registerCommand('wizard-erasmus.setSelectedAgentModel', async (...args: unknown[]) =>
             setSelectedAgentModel(args[0], args[1])),
+        registerCommand('wizard-erasmus.setStartupProfile', async (...args: unknown[]) =>
+            updateStartupProfile(args[0])),
         registerCommand('wizard-erasmus.toggleTerminalTrace', async (...args: unknown[]) =>
             setTerminalTraceVisible(args[0])),
         registerCommand('wizard-erasmus.forceOversight', async () =>

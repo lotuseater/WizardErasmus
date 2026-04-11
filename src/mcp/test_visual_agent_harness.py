@@ -243,6 +243,8 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                     "viewResolved": True,
                     "renderedHtmlLength": 3200,
                     "presentation": {
+                        "hasStartupPanel": True,
+                        "startupLauncherPreset": "claude-code",
                         "hasChatPanel": True,
                         "chatHasContent": True,
                         "chatPlaceholderVisible": False,
@@ -262,6 +264,8 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
     assert validation["runtime_mode_ok"] is True
     assert validation["terminal_trace_enabled"] is True
     assert validation["shell_view_resolved"] is True
+    assert validation["startup_panel_ok"] is True
+    assert validation["startup_launcher_present"] is True
     assert validation["meaningful_shell_content"] is True
     assert validation["harness_local_instance"] is True
 
@@ -299,6 +303,8 @@ def test_validate_suite_results_rejects_nonlocal_wizard_instance(tmp_path):
                     "viewResolved": False,
                     "renderedHtmlLength": 0,
                     "presentation": {
+                        "hasStartupPanel": False,
+                        "startupLauncherPreset": "",
                         "hasChatPanel": True,
                         "chatHasContent": False,
                         "chatPlaceholderVisible": True,

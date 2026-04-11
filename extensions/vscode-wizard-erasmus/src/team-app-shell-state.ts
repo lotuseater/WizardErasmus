@@ -306,6 +306,12 @@ function terminalTitle(selectedId: string): string {
             : `${selectedId} Terminal`;
 }
 
+function combinedCommand(defaultProfile: Record<string, unknown>): string {
+    const command = stringValue(defaultProfile.command);
+    const args = stringValue(defaultProfile.args);
+    return [command, args].filter(Boolean).join(' ').trim();
+}
+
 function statusLine(snapshot: TeamAppSnapshot, agents: TeamAppAgentNode[]): string {
     const phase = stringValue(snapshot.phase, stringValue(objectValue(snapshot.task_state).phase, 'idle'));
     const teamMode = stringValue(snapshot.team_mode, stringValue(objectValue(snapshot.task_state).team_mode, 'full'));
@@ -366,6 +372,7 @@ export function shellStateFromInspect(
     inspect: TeamAppInspectResponse,
 ): TeamAppShellState {
     const snapshot = objectValue(inspect.snapshot);
+    const defaultProfile = objectValue(snapshot.default_profile);
     const agents = buildAgentTree(snapshot);
     const selectedAgentId = stringValue(snapshot.selected_agent, firstAgentId(agents));
     const selectedTerminalAgentId = stringValue(
@@ -417,6 +424,25 @@ export function shellStateFromInspect(
         phase: stringValue(snapshot.phase, stringValue(objectValue(snapshot.task_state).phase, 'idle')),
         promptText: stringValue(snapshot.prompt, stringValue(snapshot.task)),
         teamMode: stringValue(snapshot.team_mode, stringValue(objectValue(snapshot.task_state).team_mode, 'full')),
+        startupProfile: {
+            teamMode: stringValue(
+                snapshot.team_mode,
+                stringValue(objectValue(snapshot.task_state).team_mode, 'full'),
+            ),
+            launcherPreset: stringValue(
+                defaultProfile.preset,
+                stringValue(snapshot.default_provider, 'claude-code'),
+            ),
+            fenrusLauncherSelection: stringValue(snapshot.fenrus_launcher_selection, 'default'),
+            fenrusLauncherFollowsSharedProfile: booleanValue(
+                snapshot.fenrus_launcher_follows_shared_profile,
+                stringValue(snapshot.fenrus_launcher_selection, 'default') === 'default',
+            ),
+            dangerousMode: booleanValue(defaultProfile.dangerous_mode, true),
+            command: combinedCommand(defaultProfile),
+            model: stringValue(defaultProfile.model),
+            reasoningEffort: stringValue(defaultProfile.reasoning_effort),
+        },
         statusLine: statusLine(snapshot, agents),
         summaryText,
         summaryDetail: stringValue(snapshot.project_summary),

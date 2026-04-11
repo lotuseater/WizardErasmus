@@ -141,6 +141,22 @@ export class TeamAppShellViewProvider implements vscode.WebviewViewProvider, vsc
                 await vscode.window.showTextDocument(document, { preview: false });
                 return;
             }
+            case 'apply-startup-profile':
+                await this.client.setStartupProfile({
+                    teamMode: typeof message.teamMode === 'string' ? message.teamMode : undefined,
+                    launcherPreset: typeof message.launcherPreset === 'string' ? message.launcherPreset : undefined,
+                    fenrusLauncherSelection:
+                        typeof message.fenrusLauncherSelection === 'string'
+                            ? message.fenrusLauncherSelection
+                            : undefined,
+                    dangerousMode:
+                        typeof message.dangerousMode === 'boolean' ? message.dangerousMode : undefined,
+                    command: typeof message.commandText === 'string' ? message.commandText : undefined,
+                    model: typeof message.model === 'string' ? message.model : undefined,
+                    reasoningEffort:
+                        typeof message.reasoningEffort === 'string' ? message.reasoningEffort : undefined,
+                });
+                return;
             case 'start-session': {
                 const prompt = typeof message.prompt === 'string' ? message.prompt.trim() : '';
                 if (!prompt) {

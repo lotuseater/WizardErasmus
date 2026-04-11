@@ -151,6 +151,11 @@ public:
                                      nlohmann::json& response_payload,
                                      std::string& error_code,
                                      std::string& error_message) override;
+    bool setStartupProfileForAutomation(const nlohmann::json& request,
+                                        nlohmann::json& response_payload,
+                                        std::string& error_code,
+                                        std::string& error_message) override;
+    [[nodiscard]] nlohmann::json startupProfileSnapshotForAutomation() const override;
     bool restoreSessionForAutomation(const nlohmann::json& request,
                                      nlohmann::json& response_payload,
                                      std::string& error_code,
@@ -261,6 +266,9 @@ private:
                                     bool sync_with_shared_profile,
                                     bool announce);
     void syncManagedFenrusLauncherOverride();
+    bool applyStartupProfileForAutomation(const nlohmann::json& request,
+                                          std::string& error_code,
+                                          std::string& error_message);
 
     void onGoClicked(const std::wstring& taskOverride = {});
     void launchSimpleExecution();

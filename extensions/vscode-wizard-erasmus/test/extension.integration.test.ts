@@ -36,6 +36,7 @@ function loadExtensionWithMocks() {
         followUps: string[] = [];
         terminalInputs: Array<{ text: string; agentId?: string }> = [];
         modelOverrides: Array<{ model: string; agentId?: string }> = [];
+        startupProfiles: Array<Record<string, unknown>> = [];
         terminalTraceValues: boolean[] = [];
         restored: string[] = [];
         selectedAgents: string[] = [];
@@ -66,6 +67,16 @@ function loadExtensionWithMocks() {
                 terminalBody: 'Shell terminal output',
                 selectedAgentId: 'erasmus',
                 selectedTerminalAgentId: 'erasmus',
+                startupProfile: {
+                    teamMode: 'simple',
+                    launcherPreset: 'claude-code',
+                    fenrusLauncherSelection: 'default',
+                    fenrusLauncherFollowsSharedProfile: true,
+                    dangerousMode: true,
+                    command: 'claude',
+                    model: 'best',
+                    reasoningEffort: 'max',
+                },
                 selectedAgentDetails: {
                     agentId: 'erasmus',
                     title: 'Erasmus',
@@ -76,6 +87,7 @@ function loadExtensionWithMocks() {
                 runtimeMode: 'console',
                 runtimePath: '/tmp/wizard_team_app_console',
                 repoRoot: '/tmp/Wizard_Erasmus',
+                teamMode: 'simple',
                 terminalShowLowSignal: false,
                 statusLine: 'idle',
             };
@@ -114,6 +126,20 @@ function loadExtensionWithMocks() {
         async setAgentModelOverride(model: string, agentId?: string) {
             this.modelOverrides.push({ model, agentId });
             return this.getState();
+        }
+
+        async setStartupProfile(update: Record<string, unknown>) {
+            this.startupProfiles.push(update);
+            return {
+                ...this.getState(),
+                startupProfile: {
+                    ...this.getState().startupProfile,
+                    ...update,
+                },
+                teamMode: typeof update.teamMode === 'string'
+                    ? update.teamMode
+                    : this.getState().teamMode,
+            };
         }
 
         async setTerminalLowSignal(enabled: boolean) {
@@ -351,6 +377,7 @@ describe('extension integration', () => {
             'wizard-erasmus.beginFollowUpWithPrompt',
             'wizard-erasmus.sendTerminalText',
             'wizard-erasmus.setSelectedAgentModel',
+            'wizard-erasmus.setStartupProfile',
             'wizard-erasmus.toggleTerminalTrace',
             'wizard-erasmus.forceOversight',
             'wizard-erasmus.runRuntimeHealthSweep',
@@ -479,6 +506,31 @@ describe('extension integration', () => {
         assert.deepEqual(harness.client.modelOverrides, [{ model: 'gpt-5.4', agentId: 'worker-2' }]);
     });
 
+    it('updates startup defaults through the Team App client', async () => {
+        const harness = loadExtensionWithMocks();
+        harness.extension.activate(harness.context as never);
+
+        await harness.commandHandlers.get('wizard-erasmus.setStartupProfile')?.({
+            teamMode: 'full',
+            launcherPreset: 'codex',
+            fenrusLauncherSelection: 'default',
+            dangerousMode: false,
+            command: 'codex',
+            model: 'gpt-5.4',
+            reasoningEffort: 'high',
+        });
+
+        assert.deepEqual(harness.client.startupProfiles, [{
+            teamMode: 'full',
+            launcherPreset: 'codex',
+            fenrusLauncherSelection: 'default',
+            dangerousMode: false,
+            command: 'codex',
+            model: 'gpt-5.4',
+            reasoningEffort: 'high',
+        }]);
+    });
+
     it('toggles terminal trace visibility through the Team App client', async () => {
         const harness = loadExtensionWithMocks();
         harness.extension.activate(harness.context as never);
@@ -503,6 +555,12 @@ describe('extension integration', () => {
                 selectedAgentId: 'erasmus',
                 selectedTerminalAgentId: 'erasmus',
                 selectedAgentTitle: 'Erasmus',
+                hasStartupPanel: true,
+                startupTeamMode: 'simple',
+                startupLauncherPreset: 'claude-code',
+                startupFenrusLauncherSelection: 'default',
+                startupDangerousMode: true,
+                startupCommandSnippet: 'claude',
                 terminalTraceVisible: false,
                 agentCount: 0,
                 activeInstanceCount: 0,

@@ -300,6 +300,17 @@ public:
         return restore_ok;
     }
 
+    [[nodiscard]] bool setStartupProfileForAutomation(const json& request,
+                                                      json& response_payload,
+                                                      std::string& error_code,
+                                                      std::string& error_message) override {
+        startup_profile_requests.push_back(request);
+        response_payload = startup_profile_response;
+        error_code = startup_profile_error_code;
+        error_message = startup_profile_error_message;
+        return startup_profile_ok;
+    }
+
     void refreshRecentRestoreEntries() override { ++refresh_calls; }
 
     [[nodiscard]] std::wstring toWideText(const std::string& text) const override {
@@ -324,7 +335,12 @@ public:
     bool switched_to_terminal = false;
     bool ensure_project_trust_ok = true;
     bool restore_ok = true;
+    bool startup_profile_ok = true;
     int refresh_calls = 0;
+    json startup_profile_response = json::object();
+    std::string startup_profile_error_code;
+    std::string startup_profile_error_message;
+    std::vector<json> startup_profile_requests;
 };
 
 std::filesystem::path repoRoot() {
@@ -586,6 +602,49 @@ TEST(TeamAppAutomationControllerTest, SetTerminalLowSignalUsesCheckboxAutomation
     EXPECT_TRUE(delegate.last_set_check_value);
 }
 
+TEST(TeamAppAutomationControllerTest, SetStartupProfileUsesSharedRuntimeDelegate) {
+    ScopedTempDir sandbox("wizard_team_app_auto_startup_profile");
+    const std::filesystem::path tmp_root = sandbox.path() / "tmp";
+    std::filesystem::create_directories(tmp_root);
+
+    const ScopedEnvVar tmpdir("TMPDIR", tmp_root.string());
+    const ScopedEnvVar temp("TEMP", tmp_root.string());
+    const ScopedEnvVar tmp("TMP", tmp_root.string());
+
+    TestAutomationDelegate delegate;
+    delegate.startup_profile_response = json{
+        {"team_mode", "simple"},
+        {"default_profile", json{{"preset", "codex"}, {"dangerous_mode", false}}},
+        {"fenrus_launcher_selection", "default"},
+    };
+    team_app::AutomationController controller(delegate);
+    team_app::TeamWorkflowState wf;
+    ControllerStateStorage storage;
+
+    controller.init(storage.asState(), wf, static_cast<uintptr_t>(0x779));
+
+    writeFile(
+        storage.automation_cmd_path,
+        json{
+            {"seq", 1},
+            {"cmd", "set_startup_profile"},
+            {"team_mode", "simple"},
+            {"launcher_preset", "codex"},
+            {"dangerous_mode", false},
+        }.dump());
+
+    controller.poll(storage.asState(), wf);
+
+    const auto responses = loadJsonLines(storage.automation_resp_path);
+    ASSERT_FALSE(responses.empty());
+    EXPECT_EQ(responses.back().value("status", std::string{}), "ok");
+    EXPECT_EQ(responses.back().value("team_mode", std::string{}), "simple");
+    ASSERT_TRUE(responses.back().contains("default_profile"));
+    ASSERT_EQ(delegate.startup_profile_requests.size(), 1u);
+    EXPECT_EQ(delegate.startup_profile_requests[0].value("launcher_preset", std::string{}), "codex");
+    EXPECT_FALSE(delegate.startup_profile_requests[0].value("dangerous_mode", true));
+}
+
 TEST(TeamAppAutomationControllerTest, ContractSchemaAndReadmeContainV1CommandSurfaceWhenPresent) {
     const std::filesystem::path root = repoRoot();
     const std::filesystem::path schema_path =
@@ -612,6 +671,7 @@ TEST(TeamAppAutomationControllerTest, ContractSchemaAndReadmeContainV1CommandSur
         "close_instance",
         "submit_initial_prompt",
         "submit_follow_up",
+        "set_startup_profile",
         "restore_session",
     };
 

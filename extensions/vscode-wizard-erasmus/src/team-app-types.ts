@@ -86,6 +86,17 @@ export interface TeamAppSelectedAgentDetails {
     latestReviewSource: string;
 }
 
+export interface TeamAppStartupProfile {
+    teamMode: string;
+    launcherPreset: string;
+    fenrusLauncherSelection: string;
+    fenrusLauncherFollowsSharedProfile: boolean;
+    dangerousMode: boolean;
+    command: string;
+    model: string;
+    reasoningEffort: string;
+}
+
 export interface TeamAppRecentRestoreEntry {
     statePath: string;
     runDir: string;
@@ -139,6 +150,7 @@ export interface TeamAppShellState {
     phase: string;
     promptText: string;
     teamMode: string;
+    startupProfile: TeamAppStartupProfile;
     statusLine: string;
     summaryText: string;
     summaryDetail: string;
@@ -181,6 +193,16 @@ export const EMPTY_SHELL_STATE: TeamAppShellState = {
     phase: 'idle',
     promptText: '',
     teamMode: 'full',
+    startupProfile: {
+        teamMode: 'full',
+        launcherPreset: 'claude-code',
+        fenrusLauncherSelection: 'default',
+        fenrusLauncherFollowsSharedProfile: true,
+        dangerousMode: true,
+        command: '',
+        model: '',
+        reasoningEffort: '',
+    },
     statusLine: 'Attach to an existing Wizard runtime session or launch a new one.',
     summaryText: '',
     summaryDetail: '',

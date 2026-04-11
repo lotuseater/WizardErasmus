@@ -158,9 +158,9 @@ the inspected shell state does not show a supported runtime (`console` by
 default, `standalone` when explicitly configured) with at least one active Team
 App instance rooted under `<run-root>/team-app/`, or if the shell did not
 accept the harness terminal-trace toggle. It also requires a resolved shell
-view with rendered HTML plus valid chat, summary, and terminal sections, with
-at least one of those sections containing live content instead of only
-placeholders.
+view with rendered HTML, a visible startup-defaults section, plus valid chat,
+summary, and terminal sections, with at least one of those sections containing
+live content instead of only placeholders.
 
 ## Control Channel
 
@@ -193,6 +193,7 @@ accepts high-level actions via `request.json`. Responses are appended to
 - `sendWizardFollowUp`
 - `sendWizardTerminalText`
 - `setWizardSelectedAgentModel`
+- `setWizardStartupProfile`
 - `setWizardTerminalTrace`
 - `focusWizardAgent`
 - `inspectWizardState`

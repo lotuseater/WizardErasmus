@@ -79,6 +79,34 @@ std::string presetName(LaunchPreset preset) {
     return "unknown";
 }
 
+bool parsePresetField(const std::string& value,
+                      LaunchPreset& preset,
+                      std::string& error_message) {
+    const std::string lower = toLowerCopy(trimCopy(value));
+    if (lower == "claude-code" || lower == "claude" || lower == "claudecode") {
+        preset = LaunchPreset::ClaudeCode;
+        return true;
+    }
+    if (lower == "codex") {
+        preset = LaunchPreset::Codex;
+        return true;
+    }
+    if (lower == "claude-legacy" || lower == "claudelegacy") {
+        preset = LaunchPreset::ClaudeLegacy;
+        return true;
+    }
+    if (lower == "custom-legacy" || lower == "customlegacy" || lower == "custom") {
+        preset = LaunchPreset::CustomLegacy;
+        return true;
+    }
+    if (lower == "gemini") {
+        preset = LaunchPreset::Gemini;
+        return true;
+    }
+    error_message = "launcher preset must be one of claude-code, codex, claude-legacy, custom-legacy, or gemini";
+    return false;
+}
+
 std::string providerNameForAgent(const std::string& agent_id, const LaunchProfile& profile) {
     (void)agent_id;
     return launchPresetNamePortable(profile.preset);
@@ -97,6 +125,39 @@ std::string jsonStringField(const nlohmann::json& payload,
         }
     }
     return {};
+}
+
+std::optional<std::string> optionalJsonStringField(const nlohmann::json& payload,
+                                                   std::initializer_list<const char*> keys) {
+    for (const char* key : keys) {
+        auto it = payload.find(key);
+        if (it == payload.end() || !it->is_string()) {
+            continue;
+        }
+        return trimCopy(it->get<std::string>());
+    }
+    return std::nullopt;
+}
+
+bool parseRunModeField(const nlohmann::json& payload,
+                       TeamRunMode& mode,
+                       std::string& error_message) {
+    const std::optional<std::string> raw =
+        optionalJsonStringField(payload, {"team_mode", "mode"});
+    if (!raw.has_value()) {
+        return false;
+    }
+    const std::string lower = toLowerCopy(*raw);
+    if (lower == "simple") {
+        mode = TeamRunMode::Simple;
+        return true;
+    }
+    if (lower == "full") {
+        mode = TeamRunMode::Full;
+        return true;
+    }
+    error_message = "team_mode must be simple or full";
+    return false;
 }
 
 } // namespace
@@ -1432,6 +1493,133 @@ bool ConsoleShell::submitFollowUpForAutomation(const nlohmann::json& request,
         {"queued", true},
     };
     return true;
+}
+
+bool ConsoleShell::setStartupProfileForAutomation(const nlohmann::json& request,
+                                                  nlohmann::json& response_payload,
+                                                  std::string& error_code,
+                                                  std::string& error_message) {
+    response_payload = nlohmann::json::object();
+    error_code.clear();
+    error_message.clear();
+
+    const LaunchProfile previous_default = default_profile_;
+    bool changed_default_profile = false;
+    bool changed_fenrus_launcher = false;
+    bool changed_team_mode = false;
+
+    TeamRunMode parsed_mode = wf_.run_mode;
+    std::string mode_error;
+    if (parseRunModeField(request, parsed_mode, mode_error)) {
+        changed_team_mode = wf_.run_mode != parsed_mode;
+        wf_.run_mode = parsed_mode;
+    } else if (!mode_error.empty()) {
+        error_code = "invalid_request";
+        error_message = mode_error;
+        return false;
+    }
+
+    if (const std::optional<std::string> launcher =
+            optionalJsonStringField(request, {"launcher_preset", "launcher", "preset"})) {
+        LaunchPreset preset = LaunchPreset::ClaudeCode;
+        std::string preset_error;
+        if (!parsePresetField(*launcher, preset, preset_error)) {
+            error_code = "invalid_request";
+            error_message = preset_error;
+            return false;
+        }
+        default_profile_.preset = preset;
+        default_profile_.interactive_backend =
+            defaultSessionBackendForPresetPortable(default_profile_.preset);
+        changed_default_profile = true;
+    }
+
+    if (request.contains("dangerous_mode")) {
+        if (!request["dangerous_mode"].is_boolean()) {
+            error_code = "invalid_request";
+            error_message = "dangerous_mode must be a boolean";
+            return false;
+        }
+        default_profile_.dangerous_mode = request["dangerous_mode"].get<bool>();
+        changed_default_profile = true;
+    }
+
+    if (const std::optional<std::string> command =
+            optionalJsonStringField(request, {"command"})) {
+        default_profile_.command = *command;
+        default_profile_.args.clear();
+        changed_default_profile = true;
+    }
+
+    if (const std::optional<std::string> model =
+            optionalJsonStringField(request, {"model"})) {
+        default_profile_.model = *model;
+        changed_default_profile = true;
+    }
+
+    if (const std::optional<std::string> effort =
+            optionalJsonStringField(request, {"reasoning_effort"})) {
+        default_profile_.reasoning_effort = *effort;
+        changed_default_profile = true;
+    }
+
+    if (const std::optional<std::string> fenrus =
+            optionalJsonStringField(request, {"fenrus_launcher", "fenrus",
+                                              "fenrus_launcher_selection"})) {
+        const std::string lower = toLowerCopy(*fenrus);
+        if (lower.empty() || lower == "default" || lower == "shared" || lower == "inherit") {
+            changed_fenrus_launcher = fenrus_launcher_override_.has_value();
+            fenrus_launcher_override_.reset();
+        } else {
+            LaunchPreset next = LaunchPreset::ClaudeCode;
+            std::string preset_error;
+            if (!parsePresetField(lower, next, preset_error)) {
+                error_code = "invalid_request";
+                error_message = "fenrus_launcher " + preset_error;
+                return false;
+            }
+            changed_fenrus_launcher = !fenrus_launcher_override_.has_value() ||
+                                      fenrus_launcher_override_.value() != next;
+            fenrus_launcher_override_ = next;
+        }
+    }
+
+    if (!changed_team_mode && !changed_default_profile && !changed_fenrus_launcher) {
+        error_code = "invalid_request";
+        error_message = "set_startup_profile requires at least one supported field";
+        return false;
+    }
+
+    if (changed_default_profile) {
+        default_profile_ = normalizeLaunchProfileDefaultsPortable(default_profile_);
+        wf_.cli_preset_label = launchPresetNamePortable(default_profile_.preset);
+        if (previous_default.preset != default_profile_.preset ||
+            previous_default.model != default_profile_.model ||
+            previous_default.reasoning_effort != default_profile_.reasoning_effort) {
+            requestResumePendingAgentPrompts("System", false);
+        }
+    }
+
+    response_payload = nlohmann::json{
+        {"instance_id", wf_.session_id},
+        {"pid", currentProcessIdPortable()},
+        {"team_mode", wf_.run_mode == TeamRunMode::Simple ? "simple" : "full"},
+        {"default_profile", serializeLaunchProfile(default_profile_)},
+        {"fenrus_launcher_selection",
+         fenrus_launcher_override_ ? presetName(*fenrus_launcher_override_) : std::string("default")},
+        {"fenrus_launcher_follows_shared_profile", !fenrus_launcher_override_.has_value()},
+    };
+    return true;
+}
+
+nlohmann::json ConsoleShell::startupProfileSnapshotForAutomation() const {
+    return nlohmann::json{
+        {"team_mode", wf_.run_mode == TeamRunMode::Simple ? "simple" : "full"},
+        {"default_profile", serializeLaunchProfile(default_profile_)},
+        {"fenrus_launcher_selection",
+         fenrus_launcher_override_ ? presetName(*fenrus_launcher_override_) : std::string("default")},
+        {"fenrus_launcher_follows_shared_profile", !fenrus_launcher_override_.has_value()},
+    };
 }
 
 bool ConsoleShell::ensureProjectTrust(const std::string& cwd) {

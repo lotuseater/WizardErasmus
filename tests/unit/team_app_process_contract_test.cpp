@@ -715,25 +715,68 @@ TEST(TeamAppProcessContractTest, ConsoleAutomationActionsMirrorRuntimeShellContr
         model_snapshot["desired_launch_profile_by_agent"]["worker-1"].value("model", std::string{}),
         "gpt-5.4");
 
+    const json set_startup_profile = sendAutomationRequest(
+        cmd_path,
+        resp_path,
+        11,
+        {{"cmd", "set_startup_profile"},
+         {"team_mode", "full"},
+         {"launcher_preset", "codex"},
+         {"fenrus_launcher", "default"},
+         {"dangerous_mode", false},
+         {"command", "codex"},
+         {"model", "gpt-5.4"},
+         {"reasoning_effort", "high"}});
+    EXPECT_EQ(set_startup_profile.value("status", std::string{}), "ok");
+    EXPECT_EQ(set_startup_profile.value("team_mode", std::string{}), "full");
+    ASSERT_TRUE(set_startup_profile.contains("default_profile"));
+    EXPECT_EQ(
+        set_startup_profile["default_profile"].value("preset", std::string{}),
+        "codex");
+    EXPECT_FALSE(
+        set_startup_profile["default_profile"].value("dangerous_mode", true));
+
+    const json inspect_startup_profile = sendAutomationRequest(
+        cmd_path,
+        resp_path,
+        12,
+        {{"cmd", "inspect"}, {"include_chat", false}, {"include_summary", false}, {"include_terminals", false}});
+    ASSERT_EQ(inspect_startup_profile.value("status", std::string{}), "ok");
+    const json startup_snapshot = inspect_startup_profile.value("snapshot", json::object());
+    EXPECT_EQ(startup_snapshot.value("team_mode", std::string{}), "full");
+    ASSERT_TRUE(startup_snapshot.contains("default_profile"));
+    EXPECT_EQ(startup_snapshot["default_profile"].value("preset", std::string{}), "codex");
+    EXPECT_EQ(
+        startup_snapshot["default_profile"].value("model", std::string{}),
+        "gpt-5.4");
+    EXPECT_EQ(
+        startup_snapshot["default_profile"].value("reasoning_effort", std::string{}),
+        "high");
+    EXPECT_FALSE(
+        startup_snapshot["default_profile"].value("dangerous_mode", true));
+    EXPECT_EQ(
+        startup_snapshot.value("fenrus_launcher_selection", std::string{}),
+        "default");
+
     const json interrupt = sendAutomationRequest(
-        cmd_path, resp_path, 11, {{"cmd", "ui_invoke"}, {"action", "interrupt_selected_agent"}});
+        cmd_path, resp_path, 13, {{"cmd", "ui_invoke"}, {"action", "interrupt_selected_agent"}});
     EXPECT_EQ(interrupt.value("status", std::string{}), "error");
     EXPECT_NE(interrupt.value("msg", std::string{}).find("no active run"), std::string::npos);
 
     const json oversight = sendAutomationRequest(
-        cmd_path, resp_path, 12, {{"cmd", "ui_invoke"}, {"action", "force_oversight"}});
+        cmd_path, resp_path, 14, {{"cmd", "ui_invoke"}, {"action", "force_oversight"}});
     EXPECT_EQ(oversight.value("status", std::string{}), "ok");
 
     const json health = sendAutomationRequest(
-        cmd_path, resp_path, 13, {{"cmd", "ui_invoke"}, {"action", "health_check"}});
+        cmd_path, resp_path, 15, {{"cmd", "ui_invoke"}, {"action", "health_check"}});
     EXPECT_EQ(health.value("status", std::string{}), "ok");
 
     const json resume = sendAutomationRequest(
-        cmd_path, resp_path, 14, {{"cmd", "ui_invoke"}, {"action", "resume_pending_agents"}});
+        cmd_path, resp_path, 16, {{"cmd", "ui_invoke"}, {"action", "resume_pending_agents"}});
     EXPECT_EQ(resume.value("status", std::string{}), "ok");
 
     const json flush = sendAutomationRequest(
-        cmd_path, resp_path, 15, {{"cmd", "ui_invoke"}, {"action", "flush_snapshot"}});
+        cmd_path, resp_path, 17, {{"cmd", "ui_invoke"}, {"action", "flush_snapshot"}});
     EXPECT_EQ(flush.value("status", std::string{}), "ok");
 
     bool saw_recent_restore = false;

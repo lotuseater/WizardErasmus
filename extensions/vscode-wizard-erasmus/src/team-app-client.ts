@@ -38,6 +38,16 @@ interface AutomationResponseEnvelope {
     [key: string]: unknown;
 }
 
+export interface TeamAppStartupProfileUpdate {
+    teamMode?: string;
+    launcherPreset?: string;
+    fenrusLauncherSelection?: string;
+    dangerousMode?: boolean;
+    command?: string;
+    model?: string;
+    reasoningEffort?: string;
+}
+
 function delay(ms: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -55,6 +65,32 @@ function instanceIdFromResponse(response: AutomationResponseEnvelope): string | 
         : typeof response.session_id === 'string'
             ? response.session_id
             : undefined;
+}
+
+function startupProfilePayload(update: TeamAppStartupProfileUpdate): Record<string, unknown> {
+    const payload: Record<string, unknown> = {};
+    if (typeof update.teamMode === 'string') {
+        payload.team_mode = update.teamMode;
+    }
+    if (typeof update.launcherPreset === 'string') {
+        payload.launcher_preset = update.launcherPreset;
+    }
+    if (typeof update.fenrusLauncherSelection === 'string') {
+        payload.fenrus_launcher = update.fenrusLauncherSelection;
+    }
+    if (typeof update.dangerousMode === 'boolean') {
+        payload.dangerous_mode = update.dangerousMode;
+    }
+    if (typeof update.command === 'string') {
+        payload.command = update.command;
+    }
+    if (typeof update.model === 'string') {
+        payload.model = update.model;
+    }
+    if (typeof update.reasoningEffort === 'string') {
+        payload.reasoning_effort = update.reasoningEffort;
+    }
+    return payload;
 }
 
 function artifactRootOverride(context: vscode.ExtensionContext): string | undefined {
@@ -491,6 +527,11 @@ export class TeamAppClient implements vscode.Disposable {
         await this.request('set_terminal_low_signal', {
             enabled,
         }, DEFAULT_TIMEOUT_MS, false);
+        return this.refresh({ autoLaunch: false });
+    }
+
+    async setStartupProfile(update: TeamAppStartupProfileUpdate): Promise<TeamAppShellState> {
+        await this.request('set_startup_profile', startupProfilePayload(update), DEFAULT_TIMEOUT_MS, false);
         return this.refresh({ autoLaunch: false });
     }
 

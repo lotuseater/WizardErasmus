@@ -198,6 +198,39 @@
       }
     },
     {
+      "name": "set_startup_profile",
+      "request": {
+        "required": [
+          "seq",
+          "cmd"
+        ],
+        "optional": [
+          "team_mode",
+          "launcher_preset",
+          "fenrus_launcher",
+          "dangerous_mode",
+          "command",
+          "model",
+          "reasoning_effort"
+        ]
+      },
+      "response": {
+        "status": "ok|error",
+        "payload": {
+          "team_mode": "string",
+          "default_profile": "launch profile object",
+          "fenrus_launcher_selection": "string",
+          "fenrus_launcher_follows_shared_profile": "bool"
+        },
+        "error_codes": [
+          "not_supported",
+          "invalid_request",
+          "command_failed",
+          "exception"
+        ]
+      }
+    },
+    {
       "name": "restore_session",
       "request": {
         "required": [

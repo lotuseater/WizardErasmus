@@ -132,6 +132,20 @@ public:
             error_message = "submit_follow_up is not implemented";
             return false;
         }
+        [[nodiscard]] virtual bool setStartupProfileForAutomation(
+            const nlohmann::json& request,
+            nlohmann::json& response_payload,
+            std::string& error_code,
+            std::string& error_message) {
+            (void)request;
+            response_payload = nlohmann::json::object();
+            error_code = "not_supported";
+            error_message = "set_startup_profile is not implemented";
+            return false;
+        }
+        [[nodiscard]] virtual nlohmann::json startupProfileSnapshotForAutomation() const {
+            return nlohmann::json::object();
+        }
         [[nodiscard]] virtual bool restoreSessionForAutomation(const nlohmann::json& request,
                                                                nlohmann::json& response_payload,
                                                                std::string& error_code,

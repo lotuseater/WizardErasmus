@@ -720,6 +720,112 @@ describe('team-app client', () => {
         moduleCtor._load = moduleLoad;
     });
 
+    it('sends startup profile updates through the automation files', async () => {
+        const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-team-app-client-'));
+        const connection = makeConnection(tempRoot, 'startup-profile');
+        const store = new Map<string, unknown>([[ACTIVE_CONNECTION_KEY, connection]]);
+        const context = makeContext(store);
+        const output = { appendLine() {} };
+
+        const mod = loadTeamAppClientModule({
+            readActiveInstances: () => [{
+                runtime_mode: 'console' as const,
+                instance_id: 'startup-profile-instance',
+                session_id: 'startup-profile-session',
+                automation_prefix: 'startup-profile',
+                pid: 555,
+                hwnd: 0,
+                phase: 'running',
+                cmd_path: connection.cmdPath,
+                resp_path: connection.respPath,
+                events_path: connection.eventsPath,
+                artifact_dir: connection.artifactDir,
+                run_artifact_dir: connection.runArtifactDir,
+                run_log_path: path.join(connection.runArtifactDir, 'run.log'),
+                restore_state_path: path.join(connection.runArtifactDir, 'restore.json'),
+                heartbeat_ts: 10,
+                last_activity_ts: 20,
+            }],
+        });
+
+        const inspectResponder = respondOnce(connection.cmdPath, connection.respPath, {
+            seq: 1,
+            status: 'ok',
+            instance_id: 'startup-profile-instance',
+            snapshot: {
+                session_title: 'Startup Profile Session',
+                phase: 'running',
+                team_mode: 'simple',
+                default_profile: {
+                    preset: 'claude-code',
+                    dangerous_mode: true,
+                    command: 'claude',
+                    model: 'best',
+                    reasoning_effort: 'max',
+                },
+                fenrus_launcher_selection: 'default',
+                active_provider_by_agent: { erasmus: 'claude-code' },
+                session_backend_by_agent: { erasmus: 'stream_json' },
+                agent_status_by_agent: { erasmus: 'running' },
+                tree_children_by_agent: { erasmus: [] },
+            },
+        });
+        const client = new mod.TeamAppClient(context as never, output as never);
+        await client.refresh({ autoLaunch: false });
+        await inspectResponder;
+        fs.writeFileSync(connection.cmdPath, '', 'utf-8');
+
+        const requestResponder = respondOnce(connection.cmdPath, connection.respPath, {
+            seq: 2,
+            status: 'ok',
+            team_mode: 'full',
+            default_profile: {
+                preset: 'codex',
+                dangerous_mode: false,
+            },
+        });
+        (client as unknown as { refresh: (options?: { autoLaunch?: boolean }) => Promise<unknown> }).refresh =
+            async () => ({
+                ...client.getState(),
+                teamMode: 'full',
+                startupProfile: {
+                    ...client.getState().startupProfile,
+                    teamMode: 'full',
+                    launcherPreset: 'codex',
+                    fenrusLauncherSelection: 'default',
+                    dangerousMode: false,
+                    command: 'codex',
+                    model: 'gpt-5.4',
+                    reasoningEffort: 'high',
+                },
+            });
+
+        const state = await client.setStartupProfile({
+            teamMode: 'full',
+            launcherPreset: 'codex',
+            fenrusLauncherSelection: 'default',
+            dangerousMode: false,
+            command: 'codex',
+            model: 'gpt-5.4',
+            reasoningEffort: 'high',
+        });
+        await requestResponder;
+
+        const sent = JSON.parse(fs.readFileSync(connection.cmdPath, 'utf-8'));
+        assert.equal(sent.cmd, 'set_startup_profile');
+        assert.equal(sent.team_mode, 'full');
+        assert.equal(sent.launcher_preset, 'codex');
+        assert.equal(sent.fenrus_launcher, 'default');
+        assert.equal(sent.dangerous_mode, false);
+        assert.equal(sent.command, 'codex');
+        assert.equal(sent.model, 'gpt-5.4');
+        assert.equal(sent.reasoning_effort, 'high');
+        assert.equal(state.startupProfile?.launcherPreset, 'codex');
+
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+        moduleCtor._load = moduleLoad;
+    });
+
     it('invokes runtime actions through ui_invoke and refreshes state', async () => {
         const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-team-app-client-'));
         const connection = makeConnection(tempRoot, 'runtime-action');

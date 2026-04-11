@@ -55,6 +55,22 @@
     font-size: 12px;
 }
 
+.settings-grid {
+    margin-top: 12px;
+}
+
+.settings-field {
+    display: grid;
+    gap: 6px;
+}
+
+.checkbox-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 12px;
+}
+
 .error-box {
     margin-top: 10px;
     padding: 10px 12px;

@@ -380,6 +380,10 @@ json AutomationController::buildV1Snapshot(State state, const TeamWorkflowState&
          envUnsignedLongLongOrDefault("WIZARD_TEAM_APP_BEACON_STALE_MS",
                                       kDefaultBeaconStaleMs)},
     };
+    const json startup_snapshot = delegate_.startupProfileSnapshotForAutomation();
+    if (startup_snapshot.is_object() && !startup_snapshot.empty()) {
+        snapshot.update(startup_snapshot);
+    }
     return snapshot;
 }
 
@@ -786,6 +790,28 @@ void AutomationController::poll(State state, TeamWorkflowState& wf) const {
                 },
                 "dispatch_failed",
                 "submit_follow_up failed");
+        } else if (name == "set_startup_profile" || name == "set_runtime_defaults") {
+            json result = json::object();
+            std::string error_code;
+            std::string error_message;
+            const bool ok = delegate_.setStartupProfileForAutomation(
+                cmd, result, error_code, error_message);
+            resp["status"] = ok ? "ok" : "error";
+            if (ok) {
+                resp.update(result);
+            } else {
+                if (error_code.empty()) {
+                    error_code = "command_failed";
+                }
+                if (error_message.empty()) {
+                    error_message = "set_startup_profile failed";
+                }
+                resp["msg"] = error_message;
+                resp["error"] = json{
+                    {"code", error_code},
+                    {"message", error_message},
+                };
+            }
         } else if (name == "create_team") {
             delegate_.queueTeamCreation(cmd.value("task", ""));
             resp["status"] = "ok";

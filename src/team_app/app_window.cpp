@@ -348,6 +348,67 @@ std::string jsonStringField(const json& payload,
     return {};
 }
 
+std::optional<std::string> optionalJsonStringField(const json& payload,
+                                                   std::initializer_list<const char*> keys) {
+    for (const char* key : keys) {
+        if (!payload.contains(key) || !payload[key].is_string()) {
+            continue;
+        }
+        return trimCopy(payload[key].get<std::string>());
+    }
+    return std::nullopt;
+}
+
+bool parseTeamRunModeField(const json& payload,
+                           team_app::TeamRunMode& mode,
+                           std::string& error_message) {
+    const std::optional<std::string> raw =
+        optionalJsonStringField(payload, {"team_mode", "mode"});
+    if (!raw.has_value()) {
+        return false;
+    }
+    const std::string lower = toLowerCopy(*raw);
+    if (lower == "simple") {
+        mode = team_app::TeamRunMode::Simple;
+        return true;
+    }
+    if (lower == "full") {
+        mode = team_app::TeamRunMode::Full;
+        return true;
+    }
+    error_message = "team_mode must be simple or full";
+    return false;
+}
+
+bool parseLaunchPresetField(const std::string& value,
+                            LaunchPreset& preset,
+                            std::string& error_message) {
+    const std::string lower = toLowerCopy(trimCopy(value));
+    if (lower == "claude-code" || lower == "claude" || lower == "claudecode") {
+        preset = LaunchPreset::ClaudeCode;
+        return true;
+    }
+    if (lower == "codex") {
+        preset = LaunchPreset::Codex;
+        return true;
+    }
+    if (lower == "claude-legacy" || lower == "claudelegacy") {
+        preset = LaunchPreset::ClaudeLegacy;
+        return true;
+    }
+    if (lower == "custom-legacy" || lower == "customlegacy" || lower == "custom") {
+        preset = LaunchPreset::CustomLegacy;
+        return true;
+    }
+    if (lower == "gemini") {
+        preset = LaunchPreset::Gemini;
+        return true;
+    }
+    error_message =
+        "launcher preset must be one of claude-code, codex, claude-legacy, custom-legacy, or gemini";
+    return false;
+}
+
 std::optional<unsigned int> jsonUIntField(const json& payload,
                                           std::initializer_list<const char*> keys) {
     for (const char* key : keys) {
@@ -8018,6 +8079,157 @@ bool AppWindow::submitFollowUpForAutomation(const nlohmann::json& request,
         response_payload["target_agent_id"] = agent_id;
     }
     return true;
+}
+
+bool AppWindow::applyStartupProfileForAutomation(const nlohmann::json& request,
+                                                 std::string& error_code,
+                                                 std::string& error_message) {
+    error_code.clear();
+    error_message.clear();
+
+    const LaunchProfile previous_default = default_profile_;
+    bool changed_default_profile = false;
+    bool changed_team_mode = false;
+    bool changed_fenrus_launcher = false;
+
+    TeamRunMode parsed_mode = wf_.run_mode;
+    std::string mode_error;
+    if (parseTeamRunModeField(request, parsed_mode, mode_error)) {
+        changed_team_mode = wf_.run_mode != parsed_mode;
+        wf_.run_mode = parsed_mode;
+    } else if (!mode_error.empty()) {
+        error_code = "invalid_request";
+        error_message = mode_error;
+        return false;
+    }
+
+    if (const std::optional<std::string> launcher =
+            optionalJsonStringField(request, {"launcher_preset", "launcher", "preset"})) {
+        LaunchPreset preset = LaunchPreset::ClaudeCode;
+        std::string preset_error;
+        if (!parseLaunchPresetField(*launcher, preset, preset_error)) {
+            error_code = "invalid_request";
+            error_message = preset_error;
+            return false;
+        }
+        default_profile_.preset = preset;
+        default_profile_.interactive_backend =
+            defaultSessionBackendForPresetPortable(default_profile_.preset);
+        changed_default_profile = true;
+    }
+
+    if (request.contains("dangerous_mode")) {
+        if (!request["dangerous_mode"].is_boolean()) {
+            error_code = "invalid_request";
+            error_message = "dangerous_mode must be a boolean";
+            return false;
+        }
+        default_profile_.dangerous_mode = request["dangerous_mode"].get<bool>();
+        changed_default_profile = true;
+    }
+
+    if (const std::optional<std::string> command =
+            optionalJsonStringField(request, {"command"})) {
+        default_profile_.command = *command;
+        default_profile_.args.clear();
+        changed_default_profile = true;
+    }
+
+    if (const std::optional<std::string> model =
+            optionalJsonStringField(request, {"model"})) {
+        default_profile_.model = *model;
+        changed_default_profile = true;
+    }
+
+    if (const std::optional<std::string> effort =
+            optionalJsonStringField(request, {"reasoning_effort"})) {
+        default_profile_.reasoning_effort = *effort;
+        changed_default_profile = true;
+    }
+
+    if (const std::optional<std::string> fenrus =
+            optionalJsonStringField(request, {"fenrus_launcher", "fenrus",
+                                              "fenrus_launcher_selection"})) {
+        const std::string lower = toLowerCopy(*fenrus);
+        if (lower.empty() || lower == "default" || lower == "shared" || lower == "inherit") {
+            changed_fenrus_launcher = fenrus_launcher_override_.has_value() ||
+                                      !fenrus_launcher_sync_with_shared_profile_;
+            setFenrusLauncherSelection(std::nullopt, false, false);
+        } else {
+            LaunchPreset preset = LaunchPreset::ClaudeCode;
+            std::string preset_error;
+            if (!parseLaunchPresetField(lower, preset, preset_error)) {
+                error_code = "invalid_request";
+                error_message = "fenrus_launcher " + preset_error;
+                return false;
+            }
+            changed_fenrus_launcher = !fenrus_launcher_override_.has_value() ||
+                                      fenrus_launcher_override_.value() != preset ||
+                                      !fenrus_launcher_sync_with_shared_profile_;
+            setFenrusLauncherSelection(preset, true, false);
+        }
+    }
+
+    if (!changed_team_mode && !changed_default_profile && !changed_fenrus_launcher) {
+        error_code = "invalid_request";
+        error_message = "set_startup_profile requires at least one supported field";
+        return false;
+    }
+
+    if (changed_default_profile) {
+        default_profile_ = normalizeLaunchProfileForTeamApp(default_profile_);
+        syncManagedFenrusLauncherOverride();
+        const bool preset_changed = default_profile_.preset != previous_default.preset;
+        const bool model_changed = default_profile_.model != previous_default.model;
+        const bool effort_changed =
+            default_profile_.reasoning_effort != previous_default.reasoning_effort;
+        const bool command_or_risk_changed =
+            default_profile_.command != previous_default.command ||
+            default_profile_.args != previous_default.args ||
+            default_profile_.dangerous_mode != previous_default.dangerous_mode;
+        if (preset_changed || model_changed || effort_changed ||
+            (command_or_risk_changed && default_profile_.preset == LaunchPreset::Codex &&
+             previous_default.preset == LaunchPreset::Codex)) {
+            handleSharedLauncherChange(previous_default);
+        } else {
+            syncOverridesWithDefaultLauncher(previous_default);
+        }
+    }
+
+    refreshDefaultLauncherUi();
+    refreshSessionTitleUi();
+    return true;
+}
+
+bool AppWindow::setStartupProfileForAutomation(const nlohmann::json& request,
+                                               nlohmann::json& response_payload,
+                                               std::string& error_code,
+                                               std::string& error_message) {
+    response_payload = nlohmann::json::object();
+    if (!applyStartupProfileForAutomation(request, error_code, error_message)) {
+        return false;
+    }
+
+    response_payload = nlohmann::json{
+        {"instance_id", wf_.session_id},
+        {"pid", currentProcessIdPortable()},
+        {"team_mode", wf_.run_mode == TeamRunMode::Simple ? "simple" : "full"},
+        {"default_profile", launchProfileToJson(default_profile_)},
+        {"fenrus_launcher_selection",
+         fenrus_launcher_override_ ? launchPresetName(*fenrus_launcher_override_) : std::string("default")},
+        {"fenrus_launcher_follows_shared_profile", fenrus_launcher_sync_with_shared_profile_},
+    };
+    return true;
+}
+
+json AppWindow::startupProfileSnapshotForAutomation() const {
+    return json{
+        {"team_mode", wf_.run_mode == TeamRunMode::Simple ? "simple" : "full"},
+        {"default_profile", launchProfileToJson(default_profile_)},
+        {"fenrus_launcher_selection",
+         fenrus_launcher_override_ ? launchPresetName(*fenrus_launcher_override_) : std::string("default")},
+        {"fenrus_launcher_follows_shared_profile", fenrus_launcher_sync_with_shared_profile_},
+    };
 }
 
 bool AppWindow::restoreSessionForAutomation(const nlohmann::json& request,
