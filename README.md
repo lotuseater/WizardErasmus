@@ -124,7 +124,8 @@ build-mac/debug/wizard_team_app.app/Contents/MacOS/wizard_team_app \
 - Press **Enter** or click **Go**. The window title and toolbar strip will show a short session title derived from the prompt so multiple Team App windows are easy to tell apart.
 - Watch Erasmus plan and Fenrus review in the **Chat** tab.
 - Click any agent in the tree on the left to see that agent's live output in **Terminals**.
-- In the VS Code `Wizard Erasmus` extension, use the **Sessions** tree the same way: clicking an agent focuses it in the in-editor runtime shell, and the tree item context menu exposes agent-scoped actions like interrupt, launcher reset, and model-family forcing.
+- In the VS Code `Wizard Erasmus` extension, the default path is now the **extension-local in-editor runtime**: chat, summary, and agent terminals stay inside VS Code without opening the standalone Team App window unless you explicitly switch the runtime mode.
+- Use the **Sessions** tree the same way there: clicking an agent focuses it in the in-editor runtime shell, and the tree item context menu exposes agent-scoped actions like interrupt, launcher reset, and model-family forcing.
 - Use the chat input at the bottom to reply to the leaders while the run is in progress.
 - Click **Restore...** in the toolbar to pick one of the 5 most recent saved sessions and continue it in a fresh window.
 

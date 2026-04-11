@@ -42,16 +42,17 @@ The staged extensions are suite-scoped:
 - `claude` also stages the latest installed Anthropic VS Code extension, when present
 - `wizard` and `team-app` stay lean and do not auto-stage Codex or Claude extensions
 
-For the `wizard` suite, `prepare` also writes isolated Team App settings into
-the disposable VS Code profile:
+For the `wizard` suite, `prepare` also writes isolated Wizard-shell settings
+into the disposable VS Code profile:
 
-- `wizard-erasmus.teamApp.mode = console`
+- `wizard-erasmus.teamApp.mode = extension`
 - `wizard-erasmus.teamApp.harnessArtifactRoot = <run-root>/team-app`
 
-That keeps the modernized Wizard extension pointed at the Team App console
-runtime by default, so it reuses Team App logic without opening a separate app
-window, while scoping its automation artifacts and visible active instances to
-the harness run root.
+That keeps the modernized Wizard extension on its extension-local in-editor
+runtime by default, while still scoping its synthetic active-session artifacts
+to the harness run root. If you intentionally want to exercise the shared Team
+App console runtime instead, override `wizard-erasmus.teamApp.mode` to
+`console` for that run.
 
 ## Launch
 
@@ -154,17 +155,17 @@ Current suite flows are:
 - `team-app`: `snapshot`, `inspect`
 
 The `wizard` suite is stricter than a pure UI smoke now. It returns non-zero if
-the inspected shell state does not show a supported runtime (`console` by
-default, `standalone` when explicitly configured) with at least one active Team
-App instance rooted under `<run-root>/team-app/`, or if the shell did not
+the inspected shell state does not show a supported runtime (`extension` by
+default, `console` or `standalone` when explicitly configured) with at least
+one active session rooted under `<run-root>/team-app/`, or if the shell did not
 accept the harness terminal-trace toggle. It also requires the shell to switch
 the terminal lane to `erasmus`, successfully answer key Team App-style runtime
 controls (`forceWizardOversight`, `runWizardHealthSweep`, `flushWizardSnapshot`),
-a resolved shell view with rendered HTML, console-first launch labels when the
-runtime mode is `console`, a visible startup-defaults section, a visible
-terminal-lane selector, plus valid chat, summary, and terminal sections, with
-at least one of those sections containing live content instead of only
-placeholders.
+a resolved shell view with rendered HTML, in-editor launch labels when the
+runtime mode is `extension` or `console`, a visible startup-defaults section, a
+visible terminal-lane selector, plus valid chat, summary, and terminal
+sections, with at least one of those sections containing live content instead
+of only placeholders.
 
 The shell inspector now also returns a `renderedHtmlSummary` block derived from
 stable render markers in the actual webview HTML. Harness validation uses that

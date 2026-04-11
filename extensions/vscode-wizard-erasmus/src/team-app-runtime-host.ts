@@ -47,6 +47,9 @@ export class FileTeamAppRuntimeHost implements TeamAppRuntimeHost {
 
     async launchRuntime(): Promise<TeamAppStoredConnection> {
         const runtime = this.resolveRuntime();
+        if (runtime.mode === 'extension') {
+            throw new Error('The extension-local Wizard runtime does not launch an external process.');
+        }
         const automationPrefix = makeAutomationPrefix(runtime.mode);
         const automation = buildAutomationPaths(automationPrefix, runtime.artifactRoot);
 

@@ -230,7 +230,7 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                 "executed": "wizard-erasmus.inspectState",
                 "result": {
                     "state": {
-                        "runtimeMode": "console",
+                        "runtimeMode": "extension",
                         "terminalShowLowSignal": True,
                         "selectedTerminalAgentId": "erasmus",
                         "activeInstances": [
@@ -300,10 +300,10 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                     },
                     "presentation": {
                         "sessionTitle": "Runtime Session",
-                        "runtimeModeLabel": "in-editor console runtime",
+                        "runtimeModeLabel": "in-editor extension runtime",
                         "prefersInEditorShell": True,
                         "primaryLaunchLabel": "Start In-Editor Runtime",
-                        "secondaryLaunchLabel": "Start Additional In-Editor Runtime",
+                        "secondaryLaunchLabel": "Attach Local Session",
                         "selectedAgentTitle": "Erasmus",
                         "hasStartupPanel": True,
                         "startupLauncherPreset": "claude-code",
@@ -330,7 +330,7 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                     "rootItems": [
                         {
                             "label": "Runtime Session",
-                            "description": "running · console",
+                            "description": "running · extension",
                             "contextValue": "wizard-session-root",
                             "tooltip": "Runtime status: Connected",
                             "command": "wizard-erasmus.openMainView",
@@ -342,7 +342,7 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                     ],
                     "session": {
                         "label": "Runtime Session",
-                        "description": "running · console",
+                        "description": "running · extension",
                         "contextValue": "wizard-session-root",
                         "tooltip": "Runtime status: Connected",
                         "command": "wizard-erasmus.openMainView",
@@ -354,7 +354,7 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                     "activeInstances": [
                         {
                             "label": "instance-1",
-                            "description": "console · running",
+                            "description": "extension · running",
                             "contextValue": "wizard-active-instance",
                             "tooltip": "/tmp/cmd.json",
                             "command": "wizard-erasmus.attachActiveInstance",
@@ -425,7 +425,7 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
     assert validation["shell_view_resolved"] is True
     assert validation["startup_panel_ok"] is True
     assert validation["startup_launcher_present"] is True
-    assert validation["console_launch_labels_ok"] is True
+    assert validation["in_editor_launch_labels_ok"] is True
     assert validation["terminal_selector_ok"] is True
     assert validation["rendered_html_summary_ok"] is True
     assert validation["rendered_terminal_selector_ok"] is True
@@ -543,7 +543,7 @@ def test_validate_suite_results_rejects_nonlocal_wizard_instance(tmp_path):
     assert validation["selected_terminal_ok"] is False
     assert validation["shell_view_resolved"] is False
     assert validation["harness_local_instance"] is False
-    assert validation["console_launch_labels_ok"] is True
+    assert validation["in_editor_launch_labels_ok"] is True
     assert validation["rendered_html_summary_ok"] is False
     assert validation["rendered_terminal_selector_ok"] is True
     assert validation["rendered_content_evidence_ok"] is False

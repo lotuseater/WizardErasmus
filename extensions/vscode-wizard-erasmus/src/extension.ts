@@ -1,11 +1,11 @@
 import * as vscode from 'vscode';
 
-import { TeamAppClient } from './team-app-client';
 import { TeamAppResolvedRuntime } from './team-app-types';
 import { TeamAppSessionTreeProvider } from './team-app-session-tree';
 import { TeamAppShellViewProvider, TEAM_APP_SHELL_VIEW_ID } from './team-app-shell-view';
 import { describeTeamAppShellPresentation } from './team-app-shell-render';
 import { resolveTeamAppRuntime } from './team-app-resolver';
+import { createWizardShellClient } from './wizard-shell-client-factory';
 
 let treeProvider: TeamAppSessionTreeProvider | undefined;
 
@@ -65,7 +65,7 @@ async function openJsonDocument(payload: unknown, title: string): Promise<void> 
 
 export function activate(context: vscode.ExtensionContext) {
     const output = vscode.window.createOutputChannel('Wizard Erasmus');
-    const client = new TeamAppClient(context, output);
+    const client = createWizardShellClient(context, output);
     treeProvider = new TeamAppSessionTreeProvider(client);
     const shellProvider = new TeamAppShellViewProvider(client, context.extensionUri);
     let refreshTimer: ReturnType<typeof setInterval> | undefined;

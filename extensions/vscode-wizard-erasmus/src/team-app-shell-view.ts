@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 
-import { TeamAppClient } from './team-app-client';
 import { describeTeamAppShellPresentation, renderTeamAppShell, summarizeRenderedTeamAppShell } from './team-app-shell-render';
+import { WizardShellClient } from './wizard-shell-client';
 
 export const TEAM_APP_SHELL_VIEW_ID = 'wizard-erasmus.shell';
 export const WIZARD_CONTAINER_COMMAND = 'workbench.view.extension.wizard-erasmus';
@@ -13,7 +13,7 @@ export class TeamAppShellViewProvider implements vscode.WebviewViewProvider, vsc
     private lastRenderedHtml = '';
 
     constructor(
-        private readonly client: TeamAppClient,
+        private readonly client: WizardShellClient,
         private readonly extensionUri: vscode.Uri,
     ) {
         this.subscription = this.client.onDidChangeState(() => {

@@ -12,6 +12,7 @@ import {
     TeamAppActiveInstance,
     TeamAppInspectResponse,
     TeamAppShellState,
+    TeamAppStartupProfileUpdate,
     TeamAppStoredConnection,
 } from './team-app-types';
 import {
@@ -23,21 +24,12 @@ import {
     FileTeamAppRuntimeHost,
     TeamAppRuntimeHost,
 } from './team-app-runtime-host';
+import { WizardShellClient } from './wizard-shell-client';
 
 const ACTIVE_CONNECTION_KEY = 'wizard-erasmus.teamApp.activeConnection';
 const DEFAULT_TIMEOUT_MS = 10_000;
 const STARTUP_TIMEOUT_MS = 20_000;
 const POLL_INTERVAL_MS = 200;
-
-export interface TeamAppStartupProfileUpdate {
-    teamMode?: string;
-    launcherPreset?: string;
-    fenrusLauncherSelection?: string;
-    dangerousMode?: boolean;
-    command?: string;
-    model?: string;
-    reasoningEffort?: string;
-}
 
 function delay(ms: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, ms));
@@ -84,7 +76,7 @@ function startupProfilePayload(update: TeamAppStartupProfileUpdate): Record<stri
     return payload;
 }
 
-export class TeamAppClient implements vscode.Disposable {
+export class TeamAppClient implements WizardShellClient {
     private readonly stateEmitter = new vscode.EventEmitter<TeamAppShellState>();
     private currentState: TeamAppShellState = { ...EMPTY_SHELL_STATE };
     private connection: TeamAppStoredConnection | undefined;

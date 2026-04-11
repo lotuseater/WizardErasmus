@@ -1,5 +1,5 @@
-export type TeamAppModeSetting = 'auto' | 'standalone' | 'console';
-export type TeamAppRuntimeMode = 'standalone' | 'console';
+export type TeamAppModeSetting = 'extension' | 'auto' | 'standalone' | 'console';
+export type TeamAppRuntimeMode = 'extension' | 'standalone' | 'console';
 
 export interface TeamAppResolvedRuntime {
     repoRoot: string;
@@ -95,6 +95,16 @@ export interface TeamAppStartupProfile {
     command: string;
     model: string;
     reasoningEffort: string;
+}
+
+export interface TeamAppStartupProfileUpdate {
+    teamMode?: string;
+    launcherPreset?: string;
+    fenrusLauncherSelection?: string;
+    dangerousMode?: boolean;
+    command?: string;
+    model?: string;
+    reasoningEffort?: string;
 }
 
 export interface TeamAppRecentRestoreEntry {

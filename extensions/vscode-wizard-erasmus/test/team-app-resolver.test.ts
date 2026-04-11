@@ -7,11 +7,15 @@ import { describe, it } from 'node:test';
 const moduleCtor = require('module') as { _load: (...args: unknown[]) => unknown };
 const moduleLoad = moduleCtor._load.bind(moduleCtor);
 
-function withResolverMocks<T>(repoRoot: string, run: (resolver: typeof import('../src/team-app-resolver')) => T): T {
+function withResolverMocks<T>(
+    repoRoot: string,
+    run: (resolver: typeof import('../src/team-app-resolver')) => T,
+    settings: { mode?: string } = {},
+): T {
     const mockVscode = {
         workspace: {
             getConfiguration: () => ({
-                get: <R>(_key: string, fallback: R) => fallback,
+                get: <R>(key: string, fallback: R) => (key === 'teamApp.mode' && settings.mode ? settings.mode : fallback) as R,
             }),
             workspaceFolders: [],
         },
@@ -45,10 +49,19 @@ function withResolverMocks<T>(repoRoot: string, run: (resolver: typeof import('.
 }
 
 describe('team-app resolver', () => {
-    it('defaults the extension runtime mode to console', () => {
+    it('defaults the extension runtime mode to extension', () => {
         withResolverMocks('/repo', (resolver) => {
             const settings = resolver.loadTeamAppSettings({} as never);
-            assert.equal(settings.mode, 'console');
+            assert.equal(settings.mode, 'extension');
+        });
+    });
+
+    it('resolves the extension-local runtime without requiring binaries', () => {
+        withResolverMocks('/repo', (resolver) => {
+            const runtime = resolver.resolveTeamAppRuntime({} as never);
+            assert.equal(runtime.mode, 'extension');
+            assert.equal(runtime.executablePath, '');
+            assert.equal(runtime.repoRoot, '/repo');
         });
     });
 
@@ -105,7 +118,7 @@ describe('team-app resolver', () => {
         }
     });
 
-    it('prefers the console runtime when auto mode finds both binaries', () => {
+    it('still resolves console explicitly when requested', () => {
         const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-resolver-auto-'));
         fs.mkdirSync(path.join(repoRoot, 'build-host'), { recursive: true });
         fs.writeFileSync(path.join(repoRoot, 'build-host', 'wizard_team_app_console'), '', 'utf-8');
@@ -115,7 +128,7 @@ describe('team-app resolver', () => {
             const runtime = resolver.resolveTeamAppRuntime({} as never);
             assert.equal(runtime.mode, 'console');
             assert.match(runtime.executablePath, /wizard_team_app_console$/);
-        });
+        }, { mode: 'console' });
 
         fs.rmSync(repoRoot, { recursive: true, force: true });
     });

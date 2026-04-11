@@ -256,7 +256,7 @@ def command_prepare(args: argparse.Namespace) -> int:
     extra_settings: dict[str, object] = {}
     if args.suite == "wizard":
         extra_settings.update({
-            "wizard-erasmus.teamApp.mode": "console",
+            "wizard-erasmus.teamApp.mode": "extension",
             "wizard-erasmus.teamApp.harnessArtifactRoot": str((run_root / "team-app").resolve()),
         })
     settings_path = prepare_settings(run_root, extra_settings or None)
@@ -694,7 +694,8 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         }
 
     state = inspect_result.get("payload", {}).get("result", {}).get("state", {})
-    runtime_mode_ok = state.get("runtimeMode") in {"console", "standalone"}
+    runtime_mode = state.get("runtimeMode")
+    runtime_mode_ok = runtime_mode in {"extension", "console", "standalone"}
     terminal_trace_enabled = bool(state.get("terminalShowLowSignal"))
     selected_terminal_ok = state.get("selectedTerminalAgentId") == "erasmus"
     presentation_payload = presentation_result.get("payload", {}).get("result", {})
@@ -704,11 +705,24 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
     rendered_html_length = int(presentation_payload.get("renderedHtmlLength", 0) or 0)
     startup_panel_ok = bool(presentation.get("hasStartupPanel"))
     startup_launcher_present = bool(presentation.get("startupLauncherPreset"))
-    console_launch_labels_ok = state.get("runtimeMode") != "console" or (
-        presentation.get("runtimeModeLabel") == "in-editor console runtime"
-        and presentation.get("primaryLaunchLabel") == "Start In-Editor Runtime"
-        and presentation.get("secondaryLaunchLabel") == "Start Additional In-Editor Runtime"
-        and bool(presentation.get("prefersInEditorShell"))
+    in_editor_launch_labels_ok = (
+        runtime_mode not in {"extension", "console"}
+        or (
+            bool(presentation.get("prefersInEditorShell"))
+            and presentation.get("primaryLaunchLabel") == "Start In-Editor Runtime"
+            and (
+                (
+                    runtime_mode == "extension"
+                    and presentation.get("runtimeModeLabel") == "in-editor extension runtime"
+                    and presentation.get("secondaryLaunchLabel") == "Attach Local Session"
+                )
+                or (
+                    runtime_mode == "console"
+                    and presentation.get("runtimeModeLabel") == "in-editor console runtime"
+                    and presentation.get("secondaryLaunchLabel") == "Start Additional In-Editor Runtime"
+                )
+            )
+        )
     )
     terminal_selector_ok = bool(presentation.get("hasTerminalSelector")) and int(
         presentation.get("terminalSelectableCount", 0) or 0
@@ -834,7 +848,7 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
             and rendered_html_length > 0
             and startup_panel_ok
             and startup_launcher_present
-            and console_launch_labels_ok
+            and in_editor_launch_labels_ok
             and terminal_selector_ok
             and rendered_html_summary_ok
             and rendered_terminal_selector_ok
@@ -862,7 +876,7 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         "rendered_html_length": rendered_html_length,
         "startup_panel_ok": startup_panel_ok,
         "startup_launcher_present": startup_launcher_present,
-        "console_launch_labels_ok": console_launch_labels_ok,
+        "in_editor_launch_labels_ok": in_editor_launch_labels_ok,
         "terminal_selector_ok": terminal_selector_ok,
         "rendered_html_summary_ok": rendered_html_summary_ok,
         "rendered_terminal_selector_ok": rendered_terminal_selector_ok,

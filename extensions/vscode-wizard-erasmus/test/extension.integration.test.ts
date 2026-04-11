@@ -329,8 +329,10 @@ function loadExtensionWithMocks() {
         if (request === 'vscode') {
             return mockVscode;
         }
-        if (request === './team-app-client') {
-            return { TeamAppClient: FakeTeamAppClient };
+        if (request === './wizard-shell-client-factory') {
+            return {
+                createWizardShellClient: (...args: unknown[]) => new FakeTeamAppClient(args[0], args[1]),
+            };
         }
         if (request === './team-app-session-tree') {
             return { TeamAppSessionTreeProvider: FakeTeamAppSessionTreeProvider };
@@ -343,10 +345,18 @@ function loadExtensionWithMocks() {
         }
         if (request === './team-app-resolver') {
             return {
+                loadTeamAppSettings: () => ({
+                    projectRoot: '/tmp/Wizard_Erasmus',
+                    pythonPath: 'python',
+                    mode: 'extension',
+                    standalonePath: undefined,
+                    consolePath: undefined,
+                    artifactRoot: undefined,
+                }),
                 resolveTeamAppRuntime: () => ({
                     repoRoot: '/tmp/Wizard_Erasmus',
-                    mode: 'standalone',
-                    executablePath: '/tmp/wizard_team_app',
+                    mode: 'extension',
+                    executablePath: '',
                 }),
             };
         }

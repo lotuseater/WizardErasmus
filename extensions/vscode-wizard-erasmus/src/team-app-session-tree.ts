@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 
-import { TeamAppClient } from './team-app-client';
 import { TeamAppActiveInstance, TeamAppAgentNode, TeamAppRecentRestoreEntry, TeamAppShellState } from './team-app-types';
+import { WizardShellClient } from './wizard-shell-client';
 
 function summarizeSession(state: TeamAppShellState): string {
     const parts = [state.phase || 'idle'];
@@ -180,7 +180,7 @@ export class TeamAppSessionTreeProvider implements vscode.TreeDataProvider<TreeN
     private readonly didChangeTreeData = new vscode.EventEmitter<TreeNode | undefined | void>();
     private readonly subscription: vscode.Disposable;
 
-    constructor(private readonly client: TeamAppClient) {
+    constructor(private readonly client: WizardShellClient) {
         this.subscription = client.onDidChangeState(() => this.refresh());
     }
 

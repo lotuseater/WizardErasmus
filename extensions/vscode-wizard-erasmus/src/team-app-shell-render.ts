@@ -267,6 +267,9 @@ function countAgents(agents: TeamAppAgentNode[]): number {
 }
 
 function runtimeModeLabel(runtimeMode: string): string {
+    if (runtimeMode === 'extension') {
+        return 'in-editor extension runtime';
+    }
     if (runtimeMode === 'console') {
         return 'in-editor console runtime';
     }
@@ -277,6 +280,12 @@ function runtimeModeLabel(runtimeMode: string): string {
 }
 
 function launchLabels(runtimeMode: string): { primary: string; secondary: string } {
+    if (runtimeMode === 'extension') {
+        return {
+            primary: 'Start In-Editor Runtime',
+            secondary: 'Attach Local Session',
+        };
+    }
     if (runtimeMode === 'console') {
         return {
             primary: 'Start In-Editor Runtime',
@@ -313,7 +322,7 @@ export function describeTeamAppShellPresentation(state: TeamAppShellState): Team
         sessionTitle: state.sessionTitle,
         runtimeMode: state.runtimeMode,
         runtimeModeLabel: runtimeModeLabel(state.runtimeMode),
-        prefersInEditorShell: state.runtimeMode === 'console',
+        prefersInEditorShell: state.runtimeMode === 'console' || state.runtimeMode === 'extension',
         primaryLaunchLabel: labels.primary,
         secondaryLaunchLabel: labels.secondary,
         selectedAgentId: state.selectedAgentId,
@@ -452,7 +461,11 @@ export function renderTeamAppShell(
             <div><strong>Mode:</strong> ${escapeHtml(presentation.runtimeModeLabel)}</div>
         </div>
         ${presentation.prefersInEditorShell
-            ? '<p class="muted">This shell stays inside VS Code and reuses Team App automation and state without opening a separate app window by default.</p>'
+            ? `<p class="muted">${
+                state.runtimeMode === 'extension'
+                    ? 'This shell stays inside VS Code and uses the extension-local Wizard runtime so chat, summary, and terminals remain in one place.'
+                    : 'This shell stays inside VS Code and reuses Team App automation and state without opening a separate app window by default.'
+            }</p>`
             : ''}
         ${state.lastError ? `<p class="error-box">${escapeHtml(state.lastError)}</p>` : ''}
     </section>

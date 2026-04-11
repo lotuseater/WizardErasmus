@@ -107,7 +107,7 @@ export function loadTeamAppSettings(context: vscode.ExtensionContext): TeamAppEx
     return {
         projectRoot: config.get<string>('projectRoot') || undefined,
         pythonPath: config.get<string>('pythonPath', 'python'),
-        mode: config.get<TeamAppModeSetting>('teamApp.mode', 'console'),
+        mode: config.get<TeamAppModeSetting>('teamApp.mode', 'extension'),
         standalonePath: config.get<string>('teamApp.standalonePath') || undefined,
         consolePath: config.get<string>('teamApp.consolePath') || undefined,
         artifactRoot: config.get<string>('teamApp.harnessArtifactRoot') || undefined,
@@ -133,8 +133,19 @@ export function resolveTeamAppRuntime(context: vscode.ExtensionContext): TeamApp
     const detectedConsole = explicitConsole || firstExisting(consoleCandidates(repoRoot));
 
     const useMode = settings.mode === 'auto'
-        ? (detectedConsole ? 'console' : 'standalone')
+        ? 'extension'
         : settings.mode;
+
+    if (useMode === 'extension') {
+        return {
+            repoRoot,
+            mode: 'extension',
+            executablePath: '',
+            standalonePath: detectedStandalone,
+            consolePath: detectedConsole,
+            artifactRoot: settings.artifactRoot,
+        };
+    }
 
     if (useMode === 'standalone') {
         if (!detectedStandalone) {

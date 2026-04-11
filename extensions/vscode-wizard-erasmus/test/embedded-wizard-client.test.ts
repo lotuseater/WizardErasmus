@@ -1,0 +1,249 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+
+const moduleCtor = require('module') as { _load: (...args: unknown[]) => unknown };
+const moduleLoad = moduleCtor._load.bind(moduleCtor);
+
+function makeEmitterClass() {
+    return class MockEventEmitter<T> {
+        private listeners = new Set<(value: T) => void>();
+        readonly event = (listener: (value: T) => void) => {
+            this.listeners.add(listener);
+            return { dispose: () => this.listeners.delete(listener) };
+        };
+        fire(value: T) {
+            for (const listener of this.listeners) {
+                listener(value);
+            }
+        }
+        dispose() {
+            this.listeners.clear();
+        }
+    };
+}
+
+function makeContext() {
+    const workspaceState = new Map<string, unknown>();
+    return {
+        extensionPath: '/repo/extensions/vscode-wizard-erasmus',
+        workspaceState: {
+            get: <T>(key: string, fallback: T) => (workspaceState.has(key) ? workspaceState.get(key) : fallback) as T,
+            update: async (key: string, value: unknown) => {
+                workspaceState.set(key, value);
+            },
+        },
+    };
+}
+
+function loadModule() {
+    const mockVscode = {
+        EventEmitter: makeEmitterClass(),
+    };
+
+    moduleCtor._load = function patchedLoad(request: unknown, parent: unknown, isMain: unknown) {
+        if (request === 'vscode') {
+            return mockVscode;
+        }
+        if (request === './team-app-resolver') {
+            const actual = moduleLoad(request, parent, isMain) as typeof import('../src/team-app-resolver');
+            return {
+                ...actual,
+                loadTeamAppSettings: () => ({
+                    projectRoot: undefined,
+                    pythonPath: 'python',
+                    mode: 'extension',
+                    standalonePath: undefined,
+                    consolePath: undefined,
+                    artifactRoot: '/tmp/wizard-harness',
+                }),
+            };
+        }
+        return moduleLoad(request, parent, isMain);
+    };
+
+    for (const key of Object.keys(require.cache)) {
+        if (key.includes('embedded-wizard-client') || key.includes('team-app-resolver')) {
+            delete require.cache[key];
+        }
+    }
+
+    return require('../src/embedded-wizard-client') as typeof import('../src/embedded-wizard-client');
+}
+
+describe('embedded wizard client', () => {
+    it('builds extension-local shell state from the local snapshot and process registry', async () => {
+        const mod = loadModule();
+        const inputs: string[] = [];
+        const service = {
+            getRuntimeConfig: () => ({
+                projectRoot: '/repo',
+                fenrus: { projectName: 'Fenrus' },
+                recovery: { staleMinutes: 8 },
+                team: { workerLaunchCommand: 'claude' },
+            }),
+            loadSnapshot: async () => ({
+                generatedAt: 100,
+                teams: [{
+                    id: 'team-1',
+                    name: 'Runtime Session',
+                    task: 'Ship the extension-local runtime',
+                    status: 'running',
+                    depth: 0,
+                    parent_team_id: null,
+                    members: [
+                        { instance_id: 'erasmus', role: 'overseer', status: 'running', subtask: 'Coordinate', progress: 'Reviewing worker output.' },
+                        { instance_id: 'worker-1', role: 'worker', status: 'working', subtask: 'Implement the shell client.' },
+                    ],
+                    context: [],
+                    sub_teams: [],
+                }],
+                instances: [],
+                soloInstances: [],
+                events: [
+                    {
+                        id: 1,
+                        team_id: 'team-1',
+                        instance_id: 'worker-1',
+                        event_type: 'worker_progress',
+                        severity: 'info',
+                        summary: 'Worker updated the embedded runtime shell.',
+                        created_at: 101,
+                    },
+                ],
+                alerts: [],
+                stats: {
+                    rootTeams: 1,
+                    totalTeams: 1,
+                    totalMembers: 2,
+                    staleWorkers: 0,
+                    stuckWorkers: 0,
+                    soloInstances: 0,
+                    fenrusPresent: false,
+                },
+            }),
+            createTeam: async () => ({ team_id: 'team-1' }),
+            sendTeamReminder: async () => undefined,
+            sendWorkerReminder: async () => undefined,
+            loadResumePacket: async () => undefined,
+            runHealthCheck: async () => ({ ok: true }),
+            processRegistry: {
+                get: (id: string) => id === 'erasmus'
+                    ? {
+                        output: 'local terminal output',
+                        sendInput(text: string) { inputs.push(text); },
+                        kill() {},
+                    }
+                    : undefined,
+                getAll: () => [{ id: 'erasmus' }],
+                killAll() {},
+            },
+        };
+        const context = makeContext();
+        const client = new mod.EmbeddedWizardClient(context as never, { appendLine() {} } as never, service as never);
+
+        const state = await client.launchRuntime();
+
+        assert.equal(state.runtimeMode, 'extension');
+        assert.equal(state.sessionTitle, 'Runtime Session');
+        assert.equal(state.selectedAgentId, 'erasmus');
+        assert.equal(state.selectedTerminalAgentId, 'erasmus');
+        assert.equal(state.activeInstanceCount, 1);
+        assert.match(state.runtimePath, /vscode-wizard-erasmus$/);
+        assert.match(state.summaryText, /Ship the extension-local runtime/);
+        assert.match(state.terminalBody, /local terminal output/);
+        assert.equal(state.chat.length, 1);
+
+        await client.sendTerminalText('status?');
+        assert.deepEqual(inputs, ['status?']);
+
+        moduleCtor._load = moduleLoad;
+    });
+
+    it('records operator prompts locally when starting and continuing a session', async () => {
+        const mod = loadModule();
+        const createdPrompts: string[] = [];
+        const reminders: string[] = [];
+        let snapshotPhase: 'empty' | 'created' = 'empty';
+        const service = {
+            getRuntimeConfig: () => ({
+                projectRoot: '/repo',
+                fenrus: { projectName: 'Fenrus' },
+                recovery: { staleMinutes: 8 },
+                team: { workerLaunchCommand: 'codex' },
+            }),
+            loadSnapshot: async () => snapshotPhase === 'empty'
+                ? {
+                    generatedAt: 1,
+                    teams: [],
+                    instances: [],
+                    soloInstances: [],
+                    events: [],
+                    alerts: [],
+                    stats: {
+                        rootTeams: 0,
+                        totalTeams: 0,
+                        totalMembers: 0,
+                        staleWorkers: 0,
+                        stuckWorkers: 0,
+                        soloInstances: 0,
+                        fenrusPresent: false,
+                    },
+                }
+                : {
+                    generatedAt: 2,
+                    teams: [{
+                        id: 'team-started',
+                        name: 'ship-the-shell',
+                        task: 'Ship the shell',
+                        status: 'running',
+                        depth: 0,
+                        parent_team_id: null,
+                        members: [{ instance_id: 'erasmus', role: 'overseer', status: 'running', subtask: 'Coordinate' }],
+                        context: [],
+                        sub_teams: [],
+                    }],
+                    instances: [],
+                    soloInstances: [],
+                    events: [],
+                    alerts: [],
+                    stats: {
+                        rootTeams: 1,
+                        totalTeams: 1,
+                        totalMembers: 1,
+                        staleWorkers: 0,
+                        stuckWorkers: 0,
+                        soloInstances: 0,
+                        fenrusPresent: false,
+                    },
+                },
+            createTeam: async (_name: string, task: string) => {
+                createdPrompts.push(task);
+                snapshotPhase = 'created';
+                return { team_id: 'team-started' };
+            },
+            sendTeamReminder: async (_team: unknown, message: string) => { reminders.push(message); },
+            sendWorkerReminder: async () => undefined,
+            loadResumePacket: async () => undefined,
+            runHealthCheck: async () => ({ ok: true }),
+            processRegistry: {
+                get: () => undefined,
+                getAll: () => [],
+                killAll() {},
+            },
+        };
+        const context = makeContext();
+        const client = new mod.EmbeddedWizardClient(context as never, { appendLine() {} } as never, service as never);
+
+        const started = await client.submitInitialPrompt('Ship the shell');
+        const followed = await client.submitFollowUp('Also summarize the blockers');
+
+        assert.deepEqual(createdPrompts, ['Ship the shell']);
+        assert.deepEqual(reminders, ['Also summarize the blockers']);
+        assert.equal(started.runtimeMode, 'extension');
+        assert.equal(followed.chat.length, 2);
+        assert.equal(followed.chat[0].sender, 'Operator');
+        assert.equal(followed.chat[1].sender, 'Operator');
+
+        moduleCtor._load = moduleLoad;
+    });
+});
