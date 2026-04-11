@@ -740,6 +740,23 @@ describe('extension integration', () => {
         assert.equal(harness.shellProvider.openCalls, 10);
     });
 
+    it('preselects the clicked agent for agent-scoped runtime actions', async () => {
+        const harness = loadExtensionWithMocks();
+        harness.extension.activate(harness.context as never);
+
+        await harness.commandHandlers.get('wizard-erasmus.interruptSelectedAgent')?.('worker-2');
+        await harness.commandHandlers.get('wizard-erasmus.useSelectedAgentDefault')?.('worker-3');
+        await harness.commandHandlers.get('wizard-erasmus.forceSelectedAgentCodex')?.('worker-4');
+
+        assert.deepEqual(harness.client.selectedAgents, ['worker-2', 'worker-3', 'worker-4']);
+        assert.deepEqual(harness.client.runtimeActions, [
+            'interrupt_selected_agent',
+            'agent_use_default',
+            'agent_force_codex',
+        ]);
+        assert.equal(harness.shellProvider.openCalls, 3);
+    });
+
     it('reconfigures the client when wizard settings change', async () => {
         const harness = loadExtensionWithMocks();
         harness.extension.activate(harness.context as never);

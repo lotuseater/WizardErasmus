@@ -27,6 +27,14 @@ const LEGACY_RETIRED_COMMANDS = [
     'wizard-erasmus.toggleAutomationHints',
 ];
 
+const AGENT_SCOPED_RUNTIME_ACTIONS = new Set([
+    'interrupt_selected_agent',
+    'agent_use_default',
+    'agent_force_codex',
+    'agent_force_claude',
+    'agent_force_claude_code',
+]);
+
 function resolveAgentId(candidate: unknown): string {
     if (typeof candidate === 'string') {
         return candidate;
@@ -217,8 +225,12 @@ export function activate(context: vscode.ExtensionContext) {
         });
     };
 
-    const invokeRuntimeAction = async (action: string): Promise<unknown> => {
+    const invokeRuntimeAction = async (action: string, candidate?: unknown): Promise<unknown> => {
         await shellProvider.open();
+        const agentId = resolveAgentId(candidate);
+        if (agentId && AGENT_SCOPED_RUNTIME_ACTIONS.has(action)) {
+            await client.selectAgent(agentId, true);
+        }
         return client.invokeRuntimeAction(action, action === 'health_check' ? 20_000 : undefined);
     };
 
@@ -324,16 +336,16 @@ export function activate(context: vscode.ExtensionContext) {
             invokeRuntimeAction('health_check')),
         registerCommand('wizard-erasmus.resumePendingAgents', async () =>
             invokeRuntimeAction('resume_pending_agents')),
-        registerCommand('wizard-erasmus.interruptSelectedAgent', async () =>
-            invokeRuntimeAction('interrupt_selected_agent')),
-        registerCommand('wizard-erasmus.useSelectedAgentDefault', async () =>
-            invokeRuntimeAction('agent_use_default')),
-        registerCommand('wizard-erasmus.forceSelectedAgentCodex', async () =>
-            invokeRuntimeAction('agent_force_codex')),
-        registerCommand('wizard-erasmus.forceSelectedAgentClaude', async () =>
-            invokeRuntimeAction('agent_force_claude')),
-        registerCommand('wizard-erasmus.forceSelectedAgentClaudeCode', async () =>
-            invokeRuntimeAction('agent_force_claude_code')),
+        registerCommand('wizard-erasmus.interruptSelectedAgent', async (...args: unknown[]) =>
+            invokeRuntimeAction('interrupt_selected_agent', args[0])),
+        registerCommand('wizard-erasmus.useSelectedAgentDefault', async (...args: unknown[]) =>
+            invokeRuntimeAction('agent_use_default', args[0])),
+        registerCommand('wizard-erasmus.forceSelectedAgentCodex', async (...args: unknown[]) =>
+            invokeRuntimeAction('agent_force_codex', args[0])),
+        registerCommand('wizard-erasmus.forceSelectedAgentClaude', async (...args: unknown[]) =>
+            invokeRuntimeAction('agent_force_claude', args[0])),
+        registerCommand('wizard-erasmus.forceSelectedAgentClaudeCode', async (...args: unknown[]) =>
+            invokeRuntimeAction('agent_force_claude_code', args[0])),
         registerCommand('wizard-erasmus.restoreLatestSession', async () =>
             invokeRuntimeAction('restore_latest_session')),
         registerCommand('wizard-erasmus.flushRuntimeSnapshot', async () =>

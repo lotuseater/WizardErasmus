@@ -312,6 +312,31 @@
           "group": "inline@2"
         },
         {
+          "command": "wizard-erasmus.interruptSelectedAgent",
+          "when": "view == wizard-erasmus.teams && viewItem == wizard-agent",
+          "group": "navigation@1"
+        },
+        {
+          "command": "wizard-erasmus.useSelectedAgentDefault",
+          "when": "view == wizard-erasmus.teams && viewItem == wizard-agent",
+          "group": "navigation@2"
+        },
+        {
+          "command": "wizard-erasmus.forceSelectedAgentCodex",
+          "when": "view == wizard-erasmus.teams && viewItem == wizard-agent",
+          "group": "navigation@3"
+        },
+        {
+          "command": "wizard-erasmus.forceSelectedAgentClaude",
+          "when": "view == wizard-erasmus.teams && viewItem == wizard-agent",
+          "group": "navigation@4"
+        },
+        {
+          "command": "wizard-erasmus.forceSelectedAgentClaudeCode",
+          "when": "view == wizard-erasmus.teams && viewItem == wizard-agent",
+          "group": "navigation@5"
+        },
+        {
           "command": "wizard-erasmus.restoreSessionFromEntry",
           "when": "view == wizard-erasmus.teams && viewItem == wizard-restore",
           "group": "inline@1"
