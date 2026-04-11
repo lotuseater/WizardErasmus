@@ -403,6 +403,7 @@ describe('embedded wizard client', () => {
         const artifactRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-embedded-restore-'));
         const mod = loadModule(artifactRoot);
         let snapshotPhase: 'empty' | 'created' = 'empty';
+        let killedDuringClose = 0;
         const runtimeConfig = {
             projectRoot: '/repo',
             fenrus: { projectName: 'Fenrus' },
@@ -470,7 +471,9 @@ describe('embedded wizard client', () => {
             processRegistry: {
                 get: () => undefined,
                 getAll: () => [],
-                killAll() {},
+                killAll() {
+                    killedDuringClose += 1;
+                },
             },
         };
         const ensured: Array<{
@@ -545,6 +548,7 @@ describe('embedded wizard client', () => {
         const restored = await restoredClient.invokeRuntimeAction('restore_latest_session');
 
         assert.equal(paused.connected, false);
+        assert.equal(killedDuringClose, 1);
         assert.equal(restored.connected, true);
         assert.equal(restored.sessionTitle, 'restoreable session');
         assert.ok(restored.recentRestoreSessions.length >= 1);
@@ -567,6 +571,57 @@ describe('embedded wizard client', () => {
         }]);
         assert.deepEqual(sent, ['status update']);
         assert.deepEqual(reminders, ['Please continue the restore plan.']);
+
+        moduleCtor._load = moduleLoad;
+        fs.rmSync(artifactRoot, { recursive: true, force: true });
+    });
+
+    it('kills managed processes when the embedded client is disposed', async () => {
+        const artifactRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-embedded-dispose-'));
+        const mod = loadModule(artifactRoot);
+        let killAllCount = 0;
+        const service = {
+            getRuntimeConfig: () => ({
+                projectRoot: '/repo',
+                fenrus: { projectName: 'Fenrus' },
+                recovery: { staleMinutes: 8 },
+                team: { workerLaunchCommand: 'claude' },
+            }),
+            loadSnapshot: async () => ({
+                generatedAt: 1,
+                teams: [],
+                instances: [],
+                soloInstances: [],
+                events: [],
+                alerts: [],
+                stats: {
+                    rootTeams: 0,
+                    totalTeams: 0,
+                    totalMembers: 0,
+                    staleWorkers: 0,
+                    stuckWorkers: 0,
+                    soloInstances: 0,
+                    fenrusPresent: false,
+                },
+            }),
+            createTeam: async () => ({ team_id: 'unused' }),
+            sendTeamReminder: async () => undefined,
+            loadResumePacket: async () => undefined,
+            runHealthCheck: async () => ({ ok: true }),
+            ensureLocalAgentProcess: () => ({ output: '', sendInput() {}, kill() {} }),
+            processRegistry: {
+                get: () => undefined,
+                getAll: () => [],
+                killAll() {
+                    killAllCount += 1;
+                },
+            },
+        };
+        const client = new mod.EmbeddedWizardClient(makeContext() as never, { appendLine() {} } as never, service as never);
+
+        client.dispose();
+
+        assert.equal(killAllCount, 1);
 
         moduleCtor._load = moduleLoad;
         fs.rmSync(artifactRoot, { recursive: true, force: true });

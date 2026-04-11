@@ -631,6 +631,7 @@ export class EmbeddedWizardClient implements WizardShellClient {
     readonly onDidChangeState = this.stateEmitter.event;
 
     dispose(): void {
+        this.service.processRegistry.killAll();
         this.stateEmitter.dispose();
     }
 
@@ -660,6 +661,7 @@ export class EmbeddedWizardClient implements WizardShellClient {
 
     async closeRuntime(_force = false): Promise<TeamAppShellState> {
         await this.persistEmbeddedSession(this.currentState).catch(() => undefined);
+        this.service.processRegistry.killAll();
         const runtime = this.service.getRuntimeConfig();
         this.manuallyDetached = true;
         this.activated = false;
