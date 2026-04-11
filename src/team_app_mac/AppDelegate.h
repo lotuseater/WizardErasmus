@@ -8,6 +8,9 @@
 @private
     TeamAppWindowController* mainWindowController_;
     BOOL backgroundLaunchMode_;
+    NSString* launchRestorePath_;
 }
+
+- (void)setLaunchRestorePath:(nullable NSString*)path;
 
 @end

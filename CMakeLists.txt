@@ -115,6 +115,7 @@ if(BUILD_TESTS AND NOT WIZARD_BUILD_TEAM_APP_ONLY)
         tests/unit/tool_dispatch_temp_test.cpp
         tests/unit/cognitive_engine_test.cpp
         tests/unit/htn_planner_test.cpp
+        tests/unit/team_app_launch_args_test.cpp
         tests/integration/dab_bridge_test.cpp
     )
     if(WIN32 OR APPLE)
@@ -139,6 +140,12 @@ if(BUILD_TESTS AND NOT WIZARD_BUILD_TEAM_APP_ONLY)
             tests/unit/terminal_buffer_test.cpp
         )
     endif()
+    if(APPLE)
+        target_sources(wizard_tests PRIVATE
+            src/team_app_mac/agent_process_mac.cpp
+            tests/unit/team_app_mac_session_test.cpp
+        )
+    endif()
     if(WIN32)
         target_sources(wizard_tests PRIVATE
             tests/unit/team_app_win_cmdline_test.cpp
@@ -149,6 +156,16 @@ if(BUILD_TESTS AND NOT WIZARD_BUILD_TEAM_APP_ONLY)
         GTest::gtest
         GTest::gtest_main
     )
+    if(WIN32 OR APPLE)
+        target_include_directories(wizard_tests PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/team_app
+        )
+    endif()
+    if(APPLE)
+        target_include_directories(wizard_tests PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/team_app_mac
+        )
+    endif()
     if(WIN32)
         target_compile_definitions(wizard_tests PRIVATE
             NOMINMAX

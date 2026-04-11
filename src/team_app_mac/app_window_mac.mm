@@ -838,6 +838,156 @@ public:
     void noteExplicitTerminalSelection() { terminal_auto_follow_ = false; }
     void setTerminalShowLowSignal(bool enabled) { terminal_show_low_signal_ = enabled; }
 
+    bool resumeDormantRestoredRuntimeSession() {
+        for (runtime::Session* session : runtime_host_->allSessions()) {
+            if (!session) {
+                continue;
+            }
+            const std::string agent_id =
+                ctrl_.resolveAgentIdForProcess(std::string(session->id()));
+            if (!agent_id.empty() && wf_.pending_agent_resumes.contains(agent_id)) {
+                continue;
+            }
+            if (session->hasLiveProcess() || session->awaitingResponse() || session->isDone()) {
+                continue;
+            }
+            if (session->resumeRestoredQueue()) {
+                markRestoreDirty();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    int resumePendingAgentPromptsNow(bool automatic_only) {
+        if (automatic_only && !wf_.network_available) {
+            return 0;
+        }
+
+        const unsigned long long now = monotonicTickMs();
+        std::vector<std::string> resumable_ids;
+        for (const auto& [agent_id, pending] : wf_.pending_agent_resumes) {
+            if (!automatic_only) {
+                resumable_ids.push_back(agent_id);
+                continue;
+            }
+            if (!pending.automatic_retry) {
+                continue;
+            }
+            if (pending.wait_for_network && !wf_.network_available) {
+                continue;
+            }
+            if (pending.next_retry_tick != 0 && pending.next_retry_tick > now) {
+                continue;
+            }
+            resumable_ids.push_back(agent_id);
+        }
+
+        int resumed = 0;
+        for (const auto& agent_id : resumable_ids) {
+            auto it = wf_.pending_agent_resumes.find(agent_id);
+            if (it == wf_.pending_agent_resumes.end()) {
+                continue;
+            }
+            if (ctrl_.completionReviewReachedLimit(agent_id)) {
+                wf_.pending_agent_resumes.erase(it);
+                markRestoreDirty();
+                continue;
+            }
+
+            PendingResume pending = it->second;
+            if (trimCopy(pending.prompt).empty()) {
+                it->second.automatic_retry = false;
+                it->second.wait_for_network = false;
+                it->second.next_retry_tick = 0;
+                if (TreeAgent* agent = findTreeAgentMutable(wf_.tree_agents, agent_id)) {
+                    agent->status = "paused";
+                }
+                markRestoreDirty();
+                continue;
+            }
+
+            const TreeAgent* agent = findTreeAgent(wf_.tree_agents, agent_id);
+            const std::wstring label =
+                agent ? agent->label : utf8ToWidePortable(displayNameForAgentIdUtf8(agent_id));
+            const std::string role = agent ? agent->role : "worker";
+            const std::string cwd = wf_.target_project_path.empty() ? "." : wf_.target_project_path;
+            const std::string process_id =
+                ensureAgentSession(agent_id, label, role, profileForAgent(agent_id), std::string{}, cwd);
+            runtime::Session* session =
+                process_id.empty() ? nullptr : runtime_host_->findSession(process_id);
+            const std::string resume_tag =
+                pending.tag.empty() ? ctrl_.nextTag(agent_id + "-resume") : pending.tag;
+            const bool queued =
+                session && session->queuePrompt({pending.prompt, resume_tag, true, true}).ok();
+            if (!queued) {
+                if (automatic_only) {
+                    it->second.resume_attempts += 1;
+                    it->second.wait_for_network = !wf_.network_available;
+                    it->second.next_retry_tick =
+                        now + automaticResumeRetryDelayMs(it->second.resume_attempts);
+                    if (TreeAgent* mutable_agent =
+                            findTreeAgentMutable(wf_.tree_agents, agent_id)) {
+                        mutable_agent->status = "paused";
+                    }
+                    markRestoreDirty();
+                }
+                continue;
+            }
+
+            ++wf_.token_metrics.total_agent_calls;
+            wf_.pending_agent_resumes.erase(it);
+            if (isLeaderId(agent_id)) {
+                ctrl_.updateAgentStatus(agent_id, ctrl_.leaderBaselineStatus(agent_id));
+            } else if (TreeAgent* mutable_agent =
+                           findTreeAgentMutable(wf_.tree_agents, agent_id)) {
+                mutable_agent->status = "working";
+            }
+            addChatLineLocal(L"System",
+                             L"Resuming " + label + L" after session restore.",
+                             0,
+                             false);
+            markRestoreDirty();
+            ++resumed;
+            if (automatic_only) {
+                break;
+            }
+        }
+
+        return resumed;
+    }
+
+    void runRecoveryMaintenance(bool automatic_only) {
+        bool changed = resumeDormantRestoredRuntimeSession();
+        if (!changed && !wf_.pending_agent_resumes.empty()) {
+            changed = resumePendingAgentPromptsNow(automatic_only) > 0;
+        }
+        ctrl_.recoverStalledAgents();
+        ctrl_.runStateConsistencyAudit(StateAuditTrigger::Periodic);
+        if (changed) {
+            markRestoreDirty();
+        }
+    }
+
+    void maybeRunAutomaticRecoveryMaintenance() {
+        const unsigned long long now = monotonicTickMs();
+        if (now - last_resume_maintenance_tick_ms_ >= 250) {
+            last_resume_maintenance_tick_ms_ = now;
+            bool changed = resumeDormantRestoredRuntimeSession();
+            if (!changed && !wf_.pending_agent_resumes.empty()) {
+                changed = resumePendingAgentPromptsNow(true) > 0;
+            }
+            if (changed) {
+                markRestoreDirty();
+            }
+        }
+        if (now - last_state_audit_tick_ms_ >= 1000) {
+            last_state_audit_tick_ms_ = now;
+            ctrl_.recoverStalledAgents();
+            ctrl_.runStateConsistencyAudit(StateAuditTrigger::Periodic);
+        }
+    }
+
     void tick() {
         automation_controller_.poll(automationState(), wf_);
         bool output_changed = false;
@@ -864,6 +1014,7 @@ public:
         if (output_changed) {
             markRestoreDirty();
         }
+        maybeRunAutomaticRecoveryMaintenance();
         refreshStatusBar();
         maybePersistRestoreState();
     }
@@ -1011,6 +1162,8 @@ public:
                  [this](std::string_view id) { return ctrl_.resolveAgentIdForProcess(std::string(id)); },
              .leader_baseline_status =
                  [this](const std::string& id) { return ctrl_.leaderBaselineStatus(id); }});
+        last_resume_maintenance_tick_ms_ = 0;
+        last_state_audit_tick_ms_ = 0;
         left_status_ = "Restore ready";
         middle_status_ = "Session restored";
         refreshStatusBar();
@@ -1378,17 +1531,7 @@ public:
                  }});
     }
     void requestResumePendingAgentPrompts(const std::string&, bool force_resume) override {
-        std::vector<std::string> ids;
-        for (const auto& [agent_id, pending] : wf_.pending_agent_resumes) {
-            if (!pending.wait_for_network || force_resume || wf_.network_available) {
-                ids.push_back(agent_id);
-            }
-        }
-        for (const auto& agent_id : ids) {
-            PendingResume pending = wf_.pending_agent_resumes[agent_id];
-            wf_.pending_agent_resumes.erase(agent_id);
-            ctrl_.routePromptToAgent(agent_id, pending.prompt, true, pending.tag.empty() ? "resume" : pending.tag);
-        }
+        (void)resumePendingAgentPromptsNow(force_resume);
     }
     bool agentNeedsRecoveryAttention(const std::string& agent_id) const override {
         return wf_.pending_agent_resumes.contains(agent_id);
@@ -1763,6 +1906,16 @@ public:
             persistRestoreState(false);
             return true;
         }
+        if (key == "health_check" || key == "trigger_health_check") {
+            runRecoveryMaintenance(true);
+            refreshStatusBar();
+            return true;
+        }
+        if (key == "force_oversight" || key == "trigger_oversight") {
+            ctrl_.runOversight(true);
+            refreshStatusBar();
+            return true;
+        }
         error = automationPermissionGuidance(queryAutomationPermissionState());
         return false;
     }
@@ -2101,7 +2254,11 @@ private:
                 .detail = failed->detail,
                 .wait_for_network = false,
                 .automatic_retry = failed->likely_transient,
+                .resume_attempts = 0,
                 .queued_tick = monotonicTickMs(),
+                .next_retry_tick = failed->likely_transient
+                    ? (monotonicTickMs() + automaticResumeRetryDelayMs(0))
+                    : 0,
             };
             if (TreeAgent* agent = findTreeAgentMutable(wf_.tree_agents, base_id)) {
                 agent->status = "paused";
@@ -2156,6 +2313,8 @@ private:
     bool automation_permission_guidance_announced_ = false;
     bool restore_dirty_ = true;
     std::uint64_t last_restore_persist_tick_ms_ = 0;
+    std::uint64_t last_resume_maintenance_tick_ms_ = 0;
+    std::uint64_t last_state_audit_tick_ms_ = 0;
 };
 
 } // namespace team_app::mac
@@ -3332,6 +3491,14 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
         shell_->restoreFromPath(std::filesystem::path(ToStdString(panel.URL.path)));
         [self refreshFromShell];
     }
+}
+
+- (void)restoreFromLaunchPath:(NSString*)path {
+    if (path == nil || [path length] == 0) {
+        return;
+    }
+    shell_->restoreFromPath(std::filesystem::path(ToStdString(path)), true);
+    [self refreshFromShell];
 }
 
 - (void)handleGo:(id)sender {

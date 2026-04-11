@@ -2,9 +2,11 @@
 #include <shellapi.h>
 #include <dbghelp.h>
 #include "app_window.h"
+#include "launch_args.h"
 
 #include <string>
 #include <exception>
+#include <vector>
 
 #pragma comment(lib, "dbghelp.lib")
 
@@ -78,13 +80,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
         int argc = 0;
         LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
         if (argv) {
+            std::vector<std::wstring_view> args;
+            args.reserve(static_cast<std::size_t>(argc > 0 ? argc - 1 : 0));
             for (int i = 1; i < argc; ++i) {
-                std::wstring arg = argv[i] ? argv[i] : L"";
-                if (arg == L"--restore-run" && i + 1 < argc) {
-                    app.setRestoreRequestPath(argv[++i]);
-                } else if (arg == L"--build-failed" && i + 1 < argc) {
-                    app.setBuildFailedLogPath(argv[++i]);
-                }
+                args.emplace_back(argv[i] ? argv[i] : L"");
+            }
+            const auto launch_args = team_app::parseTeamAppLaunchArguments(args);
+            if (!launch_args.restore_run_path.empty()) {
+                app.setRestoreRequestPath(launch_args.restore_run_path);
+            }
+            if (!launch_args.build_failed_log_path.empty()) {
+                app.setBuildFailedLogPath(launch_args.build_failed_log_path);
             }
             LocalFree(argv);
         }

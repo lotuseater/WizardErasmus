@@ -281,7 +281,7 @@ public:
             return runtime::OperationResult::failure("prompt is empty");
         }
         PendingTurn turn{request.prompt, request.tag, request.resume_context};
-        if (has_live_process_ || current_run_turn_) {
+        if (has_live_process_) {
             if (request.prioritize) {
                 queued_turns_.push_front(std::move(turn));
             } else {

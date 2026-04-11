@@ -25,8 +25,17 @@ BOOL BackgroundLaunchModeEnabled() {
 }
 
 - (void)dealloc {
+    [launchRestorePath_ release];
     [mainWindowController_ release];
     [super dealloc];
+}
+
+- (void)setLaunchRestorePath:(NSString* _Nullable)path {
+    if (launchRestorePath_ == path) {
+        return;
+    }
+    [launchRestorePath_ release];
+    launchRestorePath_ = [path copy];
 }
 
 - (void)ensureMainWindowController {
@@ -46,6 +55,9 @@ BOOL BackgroundLaunchModeEnabled() {
         [mainWindowController_ showWindow:self];
         [window makeKeyAndOrderFront:self];
         [NSApp activateIgnoringOtherApps:YES];
+    }
+    if (launchRestorePath_ != nil && [launchRestorePath_ length] > 0) {
+        [mainWindowController_ restoreFromLaunchPath:launchRestorePath_];
     }
 }
 

@@ -13,6 +13,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (instancetype)initWithWindow:(nullable NSWindow*)window NS_UNAVAILABLE;
 - (instancetype)initWithCoder:(NSCoder*)coder NS_UNAVAILABLE;
 
+- (void)restoreFromLaunchPath:(NSString*)path;
+
 @end
 
 NS_ASSUME_NONNULL_END
