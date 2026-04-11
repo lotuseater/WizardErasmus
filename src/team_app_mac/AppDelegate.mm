@@ -81,4 +81,11 @@ BOOL BackgroundLaunchModeEnabled() {
     return YES;
 }
 
+- (void)applicationWillTerminate:(NSNotification*)notification {
+    (void)notification;
+    if (mainWindowController_ != nil) {
+        [mainWindowController_ prepareForApplicationTermination];
+    }
+}
+
 @end

@@ -23,6 +23,7 @@
 #include "team_workflow_delegate.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <cstdio>
 #include <fstream>
@@ -570,6 +571,52 @@ std::string automationPermissionGuidance(const AutomationPermissionState& state)
     return "Desktop automation needs Screen Recording permission in System Settings > Privacy & Security > Screen Recording.";
 }
 
+constexpr unsigned long long kAutomationPermissionRefreshIntervalMs = 5000ULL;
+
+constexpr const char* kCrashRunArtifactDirEnv = "WIZARD_TEAM_APP_RUN_ARTIFACT_DIR";
+constexpr const char* kCrashRestoreStatePathEnv = "WIZARD_TEAM_APP_RESTORE_STATE_PATH";
+constexpr const char* kCrashRunLogPathEnv = "WIZARD_TEAM_APP_RUN_LOG_PATH";
+constexpr const char* kCrashEventsPathEnv = "WIZARD_TEAM_APP_EVENTS_PATH";
+constexpr const char* kCrashSessionIdEnv = "WIZARD_TEAM_APP_SESSION_ID";
+constexpr const char* kCrashSessionTitleEnv = "WIZARD_TEAM_APP_SESSION_TITLE";
+constexpr const char* kCrashPhaseEnv = "WIZARD_TEAM_APP_PHASE";
+constexpr const char* kCrashCurrentTabEnv = "WIZARD_TEAM_APP_CURRENT_TAB";
+constexpr const char* kCrashSelectedAgentEnv = "WIZARD_TEAM_APP_SELECTED_AGENT_ID";
+constexpr const char* kCrashSelectedTerminalAgentEnv = "WIZARD_TEAM_APP_SELECTED_TERMINAL_AGENT_ID";
+
+void AppendJsonLine(const std::filesystem::path& path, const json& payload) {
+    if (path.empty()) {
+        return;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream out(path, std::ios::binary | std::ios::app);
+    if (!out) {
+        return;
+    }
+    out << payload.dump() << '\n';
+}
+
+void AppendTextLine(const std::filesystem::path& path, const std::string& text) {
+    if (path.empty()) {
+        return;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream out(path, std::ios::binary | std::ios::app);
+    if (!out) {
+        return;
+    }
+    out << text << '\n';
+}
+
+void PublishCrashContextValue(const char* key, const std::string& value) {
+    if (key == nullptr) {
+        return;
+    }
+    (void)team_app::setEnvVarPortable(key, value);
+}
+
 } // namespace
 
 @interface FlippedView : NSView
@@ -744,11 +791,11 @@ class ShellAdapter final : public WorkflowDelegate,
                            public EnvironmentService::Delegate,
                            public AutomationController::Delegate {
 public:
-    explicit ShellAdapter(TeamAppWindowController* owner)
-        : owner_(owner),
-          ctrl_(wf_),
-          runtime_host_(runtime::createRuntimeHost()),
-          restore_service_(),
+	    explicit ShellAdapter(TeamAppWindowController* owner)
+	        : owner_(owner),
+	          ctrl_(wf_),
+	          runtime_host_(runtime::createRuntimeHost()),
+	          restore_service_(),
           environment_service_(*this),
           automation_controller_(*this) {
         ctrl_.setDelegate(this);
@@ -764,21 +811,36 @@ public:
         if (const char* env = std::getenv("WIZARD_TEAM_APP_ENABLE_ERANA")) {
             std::string value = toLowerCopy(trimCopy(std::string(env)));
             wf_.erana_enabled = (value == "1" || value == "true" || value == "yes" || value == "on");
-        }
-        automation_controller_.init(automationState(),
-                                    wf_,
-                                    0);
-        refreshRecentRestoreEntries();
-        maybeAnnounceAutomationPermissions();
-        refreshStatusBar();
-    }
+	        }
+	        automation_controller_.init(automationState(),
+	                                    wf_,
+	                                    0);
+	        noteWorkflowActivity("startup", "mac shell initialized");
+	        refreshRecentRestoreEntries();
+	        refreshAutomationPermissionState(true);
+	        maybeAnnounceAutomationPermissions();
+	        refreshStatusBar();
+	        publishCrashContextEnvironment();
+	    }
 
-    ~ShellAdapter() override {
-        persistRestoreState(true);
-        automation_controller_.shutdown(automationState(), wf_);
-        runtime_host_->killAll();
-        runtime_host_->clearAll();
-    }
+	    ~ShellAdapter() override {
+	        persistRestoreState(true);
+	        automation_controller_.shutdown(automationState(), wf_);
+	        runtime_host_->killAll();
+	        runtime_host_->clearAll();
+	    }
+
+	    void prepareForWindowClose() {
+	        appendRunLogEvent("window_will_close");
+	        persistRestoreState(true);
+	    }
+
+	    void prepareForApplicationTermination() {
+	        appendRunLogEvent("application_will_terminate");
+	        persistRestoreState(true);
+	    }
+
+	    void recordPollStopped() { appendRunLogEvent("poll_stopped"); }
 
     SessionPreview preview() const {
         return buildSessionPreview(
@@ -988,11 +1050,11 @@ public:
         }
     }
 
-    void tick() {
-        automation_controller_.poll(automationState(), wf_);
-        bool output_changed = false;
-        runtime_host_->pollOutput([&](runtime::Session&, const std::string&) {
-            output_changed = true;
+	    void tick() {
+	        automation_controller_.poll(automationState(), wf_);
+	        bool output_changed = false;
+	        runtime_host_->pollOutput([&](runtime::Session&, const std::string&) {
+	            output_changed = true;
         });
         for (runtime::Session* session : runtime_host_->allSessions()) {
             if (!session) {
@@ -1011,13 +1073,14 @@ public:
                 markRestoreDirty();
             }
         }
-        if (output_changed) {
-            markRestoreDirty();
-        }
-        maybeRunAutomaticRecoveryMaintenance();
-        refreshStatusBar();
-        maybePersistRestoreState();
-    }
+	        if (output_changed) {
+	            markRestoreDirty();
+	        }
+	        maybeRunAutomaticRecoveryMaintenance();
+	        refreshAutomationPermissionState(false);
+	        refreshStatusBar();
+	        maybePersistRestoreState();
+	    }
 
     void startTask(const LaunchSettings& settings, std::string task) {
         if (trimCopy(task).empty()) {
@@ -1073,12 +1136,16 @@ public:
                              true);
         }
 
-        wf_.pending_initial_erasmus_plan_prompt = buildInitialPlanningPrompt(wf_);
-        wf_.initial_erasmus_plan_pending = true;
-        addChatLineLocal(L"System", L"Erasmus is creating the initial plan.", 0, true);
-        dispatchInitialErasmusPlanIfReady(true);
-        persistRestoreState(false);
-    }
+	        wf_.pending_initial_erasmus_plan_prompt = buildInitialPlanningPrompt(wf_);
+	        wf_.initial_erasmus_plan_pending = true;
+	        addChatLineLocal(L"System", L"Erasmus is creating the initial plan.", 0, true);
+	        dispatchInitialErasmusPlanIfReady(true);
+	        appendRunLogEvent(
+	            "task_started",
+	            "project=" + (wf_.target_project_path.empty() ? std::string("<none>") : wf_.target_project_path) +
+	                " | prompt_chars=" + std::to_string(wf_.current_task_utf8.size()));
+	        persistRestoreState(false);
+	    }
 
     void sendChat(const std::string& text) {
         if (trimCopy(text).empty()) {
@@ -1128,8 +1195,8 @@ public:
             return false;
         }
 
-        runtime_host_->clearAll();
-        wf_ = restored->wf;
+	        runtime_host_->clearAll();
+	        wf_ = restored->wf;
         default_profile_ = restored->default_profile;
         default_profile_ = normalizeLaunchProfileDefaultsPortable(default_profile_);
         agent_overrides_ = restored->agent_overrides;
@@ -1163,13 +1230,15 @@ public:
              .leader_baseline_status =
                  [this](const std::string& id) { return ctrl_.leaderBaselineStatus(id); }});
         last_resume_maintenance_tick_ms_ = 0;
-        last_state_audit_tick_ms_ = 0;
-        left_status_ = "Restore ready";
-        middle_status_ = "Session restored";
-        refreshStatusBar();
-        persistRestoreState(false);
-        return true;
-    }
+	        last_state_audit_tick_ms_ = 0;
+	        left_status_ = "Restore ready";
+	        middle_status_ = "Session restored";
+	        refreshAutomationPermissionState(true);
+	        refreshStatusBar();
+	        appendRunLogEvent("session_restored", path.string());
+	        persistRestoreState(false);
+	        return true;
+	    }
 
     bool restoreLatestSession(bool interactive_request) {
         refreshRecentRestoreEntries();
@@ -1182,9 +1251,9 @@ public:
         return restoreFromPath(wf_.recent_restore_entries.front().state_path, interactive_request);
     }
 
-    void persistRestoreState(bool shutdown_snapshot) {
-        restore_service_.persistRestorableSessionState(
-            {.wf = wf_,
+	    void persistRestoreState(bool shutdown_snapshot) {
+	        restore_service_.persistRestorableSessionState(
+	            {.wf = wf_,
              .host = *runtime_host_,
              .chat_mutex = chat_mutex_,
              .agent_overrides = agent_overrides_,
@@ -1207,11 +1276,12 @@ public:
              },
              .resolve_agent_id_for_session =
                  [this](std::string_view id) { return ctrl_.resolveAgentIdForProcess(std::string(id)); },
-             .refresh_recent_restore_entries = [this]() { refreshRecentRestoreEntries(); }},
-            shutdown_snapshot);
-        restore_dirty_ = false;
-        last_restore_persist_tick_ms_ = monotonicTickMs();
-    }
+	             .refresh_recent_restore_entries = [this]() { refreshRecentRestoreEntries(); }},
+	            shutdown_snapshot);
+	        restore_dirty_ = false;
+	        last_restore_persist_tick_ms_ = monotonicTickMs();
+	        publishCrashContextEnvironment();
+	    }
 
     // WorkflowDelegate
     void onChatLine(ChatLineRole role,
@@ -1688,101 +1758,117 @@ public:
                    .fenrus_override = fenrus_launcher_override_},
                   task);
     }
-    void selectAgentForAutomation(const std::string& agent_id, bool) override {
-        selected_agent_id_ = agent_id;
-        selected_terminal_agent_id_ = agent_id;
-        terminal_auto_follow_ = false;
-        if (owner_ != nil) {
-            [owner_ applyAutomationSelectedAgentId:ToNSString(agent_id)];
-        }
-    }
-    void sendTerminalForAutomation(const std::string& agent_id, const std::string& text) override {
-        sendTerminal(agent_id, text);
-    }
+	    void selectAgentForAutomation(const std::string& agent_id, bool) override {
+	        selected_agent_id_ = agent_id;
+	        selected_terminal_agent_id_ = agent_id;
+	        terminal_auto_follow_ = false;
+	        if (owner_ != nil) {
+	            [owner_ applyAutomationSelectedAgentId:ToNSString(agent_id)];
+	        }
+	        refreshAutomationStatusAfterInteraction(true);
+	    }
+	    void sendTerminalForAutomation(const std::string& agent_id, const std::string& text) override {
+	        sendTerminal(agent_id, text);
+	        refreshAutomationStatusAfterInteraction(true);
+	    }
     bool setControlTextForAutomation(const std::string& control,
                                      const std::wstring& text,
                                      std::string& error) override {
         NSString* controlName = ToNSString(control);
         NSString* controlText = ToNSString(wideToUtf8Portable(text));
-        if (control == "prompt") {
-            prompt_text_ = wideToUtf8Portable(text);
-            if (owner_ != nil) {
-                [owner_ applyAutomationText:controlText forControl:controlName];
-            }
-            return true;
-        }
-        if (control == "chat_input") {
-            chat_input_text_ = wideToUtf8Portable(text);
-            if (owner_ != nil) {
-                [owner_ applyAutomationText:controlText forControl:controlName];
-            }
-            return true;
-        }
-        if (control == "terminal_input") {
-            terminal_input_text_ = wideToUtf8Portable(text);
-            if (owner_ != nil) {
-                [owner_ applyAutomationText:controlText forControl:controlName];
-            }
-            return true;
-        }
-        if (control == "command") {
-            default_profile_.command = wideToUtf8Portable(text);
-            if (owner_ != nil) {
-                [owner_ applyAutomationText:controlText forControl:controlName];
-            }
-            return true;
-        }
+	        if (control == "prompt") {
+	            prompt_text_ = wideToUtf8Portable(text);
+	            if (owner_ != nil) {
+	                [owner_ applyAutomationText:controlText forControl:controlName];
+	            }
+	            refreshAutomationStatusAfterInteraction(true);
+	            return true;
+	        }
+	        if (control == "chat_input") {
+	            chat_input_text_ = wideToUtf8Portable(text);
+	            if (owner_ != nil) {
+	                [owner_ applyAutomationText:controlText forControl:controlName];
+	            }
+	            refreshAutomationStatusAfterInteraction(true);
+	            return true;
+	        }
+	        if (control == "terminal_input") {
+	            terminal_input_text_ = wideToUtf8Portable(text);
+	            if (owner_ != nil) {
+	                [owner_ applyAutomationText:controlText forControl:controlName];
+	            }
+	            refreshAutomationStatusAfterInteraction(true);
+	            return true;
+	        }
+	        if (control == "command") {
+	            default_profile_.command = wideToUtf8Portable(text);
+	            if (owner_ != nil) {
+	                [owner_ applyAutomationText:controlText forControl:controlName];
+	            }
+	            refreshAutomationStatusAfterInteraction(true);
+	            return true;
+	        }
         error = "unsupported control";
         return false;
     }
     bool clickControlForAutomation(const std::string& control, std::string& error) override {
         const std::string key = toLowerCopy(trimCopy(control));
-        if (key == "go" || key == "go_button") {
-            startTask({.run_mode = selected_run_mode_,
-                       .default_profile = default_profile_,
-                       .fenrus_override = fenrus_launcher_override_},
-                      prompt_text_);
-            return true;
-        }
-        if (key == "chat_send") {
-            const std::string text = chat_input_text_;
-            sendChat(text);
-            return true;
-        }
-        if (key == "terminal_send") {
-            const std::string agent_id = selected_terminal_agent_id_;
-            const std::string text = terminal_input_text_;
-            sendTerminal(agent_id, text);
-            return true;
-        }
-        if (key == "restore" || key == "restore_button") {
-            return restoreLatestSession(false);
-        }
-        if (key == "terminal_trace") {
-            terminal_show_low_signal_ = !terminal_show_low_signal_;
-            return true;
-        }
+	        if (key == "go" || key == "go_button") {
+	            startTask({.run_mode = selected_run_mode_,
+	                       .default_profile = default_profile_,
+	                       .fenrus_override = fenrus_launcher_override_},
+	                      prompt_text_);
+	            refreshAutomationStatusAfterInteraction(true);
+	            return true;
+	        }
+	        if (key == "chat_send") {
+	            const std::string text = chat_input_text_;
+	            sendChat(text);
+	            refreshAutomationStatusAfterInteraction(true);
+	            return true;
+	        }
+	        if (key == "terminal_send") {
+	            const std::string agent_id = selected_terminal_agent_id_;
+	            const std::string text = terminal_input_text_;
+	            sendTerminal(agent_id, text);
+	            refreshAutomationStatusAfterInteraction(true);
+	            return true;
+	        }
+	        if (key == "restore" || key == "restore_button") {
+	            const bool restored = restoreLatestSession(false);
+	            if (restored) {
+	                refreshAutomationStatusAfterInteraction(true);
+	            }
+	            return restored;
+	        }
+	        if (key == "terminal_trace") {
+	            terminal_show_low_signal_ = !terminal_show_low_signal_;
+	            refreshAutomationStatusAfterInteraction(true);
+	            return true;
+	        }
         error = "unsupported control";
         return false;
-    }
-    bool sendKeyForAutomation(const std::string&, const std::string&, bool, bool, bool, std::string& error) override {
-        error = automationPermissionGuidance(queryAutomationPermissionState());
-        return false;
-    }
+	    }
+	    bool sendKeyForAutomation(const std::string&, const std::string&, bool, bool, bool, std::string& error) override {
+	        refreshAutomationPermissionState(true);
+	        error = automationPermissionGuidance(cached_automation_permission_state_);
+	        return false;
+	    }
     bool selectComboForAutomation(const std::string& control, int index, std::string& error) override {
         const std::string key = toLowerCopy(trimCopy(control));
         NSString* controlName = ToNSString(control);
-        if (key == "team_mode" || key == "mode") {
+	        if (key == "team_mode" || key == "mode") {
             if (index < 0 || index > 1) {
                 error = "combo index out of range";
                 return false;
             }
             selected_run_mode_ = index == 0 ? TeamRunMode::Simple : TeamRunMode::Full;
-            if (owner_ != nil) {
-                [owner_ applyAutomationComboIndex:index forControl:controlName];
-            }
-            return true;
-        }
+	            if (owner_ != nil) {
+	                [owner_ applyAutomationComboIndex:index forControl:controlName];
+	            }
+	            refreshAutomationStatusAfterInteraction(true);
+	            return true;
+	        }
         if (key == "launcher") {
             if (index < 0 || index > 4) {
                 error = "combo index out of range";
@@ -1802,11 +1888,12 @@ public:
                            ? SessionBackend::ConPty
                            : SessionBackend::LegacyPipe);
             default_profile_ = normalizeLaunchProfileDefaultsPortable(default_profile_);
-            if (owner_ != nil) {
-                [owner_ applyAutomationComboIndex:index forControl:controlName];
-            }
-            return true;
-        }
+	            if (owner_ != nil) {
+	                [owner_ applyAutomationComboIndex:index forControl:controlName];
+	            }
+	            refreshAutomationStatusAfterInteraction(true);
+	            return true;
+	        }
         if (key == "fenrus_launcher" || key == "fenrus_combo") {
             if (index < 0 || index > 5) {
                 error = "combo index out of range";
@@ -1826,11 +1913,12 @@ public:
                     return false;
                 }
             }
-            if (owner_ != nil) {
-                [owner_ applyAutomationComboIndex:index forControl:controlName];
-            }
-            return true;
-        }
+	            if (owner_ != nil) {
+	                [owner_ applyAutomationComboIndex:index forControl:controlName];
+	            }
+	            refreshAutomationStatusAfterInteraction(true);
+	            return true;
+	        }
         if (key == "terminal_mode") {
             if (index < 0 || index > 2) {
                 error = "combo index out of range";
@@ -1839,47 +1927,51 @@ public:
             terminal_presentation_mode_ = index == 0 ? TerminalPresentationMode::Raw
                                                      : (index == 1 ? TerminalPresentationMode::Mixed
                                                                    : TerminalPresentationMode::Readable);
-            if (owner_ != nil) {
-                [owner_ applyAutomationComboIndex:index forControl:controlName];
-            }
-            return true;
-        }
+	            if (owner_ != nil) {
+	                [owner_ applyAutomationComboIndex:index forControl:controlName];
+	            }
+	            refreshAutomationStatusAfterInteraction(true);
+	            return true;
+	        }
         error = "unsupported";
         return false;
     }
     bool setCheckForAutomation(const std::string& control, bool checked, std::string& error) override {
         const std::string key = toLowerCopy(trimCopy(control));
-        if (key == "terminal_trace") {
-            terminal_show_low_signal_ = checked;
-            if (owner_ != nil) {
-                [owner_ applyAutomationCheckState:checked forControl:ToNSString(control)];
-            }
-            return true;
-        }
-        if (key == "danger" || key == "danger_check") {
-            default_profile_.dangerous_mode = checked;
-            if (owner_ != nil) {
-                [owner_ applyAutomationCheckState:checked forControl:ToNSString(control)];
-            }
-            return true;
-        }
+	        if (key == "terminal_trace") {
+	            terminal_show_low_signal_ = checked;
+	            if (owner_ != nil) {
+	                [owner_ applyAutomationCheckState:checked forControl:ToNSString(control)];
+	            }
+	            refreshAutomationStatusAfterInteraction(true);
+	            return true;
+	        }
+	        if (key == "danger" || key == "danger_check") {
+	            default_profile_.dangerous_mode = checked;
+	            if (owner_ != nil) {
+	                [owner_ applyAutomationCheckState:checked forControl:ToNSString(control)];
+	            }
+	            refreshAutomationStatusAfterInteraction(true);
+	            return true;
+	        }
         error = "unsupported";
         return false;
     }
     bool selectTabForAutomation(const std::string& control, int index, std::string& error) override {
         const std::string key = toLowerCopy(trimCopy(control));
         NSString* controlName = ToNSString(control);
-        if (key == "tab" || key == "main_tab") {
+	        if (key == "tab" || key == "main_tab") {
             if (index < 0 || index > 2) {
                 error = "tab index out of range";
                 return false;
             }
             current_tab_ = index;
-            if (owner_ != nil) {
-                [owner_ applyAutomationTabIndex:index forControl:controlName];
-            }
-            return true;
-        }
+	            if (owner_ != nil) {
+	                [owner_ applyAutomationTabIndex:index forControl:controlName];
+	            }
+	            refreshAutomationStatusAfterInteraction(true);
+	            return true;
+	        }
         if (key == "agent_tab" || key == "terminal_tab") {
             std::vector<std::string> ids = FlattenTerminalAgentIds(preview().agents);
             if (index < 0 || index >= static_cast<int>(ids.size())) {
@@ -1889,36 +1981,43 @@ public:
             selected_terminal_agent_id_ = ids[static_cast<std::size_t>(index)];
             selected_agent_id_ = selected_terminal_agent_id_;
             current_tab_ = 1;
-            if (owner_ != nil) {
-                [owner_ applyAutomationTabIndex:index forControl:controlName];
-            }
-            return true;
-        }
+	            if (owner_ != nil) {
+	                [owner_ applyAutomationTabIndex:index forControl:controlName];
+	            }
+	            refreshAutomationStatusAfterInteraction(true);
+	            return true;
+	        }
         error = "unsupported";
         return false;
     }
     bool invokeAutomationAction(const std::string& action, std::string& error) override {
         const std::string key = toLowerCopy(trimCopy(action));
-        if (key == "restore_latest_session") {
-            return restoreLatestSession(false);
-        }
-        if (key == "flush_snapshot") {
-            persistRestoreState(false);
-            return true;
-        }
-        if (key == "health_check" || key == "trigger_health_check") {
-            runRecoveryMaintenance(true);
-            refreshStatusBar();
-            return true;
-        }
-        if (key == "force_oversight" || key == "trigger_oversight") {
-            ctrl_.runOversight(true);
-            refreshStatusBar();
-            return true;
-        }
-        error = automationPermissionGuidance(queryAutomationPermissionState());
-        return false;
-    }
+	        if (key == "restore_latest_session") {
+	            const bool restored = restoreLatestSession(false);
+	            if (restored) {
+	                refreshAutomationStatusAfterInteraction(true);
+	            }
+	            return restored;
+	        }
+	        if (key == "flush_snapshot") {
+	            persistRestoreState(false);
+	            refreshAutomationStatusAfterInteraction(true);
+	            return true;
+	        }
+	        if (key == "health_check" || key == "trigger_health_check") {
+	            runRecoveryMaintenance(true);
+	            refreshAutomationStatusAfterInteraction(true);
+	            return true;
+	        }
+	        if (key == "force_oversight" || key == "trigger_oversight") {
+	            ctrl_.runOversight(true);
+	            refreshAutomationStatusAfterInteraction(true);
+	            return true;
+	        }
+	        refreshAutomationPermissionState(true);
+	        error = automationPermissionGuidance(cached_automation_permission_state_);
+	        return false;
+	    }
     std::string controlTextForAutomation(const std::string& control, std::string& error) override {
         const std::string key = toLowerCopy(trimCopy(control));
         if (key == "sidebar_tree" || key == "tree" || key == "agent_tree") {
@@ -2041,35 +2140,98 @@ private:
 
     void markRestoreDirty() { restore_dirty_ = true; }
 
-    void maybePersistRestoreState() {
-        if (!restore_dirty_) {
-            return;
-        }
+	    void maybePersistRestoreState() {
+	        if (!restore_dirty_) {
+	            return;
+	        }
         const std::uint64_t now = monotonicTickMs();
         if (now - last_restore_persist_tick_ms_ < 250) {
             return;
         }
-        persistRestoreState(false);
-    }
+	        persistRestoreState(false);
+	    }
 
-    void refreshStatusBar() {
-        const AutomationPermissionState permissions = queryAutomationPermissionState();
-        middle_status_ = std::to_string(countTreeAgents(wf_.tree_agents)) + " agents";
-        right_status_ = "MCP: " + wf_.mcp_status + "  Trust: " + wf_.trust_status +
-                        "  Auto: " + automationPermissionShortLabel(permissions);
-    }
+	    void refreshStatusBar() {
+	        middle_status_ = std::to_string(countTreeAgents(wf_.tree_agents)) + " agents";
+	        right_status_ = "MCP: " + wf_.mcp_status + "  Trust: " + wf_.trust_status +
+	                        "  Auto: " + automationPermissionShortLabel(cached_automation_permission_state_);
+	        publishCrashContextEnvironment();
+	    }
 
-    void maybeAnnounceAutomationPermissions() {
-        const AutomationPermissionState permissions = queryAutomationPermissionState();
-        if (permissions.ready() || automation_permission_guidance_announced_) {
-            return;
-        }
-        addChatLineLocal(L"System",
-                         utf8ToWidePortable(automationPermissionGuidance(permissions)),
-                         0,
-                         false);
-        automation_permission_guidance_announced_ = true;
-    }
+	    void maybeAnnounceAutomationPermissions() {
+	        if (cached_automation_permission_state_.ready() || automation_permission_guidance_announced_) {
+	            return;
+	        }
+	        addChatLineLocal(L"System",
+	                         utf8ToWidePortable(automationPermissionGuidance(cached_automation_permission_state_)),
+	                         0,
+	                         false);
+	        automation_permission_guidance_announced_ = true;
+	    }
+
+	    void refreshAutomationPermissionState(bool force_refresh) {
+	        const std::uint64_t now = monotonicTickMs();
+	        if (!force_refresh &&
+	            last_automation_permission_refresh_tick_ms_ != 0 &&
+	            now - last_automation_permission_refresh_tick_ms_ < kAutomationPermissionRefreshIntervalMs) {
+	            return;
+	        }
+	        cached_automation_permission_state_ = queryAutomationPermissionState();
+	        last_automation_permission_refresh_tick_ms_ = now;
+	    }
+
+	    void refreshAutomationStatusAfterInteraction(bool force_refresh) {
+	        refreshAutomationPermissionState(force_refresh);
+	        refreshStatusBar();
+	    }
+
+	    void noteWorkflowActivity(const std::string& event, const std::string& detail = {}) {
+	        const unsigned long long now = monotonicTickMs();
+	        if (wf_.startup_tick == 0) {
+	            wf_.startup_tick = now;
+	        }
+	        wf_.last_activity_tick = now;
+	        if (!trimCopy(event).empty()) {
+	            wf_.last_activity_event = trimCopy(event);
+	        }
+	        if (!trimCopy(detail).empty()) {
+	            wf_.last_activity_detail = tailExcerpt(detail, 320);
+	        } else if (!trimCopy(event).empty()) {
+	            wf_.last_activity_detail.clear();
+	        }
+	    }
+
+	    void appendTransientEvent(const std::string& event, const std::string& detail = {}) {
+	        json payload{{"ts", monotonicTickMs()},
+	                     {"type", event},
+	                     {"pid", currentProcessIdPortable()},
+	                     {"session_id", wf_.session_id},
+	                     {"phase", ctrl_.currentPhaseLabel()}};
+	        if (!detail.empty()) {
+	            payload["detail"] = detail;
+	        }
+	        AppendJsonLine(automation_events_path_, payload);
+	    }
+
+	    void appendRunLogEvent(const std::string& event, const std::string& detail = {}) {
+	        noteWorkflowActivity(event, detail);
+	        automation_controller_.appendRunLogEvent(automationState(), wf_, event, detail);
+	        appendTransientEvent(event, detail);
+	        publishCrashContextEnvironment();
+	    }
+
+	    void publishCrashContextEnvironment() {
+	        PublishCrashContextValue(kCrashRunArtifactDirEnv, run_artifact_dir_.string());
+	        PublishCrashContextValue(kCrashRestoreStatePathEnv, restore_state_path_.string());
+	        PublishCrashContextValue(kCrashRunLogPathEnv, run_log_path_.string());
+	        PublishCrashContextValue(kCrashEventsPathEnv, automation_events_path_.string());
+	        PublishCrashContextValue(kCrashSessionIdEnv, wf_.session_id);
+	        PublishCrashContextValue(kCrashSessionTitleEnv, wf_.session_title);
+	        PublishCrashContextValue(kCrashPhaseEnv, ctrl_.currentPhaseLabel());
+	        PublishCrashContextValue(kCrashCurrentTabEnv, std::to_string(current_tab_));
+	        PublishCrashContextValue(kCrashSelectedAgentEnv, selected_agent_id_);
+	        PublishCrashContextValue(kCrashSelectedTerminalAgentEnv, selected_terminal_agent_id_);
+	    }
 
     std::string deriveSessionTitle(const std::string& task, const std::string&) const {
         const std::string normalized = normalizeWhitespace(task);
@@ -2310,12 +2472,14 @@ private:
     int current_tab_ = 0;
     std::size_t current_session_chat_start_index_ = 0;
     bool recent_restore_fallback_scanned_ = false;
-    bool automation_permission_guidance_announced_ = false;
-    bool restore_dirty_ = true;
-    std::uint64_t last_restore_persist_tick_ms_ = 0;
-    std::uint64_t last_resume_maintenance_tick_ms_ = 0;
-    std::uint64_t last_state_audit_tick_ms_ = 0;
-};
+	    bool automation_permission_guidance_announced_ = false;
+	    bool restore_dirty_ = true;
+	    std::uint64_t last_restore_persist_tick_ms_ = 0;
+	    std::uint64_t last_resume_maintenance_tick_ms_ = 0;
+	    std::uint64_t last_state_audit_tick_ms_ = 0;
+	    AutomationPermissionState cached_automation_permission_state_{};
+	    std::uint64_t last_automation_permission_refresh_tick_ms_ = 0;
+	};
 
 } // namespace team_app::mac
 
@@ -2338,6 +2502,7 @@ private:
 	    std::string cachedStatusLeft_;
 	    std::string cachedStatusMiddle_;
 	    std::string cachedStatusRight_;
+        BOOL closing_;
 
 	    FlippedView* rootView_;
 	    FlippedView* toolbarPanel_;
@@ -2413,6 +2578,7 @@ private:
 - (void)layoutShell;
 - (void)refreshFromShell;
 - (void)syncInputsToShell;
+- (void)stopPolling;
 - (void)selectMainTabIndex:(NSInteger)index;
 - (void)rebuildSidebarTreeButtons;
 - (void)handleSidebarAgentClick:(id)sender;
@@ -2594,6 +2760,7 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     preview_ = shell_->preview();
     treeItems_ = BuildSidebarTree(preview_.agents);
     terminalAgentIds_ = [[NSArray alloc] init];
+    closing_ = NO;
 
     [[self window] setTitle:[MacShellLabels defaultWindowTitle]];
     [[self window] setMinSize:NSMakeSize(980.0, 760.0)];
@@ -2616,12 +2783,23 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
 	}
 
 - (void)dealloc {
-    [pollTimer_ invalidate];
-    [pollTimer_ release];
+    [self stopPolling];
     [treeItems_ release];
     [terminalAgentIds_ release];
     shell_.reset();
     [super dealloc];
+}
+
+- (void)stopPolling {
+    if (pollTimer_ == nil) {
+        return;
+    }
+    [pollTimer_ invalidate];
+    [pollTimer_ release];
+    pollTimer_ = nil;
+    if (shell_ != nullptr) {
+        shell_->recordPollStopped();
+    }
 }
 
 - (void)buildInterface {
@@ -3007,6 +3185,9 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
 }
 
 - (void)refreshFromShell {
+    if (closing_ || shell_ == nullptr) {
+        return;
+    }
     preview_ = shell_->preview();
     const std::string sidebarSignature = BuildAgentPreviewSignature(preview_.agents);
     if (cachedSidebarSignature_ != sidebarSignature) {
@@ -3159,6 +3340,9 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
 }
 
 - (void)syncInputsToShell {
+    if (closing_ || shell_ == nullptr) {
+        return;
+    }
     shell_->setPromptText(ToStdString(promptTextView_.string));
     shell_->setChatInputText(ToStdString(chatInputField_.stringValue));
     shell_->setTerminalInputText(ToStdString(terminalInputField_.stringValue));
@@ -3407,7 +3591,7 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
 
 - (void)tickShell:(id)sender {
     (void)sender;
-    if (tickInFlight_) {
+    if (closing_ || tickInFlight_ || shell_ == nullptr) {
         return;
     }
     tickInFlight_ = YES;
@@ -3424,7 +3608,19 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
 
 - (void)windowWillClose:(NSNotification*)notification {
     (void)notification;
-    shell_->persistRestoreState(true);
+    closing_ = YES;
+    [self stopPolling];
+    if (shell_ != nullptr) {
+        shell_->prepareForWindowClose();
+    }
+}
+
+- (void)prepareForApplicationTermination {
+    closing_ = YES;
+    [self stopPolling];
+    if (shell_ != nullptr) {
+        shell_->prepareForApplicationTermination();
+    }
 }
 
 - (void)handleRestore:(id)sender {
