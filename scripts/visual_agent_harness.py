@@ -196,6 +196,37 @@ def command_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
+def command_request(args: argparse.Namespace) -> int:
+    run_root = Path(args.run_root).resolve()
+    request_path = run_root / "control" / "request.json"
+    response_path = run_root / "control" / "responses.jsonl"
+    state = load_state(run_root)
+
+    next_seq = int(state.get("last_request_seq", 0)) + 1
+    state["last_request_seq"] = next_seq
+    write_json(run_root / "state.json", state)
+
+    write_json(request_path, {
+        "seq": next_seq,
+        "action": args.action,
+        "args": json.loads(args.args_json) if args.args_json else {},
+    })
+
+    deadline = time.time() + args.timeout
+    while time.time() < deadline:
+        if response_path.exists():
+            for line in response_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                payload = json.loads(line)
+                if payload.get("seq") == next_seq:
+                    print(json.dumps(payload, indent=2))
+                    return 0 if payload.get("status") == "ok" else 2
+        time.sleep(0.2)
+
+    raise TimeoutError(f"no harness response for seq={next_seq} action={args.action}")
+
+
 def command_teardown(args: argparse.Namespace) -> int:
     run_root = Path(args.run_root).resolve()
     if run_root.exists():
@@ -220,6 +251,13 @@ def build_parser() -> argparse.ArgumentParser:
     inspect = sub.add_parser("inspect", help="Print the current harness state and companion control state.")
     inspect.add_argument("--run-root", required=True, help="Harness run root created by prepare.")
     inspect.set_defaults(func=command_inspect)
+
+    request = sub.add_parser("request", help="Send one high-level action to the companion extension and wait for the response.")
+    request.add_argument("--run-root", required=True, help="Harness run root created by prepare.")
+    request.add_argument("--action", required=True, help="Companion action name, for example openCodexSidebar or openWizardShell.")
+    request.add_argument("--args-json", default="", help="Optional JSON object for action arguments.")
+    request.add_argument("--timeout", type=float, default=15.0, help="Seconds to wait for the companion response.")
+    request.set_defaults(func=command_request)
 
     teardown = sub.add_parser("teardown", help="Remove a prepared harness run.")
     teardown.add_argument("--run-root", required=True, help="Harness run root created by prepare.")

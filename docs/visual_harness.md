@@ -62,6 +62,23 @@ This prints:
 - the companion extension control state, if the isolated window has activated
 - the request/response file paths used by the companion extension
 
+## Send One Action
+
+```bash
+python scripts/visual_agent_harness.py request \
+  --run-root .wizard_visual_harness/<run-id> \
+  --action openWizardShell
+```
+
+Optional action arguments can be passed with `--args-json`, for example:
+
+```bash
+python scripts/visual_agent_harness.py request \
+  --run-root .wizard_visual_harness/<run-id> \
+  --action executeCommand \
+  --args-json '{"command":"chatgpt.openSidebar"}'
+```
+
 ## Control Channel
 
 The companion extension watches `.wizard_visual_harness/<run-id>/control/` and
