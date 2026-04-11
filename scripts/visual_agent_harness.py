@@ -762,8 +762,21 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
     )
     session_summary = tree_payload.get("session", {})
     tree_session_summary_ok = isinstance(session_summary, dict) and bool(session_summary.get("description"))
-    harness_root = (run_root / "team-app").resolve()
     active_instances = state.get("activeInstances", [])
+    tree_session_matches_shell = isinstance(session_summary, dict) and (
+        session_summary.get("label") == presentation.get("sessionTitle")
+    )
+    tree_active_count_matches_shell = (
+        isinstance(tree_payload.get("activeInstances", []), list)
+        and len(tree_payload.get("activeInstances", [])) == int(state.get("activeInstanceCount", len(active_instances)) or 0)
+    )
+    selected_agent_title = str(presentation.get("selectedAgentTitle", "") or "").strip().lower()
+    tree_selected_agent_visible = not selected_agent_title or any(
+        isinstance(entry, dict)
+        and str(entry.get("label", "")).strip().lower() == selected_agent_title
+        for entry in tree_payload.get("agents", [])
+    )
+    harness_root = (run_root / "team-app").resolve()
     harness_local_instance = any(
         isinstance(entry, dict) and any(
             isinstance(entry.get(key), str) and _path_within_root(entry.get(key), harness_root)
@@ -811,6 +824,9 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
             and tree_agents_ok
             and tree_active_instances_ok
             and tree_session_summary_ok
+            and tree_session_matches_shell
+            and tree_active_count_matches_shell
+            and tree_selected_agent_visible
         ),
         "actual_runtime_mode": state.get("runtimeMode", ""),
         "runtime_mode_ok": runtime_mode_ok,
@@ -834,6 +850,9 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         "tree_agents_ok": tree_agents_ok,
         "tree_active_instances_ok": tree_active_instances_ok,
         "tree_session_summary_ok": tree_session_summary_ok,
+        "tree_session_matches_shell": tree_session_matches_shell,
+        "tree_active_count_matches_shell": tree_active_count_matches_shell,
+        "tree_selected_agent_visible": tree_selected_agent_visible,
         "harness_local_instance": harness_local_instance,
         "runtime_actions_ok": runtime_actions_ok,
         "active_instance_count": len(active_instances) if isinstance(active_instances, list) else 0,

@@ -210,7 +210,10 @@ describe('team-app-session-tree', () => {
         assert.equal(rootItems.length, 4);
         assert.equal(rootItems[0]?.contextValue, 'wizard-session-root');
         assert.equal((snapshot.session as Record<string, unknown>).description, 'running · console · 2 pending · 1 incidents');
+        assert.equal(agents.length, 2);
         assert.equal(agents[0]?.contextValue, 'wizard-agent');
+        assert.equal(agents[0]?.depth, 0);
+        assert.equal(agents[1]?.depth, 1);
         assert.equal(activeInstances[0]?.contextValue, 'wizard-active-instance');
     });
 });

@@ -295,10 +295,12 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                         "contentEvidenceCount": 3,
                     },
                     "presentation": {
+                        "sessionTitle": "Runtime Session",
                         "runtimeModeLabel": "in-editor console runtime",
                         "prefersInEditorShell": True,
                         "primaryLaunchLabel": "Start In-Editor Runtime",
                         "secondaryLaunchLabel": "Start Additional In-Editor Runtime",
+                        "selectedAgentTitle": "Erasmus",
                         "hasStartupPanel": True,
                         "startupLauncherPreset": "claude-code",
                         "hasTerminalSelector": True,
@@ -327,6 +329,7 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                             "description": "running · console",
                             "contextValue": "wizard-session-root",
                             "tooltip": "Runtime status: Connected",
+                            "depth": 0,
                             "childCount": 0,
                         },
                     ],
@@ -335,6 +338,7 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                         "description": "running · console",
                         "contextValue": "wizard-session-root",
                         "tooltip": "Runtime status: Connected",
+                        "depth": 0,
                         "childCount": 0,
                     },
                     "activeInstances": [
@@ -343,6 +347,7 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                             "description": "console · running",
                             "contextValue": "wizard-active-instance",
                             "tooltip": "/tmp/cmd.json",
+                            "depth": 0,
                             "childCount": 0,
                         },
                     ],
@@ -352,6 +357,15 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                             "description": "running",
                             "contextValue": "wizard-agent",
                             "tooltip": "",
+                            "depth": 0,
+                            "childCount": 1,
+                        },
+                        {
+                            "label": "worker 1",
+                            "description": "blocked · needs attention",
+                            "contextValue": "wizard-agent",
+                            "tooltip": "Needs review",
+                            "depth": 1,
                             "childCount": 0,
                         },
                     ],
@@ -379,6 +393,9 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
     assert validation["tree_agents_ok"] is True
     assert validation["tree_active_instances_ok"] is True
     assert validation["tree_session_summary_ok"] is True
+    assert validation["tree_session_matches_shell"] is True
+    assert validation["tree_active_count_matches_shell"] is True
+    assert validation["tree_selected_agent_visible"] is True
     assert validation["harness_local_instance"] is True
     assert validation["runtime_actions_ok"] is True
 
@@ -438,10 +455,12 @@ def test_validate_suite_results_rejects_nonlocal_wizard_instance(tmp_path):
                         "contentEvidenceCount": 0,
                     },
                     "presentation": {
+                        "sessionTitle": "",
                         "runtimeModeLabel": "standalone",
                         "prefersInEditorShell": False,
                         "primaryLaunchLabel": "Start Runtime",
                         "secondaryLaunchLabel": "Start Additional Runtime",
+                        "selectedAgentTitle": "",
                         "hasStartupPanel": False,
                         "startupLauncherPreset": "",
                         "hasTerminalSelector": False,
@@ -488,6 +507,9 @@ def test_validate_suite_results_rejects_nonlocal_wizard_instance(tmp_path):
     assert validation["tree_agents_ok"] is False
     assert validation["tree_active_instances_ok"] is False
     assert validation["tree_session_summary_ok"] is False
+    assert validation["tree_session_matches_shell"] is False
+    assert validation["tree_active_count_matches_shell"] is False
+    assert validation["tree_selected_agent_visible"] is True
     assert validation["runtime_actions_ok"] is False
 
 

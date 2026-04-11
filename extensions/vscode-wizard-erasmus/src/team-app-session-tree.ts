@@ -69,6 +69,7 @@ interface TreeNodeSnapshot {
     description: string;
     contextValue: string;
     tooltip: string;
+    depth: number;
     childCount: number;
 }
 
@@ -197,19 +198,21 @@ export class TeamAppSessionTreeProvider implements vscode.TreeDataProvider<TreeN
 
     inspectSnapshot(): Record<string, unknown> {
         const rootItems = (this.getChildren() as TreeNode[]) || [];
-        const snapshots = (items: TreeNode[]): TreeNodeSnapshot[] => items.map((item) => {
+        const snapshots = (items: TreeNode[], depth = 0, recurse = false): TreeNodeSnapshot[] => items.flatMap((item) => {
             const children = (this.getChildren(item) as TreeNode[]) || [];
-            return {
+            const current = {
                 label: String(item.label || ''),
                 description: String(item.description || ''),
                 contextValue: String(item.contextValue || ''),
                 tooltip: typeof item.tooltip === 'string'
                     ? item.tooltip
-                    : item.tooltip && 'value' in item.tooltip
-                        ? String((item.tooltip as { value?: unknown }).value || '')
-                        : '',
+                        : item.tooltip && 'value' in item.tooltip
+                            ? String((item.tooltip as { value?: unknown }).value || '')
+                            : '',
+                depth,
                 childCount: children.length,
             };
+            return recurse ? [current, ...snapshots(children, depth + 1, true)] : [current];
         });
         const rootSnapshots = snapshots(rootItems);
         const sessionNode = rootItems.find((item): item is SessionNode => item instanceof SessionNode);
@@ -219,9 +222,9 @@ export class TeamAppSessionTreeProvider implements vscode.TreeDataProvider<TreeN
         return {
             rootItems: rootSnapshots,
             session: sessionNode ? snapshots([sessionNode])[0] : null,
-            activeInstances: activeSection ? snapshots((this.getChildren(activeSection) as TreeNode[]) || []) : [],
-            agents: agentSection ? snapshots((this.getChildren(agentSection) as TreeNode[]) || []) : [],
-            restores: restoreSection ? snapshots((this.getChildren(restoreSection) as TreeNode[]) || []) : [],
+            activeInstances: activeSection ? snapshots((this.getChildren(activeSection) as TreeNode[]) || [], 0, true) : [],
+            agents: agentSection ? snapshots((this.getChildren(agentSection) as TreeNode[]) || [], 0, true) : [],
+            restores: restoreSection ? snapshots((this.getChildren(restoreSection) as TreeNode[]) || [], 0, true) : [],
         };
     }
 
