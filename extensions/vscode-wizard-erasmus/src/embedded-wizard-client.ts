@@ -46,10 +46,23 @@ interface EmbeddedWizardService {
     runHealthCheck(): Promise<unknown>;
     ensureLocalAgentProcess(
         agent: AgentInfo,
-        options?: { launchCommand?: string; prompt?: string; model?: string; reasoningEffort?: string; dangerousMode?: boolean },
+        options?: {
+            launchCommand?: string;
+            prompt?: string;
+            model?: string;
+            reasoningEffort?: string;
+            dangerousMode?: boolean;
+            forceRespawn?: boolean;
+        },
     ): { output: string; sendInput(text: string): void; kill(): void };
     readonly processRegistry: {
-        get(id: string): { output: string; sendInput(text: string): void; kill(): void } | undefined;
+        get(id: string): {
+            output: string;
+            startedAt?: number;
+            status?: string;
+            sendInput(text: string): void;
+            kill(): void;
+        } | undefined;
         getAll(): Array<{ id: string }>;
         killAll(): void;
     };
@@ -61,6 +74,13 @@ interface EmbeddedBuildResult {
     selectedAgentId: string;
     selectedTerminalAgentId: string;
     terminalsByAgent: Record<string, string>;
+}
+
+interface EmbeddedProcessOutputAnalysis {
+    displayText: string;
+    hasMeaningfulProgress: boolean;
+    waitingForServer: boolean;
+    serverWaitMs: number;
 }
 
 interface PersistedEmbeddedSession {
@@ -313,6 +333,18 @@ function commandForPreset(
     }
 }
 
+function launcherFamilyFromCommand(command: string): string {
+    const trimmed = command.trim();
+    if (!trimmed) {
+        return '';
+    }
+    const unquoted = trimmed.startsWith('"')
+        ? trimmed.slice(1).split('"', 1)[0]
+        : trimmed.split(/\s+/, 1)[0];
+    const normalized = unquoted.replace(/\\/g, '/').split('/').pop() || unquoted;
+    return normalized.replace(/\.[^.]+$/, '').trim().toLowerCase();
+}
+
 function workerLaunchCommand(
     startupProfile: TeamAppStartupProfile,
     fallback: string,
@@ -339,13 +371,9 @@ function fenrusLaunchCommand(
 }
 
 function processOutput(
-    service: EmbeddedWizardService,
-    member: AgentInfo,
+    raw: string,
     showLowSignal: boolean,
-    persistedOutput = '',
 ): string {
-    const process = service.processRegistry.get(getAgentId(member));
-    const raw = process?.output || stringValue(member.last_output) || persistedOutput;
     if (showLowSignal) {
         return raw;
     }
@@ -353,6 +381,110 @@ function processOutput(
         .split(/\r?\n/)
         .filter((line) => line.trim())
         .join('\n');
+}
+
+function codexStartupLine(line: string): boolean {
+    const trimmed = line.trim();
+    return trimmed === 'Reading additional input from stdin...'
+        || trimmed.startsWith('OpenAI Codex ')
+        || trimmed === '--------'
+        || trimmed === 'user'
+        || trimmed.startsWith('workdir: ')
+        || trimmed.startsWith('model: ')
+        || trimmed.startsWith('provider: ')
+        || trimmed.startsWith('approval: ')
+        || trimmed.startsWith('sandbox: ')
+        || trimmed.startsWith('reasoning effort: ')
+        || trimmed.startsWith('reasoning summaries: ')
+        || trimmed.startsWith('session id: ');
+}
+
+function codexLowSignalWarningLine(line: string): boolean {
+    return line.includes('WARN codex_core::shell_snapshot: Failed to delete shell snapshot')
+        || line.includes('WARN codex_core::plugins::manifest: ignoring interface.defaultPrompt')
+        || line.includes('WARN codex_core::plugins::manager: failed to warm featured plugin ids cache');
+}
+
+function codexProgressSeen(raw: string): boolean {
+    const normalized = raw.toLowerCase();
+    return normalized.includes('\ncodex\n')
+        || normalized.includes('\nexec\n')
+        || normalized.includes(' succeeded in ')
+        || normalized.includes(' failed in ')
+        || normalized.includes("\ni'm ")
+        || normalized.includes('\ni’m ');
+}
+
+function filterCodexOutput(raw: string): string {
+    const lines = raw.split(/\r?\n/);
+    const kept: string[] = [];
+    let skipPromptEcho = 0;
+    let suppressPluginHtml = false;
+    for (const line of lines) {
+        if (skipPromptEcho > 0) {
+            skipPromptEcho -= 1;
+            continue;
+        }
+        if (line.trim() === 'user') {
+            skipPromptEcho = 1;
+            continue;
+        }
+        if (line.trim() === 'Operator follow-up:') {
+            skipPromptEcho = 1;
+            continue;
+        }
+        if (codexLowSignalWarningLine(line)) {
+            suppressPluginHtml = line.includes('failed to warm featured plugin ids cache');
+            continue;
+        }
+        if (suppressPluginHtml) {
+            if (/^\d{4}-\d{2}-\d{2}T/.test(line)) {
+                suppressPluginHtml = false;
+            } else {
+                continue;
+            }
+        }
+        if (codexStartupLine(line)) {
+            continue;
+        }
+        kept.push(line);
+    }
+    return processOutput(kept.join('\n'), false);
+}
+
+function analyzeEmbeddedProcessOutput(
+    provider: string,
+    process: EmbeddedWizardService['processRegistry']['get'] extends (id: string) => infer T ? T : never,
+    showLowSignal: boolean,
+    persistedOutput = '',
+    now = Date.now(),
+): EmbeddedProcessOutputAnalysis {
+    const raw = process?.output || persistedOutput;
+    const normalizedProvider = provider.trim().toLowerCase();
+    const filtered = normalizedProvider === 'codex'
+        ? filterCodexOutput(raw)
+        : processOutput(raw, false);
+    const hasMeaningfulProgress = normalizedProvider === 'codex'
+        ? codexProgressSeen(raw) || filtered.length > 0
+        : filtered.length > 0;
+    const processStatus = String(process?.status || '').trim().toLowerCase();
+    const processIsLive = Boolean(process) && processStatus !== 'done' && processStatus !== 'error' && processStatus !== 'stopped';
+    const waitingForServer = processIsLive && !hasMeaningfulProgress;
+    const serverWaitMs = waitingForServer && typeof process?.startedAt === 'number'
+        ? Math.max(0, now - process.startedAt)
+        : 0;
+    let displayText = showLowSignal ? raw : filtered;
+    if (!showLowSignal && waitingForServer && !displayText.trim()) {
+        displayText = normalizedProvider === 'codex'
+            ? 'Waiting for local Codex worker to report progress...\nStartup logs are hidden while trace filtering is on.'
+            : 'Waiting for the local worker to report progress...';
+    }
+    return {
+        displayText,
+        hasMeaningfulProgress,
+        waitingForServer,
+        serverWaitMs,
+    };
 }
 
 function agentLaunchCommand(
@@ -369,6 +501,14 @@ function agentLaunchCommand(
         return existing;
     }
     return workerLaunchCommand(startupProfile, fallback);
+}
+
+function codexFollowUpPrompt(member: AgentInfo, text: string): string {
+    const assignment = stringValue(member.subtask).trim();
+    if (!assignment) {
+        return text;
+    }
+    return `${assignment}\n\nOperator follow-up:\n${text}`;
 }
 
 function senderForEvent(event: TeamEvent): string {
@@ -480,6 +620,7 @@ function buildEmbeddedInspect(snapshot: TeamSnapshot, options: EmbeddedSnapshotO
     const pendingResumeAgents: Array<Record<string, unknown>> = [];
 
     const erasmusChildren: string[] = [];
+    const now = Date.now();
     for (const member of teamMembers) {
         const agentId = getAgentId(member);
         const needsAttention = agentNeedsAttention(member, staleAfterMs);
@@ -488,17 +629,33 @@ function buildEmbeddedInspect(snapshot: TeamSnapshot, options: EmbeddedSnapshotO
         const override = options.launcherOverrides[agentId];
         const preset = launcherPreset(member, options.startupProfile, override);
         const model = options.modelOverrides[agentId] || options.startupProfile.model;
+        const localProcess = options.service.processRegistry.get(agentId);
+        const outputAnalysis = analyzeEmbeddedProcessOutput(
+            preset,
+            localProcess,
+            options.terminalShowLowSignal,
+            stringValue(options.persistedTerminalsByAgent?.[agentId]),
+            now,
+        );
         treeChildrenByAgent[agentId] = [];
         agentStatusByAgent[agentId] = stringValue(member.status || member.state) || 'idle';
-        agentStatusReasonByAgent[agentId] = reason;
+        agentStatusReasonByAgent[agentId] = reason || (
+            outputAnalysis.waitingForServer
+                ? 'Waiting for the local worker to report progress.'
+                : ''
+        );
         agentNeedsAttentionByAgent[agentId] = needsAttention;
         agentAttentionSummaryByAgent[agentId] = needsAttention ? (reason || 'Review this local agent before continuing.') : '';
         activeProviderByAgent[agentId] = preset;
-        sessionBackendByAgent[agentId] = options.service.processRegistry.get(agentId) ? 'local-process' : 'stored-state';
-        agentApprovalStateByAgent[agentId] = options.service.processRegistry.get(agentId) ? 'running locally' : '';
-        agentProtocolStateByAgent[agentId] = needsAttention ? 'needs attention' : (agentStatusByAgent[agentId] || '');
-        agentWaitingForServerByAgent[agentId] = false;
-        agentServerWaitMsByAgent[agentId] = 0;
+        sessionBackendByAgent[agentId] = localProcess ? 'local-process' : 'stored-state';
+        agentApprovalStateByAgent[agentId] = localProcess
+            ? (outputAnalysis.waitingForServer ? 'starting locally' : 'running locally')
+            : '';
+        agentProtocolStateByAgent[agentId] = needsAttention
+            ? 'needs attention'
+            : (outputAnalysis.waitingForServer ? 'waiting for local progress' : (agentStatusByAgent[agentId] || ''));
+        agentWaitingForServerByAgent[agentId] = outputAnalysis.waitingForServer;
+        agentServerWaitMsByAgent[agentId] = outputAnalysis.serverWaitMs;
         desiredLaunchProfileByAgent[agentId] = {
             preset,
             model,
@@ -511,12 +668,7 @@ function buildEmbeddedInspect(snapshot: TeamSnapshot, options: EmbeddedSnapshotO
             erasmus_review: latestEvent?.summary || '',
             fenrus_review: '',
         };
-        terminalsByAgent[agentId] = processOutput(
-            options.service,
-            member,
-            options.terminalShowLowSignal,
-            stringValue(options.persistedTerminalsByAgent?.[agentId]),
-        );
+        terminalsByAgent[agentId] = outputAnalysis.displayText;
         if (needsAttention) {
             pendingResumeAgents.push({
                 agent_id: agentId,
@@ -555,7 +707,7 @@ function buildEmbeddedInspect(snapshot: TeamSnapshot, options: EmbeddedSnapshotO
                 reasoning_effort: options.startupProfile.reasoningEffort,
             },
             fenrus_launcher_selection: options.startupProfile.fenrusLauncherSelection,
-            fenrus_launcher_follows_shared_profile: options.startupProfile.fenrusLauncherSelection === 'default',
+            fenrus_launcher_follows_shared_profile: options.startupProfile.fenrusLauncherFollowsSharedProfile,
             selected_agent: selectedAgentId,
             selected_terminal_id: selectedTerminalAgentId,
             tree_children_by_agent: treeChildrenByAgent,
@@ -687,6 +839,23 @@ export class EmbeddedWizardClient implements WizardShellClient {
         return this.currentState;
     }
 
+    private disconnectedEmbeddedState(
+        runtime: ReturnType<EmbeddedWizardService['getRuntimeConfig']>,
+        message: string,
+    ): TeamAppShellState {
+        const state = disconnectedShellState(
+            runtime.projectRoot,
+            'extension',
+            this.runtimePath,
+            message,
+        );
+        state.startupProfile = {
+            ...this.startupProfile,
+        };
+        state.terminalShowLowSignal = this.terminalShowLowSignal;
+        return state;
+    }
+
     async launchRuntime(): Promise<TeamAppShellState> {
         this.activated = true;
         this.manuallyDetached = false;
@@ -713,10 +882,8 @@ export class EmbeddedWizardClient implements WizardShellClient {
         const runtime = this.service.getRuntimeConfig();
         this.manuallyDetached = true;
         this.activated = false;
-        const disconnected = disconnectedShellState(
-            runtime.projectRoot,
-            'extension',
-            this.runtimePath,
+        const disconnected = this.disconnectedEmbeddedState(
+            runtime,
             'The in-editor Wizard runtime is paused. Start it again from the shell whenever you want to continue here.',
         );
         return this.updateState(disconnected);
@@ -732,10 +899,8 @@ export class EmbeddedWizardClient implements WizardShellClient {
         try {
             liveSnapshot = await this.service.loadSnapshot();
         } catch (error) {
-            const fallback = disconnectedShellState(
-                runtime.projectRoot,
-                'extension',
-                this.runtimePath,
+            const fallback = this.disconnectedEmbeddedState(
+                runtime,
                 'The in-editor Wizard runtime could not refresh its local state.',
             );
             fallback.lastError = error instanceof Error ? error.message : String(error);
@@ -753,10 +918,8 @@ export class EmbeddedWizardClient implements WizardShellClient {
         const hasEmbeddedState = snapshot.teams.length > 0 || liveProcessCount > 0;
         if (this.manuallyDetached && !options.autoLaunch) {
             return this.updateState(withActiveInstances(
-                disconnectedShellState(
-                    runtime.projectRoot,
-                    'extension',
-                    this.runtimePath,
+                this.disconnectedEmbeddedState(
+                    runtime,
                     'The in-editor Wizard runtime is paused. Start it again from the shell whenever you want to continue here.',
                 ),
                 activeInstances,
@@ -764,10 +927,8 @@ export class EmbeddedWizardClient implements WizardShellClient {
         }
         if (!this.activated && !hasEmbeddedState) {
             return this.updateState(withActiveInstances(
-                disconnectedShellState(
-                    runtime.projectRoot,
-                    'extension',
-                    this.runtimePath,
+                this.disconnectedEmbeddedState(
+                    runtime,
                     'Start the in-editor Wizard runtime to keep chat, summary, and terminals inside VS Code.',
                 ),
                 activeInstances,
@@ -779,10 +940,8 @@ export class EmbeddedWizardClient implements WizardShellClient {
             && liveProcessCount == 0
             && snapshot.teams.length > 0) {
             return this.updateState(withActiveInstances(
-                disconnectedShellState(
-                    runtime.projectRoot,
-                    'extension',
-                    this.runtimePath,
+                this.disconnectedEmbeddedState(
+                    runtime,
                     'Start a new in-editor Wizard session or attach one of the available local sessions below.',
                 ),
                 activeInstances,
@@ -891,15 +1050,30 @@ export class EmbeddedWizardClient implements WizardShellClient {
         const team = findTeamById(snapshot.teams, this.selectedTeamId) || snapshot.teams[0];
         const member = team ? collectTeamMembers(team).find((candidate) => getAgentId(candidate) === targetId) : undefined;
         const runtime = this.service.getRuntimeConfig();
+        const launchCommand = member
+            ? agentLaunchCommand(
+                member,
+                this.startupProfile,
+                this.launcherOverrides[targetId],
+                runtime.team.workerLaunchCommand || 'claude',
+            )
+            : '';
+        const launcherFamily = launcherFamilyFromCommand(launchCommand);
+        if (member && launcherFamily === 'codex') {
+            this.service.ensureLocalAgentProcess(member, {
+                forceRespawn: true,
+                launchCommand,
+                prompt: codexFollowUpPrompt(member, text),
+                model: agentModel(targetId, this.startupProfile, this.modelOverrides),
+                reasoningEffort: this.startupProfile.reasoningEffort,
+                dangerousMode: this.startupProfile.dangerousMode,
+            });
+            return this.refresh({ autoLaunch: false });
+        }
         const process = this.service.processRegistry.get(targetId)
             || (member
                 ? this.service.ensureLocalAgentProcess(member, {
-                    launchCommand: agentLaunchCommand(
-                        member,
-                        this.startupProfile,
-                        this.launcherOverrides[targetId],
-                        runtime.team.workerLaunchCommand || 'claude',
-                    ),
+                    launchCommand,
                     prompt: member.subtask || 'Report your current status.',
                     model: agentModel(targetId, this.startupProfile, this.modelOverrides),
                     reasoningEffort: this.startupProfile.reasoningEffort,
@@ -936,7 +1110,7 @@ export class EmbeddedWizardClient implements WizardShellClient {
             fenrusLauncherFollowsSharedProfile:
                 typeof update.fenrusLauncherSelection === 'string'
                     ? update.fenrusLauncherSelection === 'default'
-                    : this.startupProfile.fenrusLauncherSelection === 'default',
+                    : this.startupProfile.fenrusLauncherFollowsSharedProfile,
         };
         await this.context.workspaceState.update(STARTUP_PROFILE_KEY, this.startupProfile);
         return this.refresh({ autoLaunch: false });
@@ -1067,18 +1241,21 @@ export class EmbeddedWizardClient implements WizardShellClient {
             const packet = await this.service.loadResumePacket(team, member).catch(() => undefined);
             const instruction = stringValue(packet?.instruction) || `Resume work on: ${stringValue(member.subtask) || 'your current assignment'}.`;
             const agentId = getAgentId(member);
+            const launchCommand = agentLaunchCommand(
+                member,
+                this.startupProfile,
+                this.launcherOverrides[agentId],
+                runtime.team.workerLaunchCommand || 'claude',
+            );
+            const launcherFamily = launcherFamilyFromCommand(launchCommand);
             const existingProcess = this.service.processRegistry.get(agentId);
-            if (existingProcess) {
+            if (existingProcess && launcherFamily !== 'codex') {
                 existingProcess.sendInput(instruction);
                 continue;
             }
             this.service.ensureLocalAgentProcess(member, {
-                    launchCommand: agentLaunchCommand(
-                        member,
-                        this.startupProfile,
-                        this.launcherOverrides[agentId],
-                        runtime.team.workerLaunchCommand || 'claude',
-                    ),
+                    forceRespawn: launcherFamily === 'codex',
+                    launchCommand,
                     prompt: instruction,
                     model: agentModel(agentId, this.startupProfile, this.modelOverrides),
                     reasoningEffort: this.startupProfile.reasoningEffort,

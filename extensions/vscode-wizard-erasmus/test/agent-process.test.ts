@@ -276,8 +276,8 @@ describe('AgentProcess properties', () => {
         registry.dispose();
     });
 
-    it('passes launcher-specific args through to the child process unchanged', () => {
-        const spawnCalls: Array<{ cli: string; args: string[] }> = [];
+    it('passes launcher-specific args through to the child process unchanged on Unix-like hosts', () => {
+        const spawnCalls: Array<{ cli: string; args: string[]; shell: boolean | string | undefined }> = [];
 
         class FakeWritable extends EventEmitter {
             writable = true;
@@ -303,7 +303,8 @@ describe('AgentProcess properties', () => {
             spawn: (...spawnArgs: unknown[]) => {
                 const cli = String(spawnArgs[0]);
                 const args = Array.isArray(spawnArgs[1]) ? spawnArgs[1].map((value) => String(value)) : [];
-                spawnCalls.push({ cli, args });
+                const options = spawnArgs[2] as { shell?: boolean | string } | undefined;
+                spawnCalls.push({ cli, args, shell: options?.shell });
                 return new FakeChildProcess();
             },
         });
@@ -319,7 +320,109 @@ describe('AgentProcess properties', () => {
         assert.deepEqual(spawnCalls, [{
             cli: 'codex',
             args: ['--model', 'gpt-5.3-codex', '-c', 'model_reasoning_effort=\"xhigh\"', 'Ship it'],
+            shell: false,
         }]);
+        registry.dispose();
+    });
+
+    it('keeps shell launching for Windows CLI wrappers', () => {
+        const spawnCalls: Array<{ cli: string; args: string[]; shell: boolean | string | undefined }> = [];
+
+        class FakeWritable extends EventEmitter {
+            writable = true;
+            destroyed = false;
+            writableEnded = false;
+            write() { return true; }
+            end() { this.writableEnded = true; }
+        }
+
+        class FakeReadable extends EventEmitter {}
+        class FakeChildProcess extends EventEmitter {
+            stdin = new FakeWritable();
+            stdout = new FakeReadable();
+            stderr = new FakeReadable();
+            killed = false;
+            kill() {
+                this.killed = true;
+                return true;
+            }
+        }
+
+        const originalPlatform = process.platform;
+        Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+        try {
+            const { AgentProcessRegistry } = loadWithMockVscode({
+                spawn: (...spawnArgs: unknown[]) => {
+                    const cli = String(spawnArgs[0]);
+                    const args = Array.isArray(spawnArgs[1]) ? spawnArgs[1].map((value) => String(value)) : [];
+                    const options = spawnArgs[2] as { shell?: boolean | string } | undefined;
+                    spawnCalls.push({ cli, args, shell: options?.shell });
+                    return new FakeChildProcess();
+                },
+            });
+            const registry = new AgentProcessRegistry();
+            registry.spawn('codex-worker-win', {
+                cli: 'codex',
+                args: ['exec', '--model', 'gpt-5.4', '[testing] task'],
+                cwd: '.',
+                role: 'worker',
+                subtask: '[testing] task',
+            });
+
+            assert.deepEqual(spawnCalls, [{
+                cli: 'codex',
+                args: ['exec', '--model', 'gpt-5.4', '[testing] task'],
+                shell: true,
+            }]);
+            registry.dispose();
+        } finally {
+            Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+        }
+    });
+
+    it('closes stdin immediately for one-shot launches', () => {
+        const spawnCalls: Array<{ stdio: unknown }> = [];
+
+        class FakeWritable extends EventEmitter {
+            writable = true;
+            destroyed = false;
+            writableEnded = false;
+            write() { return true; }
+            end() { this.writableEnded = true; }
+        }
+
+        class FakeReadable extends EventEmitter {}
+        class FakeChildProcess extends EventEmitter {
+            stdin = new FakeWritable();
+            stdout = new FakeReadable();
+            stderr = new FakeReadable();
+            killed = false;
+            kill() {
+                this.killed = true;
+                return true;
+            }
+        }
+
+        const child = new FakeChildProcess();
+        const { AgentProcessRegistry } = loadWithMockVscode({
+            spawn: (...spawnArgs: unknown[]) => {
+                const options = spawnArgs[2] as { stdio?: unknown } | undefined;
+                spawnCalls.push({ stdio: options?.stdio });
+                return child;
+            },
+        });
+        const registry = new AgentProcessRegistry();
+        const proc = registry.spawn('codex-one-shot', {
+            cli: 'codex',
+            args: ['exec', 'Inspect the repo briefly and stop.'],
+            cwd: '.',
+            role: 'worker',
+            subtask: 'Inspect',
+            closeStdinOnStart: true,
+        });
+
+        assert.equal(proc.closeStdinOnStart, true);
+        assert.deepEqual(spawnCalls, [{ stdio: ['ignore', 'pipe', 'pipe'] }]);
         registry.dispose();
     });
 

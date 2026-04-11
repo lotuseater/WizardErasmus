@@ -121,6 +121,7 @@ export class AgentOutputPanel implements vscode.Disposable {
             cwd: this.proc.cwd || this.agent.project_path || '.',
             role: this.proc.role,
             subtask: this.proc.subtask,
+            closeStdinOnStart: this.proc.closeStdinOnStart,
         });
 
         // Rebind event listeners

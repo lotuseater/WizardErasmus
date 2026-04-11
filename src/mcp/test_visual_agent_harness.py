@@ -110,6 +110,7 @@ def test_suite_requests_for_returns_expected_steps():
         "sendWizardFollowUp",
         "selectWizardFirstWorkerAgent",
         "sendWizardTerminalText",
+        "waitForWizardCondition",
         "inspectWizardState",
         "setWizardTerminalTrace",
         "forceWizardOversight",
@@ -135,17 +136,36 @@ def test_suite_requests_for_returns_expected_steps():
     assert json.loads(wizard_steps[6][1])["prompt"]
     assert wizard_steps[7][1] == ""
     assert json.loads(wizard_steps[8][1])["text"] == "status from selected worker"
-    assert json.loads(wizard_steps[10][1])["enabled"] is True
-    assert wizard_steps[16][0] == "restoreLatestWizardSession"
-    assert json.loads(wizard_steps[17][1])["condition"] == "restore_ready"
-    assert json.loads(wizard_steps[19][1])["prompt"]
-    assert json.loads(wizard_steps[20][1])["text"] == "status after restore"
-    assert json.loads(wizard_steps[24][1])["contextValue"] == "wizard-agent"
-    assert json.loads(wizard_steps[25][1])["contextValue"] == "wizard-active-instance"
-    assert json.loads(wizard_steps[26][1])["contextValue"] == "wizard-restore"
+    assert json.loads(wizard_steps[9][1])["condition"] == "worker_progress_ready"
+    assert json.loads(wizard_steps[11][1])["enabled"] is True
+    assert wizard_steps[17][0] == "restoreLatestWizardSession"
+    assert json.loads(wizard_steps[18][1])["condition"] == "restore_ready"
+    assert json.loads(wizard_steps[20][1])["prompt"]
+    assert json.loads(wizard_steps[21][1])["text"] == "status after restore"
+    assert json.loads(wizard_steps[25][1])["contextValue"] == "wizard-agent"
+    assert json.loads(wizard_steps[26][1])["contextValue"] == "wizard-active-instance"
+    assert json.loads(wizard_steps[27][1])["contextValue"] == "wizard-restore"
     assert [action for action, _ in MODULE.suite_requests_for("codex")] == ["openCodexSidebar", "newCodexChat", "getWindowState"]
     assert [action for action, _ in MODULE.suite_requests_for("claude")] == ["openClaudeSidebar", "newClaudeConversation", "focusClaude", "getWindowState"]
     assert [action for action, _ in MODULE.suite_requests_for("team-app")] == ["snapshot", "inspect"]
+
+
+def test_suite_requests_for_can_seed_a_codex_first_wizard_profile():
+    wizard_steps = MODULE.suite_requests_for("wizard", {
+        "wizard_launcher": "codex",
+        "wizard_model": "gpt-5.4",
+        "wizard_reasoning_effort": "high",
+    })
+
+    assert wizard_steps[3][0] == "setWizardStartupProfile"
+    assert json.loads(wizard_steps[3][1]) == {
+        "launcherPreset": "codex",
+        "command": "codex",
+        "model": "gpt-5.4",
+        "reasoningEffort": "high",
+        "dangerousMode": True,
+    }
+    assert wizard_steps[4][0] == "startWizardSession"
 
 
 def test_command_launch_records_processes_and_control_state(monkeypatch, tmp_path):
@@ -366,6 +386,7 @@ def test_command_run_suite_handles_wizard_wait_steps(monkeypatch, tmp_path):
     assert rc == 0
     assert calls[0] == (1, "ping", "")
     assert any(call[1] == "waitForWizardCondition" and call[2] == "workers_ready" for call in calls)
+    assert any(call[1] == "waitForWizardCondition" and call[2] == "worker_progress_ready" for call in calls)
     assert any(call[1] == "waitForWizardCondition" and call[2] == "restore_ready" for call in calls)
     assert saved["last_request_seq"] == len(calls)
 
@@ -432,6 +453,18 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
             },
         },
         {
+            "action": "waitForWizardCondition",
+            "status": "ok",
+            "payload": {
+                "executed": "wizard-wait-condition",
+                "condition": "worker_progress_ready",
+                "result": {
+                    "terminalProgressSeen": True,
+                    "terminalTextCount": 1,
+                },
+            },
+        },
+        {
             "action": "inspectWizardState",
             "payload": {
                 "executed": "wizard-erasmus.inspectState",
@@ -481,6 +514,14 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                     "runtimeDiagnostics": {
                         "processRegistryIds": ["worker-1", "worker-2", "worker-3"],
                         "persistedSessionPaths": [str(team_app_root / "embedded-sessions" / "session.json")],
+                    },
+                    "terminals_by_agent": {
+                        "worker-1": "Reading additional input from stdin...\n\nexec\n/bin/zsh -lc \"sed -n '1,120p' src/team_app/team_types.h\"\nsucceeded in 0ms:",
+                    },
+                    "inspect": {
+                        "terminals_by_agent": {
+                            "worker-1": "Reading additional input from stdin...\n\nexec\n/bin/zsh -lc \"sed -n '1,120p' src/team_app/team_types.h\"\nsucceeded in 0ms:",
+                        },
                     },
                 },
             },
@@ -740,6 +781,9 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
     assert validation["rendered_terminal_selector_ok"] is True
     assert validation["rendered_content_evidence_ok"] is True
     assert validation["rendered_terminal_lane_ok"] is True
+    assert validation["stdin_wait_banner_seen"] is True
+    assert validation["terminal_progress_seen"] is True
+    assert validation["stdin_wait_banner_ok"] is True
     assert validation["meaningful_shell_content"] is True
     assert validation["tree_root_ok"] is True
     assert validation["tree_agents_ok"] is True

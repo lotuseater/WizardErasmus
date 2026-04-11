@@ -54,6 +54,7 @@ export interface EnsureLocalAgentProcessOptions {
     model?: string;
     reasoningEffort?: string;
     dangerousMode?: boolean;
+    forceRespawn?: boolean;
 }
 
 export interface TeamBootstrapWorker {
@@ -201,6 +202,7 @@ function parseCommandBinary(command: string): string {
 interface LocalAgentLaunchSpec {
     cli: string;
     args: string[];
+    closeStdinOnStart: boolean;
 }
 
 interface ParsedCommandInvocation {
@@ -289,10 +291,13 @@ export function buildLocalAgentLaunchSpec(options: {
             args.push('--effort', reasoningEffort);
         }
         args.push('-p', options.prompt);
-        return { cli, args };
+        return { cli, args, closeStdinOnStart: false };
     }
 
     if (binary === 'codex') {
+        if (args[0] !== 'exec') {
+            args.push('exec');
+        }
         if (options.dangerousMode) {
             args.push('--dangerously-bypass-approvals-and-sandbox');
         }
@@ -303,14 +308,14 @@ export function buildLocalAgentLaunchSpec(options: {
             args.push('-c', `model_reasoning_effort="${reasoningEffort}"`);
         }
         args.push(options.prompt);
-        return { cli, args };
+        return { cli, args, closeStdinOnStart: true };
     }
 
     if (binary === 'gemini' && model) {
         args.push('--model', model);
     }
     args.push(options.prompt);
-    return { cli, args };
+    return { cli, args, closeStdinOnStart: false };
 }
 
 export class WizardService {
@@ -475,6 +480,7 @@ export class WizardService {
                 cwd: projectPath,
                 role: 'worker',
                 subtask: subtasks[i],
+                closeStdinOnStart: launch.closeStdinOnStart,
             });
             this.watchProcessCompletion(proc, result.team_id, workerId);
             launchedWorkers.push({ id: workerId, subtask: subtasks[i] });
@@ -529,6 +535,7 @@ export class WizardService {
                         cwd: projectPath,
                         role: 'reviewer',
                         subtask: 'Co-director oversight',
+                        closeStdinOnStart: launch.closeStdinOnStart,
                     });
                     fenrus = { attached: true, message: `Fenrus launched with ${resolved.command}.` };
                 } else {
@@ -551,6 +558,9 @@ export class WizardService {
     ensureLocalAgentProcess(agent: AgentInfo, options: EnsureLocalAgentProcessOptions = {}) {
         const agentId = getAgentId(agent);
         let proc = this.processRegistry.get(agentId);
+        if (options.forceRespawn) {
+            proc = undefined;
+        }
         if (proc && proc.status !== 'starting' && proc.status !== 'running') {
             proc = undefined;
         }
@@ -571,6 +581,7 @@ export class WizardService {
                 cwd,
                 role: agent.role || 'worker',
                 subtask: agent.subtask || '',
+                closeStdinOnStart: launch.closeStdinOnStart,
             });
         }
         return proc;

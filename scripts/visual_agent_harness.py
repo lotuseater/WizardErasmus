@@ -235,7 +235,17 @@ def prepare_settings(run_root: Path, extra_settings: dict[str, object] | None = 
     return settings_path
 
 
-def build_state(run_root: Path, *, suite: str, workspace_file: Path, extensions: list[Path], vscode_cli: Path) -> dict:
+def build_state(
+    run_root: Path,
+    *,
+    suite: str,
+    workspace_file: Path,
+    extensions: list[Path],
+    vscode_cli: Path,
+    wizard_launcher: str = "",
+    wizard_model: str = "",
+    wizard_reasoning_effort: str = "",
+) -> dict:
     state = {
         "run_root": str(run_root),
         "suite": suite,
@@ -251,6 +261,12 @@ def build_state(run_root: Path, *, suite: str, workspace_file: Path, extensions:
         "vscode_app_bundle": str(resolve_vscode_app_bundle(vscode_cli) or ""),
         "staged_extensions": [str(item) for item in extensions],
     }
+    if suite == "wizard":
+        state.update({
+            "wizard_launcher": wizard_launcher.strip(),
+            "wizard_model": wizard_model.strip(),
+            "wizard_reasoning_effort": wizard_reasoning_effort.strip(),
+        })
     if suite == "team-app":
         automation_prefix = f"_harness_{run_root.name.replace('-', '_')}"
         team_app_root = run_root / "team-app"
@@ -298,7 +314,16 @@ def command_prepare(args: argparse.Namespace) -> int:
         staged.append(stage_extension(source, extensions_dir))
 
     vscode_cli = resolve_vscode_cli()
-    state = build_state(run_root, suite=args.suite, workspace_file=workspace_file, extensions=staged, vscode_cli=vscode_cli)
+    state = build_state(
+        run_root,
+        suite=args.suite,
+        workspace_file=workspace_file,
+        extensions=staged,
+        vscode_cli=vscode_cli,
+        wizard_launcher=getattr(args, "wizard_launcher", ""),
+        wizard_model=getattr(args, "wizard_model", ""),
+        wizard_reasoning_effort=getattr(args, "wizard_reasoning_effort", ""),
+    )
     state["settings_path"] = str(settings_path)
     write_json(run_root / "state.json", state)
     print(run_root)
@@ -644,6 +669,53 @@ def _wizard_diagnostics_from_response(payload: dict) -> dict:
     return diagnostics if isinstance(diagnostics, dict) else {}
 
 
+def _wizard_inspect_payload_from_response(payload: dict) -> dict:
+    if not isinstance(payload, dict):
+        return {}
+    result = payload.get("result", {})
+    if not isinstance(result, dict):
+        return {}
+    inspect_payload = result.get("inspect", {})
+    return inspect_payload if isinstance(inspect_payload, dict) else {}
+
+
+def _wizard_terminal_texts_from_response(payload: dict) -> list[str]:
+    result = payload.get("result", {}) if isinstance(payload, dict) else {}
+    if not isinstance(result, dict):
+        return []
+    candidates: list[str] = []
+    for container in (
+        _wizard_inspect_payload_from_response(payload),
+        result,
+    ):
+        terminal_map = container.get("terminals_by_agent", {}) if isinstance(container, dict) else {}
+        if isinstance(terminal_map, dict):
+            for value in terminal_map.values():
+                text = str(value or "").strip()
+                if text:
+                    candidates.append(text)
+    state = _wizard_state_from_response(payload)
+    terminal_body = str(state.get("terminalBody", "") or "").strip()
+    if terminal_body:
+        candidates.append(terminal_body)
+    return candidates
+
+
+def _wizard_terminal_progress_seen(terminal_texts: list[str]) -> bool:
+    for text in terminal_texts:
+        lowered = text.lower()
+        if (
+            "\ncodex\n" in lowered
+            or "\nexec\n" in lowered
+            or " succeeded in " in lowered
+            or " failed in " in lowered
+            or "\ni'm " in lowered
+            or "\ni’m " in lowered
+        ):
+            return True
+    return False
+
+
 def _flatten_agent_nodes(items: list[dict]) -> list[dict]:
     flattened: list[dict] = []
     stack = list(items)
@@ -715,6 +787,12 @@ def _wait_for_wizard_condition(
                 and isinstance(process_registry_ids, list)
                 and len([entry for entry in process_registry_ids if str(entry).startswith("worker-")]) >= 3
             )
+        elif condition == "worker_progress_ready":
+            terminal_texts = _wizard_terminal_texts_from_response(payload.get("payload", {}))
+            progress_seen = _wizard_terminal_progress_seen(terminal_texts)
+            details["terminalProgressSeen"] = progress_seen
+            details["terminalTextCount"] = len(terminal_texts)
+            ready = state.get("connected") is True and progress_seen
         elif condition == "restore_ready":
             ready = (
                 state.get("connected") is True
@@ -755,12 +833,24 @@ def _wait_for_wizard_condition(
     }
 
 
-def suite_requests_for(suite: str) -> list[tuple[str, str]]:
+def suite_requests_for(suite: str, state: dict | None = None) -> list[tuple[str, str]]:
     if suite == "wizard":
+        wizard_launcher = str((state or {}).get("wizard_launcher", "") or "").strip()
+        wizard_model = str((state or {}).get("wizard_model", "") or "").strip()
+        wizard_reasoning_effort = str((state or {}).get("wizard_reasoning_effort", "") or "").strip()
+        startup_profile_step: list[tuple[str, str]] = []
+        if wizard_launcher or wizard_model or wizard_reasoning_effort:
+            startup_profile_step.append(("setWizardStartupProfile", json.dumps({
+                **({"launcherPreset": wizard_launcher, "command": wizard_launcher} if wizard_launcher else {}),
+                **({"model": wizard_model} if wizard_model else {}),
+                **({"reasoningEffort": wizard_reasoning_effort} if wizard_reasoning_effort else {}),
+                "dangerousMode": True,
+            })))
         return [
             ("openWizardShell", ""),
             ("launchWizardRuntime", ""),
             ("refreshWizardShell", ""),
+            *startup_profile_step,
             ("startWizardSession", json.dumps({
                 "prompt": wizard_suite_prompt(),
             })),
@@ -774,6 +864,9 @@ def suite_requests_for(suite: str) -> list[tuple[str, str]]:
             ("selectWizardFirstWorkerAgent", ""),
             ("sendWizardTerminalText", json.dumps({
                 "text": "status from selected worker",
+            })),
+            ("waitForWizardCondition", json.dumps({
+                "condition": "worker_progress_ready",
             })),
             ("inspectWizardState", ""),
             ("setWizardTerminalTrace", json.dumps({
@@ -907,6 +1000,10 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         result = item.get("payload", {}).get("result", {})
         return result.get("runtimeDiagnostics", {}) if isinstance(result, dict) else {}
 
+    def inspect_result_from(item: dict) -> dict:
+        result = item.get("payload", {}).get("result", {})
+        return result if isinstance(result, dict) else {}
+
     def worker_ids(state: dict) -> list[str]:
         agents = state.get("agents", [])
         if not isinstance(agents, list):
@@ -946,10 +1043,23 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
                 count += 1
         return count
 
+    def waiting_local_worker_count(state: dict) -> int:
+        agents = state.get("agents", [])
+        if not isinstance(agents, list):
+            return 0
+        count = 0
+        for entry in agents:
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get("backend", "") or "") == "local-process" and entry.get("waitingForServer") is True:
+                count += 1
+        return count
+
     def live_worker_score(item: dict) -> tuple[int, int, int]:
         state = state_from(item)
         return (
             running_local_worker_count(state),
+            waiting_local_worker_count(state),
             len(local_process_worker_ids(state)),
             int(str(state.get("selectedTerminalAgentId", "") or "").startswith("worker-")),
         )
@@ -968,7 +1078,8 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         for item in inspect_results
     )
     local_worker_count = len(local_process_worker_ids(live_worker_state))
-    running_local_workers_ok = running_local_worker_count(live_worker_state) >= 3
+    waiting_local_workers = waiting_local_worker_count(live_worker_state)
+    running_local_workers_ok = (running_local_worker_count(live_worker_state) + waiting_local_workers) >= 3
     worker_process_registry = live_worker_diagnostics.get("processRegistryIds", [])
     if not isinstance(worker_process_registry, list) or not worker_process_registry:
         worker_process_registry = runtime_diagnostics.get("processRegistryIds", [])
@@ -1037,6 +1148,15 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
     terminal_panel_ok = bool(presentation.get("hasTerminalPanel")) and (
         bool(presentation.get("terminalHasContent")) or bool(presentation.get("terminalPlaceholderVisible"))
     )
+    terminal_texts = []
+    for payload in (
+        live_worker_result.get("payload", {}),
+        inspect_results[-1].get("payload", {}),
+    ):
+        terminal_texts.extend(text.lower() for text in _wizard_terminal_texts_from_response(payload))
+    stdin_wait_banner_seen = any("reading additional input from stdin" in text for text in terminal_texts)
+    terminal_progress_seen = _wizard_terminal_progress_seen(terminal_texts)
+    stdin_wait_banner_ok = (not stdin_wait_banner_seen) or terminal_progress_seen
     meaningful_shell_content = any(bool(presentation.get(key)) for key in (
         "chatHasContent",
         "summaryHasContent",
@@ -1229,6 +1349,7 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
             and chat_panel_ok
             and summary_panel_ok
             and terminal_panel_ok
+            and stdin_wait_banner_ok
             and meaningful_shell_content
             and tree_root_ok
             and tree_agents_ok
@@ -1257,6 +1378,7 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         "select_first_worker_ok": select_first_worker_ok,
         "local_worker_count": local_worker_count,
         "running_local_workers_ok": running_local_workers_ok,
+        "waiting_local_worker_count": waiting_local_workers,
         "worker_process_registry_ok": worker_process_registry_ok,
         "worker_processes_match_state": worker_processes_match_state,
         "persisted_snapshot_ok": persisted_snapshot_ok,
@@ -1273,6 +1395,9 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         "chat_panel_ok": chat_panel_ok,
         "summary_panel_ok": summary_panel_ok,
         "terminal_panel_ok": terminal_panel_ok,
+        "stdin_wait_banner_seen": stdin_wait_banner_seen,
+        "terminal_progress_seen": terminal_progress_seen,
+        "stdin_wait_banner_ok": stdin_wait_banner_ok,
         "meaningful_shell_content": meaningful_shell_content,
         "tree_root_ok": tree_root_ok,
         "tree_agents_ok": tree_agents_ok,
@@ -1335,9 +1460,9 @@ def command_run_suite(args: argparse.Namespace) -> int:
     suite = state.get("suite", "codex")
 
     base_seq = int(state.get("last_request_seq", 0))
-    steps = suite_requests_for(suite) if suite == "team-app" else [
+    steps = suite_requests_for(suite, state) if suite == "team-app" else [
         ("ping", ""),
-        *suite_requests_for(suite),
+        *suite_requests_for(suite, state),
     ]
     results = []
     next_seq = base_seq
@@ -1443,6 +1568,9 @@ def build_parser() -> argparse.ArgumentParser:
     prepare.add_argument("--suite", default="codex", choices=["codex", "claude", "wizard", "team-app"])
     prepare.add_argument("--workspace-path", default=str(ROOT), help="Workspace folder to mount in the isolated VS Code profile.")
     prepare.add_argument("--run-id", default="", help="Optional explicit run id.")
+    prepare.add_argument("--wizard-launcher", default="", help="Optional Wizard launcher preset/command for the wizard suite, for example codex or claude.")
+    prepare.add_argument("--wizard-model", default="", help="Optional Wizard model override for the wizard suite.")
+    prepare.add_argument("--wizard-reasoning-effort", default="", help="Optional Wizard reasoning effort override for the wizard suite.")
     prepare.set_defaults(func=command_prepare)
 
     launch = sub.add_parser("launch", help="Launch VS Code against a prepared harness run.")

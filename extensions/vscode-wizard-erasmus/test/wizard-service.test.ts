@@ -84,6 +84,7 @@ describe('buildLocalAgentLaunchSpec', () => {
             '/repo',
             '--config',
             'profile=dev',
+            'exec',
             '--dangerously-bypass-approvals-and-sandbox',
             '--model',
             'gpt-5.4',
@@ -91,6 +92,7 @@ describe('buildLocalAgentLaunchSpec', () => {
             'model_reasoning_effort="high"',
             'Ship it',
         ]);
+        assert.equal(launch.closeStdinOnStart, true);
     });
 
     it('recognizes codex family from a quoted Windows path and preserves the path', () => {
@@ -109,6 +111,7 @@ describe('buildLocalAgentLaunchSpec', () => {
         assert.deepEqual(launch.args, [
             '--cd',
             'C:\\repo root',
+            'exec',
             '--dangerously-bypass-approvals-and-sandbox',
             '--model',
             'gpt-5.4',
@@ -116,6 +119,7 @@ describe('buildLocalAgentLaunchSpec', () => {
             'model_reasoning_effort="xhigh"',
             'Fix the build',
         ]);
+        assert.equal(launch.closeStdinOnStart, true);
     });
 
     it('recognizes claude family from an absolute path and keeps its prompt flag', () => {
@@ -141,6 +145,7 @@ describe('buildLocalAgentLaunchSpec', () => {
             '-p',
             'Review the patch',
         ]);
+        assert.equal(launch.closeStdinOnStart, false);
     });
 });
 

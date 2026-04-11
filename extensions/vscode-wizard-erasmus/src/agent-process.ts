@@ -12,6 +12,20 @@ export interface AgentProcessOptions {
     cwd: string;
     role: string;
     subtask: string;
+    closeStdinOnStart?: boolean;
+}
+
+function shouldUseShellForCli(cli: string): boolean {
+    if (process.platform !== 'win32') {
+        return false;
+    }
+
+    const normalized = cli.trim().toLowerCase();
+    if (!normalized) {
+        return true;
+    }
+
+    return normalized.endsWith('.cmd') || normalized.endsWith('.bat') || !normalized.includes('.');
 }
 
 // ── Ring buffer ─────────────────────────────────────────────────────
@@ -73,6 +87,7 @@ export class AgentProcess implements vscode.Disposable {
     readonly cli: string;
     readonly args: string[];
     readonly cwd: string;
+    readonly closeStdinOnStart: boolean;
     readonly startedAt = Date.now();
 
     private _status: AgentStatus = 'starting';
@@ -94,6 +109,7 @@ export class AgentProcess implements vscode.Disposable {
         this.cli = options.cli;
         this.args = [...options.args];
         this.cwd = options.cwd;
+        this.closeStdinOnStart = options.closeStdinOnStart === true;
 
         this.doSpawn(options);
     }
@@ -130,13 +146,14 @@ export class AgentProcess implements vscode.Disposable {
 
     private doSpawn(options: AgentProcessOptions): void {
         try {
-            // On Windows, npm-installed CLIs are often .cmd stubs, so we keep shell: true.
-            // Callers are responsible for shaping args per launcher family.
+            // Keep argv intact on Unix-like systems so prompts are not re-parsed by a shell.
+            // On Windows, npm-installed CLIs are often .cmd wrappers, so we still need the shell.
+            const stdinMode = this.closeStdinOnStart ? 'ignore' : 'pipe';
             this.child = spawn(options.cli, options.args, {
                 cwd: options.cwd,
-                stdio: ['pipe', 'pipe', 'pipe'],
+                stdio: [stdinMode, 'pipe', 'pipe'],
                 windowsHide: true,
-                shell: true,
+                shell: shouldUseShellForCli(options.cli),
                 env: { ...process.env, FORCE_COLOR: '0' },
             });
             this.installStdinGuard();
