@@ -599,6 +599,7 @@ def suite_requests_for(suite: str) -> list[tuple[str, str]]:
                 "enabled": True,
             })),
             ("inspectWizardState", ""),
+            ("inspectWizardShellPresentation", ""),
             ("getWindowState", ""),
         ]
     if suite == "codex":
@@ -650,9 +651,41 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
             "reason": "missing wizard inspectState result",
         }
 
+    presentation_result = next(
+        (
+            item for item in results
+            if item.get("action") == "inspectWizardShellPresentation"
+            and item.get("payload", {}).get("executed") == "wizard-erasmus.inspectShellPresentation"
+        ),
+        None,
+    )
+    if presentation_result is None:
+        return {
+            "ok": False,
+            "reason": "missing wizard inspectShellPresentation result",
+        }
+
     state = inspect_result.get("payload", {}).get("result", {}).get("state", {})
     runtime_mode_ok = state.get("runtimeMode") in {"console", "standalone"}
     terminal_trace_enabled = bool(state.get("terminalShowLowSignal"))
+    presentation_payload = presentation_result.get("payload", {}).get("result", {})
+    presentation = presentation_payload.get("presentation", {})
+    shell_view_resolved = bool(presentation_payload.get("viewResolved"))
+    rendered_html_length = int(presentation_payload.get("renderedHtmlLength", 0) or 0)
+    chat_panel_ok = bool(presentation.get("hasChatPanel")) and (
+        bool(presentation.get("chatHasContent")) or bool(presentation.get("chatPlaceholderVisible"))
+    )
+    summary_panel_ok = bool(presentation.get("hasSummaryPanel")) and (
+        bool(presentation.get("summaryHasContent")) or bool(presentation.get("summaryPlaceholderVisible"))
+    )
+    terminal_panel_ok = bool(presentation.get("hasTerminalPanel")) and (
+        bool(presentation.get("terminalHasContent")) or bool(presentation.get("terminalPlaceholderVisible"))
+    )
+    meaningful_shell_content = any(bool(presentation.get(key)) for key in (
+        "chatHasContent",
+        "summaryHasContent",
+        "terminalHasContent",
+    ))
     harness_root = (run_root / "team-app").resolve()
     active_instances = state.get("activeInstances", [])
     harness_local_instance = any(
@@ -663,10 +696,26 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         for entry in active_instances
     )
     return {
-        "ok": runtime_mode_ok and harness_local_instance and terminal_trace_enabled,
+        "ok": (
+            runtime_mode_ok
+            and terminal_trace_enabled
+            and harness_local_instance
+            and shell_view_resolved
+            and rendered_html_length > 0
+            and chat_panel_ok
+            and summary_panel_ok
+            and terminal_panel_ok
+            and meaningful_shell_content
+        ),
         "actual_runtime_mode": state.get("runtimeMode", ""),
         "runtime_mode_ok": runtime_mode_ok,
         "terminal_trace_enabled": terminal_trace_enabled,
+        "shell_view_resolved": shell_view_resolved,
+        "rendered_html_length": rendered_html_length,
+        "chat_panel_ok": chat_panel_ok,
+        "summary_panel_ok": summary_panel_ok,
+        "terminal_panel_ok": terminal_panel_ok,
+        "meaningful_shell_content": meaningful_shell_content,
         "harness_local_instance": harness_local_instance,
         "active_instance_count": len(active_instances) if isinstance(active_instances, list) else 0,
     }

@@ -2,6 +2,31 @@ import * as vscode from 'vscode';
 
 import { TeamAppActiveInstance, TeamAppAgentNode, TeamAppPendingResumeAgent, TeamAppRecentRestoreEntry, TeamAppShellState } from './team-app-types';
 
+export interface TeamAppShellPresentation {
+    sessionTitle: string;
+    runtimeMode: string;
+    selectedAgentId: string;
+    selectedTerminalAgentId: string;
+    selectedAgentTitle: string;
+    terminalTraceVisible: boolean;
+    agentCount: number;
+    activeInstanceCount: number;
+    recentRestoreCount: number;
+    hasChatPanel: boolean;
+    chatLineCount: number;
+    chatHasContent: boolean;
+    chatPlaceholderVisible: boolean;
+    latestChatSnippet: string;
+    hasSummaryPanel: boolean;
+    summaryHasContent: boolean;
+    summaryPlaceholderVisible: boolean;
+    summarySnippet: string;
+    hasTerminalPanel: boolean;
+    terminalHasContent: boolean;
+    terminalPlaceholderVisible: boolean;
+    terminalSnippet: string;
+}
+
 function escapeHtml(value: string): string {
     return value
         .replace(/&/g, '&amp;')
@@ -144,6 +169,58 @@ function selectedAgentPanel(state: TeamAppShellState): string {
             <button class="btn btn-ghost" data-command="selected-agent-claude-code">Force Claude Code</button>
         </div>
     `;
+}
+
+function snippet(value: string, maxLength = 140): string {
+    const trimmed = value.replace(/\s+/g, ' ').trim();
+    if (trimmed.length <= maxLength) {
+        return trimmed;
+    }
+    return `${trimmed.slice(0, maxLength - 3)}...`;
+}
+
+function countAgents(agents: TeamAppAgentNode[]): number {
+    let total = 0;
+    const visit = (items: TeamAppAgentNode[]) => {
+        for (const agent of items) {
+            total += 1;
+            visit(agent.children);
+        }
+    };
+    visit(agents);
+    return total;
+}
+
+export function describeTeamAppShellPresentation(state: TeamAppShellState): TeamAppShellPresentation {
+    const selectedAgentTitle = state.selectedAgentDetails?.title
+        || state.agents[0]?.title
+        || state.selectedAgentId
+        || '';
+    const latestChatLine = state.chat.length > 0 ? state.chat[state.chat.length - 1] : undefined;
+    return {
+        sessionTitle: state.sessionTitle,
+        runtimeMode: state.runtimeMode,
+        selectedAgentId: state.selectedAgentId,
+        selectedTerminalAgentId: state.selectedTerminalAgentId,
+        selectedAgentTitle,
+        terminalTraceVisible: state.terminalShowLowSignal,
+        agentCount: countAgents(state.agents),
+        activeInstanceCount: state.activeInstances.length,
+        recentRestoreCount: state.recentRestoreSessions.length,
+        hasChatPanel: true,
+        chatLineCount: state.chat.length,
+        chatHasContent: state.chat.length > 0,
+        chatPlaceholderVisible: state.chat.length === 0,
+        latestChatSnippet: latestChatLine ? snippet(latestChatLine.text || '') : '',
+        hasSummaryPanel: true,
+        summaryHasContent: Boolean(state.summaryText.trim()),
+        summaryPlaceholderVisible: !state.summaryText.trim(),
+        summarySnippet: snippet(state.summaryText),
+        hasTerminalPanel: true,
+        terminalHasContent: Boolean(state.terminalBody.trim()),
+        terminalPlaceholderVisible: !state.terminalBody.trim(),
+        terminalSnippet: snippet(state.terminalBody),
+    };
 }
 
 export function renderTeamAppShell(

@@ -1,7 +1,26 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
+const moduleCtor = require('module') as { _load: (...args: unknown[]) => unknown };
+const moduleLoad = moduleCtor._load.bind(moduleCtor);
+
+moduleCtor._load = function patchedLoad(request: unknown, parent: unknown, isMain: unknown) {
+    if (request === 'vscode') {
+        return {
+            Uri: {
+                joinPath: (...args: unknown[]) => ({
+                    toString: () => args.join('/'),
+                }),
+            },
+        };
+    }
+    return moduleLoad(request, parent, isMain);
+};
+
 import { disconnectedShellState, shellStateFromInspect } from '../src/team-app-shell-state';
+import { describeTeamAppShellPresentation } from '../src/team-app-shell-render';
+
+moduleCtor._load = moduleLoad;
 
 describe('team-app shell state', () => {
     it('maps inspect payloads into Team App shell state', () => {
@@ -136,5 +155,48 @@ describe('team-app shell state', () => {
         assert.equal(state.runtimeMode, 'console');
         assert.equal(state.runtimePath, '/repo/build-host/wizard_team_app_console');
         assert.match(state.statusLine, /Launch it/);
+    });
+
+    it('describes shell presentation from the mapped shell state', () => {
+        const state = shellStateFromInspect(
+            {
+                repoRoot: '/repo',
+                runtimeMode: 'console',
+                runtimePath: '/repo/build-host/wizard_team_app_console',
+                automationPrefix: '_test',
+            },
+            {
+                snapshot: {
+                    session_title: 'Session B',
+                    phase: 'running',
+                    selected_agent: 'worker-1',
+                    selected_terminal_id: 'worker-1',
+                    terminal_show_low_signal: false,
+                    active_provider_by_agent: { 'worker-1': 'codex' },
+                    session_backend_by_agent: { 'worker-1': 'pty' },
+                    agent_status_by_agent: { 'worker-1': 'running' },
+                    tree_children_by_agent: { 'worker-1': [] },
+                },
+                summary_text: 'Summary body',
+                terminals_by_agent: {
+                    'worker-1': 'terminal output',
+                },
+                chat: [
+                    { sender: 'Worker 1', text: 'hello from chat' },
+                ],
+            },
+        );
+
+        const presentation = describeTeamAppShellPresentation(state);
+
+        assert.equal(presentation.sessionTitle, 'Session B');
+        assert.equal(presentation.runtimeMode, 'console');
+        assert.equal(presentation.chatHasContent, true);
+        assert.equal(presentation.summaryHasContent, true);
+        assert.equal(presentation.terminalHasContent, true);
+        assert.equal(presentation.terminalTraceVisible, false);
+        assert.match(presentation.latestChatSnippet, /hello from chat/);
+        assert.match(presentation.summarySnippet, /Summary body/);
+        assert.match(presentation.terminalSnippet, /terminal output/);
     });
 });

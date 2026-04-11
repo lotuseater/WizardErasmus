@@ -61,6 +61,15 @@ function loadExtensionWithMocks() {
                 sessionTitle: 'Shell Session',
                 phase: 'idle',
                 agents: [],
+                chat: [{ sender: 'Erasmus', text: 'Shell chat line' }],
+                summaryText: 'Shell summary text',
+                terminalBody: 'Shell terminal output',
+                selectedAgentId: 'erasmus',
+                selectedTerminalAgentId: 'erasmus',
+                selectedAgentDetails: {
+                    agentId: 'erasmus',
+                    title: 'Erasmus',
+                },
                 activeInstances: [],
                 recentRestoreSessions: [],
                 runtimeStatus: 'Disconnected',
@@ -176,6 +185,12 @@ function loadExtensionWithMocks() {
         dispose(): void {}
         async open() {
             this.openCalls += 1;
+        }
+        inspectPresentation() {
+            return {
+                viewResolved: true,
+                renderedHtmlLength: 2048,
+            };
         }
     }
 
@@ -350,6 +365,7 @@ describe('extension integration', () => {
             'wizard-erasmus.restoreSession',
             'wizard-erasmus.refreshTeams',
             'wizard-erasmus.inspectState',
+            'wizard-erasmus.inspectShellPresentation',
             'wizard-erasmus.getShellState',
             'wizard-erasmus.focusAgent',
             'wizard-erasmus.runHealthCheck',
@@ -470,6 +486,43 @@ describe('extension integration', () => {
         await harness.commandHandlers.get('wizard-erasmus.toggleTerminalTrace')?.(true);
 
         assert.deepEqual(harness.client.terminalTraceValues, [true]);
+    });
+
+    it('returns a structured shell presentation snapshot for harness callers', async () => {
+        const harness = loadExtensionWithMocks();
+        harness.extension.activate(harness.context as never);
+
+        const result = await harness.commandHandlers.get('wizard-erasmus.inspectShellPresentation')?.();
+
+        assert.deepEqual(result, {
+            viewResolved: true,
+            renderedHtmlLength: 2048,
+            presentation: {
+                sessionTitle: 'Shell Session',
+                runtimeMode: 'console',
+                selectedAgentId: 'erasmus',
+                selectedTerminalAgentId: 'erasmus',
+                selectedAgentTitle: 'Erasmus',
+                terminalTraceVisible: false,
+                agentCount: 0,
+                activeInstanceCount: 0,
+                recentRestoreCount: 0,
+                hasChatPanel: true,
+                chatLineCount: 1,
+                chatHasContent: true,
+                chatPlaceholderVisible: false,
+                latestChatSnippet: 'Shell chat line',
+                hasSummaryPanel: true,
+                summaryHasContent: true,
+                summaryPlaceholderVisible: false,
+                summarySnippet: 'Shell summary text',
+                hasTerminalPanel: true,
+                terminalHasContent: true,
+                terminalPlaceholderVisible: false,
+                terminalSnippet: 'Shell terminal output',
+            },
+        });
+        assert.equal(harness.shellProvider.openCalls, 1);
     });
 
     it('routes runtime-native recovery actions through the Team App client', async () => {

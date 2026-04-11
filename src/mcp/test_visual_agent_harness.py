@@ -80,6 +80,7 @@ def test_suite_requests_for_returns_expected_steps():
         "sendWizardFollowUp",
         "setWizardTerminalTrace",
         "inspectWizardState",
+        "inspectWizardShellPresentation",
         "getWindowState",
     ]
     assert json.loads(wizard_steps[3][1])["prompt"]
@@ -234,11 +235,34 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                 },
             },
         },
+        {
+            "action": "inspectWizardShellPresentation",
+            "payload": {
+                "executed": "wizard-erasmus.inspectShellPresentation",
+                "result": {
+                    "viewResolved": True,
+                    "renderedHtmlLength": 3200,
+                    "presentation": {
+                        "hasChatPanel": True,
+                        "chatHasContent": True,
+                        "chatPlaceholderVisible": False,
+                        "hasSummaryPanel": True,
+                        "summaryHasContent": True,
+                        "summaryPlaceholderVisible": False,
+                        "hasTerminalPanel": True,
+                        "terminalHasContent": True,
+                        "terminalPlaceholderVisible": False,
+                    },
+                },
+            },
+        },
     ])
 
     assert validation["ok"] is True
     assert validation["runtime_mode_ok"] is True
     assert validation["terminal_trace_enabled"] is True
+    assert validation["shell_view_resolved"] is True
+    assert validation["meaningful_shell_content"] is True
     assert validation["harness_local_instance"] is True
 
 
@@ -267,10 +291,32 @@ def test_validate_suite_results_rejects_nonlocal_wizard_instance(tmp_path):
                 },
             },
         },
+        {
+            "action": "inspectWizardShellPresentation",
+            "payload": {
+                "executed": "wizard-erasmus.inspectShellPresentation",
+                "result": {
+                    "viewResolved": False,
+                    "renderedHtmlLength": 0,
+                    "presentation": {
+                        "hasChatPanel": True,
+                        "chatHasContent": False,
+                        "chatPlaceholderVisible": True,
+                        "hasSummaryPanel": True,
+                        "summaryHasContent": False,
+                        "summaryPlaceholderVisible": True,
+                        "hasTerminalPanel": True,
+                        "terminalHasContent": False,
+                        "terminalPlaceholderVisible": True,
+                    },
+                },
+            },
+        },
     ])
 
     assert validation["ok"] is False
     assert validation["terminal_trace_enabled"] is False
+    assert validation["shell_view_resolved"] is False
     assert validation["harness_local_instance"] is False
 
 

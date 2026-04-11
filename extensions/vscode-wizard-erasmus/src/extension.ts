@@ -4,6 +4,7 @@ import { TeamAppClient } from './team-app-client';
 import { TeamAppResolvedRuntime } from './team-app-types';
 import { TeamAppSessionTreeProvider } from './team-app-session-tree';
 import { TeamAppShellViewProvider, TEAM_APP_SHELL_VIEW_ID } from './team-app-shell-view';
+import { describeTeamAppShellPresentation } from './team-app-shell-render';
 import { resolveTeamAppRuntime } from './team-app-resolver';
 
 let treeProvider: TeamAppSessionTreeProvider | undefined;
@@ -326,6 +327,20 @@ export function activate(context: vscode.ExtensionContext) {
             restoreSession(typeof args[0] === 'string' ? args[0] : undefined)),
         registerCommand('wizard-erasmus.refreshTeams', async () => client.refresh({ autoLaunch: false })),
         registerCommand('wizard-erasmus.inspectState', async () => client.exportInspectPayload()),
+        registerCommand('wizard-erasmus.inspectShellPresentation', async () => {
+            await shellProvider.open();
+            await client.refresh({ autoLaunch: false });
+            const providerSnapshot = (shellProvider as unknown as {
+                inspectPresentation?: () => Record<string, unknown>;
+            }).inspectPresentation?.() || {
+                viewResolved: false,
+                renderedHtmlLength: 0,
+            };
+            return {
+                ...providerSnapshot,
+                presentation: describeTeamAppShellPresentation(client.getState()),
+            };
+        }),
         registerCommand('wizard-erasmus.getShellState', async () => {
             await client.refresh({ autoLaunch: false });
             return client.getState();
