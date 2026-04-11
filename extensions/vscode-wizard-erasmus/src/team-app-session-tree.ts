@@ -69,6 +69,9 @@ interface TreeNodeSnapshot {
     description: string;
     contextValue: string;
     tooltip: string;
+    command: string;
+    commandTitle: string;
+    commandArguments: string[];
     depth: number;
     childCount: number;
 }
@@ -209,6 +212,11 @@ export class TeamAppSessionTreeProvider implements vscode.TreeDataProvider<TreeN
                         : item.tooltip && 'value' in item.tooltip
                             ? String((item.tooltip as { value?: unknown }).value || '')
                             : '',
+                command: item.command?.command || '',
+                commandTitle: item.command?.title || '',
+                commandArguments: Array.isArray(item.command?.arguments)
+                    ? item.command!.arguments.map((value) => String(value))
+                    : [],
                 depth,
                 childCount: children.length,
             };

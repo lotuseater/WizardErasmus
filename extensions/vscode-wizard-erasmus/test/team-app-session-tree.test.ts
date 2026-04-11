@@ -189,12 +189,37 @@ describe('team-app-session-tree', () => {
         assert.equal(activeChildren.length, 1);
         assert.equal(activeChildren[0].description, 'console · running');
         assert.match(String(activeChildren[0].tooltip), /restore \/tmp\/wizard_runs\/restore\.json/);
+        assert.deepEqual(activeChildren[0].command, {
+            command: 'wizard-erasmus.attachActiveInstance',
+            title: 'Attach Active Instance',
+            arguments: ['instance-1'],
+        });
 
         const restoreChildren = provider.getChildren(roots[3] as never) as unknown as Array<Record<string, unknown>>;
         assert.equal(restoreChildren.length, 1);
         assert.equal(restoreChildren[0].label, 'Restore A');
         assert.match(String(restoreChildren[0].description), /saved/);
         assert.match(String(restoreChildren[0].tooltip), /Resume the review lane\./);
+        assert.deepEqual(restoreChildren[0].command, {
+            command: 'wizard-erasmus.restoreSessionFromEntry',
+            title: 'Restore Session',
+            arguments: ['/tmp/restore-a.json'],
+        });
+    });
+
+    it('wires agent nodes for direct session-tree navigation', () => {
+        const mod = loadModule();
+        const client = makeClient();
+        const provider = new mod.TeamAppSessionTreeProvider(client as never);
+
+        const roots = provider.getChildren() as unknown as Array<Record<string, unknown>>;
+        const agentChildren = provider.getChildren(roots[2] as never) as unknown as Array<Record<string, unknown>>;
+        assert.equal(agentChildren.length, 1);
+        assert.deepEqual(agentChildren[0].command, {
+            command: 'wizard-erasmus.focusAgent',
+            title: 'Focus Agent',
+            arguments: ['erasmus'],
+        });
     });
 
     it('builds a structured inspection snapshot for harness callers', () => {
@@ -209,12 +234,16 @@ describe('team-app-session-tree', () => {
 
         assert.equal(rootItems.length, 4);
         assert.equal(rootItems[0]?.contextValue, 'wizard-session-root');
+        assert.equal(rootItems[0]?.command, 'wizard-erasmus.openMainView');
         assert.equal((snapshot.session as Record<string, unknown>).description, 'running · console · 2 pending · 1 incidents');
         assert.equal(agents.length, 2);
         assert.equal(agents[0]?.contextValue, 'wizard-agent');
+        assert.equal(agents[0]?.command, 'wizard-erasmus.focusAgent');
+        assert.deepEqual(agents[0]?.commandArguments, ['erasmus']);
         assert.equal(agents[0]?.depth, 0);
         assert.equal(agents[1]?.depth, 1);
         assert.equal(activeInstances[0]?.contextValue, 'wizard-active-instance');
+        assert.equal(activeInstances[0]?.command, 'wizard-erasmus.attachActiveInstance');
     });
 });
 

@@ -97,6 +97,10 @@
         "title": "Wizard: Send Terminal Input"
       },
       {
+        "command": "wizard-erasmus.selectTerminalAgent",
+        "title": "Wizard: Show Agent Terminal"
+      },
+      {
         "command": "wizard-erasmus.setSelectedAgentModel",
         "title": "Wizard: Set Selected Agent Model"
       },
@@ -147,6 +151,10 @@
       {
         "command": "wizard-erasmus.restoreSession",
         "title": "Wizard: Restore Session"
+      },
+      {
+        "command": "wizard-erasmus.restoreSessionFromEntry",
+        "title": "Wizard: Restore Saved Session"
       },
       {
         "command": "wizard-erasmus.refreshTeams",
@@ -275,6 +283,38 @@
           "command": "wizard-erasmus.restoreLatestSession",
           "when": "view == wizard-erasmus.shell || view == wizard-erasmus.teams",
           "group": "navigation@8"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "wizard-erasmus.openMainView",
+          "when": "view == wizard-erasmus.teams && viewItem == wizard-session-root",
+          "group": "inline@1"
+        },
+        {
+          "command": "wizard-erasmus.refreshTeams",
+          "when": "view == wizard-erasmus.teams && viewItem == wizard-session-root",
+          "group": "inline@2"
+        },
+        {
+          "command": "wizard-erasmus.attachActiveInstance",
+          "when": "view == wizard-erasmus.teams && viewItem == wizard-active-instance",
+          "group": "inline@1"
+        },
+        {
+          "command": "wizard-erasmus.focusAgent",
+          "when": "view == wizard-erasmus.teams && viewItem == wizard-agent",
+          "group": "inline@1"
+        },
+        {
+          "command": "wizard-erasmus.selectTerminalAgent",
+          "when": "view == wizard-erasmus.teams && viewItem == wizard-agent",
+          "group": "inline@2"
+        },
+        {
+          "command": "wizard-erasmus.restoreSessionFromEntry",
+          "when": "view == wizard-erasmus.teams && viewItem == wizard-restore",
+          "group": "inline@1"
         }
       ]
     },
