@@ -1,8 +1,8 @@
 # Wizard Erasmus
 
-Wizard Erasmus is a C++23 secure AI assistant and desktop orchestration platform. Its flagship user-facing component is the **Team App** — a Win32/macOS desktop application that drives teams of agent processes (Erasmus the planner, Fenrus the reviewer, and workers/subworkers) through a visual chat, terminal, and summary interface.
+Wizard Erasmus is a C++23 secure AI assistant and desktop orchestration platform. Its main user-facing surfaces are the **Team App** and the **Wizard Erasmus VS Code extension**. Both now share the same runtime concepts: a live chat timeline, summary, agent terminals, restore flow, and runtime-control actions.
 
-This README covers the Team App: how to build it, how to use it, and where to find the binary. For architecture, protocols, and internals see [src/team_app/README.md](src/team_app/README.md).
+This README focuses on the Team App plus the modern in-editor shell. For architecture, protocols, and internals see [src/team_app/README.md](src/team_app/README.md).
 
 ## What the Team App does
 
@@ -14,6 +14,15 @@ This README covers the Team App: how to build it, how to use it, and where to fi
 6. **Terminals** tab shows one readable terminal view per agent over the live transcript.
 7. **Summary** tab renders the final report as structured rich text when the run completes.
 8. **Restore...** reopens one of the 5 most recent Team App sessions from the toolbar.
+
+## What the VS Code Extension does
+
+- keeps the Wizard runtime inside VS Code by default through the extension-local shell
+- shows chat, summary, and per-agent terminals in one in-editor view
+- exposes the same core runtime controls you use in Team App, including restore, health sweep, oversight, terminal trace, launcher forcing, and model override
+- uses the **Sessions** tree as both a status view and a control surface
+
+Extension-specific details live in [extensions/vscode-wizard-erasmus/README.md](extensions/vscode-wizard-erasmus/README.md).
 
 ## Where to find it
 
@@ -126,6 +135,7 @@ build-mac/debug/wizard_team_app.app/Contents/MacOS/wizard_team_app \
 - Click any agent in the tree on the left to see that agent's live output in **Terminals**.
 - In the VS Code `Wizard Erasmus` extension, the default path is now the **extension-local in-editor runtime**: chat, summary, and agent terminals stay inside VS Code without opening the standalone Team App window unless you explicitly switch the runtime mode.
 - Use the **Sessions** tree the same way there: clicking an agent focuses it in the in-editor runtime shell, and the tree item context menu exposes agent-scoped actions like interrupt, launcher reset, and model-family forcing.
+- For isolated visual testing of the extension, use [docs/visual_harness.md](docs/visual_harness.md) instead of the live profile.
 - Use the chat input at the bottom to reply to the leaders while the run is in progress.
 - Click **Restore...** in the toolbar to pick one of the 5 most recent saved sessions and continue it in a fresh window.
 
@@ -171,6 +181,9 @@ git push origin master
 | [src/team_app/](src/team_app/) | Team App Windows sources, automation layer, docs |
 | [src/team_app_mac/](src/team_app_mac/) | macOS AppKit port sources |
 | [src/mcp/](src/mcp/) | Python MCP server that exposes Wizard tooling to Claude Code |
+| [extensions/vscode-wizard-erasmus/](extensions/vscode-wizard-erasmus/) | In-editor Wizard runtime shell for VS Code |
+| [extensions/vscode-wizard-harness-control/](extensions/vscode-wizard-harness-control/) | Dev-only companion extension for isolated harness control |
+| [docs/visual_harness.md](docs/visual_harness.md) | Safe isolated UI-validation flow for Codex, Claude, Wizard, and Team App |
 | [CMakeLists.txt](CMakeLists.txt) / [CMakePresets.json](CMakePresets.json) | Top-level build configuration |
 | [build_team_app.bat](build_team_app.bat) | Windows one-shot build-and-launch helper |
 | [build_team_app_mac.sh](build_team_app_mac.sh) | macOS one-shot build-and-launch helper |
