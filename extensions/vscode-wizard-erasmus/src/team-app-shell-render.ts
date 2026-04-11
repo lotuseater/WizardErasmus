@@ -181,8 +181,8 @@ export function renderTeamAppShell(
 
     <section class="panel-section fade-in">
         <div class="toolbar responsive-grid responsive-2col">
-            <button class="btn" data-command="launch">Launch Runtime</button>
-            <button class="btn btn-secondary" data-command="launch-window">Launch Another Session</button>
+            <button class="btn" data-command="launch">Start In-Editor Runtime</button>
+            <button class="btn btn-secondary" data-command="launch-window">Start Parallel Runtime</button>
             <button class="btn btn-secondary" data-command="attach-latest">Attach Latest</button>
             <button class="btn btn-secondary" data-command="restore-latest">Restore Latest</button>
             <button class="btn btn-danger" data-command="close-runtime">Close Runtime</button>
@@ -194,6 +194,7 @@ export function renderTeamAppShell(
             <div><strong>Runtime:</strong> ${escapeHtml(state.runtimePath || 'unresolved')}</div>
             <div><strong>Repo:</strong> ${escapeHtml(state.repoRoot || 'unresolved')}</div>
             <div><strong>Active instances:</strong> ${escapeHtml(String(state.activeInstanceCount))}</div>
+            <div><strong>Mode:</strong> ${escapeHtml(state.runtimeMode === 'console' ? 'in-editor console runtime' : state.runtimeMode)}</div>
         </div>
         ${state.lastError ? `<p class="error-box">${escapeHtml(state.lastError)}</p>` : ''}
     </section>

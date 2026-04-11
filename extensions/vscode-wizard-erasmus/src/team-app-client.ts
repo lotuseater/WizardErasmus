@@ -105,7 +105,11 @@ export class TeamAppClient implements vscode.Disposable {
             await this.context.workspaceState.update(ACTIVE_CONNECTION_KEY, null);
             return undefined;
         }
-        this.connection = saved;
+        this.connection = {
+            ...saved,
+            runtimeMode: saved.runtimeMode || 'console',
+            runtimePath: saved.runtimePath || '',
+        };
         this.lastSeq = await this.maxKnownSeq(saved.respPath);
         return saved;
     }
@@ -138,7 +142,7 @@ export class TeamAppClient implements vscode.Disposable {
             respPath: entry.resp_path,
             eventsPath: entry.events_path,
             repoRoot: resolvedRuntime?.repoRoot || this.currentState.repoRoot || '',
-            runtimeMode: resolvedRuntime?.mode || 'standalone',
+            runtimeMode: entry.runtime_mode || resolvedRuntime?.mode || 'console',
             runtimePath: resolvedRuntime?.executablePath || '',
             pid: entry.pid || undefined,
             instanceId: entry.instance_id || entry.session_id || undefined,

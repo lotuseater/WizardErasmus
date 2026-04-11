@@ -151,6 +151,7 @@ private:
     void setAgentModelOverride(const std::string& agent_id,
                                const std::string& model) override;
     [[nodiscard]] std::string currentPhaseLabel() const override;
+    [[nodiscard]] std::string runtimeModeLabel() const override;
     [[nodiscard]] std::string buildSnapshotJson() override;
     [[nodiscard]] nlohmann::json buildChatSnapshot() const override;
     [[nodiscard]] std::string summaryTextUtf8() const override;

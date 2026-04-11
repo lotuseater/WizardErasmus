@@ -44,7 +44,7 @@
     "viewsWelcome": [
       {
         "view": "wizard-erasmus.shell",
-        "contents": "Run the Wizard runtime inside VS Code from this shell.\n[Launch Runtime](command:wizard-erasmus.launchRuntime)\n[Start Session](command:wizard-erasmus.startSession)"
+        "contents": "Run the Wizard runtime inside VS Code from this shell.\n[Start In-Editor Runtime](command:wizard-erasmus.launchRuntime)\n[Start Session](command:wizard-erasmus.startSession)"
       },
       {
         "view": "wizard-erasmus.teams",
@@ -59,17 +59,17 @@
       },
       {
         "command": "wizard-erasmus.launchRuntime",
-        "title": "Wizard: Launch Runtime",
+        "title": "Wizard: Start In-Editor Runtime",
         "icon": "$(play)"
       },
       {
         "command": "wizard-erasmus.launchTeamApp",
-        "title": "Wizard: Launch Runtime (Legacy Alias)",
+        "title": "Wizard: Start In-Editor Runtime (Legacy Alias)",
         "icon": "$(play)"
       },
       {
         "command": "wizard-erasmus.launchAdditionalInstance",
-        "title": "Wizard: Launch Additional Runtime Session"
+        "title": "Wizard: Start Parallel Runtime"
       },
       {
         "command": "wizard-erasmus.attachActiveInstance",
@@ -289,9 +289,9 @@
         },
         "wizard-erasmus.teamApp.mode": {
           "type": "string",
-          "default": "auto",
+          "default": "console",
           "enum": ["auto", "standalone", "console"],
-          "description": "Preferred Wizard runtime mode. Auto prefers the console runtime inside VS Code and falls back to the standalone app runtime."
+          "description": "Preferred Wizard runtime mode. Console keeps the Wizard shell inside VS Code. Auto prefers the console runtime and only falls back to the standalone app if needed."
         },
         "wizard-erasmus.teamApp.standalonePath": {
           "type": "string",

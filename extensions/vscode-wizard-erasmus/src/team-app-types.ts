@@ -30,6 +30,7 @@ export interface TeamAppStoredConnection extends TeamAppAutomationPaths {
 }
 
 export interface TeamAppActiveInstance {
+    runtime_mode: TeamAppRuntimeMode;
     instance_id: string;
     session_id: string;
     automation_prefix: string;

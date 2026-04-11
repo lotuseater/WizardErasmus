@@ -45,6 +45,13 @@ function withResolverMocks<T>(repoRoot: string, run: (resolver: typeof import('.
 }
 
 describe('team-app resolver', () => {
+    it('defaults the extension runtime mode to console', () => {
+        withResolverMocks('/repo', (resolver) => {
+            const settings = resolver.loadTeamAppSettings({} as never);
+            assert.equal(settings.mode, 'console');
+        });
+    });
+
     it('builds isolated automation paths', () => {
         withResolverMocks('/repo', (resolver) => {
             const paths = resolver.buildAutomationPaths('_demo', '/tmp/wizard-harness');
@@ -62,6 +69,7 @@ describe('team-app resolver', () => {
         const beaconPath = path.join(beaconDir, 'active_instances.json');
         fs.writeFileSync(beaconPath, JSON.stringify([
             {
+                runtime_mode: 'console',
                 instance_id: 'instance-1',
                 session_id: 'session-1',
                 automation_prefix: '_auto_1',
@@ -87,6 +95,7 @@ describe('team-app resolver', () => {
             withResolverMocks('/repo', (resolver) => {
                 const entries = resolver.readActiveInstances();
                 assert.equal(entries.length, 1);
+                assert.equal(entries[0].runtime_mode, 'console');
                 assert.equal(entries[0].instance_id, 'instance-1');
                 assert.equal(entries[0].cmd_path, '/tmp/a_cmd.json');
             });

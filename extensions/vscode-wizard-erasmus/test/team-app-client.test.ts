@@ -146,6 +146,7 @@ describe('team-app client', () => {
         const output = { appendLine() {} };
 
         const activeInstances = [{
+            runtime_mode: 'standalone' as const,
             instance_id: 'saved-instance',
             session_id: 'saved-session',
             automation_prefix: 'saved',
@@ -208,6 +209,7 @@ describe('team-app client', () => {
         const second = makeConnection(tempRoot, 'second');
         const instances = [
             {
+                runtime_mode: 'standalone' as const,
                 instance_id: 'instance-1',
                 session_id: 'session-1',
                 automation_prefix: 'first',
@@ -225,6 +227,7 @@ describe('team-app client', () => {
                 last_activity_ts: 10,
             },
             {
+                runtime_mode: 'standalone' as const,
                 instance_id: 'instance-2',
                 session_id: 'session-2',
                 automation_prefix: 'second',
@@ -267,6 +270,7 @@ describe('team-app client', () => {
         await responder;
 
         assert.equal(state.sessionTitle, 'Attached Session');
+        assert.equal(state.runtimeMode, 'standalone');
         assert.equal(store.get(ACTIVE_CONNECTION_KEY) !== undefined, true);
         assert.equal(JSON.parse(fs.readFileSync(second.cmdPath, 'utf-8')).cmd, 'inspect');
 
@@ -278,6 +282,7 @@ describe('team-app client', () => {
         const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-team-app-client-'));
         const connection = makeConnection(tempRoot, 'console');
         const instances = [{
+            runtime_mode: 'console' as const,
             instance_id: 'console-instance',
             session_id: 'console-session',
             automation_prefix: 'console',
@@ -419,6 +424,7 @@ describe('team-app client', () => {
 
         const activeInstances = [
             {
+                runtime_mode: 'standalone' as const,
                 instance_id: 'foreign-instance',
                 session_id: 'foreign-session',
                 automation_prefix: 'foreign',
@@ -436,6 +442,7 @@ describe('team-app client', () => {
                 last_activity_ts: 30,
             },
             {
+                runtime_mode: 'console' as const,
                 instance_id: 'harness-instance',
                 session_id: 'harness-session',
                 automation_prefix: 'harness',
@@ -492,6 +499,7 @@ describe('team-app client', () => {
 
         const mod = loadTeamAppClientModule({
             readActiveInstances: () => [{
+                runtime_mode: 'console' as const,
                 instance_id: 'terminal-instance',
                 session_id: 'terminal-session',
                 automation_prefix: 'terminal',
@@ -580,6 +588,7 @@ describe('team-app client', () => {
 
         const mod = loadTeamAppClientModule({
             readActiveInstances: () => [{
+                runtime_mode: 'console' as const,
                 instance_id: 'model-instance',
                 session_id: 'model-session',
                 automation_prefix: 'model',
@@ -646,6 +655,7 @@ describe('team-app client', () => {
 
         const mod = loadTeamAppClientModule({
             readActiveInstances: () => [{
+                runtime_mode: 'console' as const,
                 instance_id: 'runtime-instance',
                 session_id: 'runtime-instance',
                 automation_prefix: 'runtime-action',

@@ -8,6 +8,7 @@ import {
     TeamAppActiveInstance,
     TeamAppAutomationPaths,
     TeamAppModeSetting,
+    TeamAppRuntimeMode,
     TeamAppResolvedRuntime,
 } from './team-app-types';
 
@@ -106,7 +107,7 @@ export function loadTeamAppSettings(context: vscode.ExtensionContext): TeamAppEx
     return {
         projectRoot: config.get<string>('projectRoot') || undefined,
         pythonPath: config.get<string>('pythonPath', 'python'),
-        mode: config.get<TeamAppModeSetting>('teamApp.mode', 'auto'),
+        mode: config.get<TeamAppModeSetting>('teamApp.mode', 'console'),
         standalonePath: config.get<string>('teamApp.standalonePath') || undefined,
         consolePath: config.get<string>('teamApp.consolePath') || undefined,
         artifactRoot: config.get<string>('teamApp.harnessArtifactRoot') || undefined,
@@ -215,6 +216,7 @@ export function readActiveInstances(): TeamAppActiveInstance[] {
         return payload
             .filter((entry): entry is Record<string, unknown> => !!entry && typeof entry === 'object')
             .map((entry) => ({
+                runtime_mode: (entry.runtime_mode === 'console' ? 'console' : 'standalone') as TeamAppRuntimeMode,
                 instance_id: typeof entry.instance_id === 'string' ? entry.instance_id : '',
                 session_id: typeof entry.session_id === 'string' ? entry.session_id : '',
                 automation_prefix: typeof entry.automation_prefix === 'string' ? entry.automation_prefix : '',

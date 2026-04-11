@@ -41,6 +41,9 @@ public:
         virtual ~Delegate() = default;
 
         [[nodiscard]] virtual unsigned long long currentTickMs() const = 0;
+        [[nodiscard]] virtual std::string runtimeModeLabel() const {
+            return "standalone";
+        }
         [[nodiscard]] virtual std::string currentPhaseLabel() const = 0;
         [[nodiscard]] virtual std::string buildSnapshotJson() = 0;
         [[nodiscard]] virtual nlohmann::json buildChatSnapshot() const = 0;

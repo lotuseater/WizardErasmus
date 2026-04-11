@@ -63,8 +63,8 @@ function loadExtensionWithMocks() {
                 activeInstances: [],
                 recentRestoreSessions: [],
                 runtimeStatus: 'Disconnected',
-                runtimeMode: 'standalone',
-                runtimePath: '/tmp/wizard_team_app',
+                runtimeMode: 'console',
+                runtimePath: '/tmp/wizard_team_app_console',
                 repoRoot: '/tmp/Wizard_Erasmus',
                 statusLine: 'idle',
             };

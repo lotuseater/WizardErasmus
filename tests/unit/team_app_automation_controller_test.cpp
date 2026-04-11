@@ -365,6 +365,7 @@ TEST(TeamAppAutomationControllerTest, InitWritesBeaconAndRefreshUpdatesHeartbeat
     const json first_beacon = loadJsonFile(beacon_path);
     const auto first_entry = findBeaconEntryForPid(first_beacon, team_app::currentProcessIdPortable());
     ASSERT_TRUE(first_entry.has_value());
+    EXPECT_EQ(first_entry->value("runtime_mode", std::string{}), "standalone");
     EXPECT_EQ(first_entry->value("session_id", std::string{}), wf.session_id);
     EXPECT_EQ(first_entry->value("cmd_path", std::string{}), storage.automation_cmd_path.u8string());
 

@@ -1006,6 +1006,10 @@ std::string ConsoleShell::currentPhaseLabel() const {
     return ctrl_.currentPhaseLabel();
 }
 
+std::string ConsoleShell::runtimeModeLabel() const {
+    return "console";
+}
+
 std::string ConsoleShell::buildSnapshotJson() {
     if (!host_) {
         return R"({"status":"error","msg":"runtime host unavailable"})";
