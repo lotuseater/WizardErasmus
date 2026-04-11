@@ -371,21 +371,9 @@
           "description": "Legacy setting retained for compatibility.",
           "deprecationMessage": "Deprecated in the in-editor runtime-shell extension. Use the in-editor Wizard runtime shell instead, or the standalone app only when you intentionally need a separate window."
         },
-        "wizard-erasmus.team.autoLaunchWorkersOnCreate": {
-          "type": "boolean",
-          "default": true,
-          "description": "Legacy setting retained for compatibility.",
-          "deprecationMessage": "Deprecated in the in-editor runtime-shell extension. Use the in-editor Wizard runtime shell instead, or the standalone app only when you intentionally need a separate window."
-        },
         "wizard-erasmus.team.workerLaunchCommand": {
           "type": "string",
           "default": "claude",
-          "description": "Legacy setting retained for compatibility.",
-          "deprecationMessage": "Deprecated in the in-editor runtime-shell extension. Use the in-editor Wizard runtime shell instead, or the standalone app only when you intentionally need a separate window."
-        },
-        "wizard-erasmus.team.notifyFenrusOnBootstrap": {
-          "type": "boolean",
-          "default": true,
           "description": "Legacy setting retained for compatibility.",
           "deprecationMessage": "Deprecated in the in-editor runtime-shell extension. Use the in-editor Wizard runtime shell instead, or the standalone app only when you intentionally need a separate window."
         },
@@ -429,24 +417,6 @@
           "default": 90,
           "minimum": 5,
           "maximum": 600,
-          "description": "Legacy setting retained for compatibility.",
-          "deprecationMessage": "Deprecated in the in-editor runtime-shell extension. Use the in-editor Wizard runtime shell instead, or the standalone app only when you intentionally need a separate window."
-        },
-        "wizard-erasmus.automation.overlayEnabled": {
-          "type": "boolean",
-          "default": false,
-          "description": "Legacy setting retained for compatibility.",
-          "deprecationMessage": "Deprecated in the in-editor runtime-shell extension. Use the in-editor Wizard runtime shell instead, or the standalone app only when you intentionally need a separate window."
-        },
-        "wizard-erasmus.automation.hintsVisible": {
-          "type": "boolean",
-          "default": false,
-          "description": "Legacy setting retained for compatibility.",
-          "deprecationMessage": "Deprecated in the in-editor runtime-shell extension. Use the in-editor Wizard runtime shell instead, or the standalone app only when you intentionally need a separate window."
-        },
-        "wizard-erasmus.automation.statusBarEnabled": {
-          "type": "boolean",
-          "default": false,
           "description": "Legacy setting retained for compatibility.",
           "deprecationMessage": "Deprecated in the in-editor runtime-shell extension. Use the in-editor Wizard runtime shell instead, or the standalone app only when you intentionally need a separate window."
         },

@@ -6,6 +6,10 @@ live Codex composer. For the `team-app` suite, it instead launches the
 standalone Team App binary with isolated automation artifacts under the harness
 run root.
 
+This isolated harness replaces the old automation-panel DAB smoke path. Visual
+validation for the modernized `wizard-erasmus` extension should go through the
+`wizard` harness suite instead of the retired panel-era scripts.
+
 ## Goals
 
 - Run Codex, Claude, the modernized `wizard-erasmus` extension, and standalone

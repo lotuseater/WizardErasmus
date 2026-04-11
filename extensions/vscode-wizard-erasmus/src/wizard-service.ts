@@ -8,14 +8,12 @@ import { analyzeClaudeConversationLogs, ClaudeConversationInsights } from './cla
 import {
     buildFenrusInitialInstruction,
     buildFenrusProtocolText,
-    collectTeamSubtasks,
     DEFAULT_FENRUS_NAME,
     DEFAULT_FENRUS_ROLE,
-    FENRUS_TEAM_SUBTASK,
 } from './fenrus';
 import { defaultWizardSearchRoots, findWizardRoot } from './paths';
 import { runPythonFunction } from './python-bridge';
-import { AgentInfo, buildTeamSnapshot, getAgentId, isFenrusAgent, TeamBelief, TeamData, TeamEvent, TeamSnapshot, withRuntimeStatus } from './team-model';
+import { AgentInfo, buildTeamSnapshot, getAgentId, TeamData, TeamEvent, TeamSnapshot, withRuntimeStatus } from './team-model';
 import { buildTeamworkProtocolEntries } from './teamwork-protocol';
 
 interface ExtensionSnapshotPayload {
@@ -56,15 +54,6 @@ export interface EnsureLocalAgentProcessOptions {
     dangerousMode?: boolean;
 }
 
-interface InstanceCreateResult {
-    status: string;
-    instance_id: string;
-    hwnd?: number;
-    project_name?: string;
-    launch_command?: string;
-    msg?: string;
-}
-
 export interface TeamBootstrapWorker {
     instance_id: string;
     project_name?: string;
@@ -88,14 +77,6 @@ export interface TeamBootstrapResult {
     msg?: string;
 }
 
-export interface AutomationDemoSeedResult {
-    teamId: string;
-    name: string;
-    workerCount: number;
-    fenrusInstanceId: string;
-    workerInstanceIds: string[];
-}
-
 export interface FenrusSettings {
     enabled: boolean;
     autoProvisionOnTeamCreate: boolean;
@@ -117,7 +98,6 @@ export interface WizardRuntimeConfig {
         logsPath: string;
     };
     team: TeamBootstrapSettings;
-    automation: AutomationSettings;
     recovery: RecoverySettings;
 }
 
@@ -128,15 +108,7 @@ export interface FenrusAttachResult {
 }
 
 export interface TeamBootstrapSettings {
-    autoLaunchWorkersOnCreate: boolean;
     workerLaunchCommand: string;
-    notifyFenrusOnBootstrap: boolean;
-}
-
-export interface AutomationSettings {
-    overlayEnabled: boolean;
-    hintsVisible: boolean;
-    statusBarEnabled: boolean;
 }
 
 export interface HealthCheckResult {
@@ -157,7 +129,6 @@ export interface HealthCheckResult {
         insights: ClaudeConversationInsights;
     };
     team: TeamBootstrapSettings;
-    automation: AutomationSettings;
     recovery: RecoverySettings;
     snapshot: TeamSnapshot;
 }
@@ -191,30 +162,10 @@ export interface RecoverySuggestion {
     observation?: Record<string, unknown>;
 }
 
-export interface RecoveryActionResult {
-    status: string;
-    action?: string;
-    new_instance_id?: string;
-    delivered_to?: string;
-    message?: string;
-    msg?: string;
-    result?: {
-        raw_text?: string;
-        inferred_state?: string;
-    };
-    resume_packet?: {
-        instruction?: string;
-        [key: string]: unknown;
-    };
-}
-
 const CONFIG_SECTION = 'wizard-erasmus';
 const COMMAND_CACHE_TTL_MS = 60 * 1000;
 const CLAUDE_INSIGHTS_CACHE_TTL_MS = 5 * 60 * 1000;
 const TEAM_CREATE_TIMEOUT_MS = 3 * 60 * 1000;
-const BOOTSTRAP_TIMEOUT_BASE_MS = 30 * 1000;
-const BOOTSTRAP_TIMEOUT_PER_WORKER_MS = 40 * 1000;
-const BOOTSTRAP_TIMEOUT_MAX_MS = 8 * 60 * 1000;
 
 function firstWorkspaceFolder(): string | undefined {
     return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
@@ -358,14 +309,7 @@ export class WizardService {
             logsPath: config.get<string>('claude.logsPath', '').trim(),
         };
         const team: TeamBootstrapSettings = {
-            autoLaunchWorkersOnCreate: config.get<boolean>('team.autoLaunchWorkersOnCreate', true),
             workerLaunchCommand: config.get<string>('team.workerLaunchCommand', 'claude').trim() || 'claude',
-            notifyFenrusOnBootstrap: config.get<boolean>('team.notifyFenrusOnBootstrap', true),
-        };
-        const automation: AutomationSettings = {
-            overlayEnabled: config.get<boolean>('automation.overlayEnabled', true),
-            hintsVisible: config.get<boolean>('automation.hintsVisible', false),
-            statusBarEnabled: config.get<boolean>('automation.statusBarEnabled', true),
         };
         const recovery: RecoverySettings = {
             enabled: config.get<boolean>('recovery.enabled', true),
@@ -384,25 +328,8 @@ export class WizardService {
             fenrus,
             claude,
             team,
-            automation,
             recovery,
         };
-    }
-
-    getExtensionVersion(): string {
-        const metadata = this.context.extension.packageJSON as { version?: string };
-        return metadata.version || 'dev';
-    }
-
-    async setAutomationHintsVisible(visible: boolean): Promise<void> {
-        const config = vscode.workspace.getConfiguration(CONFIG_SECTION);
-        await config.update('automation.hintsVisible', visible, vscode.ConfigurationTarget.Global);
-    }
-
-    async toggleAutomationHintsVisible(): Promise<boolean> {
-        const next = !this.getRuntimeConfig().automation.hintsVisible;
-        await this.setAutomationHintsVisible(next);
-        return next;
     }
 
     async loadSnapshot(): Promise<TeamSnapshot> {
@@ -640,338 +567,9 @@ export class WizardService {
                 insights: claudeInsights,
             },
             team: runtime.team,
-            automation: runtime.automation,
             recovery: runtime.recovery,
             snapshot,
         };
-    }
-
-    async applyTeamworkProtocol(team: TeamData): Promise<number> {
-        return await this.applyTeamworkProtocolById(team.id);
-    }
-
-    async addFenrusHelper(team: TeamData): Promise<FenrusAttachResult> {
-        const runtime = this.getRuntimeConfig();
-        const alreadyAttached = (team.context || []).some((item) => item.key === 'fenrus_instance_id')
-            || (team.members || []).some((member) => member.project_name === runtime.fenrus.projectName);
-        if (alreadyAttached) {
-            return {
-                attached: false,
-                message: `${runtime.fenrus.projectName} is already attached to this team.`,
-            };
-        }
-
-        return await this.attachFenrusHelperByBlueprint({
-            id: team.id,
-            name: team.name,
-            task: team.task,
-            subtasks: collectTeamSubtasks(team),
-        });
-    }
-
-    async bootstrapTeam(
-        team: Pick<TeamData, 'id' | 'name' | 'task'> & Partial<Pick<TeamData, 'context'>>,
-        options: { expectedWorkers?: number } = {},
-    ): Promise<TeamBootstrapResult> {
-        const runtime = this.getRuntimeConfig();
-        const expectedWorkers = Math.max(
-            1,
-            options.expectedWorkers
-                || collectTeamSubtasks(team as TeamData).length
-                || 1,
-        );
-        const timeoutMs = Math.min(
-            BOOTSTRAP_TIMEOUT_MAX_MS,
-            BOOTSTRAP_TIMEOUT_BASE_MS + (expectedWorkers * BOOTSTRAP_TIMEOUT_PER_WORKER_MS),
-        );
-        const projectPath = firstWorkspaceFolder() || runtime.projectRoot;
-        const result = await this.callMcpTool<TeamBootstrapResult>('tool_bootstrap_team', {
-            team_id: team.id,
-            project_path: projectPath,
-            worker_launch_command: runtime.team.workerLaunchCommand,
-            notify_fenrus: runtime.team.notifyFenrusOnBootstrap,
-        }, timeoutMs, runtime);
-
-        if (result.status !== 'ok') {
-            throw new Error(result.msg || result.message || `Failed to bootstrap team "${team.name}".`);
-        }
-
-        // Spawn processes for workers launched by DAB-based bootstrap
-        for (const worker of result.workers || []) {
-            if (worker.instance_id && !this.processRegistry.get(worker.instance_id)) {
-                const launch = buildLocalAgentLaunchSpec({
-                    cli: worker.launch_command || runtime.team.workerLaunchCommand,
-                    prompt: worker.subtask || '',
-                });
-                this.processRegistry.spawn(worker.instance_id, {
-                    cli: launch.cli,
-                    args: launch.args,
-                    cwd: projectPath,
-                    role: worker.role || 'worker',
-                    subtask: worker.subtask || '',
-                });
-            }
-        }
-
-        return result;
-    }
-
-    async seedAutomationDemoTeam(): Promise<AutomationDemoSeedResult> {
-        const runtime = this.getRuntimeConfig();
-        const teamName = 'automation-demo';
-        const task = 'Automation-safe demo team for the panel and DAB visual tests.';
-        const subtasks = [
-            'Split auth logic into focused modules',
-            'Add verification coverage and test fixes',
-        ];
-        const approvedPlan = [
-            `Approved demo plan for ${teamName}`,
-            'Directors: Wizard Erasmus and Fenrus',
-            `Goal: ${task}`,
-            'Fenrus reviewed the seeded plan so the UI can show the co-director workflow without launching real agents.',
-            'Execution:',
-            `1. Worker 1 handles: ${subtasks[0]}`,
-            `2. Worker 2 handles: ${subtasks[1]}`,
-            'Common rules:',
-            '- Report changed files, commands run, blockers, and remaining risks.',
-            '- Escalate to Wizard Erasmus and Fenrus if the approach looks weak or blocked.',
-        ].join('\n');
-
-        const teamId = await runPythonFunction<string>({
-            pythonPath: runtime.pythonPath,
-            modulePath: runtime.mcpDir,
-            moduleName: 'wizard_db',
-            functionName: 'create_team',
-            kwargs: {
-                name: teamName,
-                task,
-                overseer_instance_id: 'wizard-main',
-            },
-            timeoutMs: 10000,
-        });
-
-        await runPythonFunction<void>({
-            pythonPath: runtime.pythonPath,
-            modulePath: runtime.mcpDir,
-            moduleName: 'wizard_db',
-            functionName: 'add_team_member',
-            kwargs: {
-                team_id: teamId,
-                instance_id: 'wizard-main',
-                role: 'overseer',
-                subtask: 'Direct the demo workers and keep the plan coherent.',
-            },
-            timeoutMs: 10000,
-        });
-
-        await this.applyTeamworkProtocolById(teamId);
-        await this.setTeamContext(teamId, 'original_task', task, 'critical');
-        await this.setTeamContext(teamId, 'worker_count', String(subtasks.length), 'normal');
-        await this.setTeamContext(teamId, 'approved_plan', approvedPlan, 'critical');
-        for (let index = 0; index < subtasks.length; index += 1) {
-            await this.setTeamContext(teamId, `subtask_${index}`, subtasks[index], 'high');
-        }
-
-        const fenrusInstanceId = await runPythonFunction<string>({
-            pythonPath: runtime.pythonPath,
-            modulePath: runtime.mcpDir,
-            moduleName: 'wizard_db',
-            functionName: 'create_instance',
-            kwargs: {
-                project_path: runtime.projectRoot,
-                project_name: runtime.fenrus.projectName,
-                launch_command: runtime.fenrus.launchCommand,
-            },
-            timeoutMs: 10000,
-        });
-        await runPythonFunction<void>({
-            pythonPath: runtime.pythonPath,
-            modulePath: runtime.mcpDir,
-            moduleName: 'wizard_db',
-            functionName: 'add_team_member',
-            kwargs: {
-                team_id: teamId,
-                instance_id: fenrusInstanceId,
-                role: runtime.fenrus.role,
-                subtask: FENRUS_TEAM_SUBTASK,
-            },
-            timeoutMs: 10000,
-        });
-        await runPythonFunction<void>({
-            pythonPath: runtime.pythonPath,
-            modulePath: runtime.mcpDir,
-            moduleName: 'wizard_db',
-            functionName: 'update_instance',
-            kwargs: {
-                instance_id: fenrusInstanceId,
-                state: 'working',
-                current_task: 'Review the seeded plan and watch worker execution.',
-                project_name: runtime.fenrus.projectName,
-            },
-            timeoutMs: 10000,
-        });
-        await this.setTeamContext(teamId, 'fenrus_instance_id', fenrusInstanceId, 'high');
-
-        const workerInstanceIds: string[] = [];
-        for (let index = 0; index < subtasks.length; index += 1) {
-            const workerName = `automation-demo-worker-${index + 1}`;
-            const workerId = await runPythonFunction<string>({
-                pythonPath: runtime.pythonPath,
-                modulePath: runtime.mcpDir,
-                moduleName: 'wizard_db',
-                functionName: 'create_instance',
-                kwargs: {
-                    project_path: runtime.projectRoot,
-                    project_name: workerName,
-                    launch_command: runtime.team.workerLaunchCommand,
-                },
-                timeoutMs: 10000,
-            });
-            workerInstanceIds.push(workerId);
-            await runPythonFunction<void>({
-                pythonPath: runtime.pythonPath,
-                modulePath: runtime.mcpDir,
-                moduleName: 'wizard_db',
-                functionName: 'add_team_member',
-                kwargs: {
-                    team_id: teamId,
-                    instance_id: workerId,
-                    role: 'worker',
-                    subtask: subtasks[index],
-                },
-                timeoutMs: 10000,
-            });
-            await runPythonFunction<void>({
-                pythonPath: runtime.pythonPath,
-                modulePath: runtime.mcpDir,
-                moduleName: 'wizard_db',
-                functionName: 'update_instance',
-                kwargs: {
-                    instance_id: workerId,
-                    state: 'working',
-                    current_task: subtasks[index],
-                    project_name: workerName,
-                },
-                timeoutMs: 10000,
-            });
-            await runPythonFunction<void>({
-                pythonPath: runtime.pythonPath,
-                modulePath: runtime.mcpDir,
-                moduleName: 'wizard_db',
-                functionName: 'update_team_member',
-                kwargs: {
-                    team_id: teamId,
-                    instance_id: workerId,
-                    status: 'working',
-                    progress: 'Seeded for visual automation.',
-                    last_checked: Date.now(),
-                },
-                timeoutMs: 10000,
-            });
-        }
-
-        await runPythonFunction<void>({
-            pythonPath: runtime.pythonPath,
-            modulePath: runtime.mcpDir,
-            moduleName: 'wizard_db',
-            functionName: 'append_team_event',
-            kwargs: {
-                team_id: teamId,
-                event_type: 'plan_approved',
-                summary: 'Automation panel seeded a demo plan for visual testing.',
-                severity: 'info',
-                source: 'wizard-automation-panel',
-                details_json: {
-                    fenrus_instance_id: fenrusInstanceId,
-                    workers: workerInstanceIds,
-                },
-                confidence: 0.95,
-                auto_applied: true,
-            },
-            timeoutMs: 10000,
-        });
-        await runPythonFunction<void>({
-            pythonPath: runtime.pythonPath,
-            modulePath: runtime.mcpDir,
-            moduleName: 'wizard_db',
-            functionName: 'update_team_status',
-            kwargs: {
-                team_id: teamId,
-                status: 'active',
-            },
-            timeoutMs: 10000,
-        });
-
-        return {
-            teamId,
-            name: teamName,
-            workerCount: subtasks.length,
-            fenrusInstanceId,
-            workerInstanceIds,
-        };
-    }
-
-    async suggestRecovery(team: TeamData, member: AgentInfo, observation: RecoveryObservation): Promise<RecoverySuggestion | undefined> {
-        const runtime = this.getRuntimeConfig();
-        const response = await this.callMcpTool<{ status: string; suggestion?: RecoverySuggestion | null }>('tool_suggest_team_recovery', {
-            team_id: team.id,
-            instance_id: member.instance_id || member.id,
-            stale_refreshes: observation.staleRefreshes,
-            no_progress_refreshes: observation.noProgressRefreshes,
-            minutes_since_change: observation.minutesSinceChange,
-        }, 15000, runtime);
-
-        return response.suggestion || undefined;
-    }
-
-    async readWorkerOutput(team: TeamData, member: AgentInfo, autoApplied = false): Promise<RecoveryActionResult> {
-        return await this.applyRecoveryAction(team.id, member, 'read_output', { autoApplied });
-    }
-
-    async sendWorkerReminder(team: TeamData, member: AgentInfo, message?: string, autoApplied = false): Promise<RecoveryActionResult> {
-        return await this.applyRecoveryAction(team.id, member, 'remind', { message, autoApplied });
-    }
-
-    async restartWorker(team: TeamData, member: AgentInfo, autoApplied = false): Promise<RecoveryActionResult> {
-        return await this.applyRecoveryAction(team.id, member, 'restart', { autoApplied, stopOldInstance: true });
-    }
-
-    async replaceWorker(team: TeamData, member: AgentInfo, options: { autoApplied?: boolean; stopOldInstance?: boolean; subtask?: string } = {}): Promise<RecoveryActionResult> {
-        return await this.applyRecoveryAction(team.id, member, 'replace', {
-            autoApplied: options.autoApplied,
-            stopOldInstance: options.stopOldInstance,
-            subtask: options.subtask,
-        });
-    }
-
-    async pauseWorkerRecovery(team: TeamData, member: AgentInfo): Promise<RecoveryActionResult> {
-        return await this.applyRecoveryAction(team.id, member, 'pause');
-    }
-
-    async escalateWorker(team: TeamData, member: AgentInfo, message?: string, autoApplied = false): Promise<RecoveryActionResult> {
-        return await this.applyRecoveryAction(team.id, member, 'escalate', { message, autoApplied });
-    }
-
-    async requestWorkerEvidence(team: TeamData, member: AgentInfo, autoApplied = false): Promise<RecoveryActionResult> {
-        return await this.applyRecoveryAction(team.id, member, 'request_evidence', { autoApplied });
-    }
-
-    async reassignWorker(team: TeamData, member: AgentInfo, subtask: string, options: {
-        instruction?: string;
-        waitingOnType?: 'worker' | 'tool' | 'verification' | 'context' | 'external';
-        waitingOnTarget?: string;
-        dependencyNote?: string;
-    } = {}): Promise<void> {
-        const runtime = this.getRuntimeConfig();
-        await this.callMcpTool<void>('tool_reassign_team_member', {
-            team_id: team.id,
-            instance_id: member.instance_id || member.id,
-            subtask,
-            instruction: options.instruction,
-            waiting_on_type: options.waitingOnType,
-            waiting_on_target: options.waitingOnTarget,
-            dependency_note: options.dependencyNote,
-        }, 15000, runtime);
     }
 
     async sendTeamReminder(team: TeamData, message: string): Promise<void> {
@@ -995,57 +593,6 @@ export class WizardService {
             },
             timeoutMs: 15000,
         });
-    }
-
-    async loadTeamEvents(team: TeamData, member?: AgentInfo, limit = 25): Promise<TeamEvent[]> {
-        const runtime = this.getRuntimeConfig();
-        const response = await this.callMcpTool<{ status: string; events?: TeamEvent[] }>('tool_team_event_log', {
-            team_id: team.id,
-            instance_id: member ? (member.instance_id || member.id) : undefined,
-            limit,
-        }, 15000, runtime);
-
-        return response.events || [];
-    }
-
-    async updateBeliefCard(team: TeamData, member: AgentInfo, belief: {
-        beliefSummary: string;
-        currentFocus?: string;
-        believedState?: string;
-        blocker?: string;
-        nextStep?: string;
-        confidence?: number;
-    }): Promise<void> {
-        const runtime = this.getRuntimeConfig();
-        await this.callMcpTool<void>('tool_update_team_belief', {
-            team_id: team.id,
-            instance_id: member.instance_id || member.id,
-            belief_summary: belief.beliefSummary,
-            current_focus: belief.currentFocus,
-            believed_state: belief.believedState,
-            blocker: belief.blocker,
-            next_step: belief.nextStep,
-            confidence: belief.confidence,
-        }, 15000, runtime);
-    }
-
-    async setWorkerDependency(team: TeamData, member: AgentInfo, dependency: {
-        dependencyKind: 'worker' | 'tool' | 'verification' | 'context' | 'external';
-        dependencyLabel: string;
-        targetInstanceId?: string;
-        blocking?: boolean;
-        status?: 'active' | 'resolved';
-    }): Promise<void> {
-        const runtime = this.getRuntimeConfig();
-        await this.callMcpTool<void>('tool_set_team_dependency', {
-            team_id: team.id,
-            source_instance_id: member.instance_id || member.id,
-            target_instance_id: dependency.targetInstanceId,
-            dependency_kind: dependency.dependencyKind,
-            dependency_label: dependency.dependencyLabel,
-            blocking: dependency.blocking,
-            status: dependency.status,
-        }, 15000, runtime);
     }
 
     private async setFenrusProtocol(teamId: string): Promise<void> {
@@ -1084,35 +631,6 @@ export class WizardService {
             },
             timeoutMs: 10000,
         });
-    }
-
-    private async applyRecoveryAction(
-        teamId: string,
-        member: AgentInfo,
-        action: RecoverySuggestion['action'],
-        options: {
-            autoApplied?: boolean;
-            message?: string;
-            stopOldInstance?: boolean;
-            subtask?: string;
-        } = {},
-    ): Promise<RecoveryActionResult> {
-        const runtime = this.getRuntimeConfig();
-        const result = await this.callMcpTool<RecoveryActionResult>('tool_apply_team_recovery', {
-            team_id: teamId,
-            instance_id: member.instance_id || member.id,
-            action,
-            auto_applied: Boolean(options.autoApplied),
-            message: options.message,
-            stop_old_instance: options.stopOldInstance,
-            subtask: options.subtask,
-        }, action === 'restart' || action === 'replace' ? 60000 : 20000, runtime);
-
-        if (result.status !== 'ok') {
-            throw new Error(result.msg || result.message || `Recovery action "${action}" failed.`);
-        }
-
-        return result;
     }
 
     private watchProcessCompletion(proc: import('./agent-process').AgentProcess, teamId: string, instanceId: string): void {
@@ -1166,99 +684,6 @@ export class WizardService {
         }
 
         return { command: '', fallback: true };
-    }
-
-    private async attachFenrusHelperByBlueprint(team: { id: string; name: string; task: string; subtasks: string[] }): Promise<FenrusAttachResult> {
-        const runtime = this.getRuntimeConfig();
-        if (!runtime.fenrus.enabled) {
-            return { attached: false, message: 'Fenrus integration is disabled in settings.' };
-        }
-
-        const resolved = await this.resolveFenrusLaunchCommand(runtime);
-        if (!resolved.command) {
-            return {
-                attached: false,
-                message: `Neither "${runtime.fenrus.launchCommand}" nor "${runtime.team.workerLaunchCommand}" are available on PATH. Install Codex or Claude CLI.`,
-            };
-        }
-
-        const actualLaunchCommand = resolved.command;
-        const fallbackNote = resolved.fallback
-            ? ` (falling back to ${actualLaunchCommand} because ${runtime.fenrus.launchCommand} is unavailable)`
-            : '';
-
-        const projectPath = firstWorkspaceFolder() || runtime.projectRoot;
-        const initialInstruction = buildFenrusInitialInstruction({
-            teamId: team.id,
-            teamName: team.name,
-            task: team.task,
-            subtasks: team.subtasks,
-            fenrusName: runtime.fenrus.projectName,
-            maxRounds: runtime.fenrus.maxRounds,
-            maxBulletsPerTurn: runtime.fenrus.maxBulletsPerTurn,
-        });
-
-        // Spawn Fenrus as a managed process
-        const launch = buildLocalAgentLaunchSpec({
-            cli: actualLaunchCommand,
-            prompt: initialInstruction.replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim(),
-        });
-        this.processRegistry.spawn('fenrus-legacy', {
-            cli: launch.cli,
-            args: launch.args,
-            cwd: projectPath,
-            role: 'reviewer',
-            subtask: 'Co-director oversight',
-        });
-
-        const instance = await this.callMcpTool<InstanceCreateResult>('tool_create_instance', {
-            project_path: projectPath,
-            project_name: runtime.fenrus.projectName,
-            launch_command: actualLaunchCommand,
-            initial_instruction: initialInstruction,
-        }, 45000, runtime);
-
-        if (instance.status !== 'ok') {
-            return {
-                attached: false,
-                message: (instance.msg || 'Fenrus instance creation failed.') + fallbackNote,
-            };
-        }
-
-        await runPythonFunction<void>({
-            pythonPath: runtime.pythonPath,
-            modulePath: runtime.mcpDir,
-            moduleName: 'wizard_db',
-            functionName: 'add_team_member',
-            kwargs: {
-                team_id: team.id,
-                instance_id: instance.instance_id,
-                role: runtime.fenrus.role,
-                subtask: FENRUS_TEAM_SUBTASK,
-            },
-            timeoutMs: 10000,
-        });
-
-        await runPythonFunction<void>({
-            pythonPath: runtime.pythonPath,
-            modulePath: runtime.mcpDir,
-            moduleName: 'wizard_db',
-            functionName: 'set_team_context',
-            kwargs: {
-                team_id: team.id,
-                key: 'fenrus_instance_id',
-                value: instance.instance_id,
-                priority: 'high',
-                source_instance_id: instance.instance_id,
-            },
-            timeoutMs: 10000,
-        });
-
-        return {
-            attached: true,
-            instanceId: instance.instance_id,
-            message: `${runtime.fenrus.projectName} attached as ${runtime.fenrus.role}.${fallbackNote}`,
-        };
     }
 
     private async commandExists(command: string): Promise<boolean> {

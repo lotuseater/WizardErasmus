@@ -42,7 +42,6 @@ interface EmbeddedWizardService {
         },
     ): Promise<{ team_id: string }>;
     sendTeamReminder(team: TeamData, message: string): Promise<void>;
-    sendWorkerReminder(team: TeamData, member: AgentInfo, message?: string, autoApplied?: boolean): Promise<unknown>;
     loadResumePacket(team: TeamData, member: AgentInfo): Promise<Record<string, unknown> | undefined>;
     runHealthCheck(): Promise<unknown>;
     ensureLocalAgentProcess(

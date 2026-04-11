@@ -1,7 +1,7 @@
 /* ─── Wizard Erasmus — Shared Design Tokens ─────────────────────────
    Provides a unified set of CSS custom properties that adapt to the
-   VS Code theme (light / dark / high-contrast).  Both automation-panel
-   and agent-output webviews import this file.
+   VS Code theme (light / dark / high-contrast). The runtime shell and
+   agent-output webviews import this file.
    ──────────────────────────────────────────────────────────────────── */
 
 /* ── Reset ─────────────────────────────────────────────────────────── */
