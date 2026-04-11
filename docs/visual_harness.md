@@ -79,6 +79,24 @@ python scripts/visual_agent_harness.py request \
   --args-json '{"command":"chatgpt.openSidebar"}'
 ```
 
+## Companion Smoke Check
+
+Once the isolated window is open and the companion extension has activated, run:
+
+```bash
+python scripts/visual_agent_harness.py smoke-control \
+  --run-root .wizard_visual_harness/<run-id>
+```
+
+That performs:
+
+- `ping`
+- `getWindowState`
+
+and prints both responses. It is the quickest way to prove that the isolated
+window is actually listening on the harness control channel before you start
+Codex, Claude, or Wizard-specific visual canaries.
+
 ## Control Channel
 
 The companion extension watches `.wizard_visual_harness/<run-id>/control/` and

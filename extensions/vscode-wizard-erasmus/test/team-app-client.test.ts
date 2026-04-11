@@ -1,0 +1,308 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, it } from 'node:test';
+
+const moduleCtor = require('module') as { _load: (...args: unknown[]) => unknown };
+const moduleLoad = moduleCtor._load.bind(moduleCtor);
+
+const ACTIVE_CONNECTION_KEY = 'wizard-erasmus.teamApp.activeConnection';
+
+function delay(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function makeEmitterClass() {
+    return class MockEventEmitter<T> {
+        private listeners = new Set<(value: T) => void>();
+        readonly event = (listener: (value: T) => void) => {
+            this.listeners.add(listener);
+            return { dispose: () => this.listeners.delete(listener) };
+        };
+        fire(value: T) {
+            for (const listener of this.listeners) {
+                listener(value);
+            }
+        }
+        dispose() {
+            this.listeners.clear();
+        }
+    };
+}
+
+function makeContext(initial: Map<string, unknown>) {
+    return {
+        extensionPath: '/tmp/wizard-extension',
+        workspaceState: {
+            get: <T>(key: string, fallback: T) => (initial.has(key) ? initial.get(key) : fallback) as T,
+            update: async (key: string, value: unknown) => {
+                initial.set(key, value);
+            },
+        },
+    };
+}
+
+function makeConnection(root: string, name: string) {
+    const dir = path.join(root, name);
+    fs.mkdirSync(dir, { recursive: true });
+    const cmdPath = path.join(dir, `${name}_cmd.json`);
+    const respPath = path.join(dir, `${name}_resp.jsonl`);
+    const eventsPath = path.join(dir, `${name}_events.jsonl`);
+    fs.writeFileSync(cmdPath, '', 'utf-8');
+    fs.writeFileSync(respPath, '', 'utf-8');
+    return {
+        automationPrefix: name,
+        rootDir: dir,
+        artifactDir: dir,
+        runArtifactDir: path.join(dir, 'runs'),
+        sharedRunArtifactRoot: root,
+        cmdPath,
+        respPath,
+        eventsPath,
+        repoRoot: '/repo',
+        runtimeMode: 'standalone' as const,
+        runtimePath: '/repo/build-host/wizard_team_app',
+        instanceId: `${name}-instance`,
+    };
+}
+
+async function respondOnce(cmdPath: string, respPath: string, payload: object): Promise<void> {
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+        if (fs.existsSync(cmdPath)) {
+            const content = fs.readFileSync(cmdPath, 'utf-8');
+            if (content.trim()) {
+                fs.appendFileSync(respPath, `${JSON.stringify(payload)}\n`, 'utf-8');
+                return;
+            }
+        }
+        await delay(25);
+    }
+    throw new Error(`timed out waiting for request file ${cmdPath}`);
+}
+
+function loadTeamAppClientModule(overrides: {
+    readActiveInstances?: () => unknown[];
+    resolveTeamAppRuntime?: () => unknown;
+    spawn?: () => { pid?: number; unref: () => void };
+}) {
+    const mockVscode = {
+        EventEmitter: makeEmitterClass(),
+    };
+
+    moduleCtor._load = function patchedLoad(request: unknown, parent: unknown, isMain: unknown) {
+        if (request === 'vscode') {
+            return mockVscode;
+        }
+        if (request === './team-app-resolver') {
+            const actualResolver = moduleLoad(request, parent, isMain) as typeof import('../src/team-app-resolver');
+            return {
+                activeBeaconPath: () => '/tmp/active_instances.json',
+                buildAutomationPaths: actualResolver.buildAutomationPaths,
+                makeAutomationPrefix: actualResolver.makeAutomationPrefix,
+                readActiveInstances: overrides.readActiveInstances || (() => []),
+                resolveTeamAppRuntime: overrides.resolveTeamAppRuntime || (() => ({
+                    repoRoot: '/repo',
+                    mode: 'standalone',
+                    executablePath: '/repo/build-host/wizard_team_app',
+                })),
+            };
+        }
+        if (request === 'child_process') {
+            return {
+                spawn: overrides.spawn || (() => ({ pid: 1234, unref() {} })),
+            };
+        }
+        return moduleLoad(request, parent, isMain);
+    };
+
+    for (const key of Object.keys(require.cache)) {
+        if (key.includes('team-app-client') || key.includes('team-app-resolver')) {
+            delete require.cache[key];
+        }
+    }
+
+    return require('../src/team-app-client') as typeof import('../src/team-app-client');
+}
+
+describe('team-app client', () => {
+    it('refreshes from a saved connection by sending inspect over the automation files', async () => {
+        const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-team-app-client-'));
+        const connection = makeConnection(tempRoot, 'saved');
+        const store = new Map<string, unknown>([[ACTIVE_CONNECTION_KEY, connection]]);
+        const context = makeContext(store);
+        const output = { appendLine() {} };
+
+        const activeInstances = [{
+            instance_id: 'saved-instance',
+            session_id: 'saved-session',
+            automation_prefix: 'saved',
+            pid: 111,
+            hwnd: 222,
+            phase: 'running',
+            cmd_path: connection.cmdPath,
+            resp_path: connection.respPath,
+            events_path: connection.eventsPath,
+            artifact_dir: connection.artifactDir,
+            run_artifact_dir: connection.runArtifactDir,
+            run_log_path: path.join(connection.runArtifactDir, 'run.log'),
+            restore_state_path: path.join(connection.runArtifactDir, 'restore.json'),
+            heartbeat_ts: 50,
+            last_activity_ts: 60,
+        }];
+
+        const mod = loadTeamAppClientModule({
+            readActiveInstances: () => activeInstances,
+        });
+
+        const responder = respondOnce(connection.cmdPath, connection.respPath, {
+            seq: 1,
+            status: 'ok',
+            instance_id: 'saved-instance',
+            snapshot: {
+                session_title: 'Saved Session',
+                phase: 'running',
+                prompt: 'Inspect this',
+                team_mode: 'full',
+                selected_agent: 'erasmus',
+                selected_terminal_id: 'erasmus',
+                active_provider_by_agent: { erasmus: 'codex' },
+                session_backend_by_agent: { erasmus: 'pty' },
+                agent_status_by_agent: { erasmus: 'running' },
+                tree_children_by_agent: { erasmus: [] },
+            },
+            chat: [{ sender: 'Erasmus', text: 'hello' }],
+            summary_text: 'summary',
+            terminals_by_agent: { erasmus: 'terminal text' },
+        });
+
+        const client = new mod.TeamAppClient(context as never, output as never);
+        const state = await client.refresh({ autoLaunch: false });
+        await responder;
+
+        const sent = JSON.parse(fs.readFileSync(connection.cmdPath, 'utf-8'));
+        assert.equal(sent.cmd, 'inspect');
+        assert.equal(state.sessionTitle, 'Saved Session');
+        assert.equal(state.chat.length, 1);
+        assert.equal(state.activeInstances.length, 1);
+
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+        moduleCtor._load = moduleLoad;
+    });
+
+    it('attaches to a selected active instance from the beacon list', async () => {
+        const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-team-app-client-'));
+        const first = makeConnection(tempRoot, 'first');
+        const second = makeConnection(tempRoot, 'second');
+        const instances = [
+            {
+                instance_id: 'instance-1',
+                session_id: 'session-1',
+                automation_prefix: 'first',
+                pid: 1,
+                hwnd: 1,
+                phase: 'idle',
+                cmd_path: first.cmdPath,
+                resp_path: first.respPath,
+                events_path: first.eventsPath,
+                artifact_dir: first.artifactDir,
+                run_artifact_dir: first.runArtifactDir,
+                run_log_path: path.join(first.runArtifactDir, 'run.log'),
+                restore_state_path: path.join(first.runArtifactDir, 'restore.json'),
+                heartbeat_ts: 10,
+                last_activity_ts: 10,
+            },
+            {
+                instance_id: 'instance-2',
+                session_id: 'session-2',
+                automation_prefix: 'second',
+                pid: 2,
+                hwnd: 2,
+                phase: 'running',
+                cmd_path: second.cmdPath,
+                resp_path: second.respPath,
+                events_path: second.eventsPath,
+                artifact_dir: second.artifactDir,
+                run_artifact_dir: second.runArtifactDir,
+                run_log_path: path.join(second.runArtifactDir, 'run.log'),
+                restore_state_path: path.join(second.runArtifactDir, 'restore.json'),
+                heartbeat_ts: 20,
+                last_activity_ts: 20,
+            },
+        ];
+
+        const mod = loadTeamAppClientModule({
+            readActiveInstances: () => instances,
+        });
+        const responder = respondOnce(second.cmdPath, second.respPath, {
+            seq: 1,
+            status: 'ok',
+            instance_id: 'instance-2',
+            snapshot: {
+                session_title: 'Attached Session',
+                phase: 'running',
+                active_provider_by_agent: {},
+                session_backend_by_agent: {},
+                agent_status_by_agent: {},
+                tree_children_by_agent: {},
+            },
+            terminals_by_agent: {},
+        });
+
+        const store = new Map<string, unknown>();
+        const client = new mod.TeamAppClient(makeContext(store) as never, { appendLine() {} } as never);
+        const state = await client.attachToActiveInstance('instance-2');
+        await responder;
+
+        assert.equal(state.sessionTitle, 'Attached Session');
+        assert.equal(store.get(ACTIVE_CONNECTION_KEY) !== undefined, true);
+        assert.equal(JSON.parse(fs.readFileSync(second.cmdPath, 'utf-8')).cmd, 'inspect');
+
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+        moduleCtor._load = moduleLoad;
+    });
+
+    it('auto-launches when requested and no connection is available', async () => {
+        const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-team-app-client-'));
+        const connection = makeConnection(tempRoot, 'launched');
+
+        const mod = loadTeamAppClientModule({
+            readActiveInstances: () => [],
+        });
+        const client = new mod.TeamAppClient(makeContext(new Map()) as never, { appendLine() {} } as never);
+        let launchCalls = 0;
+        const responder = respondOnce(connection.cmdPath, connection.respPath, {
+            seq: 1,
+            status: 'ok',
+            instance_id: 'launched-instance',
+            snapshot: {
+                session_title: 'Launched Session',
+                phase: 'idle',
+                active_provider_by_agent: {},
+                session_backend_by_agent: {},
+                agent_status_by_agent: {},
+                tree_children_by_agent: {},
+            },
+            terminals_by_agent: {},
+        });
+
+        (client as unknown as {
+            launchRuntime: () => Promise<unknown>;
+            connection: unknown;
+        }).launchRuntime = async () => {
+            launchCalls += 1;
+            (client as unknown as { connection: unknown }).connection = connection;
+            return connection;
+        };
+
+        const state = await client.refresh({ autoLaunch: true });
+        await responder;
+
+        assert.equal(launchCalls, 1);
+        assert.equal(state.sessionTitle, 'Launched Session');
+
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+        moduleCtor._load = moduleLoad;
+    });
+});

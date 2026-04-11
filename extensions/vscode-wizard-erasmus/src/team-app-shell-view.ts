@@ -63,6 +63,16 @@ export class TeamAppShellViewProvider implements vscode.WebviewViewProvider, vsc
                 await this.client.launchRuntime();
                 await this.client.refresh({ autoLaunch: false });
                 return;
+            case 'launch-window':
+                await this.client.launchInstance();
+                await this.client.refresh({ autoLaunch: false });
+                return;
+            case 'attach-latest':
+                await this.client.attachToActiveInstance();
+                return;
+            case 'close-runtime':
+                await this.client.closeRuntime(true);
+                return;
             case 'refresh':
                 await this.client.refresh({ autoLaunch: false });
                 return;
@@ -95,6 +105,13 @@ export class TeamAppShellViewProvider implements vscode.WebviewViewProvider, vsc
                 const agentId = typeof message.agentId === 'string' ? message.agentId : '';
                 if (agentId) {
                     await this.client.selectAgent(agentId, true);
+                }
+                return;
+            }
+            case 'attach-instance': {
+                const instanceId = typeof message.instanceId === 'string' ? message.instanceId : '';
+                if (instanceId) {
+                    await this.client.attachToActiveInstance(instanceId);
                 }
                 return;
             }

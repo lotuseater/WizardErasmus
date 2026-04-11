@@ -29,6 +29,24 @@ export interface TeamAppStoredConnection extends TeamAppAutomationPaths {
     instanceId?: string;
 }
 
+export interface TeamAppActiveInstance {
+    instance_id: string;
+    session_id: string;
+    automation_prefix: string;
+    pid: number;
+    hwnd: number;
+    phase: string;
+    cmd_path: string;
+    resp_path: string;
+    events_path: string;
+    artifact_dir: string;
+    run_artifact_dir: string;
+    run_log_path: string;
+    restore_state_path: string;
+    heartbeat_ts: number;
+    last_activity_ts: number;
+}
+
 export interface TeamAppChatLine {
     sender: string;
     text: string;
@@ -99,6 +117,7 @@ export interface TeamAppShellState {
     terminalMeta: string;
     terminalBody: string;
     recentRestoreSessions: TeamAppRecentRestoreEntry[];
+    activeInstances: TeamAppActiveInstance[];
     activeInstanceCount: number;
     rawSnapshot?: TeamAppSnapshot;
     rawInspect?: TeamAppInspectResponse;
@@ -128,5 +147,6 @@ export const EMPTY_SHELL_STATE: TeamAppShellState = {
     terminalMeta: '',
     terminalBody: '',
     recentRestoreSessions: [],
+    activeInstances: [],
     activeInstanceCount: 0,
 };

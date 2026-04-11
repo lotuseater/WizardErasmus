@@ -206,13 +206,27 @@ def command_request(args: argparse.Namespace) -> int:
     state["last_request_seq"] = next_seq
     write_json(run_root / "state.json", state)
 
+    payload = _send_request(run_root, request_path, response_path, next_seq, args.action, args.args_json, args.timeout)
+    print(json.dumps(payload, indent=2))
+    return 0 if payload.get("status") == "ok" else 2
+
+
+def _send_request(
+    run_root: Path,
+    request_path: Path,
+    response_path: Path,
+    next_seq: int,
+    action: str,
+    args_json: str,
+    timeout: float,
+) -> dict:
     write_json(request_path, {
         "seq": next_seq,
-        "action": args.action,
-        "args": json.loads(args.args_json) if args.args_json else {},
+        "action": action,
+        "args": json.loads(args_json) if args_json else {},
     })
 
-    deadline = time.time() + args.timeout
+    deadline = time.time() + timeout
     while time.time() < deadline:
         if response_path.exists():
             for line in response_path.read_text(encoding="utf-8").splitlines():
@@ -220,11 +234,28 @@ def command_request(args: argparse.Namespace) -> int:
                     continue
                 payload = json.loads(line)
                 if payload.get("seq") == next_seq:
-                    print(json.dumps(payload, indent=2))
-                    return 0 if payload.get("status") == "ok" else 2
+                    return payload
         time.sleep(0.2)
 
-    raise TimeoutError(f"no harness response for seq={next_seq} action={args.action}")
+    raise TimeoutError(f"no harness response for seq={next_seq} action={action}")
+
+
+def command_smoke_control(args: argparse.Namespace) -> int:
+    run_root = Path(args.run_root).resolve()
+    request_path = run_root / "control" / "request.json"
+    response_path = run_root / "control" / "responses.jsonl"
+    state = load_state(run_root)
+
+    base_seq = int(state.get("last_request_seq", 0))
+    ping = _send_request(run_root, request_path, response_path, base_seq + 1, "ping", "", args.timeout)
+    window = _send_request(run_root, request_path, response_path, base_seq + 2, "getWindowState", "", args.timeout)
+    state["last_request_seq"] = base_seq + 2
+    write_json(run_root / "state.json", state)
+    print(json.dumps({
+        "ping": ping,
+        "window": window,
+    }, indent=2))
+    return 0
 
 
 def command_teardown(args: argparse.Namespace) -> int:
@@ -258,6 +289,11 @@ def build_parser() -> argparse.ArgumentParser:
     request.add_argument("--args-json", default="", help="Optional JSON object for action arguments.")
     request.add_argument("--timeout", type=float, default=15.0, help="Seconds to wait for the companion response.")
     request.set_defaults(func=command_request)
+
+    smoke = sub.add_parser("smoke-control", help="Run a minimal ping/window-state smoke check against the companion extension.")
+    smoke.add_argument("--run-root", required=True, help="Harness run root created by prepare.")
+    smoke.add_argument("--timeout", type=float, default=15.0, help="Seconds to wait for each companion response.")
+    smoke.set_defaults(func=command_smoke_control)
 
     teardown = sub.add_parser("teardown", help="Remove a prepared harness run.")
     teardown.add_argument("--run-root", required=True, help="Harness run root created by prepare.")

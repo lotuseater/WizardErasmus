@@ -5,6 +5,7 @@ import * as vscode from 'vscode';
 
 import { defaultWizardSearchRoots, findWizardRoot } from './paths';
 import {
+    TeamAppActiveInstance,
     TeamAppAutomationPaths,
     TeamAppModeSetting,
     TeamAppResolvedRuntime,
@@ -17,24 +18,6 @@ export interface TeamAppExtensionSettings {
     standalonePath?: string;
     consolePath?: string;
     artifactRoot?: string;
-}
-
-export interface ActiveInstanceBeaconEntry {
-    instance_id: string;
-    session_id: string;
-    automation_prefix: string;
-    pid: number;
-    hwnd: number;
-    phase: string;
-    cmd_path: string;
-    resp_path: string;
-    events_path: string;
-    artifact_dir: string;
-    run_artifact_dir: string;
-    run_log_path: string;
-    restore_state_path: string;
-    heartbeat_ts: number;
-    last_activity_ts: number;
 }
 
 function existingFile(candidate: string | undefined): string | undefined {
@@ -193,7 +176,7 @@ export function activeBeaconPath(): string {
     return path.join(os.tmpdir(), 'wizard_team_app', 'active_instances.json');
 }
 
-export function readActiveInstances(): ActiveInstanceBeaconEntry[] {
+export function readActiveInstances(): TeamAppActiveInstance[] {
     const beacon = activeBeaconPath();
     if (!fs.existsSync(beacon)) {
         return [];

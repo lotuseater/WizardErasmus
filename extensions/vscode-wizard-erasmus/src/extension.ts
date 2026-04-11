@@ -156,6 +156,20 @@ export function activate(context: vscode.ExtensionContext) {
             await client.launchRuntime();
             await client.refresh({ autoLaunch: false });
         }),
+        registerCommand('wizard-erasmus.launchAdditionalInstance', async () => {
+            await shellProvider.open();
+            await client.launchInstance();
+            await client.refresh({ autoLaunch: false });
+        }),
+        registerCommand('wizard-erasmus.attachActiveInstance', async (...args: unknown[]) => {
+            await shellProvider.open();
+            const instanceId = typeof args[0] === 'string' ? args[0] : undefined;
+            await client.attachToActiveInstance(instanceId);
+        }),
+        registerCommand('wizard-erasmus.closeInstance', async () => {
+            await shellProvider.open();
+            await client.closeRuntime(true);
+        }),
         registerCommand('wizard-erasmus.createTeam', startSession),
         registerCommand('wizard-erasmus.startSession', startSession),
         registerCommand('wizard-erasmus.sendFollowUp', sendFollowUp),

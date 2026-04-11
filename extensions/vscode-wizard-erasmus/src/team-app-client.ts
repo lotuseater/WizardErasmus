@@ -4,7 +4,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { spawn } from 'child_process';
 
-import { disconnectedShellState, shellStateFromInspect } from './team-app-shell-state';
+import { disconnectedShellState, shellStateFromInspect, withActiveInstances } from './team-app-shell-state';
 import {
     activeBeaconPath,
     buildAutomationPaths,
@@ -14,6 +14,7 @@ import {
 } from './team-app-resolver';
 import {
     EMPTY_SHELL_STATE,
+    TeamAppActiveInstance,
     TeamAppInspectResponse,
     TeamAppShellState,
     TeamAppStoredConnection,
@@ -234,8 +235,69 @@ export class TeamAppClient implements vscode.Disposable {
         return this.request('close_instance', { force }, DEFAULT_TIMEOUT_MS, false);
     }
 
+    listActiveInstances(): TeamAppActiveInstance[] {
+        return readActiveInstances()
+            .sort((left, right) => (right.heartbeat_ts || 0) - (left.heartbeat_ts || 0));
+    }
+
+    async attachToActiveInstance(instanceId?: string): Promise<TeamAppShellState> {
+        const entries = this.listActiveInstances();
+        const target = instanceId
+            ? entries.find((entry) => entry.instance_id === instanceId || entry.session_id === instanceId)
+            : entries[0];
+        if (!target) {
+            throw new Error('No active Team App instances are available to attach.');
+        }
+
+        this.connection = {
+            automationPrefix: target.automation_prefix,
+            rootDir: path.dirname(target.artifact_dir),
+            artifactDir: target.artifact_dir,
+            runArtifactDir: target.run_artifact_dir,
+            sharedRunArtifactRoot: path.dirname(target.run_artifact_dir),
+            cmdPath: target.cmd_path,
+            respPath: target.resp_path,
+            eventsPath: target.events_path,
+            repoRoot: this.currentState.repoRoot || '',
+            runtimeMode: this.currentState.runtimeMode === 'console' ? 'console' : 'standalone',
+            runtimePath: this.currentState.runtimePath,
+            pid: target.pid || undefined,
+            instanceId: target.instance_id || target.session_id || undefined,
+        };
+        this.lastSeq = await this.maxKnownSeq(this.connection.respPath);
+        await this.rememberConnection();
+        return this.refresh({ autoLaunch: false });
+    }
+
+    async closeRuntime(force = false): Promise<TeamAppShellState> {
+        try {
+            await this.closeInstance(force);
+        } catch (error) {
+            this.output.appendLine(`[wizard-erasmus] close_instance failed: ${errorMessage(error)}`);
+        }
+        this.connection = undefined;
+        await this.context.workspaceState.update(ACTIVE_CONNECTION_KEY, null);
+        const runtime = (() => {
+            try {
+                return resolveTeamAppRuntime(this.context);
+            } catch {
+                return undefined;
+            }
+        })();
+        return this.updateState(withActiveInstances(
+            disconnectedShellState(
+                runtime?.repoRoot || this.currentState.repoRoot,
+                runtime?.mode || 'unresolved',
+                runtime?.executablePath || '',
+                'Team App is disconnected. Launch a new runtime or attach to an active instance.',
+            ),
+            this.listActiveInstances(),
+        ));
+    }
+
     async refresh(options: { autoLaunch?: boolean } = {}): Promise<TeamAppShellState> {
         const autoLaunch = options.autoLaunch ?? false;
+        const activeInstances = this.listActiveInstances();
         const connection = await this.ensureConnection(autoLaunch);
         if (!connection) {
             const runtime = (() => {
@@ -245,11 +307,14 @@ export class TeamAppClient implements vscode.Disposable {
                     return undefined;
                 }
             })();
-            return this.updateState(disconnectedShellState(
-                runtime?.repoRoot || this.currentState.repoRoot,
-                runtime?.mode || 'unresolved',
-                runtime?.executablePath || '',
-                'Launch Team App from the shell view to start a new session, or attach to a running instance.',
+            return this.updateState(withActiveInstances(
+                disconnectedShellState(
+                    runtime?.repoRoot || this.currentState.repoRoot,
+                    runtime?.mode || 'unresolved',
+                    runtime?.executablePath || '',
+                    'Launch Team App from the shell view to start a new session, or attach to a running instance.',
+                ),
+                activeInstances,
             ));
         }
 
@@ -259,15 +324,15 @@ export class TeamAppClient implements vscode.Disposable {
                 include_summary: true,
                 include_terminals: true,
             }, STARTUP_TIMEOUT_MS, false) as TeamAppInspectResponse;
-            const next = shellStateFromInspect(connection, inspect);
+            const next = withActiveInstances(shellStateFromInspect(connection, inspect), activeInstances);
             return this.updateState(next);
         } catch (error) {
-            const fallback = disconnectedShellState(
+            const fallback = withActiveInstances(disconnectedShellState(
                 connection.repoRoot,
                 connection.runtimeMode,
                 connection.runtimePath,
                 'The Team App runtime did not respond to inspect. You can relaunch it from the shell view.',
-            );
+            ), activeInstances);
             fallback.lastError = errorMessage(error);
             return this.updateState(fallback);
         }

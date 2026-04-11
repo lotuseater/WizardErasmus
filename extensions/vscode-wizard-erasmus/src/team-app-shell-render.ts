@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 
-import { TeamAppAgentNode, TeamAppRecentRestoreEntry, TeamAppShellState } from './team-app-types';
+import { TeamAppActiveInstance, TeamAppAgentNode, TeamAppRecentRestoreEntry, TeamAppShellState } from './team-app-types';
 
 function escapeHtml(value: string): string {
     return value
@@ -29,6 +29,15 @@ function restoreButtons(restores: TeamAppRecentRestoreEntry[]): string {
         <button class="restore-chip" data-command="restore-path" data-path="${escapeHtml(entry.statePath)}">
             <span>${escapeHtml(entry.sessionTitle || 'Restored session')}</span>
             <span class="muted">${escapeHtml(entry.phase || 'saved')}</span>
+        </button>
+    `).join('');
+}
+
+function activeInstanceButtons(activeInstances: TeamAppActiveInstance[]): string {
+    return activeInstances.slice(0, 8).map((entry) => `
+        <button class="restore-chip" data-command="attach-instance" data-instance-id="${escapeHtml(entry.instance_id || entry.session_id)}">
+            <span>${escapeHtml(entry.session_id || entry.instance_id || 'active-instance')}</span>
+            <span class="muted">pid ${escapeHtml(String(entry.pid || 0))} · ${escapeHtml(entry.phase || 'unknown')}</span>
         </button>
     `).join('');
 }
@@ -81,6 +90,9 @@ export function renderTeamAppShell(
     <section class="panel-section fade-in">
         <div class="toolbar responsive-grid responsive-2col">
             <button class="btn" data-command="launch">Launch Team App</button>
+            <button class="btn btn-secondary" data-command="launch-window">Launch Another Window</button>
+            <button class="btn btn-secondary" data-command="attach-latest">Attach Latest</button>
+            <button class="btn btn-danger" data-command="close-runtime">Close Runtime</button>
             <button class="btn btn-secondary" data-command="refresh">Refresh</button>
             <button class="btn btn-secondary" data-command="export">Export Snapshot</button>
             <button class="btn btn-ghost" data-command="pick-restore">Restore Session</button>
@@ -88,6 +100,7 @@ export function renderTeamAppShell(
         <div class="runtime-note">
             <div><strong>Runtime:</strong> ${escapeHtml(state.runtimePath || 'unresolved')}</div>
             <div><strong>Repo:</strong> ${escapeHtml(state.repoRoot || 'unresolved')}</div>
+            <div><strong>Active instances:</strong> ${escapeHtml(String(state.activeInstanceCount))}</div>
         </div>
         ${state.lastError ? `<p class="error-box">${escapeHtml(state.lastError)}</p>` : ''}
     </section>
@@ -109,6 +122,10 @@ export function renderTeamAppShell(
         <div class="panel-section">
             <h2>Agents</h2>
             ${state.agents.length > 0 ? `<div class="chip-grid">${agentButtons(state.agents)}</div>` : '<p class="muted">No agent tree yet.</p>'}
+        </div>
+        <div class="panel-section">
+            <h2>Active Instances</h2>
+            ${state.activeInstances.length > 0 ? `<div class="chip-grid">${activeInstanceButtons(state.activeInstances)}</div>` : '<p class="muted">No active Team App instances are visible in the automation beacon right now.</p>'}
         </div>
         <div class="panel-section">
             <h2>Recent Restores</h2>
@@ -153,6 +170,8 @@ export function renderTeamAppShell(
                 payload.prompt = valueFor('followUpPrompt');
             } else if (command === 'select-agent') {
                 payload.agentId = target.getAttribute('data-agent');
+            } else if (command === 'attach-instance') {
+                payload.instanceId = target.getAttribute('data-instance-id');
             } else if (command === 'restore-path') {
                 payload.path = target.getAttribute('data-path');
             }

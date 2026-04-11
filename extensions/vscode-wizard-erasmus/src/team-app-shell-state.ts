@@ -1,4 +1,5 @@
 import {
+    TeamAppActiveInstance,
     EMPTY_SHELL_STATE,
     TeamAppAgentNode,
     TeamAppChatLine,
@@ -237,6 +238,19 @@ export function disconnectedShellState(
     };
 }
 
+export function withActiveInstances(
+    state: TeamAppShellState,
+    activeInstances: TeamAppActiveInstance[],
+): TeamAppShellState {
+    return {
+        ...state,
+        activeInstances,
+        activeInstanceCount: activeInstances.length > 0
+            ? activeInstances.length
+            : state.activeInstanceCount,
+    };
+}
+
 export function shellStateFromInspect(
     connection: Partial<TeamAppStoredConnection> | undefined,
     inspect: TeamAppInspectResponse,
@@ -282,6 +296,7 @@ export function shellStateFromInspect(
         terminalMeta: terminalMeta(snapshot, selectedTerminalAgentId),
         terminalBody,
         recentRestoreSessions: restoreEntries(snapshot),
+        activeInstances: [],
         activeInstanceCount: numberValue(snapshot.active_instance_count),
         rawSnapshot: snapshot,
         rawInspect: inspect,

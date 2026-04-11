@@ -1,10 +1,12 @@
 import * as vscode from 'vscode';
 
 import { TeamAppClient } from './team-app-client';
-import { TeamAppAgentNode, TeamAppRecentRestoreEntry } from './team-app-types';
+import { TeamAppActiveInstance, TeamAppAgentNode, TeamAppRecentRestoreEntry } from './team-app-types';
 
 type TreeNode =
     | SessionNode
+    | ActiveInstanceSectionNode
+    | ActiveInstanceNode
     | AgentSectionNode
     | AgentNode
     | RestoreSectionNode
@@ -29,6 +31,30 @@ class AgentSectionNode extends vscode.TreeItem {
         this.description = `${agents.length}`;
         this.iconPath = new vscode.ThemeIcon('organization');
         this.contextValue = 'wizard-agent-section';
+    }
+}
+
+class ActiveInstanceSectionNode extends vscode.TreeItem {
+    constructor(public readonly instances: TeamAppActiveInstance[]) {
+        super('Active Instances', vscode.TreeItemCollapsibleState.Collapsed);
+        this.description = `${instances.length}`;
+        this.iconPath = new vscode.ThemeIcon('broadcast');
+        this.contextValue = 'wizard-active-instance-section';
+    }
+}
+
+class ActiveInstanceNode extends vscode.TreeItem {
+    constructor(public readonly instance: TeamAppActiveInstance) {
+        super(instance.session_id || instance.instance_id || 'active-instance', vscode.TreeItemCollapsibleState.None);
+        this.description = instance.phase || 'running';
+        this.tooltip = `${instance.cmd_path}\npid ${instance.pid}`;
+        this.iconPath = new vscode.ThemeIcon('vm-running');
+        this.command = {
+            command: 'wizard-erasmus.attachActiveInstance',
+            title: 'Attach Active Instance',
+            arguments: [instance.instance_id || instance.session_id],
+        };
+        this.contextValue = 'wizard-active-instance';
     }
 }
 
@@ -102,6 +128,9 @@ export class TeamAppSessionTreeProvider implements vscode.TreeDataProvider<TreeN
             const items: TreeNode[] = [
                 new SessionNode(state.sessionTitle, state.phase),
             ];
+            if (state.activeInstances.length > 0) {
+                items.push(new ActiveInstanceSectionNode(state.activeInstances));
+            }
             if (state.agents.length > 0) {
                 items.push(new AgentSectionNode(state.agents));
             }
@@ -112,6 +141,9 @@ export class TeamAppSessionTreeProvider implements vscode.TreeDataProvider<TreeN
         }
         if (element instanceof SessionNode) {
             return [];
+        }
+        if (element instanceof ActiveInstanceSectionNode) {
+            return element.instances.map((instance) => new ActiveInstanceNode(instance));
         }
         if (element instanceof AgentSectionNode) {
             return element.agents.map((agent) => new AgentNode(agent));

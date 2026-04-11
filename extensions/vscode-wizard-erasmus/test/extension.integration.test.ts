@@ -28,11 +28,14 @@ function loadExtensionWithMocks() {
 
         refreshCalls: Array<{ autoLaunch?: boolean }> = [];
         launchCalls = 0;
+        launchInstanceCalls = 0;
+        closeRuntimeCalls = 0;
         reconfigureCalls = 0;
         submitInitialPrompts: string[] = [];
         followUps: string[] = [];
         restored: string[] = [];
         selectedAgents: string[] = [];
+        attachedInstances: string[] = [];
         healthChecks = 0;
         exports = 0;
         private readonly listeners = new Set<() => void>();
@@ -53,6 +56,7 @@ function loadExtensionWithMocks() {
                 sessionTitle: 'Shell Session',
                 phase: 'idle',
                 agents: [],
+                activeInstances: [],
                 recentRestoreSessions: [],
                 runtimeStatus: 'Disconnected',
                 runtimeMode: 'standalone',
@@ -69,6 +73,11 @@ function loadExtensionWithMocks() {
 
         async launchRuntime() {
             this.launchCalls += 1;
+            return {};
+        }
+
+        async launchInstance() {
+            this.launchInstanceCalls += 1;
             return {};
         }
 
@@ -89,6 +98,16 @@ function loadExtensionWithMocks() {
 
         async selectAgent(agentId: string) {
             this.selectedAgents.push(agentId);
+            return this.getState();
+        }
+
+        async attachToActiveInstance(instanceId?: string) {
+            this.attachedInstances.push(instanceId || '');
+            return this.getState();
+        }
+
+        async closeRuntime() {
+            this.closeRuntimeCalls += 1;
             return this.getState();
         }
 
@@ -271,6 +290,9 @@ describe('extension integration', () => {
         const expected = [
             'wizard-erasmus.openMainView',
             'wizard-erasmus.launchTeamApp',
+            'wizard-erasmus.launchAdditionalInstance',
+            'wizard-erasmus.attachActiveInstance',
+            'wizard-erasmus.closeInstance',
             'wizard-erasmus.createTeam',
             'wizard-erasmus.startSession',
             'wizard-erasmus.sendFollowUp',
@@ -306,6 +328,26 @@ describe('extension integration', () => {
         await harness.commandHandlers.get('wizard-erasmus.restoreSession')?.();
 
         assert.deepEqual(harness.client.restored, ['/tmp/session.json']);
+    });
+
+    it('attaches to an active instance and can close it from the new commands', async () => {
+        const harness = loadExtensionWithMocks();
+        harness.extension.activate(harness.context as never);
+
+        await harness.commandHandlers.get('wizard-erasmus.attachActiveInstance')?.('instance-77');
+        await harness.commandHandlers.get('wizard-erasmus.closeInstance')?.();
+
+        assert.deepEqual(harness.client.attachedInstances, ['instance-77']);
+        assert.equal(harness.client.closeRuntimeCalls, 1);
+    });
+
+    it('launches an additional Team App instance from the dedicated command', async () => {
+        const harness = loadExtensionWithMocks();
+        harness.extension.activate(harness.context as never);
+
+        await harness.commandHandlers.get('wizard-erasmus.launchAdditionalInstance')?.();
+
+        assert.equal(harness.client.launchInstanceCalls, 1);
     });
 
     it('focuses the selected agent in the Team App client', async () => {
