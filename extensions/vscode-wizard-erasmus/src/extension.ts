@@ -158,6 +158,17 @@ export function activate(context: vscode.ExtensionContext) {
         return client.sendTerminalText(text, agentId || undefined);
     };
 
+    const invokeRuntimeAction = async (action: string): Promise<unknown> => {
+        await shellProvider.open();
+        return client.invokeRuntimeAction(action, action === 'health_check' ? 20_000 : undefined);
+    };
+
+    const launchRuntimeShell = async (): Promise<void> => {
+        await shellProvider.open();
+        await client.launchRuntime();
+        await client.refresh({ autoLaunch: false });
+    };
+
     const restoreSession = async (pathFromCommand?: string): Promise<void> => {
         let targetPath = pathFromCommand;
         if (!targetPath) {
@@ -219,11 +230,8 @@ export function activate(context: vscode.ExtensionContext) {
             await shellProvider.open();
             await client.refresh({ autoLaunch: false });
         }),
-        registerCommand('wizard-erasmus.launchTeamApp', async () => {
-            await shellProvider.open();
-            await client.launchRuntime();
-            await client.refresh({ autoLaunch: false });
-        }),
+        registerCommand('wizard-erasmus.launchRuntime', launchRuntimeShell),
+        registerCommand('wizard-erasmus.launchTeamApp', launchRuntimeShell),
         registerCommand('wizard-erasmus.launchAdditionalInstance', async () => {
             await shellProvider.open();
             await client.launchInstance();
@@ -243,6 +251,14 @@ export function activate(context: vscode.ExtensionContext) {
         registerCommand('wizard-erasmus.sendFollowUp', sendFollowUp),
         registerCommand('wizard-erasmus.sendTerminalText', async (...args: unknown[]) =>
             sendTerminalText(args[0], args[1])),
+        registerCommand('wizard-erasmus.forceOversight', async () =>
+            invokeRuntimeAction('force_oversight')),
+        registerCommand('wizard-erasmus.runRuntimeHealthSweep', async () =>
+            invokeRuntimeAction('health_check')),
+        registerCommand('wizard-erasmus.restoreLatestSession', async () =>
+            invokeRuntimeAction('restore_latest_session')),
+        registerCommand('wizard-erasmus.flushRuntimeSnapshot', async () =>
+            invokeRuntimeAction('flush_snapshot')),
         registerCommand('wizard-erasmus.startSessionWithPrompt', async (...args: unknown[]) => startSession(args[0])),
         registerCommand('wizard-erasmus.sendFollowUpWithPrompt', async (...args: unknown[]) => sendFollowUp(args[0])),
         registerCommand('wizard-erasmus.beginSessionWithPrompt', async (...args: unknown[]) => {

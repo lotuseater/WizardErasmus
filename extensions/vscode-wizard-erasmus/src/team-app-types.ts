@@ -54,6 +54,14 @@ export interface TeamAppChatLine {
     plan_related?: boolean;
 }
 
+export interface TeamAppPendingResumeAgent {
+    agentId: string;
+    waitForNetwork: boolean;
+    automaticRetry: boolean;
+    resumeAttempts: number;
+    detail: string;
+}
+
 export interface TeamAppRecentRestoreEntry {
     statePath: string;
     runDir: string;
@@ -116,6 +124,16 @@ export interface TeamAppShellState {
     terminalTitle: string;
     terminalMeta: string;
     terminalBody: string;
+    openIncidentCount: number;
+    pendingResumeCount: number;
+    pendingResumeAgents: TeamAppPendingResumeAgent[];
+    networkAvailable: boolean;
+    networkProbeFailures: number;
+    stateAuditRunning: boolean;
+    watchdogState: string;
+    lastActivityEvent: string;
+    lastActivityDetail: string;
+    recentResultSummary: string;
     recentRestoreSessions: TeamAppRecentRestoreEntry[];
     activeInstances: TeamAppActiveInstance[];
     activeInstanceCount: number;
@@ -146,6 +164,16 @@ export const EMPTY_SHELL_STATE: TeamAppShellState = {
     terminalTitle: 'Terminal',
     terminalMeta: '',
     terminalBody: '',
+    openIncidentCount: 0,
+    pendingResumeCount: 0,
+    pendingResumeAgents: [],
+    networkAvailable: true,
+    networkProbeFailures: 0,
+    stateAuditRunning: false,
+    watchdogState: 'unknown',
+    lastActivityEvent: '',
+    lastActivityDetail: '',
+    recentResultSummary: '',
     recentRestoreSessions: [],
     activeInstances: [],
     activeInstanceCount: 0,

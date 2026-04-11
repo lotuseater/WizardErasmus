@@ -4,6 +4,7 @@ import {
     TeamAppAgentNode,
     TeamAppChatLine,
     TeamAppInspectResponse,
+    TeamAppPendingResumeAgent,
     TeamAppRecentRestoreEntry,
     TeamAppShellState,
     TeamAppSnapshot,
@@ -113,6 +114,23 @@ function restoreEntries(snapshot: TeamAppSnapshot): TeamAppRecentRestoreEntry[] 
     });
 }
 
+function pendingResumeEntries(snapshot: TeamAppSnapshot): TeamAppPendingResumeAgent[] {
+    return arrayValue(snapshot.pending_resume_agents, (entry) => {
+        const row = objectValue(entry);
+        const agentId = stringValue(row.agent_id);
+        if (!agentId) {
+            return undefined;
+        }
+        return {
+            agentId,
+            waitForNetwork: booleanValue(row.wait_for_network),
+            automaticRetry: booleanValue(row.automatic_retry),
+            resumeAttempts: numberValue(row.resume_attempts),
+            detail: stringValue(row.detail),
+        };
+    });
+}
+
 function buildAgentTree(snapshot: TeamAppSnapshot): TeamAppAgentNode[] {
     const childrenByAgent = objectValue(snapshot.tree_children_by_agent);
     const statuses = objectOfStrings(snapshot.agent_status_by_agent);
@@ -211,6 +229,11 @@ function statusLine(snapshot: TeamAppSnapshot, agents: TeamAppAgentNode[]): stri
     const phase = stringValue(snapshot.phase, stringValue(objectValue(snapshot.task_state).phase, 'idle'));
     const teamMode = stringValue(snapshot.team_mode, stringValue(objectValue(snapshot.task_state).team_mode, 'full'));
     const pendingResumes = numberValue(snapshot.pending_resumes, numberValue(objectValue(snapshot.task_state).pending_resumes));
+    const openIncidents = numberValue(snapshot.open_incident_count, numberValue(objectValue(snapshot.watchdog_state).open_incident_count));
+    const networkAvailable = booleanValue(
+        snapshot.network_available,
+        booleanValue(objectValue(snapshot.watchdog_state).network_available, true),
+    );
     const details = [
         `Phase: ${phase}`,
         `Mode: ${teamMode}`,
@@ -218,6 +241,12 @@ function statusLine(snapshot: TeamAppSnapshot, agents: TeamAppAgentNode[]): stri
     ];
     if (pendingResumes > 0) {
         details.push(`Pending resumes: ${pendingResumes}`);
+    }
+    if (openIncidents > 0) {
+        details.push(`Incidents: ${openIncidents}`);
+    }
+    if (!networkAvailable) {
+        details.push('Network degraded');
     }
     return details.join(' · ');
 }
@@ -272,6 +301,27 @@ export function shellStateFromInspect(
         inspect.summary_text,
         stringValue(snapshot.recent_result_summary, stringValue(objectValue(snapshot.result_summary).short_text)),
     );
+    const watchdogState = objectValue(snapshot.watchdog_state);
+    const health = objectValue(snapshot.health);
+    const healthWatchdog = objectValue(health.watchdog);
+    const pendingResumeCount = numberValue(snapshot.pending_resumes, numberValue(objectValue(snapshot.task_state).pending_resumes));
+    const pendingResumeAgents = pendingResumeEntries(snapshot);
+    const openIncidentCount = numberValue(snapshot.open_incident_count, numberValue(watchdogState.open_incident_count));
+    const networkAvailable = booleanValue(
+        snapshot.network_available,
+        booleanValue(watchdogState.network_available, booleanValue(health.network_available, true)),
+    );
+    const networkProbeFailures = numberValue(
+        watchdogState.network_probe_failures,
+        numberValue(health.network_probe_failures),
+    );
+    const stateAuditRunning = booleanValue(watchdogState.state_audit_running);
+    const recentResultSummary = stringValue(
+        snapshot.recent_result_summary,
+        stringValue(objectValue(snapshot.result_summary).short_text),
+    );
+    const lastActivityEvent = stringValue(snapshot.last_activity_event);
+    const lastActivityDetail = stringValue(snapshot.last_activity_detail);
 
     return {
         connected: true,
@@ -295,6 +345,19 @@ export function shellStateFromInspect(
         terminalTitle: terminalTitle(selectedTerminalAgentId),
         terminalMeta: terminalMeta(snapshot, selectedTerminalAgentId),
         terminalBody,
+        openIncidentCount,
+        pendingResumeCount,
+        pendingResumeAgents,
+        networkAvailable,
+        networkProbeFailures,
+        stateAuditRunning,
+        watchdogState: stringValue(
+            healthWatchdog.state,
+            stringValue(watchdogState.state, networkAvailable ? 'healthy' : 'degraded'),
+        ),
+        lastActivityEvent,
+        lastActivityDetail,
+        recentResultSummary,
         recentRestoreSessions: restoreEntries(snapshot),
         activeInstances: [],
         activeInstanceCount: numberValue(snapshot.active_instance_count),

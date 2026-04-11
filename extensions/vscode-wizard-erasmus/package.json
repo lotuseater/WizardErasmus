@@ -44,7 +44,7 @@
     "viewsWelcome": [
       {
         "view": "wizard-erasmus.shell",
-        "contents": "Launch or attach to the Wizard runtime from this shell.\n[Launch Runtime](command:wizard-erasmus.launchTeamApp)\n[Start Session](command:wizard-erasmus.startSession)"
+        "contents": "Run the Wizard runtime inside VS Code from this shell.\n[Launch Runtime](command:wizard-erasmus.launchRuntime)\n[Start Session](command:wizard-erasmus.startSession)"
       },
       {
         "view": "wizard-erasmus.teams",
@@ -58,8 +58,13 @@
         "icon": "$(home)"
       },
       {
-        "command": "wizard-erasmus.launchTeamApp",
+        "command": "wizard-erasmus.launchRuntime",
         "title": "Wizard: Launch Runtime",
+        "icon": "$(play)"
+      },
+      {
+        "command": "wizard-erasmus.launchTeamApp",
+        "title": "Wizard: Launch Runtime (Legacy Alias)",
         "icon": "$(play)"
       },
       {
@@ -90,6 +95,22 @@
       {
         "command": "wizard-erasmus.sendTerminalText",
         "title": "Wizard: Send Terminal Input"
+      },
+      {
+        "command": "wizard-erasmus.forceOversight",
+        "title": "Wizard: Force Oversight"
+      },
+      {
+        "command": "wizard-erasmus.runRuntimeHealthSweep",
+        "title": "Wizard: Run Runtime Health Sweep"
+      },
+      {
+        "command": "wizard-erasmus.restoreLatestSession",
+        "title": "Wizard: Restore Latest Session"
+      },
+      {
+        "command": "wizard-erasmus.flushRuntimeSnapshot",
+        "title": "Wizard: Flush Runtime Snapshot"
       },
       {
         "command": "wizard-erasmus.restoreSession",
@@ -184,7 +205,7 @@
     "menus": {
       "view/title": [
         {
-          "command": "wizard-erasmus.launchTeamApp",
+          "command": "wizard-erasmus.launchRuntime",
           "when": "view == wizard-erasmus.shell || view == wizard-erasmus.teams",
           "group": "navigation@1"
         },
@@ -207,6 +228,16 @@
           "command": "wizard-erasmus.refreshTeams",
           "when": "view == wizard-erasmus.shell || view == wizard-erasmus.teams",
           "group": "navigation@5"
+        },
+        {
+          "command": "wizard-erasmus.forceOversight",
+          "when": "view == wizard-erasmus.shell || view == wizard-erasmus.teams",
+          "group": "navigation@6"
+        },
+        {
+          "command": "wizard-erasmus.restoreLatestSession",
+          "when": "view == wizard-erasmus.shell || view == wizard-erasmus.teams",
+          "group": "navigation@7"
         }
       ]
     },
@@ -255,32 +286,32 @@
           "type": "boolean",
           "default": true,
           "description": "Legacy setting retained for compatibility.",
-          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
+          "deprecationMessage": "Deprecated in the runtime-shell extension. Use the Wizard runtime shell or standalone Wizard app instead."
         },
         "wizard-erasmus.fenrus.autoProvisionOnTeamCreate": {
           "type": "boolean",
           "default": true,
           "description": "Legacy setting retained for compatibility.",
-          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
+          "deprecationMessage": "Deprecated in the runtime-shell extension. Use the Wizard runtime shell or standalone Wizard app instead."
         },
         "wizard-erasmus.fenrus.launchCommand": {
           "type": "string",
           "default": "codex",
           "description": "Legacy setting retained for compatibility.",
-          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
+          "deprecationMessage": "Deprecated in the runtime-shell extension. Use the Wizard runtime shell or standalone Wizard app instead."
         },
         "wizard-erasmus.fenrus.projectName": {
           "type": "string",
           "default": "Fenrus",
           "description": "Legacy setting retained for compatibility.",
-          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
+          "deprecationMessage": "Deprecated in the runtime-shell extension. Use the Wizard runtime shell or standalone Wizard app instead."
         },
         "wizard-erasmus.fenrus.role": {
           "type": "string",
           "default": "reviewer",
           "enum": ["reviewer", "tester", "worker"],
           "description": "Legacy setting retained for compatibility.",
-          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
+          "deprecationMessage": "Deprecated in the runtime-shell extension. Use the Wizard runtime shell or standalone Wizard app instead."
         },
         "wizard-erasmus.fenrus.maxRounds": {
           "type": "number",
@@ -288,7 +319,7 @@
           "minimum": 1,
           "maximum": 4,
           "description": "Legacy setting retained for compatibility.",
-          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
+          "deprecationMessage": "Deprecated in the runtime-shell extension. Use the Wizard runtime shell or standalone Wizard app instead."
         },
         "wizard-erasmus.fenrus.maxBulletsPerTurn": {
           "type": "number",
@@ -296,38 +327,38 @@
           "minimum": 1,
           "maximum": 5,
           "description": "Legacy setting retained for compatibility.",
-          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
+          "deprecationMessage": "Deprecated in the runtime-shell extension. Use the Wizard runtime shell or standalone Wizard app instead."
         },
         "wizard-erasmus.team.autoLaunchWorkersOnCreate": {
           "type": "boolean",
           "default": true,
           "description": "Legacy setting retained for compatibility.",
-          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
+          "deprecationMessage": "Deprecated in the runtime-shell extension. Use the Wizard runtime shell or standalone Wizard app instead."
         },
         "wizard-erasmus.team.workerLaunchCommand": {
           "type": "string",
           "default": "claude",
           "description": "Legacy setting retained for compatibility.",
-          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
+          "deprecationMessage": "Deprecated in the runtime-shell extension. Use the Wizard runtime shell or standalone Wizard app instead."
         },
         "wizard-erasmus.team.notifyFenrusOnBootstrap": {
           "type": "boolean",
           "default": true,
           "description": "Legacy setting retained for compatibility.",
-          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
+          "deprecationMessage": "Deprecated in the runtime-shell extension. Use the Wizard runtime shell or standalone Wizard app instead."
         },
         "wizard-erasmus.recovery.enabled": {
           "type": "boolean",
           "default": true,
           "description": "Legacy setting retained for compatibility.",
-          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
+          "deprecationMessage": "Deprecated in the runtime-shell extension. Use the Wizard runtime shell or standalone Wizard app instead."
         },
         "wizard-erasmus.recovery.mode": {
           "type": "string",
           "default": "autonomous",
           "enum": ["autonomous", "manual"],
           "description": "Legacy setting retained for compatibility.",
-          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
+          "deprecationMessage": "Deprecated in the runtime-shell extension. Use the Wizard runtime shell or standalone Wizard app instead."
         },
         "wizard-erasmus.recovery.staleMinutes": {
           "type": "number",
@@ -335,7 +366,7 @@
           "minimum": 1,
           "maximum": 120,
           "description": "Legacy setting retained for compatibility.",
-          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
+          "deprecationMessage": "Deprecated in the runtime-shell extension. Use the Wizard runtime shell or standalone Wizard app instead."
         },
         "wizard-erasmus.recovery.noProgressRefreshes": {
           "type": "number",
@@ -343,13 +374,13 @@
           "minimum": 1,
           "maximum": 20,
           "description": "Legacy setting retained for compatibility.",
-          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
+          "deprecationMessage": "Deprecated in the runtime-shell extension. Use the Wizard runtime shell or standalone Wizard app instead."
         },
         "wizard-erasmus.recovery.autoReplaceAfterFailedRestart": {
           "type": "boolean",
           "default": true,
           "description": "Legacy setting retained for compatibility.",
-          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
+          "deprecationMessage": "Deprecated in the runtime-shell extension. Use the Wizard runtime shell or standalone Wizard app instead."
         },
         "wizard-erasmus.recovery.notificationTimeoutSeconds": {
           "type": "number",
@@ -357,37 +388,37 @@
           "minimum": 5,
           "maximum": 600,
           "description": "Legacy setting retained for compatibility.",
-          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
+          "deprecationMessage": "Deprecated in the runtime-shell extension. Use the Wizard runtime shell or standalone Wizard app instead."
         },
         "wizard-erasmus.automation.overlayEnabled": {
           "type": "boolean",
           "default": false,
           "description": "Legacy setting retained for compatibility.",
-          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
+          "deprecationMessage": "Deprecated in the runtime-shell extension. Use the Wizard runtime shell or standalone Wizard app instead."
         },
         "wizard-erasmus.automation.hintsVisible": {
           "type": "boolean",
           "default": false,
           "description": "Legacy setting retained for compatibility.",
-          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
+          "deprecationMessage": "Deprecated in the runtime-shell extension. Use the Wizard runtime shell or standalone Wizard app instead."
         },
         "wizard-erasmus.automation.statusBarEnabled": {
           "type": "boolean",
           "default": false,
           "description": "Legacy setting retained for compatibility.",
-          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
+          "deprecationMessage": "Deprecated in the runtime-shell extension. Use the Wizard runtime shell or standalone Wizard app instead."
         },
         "wizard-erasmus.claude.enabled": {
           "type": "boolean",
           "default": false,
           "description": "Legacy setting retained for compatibility.",
-          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
+          "deprecationMessage": "Deprecated in the runtime-shell extension. Use the Wizard runtime shell or standalone Wizard app instead."
         },
         "wizard-erasmus.claude.logsPath": {
           "type": "string",
           "default": "",
           "description": "Legacy setting retained for compatibility.",
-          "deprecationMessage": "Deprecated in the Team App-backed extension. Use the Team App shell or standalone Team App instead."
+          "deprecationMessage": "Deprecated in the runtime-shell extension. Use the Wizard runtime shell or standalone Wizard app instead."
         }
       }
     }

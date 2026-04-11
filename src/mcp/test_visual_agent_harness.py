@@ -74,14 +74,15 @@ def test_suite_requests_for_returns_expected_steps():
     wizard_steps = MODULE.suite_requests_for("wizard")
     assert [action for action, _ in wizard_steps] == [
         "openWizardShell",
+        "launchWizardRuntime",
         "refreshWizardShell",
         "startWizardSession",
         "sendWizardFollowUp",
         "inspectWizardState",
         "getWindowState",
     ]
-    assert json.loads(wizard_steps[2][1])["prompt"]
     assert json.loads(wizard_steps[3][1])["prompt"]
+    assert json.loads(wizard_steps[4][1])["prompt"]
     assert [action for action, _ in MODULE.suite_requests_for("codex")] == ["openCodexSidebar", "newCodexChat", "getWindowState"]
     assert [action for action, _ in MODULE.suite_requests_for("claude")] == ["openClaudeSidebar", "newClaudeConversation", "focusClaude", "getWindowState"]
     assert [action for action, _ in MODULE.suite_requests_for("team-app")] == ["snapshot", "inspect"]

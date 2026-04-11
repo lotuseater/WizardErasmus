@@ -18,6 +18,21 @@ describe('team-app shell state', () => {
                     phase: 'running',
                     team_mode: 'full',
                     prompt: 'Ship the feature',
+                    open_incident_count: 2,
+                    pending_resumes: 1,
+                    network_available: false,
+                    last_activity_event: 'prompt_completed',
+                    last_activity_detail: 'worker-1 review completed',
+                    recent_result_summary: 'Worker 1 review is complete and ready for the next step.',
+                    pending_resume_agents: [
+                        {
+                            agent_id: 'worker-2',
+                            wait_for_network: true,
+                            automatic_retry: true,
+                            resume_attempts: 2,
+                            detail: 'Waiting for connectivity before retrying.',
+                        },
+                    ],
                     selected_agent: 'worker-1',
                     selected_terminal_id: 'worker-1',
                     active_provider_by_agent: { erasmus: 'codex', 'worker-1': 'claude' },
@@ -37,6 +52,11 @@ describe('team-app shell state', () => {
                             saved_at: 42,
                         },
                     ],
+                    watchdog_state: {
+                        state_audit_running: true,
+                        network_probe_failures: 3,
+                        open_incident_count: 2,
+                    },
                 },
                 summary_text: '## Summary',
                 terminals_by_agent: {
@@ -60,6 +80,15 @@ describe('team-app shell state', () => {
         assert.equal(state.agents.length, 1);
         assert.equal(state.agents[0].children[0].id, 'worker-1');
         assert.equal(state.recentRestoreSessions[0].statePath, '/tmp/restore.json');
+        assert.equal(state.openIncidentCount, 2);
+        assert.equal(state.pendingResumeCount, 1);
+        assert.equal(state.pendingResumeAgents[0]?.agentId, 'worker-2');
+        assert.equal(state.networkAvailable, false);
+        assert.equal(state.networkProbeFailures, 3);
+        assert.equal(state.stateAuditRunning, true);
+        assert.equal(state.lastActivityEvent, 'prompt_completed');
+        assert.match(state.recentResultSummary, /review is complete/i);
+        assert.match(state.statusLine, /Incidents: 2/);
     });
 
     it('builds a disconnected shell state with the runtime hint', () => {

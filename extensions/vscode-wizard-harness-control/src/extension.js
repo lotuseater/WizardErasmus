@@ -66,6 +66,10 @@ async function performAction(action, args) {
         case 'openWizardShell':
             await vscode.commands.executeCommand('workbench.view.extension.wizard-erasmus');
             return { opened: 'wizard-shell' };
+        case 'launchWizardRuntime': {
+            const result = await vscode.commands.executeCommand('wizard-erasmus.launchRuntime');
+            return { executed: 'wizard-erasmus.launchRuntime', result: result ?? null };
+        }
         case 'refreshWizardShell': {
             const result = await vscode.commands.executeCommand('wizard-erasmus.refreshTeams');
             return { executed: 'wizard-erasmus.refreshTeams', result: result ?? null };
@@ -77,6 +81,22 @@ async function performAction(action, args) {
         case 'closeWizardRuntime': {
             const result = await vscode.commands.executeCommand('wizard-erasmus.closeInstance');
             return { executed: 'wizard-erasmus.closeInstance', result: result ?? null };
+        }
+        case 'forceWizardOversight': {
+            const result = await vscode.commands.executeCommand('wizard-erasmus.forceOversight');
+            return { executed: 'wizard-erasmus.forceOversight', result: result ?? null };
+        }
+        case 'runWizardHealthSweep': {
+            const result = await vscode.commands.executeCommand('wizard-erasmus.runRuntimeHealthSweep');
+            return { executed: 'wizard-erasmus.runRuntimeHealthSweep', result: result ?? null };
+        }
+        case 'restoreLatestWizardSession': {
+            const result = await vscode.commands.executeCommand('wizard-erasmus.restoreLatestSession');
+            return { executed: 'wizard-erasmus.restoreLatestSession', result: result ?? null };
+        }
+        case 'flushWizardSnapshot': {
+            const result = await vscode.commands.executeCommand('wizard-erasmus.flushRuntimeSnapshot');
+            return { executed: 'wizard-erasmus.flushRuntimeSnapshot', result: result ?? null };
         }
         case 'startWizardSession': {
             const prompt = typeof args.prompt === 'string' ? args.prompt : '';
@@ -223,9 +243,14 @@ function activate(context) {
         vscode.commands.registerCommand('wizard-harness.newClaudeConversation', () => performAction('newClaudeConversation', {})),
         vscode.commands.registerCommand('wizard-harness.focusClaude', () => performAction('focusClaude', {})),
         vscode.commands.registerCommand('wizard-harness.openWizardShell', () => performAction('openWizardShell', {})),
+        vscode.commands.registerCommand('wizard-harness.launchWizardRuntime', () => performAction('launchWizardRuntime', {})),
         vscode.commands.registerCommand('wizard-harness.refreshWizardShell', () => performAction('refreshWizardShell', {})),
         vscode.commands.registerCommand('wizard-harness.attachLatestWizardInstance', () => performAction('attachLatestWizardInstance', {})),
         vscode.commands.registerCommand('wizard-harness.closeWizardRuntime', () => performAction('closeWizardRuntime', {})),
+        vscode.commands.registerCommand('wizard-harness.forceWizardOversight', () => performAction('forceWizardOversight', {})),
+        vscode.commands.registerCommand('wizard-harness.runWizardHealthSweep', () => performAction('runWizardHealthSweep', {})),
+        vscode.commands.registerCommand('wizard-harness.restoreLatestWizardSession', () => performAction('restoreLatestWizardSession', {})),
+        vscode.commands.registerCommand('wizard-harness.flushWizardSnapshot', () => performAction('flushWizardSnapshot', {})),
         vscode.commands.registerCommand('wizard-harness.startWizardSession', (args) => performAction('startWizardSession', args || {})),
         vscode.commands.registerCommand('wizard-harness.sendWizardFollowUp', (args) => performAction('sendWizardFollowUp', args || {})),
         vscode.commands.registerCommand('wizard-harness.sendWizardTerminalText', (args) => performAction('sendWizardTerminalText', args || {})),

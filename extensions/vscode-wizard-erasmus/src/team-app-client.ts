@@ -458,6 +458,16 @@ export class TeamAppClient implements vscode.Disposable {
         return this.refresh({ autoLaunch: false });
     }
 
+    async invokeRuntimeAction(action: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<TeamAppShellState> {
+        const current = await this.refresh({ autoLaunch: true });
+        const instanceId = this.activeInstanceId(current);
+        await this.request('ui_invoke', {
+            instance_id: instanceId,
+            action,
+        }, timeoutMs, false);
+        return this.refresh({ autoLaunch: false });
+    }
+
     async exportInspectPayload(): Promise<Record<string, unknown>> {
         const state = await this.refresh({ autoLaunch: false });
         return {

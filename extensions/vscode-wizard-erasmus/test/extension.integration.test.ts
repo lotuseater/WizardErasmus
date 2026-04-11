@@ -40,6 +40,7 @@ function loadExtensionWithMocks() {
         attachedInstances: string[] = [];
         healthChecks = 0;
         exports = 0;
+        runtimeActions: string[] = [];
         private readonly listeners = new Set<() => void>();
 
         constructor(_context: unknown, _output: unknown) {
@@ -126,6 +127,11 @@ function loadExtensionWithMocks() {
         async runHealthCheck() {
             this.healthChecks += 1;
             return { ok: true };
+        }
+
+        async invokeRuntimeAction(action: string) {
+            this.runtimeActions.push(action);
+            return this.getState();
         }
 
         async reconfigure() {
@@ -300,6 +306,7 @@ describe('extension integration', () => {
 
         const expected = [
             'wizard-erasmus.openMainView',
+            'wizard-erasmus.launchRuntime',
             'wizard-erasmus.launchTeamApp',
             'wizard-erasmus.launchAdditionalInstance',
             'wizard-erasmus.attachActiveInstance',
@@ -312,6 +319,10 @@ describe('extension integration', () => {
             'wizard-erasmus.sendFollowUpWithPrompt',
             'wizard-erasmus.beginFollowUpWithPrompt',
             'wizard-erasmus.sendTerminalText',
+            'wizard-erasmus.forceOversight',
+            'wizard-erasmus.runRuntimeHealthSweep',
+            'wizard-erasmus.restoreLatestSession',
+            'wizard-erasmus.flushRuntimeSnapshot',
             'wizard-erasmus.restoreSession',
             'wizard-erasmus.refreshTeams',
             'wizard-erasmus.inspectState',
@@ -419,6 +430,22 @@ describe('extension integration', () => {
         assert.deepEqual(harness.client.terminalInputs, [{ text: 'tail -n 20 build.log', agentId: 'erasmus' }]);
     });
 
+    it('routes runtime-native recovery actions through the Team App client', async () => {
+        const harness = loadExtensionWithMocks();
+        harness.extension.activate(harness.context as never);
+
+        await harness.commandHandlers.get('wizard-erasmus.forceOversight')?.();
+        await harness.commandHandlers.get('wizard-erasmus.runRuntimeHealthSweep')?.();
+        await harness.commandHandlers.get('wizard-erasmus.restoreLatestSession')?.();
+        await harness.commandHandlers.get('wizard-erasmus.flushRuntimeSnapshot')?.();
+
+        assert.deepEqual(
+            harness.client.runtimeActions,
+            ['force_oversight', 'health_check', 'restore_latest_session', 'flush_snapshot'],
+        );
+        assert.equal(harness.shellProvider.openCalls, 4);
+    });
+
     it('reconfigures the client when wizard settings change', async () => {
         const harness = loadExtensionWithMocks();
         harness.extension.activate(harness.context as never);
@@ -463,7 +490,10 @@ describe('extension integration', () => {
         assert.equal(scheduled.length, 1);
         assert.equal(scheduled[0]?.ms, 9000);
         void scheduled[0]?.callback();
-        assert.deepEqual(harness.client.refreshCalls, [{ autoLaunch: false }]);
+        assert.deepEqual(harness.client.refreshCalls, [
+            { autoLaunch: false },
+            { autoLaunch: false },
+        ]);
         assert.equal(cleared.length, 0);
     });
 

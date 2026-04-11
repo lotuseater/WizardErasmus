@@ -76,6 +76,18 @@ export class TeamAppShellViewProvider implements vscode.WebviewViewProvider, vsc
             case 'refresh':
                 await this.client.refresh({ autoLaunch: false });
                 return;
+            case 'force-oversight':
+                await this.client.invokeRuntimeAction('force_oversight');
+                return;
+            case 'health-sweep':
+                await this.client.invokeRuntimeAction('health_check');
+                return;
+            case 'restore-latest':
+                await this.client.invokeRuntimeAction('restore_latest_session', 20_000);
+                return;
+            case 'flush-snapshot':
+                await this.client.invokeRuntimeAction('flush_snapshot', 20_000);
+                return;
             case 'export': {
                 const payload = await this.client.exportInspectPayload();
                 const document = await vscode.workspace.openTextDocument({

@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 
-import { TeamAppActiveInstance, TeamAppAgentNode, TeamAppRecentRestoreEntry, TeamAppShellState } from './team-app-types';
+import { TeamAppActiveInstance, TeamAppAgentNode, TeamAppPendingResumeAgent, TeamAppRecentRestoreEntry, TeamAppShellState } from './team-app-types';
 
 function escapeHtml(value: string): string {
     return value
@@ -54,6 +54,35 @@ function chatRows(state: TeamAppShellState): string {
     `).join('');
 }
 
+function pendingResumeRows(entries: TeamAppPendingResumeAgent[]): string {
+    if (entries.length === 0) {
+        return '<p class="muted">No paused resumes are waiting right now.</p>';
+    }
+    return entries.slice(0, 6).map((entry) => `
+        <div class="chat-row">
+            <div class="chat-sender">${escapeHtml(entry.agentId)}</div>
+            <pre class="chat-text">${escapeHtml(
+                [
+                    entry.waitForNetwork ? 'waiting for network' : '',
+                    entry.automaticRetry ? `auto-retry ${entry.resumeAttempts}` : '',
+                    entry.detail,
+                ].filter(Boolean).join(' · '),
+            )}</pre>
+        </div>
+    `).join('');
+}
+
+function healthBadges(state: TeamAppShellState): string {
+    const badges = [
+        `Watchdog: ${state.watchdogState || 'unknown'}`,
+        `Incidents: ${state.openIncidentCount}`,
+        `Pending resumes: ${state.pendingResumeCount}`,
+        state.networkAvailable ? 'Network: ok' : `Network: degraded (${state.networkProbeFailures})`,
+        state.stateAuditRunning ? 'State audit: running' : 'State audit: idle',
+    ];
+    return badges.map((label) => `<span class="badge">${escapeHtml(label)}</span>`).join('');
+}
+
 export function renderTeamAppShell(
     state: TeamAppShellState,
     webview: vscode.Webview,
@@ -92,6 +121,7 @@ export function renderTeamAppShell(
             <button class="btn" data-command="launch">Launch Runtime</button>
             <button class="btn btn-secondary" data-command="launch-window">Launch Another Session</button>
             <button class="btn btn-secondary" data-command="attach-latest">Attach Latest</button>
+            <button class="btn btn-secondary" data-command="restore-latest">Restore Latest</button>
             <button class="btn btn-danger" data-command="close-runtime">Close Runtime</button>
             <button class="btn btn-secondary" data-command="refresh">Refresh</button>
             <button class="btn btn-secondary" data-command="export">Export Snapshot</button>
@@ -142,6 +172,26 @@ export function renderTeamAppShell(
             <h2>Summary</h2>
             ${state.summaryText ? `<pre class="content-block">${escapeHtml(state.summaryText)}</pre>` : '<p class="muted">Summary becomes available after the Wizard runtime has something meaningful to report.</p>'}
             ${state.summaryDetail ? `<p class="muted">${escapeHtml(state.summaryDetail)}</p>` : ''}
+        </div>
+    </section>
+
+    <section class="grid responsive-grid responsive-2col fade-in">
+        <div class="panel-section">
+            <h2>Health & Recovery</h2>
+            <div class="chip-grid">${healthBadges(state)}</div>
+            ${state.lastActivityEvent || state.lastActivityDetail ? `<p class="muted"><strong>Last activity:</strong> ${escapeHtml(
+                [state.lastActivityEvent, state.lastActivityDetail].filter(Boolean).join(' · '),
+            )}</p>` : ''}
+            ${state.recentResultSummary ? `<pre class="content-block">${escapeHtml(state.recentResultSummary)}</pre>` : '<p class="muted">Recent result excerpts will appear here as the runtime progresses.</p>'}
+            <div class="action-row">
+                <button class="btn btn-secondary" data-command="force-oversight">Force Oversight</button>
+                <button class="btn btn-secondary" data-command="health-sweep">Run Health Sweep</button>
+                <button class="btn btn-ghost" data-command="flush-snapshot">Flush Snapshot</button>
+            </div>
+        </div>
+        <div class="panel-section">
+            <h2>Paused Resumes</h2>
+            <div class="scroll-panel">${pendingResumeRows(state.pendingResumeAgents)}</div>
         </div>
     </section>
 

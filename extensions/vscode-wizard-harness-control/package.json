@@ -41,6 +41,10 @@
         "title": "Wizard Harness: Open Wizard Shell"
       },
       {
+        "command": "wizard-harness.launchWizardRuntime",
+        "title": "Wizard Harness: Launch Wizard Runtime"
+      },
+      {
         "command": "wizard-harness.refreshWizardShell",
         "title": "Wizard Harness: Refresh Wizard Shell"
       },
@@ -51,6 +55,22 @@
       {
         "command": "wizard-harness.closeWizardRuntime",
         "title": "Wizard Harness: Close Wizard Runtime"
+      },
+      {
+        "command": "wizard-harness.forceWizardOversight",
+        "title": "Wizard Harness: Force Wizard Oversight"
+      },
+      {
+        "command": "wizard-harness.runWizardHealthSweep",
+        "title": "Wizard Harness: Run Wizard Health Sweep"
+      },
+      {
+        "command": "wizard-harness.restoreLatestWizardSession",
+        "title": "Wizard Harness: Restore Latest Wizard Session"
+      },
+      {
+        "command": "wizard-harness.flushWizardSnapshot",
+        "title": "Wizard Harness: Flush Wizard Snapshot"
       },
       {
         "command": "wizard-harness.startWizardSession",

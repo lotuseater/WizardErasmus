@@ -422,7 +422,22 @@ describe('team-app client', () => {
             artifactRoot: harnessRoot,
         });
         const client = new mod.TeamAppClient(makeContext(new Map()) as never, { appendLine() {} } as never);
+        const responder = respondOnce(harnessConnection.cmdPath, harnessConnection.respPath, {
+            seq: 1,
+            status: 'ok',
+            instance_id: 'harness-instance',
+            snapshot: {
+                session_title: 'Harness Session',
+                phase: 'running',
+                active_provider_by_agent: {},
+                session_backend_by_agent: {},
+                agent_status_by_agent: {},
+                tree_children_by_agent: {},
+            },
+            terminals_by_agent: {},
+        });
         const state = await client.refresh({ autoLaunch: false });
+        await responder;
 
         assert.equal(state.activeInstances.length, 1);
         assert.equal(state.activeInstances[0]?.instance_id, 'harness-instance');
@@ -498,6 +513,77 @@ describe('team-app client', () => {
         assert.equal(sent.agent_id, 'erasmus');
         assert.equal(sent.text, 'pytest -q');
         assert.equal(state.terminalBody, 'after');
+
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+        moduleCtor._load = moduleLoad;
+    });
+
+    it('invokes runtime actions through ui_invoke and refreshes state', async () => {
+        const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-team-app-client-'));
+        const connection = makeConnection(tempRoot, 'runtime-action');
+        const store = new Map<string, unknown>([[ACTIVE_CONNECTION_KEY, connection]]);
+        const context = makeContext(store);
+        const output = { appendLine() {} };
+
+        const mod = loadTeamAppClientModule({
+            readActiveInstances: () => [{
+                instance_id: 'runtime-instance',
+                session_id: 'runtime-instance',
+                automation_prefix: 'runtime-action',
+                pid: 111,
+                hwnd: 222,
+                phase: 'running',
+                cmd_path: connection.cmdPath,
+                resp_path: connection.respPath,
+                events_path: connection.eventsPath,
+                artifact_dir: connection.artifactDir,
+                run_artifact_dir: connection.runArtifactDir,
+                run_log_path: path.join(connection.runArtifactDir, 'run.log'),
+                restore_state_path: path.join(connection.runArtifactDir, 'restore.json'),
+                heartbeat_ts: 50,
+                last_activity_ts: 60,
+            }],
+        });
+
+        const client = new mod.TeamAppClient(context as never, output as never);
+        const inspectResponder = respondOnce(connection.cmdPath, connection.respPath, {
+            seq: 1,
+            status: 'ok',
+            instance_id: 'runtime-instance',
+            snapshot: {
+                session_title: 'Runtime Action Session',
+                phase: 'running',
+                active_provider_by_agent: {},
+                session_backend_by_agent: {},
+                agent_status_by_agent: {},
+                tree_children_by_agent: {},
+            },
+            terminals_by_agent: {},
+        });
+        await client.refresh({ autoLaunch: false });
+        await inspectResponder;
+        fs.writeFileSync(connection.cmdPath, '', 'utf-8');
+
+        const actionResponder = respondOnce(connection.cmdPath, connection.respPath, {
+            seq: 2,
+            status: 'ok',
+            instance_id: 'runtime-instance',
+        });
+        (client as unknown as { refresh: (options?: { autoLaunch?: boolean }) => Promise<unknown> }).refresh =
+            async () => ({
+                ...client.getState(),
+                openIncidentCount: 0,
+                watchdogState: 'healthy',
+            });
+
+        const state = await client.invokeRuntimeAction('force_oversight');
+        await actionResponder;
+
+        const sent = JSON.parse(fs.readFileSync(connection.cmdPath, 'utf-8'));
+        assert.equal(sent.cmd, 'ui_invoke');
+        assert.equal(sent.instance_id, 'runtime-instance');
+        assert.equal(sent.action, 'force_oversight');
+        assert.equal((state as { watchdogState?: string }).watchdogState, 'healthy');
 
         fs.rmSync(tempRoot, { recursive: true, force: true });
         moduleCtor._load = moduleLoad;

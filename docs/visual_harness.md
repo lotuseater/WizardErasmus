@@ -148,7 +148,7 @@ python scripts/visual_agent_harness.py run-suite \
 
 Current suite flows are:
 
-- `wizard`: `ping`, `openWizardShell`, `refreshWizardShell`, `startWizardSession`, `sendWizardFollowUp`, `inspectWizardState`, `getWindowState`
+- `wizard`: `ping`, `openWizardShell`, `launchWizardRuntime`, `refreshWizardShell`, `startWizardSession`, `sendWizardFollowUp`, `inspectWizardState`, `getWindowState`
 - `codex`: `ping`, `openCodexSidebar`, `newCodexChat`, `getWindowState`
 - `claude`: `ping`, `openClaudeSidebar`, `newClaudeConversation`, `focusClaude`, `getWindowState`
 - `team-app`: `snapshot`, `inspect`
@@ -171,9 +171,14 @@ accepts high-level actions via `request.json`. Responses are appended to
 - `newClaudeConversation`
 - `focusClaude`
 - `openWizardShell`
+- `launchWizardRuntime`
 - `refreshWizardShell`
 - `attachLatestWizardInstance`
 - `closeWizardRuntime`
+- `forceWizardOversight`
+- `runWizardHealthSweep`
+- `restoreLatestWizardSession`
+- `flushWizardSnapshot`
 - `startWizardSession`
 - `sendWizardFollowUp`
 - `sendWizardTerminalText`

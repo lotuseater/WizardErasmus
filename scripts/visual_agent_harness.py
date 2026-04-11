@@ -587,6 +587,7 @@ def suite_requests_for(suite: str) -> list[tuple[str, str]]:
     if suite == "wizard":
         return [
             ("openWizardShell", ""),
+            ("launchWizardRuntime", ""),
             ("refreshWizardShell", ""),
             ("startWizardSession", json.dumps({
                 "prompt": wizard_suite_prompt(),
