@@ -220,6 +220,14 @@ python scripts/wizard_tool_rollout.py create-pack --enable-step kb_status \
 
 ## Visual Plugin Pilot
 
+Preferred safety path:
+
+- Use the isolated harness in [`docs/visual_harness.md`](./visual_harness.md)
+  when you want to validate Codex, Claude, or the Wizard extension without
+  touching the live VS Code profile.
+- Reserve the live-profile pilot steps below for cases where you explicitly
+  need to verify the real user profile wiring.
+
 1. Generate a pack for the rung you want to test on that machine.
 2. Merge `candidate.vscode-user-settings.json` into VS Code user settings.
 3. Keep the project `.mcp.json` on the matching candidate config.

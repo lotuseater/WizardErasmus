@@ -1,0 +1,49 @@
+{
+  "name": "wizard-harness-control",
+  "displayName": "Wizard Harness Control",
+  "description": "Dev-only control plane for isolated Wizard visual harness runs.",
+  "version": "0.1.0",
+  "publisher": "wizard-erasmus",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./src/extension.js",
+  "categories": [
+    "Other"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "wizard-harness.openCodexSidebar",
+        "title": "Wizard Harness: Open Codex Sidebar"
+      },
+      {
+        "command": "wizard-harness.newCodexChat",
+        "title": "Wizard Harness: New Codex Chat"
+      },
+      {
+        "command": "wizard-harness.openClaudeSidebar",
+        "title": "Wizard Harness: Open Claude Sidebar"
+      },
+      {
+        "command": "wizard-harness.newClaudeConversation",
+        "title": "Wizard Harness: New Claude Conversation"
+      },
+      {
+        "command": "wizard-harness.focusClaude",
+        "title": "Wizard Harness: Focus Claude"
+      },
+      {
+        "command": "wizard-harness.openWizardShell",
+        "title": "Wizard Harness: Open Wizard Shell"
+      },
+      {
+        "command": "wizard-harness.getWindowState",
+        "title": "Wizard Harness: Get Window State"
+      }
+    ]
+  }
+}
