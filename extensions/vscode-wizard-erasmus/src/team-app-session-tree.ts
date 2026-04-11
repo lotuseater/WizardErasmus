@@ -3,10 +3,59 @@ import * as vscode from 'vscode';
 import { TeamAppActiveInstance, TeamAppAgentNode, TeamAppRecentRestoreEntry, TeamAppShellState } from './team-app-types';
 import { WizardShellClient } from './wizard-shell-client';
 
+function flattenAgents(agents: TeamAppAgentNode[]): TeamAppAgentNode[] {
+    const flattened: TeamAppAgentNode[] = [];
+    const visit = (items: TeamAppAgentNode[]) => {
+        for (const item of items) {
+            flattened.push(item);
+            visit(item.children);
+        }
+    };
+    visit(agents);
+    return flattened;
+}
+
+function normalizeStatus(status: string): string {
+    return status.trim().toLowerCase();
+}
+
+function isCompletedStatus(status: string): boolean {
+    return new Set(['done', 'completed', 'complete', 'finished']).has(normalizeStatus(status));
+}
+
+function isBlockedStatus(status: string): boolean {
+    return new Set(['paused', 'error', 'blocked', 'stuck', 'failed']).has(normalizeStatus(status));
+}
+
+function isActiveStatus(status: string): boolean {
+    return new Set(['working', 'running', 'reviewing', 'supervising', 'synthesizing', 'planning']).has(normalizeStatus(status));
+}
+
+function progressCounts(agents: TeamAppAgentNode[]) {
+    const flattened = flattenAgents(agents);
+    return {
+        total: flattened.length,
+        active: flattened.filter((agent) => isActiveStatus(agent.status)).length,
+        blocked: flattened.filter((agent) => agent.needsAttention || isBlockedStatus(agent.status)).length,
+        completed: flattened.filter((agent) => isCompletedStatus(agent.status)).length,
+        waiting: flattened.filter((agent) => agent.waitingForServer).length,
+    };
+}
+
 function summarizeSession(state: TeamAppShellState): string {
     const parts = [state.phase || 'idle'];
+    const counts = progressCounts(state.agents);
     if (state.runtimeMode && state.runtimeMode !== 'unresolved') {
         parts.push(state.runtimeMode);
+    }
+    if (counts.active > 0) {
+        parts.push(`${counts.active} active`);
+    }
+    if (counts.blocked > 0) {
+        parts.push(`${counts.blocked} blocked`);
+    }
+    if (counts.completed > 0) {
+        parts.push(`${counts.completed} done`);
     }
     if (state.pendingResumeCount > 0) {
         parts.push(`${state.pendingResumeCount} pending`);
@@ -18,12 +67,18 @@ function summarizeSession(state: TeamAppShellState): string {
 }
 
 function sessionTooltip(state: TeamAppShellState): string {
+    const counts = progressCounts(state.agents);
     return [
         `Runtime status: ${state.runtimeStatus || 'unknown'}`,
         `Mode: ${state.runtimeMode || 'unresolved'}`,
         `Runtime: ${state.runtimePath || 'unresolved'}`,
         `Selected agent: ${state.selectedAgentId || 'none'}`,
         `Terminal lane: ${state.selectedTerminalAgentId || 'none'}`,
+        `Agents: ${counts.total}`,
+        `Active agents: ${counts.active}`,
+        `Blocked agents: ${counts.blocked}`,
+        `Completed agents: ${counts.completed}`,
+        `Waiting agents: ${counts.waiting}`,
         `Active instances: ${state.activeInstanceCount}`,
         `Pending resumes: ${state.pendingResumeCount}`,
         `Open incidents: ${state.openIncidentCount}`,
@@ -93,7 +148,21 @@ class AgentSectionNode extends vscode.TreeItem {
     constructor(public readonly agents: TeamAppAgentNode[]) {
         super('Agents', vscode.TreeItemCollapsibleState.Expanded);
         const attention = countAttention(agents);
-        this.description = attention > 0 ? `${agents.length} · ${attention} attention` : `${agents.length}`;
+        const counts = progressCounts(agents);
+        const parts = [`${counts.total}`];
+        if (attention > 0) {
+            parts.push(`${attention} attention`);
+        }
+        if (counts.blocked > 0) {
+            parts.push(`${counts.blocked} blocked`);
+        }
+        if (counts.active > 0) {
+            parts.push(`${counts.active} active`);
+        }
+        if (counts.completed > 0) {
+            parts.push(`${counts.completed} done`);
+        }
+        this.description = parts.join(' · ');
         this.iconPath = new vscode.ThemeIcon('organization');
         this.contextValue = 'wizard-agent-section';
     }

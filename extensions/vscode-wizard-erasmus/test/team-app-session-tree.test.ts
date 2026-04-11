@@ -166,13 +166,15 @@ describe('team-app-session-tree', () => {
         const roots = provider.getChildren() as unknown as Array<Record<string, unknown>>;
         assert.equal(roots.length, 4);
         assert.equal(roots[0].label, 'Runtime Session');
-        assert.equal(roots[0].description, 'running · console · 2 pending · 1 incidents');
+        assert.equal(roots[0].description, 'running · console · 1 active · 1 blocked · 2 pending · 1 incidents');
         assert.match(String(roots[0].tooltip), /Selected agent: fenrus/);
         assert.match(String(roots[0].tooltip), /Terminal lane: erasmus/);
+        assert.match(String(roots[0].tooltip), /Blocked agents: 1/);
+        assert.match(String(roots[0].tooltip), /Active agents: 1/);
 
         const agentSection = roots[2];
         assert.equal(agentSection.label, 'Agents');
-        assert.equal(agentSection.description, '1 · 1 attention');
+        assert.equal(agentSection.description, '2 · 1 attention · 1 blocked · 1 active');
 
         const restoreSection = roots[3];
         assert.equal(restoreSection.label, 'Recent Restores');
@@ -235,7 +237,7 @@ describe('team-app-session-tree', () => {
         assert.equal(rootItems.length, 4);
         assert.equal(rootItems[0]?.contextValue, 'wizard-session-root');
         assert.equal(rootItems[0]?.command, 'wizard-erasmus.openMainView');
-        assert.equal((snapshot.session as Record<string, unknown>).description, 'running · console · 2 pending · 1 incidents');
+        assert.equal((snapshot.session as Record<string, unknown>).description, 'running · console · 1 active · 1 blocked · 2 pending · 1 incidents');
         assert.equal(agents.length, 2);
         assert.equal(agents[0]?.contextValue, 'wizard-agent');
         assert.equal(agents[0]?.command, 'wizard-erasmus.focusAgent');
