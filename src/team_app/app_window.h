@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "agent_process.h"
@@ -43,6 +44,18 @@ class AppWindow : public team_app::WorkflowDelegate,
 public:
     void setRestoreRequestPath(const std::filesystem::path& path) { requested_restore_path_ = path; }
     void setBuildFailedLogPath(const std::filesystem::path& path) { build_failed_log_path_ = path; }
+    void setStartupTask(std::string task_utf8) {
+        startup_initial_prompt_ = std::move(task_utf8);
+        startup_requests_completed_ = false;
+    }
+    void setStartupFollowUp(std::string prompt_utf8) {
+        startup_follow_up_prompt_ = std::move(prompt_utf8);
+        startup_requests_completed_ = false;
+    }
+    void setStartupFollowUpAgent(std::string agent_id) {
+        startup_follow_up_agent_id_ = std::move(agent_id);
+        startup_requests_completed_ = false;
+    }
     int run(HINSTANCE hInstance, int nCmdShow);
 
     // ── WorkflowDelegate overrides ──────────────────────────────
@@ -119,6 +132,26 @@ public:
                                     std::string& error) override;
     std::string selectedAgentId() const override;
     std::string selectedTerminalAgentId() const override;
+    bool launchInstanceForAutomation(const nlohmann::json& request,
+                                     nlohmann::json& response_payload,
+                                     std::string& error_code,
+                                     std::string& error_message) override;
+    bool closeInstanceForAutomation(const nlohmann::json& request,
+                                    nlohmann::json& response_payload,
+                                    std::string& error_code,
+                                    std::string& error_message) override;
+    bool submitInitialPromptForAutomation(const nlohmann::json& request,
+                                          nlohmann::json& response_payload,
+                                          std::string& error_code,
+                                          std::string& error_message) override;
+    bool submitFollowUpForAutomation(const nlohmann::json& request,
+                                     nlohmann::json& response_payload,
+                                     std::string& error_code,
+                                     std::string& error_message) override;
+    bool restoreSessionForAutomation(const nlohmann::json& request,
+                                     nlohmann::json& response_payload,
+                                     std::string& error_code,
+                                     std::string& error_message) override;
     bool dispatchPromptToRuntime(const std::string& agent_id,
                                  const std::string& prompt,
                                  const std::string& tag,
@@ -323,6 +356,8 @@ private:
                                  unsigned long long last_team_plan_refresh_tick);
     void applyDeferredRestoreRepair();
     void persistRestorableSessionState(bool shutdown_snapshot);
+    void processStartupAutomationRequests();
+    void noteWorkflowActivity(const std::string& event, const std::string& detail = {});
     void launchWorkerPlanning(const std::string& worker_id);
     void startWorkerSubplanReview(const std::string& worker_id);
     void startCompletionReview(const std::string& subject_id);
@@ -482,6 +517,9 @@ private:
     std::filesystem::path requested_restore_path_;
     std::filesystem::path build_failed_log_path_;
     std::filesystem::path restore_state_path_;
+    std::string startup_initial_prompt_;
+    std::string startup_follow_up_prompt_;
+    std::string startup_follow_up_agent_id_;
 
     AgentManager agents_;
     std::unique_ptr<team_app::runtime::Host> runtime_host_;
@@ -515,6 +553,7 @@ private:
     bool sidebar_art_enabled_ = true;
     bool keep_automation_artifacts_ = false;
     bool deferred_restore_repair_pending_ = false;
+    bool startup_requests_completed_ = true;
     std::optional<bool> automation_trust_decision_;
     unsigned long long restore_request_generation_ = 0;
 

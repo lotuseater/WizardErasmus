@@ -45,11 +45,12 @@ The staged extensions are suite-scoped:
 For the `wizard` suite, `prepare` also writes isolated Team App settings into
 the disposable VS Code profile:
 
-- `wizard-erasmus.teamApp.mode = standalone`
+- `wizard-erasmus.teamApp.mode = console`
 - `wizard-erasmus.teamApp.harnessArtifactRoot = <run-root>/team-app`
 
-That keeps the modernized Wizard extension pointed at the standalone Team App
-runtime while scoping its automation artifacts and visible active instances to
+That keeps the modernized Wizard extension pointed at the Team App console
+runtime by default, so it reuses Team App logic without opening a separate app
+window, while scoping its automation artifacts and visible active instances to
 the harness run root.
 
 ## Launch
@@ -107,15 +108,15 @@ python scripts/visual_agent_harness.py request \
   --action inspect
 ```
 
-For the `wizard` suite, the companion can also proxy VS Code commands with
-arguments. That is the safest way to drive the modernized Team App-backed
-extension without scraping its webview DOM. Example:
+For the `wizard` suite, the companion exposes first-class Wizard actions and can
+still proxy arbitrary VS Code commands when needed. That keeps the common shell
+flows structured without scraping the webview DOM. Example:
 
 ```bash
 python scripts/visual_agent_harness.py request \
   --run-root .wizard_visual_harness/<run-id> \
-  --action executeCommand \
-  --args-json '{"command":"wizard-erasmus.beginSessionWithPrompt","args":["Summarize the repo structure without editing files."]}'
+  --action startWizardSession \
+  --args-json '{"prompt":"Summarize the repo structure without editing files."}'
 ```
 
 ## Companion Smoke Check
@@ -147,14 +148,15 @@ python scripts/visual_agent_harness.py run-suite \
 
 Current suite flows are:
 
-- `wizard`: `ping`, `openWizardShell`, `beginSessionWithPrompt`, `inspectState`, `getWindowState`
+- `wizard`: `ping`, `openWizardShell`, `refreshWizardShell`, `startWizardSession`, `sendWizardFollowUp`, `inspectWizardState`, `getWindowState`
 - `codex`: `ping`, `openCodexSidebar`, `newCodexChat`, `getWindowState`
 - `claude`: `ping`, `openClaudeSidebar`, `newClaudeConversation`, `focusClaude`, `getWindowState`
 - `team-app`: `snapshot`, `inspect`
 
 The `wizard` suite is stricter than a pure UI smoke now. It returns non-zero if
-the inspected shell state does not show a `standalone` runtime with at least one
-active Team App instance rooted under `<run-root>/team-app/`.
+the inspected shell state does not show a supported runtime (`console` by
+default, `standalone` when explicitly configured) with at least one active Team
+App instance rooted under `<run-root>/team-app/`.
 
 ## Control Channel
 
@@ -169,6 +171,15 @@ accepts high-level actions via `request.json`. Responses are appended to
 - `newClaudeConversation`
 - `focusClaude`
 - `openWizardShell`
+- `refreshWizardShell`
+- `attachLatestWizardInstance`
+- `closeWizardRuntime`
+- `startWizardSession`
+- `sendWizardFollowUp`
+- `sendWizardTerminalText`
+- `focusWizardAgent`
+- `inspectWizardState`
+- `restoreWizardSession`
 - `getWindowState`
 - `executeCommand`
 

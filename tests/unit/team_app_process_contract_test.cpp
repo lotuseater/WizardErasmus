@@ -1,0 +1,483 @@
+#include <gtest/gtest.h>
+
+#include <nlohmann/json.hpp>
+
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <optional>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#if defined(__APPLE__) || defined(__linux__)
+#include <csignal>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+namespace {
+
+using json = nlohmann::json;
+
+std::filesystem::path repoRoot() {
+    if (const char* env = std::getenv("WIZARD_TEAM_APP_TEST_REPO_ROOT")) {
+        if (*env) {
+            return std::filesystem::path(env);
+        }
+    }
+#ifdef WIZARD_REPO_ROOT
+    return std::filesystem::path(WIZARD_REPO_ROOT);
+#else
+    return std::filesystem::current_path();
+#endif
+}
+
+std::filesystem::path defaultConsoleBinaryPath() {
+#ifdef WIZARD_TEAM_APP_CONSOLE_BINARY
+    return std::filesystem::path(WIZARD_TEAM_APP_CONSOLE_BINARY);
+#else
+    return {};
+#endif
+}
+
+std::filesystem::path resolveConsoleBinaryPath() {
+    if (const char* env = std::getenv("WIZARD_TEAM_APP_TEST_CONSOLE_BINARY")) {
+        if (*env) {
+            return std::filesystem::path(env);
+        }
+    }
+    return defaultConsoleBinaryPath();
+}
+
+std::vector<json> loadJsonLines(const std::filesystem::path& path) {
+    std::vector<json> lines;
+    std::ifstream in(path, std::ios::binary);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.empty()) {
+            continue;
+        }
+        lines.push_back(json::parse(line));
+    }
+    return lines;
+}
+
+#if defined(__APPLE__) || defined(__linux__)
+
+struct ExecResult {
+    int exit_code = -1;
+    std::string output;
+};
+
+int decodeExitCode(int status) {
+    if (WIFEXITED(status)) {
+        return WEXITSTATUS(status);
+    }
+    if (WIFSIGNALED(status)) {
+        return 128 + WTERMSIG(status);
+    }
+    return -1;
+}
+
+std::string readFromFd(int fd) {
+    std::string output;
+    char buffer[4096];
+    while (true) {
+        const ssize_t n = ::read(fd, buffer, sizeof(buffer));
+        if (n > 0) {
+            output.append(buffer, static_cast<size_t>(n));
+            continue;
+        }
+        break;
+    }
+    return output;
+}
+
+ExecResult runScriptedConsole(
+    const std::filesystem::path& binary,
+    const std::vector<std::string>& commands,
+    const std::vector<std::string>& extra_args = {},
+    const std::vector<std::pair<std::string, std::string>>& env_overrides = {}) {
+    int pipefd[2] = {-1, -1};
+    if (::pipe(pipefd) != 0) {
+        return {-1, "pipe() failed"};
+    }
+
+    pid_t pid = ::fork();
+    if (pid < 0) {
+        ::close(pipefd[0]);
+        ::close(pipefd[1]);
+        return {-1, "fork() failed"};
+    }
+
+    if (pid == 0) {
+        ::close(pipefd[0]);
+        ::dup2(pipefd[1], STDOUT_FILENO);
+        ::dup2(pipefd[1], STDERR_FILENO);
+        ::close(pipefd[1]);
+
+        const std::filesystem::path root = repoRoot();
+        if (!root.empty()) {
+            (void)::chdir(root.c_str());
+        }
+
+        for (const auto& [key, value] : env_overrides) {
+            ::setenv(key.c_str(), value.c_str(), 1);
+        }
+
+        std::vector<std::string> argv_storage;
+        argv_storage.push_back(binary.string());
+        for (const auto& arg : extra_args) {
+            argv_storage.push_back(arg);
+        }
+        for (const auto& cmd : commands) {
+            argv_storage.emplace_back("--cmd");
+            argv_storage.push_back(cmd);
+        }
+
+        std::vector<char*> argv;
+        argv.reserve(argv_storage.size() + 1);
+        for (auto& arg : argv_storage) {
+            argv.push_back(const_cast<char*>(arg.c_str()));
+        }
+        argv.push_back(nullptr);
+
+        ::execv(binary.c_str(), argv.data());
+        _exit(127);
+    }
+
+    ::close(pipefd[1]);
+    const std::string output = readFromFd(pipefd[0]);
+    ::close(pipefd[0]);
+
+    int status = 0;
+    (void)::waitpid(pid, &status, 0);
+    return {decodeExitCode(status), output};
+}
+
+bool isProcessAlive(pid_t pid) {
+    if (pid <= 0) {
+        return false;
+    }
+    return ::kill(pid, 0) == 0;
+}
+
+class RunningConsoleInstance {
+public:
+    RunningConsoleInstance() = default;
+
+    RunningConsoleInstance(pid_t pid, int stdin_fd, int stdout_fd)
+        : pid_(pid), stdin_fd_(stdin_fd), stdout_fd_(stdout_fd) {}
+
+    RunningConsoleInstance(const RunningConsoleInstance&) = delete;
+    RunningConsoleInstance& operator=(const RunningConsoleInstance&) = delete;
+
+    RunningConsoleInstance(RunningConsoleInstance&& other) noexcept {
+        *this = std::move(other);
+    }
+
+    RunningConsoleInstance& operator=(RunningConsoleInstance&& other) noexcept {
+        if (this == &other) {
+            return *this;
+        }
+        cleanup();
+        pid_ = other.pid_;
+        stdin_fd_ = other.stdin_fd_;
+        stdout_fd_ = other.stdout_fd_;
+        other.pid_ = -1;
+        other.stdin_fd_ = -1;
+        other.stdout_fd_ = -1;
+        return *this;
+    }
+
+    ~RunningConsoleInstance() { cleanup(); }
+
+    [[nodiscard]] bool valid() const { return pid_ > 0; }
+    [[nodiscard]] bool alive() const { return isProcessAlive(pid_); }
+
+    void sendLine(const std::string& line) const {
+        if (stdin_fd_ < 0) {
+            return;
+        }
+        const std::string data = line + "\n";
+        (void)::write(stdin_fd_, data.data(), data.size());
+    }
+
+    void closeStdin() {
+        if (stdin_fd_ >= 0) {
+            ::close(stdin_fd_);
+            stdin_fd_ = -1;
+        }
+    }
+
+    bool terminate(int signal_number) const {
+        if (pid_ <= 0) {
+            return false;
+        }
+        return ::kill(pid_, signal_number) == 0;
+    }
+
+    std::optional<int> waitForExit(int timeout_ms) {
+        if (pid_ <= 0) {
+            return std::nullopt;
+        }
+
+        const auto deadline = std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(timeout_ms);
+        int status = 0;
+        while (std::chrono::steady_clock::now() < deadline) {
+            const pid_t waited = ::waitpid(pid_, &status, WNOHANG);
+            if (waited == pid_) {
+                pid_ = -1;
+                closeStdin();
+                if (stdout_fd_ >= 0) {
+                    ::close(stdout_fd_);
+                    stdout_fd_ = -1;
+                }
+                return decodeExitCode(status);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return std::nullopt;
+    }
+
+    static std::optional<RunningConsoleInstance> launch(const std::filesystem::path& binary) {
+        int stdin_pipe[2] = {-1, -1};
+        int stdout_pipe[2] = {-1, -1};
+        if (::pipe(stdin_pipe) != 0 || ::pipe(stdout_pipe) != 0) {
+            if (stdin_pipe[0] >= 0) {
+                ::close(stdin_pipe[0]);
+            }
+            if (stdin_pipe[1] >= 0) {
+                ::close(stdin_pipe[1]);
+            }
+            if (stdout_pipe[0] >= 0) {
+                ::close(stdout_pipe[0]);
+            }
+            if (stdout_pipe[1] >= 0) {
+                ::close(stdout_pipe[1]);
+            }
+            return std::nullopt;
+        }
+
+        const pid_t pid = ::fork();
+        if (pid < 0) {
+            ::close(stdin_pipe[0]);
+            ::close(stdin_pipe[1]);
+            ::close(stdout_pipe[0]);
+            ::close(stdout_pipe[1]);
+            return std::nullopt;
+        }
+
+        if (pid == 0) {
+            ::close(stdin_pipe[1]);
+            ::close(stdout_pipe[0]);
+
+            ::dup2(stdin_pipe[0], STDIN_FILENO);
+            ::dup2(stdout_pipe[1], STDOUT_FILENO);
+            ::dup2(stdout_pipe[1], STDERR_FILENO);
+
+            ::close(stdin_pipe[0]);
+            ::close(stdout_pipe[1]);
+
+            const std::filesystem::path root = repoRoot();
+            if (!root.empty()) {
+                (void)::chdir(root.c_str());
+            }
+
+            std::vector<std::string> argv_storage{binary.string()};
+            std::vector<char*> argv;
+            argv.reserve(argv_storage.size() + 1);
+            for (auto& arg : argv_storage) {
+                argv.push_back(const_cast<char*>(arg.c_str()));
+            }
+            argv.push_back(nullptr);
+
+            ::execv(binary.c_str(), argv.data());
+            _exit(127);
+        }
+
+        ::close(stdin_pipe[0]);
+        ::close(stdout_pipe[1]);
+
+        return RunningConsoleInstance(pid, stdin_pipe[1], stdout_pipe[0]);
+    }
+
+private:
+    void cleanup() {
+        if (pid_ > 0 && alive()) {
+            (void)::kill(pid_, SIGTERM);
+            (void)waitForExit(2000);
+        }
+        closeStdin();
+        if (stdout_fd_ >= 0) {
+            ::close(stdout_fd_);
+            stdout_fd_ = -1;
+        }
+    }
+
+    pid_t pid_ = -1;
+    int stdin_fd_ = -1;
+    int stdout_fd_ = -1;
+};
+
+#endif // defined(__APPLE__) || defined(__linux__)
+
+} // namespace
+
+#if defined(__APPLE__) || defined(__linux__)
+
+TEST(TeamAppProcessContractTest, LaunchInstanceSmokeStatusAndExit) {
+    const std::filesystem::path binary = resolveConsoleBinaryPath();
+    if (binary.empty() || !std::filesystem::exists(binary)) {
+        GTEST_SKIP() << "console Team App binary not found: " << binary;
+    }
+
+    const ExecResult result = runScriptedConsole(binary, {"status", "exit"});
+    EXPECT_EQ(result.exit_code, 0);
+    EXPECT_NE(result.output.find("Wizard Team App Console"), std::string::npos);
+    EXPECT_NE(result.output.find("Mode:"), std::string::npos);
+}
+
+TEST(TeamAppProcessContractTest, TargetedCloseLeavesOtherSpawnedInstanceAlive) {
+    const std::filesystem::path binary = resolveConsoleBinaryPath();
+    if (binary.empty() || !std::filesystem::exists(binary)) {
+        GTEST_SKIP() << "console Team App binary not found: " << binary;
+    }
+
+    auto proc_a = RunningConsoleInstance::launch(binary);
+    auto proc_b = RunningConsoleInstance::launch(binary);
+    ASSERT_TRUE(proc_a.has_value());
+    ASSERT_TRUE(proc_b.has_value());
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    ASSERT_TRUE(proc_a->alive());
+    ASSERT_TRUE(proc_b->alive());
+
+    ASSERT_TRUE(proc_a->terminate(SIGTERM));
+    const auto exit_a = proc_a->waitForExit(5000);
+    ASSERT_TRUE(exit_a.has_value());
+    EXPECT_TRUE(proc_b->alive());
+
+    ASSERT_TRUE(proc_b->terminate(SIGTERM));
+    const auto exit_b = proc_b->waitForExit(5000);
+    ASSERT_TRUE(exit_b.has_value());
+    EXPECT_EQ(*exit_b, 128 + SIGTERM);
+}
+
+TEST(TeamAppProcessContractTest, PromptAndFollowUpDispatchWithFakeBackend) {
+    const std::filesystem::path binary = resolveConsoleBinaryPath();
+    if (binary.empty() || !std::filesystem::exists(binary)) {
+        GTEST_SKIP() << "console Team App binary not found: " << binary;
+    }
+
+    const std::filesystem::path root = repoRoot();
+    const std::filesystem::path fake_agent = root / "src" / "team_app" / "fake_agent.py";
+    if (!std::filesystem::exists(fake_agent)) {
+        GTEST_SKIP() << "fake_agent.py missing: " << fake_agent;
+    }
+
+    const std::filesystem::path temp_root = std::filesystem::temp_directory_path() /
+        ("team_app_process_contract_" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(temp_root);
+
+    const std::filesystem::path capture_path = temp_root / "fake_agent_capture.jsonl";
+    const std::filesystem::path state_path = temp_root / "fake_agent_state.json";
+
+    const std::vector<std::string> commands = {
+        "set mode simple",
+        "set launcher custom-legacy",
+        "set command python3 " + fake_agent.string(),
+        "prompt Build a quick smoke test task",
+        "followup Add one verification follow-up",
+        "exit",
+    };
+
+    const ExecResult result = runScriptedConsole(
+        binary,
+        commands,
+        {},
+        {
+            {"WIZARD_FAKE_AGENT_CAPTURE_PATH", capture_path.string()},
+            {"WIZARD_FAKE_AGENT_STATE", state_path.string()},
+        });
+
+    if (result.output.find("runtime host is a stub") != std::string::npos) {
+        GTEST_SKIP() << "runtime host is not implemented on this platform build";
+    }
+
+    EXPECT_EQ(result.exit_code, 0);
+    ASSERT_TRUE(std::filesystem::exists(capture_path))
+        << "fake backend did not capture prompts. Output:\n"
+        << result.output;
+
+    const std::vector<json> entries = loadJsonLines(capture_path);
+    ASSERT_FALSE(entries.empty());
+
+    bool saw_initial_prompt = false;
+    for (const auto& entry : entries) {
+        const std::string prompt = entry.value("prompt", std::string{});
+        if (prompt.find("Build a quick smoke test task") != std::string::npos) {
+            saw_initial_prompt = true;
+        }
+    }
+
+    EXPECT_TRUE(saw_initial_prompt);
+    EXPECT_NE(result.output.find("Follow-up sent to Erasmus."), std::string::npos);
+
+    std::error_code ec;
+    std::filesystem::remove_all(temp_root, ec);
+}
+
+TEST(TeamAppProcessContractTest, RestoreRoundTripAcrossSpawnedInstances) {
+    const std::filesystem::path binary = resolveConsoleBinaryPath();
+    if (binary.empty() || !std::filesystem::exists(binary)) {
+        GTEST_SKIP() << "console Team App binary not found: " << binary;
+    }
+
+    const ExecResult launch_result = runScriptedConsole(binary, {"status", "exit"});
+    ASSERT_EQ(launch_result.exit_code, 0);
+
+    const std::filesystem::path temp_root = std::filesystem::temp_directory_path() /
+        ("team_app_restore_roundtrip_" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(temp_root);
+
+    const std::filesystem::path restore_path = temp_root / "session_restore.json";
+    const json restore_payload = {
+        {"session_id", "roundtrip-session"},
+        {"current_task", "Validate restore handoff"},
+        {"team_mode", "simple"},
+        {"phase", "complete"},
+        {"session_title", "Roundtrip Restore"},
+        {"chat_lines", json::array({json{{"sender", "System"}, {"text", "restored"}, {"plan_related", true}}})},
+    };
+    std::ofstream out(restore_path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out.good());
+    out << restore_payload.dump(2);
+    out.close();
+
+    const ExecResult restore_result = runScriptedConsole(
+        binary,
+        {"status", "exit"},
+        {"--restore-run", restore_path.string()});
+
+    EXPECT_EQ(restore_result.exit_code, 0);
+    EXPECT_NE(restore_result.output.find("Session restored."), std::string::npos)
+        << restore_result.output;
+
+    std::error_code ec;
+    std::filesystem::remove_all(temp_root, ec);
+}
+
+#else
+
+TEST(TeamAppProcessContractTest, UnsupportedPlatform) {
+    GTEST_SKIP() << "process-backed Team App contract tests require POSIX process primitives";
+}
+
+#endif

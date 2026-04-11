@@ -3,6 +3,7 @@
 #include <dbghelp.h>
 #include "app_window.h"
 #include "launch_args.h"
+#include "platform_utils.h"
 
 #include <string>
 #include <exception>
@@ -91,6 +92,47 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
             }
             if (!launch_args.build_failed_log_path.empty()) {
                 app.setBuildFailedLogPath(launch_args.build_failed_log_path);
+            }
+
+            std::wstring startup_task;
+            std::wstring startup_follow_up;
+            std::wstring startup_follow_up_agent;
+            const auto consume_value = [&](std::size_t& index,
+                                           std::wstring& out) {
+                if (index + 1 >= args.size()) {
+                    return;
+                }
+                std::wstring_view candidate = args[index + 1];
+                if (candidate.rfind(L"--", 0) == 0) {
+                    return;
+                }
+                out.assign(candidate);
+                ++index;
+            };
+            for (std::size_t i = 0; i < args.size(); ++i) {
+                const std::wstring_view current = args[i];
+                if (current == L"--startup-task") {
+                    consume_value(i, startup_task);
+                    continue;
+                }
+                if (current == L"--startup-follow-up") {
+                    consume_value(i, startup_follow_up);
+                    continue;
+                }
+                if (current == L"--startup-follow-up-agent") {
+                    consume_value(i, startup_follow_up_agent);
+                    continue;
+                }
+            }
+            if (!startup_task.empty()) {
+                app.setStartupTask(team_app::wideToUtf8Portable(startup_task));
+            }
+            if (!startup_follow_up.empty()) {
+                app.setStartupFollowUp(team_app::wideToUtf8Portable(startup_follow_up));
+            }
+            if (!startup_follow_up_agent.empty()) {
+                app.setStartupFollowUpAgent(
+                    team_app::wideToUtf8Portable(startup_follow_up_agent));
             }
             LocalFree(argv);
         }

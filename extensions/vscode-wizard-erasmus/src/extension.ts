@@ -91,7 +91,7 @@ export function activate(context: vscode.ExtensionContext) {
         await shellProvider.open();
         const providedPrompt = resolvePromptArgument(candidatePrompt);
         const prompt = providedPrompt || (await vscode.window.showInputBox({
-            prompt: 'Describe the task for Team App',
+            prompt: 'Describe the task for the Wizard runtime',
             ignoreFocusOut: true,
         }))?.trim() || '';
         if (!prompt) {
@@ -104,7 +104,7 @@ export function activate(context: vscode.ExtensionContext) {
         await shellProvider.open();
         const providedPrompt = resolvePromptArgument(candidatePrompt);
         const prompt = providedPrompt || (await vscode.window.showInputBox({
-            prompt: 'Follow-up prompt for the active Team App session',
+            prompt: 'Follow-up prompt for the active Wizard session',
             ignoreFocusOut: true,
         }))?.trim() || '';
         if (!prompt) {
@@ -113,12 +113,26 @@ export function activate(context: vscode.ExtensionContext) {
         return client.submitFollowUp(prompt);
     };
 
+    const sendTerminalText = async (candidateText?: unknown, candidateAgentId?: unknown): Promise<unknown> => {
+        await shellProvider.open();
+        const providedText = resolvePromptArgument(candidateText);
+        const text = providedText || (await vscode.window.showInputBox({
+            prompt: 'Terminal input for the selected Wizard agent',
+            ignoreFocusOut: true,
+        }))?.trim() || '';
+        if (!text) {
+            return;
+        }
+        const agentId = resolveAgentId(candidateAgentId);
+        return client.sendTerminalText(text, agentId || undefined);
+    };
+
     const restoreSession = async (pathFromCommand?: string): Promise<void> => {
         let targetPath = pathFromCommand;
         if (!targetPath) {
             const picked = await vscode.window.showOpenDialog({
                 canSelectMany: false,
-                openLabel: 'Restore Team App Session',
+                openLabel: 'Restore Wizard Session',
                 filters: { JSON: ['json'] },
             });
             targetPath = picked?.[0]?.fsPath;
@@ -132,18 +146,18 @@ export function activate(context: vscode.ExtensionContext) {
 
     const runHealthCheck = async (): Promise<void> => {
         const health = await client.runHealthCheck();
-        await openJsonDocument(health, 'wizard-team-app-health.json');
+        await openJsonDocument(health, 'wizard-runtime-health.json');
     };
 
     const exportSnapshot = async (): Promise<void> => {
         const payload = await client.exportInspectPayload();
-        await openJsonDocument(payload, 'wizard-team-app-inspect.json');
+        await openJsonDocument(payload, 'wizard-runtime-inspect.json');
     };
 
     const retired = async (command: string): Promise<void> => {
         await shellProvider.open();
         await vscode.window.showWarningMessage(
-            `The legacy "${command}" workflow is retired. Use the Team App shell or the standalone Team App for orchestration and recovery actions.`,
+            `The legacy "${command}" workflow is retired. Use the Wizard runtime shell or the standalone Wizard app for orchestration and recovery actions.`,
         );
     };
 
@@ -194,6 +208,8 @@ export function activate(context: vscode.ExtensionContext) {
         registerCommand('wizard-erasmus.createTeam', startSession),
         registerCommand('wizard-erasmus.startSession', startSession),
         registerCommand('wizard-erasmus.sendFollowUp', sendFollowUp),
+        registerCommand('wizard-erasmus.sendTerminalText', async (...args: unknown[]) =>
+            sendTerminalText(args[0], args[1])),
         registerCommand('wizard-erasmus.startSessionWithPrompt', async (...args: unknown[]) => startSession(args[0])),
         registerCommand('wizard-erasmus.sendFollowUpWithPrompt', async (...args: unknown[]) => sendFollowUp(args[0])),
         registerCommand('wizard-erasmus.beginSessionWithPrompt', async (...args: unknown[]) => {

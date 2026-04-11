@@ -240,6 +240,46 @@ std::string transportLabel(runtime::SessionTransport transport) {
     }
 }
 
+json activeInstancesFromBeacon(unsigned int self_pid) {
+    json active = json::array();
+    std::ifstream input(beaconPathPortable(), std::ios::binary);
+    if (!input) {
+        return active;
+    }
+    try {
+        const json payload = json::parse(
+            std::string((std::istreambuf_iterator<char>(input)),
+                        std::istreambuf_iterator<char>()));
+        if (!payload.is_array()) {
+            return active;
+        }
+        for (const auto& entry : payload) {
+            if (!entry.is_object()) {
+                continue;
+            }
+            const unsigned int pid = entry.value("pid", 0u);
+            if (pid == 0 || !isProcessRunningPortable(pid)) {
+                continue;
+            }
+            active.push_back(json{
+                {"instance_id", entry.value("session_id", std::string{})},
+                {"session_id", entry.value("session_id", std::string{})},
+                {"pid", pid},
+                {"hwnd", entry.value("hwnd", 0ULL)},
+                {"started_at", entry.value("started_at", 0ULL)},
+                {"cmd_path", entry.value("cmd_path", std::string{})},
+                {"resp_path", entry.value("resp_path", std::string{})},
+                {"events_path", entry.value("events_path", std::string{})},
+                {"run_artifact_dir", entry.value("run_artifact_dir", std::string{})},
+                {"artifact_dir", entry.value("artifact_dir", std::string{})},
+                {"is_self", pid == self_pid},
+            });
+        }
+    } catch (...) {
+    }
+    return active;
+}
+
 } // namespace
 
 std::string SessionRestoreService::buildSnapshot(const SnapshotContext& context) const {
@@ -421,6 +461,60 @@ std::string SessionRestoreService::buildSnapshot(const SnapshotContext& context)
         completion_reviews[agent_id] = completionReviewStateToJson(review);
     }
     snap["completion_review_states"] = completion_reviews;
+
+    const bool has_v1_runtime_metadata =
+        context.wf.startup_tick != 0 ||
+        context.wf.last_activity_tick != 0 ||
+        !trimCopy(context.wf.last_activity_event).empty() ||
+        !trimCopy(context.wf.recent_result_summary).empty();
+    if (has_v1_runtime_metadata) {
+        const unsigned int pid = currentProcessIdPortable();
+        snap["contract_version"] = "1.0.0";
+        snap["instance_id"] = context.wf.session_id;
+        snap["pid"] = pid;
+        snap["process_identity"] = json{
+            {"pid", pid},
+            {"hwnd", static_cast<unsigned long long>(context.hwnd_value)},
+            {"session_id", context.wf.session_id},
+        };
+        if (context.wf.startup_tick != 0) {
+            snap["startup_tick"] = context.wf.startup_tick;
+        }
+        if (context.wf.last_activity_tick != 0) {
+            snap["last_activity_tick"] = context.wf.last_activity_tick;
+        }
+        if (!trimCopy(context.wf.last_activity_event).empty()) {
+            snap["last_activity_event"] = context.wf.last_activity_event;
+        }
+        if (!trimCopy(context.wf.last_activity_detail).empty()) {
+            snap["last_activity_detail"] = context.wf.last_activity_detail;
+        }
+        if (!trimCopy(context.wf.recent_result_summary).empty()) {
+            snap["recent_result_summary"] = context.wf.recent_result_summary;
+        }
+        snap["task_state"] = json{
+            {"phase", context.phase_label},
+            {"team_mode", context.wf.run_mode == TeamRunMode::Simple ? "simple" : "full"},
+            {"current_task", context.wf.current_task_utf8},
+            {"workers_launched", context.wf.workers_launched},
+            {"workers_done", context.wf.workers_done},
+            {"workers_errored", context.wf.workers_errored},
+            {"pending_resumes", context.wf.pending_agent_resumes.size()},
+        };
+        snap["watchdog_state"] = json{
+            {"open_incident_count", context.open_incident_count},
+            {"state_audit_running", context.wf.state_audit_running},
+            {"network_available", context.wf.network_available},
+            {"network_probe_failures", context.wf.network_probe_failures},
+            {"pending_resumes", context.wf.pending_agent_resumes.size()},
+        };
+        json active_instances = activeInstancesFromBeacon(pid);
+        if (!active_instances.empty()) {
+            snap["active_instances"] = std::move(active_instances);
+            snap["active_instance_count"] =
+                snap["active_instances"].is_array() ? snap["active_instances"].size() : 0;
+        }
+    }
     return snap.dump();
 }
 
@@ -452,6 +546,11 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
 
     TeamWorkflowState& wf = data.wf;
     wf.session_id = context.fallback_session_id;
+    wf.startup_tick = context.current_tick_ms;
+    wf.last_activity_tick = context.current_tick_ms;
+    wf.last_activity_event = "restored";
+    wf.last_activity_detail.clear();
+    wf.recent_result_summary.clear();
 
     std::string restored_session_id = payload.value("session_id", wf.session_id);
     if (!trimCopy(restored_session_id).empty()) {
@@ -497,6 +596,11 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
     wf.network_available = payload.value("network_available", true);
     wf.network_probe_failures = payload.value("network_probe_failures", wf.network_available ? 0 : 2);
     wf.phase = phaseFromLabel(payload.value("phase", std::string{"idle"}));
+    wf.startup_tick = payload.value("startup_tick", wf.startup_tick);
+    wf.last_activity_tick = payload.value("last_activity_tick", wf.last_activity_tick);
+    wf.last_activity_event = payload.value("last_activity_event", wf.last_activity_event);
+    wf.last_activity_detail = payload.value("last_activity_detail", std::string{});
+    wf.recent_result_summary = payload.value("recent_result_summary", std::string{});
 
     wf.erana_advice_by_scope.clear();
     if (payload.contains("erana_advice_by_scope") && payload["erana_advice_by_scope"].is_object()) {
@@ -1165,6 +1269,11 @@ void SessionRestoreService::persistRestorableSessionState(const PersistContext& 
                {"team_mode", context.wf.run_mode == TeamRunMode::Simple ? "simple" : "full"},
                {"current_task", context.wf.current_task_utf8},
                {"session_title", context.wf.session_title},
+               {"startup_tick", context.wf.startup_tick},
+               {"last_activity_tick", context.wf.last_activity_tick},
+               {"last_activity_event", context.wf.last_activity_event},
+               {"last_activity_detail", context.wf.last_activity_detail},
+               {"recent_result_summary", context.wf.recent_result_summary},
                {"target_project_path", context.wf.target_project_path},
                {"local_environment_note", context.wf.local_environment_note},
                {"prompt_edit", context.prompt_edit_text},

@@ -2,11 +2,13 @@
 
 #include "app_window_followup_internal.h"
 #include "launch_profile_utils.h"
+#include "platform_utils.h"
 #include "team_prompt_builder.h"
 #include "team_types.h"
 #include "terminal_buffer.h"
 
 #include <chrono>
+#include <cstdlib>
 #include <iostream>
 #include <sstream>
 #include <thread>
@@ -60,6 +62,26 @@ std::string presetName(LaunchPreset preset) {
     return "unknown";
 }
 
+std::string providerNameForAgent(const std::string& agent_id, const LaunchProfile& profile) {
+    (void)agent_id;
+    return launchPresetNamePortable(profile.preset);
+}
+
+std::string jsonStringField(const nlohmann::json& payload,
+                            std::initializer_list<const char*> keys) {
+    for (const char* key : keys) {
+        auto it = payload.find(key);
+        if (it == payload.end() || !it->is_string()) {
+            continue;
+        }
+        const std::string value = trimCopy(it->get<std::string>());
+        if (!value.empty()) {
+            return value;
+        }
+    }
+    return {};
+}
+
 } // namespace
 
 ConsoleShell::ConsoleShell(std::unique_ptr<runtime::Host> host)
@@ -72,8 +94,28 @@ ConsoleShell::ConsoleShell(std::unique_ptr<runtime::Host> host)
     wf_.run_mode = TeamRunMode::Simple;
 }
 
+AutomationController::State ConsoleShell::automationState() {
+    return {
+        automation_prefix_,
+        automation_cmd_path_,
+        automation_resp_path_,
+        automation_events_path_,
+        run_log_path_,
+        artifact_dir_,
+        run_artifact_dir_,
+        restore_state_path_,
+        auto_last_seq_,
+        keep_automation_artifacts_,
+        headless_prompts_,
+        automation_trust_decision_,
+    };
+}
+
 int ConsoleShell::run(int argc, char** argv) {
     running_ = true;
+    if (const char* env = std::getenv("WIZARD_TEAM_APP_HEADLESS_PROMPTS")) {
+        headless_prompts_ = std::string_view(env) == "1";
+    }
 
     std::vector<std::string> scripted_commands;
     std::string restore_path;
@@ -90,8 +132,15 @@ int ConsoleShell::run(int argc, char** argv) {
     std::cout << "Wizard Team App Console\n";
     std::cout << "Type 'help' for available commands.\n\n";
 
+    automation_controller_.init(automationState(), wf_, 0);
+
     if (!restore_path.empty()) {
-        cmdRestore(restore_path);
+        if (restoreSessionFromPath(std::filesystem::path(restore_path), false)) {
+            std::cout << "Session restored. Phase: " << ctrl_.currentPhaseLabel()
+                      << ", Agents: " << countTreeAgents(wf_.tree_agents) << "\n";
+        } else {
+            std::cout << "Failed to load restore state from: " << restore_path << "\n";
+        }
     }
 
     startBackgroundPoller();
@@ -103,6 +152,21 @@ int ConsoleShell::run(int argc, char** argv) {
         }
         drainPendingWork();
         stopBackgroundPoller();
+        automation_controller_.shutdown(automationState(), wf_);
+        if (host_) host_->killAll();
+        return 0;
+    }
+
+    const bool automation_mode =
+        std::getenv("WIZARD_TEAM_APP_AUTOMATION_PREFIX") != nullptr ||
+        std::getenv("WIZARD_TEAM_APP_TEMP_DIR") != nullptr ||
+        std::getenv("WIZARD_TEAM_APP_ARTIFACT_DIR") != nullptr;
+    if (automation_mode) {
+        while (running_) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        stopBackgroundPoller();
+        automation_controller_.shutdown(automationState(), wf_);
         if (host_) host_->killAll();
         return 0;
     }
@@ -120,6 +184,7 @@ int ConsoleShell::run(int argc, char** argv) {
     }
 
     stopBackgroundPoller();
+    automation_controller_.shutdown(automationState(), wf_);
     if (host_) host_->killAll();
     return 0;
 }
@@ -253,47 +318,9 @@ void ConsoleShell::cmdFollowUp(const std::string& args) {
         std::cout << "No follow-up text provided.\n";
         return;
     }
-
-    if (wf_.tree_agents.empty()) {
+    if (!dispatchFollowUpText(text)) {
         std::cout << "No active session. Use 'prompt' to start a task first.\n";
         return;
-    }
-
-    if (wf_.phase == Phase::Complete) {
-        std::ostringstream prompt;
-        prompt
-            << "You are Wizard Erasmus, handling a user follow-up after the previous Team App run already completed.\n"
-            << "Respond directly to the user, then decide whether a concrete next task should start now.\n\n"
-            << "Return exactly these structured lines:\n"
-            << "REPLY | <concise reply to the user>\n"
-            << "FOLLOW_UP | NONE\n"
-            << "or FOLLOW_UP | START | <self-contained next task>\n"
-            << "Return only the structured lines above. No extra prose.\n\n"
-            << "Completed task:\n" << wf_.current_task_utf8 << "\n\n";
-        if (!trimCopy(wf_.synthesis_result).empty()) {
-            prompt << "Latest synthesis summary:\n" << wf_.synthesis_result << "\n\n";
-        }
-        if (!trimCopy(wf_.validation_result).empty()) {
-            prompt << "Latest validation summary:\n" << wf_.validation_result << "\n\n";
-        }
-        prompt << "User follow-up:\n" << text;
-        ctrl_.routePromptToAgent("erasmus", prompt.str(), false, "manual-followup-erasmus");
-    } else {
-        std::vector<std::string> directive_targets = ctrl_.teamChatDirectiveTargetIds();
-        std::ostringstream prompt;
-        prompt
-            << "You are Wizard Erasmus, handling a live follow-up from the user inside Team App while the run is already active.\n"
-            << "Respond directly to the user, then decide whether the current approved work should stay as-is, be deferred, or be adjusted now.\n\n"
-            << "Return exactly these structured lines:\n"
-            << "REPLY | <concise reply to the user>\n"
-            << "FOLLOW_UP | NONE\n"
-            << "or FOLLOW_UP | DEFER | <short note to carry after the current plan completes>\n"
-            << "or FOLLOW_UP | ADJUST | <short reason>\n"
-            << "Return only the structured lines above. No extra prose.\n\n"
-            << "Current phase: " << ctrl_.currentPhaseLabel() << "\n"
-            << "Original task:\n" << wf_.current_task_utf8 << "\n\n"
-            << "User follow-up:\n" << text;
-        ctrl_.routePromptToAgent("erasmus", prompt.str(), false, "manual-followup-erasmus");
     }
     std::cout << "Follow-up sent to Erasmus.\n";
 }
@@ -317,28 +344,10 @@ void ConsoleShell::cmdRestore(const std::string& args) {
         std::cout << "Restoring latest: " << path_str << "\n";
     }
 
-    auto data = restore_service_.loadRestoreState({
-        .state_path = std::filesystem::path(path_str),
-        .current_tick_ms = steadyTickMs(),
-        .derive_session_title = [](const std::string& id, const std::string& task) {
-            return task.empty() ? id : normalizeWhitespace(task).substr(0, 80);
-        },
-        .launch_profile_from_json = [](const nlohmann::json& j) -> LaunchProfile {
-            return deserializeLaunchProfile(j);
-        },
-    });
-
-    if (!data) {
+    if (!restoreSessionFromPath(std::filesystem::path(path_str), false)) {
         std::cout << "Failed to load restore state from: " << path_str << "\n";
         return;
     }
-
-    wf_ = std::move(data->wf);
-    default_profile_ = data->default_profile;
-    agent_overrides_ = std::move(data->agent_overrides);
-    selected_agent_id_ = data->selected_agent_id;
-    selected_terminal_agent_id_ = data->selected_terminal_agent_id;
-    preview_dirty_ = true;
 
     std::cout << "Session restored. Phase: " << ctrl_.currentPhaseLabel()
               << ", Agents: " << countTreeAgents(wf_.tree_agents) << "\n";
@@ -446,13 +455,37 @@ void ConsoleShell::cmdTerminal(const std::string& args) {
 
 void ConsoleShell::startTask(const std::string& task_text) {
     wf_.current_task_utf8 = task_text;
+    wf_.session_title = normalizeWhitespace(task_text).substr(0, 80);
     wf_.phase = Phase::Idle;
     wf_.tree_agents.clear();
     wf_.chat_lines.clear();
     wf_.synthesis_result.clear();
     wf_.validation_result.clear();
     wf_.erasmus_plan.clear();
+    wf_.plan_review_pending = false;
+    wf_.workers_launched = false;
+    wf_.workers_done = 0;
+    wf_.workers_errored = 0;
+    wf_.simple_execution_agent.clear();
+    wf_.simple_supervisor_agent.clear();
+    wf_.synthesis_agent_id = "erasmus";
+    wf_.validation_agent_id = "fenrus";
+    wf_.cli_preset_label = launchPresetNamePortable(default_profile_.preset);
     preview_dirty_ = true;
+
+    TreeAgent erasmus{ "erasmus", L"Erasmus", "leader", "planning", {} };
+    if (wf_.run_mode == TeamRunMode::Full) {
+        erasmus.children.push_back({ "worker-1", L"Worker 1", "worker", "waiting", {} });
+        erasmus.children.push_back({ "worker-2", L"Worker 2", "worker", "waiting", {} });
+        erasmus.children.push_back({ "worker-3", L"Worker 3", "worker", "waiting", {} });
+    }
+    wf_.tree_agents.push_back(std::move(erasmus));
+    wf_.tree_agents.push_back({ "fenrus", L"Fenrus", "leader", "waiting", {} });
+    if (wf_.erana_enabled) {
+        wf_.tree_agents.push_back({ kEranaId, L"Erana", "overseer", "waiting", {} });
+    }
+    selected_agent_id_ = "erasmus";
+    selected_terminal_agent_id_ = "erasmus";
 
     {
         std::lock_guard lock(chat_mutex_);
@@ -473,6 +506,77 @@ void ConsoleShell::startTask(const std::string& task_text) {
     }
 
     std::cout << "Task started in " << (wf_.run_mode == TeamRunMode::Simple ? "simple" : "full") << " mode.\n";
+}
+
+bool ConsoleShell::dispatchFollowUpText(const std::string& text) {
+    if (wf_.tree_agents.empty()) {
+        return false;
+    }
+
+    if (wf_.phase == Phase::Complete) {
+        std::ostringstream prompt;
+        prompt
+            << "You are Wizard Erasmus, handling a user follow-up after the previous Team App run already completed.\n"
+            << "Respond directly to the user, then decide whether a concrete next task should start now.\n\n"
+            << "Return exactly these structured lines:\n"
+            << "REPLY | <concise reply to the user>\n"
+            << "FOLLOW_UP | NONE\n"
+            << "or FOLLOW_UP | START | <self-contained next task>\n"
+            << "Return only the structured lines above. No extra prose.\n\n"
+            << "Completed task:\n" << wf_.current_task_utf8 << "\n\n";
+        if (!trimCopy(wf_.synthesis_result).empty()) {
+            prompt << "Latest synthesis summary:\n" << wf_.synthesis_result << "\n\n";
+        }
+        if (!trimCopy(wf_.validation_result).empty()) {
+            prompt << "Latest validation summary:\n" << wf_.validation_result << "\n\n";
+        }
+        prompt << "User follow-up:\n" << text;
+        ctrl_.routePromptToAgent("erasmus", prompt.str(), false, "manual-followup-erasmus");
+        return true;
+    }
+
+    std::ostringstream prompt;
+    prompt
+        << "You are Wizard Erasmus, handling a live follow-up from the user inside Team App while the run is already active.\n"
+        << "Respond directly to the user, then decide whether the current approved work should stay as-is, be deferred, or be adjusted now.\n\n"
+        << "Return exactly these structured lines:\n"
+        << "REPLY | <concise reply to the user>\n"
+        << "FOLLOW_UP | NONE\n"
+        << "or FOLLOW_UP | DEFER | <short note to carry after the current plan completes>\n"
+        << "or FOLLOW_UP | ADJUST | <short reason>\n"
+        << "Return only the structured lines above. No extra prose.\n\n"
+        << "Current phase: " << ctrl_.currentPhaseLabel() << "\n"
+        << "Original task:\n" << wf_.current_task_utf8 << "\n\n"
+        << "User follow-up:\n" << text;
+    ctrl_.routePromptToAgent("erasmus", prompt.str(), false, "manual-followup-erasmus");
+    return true;
+}
+
+bool ConsoleShell::restoreSessionFromPath(const std::filesystem::path& path,
+                                          bool /*interactive_request*/) {
+    auto data = restore_service_.loadRestoreState({
+        .state_path = path,
+        .current_tick_ms = steadyTickMs(),
+        .derive_session_title = [](const std::string& id, const std::string& task) {
+            return task.empty() ? id : normalizeWhitespace(task).substr(0, 80);
+        },
+        .launch_profile_from_json = [](const nlohmann::json& j) -> LaunchProfile {
+            return deserializeLaunchProfile(j);
+        },
+    });
+
+    if (!data) {
+        return false;
+    }
+
+    wf_ = std::move(data->wf);
+    default_profile_ = data->default_profile;
+    agent_overrides_ = std::move(data->agent_overrides);
+    selected_agent_id_ = data->selected_agent_id;
+    selected_terminal_agent_id_ = data->selected_terminal_agent_id;
+    preview_dirty_ = true;
+    refreshRecentRestoreEntries();
+    return true;
 }
 
 void ConsoleShell::pollUntilIdle() {
@@ -511,7 +615,7 @@ void ConsoleShell::drainPendingWork() {
     if (!host_) return;
     constexpr int kMaxPollIterations = 600;
     constexpr int kPollIntervalMs = 500;
-    for (int i = 0; i < kMaxPollIterations && running_; ++i) {
+    for (int i = 0; i < kMaxPollIterations; ++i) {
         pollUntilIdle();
         bool any_active = false;
         for (auto* session : host_->allSessions()) {
@@ -569,6 +673,7 @@ void ConsoleShell::startBackgroundPoller() {
                     }
                 }
             }
+            automation_controller_.poll(automationState(), wf_);
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     });
@@ -743,6 +848,315 @@ std::string ConsoleShell::requestAgentTranscript(const std::string& agent_id) co
 
 unsigned long long ConsoleShell::currentTickMs() const {
     return steadyTickMs();
+}
+
+std::string ConsoleShell::currentPhaseLabel() const {
+    return ctrl_.currentPhaseLabel();
+}
+
+std::string ConsoleShell::buildSnapshotJson() {
+    if (!host_) {
+        return R"({"status":"error","msg":"runtime host unavailable"})";
+    }
+    return restore_service_.buildSnapshot({
+        .wf = wf_,
+        .host = *host_,
+        .hwnd_value = 0,
+        .current_tab = 0,
+        .phase_label = currentPhaseLabel(),
+        .prompt_text = wf_.current_task_utf8,
+        .window_title = "Wizard Team App Console",
+        .background_launch_mode = true,
+        .team_plan_path = {},
+        .selected_agent_id = selected_agent_id_,
+        .selected_terminal_id = selected_terminal_agent_id_,
+        .terminal_tab_count = countTreeAgents(wf_.tree_agents),
+        .terminal_show_low_signal = false,
+        .automation_prefix = automation_prefix_,
+        .artifact_dir = artifact_dir_,
+        .automation_cmd_path = automation_cmd_path_,
+        .automation_resp_path = automation_resp_path_,
+        .run_artifact_dir = run_artifact_dir_,
+        .run_log_path = run_log_path_,
+        .restore_state_path = restore_state_path_,
+        .default_profile = default_profile_,
+        .fenrus_launcher_override = fenrus_launcher_override_,
+        .fenrus_launcher_follows_shared_profile = !fenrus_launcher_override_.has_value(),
+        .codex_cli_available = codexCliAvailablePortable(),
+        .codex_cli_path = resolveCodexCliPathPortable(),
+        .open_incident_count = ctrl_.countOpenStateAuditIssues(),
+        .sidebar_art_enabled = false,
+        .sidebar_art_frame = 0,
+        .profile_for_agent = [this](const std::string& agent_id) {
+            return resolvedProfileForAgent(agent_id);
+        },
+        .provider_for_agent = [](const std::string& agent_id, const LaunchProfile& profile) {
+            return providerNameForAgent(agent_id, profile);
+        },
+        .status_reason_for_agent = [this](const std::string& agent_id) {
+            return agentVisibleStatusReason(agent_id);
+        },
+        .approval_state_for_agent = [this](const std::string& agent_id) {
+            return ctrl_.buildApprovalState(agent_id);
+        },
+        .launch_profile_to_json = [](const LaunchProfile& profile) {
+            return serializeLaunchProfile(profile);
+        },
+    });
+}
+
+nlohmann::json ConsoleShell::buildChatSnapshot() const {
+    nlohmann::json chat = nlohmann::json::array();
+    std::lock_guard lock(chat_mutex_);
+    for (const auto& line : wf_.chat_lines) {
+        chat.push_back({
+            {"sender", toUtf8(line.sender)},
+            {"text", toUtf8(line.text)},
+            {"plan_related", line.plan_related},
+        });
+    }
+    return chat;
+}
+
+std::string ConsoleShell::summaryTextUtf8() const {
+    SessionPreview preview = buildSessionPreview({
+        .wf = wf_,
+        .prompt_text = wf_.current_task_utf8,
+        .backend_label = "console",
+        .summary_text = trimCopy(wf_.recent_result_summary).empty() ? std::string{} : wf_.recent_result_summary,
+        .selected_agent_id = selected_agent_id_,
+        .selected_terminal_agent_id = selected_terminal_agent_id_,
+        .transcript_for_agent = [this](const std::string& agent_id) -> std::string {
+            return requestAgentTranscript(agent_id);
+        },
+    });
+    return preview.summary;
+}
+
+nlohmann::json ConsoleShell::buildTerminalSnapshots() const {
+    nlohmann::json terminals = nlohmann::json::object();
+    std::function<void(const std::vector<TreeAgent>&)> append = [&](const std::vector<TreeAgent>& agents) {
+        for (const auto& agent : agents) {
+            terminals[agent.id] = requestAgentTranscript(agent.id);
+            append(agent.children);
+        }
+    };
+    append(wf_.tree_agents);
+    return terminals;
+}
+
+void ConsoleShell::queueTeamCreation(const std::string& task) {
+    startTask(task);
+}
+
+void ConsoleShell::selectAgentForAutomation(const std::string& agent_id,
+                                            bool switch_to_terminal) {
+    if (agent_id.empty()) {
+        return;
+    }
+    selected_agent_id_ = agent_id;
+    if (switch_to_terminal) {
+        selected_terminal_agent_id_ = agent_id;
+    }
+    preview_dirty_ = true;
+}
+
+void ConsoleShell::sendTerminalForAutomation(const std::string& agent_id,
+                                             const std::string& text) {
+    if (agent_id.empty() || text.empty() || !host_) {
+        return;
+    }
+    if (runtime::Session* session = host_->findLatestSessionByPrefix(agent_id)) {
+        (void)session->queuePrompt({text, "console-terminal-input", true, true});
+    }
+}
+
+bool ConsoleShell::setControlTextForAutomation(const std::string&,
+                                               const std::wstring&,
+                                               std::string& error) {
+    error = "console runtime does not expose UI control text automation";
+    return false;
+}
+
+bool ConsoleShell::clickControlForAutomation(const std::string&,
+                                             std::string& error) {
+    error = "console runtime does not expose clickable UI controls";
+    return false;
+}
+
+bool ConsoleShell::sendKeyForAutomation(const std::string&,
+                                        const std::string&,
+                                        bool,
+                                        bool,
+                                        bool,
+                                        std::string& error) {
+    error = "console runtime does not expose UI key automation";
+    return false;
+}
+
+bool ConsoleShell::selectComboForAutomation(const std::string&,
+                                            int,
+                                            std::string& error) {
+    error = "console runtime does not expose combo automation";
+    return false;
+}
+
+bool ConsoleShell::setCheckForAutomation(const std::string&,
+                                         bool,
+                                         std::string& error) {
+    error = "console runtime does not expose checkbox automation";
+    return false;
+}
+
+bool ConsoleShell::selectTabForAutomation(const std::string&,
+                                          int,
+                                          std::string& error) {
+    error = "console runtime does not expose tab automation";
+    return false;
+}
+
+bool ConsoleShell::invokeAutomationAction(const std::string& action,
+                                          std::string& error) {
+    if (action == "close_app") {
+        running_ = false;
+        return true;
+    }
+    error = "console runtime does not support generic automation actions";
+    return false;
+}
+
+std::string ConsoleShell::controlTextForAutomation(const std::string&,
+                                                   std::string& error) {
+    error = "console runtime does not expose UI control text";
+    return {};
+}
+
+nlohmann::json ConsoleShell::viewMetricsForAutomation(const std::string&,
+                                                      std::string& error) {
+    error = "console runtime does not expose UI view metrics";
+    return nlohmann::json::object();
+}
+
+bool ConsoleShell::captureWindowForAutomation(const std::filesystem::path&,
+                                              std::string& error) {
+    error = "console runtime does not expose window capture";
+    return false;
+}
+
+std::string ConsoleShell::selectedAgentId() const {
+    return selected_agent_id_;
+}
+
+std::string ConsoleShell::selectedTerminalAgentId() const {
+    return selected_terminal_agent_id_;
+}
+
+bool ConsoleShell::launchInstanceForAutomation(const nlohmann::json& request,
+                                               nlohmann::json& response_payload,
+                                               std::string& error_code,
+                                               std::string& error_message) {
+    const std::string startup_task = jsonStringField(request, {"startup_task", "initial_prompt", "task"});
+    const std::string restore_utf8 = jsonStringField(request, {"restore_path", "path", "restore"});
+    if (!trimCopy(restore_utf8).empty()) {
+        if (!restoreSessionFromPath(std::filesystem::u8path(restore_utf8), false)) {
+            error_code = "restore_failed";
+            error_message = "restore failed";
+            return false;
+        }
+        response_payload = nlohmann::json{
+            {"instance_id", wf_.session_id},
+            {"pid", currentProcessIdPortable()},
+            {"restore_path", restore_utf8},
+            {"reused_runtime", true},
+        };
+        return true;
+    }
+    if (trimCopy(startup_task).empty()) {
+        error_code = "invalid_request";
+        error_message = "console runtime requires startup_task or restore_path";
+        return false;
+    }
+    startTask(startup_task);
+    response_payload = nlohmann::json{
+        {"instance_id", wf_.session_id},
+        {"pid", currentProcessIdPortable()},
+        {"startup_task_chars", startup_task.size()},
+        {"reused_runtime", true},
+    };
+    return true;
+}
+
+bool ConsoleShell::closeInstanceForAutomation(const nlohmann::json&,
+                                              nlohmann::json& response_payload,
+                                              std::string& error_code,
+                                              std::string& error_message) {
+    error_code.clear();
+    error_message.clear();
+    running_ = false;
+    response_payload = nlohmann::json{
+        {"pid", currentProcessIdPortable()},
+        {"instance_id", wf_.session_id},
+        {"queued_close", true},
+    };
+    return true;
+}
+
+bool ConsoleShell::submitInitialPromptForAutomation(const nlohmann::json& request,
+                                                    nlohmann::json& response_payload,
+                                                    std::string& error_code,
+                                                    std::string& error_message) {
+    const std::string prompt = jsonStringField(request, {"prompt", "task", "text", "value"});
+    if (trimCopy(prompt).empty()) {
+        error_code = "invalid_request";
+        error_message = "missing prompt";
+        return false;
+    }
+    startTask(prompt);
+    response_payload = nlohmann::json{
+        {"instance_id", wf_.session_id},
+        {"pid", currentProcessIdPortable()},
+        {"prompt_chars", prompt.size()},
+        {"queued", true},
+    };
+    return true;
+}
+
+bool ConsoleShell::submitFollowUpForAutomation(const nlohmann::json& request,
+                                               nlohmann::json& response_payload,
+                                               std::string& error_code,
+                                               std::string& error_message) {
+    const std::string prompt = jsonStringField(request, {"prompt", "text", "value"});
+    if (trimCopy(prompt).empty()) {
+        error_code = "invalid_request";
+        error_message = "missing prompt";
+        return false;
+    }
+    if (!dispatchFollowUpText(prompt)) {
+        error_code = "invalid_request";
+        error_message = "no active session";
+        return false;
+    }
+    response_payload = nlohmann::json{
+        {"instance_id", wf_.session_id},
+        {"pid", currentProcessIdPortable()},
+        {"prompt_chars", prompt.size()},
+        {"queued", true},
+    };
+    return true;
+}
+
+bool ConsoleShell::ensureProjectTrust(const std::string& cwd) {
+    if (automation_trust_decision_.has_value()) {
+        return automation_trust_decision_.value();
+    }
+    if (headless_prompts_) {
+        return true;
+    }
+    return requestProjectTrust(cwd);
+}
+
+std::wstring ConsoleShell::toWideText(const std::string& text) const {
+    return std::wstring(text.begin(), text.end());
 }
 
 bool ConsoleShell::dispatchPromptToRuntime(const std::string& agent_id,

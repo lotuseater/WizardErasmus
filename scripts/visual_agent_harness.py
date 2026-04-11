@@ -256,7 +256,7 @@ def command_prepare(args: argparse.Namespace) -> int:
     extra_settings: dict[str, object] = {}
     if args.suite == "wizard":
         extra_settings.update({
-            "wizard-erasmus.teamApp.mode": "standalone",
+            "wizard-erasmus.teamApp.mode": "console",
             "wizard-erasmus.teamApp.harnessArtifactRoot": str((run_root / "team-app").resolve()),
         })
     settings_path = prepare_settings(run_root, extra_settings or None)
@@ -587,13 +587,14 @@ def suite_requests_for(suite: str) -> list[tuple[str, str]]:
     if suite == "wizard":
         return [
             ("openWizardShell", ""),
-            ("executeCommand", json.dumps({
-                "command": "wizard-erasmus.beginSessionWithPrompt",
-                "args": [wizard_suite_prompt()],
+            ("refreshWizardShell", ""),
+            ("startWizardSession", json.dumps({
+                "prompt": wizard_suite_prompt(),
             })),
-            ("executeCommand", json.dumps({
-                "command": "wizard-erasmus.inspectState",
+            ("sendWizardFollowUp", json.dumps({
+                "prompt": "Keep the same three lanes, then summarize the current state in one paragraph.",
             })),
+            ("inspectWizardState", ""),
             ("getWindowState", ""),
         ]
     if suite == "codex":
@@ -634,7 +635,7 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
     inspect_result = next(
         (
             item for item in results
-            if item.get("action") == "executeCommand"
+            if item.get("action") == "inspectWizardState"
             and item.get("payload", {}).get("executed") == "wizard-erasmus.inspectState"
         ),
         None,
@@ -646,7 +647,7 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         }
 
     state = inspect_result.get("payload", {}).get("result", {}).get("state", {})
-    runtime_mode_ok = state.get("runtimeMode") == "standalone"
+    runtime_mode_ok = state.get("runtimeMode") in {"console", "standalone"}
     harness_root = (run_root / "team-app").resolve()
     active_instances = state.get("activeInstances", [])
     harness_local_instance = any(
@@ -658,6 +659,7 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
     )
     return {
         "ok": runtime_mode_ok and harness_local_instance,
+        "actual_runtime_mode": state.get("runtimeMode", ""),
         "runtime_mode_ok": runtime_mode_ok,
         "harness_local_instance": harness_local_instance,
         "active_instance_count": len(active_instances) if isinstance(active_instances, list) else 0,

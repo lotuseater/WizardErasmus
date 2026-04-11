@@ -61,40 +61,124 @@ Restore behavior:
 - If the app was closed during an active Codex turn, that turn is restored as a resumable incident and the app attempts to continue it after restore.
 - The health watchdog distinguishes "request launched locally" from "Codex has already accepted the turn and the app is waiting on the server reply", so slow remote turns are not treated like local hangs.
 
-## Automation (for Claude Code / testing)
+## Automation Contract v1 (Sole Source of Truth)
 
-The app has a file-based IPC layer for programmatic control:
+- Contract schema: `src/team_app/docs/automation_contract_v1.json`
+- `contract_schema`: `automation_contract_v1`
+- `contract_version`: `1.0.0`
+
+### Transport and Files
 
 | File | Direction | Purpose |
 |------|-----------|---------|
-| `<prefix>_cmd.json` | Client writes | Send commands to the app |
-| `<prefix>_resp.jsonl` | App writes | Responses (one JSON per line) |
-| `<prefix>_events.jsonl` | App writes | UI event log |
+| `<artifact_dir>/<prefix>_cmd.json` | Client writes | One command request JSON object |
+| `<artifact_dir>/<prefix>_resp.jsonl` | App writes | One JSON response line per accepted `seq` |
+| `<artifact_dir>/<prefix>_events.jsonl` | App writes | Session/beacon lifecycle events |
+| `<temp>/wizard_team_app/active_instances.json` | App writes | Cross-instance active beacon array |
 
-By default the prefix is `_auto`. Set `WIZARD_TEAM_APP_AUTOMATION_PREFIX=<prefix>` to run multiple app instances side by side without their automation channels colliding.
+Rules:
 
-### Commands
+- `seq` is client-owned and must be monotonic per instance channel.
+- Requests with `seq <= last_processed_seq` are ignored.
+- Write requests atomically (`.tmp` then rename).
+- Match responses by `seq` in `<prefix>_resp.jsonl`.
 
-```json
-{"seq":1,"cmd":"snapshot"}
-```
-Returns: `{"seq":1,"ts":12345,"status":"ok","tab":0,"agents":5,"chat_lines":10,"prompt":""}`
+### Common Response Envelope
 
-```json
-{"seq":2,"cmd":"create_team","task":"Refactor auth module"}
-```
-Returns: `{"seq":2,"ts":12346,"status":"ok","agents":5}`
+Every accepted command response includes:
 
-```json
-{"seq":3,"cmd":"get_chat"}
-```
-Returns: `{"seq":3,"ts":12347,"status":"ok","lines":[{"sender":"Erasmus","text":"..."},...]}`
+- `seq`, `ts`, `status`
+- `contract_version`, `contract_schema`
+- `instance_id`, `session_id`
+- `pid`, `hwnd`
+- `beacon_path`
 
-### Protocol
+Errors use:
 
-- `seq` must increment (duplicates are ignored)
-- Write atomically: write to `.tmp`, then rename to `<prefix>_cmd.json`
-- Poll `<prefix>_resp.jsonl` for the response matching your `seq`
+- `status: "error"`
+- `error: { "code": "...", "message": "..." }`
+- `msg` is preserved as compatibility text.
+
+### Command Surface (Frozen v1)
+
+Primary product actions:
+
+- `launch_instance`
+- `close_instance`
+- `submit_initial_prompt`
+- `submit_follow_up`
+- `restore_session`
+
+Inspection/discovery:
+
+- `snapshot`
+- `inspect`
+
+Legacy-compatible commands retained in v1:
+
+- `create_team`, `get_chat`, `select_agent`, `send_terminal`
+- `ui_set_text`, `ui_click`, `ui_send_key`, `ui_select_combo`, `ui_set_check`, `ui_select_tab`, `ui_invoke`
+- `get_control_text`, `get_view_metrics`, `capture_window`, `get_terminal_text`
+- `set_headless_prompts`, `answer_trust_prompt`, `request_project_trust`, `get_automation_paths`
+
+### Snapshot and Inspect Schema
+
+`snapshot` returns the current UI/workflow snapshot with v1 control blocks:
+
+- `instance`: stable instance identity and lifecycle timestamps
+- `window_process`: process/window identity
+- `task_state`: current phase/task/progress counters
+- `restore_refs`: restore/session artifact references
+- `result_summary`: short recent output summary with truncation metadata
+- `health`: network + watchdog state
+- `beacon`: active beacon path and timing config
+
+`inspect` returns:
+
+- `snapshot` (same schema as `snapshot`)
+- optional `chat`, `summary_text`, `terminals_by_agent` controlled by:
+  - `include_chat` (default `true`)
+  - `include_summary` (default `true`)
+  - `include_terminals` (default `true`)
+
+### Active-Instance Beacon Schema and Lifecycle
+
+Beacon file: `<temp>/wizard_team_app/active_instances.json`
+
+Each entry contains:
+
+- `contract_version`, `beacon_schema_version`
+- `instance_id`, `automation_prefix`, `pid`, `hwnd`, `session_id`
+- `phase`, `current_task_state`
+- automation paths (`cmd_path`, `resp_path`, `events_path`)
+- artifact references (`artifact_dir`, `run_artifact_dir`, `run_log_path`, `restore_state_path`)
+- lifecycle timestamps (`started_at`, `heartbeat_ts`, `last_activity_ts`)
+- `result_summary`, `health`
+
+Lifecycle guarantees implemented by the controller:
+
+- Registration: entry written during initialization.
+- Heartbeat refresh: beacon refreshed on poll cadence and after accepted commands.
+- Stale cleanup: dead/stale entries are removed by pid/heartbeat checks.
+- Cleanup on exit: current entry is removed during shutdown.
+- Rebuild/restart continuity: `session_id` and restore paths are republished every heartbeat.
+- Multi-instance isolation: deduped by `instance_id` (fallback dedupe by pid/prefix/cmd path tuple).
+
+### Volatile Fields and Test Normalization
+
+Treat these as volatile in tests:
+
+- timestamps (`ts`, `started_at`, `heartbeat_ts`, `last_activity_ts`)
+- process/window identity (`pid`, `hwnd`)
+- health/watchdog counters (`network_probe_failures`, pending-resume counters)
+
+Normalization rules:
+
+- Assert timestamp shape/range, not exact values.
+- Assert pid/hwnd are positive integers, not exact literals.
+- Assert counters are non-negative and optionally monotonic inside one run.
+- Normalize path separators before comparison.
+- For `result_summary.short_text`, assert containment/prefix and obey `truncated`.
 
 ## Architecture
 

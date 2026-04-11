@@ -107,6 +107,11 @@ struct TeamWorkflowState {
     // ── Session persistence ───────────────────────────────────────
     std::string session_id;
     std::string session_title;
+    unsigned long long startup_tick = 0;
+    unsigned long long last_activity_tick = 0;
+    std::string last_activity_event;
+    std::string last_activity_detail;
+    std::string recent_result_summary;
     std::vector<RecentRestoreEntry> recent_restore_entries;
     unsigned long long recent_restore_entries_refresh_tick = 0;
     unsigned long long last_restore_state_persist_tick = 0;

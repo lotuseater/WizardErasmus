@@ -33,6 +33,7 @@ function loadExtensionWithMocks() {
         reconfigureCalls = 0;
         submitInitialPrompts: string[] = [];
         followUps: string[] = [];
+        terminalInputs: Array<{ text: string; agentId?: string }> = [];
         restored: string[] = [];
         selectedAgents: string[] = [];
         attachedInstances: string[] = [];
@@ -88,6 +89,11 @@ function loadExtensionWithMocks() {
 
         async submitFollowUp(prompt: string) {
             this.followUps.push(prompt);
+            return this.getState();
+        }
+
+        async sendTerminalText(text: string, agentId?: string) {
+            this.terminalInputs.push({ text, agentId });
             return this.getState();
         }
 
@@ -300,6 +306,7 @@ describe('extension integration', () => {
             'wizard-erasmus.sendFollowUp',
             'wizard-erasmus.sendFollowUpWithPrompt',
             'wizard-erasmus.beginFollowUpWithPrompt',
+            'wizard-erasmus.sendTerminalText',
             'wizard-erasmus.restoreSession',
             'wizard-erasmus.refreshTeams',
             'wizard-erasmus.inspectState',
@@ -396,6 +403,15 @@ describe('extension integration', () => {
         await harness.commandHandlers.get('wizard-erasmus.focusAgent')?.('worker-2');
 
         assert.deepEqual(harness.client.selectedAgents, ['worker-2']);
+    });
+
+    it('sends terminal text through the Team App client', async () => {
+        const harness = loadExtensionWithMocks();
+        harness.extension.activate(harness.context as never);
+
+        await harness.commandHandlers.get('wizard-erasmus.sendTerminalText')?.('tail -n 20 build.log', 'erasmus');
+
+        assert.deepEqual(harness.client.terminalInputs, [{ text: 'tail -n 20 build.log', agentId: 'erasmus' }]);
     });
 
     it('reconfigures the client when wizard settings change', async () => {

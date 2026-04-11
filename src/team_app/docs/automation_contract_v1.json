@@ -1,0 +1,482 @@
+{
+  "contract_name": "wizard_team_app_automation",
+  "contract_schema": "automation_contract_v1",
+  "contract_version": "1.0.0",
+  "beacon_schema_version": "1.0.0",
+  "files": {
+    "cmd": "<artifact_dir>/<automation_prefix>_cmd.json",
+    "resp": "<artifact_dir>/<automation_prefix>_resp.jsonl",
+    "events": "<artifact_dir>/<automation_prefix>_events.jsonl",
+    "beacon": "<temp>/wizard_team_app/active_instances.json"
+  },
+  "transport": {
+    "request_format": "single JSON object written atomically to <prefix>_cmd.json",
+    "response_format": "append-only JSON Lines in <prefix>_resp.jsonl",
+    "dedupe_rule": "requests with seq <= last processed seq are ignored",
+    "seq_rule": "client-owned monotonically increasing signed integer",
+    "polling_rule": "client reads responses until matching seq appears",
+    "ordering_rule": "one response per accepted seq"
+  },
+  "response_envelope": {
+    "required_fields": [
+      "seq",
+      "ts",
+      "status",
+      "contract_version",
+      "contract_schema",
+      "instance_id",
+      "session_id",
+      "pid",
+      "hwnd",
+      "beacon_path"
+    ],
+    "status_values": [
+      "ok",
+      "error",
+      "blocked"
+    ],
+    "error_payload": {
+      "shape": {
+        "error": {
+          "code": "string",
+          "message": "string"
+        }
+      },
+      "compatibility_field": "msg"
+    }
+  },
+  "commands": [
+    {
+      "name": "snapshot",
+      "request": {
+        "required": [
+          "seq",
+          "cmd"
+        ],
+        "optional": []
+      },
+      "response": {
+        "status": "ok",
+        "payload": "snapshot_schema plus legacy passthrough snapshot fields"
+      }
+    },
+    {
+      "name": "inspect",
+      "request": {
+        "required": [
+          "seq",
+          "cmd"
+        ],
+        "optional": [
+          "include_chat",
+          "include_summary",
+          "include_terminals"
+        ],
+        "defaults": {
+          "include_chat": true,
+          "include_summary": true,
+          "include_terminals": true
+        }
+      },
+      "response": {
+        "status": "ok",
+        "payload": {
+          "snapshot": "snapshot_schema",
+          "chat": "array (optional)",
+          "summary_text": "string (optional)",
+          "terminals_by_agent": "object<string,string> (optional)"
+        }
+      }
+    },
+    {
+      "name": "launch_instance",
+      "request": {
+        "required": [
+          "seq",
+          "cmd"
+        ],
+        "optional": [
+          "target",
+          "args",
+          "restore_path",
+          "automation_prefix"
+        ]
+      },
+      "response": {
+        "status": "ok|error",
+        "payload": {
+          "result": "delegate-defined object when status=ok"
+        },
+        "error_codes": [
+          "not_supported",
+          "invalid_request",
+          "launch_failed",
+          "command_failed",
+          "exception"
+        ]
+      }
+    },
+    {
+      "name": "close_instance",
+      "request": {
+        "required": [
+          "seq",
+          "cmd"
+        ],
+        "optional": [
+          "instance_id",
+          "pid",
+          "force"
+        ]
+      },
+      "response": {
+        "status": "ok|error",
+        "payload": {
+          "result": "delegate-defined object when status=ok"
+        },
+        "error_codes": [
+          "not_supported",
+          "invalid_request",
+          "close_failed",
+          "command_failed",
+          "exception"
+        ]
+      }
+    },
+    {
+      "name": "submit_initial_prompt",
+      "request": {
+        "required": [
+          "seq",
+          "cmd",
+          "instance_id",
+          "prompt"
+        ],
+        "optional": [
+          "target_agent_id"
+        ]
+      },
+      "response": {
+        "status": "ok|error",
+        "payload": {
+          "result": "delegate-defined object when status=ok"
+        },
+        "error_codes": [
+          "not_supported",
+          "invalid_request",
+          "dispatch_failed",
+          "command_failed",
+          "exception"
+        ]
+      }
+    },
+    {
+      "name": "submit_follow_up",
+      "request": {
+        "required": [
+          "seq",
+          "cmd",
+          "instance_id",
+          "prompt"
+        ],
+        "optional": [
+          "target_agent_id"
+        ]
+      },
+      "response": {
+        "status": "ok|error",
+        "payload": {
+          "result": "delegate-defined object when status=ok"
+        },
+        "error_codes": [
+          "not_supported",
+          "invalid_request",
+          "dispatch_failed",
+          "command_failed",
+          "exception"
+        ]
+      }
+    },
+    {
+      "name": "restore_session",
+      "request": {
+        "required": [
+          "seq",
+          "cmd",
+          "path"
+        ],
+        "optional": [
+          "interactive_request",
+          "target_instance_id",
+          "launch_if_missing"
+        ],
+        "defaults": {
+          "interactive_request": false
+        }
+      },
+      "response": {
+        "status": "ok|error",
+        "payload": {
+          "result": {
+            "path": "string",
+            "interactive_request": "bool"
+          }
+        },
+        "error_codes": [
+          "invalid_request",
+          "restore_failed",
+          "command_failed",
+          "exception"
+        ]
+      }
+    },
+    {
+      "name": "create_team",
+      "request": {
+        "required": [
+          "seq",
+          "cmd",
+          "task"
+        ],
+        "optional": []
+      },
+      "response": {
+        "status": "ok",
+        "payload": {
+          "queued": true
+        }
+      }
+    },
+    {
+      "name": "get_chat",
+      "request": {
+        "required": [
+          "seq",
+          "cmd"
+        ],
+        "optional": []
+      },
+      "response": {
+        "status": "ok",
+        "payload": {
+          "lines": "array of chat rows"
+        }
+      }
+    },
+    {
+      "name": "select_agent",
+      "request": {
+        "required": [
+          "seq",
+          "cmd",
+          "agent_id"
+        ],
+        "optional": [
+          "switch_to_terminal"
+        ],
+        "defaults": {
+          "switch_to_terminal": true
+        }
+      },
+      "response": {
+        "status": "ok",
+        "payload": {
+          "selected_agent": "string",
+          "selected_terminal_id": "string"
+        }
+      }
+    },
+    {
+      "name": "send_terminal",
+      "request": {
+        "required": [
+          "seq",
+          "cmd",
+          "text"
+        ],
+        "optional": [
+          "agent_id"
+        ]
+      },
+      "response": {
+        "status": "ok"
+      }
+    },
+    {
+      "name": "ui_set_text|ui_click|ui_send_key|ui_select_combo|ui_set_check|ui_select_tab|ui_invoke|get_control_text|get_view_metrics|capture_window|get_terminal_text|set_headless_prompts|answer_trust_prompt|request_project_trust|get_automation_paths",
+      "request": {
+        "required": [
+          "seq",
+          "cmd"
+        ],
+        "optional": "command-specific legacy fields remain supported"
+      },
+      "response": {
+        "status": "ok|error|blocked",
+        "payload": "legacy payload preserved; envelope fields added"
+      }
+    }
+  ],
+  "snapshot_schema": {
+    "required": [
+      "status",
+      "contract_version",
+      "contract_schema",
+      "instance_id",
+      "instance",
+      "window_process",
+      "task_state",
+      "restore_refs",
+      "result_summary",
+      "health",
+      "beacon"
+    ],
+    "instance": {
+      "fields": [
+        "instance_id",
+        "session_id",
+        "automation_prefix",
+        "pid",
+        "hwnd",
+        "started_at",
+        "heartbeat_ts",
+        "last_activity_ts"
+      ]
+    },
+    "window_process": {
+      "fields": [
+        "pid",
+        "hwnd"
+      ]
+    },
+    "task_state": {
+      "fields": [
+        "phase",
+        "run_mode",
+        "task",
+        "workers_done",
+        "workers_errored",
+        "pending_resumes",
+        "review_round",
+        "oversight_round"
+      ]
+    },
+    "restore_refs": {
+      "fields": [
+        "restore_state_path",
+        "run_artifact_dir",
+        "run_log_path",
+        "recent_restore_count",
+        "latest_recent_restore_state_path"
+      ]
+    },
+    "result_summary": {
+      "fields": [
+        "short_text",
+        "source",
+        "truncated"
+      ]
+    },
+    "health": {
+      "fields": [
+        "network_available",
+        "network_probe_failures",
+        "had_agent_errors",
+        "pending_resumes",
+        "watchdog"
+      ]
+    },
+    "beacon": {
+      "fields": [
+        "path",
+        "schema_version",
+        "heartbeat_interval_ms",
+        "stale_timeout_ms"
+      ]
+    },
+    "legacy_passthrough": "delegate snapshot keys remain present for backward compatibility"
+  },
+  "inspect_schema": {
+    "required": [
+      "status",
+      "snapshot"
+    ],
+    "optional": [
+      "chat",
+      "summary_text",
+      "terminals_by_agent"
+    ]
+  },
+  "beacon_schema": {
+    "top_level_type": "array",
+    "entry_required_fields": [
+      "contract_version",
+      "beacon_schema_version",
+      "instance_id",
+      "automation_prefix",
+      "pid",
+      "hwnd",
+      "session_id",
+      "phase",
+      "current_task_state",
+      "artifact_dir",
+      "cmd_path",
+      "resp_path",
+      "events_path",
+      "run_artifact_dir",
+      "run_log_path",
+      "restore_state_path",
+      "started_at",
+      "heartbeat_ts",
+      "last_activity_ts",
+      "result_summary",
+      "health"
+    ]
+  },
+  "beacon_lifecycle": {
+    "registration": "controller writes/refreshes current instance entry during init",
+    "heartbeat_refresh": "controller refreshes on poll cadence and after accepted commands",
+    "stale_cleanup": "entries dropped when pid is dead or heartbeat_ts exceeds stale timeout",
+    "cleanup_on_exit": "controller removes current instance entry on shutdown",
+    "rebuild_restart_continuity": "session_id and restore_state_path are published every heartbeat for handoff/reattach flows",
+    "multi_instance_isolation": "entries are isolated by instance_id and deduped by instance_id (fallback pid+automation_prefix+cmd_path)"
+  },
+  "volatile_fields": [
+    "ts",
+    "instance.started_at",
+    "instance.heartbeat_ts",
+    "instance.last_activity_ts",
+    "beacon[*].started_at",
+    "beacon[*].heartbeat_ts",
+    "beacon[*].last_activity_ts",
+    "pid",
+    "hwnd",
+    "window_process.pid",
+    "window_process.hwnd",
+    "health.network_probe_failures",
+    "health.pending_resumes",
+    "health.watchdog.pending_resume_count"
+  ],
+  "test_normalization_rules": [
+    {
+      "field": "timestamps",
+      "rule": "assert integer >= 0, do not compare absolute values"
+    },
+    {
+      "field": "pid/hwnd",
+      "rule": "assert positive integer shape only; never compare exact literals"
+    },
+    {
+      "field": "health counters",
+      "rule": "assert non-negative integer and optional monotonicity within one run"
+    },
+    {
+      "field": "paths",
+      "rule": "normalize separators and compare basename/key suffix when cross-platform"
+    },
+    {
+      "field": "result_summary.short_text",
+      "rule": "assert containment/prefix and honor truncated flag instead of full exact match"
+    }
+  ]
+}

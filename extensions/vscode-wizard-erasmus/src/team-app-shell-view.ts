@@ -88,7 +88,7 @@ export class TeamAppShellViewProvider implements vscode.WebviewViewProvider, vsc
             case 'start-session': {
                 const prompt = typeof message.prompt === 'string' ? message.prompt.trim() : '';
                 if (!prompt) {
-                    throw new Error('Enter a prompt before starting a Team App session.');
+                    throw new Error('Enter a prompt before starting a Wizard session.');
                 }
                 await this.client.submitInitialPrompt(prompt);
                 return;
@@ -108,6 +108,15 @@ export class TeamAppShellViewProvider implements vscode.WebviewViewProvider, vsc
                 }
                 return;
             }
+            case 'send-terminal': {
+                const text = typeof message.text === 'string' ? message.text.trim() : '';
+                const agentId = typeof message.agentId === 'string' ? message.agentId : '';
+                if (!text) {
+                    throw new Error('Enter terminal input before sending it.');
+                }
+                await this.client.sendTerminalText(text, agentId || undefined);
+                return;
+            }
             case 'attach-instance': {
                 const instanceId = typeof message.instanceId === 'string' ? message.instanceId : '';
                 if (instanceId) {
@@ -118,7 +127,7 @@ export class TeamAppShellViewProvider implements vscode.WebviewViewProvider, vsc
             case 'pick-restore': {
                 const uri = await vscode.window.showOpenDialog({
                     canSelectMany: false,
-                    openLabel: 'Restore Team App Session',
+                    openLabel: 'Restore Wizard Session',
                     filters: { 'JSON': ['json'] },
                 });
                 if (uri && uri[0]) {

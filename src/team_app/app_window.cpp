@@ -23,6 +23,7 @@
 #include <fstream>
 #include <future>
 #include <iomanip>
+#include <limits>
 #include <optional>
 #include <random>
 #include <set>
@@ -229,6 +230,440 @@ std::vector<std::filesystem::path> recentSessionDiscoveryRoots() {
         }
     }
     return unique;
+}
+
+struct ActiveTeamAppInstance {
+    unsigned int pid = 0;
+    unsigned long long hwnd = 0;
+    unsigned long long started_at = 0;
+    std::string session_id;
+    std::filesystem::path cmd_path;
+    std::filesystem::path resp_path;
+    std::filesystem::path events_path;
+    std::filesystem::path artifact_dir;
+    std::filesystem::path run_artifact_dir;
+};
+
+struct ParsedAutomationInvokeAction {
+    std::string key;
+    json params = json::object();
+};
+
+std::optional<ActiveTeamAppInstance> parseActiveInstance(const json& entry) {
+    if (!entry.is_object()) {
+        return std::nullopt;
+    }
+    ActiveTeamAppInstance out;
+    out.pid = entry.value("pid", 0u);
+    out.hwnd = entry.value("hwnd", 0ULL);
+    out.started_at = entry.value("started_at", 0ULL);
+    out.session_id = entry.value("session_id", std::string{});
+    out.cmd_path = std::filesystem::u8path(entry.value("cmd_path", std::string{}));
+    out.resp_path = std::filesystem::u8path(entry.value("resp_path", std::string{}));
+    out.events_path = std::filesystem::u8path(entry.value("events_path", std::string{}));
+    out.artifact_dir = std::filesystem::u8path(entry.value("artifact_dir", std::string{}));
+    out.run_artifact_dir = std::filesystem::u8path(entry.value("run_artifact_dir", std::string{}));
+    if (out.pid == 0 || out.cmd_path.empty() || out.resp_path.empty()) {
+        return std::nullopt;
+    }
+    if (!isProcessRunningPortable(out.pid)) {
+        return std::nullopt;
+    }
+    return out;
+}
+
+std::vector<ActiveTeamAppInstance> readActiveTeamAppInstances() {
+    std::vector<ActiveTeamAppInstance> instances;
+    std::ifstream input(beaconPathPortable(), std::ios::binary);
+    if (!input) {
+        return instances;
+    }
+    try {
+        const json payload = json::parse(
+            std::string((std::istreambuf_iterator<char>(input)),
+                        std::istreambuf_iterator<char>()));
+        if (!payload.is_array()) {
+            return instances;
+        }
+        for (const auto& entry : payload) {
+            if (auto parsed = parseActiveInstance(entry)) {
+                instances.push_back(*parsed);
+            }
+        }
+        std::sort(instances.begin(),
+                  instances.end(),
+                  [](const ActiveTeamAppInstance& lhs, const ActiveTeamAppInstance& rhs) {
+                      if (lhs.started_at == rhs.started_at) {
+                          return lhs.pid > rhs.pid;
+                      }
+                      return lhs.started_at > rhs.started_at;
+                  });
+    } catch (...) {
+    }
+    return instances;
+}
+
+void ensureSelfInstanceInList(std::vector<ActiveTeamAppInstance>& instances,
+                              unsigned int self_pid,
+                              const std::string& session_id,
+                              const std::filesystem::path& cmd_path,
+                              const std::filesystem::path& resp_path) {
+    auto it = std::find_if(instances.begin(),
+                           instances.end(),
+                           [&](const ActiveTeamAppInstance& instance) {
+                               return instance.pid == self_pid;
+                           });
+    if (it != instances.end()) {
+        if (it->session_id.empty()) {
+            it->session_id = session_id;
+        }
+        if (it->cmd_path.empty()) {
+            it->cmd_path = cmd_path;
+        }
+        if (it->resp_path.empty()) {
+            it->resp_path = resp_path;
+        }
+        return;
+    }
+    ActiveTeamAppInstance self;
+    self.pid = self_pid;
+    self.session_id = session_id;
+    self.cmd_path = cmd_path;
+    self.resp_path = resp_path;
+    instances.push_back(std::move(self));
+}
+
+std::string jsonStringField(const json& payload,
+                            std::initializer_list<const char*> keys) {
+    for (const char* key : keys) {
+        if (!payload.contains(key) || !payload[key].is_string()) {
+            continue;
+        }
+        std::string value = trimCopy(payload[key].get<std::string>());
+        if (!value.empty()) {
+            return value;
+        }
+    }
+    return {};
+}
+
+std::optional<unsigned int> jsonUIntField(const json& payload,
+                                          std::initializer_list<const char*> keys) {
+    for (const char* key : keys) {
+        if (!payload.contains(key)) {
+            continue;
+        }
+        const auto& value = payload[key];
+        if (value.is_number_unsigned()) {
+            const auto raw = value.get<unsigned long long>();
+            if (raw > 0 && raw <= std::numeric_limits<unsigned int>::max()) {
+                return static_cast<unsigned int>(raw);
+            }
+            continue;
+        }
+        if (value.is_number_integer()) {
+            const auto raw = value.get<long long>();
+            if (raw > 0 &&
+                raw <= static_cast<long long>(std::numeric_limits<unsigned int>::max())) {
+                return static_cast<unsigned int>(raw);
+            }
+            continue;
+        }
+        if (value.is_string()) {
+            try {
+                unsigned long long parsed =
+                    std::stoull(trimCopy(value.get<std::string>()));
+                if (parsed > 0 &&
+                    parsed <= std::numeric_limits<unsigned int>::max()) {
+                    return static_cast<unsigned int>(parsed);
+                }
+            } catch (...) {
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+bool parseAutomationInvokeAction(const std::string& action,
+                                 ParsedAutomationInvokeAction& parsed,
+                                 std::string& error) {
+    const std::string raw = trimCopy(action);
+    if (raw.empty()) {
+        error = "missing action";
+        return false;
+    }
+
+    parsed.params = json::object();
+    const auto separator = raw.find(':');
+    if (separator == std::string::npos) {
+        parsed.key = toLowerCopy(raw);
+        return true;
+    }
+
+    parsed.key = toLowerCopy(trimCopy(raw.substr(0, separator)));
+    std::string payload_text = trimCopy(raw.substr(separator + 1));
+    if (payload_text.empty()) {
+        return true;
+    }
+
+    if (!payload_text.empty() && payload_text.front() == '{') {
+        try {
+            parsed.params = json::parse(payload_text);
+            if (!parsed.params.is_object()) {
+                error = "action payload must be a JSON object";
+                return false;
+            }
+            return true;
+        } catch (const std::exception& ex) {
+            error = std::string("invalid action payload: ") + ex.what();
+            return false;
+        }
+    }
+
+    parsed.params["value"] = payload_text;
+    return true;
+}
+
+std::optional<ActiveTeamAppInstance> resolveTargetInstance(
+    const std::vector<ActiveTeamAppInstance>& instances,
+    unsigned int self_pid,
+    const json& payload,
+    std::string& error) {
+    if (instances.empty()) {
+        error = "no active Team App instances found";
+        return std::nullopt;
+    }
+
+    if (std::optional<unsigned int> target_pid = jsonUIntField(
+            payload, {"pid", "target_pid"})) {
+        auto it = std::find_if(instances.begin(),
+                               instances.end(),
+                               [&](const ActiveTeamAppInstance& instance) {
+                                   return instance.pid == *target_pid;
+                               });
+        if (it != instances.end()) {
+            return *it;
+        }
+        error = "target pid not found";
+        return std::nullopt;
+    }
+
+    const std::string session_id = jsonStringField(
+        payload,
+        {"session_id", "instance_id", "target_instance_id", "target_session_id"});
+    if (!session_id.empty()) {
+        auto it = std::find_if(instances.begin(),
+                               instances.end(),
+                               [&](const ActiveTeamAppInstance& instance) {
+                                   return instance.session_id == session_id;
+                               });
+        if (it != instances.end()) {
+            return *it;
+        }
+        error = "target session_id not found";
+        return std::nullopt;
+    }
+
+    std::string target_hint = toLowerCopy(jsonStringField(payload, {"target"}));
+    if (target_hint == "latest") {
+        return instances.front();
+    }
+
+    if (target_hint.empty() || target_hint == "self" || target_hint == "current") {
+        auto it = std::find_if(instances.begin(),
+                               instances.end(),
+                               [&](const ActiveTeamAppInstance& instance) {
+                                   return instance.pid == self_pid;
+                               });
+        if (it != instances.end()) {
+            return *it;
+        }
+    }
+
+    if (payload.contains("index") && payload["index"].is_number_integer()) {
+        const long long index = payload["index"].get<long long>();
+        if (index >= 0 && static_cast<size_t>(index) < instances.size()) {
+            return instances[static_cast<size_t>(index)];
+        }
+        error = "target index out of range";
+        return std::nullopt;
+    }
+
+    return instances.front();
+}
+
+long long maxResponseSeq(const std::filesystem::path& response_path) {
+    long long max_seq = 0;
+    std::ifstream input(response_path, std::ios::binary);
+    if (!input) {
+        return max_seq;
+    }
+    std::string line;
+    while (std::getline(input, line)) {
+        if (line.empty()) {
+            continue;
+        }
+        try {
+            const json payload = json::parse(line);
+            max_seq = std::max(max_seq, payload.value("seq", 0LL));
+        } catch (...) {
+        }
+    }
+    return max_seq;
+}
+
+long long maxCommandSeq(const std::filesystem::path& command_path) {
+    std::ifstream input(command_path, std::ios::binary);
+    if (!input) {
+        return 0;
+    }
+    try {
+        const json payload = json::parse(
+            std::string((std::istreambuf_iterator<char>(input)),
+                        std::istreambuf_iterator<char>()));
+        return payload.value("seq", 0LL);
+    } catch (...) {
+        return 0;
+    }
+}
+
+bool writeCommandAtomically(const std::filesystem::path& command_path,
+                            const json& payload,
+                            std::string& error) {
+    std::error_code ec;
+    std::filesystem::create_directories(command_path.parent_path(), ec);
+
+    std::filesystem::path tmp = command_path;
+    tmp += ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            error = "failed to write temp command file";
+            return false;
+        }
+        out << payload.dump();
+    }
+
+    for (int attempt = 0; attempt < 40; ++attempt) {
+        ec.clear();
+        std::filesystem::rename(tmp, command_path, ec);
+        if (!ec) {
+            return true;
+        }
+        Sleep(25);
+    }
+
+    error = "failed to publish command file";
+    std::filesystem::remove(tmp, ec);
+    return false;
+}
+
+bool waitForResponseSeq(const std::filesystem::path& response_path,
+                        long long seq,
+                        DWORD timeout_ms,
+                        json& out,
+                        std::string& error) {
+    const unsigned long long deadline = GetTickCount64() + timeout_ms;
+    while (GetTickCount64() < deadline) {
+        std::ifstream input(response_path, std::ios::binary);
+        if (input) {
+            std::string line;
+            while (std::getline(input, line)) {
+                if (line.empty()) {
+                    continue;
+                }
+                try {
+                    const json payload = json::parse(line);
+                    if (payload.value("seq", -1LL) == seq) {
+                        out = payload;
+                        return true;
+                    }
+                } catch (...) {
+                }
+            }
+        }
+        Sleep(40);
+    }
+
+    error = "timed out waiting for target instance response";
+    return false;
+}
+
+bool sendAutomationCommandToInstance(const ActiveTeamAppInstance& instance,
+                                     const json& command_without_seq,
+                                     DWORD timeout_ms,
+                                     json& response,
+                                     std::string& error) {
+    const long long next_seq =
+        std::max(maxResponseSeq(instance.resp_path), maxCommandSeq(instance.cmd_path)) + 1LL;
+    json command = command_without_seq;
+    command["seq"] = next_seq;
+    if (!writeCommandAtomically(instance.cmd_path, command, error)) {
+        return false;
+    }
+    return waitForResponseSeq(instance.resp_path, next_seq, timeout_ms, response, error);
+}
+
+bool launchTeamAppInstanceProcess(const std::filesystem::path& executable_path,
+                                  const std::filesystem::path& restore_path,
+                                  const std::string& startup_task,
+                                  const std::string& startup_follow_up,
+                                  const std::string& startup_follow_up_agent,
+                                  unsigned int* launched_pid,
+                                  std::string& error) {
+    if (executable_path.empty()) {
+        error = "unable to resolve Team App executable path";
+        return false;
+    }
+
+    std::vector<std::string> args;
+    args.push_back(executable_path.u8string());
+    if (!restore_path.empty()) {
+        args.push_back("--restore-run");
+        args.push_back(restore_path.u8string());
+    }
+    if (!trimCopy(startup_task).empty()) {
+        args.push_back("--startup-task");
+        args.push_back(startup_task);
+    }
+    if (!trimCopy(startup_follow_up).empty()) {
+        args.push_back("--startup-follow-up");
+        args.push_back(startup_follow_up);
+    }
+    if (!trimCopy(startup_follow_up_agent).empty()) {
+        args.push_back("--startup-follow-up-agent");
+        args.push_back(startup_follow_up_agent);
+    }
+
+    std::wstring command_line =
+        utf8ToWideLocal(team_app::joinWindowsCommandArgsForCreateProcess(args));
+    std::vector<wchar_t> mutable_cmd(command_line.begin(), command_line.end());
+    mutable_cmd.push_back(L'\0');
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr,
+                        mutable_cmd.data(),
+                        nullptr,
+                        nullptr,
+                        FALSE,
+                        0,
+                        nullptr,
+                        nullptr,
+                        &si,
+                        &pi)) {
+        error = "failed to launch Team App process, win32=" +
+                std::to_string(static_cast<unsigned long>(GetLastError()));
+        return false;
+    }
+
+    if (launched_pid) {
+        *launched_pid = static_cast<unsigned int>(pi.dwProcessId);
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
 }
 
 // startsWith, endsWith (string_view) — now in team_types.h
@@ -1903,6 +2338,8 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     L"System",
                     L"Restore failed for " + completion->state_path.wstring() + L".",
                     kErrorColor);
+            } else {
+                processStartupAutomationRequests();
             }
         }
         return 0;
@@ -2062,6 +2499,13 @@ void AppWindow::onCreate(HWND hwnd) {
     default_profile_.dangerous_mode = true;
     default_profile_ = normalizeLaunchProfileForTeamApp(default_profile_);
     shutting_down_ = false;
+    wf_.startup_tick = static_cast<unsigned long long>(GetTickCount64());
+    wf_.last_activity_tick = wf_.startup_tick;
+    wf_.last_activity_event = "startup";
+    wf_.last_activity_detail = "main window created";
+    startup_requests_completed_ =
+        trimCopy(startup_initial_prompt_).empty() &&
+        trimCopy(startup_follow_up_prompt_).empty();
     if (const char* env = std::getenv("WIZARD_TEAM_APP_HEADLESS_PROMPTS")) {
         headless_prompts_ = std::string_view(env) == "1";
     }
@@ -2115,6 +2559,7 @@ void AppWindow::onCreate(HWND hwnd) {
         addChatLine(L"Erasmus", L"Wizard Erasmus online. Codex is now the shared default launcher, and each agent can keep a live terminal session.", kErasmusColor);
         addChatLine(L"Fenrus", L"Fenrus online. I will review the plan, challenge weak assumptions, and validate the final result.", kFenrusColor);
     }
+    processStartupAutomationRequests();
 
     handleBuildFailedOnStartup();
 
@@ -3396,6 +3841,7 @@ void AppWindow::onTimer(UINT_PTR id) {
             maybeRunEranaAdvisoryPass();
         }
         dispatchInitialErasmusPlanIfReady(false);
+        processStartupAutomationRequests();
         break;
     }
     case IDT_AUTOMATION:
@@ -4975,6 +5421,10 @@ void AppWindow::handleCompletedPrompt(const std::string& process_id, const Compl
     // Sanitize response so that any non-UTF-8 bytes (e.g. Windows-1252 from
     // ConPTY) are replaced before the string enters JSON-serialized state.
     CompletedPrompt prompt{ raw_prompt.tag, sanitizeUtf8(raw_prompt.response) };
+    if (!trimCopy(prompt.response).empty()) {
+        wf_.recent_result_summary = tailExcerpt(normalizeWhitespace(prompt.response), 360);
+    }
+    noteWorkflowActivity("prompt_completed", prompt.tag);
 
     const std::string base_id = resolveAgentIdForProcess(proc->id);
     proc->clearFailedRun();
@@ -5412,10 +5862,72 @@ void AppWindow::initAutomation() {
         reinterpret_cast<uintptr_t>(hwnd_));
 }
 
+void AppWindow::noteWorkflowActivity(const std::string& event, const std::string& detail) {
+    const unsigned long long now = static_cast<unsigned long long>(GetTickCount64());
+    if (wf_.startup_tick == 0) {
+        wf_.startup_tick = now;
+    }
+    wf_.last_activity_tick = now;
+    if (!trimCopy(event).empty()) {
+        wf_.last_activity_event = trimCopy(event);
+    }
+    if (!trimCopy(detail).empty()) {
+        wf_.last_activity_detail = tailExcerpt(detail, 320);
+    } else if (!trimCopy(event).empty()) {
+        wf_.last_activity_detail.clear();
+    }
+}
+
+void AppWindow::processStartupAutomationRequests() {
+    if (startup_requests_completed_) {
+        return;
+    }
+
+    if (!trimCopy(startup_initial_prompt_).empty()) {
+        const std::string task = trimCopy(startup_initial_prompt_);
+        startup_initial_prompt_.clear();
+        queueTeamCreation(task);
+        appendRunLogEvent("startup_task_queued", tailExcerpt(task, 220));
+    }
+
+    if (!trimCopy(startup_follow_up_prompt_).empty()) {
+        if (wf_.tree_agents.empty()) {
+            return;
+        }
+
+        std::string target_agent = trimCopy(startup_follow_up_agent_id_);
+        if (target_agent.empty()) {
+            if (!trimCopy(selected_terminal_agent_id_).empty()) {
+                target_agent = selected_terminal_agent_id_;
+            } else if (!trimCopy(selected_agent_id_).empty()) {
+                target_agent = selected_agent_id_;
+            } else {
+                target_agent = "erasmus";
+            }
+        }
+
+        const std::string prompt = startup_follow_up_prompt_;
+        startup_follow_up_prompt_.clear();
+        startup_follow_up_agent_id_.clear();
+        ctrl_.routePromptToAgent(target_agent,
+                                 prompt,
+                                 false,
+                                 "startup-follow-up");
+        appendRunLogEvent(
+            "startup_follow_up_queued",
+            "agent=" + target_agent + " | prompt=" + tailExcerpt(prompt, 220));
+    }
+
+    startup_requests_completed_ =
+        trimCopy(startup_initial_prompt_).empty() &&
+        trimCopy(startup_follow_up_prompt_).empty();
+}
+
 void AppWindow::appendRunLogEvent(const std::string& event, const std::string& detail) {
     if (!automation_controller_) {
         return;
     }
+    noteWorkflowActivity(event, detail);
     automation_controller_->appendRunLogEvent(
         {automation_prefix_,
          automation_cmd_path_,
@@ -5682,13 +6194,133 @@ bool AppWindow::automationSelectTab(const std::string& control, int index, std::
 }
 
 bool AppWindow::automationInvoke(const std::string& action, std::string& error) {
-    std::string key = toLowerCopy(trimCopy(action));
+    ParsedAutomationInvokeAction parsed;
+    if (!parseAutomationInvokeAction(action, parsed, error)) {
+        return false;
+    }
+
+    const std::string& key = parsed.key;
+    const json& payload = parsed.params;
     WORD id = 0;
     if (key == "agent_use_default") id = IDM_AGENT_USE_DEFAULT;
     else if (key == "agent_override_current") id = IDM_AGENT_OVERRIDE_CURRENT;
     else if (key == "agent_force_claude_code") id = IDM_AGENT_FORCE_CLAUDE_CODE;
     else if (key == "agent_force_codex") id = IDM_AGENT_FORCE_CODEX;
     else if (key == "agent_force_claude") id = IDM_AGENT_FORCE_CLAUDE;
+    else if (key == "launch_instance" || key == "open_instance" || key == "new_instance") {
+        json request = payload;
+        if (!request.contains("cmd")) {
+            request["cmd"] = "launch_instance";
+        }
+        json response_payload = json::object();
+        std::string error_code;
+        std::string error_message;
+        if (!launchInstanceForAutomation(request,
+                                         response_payload,
+                                         error_code,
+                                         error_message)) {
+            error = error_message.empty() ? "launch_instance failed" : error_message;
+            return false;
+        }
+        return true;
+    }
+    else if (key == "close_instance") {
+        json request = payload;
+        if (!request.contains("cmd")) {
+            request["cmd"] = "close_instance";
+        }
+        json response_payload = json::object();
+        std::string error_code;
+        std::string error_message;
+        if (!closeInstanceForAutomation(request,
+                                        response_payload,
+                                        error_code,
+                                        error_message)) {
+            error = error_message.empty() ? "close_instance failed" : error_message;
+            return false;
+        }
+        return true;
+    }
+    else if (key == "submit_initial_prompt" || key == "submit_prompt") {
+        json request = payload;
+        if (!request.contains("cmd")) {
+            request["cmd"] = "submit_initial_prompt";
+        }
+        if (!request.contains("instance_id") &&
+            !request.contains("target_instance_id") &&
+            !request.contains("session_id") &&
+            !request.contains("target_session_id") &&
+            !request.contains("pid") &&
+            !request.contains("target_pid") &&
+            !request.contains("target") &&
+            !request.contains("index")) {
+            request["target"] = "self";
+        }
+        json response_payload = json::object();
+        std::string error_code;
+        std::string error_message;
+        if (!submitInitialPromptForAutomation(request,
+                                              response_payload,
+                                              error_code,
+                                              error_message)) {
+            error = error_message.empty() ? "submit_initial_prompt failed" : error_message;
+            return false;
+        }
+        return true;
+    }
+    else if (key == "submit_follow_up" || key == "follow_up") {
+        json request = payload;
+        if (!request.contains("cmd")) {
+            request["cmd"] = "submit_follow_up";
+        }
+        if (!request.contains("target_agent_id") && payload.contains("agent_id")) {
+            request["target_agent_id"] = payload["agent_id"];
+        }
+        if (!request.contains("instance_id") &&
+            !request.contains("target_instance_id") &&
+            !request.contains("session_id") &&
+            !request.contains("target_session_id") &&
+            !request.contains("pid") &&
+            !request.contains("target_pid") &&
+            !request.contains("target") &&
+            !request.contains("index")) {
+            request["target"] = "self";
+        }
+        json response_payload = json::object();
+        std::string error_code;
+        std::string error_message;
+        if (!submitFollowUpForAutomation(request,
+                                         response_payload,
+                                         error_code,
+                                         error_message)) {
+            error = error_message.empty() ? "submit_follow_up failed" : error_message;
+            return false;
+        }
+        return true;
+    }
+    else if (key == "restore_session_targeted" || key == "restore_instance" ||
+             key == "restore_session_to_instance") {
+        json request = payload;
+        if (!request.contains("cmd")) {
+            request["cmd"] = "restore_session";
+        }
+        if (!request.contains("launch_if_missing")) {
+            request["launch_if_missing"] =
+                payload.value("launch_new_instance", false) ||
+                payload.value("new_instance", false);
+        }
+        json response_payload = json::object();
+        std::string error_code;
+        std::string error_message;
+        if (!restoreSessionForAutomation(request,
+                                         response_payload,
+                                         error_code,
+                                         error_message)) {
+            error = error_message.empty() ? "restore_session failed" : error_message;
+            return false;
+        }
+        return true;
+    }
     else if (key == "close_app") {
         PostMessageW(hwnd_, WM_CLOSE, 0, 0);
         return true;
@@ -5851,6 +6483,7 @@ std::string AppWindow::buildSnapshot() {
         .phase_label = currentPhaseLabel(),
         .prompt_text = toUtf8(controlText(prompt_edit_)),
         .window_title = toUtf8(controlText(hwnd_)),
+        .background_launch_mode = background_launch_mode_,
         .team_plan_path = teamPlanPath(),
         .selected_agent_id = selected_agent_id_,
         .selected_terminal_id = selected_terminal_agent_id_,
@@ -6932,6 +7565,516 @@ std::string AppWindow::selectedAgentId() const {
 
 std::string AppWindow::selectedTerminalAgentId() const {
     return selected_terminal_agent_id_;
+}
+
+bool AppWindow::launchInstanceForAutomation(const nlohmann::json& request,
+                                            nlohmann::json& response_payload,
+                                            std::string& error_code,
+                                            std::string& error_message) {
+    response_payload = nlohmann::json::object();
+    error_code.clear();
+    error_message.clear();
+
+    std::string restore_utf8 =
+        jsonStringField(request, {"restore_path", "path", "restore"});
+    std::string startup_task =
+        jsonStringField(request, {"startup_task", "initial_prompt", "task"});
+    std::string startup_follow_up =
+        jsonStringField(request, {"startup_follow_up", "follow_up"});
+    std::string startup_follow_up_agent = jsonStringField(
+        request,
+        {"startup_follow_up_agent", "follow_up_agent", "target_agent_id", "agent_id"});
+
+    if (request.contains("args")) {
+        const auto& args = request["args"];
+        if (args.is_object()) {
+            if (restore_utf8.empty()) {
+                restore_utf8 =
+                    jsonStringField(args, {"restore_path", "path", "restore"});
+            }
+            if (startup_task.empty()) {
+                startup_task =
+                    jsonStringField(args, {"startup_task", "initial_prompt", "task"});
+            }
+            if (startup_follow_up.empty()) {
+                startup_follow_up =
+                    jsonStringField(args, {"startup_follow_up", "follow_up"});
+            }
+            if (startup_follow_up_agent.empty()) {
+                startup_follow_up_agent =
+                    jsonStringField(args,
+                                    {"startup_follow_up_agent",
+                                     "follow_up_agent",
+                                     "target_agent_id",
+                                     "agent_id"});
+            }
+        } else if (args.is_array()) {
+            const auto consume_arg_value = [&](std::size_t& index) -> std::string {
+                if (index + 1 >= args.size() || !args[index + 1].is_string()) {
+                    return {};
+                }
+                ++index;
+                return trimCopy(args[index].get<std::string>());
+            };
+            for (std::size_t i = 0; i < args.size(); ++i) {
+                if (!args[i].is_string()) {
+                    continue;
+                }
+                const std::string token = trimCopy(args[i].get<std::string>());
+                if (token == "--restore-run" && restore_utf8.empty()) {
+                    restore_utf8 = consume_arg_value(i);
+                } else if (token == "--startup-task" && startup_task.empty()) {
+                    startup_task = consume_arg_value(i);
+                } else if (token == "--startup-follow-up" &&
+                           startup_follow_up.empty()) {
+                    startup_follow_up = consume_arg_value(i);
+                } else if (token == "--startup-follow-up-agent" &&
+                           startup_follow_up_agent.empty()) {
+                    startup_follow_up_agent = consume_arg_value(i);
+                }
+            }
+        } else {
+            error_code = "invalid_request";
+            error_message = "args must be an object or array";
+            return false;
+        }
+    }
+
+    const std::filesystem::path restore_path =
+        trimCopy(restore_utf8).empty()
+            ? std::filesystem::path{}
+            : std::filesystem::u8path(trimCopy(restore_utf8));
+
+    unsigned int launched_pid = 0;
+    std::string launch_error;
+    if (!launchTeamAppInstanceProcess(currentExecutablePathPortable(),
+                                      restore_path,
+                                      startup_task,
+                                      startup_follow_up,
+                                      startup_follow_up_agent,
+                                      &launched_pid,
+                                      launch_error)) {
+        error_code = "launch_failed";
+        error_message =
+            launch_error.empty() ? "failed to launch Team App instance" : launch_error;
+        return false;
+    }
+
+    appendRunLogEvent(
+        "instance_launch_requested",
+        "pid=" + std::to_string(launched_pid) +
+            (restore_path.empty() ? std::string{}
+                                  : " | restore=" + restore_path.u8string()));
+
+    response_payload["pid"] = launched_pid;
+    response_payload["launched"] = true;
+    if (!restore_path.empty()) {
+        response_payload["restore_path"] = restore_path.u8string();
+    }
+    if (!trimCopy(startup_task).empty()) {
+        response_payload["startup_task_chars"] = startup_task.size();
+    }
+    if (!trimCopy(startup_follow_up).empty()) {
+        response_payload["startup_follow_up_chars"] = startup_follow_up.size();
+    }
+    if (!trimCopy(startup_follow_up_agent).empty()) {
+        response_payload["startup_follow_up_agent"] = startup_follow_up_agent;
+    }
+    const std::string requested_prefix =
+        jsonStringField(request, {"automation_prefix"});
+    if (!requested_prefix.empty()) {
+        response_payload["automation_prefix_applied"] = false;
+        response_payload["automation_prefix_note"] =
+            "runtime launch path does not override automation prefix via request";
+    }
+    return true;
+}
+
+bool AppWindow::closeInstanceForAutomation(const nlohmann::json& request,
+                                           nlohmann::json& response_payload,
+                                           std::string& error_code,
+                                           std::string& error_message) {
+    response_payload = nlohmann::json::object();
+    error_code.clear();
+    error_message.clear();
+
+    std::vector<ActiveTeamAppInstance> instances = readActiveTeamAppInstances();
+    const unsigned int self_pid = currentProcessIdPortable();
+    ensureSelfInstanceInList(
+        instances, self_pid, wf_.session_id, automation_cmd_path_, automation_resp_path_);
+
+    std::string resolve_error;
+    auto target = resolveTargetInstance(instances, self_pid, request, resolve_error);
+    if (!target) {
+        error_code = "invalid_request";
+        error_message = resolve_error.empty() ? "target instance not found" : resolve_error;
+        return false;
+    }
+
+    const bool force = request.value("force", false);
+    if (target->pid == self_pid) {
+        PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+        appendRunLogEvent("instance_close_requested", "pid=self");
+        response_payload = nlohmann::json{
+            {"pid", self_pid},
+            {"instance_id", wf_.session_id},
+            {"requested_force", force},
+            {"queued_close", true},
+        };
+        return true;
+    }
+
+    nlohmann::json response;
+    std::string command_error;
+    if (!sendAutomationCommandToInstance(*target,
+                                         nlohmann::json{{"cmd", "ui_invoke"},
+                                                        {"action", "close_app"}},
+                                         8000,
+                                         response,
+                                         command_error)) {
+        error_code = "command_failed";
+        error_message =
+            command_error.empty() ? "close command failed" : command_error;
+        return false;
+    }
+    if (response.value("status", std::string{}) != "ok") {
+        error_code =
+            response.value("error", nlohmann::json::object()).value("code", "close_failed");
+        error_message = response.value(
+            "msg",
+            response.value("error", nlohmann::json::object())
+                .value("message", std::string("close command failed")));
+        return false;
+    }
+
+    appendRunLogEvent("instance_close_requested",
+                      "pid=" + std::to_string(target->pid));
+    response_payload = nlohmann::json{
+        {"pid", target->pid},
+        {"instance_id", target->session_id},
+        {"requested_force", force},
+        {"queued_close", true},
+    };
+    return true;
+}
+
+bool AppWindow::submitInitialPromptForAutomation(const nlohmann::json& request,
+                                                 nlohmann::json& response_payload,
+                                                 std::string& error_code,
+                                                 std::string& error_message) {
+    response_payload = nlohmann::json::object();
+    error_code.clear();
+    error_message.clear();
+
+    const std::string prompt =
+        jsonStringField(request, {"prompt", "task", "text", "value"});
+    if (trimCopy(prompt).empty()) {
+        error_code = "invalid_request";
+        error_message = "missing prompt";
+        return false;
+    }
+
+    const bool has_target_selector =
+        request.contains("instance_id") || request.contains("target_instance_id") ||
+        request.contains("session_id") || request.contains("target_session_id") ||
+        request.contains("pid") || request.contains("target_pid") ||
+        request.contains("target") || request.contains("index");
+    if (!has_target_selector) {
+        error_code = "invalid_request";
+        error_message = "missing target instance selector";
+        return false;
+    }
+
+    std::vector<ActiveTeamAppInstance> instances = readActiveTeamAppInstances();
+    const unsigned int self_pid = currentProcessIdPortable();
+    ensureSelfInstanceInList(
+        instances, self_pid, wf_.session_id, automation_cmd_path_, automation_resp_path_);
+
+    std::string resolve_error;
+    auto target = resolveTargetInstance(instances, self_pid, request, resolve_error);
+    if (!target) {
+        error_code = "invalid_request";
+        error_message = resolve_error.empty() ? "target instance not found" : resolve_error;
+        return false;
+    }
+
+    if (target->pid == self_pid) {
+        queueTeamCreation(prompt);
+    } else {
+        nlohmann::json response;
+        std::string command_error;
+        if (!sendAutomationCommandToInstance(*target,
+                                             nlohmann::json{{"cmd", "create_team"},
+                                                            {"task", prompt}},
+                                             10000,
+                                             response,
+                                             command_error)) {
+            error_code = "command_failed";
+            error_message =
+                command_error.empty() ? "create_team command failed" : command_error;
+            return false;
+        }
+        if (response.value("status", std::string{}) != "ok") {
+            error_code =
+                response.value("error", nlohmann::json::object())
+                    .value("code", "dispatch_failed");
+            error_message = response.value(
+                "msg",
+                response.value("error", nlohmann::json::object())
+                    .value("message", std::string("create_team failed")));
+            return false;
+        }
+    }
+
+    appendRunLogEvent(
+        "initial_prompt_dispatched",
+        "target_pid=" + std::to_string(target->pid) +
+            " | chars=" + std::to_string(prompt.size()));
+
+    response_payload = nlohmann::json{
+        {"instance_id", target->session_id},
+        {"pid", target->pid},
+        {"prompt_chars", prompt.size()},
+        {"queued", true},
+    };
+    return true;
+}
+
+bool AppWindow::submitFollowUpForAutomation(const nlohmann::json& request,
+                                            nlohmann::json& response_payload,
+                                            std::string& error_code,
+                                            std::string& error_message) {
+    response_payload = nlohmann::json::object();
+    error_code.clear();
+    error_message.clear();
+
+    const std::string prompt = jsonStringField(request, {"prompt", "text", "value"});
+    if (trimCopy(prompt).empty()) {
+        error_code = "invalid_request";
+        error_message = "missing prompt";
+        return false;
+    }
+
+    const bool has_target_selector =
+        request.contains("instance_id") || request.contains("target_instance_id") ||
+        request.contains("session_id") || request.contains("target_session_id") ||
+        request.contains("pid") || request.contains("target_pid") ||
+        request.contains("target") || request.contains("index");
+    if (!has_target_selector) {
+        error_code = "invalid_request";
+        error_message = "missing target instance selector";
+        return false;
+    }
+
+    std::string agent_id = jsonStringField(
+        request, {"target_agent_id", "agent_id", "target_agent", "agent"});
+
+    std::vector<ActiveTeamAppInstance> instances = readActiveTeamAppInstances();
+    const unsigned int self_pid = currentProcessIdPortable();
+    ensureSelfInstanceInList(
+        instances, self_pid, wf_.session_id, automation_cmd_path_, automation_resp_path_);
+
+    std::string resolve_error;
+    auto target = resolveTargetInstance(instances, self_pid, request, resolve_error);
+    if (!target) {
+        error_code = "invalid_request";
+        error_message = resolve_error.empty() ? "target instance not found" : resolve_error;
+        return false;
+    }
+
+    if (target->pid == self_pid) {
+        std::string resolved_agent = trimCopy(agent_id);
+        if (resolved_agent.empty()) {
+            resolved_agent = selectedTerminalAgentId();
+        }
+        if (resolved_agent.empty()) {
+            resolved_agent = selectedAgentId();
+        }
+        if (resolved_agent.empty()) {
+            error_code = "invalid_request";
+            error_message = "no target agent selected for follow-up";
+            return false;
+        }
+        sendTerminalForAutomation(resolved_agent, prompt);
+        agent_id = resolved_agent;
+    } else {
+        nlohmann::json command{{"cmd", "send_terminal"},
+                               {"text", prompt}};
+        if (!trimCopy(agent_id).empty()) {
+            command["agent_id"] = agent_id;
+        }
+        nlohmann::json response;
+        std::string command_error;
+        if (!sendAutomationCommandToInstance(
+                *target, command, 10000, response, command_error)) {
+            error_code = "command_failed";
+            error_message =
+                command_error.empty() ? "send_terminal command failed" : command_error;
+            return false;
+        }
+        if (response.value("status", std::string{}) != "ok") {
+            error_code =
+                response.value("error", nlohmann::json::object())
+                    .value("code", "dispatch_failed");
+            error_message = response.value(
+                "msg",
+                response.value("error", nlohmann::json::object())
+                    .value("message", std::string("send_terminal failed")));
+            return false;
+        }
+    }
+
+    appendRunLogEvent(
+        "follow_up_dispatched",
+        "target_pid=" + std::to_string(target->pid) +
+            " | chars=" + std::to_string(prompt.size()));
+
+    response_payload = nlohmann::json{
+        {"instance_id", target->session_id},
+        {"pid", target->pid},
+        {"prompt_chars", prompt.size()},
+        {"queued", true},
+    };
+    if (!trimCopy(agent_id).empty()) {
+        response_payload["target_agent_id"] = agent_id;
+    }
+    return true;
+}
+
+bool AppWindow::restoreSessionForAutomation(const nlohmann::json& request,
+                                            nlohmann::json& response_payload,
+                                            std::string& error_code,
+                                            std::string& error_message) {
+    response_payload = nlohmann::json::object();
+    error_code.clear();
+    error_message.clear();
+
+    const std::string restore_utf8 =
+        jsonStringField(request, {"path", "restore_path", "value"});
+    if (trimCopy(restore_utf8).empty()) {
+        error_code = "invalid_request";
+        error_message = "missing path";
+        return false;
+    }
+    const std::filesystem::path restore_path = std::filesystem::u8path(restore_utf8);
+    const bool interactive_request = request.value("interactive_request", false);
+    const bool launch_if_missing = request.value("launch_if_missing", false);
+
+    const bool has_target_selector =
+        request.contains("instance_id") || request.contains("target_instance_id") ||
+        request.contains("session_id") || request.contains("target_session_id") ||
+        request.contains("pid") || request.contains("target_pid") ||
+        request.contains("target") || request.contains("index");
+
+    const auto launch_new_instance = [&]() -> bool {
+        unsigned int launched_pid = 0;
+        std::string launch_error;
+        if (!launchTeamAppInstanceProcess(currentExecutablePathPortable(),
+                                          restore_path,
+                                          {},
+                                          {},
+                                          {},
+                                          &launched_pid,
+                                          launch_error)) {
+            error_code = "launch_failed";
+            error_message = launch_error.empty() ? "failed to launch Team App instance"
+                                                 : launch_error;
+            return false;
+        }
+        appendRunLogEvent("restore_launch_requested",
+                          "pid=" + std::to_string(launched_pid) +
+                              " | path=" + restore_utf8);
+        response_payload = nlohmann::json{
+            {"path", restore_utf8},
+            {"interactive_request", interactive_request},
+            {"launched", true},
+            {"pid", launched_pid},
+        };
+        return true;
+    };
+
+    if (!has_target_selector) {
+        if (!restoreSessionFromPath(restore_path, interactive_request)) {
+            error_code = "restore_failed";
+            error_message = "restore failed";
+            return false;
+        }
+        response_payload = nlohmann::json{
+            {"path", restore_utf8},
+            {"interactive_request", interactive_request},
+            {"instance_id", wf_.session_id},
+            {"pid", currentProcessIdPortable()},
+        };
+        return true;
+    }
+
+    std::vector<ActiveTeamAppInstance> instances = readActiveTeamAppInstances();
+    const unsigned int self_pid = currentProcessIdPortable();
+    ensureSelfInstanceInList(
+        instances, self_pid, wf_.session_id, automation_cmd_path_, automation_resp_path_);
+
+    std::string resolve_error;
+    auto target = resolveTargetInstance(instances, self_pid, request, resolve_error);
+    if (!target) {
+        if (launch_if_missing) {
+            return launch_new_instance();
+        }
+        error_code = "invalid_request";
+        error_message = resolve_error.empty() ? "target instance not found" : resolve_error;
+        return false;
+    }
+
+    if (target->pid == self_pid) {
+        if (!restoreSessionFromPath(restore_path, interactive_request)) {
+            error_code = "restore_failed";
+            error_message = "restore failed";
+            return false;
+        }
+        response_payload = nlohmann::json{
+            {"path", restore_utf8},
+            {"interactive_request", interactive_request},
+            {"instance_id", wf_.session_id},
+            {"pid", self_pid},
+        };
+        return true;
+    }
+
+    nlohmann::json response;
+    std::string command_error;
+    if (!sendAutomationCommandToInstance(*target,
+                                         nlohmann::json{
+                                             {"cmd", "restore_session"},
+                                             {"path", restore_utf8},
+                                             {"interactive_request", interactive_request},
+                                         },
+                                         15000,
+                                         response,
+                                         command_error)) {
+        error_code = "command_failed";
+        error_message =
+            command_error.empty() ? "restore command failed" : command_error;
+        return false;
+    }
+    if (response.value("status", std::string{}) != "ok") {
+        error_code =
+            response.value("error", nlohmann::json::object()).value("code", "restore_failed");
+        error_message = response.value(
+            "msg",
+            response.value("error", nlohmann::json::object())
+                .value("message", std::string("restore command failed")));
+        return false;
+    }
+
+    appendRunLogEvent("restore_dispatched",
+                      "target_pid=" + std::to_string(target->pid) +
+                          " | path=" + restore_utf8);
+    response_payload = nlohmann::json{
+        {"path", restore_utf8},
+        {"interactive_request", interactive_request},
+        {"instance_id", target->session_id},
+        {"pid", target->pid},
+    };
+    return true;
 }
 
 // ── Delegate bridge methods (Step 5c) ────────────────────────────

@@ -281,7 +281,7 @@ export function shellStateFromInspect(
         runtimePath: connection?.runtimePath || '',
         repoRoot: connection?.repoRoot || '',
         automationPrefix: connection?.automationPrefix || stringValue(snapshot.automation_prefix),
-        sessionTitle: stringValue(snapshot.session_title, 'Wizard Team App'),
+        sessionTitle: stringValue(snapshot.session_title, 'Wizard Session'),
         phase: stringValue(snapshot.phase, stringValue(objectValue(snapshot.task_state).phase, 'idle')),
         promptText: stringValue(snapshot.prompt, stringValue(snapshot.task)),
         teamMode: stringValue(snapshot.team_mode, stringValue(objectValue(snapshot.task_state).team_mode, 'full')),

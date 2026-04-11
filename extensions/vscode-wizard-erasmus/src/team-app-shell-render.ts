@@ -89,8 +89,8 @@ export function renderTeamAppShell(
 
     <section class="panel-section fade-in">
         <div class="toolbar responsive-grid responsive-2col">
-            <button class="btn" data-command="launch">Launch Team App</button>
-            <button class="btn btn-secondary" data-command="launch-window">Launch Another Window</button>
+            <button class="btn" data-command="launch">Launch Runtime</button>
+            <button class="btn btn-secondary" data-command="launch-window">Launch Another Session</button>
             <button class="btn btn-secondary" data-command="attach-latest">Attach Latest</button>
             <button class="btn btn-danger" data-command="close-runtime">Close Runtime</button>
             <button class="btn btn-secondary" data-command="refresh">Refresh</button>
@@ -107,8 +107,8 @@ export function renderTeamAppShell(
 
     <section class="panel-section fade-in">
         <h2>Prompt</h2>
-        <p class="muted">Start a fresh Team App session or continue the current one without dropping into the old worker-management flow.</p>
-        <textarea id="startPrompt" class="field" placeholder="Describe the task for Team App...">${escapeHtml(state.promptText)}</textarea>
+        <p class="muted">Start a fresh Wizard session or continue the current one without dropping into the old worker-management flow.</p>
+        <textarea id="startPrompt" class="field" placeholder="Describe the task for the Wizard runtime...">${escapeHtml(state.promptText)}</textarea>
         <div class="action-row">
             <button class="btn" data-command="start-session">Start Session</button>
         </div>
@@ -125,7 +125,7 @@ export function renderTeamAppShell(
         </div>
         <div class="panel-section">
             <h2>Active Instances</h2>
-            ${state.activeInstances.length > 0 ? `<div class="chip-grid">${activeInstanceButtons(state.activeInstances)}</div>` : '<p class="muted">No active Team App instances are visible in the automation beacon right now.</p>'}
+            ${state.activeInstances.length > 0 ? `<div class="chip-grid">${activeInstanceButtons(state.activeInstances)}</div>` : '<p class="muted">No active Wizard runtime instances are visible in the automation beacon right now.</p>'}
         </div>
         <div class="panel-section">
             <h2>Recent Restores</h2>
@@ -140,7 +140,7 @@ export function renderTeamAppShell(
         </div>
         <div class="panel-section">
             <h2>Summary</h2>
-            ${state.summaryText ? `<pre class="content-block">${escapeHtml(state.summaryText)}</pre>` : '<p class="muted">Summary becomes available after Team App has something meaningful to report.</p>'}
+            ${state.summaryText ? `<pre class="content-block">${escapeHtml(state.summaryText)}</pre>` : '<p class="muted">Summary becomes available after the Wizard runtime has something meaningful to report.</p>'}
             ${state.summaryDetail ? `<p class="muted">${escapeHtml(state.summaryDetail)}</p>` : ''}
         </div>
     </section>
@@ -149,6 +149,10 @@ export function renderTeamAppShell(
         <h2>${escapeHtml(state.terminalTitle)}</h2>
         ${state.terminalMeta ? `<p class="muted">${escapeHtml(state.terminalMeta)}</p>` : ''}
         ${state.terminalBody ? `<pre class="content-block">${escapeHtml(state.terminalBody)}</pre>` : '<p class="muted">Select an agent to inspect its terminal transcript.</p>'}
+        <textarea id="terminalPrompt" class="field" placeholder="Send terminal input to ${escapeHtml(state.selectedTerminalAgentId || 'the selected agent')}..."></textarea>
+        <div class="action-row">
+            <button class="btn btn-secondary" data-command="send-terminal" data-agent="${escapeHtml(state.selectedTerminalAgentId)}">Send To Terminal</button>
+        </div>
     </section>
 
     <script nonce="${nonce}">
@@ -170,6 +174,9 @@ export function renderTeamAppShell(
                 payload.prompt = valueFor('followUpPrompt');
             } else if (command === 'select-agent') {
                 payload.agentId = target.getAttribute('data-agent');
+            } else if (command === 'send-terminal') {
+                payload.agentId = target.getAttribute('data-agent');
+                payload.text = valueFor('terminalPrompt');
             } else if (command === 'attach-instance') {
                 payload.instanceId = target.getAttribute('data-instance-id');
             } else if (command === 'restore-path') {

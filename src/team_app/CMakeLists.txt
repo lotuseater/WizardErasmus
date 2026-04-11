@@ -66,6 +66,7 @@ set(team_app_macos_support_files
 
 set(team_app_console_sources
     ${team_app_shared_sources}
+    automation_controller.cpp
     session_restore_service.cpp
     terminal_buffer.cpp
     validation_helpers.cpp
@@ -173,6 +174,10 @@ if(APPLE)
     target_include_directories(wizard_team_app_console PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/../team_app_mac
     )
+    target_compile_options(wizard_team_app_console PRIVATE -fno-char8_t)
+    if(TARGET wizard_team_app)
+        target_compile_options(wizard_team_app PRIVATE -fno-char8_t)
+    endif()
 endif()
 
 target_compile_features(wizard_team_app_console PRIVATE cxx_std_23)

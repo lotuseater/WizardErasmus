@@ -41,6 +41,42 @@
         "title": "Wizard Harness: Open Wizard Shell"
       },
       {
+        "command": "wizard-harness.refreshWizardShell",
+        "title": "Wizard Harness: Refresh Wizard Shell"
+      },
+      {
+        "command": "wizard-harness.attachLatestWizardInstance",
+        "title": "Wizard Harness: Attach Latest Wizard Instance"
+      },
+      {
+        "command": "wizard-harness.closeWizardRuntime",
+        "title": "Wizard Harness: Close Wizard Runtime"
+      },
+      {
+        "command": "wizard-harness.startWizardSession",
+        "title": "Wizard Harness: Start Wizard Session"
+      },
+      {
+        "command": "wizard-harness.sendWizardFollowUp",
+        "title": "Wizard Harness: Send Wizard Follow-Up"
+      },
+      {
+        "command": "wizard-harness.sendWizardTerminalText",
+        "title": "Wizard Harness: Send Wizard Terminal Text"
+      },
+      {
+        "command": "wizard-harness.focusWizardAgent",
+        "title": "Wizard Harness: Focus Wizard Agent"
+      },
+      {
+        "command": "wizard-harness.inspectWizardState",
+        "title": "Wizard Harness: Inspect Wizard State"
+      },
+      {
+        "command": "wizard-harness.restoreWizardSession",
+        "title": "Wizard Harness: Restore Wizard Session"
+      },
+      {
         "command": "wizard-harness.getWindowState",
         "title": "Wizard Harness: Get Window State"
       }

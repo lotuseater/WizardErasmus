@@ -95,4 +95,19 @@ describe('team-app resolver', () => {
             fs.rmSync(tempRoot, { recursive: true, force: true });
         }
     });
+
+    it('prefers the console runtime when auto mode finds both binaries', () => {
+        const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-resolver-auto-'));
+        fs.mkdirSync(path.join(repoRoot, 'build-host'), { recursive: true });
+        fs.writeFileSync(path.join(repoRoot, 'build-host', 'wizard_team_app_console'), '', 'utf-8');
+        fs.writeFileSync(path.join(repoRoot, 'build-host', 'wizard_team_app'), '', 'utf-8');
+
+        withResolverMocks(repoRoot, (resolver) => {
+            const runtime = resolver.resolveTeamAppRuntime({} as never);
+            assert.equal(runtime.mode, 'console');
+            assert.match(runtime.executablePath, /wizard_team_app_console$/);
+        });
+
+        fs.rmSync(repoRoot, { recursive: true, force: true });
+    });
 });

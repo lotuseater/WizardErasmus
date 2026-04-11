@@ -120,6 +120,7 @@ if(BUILD_TESTS AND NOT WIZARD_BUILD_TEAM_APP_ONLY)
     )
     if(WIN32 OR APPLE)
         target_sources(wizard_tests PRIVATE
+            src/team_app/automation_controller.cpp
             src/team_app/launch_profile_utils.cpp
             src/team_app/environment_service.cpp
             src/team_app/platform_utils.cpp
@@ -129,6 +130,8 @@ if(BUILD_TESTS AND NOT WIZARD_BUILD_TEAM_APP_ONLY)
             src/team_app/team_prompt_builder.cpp
             src/team_app/team_workflow_controller.cpp
             src/team_app/terminal_buffer.cpp
+            tests/unit/team_app_automation_controller_test.cpp
+            tests/unit/team_app_process_contract_test.cpp
             tests/unit/environment_service_test.cpp
             tests/unit/launch_profile_utils_test.cpp
             tests/unit/session_restore_service_test.cpp
@@ -156,15 +159,32 @@ if(BUILD_TESTS AND NOT WIZARD_BUILD_TEAM_APP_ONLY)
         GTest::gtest
         GTest::gtest_main
     )
+    if(TARGET wizard_team_app_console)
+        add_dependencies(wizard_tests wizard_team_app_console)
+    endif()
     if(WIN32 OR APPLE)
         target_include_directories(wizard_tests PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src/team_app
         )
+        target_compile_definitions(wizard_tests PRIVATE
+            WIZARD_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        if(TARGET wizard_team_app_console)
+            target_compile_definitions(wizard_tests PRIVATE
+                WIZARD_TEAM_APP_CONSOLE_BINARY="$<TARGET_FILE:wizard_team_app_console>"
+            )
+        endif()
+        if(TARGET wizard_team_app)
+            target_compile_definitions(wizard_tests PRIVATE
+                WIZARD_TEAM_APP_BINARY="$<TARGET_FILE:wizard_team_app>"
+            )
+        endif()
     endif()
     if(APPLE)
         target_include_directories(wizard_tests PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src/team_app_mac
         )
+        target_compile_options(wizard_tests PRIVATE -fno-char8_t)
     endif()
     if(WIN32)
         target_compile_definitions(wizard_tests PRIVATE

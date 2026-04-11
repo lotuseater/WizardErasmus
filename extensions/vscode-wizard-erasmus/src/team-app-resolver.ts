@@ -132,12 +132,12 @@ export function resolveTeamAppRuntime(context: vscode.ExtensionContext): TeamApp
     const detectedConsole = explicitConsole || firstExisting(consoleCandidates(repoRoot));
 
     const useMode = settings.mode === 'auto'
-        ? (detectedStandalone ? 'standalone' : 'console')
+        ? (detectedConsole ? 'console' : 'standalone')
         : settings.mode;
 
     if (useMode === 'standalone') {
         if (!detectedStandalone) {
-            throw new Error('Team App standalone runtime was requested but no executable was found.');
+            throw new Error('The standalone Wizard app was requested but no executable was found.');
         }
         return {
             repoRoot,
@@ -160,7 +160,7 @@ export function resolveTeamAppRuntime(context: vscode.ExtensionContext): TeamApp
                 artifactRoot: settings.artifactRoot,
             };
         }
-        throw new Error('Team App console runtime was requested but no executable was found.');
+        throw new Error('The Wizard console runtime was requested but no executable was found.');
     }
 
     return {

@@ -66,6 +66,73 @@ async function performAction(action, args) {
         case 'openWizardShell':
             await vscode.commands.executeCommand('workbench.view.extension.wizard-erasmus');
             return { opened: 'wizard-shell' };
+        case 'refreshWizardShell': {
+            const result = await vscode.commands.executeCommand('wizard-erasmus.refreshTeams');
+            return { executed: 'wizard-erasmus.refreshTeams', result: result ?? null };
+        }
+        case 'attachLatestWizardInstance': {
+            const result = await vscode.commands.executeCommand('wizard-erasmus.attachActiveInstance');
+            return { executed: 'wizard-erasmus.attachActiveInstance', result: result ?? null };
+        }
+        case 'closeWizardRuntime': {
+            const result = await vscode.commands.executeCommand('wizard-erasmus.closeInstance');
+            return { executed: 'wizard-erasmus.closeInstance', result: result ?? null };
+        }
+        case 'startWizardSession': {
+            const prompt = typeof args.prompt === 'string' ? args.prompt : '';
+            if (!prompt.trim()) {
+                throw new Error('startWizardSession requires a prompt string');
+            }
+            const result = await vscode.commands.executeCommand(
+                'wizard-erasmus.beginSessionWithPrompt',
+                prompt,
+            );
+            return { executed: 'wizard-erasmus.beginSessionWithPrompt', prompt, result: result ?? null };
+        }
+        case 'sendWizardFollowUp': {
+            const prompt = typeof args.prompt === 'string' ? args.prompt : '';
+            if (!prompt.trim()) {
+                throw new Error('sendWizardFollowUp requires a prompt string');
+            }
+            const result = await vscode.commands.executeCommand(
+                'wizard-erasmus.beginFollowUpWithPrompt',
+                prompt,
+            );
+            return { executed: 'wizard-erasmus.beginFollowUpWithPrompt', prompt, result: result ?? null };
+        }
+        case 'sendWizardTerminalText': {
+            const text = typeof args.text === 'string' ? args.text : '';
+            const agentId = typeof args.agentId === 'string' ? args.agentId : '';
+            if (!text.trim()) {
+                throw new Error('sendWizardTerminalText requires text');
+            }
+            const result = await vscode.commands.executeCommand(
+                'wizard-erasmus.sendTerminalText',
+                text,
+                agentId || undefined,
+            );
+            return { executed: 'wizard-erasmus.sendTerminalText', text, agentId, result: result ?? null };
+        }
+        case 'focusWizardAgent': {
+            const agentId = typeof args.agentId === 'string' ? args.agentId : '';
+            if (!agentId.trim()) {
+                throw new Error('focusWizardAgent requires an agentId');
+            }
+            const result = await vscode.commands.executeCommand('wizard-erasmus.focusAgent', agentId);
+            return { executed: 'wizard-erasmus.focusAgent', agentId, result: result ?? null };
+        }
+        case 'inspectWizardState': {
+            const result = await vscode.commands.executeCommand('wizard-erasmus.inspectState');
+            return { executed: 'wizard-erasmus.inspectState', result: result ?? null };
+        }
+        case 'restoreWizardSession': {
+            const targetPath = typeof args.path === 'string' ? args.path : '';
+            if (!targetPath.trim()) {
+                throw new Error('restoreWizardSession requires a restore-state path');
+            }
+            const result = await vscode.commands.executeCommand('wizard-erasmus.restoreSessionFromEntry', targetPath);
+            return { executed: 'wizard-erasmus.restoreSessionFromEntry', path: targetPath, result: result ?? null };
+        }
         case 'getWindowState':
             return collectWindowState();
         case 'executeCommand': {
@@ -156,6 +223,15 @@ function activate(context) {
         vscode.commands.registerCommand('wizard-harness.newClaudeConversation', () => performAction('newClaudeConversation', {})),
         vscode.commands.registerCommand('wizard-harness.focusClaude', () => performAction('focusClaude', {})),
         vscode.commands.registerCommand('wizard-harness.openWizardShell', () => performAction('openWizardShell', {})),
+        vscode.commands.registerCommand('wizard-harness.refreshWizardShell', () => performAction('refreshWizardShell', {})),
+        vscode.commands.registerCommand('wizard-harness.attachLatestWizardInstance', () => performAction('attachLatestWizardInstance', {})),
+        vscode.commands.registerCommand('wizard-harness.closeWizardRuntime', () => performAction('closeWizardRuntime', {})),
+        vscode.commands.registerCommand('wizard-harness.startWizardSession', (args) => performAction('startWizardSession', args || {})),
+        vscode.commands.registerCommand('wizard-harness.sendWizardFollowUp', (args) => performAction('sendWizardFollowUp', args || {})),
+        vscode.commands.registerCommand('wizard-harness.sendWizardTerminalText', (args) => performAction('sendWizardTerminalText', args || {})),
+        vscode.commands.registerCommand('wizard-harness.focusWizardAgent', (args) => performAction('focusWizardAgent', args || {})),
+        vscode.commands.registerCommand('wizard-harness.inspectWizardState', () => performAction('inspectWizardState', {})),
+        vscode.commands.registerCommand('wizard-harness.restoreWizardSession', (args) => performAction('restoreWizardSession', args || {})),
         vscode.commands.registerCommand('wizard-harness.getWindowState', () => collectWindowState()),
     ];
 

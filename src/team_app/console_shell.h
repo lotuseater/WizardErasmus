@@ -1,5 +1,6 @@
 #pragma once
 
+#include "automation_controller.h"
 #include "launch_profile.h"
 #include "runtime_api.h"
 #include "session_restore_service.h"
@@ -8,6 +9,7 @@
 #include "team_workflow_delegate.h"
 
 #include <atomic>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -18,7 +20,8 @@
 
 namespace team_app {
 
-class ConsoleShell final : public WorkflowDelegate {
+class ConsoleShell final : public WorkflowDelegate,
+                           public AutomationController::Delegate {
 public:
     explicit ConsoleShell(std::unique_ptr<runtime::Host> host);
 
@@ -42,7 +45,9 @@ private:
     void cmdTerminal(const std::string& args);
 
     // ── Internal helpers ─────────────────────────────────────────
+    [[nodiscard]] AutomationController::State automationState();
     void startTask(const std::string& task_text);
+    [[nodiscard]] bool dispatchFollowUpText(const std::string& text);
     void pollUntilIdle();
     void pollRuntimeOnceLocked();
     void drainPendingWork();
@@ -86,6 +91,7 @@ private:
     std::string requestAgentTranscript(const std::string& agent_id) const override;
     unsigned long long currentTickMs() const override;
 
+    bool ensureProjectTrust(const std::string& cwd) override;
     bool dispatchPromptToRuntime(const std::string& agent_id,
                                  const std::string& prompt,
                                  const std::string& tag,
@@ -140,18 +146,90 @@ private:
     std::string agentCurrentModel(const std::string& agent_id) const override;
     void setAgentModelOverride(const std::string& agent_id,
                                const std::string& model) override;
+    [[nodiscard]] std::string currentPhaseLabel() const override;
+    [[nodiscard]] std::string buildSnapshotJson() override;
+    [[nodiscard]] nlohmann::json buildChatSnapshot() const override;
+    [[nodiscard]] std::string summaryTextUtf8() const override;
+    [[nodiscard]] nlohmann::json buildTerminalSnapshots() const override;
+    void queueTeamCreation(const std::string& task) override;
+    void selectAgentForAutomation(const std::string& agent_id,
+                                  bool switch_to_terminal) override;
+    void sendTerminalForAutomation(const std::string& agent_id,
+                                   const std::string& text) override;
+    [[nodiscard]] bool restoreSessionFromPath(const std::filesystem::path& path,
+                                              bool interactive_request) override;
+    bool setControlTextForAutomation(const std::string& control,
+                                     const std::wstring& text,
+                                     std::string& error) override;
+    bool clickControlForAutomation(const std::string& control,
+                                   std::string& error) override;
+    bool sendKeyForAutomation(const std::string& control,
+                              const std::string& key,
+                              bool shift,
+                              bool ctrl,
+                              bool alt,
+                              std::string& error) override;
+    bool selectComboForAutomation(const std::string& control,
+                                  int index,
+                                  std::string& error) override;
+    bool setCheckForAutomation(const std::string& control,
+                               bool checked,
+                               std::string& error) override;
+    bool selectTabForAutomation(const std::string& control,
+                                int index,
+                                std::string& error) override;
+    bool invokeAutomationAction(const std::string& action,
+                                std::string& error) override;
+    std::string controlTextForAutomation(const std::string& control,
+                                         std::string& error) override;
+    nlohmann::json viewMetricsForAutomation(const std::string& control,
+                                            std::string& error) override;
+    bool captureWindowForAutomation(const std::filesystem::path& path,
+                                    std::string& error) override;
+    std::string selectedAgentId() const override;
+    std::string selectedTerminalAgentId() const override;
+    bool launchInstanceForAutomation(const nlohmann::json& request,
+                                     nlohmann::json& response_payload,
+                                     std::string& error_code,
+                                     std::string& error_message) override;
+    bool closeInstanceForAutomation(const nlohmann::json& request,
+                                    nlohmann::json& response_payload,
+                                    std::string& error_code,
+                                    std::string& error_message) override;
+    bool submitInitialPromptForAutomation(const nlohmann::json& request,
+                                          nlohmann::json& response_payload,
+                                          std::string& error_code,
+                                          std::string& error_message) override;
+    bool submitFollowUpForAutomation(const nlohmann::json& request,
+                                     nlohmann::json& response_payload,
+                                     std::string& error_code,
+                                     std::string& error_message) override;
+    std::wstring toWideText(const std::string& text) const override;
 
     // ── State ────────────────────────────────────────────────────
     TeamWorkflowState wf_;
     TeamWorkflowController ctrl_{wf_};
     std::unique_ptr<runtime::Host> host_;
     SessionRestoreService restore_service_;
+    AutomationController automation_controller_{*this};
 
     LaunchProfile default_profile_;
     std::map<std::string, LaunchProfile> agent_overrides_;
     std::optional<LaunchPreset> fenrus_launcher_override_;
     std::string selected_agent_id_;
     std::string selected_terminal_agent_id_;
+    std::string automation_prefix_ = "_console";
+    std::filesystem::path automation_cmd_path_;
+    std::filesystem::path automation_resp_path_;
+    std::filesystem::path automation_events_path_;
+    std::filesystem::path run_log_path_;
+    std::filesystem::path artifact_dir_;
+    std::filesystem::path run_artifact_dir_;
+    std::filesystem::path restore_state_path_;
+    long long auto_last_seq_ = 0;
+    bool keep_automation_artifacts_ = false;
+    bool headless_prompts_ = false;
+    std::optional<bool> automation_trust_decision_;
     mutable std::recursive_mutex state_mutex_;
     mutable std::mutex chat_mutex_;
     mutable std::mutex print_mutex_;

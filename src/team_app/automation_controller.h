@@ -13,6 +13,14 @@ namespace team_app {
 
 class AutomationController {
 public:
+    [[nodiscard]] static constexpr const char* contractVersion() {
+        return "1.0.0";
+    }
+
+    [[nodiscard]] static constexpr const char* beaconSchemaVersion() {
+        return "1.0.0";
+    }
+
     struct State {
         std::string& automation_prefix;
         std::filesystem::path& automation_cmd_path;
@@ -76,6 +84,72 @@ public:
         [[nodiscard]] virtual bool ensureProjectTrust(const std::string& cwd) = 0;
         [[nodiscard]] virtual bool restoreSessionFromPath(const std::filesystem::path& path,
                                                           bool interactive_request) = 0;
+        [[nodiscard]] virtual bool launchInstanceForAutomation(const nlohmann::json& request,
+                                                               nlohmann::json& response_payload,
+                                                               std::string& error_code,
+                                                               std::string& error_message) {
+            (void)request;
+            response_payload = nlohmann::json::object();
+            error_code = "not_supported";
+            error_message = "launch_instance is not implemented";
+            return false;
+        }
+        [[nodiscard]] virtual bool closeInstanceForAutomation(const nlohmann::json& request,
+                                                              nlohmann::json& response_payload,
+                                                              std::string& error_code,
+                                                              std::string& error_message) {
+            (void)request;
+            response_payload = nlohmann::json::object();
+            error_code = "not_supported";
+            error_message = "close_instance is not implemented";
+            return false;
+        }
+        [[nodiscard]] virtual bool submitInitialPromptForAutomation(
+            const nlohmann::json& request,
+            nlohmann::json& response_payload,
+            std::string& error_code,
+            std::string& error_message) {
+            (void)request;
+            response_payload = nlohmann::json::object();
+            error_code = "not_supported";
+            error_message = "submit_initial_prompt is not implemented";
+            return false;
+        }
+        [[nodiscard]] virtual bool submitFollowUpForAutomation(const nlohmann::json& request,
+                                                               nlohmann::json& response_payload,
+                                                               std::string& error_code,
+                                                               std::string& error_message) {
+            (void)request;
+            response_payload = nlohmann::json::object();
+            error_code = "not_supported";
+            error_message = "submit_follow_up is not implemented";
+            return false;
+        }
+        [[nodiscard]] virtual bool restoreSessionForAutomation(const nlohmann::json& request,
+                                                               nlohmann::json& response_payload,
+                                                               std::string& error_code,
+                                                               std::string& error_message) {
+            const std::filesystem::path path =
+                std::filesystem::u8path(request.value("path", std::string{}));
+            if (path.empty()) {
+                response_payload = nlohmann::json::object();
+                error_code = "invalid_request";
+                error_message = "missing path";
+                return false;
+            }
+            const bool interactive_request = request.value("interactive_request", false);
+            if (!restoreSessionFromPath(path, interactive_request)) {
+                response_payload = nlohmann::json::object();
+                error_code = "restore_failed";
+                error_message = "restore failed";
+                return false;
+            }
+            response_payload = nlohmann::json{
+                {"path", path.u8string()},
+                {"interactive_request", interactive_request},
+            };
+            return true;
+        }
         virtual void refreshRecentRestoreEntries() = 0;
         [[nodiscard]] virtual std::wstring toWideText(const std::string& text) const = 0;
     };
@@ -94,11 +168,27 @@ public:
     void writeBeaconFile(State state, const TeamWorkflowState& wf, uintptr_t hwnd_value) const;
 
 private:
+    [[nodiscard]] nlohmann::json buildV1Snapshot(State state, const TeamWorkflowState& wf) const;
+    void attachResponseEnvelope(nlohmann::json& payload, const TeamWorkflowState& wf) const;
+    void markActivity() const;
     void initRunLog(State state, const TeamWorkflowState& wf) const;
+    void refreshBeaconLifecycle(State state,
+                                const TeamWorkflowState& wf,
+                                uintptr_t hwnd_value,
+                                bool force_write) const;
+    [[nodiscard]] nlohmann::json buildBeaconEntry(State state,
+                                                  const TeamWorkflowState& wf,
+                                                  uintptr_t hwnd_value,
+                                                  unsigned long long now_ms) const;
     void pruneStaleArtifactDirectories() const;
     void removeBeaconEntry() const;
 
     Delegate& delegate_;
+    mutable uintptr_t hwnd_value_ = 0;
+    mutable unsigned long long started_at_ms_ = 0;
+    mutable unsigned long long last_activity_ms_ = 0;
+    mutable unsigned long long last_beacon_write_ms_ = 0;
+    mutable std::string instance_id_;
 };
 
 } // namespace team_app

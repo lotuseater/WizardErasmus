@@ -72,9 +72,16 @@ def test_extension_sources_for_suite_are_scoped(monkeypatch, tmp_path):
 
 def test_suite_requests_for_returns_expected_steps():
     wizard_steps = MODULE.suite_requests_for("wizard")
-    assert [action for action, _ in wizard_steps] == ["openWizardShell", "executeCommand", "executeCommand", "getWindowState"]
-    assert json.loads(wizard_steps[1][1])["command"] == "wizard-erasmus.beginSessionWithPrompt"
-    assert json.loads(wizard_steps[2][1])["command"] == "wizard-erasmus.inspectState"
+    assert [action for action, _ in wizard_steps] == [
+        "openWizardShell",
+        "refreshWizardShell",
+        "startWizardSession",
+        "sendWizardFollowUp",
+        "inspectWizardState",
+        "getWindowState",
+    ]
+    assert json.loads(wizard_steps[2][1])["prompt"]
+    assert json.loads(wizard_steps[3][1])["prompt"]
     assert [action for action, _ in MODULE.suite_requests_for("codex")] == ["openCodexSidebar", "newCodexChat", "getWindowState"]
     assert [action for action, _ in MODULE.suite_requests_for("claude")] == ["openClaudeSidebar", "newClaudeConversation", "focusClaude", "getWindowState"]
     assert [action for action, _ in MODULE.suite_requests_for("team-app")] == ["snapshot", "inspect"]
@@ -204,12 +211,12 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
 
     validation = MODULE.validate_suite_results(run_root, "wizard", [
         {
-            "action": "executeCommand",
+            "action": "inspectWizardState",
             "payload": {
                 "executed": "wizard-erasmus.inspectState",
                 "result": {
                     "state": {
-                        "runtimeMode": "standalone",
+                        "runtimeMode": "console",
                         "activeInstances": [
                             {
                                 "artifact_dir": str(harness_instance),
@@ -235,7 +242,7 @@ def test_validate_suite_results_rejects_nonlocal_wizard_instance(tmp_path):
 
     validation = MODULE.validate_suite_results(run_root, "wizard", [
         {
-            "action": "executeCommand",
+            "action": "inspectWizardState",
             "payload": {
                 "executed": "wizard-erasmus.inspectState",
                 "result": {

@@ -1,7 +1,7 @@
 {
   "name": "wizard-erasmus",
   "displayName": "Wizard Erasmus",
-  "description": "Team App-backed shell, session restore, and agent inspection for VS Code.",
+  "description": "Wizard runtime shell, session restore, and agent inspection for VS Code.",
   "version": "3.1.0",
   "publisher": "wizard-erasmus",
   "engines": {
@@ -31,7 +31,7 @@
         {
           "id": "wizard-erasmus.shell",
           "type": "webview",
-          "name": "Team App",
+          "name": "Runtime Shell",
           "visibility": "visible"
         },
         {
@@ -44,35 +44,35 @@
     "viewsWelcome": [
       {
         "view": "wizard-erasmus.shell",
-        "contents": "Launch or attach to Team App from this shell.\n[Launch Team App](command:wizard-erasmus.launchTeamApp)\n[Start Session](command:wizard-erasmus.startSession)"
+        "contents": "Launch or attach to the Wizard runtime from this shell.\n[Launch Runtime](command:wizard-erasmus.launchTeamApp)\n[Start Session](command:wizard-erasmus.startSession)"
       },
       {
         "view": "wizard-erasmus.teams",
-        "contents": "No Team App session is selected yet.\n[Open Team App Shell](command:wizard-erasmus.openMainView)"
+        "contents": "No Wizard session is selected yet.\n[Open Runtime Shell](command:wizard-erasmus.openMainView)"
       }
     ],
     "commands": [
       {
         "command": "wizard-erasmus.openMainView",
-        "title": "Wizard: Open Team App Shell",
+        "title": "Wizard: Open Runtime Shell",
         "icon": "$(home)"
       },
       {
         "command": "wizard-erasmus.launchTeamApp",
-        "title": "Wizard: Launch Team App",
+        "title": "Wizard: Launch Runtime",
         "icon": "$(play)"
       },
       {
         "command": "wizard-erasmus.launchAdditionalInstance",
-        "title": "Wizard: Launch Additional Team App Window"
+        "title": "Wizard: Launch Additional Runtime Session"
       },
       {
         "command": "wizard-erasmus.attachActiveInstance",
-        "title": "Wizard: Attach Active Team App Instance"
+        "title": "Wizard: Attach Active Runtime Instance"
       },
       {
         "command": "wizard-erasmus.closeInstance",
-        "title": "Wizard: Close Attached Team App Runtime"
+        "title": "Wizard: Close Attached Runtime"
       },
       {
         "command": "wizard-erasmus.createTeam",
@@ -86,6 +86,10 @@
       {
         "command": "wizard-erasmus.sendFollowUp",
         "title": "Wizard: Send Follow-Up"
+      },
+      {
+        "command": "wizard-erasmus.sendTerminalText",
+        "title": "Wizard: Send Terminal Input"
       },
       {
         "command": "wizard-erasmus.restoreSession",
@@ -110,7 +114,7 @@
       },
       {
         "command": "wizard-erasmus.openAutomationPanel",
-        "title": "Wizard: Open Team App Shell"
+        "title": "Wizard: Open Runtime Shell"
       },
       {
         "command": "wizard-erasmus.selfTest",
@@ -223,22 +227,22 @@
           "type": "string",
           "default": "auto",
           "enum": ["auto", "standalone", "console"],
-          "description": "Preferred Team App runtime mode. Auto prefers the standalone app and falls back to the console runtime."
+          "description": "Preferred Wizard runtime mode. Auto prefers the console runtime inside VS Code and falls back to the standalone app runtime."
         },
         "wizard-erasmus.teamApp.standalonePath": {
           "type": "string",
           "default": "",
-          "description": "Optional explicit path to the Team App standalone executable."
+          "description": "Optional explicit path to the standalone Wizard app executable."
         },
         "wizard-erasmus.teamApp.consolePath": {
           "type": "string",
           "default": "",
-          "description": "Optional explicit path to the Team App console executable."
+          "description": "Optional explicit path to the Wizard console runtime executable."
         },
         "wizard-erasmus.teamApp.harnessArtifactRoot": {
           "type": "string",
           "default": "",
-          "description": "Optional isolated artifact root used by Team App shell and visual harness runs."
+          "description": "Optional isolated artifact root used by the Wizard runtime shell and visual harness runs."
         },
         "wizard-erasmus.refreshIntervalSeconds": {
           "type": "number",
