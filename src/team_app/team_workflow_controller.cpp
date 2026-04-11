@@ -543,9 +543,10 @@ void TeamWorkflowController::launchWorkerPlanning(const std::string& worker_id) 
         "Plan your assigned work before execution. Break your assignment into exactly three concrete subworker tasks with headings "
         "Subworker 1, Subworker 2, and Subworker 3. "
         "Timebox reconnaissance aggressively: inspect only the minimum needed to delegate safely, then return the first workable three-way split in this response. "
+        "If the Local environment note identifies a fixable repo or runtime blocker, assign it to one subworker as owned execution work instead of reopening discovery around it. "
         "Push deeper repo investigation into the subworkers instead of continuing to explore here. "
         "Do not execute the task yet. Keep the three subworker assignments non-overlapping and focused on directly finishing your assignment.\n\n"
-        "Original task:\n" + s_.current_task_utf8 + "\n\n"
+        + buildOriginalTaskBlock(s_) + "\n\n"
         "Your assignment from Erasmus:\n" + it->second.assignment +
         erana_advisory;
     routePromptToAgent(worker_id, prompt, false, worker_id + "-plan");
@@ -595,9 +596,10 @@ void TeamWorkflowController::finishWorkerSubplanReview(const std::string& worker
 
         std::string revise_prompt =
             "Erasmus and Fenrus reviewed your sub-plan and want a stronger delegation structure. "
-            "Revise the plan accordingly, keep exactly three subworker assignments, and stay concrete.\n\n"
+            "Revise the plan accordingly, keep exactly three subworker assignments, and stay concrete. "
+            "If the reviews call out a concrete repo or runtime defect that belongs in execution, give it explicit ownership and verification in one subworker section instead of restating it as a blocker.\n\n"
             "Return the revised three-way split in this response; do not continue repo exploration here.\n\n"
-            "Original task:\n" + s_.current_task_utf8 + "\n\n"
+            + buildOriginalTaskBlock(s_) + "\n\n"
             "Your assignment from Erasmus:\n" + it->second.assignment + "\n\n"
             "Erasmus review:\n" + it->second.erasmus_review + "\n\n"
             "Fenrus review:\n" + it->second.fenrus_review + "\n\n"
@@ -668,7 +670,7 @@ void TeamWorkflowController::launchSubworkersFor(const std::string& worker_id) {
             "Execute your subtask directly in the target project. "
             "Do the work, verify the result with a direct check, then summarize the concrete changes you made. "
             "Only claim exact properties if you explicitly verified them.\n\n"
-            "Original task:\n" + s_.current_task_utf8 + "\n\n"
+            + buildOriginalTaskBlock(s_) + "\n\n"
             "Your parent worker assignment:\n" + it->second.assignment + "\n\n"
             "Approved worker sub-plan:\n" + it->second.plan + "\n\n"
             "Your subworker section:\n" + section +
@@ -758,7 +760,7 @@ void TeamWorkflowController::recordCompletionReview(const std::string& subject_i
                 "Execute your subtask directly in the target project again. "
                 "Your previous result was not approved. Improve the work accordingly, verify the corrected result, "
                 "and summarize only what you directly completed.\n\n"
-                "Original task:\n" + s_.current_task_utf8 + "\n\n"
+                + buildOriginalTaskBlock(s_) + "\n\n"
                 "Your parent worker assignment:\n" + assignment + "\n\n"
                 "Approved worker sub-plan:\n" + plan + "\n\n"
                 "Your subworker section:\n" + section + "\n\n"
@@ -775,7 +777,7 @@ void TeamWorkflowController::recordCompletionReview(const std::string& subject_i
                 "Your current result for your worker assignment was not approved before acceptance. "
                 "Improve the work for your assignment directly as needed, verify the corrected result, "
                 "and return one concise updated result for Erasmus.\n\n"
-                "Original task:\n" + s_.current_task_utf8 + "\n\n"
+                + buildOriginalTaskBlock(s_) + "\n\n"
                 "Your assignment from Erasmus:\n" + assignment + "\n\n"
                 "Approved worker sub-plan:\n" + plan + "\n\n"
                 "Previous result:\n" + s_.last_completed_response[subject_id] + "\n\n"
@@ -909,7 +911,7 @@ void TeamWorkflowController::onSubworkersDone(const std::string& worker_id) {
         "Synthesize your subworker results into one concise report for Erasmus. "
         "State what was completed for your assignment, what you directly verified, and any remaining risk. "
         "Only claim facts supported by the subworker outputs.\n\n"
-        "Original task:\n" + s_.current_task_utf8 + "\n\n"
+        + buildOriginalTaskBlock(s_) + "\n\n"
         "Your assignment from Erasmus:\n" + it->second.assignment + "\n\n"
         "Subworker outputs:\n" + outputs.str() +
         buildOptionalEranaAdvisory(s_, { "task", worker_id });
@@ -1707,7 +1709,7 @@ bool TeamWorkflowController::ensureCompletionReviewActive(const std::string& sub
                 "Execute your subtask directly in the target project again. "
                 "Your previous result was not approved. Improve the work accordingly, verify the corrected result, "
                 "and summarize only what you directly completed.\n\n"
-                "Original task:\n" + s_.current_task_utf8 + "\n\n"
+                + buildOriginalTaskBlock(s_) + "\n\n"
                 "Your parent worker assignment:\n" + assignment + "\n\n"
                 "Approved worker sub-plan:\n" + plan + "\n\n"
                 "Your subworker section:\n" + section + "\n\n"
@@ -1723,7 +1725,7 @@ bool TeamWorkflowController::ensureCompletionReviewActive(const std::string& sub
                 "Your current result for your worker assignment was not approved before acceptance. "
                 "Improve the work for your assignment directly as needed, verify the corrected result, "
                 "and return one concise updated result for Erasmus.\n\n"
-                "Original task:\n" + s_.current_task_utf8 + "\n\n"
+                + buildOriginalTaskBlock(s_) + "\n\n"
                 "Your assignment from Erasmus:\n" + assignment + "\n\n"
                 "Approved worker sub-plan:\n" + plan + "\n\n"
                 "Previous result:\n" + s_.last_completed_response[subject_id] + "\n\n"
@@ -2896,7 +2898,7 @@ int TeamWorkflowController::applySupervisorDirectives(const std::string& supervi
                 "Your current worker split is not approved for execution yet. Revise the delegation plan instead of executing the task.\n"
                 "Keep exactly three concrete, non-overlapping subworker assignments with headings Subworker 1, Subworker 2, and Subworker 3.\n"
                 "Apply this corrective instruction exactly:\n" + instruction + "\n\n"
-                "Original task:\n" + s_.current_task_utf8 + "\n\n"
+                + buildOriginalTaskBlock(s_) + "\n\n"
                 "Your assignment from Erasmus:\n" + state.assignment + "\n\n"
                 "Current sub-plan:\n" + state.plan +
                 "\n\nReturn only the revised three-way split in this response. Do not execute the task yet.";
@@ -2908,7 +2910,7 @@ int TeamWorkflowController::applySupervisorDirectives(const std::string& supervi
                 "Supervisor correction from " + supervisor_id + " inside Wizard Team App.\n\n"
                 "Your previous run was interrupted because the team lead wants a more direct course.\n"
                 "Follow this replacement instruction exactly:\n" + instruction + "\n\n"
-                "Original task:\n" + s_.current_task_utf8 +
+                + buildOriginalTaskBlock(s_) +
                 "\n\nReport only the concrete result you directly completed and verified after following this corrected direction.";
 
             routePromptToAgent(directive.worker_id, corrective_prompt, true,

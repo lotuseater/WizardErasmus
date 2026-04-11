@@ -13,6 +13,7 @@
 #include "command_result.h"
 #include "environment_service.h"
 #include "launch_profile_utils.h"
+#include "local_environment_note.h"
 #include "platform_utils.h"
 #include "session_restore_service.h"
 #include "team_prompt_builder.h"
@@ -473,58 +474,8 @@ std::string shellQuote(const std::string& text) {
     return quoted;
 }
 
-std::string readSmallTextFile(const std::filesystem::path& path, std::size_t max_bytes = 4096) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input.good()) {
-        return {};
-    }
-    std::string text;
-    text.resize(max_bytes);
-    input.read(text.data(), static_cast<std::streamsize>(max_bytes));
-    text.resize(static_cast<std::size_t>(input.gcount()));
-    return text;
-}
-
-bool buildTreeLooksWindowsGenerated(const std::filesystem::path& build_dir) {
-    const std::string text = readSmallTextFile(build_dir / "wizard_tests[1]_include.cmake");
-    if (text.empty()) {
-        return false;
-    }
-    return text.find("C:/") != std::string::npos ||
-           text.find("C:\\") != std::string::npos ||
-           text.find("\\\\?\\") != std::string::npos;
-}
-
 std::string detectLocalEnvironmentNote(const std::filesystem::path& repo_root) {
-    const bool has_build_host = std::filesystem::exists(repo_root / "build-host");
-    const bool has_build_mac = std::filesystem::exists(repo_root / "build-mac");
-    const bool stale_build = buildTreeLooksWindowsGenerated(repo_root / "build");
-
-    std::vector<std::string> notes;
-    if (has_build_host && has_build_mac) {
-        notes.push_back(
-            "Use `build-host` for shared C++ build/test verification and `build-mac` for the mac app on this checkout.");
-    } else if (has_build_host) {
-        notes.push_back("Use `build-host` for shared C++ build/test verification on this checkout.");
-    } else if (has_build_mac) {
-        notes.push_back("Use `build-mac` for the mac app build on this checkout.");
-    }
-    if (stale_build) {
-        notes.push_back("`build/` appears to be a stale Windows-generated tree here. Do not rely on it unless you verify it first.");
-    }
-
-    if (notes.empty()) {
-        return {};
-    }
-
-    std::ostringstream out;
-    for (std::size_t i = 0; i < notes.size(); ++i) {
-        if (i != 0) {
-            out << ' ';
-        }
-        out << notes[i];
-    }
-    return out.str();
+    return team_app::detectLocalEnvironmentNote(repo_root);
 }
 
 struct AutomationPermissionState {
@@ -1135,6 +1086,12 @@ public:
                              0,
                              true);
         }
+        if (!trimCopy(wf_.local_environment_note).empty()) {
+            addChatLineLocal(L"System",
+                             utf8ToWidePortable("Local environment note: " + wf_.local_environment_note),
+                             0,
+                             true);
+        }
 
 	        wf_.pending_initial_erasmus_plan_prompt = buildInitialPlanningPrompt(wf_);
 	        wf_.initial_erasmus_plan_pending = true;
@@ -1591,6 +1548,69 @@ public:
         }
         return "idle";
     }
+    std::string buildAgentAttentionSummary(const std::string& agent_id) const {
+        if (agent_id.empty()) {
+            return {};
+        }
+
+        std::vector<std::string> notes;
+        if (wf_.pending_agent_resumes.contains(agent_id)) {
+            notes.push_back("paused after a failed runtime turn");
+        }
+
+        if (auto review_it = wf_.completion_review_states.find(agent_id);
+            review_it != wf_.completion_review_states.end()) {
+            auto finished_it = wf_.worker_finished.find(agent_id);
+            const bool is_finished =
+                finished_it != wf_.worker_finished.end() && finished_it->second;
+            if (!is_finished) {
+                notes.push_back("approval_state=" + ctrl_.buildApprovalState(agent_id));
+                if (review_it->second.review_round >= 2) {
+                    notes.push_back(
+                        "completion_review_round=" +
+                        std::to_string(review_it->second.review_round));
+                    notes.push_back(
+                        "review has requested multiple rework rounds; fix the concrete blocker instead of reopening broad discovery");
+                }
+            }
+        }
+
+        if (isPrimaryWorkerId(agent_id)) {
+            auto state_it = wf_.worker_subplan_states.find(agent_id);
+            auto finished_it = wf_.worker_finished.find(agent_id);
+            const bool is_finished =
+                finished_it != wf_.worker_finished.end() && finished_it->second;
+            if (state_it != wf_.worker_subplan_states.end() &&
+                !state_it->second.subworkers_launched &&
+                !is_finished) {
+                if (state_it->second.review_round >= 2) {
+                    notes.push_back(
+                        "subplan_review_round=" +
+                        std::to_string(state_it->second.review_round));
+                    notes.push_back(
+                        "sub-plan has been revised multiple times without launching subworkers; convert repeated blockers into owned execution tasks");
+                }
+                if (!state_it->second.plan.empty()) {
+                    notes.push_back("sub-plan exists but subworkers are not launched yet");
+                } else {
+                    notes.push_back("worker is still in sub-planning and has not delegated yet");
+                }
+            }
+        }
+
+        if (notes.empty()) {
+            return agentVisibleStatusReason(agent_id);
+        }
+
+        std::ostringstream out;
+        for (std::size_t i = 0; i < notes.size(); ++i) {
+            if (i != 0) {
+                out << "; ";
+            }
+            out << notes[i];
+        }
+        return out.str();
+    }
     void refreshRecentRestoreEntries() override {
         restore_service_.refreshRecentRestoreEntries(
             {.wf = wf_,
@@ -1604,15 +1624,42 @@ public:
         (void)resumePendingAgentPromptsNow(force_resume);
     }
     bool agentNeedsRecoveryAttention(const std::string& agent_id) const override {
-        return wf_.pending_agent_resumes.contains(agent_id);
+        if (wf_.pending_agent_resumes.contains(agent_id)) {
+            return true;
+        }
+        if (auto review_it = wf_.completion_review_states.find(agent_id);
+            review_it != wf_.completion_review_states.end()) {
+            auto finished_it = wf_.worker_finished.find(agent_id);
+            const bool is_finished =
+                finished_it != wf_.worker_finished.end() && finished_it->second;
+            if (!is_finished && review_it->second.review_round >= 2) {
+                return true;
+            }
+        }
+        if (isPrimaryWorkerId(agent_id)) {
+            auto state_it = wf_.worker_subplan_states.find(agent_id);
+            auto finished_it = wf_.worker_finished.find(agent_id);
+            const bool is_finished =
+                finished_it != wf_.worker_finished.end() && finished_it->second;
+            if (state_it != wf_.worker_subplan_states.end() &&
+                !state_it->second.subworkers_launched &&
+                !is_finished &&
+                state_it->second.review_round >= 2) {
+                return true;
+            }
+        }
+        return false;
     }
     std::string buildOversightPromptFor(const std::string& supervisor_id) const override {
         std::ostringstream prompt;
         prompt << "Supervisor: " << supervisor_id << "\n";
         prompt << "Phase: " << ctrl_.currentPhaseLabel() << "\n";
-        prompt << "Task:\n" << wf_.current_task_utf8 << "\n\n";
+        prompt << buildOriginalTaskBlock(wf_) << "\n\n";
         for (const auto& worker_id : ctrl_.superviseeIds(supervisor_id)) {
-            prompt << worker_id << " transcript:\n" << tailExcerpt(buildAgentTranscript(worker_id), 1200) << "\n\n";
+            prompt << worker_id << " status_reason: " << agentVisibleStatusReason(worker_id) << "\n";
+            prompt << worker_id << " attention: " << buildAgentAttentionSummary(worker_id) << "\n";
+            prompt << worker_id << " transcript:\n"
+                   << tailExcerpt(buildAgentTranscript(worker_id), 1200) << "\n\n";
         }
         return prompt.str();
     }
@@ -1730,6 +1777,12 @@ public:
              },
              .status_reason_for_agent = [this](const std::string& agent_id) {
                  return agentVisibleStatusReason(agent_id);
+             },
+             .recovery_attention_for_agent = [this](const std::string& agent_id) {
+                 return agentNeedsRecoveryAttention(agent_id);
+             },
+             .attention_summary_for_agent = [this](const std::string& agent_id) {
+                 return buildAgentAttentionSummary(agent_id);
              },
              .approval_state_for_agent = [this](const std::string& agent_id) {
                  return ctrl_.buildApprovalState(agent_id);

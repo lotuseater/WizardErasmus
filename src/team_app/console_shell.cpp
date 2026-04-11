@@ -565,7 +565,7 @@ bool ConsoleShell::dispatchFollowUpText(const std::string& text) {
         << "or FOLLOW_UP | ADJUST | <short reason>\n"
         << "Return only the structured lines above. No extra prose.\n\n"
         << "Current phase: " << ctrl_.currentPhaseLabel() << "\n"
-        << "Original task:\n" << wf_.current_task_utf8 << "\n\n"
+        << buildOriginalTaskBlock(wf_) << "\n\n"
         << "User follow-up:\n" << text;
     ctrl_.routePromptToAgent("erasmus", prompt.str(), false, "manual-followup-erasmus");
     return true;

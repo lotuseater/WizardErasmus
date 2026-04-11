@@ -11,6 +11,7 @@
 
 namespace team_app {
 
+std::string buildOriginalTaskBlock(const TeamWorkflowState& wf);
 std::string readOnlyReviewRules();
 std::string buildInitialPlanningPrompt(const TeamWorkflowState& wf);
 std::string buildPlanRevisionPrompt(const TeamWorkflowState& wf);

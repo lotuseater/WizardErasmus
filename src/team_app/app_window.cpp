@@ -1,6 +1,7 @@
 #include "app_window.h"
 #include "app_window_followup_internal.h"
 #include "launch_profile_utils.h"
+#include "local_environment_note.h"
 #include "team_prompt_builder.h"
 #include "win_cmdline.h"
 
@@ -4357,6 +4358,11 @@ bool AppWindow::agentNeedsRecoveryAttention(const std::string& agent_id) const {
     if (auto review_it = wf_.completion_review_states.find(agent_id);
         review_it != wf_.completion_review_states.end()) {
         const CompletionReviewState& state = review_it->second;
+        auto finished_it = wf_.worker_finished.find(agent_id);
+        const bool is_finished = finished_it != wf_.worker_finished.end() && finished_it->second;
+        if (!is_finished && state.review_round >= 2) {
+            return true;
+        }
         if (!state.primary_review_complete &&
             (!agentHasActiveOrPendingTurn(state.primary_reviewer) || state.primary_reviewer.empty())) {
             return true;
@@ -4377,6 +4383,9 @@ bool AppWindow::agentNeedsRecoveryAttention(const std::string& agent_id) const {
         if (state_it != wf_.worker_subplan_states.end() &&
             !state_it->second.subworkers_launched &&
             !is_finished) {
+            if (state_it->second.review_round >= 2) {
+                return true;
+            }
             if (proc && (proc->runDurationMs() >= kWorkerSoftRuntimeMs ||
                          proc->idleDurationMs() >= kWorkerIdleRuntimeMs)) {
                 return true;
@@ -4564,6 +4573,12 @@ std::string AppWindow::buildAgentAttentionSummary(const std::string& agent_id) c
         bool is_finished = finished_it != wf_.worker_finished.end() && finished_it->second;
         if (!is_finished) {
             notes.push_back("approval_state=" + buildApprovalState(agent_id));
+            if (review_it->second.review_round >= 2) {
+                notes.push_back(
+                    "completion_review_round=" + std::to_string(review_it->second.review_round));
+                notes.push_back(
+                    "review has requested multiple rework rounds; prefer fixing the concrete blocker instead of reopening broad discovery");
+            }
         }
     }
 
@@ -4585,6 +4600,11 @@ std::string AppWindow::buildAgentAttentionSummary(const std::string& agent_id) c
     if (wf_.phase == Phase::Execution && isPrimaryWorkerId(agent_id)) {
         auto state_it = wf_.worker_subplan_states.find(agent_id);
         if (state_it != wf_.worker_subplan_states.end()) {
+            if (state_it->second.review_round >= 2 && !state_it->second.subworkers_launched) {
+                notes.push_back("subplan_review_round=" + std::to_string(state_it->second.review_round));
+                notes.push_back(
+                    "sub-plan has been revised multiple times without launching subworkers; convert repeated blockers into owned execution tasks");
+            }
             if (!state_it->second.subworkers_launched && !state_it->second.plan.empty()) {
                 notes.push_back("sub-plan exists but subworkers are not launched yet");
             } else if (!state_it->second.subworkers_launched) {
@@ -5062,7 +5082,7 @@ std::string AppWindow::buildOversightPromptFor(const std::string& supervisor_id)
             }
         }
 
-        prompt << "Original task:\n" << wf_.current_task_utf8 << "\n\n";
+        prompt << buildOriginalTaskBlock(wf_) << "\n\n";
         prompt << "Current supervisee state:\n";
         for (const auto& child_id : children) {
             auto* proc = latestProcessForAgent(child_id);
@@ -5115,7 +5135,7 @@ std::string AppWindow::buildOversightPromptFor(const std::string& supervisor_id)
         << "LEADER_NOTE | <short corrective note for " << promptIdentityForAgent(peer_id) << ">\n"
         << "LEADER_NOTE | NONE\n\n"
         << "Do not tell the other leader to stop; give a concise adjustment they can incorporate on their next step.\n\n"
-        << "Original task:\n" << wf_.current_task_utf8 << "\n\n"
+        << buildOriginalTaskBlock(wf_) << "\n\n"
         << "Peer leader state:\n"
         << "=== " << promptIdentityForAgent(peer_id) << " ===\n"
         << "status: " << peer_status << "\n"
@@ -5197,7 +5217,7 @@ void AppWindow::maybeRequestEranaCommentary(const std::string& stage_tag,
         << "Keep the answer short: at most three bullets, or one short paragraph if the plan is already sound.\n"
         << "Focus on code quality, optimization, verification quality, or safer implementation details.\n"
         << "If Gemini is unavailable, say so plainly in one line.\n\n"
-        << "Original task:\n" << wf_.current_task_utf8 << "\n\n"
+        << buildOriginalTaskBlock(wf_) << "\n\n"
         << "Stage label:\n" << subject_label << "\n\n"
         << "Stage artifact text:\n" << plan_text;
     if (!trimCopy(extra_context).empty()) {
@@ -5738,7 +5758,9 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     wf_.current_task_utf8 = toUtf8(task);
     sidebar_art_frame_ = 0;
     wf_.target_project_path = detectProjectPath(wf_.current_task_utf8);
-    wf_.local_environment_note.clear();
+    wf_.local_environment_note = wf_.target_project_path.empty()
+        ? std::string{}
+        : team_app::detectLocalEnvironmentNote(std::filesystem::path(wf_.target_project_path));
     wf_.session_title = deriveSessionTitle(wf_.current_task_utf8, wf_.target_project_path);
     refreshSessionTitleUi();
     wf_.project_scan_retry_count = 0;
@@ -5825,6 +5847,12 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     if (!wf_.target_project_path.empty()) {
         addChatLine(L"System", L"Target project: " + toWide(wf_.target_project_path), kDimText, true);
         startProjectScan();
+    }
+    if (!trimCopy(wf_.local_environment_note).empty()) {
+        addChatLine(L"System",
+                    L"Local environment note: " + toWide(wf_.local_environment_note),
+                    kDimText,
+                    true);
     }
     appendRunLogEvent("task_started",
         "project=" + (wf_.target_project_path.empty() ? std::string("<none>") : wf_.target_project_path) +

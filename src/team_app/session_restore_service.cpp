@@ -1,5 +1,7 @@
 #include "session_restore_service.h"
 
+#include "local_environment_note.h"
+
 #include <algorithm>
 #include <fstream>
 #include <set>
@@ -596,6 +598,17 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
     wf.current_task_utf8 = payload.value("current_task", std::string{});
     wf.target_project_path = payload.value("target_project_path", std::string{});
     wf.local_environment_note = payload.value("local_environment_note", std::string{});
+    if (!wf.target_project_path.empty()) {
+        const std::string detected_note =
+            detectLocalEnvironmentNote(std::filesystem::path(wf.target_project_path));
+        if (!detected_note.empty() &&
+            wf.local_environment_note.find(detected_note) == std::string::npos) {
+            if (!wf.local_environment_note.empty()) {
+                wf.local_environment_note += "\n";
+            }
+            wf.local_environment_note += detected_note;
+        }
+    }
     if (payload.contains("session_title") && payload["session_title"].is_string()) {
         wf.session_title = payload["session_title"].get<std::string>();
     } else if (context.derive_session_title) {

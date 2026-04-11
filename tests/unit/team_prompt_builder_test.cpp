@@ -67,4 +67,30 @@ TEST(TeamPromptBuilderTest, SimplePlanReviewPromptBiasesTowardScopedExecution) {
     EXPECT_NE(revision_prompt.find("only revision pass Team App expects"), std::string::npos);
 }
 
+TEST(TeamPromptBuilderTest, WorkerSubplanReviewPromptCarriesEnvironmentAndExecutionBias) {
+    TeamWorkflowState wf;
+    wf.run_mode = TeamRunMode::Full;
+    wf.current_task_utf8 = "Stabilize the iOS runtime wiring and fix the broken repo gate.";
+    wf.target_project_path = "/repo";
+    wf.local_environment_note =
+        "Project preflight: repository has no initial git commit yet. Treat contract SHA files as markers until the repo is bootstrapped.";
+    wf.worker_subplan_states["worker-2"].assignment = "Own the runtime and contract lane.";
+    wf.worker_subplan_states["worker-2"].plan =
+        "Subworker 1: fix the runtime client split.\n"
+        "Subworker 2: add verification.\n"
+        "Subworker 3: repair the repo gate bootstrap.";
+    wf.worker_subplan_states["worker-2"].erasmus_review =
+        "Need clearer ownership for the repo gate repair.";
+
+    const std::string erasmus_prompt =
+        team_app::buildWorkerSubplanReviewPrompt(wf, "worker-2", "erasmus");
+    const std::string fenrus_prompt =
+        team_app::buildWorkerSubplanReviewPrompt(wf, "worker-2", "fenrus");
+
+    EXPECT_NE(erasmus_prompt.find("Local environment note"), std::string::npos);
+    EXPECT_NE(erasmus_prompt.find("repo or runtime defect"), std::string::npos);
+    EXPECT_NE(fenrus_prompt.find("Local environment note"), std::string::npos);
+    EXPECT_NE(fenrus_prompt.find("one subworker clear ownership"), std::string::npos);
+}
+
 } // namespace

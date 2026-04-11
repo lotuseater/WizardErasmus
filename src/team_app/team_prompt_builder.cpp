@@ -44,13 +44,13 @@ std::string buildProjectAndEnvironmentContext(const team_app::TeamWorkflowState&
     return out.str();
 }
 
-std::string buildOriginalTaskBlock(const team_app::TeamWorkflowState& wf) {
-    return "Original task:\n" + wf.current_task_utf8 + buildProjectAndEnvironmentContext(wf);
-}
-
 } // anonymous namespace
 
 namespace team_app {
+
+std::string buildOriginalTaskBlock(const TeamWorkflowState& wf) {
+    return "Original task:\n" + wf.current_task_utf8 + buildProjectAndEnvironmentContext(wf);
+}
 
 std::string readOnlyReviewRules() {
     return
@@ -98,7 +98,8 @@ std::string buildPlanRevisionPrompt(const TeamWorkflowState& wf) {
 
     return
         "Fenrus reviewed your plan and requested revisions. "
-        "Adjust the plan accordingly, keep exactly three worker assignments, and be concrete.\n\n"
+        "Adjust the plan accordingly, keep exactly three worker assignments, and be concrete. "
+        "If the Local environment note names a fixable repo or runtime blocker, fold that fix into one worker's owned execution scope and verification instead of returning another discovery-only plan.\n\n"
         "Return the revised plan in this response; do not continue broad repo exploration here.\n\n"
         "Fenrus review:\n" + wf.fenrus_history + "\n\nCurrent plan:\n" + wf.erasmus_plan +
         buildProjectAndEnvironmentContext(wf);
@@ -152,6 +153,7 @@ std::string buildFenrusPlanReviewPrompt(const TeamWorkflowState& wf) {
     return
         "You are Fenrus, reviewing Erasmus's team plan. "
         "Call out concrete flaws. Decide whether the plan should execute now or must be revised first. "
+        "If the plan already gives clear ownership for a fixable repo or runtime defect, prefer DECISION: EXECUTE and let execution fix it. Request DECISION: REVISE only when ownership or verification for that blocker is still missing. "
         "Start with the highest-risk assumptions you can verify quickly. If that is not enough for a clear decision, do one more narrow read-only check, then decide. Do not re-audit the whole repository before answering. "
         + readOnlyReviewRules() + " "
         "End with exactly one line: DECISION: EXECUTE or DECISION: REVISE.\n\n"
@@ -198,6 +200,7 @@ std::string buildWorkerSubplanReviewPrompt(const TeamWorkflowState& wf,
         return
             "You are Wizard Erasmus, reviewing " + worker_id + "'s sub-plan. "
             "Decide whether the worker's three-way delegation is concrete enough to execute. "
+            "If the Local environment note or review evidence identifies a concrete repo or runtime defect that belongs in execution, prefer approval when the sub-plan gives one subworker clear ownership and verification for fixing it. "
             "Start with the highest-risk gap you can verify quickly. If that is not enough for a clear decision, do one more narrow read-only check, then decide. Do not re-research the whole repository here. "
             "Call out missing coverage, overlap, or weak verification. " + readOnlyReviewRules() + " "
             "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
@@ -211,6 +214,7 @@ std::string buildWorkerSubplanReviewPrompt(const TeamWorkflowState& wf,
         return
             "You are Fenrus, reviewing " + worker_id + "'s sub-plan. "
             "Decide whether the worker's three-way delegation is concrete enough to execute. "
+            "If the Local environment note or review evidence identifies a concrete repo or runtime defect that belongs in execution, prefer approval when the sub-plan gives one subworker clear ownership and verification for fixing it. "
             "Start with the highest-risk implementation gap you can verify quickly. If that is not enough for a clear decision, do one more narrow read-only check, then decide. Do not re-research the whole repository here. "
             "Call out missing coverage, overlap, or weak verification. " + readOnlyReviewRules() + " "
             "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"

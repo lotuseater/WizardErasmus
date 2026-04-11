@@ -15,6 +15,7 @@ endif()
 
 set(team_app_shared_sources
     launch_profile_utils.cpp
+    local_environment_note.cpp
     platform_utils.cpp
     team_shell_presentation.cpp
     team_prompt_builder.cpp
