@@ -464,7 +464,7 @@
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
     "compile:test": "tsc -p ./tsconfig.test.json",
-    "test": "npm run compile:test && node --test out-test/test/paths.test.js out-test/test/team-app-transport.test.js out-test/test/team-app-client.test.js out-test/test/team-app-resolver.test.js out-test/test/team-app-shell-state.test.js out-test/test/team-app-session-tree.test.js out-test/test/team-model.test.js out-test/test/fenrus.test.js out-test/test/teamwork-protocol.test.js out-test/test/claude-conversation-insights.test.js out-test/test/recovery.test.js out-test/test/automation-panel-render.test.js out-test/test/automation-panel-controller.test.js out-test/test/extension.integration.test.js out-test/test/agent-process.test.js out-test/test/agent-terminals.test.js out-test/test/agent-output-panel.test.js out-test/test/team-tree-view.test.js"
+    "test": "npm run compile:test && node --test out-test/test/paths.test.js out-test/test/team-app-transport.test.js out-test/test/team-app-runtime-host.test.js out-test/test/team-app-client.test.js out-test/test/team-app-resolver.test.js out-test/test/team-app-shell-state.test.js out-test/test/team-app-session-tree.test.js out-test/test/team-model.test.js out-test/test/fenrus.test.js out-test/test/teamwork-protocol.test.js out-test/test/claude-conversation-insights.test.js out-test/test/recovery.test.js out-test/test/automation-panel-render.test.js out-test/test/automation-panel-controller.test.js out-test/test/extension.integration.test.js out-test/test/agent-process.test.js out-test/test/agent-terminals.test.js out-test/test/agent-output-panel.test.js out-test/test/team-tree-view.test.js"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",

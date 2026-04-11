@@ -129,7 +129,7 @@ function loadTeamAppClientModule(overrides: {
     };
 
     for (const key of Object.keys(require.cache)) {
-        if (key.includes('team-app-client') || key.includes('team-app-resolver')) {
+        if (key.includes('team-app-client') || key.includes('team-app-resolver') || key.includes('team-app-runtime-host')) {
             delete require.cache[key];
         }
     }

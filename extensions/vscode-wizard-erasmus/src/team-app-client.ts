@@ -1,18 +1,11 @@
 import * as fs from 'fs';
-import * as fsp from 'fs/promises';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { spawn } from 'child_process';
 
 import { disconnectedShellState, shellStateFromInspect, withActiveInstances } from './team-app-shell-state';
 import {
     activeBeaconPath,
-    buildAutomationPaths,
-    filterActiveInstancesForArtifactRoot,
-    loadTeamAppSettings,
     makeAutomationPrefix,
-    readActiveInstances,
-    resolveTeamAppRuntime,
 } from './team-app-resolver';
 import {
     EMPTY_SHELL_STATE,
@@ -26,6 +19,10 @@ import {
     TeamAppAutomationResponseEnvelope,
     TeamAppTransport,
 } from './team-app-transport';
+import {
+    FileTeamAppRuntimeHost,
+    TeamAppRuntimeHost,
+} from './team-app-runtime-host';
 
 const ACTIVE_CONNECTION_KEY = 'wizard-erasmus.teamApp.activeConnection';
 const DEFAULT_TIMEOUT_MS = 10_000;
@@ -87,14 +84,6 @@ function startupProfilePayload(update: TeamAppStartupProfileUpdate): Record<stri
     return payload;
 }
 
-function artifactRootOverride(context: vscode.ExtensionContext): string | undefined {
-    try {
-        return resolveTeamAppRuntime(context).artifactRoot;
-    } catch {
-        return loadTeamAppSettings(context).artifactRoot;
-    }
-}
-
 export class TeamAppClient implements vscode.Disposable {
     private readonly stateEmitter = new vscode.EventEmitter<TeamAppShellState>();
     private currentState: TeamAppShellState = { ...EMPTY_SHELL_STATE };
@@ -105,6 +94,7 @@ export class TeamAppClient implements vscode.Disposable {
         private readonly context: vscode.ExtensionContext,
         private readonly output: vscode.OutputChannel,
         private readonly transport: TeamAppTransport = new FileTeamAppTransport(),
+        private readonly runtimeHost: TeamAppRuntimeHost = new FileTeamAppRuntimeHost(context),
     ) {}
 
     readonly onDidChangeState = this.stateEmitter.event;
@@ -115,6 +105,14 @@ export class TeamAppClient implements vscode.Disposable {
 
     getState(): TeamAppShellState {
         return this.currentState;
+    }
+
+    private tryResolveRuntime() {
+        try {
+            return this.runtimeHost.resolveRuntime();
+        } catch {
+            return undefined;
+        }
     }
 
     private updateState(next: TeamAppShellState): TeamAppShellState {
@@ -146,13 +144,7 @@ export class TeamAppClient implements vscode.Disposable {
     }
 
     private async attachFromBeacon(): Promise<TeamAppStoredConnection | undefined> {
-        const resolvedRuntime = (() => {
-            try {
-                return resolveTeamAppRuntime(this.context);
-            } catch {
-                return undefined;
-            }
-        })();
+        const resolvedRuntime = this.tryResolveRuntime();
 
         const entries = this.listActiveInstances()
             .filter((entry) => fs.existsSync(entry.cmd_path) && fs.existsSync(path.dirname(entry.cmd_path)))
@@ -245,57 +237,18 @@ export class TeamAppClient implements vscode.Disposable {
     }
 
     async launchRuntime(): Promise<TeamAppStoredConnection> {
-        const runtime = resolveTeamAppRuntime(this.context);
-        const automationPrefix = makeAutomationPrefix(runtime.mode);
-        const automation = buildAutomationPaths(automationPrefix, runtime.artifactRoot);
-
-        await Promise.all([
-            fsp.mkdir(automation.artifactDir, { recursive: true }),
-            fsp.mkdir(automation.runArtifactDir, { recursive: true }),
-            fsp.mkdir(automation.sharedRunArtifactRoot, { recursive: true }),
-        ]);
-
-        const env = {
-            ...process.env,
-            WIZARD_TEAM_APP_AUTOMATION_PREFIX: automationPrefix,
-            WIZARD_TEAM_APP_HEADLESS_PROMPTS: '1',
-            WIZARD_TEAM_APP_NO_ACTIVATE: '1',
-            WIZARD_TEAM_APP_KEEP_AUTOMATION_ARTIFACTS: '1',
-            WIZARD_TEAM_APP_TEMP_DIR: automation.artifactDir,
-            WIZARD_TEAM_APP_RUN_ARTIFACT_DIR: automation.runArtifactDir,
-            WIZARD_TEAM_APP_RUN_ARTIFACT_ROOT: automation.sharedRunArtifactRoot,
-        };
-
-        const child = spawn(runtime.executablePath, [], {
-            cwd: runtime.repoRoot,
-            env,
-            detached: true,
-            stdio: 'ignore',
-        });
-        child.unref();
-
-        this.connection = {
-            ...automation,
-            repoRoot: runtime.repoRoot,
-            runtimeMode: runtime.mode,
-            runtimePath: runtime.executablePath,
-            pid: child.pid,
-        };
+        this.connection = await this.runtimeHost.launchRuntime();
         this.lastSeq = 0;
         await this.rememberConnection();
-        this.output.appendLine(`[wizard-erasmus] launched ${runtime.mode} Wizard runtime at ${runtime.executablePath}`);
+        this.output.appendLine(
+            `[wizard-erasmus] launched ${this.connection.runtimeMode} Wizard runtime at ${this.connection.runtimePath}`,
+        );
         await this.waitUntilReady();
         return this.connection;
     }
 
     async launchInstance(target?: string): Promise<TeamAppAutomationResponseEnvelope> {
-        const runtime = (() => {
-            try {
-                return resolveTeamAppRuntime(this.context);
-            } catch {
-                return undefined;
-            }
-        })();
+        const runtime = this.tryResolveRuntime();
         const currentMode = this.connection?.runtimeMode || runtime?.mode;
         if (currentMode === 'console' && !target) {
             const launched = await this.launchRuntime();
@@ -317,11 +270,7 @@ export class TeamAppClient implements vscode.Disposable {
     }
 
     listActiveInstances(): TeamAppActiveInstance[] {
-        return filterActiveInstancesForArtifactRoot(
-            readActiveInstances(),
-            artifactRootOverride(this.context),
-        )
-            .sort((left, right) => (right.heartbeat_ts || 0) - (left.heartbeat_ts || 0));
+        return this.runtimeHost.listActiveInstances();
     }
 
     async attachToActiveInstance(instanceId?: string): Promise<TeamAppShellState> {
@@ -333,13 +282,7 @@ export class TeamAppClient implements vscode.Disposable {
             throw new Error('No active Wizard runtime instances are available to attach.');
         }
 
-        const resolvedRuntime = (() => {
-            try {
-                return resolveTeamAppRuntime(this.context);
-            } catch {
-                return undefined;
-            }
-        })();
+        const resolvedRuntime = this.tryResolveRuntime();
 
         this.connection = {
             automationPrefix: target.automation_prefix,
@@ -370,13 +313,7 @@ export class TeamAppClient implements vscode.Disposable {
         }
         this.connection = undefined;
         await this.context.workspaceState.update(ACTIVE_CONNECTION_KEY, null);
-        const runtime = (() => {
-            try {
-                return resolveTeamAppRuntime(this.context);
-            } catch {
-                return undefined;
-            }
-        })();
+        const runtime = this.tryResolveRuntime();
         return this.updateState(withActiveInstances(
             disconnectedShellState(
                 runtime?.repoRoot || this.currentState.repoRoot,
@@ -393,13 +330,7 @@ export class TeamAppClient implements vscode.Disposable {
         const activeInstances = this.listActiveInstances();
         const connection = await this.ensureConnection(autoLaunch);
         if (!connection) {
-            const runtime = (() => {
-                try {
-                    return resolveTeamAppRuntime(this.context);
-                } catch {
-                    return undefined;
-                }
-            })();
+            const runtime = this.tryResolveRuntime();
             return this.updateState(withActiveInstances(
                 disconnectedShellState(
                     runtime?.repoRoot || this.currentState.repoRoot,
@@ -434,13 +365,7 @@ export class TeamAppClient implements vscode.Disposable {
     async submitInitialPrompt(prompt: string): Promise<TeamAppShellState> {
         const current = await this.refresh({ autoLaunch: true });
         if (!current.connected) {
-            const runtime = (() => {
-                try {
-                    return resolveTeamAppRuntime(this.context);
-                } catch {
-                    return undefined;
-                }
-            })();
+            const runtime = this.tryResolveRuntime();
             if (runtime?.mode === 'standalone') {
                 return this.launchStandaloneSession(prompt);
             }
@@ -530,7 +455,7 @@ export class TeamAppClient implements vscode.Disposable {
     async runHealthCheck(): Promise<Record<string, unknown>> {
         const runtime = (() => {
             try {
-                return resolveTeamAppRuntime(this.context);
+                return this.runtimeHost.resolveRuntime();
             } catch (error) {
                 return { error: errorMessage(error) };
             }
