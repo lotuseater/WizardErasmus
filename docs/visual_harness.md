@@ -149,7 +149,7 @@ python scripts/visual_agent_harness.py run-suite \
 
 Current suite flows are:
 
-- `wizard`: `ping`, `openWizardShell`, `launchWizardRuntime`, `refreshWizardShell`, `startWizardSession`, `sendWizardFollowUp`, `setWizardTerminalTrace`, `selectWizardTerminalAgent`, `forceWizardOversight`, `runWizardHealthSweep`, `flushWizardSnapshot`, `inspectWizardState`, `inspectWizardShellPresentation`, `inspectWizardSessionTree`, `invokeWizardTreePrimaryAction` for an agent node, `invokeWizardTreePrimaryAction` for an active-instance node, `getWindowState`
+- `wizard`: `ping`, `openWizardShell`, `launchWizardRuntime`, `refreshWizardShell`, `startWizardSession`, `sendWizardFollowUp`, `setWizardTerminalTrace`, `selectWizardTerminalAgent`, `forceWizardOversight`, `runWizardHealthSweep`, `flushWizardSnapshot`, `closeWizardRuntime`, `restoreLatestWizardSession`, a restored-session `sendWizardFollowUp`, a restored-session `sendWizardTerminalText`, `inspectWizardState`, `inspectWizardShellPresentation`, `inspectWizardSessionTree`, `invokeWizardTreePrimaryAction` for an agent node, `invokeWizardTreePrimaryAction` for an active-instance node, `invokeWizardTreePrimaryAction` for a restore node, `getWindowState`
 - `codex`: `ping`, `openCodexSidebar`, `newCodexChat`, `getWindowState`
 - `claude`: `ping`, `openClaudeSidebar`, `newClaudeConversation`, `focusClaude`, `getWindowState`
 - `team-app`: `snapshot`, `inspect`
@@ -160,12 +160,15 @@ default, `console` or `standalone` when explicitly configured) with at least
 one active session rooted under `<run-root>/team-app/`, or if the shell did not
 accept the harness terminal-trace toggle. It also requires the shell to switch
 the terminal lane to `erasmus`, successfully answer key Team App-style runtime
-controls (`forceWizardOversight`, `runWizardHealthSweep`, `flushWizardSnapshot`),
-a resolved shell view with rendered HTML, in-editor launch labels when the
-runtime mode is `extension` or `console`, a visible startup-defaults section, a
-visible terminal-lane selector, plus valid chat, summary, and terminal
-sections, with at least one of those sections containing live content instead
-of only placeholders.
+controls (`forceWizardOversight`, `runWizardHealthSweep`, `flushWizardSnapshot`,
+`closeWizardRuntime`, and `restoreLatestWizardSession`), and keep working after
+the restore by accepting both a follow-up prompt and terminal input.
+
+It also requires a resolved shell view with rendered HTML, in-editor launch
+labels when the runtime mode is `extension` or `console`, a visible
+startup-defaults section, a visible terminal-lane selector, plus valid chat,
+summary, and terminal sections, with at least one of those sections containing
+live content instead of only placeholders.
 
 The shell inspector now also returns a `renderedHtmlSummary` block derived from
 stable render markers in the actual webview HTML. Harness validation uses that
@@ -174,9 +177,9 @@ instead of trusting state-only flags.
 
 The `wizard` suite also inspects the Sessions tree so the harness can verify
 that the tree mirrors the live runtime shell summary instead of only checking
-the main webview. It now also invokes primary actions from that tree, so the
-isolated lane verifies that the product extension can use the Sessions tree as
-a real control surface rather than a passive status list.
+the main webview. It now also invokes primary actions from that tree, including
+restore nodes, so the isolated lane verifies that the product extension can use
+the Sessions tree as a real control surface rather than a passive status list.
 
 ## Control Channel
 

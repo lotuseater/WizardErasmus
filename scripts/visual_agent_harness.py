@@ -604,6 +604,15 @@ def suite_requests_for(suite: str) -> list[tuple[str, str]]:
             ("forceWizardOversight", ""),
             ("runWizardHealthSweep", ""),
             ("flushWizardSnapshot", ""),
+            ("closeWizardRuntime", ""),
+            ("restoreLatestWizardSession", ""),
+            ("sendWizardFollowUp", json.dumps({
+                "prompt": "Continue the restored session and summarize the current recovery state.",
+            })),
+            ("sendWizardTerminalText", json.dumps({
+                "agentId": "erasmus",
+                "text": "status after restore",
+            })),
             ("inspectWizardState", ""),
             ("inspectWizardShellPresentation", ""),
             ("inspectWizardSessionTree", ""),
@@ -613,6 +622,9 @@ def suite_requests_for(suite: str) -> list[tuple[str, str]]:
             })),
             ("invokeWizardTreePrimaryAction", json.dumps({
                 "contextValue": "wizard-active-instance",
+            })),
+            ("invokeWizardTreePrimaryAction", json.dumps({
+                "contextValue": "wizard-restore",
             })),
             ("getWindowState", ""),
         ]
@@ -809,6 +821,8 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         "forceWizardOversight",
         "runWizardHealthSweep",
         "flushWizardSnapshot",
+        "closeWizardRuntime",
+        "restoreLatestWizardSession",
     )
     runtime_actions_ok = all(
         any(
@@ -837,6 +851,17 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         and item.get("payload", {}).get("sourceCommand") == "wizard-erasmus.attachActiveInstance"
         for item in tree_primary_actions
     )
+    tree_restores_ok = any(
+        isinstance(entry, dict)
+        and entry.get("contextValue") == "wizard-restore"
+        for entry in tree_payload.get("restores", [])
+    )
+    tree_restore_action_ok = any(
+        item.get("payload", {}).get("sourceContextValue") == "wizard-restore"
+        and item.get("payload", {}).get("sourceCommand") == "wizard-erasmus.restoreSessionFromEntry"
+        for item in tree_primary_actions
+    )
+    restored_session_visible = int(state.get("recentRestoreCount", 0) or 0) > 0
     return {
         "ok": (
             runtime_mode_ok
@@ -867,6 +892,9 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
             and tree_selected_agent_visible
             and tree_agent_action_ok
             and tree_instance_action_ok
+            and tree_restores_ok
+            and tree_restore_action_ok
+            and restored_session_visible
         ),
         "actual_runtime_mode": state.get("runtimeMode", ""),
         "runtime_mode_ok": runtime_mode_ok,
@@ -895,6 +923,9 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         "tree_selected_agent_visible": tree_selected_agent_visible,
         "tree_agent_action_ok": tree_agent_action_ok,
         "tree_instance_action_ok": tree_instance_action_ok,
+        "tree_restores_ok": tree_restores_ok,
+        "tree_restore_action_ok": tree_restore_action_ok,
+        "restored_session_visible": restored_session_visible,
         "harness_local_instance": harness_local_instance,
         "runtime_actions_ok": runtime_actions_ok,
         "active_instance_count": len(active_instances) if isinstance(active_instances, list) else 0,

@@ -83,9 +83,14 @@ def test_suite_requests_for_returns_expected_steps():
         "forceWizardOversight",
         "runWizardHealthSweep",
         "flushWizardSnapshot",
+        "closeWizardRuntime",
+        "restoreLatestWizardSession",
+        "sendWizardFollowUp",
+        "sendWizardTerminalText",
         "inspectWizardState",
         "inspectWizardShellPresentation",
         "inspectWizardSessionTree",
+        "invokeWizardTreePrimaryAction",
         "invokeWizardTreePrimaryAction",
         "invokeWizardTreePrimaryAction",
         "getWindowState",
@@ -94,8 +99,11 @@ def test_suite_requests_for_returns_expected_steps():
     assert json.loads(wizard_steps[4][1])["prompt"]
     assert json.loads(wizard_steps[5][1])["enabled"] is True
     assert json.loads(wizard_steps[6][1])["agentId"] == "erasmus"
-    assert json.loads(wizard_steps[13][1])["contextValue"] == "wizard-agent"
-    assert json.loads(wizard_steps[14][1])["contextValue"] == "wizard-active-instance"
+    assert json.loads(wizard_steps[12][1])["prompt"]
+    assert json.loads(wizard_steps[13][1])["agentId"] == "erasmus"
+    assert json.loads(wizard_steps[17][1])["contextValue"] == "wizard-agent"
+    assert json.loads(wizard_steps[18][1])["contextValue"] == "wizard-active-instance"
+    assert json.loads(wizard_steps[19][1])["contextValue"] == "wizard-restore"
     assert [action for action, _ in MODULE.suite_requests_for("codex")] == ["openCodexSidebar", "newCodexChat", "getWindowState"]
     assert [action for action, _ in MODULE.suite_requests_for("claude")] == ["openClaudeSidebar", "newClaudeConversation", "focusClaude", "getWindowState"]
     assert [action for action, _ in MODULE.suite_requests_for("team-app")] == ["snapshot", "inspect"]
@@ -242,6 +250,7 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                                 "run_artifact_dir": str(team_app_root / "_wizard_ext_abc" / "runs"),
                             },
                         ],
+                        "recentRestoreCount": 1,
                     },
                 },
             },
@@ -259,6 +268,22 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
             "status": "ok",
             "payload": {
                 "executed": "wizard-erasmus.runRuntimeHealthSweep",
+                "result": None,
+            },
+        },
+        {
+            "action": "closeWizardRuntime",
+            "status": "ok",
+            "payload": {
+                "executed": "wizard-erasmus.closeInstance",
+                "result": None,
+            },
+        },
+        {
+            "action": "restoreLatestWizardSession",
+            "status": "ok",
+            "payload": {
+                "executed": "wizard-erasmus.restoreLatestSession",
                 "result": None,
             },
         },
@@ -388,7 +413,19 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                             "childCount": 0,
                         },
                     ],
-                    "restores": [],
+                    "restores": [
+                        {
+                            "label": "Runtime Session",
+                            "description": "saved",
+                            "contextValue": "wizard-restore",
+                            "tooltip": "/tmp/restore.json",
+                            "command": "wizard-erasmus.restoreSessionFromEntry",
+                            "commandTitle": "Restore Session",
+                            "commandArguments": ["/tmp/restore.json"],
+                            "depth": 0,
+                            "childCount": 0,
+                        },
+                    ],
                 },
             },
         },
@@ -413,6 +450,18 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                 "sourceLabel": "instance-1",
                 "sourceCommand": "wizard-erasmus.attachActiveInstance",
                 "sourceCommandArguments": ["instance-1"],
+                "result": None,
+            },
+        },
+        {
+            "action": "invokeWizardTreePrimaryAction",
+            "status": "ok",
+            "payload": {
+                "executed": "wizard-tree-primary-action",
+                "sourceContextValue": "wizard-restore",
+                "sourceLabel": "Runtime Session",
+                "sourceCommand": "wizard-erasmus.restoreSessionFromEntry",
+                "sourceCommandArguments": ["/tmp/restore.json"],
                 "result": None,
             },
         },
@@ -441,6 +490,9 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
     assert validation["tree_selected_agent_visible"] is True
     assert validation["tree_agent_action_ok"] is True
     assert validation["tree_instance_action_ok"] is True
+    assert validation["tree_restores_ok"] is True
+    assert validation["tree_restore_action_ok"] is True
+    assert validation["restored_session_visible"] is True
     assert validation["harness_local_instance"] is True
     assert validation["runtime_actions_ok"] is True
 
