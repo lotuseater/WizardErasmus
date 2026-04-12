@@ -9,6 +9,11 @@
 #include <windows.h>
 #else
 #include <unistd.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <wordexp.h>
 #endif
 
 #include <sstream>
@@ -111,11 +116,67 @@ bool LspClient::spawnProcess() {
 }
 
 #else
-// POSIX implementation would use fork/exec/pipe
+
 bool LspClient::spawnProcess() {
-    spdlog::error("LSP: POSIX spawn not implemented");
-    return false;
+    int stdin_pipe[2];
+    int stdout_pipe[2];
+
+    if (pipe(stdin_pipe) != 0 || pipe(stdout_pipe) != 0) {
+        spdlog::error("LSP: Failed to create pipes");
+        return false;
+    }
+
+    wordexp_t words{};
+    if (wordexp(server_cmd_.c_str(), &words, WRDE_NOCMD | WRDE_SHOWERR) != 0 ||
+        words.we_wordc == 0) {
+        spdlog::error("LSP: Failed to parse command '{}'", server_cmd_);
+        wordfree(&words);
+        close(stdin_pipe[0]); close(stdin_pipe[1]);
+        close(stdout_pipe[0]); close(stdout_pipe[1]);
+        return false;
+    }
+
+    pid_t child = fork();
+    if (child < 0) {
+        spdlog::error("LSP: fork() failed: {}", strerror(errno));
+        wordfree(&words);
+        close(stdin_pipe[0]); close(stdin_pipe[1]);
+        close(stdout_pipe[0]); close(stdout_pipe[1]);
+        return false;
+    }
+
+    if (child == 0) {
+        dup2(stdin_pipe[0], STDIN_FILENO);
+        dup2(stdout_pipe[1], STDOUT_FILENO);
+        close(stdin_pipe[0]); close(stdin_pipe[1]);
+        close(stdout_pipe[0]); close(stdout_pipe[1]);
+
+        if (!root_path_.empty()) {
+            (void)chdir(root_path_.string().c_str());
+        }
+
+        std::vector<char*> argv;
+        for (size_t i = 0; i < words.we_wordc; ++i)
+            argv.push_back(words.we_wordv[i]);
+        argv.push_back(nullptr);
+
+        execvp(argv[0], argv.data());
+        _exit(127);
+    }
+
+    wordfree(&words);
+    close(stdin_pipe[0]);
+    close(stdout_pipe[1]);
+
+    stdin_fd_ = stdin_pipe[1];
+    stdout_fd_ = stdout_pipe[0];
+    pid_ = child;
+
+    fcntl(stdout_fd_, F_SETFL, fcntl(stdout_fd_, F_GETFL) | O_NONBLOCK);
+
+    return true;
 }
+
 #endif
 
 // ── Start/Stop ──
@@ -191,6 +252,23 @@ void LspClient::stop() {
         CloseHandle(process_handle_);
         process_handle_ = nullptr;
     }
+#else
+    if (stdin_fd_ >= 0) { close(stdin_fd_); stdin_fd_ = -1; }
+    if (stdout_fd_ >= 0) { close(stdout_fd_); stdout_fd_ = -1; }
+    if (pid_ > 0) {
+        kill(pid_, SIGTERM);
+        int status = 0;
+        int ret = waitpid(pid_, &status, WNOHANG);
+        if (ret == 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            ret = waitpid(pid_, &status, WNOHANG);
+            if (ret == 0) {
+                kill(pid_, SIGKILL);
+                waitpid(pid_, &status, 0);
+            }
+        }
+        pid_ = 0;
+    }
 #endif
 
     if (reader_thread_.joinable()) {
@@ -218,6 +296,15 @@ json LspClient::sendRequest(const std::string& method, const json& params) {
 #ifdef _WIN32
     DWORD written;
     WriteFile(stdin_write_, full.c_str(), static_cast<DWORD>(full.size()), &written, nullptr);
+#else
+    const char* ptr = full.c_str();
+    size_t remaining = full.size();
+    while (remaining > 0) {
+        ssize_t n = write(stdin_fd_, ptr, remaining);
+        if (n <= 0) break;
+        ptr += n;
+        remaining -= static_cast<size_t>(n);
+    }
 #endif
 
     return waitForResponse(id);
@@ -237,6 +324,15 @@ void LspClient::sendNotification(const std::string& method, const json& params) 
 #ifdef _WIN32
     DWORD written;
     WriteFile(stdin_write_, full.c_str(), static_cast<DWORD>(full.size()), &written, nullptr);
+#else
+    const char* ptr = full.c_str();
+    size_t remaining = full.size();
+    while (remaining > 0) {
+        ssize_t n = write(stdin_fd_, ptr, remaining);
+        if (n <= 0) break;
+        ptr += n;
+        remaining -= static_cast<size_t>(n);
+    }
 #endif
 }
 
@@ -259,7 +355,16 @@ void LspClient::readResponses() {
         }
         buffer.append(chunk, bytes_read);
 #else
-        break;  // POSIX not implemented
+        struct pollfd pfd = {stdout_fd_, POLLIN, 0};
+        int ret = poll(&pfd, 1, 50);
+        if (ret <= 0 || !(pfd.revents & POLLIN)) {
+            if (ret == 0) continue;
+            break;
+        }
+
+        ssize_t bytes_read = read(stdout_fd_, chunk, sizeof(chunk));
+        if (bytes_read <= 0) break;
+        buffer.append(chunk, static_cast<size_t>(bytes_read));
 #endif
 
         // Parse messages from buffer
