@@ -122,6 +122,56 @@ interface RuntimeGuidance {
     };
 }
 
+function humanizeStatusToken(token: string): string {
+    const trimmed = token.trim();
+    if (!trimmed) {
+        return '';
+    }
+    return trimmed.replace(/_/g, ' ');
+}
+
+function hasBlockingMcpStatus(status: string): boolean {
+    return new Set([
+        'missing_codex',
+        'missing_claude',
+        'missing_bridge',
+        'query_timeout',
+        'config_write_failed',
+        'repair_failed',
+        'repair_timeout',
+        'add_failed',
+        'add_timeout',
+        'config_repair_failed',
+    ]).has(status.trim().toLowerCase());
+}
+
+function environmentIssueLines(state: TeamAppShellState): string[] {
+    const lines: string[] = [];
+    if (state.trustStatus === 'prompt_required') {
+        lines.push(
+            state.pendingTrustProject
+                ? `Project trust approval is still required for ${state.pendingTrustProject}.`
+                : 'Project trust approval is still required before the runtime can continue.',
+        );
+    } else if (state.trustStatus === 'denied') {
+        lines.push('Project trust was denied, so the runtime cannot continue with the current project.');
+    } else if (state.trustStatus === 'write_failed') {
+        lines.push('The runtime could not write the trusted-project entry, so trust approval is still blocked.');
+    }
+
+    if (hasBlockingMcpStatus(state.mcpStatus)) {
+        const detail = state.mcpDetail.trim();
+        lines.push(
+            detail
+                ? `MCP setup is blocked: ${detail}`
+                : `MCP setup is blocked: ${humanizeStatusToken(state.mcpStatus)}.`,
+        );
+    } else if (state.mcpDetail.trim() && state.mcpStatus && state.mcpStatus !== 'ready' && state.mcpStatus !== 'ready_repaired') {
+        lines.push(`MCP note: ${state.mcpDetail.trim()}`);
+    }
+    return lines;
+}
+
 function escapeHtml(value: string): string {
     return value
         .replace(/&/g, '&amp;')
@@ -282,6 +332,8 @@ function healthBadges(state: TeamAppShellState): string {
         `Watchdog: ${state.watchdogState || 'unknown'}`,
         `Incidents: ${state.openIncidentCount}`,
         `Pending resumes: ${state.pendingResumeCount}`,
+        `MCP: ${humanizeStatusToken(state.mcpStatus || 'not_checked')}`,
+        `Trust: ${humanizeStatusToken(state.trustStatus || 'not_checked')}`,
         state.networkAvailable ? 'Network: ok' : `Network: degraded (${state.networkProbeFailures})`,
         state.stateAuditRunning ? 'State audit: running' : 'State audit: idle',
     ];
@@ -449,6 +501,58 @@ function buildRuntimeGuidance(state: TeamAppShellState, liveProgress: LiveProgre
     const agents = flattenAgents(state.agents);
     const blockedAgent = agents.find((agent) => agent.needsAttention || isBlockedStatus(agent.status));
     const firstPendingResume = state.pendingResumeAgents[0];
+    const environmentIssues = environmentIssueLines(state);
+
+    if (state.trustStatus === 'prompt_required') {
+        return {
+            severity: 'attention',
+            statusText: environmentIssues[0] || 'Project trust approval is still required before the runtime can continue.',
+            nextActionText: 'Approve project trust in the active runtime, then refresh this shell to confirm the run can proceed.',
+            recoveryText: 'Recovery is blocked until trust approval succeeds.',
+            primaryAction: {
+                command: 'refresh',
+                label: 'Refresh',
+            },
+            secondaryAction: {
+                command: 'health-sweep',
+                label: 'Run Health Sweep',
+            },
+        };
+    }
+
+    if (state.trustStatus === 'denied' || state.trustStatus === 'write_failed') {
+        return {
+            severity: 'attention',
+            statusText: environmentIssues[0] || 'Project trust is blocking the runtime.',
+            nextActionText: 'Fix the project trust state in the active runtime before retrying the session.',
+            recoveryText: 'Recovery is manual because the runtime cannot continue until trust is healthy.',
+            primaryAction: {
+                command: 'refresh',
+                label: 'Refresh',
+            },
+            secondaryAction: {
+                command: 'health-sweep',
+                label: 'Run Health Sweep',
+            },
+        };
+    }
+
+    if (hasBlockingMcpStatus(state.mcpStatus)) {
+        return {
+            severity: 'attention',
+            statusText: environmentIssues[0] || `MCP setup is blocked: ${humanizeStatusToken(state.mcpStatus)}.`,
+            nextActionText: 'Repair the launcher or MCP bridge in the active runtime, then refresh this shell.',
+            recoveryText: 'The runtime cannot launch affected agents until MCP setup is healthy.',
+            primaryAction: {
+                command: 'refresh',
+                label: 'Refresh',
+            },
+            secondaryAction: {
+                command: 'health-sweep',
+                label: 'Run Health Sweep',
+            },
+        };
+    }
 
     if (firstPendingResume) {
         const statusText = `${firstPendingResume.agentId} paused${firstPendingResume.detail ? `: ${firstPendingResume.detail}` : '.'}`;
@@ -778,6 +882,7 @@ export function renderTeamAppShell(
     const launcherHelpText = state.startupProfile.command.trim()
         ? 'Command override is active for new workers. The extension will try that command first when it launches or resumes local lanes.'
         : `The shell prefers ${launcherPresetLabel(state.startupProfile.launcherPreset)} for new workers. If that launcher is unavailable, the extension will try another installed launcher before failing.`;
+    const environmentIssues = environmentIssueLines(state);
     const guidanceButtons = [guidance.primaryAction, guidance.secondaryAction]
         .filter((entry): entry is NonNullable<typeof entry> => Boolean(entry))
         .map((entry, index) => `
@@ -944,6 +1049,9 @@ export function renderTeamAppShell(
         <div class="panel-section">
             <h2>Health & Recovery</h2>
             <div class="chip-grid">${healthBadges(state)}</div>
+            ${environmentIssues.length > 0
+                ? `<div data-shell-section="environment-issues">${listRows(environmentIssues, '')}</div>`
+                : ''}
             ${state.lastActivityEvent || state.lastActivityDetail ? `<p class="muted"><strong>Last activity:</strong> ${escapeHtml(
                 [state.lastActivityEvent, state.lastActivityDetail].filter(Boolean).join(' · '),
             )}</p>` : ''}

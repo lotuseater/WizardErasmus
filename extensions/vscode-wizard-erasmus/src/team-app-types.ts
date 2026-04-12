@@ -179,6 +179,10 @@ export interface TeamAppShellState {
     openIncidentCount: number;
     pendingResumeCount: number;
     pendingResumeAgents: TeamAppPendingResumeAgent[];
+    mcpStatus: string;
+    mcpDetail: string;
+    trustStatus: string;
+    pendingTrustProject: string;
     networkAvailable: boolean;
     networkProbeFailures: number;
     stateAuditRunning: boolean;
@@ -230,6 +234,10 @@ export const EMPTY_SHELL_STATE: TeamAppShellState = {
     openIncidentCount: 0,
     pendingResumeCount: 0,
     pendingResumeAgents: [],
+    mcpStatus: 'not_checked',
+    mcpDetail: '',
+    trustStatus: 'not_checked',
+    pendingTrustProject: '',
     networkAvailable: true,
     networkProbeFailures: 0,
     stateAuditRunning: false,

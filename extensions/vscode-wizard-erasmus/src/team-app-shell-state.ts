@@ -352,6 +352,8 @@ function statusLine(snapshot: TeamAppSnapshot, agents: TeamAppAgentNode[]): stri
     const teamMode = stringValue(snapshot.team_mode, stringValue(objectValue(snapshot.task_state).team_mode, 'full'));
     const pendingResumes = numberValue(snapshot.pending_resumes, numberValue(objectValue(snapshot.task_state).pending_resumes));
     const openIncidents = numberValue(snapshot.open_incident_count, numberValue(objectValue(snapshot.watchdog_state).open_incident_count));
+    const mcpStatus = stringValue(snapshot.mcp_status, 'not_checked');
+    const trustStatus = stringValue(snapshot.trust_status, 'not_checked');
     const networkAvailable = booleanValue(
         snapshot.network_available,
         booleanValue(objectValue(snapshot.watchdog_state).network_available, true),
@@ -366,6 +368,12 @@ function statusLine(snapshot: TeamAppSnapshot, agents: TeamAppAgentNode[]): stri
     }
     if (openIncidents > 0) {
         details.push(`Incidents: ${openIncidents}`);
+    }
+    if (mcpStatus && mcpStatus !== 'ready' && mcpStatus !== 'ready_repaired' && mcpStatus !== 'not_checked') {
+        details.push(`MCP: ${mcpStatus}`);
+    }
+    if (trustStatus && trustStatus !== 'trusted' && trustStatus !== 'not_checked') {
+        details.push(`Trust: ${trustStatus}`);
     }
     if (!networkAvailable) {
         details.push('Network degraded');
@@ -446,6 +454,10 @@ export function shellStateFromInspect(
     const lastActivityEvent = stringValue(snapshot.last_activity_event);
     const lastActivityDetail = stringValue(snapshot.last_activity_detail);
     const terminalShowLowSignal = booleanValue(snapshot.terminal_show_low_signal);
+    const mcpStatus = stringValue(snapshot.mcp_status, 'not_checked');
+    const mcpDetail = stringValue(snapshot.mcp_detail);
+    const trustStatus = stringValue(snapshot.trust_status, 'not_checked');
+    const pendingTrustProject = stringValue(snapshot.pending_trust_project);
 
     return {
         connected: true,
@@ -493,6 +505,10 @@ export function shellStateFromInspect(
         openIncidentCount,
         pendingResumeCount,
         pendingResumeAgents,
+        mcpStatus,
+        mcpDetail,
+        trustStatus,
+        pendingTrustProject,
         networkAvailable,
         networkProbeFailures,
         stateAuditRunning,

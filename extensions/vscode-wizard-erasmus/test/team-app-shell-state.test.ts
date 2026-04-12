@@ -342,4 +342,64 @@ describe('team-app shell state', () => {
         assert.equal(renderedSummary.showsLiveLaneAssignments, false);
         assert.doesNotMatch(html, /Attach Latest/);
     });
+
+    it('surfaces trust and mcp blockers in the shell guidance', () => {
+        const state = shellStateFromInspect(
+            {
+                repoRoot: '/repo',
+                runtimeMode: 'standalone',
+                runtimePath: '/repo/build-host/wizard_team_app',
+                automationPrefix: '_test',
+            },
+            {
+                snapshot: {
+                    session_title: 'Blocked Session',
+                    phase: 'planning',
+                    team_mode: 'full',
+                    default_profile: {
+                        preset: 'codex',
+                        dangerous_mode: true,
+                        command: 'codex',
+                    },
+                    mcp_status: 'missing_bridge',
+                    mcp_detail: 'wizard-codex bridge executable was not found.',
+                    trust_status: 'prompt_required',
+                    pending_trust_project: '/repo',
+                    selected_agent: '',
+                    selected_terminal_id: '',
+                    tree_children_by_agent: {},
+                },
+                summary_text: '',
+            },
+        );
+
+        assert.equal(state.mcpStatus, 'missing_bridge');
+        assert.match(state.mcpDetail, /bridge executable/i);
+        assert.equal(state.trustStatus, 'prompt_required');
+        assert.equal(state.pendingTrustProject, '/repo');
+        assert.match(state.statusLine, /Trust: prompt_required/);
+        assert.match(state.statusLine, /MCP: missing_bridge/);
+
+        const presentation = describeTeamAppShellPresentation(state);
+        assert.equal(presentation.guidanceSeverity, 'attention');
+        assert.match(presentation.guidanceStatusSnippet, /trust approval/i);
+        assert.match(presentation.guidanceRecoverySnippet, /blocked until trust approval/i);
+
+        const html = renderTeamAppShell(
+            state,
+            {
+                asWebviewUri(uri: { toString(): string }) {
+                    return { toString: () => uri.toString() };
+                },
+            } as never,
+            {
+                path: '/tmp/extension',
+            } as never,
+        );
+
+        assert.match(html, /MCP: missing bridge/i);
+        assert.match(html, /Trust: prompt required/i);
+        assert.match(html, /Project trust approval is still required for \/repo/i);
+        assert.match(html, /wizard-codex bridge executable was not found/i);
+    });
 });

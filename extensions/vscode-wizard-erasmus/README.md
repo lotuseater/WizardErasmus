@@ -13,6 +13,7 @@ selection, and terminal transcripts inside VS Code.
 - shows the active summary and recent result snippets
 - adds a live-progress view so completed lanes, blockers, and open risks are visible mid-run
 - keeps a dedicated recovery queue visible so paused resumes, attention lanes, and runtime risks stay readable
+- surfaces MCP and project-trust blockers directly in the shell guidance instead of hiding them in raw runtime tokens
 - lets you switch between agent terminal lanes without leaving the editor
 - exposes recovery and runtime controls such as `Force Oversight`,
   `Run Health Sweep`, `Resume Paused Work`, `Flush Snapshot`, and
@@ -53,6 +54,7 @@ Use `wizard-erasmus.teamApp.mode` to choose the runtime path:
 - Fresh in-editor sessions now prefer `Codex` as the shared launcher.
 - If the preferred launcher is unavailable, the extension tries another installed launcher before failing.
 - The startup panel in the shell shows both the shared launcher settings and the runtime note explaining that fallback behavior.
+- When MCP setup or project trust blocks a run, the shell guidance and health section explain the blocker in plain language.
 
 ## Compatibility Notes
 
