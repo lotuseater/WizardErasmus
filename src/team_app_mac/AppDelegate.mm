@@ -21,6 +21,7 @@ BOOL BackgroundLaunchModeEnabled() {
         return nil;
     }
     backgroundLaunchMode_ = BackgroundLaunchModeEnabled();
+    launchTeamModeOverride_ = TeamAppLaunchTeamModeNone;
     return self;
 }
 
@@ -38,6 +39,14 @@ BOOL BackgroundLaunchModeEnabled() {
     launchRestorePath_ = [path copy];
 }
 
+- (void)setLaunchTeamModeOverride:(TeamAppLaunchTeamMode)mode {
+    launchTeamModeOverride_ = mode;
+}
+
+- (void)clearLaunchTeamModeOverride {
+    launchTeamModeOverride_ = TeamAppLaunchTeamModeNone;
+}
+
 - (void)ensureMainWindowController {
     if (mainWindowController_ == nil) {
         mainWindowController_ = [[TeamAppWindowController alloc] init];
@@ -48,6 +57,13 @@ BOOL BackgroundLaunchModeEnabled() {
     (void)notification;
 
     [self ensureMainWindowController];
+
+    // Apply team-mode CLI override BEFORE first presentation so the
+    // controller's initial layout reflects the requested mode.
+    if (launchTeamModeOverride_ != TeamAppLaunchTeamModeNone) {
+        [mainWindowController_ setLaunchTeamModeOverride:launchTeamModeOverride_];
+    }
+
     NSWindow* window = [mainWindowController_ window];
     if (backgroundLaunchMode_) {
         [window orderFront:self];

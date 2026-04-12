@@ -390,6 +390,10 @@ inline bool isPrimaryWorkerId(std::string_view id) {
                        [](unsigned char ch) { return std::isdigit(ch) != 0; });
 }
 
+inline bool isAnyWorkerId(std::string_view id) {
+    return startsWith(id, "worker-");
+}
+
 inline bool isSubworkerId(std::string_view id) {
     return id.find("-subworker-") != std::string_view::npos;
 }
@@ -643,7 +647,11 @@ inline std::string toUtf8(const std::wstring& ws) {
     std::string s;
     s.reserve(ws.size());
     for (wchar_t ch : ws) {
-        s.push_back(static_cast<char>(ch < 128 ? ch : '?'));
+        if (ch < 128) {
+            s.push_back(static_cast<char>(ch));
+        } else {
+            s += "\xEF\xBF\xBD"; // Use U+FFFD so non-ASCII input stays valid UTF-8.
+        }
     }
     return s;
 }
@@ -955,8 +963,11 @@ inline std::optional<FollowUpDecision> parseFollowUpDecision(const std::string& 
     while (std::getline(in, line)) {
         std::string trimmed = trimCopy(line);
         if (trimmed.empty()) continue;
-        size_t split = trimmed.find('|');
-        if (split == std::string::npos) split = trimmed.find(':');
+        size_t split = trimmed.find(':');
+        size_t pipe = trimmed.find('|');
+        if (split == std::string::npos || (pipe != std::string::npos && pipe < split)) {
+            split = pipe;
+        }
         if (split == std::string::npos) continue;
         std::string key = toLowerCopy(trimCopy(trimmed.substr(0, split)));
         std::string rest = trimCopy(trimmed.substr(split + 1));

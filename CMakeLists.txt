@@ -103,14 +103,17 @@ if(BUILD_TESTS AND NOT WIZARD_BUILD_TEAM_APP_ONLY)
     enable_testing()
 
     add_executable(wizard_tests
+        tests/unit/config_test.cpp
         tests/unit/governor_test.cpp
         tests/unit/hard_blocks_test.cpp
+        tests/unit/instance_manager_test.cpp
         tests/unit/tool_registry_test.cpp
         tests/unit/protocol_test.cpp
         tests/unit/conversation_test.cpp
         tests/unit/filesystem_tool_test.cpp
         tests/unit/knowledge_base_test.cpp
         tests/unit/process_tool_test.cpp
+        tests/unit/session_test.cpp
         tests/unit/python_proxy_tools_test.cpp
         tests/unit/tool_dispatch_temp_test.cpp
         tests/unit/cognitive_engine_test.cpp
@@ -132,6 +135,7 @@ if(BUILD_TESTS AND NOT WIZARD_BUILD_TEAM_APP_ONLY)
             src/team_app/team_prompt_builder.cpp
             src/team_app/team_workflow_controller.cpp
             src/team_app/terminal_buffer.cpp
+            src/team_app/validation_helpers.cpp
             tests/unit/team_app_automation_controller_test.cpp
             tests/unit/team_app_process_contract_test.cpp
             tests/unit/environment_service_test.cpp
@@ -139,12 +143,15 @@ if(BUILD_TESTS AND NOT WIZARD_BUILD_TEAM_APP_ONLY)
             tests/unit/local_environment_note_test.cpp
             tests/unit/session_restore_service_test.cpp
             tests/unit/team_app_shared_compile_guard_test.cpp
+            tests/unit/team_app_team_types_test.cpp
             tests/unit/team_prompt_builder_test.cpp
             tests/unit/team_shell_presentation_test.cpp
             tests/unit/team_shell_preview_test.cpp
             tests/unit/task_project_path_test.cpp
             tests/unit/team_workflow_controller_test.cpp
             tests/unit/terminal_buffer_test.cpp
+            tests/unit/validation_helpers_test.cpp
+            tests/unit/team_app_launch_team_mode_test.cpp
         )
     endif()
     if(APPLE)

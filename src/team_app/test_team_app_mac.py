@@ -34,12 +34,12 @@ from team_app_ui_test_support import (
 
 def _candidate_app_executables() -> list[Path]:
     roots = (
+        ROOT / "build-mac",
+        ROOT / "build-host",
         ROOT / "build-mac" / "debug",
         ROOT / "build-mac" / "release",
-        ROOT / "build-mac",
         ROOT / "build-host" / "debug",
         ROOT / "build-host" / "release",
-        ROOT / "build-host",
     )
     candidates: list[Path] = []
     for root in roots:
@@ -70,11 +70,13 @@ def kill_stale_team_app_processes() -> None:
 
 
 def launch_app_mac(*, automation_prefix: str, extra_env: dict[str, str] | None = None,
-                   args: list[str] | None = None, cwd: Path | None = None) -> subprocess.Popen:
+                   args: list[str] | None = None, cwd: Path | None = None,
+                   kill_existing: bool = True) -> subprocess.Popen:
     if not APP_EXE.exists():
         raise FileNotFoundError(f"app not found: {APP_EXE}")
 
-    kill_stale_team_app_processes()
+    if kill_existing:
+        kill_stale_team_app_processes()
     purge_legacy_root_artifacts()
     clean_auto_files(automation_prefix)
     env = os.environ.copy()
@@ -151,6 +153,54 @@ def wait_for_file(path: Path, timeout: float, label: str) -> None:
     raise TimeoutError(f"{label} did not appear: {path}")
 
 
+def wait_for_process_exit(proc: subprocess.Popen, timeout: float, label: str) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            return
+        time.sleep(POLL_INTERVAL)
+    raise TimeoutError(f"{label} did not exit: pid={proc.pid}")
+
+
+def run_automation_command_surface_smoke() -> None:
+    prefix = make_automation_prefix("mac_ui_automation_cmds")
+    proc = launch_app_mac(automation_prefix=prefix, kill_existing=False)
+    client = AutomationClient(prefix)
+    startup_prompt = "Summarize the repo structure without editing files."
+    follow_up = "Acknowledge this follow-up in the Erasmus lane."
+    try:
+        initial = client.send("submit_initial_prompt", pid=proc.pid, prompt=startup_prompt)
+        if initial.get("status") != "ok":
+            raise AssertionError(f"submit_initial_prompt failed: {initial}")
+        client.wait_for(
+            lambda snap: snap.get("phase") != "idle" and snap.get("task") == startup_prompt,
+            PIPELINE_TIMEOUT,
+            "automation prompt did not leave the idle shell",
+        )
+
+        follow = client.send("submit_follow_up", pid=proc.pid, prompt=follow_up)
+        if follow.get("status") != "ok":
+            raise AssertionError(f"submit_follow_up failed: {follow}")
+
+        deadline = time.time() + PIPELINE_TIMEOUT
+        last_chat: list[dict] = []
+        while time.time() < deadline:
+            last_chat = client.get_chat()
+            if any(follow_up in line.get("text", "") for line in last_chat):
+                break
+            time.sleep(POLL_INTERVAL)
+        else:
+            raise TimeoutError(f"follow-up never appeared in chat: {last_chat}")
+
+        close = client.send("close_instance", pid=proc.pid)
+        if close.get("status") != "ok":
+            raise AssertionError(f"close_instance failed: {close}")
+        wait_for_process_exit(proc, SHORT_TIMEOUT, "close_instance smoke app")
+    finally:
+        kill_app_mac(proc)
+        clean_auto_files(prefix)
+
+
 def run_restore_latest_smoke() -> None:
     source_prefix = make_automation_prefix("mac_ui_restore_source")
     source_proc = launch_app_mac(automation_prefix=source_prefix)
@@ -220,6 +270,8 @@ def run_all_scenarios() -> None:
         assert_main_tab_switch_responsive(client)
         print("[mac-ui] terminal idle state", flush=True)
         assert_terminal_idle_state(client)
+        print("[mac-ui] automation command surface", flush=True)
+        run_automation_command_surface_smoke()
         print("[mac-ui] simple codex smoke", flush=True)
         run_simple_codex_smoke(
             client,

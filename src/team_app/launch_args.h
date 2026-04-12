@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -8,9 +9,12 @@
 
 namespace team_app {
 
+enum class TeamMode { Simple, Full };
+
 struct LaunchArguments {
     std::filesystem::path restore_run_path;
     std::filesystem::path build_failed_log_path;
+    std::optional<TeamMode> team_mode;
 };
 
 namespace detail {
@@ -41,6 +45,45 @@ constexpr std::wstring_view buildFailedFlag<wchar_t>() {
     return L"--build-failed";
 }
 
+template <typename CharT>
+constexpr std::basic_string_view<CharT> teamModeFlagPrefix();
+
+template <>
+constexpr std::string_view teamModeFlagPrefix<char>() {
+    return "--team-mode=";
+}
+
+template <>
+constexpr std::wstring_view teamModeFlagPrefix<wchar_t>() {
+    return L"--team-mode=";
+}
+
+template <typename CharT>
+constexpr std::basic_string_view<CharT> teamModeSimpleValue();
+
+template <>
+constexpr std::string_view teamModeSimpleValue<char>() {
+    return "simple";
+}
+
+template <>
+constexpr std::wstring_view teamModeSimpleValue<wchar_t>() {
+    return L"simple";
+}
+
+template <typename CharT>
+constexpr std::basic_string_view<CharT> teamModeFullValue();
+
+template <>
+constexpr std::string_view teamModeFullValue<char>() {
+    return "full";
+}
+
+template <>
+constexpr std::wstring_view teamModeFullValue<wchar_t>() {
+    return L"full";
+}
+
 } // namespace detail
 
 template <typename StringView>
@@ -48,7 +91,8 @@ LaunchArguments parseTeamAppLaunchArguments(const std::vector<StringView>& args)
     using CharT = typename StringView::value_type;
     const auto is_flag = [](StringView value) {
         return value == detail::restoreRunFlag<CharT>() ||
-               value == detail::buildFailedFlag<CharT>();
+               value == detail::buildFailedFlag<CharT>() ||
+               value.starts_with(detail::teamModeFlagPrefix<CharT>());
     };
 
     LaunchArguments parsed;
@@ -65,6 +109,16 @@ LaunchArguments parseTeamAppLaunchArguments(const std::vector<StringView>& args)
             if (index + 1 < args.size() && !is_flag(args[index + 1])) {
                 parsed.build_failed_log_path = std::filesystem::path(
                     std::basic_string<CharT>(args[++index]));
+            }
+            continue;
+        }
+        if (current.starts_with(detail::teamModeFlagPrefix<CharT>())) {
+            const auto value = current.substr(
+                detail::teamModeFlagPrefix<CharT>().size());
+            if (value == detail::teamModeSimpleValue<CharT>()) {
+                parsed.team_mode = TeamMode::Simple;
+            } else if (value == detail::teamModeFullValue<CharT>()) {
+                parsed.team_mode = TeamMode::Full;
             }
         }
     }

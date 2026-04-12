@@ -516,6 +516,8 @@ TEST(EnvironmentServiceTest, ClaudeBridgePlacesServerNameBeforeEnvFlags) {
     ASSERT_TRUE(service.ensureCodexMcpServer(wf, profile, ""));
     ASSERT_EQ(delegate.calls.size(), 2u);
 
+    // The service canonicalizes paths, so on macOS /var → /private/var.
+    const auto canonical_root = std::filesystem::canonical(repo_root);
     const auto& add_call = delegate.calls[1].args;
     ASSERT_GE(add_call.size(), 9u);
     EXPECT_EQ(add_call[0], "/usr/bin/claude");
@@ -523,10 +525,10 @@ TEST(EnvironmentServiceTest, ClaudeBridgePlacesServerNameBeforeEnvFlags) {
     EXPECT_EQ(add_call[2], "add");
     EXPECT_EQ(add_call[3], "wizard-claude");
     EXPECT_EQ(add_call[4], "-e");
-    EXPECT_EQ(add_call[5], "WIZARD_CLAUDE_BINARY=" + (repo_root / "build" / "wizard_erasmus.exe").string());
+    EXPECT_EQ(add_call[5], "WIZARD_CLAUDE_BINARY=" + (canonical_root / "build-host" / "wizard_erasmus").string());
     EXPECT_EQ(add_call[6], "--");
     EXPECT_EQ(add_call[7], "python");
-    EXPECT_EQ(add_call[8], (repo_root / "src" / "mcp" / "codex_bridge_server.py").string());
+    EXPECT_EQ(add_call[8], (canonical_root / "src" / "mcp" / "codex_bridge_server.py").string());
 }
 
 } // namespace

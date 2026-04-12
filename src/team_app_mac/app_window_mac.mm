@@ -58,6 +58,20 @@ using json = nlohmann::json;
 
 std::string BuildSidebarTreeText(const std::vector<team_app::AgentPreview>& previews);
 
+std::string jsonStringField(const json& payload,
+                            std::initializer_list<const char*> keys) {
+    for (const char* key : keys) {
+        if (!payload.contains(key) || !payload[key].is_string()) {
+            continue;
+        }
+        std::string value = team_app::trimCopy(payload[key].get<std::string>());
+        if (!value.empty()) {
+            return value;
+        }
+    }
+    return {};
+}
+
 constexpr CGFloat kWindowWidth = 1100.0;
 constexpr CGFloat kWindowHeight = 864.0;
 constexpr CGFloat kMargin = 18.0;
@@ -1624,7 +1638,11 @@ public:
                  }});
     }
     void requestResumePendingAgentPrompts(const std::string&, bool force_resume) override {
-        (void)resumePendingAgentPromptsNow(force_resume);
+        // force_resume=true means "resume everything, including non-transient
+        // failures" (e.g. after trust approval unblocks a paused agent).
+        // Pass automatic_only=false so resumePendingAgentPromptsNow does not
+        // skip entries whose automatic_retry flag is false.
+        (void)resumePendingAgentPromptsNow(force_resume ? false : true);
     }
     bool agentNeedsRecoveryAttention(const std::string& agent_id) const override {
         if (wf_.pending_agent_resumes.contains(agent_id)) {
@@ -2197,6 +2215,151 @@ public:
     bool restoreSessionFromPath(const std::filesystem::path& path, bool interactive_request) override {
         return restoreFromPath(path, interactive_request);
     }
+    bool launchInstanceForAutomation(const nlohmann::json& request,
+                                     nlohmann::json& response_payload,
+                                     std::string& error_code,
+                                     std::string& error_message) override {
+        response_payload = nlohmann::json::object();
+        error_code.clear();
+        error_message.clear();
+
+        const std::string startup_task =
+            jsonStringField(request, {"startup_task", "initial_prompt", "task"});
+        const std::string restore_utf8 =
+            jsonStringField(request, {"restore_path", "path", "restore"});
+
+        if (!trimCopy(restore_utf8).empty()) {
+            if (!restoreFromPath(std::filesystem::u8path(restore_utf8), false)) {
+                error_code = "restore_failed";
+                error_message = "restore failed";
+                return false;
+            }
+            refreshAutomationStatusAfterInteraction(true);
+            response_payload = nlohmann::json{
+                {"instance_id", wf_.session_id},
+                {"session_id", wf_.session_id},
+                {"pid", currentProcessIdPortable()},
+                {"restore_path", restore_utf8},
+                {"reused_runtime", true},
+            };
+            return true;
+        }
+
+        if (trimCopy(startup_task).empty()) {
+            error_code = "invalid_request";
+            error_message = "mac runtime requires startup_task or restore_path";
+            return false;
+        }
+
+        startTask({.run_mode = selected_run_mode_,
+                   .default_profile = default_profile_,
+                   .fenrus_override = fenrus_launcher_override_},
+                  startup_task);
+        refreshAutomationStatusAfterInteraction(true);
+        response_payload = nlohmann::json{
+            {"instance_id", wf_.session_id},
+            {"session_id", wf_.session_id},
+            {"pid", currentProcessIdPortable()},
+            {"startup_task_chars", startup_task.size()},
+            {"reused_runtime", true},
+        };
+        return true;
+    }
+    bool closeInstanceForAutomation(const nlohmann::json&,
+                                    nlohmann::json& response_payload,
+                                    std::string& error_code,
+                                    std::string& error_message) override {
+        response_payload = nlohmann::json::object();
+        error_code.clear();
+        error_message.clear();
+
+        appendRunLogEvent("instance_close_requested", "pid=self");
+        if (owner_ != nil && [owner_ window] != nil) {
+            [[owner_ window] performClose:nil];
+        }
+        response_payload = nlohmann::json{
+            {"instance_id", wf_.session_id},
+            {"session_id", wf_.session_id},
+            {"pid", currentProcessIdPortable()},
+            {"queued_close", true},
+        };
+        return true;
+    }
+    bool submitInitialPromptForAutomation(const nlohmann::json& request,
+                                          nlohmann::json& response_payload,
+                                          std::string& error_code,
+                                          std::string& error_message) override {
+        response_payload = nlohmann::json::object();
+        error_code.clear();
+        error_message.clear();
+
+        const std::string prompt =
+            jsonStringField(request, {"prompt", "task", "text", "value"});
+        if (trimCopy(prompt).empty()) {
+            error_code = "invalid_request";
+            error_message = "missing prompt";
+            return false;
+        }
+
+        startTask({.run_mode = selected_run_mode_,
+                   .default_profile = default_profile_,
+                   .fenrus_override = fenrus_launcher_override_},
+                  prompt);
+        refreshAutomationStatusAfterInteraction(true);
+        response_payload = nlohmann::json{
+            {"instance_id", wf_.session_id},
+            {"session_id", wf_.session_id},
+            {"pid", currentProcessIdPortable()},
+            {"prompt_chars", prompt.size()},
+            {"queued", true},
+        };
+        return true;
+    }
+    bool submitFollowUpForAutomation(const nlohmann::json& request,
+                                     nlohmann::json& response_payload,
+                                     std::string& error_code,
+                                     std::string& error_message) override {
+        response_payload = nlohmann::json::object();
+        error_code.clear();
+        error_message.clear();
+
+        const std::string prompt = jsonStringField(request, {"prompt", "text", "value"});
+        if (trimCopy(prompt).empty()) {
+            error_code = "invalid_request";
+            error_message = "missing prompt";
+            return false;
+        }
+        if (trimCopy(wf_.current_task_utf8).empty()) {
+            error_code = "invalid_request";
+            error_message = "no active session";
+            return false;
+        }
+
+        std::string agent_id = jsonStringField(
+            request, {"target_agent_id", "agent_id", "target_agent", "agent"});
+        agent_id = trimCopy(agent_id);
+        if (agent_id.empty()) {
+            agent_id = trimCopy(selected_terminal_agent_id_);
+        }
+        if (agent_id.empty()) {
+            agent_id = trimCopy(selected_agent_id_);
+        }
+        if (agent_id.empty()) {
+            agent_id = "erasmus";
+        }
+
+        sendTerminal(agent_id, prompt);
+        refreshAutomationStatusAfterInteraction(true);
+        response_payload = nlohmann::json{
+            {"instance_id", wf_.session_id},
+            {"session_id", wf_.session_id},
+            {"pid", currentProcessIdPortable()},
+            {"prompt_chars", prompt.size()},
+            {"queued", true},
+            {"target_agent_id", agent_id},
+        };
+        return true;
+    }
 
 private:
     AutomationController::State automationState() {
@@ -2588,6 +2751,7 @@ private:
 	    std::string cachedStatusMiddle_;
 	    std::string cachedStatusRight_;
         BOOL closing_;
+        TeamAppLaunchTeamMode pendingLaunchTeamModeOverride_;
 
 	    FlippedView* rootView_;
 	    FlippedView* toolbarPanel_;
@@ -3334,6 +3498,16 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
         [self selectMainTabIndex:shell_->currentTabValue()];
     }
 
+    // Consume one-shot CLI team-mode override on the first layout pass.
+    if (pendingLaunchTeamModeOverride_ != TeamAppLaunchTeamModeNone) {
+        const team_app::TeamRunMode resolved =
+            pendingLaunchTeamModeOverride_ == TeamAppLaunchTeamModeSimple
+                ? team_app::TeamRunMode::Simple
+                : team_app::TeamRunMode::Full;
+        shell_->setLaunchRunMode(resolved);
+        pendingLaunchTeamModeOverride_ = TeamAppLaunchTeamModeNone;
+    }
+
     [teamModePopup_ selectItemAtIndex:(shell_->launchRunModeValue() == team_app::TeamRunMode::Simple ? 0 : 1)];
     [launcherPopup_ selectItemAtIndex:ComboIndexForLaunchPreset(shell_->launchProfileValue().preset)];
     [fenrusPopup_ selectItemAtIndex:ComboIndexForFenrusOverride(shell_->fenrusLauncherOverrideValue())];
@@ -3780,6 +3954,25 @@ LaunchProfile LaunchProfileFromUi(NSString* launcherTitle,
     }
     shell_->restoreFromPath(std::filesystem::path(ToStdString(path)), true);
     [self refreshFromShell];
+}
+
+- (void)setLaunchTeamModeOverride:(TeamAppLaunchTeamMode)mode {
+    if (mode == TeamAppLaunchTeamModeNone) {
+        return;
+    }
+    pendingLaunchTeamModeOverride_ = mode;
+    // If the shell is already live, apply immediately so the first
+    // presented frame shows the correct selection.
+    if (shell_ != nullptr && teamModePopup_ != nil) {
+        const team_app::TeamRunMode resolved =
+            mode == TeamAppLaunchTeamModeSimple
+                ? team_app::TeamRunMode::Simple
+                : team_app::TeamRunMode::Full;
+        shell_->setLaunchRunMode(resolved);
+        [teamModePopup_ selectItemAtIndex:(resolved == team_app::TeamRunMode::Simple ? 0 : 1)];
+        RefreshPopupSelectionChrome(teamModePopup_);
+        pendingLaunchTeamModeOverride_ = TeamAppLaunchTeamModeNone;
+    }
 }
 
 - (void)handleGo:(id)sender {

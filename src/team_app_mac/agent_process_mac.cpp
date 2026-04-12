@@ -877,7 +877,12 @@ private:
     bool readAvailable(int fd, bool feed_terminal) {
         bool emitted = false;
         char buffer[4096];
-        while (true) {
+        // Read a bounded number of chunks per tick to avoid starving the main
+        // run loop when multiple agents produce output simultaneously. The fd
+        // is non-blocking, so ::read returns EAGAIN when exhausted.  Remaining
+        // data will be picked up on the next 250ms tick.
+        constexpr int kMaxChunksPerTick = 8;  // up to 32 KB per tick per fd
+        for (int chunks = 0; chunks < kMaxChunksPerTick; ++chunks) {
             const ssize_t count = ::read(fd, buffer, sizeof(buffer));
             if (count > 0) {
                 emitted = true;

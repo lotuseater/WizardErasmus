@@ -67,3 +67,8 @@ __pycache__/
 /_tmp_multi_detach_state.json
 /team_app_runs/
 /src/team_app/docs/plans/_codex_write_test.tmp
+/build-codex-ninja/
+/build-codex-restore/
+/build-local/
+/build_local/
+/docs/eval_results/

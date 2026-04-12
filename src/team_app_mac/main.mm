@@ -1,6 +1,7 @@
 #import <AppKit/AppKit.h>
 
 #import "AppDelegate.h"
+#import "TeamAppWindowController.h"
 
 #include "launch_args.h"
 #include "platform_utils.h"
@@ -221,6 +222,18 @@ int main(int argc, const char* argv[]) {
                 if (!launch_args.restore_run_path.empty()) {
                     const std::string restore_path = launch_args.restore_run_path.string();
                     [delegate setLaunchRestorePath:[NSString stringWithUTF8String:restore_path.c_str()]];
+                }
+                if (launch_args.team_mode.has_value()) {
+                    TeamAppLaunchTeamMode mode = TeamAppLaunchTeamModeNone;
+                    switch (*launch_args.team_mode) {
+                        case team_app::TeamMode::Simple:
+                            mode = TeamAppLaunchTeamModeSimple;
+                            break;
+                        case team_app::TeamMode::Full:
+                            mode = TeamAppLaunchTeamModeFull;
+                            break;
+                    }
+                    [delegate setLaunchTeamModeOverride:mode];
                 }
                 [app setDelegate:delegate];
                 [app run];

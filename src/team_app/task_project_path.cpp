@@ -51,7 +51,13 @@ std::vector<std::string> absolutePathCandidates(const std::string& text) {
     for (std::size_t i = 0; i < text.size(); ++i) {
         bool starts_path = false;
         if (text[i] == '/') {
-            starts_path = true;
+            // Only treat '/' as an absolute path start if it is at the
+            // beginning of the text or preceded by a path-break character.
+            // Otherwise it is a separator inside a relative path like
+            // "src/team_app/..." and not an absolute root "/team_app/...".
+            if (i == 0 || isPathBreak(text[i - 1])) {
+                starts_path = true;
+            }
         } else if (i + 2 < text.size() &&
                    std::isalpha(static_cast<unsigned char>(text[i])) &&
                    text[i + 1] == ':' &&
@@ -120,6 +126,27 @@ std::string childCandidateIfAny(const std::filesystem::path& base,
     return {};
 }
 
+// Walk up from a directory to find the nearest git repository root.
+// Returns the input path unchanged if no .git is found.
+std::string gitRootOrSelf(const std::string& dir) {
+    std::error_code ec;
+    std::filesystem::path p = std::filesystem::absolute(dir, ec);
+    if (ec) {
+        return dir;
+    }
+    while (!p.empty() && p.has_parent_path()) {
+        if (std::filesystem::exists(p / ".git", ec)) {
+            return p.string();
+        }
+        auto parent = p.parent_path();
+        if (parent == p) {
+            break;
+        }
+        p = parent;
+    }
+    return dir;
+}
+
 } // namespace
 
 namespace team_app {
@@ -131,19 +158,19 @@ std::string inferTaskProjectPath(const std::string& task_text,
         const std::filesystem::path candidate(candidate_str);
         if (const std::string child = childCandidateIfAny(candidate, task_text, 0);
             !child.empty()) {
-            return child;
+            return gitRootOrSelf(child);
         }
         if (!candidate_str.empty()) {
-            return candidate_str;
+            return gitRootOrSelf(candidate_str);
         }
     }
 
     if (!fallback.empty()) {
         if (const std::string child = childCandidateIfAny(fallback, task_text, 0);
             !child.empty()) {
-            return child;
+            return gitRootOrSelf(child);
         }
-        return normalizePath(fallback.string());
+        return gitRootOrSelf(normalizePath(fallback.string()));
     }
     return {};
 }

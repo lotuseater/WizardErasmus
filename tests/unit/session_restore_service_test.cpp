@@ -12,6 +12,7 @@
 #include "team_app/platform_utils.h"
 #include "team_app/session_restore_service.h"
 #include "team_app/terminal_buffer.h"
+#include "team_app/app_window_followup_internal.h"
 
 namespace {
 
@@ -438,7 +439,7 @@ TEST(SessionRestoreServiceTest, LoadRestoreStateKeepsProviderCapacityPauseManual
         {"pending_agent_resumes",
          {
              {"erasmus",
-              {
+             {
                   {"prompt", "continue"},
                   {"tag", "manual-followup-erasmus-restored"},
                   {"detail", "You've hit your limit · switch launchers to continue."},
@@ -472,6 +473,41 @@ TEST(SessionRestoreServiceTest, LoadRestoreStateKeepsProviderCapacityPauseManual
     ASSERT_TRUE(restored->wf.pending_agent_resumes.contains("erasmus"));
     EXPECT_FALSE(restored->wf.pending_agent_resumes.at("erasmus").automatic_retry);
     EXPECT_EQ(restored->wf.pending_agent_resumes.at("erasmus").queued_tick, 2222u);
+}
+
+TEST(SessionRestoreServiceTest, LoadRestoreStateReclassifiesStaleRunningSnapshotAsAbrupt) {
+    const auto dir = uniqueTempDir("wizard_session_restore_running");
+    const auto state_path = dir / "session_restore.json";
+
+    const json payload = {
+        {"current_task", "Check restored runtime state"},
+        {"shutdown_state", "running"},
+        {"session_pid", 999999999u},
+    };
+
+    std::ofstream output(state_path, std::ios::binary);
+    output << payload.dump();
+    output.close();
+
+    team_app::SessionRestoreService service;
+    const auto restored = service.loadRestoreState({
+        .state_path = state_path,
+        .fallback_session_id = "fallback-session",
+        .current_tick_ms = 55,
+        .erana_enabled = false,
+        .derive_session_title =
+            [](const std::string& task, const std::string&) {
+                return "Derived: " + task;
+            },
+        .launch_profile_from_json = launchProfileFromJsonForTest,
+        .is_recoverable_failed_turn = nullptr,
+    });
+
+    ASSERT_TRUE(restored.has_value());
+    EXPECT_EQ(restored->restored_shutdown_state, "abrupt");
+    EXPECT_EQ(restored->wf.session_id, "fallback-session");
+    EXPECT_EQ(restored->wf.session_title, "Derived: Check restored runtime state");
+    EXPECT_EQ(restored->wf.last_activity_event, "restored");
 }
 
 TEST(SessionRestoreServiceTest, BuildSnapshotProducesStableJsonForMinimalState) {
@@ -849,6 +885,231 @@ TEST(SessionRestoreServiceTest, ReplayRestoreSessionsSynthesizesPendingResumesAn
     EXPECT_EQ(data.wf.pending_agent_resumes.at("worker-2").queued_tick, 777u);
     ASSERT_NE(team_app::findTreeAgent(data.wf.tree_agents, "worker-2"), nullptr);
     EXPECT_EQ(team_app::findTreeAgent(data.wf.tree_agents, "worker-2")->status, "paused");
+}
+
+TEST(SessionRestoreServiceTest, ReplayRestoreSessionsExtractsCompletedRestoreFollowUpTask) {
+    team_app::SessionRestoreService service;
+    team_app::SessionRestoreService::RestoreData data;
+    data.wf.phase = team_app::Phase::Complete;
+    data.wf.validation_result = "Validation approved the delivery.";
+
+    int parse_calls = 0;
+    int ensure_calls = 0;
+    const auto result = service.replayRestoreSessions({
+        .data = data,
+        .current_tick_ms = 0,
+        .restore_runtime_session = nullptr,
+        .resolve_agent_id_for_session = nullptr,
+        .is_recoverable_failed_turn = nullptr,
+        .parse_validation_follow_up_task =
+            [&parse_calls](std::string_view validation) {
+                ++parse_calls;
+                EXPECT_EQ(validation, "Validation approved the delivery.");
+                return std::string("status after restore");
+            },
+        .ensure_validation_follow_up_indicator =
+            [&ensure_calls](std::string validation, std::string_view follow_up) {
+                ++ensure_calls;
+                EXPECT_EQ(validation, "Validation approved the delivery.");
+                EXPECT_EQ(follow_up, "status after restore");
+                return validation + "\nFOLLOW_UP: " + std::string(follow_up);
+            },
+    });
+
+    EXPECT_EQ(parse_calls, 1);
+    EXPECT_EQ(ensure_calls, 1);
+    EXPECT_EQ(result.restored_follow_up_task, "status after restore");
+    EXPECT_EQ(data.wf.validation_result,
+              "Validation approved the delivery.\nFOLLOW_UP: status after restore");
+}
+
+TEST(SessionRestoreServiceTest, ReplayRestoreSessionsNormalizesCompletedRestoreWithoutFollowUpTask) {
+    team_app::SessionRestoreService service;
+    team_app::SessionRestoreService::RestoreData data;
+    data.wf.phase = team_app::Phase::Complete;
+    data.wf.validation_result = "Validation approved the delivery.";
+
+    int parse_calls = 0;
+    int ensure_calls = 0;
+    const auto result = service.replayRestoreSessions({
+        .data = data,
+        .current_tick_ms = 0,
+        .restore_runtime_session = nullptr,
+        .resolve_agent_id_for_session = nullptr,
+        .is_recoverable_failed_turn = nullptr,
+        .parse_validation_follow_up_task =
+            [&parse_calls](std::string_view validation) {
+                ++parse_calls;
+                EXPECT_EQ(validation, "Validation approved the delivery.");
+                return std::string{};
+            },
+        .ensure_validation_follow_up_indicator =
+            [&ensure_calls](std::string validation, std::string_view follow_up) {
+                ++ensure_calls;
+                EXPECT_EQ(validation, "Validation approved the delivery.");
+                EXPECT_TRUE(follow_up.empty());
+                return validation + "\nFOLLOW_UP: NONE";
+            },
+    });
+
+    EXPECT_EQ(parse_calls, 1);
+    EXPECT_EQ(ensure_calls, 1);
+    EXPECT_TRUE(result.restored_follow_up_task.empty());
+    EXPECT_EQ(data.wf.validation_result,
+              "Validation approved the delivery.\nFOLLOW_UP: NONE");
+}
+
+TEST(SessionRestoreServiceTest, ReplayRestoreSessionsSkipsCompletedFollowUpParsingOutsideCompletePhase) {
+    team_app::SessionRestoreService service;
+    team_app::SessionRestoreService::RestoreData data;
+    data.wf.phase = team_app::Phase::Validation;
+    data.wf.validation_result = "Validation approved the delivery.";
+
+    int parse_calls = 0;
+    int ensure_calls = 0;
+    const auto result = service.replayRestoreSessions({
+        .data = data,
+        .current_tick_ms = 0,
+        .restore_runtime_session = nullptr,
+        .resolve_agent_id_for_session = nullptr,
+        .is_recoverable_failed_turn = nullptr,
+        .parse_validation_follow_up_task =
+            [&parse_calls](std::string_view) {
+                ++parse_calls;
+                return std::string("status after restore");
+            },
+        .ensure_validation_follow_up_indicator =
+            [&ensure_calls](std::string validation, std::string_view follow_up) {
+                ++ensure_calls;
+                return validation + "\nFOLLOW_UP: " + std::string(follow_up);
+            },
+    });
+
+    EXPECT_EQ(parse_calls, 0);
+    EXPECT_EQ(ensure_calls, 0);
+    EXPECT_TRUE(result.restored_follow_up_task.empty());
+    EXPECT_EQ(data.wf.validation_result, "Validation approved the delivery.");
+}
+
+TEST(SessionRestoreServiceTest, ReplayRestoreSessionsRecoversConcreteFollowUpTaskFromValidationSummary) {
+    team_app::SessionRestoreService service;
+    team_app::SessionRestoreService::RestoreData data;
+    data.wf.phase = team_app::Phase::Complete;
+    data.wf.validation_result =
+        "Validation approved the delivery.\n"
+        "FOLLOW_UP: status after restore";
+
+    const auto result = service.replayRestoreSessions({
+        .data = data,
+        .current_tick_ms = 0,
+        .restore_runtime_session = nullptr,
+        .resolve_agent_id_for_session = nullptr,
+        .is_recoverable_failed_turn = nullptr,
+        .parse_validation_follow_up_task = parseValidationFollowUpTask,
+        .ensure_validation_follow_up_indicator = ensureValidationFollowUpIndicator,
+    });
+
+    EXPECT_EQ(result.restored_follow_up_task, "status after restore");
+    EXPECT_EQ(data.wf.validation_result,
+              "Validation approved the delivery.\n"
+              "FOLLOW_UP: status after restore");
+}
+
+TEST(SessionRestoreServiceTest,
+     ReplayRestoreSessionsRecoversConcreteFollowUpTaskFromPipeDelimitedValidationSummary) {
+    team_app::SessionRestoreService service;
+    team_app::SessionRestoreService::RestoreData data;
+    data.wf.phase = team_app::Phase::Complete;
+    data.wf.validation_result =
+        "Validation approved the delivery.\n"
+        "FOLLOW_UP | status after restore";
+
+    const auto result = service.replayRestoreSessions({
+        .data = data,
+        .current_tick_ms = 0,
+        .restore_runtime_session = nullptr,
+        .resolve_agent_id_for_session = nullptr,
+        .is_recoverable_failed_turn = nullptr,
+        .parse_validation_follow_up_task = parseValidationFollowUpTask,
+        .ensure_validation_follow_up_indicator = ensureValidationFollowUpIndicator,
+    });
+
+    EXPECT_EQ(result.restored_follow_up_task, "status after restore");
+    EXPECT_EQ(data.wf.validation_result,
+              "Validation approved the delivery.\n"
+              "FOLLOW_UP | status after restore");
+}
+
+TEST(SessionRestoreServiceTest, ReplayRestoreSessionsNormalizesCompletedValidationWithoutFollowUpTask) {
+    team_app::SessionRestoreService service;
+    team_app::SessionRestoreService::RestoreData data;
+    data.wf.phase = team_app::Phase::Complete;
+    data.wf.validation_result = "Validation approved the delivery.";
+
+    const auto result = service.replayRestoreSessions({
+        .data = data,
+        .current_tick_ms = 0,
+        .restore_runtime_session = nullptr,
+        .resolve_agent_id_for_session = nullptr,
+        .is_recoverable_failed_turn = nullptr,
+        .parse_validation_follow_up_task = parseValidationFollowUpTask,
+        .ensure_validation_follow_up_indicator = ensureValidationFollowUpIndicator,
+    });
+
+    EXPECT_TRUE(result.restored_follow_up_task.empty());
+    EXPECT_EQ(data.wf.validation_result,
+              "Validation approved the delivery.\n"
+              "FOLLOW_UP: NONE");
+}
+
+TEST(SessionRestoreServiceTest,
+     ReplayRestoreSessionsRestoresRecoverableFailedRunWithoutChangingCompletedStatus) {
+    team_app::SessionRestoreService service;
+    team_app::SessionRestoreService::RestoreData data;
+    data.wf.tree_agents = {
+        {"worker-3", L"Worker 3", "worker", "done", {}},
+    };
+    data.session_states = {
+        json{
+            {"id", "worker-3-session"},
+            {"failed_run",
+             {
+                 {"prompt", "status after restore"},
+                 {"tag", "follow-up"},
+                 {"detail", "connection dropped while applying restore follow-up"},
+                 {"likely_transient", false},
+             }},
+        },
+    };
+
+    const auto result = service.replayRestoreSessions({
+        .data = data,
+        .current_tick_ms = 4321,
+        .restore_runtime_session = nullptr,
+        .resolve_agent_id_for_session =
+            [](std::string_view process_id) {
+                if (process_id == "worker-3-session") {
+                    return std::string("worker-3");
+                }
+                return std::string(process_id);
+            },
+        .is_recoverable_failed_turn =
+            [](std::string_view detail) {
+                return detail.find("restore follow-up") != std::string_view::npos;
+            },
+        .parse_validation_follow_up_task = parseValidationFollowUpTask,
+        .ensure_validation_follow_up_indicator = ensureValidationFollowUpIndicator,
+    });
+
+    EXPECT_FALSE(result.normalized_phase_on_restore);
+    EXPECT_TRUE(result.restored_follow_up_task.empty());
+    ASSERT_TRUE(data.wf.pending_agent_resumes.contains("worker-3"));
+    EXPECT_EQ(data.wf.pending_agent_resumes.at("worker-3").prompt, "status after restore");
+    EXPECT_EQ(data.wf.pending_agent_resumes.at("worker-3").tag, "follow-up");
+    EXPECT_TRUE(data.wf.pending_agent_resumes.at("worker-3").automatic_retry);
+    EXPECT_EQ(data.wf.pending_agent_resumes.at("worker-3").queued_tick, 4321u);
+    ASSERT_NE(team_app::findTreeAgent(data.wf.tree_agents, "worker-3"), nullptr);
+    EXPECT_EQ(team_app::findTreeAgent(data.wf.tree_agents, "worker-3")->status, "done");
 }
 
 TEST(SessionRestoreServiceTest, RepairRestoredRuntimeStateRecoversPlanAndNormalizesZombieSessions) {

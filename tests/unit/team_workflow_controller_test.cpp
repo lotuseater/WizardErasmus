@@ -61,6 +61,7 @@ public:
     std::vector<std::pair<ChatLineRole, std::string>> chat_lines;
     std::vector<std::pair<std::string, std::string>> state_audit_reports;
     std::vector<std::string> cleared_failed_runs;
+    std::vector<std::string> started_follow_up_tasks;
     std::vector<std::string> terminal_routed_agents;
     std::map<std::string, bool> dispatch_result_by_agent;
     std::map<std::string, std::string> dispatch_failure_detail_by_agent;
@@ -158,7 +159,9 @@ public:
                                 const std::string&) override {}
     void onValidationDone(const std::string&) override {}
     void dispatchInitialErasmusPlanIfReady(bool) override {}
-    void startCompletedSessionFollowUpTask(const std::string&) override {}
+    void startCompletedSessionFollowUpTask(const std::string& detail) override {
+        started_follow_up_tasks.push_back(detail);
+    }
 
     int applySupervisorDirectivesFromResponse(const std::string&,
                                               const std::string&,
@@ -551,6 +554,235 @@ TEST(TeamWorkflowControllerTest, RepairInconsistentAgentStatesFixesStatusesAndRe
     EXPECT_TRUE(delegate.state_audit_reports[0].first.find("[SA-STATUS-001]") != std::string::npos);
 }
 
+TEST(TeamWorkflowControllerTest, RepairInconsistentAgentStatesRepairsRestoredWorkerStatusAfterSubworkersFinish) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.workers_launched = true;
+    wf.tree_agents = {
+        makeAgent("worker-2", "Worker 2", "worker", "supervising", {
+            makeAgent("worker-2-subworker-1", "Worker 2 Subworker 1", "subworker", "done"),
+            makeAgent("worker-2-subworker-2", "Worker 2 Subworker 2", "subworker", "done"),
+            makeAgent("worker-2-subworker-3", "Worker 2 Subworker 3", "subworker", "done"),
+        }),
+    };
+    wf.worker_finished["worker-2"] = false;
+    wf.worker_finished["worker-2-subworker-1"] = true;
+    wf.worker_finished["worker-2-subworker-2"] = true;
+    wf.worker_finished["worker-2-subworker-3"] = true;
+    wf.worker_subplan_states["worker-2"] = {
+        .assignment = "Summarize the restored subworker outputs.",
+        .plan = "Subworker 1: verify state.\nSubworker 2: inspect status.\nSubworker 3: summarize results.",
+        .subworkers_launched = true,
+        .synthesis_started = true,
+    };
+
+    MockWorkflowDelegate delegate;
+    delegate.derived_status_by_agent["worker-2"] = "synthesizing";
+    delegate.derived_status_by_agent["worker-2-subworker-1"] = "done";
+    delegate.derived_status_by_agent["worker-2-subworker-2"] = "done";
+    delegate.derived_status_by_agent["worker-2-subworker-3"] = "done";
+
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    const bool recovered = controller.repairInconsistentAgentStates(team_app::StateAuditTrigger::Transition);
+
+    EXPECT_TRUE(recovered);
+    ASSERT_NE(team_app::findTreeAgent(wf.tree_agents, "worker-2"), nullptr);
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "worker-2")->status, "synthesizing");
+    ASSERT_EQ(delegate.status_changes.size(), 1u);
+    EXPECT_EQ(delegate.status_changes.front().first, "worker-2");
+    EXPECT_EQ(delegate.status_changes.front().second, "synthesizing");
+    ASSERT_EQ(delegate.state_audit_reports.size(), 1u);
+    EXPECT_NE(delegate.state_audit_reports.front().first.find("[SA-STATUS-001]"), std::string::npos);
+    EXPECT_NE(delegate.state_audit_reports.front().second.find("Previous status: `supervising`"),
+              std::string::npos);
+    EXPECT_NE(delegate.state_audit_reports.front().second.find("Expected status: `synthesizing`"),
+              std::string::npos);
+}
+
+TEST(TeamWorkflowControllerTest, RepairInconsistentAgentStatesRepairsRestoredSubworkerAwaitingReviewStatus) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.workers_launched = true;
+    wf.tree_agents = {
+        makeAgent("worker-1", "Worker 1", "worker", "reviewing_subworkers", {
+            makeAgent("worker-1-subworker-1", "Worker 1 Subworker 1", "subworker", "done"),
+        }),
+    };
+    wf.worker_finished["worker-1"] = false;
+    wf.worker_finished["worker-1-subworker-1"] = false;
+    wf.completion_review_states["worker-1-subworker-1"] = CompletionReviewState{
+        .primary_reviewer = "worker-1",
+    };
+
+    MockWorkflowDelegate delegate;
+    delegate.derived_status_by_agent["worker-1"] = "reviewing_subworkers";
+    delegate.derived_status_by_agent["worker-1-subworker-1"] = "awaiting_review";
+    delegate.active_turn_by_agent["worker-1"] = true;
+
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    const bool recovered = controller.repairInconsistentAgentStates(team_app::StateAuditTrigger::Transition);
+
+    EXPECT_TRUE(recovered);
+    ASSERT_NE(team_app::findTreeAgent(wf.tree_agents, "worker-1-subworker-1"), nullptr);
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "worker-1-subworker-1")->status, "awaiting_review");
+    ASSERT_EQ(delegate.status_changes.size(), 1u);
+    EXPECT_EQ(delegate.status_changes.front().first, "worker-1-subworker-1");
+    EXPECT_EQ(delegate.status_changes.front().second, "awaiting_review");
+    ASSERT_EQ(delegate.state_audit_reports.size(), 1u);
+    EXPECT_NE(delegate.state_audit_reports.front().first.find("[SA-STATUS-001]"), std::string::npos);
+    EXPECT_NE(delegate.state_audit_reports.front().second.find("Previous status: `done`"),
+              std::string::npos);
+    EXPECT_NE(delegate.state_audit_reports.front().second.find("Expected status: `awaiting_review`"),
+              std::string::npos);
+}
+
+TEST(TeamWorkflowControllerTest, EnsureCriticalReviewTurnsActiveStartsMissingWorkerSynthesisAfterRestore) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.workers_launched = true;
+    wf.current_task_utf8 = "Resume the restored implementation and report current status.";
+    wf.target_project_path = "/repo";
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "supervising"),
+        makeAgent("fenrus", "Fenrus", "leader", "supervising"),
+        makeAgent("worker-1", "Worker 1", "worker", "done"),
+        makeAgent("worker-2", "Worker 2", "worker", "planning", {
+            makeAgent("worker-2-subworker-1", "Worker 2 Subworker 1", "subworker", "done"),
+            makeAgent("worker-2-subworker-2", "Worker 2 Subworker 2", "subworker", "done"),
+            makeAgent("worker-2-subworker-3", "Worker 2 Subworker 3", "subworker", "done"),
+        }),
+        makeAgent("worker-3", "Worker 3", "worker", "done"),
+    };
+    wf.worker_finished["worker-1"] = true;
+    wf.worker_finished["worker-2"] = false;
+    wf.worker_finished["worker-2-subworker-1"] = true;
+    wf.worker_finished["worker-2-subworker-2"] = true;
+    wf.worker_finished["worker-2-subworker-3"] = true;
+    wf.worker_finished["worker-3"] = true;
+    wf.worker_subplan_states["worker-2"] = {
+        .assignment = "Restore the runtime bridge and summarize the current status.",
+        .plan = "Subworker 1: reconnect the bridge.\nSubworker 2: verify restore state.\nSubworker 3: summarize gaps.",
+        .subworkers_launched = true,
+        .synthesis_started = false,
+    };
+    wf.last_completed_response["worker-2-subworker-1"] = "Bridge reconnected.";
+    wf.last_completed_response["worker-2-subworker-2"] = "Restore state verified.";
+    wf.last_completed_response["worker-2-subworker-3"] = "Remaining gaps summarized.";
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    const bool changed = controller.ensureCriticalReviewTurnsActive();
+
+    EXPECT_TRUE(changed);
+    EXPECT_TRUE(wf.worker_subplan_states.at("worker-2").synthesis_started);
+    ASSERT_NE(team_app::findTreeAgent(wf.tree_agents, "worker-2"), nullptr);
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "worker-2")->status, "synthesizing");
+    ASSERT_EQ(delegate.dispatches.size(), 1u);
+    EXPECT_EQ(delegate.dispatches.front().agent_id, "worker-2");
+    EXPECT_TRUE(team_app::startsWith(delegate.dispatches.front().tag, "worker-2-synthesis-"));
+    EXPECT_EQ(delegate.dispatches.front().role, "worker");
+    EXPECT_EQ(delegate.dispatches.front().cwd, "/repo");
+    ASSERT_EQ(delegate.state_audit_reports.size(), 1u);
+    EXPECT_NE(delegate.state_audit_reports.front().first.find("Recovered Missing Worker Synthesis"),
+              std::string::npos);
+}
+
+TEST(TeamWorkflowControllerTest,
+     EnsureCriticalReviewTurnsActiveRepairsRestoredWorkerStuckSupervisingAfterSubworkersFinish) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.workers_launched = true;
+    wf.current_task_utf8 = "Resume the restored implementation and report current status.";
+    wf.target_project_path = "/repo";
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "supervising"),
+        makeAgent("fenrus", "Fenrus", "leader", "supervising"),
+        makeAgent("worker-1", "Worker 1", "worker", "done"),
+        makeAgent("worker-2", "Worker 2", "worker", "supervising", {
+            makeAgent("worker-2-subworker-1", "Worker 2 Subworker 1", "subworker", "done"),
+            makeAgent("worker-2-subworker-2", "Worker 2 Subworker 2", "subworker", "done"),
+            makeAgent("worker-2-subworker-3", "Worker 2 Subworker 3", "subworker", "done"),
+        }),
+        makeAgent("worker-3", "Worker 3", "worker", "done"),
+    };
+    wf.worker_finished["worker-1"] = true;
+    wf.worker_finished["worker-2"] = false;
+    wf.worker_finished["worker-2-subworker-1"] = true;
+    wf.worker_finished["worker-2-subworker-2"] = true;
+    wf.worker_finished["worker-2-subworker-3"] = true;
+    wf.worker_finished["worker-3"] = true;
+    wf.worker_subplan_states["worker-2"] = {
+        .assignment = "Restore the runtime bridge and summarize the current status.",
+        .plan = "Subworker 1: reconnect the bridge.\nSubworker 2: verify restore state.\nSubworker 3: summarize gaps.",
+        .subworkers_launched = true,
+        .synthesis_started = false,
+    };
+    wf.last_completed_response["worker-2-subworker-1"] = "Bridge reconnected.";
+    wf.last_completed_response["worker-2-subworker-2"] = "Restore state verified.";
+    wf.last_completed_response["worker-2-subworker-3"] = "Remaining gaps summarized.";
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    const bool changed = controller.ensureCriticalReviewTurnsActive();
+
+    EXPECT_TRUE(changed);
+    EXPECT_TRUE(wf.worker_subplan_states.at("worker-2").synthesis_started);
+    ASSERT_NE(team_app::findTreeAgent(wf.tree_agents, "worker-2"), nullptr);
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "worker-2")->status, "synthesizing");
+    ASSERT_EQ(delegate.dispatches.size(), 1u);
+    EXPECT_EQ(delegate.dispatches.front().agent_id, "worker-2");
+    EXPECT_TRUE(team_app::startsWith(delegate.dispatches.front().tag, "worker-2-synthesis-"));
+    ASSERT_EQ(delegate.state_audit_reports.size(), 1u);
+    EXPECT_NE(delegate.state_audit_reports.front().first.find("Recovered Missing Worker Synthesis"),
+              std::string::npos);
+}
+
+TEST(TeamWorkflowControllerTest,
+     EnsureCriticalReviewTurnsActiveRepairsWorkerDoneWhileRestoredSubworkerReviewIsPending) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.workers_launched = true;
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "supervising"),
+        makeAgent("worker-1", "Worker 1", "worker", "done", {
+            makeAgent("worker-1-subworker-1", "Worker 1 Subworker 1", "subworker", "awaiting_review"),
+            makeAgent("worker-1-subworker-2", "Worker 1 Subworker 2", "subworker", "done"),
+            makeAgent("worker-1-subworker-3", "Worker 1 Subworker 3", "subworker", "done"),
+        }),
+    };
+    wf.worker_finished["worker-1"] = true;
+    wf.worker_finished["worker-1-subworker-1"] = false;
+    wf.worker_finished["worker-1-subworker-2"] = true;
+    wf.worker_finished["worker-1-subworker-3"] = true;
+    wf.completion_review_states["worker-1-subworker-1"] = CompletionReviewState{
+        .primary_reviewer = "worker-1",
+    };
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    const bool changed = controller.ensureCriticalReviewTurnsActive();
+
+    EXPECT_TRUE(changed);
+    EXPECT_FALSE(wf.worker_finished.at("worker-1"));
+    ASSERT_NE(team_app::findTreeAgent(wf.tree_agents, "worker-1"), nullptr);
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "worker-1")->status, "reviewing_subworkers");
+    EXPECT_TRUE(delegate.dispatches.empty());
+    ASSERT_EQ(delegate.state_audit_reports.size(), 1u);
+    EXPECT_NE(
+        delegate.state_audit_reports.front().first.find("Recovered Worker-Done-But-Subworker-In-Review"),
+        std::string::npos);
+}
+
 TEST(TeamWorkflowControllerTest, RestoreMissingPendingResumeStateRecoversExecAndLegacyTurns) {
     TeamWorkflowState wf;
     wf.tree_agents = {
@@ -648,6 +880,168 @@ TEST(TeamWorkflowControllerTest, RestoreMissingPendingResumeStateDoesNotAutoRetr
     EXPECT_FALSE(wf.pending_agent_resumes.at("erasmus").automatic_retry);
     EXPECT_EQ(wf.pending_agent_resumes.at("erasmus").next_retry_tick, 0u);
     EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "erasmus")->status, "paused");
+}
+
+TEST(TeamWorkflowControllerTest, RestoreMissingPendingResumeStateWaitsForNetworkOnRecoverableExecBug) {
+    TeamWorkflowState wf;
+    wf.network_available = false;
+    wf.tree_agents = {
+        makeAgent("worker-1", "Worker 1", "worker", "working"),
+    };
+
+    MockWorkflowDelegate delegate;
+    delegate.now_tick = 9100;
+    delegate.active_exec_agents = {"worker-1"};
+    delegate.failed_run_by_agent["worker-1"] = WorkflowDelegate::AgentFailedRunSnapshot{
+        .present = true,
+        .prompt = "Retry the interrupted follow-up.",
+        .tag = "worker-1-review-by-erasmus-11",
+        .detail = "error: unexpected argument\nUsage: codex exec",
+        .likely_transient = false,
+    };
+
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    const bool recovered = controller.restoreMissingPendingResumeState();
+
+    EXPECT_TRUE(recovered);
+    ASSERT_TRUE(wf.pending_agent_resumes.contains("worker-1"));
+    const PendingResume& pending = wf.pending_agent_resumes.at("worker-1");
+    EXPECT_TRUE(pending.automatic_retry);
+    EXPECT_TRUE(pending.wait_for_network);
+    EXPECT_EQ(pending.queued_tick, 9100u);
+    EXPECT_EQ(pending.next_retry_tick, 0u);
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "worker-1")->status, "paused");
+    ASSERT_EQ(delegate.cleared_failed_runs.size(), 1u);
+    EXPECT_EQ(delegate.cleared_failed_runs.front(), "worker-1");
+    ASSERT_EQ(delegate.state_audit_reports.size(), 1u);
+    EXPECT_NE(delegate.state_audit_reports.front().second.find("worker-1-review-by-erasmus-11"),
+              std::string::npos);
+}
+
+TEST(TeamWorkflowControllerTest, RestoreMissingPendingResumeStateSkipsQueueAndClearsFailedRunAtReviewLimit) {
+    TeamWorkflowState wf;
+    wf.tree_agents = {
+        makeAgent("worker-1", "Worker 1", "worker", "working"),
+    };
+    wf.completion_review_states["worker-1"] = CompletionReviewState{
+        .primary_reviewer = "erasmus",
+        .review_round = team_app::kMaxReviewRounds,
+        .primary_review_complete = true,
+        .primary_wants_revision = true,
+    };
+
+    MockWorkflowDelegate delegate;
+    delegate.active_exec_agents = {"worker-1"};
+    delegate.failed_run_by_agent["worker-1"] = WorkflowDelegate::AgentFailedRunSnapshot{
+        .present = true,
+        .prompt = "Retry the completion review.",
+        .tag = "worker-1-review-by-erasmus-12",
+        .detail = "runtime aborted",
+        .likely_transient = true,
+    };
+
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    const bool recovered = controller.restoreMissingPendingResumeState();
+
+    EXPECT_FALSE(recovered);
+    EXPECT_FALSE(wf.pending_agent_resumes.contains("worker-1"));
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "worker-1")->status, "working");
+    ASSERT_EQ(delegate.cleared_failed_runs.size(), 1u);
+    EXPECT_EQ(delegate.cleared_failed_runs.front(), "worker-1");
+    EXPECT_TRUE(delegate.state_audit_reports.empty());
+}
+
+TEST(TeamWorkflowControllerTest, RestoreMissingPendingResumeStateSkipsLegacyRecoveryAtReviewLimit) {
+    TeamWorkflowState wf;
+    wf.tree_agents = {
+        makeAgent("fenrus", "Fenrus", "leader", "reviewing"),
+    };
+    wf.legacy_prompt_tags["fenrus-proc"] = "fenrus-review-6";
+    wf.legacy_prompt_agents["fenrus-proc"] = "fenrus";
+    wf.legacy_prompt_bodies["fenrus-proc"] = "Resume the restored review.";
+    wf.completion_review_states["fenrus"] = CompletionReviewState{
+        .primary_reviewer = "erasmus",
+        .review_round = team_app::kMaxReviewRounds,
+        .primary_review_complete = true,
+        .primary_wants_revision = true,
+    };
+
+    MockWorkflowDelegate delegate;
+    delegate.legacy_recovery_pairs.insert("fenrus-proc|fenrus");
+
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    const bool recovered = controller.restoreMissingPendingResumeState();
+
+    EXPECT_FALSE(recovered);
+    EXPECT_FALSE(wf.pending_agent_resumes.contains("fenrus"));
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "fenrus")->status, "reviewing");
+    EXPECT_TRUE(delegate.cleared_failed_runs.empty());
+    EXPECT_TRUE(delegate.state_audit_reports.empty());
+}
+
+TEST(TeamWorkflowControllerTest, ManualFollowUpStartsNewTaskForCompletedSession) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Complete;
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "done"),
+    };
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.handleCompletedPrompt(
+        "erasmus",
+        "manual-followup-erasmus-1",
+        "REPLY | I noted the completed delivery and will start a concrete follow-up now.\n"
+        "FOLLOW_UP | START | status after restore");
+
+    ASSERT_EQ(delegate.chat_lines.size(), 1u);
+    EXPECT_EQ(delegate.chat_lines.front().first, ChatLineRole::Erasmus);
+    EXPECT_EQ(delegate.chat_lines.front().second,
+              "I noted the completed delivery and will start a concrete follow-up now.");
+    ASSERT_EQ(delegate.started_follow_up_tasks.size(), 1u);
+    EXPECT_EQ(delegate.started_follow_up_tasks.front(), "status after restore");
+    EXPECT_TRUE(wf.deferred_follow_up_notes.empty());
+}
+
+TEST(TeamWorkflowControllerTest, ManualFollowUpDefersNoteDuringActiveSession) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "paused"),
+    };
+
+    MockWorkflowDelegate delegate;
+    delegate.derived_status_by_agent["erasmus"] = "supervising";
+
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.handleCompletedPrompt(
+        "erasmus",
+        "manual-followup-erasmus-2",
+        "REPLY | I noted the follow-up and will carry it after the current plan completes.\n"
+        "FOLLOW_UP | DEFER | status after restore");
+
+    ASSERT_EQ(delegate.chat_lines.size(), 2u);
+    EXPECT_EQ(delegate.chat_lines[0].first, ChatLineRole::Erasmus);
+    EXPECT_EQ(delegate.chat_lines[0].second,
+              "I noted the follow-up and will carry it after the current plan completes.");
+    EXPECT_EQ(delegate.chat_lines[1].first, ChatLineRole::Dim);
+    EXPECT_EQ(delegate.chat_lines[1].second,
+              "Erasmus queued a deferred follow-up for after the current plan completes.");
+    ASSERT_EQ(wf.deferred_follow_up_notes.size(), 1u);
+    EXPECT_EQ(wf.deferred_follow_up_notes.front(), "status after restore");
+    ASSERT_NE(team_app::findTreeAgent(wf.tree_agents, "erasmus"), nullptr);
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "erasmus")->status, "supervising");
+    EXPECT_TRUE(delegate.started_follow_up_tasks.empty());
 }
 
 // Verifies simple mode advances after one revision round instead of looping reviews.

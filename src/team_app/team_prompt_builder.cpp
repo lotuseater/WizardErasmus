@@ -10,26 +10,11 @@
 
 namespace {
 
-std::string displayNameUtf8(const std::string& agent_id) {
-    using namespace team_app;
-    if (agent_id == "erasmus") return "Erasmus";
-    if (agent_id == "fenrus") return "Fenrus";
-    if (agent_id == kEranaId) return "Erana";
-    if (startsWith(agent_id, "worker-")) {
-        auto sub = agent_id.find("-subworker-");
-        if (sub == std::string::npos) {
-            return "Worker " + agent_id.substr(7);
-        }
-        return "Subworker " + agent_id.substr(7, sub - 7) + "." + agent_id.substr(sub + 11);
-    }
-    return agent_id;
-}
-
 std::string eranaScopeLabel(const std::string& scope) {
     if (scope == "task") return "Task warm-up";
     if (scope == "plan") return "Plan";
     if (scope == "synthesis") return "Synthesis";
-    return displayNameUtf8(scope);
+    return team_app::displayNameForAgentIdUtf8(scope);
 }
 
 bool localEnvironmentIndicatesUnbornHead(const team_app::TeamWorkflowState& wf) {
