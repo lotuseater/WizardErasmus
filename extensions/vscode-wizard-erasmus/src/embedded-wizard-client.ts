@@ -4,7 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 
-import { AgentInfo, getAgentId, isStaleAgent, TeamData, TeamEvent, TeamSnapshot, summarizeCriticalPath, summarizeTeam } from './team-model';
+import { AgentInfo, getAgentId, isFenrusAgent, isStaleAgent, TeamData, TeamEvent, TeamSnapshot, summarizeCriticalPath, summarizeTeam } from './team-model';
 import { TeamAppChatLine, TeamAppInspectResponse, TeamAppRecentRestoreEntry, TeamAppShellState, TeamAppStartupProfile, TeamAppStartupProfileUpdate } from './team-app-types';
 import { disconnectedShellState, shellStateFromInspect, withActiveInstances } from './team-app-shell-state';
 import { loadTeamAppSettings } from './team-app-resolver';
@@ -521,6 +521,10 @@ function senderForEvent(event: TeamEvent): string {
     return 'Wizard';
 }
 
+function isFenrusAgentId(agentId: string): boolean {
+    return /^fenrus(?:-|$)/i.test(agentId.trim());
+}
+
 function summaryText(team: TeamData | undefined, snapshot: TeamSnapshot, teamEvents: TeamEvent[]): string {
     if (!team) {
         if (snapshot.alerts.length > 0) {
@@ -678,7 +682,10 @@ function buildEmbeddedInspect(snapshot: TeamSnapshot, options: EmbeddedSnapshotO
                 detail: reason || 'This local agent looks stale and may need a resume nudge.',
             });
         }
-        if (erasmusAgent && agentId !== getAgentId(erasmusAgent) && !/^fenrus$/i.test(agentId)) {
+        if (erasmusAgent
+            && agentId !== getAgentId(erasmusAgent)
+            && !isFenrusAgent(member, runtime.fenrus.projectName)
+            && !isFenrusAgentId(agentId)) {
             erasmusChildren.push(agentId);
         }
     }

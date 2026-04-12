@@ -50,6 +50,21 @@ class TestWizardDb(unittest.TestCase):
         inst = wizard_db.get_instance(iid, db_path=self.db_path)
         self.assertEqual(inst["project_name"], "Custom")
 
+    def test_create_instance_explicit_id(self):
+        """Instance can use an explicit stable ID when the caller needs one."""
+        iid = wizard_db.create_instance(
+            "C:/x",
+            project_name="Fenrus",
+            launch_command="codex",
+            instance_id="fenrus-team-1",
+            db_path=self.db_path,
+        )
+        inst = wizard_db.get_instance(iid, db_path=self.db_path)
+        self.assertEqual(iid, "fenrus-team-1")
+        self.assertEqual(inst["id"], "fenrus-team-1")
+        self.assertEqual(inst["project_name"], "Fenrus")
+        self.assertEqual(inst["launch_command"], "codex")
+
     def test_create_instance_stores_launch_command(self):
         """Instance launch command is persisted for restart/replace flows."""
         iid = wizard_db.create_instance("C:/x", launch_command="codex", db_path=self.db_path)

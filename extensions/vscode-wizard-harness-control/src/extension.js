@@ -47,13 +47,23 @@ function collectWindowState() {
 async function firstWizardWorkerAgent() {
     const inspect = await vscode.commands.executeCommand('wizard-erasmus.inspectState');
     const agents = Array.isArray(inspect?.state?.agents) ? inspect.state.agents : [];
+    const isFenrus = (entry) => {
+        const id = String(entry?.id || '');
+        const title = String(entry?.title || '').trim().toLowerCase();
+        return /^fenrus(?:-|$)/i.test(id) || title === 'fenrus';
+    };
     const worker = agents.find((entry) => {
         if (!entry || typeof entry !== 'object') {
             return false;
         }
-        const backend = String(entry.backend || '');
         const id = String(entry.id || '');
-        return backend === 'local-process' || id.startsWith('worker-');
+        return id.startsWith('worker-');
+    }) || agents.find((entry) => {
+        if (!entry || typeof entry !== 'object') {
+            return false;
+        }
+        const backend = String(entry.backend || '');
+        return backend === 'local-process' && !isFenrus(entry);
     });
     if (!worker || typeof worker.id !== 'string' || !worker.id) {
         throw new Error('No live Wizard worker agent is available yet.');

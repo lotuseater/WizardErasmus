@@ -210,6 +210,10 @@ interface ParsedCommandInvocation {
     args: string[];
 }
 
+function fenrusInstanceId(teamId: string): string {
+    return `fenrus-${teamId.trim()}`;
+}
+
 function parseCommandInvocation(command: string): ParsedCommandInvocation {
     const trimmed = command.trim();
     if (!trimmed) {
@@ -523,6 +527,11 @@ export class WizardService {
                     ? { command: preferredFenrus, fallback: false }
                     : await this.resolveFenrusLaunchCommand(runtime);
                 if (resolved.command) {
+                    const fenrusId = await this.registerFenrusAttachment(
+                        result.team_id,
+                        projectPath,
+                        resolved.command,
+                    );
                     const fenrusInstruction = buildFenrusInitialInstruction({
                         teamId: result.team_id,
                         teamName: name,
@@ -539,7 +548,7 @@ export class WizardService {
                         reasoningEffort: options.workerReasoningEffort,
                         dangerousMode: options.dangerousMode,
                     });
-                    this.processRegistry.spawn('fenrus', {
+                    const proc = this.processRegistry.spawn(fenrusId, {
                         cli: launch.cli,
                         args: launch.args,
                         cwd: projectPath,
@@ -547,7 +556,12 @@ export class WizardService {
                         subtask: 'Co-director oversight',
                         closeStdinOnStart: launch.closeStdinOnStart,
                     });
-                    fenrus = { attached: true, message: `Fenrus launched with ${resolved.command}.` };
+                    this.watchProcessCompletion(proc, result.team_id, fenrusId);
+                    fenrus = {
+                        attached: true,
+                        instanceId: fenrusId,
+                        message: `Fenrus launched with ${resolved.command}.`,
+                    };
                 } else {
                     fenrus = { attached: false, message: 'Neither codex nor claude available.' };
                 }
@@ -563,6 +577,84 @@ export class WizardService {
         };
 
         return { ...result, fenrus, bootstrap };
+    }
+
+    private async registerFenrusAttachment(
+        teamId: string,
+        projectPath: string,
+        launchCommand: string,
+    ): Promise<string> {
+        const runtime = this.getRuntimeConfig();
+        const instanceId = fenrusInstanceId(teamId);
+        const now = Date.now();
+        const subtask = 'Co-director oversight';
+
+        try {
+            await runPythonFunction<string>({
+                pythonPath: runtime.pythonPath,
+                modulePath: runtime.mcpDir,
+                moduleName: 'wizard_db',
+                functionName: 'create_instance',
+                env: this.pythonEnv(runtime),
+                kwargs: {
+                    project_path: projectPath,
+                    project_name: runtime.fenrus.projectName,
+                    launch_command: launchCommand,
+                    instance_id: instanceId,
+                },
+                timeoutMs: 10000,
+            });
+        } catch (error) {
+            this.log(`Fenrus instance registration failed for ${instanceId}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+
+        try {
+            await runPythonFunction<void>({
+                pythonPath: runtime.pythonPath,
+                modulePath: runtime.mcpDir,
+                moduleName: 'wizard_db',
+                functionName: 'add_team_member',
+                env: this.pythonEnv(runtime),
+                kwargs: {
+                    team_id: teamId,
+                    instance_id: instanceId,
+                    role: runtime.fenrus.role,
+                    subtask,
+                },
+                timeoutMs: 10000,
+            });
+        } catch (error) {
+            this.log(`Fenrus team-member registration failed for ${instanceId}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+
+        try {
+            await this.setTeamContext(teamId, 'fenrus_instance_id', instanceId, 'high');
+        } catch (error) {
+            this.log(`Fenrus context registration failed for ${instanceId}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+
+        try {
+            await runPythonFunction<void>({
+                pythonPath: runtime.pythonPath,
+                modulePath: runtime.mcpDir,
+                moduleName: 'wizard_db',
+                functionName: 'update_instance',
+                env: this.pythonEnv(runtime),
+                kwargs: {
+                    instance_id: instanceId,
+                    state: 'working',
+                    current_task: subtask,
+                    last_checked: now,
+                    launch_command: launchCommand,
+                    project_name: runtime.fenrus.projectName,
+                },
+                timeoutMs: 10000,
+            });
+        } catch (error) {
+            this.log(`Fenrus instance state update failed for ${instanceId}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+
+        return instanceId;
     }
 
     ensureLocalAgentProcess(agent: AgentInfo, options: EnsureLocalAgentProcessOptions = {}) {

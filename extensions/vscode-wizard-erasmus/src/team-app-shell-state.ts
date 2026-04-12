@@ -63,6 +63,10 @@ function objectOfNumbers(value: unknown): Record<string, number> {
     return result;
 }
 
+function isFenrusAgentId(agentId: string): boolean {
+    return /^fenrus(?:-|$)/i.test(agentId.trim());
+}
+
 function arrayValue<T>(value: unknown, map: (entry: unknown) => T | undefined): T[] {
     if (!Array.isArray(value)) {
         return [];
@@ -200,7 +204,7 @@ function buildAgentTree(snapshot: TeamAppSnapshot): TeamAppAgentNode[] {
             id: agentId,
             title: agentId === 'erasmus'
                 ? 'Erasmus'
-                : agentId === 'fenrus'
+                : isFenrusAgentId(agentId)
                     ? 'Fenrus'
                     : agentId.replace(/[-_]/g, ' '),
             status: statuses[agentId] || 'idle',
@@ -336,7 +340,7 @@ function terminalTitle(selectedId: string): string {
     }
     return selectedId === 'erasmus'
         ? 'Erasmus Terminal'
-        : selectedId === 'fenrus'
+        : isFenrusAgentId(selectedId)
             ? 'Fenrus Terminal'
             : `${selectedId} Terminal`;
 }

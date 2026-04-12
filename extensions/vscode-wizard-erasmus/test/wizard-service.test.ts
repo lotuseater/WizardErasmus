@@ -254,6 +254,52 @@ describe('WizardService runtime config', () => {
             details_json: JSON.stringify({ exit_code: 1, output_lines: 1 }),
         });
     });
+
+    it('registers fenrus with a team-scoped id and context marker', async () => {
+        const calls: Array<Record<string, unknown>> = [];
+        const { wizardService, context } = loadWizardService({
+            runPythonFunction: async (request) => {
+                calls.push(request);
+                if (request.functionName === 'create_instance') {
+                    return 'fenrus-team-1';
+                }
+                return undefined;
+            },
+        });
+
+        const service = new wizardService.WizardService(context as never) as any;
+        const instanceId = await service.registerFenrusAttachment('team-1', '/repo', 'codex');
+
+        assert.equal(instanceId, 'fenrus-team-1');
+        assert.deepEqual(
+            calls.map((entry) => entry.functionName),
+            ['create_instance', 'add_team_member', 'set_team_context', 'update_instance'],
+        );
+        assert.deepEqual(calls[0]?.kwargs, {
+            project_path: '/repo',
+            project_name: 'Fenrus',
+            launch_command: 'codex',
+            instance_id: 'fenrus-team-1',
+        });
+        assert.deepEqual(calls[1]?.kwargs, {
+            team_id: 'team-1',
+            instance_id: 'fenrus-team-1',
+            role: 'reviewer',
+            subtask: 'Co-director oversight',
+        });
+        assert.deepEqual(calls[2]?.kwargs, {
+            team_id: 'team-1',
+            key: 'fenrus_instance_id',
+            value: 'fenrus-team-1',
+            priority: 'high',
+            source_instance_id: 'wizard-main',
+        });
+        const fenrusUpdate = (calls[3]?.kwargs || {}) as Record<string, unknown>;
+        assert.equal(fenrusUpdate.instance_id, 'fenrus-team-1');
+        assert.equal(fenrusUpdate.project_name, 'Fenrus');
+        assert.equal(fenrusUpdate.launch_command, 'codex');
+        assert.equal(fenrusUpdate.current_task, 'Co-director oversight');
+    });
 });
 
 moduleCtor._load = moduleLoad;

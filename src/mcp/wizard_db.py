@@ -577,9 +577,10 @@ def init_db(db_path: str = None):
 
 def create_instance(project_path: str, project_name: Optional[str] = None,
                     launch_command: str = "claude",
+                    instance_id: Optional[str] = None,
                     db_path: str = None) -> str:
     """Create a new instance record. Returns instance ID."""
-    instance_id = str(uuid.uuid4())[:8]
+    instance_id = (instance_id or "").strip() or str(uuid.uuid4())[:8]
     if not project_name:
         project_name = os.path.basename(project_path.rstrip("/\\"))
     launch_command = (launch_command or "claude").strip() or "claude"

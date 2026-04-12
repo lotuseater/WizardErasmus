@@ -402,4 +402,61 @@ describe('team-app shell state', () => {
         assert.match(html, /Project trust approval is still required for \/repo/i);
         assert.match(html, /wizard-codex bridge executable was not found/i);
     });
+
+    it('treats team-scoped fenrus ids as Fenrus instead of a worker lane', () => {
+        const state = shellStateFromInspect(
+            {
+                repoRoot: '/repo',
+                runtimeMode: 'extension',
+                runtimePath: '/repo/extensions/vscode-wizard-erasmus',
+                automationPrefix: 'extension-local',
+            },
+            {
+                snapshot: {
+                    session_title: 'Fenrus Session',
+                    phase: 'running',
+                    team_mode: 'full',
+                    default_profile: {
+                        preset: 'codex',
+                        dangerous_mode: true,
+                        command: 'codex',
+                    },
+                    selected_agent: 'fenrus-team-1',
+                    selected_terminal_id: 'fenrus-team-1',
+                    active_provider_by_agent: {
+                        erasmus: 'codex',
+                        'fenrus-team-1': 'codex',
+                        'worker-1': 'codex',
+                    },
+                    session_backend_by_agent: {
+                        erasmus: 'stored-state',
+                        'fenrus-team-1': 'local-process',
+                        'worker-1': 'local-process',
+                    },
+                    agent_status_by_agent: {
+                        erasmus: 'running',
+                        'fenrus-team-1': 'reviewing',
+                        'worker-1': 'working',
+                    },
+                    tree_children_by_agent: {
+                        erasmus: ['worker-1'],
+                        'fenrus-team-1': [],
+                        'worker-1': [],
+                    },
+                },
+                summary_text: 'Summary body',
+                terminals_by_agent: {
+                    'fenrus-team-1': 'fenrus terminal',
+                    'worker-1': 'worker terminal',
+                },
+            },
+        );
+
+        assert.equal(state.terminalTitle, 'Fenrus Terminal');
+        assert.equal(state.agents.some((agent) => agent.title === 'Fenrus'), true);
+
+        const presentation = describeTeamAppShellPresentation(state);
+        assert.equal(presentation.liveLaneCount, 1);
+        assert.equal(presentation.selectedAgentTitle, 'Fenrus');
+    });
 });

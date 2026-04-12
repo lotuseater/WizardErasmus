@@ -245,6 +245,10 @@ function isActiveStatus(status: string): boolean {
     ]).has(normalizeStatus(status));
 }
 
+function isFenrusAgentId(agentId: string): boolean {
+    return /^fenrus(?:-|$)/i.test(agentId.trim());
+}
+
 function terminalAgentButtons(state: TeamAppShellState): string {
     return flattenAgents(state.agents).map((agent) => `
         <button
@@ -432,7 +436,8 @@ function liveProgressLaneRows(lanes: LiveProgressSnapshot['laneCards']): string 
 
 function buildLiveProgressSnapshot(state: TeamAppShellState): LiveProgressSnapshot {
     const agents = flattenAgents(state.agents);
-    const workerAgents = agents.filter((agent) => !new Set(['wizard-main', 'erasmus', 'fenrus']).has(agent.id));
+    const workerAgents = agents.filter((agent) =>
+        !new Set(['wizard-main', 'erasmus']).has(agent.id) && !isFenrusAgentId(agent.id));
     const completedAgents = agents.filter((agent) => isCompletedStatus(agent.status));
     const blockedAgents = agents.filter((agent) => agent.needsAttention || isBlockedStatus(agent.status));
     const waitingAgents = agents.filter((agent) => agent.waitingForServer);
