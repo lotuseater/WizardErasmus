@@ -141,6 +141,15 @@
     flex-wrap: wrap;
 }
 
+.action-row-compact {
+    margin-top: 8px;
+}
+
+.btn-compact {
+    padding: 5px 9px;
+    font-size: 11px;
+}
+
 .grid {
     margin-bottom: 14px;
 }
@@ -214,6 +223,26 @@
 .chat-row {
     padding-bottom: 10px;
     border-bottom: 1px solid var(--vscode-widget-border, #3c3c3c);
+}
+
+.chat-row.selected {
+    border-bottom-color: var(--vscode-focusBorder, #4daafc);
+}
+
+.chat-row.terminal-selected .chat-sender::after {
+    content: " · terminal";
+    color: var(--vscode-descriptionForeground, #999);
+    font-weight: 400;
+}
+
+.chat-row.chat-row-watch .chat-text,
+.chat-row.chat-row-watch .content-block {
+    border-color: color-mix(in srgb, var(--vscode-terminal-ansiYellow, #dcdcaa) 45%, var(--vscode-widget-border, #3c3c3c));
+}
+
+.chat-row.chat-row-attention .chat-text,
+.chat-row.chat-row-attention .content-block {
+    border-color: color-mix(in srgb, var(--vscode-errorForeground, #f44747) 55%, var(--vscode-widget-border, #3c3c3c));
 }
 
 .chat-sender {

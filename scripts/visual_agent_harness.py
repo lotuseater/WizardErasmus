@@ -1156,6 +1156,9 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         int(presentation.get("liveLaneCount", 0) or 0),
     ) >= 3
     live_lane_assignments_ok = bool(rendered_summary.get("showsLiveLaneAssignments"))
+    live_lane_focus_controls_ok = bool(rendered_summary.get("hasLiveLaneFocusControls")) and int(
+        rendered_summary.get("liveLaneTerminalShortcutCount", 0) or 0
+    ) >= 1
     rendered_content_evidence_ok = int(rendered_summary.get("contentEvidenceCount", 0) or 0) >= 2
     rendered_terminal_lane_ok = (
         not selected_terminal_ok
@@ -1392,6 +1395,7 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
             and rendered_html_summary_ok
             and live_lane_cards_ok
             and live_lane_assignments_ok
+            and live_lane_focus_controls_ok
             and rendered_terminal_selector_ok
             and rendered_content_evidence_ok
             and rendered_terminal_lane_ok
@@ -1442,6 +1446,7 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         "rendered_html_summary_ok": rendered_html_summary_ok,
         "live_lane_cards_ok": live_lane_cards_ok,
         "live_lane_assignments_ok": live_lane_assignments_ok,
+        "live_lane_focus_controls_ok": live_lane_focus_controls_ok,
         "rendered_terminal_selector_ok": rendered_terminal_selector_ok,
         "rendered_content_evidence_ok": rendered_content_evidence_ok,
         "rendered_terminal_lane_ok": rendered_terminal_lane_ok,

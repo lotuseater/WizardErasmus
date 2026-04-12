@@ -183,10 +183,15 @@ describe('team-app shell state', () => {
                 path: '/tmp/extension',
             } as never,
         );
+        const renderedSummary = summarizeRenderedTeamAppShell(html, presentation);
 
         assert.match(html, /Recovery queue/i);
         assert.match(html, /waiting for network/i);
         assert.match(html, /Command override is active for new workers/i);
+        assert.equal(renderedSummary.hasRecoveryFocusControls, true);
+        assert.equal(renderedSummary.recoveryFocusControlCount >= 2, true);
+        assert.match(html, /Review Lane/);
+        assert.match(html, /Review Terminal/);
     });
 
     it('builds a disconnected shell state with the runtime hint', () => {
@@ -305,6 +310,10 @@ describe('team-app shell state', () => {
         assert.equal(renderedSummary.hasTerminalSelectorControl, true);
         assert.equal(renderedSummary.hasLiveLaneCards, true);
         assert.equal(renderedSummary.liveLaneCardCount, 1);
+        assert.equal(renderedSummary.hasLiveLaneFocusControls, true);
+        assert.equal(renderedSummary.liveLaneTerminalShortcutCount >= 1, true);
+        assert.equal(renderedSummary.hasRecoveryFocusControls, false);
+        assert.equal(renderedSummary.recoveryFocusControlCount, 0);
         assert.equal(renderedSummary.showsLiveLaneAssignments, true);
         assert.equal(renderedSummary.showsRuntimeModeLabel, true);
         assert.equal(renderedSummary.showsGuidanceStatusSnippet, true);
@@ -316,6 +325,8 @@ describe('team-app shell state', () => {
         assert.equal(renderedSummary.showsLiveProgressSnippet, true);
         assert.equal(renderedSummary.showsTerminalSnippet, true);
         assert.equal(renderedSummary.contentEvidenceCount >= 3, true);
+        assert.match(html, /Focus Lane/);
+        assert.match(html, /Open Terminal/);
     });
 
     it('hides the redundant attach-latest control in extension mode', () => {
@@ -344,6 +355,10 @@ describe('team-app shell state', () => {
         assert.equal(renderedSummary.hasRuntimeGuidanceSection, true);
         assert.equal(renderedSummary.hasLiveLaneCards, false);
         assert.equal(renderedSummary.liveLaneCardCount, 0);
+        assert.equal(renderedSummary.hasLiveLaneFocusControls, false);
+        assert.equal(renderedSummary.liveLaneTerminalShortcutCount, 0);
+        assert.equal(renderedSummary.hasRecoveryFocusControls, false);
+        assert.equal(renderedSummary.recoveryFocusControlCount, 0);
         assert.equal(renderedSummary.showsLiveLaneAssignments, false);
         assert.doesNotMatch(html, /Attach Latest/);
     });

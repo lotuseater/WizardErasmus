@@ -4,7 +4,6 @@ import { TeamAppActiveInstance, TeamAppAgentNode, TeamAppPendingResumeAgent, Tea
 import {
     countAgentProgress,
     flattenAgentTree,
-    isActiveAgentStatus,
     isBlockedAgentStatus,
     isCompletedAgentStatus,
 } from './team-app-shell-metrics';
@@ -83,6 +82,10 @@ export interface TeamAppRenderedHtmlSummary {
     hasTerminalSelectorControl: boolean;
     hasLiveLaneCards: boolean;
     liveLaneCardCount: number;
+    hasLiveLaneFocusControls: boolean;
+    liveLaneTerminalShortcutCount: number;
+    hasRecoveryFocusControls: boolean;
+    recoveryFocusControlCount: number;
     showsLiveLaneAssignments: boolean;
     showsRuntimeModeLabel: boolean;
     showsGuidanceStatusSnippet: boolean;
@@ -109,12 +112,21 @@ interface LiveProgressSnapshot {
         meta: string;
         assignmentSnippet: string;
         detailSnippet: string;
+        needsAttention: boolean;
+        waitingForServer: boolean;
     }>;
-    completedLines: string[];
-    blockerLines: string[];
-    riskLines: string[];
+    completedEntries: ShellListEntry[];
+    blockerEntries: ShellListEntry[];
+    riskEntries: ShellListEntry[];
     latestVerifiedText: string;
     evidenceSnippet: string;
+}
+
+interface ShellListEntry {
+    text: string;
+    agentId?: string;
+    terminalAgentId?: string;
+    tone?: 'neutral' | 'watch' | 'attention';
 }
 
 interface RuntimeGuidance {
@@ -275,20 +287,69 @@ function chatRows(state: TeamAppShellState): string {
     `).join('');
 }
 
+function focusActionButtons(
+    entry: ShellListEntry,
+    actionAttribute: string,
+    options?: {
+        focusLabel?: string;
+        terminalLabel?: string;
+    },
+): string {
+    const buttons: string[] = [];
+    if (entry.agentId) {
+        buttons.push(`
+            <button
+                class="btn btn-ghost btn-compact"
+                data-command="select-agent"
+                data-agent="${escapeHtml(entry.agentId)}"
+                ${actionAttribute}="focus-lane">
+                ${escapeHtml(options?.focusLabel || 'Focus Lane')}
+            </button>
+        `);
+    }
+    if (entry.terminalAgentId) {
+        buttons.push(`
+            <button
+                class="btn btn-ghost btn-compact"
+                data-command="select-terminal-agent"
+                data-agent="${escapeHtml(entry.terminalAgentId)}"
+                ${actionAttribute}="open-terminal">
+                ${escapeHtml(options?.terminalLabel || 'Open Terminal')}
+            </button>
+        `);
+    }
+    if (buttons.length === 0) {
+        return '';
+    }
+    return `<div class="action-row wrap action-row-compact">${buttons.join('')}</div>`;
+}
+
+function pendingResumeEntries(entries: TeamAppPendingResumeAgent[]): ShellListEntry[] {
+    return entries.slice(0, 6).map((entry) => ({
+        text: [
+            entry.waitForNetwork ? 'waiting for network' : '',
+            entry.automaticRetry ? `auto-retry ${entry.resumeAttempts}` : '',
+            entry.detail,
+        ].filter(Boolean).join(' · '),
+        agentId: entry.agentId,
+        terminalAgentId: entry.agentId,
+        tone: entry.automaticRetry || entry.waitForNetwork ? 'watch' : 'attention',
+    }));
+}
+
 function pendingResumeRows(entries: TeamAppPendingResumeAgent[]): string {
-    if (entries.length === 0) {
+    const focusableEntries = pendingResumeEntries(entries);
+    if (focusableEntries.length === 0) {
         return '<p class="muted">No paused resumes are waiting right now.</p>';
     }
-    return entries.slice(0, 6).map((entry) => `
-        <div class="chat-row">
-            <div class="chat-sender">${escapeHtml(entry.agentId)}</div>
-            <pre class="chat-text">${escapeHtml(
-                [
-                    entry.waitForNetwork ? 'waiting for network' : '',
-                    entry.automaticRetry ? `auto-retry ${entry.resumeAttempts}` : '',
-                    entry.detail,
-                ].filter(Boolean).join(' · '),
-            )}</pre>
+    return focusableEntries.map((entry) => `
+        <div class="chat-row chat-row-${escapeHtml(entry.tone || 'neutral')}" data-shell-list-group="recovery">
+            <div class="chat-sender">${escapeHtml(entry.agentId || 'Paused lane')}</div>
+            <pre class="chat-text">${escapeHtml(entry.text)}</pre>
+            ${focusActionButtons(entry, 'data-recovery-action', {
+                focusLabel: 'Review Lane',
+                terminalLabel: 'Review Terminal',
+            })}
         </div>
     `).join('');
 }
@@ -449,25 +510,48 @@ function snippet(value: string, maxLength = 140): string {
     return `${trimmed.slice(0, maxLength - 3)}...`;
 }
 
-function listRows(items: string[], emptyText: string): string {
+function plainEntries(items: string[], tone: ShellListEntry['tone'] = 'neutral'): ShellListEntry[] {
+    return items.map((text) => ({ text, tone }));
+}
+
+function listRows(items: ShellListEntry[], emptyText: string, actionAttribute = 'data-shell-list-action'): string {
     if (items.length === 0) {
         return `<p class="muted">${escapeHtml(emptyText)}</p>`;
     }
-    return items.slice(0, 5).map((item) => `<pre class="content-block">${escapeHtml(item)}</pre>`).join('');
+    return items.slice(0, 5).map((item) => `
+        <div class="chat-row chat-row-${escapeHtml(item.tone || 'neutral')}">
+            <pre class="content-block">${escapeHtml(item.text)}</pre>
+            ${focusActionButtons(item, actionAttribute)}
+        </div>
+    `).join('');
 }
 
-function liveProgressLaneRows(lanes: LiveProgressSnapshot['laneCards']): string {
+function liveProgressLaneRows(
+    lanes: LiveProgressSnapshot['laneCards'],
+    selectedAgentId: string,
+    selectedTerminalAgentId: string,
+): string {
     if (lanes.length === 0) {
         return '<p class="muted">Worker lanes will appear here once the runtime has assigned them.</p>';
     }
     return lanes.map((lane) => `
-        <div class="chat-row" data-live-progress-agent="${escapeHtml(lane.agentId)}">
+        <div
+            class="chat-row chat-row-${lane.needsAttention ? 'attention' : lane.waitingForServer ? 'watch' : 'neutral'}${lane.agentId === selectedAgentId ? ' selected' : ''}${lane.agentId === selectedTerminalAgentId ? ' terminal-selected' : ''}"
+            data-live-progress-agent="${escapeHtml(lane.agentId)}">
             <div class="chat-sender">${escapeHtml(lane.title)}</div>
             <pre class="chat-text">${escapeHtml(
                 [lane.status, lane.meta, lane.assignmentSnippet, lane.detailSnippet]
                     .filter(Boolean)
                     .join(' · '),
             )}</pre>
+            ${focusActionButtons(
+                {
+                    text: lane.detailSnippet || lane.assignmentSnippet || lane.status,
+                    agentId: lane.agentId,
+                    terminalAgentId: lane.agentId,
+                },
+                'data-live-progress-action',
+            )}
         </div>
     `).join('');
 }
@@ -489,52 +573,77 @@ function buildLiveProgressSnapshot(state: TeamAppShellState): LiveProgressSnapsh
             .join(' · '),
         assignmentSnippet: snippet(agent.assignment || '', 120),
         detailSnippet: snippet(agent.statusReason || agent.latestReview || '', 140),
+        needsAttention: agent.needsAttention || isBlockedAgentStatus(agent.status),
+        waitingForServer: agent.waitingForServer,
     }));
-    const completedLines = completedAgents.map((agent) =>
-        `${agent.title}: ${agent.statusReason || agent.status || 'completed'}`);
-    const blockerLines = [
+    const completedEntries = completedAgents.map((agent) => ({
+        text: `${agent.title}: ${agent.statusReason || agent.status || 'completed'}`,
+        agentId: agent.id,
+        terminalAgentId: agent.id,
+        tone: 'neutral' as const,
+    }));
+    const blockerEntries = [
         ...state.pendingResumeAgents.map((entry) =>
-            `${entry.agentId}: ${[
+            ({
+                text: `${entry.agentId}: ${[
                 entry.waitForNetwork ? 'waiting for network' : '',
                 entry.automaticRetry ? `auto-retry ${entry.resumeAttempts}` : '',
                 entry.detail,
-            ].filter(Boolean).join(' · ')}`),
+                ].filter(Boolean).join(' · ')}`,
+                agentId: entry.agentId,
+                terminalAgentId: entry.agentId,
+                tone: entry.automaticRetry || entry.waitForNetwork ? 'watch' as const : 'attention' as const,
+            })),
         ...blockedAgents
             .filter((agent) => !pendingResumeAgentIds.has(agent.id))
-            .map((agent) => `${agent.title}: ${agent.statusReason || agent.status || 'needs attention'}`),
+            .map((agent) => ({
+                text: `${agent.title}: ${agent.statusReason || agent.status || 'needs attention'}`,
+                agentId: agent.id,
+                terminalAgentId: agent.id,
+                tone: 'attention' as const,
+            })),
     ];
-    const riskLines = [
+    const riskEntries = [
         !state.networkAvailable
-            ? `Network is degraded${state.networkProbeFailures > 0 ? ` (${state.networkProbeFailures} failed probes)` : ''}.`
+            ? {
+                text: `Network is degraded${state.networkProbeFailures > 0 ? ` (${state.networkProbeFailures} failed probes)` : ''}.`,
+                tone: 'watch' as const,
+            }
             : '',
         state.openIncidentCount > 0
-            ? `${state.openIncidentCount} runtime incident${state.openIncidentCount === 1 ? '' : 's'} still need review.`
+            ? {
+                text: `${state.openIncidentCount} runtime incident${state.openIncidentCount === 1 ? '' : 's'} still need review.`,
+                tone: 'attention' as const,
+            }
             : '',
-        waitingAgents.length > 0
-            ? `${waitingAgents.length} agent${waitingAgents.length === 1 ? '' : 's'} ${waitingAgents.length === 1 ? 'is' : 'are'} waiting on provider responses.`
-            : '',
-        state.stateAuditRunning ? 'State audit is still running.' : '',
-    ].filter(Boolean);
+        ...waitingAgents.map((agent) => ({
+            text: `${agent.title}: waiting${agent.serverWaitMs > 0 ? ` ${Math.round(agent.serverWaitMs / 100) / 10}s` : ''} on provider responses.`,
+            agentId: agent.id,
+            terminalAgentId: agent.id,
+            tone: 'watch' as const,
+        })),
+        state.stateAuditRunning ? { text: 'State audit is still running.', tone: 'watch' as const } : '',
+    ].filter(Boolean) as ShellListEntry[];
     const latestVerifiedText = snippet(
         state.recentResultSummary
         || state.selectedAgentDetails?.latestReview
         || state.summaryText,
         180,
     );
-    const evidenceSnippet = blockerLines[0]
-        || riskLines[0]
-        || completedLines[0]
+    const evidenceSnippet = blockerEntries[0]?.text
+        || riskEntries[0]?.text
+        || completedEntries[0]?.text
         || laneCards[0]?.detailSnippet
         || laneCards[0]?.assignmentSnippet
         || latestVerifiedText;
     return {
         completedCount: completedAgents.length,
-        blockedCount: Math.max(blockerLines.length, blockedAgents.length),
+        blockedCount: Math.max(blockerEntries.length, blockedAgents.length),
         waitingCount: waitingAgents.length,
         laneCards,
-        completedLines,
-        blockerLines,
-        riskLines,
+        completedEntries,
+        blockerEntries,
+        riskEntries,
         latestVerifiedText,
         evidenceSnippet,
     };
@@ -875,6 +984,10 @@ export function summarizeRenderedTeamAppShell(
         hasTerminalSelectorControl: html.includes('data-shell-control="terminal-selector"'),
         hasLiveLaneCards: html.includes('data-live-progress-agent="'),
         liveLaneCardCount: html.match(/data-live-progress-agent="/g)?.length ?? 0,
+        hasLiveLaneFocusControls: html.includes('data-live-progress-action="focus-lane"'),
+        liveLaneTerminalShortcutCount: html.match(/data-live-progress-action="open-terminal"/g)?.length ?? 0,
+        hasRecoveryFocusControls: html.includes('data-recovery-action="focus-lane"'),
+        recoveryFocusControlCount: html.match(/data-recovery-action="/g)?.length ?? 0,
         showsLiveLaneAssignments: html.includes('data-live-progress-agent="') && html.includes('Current lanes'),
         showsRuntimeModeLabel: includesEscapedValue(html, presentation.runtimeModeLabel),
         showsGuidanceStatusSnippet: contentEvidence[0],
@@ -1096,7 +1209,7 @@ export function renderTeamAppShell(
             <h2>Health & Recovery</h2>
             <div class="chip-grid">${healthBadges(state)}</div>
             ${environmentIssues.length > 0
-                ? `<div data-shell-section="environment-issues">${listRows(environmentIssues, '')}</div>`
+                ? `<div data-shell-section="environment-issues">${listRows(plainEntries(environmentIssues, 'attention'), '')}</div>`
                 : ''}
             ${state.lastActivityEvent || state.lastActivityDetail ? `<p class="muted"><strong>Last activity:</strong> ${escapeHtml(
                 [state.lastActivityEvent, state.lastActivityDetail].filter(Boolean).join(' · '),
@@ -1106,9 +1219,9 @@ export function renderTeamAppShell(
                 <p class="muted"><strong>Recovery queue</strong></p>
                 ${pendingResumeRows(state.pendingResumeAgents)}
                 <p class="muted"><strong>Needs attention</strong></p>
-                ${listRows(liveProgress.blockerLines, 'No blocked lanes are visible right now.')}
+                ${listRows(liveProgress.blockerEntries, 'No blocked lanes are visible right now.', 'data-recovery-action')}
                 <p class="muted"><strong>Open runtime risks</strong></p>
-                ${listRows(liveProgress.riskLines, 'No extra runtime risks are currently highlighted.')}
+                ${listRows(liveProgress.riskEntries, 'No extra runtime risks are currently highlighted.')}
             </div>
             <div class="action-row">
                 <button class="btn btn-secondary" data-command="force-oversight">Force Oversight</button>
@@ -1125,16 +1238,16 @@ export function renderTeamAppShell(
                 <span class="badge">Waiting: ${escapeHtml(String(liveProgress.waitingCount))}</span>
             </div>
             <p class="muted"><strong>Current lanes</strong></p>
-            ${liveProgressLaneRows(liveProgress.laneCards)}
+            ${liveProgressLaneRows(liveProgress.laneCards, state.selectedAgentId, state.selectedTerminalAgentId)}
             ${liveProgress.latestVerifiedText
                 ? `<p class="muted"><strong>Latest verified output</strong></p><pre class="content-block">${escapeHtml(liveProgress.latestVerifiedText)}</pre>`
                 : '<p class="muted">Verified output excerpts will appear here once the runtime has something concrete to report.</p>'}
             <p class="muted"><strong>Current blockers</strong></p>
-            ${listRows(liveProgress.blockerLines, 'No paused agents or blocking issues are visible right now.')}
+            ${listRows(liveProgress.blockerEntries, 'No paused agents or blocking issues are visible right now.', 'data-live-progress-action')}
             <p class="muted"><strong>Completed recently</strong></p>
-            ${listRows(liveProgress.completedLines, 'Completed agent updates will appear here as work lands.')}
+            ${listRows(liveProgress.completedEntries, 'Completed agent updates will appear here as work lands.', 'data-live-progress-action')}
             <p class="muted"><strong>Open risks</strong></p>
-            ${listRows(liveProgress.riskLines, 'No extra runtime risks are currently highlighted.')}
+            ${listRows(liveProgress.riskEntries, 'No extra runtime risks are currently highlighted.', 'data-live-progress-action')}
         </div>
     </section>
 

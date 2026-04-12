@@ -620,6 +620,8 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                         "hasTerminalSelectorControl": True,
                         "hasLiveLaneCards": True,
                         "liveLaneCardCount": 3,
+                        "hasLiveLaneFocusControls": True,
+                        "liveLaneTerminalShortcutCount": 3,
                         "showsLiveLaneAssignments": True,
                         "showsRuntimeModeLabel": True,
                         "showsGuidanceStatusSnippet": True,
@@ -809,6 +811,7 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
     assert validation["rendered_html_summary_ok"] is True
     assert validation["live_lane_cards_ok"] is True
     assert validation["live_lane_assignments_ok"] is True
+    assert validation["live_lane_focus_controls_ok"] is True
     assert validation["rendered_terminal_selector_ok"] is True
     assert validation["rendered_content_evidence_ok"] is True
     assert validation["rendered_terminal_lane_ok"] is True
@@ -948,6 +951,7 @@ def test_validate_suite_results_rejects_nonlocal_wizard_instance(tmp_path):
     assert validation["harness_local_instance"] is False
     assert validation["in_editor_launch_labels_ok"] is True
     assert validation["rendered_html_summary_ok"] is False
+    assert validation["live_lane_focus_controls_ok"] is False
     assert validation["rendered_terminal_selector_ok"] is True
     assert validation["rendered_content_evidence_ok"] is False
     assert validation["rendered_terminal_lane_ok"] is True
