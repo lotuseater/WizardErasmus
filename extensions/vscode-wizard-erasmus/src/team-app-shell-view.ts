@@ -97,6 +97,9 @@ export class TeamAppShellViewProvider implements vscode.WebviewViewProvider, vsc
             case 'approve-project-trust':
                 await this.client.approvePendingTrust();
                 return;
+            case 'request-project-trust':
+                await this.client.requestProjectTrust();
+                return;
             case 'force-oversight':
                 await this.client.invokeRuntimeAction('force_oversight');
                 return;

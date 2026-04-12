@@ -1127,6 +1127,10 @@ export class EmbeddedWizardClient implements WizardShellClient {
         throw new Error('Project trust prompts are handled by the standalone Team App runtime, not the extension-local Wizard runtime.');
     }
 
+    async requestProjectTrust(): Promise<TeamAppShellState> {
+        throw new Error('Project trust prompts are handled by the standalone Team App runtime, not the extension-local Wizard runtime.');
+    }
+
     async invokeRuntimeAction(action: string, _timeoutMs?: number): Promise<TeamAppShellState> {
         const snapshot = await this.loadAvailableSnapshot();
         const team = findTeamById(snapshot.teams, this.selectedTeamId) || snapshot.teams[0];

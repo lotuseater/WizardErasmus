@@ -529,15 +529,15 @@ function buildRuntimeGuidance(state: TeamAppShellState, liveProgress: LiveProgre
         return {
             severity: 'attention',
             statusText: environmentIssues[0] || 'Project trust is blocking the runtime.',
-            nextActionText: 'Fix the project trust state in the active runtime before retrying the session.',
+            nextActionText: 'Request project trust again from this shell, then refresh once the runtime is ready to continue.',
             recoveryText: 'Recovery is manual because the runtime cannot continue until trust is healthy.',
             primaryAction: {
-                command: 'refresh',
-                label: 'Refresh',
+                command: 'request-project-trust',
+                label: 'Request Project Trust',
             },
             secondaryAction: {
-                command: 'health-sweep',
-                label: 'Run Health Sweep',
+                command: 'refresh',
+                label: 'Refresh',
             },
         };
     }

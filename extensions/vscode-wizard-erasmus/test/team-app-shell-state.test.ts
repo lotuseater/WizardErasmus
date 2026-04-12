@@ -405,6 +405,55 @@ describe('team-app shell state', () => {
         assert.match(html, /Approve Project Trust/i);
     });
 
+    it('offers a trust re-request action when trust was denied', () => {
+        const state = shellStateFromInspect(
+            {
+                repoRoot: '/repo',
+                runtimeMode: 'standalone',
+                runtimePath: '/repo/build-host/wizard_team_app',
+                automationPrefix: '_test',
+            },
+            {
+                snapshot: {
+                    session_title: 'Denied Session',
+                    phase: 'planning',
+                    team_mode: 'full',
+                    default_profile: {
+                        preset: 'codex',
+                        dangerous_mode: true,
+                        command: 'codex',
+                    },
+                    trust_status: 'denied',
+                    pending_trust_project: '/repo',
+                    selected_agent: '',
+                    selected_terminal_id: '',
+                    tree_children_by_agent: {},
+                },
+                summary_text: '',
+            },
+        );
+
+        const presentation = describeTeamAppShellPresentation(state);
+        assert.equal(presentation.guidanceSeverity, 'attention');
+        assert.match(presentation.guidanceStatusSnippet, /project trust/i);
+        assert.match(presentation.guidanceNextActionSnippet, /request project trust again from this shell/i);
+
+        const html = renderTeamAppShell(
+            state,
+            {
+                asWebviewUri(uri: { toString(): string }) {
+                    return { toString: () => uri.toString() };
+                },
+            } as never,
+            {
+                path: '/tmp/extension',
+            } as never,
+        );
+
+        assert.match(html, /Request Project Trust/i);
+        assert.match(html, /Refresh/i);
+    });
+
     it('treats team-scoped fenrus ids as Fenrus instead of a worker lane', () => {
         const state = shellStateFromInspect(
             {

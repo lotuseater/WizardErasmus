@@ -1098,6 +1098,89 @@ describe('team-app client', () => {
         moduleCtor._load = moduleLoad;
     });
 
+    it('requests project trust through the automation contract', async () => {
+        const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-team-app-client-'));
+        const connection = makeConnection(tempRoot, 'trust-request');
+        const store = new Map<string, unknown>([[ACTIVE_CONNECTION_KEY, connection]]);
+        const context = makeContext(store);
+        const output = { appendLine() {} };
+
+        const mod = loadTeamAppClientModule({
+            readActiveInstances: () => [{
+                runtime_mode: 'standalone' as const,
+                instance_id: 'trust-request-instance',
+                session_id: 'trust-request-instance',
+                automation_prefix: 'trust-request',
+                pid: 111,
+                hwnd: 222,
+                phase: 'planning',
+                cmd_path: connection.cmdPath,
+                resp_path: connection.respPath,
+                events_path: connection.eventsPath,
+                artifact_dir: connection.artifactDir,
+                run_artifact_dir: connection.runArtifactDir,
+                run_log_path: path.join(connection.runArtifactDir, 'run.log'),
+                restore_state_path: path.join(connection.runArtifactDir, 'restore.json'),
+                ...beaconTimestamps(50, 40),
+            }],
+        });
+
+        const firstInspectResponder = respondWhen(connection.cmdPath, connection.respPath, (request) => (
+            request.cmd === 'inspect' && request.seq === 1
+        ), {
+            status: 'ok',
+            instance_id: 'trust-request-instance',
+            snapshot: {
+                session_title: 'Trust Request Session',
+                phase: 'planning',
+                trust_status: 'denied',
+                pending_trust_project: '/repo',
+                active_provider_by_agent: {},
+                session_backend_by_agent: {},
+                agent_status_by_agent: {},
+                tree_children_by_agent: {},
+            },
+            terminals_by_agent: {},
+        });
+        const requestResponder = respondAndCaptureWhen(connection.cmdPath, connection.respPath, (request) => (
+            request.cmd === 'request_project_trust' && request.seq === 2
+        ), {
+            status: 'ok',
+            trust_status: 'prompt_required',
+            pending_trust_project: '/repo',
+        });
+        const finalInspectResponder = respondWhen(connection.cmdPath, connection.respPath, (request) => (
+            request.cmd === 'inspect' && request.seq === 3
+        ), {
+            status: 'ok',
+            instance_id: 'trust-request-instance',
+            snapshot: {
+                session_title: 'Trust Request Session',
+                phase: 'planning',
+                trust_status: 'prompt_required',
+                pending_trust_project: '/repo',
+                active_provider_by_agent: {},
+                session_backend_by_agent: {},
+                agent_status_by_agent: {},
+                tree_children_by_agent: {},
+            },
+            terminals_by_agent: {},
+        });
+
+        const client = new mod.TeamAppClient(context as never, output as never);
+        const state = await client.requestProjectTrust();
+        const sentRequest = await requestResponder;
+        await Promise.all([firstInspectResponder, finalInspectResponder]);
+
+        assert.equal(sentRequest.cmd, 'request_project_trust');
+        assert.equal(sentRequest.cwd, '/repo');
+        assert.equal(state.trustStatus, 'prompt_required');
+        assert.equal(state.pendingTrustProject, '/repo');
+
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+        moduleCtor._load = moduleLoad;
+    });
+
     it('disconnects from a stale instance when a runtime action reports instance not found', async () => {
         const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-team-app-client-'));
         const connection = makeConnection(tempRoot, 'runtime-stale');

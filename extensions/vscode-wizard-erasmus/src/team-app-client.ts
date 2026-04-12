@@ -448,6 +448,18 @@ export class TeamAppClient implements WizardShellClient {
         return this.refresh({ autoLaunch: false });
     }
 
+    async requestProjectTrust(): Promise<TeamAppShellState> {
+        const current = await this.refresh({ autoLaunch: false });
+        const cwd = current.pendingTrustProject || current.repoRoot;
+        if (!cwd) {
+            throw new Error('The Wizard runtime did not report a project path for trust approval.');
+        }
+        await this.request('request_project_trust', {
+            cwd,
+        }, DEFAULT_TIMEOUT_MS, false);
+        return this.refresh({ autoLaunch: false });
+    }
+
     async invokeRuntimeAction(action: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<TeamAppShellState> {
         const current = await this.refresh({ autoLaunch: true });
         const instanceId = this.activeInstanceId(current);
