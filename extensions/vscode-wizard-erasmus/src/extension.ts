@@ -213,6 +213,19 @@ export function activate(context: vscode.ExtensionContext) {
         return client.selectTerminalAgent(agentId);
     };
 
+    const openAgentTerminal = async (candidate?: unknown): Promise<unknown> => {
+        await shellProvider.open();
+        const currentState = client.getState();
+        const agentId = resolveAgentId(candidate)
+            || currentState.selectedTerminalAgentId
+            || currentState.selectedAgentId
+            || '';
+        if (!agentId) {
+            throw new Error('Select an agent before opening the Agent Terminal.');
+        }
+        return client.openAgentTerminal(agentId);
+    };
+
     const updateStartupProfile = async (candidate?: unknown): Promise<unknown> => {
         await shellProvider.open();
         const payload = candidate && typeof candidate === 'object'
@@ -381,6 +394,10 @@ export function activate(context: vscode.ExtensionContext) {
             updateStartupProfile(args[0])),
         registerCommand('wizard-erasmus.selectTerminalAgent', async (...args: unknown[]) =>
             selectTerminalAgent(args[0])),
+        registerCommand('wizard-erasmus.openAgentTerminal', async (...args: unknown[]) =>
+            openAgentTerminal(args[0])),
+        registerCommand('wizard-erasmus.openSelectedAgentTerminal', async () =>
+            openAgentTerminal()),
         registerCommand('wizard-erasmus.toggleTerminalTrace', async (...args: unknown[]) =>
             setTerminalTraceVisible(args[0])),
         registerCommand('wizard-erasmus.forceOversight', async () =>
@@ -445,6 +462,8 @@ export function activate(context: vscode.ExtensionContext) {
                 presentation: describeTeamAppShellPresentation(client.getState()),
             };
         }),
+        registerCommand('wizard-erasmus.inspectAgentTerminal', async (...args: unknown[]) =>
+            client.inspectAgentTerminal(typeof args[0] === 'string' ? args[0] : undefined)),
         registerCommand('wizard-erasmus.inspectSessionTree', async () => {
             await client.refresh({ autoLaunch: false });
             return treeProvider && typeof (treeProvider as { inspectSnapshot?: () => Record<string, unknown> }).inspectSnapshot === 'function'

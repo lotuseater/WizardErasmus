@@ -4,6 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 
+import { AgentOutputPanel, AgentTerminalSession, AgentTerminalSnapshot } from './agent-output-panel';
 import { AgentInfo, getAgentId, isFenrusAgent, isStaleAgent, TeamData, TeamEvent, TeamSnapshot, summarizeCriticalPath, summarizeTeam } from './team-model';
 import { TeamAppChatLine, TeamAppInspectResponse, TeamAppRecentRestoreEntry, TeamAppShellState, TeamAppStartupProfile, TeamAppStartupProfileUpdate } from './team-app-types';
 import { disconnectedShellState, shellStateFromInspect, withActiveInstances } from './team-app-shell-state';
@@ -54,12 +55,36 @@ interface EmbeddedWizardService {
             dangerousMode?: boolean;
             forceRespawn?: boolean;
         },
-    ): { output: string; sendInput(text: string): void; kill(): void };
+    ): {
+        output: string;
+        lineCount?: number;
+        status?: string;
+        startedAt?: number;
+        cli?: string;
+        args?: string[];
+        cwd?: string;
+        role?: string;
+        subtask?: string;
+        closeStdinOnStart?: boolean;
+        onOutput?: vscode.Event<string>;
+        onStatusChange?: vscode.Event<string>;
+        sendInput(text: string): void;
+        kill(): void;
+    };
     readonly processRegistry: {
         get(id: string): {
             output: string;
+            lineCount?: number;
             startedAt?: number;
             status?: string;
+            cli?: string;
+            args?: string[];
+            cwd?: string;
+            role?: string;
+            subtask?: string;
+            closeStdinOnStart?: boolean;
+            onOutput?: vscode.Event<string>;
+            onStatusChange?: vscode.Event<string>;
             sendInput(text: string): void;
             kill(): void;
         } | undefined;
@@ -525,6 +550,62 @@ function isFenrusAgentId(agentId: string): boolean {
     return /^fenrus(?:-|$)/i.test(agentId.trim());
 }
 
+function flattenAgentNodes(agents: TeamAppShellState['agents']): TeamAppShellState['agents'][number][] {
+    const flattened: TeamAppShellState['agents'][number][] = [];
+    const visit = (nodes: TeamAppShellState['agents']) => {
+        for (const node of nodes) {
+            flattened.push(node);
+            visit(node.children);
+        }
+    };
+    visit(agents);
+    return flattened;
+}
+
+function selectedTerminalSnapshot(state: TeamAppShellState, agentId: string): AgentTerminalSnapshot {
+    const node = flattenAgentNodes(state.agents).find((candidate) => candidate.id === agentId);
+    const details = state.selectedAgentDetails?.agentId === agentId
+        ? state.selectedAgentDetails
+        : undefined;
+    const title = details?.title || node?.title || agentId || 'Agent Terminal';
+    const status = details?.status || node?.status || state.phase || 'idle';
+    const output = state.terminalBody || '';
+    return {
+        agentId,
+        title,
+        role: '',
+        subtask: details?.assignment || node?.assignment || '',
+        mode: 'relay',
+        modeLabel: 'Shell relay',
+        tone: new Set(['blocked', 'error', 'failed']).has(status.trim().toLowerCase())
+            ? 'attention'
+            : new Set(['assigned', 'planning', 'reviewing', 'waiting']).has(status.trim().toLowerCase())
+                ? 'watch'
+                : output.trim()
+                    ? 'healthy'
+                    : 'idle',
+        status,
+        statusDetail: details?.statusReason || node?.statusReason || '',
+        provider: details?.provider || node?.provider || '',
+        backend: details?.backend || node?.backend || '',
+        cwd: '',
+        launchCommand: '',
+        traceVisible: state.terminalShowLowSignal,
+        traceLabel: state.terminalShowLowSignal ? 'Trace shown' : 'Trace filtered',
+        output,
+        lineCount: output.trim() ? output.split(/\r?\n/).length : 0,
+        canSendInput: Boolean(agentId),
+        canStop: false,
+        canRestart: false,
+        canRefresh: true,
+        canToggleTrace: true,
+        relayHint: 'This terminal follows the shell-selected lane. It can relay input, but stop/restart stay disabled when no live local process is attached.',
+        emptyText: agentId
+            ? 'No terminal transcript is available for this lane yet.'
+            : 'Select an agent terminal before opening Agent Terminal.',
+    };
+}
+
 function summaryText(team: TeamData | undefined, snapshot: TeamSnapshot, teamEvents: TeamEvent[]): string {
     if (!team) {
         if (snapshot.alerts.length > 0) {
@@ -863,6 +944,119 @@ export class EmbeddedWizardClient implements WizardShellClient {
         return state;
     }
 
+    private async selectedTeamMember(agentId: string): Promise<AgentInfo | undefined> {
+        const snapshot = await this.loadAvailableSnapshot();
+        const team = findTeamById(snapshot.teams, this.selectedTeamId) || snapshot.teams[0];
+        return team
+            ? collectTeamMembers(team).find((candidate) => getAgentId(candidate) === agentId)
+            : undefined;
+    }
+
+    private async buildAgentTerminalSession(state: TeamAppShellState): Promise<AgentTerminalSession | undefined> {
+        const targetId = state.selectedTerminalAgentId || state.selectedAgentId;
+        if (!targetId) {
+            return {
+                key: 'empty',
+                snapshot: selectedTerminalSnapshot(state, ''),
+                refresh: async () => {
+                    await this.refresh({ autoLaunch: false });
+                },
+                toggleTrace: async (enabled: boolean) => {
+                    await this.setTerminalLowSignal(enabled);
+                },
+            };
+        }
+
+        const process = this.service.processRegistry.get(targetId);
+        if (process) {
+            const snapshot = selectedTerminalSnapshot(state, targetId);
+            const launchCommand = process.cli
+                ? [process.cli, ...(Array.isArray(process.args) ? process.args : [])].join(' ').trim()
+                : '';
+            return {
+                key: `local:${targetId}:${process.startedAt || 0}`,
+                snapshot: {
+                    ...snapshot,
+                    mode: 'local-live',
+                    modeLabel: 'Local live terminal',
+                    tone: new Set(['error', 'failed', 'blocked', 'stopped']).has(String(process.status || '').trim().toLowerCase())
+                        ? 'attention'
+                        : new Set(['starting', 'assigned', 'reviewing']).has(String(process.status || '').trim().toLowerCase())
+                            ? 'watch'
+                            : 'healthy',
+                    status: String(process.status || snapshot.status || 'running'),
+                    statusDetail: snapshot.statusDetail || snapshot.subtask,
+                    backend: snapshot.backend || 'local-process',
+                    cwd: String(process.cwd || ''),
+                    launchCommand,
+                    output: process.output || '',
+                    lineCount: typeof process.lineCount === 'number'
+                        ? process.lineCount
+                        : (process.output || '').trim()
+                            ? (process.output || '').split(/\r?\n/).length
+                            : 0,
+                    canSendInput: String(process.status || '').trim().toLowerCase() === 'running',
+                    canStop: new Set(['running', 'starting']).has(String(process.status || '').trim().toLowerCase()),
+                    canRestart: true,
+                    canRefresh: true,
+                    canToggleTrace: true,
+                    relayHint: '',
+                    emptyText: 'Waiting for local agent output...',
+                },
+                onOutput: process.onOutput,
+                onDidInvalidate: process.onStatusChange,
+                sendInput: (text: string) => {
+                    process.sendInput(text);
+                },
+                stop: () => {
+                    process.kill();
+                },
+                restart: async () => {
+                    const member = await this.selectedTeamMember(targetId);
+                    if (!member) {
+                        return;
+                    }
+                    const runtime = this.service.getRuntimeConfig();
+                    const launchCommandForAgent = agentLaunchCommand(
+                        member,
+                        this.startupProfile,
+                        this.launcherOverrides[targetId],
+                        runtime.team.workerLaunchCommand || 'codex',
+                    );
+                    this.service.ensureLocalAgentProcess(member, {
+                        forceRespawn: true,
+                        launchCommand: launchCommandForAgent,
+                        prompt: member.subtask || 'Report your current status.',
+                        model: agentModel(targetId, this.startupProfile, this.modelOverrides),
+                        reasoningEffort: this.startupProfile.reasoningEffort,
+                        dangerousMode: this.startupProfile.dangerousMode,
+                    });
+                },
+                refresh: async () => {
+                    await this.refresh({ autoLaunch: false });
+                },
+                toggleTrace: async (enabled: boolean) => {
+                    await this.setTerminalLowSignal(enabled);
+                },
+            };
+        }
+
+        const snapshot = selectedTerminalSnapshot(state, targetId);
+        return {
+            key: `relay:${targetId}:${state.terminalShowLowSignal ? 'trace' : 'filtered'}`,
+            snapshot,
+            sendInput: async (text: string) => {
+                await this.sendTerminalText(text, targetId);
+            },
+            refresh: async () => {
+                await this.refresh({ autoLaunch: false });
+            },
+            toggleTrace: async (enabled: boolean) => {
+                await this.setTerminalLowSignal(enabled);
+            },
+        };
+    }
+
     async launchRuntime(): Promise<TeamAppShellState> {
         this.activated = true;
         this.manuallyDetached = false;
@@ -1046,6 +1240,37 @@ export class EmbeddedWizardClient implements WizardShellClient {
         this.selectedTerminalAgentId = agentId;
         await this.context.workspaceState.update(SELECTED_TERMINAL_AGENT_KEY, this.selectedTerminalAgentId);
         return this.refresh({ autoLaunch: false });
+    }
+
+    async openAgentTerminal(agentId?: string): Promise<TeamAppShellState> {
+        const targetId = agentId || this.selectedTerminalAgentId || this.selectedAgentId;
+        if (!targetId) {
+            throw new Error('Select an agent before opening the Agent Terminal.');
+        }
+        await this.selectAgent(targetId, true);
+        const member = await this.selectedTeamMember(targetId);
+        if (member && !this.service.processRegistry.get(targetId)) {
+            const runtime = this.service.getRuntimeConfig();
+            const launchCommand = agentLaunchCommand(
+                member,
+                this.startupProfile,
+                this.launcherOverrides[targetId],
+                runtime.team.workerLaunchCommand || 'codex',
+            );
+            this.service.ensureLocalAgentProcess(member, {
+                launchCommand,
+                prompt: member.subtask || 'Report your current status.',
+                model: agentModel(targetId, this.startupProfile, this.modelOverrides),
+                reasoningEffort: this.startupProfile.reasoningEffort,
+                dangerousMode: this.startupProfile.dangerousMode,
+            });
+        }
+        AgentOutputPanel.openShared(this.context, this, (state) => this.buildAgentTerminalSession(state));
+        return this.getState();
+    }
+
+    async inspectAgentTerminal(_agentId?: string): Promise<Record<string, unknown>> {
+        return AgentOutputPanel.inspect();
     }
 
     async sendTerminalText(text: string, agentId?: string): Promise<TeamAppShellState> {

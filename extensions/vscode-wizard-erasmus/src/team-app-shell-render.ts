@@ -311,10 +311,10 @@ function focusActionButtons(
         buttons.push(`
             <button
                 class="btn btn-ghost btn-compact"
-                data-command="select-terminal-agent"
+                data-command="open-agent-terminal"
                 data-agent="${escapeHtml(entry.terminalAgentId)}"
                 ${actionAttribute}="open-terminal">
-                ${escapeHtml(options?.terminalLabel || 'Open Terminal')}
+                ${escapeHtml(options?.terminalLabel || 'Open Agent Terminal')}
             </button>
         `);
     }
@@ -437,6 +437,7 @@ function selectedAgentPanel(state: TeamAppShellState): string {
         <div class="action-row wrap">
             <button class="btn btn-secondary" data-command="set-selected-agent-model">Set Model</button>
             <button class="btn btn-secondary" data-command="interrupt-selected-agent">Interrupt Run</button>
+            <button class="btn btn-secondary" data-command="open-agent-terminal" data-agent="${escapeHtml(selected.agentId)}">Open Agent Terminal</button>
             <button class="btn btn-ghost" data-command="selected-agent-default">Use Default</button>
             <button class="btn btn-ghost" data-command="selected-agent-codex">Force Codex</button>
             <button class="btn btn-ghost" data-command="selected-agent-claude">Force Claude</button>
@@ -1252,7 +1253,9 @@ export function renderTeamAppShell(
     </section>
 
     <section class="panel-section fade-in" data-shell-section="terminal">
-        <h2>${escapeHtml(state.terminalTitle)}</h2>
+        <h2>Shell Terminal</h2>
+        <p class="muted">Keep the inline terminal here for quick steering, then pop the selected lane into the dedicated Agent Terminal when you need deeper output and controls.</p>
+        <p><strong>${escapeHtml(state.terminalTitle)}</strong></p>
         ${state.terminalMeta ? `<p class="muted">${escapeHtml(state.terminalMeta)}</p>` : ''}
         ${state.agents.length > 0 ? `
             <div class="chip-grid terminal-selector" data-shell-control="terminal-selector">
@@ -1262,6 +1265,7 @@ export function renderTeamAppShell(
         ${state.terminalBody ? `<pre class="content-block">${escapeHtml(state.terminalBody)}</pre>` : '<p class="muted">Select an agent to inspect its terminal transcript.</p>'}
         <textarea id="terminalPrompt" class="field" placeholder="Send terminal input to ${escapeHtml(state.selectedTerminalAgentId || 'the selected agent')}..."></textarea>
         <div class="action-row">
+            <button class="btn btn-secondary" data-command="open-agent-terminal" data-agent="${escapeHtml(state.selectedTerminalAgentId)}" data-shell-control="open-agent-terminal">Open In Agent Terminal</button>
             <button class="btn btn-ghost" data-command="toggle-terminal-trace" data-enabled="${state.terminalShowLowSignal ? 'false' : 'true'}">${state.terminalShowLowSignal ? 'Hide Low-Signal Trace' : 'Show Low-Signal Trace'}</button>
             <button class="btn btn-secondary" data-command="send-terminal" data-agent="${escapeHtml(state.selectedTerminalAgentId)}">Send To Terminal</button>
         </div>
@@ -1299,6 +1303,8 @@ export function renderTeamAppShell(
             } else if (command === 'select-agent') {
                 payload.agentId = target.getAttribute('data-agent');
             } else if (command === 'select-terminal-agent') {
+                payload.agentId = target.getAttribute('data-agent');
+            } else if (command === 'open-agent-terminal') {
                 payload.agentId = target.getAttribute('data-agent');
             } else if (command === 'send-terminal') {
                 payload.agentId = target.getAttribute('data-agent');

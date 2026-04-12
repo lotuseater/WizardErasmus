@@ -40,6 +40,7 @@ function loadExtensionWithMocks() {
         startupProfiles: Array<Record<string, unknown>> = [];
         terminalTraceValues: boolean[] = [];
         selectedTerminalAgents: string[] = [];
+        openedAgentTerminals: string[] = [];
         restored: string[] = [];
         selectedAgents: string[] = [];
         attachedInstances: string[] = [];
@@ -185,6 +186,33 @@ function loadExtensionWithMocks() {
                 ...this.getState(),
                 selectedAgentId: agentId,
                 selectedTerminalAgentId: agentId,
+            };
+        }
+
+        async openAgentTerminal(agentId?: string) {
+            this.openedAgentTerminals.push(agentId || '');
+            return {
+                ...this.getState(),
+                selectedAgentId: agentId || this.getState().selectedAgentId,
+                selectedTerminalAgentId: agentId || this.getState().selectedTerminalAgentId,
+            };
+        }
+
+        async inspectAgentTerminal() {
+            return {
+                open: true,
+                visible: true,
+                agentId: this.getState().selectedTerminalAgentId,
+                title: 'Agent Terminal',
+                mode: 'relay',
+                canSendInput: true,
+                canStop: false,
+                canRestart: false,
+                canRefresh: true,
+                canToggleTrace: true,
+                traceVisible: false,
+                outputLength: String(this.getState().terminalBody || '').length,
+                lineCount: 1,
             };
         }
 
@@ -526,6 +554,8 @@ describe('extension integration', () => {
             'wizard-erasmus.setSelectedAgentModel',
             'wizard-erasmus.setStartupProfile',
             'wizard-erasmus.selectTerminalAgent',
+            'wizard-erasmus.openAgentTerminal',
+            'wizard-erasmus.openSelectedAgentTerminal',
             'wizard-erasmus.toggleTerminalTrace',
             'wizard-erasmus.forceOversight',
             'wizard-erasmus.runRuntimeHealthSweep',
@@ -546,6 +576,7 @@ describe('extension integration', () => {
             'wizard-erasmus.showAttentionAgents',
             'wizard-erasmus.inspectState',
             'wizard-erasmus.inspectShellPresentation',
+            'wizard-erasmus.inspectAgentTerminal',
             'wizard-erasmus.inspectSessionTree',
             'wizard-erasmus.getShellState',
             'wizard-erasmus.focusAgent',
@@ -732,6 +763,19 @@ describe('extension integration', () => {
         await harness.commandHandlers.get('wizard-erasmus.selectTerminalAgent')?.('worker-2');
 
         assert.deepEqual(harness.client.selectedTerminalAgents, ['worker-2']);
+    });
+
+    it('opens the dedicated agent terminal through the Team App client', async () => {
+        const harness = loadExtensionWithMocks();
+        harness.extension.activate(harness.context as never);
+
+        await harness.commandHandlers.get('wizard-erasmus.openAgentTerminal')?.('worker-2');
+        const inspect = await harness.commandHandlers.get('wizard-erasmus.inspectAgentTerminal')?.();
+
+        assert.deepEqual(harness.client.openedAgentTerminals, ['worker-2']);
+        assert.equal(harness.shellProvider.openCalls, 1);
+        assert.equal((inspect as Record<string, unknown>).open, true);
+        assert.equal((inspect as Record<string, unknown>).agentId, 'erasmus');
     });
 
     it('returns a structured shell presentation snapshot for harness callers', async () => {

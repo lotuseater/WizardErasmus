@@ -192,6 +192,8 @@ describe('team-app shell state', () => {
         assert.equal(renderedSummary.recoveryFocusControlCount >= 2, true);
         assert.match(html, /Review Lane/);
         assert.match(html, /Review Terminal/);
+        assert.match(html, /Open In Agent Terminal/);
+        assert.match(html, /Shell Terminal/);
     });
 
     it('builds a disconnected shell state with the runtime hint', () => {
@@ -326,7 +328,7 @@ describe('team-app shell state', () => {
         assert.equal(renderedSummary.showsTerminalSnippet, true);
         assert.equal(renderedSummary.contentEvidenceCount >= 3, true);
         assert.match(html, /Focus Lane/);
-        assert.match(html, /Open Terminal/);
+        assert.match(html, /Open Agent Terminal/);
     });
 
     it('hides the redundant attach-latest control in extension mode', () => {

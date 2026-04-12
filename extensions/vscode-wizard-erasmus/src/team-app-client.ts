@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 
+import { AgentOutputPanel, AgentTerminalSession, AgentTerminalSnapshot } from './agent-output-panel';
 import { disconnectedShellState, shellStateFromInspect, withActiveInstances } from './team-app-shell-state';
 import {
     activeBeaconPath,
@@ -24,6 +25,7 @@ import {
     FileTeamAppRuntimeHost,
     TeamAppRuntimeHost,
 } from './team-app-runtime-host';
+import { flattenAgentTree } from './team-app-shell-metrics';
 import { WizardShellClient } from './wizard-shell-client';
 
 const ACTIVE_CONNECTION_KEY = 'wizard-erasmus.teamApp.activeConnection';
@@ -81,6 +83,51 @@ function startupProfilePayload(update: TeamAppStartupProfileUpdate): Record<stri
         payload.reasoning_effort = update.reasoningEffort;
     }
     return payload;
+}
+
+function relaySnapshotFromState(state: TeamAppShellState): AgentTerminalSnapshot {
+    const agentId = state.selectedTerminalAgentId || state.selectedAgentId || '';
+    const selectedNode = flattenAgentTree(state.agents).find((agent) => agent.id === agentId);
+    const selectedDetails = state.selectedAgentDetails?.agentId === agentId
+        ? state.selectedAgentDetails
+        : undefined;
+    const title = selectedDetails?.title || selectedNode?.title || agentId || 'Agent Terminal';
+    const status = selectedDetails?.status || selectedNode?.status || state.phase || 'idle';
+    const output = state.terminalBody || '';
+    return {
+        agentId,
+        title,
+        role: '',
+        subtask: selectedDetails?.assignment || selectedNode?.assignment || '',
+        mode: 'relay',
+        modeLabel: 'Relay transcript',
+        tone: new Set(['blocked', 'error', 'failed']).has(status.trim().toLowerCase())
+            ? 'attention'
+            : new Set(['assigned', 'planning', 'reviewing', 'waiting']).has(status.trim().toLowerCase())
+                ? 'watch'
+                : output.trim()
+                    ? 'healthy'
+                    : 'idle',
+        status,
+        statusDetail: selectedDetails?.statusReason || selectedNode?.statusReason || '',
+        provider: selectedDetails?.provider || selectedNode?.provider || '',
+        backend: selectedDetails?.backend || selectedNode?.backend || '',
+        cwd: '',
+        launchCommand: '',
+        traceVisible: state.terminalShowLowSignal,
+        traceLabel: state.terminalShowLowSignal ? 'Trace shown' : 'Trace filtered',
+        output,
+        lineCount: output.trim() ? output.split(/\r?\n/).length : 0,
+        canSendInput: Boolean(agentId),
+        canStop: false,
+        canRestart: false,
+        canRefresh: true,
+        canToggleTrace: true,
+        relayHint: 'This terminal is backed by the Team App automation contract, so input is relayed and restart/stop stay disabled here.',
+        emptyText: agentId
+            ? 'No relay transcript has been captured for this agent yet.'
+            : 'Select an agent terminal before opening the Agent Terminal panel.',
+    };
 }
 
 export class TeamAppClient implements WizardShellClient {
@@ -415,6 +462,35 @@ export class TeamAppClient implements WizardShellClient {
             text,
         }, DEFAULT_TIMEOUT_MS, false);
         return this.refresh({ autoLaunch: false });
+    }
+
+    async openAgentTerminal(agentId?: string): Promise<TeamAppShellState> {
+        const targetId = agentId || this.getState().selectedTerminalAgentId || this.getState().selectedAgentId;
+        if (!targetId) {
+            throw new Error('Select an agent before opening the Agent Terminal.');
+        }
+        await this.selectTerminalAgent(targetId);
+        AgentOutputPanel.openShared(this.context, this, (state) => {
+            const snapshot = relaySnapshotFromState(state);
+            return {
+                key: `relay:${snapshot.agentId}:${snapshot.traceVisible ? 'trace' : 'filtered'}`,
+                snapshot,
+                sendInput: async (text: string) => {
+                    await this.sendTerminalText(text, snapshot.agentId);
+                },
+                refresh: async () => {
+                    await this.refresh({ autoLaunch: false });
+                },
+                toggleTrace: async (enabled: boolean) => {
+                    await this.setTerminalLowSignal(enabled);
+                },
+            } satisfies AgentTerminalSession;
+        });
+        return this.getState();
+    }
+
+    async inspectAgentTerminal(_agentId?: string): Promise<Record<string, unknown>> {
+        return AgentOutputPanel.inspect();
     }
 
     async setAgentModelOverride(model: string, agentId?: string): Promise<TeamAppShellState> {

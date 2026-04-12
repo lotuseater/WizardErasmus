@@ -890,6 +890,12 @@ def suite_requests_for(suite: str, state: dict | None = None) -> list[tuple[str,
             })),
             ("inspectWizardState", ""),
             ("inspectWizardShellPresentation", ""),
+            ("executeCommand", json.dumps({
+                "command": "wizard-erasmus.openSelectedAgentTerminal",
+            })),
+            ("executeCommand", json.dumps({
+                "command": "wizard-erasmus.inspectAgentTerminal",
+            })),
             ("inspectWizardSessionTree", ""),
             ("executeCommand", json.dumps({
                 "command": "wizard-erasmus.showAttentionAgents",
@@ -981,6 +987,20 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         return {
             "ok": False,
             "reason": "missing wizard inspectSessionTree result",
+        }
+
+    agent_terminal_result = next(
+        (
+            item for item in results
+            if item.get("action") == "executeCommand"
+            and item.get("payload", {}).get("executed") == "wizard-erasmus.inspectAgentTerminal"
+        ),
+        None,
+    )
+    if agent_terminal_result is None:
+        return {
+            "ok": False,
+            "reason": "missing wizard inspectAgentTerminal result",
         }
 
     wait_results = [
@@ -1163,6 +1183,19 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
     rendered_terminal_lane_ok = (
         not selected_terminal_ok
         or bool(rendered_summary.get("showsSelectedTerminalAgent"))
+    )
+    agent_terminal_payload = agent_terminal_result.get("payload", {}).get("result", {})
+    agent_terminal_open_ok = bool(agent_terminal_payload.get("open"))
+    agent_terminal_visible_ok = bool(agent_terminal_payload.get("visible"))
+    agent_terminal_mode_ok = str(agent_terminal_payload.get("mode", "") or "") in {"local-live", "relay", "fixed-local"}
+    agent_terminal_agent_ok = (
+        not selected_terminal_ok
+        or str(agent_terminal_payload.get("agentId", "") or "").startswith("worker-")
+    )
+    agent_terminal_controls_ok = bool(
+        agent_terminal_payload.get("canSendInput")
+        and agent_terminal_payload.get("canRefresh")
+        and agent_terminal_payload.get("canToggleTrace")
     )
     chat_panel_ok = bool(presentation.get("hasChatPanel")) and (
         bool(presentation.get("chatHasContent")) or bool(presentation.get("chatPlaceholderVisible"))
@@ -1399,6 +1432,11 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
             and rendered_terminal_selector_ok
             and rendered_content_evidence_ok
             and rendered_terminal_lane_ok
+            and agent_terminal_open_ok
+            and agent_terminal_visible_ok
+            and agent_terminal_mode_ok
+            and agent_terminal_agent_ok
+            and agent_terminal_controls_ok
             and chat_panel_ok
             and summary_panel_ok
             and terminal_panel_ok
@@ -1450,6 +1488,11 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         "rendered_terminal_selector_ok": rendered_terminal_selector_ok,
         "rendered_content_evidence_ok": rendered_content_evidence_ok,
         "rendered_terminal_lane_ok": rendered_terminal_lane_ok,
+        "agent_terminal_open_ok": agent_terminal_open_ok,
+        "agent_terminal_visible_ok": agent_terminal_visible_ok,
+        "agent_terminal_mode_ok": agent_terminal_mode_ok,
+        "agent_terminal_agent_ok": agent_terminal_agent_ok,
+        "agent_terminal_controls_ok": agent_terminal_controls_ok,
         "chat_panel_ok": chat_panel_ok,
         "summary_panel_ok": summary_panel_ok,
         "terminal_panel_ok": terminal_panel_ok,

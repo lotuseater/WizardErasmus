@@ -98,7 +98,19 @@
       },
       {
         "command": "wizard-erasmus.selectTerminalAgent",
-        "title": "Wizard: Show Agent Terminal"
+        "title": "Wizard: Select Shell Terminal Lane"
+      },
+      {
+        "command": "wizard-erasmus.openAgentTerminal",
+        "title": "Wizard: Open Agent Terminal"
+      },
+      {
+        "command": "wizard-erasmus.openSelectedAgentTerminal",
+        "title": "Wizard: Open Selected Agent Terminal"
+      },
+      {
+        "command": "wizard-erasmus.inspectAgentTerminal",
+        "title": "Wizard: Inspect Agent Terminal"
       },
       {
         "command": "wizard-erasmus.setSelectedAgentModel",
@@ -285,6 +297,11 @@
           "command": "wizard-erasmus.selectTerminalAgent",
           "when": "view == wizard-erasmus.teams && viewItem == wizard-agent",
           "group": "inline@2"
+        },
+        {
+          "command": "wizard-erasmus.openAgentTerminal",
+          "when": "view == wizard-erasmus.teams && viewItem == wizard-agent",
+          "group": "inline@3"
         },
         {
           "command": "wizard-erasmus.interruptSelectedAgent",

@@ -17,6 +17,8 @@ export interface WizardShellClient extends vscode.Disposable {
     selectAgent(agentId: string, switchToTerminal?: boolean): Promise<TeamAppShellState>;
     selectTerminalAgent(agentId: string): Promise<TeamAppShellState>;
     sendTerminalText(text: string, agentId?: string): Promise<TeamAppShellState>;
+    openAgentTerminal(agentId?: string): Promise<TeamAppShellState>;
+    inspectAgentTerminal(agentId?: string): Promise<Record<string, unknown>>;
     setAgentModelOverride(model: string, agentId?: string): Promise<TeamAppShellState>;
     setTerminalLowSignal(enabled: boolean): Promise<TeamAppShellState>;
     setStartupProfile(update: TeamAppStartupProfileUpdate): Promise<TeamAppShellState>;

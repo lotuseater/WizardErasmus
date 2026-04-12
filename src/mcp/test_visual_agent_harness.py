@@ -125,6 +125,8 @@ def test_suite_requests_for_returns_expected_steps():
         "sendWizardTerminalText",
         "inspectWizardState",
         "inspectWizardShellPresentation",
+        "executeCommand",
+        "executeCommand",
         "inspectWizardSessionTree",
         "executeCommand",
         "inspectWizardSessionTree",
@@ -147,6 +149,8 @@ def test_suite_requests_for_returns_expected_steps():
     assert json.loads(wizard_steps[21][1])["text"] == "status after restore"
     actions = [action for action, _ in wizard_steps]
     first_tree = actions.index("inspectWizardSessionTree")
+    assert json.loads(wizard_steps[first_tree - 2][1])["command"] == "wizard-erasmus.openSelectedAgentTerminal"
+    assert json.loads(wizard_steps[first_tree - 1][1])["command"] == "wizard-erasmus.inspectAgentTerminal"
     assert actions[first_tree + 1] == "executeCommand"
     assert actions[first_tree + 2] == "inspectWizardSessionTree"
     assert actions[first_tree + 3] == "executeCommand"
@@ -669,6 +673,27 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                 },
         },
         {
+            "action": "executeCommand",
+            "payload": {
+                "executed": "wizard-erasmus.inspectAgentTerminal",
+                "result": {
+                    "open": True,
+                    "visible": True,
+                    "agentId": "worker-1",
+                    "title": "Agent Terminal: worker 1",
+                    "mode": "local-live",
+                    "canSendInput": True,
+                    "canStop": True,
+                    "canRestart": True,
+                    "canRefresh": True,
+                    "canToggleTrace": True,
+                    "traceVisible": True,
+                    "outputLength": 120,
+                    "lineCount": 6,
+                },
+            },
+        },
+        {
             "action": "inspectWizardSessionTree",
             "payload": {
                 "executed": "wizard-erasmus.inspectSessionTree",
@@ -815,6 +840,11 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
     assert validation["rendered_terminal_selector_ok"] is True
     assert validation["rendered_content_evidence_ok"] is True
     assert validation["rendered_terminal_lane_ok"] is True
+    assert validation["agent_terminal_open_ok"] is True
+    assert validation["agent_terminal_visible_ok"] is True
+    assert validation["agent_terminal_mode_ok"] is True
+    assert validation["agent_terminal_agent_ok"] is True
+    assert validation["agent_terminal_controls_ok"] is True
     assert validation["stdin_wait_banner_seen"] is True
     assert validation["terminal_progress_seen"] is True
     assert validation["stdin_wait_banner_ok"] is True
@@ -942,6 +972,27 @@ def test_validate_suite_results_rejects_nonlocal_wizard_instance(tmp_path):
                 },
             },
         },
+        {
+            "action": "executeCommand",
+            "payload": {
+                "executed": "wizard-erasmus.inspectAgentTerminal",
+                "result": {
+                    "open": False,
+                    "visible": False,
+                    "agentId": "",
+                    "title": "",
+                    "mode": "",
+                    "canSendInput": False,
+                    "canStop": False,
+                    "canRestart": False,
+                    "canRefresh": False,
+                    "canToggleTrace": False,
+                    "traceVisible": False,
+                    "outputLength": 0,
+                    "lineCount": 0,
+                },
+            },
+        },
     ])
 
     assert validation["ok"] is False
@@ -955,6 +1006,11 @@ def test_validate_suite_results_rejects_nonlocal_wizard_instance(tmp_path):
     assert validation["rendered_terminal_selector_ok"] is True
     assert validation["rendered_content_evidence_ok"] is False
     assert validation["rendered_terminal_lane_ok"] is True
+    assert validation["agent_terminal_open_ok"] is False
+    assert validation["agent_terminal_visible_ok"] is False
+    assert validation["agent_terminal_mode_ok"] is False
+    assert validation["agent_terminal_agent_ok"] is True
+    assert validation["agent_terminal_controls_ok"] is False
     assert validation["tree_root_ok"] is False
     assert validation["tree_agents_ok"] is False
     assert validation["tree_active_instances_ok"] is False
