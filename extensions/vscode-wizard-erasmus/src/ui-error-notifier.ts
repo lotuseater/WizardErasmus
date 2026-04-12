@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 
 const DUPLICATE_ERROR_WINDOW_MS = 8_000;
 const NOISY_RECOVERY_WINDOW_MS = 30_000;
+const NOISY_RECOVERY_GROUP_WINDOW_MS = 120_000;
 
 export interface ErrorNotifier {
     show(message: string): Promise<void>;
@@ -43,8 +44,17 @@ function duplicateWindowMs(messageKey: string): number {
     return DUPLICATE_ERROR_WINDOW_MS;
 }
 
+function isNoisyRecoveryKey(messageKey: string): boolean {
+    return (
+        messageKey.startsWith('recovery-action-failed:')
+        || messageKey === 'wizard-session:no-longer-available'
+        || messageKey === 'worker-restart-did-not-recover'
+    );
+}
+
 export function createUiErrorNotifier(log?: { appendLine(message: string): void }): ErrorNotifier {
     const lastShownAt = new Map<string, number>();
+    let lastNoisyRecoveryAt = 0;
 
     return {
         async show(message: string): Promise<void> {
@@ -60,7 +70,14 @@ export function createUiErrorNotifier(log?: { appendLine(message: string): void 
                 log?.appendLine(`[wizard-erasmus] suppressed duplicate error popup: ${trimmed}`);
                 return;
             }
+            if (isNoisyRecoveryKey(messageKey) && now - lastNoisyRecoveryAt < NOISY_RECOVERY_GROUP_WINDOW_MS) {
+                log?.appendLine(`[wizard-erasmus] suppressed noisy recovery popup: ${trimmed}`);
+                return;
+            }
             lastShownAt.set(messageKey, now);
+            if (isNoisyRecoveryKey(messageKey)) {
+                lastNoisyRecoveryAt = now;
+            }
             await vscode.window.showErrorMessage(trimmed);
         },
     };

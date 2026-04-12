@@ -63,4 +63,16 @@ describe('ui error notifier', () => {
             harness.restore();
         }
     });
+
+    it('throttles different noisy recovery messages as one group', async () => {
+        const harness = loadNotifierHarness();
+        try {
+            const notifier = harness.notifier.createUiErrorNotifier();
+            await notifier.show('Recovery action failed: Instance not found');
+            await notifier.show('worker-123: Restart did not recover the worker.');
+            assert.deepEqual(harness.shown, ['Recovery action failed: Instance not found']);
+        } finally {
+            harness.restore();
+        }
+    });
 });
