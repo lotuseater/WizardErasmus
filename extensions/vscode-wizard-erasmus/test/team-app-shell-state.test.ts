@@ -171,6 +171,22 @@ describe('team-app shell state', () => {
         assert.match(presentation.guidanceStatusSnippet, /worker-2 paused/i);
         assert.match(presentation.guidanceNextActionSnippet, /auto-retry|resume paused work/i);
         assert.match(presentation.guidanceRecoverySnippet, /automatic/i);
+
+        const html = renderTeamAppShell(
+            state,
+            {
+                asWebviewUri(uri: { toString(): string }) {
+                    return { toString: () => uri.toString() };
+                },
+            } as never,
+            {
+                path: '/tmp/extension',
+            } as never,
+        );
+
+        assert.match(html, /Recovery queue/i);
+        assert.match(html, /waiting for network/i);
+        assert.match(html, /Command override is active for new workers/i);
     });
 
     it('builds a disconnected shell state with the runtime hint', () => {
@@ -181,6 +197,7 @@ describe('team-app shell state', () => {
         assert.equal(state.runtimeMode, 'console');
         assert.equal(state.runtimePath, '/repo/build-host/wizard_team_app_console');
         assert.match(state.statusLine, /Launch it/);
+        assert.equal(state.startupProfile.launcherPreset, 'codex');
     });
 
     it('describes shell presentation from the mapped shell state', () => {

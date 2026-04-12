@@ -274,7 +274,7 @@ export function buildLocalAgentLaunchSpec(options: {
     dangerousMode?: boolean;
 }): LocalAgentLaunchSpec {
     const parsed = parseCommandInvocation(options.cli);
-    const cli = parsed.executable || options.cli.trim() || 'claude';
+    const cli = parsed.executable || options.cli.trim() || 'codex';
     const binary = launcherFamily(options.cli);
     const model = options.model?.trim() || '';
     const reasoningEffort = options.reasoningEffort?.trim() || '';
@@ -394,7 +394,7 @@ export class WizardService {
             logsPath: config.get<string>('claude.logsPath', '').trim(),
         };
         const team: TeamBootstrapSettings = {
-            workerLaunchCommand: config.get<string>('team.workerLaunchCommand', 'claude').trim() || 'claude',
+            workerLaunchCommand: config.get<string>('team.workerLaunchCommand', 'codex').trim() || 'codex',
         };
         const recovery: RecoverySettings = {
             enabled: config.get<boolean>('recovery.enabled', true),
@@ -578,7 +578,7 @@ export class WizardService {
             // Spawn on-demand for agents registered in DB but not running locally
             const runtime = this.getRuntimeConfig();
             const launch = buildLocalAgentLaunchSpec({
-                cli: (options.launchCommand || agent.launch_command || runtime.team.workerLaunchCommand || 'claude').trim() || 'claude',
+                cli: (options.launchCommand || agent.launch_command || runtime.team.workerLaunchCommand || 'codex').trim() || 'codex',
                 prompt: options.prompt || agent.subtask || 'Report your current status.',
                 model: options.model,
                 reasoningEffort: options.reasoningEffort,
@@ -796,10 +796,10 @@ export class WizardService {
         }
 
         // Fallback: use Claude CLI instead of Codex
-        const claudeCmd = runtime.team.workerLaunchCommand || 'claude';
-        const claudeBinary = parseCommandBinary(claudeCmd);
-        if (claudeBinary && await this.commandExists(claudeBinary)) {
-            return { command: claudeCmd, fallback: true };
+        const fallbackCmd = runtime.team.workerLaunchCommand || 'codex';
+        const fallbackBinary = parseCommandBinary(fallbackCmd);
+        if (fallbackBinary && await this.commandExists(fallbackBinary)) {
+            return { command: fallbackCmd, fallback: true };
         }
 
         return { command: '', fallback: true };

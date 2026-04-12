@@ -256,6 +256,25 @@ function pendingResumeRows(entries: TeamAppPendingResumeAgent[]): string {
     `).join('');
 }
 
+function launcherPresetLabel(preset: string): string {
+    switch (preset) {
+        case 'codex':
+            return 'Codex';
+        case 'claude-code':
+            return 'Claude Code';
+        case 'claude-legacy':
+            return 'Claude (legacy)';
+        case 'custom-legacy':
+            return 'Custom (legacy)';
+        case 'gemini':
+            return 'Gemini';
+        case 'default':
+            return 'Default';
+        default:
+            return preset || 'the shared launcher';
+    }
+}
+
 function healthBadges(state: TeamAppShellState): string {
     const badges = [
         `Watchdog: ${state.watchdogState || 'unknown'}`,
@@ -740,8 +759,8 @@ export function renderTeamAppShell(
     const nonce = String(Date.now());
     const liveProgress = buildLiveProgressSnapshot(state);
     const launcherOptions = [
-        { value: 'claude-code', label: 'Claude Code' },
         { value: 'codex', label: 'Codex' },
+        { value: 'claude-code', label: 'Claude Code' },
         { value: 'claude-legacy', label: 'Claude (legacy)' },
         { value: 'custom-legacy', label: 'Custom (legacy)' },
         { value: 'gemini', label: 'Gemini' },
@@ -752,6 +771,9 @@ export function renderTeamAppShell(
     ];
     const presentation = describeTeamAppShellPresentation(state);
     const guidance = buildRuntimeGuidance(state, liveProgress);
+    const launcherHelpText = state.startupProfile.command.trim()
+        ? 'Command override is active for new workers. The extension will try that command first when it launches or resumes local lanes.'
+        : `The shell prefers ${launcherPresetLabel(state.startupProfile.launcherPreset)} for new workers. If that launcher is unavailable, the extension will try another installed launcher before failing.`;
     const guidanceButtons = [guidance.primaryAction, guidance.secondaryAction]
         .filter((entry): entry is NonNullable<typeof entry> => Boolean(entry))
         .map((entry, index) => `
@@ -867,6 +889,7 @@ export function renderTeamAppShell(
             <input id="startupDangerousMode" type="checkbox"${state.startupProfile.dangerousMode ? ' checked' : ''} />
             <span>Dangerous mode for the shared launcher</span>
         </label>
+        <p class="muted">${escapeHtml(launcherHelpText)}</p>
         <div class="action-row">
             <button class="btn btn-secondary" data-command="apply-startup-profile">Apply Startup Defaults</button>
         </div>
@@ -921,6 +944,12 @@ export function renderTeamAppShell(
                 [state.lastActivityEvent, state.lastActivityDetail].filter(Boolean).join(' · '),
             )}</p>` : ''}
             ${state.recentResultSummary ? `<pre class="content-block">${escapeHtml(state.recentResultSummary)}</pre>` : '<p class="muted">Recent result excerpts will appear here as the runtime progresses.</p>'}
+            <p class="muted"><strong>Recovery queue</strong></p>
+            ${pendingResumeRows(state.pendingResumeAgents)}
+            <p class="muted"><strong>Needs attention</strong></p>
+            ${listRows(liveProgress.blockerLines, 'No blocked lanes are visible right now.')}
+            <p class="muted"><strong>Open runtime risks</strong></p>
+            ${listRows(liveProgress.riskLines, 'No extra runtime risks are currently highlighted.')}
             <div class="action-row">
                 <button class="btn btn-secondary" data-command="force-oversight">Force Oversight</button>
                 <button class="btn btn-secondary" data-command="health-sweep">Run Health Sweep</button>

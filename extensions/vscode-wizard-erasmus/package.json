@@ -400,7 +400,7 @@
         },
         "wizard-erasmus.team.workerLaunchCommand": {
           "type": "string",
-          "default": "claude",
+          "default": "codex",
           "description": "Legacy setting retained for compatibility.",
           "deprecationMessage": "Deprecated in the in-editor runtime-shell extension. Use the in-editor Wizard runtime shell instead, or the standalone Wizard window only when you intentionally need a separate runtime."
         },

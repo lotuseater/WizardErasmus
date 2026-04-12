@@ -208,7 +208,7 @@ export const EMPTY_SHELL_STATE: TeamAppShellState = {
     teamMode: 'full',
     startupProfile: {
         teamMode: 'full',
-        launcherPreset: 'claude-code',
+        launcherPreset: 'codex',
         fenrusLauncherSelection: 'default',
         fenrusLauncherFollowsSharedProfile: true,
         dangerousMode: true,

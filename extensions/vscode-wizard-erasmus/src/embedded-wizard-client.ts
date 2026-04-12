@@ -135,11 +135,11 @@ function stringValue(value: unknown): string {
 function firstWorkspaceProfile(runtime: EmbeddedWizardService['getRuntimeConfig'] extends () => infer T ? T : never): TeamAppStartupProfile {
     return {
         teamMode: 'full',
-        launcherPreset: runtime.team.workerLaunchCommand || 'claude',
+        launcherPreset: runtime.team.workerLaunchCommand || 'codex',
         fenrusLauncherSelection: 'default',
         fenrusLauncherFollowsSharedProfile: true,
         dangerousMode: true,
-        command: runtime.team.workerLaunchCommand || 'claude',
+        command: runtime.team.workerLaunchCommand || 'codex',
         model: '',
         reasoningEffort: '',
     };
@@ -986,8 +986,8 @@ export class EmbeddedWizardClient implements WizardShellClient {
         this.restoredTerminalsByAgent = {};
         const runtime = this.service.getRuntimeConfig();
         const created = await this.service.createTeam(buildTeamName(prompt), prompt, {
-            workerLaunchCommand: workerLaunchCommand(this.startupProfile, runtime.team.workerLaunchCommand || 'claude'),
-            fenrusLaunchCommand: fenrusLaunchCommand(this.startupProfile, runtime.team.workerLaunchCommand || 'claude'),
+            workerLaunchCommand: workerLaunchCommand(this.startupProfile, runtime.team.workerLaunchCommand || 'codex'),
+            fenrusLaunchCommand: fenrusLaunchCommand(this.startupProfile, runtime.team.workerLaunchCommand || 'codex'),
             workerModel: this.startupProfile.model,
             workerReasoningEffort: this.startupProfile.reasoningEffort,
             dangerousMode: this.startupProfile.dangerousMode,
@@ -1055,7 +1055,7 @@ export class EmbeddedWizardClient implements WizardShellClient {
                 member,
                 this.startupProfile,
                 this.launcherOverrides[targetId],
-                runtime.team.workerLaunchCommand || 'claude',
+                runtime.team.workerLaunchCommand || 'codex',
             )
             : '';
         const launcherFamily = launcherFamilyFromCommand(launchCommand);
@@ -1245,7 +1245,7 @@ export class EmbeddedWizardClient implements WizardShellClient {
                 member,
                 this.startupProfile,
                 this.launcherOverrides[agentId],
-                runtime.team.workerLaunchCommand || 'claude',
+                runtime.team.workerLaunchCommand || 'codex',
             );
             const launcherFamily = launcherFamilyFromCommand(launchCommand);
             const existingProcess = this.service.processRegistry.get(agentId);
