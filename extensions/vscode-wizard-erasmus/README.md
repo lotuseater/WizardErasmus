@@ -11,6 +11,7 @@ selection, and terminal transcripts inside VS Code.
 - starts a fresh Wizard session from the sidebar shell
 - keeps the live chat transcript in VS Code
 - shows the active summary and recent result snippets
+- adds an at-a-glance overview strip for lane counts, runtime health, access state, and latest evidence
 - adds a live-progress view so completed lanes, blockers, and open risks are visible mid-run
 - keeps a dedicated recovery queue visible so paused resumes, attention lanes, and runtime risks stay readable
 - surfaces MCP and project-trust blockers directly in the shell guidance instead of hiding them in raw runtime tokens
@@ -55,6 +56,7 @@ Use `wizard-erasmus.teamApp.mode` to choose the runtime path:
 - If the preferred launcher is unavailable, the extension tries another installed launcher before failing.
 - The startup panel in the shell shows both the shared launcher settings and the runtime note explaining that fallback behavior.
 - When MCP setup or project trust blocks a run, the shell guidance and health section explain the blocker in plain language.
+- The shell now keeps its overview counts aligned with the Sessions tree through shared status helpers, which makes the UI easier to trust and easier to test.
 
 ## Compatibility Notes
 

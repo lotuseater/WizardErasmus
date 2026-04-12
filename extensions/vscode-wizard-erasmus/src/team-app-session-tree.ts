@@ -1,37 +1,16 @@
 import * as vscode from 'vscode';
 
 import { TeamAppActiveInstance, TeamAppAgentNode, TeamAppRecentRestoreEntry, TeamAppShellState } from './team-app-types';
+import {
+    countAgentProgress,
+    flattenAgentTree,
+    isActiveAgentStatus,
+    isBlockedAgentStatus,
+    isCompletedAgentStatus,
+} from './team-app-shell-metrics';
 import { WizardShellClient } from './wizard-shell-client';
 
 export type AgentTreeFilter = 'all' | 'active' | 'attention';
-
-function flattenAgents(agents: TeamAppAgentNode[]): TeamAppAgentNode[] {
-    const flattened: TeamAppAgentNode[] = [];
-    const visit = (items: TeamAppAgentNode[]) => {
-        for (const item of items) {
-            flattened.push(item);
-            visit(item.children);
-        }
-    };
-    visit(agents);
-    return flattened;
-}
-
-function normalizeStatus(status: string): string {
-    return status.trim().toLowerCase();
-}
-
-function isCompletedStatus(status: string): boolean {
-    return new Set(['done', 'completed', 'complete', 'finished']).has(normalizeStatus(status));
-}
-
-function isBlockedStatus(status: string): boolean {
-    return new Set(['paused', 'error', 'blocked', 'stuck', 'failed']).has(normalizeStatus(status));
-}
-
-function isActiveStatus(status: string): boolean {
-    return new Set(['working', 'running', 'reviewing', 'supervising', 'synthesizing', 'planning']).has(normalizeStatus(status));
-}
 
 function filterLabel(filter: AgentTreeFilter): string {
     if (filter === 'active') {
@@ -45,15 +24,15 @@ function filterLabel(filter: AgentTreeFilter): string {
 
 function matchesAgentFilter(agent: TeamAppAgentNode, filter: AgentTreeFilter): boolean {
     if (filter === 'attention') {
-        return agent.needsAttention || isBlockedStatus(agent.status);
+        return agent.needsAttention || isBlockedAgentStatus(agent.status);
     }
     if (filter === 'active') {
         return (
-            isActiveStatus(agent.status)
+            isActiveAgentStatus(agent.status)
             || agent.waitingForServer
             || agent.approvalState === 'starting locally'
-            || normalizeStatus(agent.protocolState).includes('waiting')
-            || normalizeStatus(agent.protocolState).includes('progress')
+            || agent.protocolState.trim().toLowerCase().includes('waiting')
+            || agent.protocolState.trim().toLowerCase().includes('progress')
         );
     }
     return true;
@@ -77,14 +56,7 @@ function filterAgentTree(agents: TeamAppAgentNode[], filter: AgentTreeFilter): T
 }
 
 function progressCounts(agents: TeamAppAgentNode[]) {
-    const flattened = flattenAgents(agents);
-    return {
-        total: flattened.length,
-        active: flattened.filter((agent) => isActiveStatus(agent.status)).length,
-        blocked: flattened.filter((agent) => agent.needsAttention || isBlockedStatus(agent.status)).length,
-        completed: flattened.filter((agent) => isCompletedStatus(agent.status)).length,
-        waiting: flattened.filter((agent) => agent.waitingForServer).length,
-    };
+    return countAgentProgress(agents);
 }
 
 function summarizeSession(state: TeamAppShellState): string {
@@ -164,17 +136,7 @@ function sessionTooltip(state: TeamAppShellState): string {
 }
 
 function countAttention(agents: TeamAppAgentNode[]): number {
-    let total = 0;
-    const visit = (items: TeamAppAgentNode[]) => {
-        for (const item of items) {
-            if (item.needsAttention) {
-                total += 1;
-            }
-            visit(item.children);
-        }
-    };
-    visit(agents);
-    return total;
+    return flattenAgentTree(agents).filter((agent) => agent.needsAttention).length;
 }
 
 function restoreDescription(entry: TeamAppRecentRestoreEntry): string {
@@ -293,9 +255,9 @@ class AgentNode extends vscode.TreeItem {
                 ? 'warning'
                 : (agent.waitingForServer
                     ? 'sync~spin'
-                    : (isCompletedStatus(agent.status)
+                    : (isCompletedAgentStatus(agent.status)
                         ? 'pass'
-                        : (isActiveStatus(agent.status) ? 'play' : 'terminal'))),
+                        : (isActiveAgentStatus(agent.status) ? 'play' : 'terminal'))),
         );
         this.command = {
             command: 'wizard-erasmus.focusAgent',

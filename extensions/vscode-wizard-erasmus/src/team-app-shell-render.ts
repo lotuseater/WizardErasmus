@@ -1,6 +1,13 @@
 import * as vscode from 'vscode';
 
 import { TeamAppActiveInstance, TeamAppAgentNode, TeamAppPendingResumeAgent, TeamAppRecentRestoreEntry, TeamAppShellState } from './team-app-types';
+import {
+    countAgentProgress,
+    flattenAgentTree,
+    isActiveAgentStatus,
+    isBlockedAgentStatus,
+    isCompletedAgentStatus,
+} from './team-app-shell-metrics';
 
 export interface TeamAppShellPresentation {
     sessionTitle: string;
@@ -56,6 +63,7 @@ export interface TeamAppShellPresentation {
 
 export interface TeamAppRenderedHtmlSummary {
     hasHeroSection: boolean;
+    hasOverviewSection: boolean;
     hasRuntimeToolbar: boolean;
     hasRuntimeGuidanceSection: boolean;
     hasStartupDefaultsSection: boolean;
@@ -70,6 +78,8 @@ export interface TeamAppRenderedHtmlSummary {
     hasPrimaryLaunchControl: boolean;
     hasSecondaryLaunchControl: boolean;
     hasAttachLatestControl: boolean;
+    hasOverviewCards: boolean;
+    overviewCardCount: number;
     hasTerminalSelectorControl: boolean;
     hasLiveLaneCards: boolean;
     liveLaneCardCount: number;
@@ -120,6 +130,13 @@ interface RuntimeGuidance {
         command: string;
         label: string;
     };
+}
+
+interface OverviewCard {
+    label: string;
+    value: string;
+    detail: string;
+    tone: 'neutral' | 'healthy' | 'watch' | 'attention';
 }
 
 function humanizeStatusToken(token: string): string {
@@ -209,48 +226,12 @@ function agentButtons(agents: TeamAppAgentNode[]): string {
     return agents.map((agent) => render(agent)).join('');
 }
 
-function flattenAgents(agents: TeamAppAgentNode[]): TeamAppAgentNode[] {
-    const flattened: TeamAppAgentNode[] = [];
-    const visit = (items: TeamAppAgentNode[]) => {
-        for (const item of items) {
-            flattened.push(item);
-            visit(item.children);
-        }
-    };
-    visit(agents);
-    return flattened;
-}
-
-function normalizeStatus(status: string): string {
-    return status.trim().toLowerCase();
-}
-
-function isCompletedStatus(status: string): boolean {
-    return new Set(['done', 'completed', 'complete', 'finished']).has(normalizeStatus(status));
-}
-
-function isBlockedStatus(status: string): boolean {
-    return new Set(['paused', 'error', 'blocked', 'stuck', 'failed']).has(normalizeStatus(status));
-}
-
-function isActiveStatus(status: string): boolean {
-    return new Set([
-        'working',
-        'running',
-        'reviewing',
-        'supervising',
-        'synthesizing',
-        'assigned',
-        'planning',
-    ]).has(normalizeStatus(status));
-}
-
 function isFenrusAgentId(agentId: string): boolean {
     return /^fenrus(?:-|$)/i.test(agentId.trim());
 }
 
 function terminalAgentButtons(state: TeamAppShellState): string {
-    return flattenAgents(state.agents).map((agent) => `
+    return flattenAgentTree(state.agents).map((agent) => `
         <button
             class="agent-chip${agent.id === state.selectedTerminalAgentId ? ' selected' : ''}${agent.needsAttention ? ' attention' : ''}"
             data-command="select-terminal-agent"
@@ -403,6 +384,63 @@ function selectedAgentPanel(state: TeamAppShellState): string {
     `;
 }
 
+function overviewCards(state: TeamAppShellState, liveProgress: LiveProgressSnapshot): OverviewCard[] {
+    const counts = countAgentProgress(state.agents);
+    const healthTone: OverviewCard['tone'] = state.openIncidentCount > 0
+        || state.pendingResumeCount > 0
+        || state.trustStatus === 'prompt_required'
+        || state.trustStatus === 'denied'
+        || state.trustStatus === 'write_failed'
+        || hasBlockingMcpStatus(state.mcpStatus)
+        ? 'attention'
+        : !state.networkAvailable || counts.waiting > 0
+            ? 'watch'
+            : 'healthy';
+    const selectedTitle = state.selectedAgentDetails?.title
+        || state.selectedAgentId
+        || 'No agent selected';
+    return [
+        {
+            label: 'Agents',
+            value: String(counts.total),
+            detail: `${counts.active} active · ${counts.blocked} blocked · ${counts.waiting} waiting`,
+            tone: counts.blocked > 0 ? 'attention' : counts.active > 0 || counts.waiting > 0 ? 'watch' : 'neutral',
+        },
+        {
+            label: 'Selected',
+            value: selectedTitle,
+            detail: state.selectedAgentDetails?.assignment
+                ? snippet(state.selectedAgentDetails.assignment, 120)
+                : 'Pick a lane to see assignment and terminal context.',
+            tone: state.selectedAgentDetails?.needsAttention ? 'attention' : 'neutral',
+        },
+        {
+            label: 'Runtime Health',
+            value: state.openIncidentCount > 0 || state.pendingResumeCount > 0
+                ? `${state.openIncidentCount} incidents · ${state.pendingResumeCount} pending`
+                : state.networkAvailable
+                    ? 'Healthy'
+                    : 'Network degraded',
+            detail: `Watchdog ${state.watchdogState || 'unknown'} · ${state.stateAuditRunning ? 'state audit running' : 'state audit idle'}`,
+            tone: healthTone,
+        },
+        {
+            label: 'Access & Restore',
+            value: `MCP ${humanizeStatusToken(state.mcpStatus || 'not_checked')} · Trust ${humanizeStatusToken(state.trustStatus || 'not_checked')}`,
+            detail: `${state.activeInstanceCount} active instance${state.activeInstanceCount === 1 ? '' : 's'} · ${state.recentRestoreSessions.length} restore point${state.recentRestoreSessions.length === 1 ? '' : 's'}`,
+            tone: hasBlockingMcpStatus(state.mcpStatus) || ['prompt_required', 'denied', 'write_failed'].includes(state.trustStatus)
+                ? 'attention'
+                : 'neutral',
+        },
+        {
+            label: 'Latest Evidence',
+            value: liveProgress.latestVerifiedText ? 'Verified output' : 'Awaiting output',
+            detail: liveProgress.evidenceSnippet || 'The shell will surface completed work, blockers, or verified output here.',
+            tone: liveProgress.blockedCount > 0 ? 'attention' : liveProgress.waitingCount > 0 ? 'watch' : 'healthy',
+        },
+    ];
+}
+
 function snippet(value: string, maxLength = 140): string {
     const trimmed = value.replace(/\s+/g, ' ').trim();
     if (trimmed.length <= maxLength) {
@@ -435,11 +473,11 @@ function liveProgressLaneRows(lanes: LiveProgressSnapshot['laneCards']): string 
 }
 
 function buildLiveProgressSnapshot(state: TeamAppShellState): LiveProgressSnapshot {
-    const agents = flattenAgents(state.agents);
+    const agents = flattenAgentTree(state.agents);
     const workerAgents = agents.filter((agent) =>
         !new Set(['wizard-main', 'erasmus']).has(agent.id) && !isFenrusAgentId(agent.id));
-    const completedAgents = agents.filter((agent) => isCompletedStatus(agent.status));
-    const blockedAgents = agents.filter((agent) => agent.needsAttention || isBlockedStatus(agent.status));
+    const completedAgents = agents.filter((agent) => isCompletedAgentStatus(agent.status));
+    const blockedAgents = agents.filter((agent) => agent.needsAttention || isBlockedAgentStatus(agent.status));
     const waitingAgents = agents.filter((agent) => agent.waitingForServer);
     const pendingResumeAgentIds = new Set(state.pendingResumeAgents.map((entry) => entry.agentId));
     const laneCards = workerAgents.map((agent) => ({
@@ -503,8 +541,8 @@ function buildLiveProgressSnapshot(state: TeamAppShellState): LiveProgressSnapsh
 }
 
 function buildRuntimeGuidance(state: TeamAppShellState, liveProgress: LiveProgressSnapshot): RuntimeGuidance {
-    const agents = flattenAgents(state.agents);
-    const blockedAgent = agents.find((agent) => agent.needsAttention || isBlockedStatus(agent.status));
+    const agents = flattenAgentTree(state.agents);
+    const blockedAgent = agents.find((agent) => agent.needsAttention || isBlockedAgentStatus(agent.status));
     const firstPendingResume = state.pendingResumeAgents[0];
     const environmentIssues = environmentIssueLines(state);
 
@@ -663,7 +701,7 @@ function buildRuntimeGuidance(state: TeamAppShellState, liveProgress: LiveProgre
         };
     }
 
-    if (normalizeStatus(state.phase) === 'idle') {
+    if (state.phase.trim().toLowerCase() === 'idle') {
         return {
             severity: 'healthy',
             statusText: 'The in-editor runtime is idle and ready for work.',
@@ -686,18 +724,6 @@ function buildRuntimeGuidance(state: TeamAppShellState, liveProgress: LiveProgre
             label: 'Refresh',
         },
     };
-}
-
-function countAgents(agents: TeamAppAgentNode[]): number {
-    let total = 0;
-    const visit = (items: TeamAppAgentNode[]) => {
-        for (const agent of items) {
-            total += 1;
-            visit(agent.children);
-        }
-    };
-    visit(agents);
-    return total;
 }
 
 function runtimeModeLabel(runtimeMode: string): string {
@@ -749,11 +775,12 @@ export function describeTeamAppShellPresentation(state: TeamAppShellState): Team
     const selectedAgentReviewSnippet = state.selectedAgentDetails?.latestReview
         ? snippet(state.selectedAgentDetails.latestReview)
         : '';
-    const flattenedAgents = flattenAgents(state.agents);
+    const flattenedAgents = flattenAgentTree(state.agents);
     const latestChatLine = state.chat.length > 0 ? state.chat[state.chat.length - 1] : undefined;
     const labels = launchLabels(state.runtimeMode);
     const liveProgress = buildLiveProgressSnapshot(state);
     const guidance = buildRuntimeGuidance(state, liveProgress);
+    const counts = countAgentProgress(state.agents);
     return {
         sessionTitle: state.sessionTitle,
         runtimeMode: state.runtimeMode,
@@ -782,7 +809,7 @@ export function describeTeamAppShellPresentation(state: TeamAppShellState): Team
         guidanceNextActionSnippet: snippet(guidance.nextActionText),
         guidanceRecoverySnippet: snippet(guidance.recoveryText),
         terminalTraceVisible: state.terminalShowLowSignal,
-        agentCount: countAgents(state.agents),
+        agentCount: counts.total,
         activeInstanceCount: state.activeInstances.length,
         recentRestoreCount: state.recentRestoreSessions.length,
         hasChatPanel: true,
@@ -828,6 +855,7 @@ export function summarizeRenderedTeamAppShell(
     ];
     return {
         hasHeroSection: html.includes('data-shell-section="hero"'),
+        hasOverviewSection: html.includes('data-shell-section="overview"'),
         hasRuntimeToolbar: html.includes('data-shell-section="runtime-toolbar"'),
         hasRuntimeGuidanceSection: html.includes('data-shell-section="runtime-guidance"'),
         hasStartupDefaultsSection: html.includes('data-shell-section="startup-defaults"'),
@@ -842,6 +870,8 @@ export function summarizeRenderedTeamAppShell(
         hasPrimaryLaunchControl: html.includes('data-shell-control="launch-primary"'),
         hasSecondaryLaunchControl: html.includes('data-shell-control="launch-secondary"'),
         hasAttachLatestControl: html.includes('data-shell-control="attach-latest"'),
+        hasOverviewCards: html.includes('class="overview-card'),
+        overviewCardCount: html.match(/class="overview-card/g)?.length ?? 0,
         hasTerminalSelectorControl: html.includes('data-shell-control="terminal-selector"'),
         hasLiveLaneCards: html.includes('data-live-progress-agent="'),
         liveLaneCardCount: html.match(/data-live-progress-agent="/g)?.length ?? 0,
@@ -884,6 +914,7 @@ export function renderTeamAppShell(
     ];
     const presentation = describeTeamAppShellPresentation(state);
     const guidance = buildRuntimeGuidance(state, liveProgress);
+    const overview = overviewCards(state, liveProgress);
     const launcherHelpText = state.startupProfile.command.trim()
         ? 'Command override is active for new workers. The extension will try that command first when it launches or resumes local lanes.'
         : `The shell prefers ${launcherPresetLabel(state.startupProfile.launcherPreset)} for new workers. If that launcher is unavailable, the extension will try another installed launcher before failing.`;
@@ -920,6 +951,16 @@ export function renderTeamAppShell(
             ${state.automationPrefix ? `<span class="badge">${escapeHtml(state.automationPrefix)}</span>` : ''}
         </div>
     </header>
+
+    <section class="overview-grid fade-in" data-shell-section="overview">
+        ${overview.map((card) => `
+            <article class="overview-card overview-${escapeHtml(card.tone)}">
+                <p class="eyebrow">${escapeHtml(card.label)}</p>
+                <p class="overview-value">${escapeHtml(card.value)}</p>
+                <p class="muted">${escapeHtml(card.detail)}</p>
+            </article>
+        `).join('')}
+    </section>
 
     <section class="panel-section fade-in guidance-strip guidance-${escapeHtml(guidance.severity)}" data-shell-section="runtime-guidance">
         <p class="eyebrow">Runtime Guidance</p>

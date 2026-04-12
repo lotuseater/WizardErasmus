@@ -285,6 +285,7 @@ describe('team-app shell state', () => {
         const renderedSummary = summarizeRenderedTeamAppShell(html, presentation);
 
         assert.equal(renderedSummary.hasHeroSection, true);
+        assert.equal(renderedSummary.hasOverviewSection, true);
         assert.equal(renderedSummary.hasRuntimeToolbar, true);
         assert.equal(renderedSummary.hasRuntimeGuidanceSection, true);
         assert.equal(renderedSummary.hasStartupDefaultsSection, true);
@@ -299,6 +300,8 @@ describe('team-app shell state', () => {
         assert.equal(renderedSummary.hasPrimaryLaunchControl, true);
         assert.equal(renderedSummary.hasSecondaryLaunchControl, true);
         assert.equal(renderedSummary.hasAttachLatestControl, true);
+        assert.equal(renderedSummary.hasOverviewCards, true);
+        assert.equal(renderedSummary.overviewCardCount, 5);
         assert.equal(renderedSummary.hasTerminalSelectorControl, true);
         assert.equal(renderedSummary.hasLiveLaneCards, true);
         assert.equal(renderedSummary.liveLaneCardCount, 1);
@@ -336,6 +339,8 @@ describe('team-app shell state', () => {
         assert.equal(presentation.liveLaneCount, 0);
         assert.equal(presentation.hasRuntimeGuidance, true);
         assert.equal(renderedSummary.hasAttachLatestControl, false);
+        assert.equal(renderedSummary.hasOverviewSection, true);
+        assert.equal(renderedSummary.hasOverviewCards, true);
         assert.equal(renderedSummary.hasRuntimeGuidanceSection, true);
         assert.equal(renderedSummary.hasLiveLaneCards, false);
         assert.equal(renderedSummary.liveLaneCardCount, 0);
