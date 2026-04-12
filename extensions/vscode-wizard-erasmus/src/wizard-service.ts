@@ -463,7 +463,17 @@ export class WizardService {
         const projectPath = firstWorkspaceFolder() || runtime.projectRoot;
 
         // Spawn worker processes directly — no terminals, no DAB, no shell escaping
-        const workerCli = (options.workerLaunchCommand || runtime.team.workerLaunchCommand || 'claude').trim() || 'claude';
+        const resolvedWorker = await this.resolveWorkerLaunchCommand(runtime, options.workerLaunchCommand);
+        if (!resolvedWorker.command) {
+            throw new Error(
+                'No worker launcher was found. Install Codex or Claude CLI, or set wizard-erasmus.team.workerLaunchCommand.',
+            );
+        }
+        if (resolvedWorker.fallback) {
+            const preferredLabel = resolvedWorker.preferred ? `"${resolvedWorker.preferred}"` : 'the configured launcher';
+            this.log(`Worker launch command ${preferredLabel} is unavailable; falling back to "${resolvedWorker.command}".`);
+        }
+        const workerCli = resolvedWorker.command;
         const launchedWorkers: Array<{ id: string; subtask: string }> = [];
         for (let i = 0; i < subtasks.length; i++) {
             const workerId = `worker-${result.team_id}-${i}`;
@@ -793,6 +803,29 @@ export class WizardService {
         }
 
         return { command: '', fallback: true };
+    }
+
+    private async resolveWorkerLaunchCommand(
+        runtime: WizardRuntimeConfig,
+        override?: string,
+    ): Promise<{ command: string; fallback: boolean; preferred: string }> {
+        const preferred = (override || runtime.team.workerLaunchCommand || '').trim();
+        const preferredBinary = parseCommandBinary(preferred);
+        if (preferredBinary && await this.commandExists(preferredBinary)) {
+            return { command: preferred, fallback: false, preferred };
+        }
+
+        const fallbacks = ['codex', 'claude'];
+        for (const candidate of fallbacks) {
+            if (!candidate || candidate === preferredBinary) {
+                continue;
+            }
+            if (await this.commandExists(candidate)) {
+                return { command: candidate, fallback: true, preferred };
+            }
+        }
+
+        return { command: '', fallback: true, preferred };
     }
 
     private async commandExists(command: string): Promise<boolean> {
