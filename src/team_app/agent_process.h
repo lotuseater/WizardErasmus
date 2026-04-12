@@ -92,6 +92,7 @@ struct AgentProcess {
     unsigned long long serverWaitDurationMs() const;
     std::string activeTaskTag() const;
     bool hasTagActiveOrQueued(const std::string& tag_prefix) const;
+    std::string startupFailureDetail() const;
 
     ~AgentProcess();
 
@@ -132,6 +133,7 @@ private:
                                         const std::string& systemPrompt = {}) const;
     std::string resolvedCommand() const;
     void appendExecTraceLocked(const QueuedTask& task, const std::wstring& cmdLine);
+    void setStartupFailureDetail(std::string detail);
     std::filesystem::path artifactDir() const;
     void cleanupTransientFiles();
 
@@ -152,6 +154,7 @@ private:
     std::string currentRunResponse_;
     std::string jsonLineBuffer_;
     std::string execLogBuffer_;
+    std::string startupFailureDetail_;
     std::vector<std::filesystem::path> transientFiles_;
     std::atomic<unsigned long long> runStartTick_{ 0 };
     std::atomic<unsigned long long> lastOutputTick_{ 0 };

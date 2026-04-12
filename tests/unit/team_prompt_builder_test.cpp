@@ -18,6 +18,7 @@ TEST(TeamPromptBuilderTest, InitialPlanningPromptIncludesProjectAndEnvironmentCo
 
     const std::string prompt = team_app::buildInitialPlanningPrompt(wf);
 
+    EXPECT_NE(prompt.find("WORKER_COUNT"), std::string::npos);
     EXPECT_NE(prompt.find("Worker 1"), std::string::npos);
     EXPECT_NE(prompt.find("Project path: /repo"), std::string::npos);
     EXPECT_NE(prompt.find("Local environment note"), std::string::npos);
@@ -88,9 +89,35 @@ TEST(TeamPromptBuilderTest, WorkerSubplanReviewPromptCarriesEnvironmentAndExecut
         team_app::buildWorkerSubplanReviewPrompt(wf, "worker-2", "fenrus");
 
     EXPECT_NE(erasmus_prompt.find("Local environment note"), std::string::npos);
+    EXPECT_NE(erasmus_prompt.find("EXECUTION_MODE: DIRECT"), std::string::npos);
     EXPECT_NE(erasmus_prompt.find("repo or runtime defect"), std::string::npos);
     EXPECT_NE(fenrus_prompt.find("Local environment note"), std::string::npos);
     EXPECT_NE(fenrus_prompt.find("one subworker clear ownership"), std::string::npos);
+}
+
+TEST(TeamPromptBuilderTest, CompletionReviewAndValidationPromptsAllowTargetedVerification) {
+    TeamWorkflowState wf;
+    wf.run_mode = TeamRunMode::Full;
+    wf.current_task_utf8 = "Repair restore handling and verify the result.";
+    wf.target_project_path = "/repo";
+    wf.worker_subplan_states["worker-1"].assignment = "Own the restore fix.";
+    wf.worker_subplan_states["worker-1"].plan = "EXECUTION_MODE: DIRECT\n- Fix the restore path.\n- Run the focused test.";
+    wf.last_completed_response["worker-1"] = "Patched the restore path and ran the focused test.";
+    wf.last_completed_response["worker-1-subworker-1"] = "Fixed the failing helper and verified the output.";
+    wf.synthesis_result = "Restore handling repaired.";
+
+    team_app::CompletionReviewState review_state;
+    review_state.primary_reviewer = "erasmus";
+
+    const std::string completion_prompt =
+        team_app::buildCompletionReviewPrompt(wf, "worker-1", "erasmus", &review_state);
+    const std::string validation_prompt =
+        team_app::buildFinalValidationPrompt(wf, wf.synthesis_result);
+
+    EXPECT_NE(completion_prompt.find("execution-capable review turn"), std::string::npos);
+    EXPECT_NE(completion_prompt.find("build, test, and verification commands"), std::string::npos);
+    EXPECT_NE(validation_prompt.find("execution-capable review turn"), std::string::npos);
+    EXPECT_NE(validation_prompt.find("FOLLOW_UP:"), std::string::npos);
 }
 
 TEST(TeamPromptBuilderTest, UnbornHeadEnvironmentNoteAddsGitBootstrapGuidance) {

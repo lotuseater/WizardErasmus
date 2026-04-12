@@ -28,3 +28,49 @@
 TEST(TeamAppSharedCompileGuard, SharedHeadersStayPlatformNeutral) {
     SUCCEED();
 }
+
+TEST(TeamAppSharedCompileGuard, RecoverableCliExecFailureIncludesCrashAndBootstrapShapes) {
+    EXPECT_TRUE(team_app::looksLikeRecoverableCliExecFailure(
+        "error: unexpected argument\nUsage: codex exec"));
+    EXPECT_TRUE(team_app::looksLikeRecoverableCliExecFailure(
+        "FATAL ERROR: Zone Allocation failed - process out of memory\n----- Native stack trace -----"));
+    EXPECT_FALSE(team_app::looksLikeRecoverableCliExecFailure(
+        "project trust was denied"));
+}
+
+TEST(TeamAppSharedCompileGuard, CapacityFailuresRequireManualOrLauncherFailoverInsteadOfRetryLoop) {
+    EXPECT_TRUE(team_app::looksLikeProviderCapacityFailure(
+        "You've hit your limit · switch launchers to continue."));
+    EXPECT_TRUE(team_app::looksLikeLauncherSwitchRequiredFailure(
+        "You've hit your limit · switch launchers to continue."));
+    EXPECT_FALSE(team_app::shouldAutoRetryRecoverableCliExecFailure(
+        "You've hit your limit · switch launchers to continue."));
+    EXPECT_TRUE(team_app::shouldAutoRetryRecoverableCliExecFailure(
+        "error: unexpected argument\nUsage: codex exec"));
+}
+
+TEST(TeamAppSharedCompileGuard, LauncherStartupAutoRetryOnlySkipsHardBlocks) {
+    EXPECT_TRUE(team_app::shouldAutoRetryLauncherStartupFailure("trusted", "add_failed"));
+    EXPECT_TRUE(team_app::shouldAutoRetryLauncherStartupFailure("trusted", "ready"));
+    EXPECT_FALSE(team_app::shouldAutoRetryLauncherStartupFailure("prompt_required", "ready"));
+    EXPECT_FALSE(team_app::shouldAutoRetryLauncherStartupFailure("trusted", "missing_codex"));
+    EXPECT_FALSE(team_app::shouldAutoRetryLauncherStartupFailure(
+        "trusted", "ready", "create_process_error=193 | code=ERROR_BAD_EXE_FORMAT"));
+    EXPECT_FALSE(team_app::shouldAutoRetryLauncherStartupFailure("trusted", "bridge_rebuild_failed"));
+}
+
+TEST(TeamAppSharedCompileGuard, TeamPlanParsingSupportsDynamicWorkersAndDirectExecution) {
+    EXPECT_EQ(team_app::parsePlannedWorkerCount("WORKER_COUNT: 2\n\nWorker 1: Fix runtime.\nWorker 2: Add tests."), 2);
+    EXPECT_EQ(team_app::parsePlannedWorkerCount("Worker 1: Fix runtime.\nWorker 2: Add tests."), 2);
+    EXPECT_TRUE(team_app::workerPlanExecutesDirectly("EXECUTION_MODE: DIRECT\n- Fix the bug.\n- Run the focused test."));
+    EXPECT_EQ(team_app::parsePlannedSubworkerCount("SUBWORKER_COUNT: 2\nSubworker 1: Fix runtime.\nSubworker 2: Add tests."), 2);
+}
+
+TEST(TeamAppSharedCompileGuard, ReviewDecisionParsingAcceptsExplicitVerdictsAndSynonyms) {
+    EXPECT_EQ(team_app::parseReviewDecision("DECISION: APPROVE", "decision: approve", "decision: revise"),
+              team_app::ReviewDecision::Approve);
+    EXPECT_EQ(team_app::parseReviewDecision("VERDICT: FAIL", "decision: approve", "decision: revise"),
+              team_app::ReviewDecision::Revise);
+    EXPECT_EQ(team_app::parseReviewDecision("This result should be accepted.", "decision: approve", "decision: revise"),
+              team_app::ReviewDecision::Approve);
+}

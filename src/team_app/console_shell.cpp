@@ -546,6 +546,7 @@ void ConsoleShell::startTask(const std::string& task_text) {
     wf_.erasmus_plan.clear();
     wf_.plan_review_pending = false;
     wf_.workers_launched = false;
+    wf_.active_worker_count = kWorkerCount;
     wf_.workers_done = 0;
     wf_.workers_errored = 0;
     wf_.simple_execution_agent.clear();
@@ -850,6 +851,8 @@ std::string ConsoleShell::buildAgentAttentionSummary(const std::string& agent_id
             } else {
                 note << " due now";
             }
+        } else if (pendingResumeAutoRetryExhausted(pending)) {
+            note << "; automatic retry exhausted; waiting for manual resume or redirection";
         } else {
             note << "; waiting for manual resume or redirection";
         }

@@ -63,10 +63,13 @@ struct WorkerSubplanState {
     std::string erasmus_review;
     std::string fenrus_review;
     int review_round = 0;
+    int active_review_round = 0;
+    int planned_subworker_count = 3;
     bool erasmus_review_complete = false;
     bool fenrus_review_complete = false;
     bool erasmus_wants_revision = false;
     bool fenrus_wants_revision = false;
+    bool execute_directly = false;
     bool subworkers_launched = false;
     bool synthesis_started = false;
 };
@@ -77,6 +80,7 @@ struct CompletionReviewState {
     std::string primary_review;
     std::string secondary_review;
     int review_round = 0;
+    int active_review_round = 0;
     bool primary_review_complete = false;
     bool secondary_review_complete = false;
     bool primary_wants_revision = false;
@@ -125,6 +129,7 @@ constexpr int kWorkerCount = 3;
 constexpr int kMaxReviewRounds = 3;
 constexpr int kMaxPlanRecoveryAttempts = 1;
 constexpr int kMaxRedirectsWithoutProgress = 2;
+constexpr int kMaxAutomaticResumeAttempts = 3;
 constexpr char kEranaId[] = "Erana";
 
 // ── Free helper functions ─────────────────────────────────────────
@@ -184,6 +189,148 @@ inline std::string normalizeWhitespace(std::string value) {
     return trimCopy(normalized);
 }
 
+inline bool looksLikeRecoverableCliExecFailure(std::string_view detail) {
+    std::string lower = toLowerCopy(normalizeWhitespace(std::string(detail)));
+    if (lower.empty()) {
+        return false;
+    }
+
+    if (lower.find("error: unexpected argument") != std::string::npos &&
+        (lower.find("usage: codex exec") != std::string::npos ||
+         lower.find("usage: claude exec") != std::string::npos)) {
+        return true;
+    }
+
+    for (const char* needle : {
+             "network",
+             "connection",
+             "timed out",
+             "timeout",
+             "transport",
+             "temporarily",
+             "temporary",
+             "service unavailable",
+             "connection reset",
+             "connection refused",
+             "could not resolve",
+             "dns",
+             "429",
+             "rate limit",
+             "hit your limit",
+             "too many requests",
+             "502",
+             "503",
+             "504",
+             "bad gateway",
+             "gateway timeout",
+             "unavailable",
+             "health watchdog",
+             "stalled run recovery",
+             "out of memory",
+             "process out of memory",
+             "heap out of memory",
+             "javascript heap out of memory",
+             "zone allocation failed",
+             "last few gcs",
+             "allocation failure",
+             "native stack trace",
+          }) {
+        if (lower.find(needle) != std::string::npos) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+inline bool looksLikeLauncherSwitchRequiredFailure(std::string_view detail) {
+    const std::string lower = toLowerCopy(normalizeWhitespace(std::string(detail)));
+    if (lower.empty()) {
+        return false;
+    }
+
+    return lower.find("switch launchers to continue") != std::string::npos ||
+        lower.find("switch launcher to continue") != std::string::npos;
+}
+
+inline bool looksLikeProviderCapacityFailure(std::string_view detail) {
+    const std::string lower = toLowerCopy(normalizeWhitespace(std::string(detail)));
+    if (lower.empty()) {
+        return false;
+    }
+
+    if (looksLikeLauncherSwitchRequiredFailure(lower)) {
+        return true;
+    }
+
+    for (const char* needle : {
+             "hit your limit",
+             "usage limit reached",
+             "quota exhausted",
+             "plan quota exhausted",
+             "plan limit reached",
+          }) {
+        if (lower.find(needle) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool shouldAutoRetryRecoverableCliExecFailure(std::string_view detail) {
+    return looksLikeRecoverableCliExecFailure(detail) &&
+        !looksLikeProviderCapacityFailure(detail);
+}
+
+inline bool looksLikeNonRecoverableLauncherFailure(std::string_view detail) {
+    const std::string lower = toLowerCopy(normalizeWhitespace(std::string(detail)));
+    if (lower.empty()) {
+        return false;
+    }
+
+    for (const char* needle : {
+             "error_bad_exe_format",
+             "not a valid win32 application",
+             "unsupported 16-bit application",
+             "unsupported 16-bit",
+             "create_process_error=193",
+             "create_process_error=2",
+             "the system cannot find the file specified",
+             "is not recognized as an internal or external command",
+             "cli was not found",
+             "bridge rebuild failed",
+          }) {
+        if (lower.find(needle) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool shouldAutoRetryLauncherStartupFailure(std::string_view trust_status,
+                                                  std::string_view mcp_status,
+                                                  std::string_view detail = {}) {
+    const std::string trust = toLowerCopy(std::string(trust_status));
+    const std::string mcp = toLowerCopy(std::string(mcp_status));
+
+    if (trust == "prompt_required" || trust == "denied" || trust == "write_failed") {
+        return false;
+    }
+    if (mcp == "missing_codex" || mcp == "missing_claude" || mcp == "missing_bridge" ||
+        mcp == "bridge_rebuild_failed") {
+        return false;
+    }
+    if (looksLikeNonRecoverableLauncherFailure(detail)) {
+        return false;
+    }
+    return true;
+}
+
+inline bool pendingResumeAutoRetryExhausted(const PendingResume& pending) {
+    return !pending.automatic_retry &&
+        pending.resume_attempts >= kMaxAutomaticResumeAttempts;
+}
+
 // ── Tree agent helpers ────────────────────────────────────────────
 
 inline void flattenTreeAgents(const std::vector<TreeAgent>& agents,
@@ -232,7 +379,15 @@ inline TreeAgent* findTreeAgentMutable(std::vector<TreeAgent>& agents,
 // ── Agent ID predicates ───────────────────────────────────────────
 
 inline bool isPrimaryWorkerId(std::string_view id) {
-    return id == "worker-1" || id == "worker-2" || id == "worker-3";
+    if (!startsWith(id, "worker-")) {
+        return false;
+    }
+    std::string suffix(id.substr(std::string_view("worker-").size()));
+    if (suffix.empty() || suffix.find('-') != std::string::npos) {
+        return false;
+    }
+    return std::all_of(suffix.begin(), suffix.end(),
+                       [](unsigned char ch) { return std::isdigit(ch) != 0; });
 }
 
 inline bool isSubworkerId(std::string_view id) {
@@ -259,16 +414,34 @@ inline std::string subworkerIdFor(const std::string& worker_id, int sub_index) {
     return worker_id + "-subworker-" + std::to_string(sub_index);
 }
 
+inline std::string workerIdFor(int index) {
+    return "worker-" + std::to_string(index);
+}
+
+inline int clampConfiguredWorkerCount(int count) {
+    return std::clamp(count, 1, kWorkerCount);
+}
+
+inline std::vector<std::string> workerIdsForCount(int count) {
+    std::vector<std::string> ids;
+    int normalized = clampConfiguredWorkerCount(count);
+    ids.reserve(static_cast<std::size_t>(normalized));
+    for (int index = 1; index <= normalized; ++index) {
+        ids.push_back(workerIdFor(index));
+    }
+    return ids;
+}
+
 inline std::string subworkerLabelForUtf8(const std::string& worker_id, int sub_index) {
     std::string base = "Subworker ";
-    if (worker_id == "worker-1") return base + "1." + std::to_string(sub_index);
-    if (worker_id == "worker-2") return base + "2." + std::to_string(sub_index);
-    if (worker_id == "worker-3") return base + "3." + std::to_string(sub_index);
+    if (startsWith(worker_id, "worker-")) {
+        return base + worker_id.substr(std::string("worker-").size()) + "." + std::to_string(sub_index);
+    }
     return base + worker_id + "." + std::to_string(sub_index);
 }
 
 inline std::string primaryWorkerIdFromTag(const std::string& tag) {
-    for (const auto& worker_id : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+    for (const auto& worker_id : workerIdsForCount(kWorkerCount)) {
         if (tag.find(worker_id) != std::string::npos) {
             return worker_id;
         }
@@ -286,9 +459,11 @@ inline std::string baseAgentIdFromProcess(const std::string& id) {
     if (startsWith(id, "erasmus")) return "erasmus";
     if (startsWith(id, "fenrus")) return "fenrus";
     if (startsWith(id, "Erana")) return kEranaId;
-    if (startsWith(id, "worker-1")) return "worker-1";
-    if (startsWith(id, "worker-2")) return "worker-2";
-    if (startsWith(id, "worker-3")) return "worker-3";
+    for (const auto& worker_id : workerIdsForCount(kWorkerCount)) {
+        if (startsWith(id, worker_id)) {
+            return worker_id;
+        }
+    }
     size_t dash = id.find('-');
     return dash == std::string::npos ? id : id.substr(0, dash);
 }
@@ -338,6 +513,102 @@ inline std::string extractWorkerSection(const std::string& plan, int worker_inde
 
 inline std::string extractSubworkerSection(const std::string& plan, int subworker_index) {
     return extractIndexedSection(plan, "subworker", subworker_index, kWorkerCount);
+}
+
+inline int parseTaggedPositiveCount(std::string_view text,
+                                    std::string_view key,
+                                    int max_value) {
+    std::istringstream in{std::string(text)};
+    std::string line;
+    const std::string lower_key = toLowerCopy(trimCopy(std::string(key)));
+    while (std::getline(in, line)) {
+        std::string trimmed = trimCopy(line);
+        if (trimmed.empty()) {
+            continue;
+        }
+        size_t split = trimmed.find(':');
+        if (split == std::string::npos) {
+            split = trimmed.find('|');
+        }
+        if (split == std::string::npos) {
+            continue;
+        }
+        if (toLowerCopy(trimCopy(trimmed.substr(0, split))) != lower_key) {
+            continue;
+        }
+        try {
+            return std::clamp(std::stoi(trimCopy(trimmed.substr(split + 1))), 0, max_value);
+        } catch (...) {
+            return -1;
+        }
+    }
+    return -1;
+}
+
+inline std::string parseTaggedDirectiveValue(std::string_view text,
+                                             std::string_view key) {
+    std::istringstream in{std::string(text)};
+    std::string line;
+    const std::string lower_key = toLowerCopy(trimCopy(std::string(key)));
+    while (std::getline(in, line)) {
+        std::string trimmed = trimCopy(line);
+        if (trimmed.empty()) {
+            continue;
+        }
+        size_t split = trimmed.find(':');
+        if (split == std::string::npos) {
+            split = trimmed.find('|');
+        }
+        if (split == std::string::npos) {
+            continue;
+        }
+        if (toLowerCopy(trimCopy(trimmed.substr(0, split))) == lower_key) {
+            return trimCopy(trimmed.substr(split + 1));
+        }
+    }
+    return {};
+}
+
+inline int inferIndexedSectionCount(const std::string& plan,
+                                    const std::string& noun,
+                                    int max_index) {
+    int highest = 0;
+    for (int index = 1; index <= max_index; ++index) {
+        if (!extractIndexedSection(plan, noun, index, max_index).empty()) {
+            highest = index;
+        }
+    }
+    return highest;
+}
+
+inline int parsePlannedWorkerCount(std::string_view plan) {
+    int explicit_count = parseTaggedPositiveCount(plan, "worker_count", kWorkerCount);
+    if (explicit_count > 0) {
+        return clampConfiguredWorkerCount(explicit_count);
+    }
+    int inferred = inferIndexedSectionCount(std::string(plan), "worker", kWorkerCount);
+    return inferred > 0 ? clampConfiguredWorkerCount(inferred) : 0;
+}
+
+inline bool workerPlanExecutesDirectly(std::string_view plan) {
+    std::string mode = toLowerCopy(trimCopy(parseTaggedDirectiveValue(plan, "execution_mode")));
+    if (mode == "direct" || mode == "execute_directly" || mode == "execute directly") {
+        return true;
+    }
+    int explicit_count = parseTaggedPositiveCount(plan, "subworker_count", kWorkerCount);
+    return explicit_count == 0;
+}
+
+inline int parsePlannedSubworkerCount(std::string_view plan) {
+    if (workerPlanExecutesDirectly(plan)) {
+        return 0;
+    }
+    int explicit_count = parseTaggedPositiveCount(plan, "subworker_count", kWorkerCount);
+    if (explicit_count > 0) {
+        return clampConfiguredWorkerCount(explicit_count);
+    }
+    int inferred = inferIndexedSectionCount(std::string(plan), "subworker", kWorkerCount);
+    return inferred > 0 ? clampConfiguredWorkerCount(inferred) : 0;
 }
 
 // ── Display helpers ───────────────────────────────────────────────
@@ -413,14 +684,89 @@ struct FollowUpDecision {
 inline ReviewDecision parseReviewDecision(std::string_view text,
                                           std::string_view approve_token,
                                           std::string_view revise_token) {
-    std::string lower = toLowerCopy(std::string(text));
-    if (lower.find(revise_token) != std::string::npos) return ReviewDecision::Revise;
-    if (lower.find(approve_token) != std::string::npos) return ReviewDecision::Approve;
-    if (lower.find("decision:") == std::string::npos &&
-        lower.find("revise") != std::string::npos) {
+    const std::string lower = toLowerCopy(std::string(text));
+    auto parse_explicit_line = [](const std::string& haystack) -> ReviewDecision {
+        std::istringstream in(haystack);
+        std::string line;
+        ReviewDecision decision = ReviewDecision::Unknown;
+        while (std::getline(in, line)) {
+            std::string trimmed = toLowerCopy(trimCopy(line));
+            if (trimmed.empty()) {
+                continue;
+            }
+            size_t split = trimmed.find(':');
+            if (split == std::string::npos) {
+                split = trimmed.find('|');
+            }
+            if (split == std::string::npos) {
+                continue;
+            }
+            std::string key = trimCopy(trimmed.substr(0, split));
+            if (key != "decision" && key != "verdict") {
+                continue;
+            }
+            std::string value = trimCopy(trimmed.substr(split + 1));
+            if (value.find("revise") != std::string::npos ||
+                value.find("rework") != std::string::npos ||
+                value.find("reject") != std::string::npos ||
+                value.find("fail") != std::string::npos) {
+                decision = ReviewDecision::Revise;
+            } else if (value.find("approve") != std::string::npos ||
+                       value.find("accept") != std::string::npos ||
+                       value.find("execute") != std::string::npos ||
+                       value.find("pass") != std::string::npos ||
+                       value.find("continue") != std::string::npos) {
+                decision = ReviewDecision::Approve;
+            }
+        }
+        return decision;
+    };
+
+    if (ReviewDecision explicit_decision = parse_explicit_line(lower);
+        explicit_decision != ReviewDecision::Unknown) {
+        return explicit_decision;
+    }
+
+    if (lower.find(toLowerCopy(std::string(revise_token))) != std::string::npos) {
         return ReviewDecision::Revise;
     }
+    if (lower.find(toLowerCopy(std::string(approve_token))) != std::string::npos) {
+        return ReviewDecision::Approve;
+    }
+    if (lower.find("revise") != std::string::npos ||
+        lower.find("rework") != std::string::npos ||
+        lower.find("reject") != std::string::npos ||
+        lower.find("fail") != std::string::npos) {
+        return ReviewDecision::Revise;
+    }
+    if (lower.find("approve") != std::string::npos ||
+        lower.find("accept") != std::string::npos ||
+        lower.find("execute") != std::string::npos ||
+        lower.find("pass") != std::string::npos) {
+        return ReviewDecision::Approve;
+    }
     return ReviewDecision::Unknown;
+}
+
+inline int parseReviewRoundFromTag(std::string_view tag) {
+    static constexpr std::string_view marker = "-round-";
+    size_t pos = tag.rfind(marker);
+    if (pos == std::string_view::npos) {
+        return 0;
+    }
+    pos += marker.size();
+    size_t end = pos;
+    while (end < tag.size() && std::isdigit(static_cast<unsigned char>(tag[end])) != 0) {
+        ++end;
+    }
+    if (end == pos) {
+        return 0;
+    }
+    try {
+        return std::stoi(std::string(tag.substr(pos, end - pos)));
+    } catch (...) {
+        return 0;
+    }
 }
 
 // ── Subworker complexity classifier ───────────────────────────────

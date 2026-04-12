@@ -29,15 +29,17 @@ TEST(KnowledgeBaseTest, IndexProjectSurvivesRegexComplexityInSingleLine) {
             << "}\n";
     }
 
-    KnowledgeBase kb(temp_root / "kb.sqlite");
-    ASSERT_TRUE(kb.isOpen());
+    {
+        KnowledgeBase kb(temp_root / "kb.sqlite");
+        ASSERT_TRUE(kb.isOpen());
 
-    KnowledgeBase::IndexStats stats;
-    EXPECT_NO_THROW(stats = kb.indexProject(temp_root, 100));
-    EXPECT_GE(stats.files_scanned, 1);
+        KnowledgeBase::IndexStats stats;
+        EXPECT_NO_THROW(stats = kb.indexProject(temp_root, 100));
+        EXPECT_GE(stats.files_scanned, 1);
 
-    const auto symbols = kb.searchSymbols("safe_fn", 10);
-    EXPECT_FALSE(symbols.empty());
+        const auto symbols = kb.searchSymbols("safe_fn", 10);
+        EXPECT_FALSE(symbols.empty());
+    }
 
     fs::remove_all(temp_root);
 }

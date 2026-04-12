@@ -92,9 +92,42 @@ inline double envDoubleOrDefault(const char* name, double fallback) {
 }
 
 inline bool looksLikeRecoverableCodexExecArgvBug(std::string_view detail) {
-    return detail.find("error: unexpected argument") != std::string_view::npos &&
-        (detail.find("Usage: codex exec") != std::string_view::npos ||
-         detail.find("Usage: claude exec") != std::string_view::npos);
+    return shouldAutoRetryRecoverableCliExecFailure(detail);
+}
+
+std::vector<std::string> activeWorkerIds(const TeamWorkflowState& state) {
+    return workerIdsForCount(state.active_worker_count);
+}
+
+bool planHasLaunchableWorkerStructure(const std::string& plan, int worker_count) {
+    if (worker_count <= 0) {
+        return false;
+    }
+    for (int index = 1; index <= worker_count; ++index) {
+        if (trimCopy(extractWorkerSection(plan, index)).empty()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool subplanHasLaunchableStructure(const WorkerSubplanState& state) {
+    if (state.execute_directly) {
+        return !trimCopy(state.plan).empty();
+    }
+    if (state.planned_subworker_count <= 0) {
+        return false;
+    }
+    for (int index = 1; index <= state.planned_subworker_count; ++index) {
+        if (trimCopy(extractSubworkerSection(state.plan, index)).empty()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string withReviewRoundTag(const std::string& prefix, int round) {
+    return prefix + "-round-" + std::to_string(std::max(1, round));
 }
 
 }  // namespace
@@ -285,7 +318,7 @@ std::vector<std::string> TeamWorkflowController::leaderExecutionWorkerIds() cons
         }
         return ids;
     }
-    for (const std::string& worker_id : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+    for (const std::string& worker_id : activeWorkerIds(s_)) {
         auto plan_it = s_.worker_subplan_states.find(worker_id);
         if (plan_it == s_.worker_subplan_states.end()) {
             continue;
@@ -491,6 +524,38 @@ void TeamWorkflowController::markRelevantSupervisorsDirty(const std::string& age
 // ── Phase transition methods ────────────────────────────────────
 
 void TeamWorkflowController::spawnWorkers(const std::string& erasmus_plan) {
+    int desired_worker_count = parsePlannedWorkerCount(erasmus_plan);
+    if (!planHasLaunchableWorkerStructure(erasmus_plan, desired_worker_count)) {
+        ++s_.plan_recovery_attempts;
+        if (s_.plan_recovery_attempts <= kMaxPlanRecoveryAttempts) {
+            if (delegate_) {
+                delegate_->onChatLine(
+                    ChatLineRole::Error,
+                    "System",
+                    "Erasmus's approved plan did not include a launchable `WORKER_COUNT` plus concrete worker sections. Team App is requesting a corrected plan automatically.",
+                    true);
+            }
+            std::string repair_prompt =
+                "The last team plan was approved conceptually but it is not structurally launchable. "
+                "Rewrite it so Team App can execute it directly.\n\n"
+                "Requirements:\n"
+                "1. Start with exactly one line `WORKER_COUNT: <1-3>`.\n"
+                "2. Provide exactly that many worker sections with headings `Worker 1`, `Worker 2`, and `Worker 3` only as needed.\n"
+                "3. Prefer fewer workers when the task is sequential or narrow.\n"
+                "4. If any lane depends on another, add `Dependencies:` inside that worker section.\n\n"
+                "Return only the corrected plan.\n\n"
+                + buildOriginalTaskBlock(s_) + "\n\n"
+                "Current plan:\n" + erasmus_plan +
+                buildOptionalEranaAdvisory(s_, { "task", "plan" });
+            routePromptToAgent("erasmus", repair_prompt, false, "erasmus-adjust-structure");
+            updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
+            updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
+            return;
+        }
+        desired_worker_count = 1;
+    }
+
+    s_.active_worker_count = desired_worker_count;
     s_.workers_launched = true;
     s_.plan_recovery_attempts = 0;
     setPhase(Phase::Execution, "workers_launched");
@@ -508,18 +573,35 @@ void TeamWorkflowController::spawnWorkers(const std::string& erasmus_plan) {
     s_.subworker_escalation_count.clear();
     s_.subworker_assigned_complexity.clear();
 
+    if (TreeAgent* erasmus = findTreeAgentMutable(s_.tree_agents, "erasmus")) {
+        erasmus->children.clear();
+        for (const auto& worker_id : activeWorkerIds(s_)) {
+            TreeAgent worker;
+            worker.id = worker_id;
+            std::string label_utf8 = displayNameForAgentIdUtf8(worker_id);
+            worker.label.assign(label_utf8.begin(), label_utf8.end());
+            worker.role = "worker";
+            worker.status = "waiting";
+            erasmus->children.push_back(std::move(worker));
+        }
+    }
+    if (delegate_) {
+        delegate_->onTreeRefreshNeeded();
+        delegate_->onTerminalTabsChanged();
+    }
+
     if (delegate_) {
         delegate_->onChatLine(ChatLineRole::Dim, "System",
-            "Workers are launching in live terminal sessions and planning their own sub-teams.", true);
+            "Workers are launching in live terminal sessions and planning their own execution lanes.", true);
         delegate_->onChatLine(ChatLineRole::Erasmus, "Erasmus",
-            "Dispatching the approved subtasks to Worker 1, Worker 2, and Worker 3.", true);
+            "Dispatching the approved subtasks to " + std::to_string(s_.active_worker_count) + " worker lane(s).", true);
         delegate_->onStatusBarUpdate(0, "Execution phase");
     }
     updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
     updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
 
-    for (int index = 1; index <= 3; ++index) {
-        std::string worker_id = "worker-" + std::to_string(index);
+    for (const auto& worker_id : activeWorkerIds(s_)) {
+        int index = std::max(1, std::atoi(worker_id.substr(std::string("worker-").size()).c_str()));
         std::string section = extractWorkerSection(erasmus_plan, index);
         if (section.empty()) {
             section =
@@ -540,12 +622,13 @@ void TeamWorkflowController::launchWorkerPlanning(const std::string& worker_id) 
     std::string erana_advisory = buildOptionalEranaAdvisory(s_, { "task", worker_id });
     std::string prompt =
         "You are " + promptIdentityForAgent(worker_id) + " inside Wizard Team App. "
-        "Plan your assigned work before execution. Break your assignment into exactly three concrete subworker tasks with headings "
-        "Subworker 1, Subworker 2, and Subworker 3. "
-        "Timebox reconnaissance aggressively: inspect only the minimum needed to delegate safely, then return the first workable three-way split in this response. "
-        "If the Local environment note identifies a fixable repo or runtime blocker, assign it to one subworker as owned execution work instead of reopening discovery around it. "
-        "Push deeper repo investigation into the subworkers instead of continuing to explore here. "
-        "Do not execute the task yet. Keep the three subworker assignments non-overlapping and focused on directly finishing your assignment.\n\n"
+        "Plan your assigned work before execution. "
+        "If the work is narrow or mostly sequential, start with `EXECUTION_MODE: DIRECT` and give a short execution outline that you will carry out yourself. "
+        "If the work has real internal parallelism, start with `SUBWORKER_COUNT: <1-3>` and then provide that many concrete subworker sections with headings `Subworker 1`, `Subworker 2`, and `Subworker 3` only as needed. "
+        "If part of your assignment depends on another lane, name that explicitly with a `Dependencies:` line instead of pretending it can run in parallel. "
+        "Timebox reconnaissance aggressively: inspect only the minimum needed to choose between direct execution and bounded delegation, then return the first workable structure in this response. "
+        "If the Local environment note identifies a fixable repo or runtime blocker, keep it as owned execution work instead of reopening discovery around it. "
+        "Do not execute the task yet.\n\n"
         + buildOriginalTaskBlock(s_) + "\n\n"
         "Your assignment from Erasmus:\n" + it->second.assignment +
         erana_advisory;
@@ -559,14 +642,59 @@ void TeamWorkflowController::startWorkerSubplanReview(const std::string& worker_
         return;
     }
 
-    std::string prompt = buildWorkerSubplanReviewPrompt(s_, worker_id, "erasmus");
-    routePromptToAgent("erasmus", prompt, false, "erasmus-review-" + worker_id + "-subplan");
+    it->second.active_review_round = std::max(1, it->second.review_round + 1);
+    it->second.erasmus_review_complete = false;
+    it->second.fenrus_review_complete = false;
+    it->second.erasmus_wants_revision = false;
+    it->second.fenrus_wants_revision = false;
+
+    std::string erasmus_prompt = buildWorkerSubplanReviewPrompt(s_, worker_id, "erasmus");
+    std::string fenrus_prompt = buildWorkerSubplanReviewPrompt(s_, worker_id, "fenrus");
+    routePromptToAgent(
+        "erasmus",
+        erasmus_prompt,
+        false,
+        withReviewRoundTag("erasmus-review-" + worker_id + "-subplan", it->second.active_review_round));
+    routePromptToAgent(
+        "fenrus",
+        fenrus_prompt,
+        false,
+        withReviewRoundTag("fenrus-review-" + worker_id + "-subplan", it->second.active_review_round));
 }
 
 void TeamWorkflowController::finishWorkerSubplanReview(const std::string& worker_id) {
     auto it = s_.worker_subplan_states.find(worker_id);
     if (it == s_.worker_subplan_states.end()) {
         return;
+    }
+
+    if (it->second.erasmus_wants_revision || it->second.fenrus_wants_revision) {
+        if (it->second.review_round < kMaxReviewRounds) {
+            ++it->second.review_round;
+            it->second.active_review_round = std::max(1, it->second.review_round + 1);
+            it->second.erasmus_review_complete = false;
+            it->second.fenrus_review_complete = false;
+            it->second.erasmus_wants_revision = false;
+            it->second.fenrus_wants_revision = false;
+
+            std::string revise_prompt =
+                "Erasmus and Fenrus reviewed your execution structure and want a stronger plan. "
+                "Revise it accordingly.\n\n"
+                "You may either:\n"
+                "- use `EXECUTION_MODE: DIRECT` and provide a short execution outline when the work is narrow or sequential, or\n"
+                "- use `SUBWORKER_COUNT: <1-3>` and provide that many concrete, non-overlapping subworker sections.\n\n"
+                "If the reviews call out a concrete repo or runtime defect that belongs in execution, give it explicit ownership and verification instead of restating it as a blocker.\n\n"
+                "Return only the revised execution structure.\n\n"
+                + buildOriginalTaskBlock(s_) + "\n\n"
+                "Your assignment from Erasmus:\n" + it->second.assignment + "\n\n"
+                "Erasmus review:\n" + it->second.erasmus_review + "\n\n"
+                "Fenrus review:\n" + it->second.fenrus_review + "\n\n"
+                "Current sub-plan:\n" + it->second.plan +
+                buildOptionalEranaAdvisory(s_, { "task", worker_id });
+            routePromptToAgent(worker_id, revise_prompt, false, worker_id + "-plan-revise");
+            updateAgentStatus(worker_id, "planning");
+            return;
+        }
     }
 
     if (!it->second.erasmus_review_complete || !it->second.fenrus_review_complete) {
@@ -584,36 +712,32 @@ void TeamWorkflowController::finishWorkerSubplanReview(const std::string& worker
         return;
     }
 
-    bool wants_revision =
-        erasmus_decision == ReviewDecision::Revise ||
-        fenrus_decision == ReviewDecision::Revise;
-    if (wants_revision && it->second.review_round < kMaxReviewRounds) {
-        ++it->second.review_round;
-        it->second.erasmus_review_complete = false;
-        it->second.fenrus_review_complete = false;
-        it->second.erasmus_wants_revision = false;
-        it->second.fenrus_wants_revision = false;
-
-        std::string revise_prompt =
-            "Erasmus and Fenrus reviewed your sub-plan and want a stronger delegation structure. "
-            "Revise the plan accordingly, keep exactly three subworker assignments, and stay concrete. "
-            "If the reviews call out a concrete repo or runtime defect that belongs in execution, give it explicit ownership and verification in one subworker section instead of restating it as a blocker.\n\n"
-            "Return the revised three-way split in this response; do not continue repo exploration here.\n\n"
+    it->second.execute_directly = workerPlanExecutesDirectly(it->second.plan);
+    it->second.planned_subworker_count = parsePlannedSubworkerCount(it->second.plan);
+    if (!subplanHasLaunchableStructure(it->second)) {
+        routePromptToAgent(
+            worker_id,
+            "Your approved worker structure is still not launchable by Team App. "
+            "Rewrite it so it is structurally valid.\n\n"
+            "Use either `EXECUTION_MODE: DIRECT` with a short execution outline, or `SUBWORKER_COUNT: <1-3>` followed by that many concrete subworker sections.\n\n"
             + buildOriginalTaskBlock(s_) + "\n\n"
             "Your assignment from Erasmus:\n" + it->second.assignment + "\n\n"
-            "Erasmus review:\n" + it->second.erasmus_review + "\n\n"
-            "Fenrus review:\n" + it->second.fenrus_review + "\n\n"
-            "Current sub-plan:\n" + it->second.plan +
-            buildOptionalEranaAdvisory(s_, { "task", worker_id });
-        routePromptToAgent(worker_id, revise_prompt, false, worker_id + "-plan-revise");
+            "Current structure:\n" + it->second.plan,
+            false,
+            worker_id + "-plan-revise-structure");
         updateAgentStatus(worker_id, "planning");
+        return;
+    }
+
+    if (it->second.execute_directly || it->second.planned_subworker_count <= 0) {
+        launchWorkerExecution(worker_id);
         return;
     }
 
     launchSubworkersFor(worker_id);
 }
 
-void TeamWorkflowController::launchSubworkersFor(const std::string& worker_id) {
+void TeamWorkflowController::launchWorkerExecution(const std::string& worker_id) {
     auto it = s_.worker_subplan_states.find(worker_id);
     if (it == s_.worker_subplan_states.end()) {
         return;
@@ -622,7 +746,42 @@ void TeamWorkflowController::launchSubworkersFor(const std::string& worker_id) {
     TreeAgent* worker = findTreeAgentMutable(s_.tree_agents, worker_id);
     if (worker) {
         worker->children.clear();
-        for (int index = 1; index <= 3; ++index) {
+    }
+    it->second.execute_directly = true;
+    it->second.subworkers_launched = false;
+    if (delegate_) {
+        delegate_->onTreeRefreshNeeded();
+        delegate_->onTerminalTabsChanged();
+    }
+
+    std::string prompt =
+        "You are " + promptIdentityForAgent(worker_id) + " inside Wizard Team App. "
+        "Execute your assignment directly in the target project instead of spawning subworkers. "
+        "Finish the work end-to-end yourself, run the targeted verification needed to defend the result, and report only concrete completed outcomes. "
+        "If your plan names dependencies, complete the independent work first and clearly call out any remaining blocked step.\n\n"
+        + buildOriginalTaskBlock(s_) + "\n\n"
+        "Your assignment from Erasmus:\n" + it->second.assignment + "\n\n"
+        "Approved execution structure:\n" + it->second.plan +
+        buildOptionalEranaAdvisory(s_, { "task", worker_id });
+    routePromptToAgent(worker_id, prompt, false, worker_id + "-task");
+    updateAgentStatus(worker_id, "working");
+}
+
+void TeamWorkflowController::launchSubworkersFor(const std::string& worker_id) {
+    auto it = s_.worker_subplan_states.find(worker_id);
+    if (it == s_.worker_subplan_states.end()) {
+        return;
+    }
+
+    if (it->second.planned_subworker_count <= 0) {
+        launchWorkerExecution(worker_id);
+        return;
+    }
+
+    TreeAgent* worker = findTreeAgentMutable(s_.tree_agents, worker_id);
+    if (worker) {
+        worker->children.clear();
+        for (int index = 1; index <= it->second.planned_subworker_count; ++index) {
             TreeAgent child;
             child.id = subworkerIdFor(worker_id, index);
             // Label is a wstring in TreeAgent; build from utf8 helper.
@@ -635,13 +794,14 @@ void TeamWorkflowController::launchSubworkersFor(const std::string& worker_id) {
     }
 
     it->second.subworkers_launched = true;
+    it->second.execute_directly = false;
     if (delegate_) {
         delegate_->onTreeRefreshNeeded();
         delegate_->onTerminalTabsChanged();
     }
     updateAgentStatus(worker_id, "supervising");
 
-    for (int index = 1; index <= 3; ++index) {
+    for (int index = 1; index <= it->second.planned_subworker_count; ++index) {
         std::string child_id = subworkerIdFor(worker_id, index);
         std::string section = extractSubworkerSection(it->second.plan, index);
         if (section.empty()) {
@@ -682,9 +842,18 @@ void TeamWorkflowController::launchSubworkersFor(const std::string& worker_id) {
 
 void TeamWorkflowController::recordCompletionReview(const std::string& subject_id,
                                                      const std::string& reviewer_id,
-                                                     const std::string& response) {
+                                                     const std::string& response,
+                                                     const std::string& tag) {
     auto it = s_.completion_review_states.find(subject_id);
     if (it == s_.completion_review_states.end()) {
+        return;
+    }
+
+    CompletionReviewState& state = it->second;
+    int response_round = parseReviewRoundFromTag(tag);
+    if (state.active_review_round > 0 &&
+        response_round > 0 &&
+        response_round != state.active_review_round) {
         return;
     }
 
@@ -721,7 +890,7 @@ void TeamWorkflowController::recordCompletionReview(const std::string& subject_i
             return;
         }
         ++s_.workers_done;
-        if (s_.workers_done >= kWorkerCount) {
+        if (s_.workers_done >= s_.active_worker_count) {
             onWorkersDone();
         }
     };
@@ -741,6 +910,7 @@ void TeamWorkflowController::recordCompletionReview(const std::string& subject_i
         }
 
         ++state.review_round;
+        state.active_review_round = std::max(1, state.review_round + 1);
         std::string prompt;
         if (isSubworkerId(subject_id)) {
             std::string parent_worker = parentWorkerIdForSubworker(subject_id);
@@ -802,7 +972,6 @@ void TeamWorkflowController::recordCompletionReview(const std::string& subject_i
         }
     };
 
-    CompletionReviewState& state = it->second;
     if (reviewer_id == state.primary_reviewer) {
         state.primary_review = response;
         state.primary_review_complete = true;
@@ -812,16 +981,17 @@ void TeamWorkflowController::recordCompletionReview(const std::string& subject_i
             request_rework(displayNameForAgentIdUtf8(reviewer_id), response);
             return;
         }
-        if (!state.secondary_reviewer.empty()) {
-            std::string prompt = buildCompletionReviewPrompt(s_, subject_id, state.secondary_reviewer, &state);
-            routePromptToAgent(state.secondary_reviewer, prompt, false,
-                subject_id + "-review-by-" + state.secondary_reviewer);
+        if (!state.secondary_reviewer.empty() && !state.secondary_review_complete) {
             updateAgentStatus(subject_id, "awaiting_review");
             updateAgentStatus(state.secondary_reviewer, "reviewing");
             if (delegate_) {
                 delegate_->restoreAgentVisibleStatus(state.primary_reviewer);
             }
             markRelevantSupervisorsDirty(subject_id);
+            return;
+        }
+        if (state.secondary_wants_revision) {
+            request_rework(displayNameForAgentIdUtf8(state.secondary_reviewer), state.secondary_review);
             return;
         }
         finalize_approved();
@@ -838,6 +1008,14 @@ void TeamWorkflowController::recordCompletionReview(const std::string& subject_i
         response, "decision: approve", "decision: revise");
     if (state.secondary_wants_revision) {
         request_rework(displayNameForAgentIdUtf8(reviewer_id), response);
+        return;
+    }
+    if (!state.primary_review_complete) {
+        updateAgentStatus(subject_id, "awaiting_review");
+        return;
+    }
+    if (state.primary_wants_revision) {
+        request_rework(displayNameForAgentIdUtf8(state.primary_reviewer), state.primary_review);
         return;
     }
     finalize_approved();
@@ -1066,6 +1244,7 @@ void TeamWorkflowController::startCompletionReview(const std::string& subject_id
     CompletionReviewState& state = s_.completion_review_states[subject_id];
     state.primary_review.clear();
     state.secondary_review.clear();
+    state.active_review_round = std::max(1, state.review_round + 1);
     state.primary_review_complete = false;
     state.secondary_review_complete = false;
     state.primary_wants_revision = false;
@@ -1087,13 +1266,28 @@ void TeamWorkflowController::startCompletionReview(const std::string& subject_id
     }
 
     std::string prompt = buildCompletionReviewPrompt(s_, subject_id, state.primary_reviewer, &state);
-    routePromptToAgent(state.primary_reviewer, prompt, false,
-        subject_id + "-review-by-" + state.primary_reviewer);
+    routePromptToAgent(
+        state.primary_reviewer,
+        prompt,
+        false,
+        withReviewRoundTag(subject_id + "-review-by-" + state.primary_reviewer, state.active_review_round));
+    if (!state.secondary_reviewer.empty()) {
+        std::string secondary_prompt =
+            buildCompletionReviewPrompt(s_, subject_id, state.secondary_reviewer, &state);
+        routePromptToAgent(
+            state.secondary_reviewer,
+            secondary_prompt,
+            false,
+            withReviewRoundTag(subject_id + "-review-by-" + state.secondary_reviewer, state.active_review_round));
+    }
     updateAgentStatus(subject_id, "awaiting_review");
     if (isSubworkerId(subject_id)) {
         updateAgentStatus(state.primary_reviewer, "reviewing_subworkers");
     } else if (isLeaderId(state.primary_reviewer)) {
         updateAgentStatus(state.primary_reviewer, "reviewing");
+        if (!state.secondary_reviewer.empty() && isLeaderId(state.secondary_reviewer)) {
+            updateAgentStatus(state.secondary_reviewer, "reviewing");
+        }
     }
     markRelevantSupervisorsDirty(subject_id);
 }
@@ -1131,7 +1325,7 @@ void TeamWorkflowController::routePromptToAgent(
             unsigned long long now_tick = delegate_->currentTickMs();
 
             std::string cli = s_.cli_preset_label;
-            std::string detail;
+            std::string detail = trimCopy(delegate_->lastRuntimeDispatchFailureDetail(agent_id));
             if (s_.trust_status == "prompt_required") {
                 detail = cli + " startup is blocked until project trust is approved.";
             } else if (s_.trust_status == "denied") {
@@ -1140,19 +1334,30 @@ void TeamWorkflowController::routePromptToAgent(
                 detail = cli + " startup is blocked because Team App could not write the trusted project entry.";
             } else if (s_.mcp_status == "missing_codex" || s_.mcp_status == "missing_claude") {
                 detail = cli + " CLI was not found on this system.";
+            } else if (s_.mcp_status == "missing_bridge") {
+                detail = cli + " startup could not complete because the MCP bridge was not found.";
+            } else if (s_.mcp_status == "bridge_rebuild_failed") {
+                detail = cli + " startup could not complete because Wizard bridge repair failed.";
             } else {
-                detail = cli + " startup could not complete.";
+                if (detail.empty()) {
+                    detail = cli + " startup could not complete.";
+                }
             }
+            const bool automatic_retry =
+                !looksLikeProviderCapacityFailure(detail) &&
+                (looksLikeRecoverableCliExecFailure(detail) ||
+                 is_review_critical ||
+                 shouldAutoRetryLauncherStartupFailure(s_.trust_status, s_.mcp_status, detail));
 
             PendingResume pending{
                 .prompt = prompt,
                 .tag = tag,
                 .detail = detail,
                 .wait_for_network = false,
-                .automatic_retry = is_review_critical,
+                .automatic_retry = automatic_retry,
                 .resume_attempts = 0,
                 .queued_tick = now_tick,
-                .next_retry_tick = is_review_critical ? (now_tick + automaticResumeRetryDelayMs(0)) : 0,
+                .next_retry_tick = automatic_retry ? (now_tick + automaticResumeRetryDelayMs(0)) : 0,
             };
             if (auto it = s_.pending_agent_resumes.find(agent_id); it != s_.pending_agent_resumes.end()) {
                 pending.resume_attempts = it->second.resume_attempts;
@@ -1245,6 +1450,9 @@ void TeamWorkflowController::handleCompletedPrompt(
         if (!worker_id.empty()) {
             auto& state = s_.worker_subplan_states[worker_id];
             state.plan = response;
+            state.execute_directly = workerPlanExecutesDirectly(response);
+            state.planned_subworker_count = parsePlannedSubworkerCount(response);
+            state.active_review_round = 0;
             state.erasmus_review.clear();
             state.fenrus_review.clear();
             state.erasmus_review_complete = false;
@@ -1268,6 +1476,12 @@ void TeamWorkflowController::handleCompletedPrompt(
         std::string worker_id = primaryWorkerIdFromTag(tag);
         if (!worker_id.empty()) {
             auto& state = s_.worker_subplan_states[worker_id];
+            int response_round = parseReviewRoundFromTag(tag);
+            if (state.active_review_round > 0 &&
+                response_round > 0 &&
+                response_round != state.active_review_round) {
+                return;
+            }
             state.erasmus_review = response;
             ReviewDecision decision = parseReviewDecision(
                 response, "decision: approve", "decision: revise");
@@ -1283,9 +1497,7 @@ void TeamWorkflowController::handleCompletedPrompt(
                     true);
                 return;
             }
-            std::string review_prompt = buildWorkerSubplanReviewPrompt(s_, worker_id, "fenrus");
-            routePromptToAgent("fenrus", review_prompt, false, "fenrus-review-" + worker_id + "-subplan");
-            updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
+            finishWorkerSubplanReview(worker_id);
             return;
         }
     }
@@ -1294,6 +1506,12 @@ void TeamWorkflowController::handleCompletedPrompt(
         std::string worker_id = primaryWorkerIdFromTag(tag);
         if (!worker_id.empty()) {
             auto& state = s_.worker_subplan_states[worker_id];
+            int response_round = parseReviewRoundFromTag(tag);
+            if (state.active_review_round > 0 &&
+                response_round > 0 &&
+                response_round != state.active_review_round) {
+                return;
+            }
             state.fenrus_review = response;
             ReviewDecision decision = parseReviewDecision(
                 response, "decision: approve", "decision: revise");
@@ -1321,7 +1539,7 @@ void TeamWorkflowController::handleCompletedPrompt(
         } else {
             delegate_->restoreAgentVisibleStatus(base_id);
         }
-        recordCompletionReview(review_subject, base_id, response);
+        recordCompletionReview(review_subject, base_id, response, tag);
         return;
     }
 
@@ -1381,7 +1599,7 @@ void TeamWorkflowController::handleCompletedPrompt(
     }
 
     if (isPrimaryWorkerId(base_id) &&
-        (startsWith(tag, base_id + "-synthesis") || startsWith(tag, base_id + "-rework") ||
+        (startsWith(tag, base_id + "-task") || startsWith(tag, base_id + "-synthesis") || startsWith(tag, base_id + "-rework") ||
          startsWith(tag, base_id + "-redirect"))) {
         delegate_->onChatLine(color_role, label, response);
         delegate_->requestEranaCommentary(
@@ -1593,6 +1811,10 @@ bool TeamWorkflowController::ensureSubplanReviewActive(const std::string& worker
         return false;
     }
 
+    if (state.active_review_round <= 0) {
+        state.active_review_round = std::max(1, state.review_round + 1);
+    }
+
     if (!state.erasmus_review_complete) {
         if (!delegate_->agentHasActiveOrPendingTurn("erasmus")) {
             std::string prompt = buildWorkerSubplanReviewPrompt(s_, worker_id, "erasmus");
@@ -1601,7 +1823,8 @@ bool TeamWorkflowController::ensureSubplanReviewActive(const std::string& worker
                     "erasmus",
                     prompt,
                     false,
-                    "erasmus-review-" + worker_id + "-subplan");
+                    withReviewRoundTag("erasmus-review-" + worker_id + "-subplan",
+                                       state.active_review_round));
                 updateAgentStatus(worker_id, "planning");
                 delegate_->onStateAuditIssue(
                     "Recovered Missing Worker Subplan Review",
@@ -1620,11 +1843,12 @@ bool TeamWorkflowController::ensureSubplanReviewActive(const std::string& worker
                     "fenrus",
                     prompt,
                     false,
-                    "fenrus-review-" + worker_id + "-subplan");
+                    withReviewRoundTag("fenrus-review-" + worker_id + "-subplan",
+                                       state.active_review_round));
                 updateAgentStatus(worker_id, "planning");
                 delegate_->onStateAuditIssue(
                     "Recovered Missing Worker Subplan Review",
-                    "Reconstructed the Fenrus sub-plan review turn for `" + worker_id + "` because Erasmus review was complete but the second review turn was missing.");
+                    "Reconstructed the Fenrus sub-plan review turn for `" + worker_id + "` because the worker sub-plan existed without Fenrus's review turn.");
                 return true;
             }
         }
@@ -1758,13 +1982,13 @@ bool TeamWorkflowController::ensureCompletionReviewActive(const std::string& sub
         }
 
         int completed_workers = 0;
-        for (const auto& worker_id : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+        for (const auto& worker_id : activeWorkerIds(s_)) {
             if (s_.worker_finished[worker_id]) {
                 ++completed_workers;
             }
         }
         s_.workers_done = completed_workers;
-        if (s_.workers_done >= kWorkerCount && s_.phase == Phase::Execution) {
+        if (s_.workers_done >= s_.active_worker_count && s_.phase == Phase::Execution) {
             onWorkersDone();
         }
         delegate_->onStateAuditIssue(
@@ -1799,8 +2023,14 @@ bool TeamWorkflowController::ensureCompletionReviewActive(const std::string& sub
         return true;
     }
 
+    if (state.active_review_round <= 0) {
+        state.active_review_round = std::max(1, state.review_round + 1);
+    }
+
     if (!state.primary_review_complete) {
-        std::string review_tag = subject_id + "-review-by-" + state.primary_reviewer;
+        std::string review_tag = withReviewRoundTag(
+            subject_id + "-review-by-" + state.primary_reviewer,
+            state.active_review_round);
         bool review_already_dispatched = delegate_->agentHasTagActiveOrQueued(state.primary_reviewer, review_tag);
         if (!review_already_dispatched && !hasPendingResume(state.primary_reviewer)) {
             std::string prompt = buildCompletionReviewPrompt(s_, subject_id, state.primary_reviewer, &state);
@@ -1818,7 +2048,9 @@ bool TeamWorkflowController::ensureCompletionReviewActive(const std::string& sub
                 return true;
             }
         }
-        return false;
+        if (isSubworkerId(subject_id) || state.secondary_reviewer.empty()) {
+            return false;
+        }
     }
 
     if (state.primary_wants_revision) {
@@ -1834,7 +2066,9 @@ bool TeamWorkflowController::ensureCompletionReviewActive(const std::string& sub
 
     if (!state.secondary_reviewer.empty()) {
         if (!state.secondary_review_complete) {
-            std::string review_tag = subject_id + "-review-by-" + state.secondary_reviewer;
+            std::string review_tag = withReviewRoundTag(
+                subject_id + "-review-by-" + state.secondary_reviewer,
+                state.active_review_round);
             bool review_already_dispatched = delegate_->agentHasTagActiveOrQueued(state.secondary_reviewer, review_tag);
             if (!review_already_dispatched && !hasPendingResume(state.secondary_reviewer)) {
                 std::string prompt = buildCompletionReviewPrompt(s_, subject_id, state.secondary_reviewer, &state);
@@ -1851,6 +2085,9 @@ bool TeamWorkflowController::ensureCompletionReviewActive(const std::string& sub
                     bump_cooldown();
                     return true;
                 }
+            }
+            if (!state.primary_review_complete || state.primary_wants_revision) {
+                return false;
             }
             return false;
         }
@@ -1878,12 +2115,12 @@ bool TeamWorkflowController::ensureCriticalReviewTurnsActive() {
     bool changed = false;
 
     if (s_.run_mode == TeamRunMode::Full && s_.phase == Phase::Execution) {
-        for (const auto& worker_id : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+        for (const auto& worker_id : activeWorkerIds(s_)) {
             changed = ensureSubplanReviewActive(worker_id) || changed;
         }
 
         // Detect workers whose subworkers all finished but synthesis was never started.
-        for (const auto& worker_id : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+        for (const auto& worker_id : activeWorkerIds(s_)) {
             if (s_.worker_finished[worker_id]) {
                 continue;
             }
@@ -1923,7 +2160,7 @@ bool TeamWorkflowController::ensureCriticalReviewTurnsActive() {
 
     // Detect workers marked "done" while a subworker still has a pending review.
     if (s_.run_mode == TeamRunMode::Full) {
-        for (const auto& worker_id : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+        for (const auto& worker_id : activeWorkerIds(s_)) {
             if (!s_.worker_finished[worker_id]) {
                 continue;
             }
@@ -2002,7 +2239,7 @@ bool TeamWorkflowController::ensurePhaseCriticalTurnActive() {
 
     if (s_.run_mode == TeamRunMode::Full) {
         int completed_workers = 0;
-        for (const auto& worker_id : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+        for (const auto& worker_id : activeWorkerIds(s_)) {
             if (s_.worker_finished[worker_id]) {
                 ++completed_workers;
             }
@@ -2010,7 +2247,7 @@ bool TeamWorkflowController::ensurePhaseCriticalTurnActive() {
         s_.workers_done = completed_workers;
 
         if (s_.workers_launched && (s_.phase == Phase::Synthesis || s_.phase == Phase::Validation)) {
-            bool has_open_execution_work = s_.workers_done < kWorkerCount;
+            bool has_open_execution_work = s_.workers_done < s_.active_worker_count;
             if (!has_open_execution_work) {
                 for (const auto& [subject_id, _] : s_.completion_review_states) {
                     if (!s_.worker_finished[subject_id]) {
@@ -2116,7 +2353,7 @@ bool TeamWorkflowController::ensurePhaseCriticalTurnActive() {
             }
             return false;
         }
-        if (s_.workers_done >= kWorkerCount &&
+        if (s_.workers_done >= s_.active_worker_count &&
             s_.completion_review_states.empty() &&
             s_.synthesis_result.empty() &&
             !delegate_->agentHasActiveOrPendingTurn(synthesisAgentId())) {
@@ -2130,7 +2367,7 @@ bool TeamWorkflowController::ensurePhaseCriticalTurnActive() {
     case Phase::Synthesis:
         if (s_.run_mode == TeamRunMode::Full &&
             s_.synthesis_result.empty() &&
-            s_.workers_done >= kWorkerCount &&
+            s_.workers_done >= s_.active_worker_count &&
             !delegate_->agentHasActiveOrPendingTurn(synthesisAgentId())) {
             routePromptToAgent(
                 synthesisAgentId(),
@@ -2222,8 +2459,9 @@ bool TeamWorkflowController::restoreMissingPendingResumeState() {
                 failed.prompt,
                 failed.tag,
                 failed.detail,
-                failed.likely_transient ||
-                    looksLikeRecoverableCodexExecArgvBug(failed.detail));
+                !looksLikeProviderCapacityFailure(failed.detail) &&
+                    (failed.likely_transient ||
+                     looksLikeRecoverableCodexExecArgvBug(failed.detail)));
             delegate_->clearAgentFailedRun(agent_id);
             continue;
         }
@@ -2481,7 +2719,7 @@ bool TeamWorkflowController::forceRecoverBlockedState(StateAuditTrigger trigger)
     }
 
     if (s_.phase == Phase::Execution && s_.run_mode == TeamRunMode::Full) {
-        for (const auto& worker_id : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+        for (const auto& worker_id : activeWorkerIds(s_)) {
             auto state_it = s_.worker_subplan_states.find(worker_id);
             if (s_.worker_finished[worker_id] || state_it == s_.worker_subplan_states.end()) {
                 continue;
@@ -2529,7 +2767,7 @@ bool TeamWorkflowController::forceRecoverBlockedState(StateAuditTrigger trigger)
 
     if ((s_.phase == Phase::Execution || s_.phase == Phase::Synthesis) &&
         s_.run_mode == TeamRunMode::Full &&
-        s_.workers_done >= kWorkerCount &&
+        s_.workers_done >= s_.active_worker_count &&
         s_.synthesis_result.empty()) {
         push_critical(synthesisAgentId());
     }
@@ -2677,7 +2915,7 @@ bool TeamWorkflowController::runOversight(bool forced) {
     };
 
     if (s_.phase == Phase::Execution) {
-        if (!forced && s_.workers_done >= kWorkerCount) {
+        if (!forced && s_.workers_done >= s_.active_worker_count) {
             return false;
         }
 
@@ -2895,13 +3133,13 @@ int TeamWorkflowController::applySupervisorDirectives(const std::string& supervi
             auto& state = s_.worker_subplan_states[directive.worker_id];
             std::string revise_prompt =
                 "Supervisor correction from " + supervisor_id + " inside Wizard Team App.\n\n"
-                "Your current worker split is not approved for execution yet. Revise the delegation plan instead of executing the task.\n"
-                "Keep exactly three concrete, non-overlapping subworker assignments with headings Subworker 1, Subworker 2, and Subworker 3.\n"
+                "Your current worker execution structure is not approved yet. Revise it instead of executing the task.\n"
+                "Use either `EXECUTION_MODE: DIRECT` with a short execution outline, or `SUBWORKER_COUNT: <1-3>` followed by that many concrete subworker sections.\n"
                 "Apply this corrective instruction exactly:\n" + instruction + "\n\n"
                 + buildOriginalTaskBlock(s_) + "\n\n"
                 "Your assignment from Erasmus:\n" + state.assignment + "\n\n"
                 "Current sub-plan:\n" + state.plan +
-                "\n\nReturn only the revised three-way split in this response. Do not execute the task yet.";
+                "\n\nReturn only the revised execution structure in this response. Do not execute the task yet.";
             routePromptToAgent(directive.worker_id, revise_prompt, true,
                                directive.worker_id + "-plan-revise-supervisor");
             updateAgentStatus(directive.worker_id, "planning");

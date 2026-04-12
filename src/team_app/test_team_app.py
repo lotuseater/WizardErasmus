@@ -1392,6 +1392,122 @@ class TestRestoreLauncherSwitchRecovery(TimeoutTestCase):
             if capture_path.exists():
                 capture_path.unlink()
 
+    def test_restored_paused_claude_work_auto_switches_to_codex_without_manual_launcher_change(self):
+        prefix = make_automation_prefix("restore_launcher_switch_auto")
+        restore_state_path, capture_path = self._prepare_restore_fixture(prefix)
+        payload = json.loads(restore_state_path.read_text(encoding="utf-8"))
+        payload["codex_mcp_ready"] = True
+        payload["mcp_status"] = "ready"
+        payload["mcp_detail"] = "seeded for auto-switch automation coverage"
+        restore_state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+        proc = launch_app(
+            automation_prefix=prefix,
+            extra_env={
+                "WIZARD_FAKE_CODEX_CAPTURE_PATH": str(capture_path),
+                "WIZARD_CODEX_CLI": "python src/team_app/fake_codex_exec.py",
+            },
+            args=["--restore-run", str(restore_state_path)],
+        )
+        client = AutomationClient(prefix)
+        try:
+            snap = client.wait_for(
+                lambda current: current["session_title"] == "restore launcher switch",
+                SHORT_TIMEOUT,
+                "restored app did not load the launcher-switch fixture",
+            )
+            self.assertEqual(snap["pending_resumes"], 1)
+            self.assertEqual(snap["session_launch_profile_by_agent"]["erasmus"]["preset"], "claude-code")
+
+            self._approve_restore_trust(client)
+
+            snap = client.wait_for(
+                lambda current: current["pending_resumes"] == 0
+                and current["session_launch_profile_by_agent"]["erasmus"]["preset"] == "codex",
+                PIPELINE_TIMEOUT,
+                "restored paused work did not auto-switch to codex",
+            )
+            chat_text = " ".join(line.get("text", "") for line in client.get_chat())
+            self.assertIn("automatically switched to Codex", chat_text)
+            captures = self._read_capture_lines(capture_path)
+            self.assertTrue(captures, captures)
+            self.assertTrue(
+                any("restored task" in item.get("prompt", "").lower() for item in captures),
+                captures,
+            )
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            if restore_state_path.exists():
+                restore_state_path.unlink()
+            if capture_path.exists():
+                capture_path.unlink()
+
+    def test_restored_provider_capacity_pause_auto_retries_when_agent_already_prefers_codex(self):
+        prefix = make_automation_prefix("restore_launcher_switch_existing_codex")
+        restore_state_path, capture_path = self._prepare_restore_fixture(prefix)
+        payload = json.loads(restore_state_path.read_text(encoding="utf-8"))
+        payload["codex_mcp_ready"] = True
+        payload["mcp_status"] = "ready"
+        payload["mcp_detail"] = "seeded for existing-codex restore coverage"
+        payload["agent_overrides"]["erasmus"] = {
+            "preset": "codex",
+            "use_default": False,
+            "follow_default_launcher": False,
+            "command": "",
+            "args": "",
+            "model": "gpt-5.3-codex",
+            "cwd": "",
+            "dangerous_mode": True,
+            "interactive_backend": "pty",
+        }
+        restore_state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+        proc = launch_app(
+            automation_prefix=prefix,
+            extra_env={
+                "WIZARD_FAKE_CODEX_CAPTURE_PATH": str(capture_path),
+                "WIZARD_CODEX_CLI": "python src/team_app/fake_codex_exec.py",
+            },
+            args=["--restore-run", str(restore_state_path)],
+        )
+        client = AutomationClient(prefix)
+        try:
+            snap = client.wait_for(
+                lambda current: current["session_title"] == "restore launcher switch",
+                SHORT_TIMEOUT,
+                "restored app did not load the existing-codex launcher fixture",
+            )
+            self.assertEqual(snap["pending_resumes"], 1)
+            self.assertEqual(
+                snap["desired_launch_profile_by_agent"]["erasmus"]["preset"],
+                "codex",
+            )
+
+            self._approve_restore_trust(client)
+
+            snap = client.wait_for(
+                lambda current: current["pending_resumes"] == 0
+                and current["session_launch_profile_by_agent"]["erasmus"]["preset"] == "codex",
+                PIPELINE_TIMEOUT,
+                "restored paused work did not auto-retry when Erasmus already preferred codex",
+            )
+            chat_text = " ".join(line.get("text", "") for line in client.get_chat())
+            self.assertIn("automatically switched to Codex", chat_text)
+            captures = self._read_capture_lines(capture_path)
+            self.assertTrue(captures, captures)
+            self.assertTrue(
+                any("restored task" in item.get("prompt", "").lower() for item in captures),
+                captures,
+            )
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            if restore_state_path.exists():
+                restore_state_path.unlink()
+            if capture_path.exists():
+                capture_path.unlink()
+
     def test_restored_paused_claude_work_relaunches_after_command_fix_on_codex(self):
         prefix = make_automation_prefix("restore_launcher_switch_command_fix")
         restore_state_path, capture_path = self._prepare_restore_fixture(prefix)

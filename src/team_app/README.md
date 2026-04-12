@@ -5,7 +5,7 @@ Standalone C++ Win32 desktop application for orchestrating agent teams.
 ## What it does
 
 1. **User types a task** in the prompt bar and clicks **Go**
-2. **Erasmus** creates a plan with 3 subtasks
+2. **Erasmus** creates a plan with 1-3 worker tracks, and workers can either execute directly or delegate to optional subworkers
 3. **Fenrus** reviews the plan and flags risks
 4. **Workers and subworkers** execute the delegated subtasks
 5. **Chat** shows the real-time leader, worker, system, and user timeline with richer formatting

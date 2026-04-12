@@ -136,10 +136,13 @@ json workerSubplanStateToJson(const WorkerSubplanState& state) {
                 {"erasmus_review", sanitizeUtf8(state.erasmus_review)},
                 {"fenrus_review", sanitizeUtf8(state.fenrus_review)},
                 {"review_round", state.review_round},
+                {"active_review_round", state.active_review_round},
+                {"planned_subworker_count", state.planned_subworker_count},
                 {"erasmus_review_complete", state.erasmus_review_complete},
                 {"fenrus_review_complete", state.fenrus_review_complete},
                 {"erasmus_wants_revision", state.erasmus_wants_revision},
                 {"fenrus_wants_revision", state.fenrus_wants_revision},
+                {"execute_directly", state.execute_directly},
                 {"subworkers_launched", state.subworkers_launched},
                 {"synthesis_started", state.synthesis_started}};
 }
@@ -151,10 +154,13 @@ WorkerSubplanState workerSubplanStateFromJson(const json& payload) {
     state.erasmus_review = payload.value("erasmus_review", std::string{});
     state.fenrus_review = payload.value("fenrus_review", std::string{});
     state.review_round = payload.value("review_round", 0);
+    state.active_review_round = payload.value("active_review_round", 0);
+    state.planned_subworker_count = payload.value("planned_subworker_count", kWorkerCount);
     state.erasmus_review_complete = payload.value("erasmus_review_complete", false);
     state.fenrus_review_complete = payload.value("fenrus_review_complete", false);
     state.erasmus_wants_revision = payload.value("erasmus_wants_revision", false);
     state.fenrus_wants_revision = payload.value("fenrus_wants_revision", false);
+    state.execute_directly = payload.value("execute_directly", false);
     state.subworkers_launched = payload.value("subworkers_launched", false);
     state.synthesis_started = payload.value("synthesis_started", false);
     return state;
@@ -166,6 +172,7 @@ json completionReviewStateToJson(const CompletionReviewState& state) {
                 {"primary_review", sanitizeUtf8(state.primary_review)},
                 {"secondary_review", sanitizeUtf8(state.secondary_review)},
                 {"review_round", state.review_round},
+                {"active_review_round", state.active_review_round},
                 {"primary_review_complete", state.primary_review_complete},
                 {"secondary_review_complete", state.secondary_review_complete},
                 {"primary_wants_revision", state.primary_wants_revision},
@@ -179,6 +186,7 @@ CompletionReviewState completionReviewStateFromJson(const json& payload) {
     state.primary_review = payload.value("primary_review", std::string{});
     state.secondary_review = payload.value("secondary_review", std::string{});
     state.review_round = payload.value("review_round", 0);
+    state.active_review_round = payload.value("active_review_round", 0);
     state.primary_review_complete = payload.value("primary_review_complete", false);
     state.secondary_review_complete = payload.value("secondary_review_complete", false);
     state.primary_wants_revision = payload.value("primary_wants_revision", false);
@@ -553,6 +561,7 @@ std::string SessionRestoreService::buildSnapshot(const SnapshotContext& context)
             {"team_mode", context.wf.run_mode == TeamRunMode::Simple ? "simple" : "full"},
             {"current_task", context.wf.current_task_utf8},
             {"workers_launched", context.wf.workers_launched},
+            {"active_worker_count", context.wf.active_worker_count},
             {"workers_done", context.wf.workers_done},
             {"workers_errored", context.wf.workers_errored},
             {"pending_resumes", context.wf.pending_agent_resumes.size()},
@@ -650,6 +659,7 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
     wf.synthesis_agent_id = payload.value("synthesis_agent_id", std::string{"erasmus"});
     wf.validation_agent_id = payload.value("validation_agent_id", std::string{"fenrus"});
     wf.workers_launched = payload.value("workers_launched", false);
+    wf.active_worker_count = payload.value("active_worker_count", kWorkerCount);
     wf.review_round = payload.value("review_round", 0);
     wf.plan_recovery_attempts = payload.value("plan_recovery_attempts", 0);
     wf.oversight_round = payload.value("oversight_round", 0);
@@ -864,10 +874,10 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
             resume.tag = it.value().value("tag", std::string{});
             resume.detail = it.value().value("detail", std::string{});
             resume.wait_for_network = it.value().value("wait_for_network", false);
-            resume.automatic_retry =
-                it.value().value("automatic_retry", true) ||
-                (context.is_recoverable_failed_turn &&
-                 context.is_recoverable_failed_turn(resume.detail));
+            resume.automatic_retry = !looksLikeProviderCapacityFailure(resume.detail) &&
+                (it.value().value("automatic_retry", true) ||
+                 (context.is_recoverable_failed_turn &&
+                  context.is_recoverable_failed_turn(resume.detail)));
             resume.resume_attempts = it.value().value("resume_attempts", 0);
             resume.queued_tick = it.value().value("queued_tick", context.current_tick_ms);
             resume.next_retry_tick = 0;
@@ -940,10 +950,10 @@ SessionRestoreService::ReplayRestoreResult SessionRestoreService::replayRestoreS
             resume.prompt = item["failed_run"].value("prompt", std::string{});
             resume.tag = item["failed_run"].value("tag", std::string{});
             resume.detail = item["failed_run"].value("detail", std::string{});
-            resume.automatic_retry =
-                item["failed_run"].value("likely_transient", false) ||
-                (context.is_recoverable_failed_turn &&
-                 context.is_recoverable_failed_turn(resume.detail));
+            resume.automatic_retry = !looksLikeProviderCapacityFailure(resume.detail) &&
+                (item["failed_run"].value("likely_transient", false) ||
+                 (context.is_recoverable_failed_turn &&
+                  context.is_recoverable_failed_turn(resume.detail)));
             resume.queued_tick = context.current_tick_ms;
             wf.pending_agent_resumes[base_id] = std::move(resume);
         }
@@ -961,15 +971,14 @@ SessionRestoreService::ReplayRestoreResult SessionRestoreService::replayRestoreS
         wf.workers_launched &&
         (wf.phase == Phase::Synthesis || wf.phase == Phase::Validation)) {
         int completed_workers = 0;
-        for (const auto& worker_id :
-             {std::string("worker-1"), std::string("worker-2"), std::string("worker-3")}) {
+        for (const auto& worker_id : workerIdsForCount(wf.active_worker_count)) {
             if (wf.worker_finished[worker_id]) {
                 ++completed_workers;
             }
         }
         wf.workers_done = completed_workers;
 
-        bool has_open_execution_work = wf.workers_done < kWorkerCount;
+        bool has_open_execution_work = wf.workers_done < wf.active_worker_count;
         if (!has_open_execution_work) {
             for (const auto& [subject_id, _] : wf.completion_review_states) {
                 if (!wf.worker_finished[subject_id]) {
@@ -1353,6 +1362,7 @@ void SessionRestoreService::persistRestorableSessionState(const PersistContext& 
                {"selected_terminal_agent_id", context.selected_terminal_agent_id},
                {"terminal_show_low_signal", context.terminal_show_low_signal},
                {"workers_launched", context.wf.workers_launched},
+               {"active_worker_count", context.wf.active_worker_count},
                {"review_round", context.wf.review_round},
                {"plan_recovery_attempts", context.wf.plan_recovery_attempts},
                {"oversight_round", context.wf.oversight_round},
@@ -1542,7 +1552,10 @@ void SessionRestoreService::persistRestorableSessionState(const PersistContext& 
                                         {"tag", failed.value("tag", std::string{})},
                                         {"detail", failed.value("detail", std::string{})},
                                         {"wait_for_network", false},
-                                        {"automatic_retry", failed.value("likely_transient", false)},
+                                        {"automatic_retry",
+                                         !looksLikeProviderCapacityFailure(
+                                             failed.value("detail", std::string{})) &&
+                                             failed.value("likely_transient", false)},
                                         {"resume_attempts", 0},
                                         {"queued_tick", monotonicTickMs()},
                                         {"next_retry_tick", 0}};

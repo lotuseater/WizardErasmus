@@ -85,6 +85,13 @@ std::string readOnlyReviewRules() {
         "If a quick check is necessary, keep it read-only and minimal.";
 }
 
+std::string targetedVerificationReviewRules() {
+    return
+        "This is an execution-capable review turn. You may run targeted read, build, test, and verification commands, "
+        "and you may inspect files directly before deciding. Do not rewrite the implementation during review. "
+        "If verification finds a real blocker, return a concrete revision request instead of silently fixing the work yourself.";
+}
+
 std::string buildInitialPlanningPrompt(const TeamWorkflowState& wf) {
     if (wf.run_mode == TeamRunMode::Simple) {
         return
@@ -101,10 +108,13 @@ std::string buildInitialPlanningPrompt(const TeamWorkflowState& wf) {
 
     return
         "You are Wizard Erasmus, leading a small software team in Team App. "
-        "Create a concrete plan and break it into exactly three non-overlapping worker assignments. "
-        "Use headings for Worker 1, Worker 2, and Worker 3. "
+        "Create a concrete plan and choose the smallest useful worker count from 1 to 3. "
+        "Start the plan with exactly one line `WORKER_COUNT: <1-3>`. "
+        "Then provide that many non-overlapping worker assignments using headings `Worker 1`, `Worker 2`, and `Worker 3` only as needed. "
+        "Prefer one worker for narrow or sequential tasks, two workers for partially parallel work, and three workers only when there are truly independent lanes. "
+        "If one worker depends on another, name that explicitly inside the worker section with a `Dependencies:` line instead of pretending the work is fully parallel. "
         "Timebox reconnaissance aggressively: inspect only the minimum needed to split the work safely, then produce the first workable plan in this response. "
-        "Do not keep exploring once you can name the three workstreams; push deeper investigation into the workers. "
+        "Do not keep exploring once you can name the workstreams; push deeper investigation into the workers. "
         "Do not ask for permission; proceed directly. "
         "This is the planning stage only: do not execute the task yet and do not claim the work is already complete.\n\n"
         "Task:\n" + wf.current_task_utf8 + buildProjectAndEnvironmentContext(wf);
@@ -124,7 +134,8 @@ std::string buildPlanRevisionPrompt(const TeamWorkflowState& wf) {
 
     return
         "Fenrus reviewed your plan and requested revisions. "
-        "Adjust the plan accordingly, keep exactly three worker assignments, and be concrete. "
+        "Adjust the plan accordingly, keep a concrete worker split, and preserve an explicit `WORKER_COUNT: <1-3>` line. "
+        "If the task is narrower or more sequential than your first draft assumed, reduce the worker count instead of padding the plan with weak lanes. "
         "If the Local environment note names a fixable repo or runtime blocker, fold that fix into one worker's owned execution scope and verification instead of returning another discovery-only plan.\n\n"
         "Return the revised plan in this response; do not continue broad repo exploration here.\n\n"
         "Fenrus review:\n" + wf.fenrus_history + "\n\nCurrent plan:\n" + wf.erasmus_plan +
@@ -179,6 +190,8 @@ std::string buildFenrusPlanReviewPrompt(const TeamWorkflowState& wf) {
     return
         "You are Fenrus, reviewing Erasmus's team plan. "
         "Call out concrete flaws. Decide whether the plan should execute now or must be revised first. "
+        "Check whether `WORKER_COUNT` matches the actual number of worker sections and whether the split is justified by real parallelism. "
+        "If the task is mostly sequential, prefer fewer workers instead of decorative parallelism. "
         "If the plan already gives clear ownership for a fixable repo or runtime defect, prefer DECISION: EXECUTE and let execution fix it. Request DECISION: REVISE only when ownership or verification for that blocker is still missing. "
         "Start with the highest-risk assumptions you can verify quickly. If that is not enough for a clear decision, do one more narrow read-only check, then decide. Do not re-audit the whole repository before answering. "
         + readOnlyReviewRules() + " "
@@ -205,7 +218,7 @@ std::string buildPlanRecoveryPrompt(const TeamWorkflowState& wf) {
     return
         "Fenrus reviewed your plan and requested revisions. "
         "Previous revision rounds did not resolve the concerns, so rewrite the team plan from scratch instead of patching the last draft. "
-        "Keep exactly three worker assignments, start with a short 'Highest-risk seams' section naming the boundaries or dependencies that were underdefined, "
+        "Keep an explicit `WORKER_COUNT: <1-3>` line, start with a short 'Highest-risk seams' section naming the boundaries or dependencies that were underdefined, "
         "then give a full replacement split that resolves them concretely.\n\n"
         "Return the replacement plan in this response; do not continue broad repo exploration here.\n\n"
         "Fenrus review history:\n" + wf.fenrus_history + "\n\nCurrent plan:\n" + wf.erasmus_plan +
@@ -225,8 +238,9 @@ std::string buildWorkerSubplanReviewPrompt(const TeamWorkflowState& wf,
     if (reviewer_id == "erasmus") {
         return
             "You are Wizard Erasmus, reviewing " + worker_id + "'s sub-plan. "
-            "Decide whether the worker's three-way delegation is concrete enough to execute. "
+            "Decide whether the worker should execute directly or delegate to 1-3 subworkers, and whether that structure is concrete enough to execute. "
             "If the Local environment note or review evidence identifies a concrete repo or runtime defect that belongs in execution, prefer approval when the sub-plan gives one subworker clear ownership and verification for fixing it. "
+            "Treat `EXECUTION_MODE: DIRECT` as valid when the assignment is narrow or sequential; do not force subworkers unless they materially help. "
             "Start with the highest-risk gap you can verify quickly. If that is not enough for a clear decision, do one more narrow read-only check, then decide. Do not re-research the whole repository here. "
             "Call out missing coverage, overlap, or weak verification. " + readOnlyReviewRules() + " "
             "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
@@ -239,8 +253,9 @@ std::string buildWorkerSubplanReviewPrompt(const TeamWorkflowState& wf,
     if (reviewer_id == "fenrus") {
         return
             "You are Fenrus, reviewing " + worker_id + "'s sub-plan. "
-            "Decide whether the worker's three-way delegation is concrete enough to execute. "
+            "Decide whether the worker should execute directly or delegate to 1-3 subworkers, and whether that structure is concrete enough to execute. "
             "If the Local environment note or review evidence identifies a concrete repo or runtime defect that belongs in execution, prefer approval when the sub-plan gives one subworker clear ownership and verification for fixing it. "
+            "Treat `EXECUTION_MODE: DIRECT` as valid when the assignment is narrow or sequential; do not force subworkers unless they materially help. "
             "Start with the highest-risk implementation gap you can verify quickly. If that is not enough for a clear decision, do one more narrow read-only check, then decide. Do not re-research the whole repository here. "
             "Call out missing coverage, overlap, or weak verification. " + readOnlyReviewRules() + " "
             "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
@@ -288,7 +303,7 @@ std::string buildCompletionReviewPrompt(const TeamWorkflowState& wf,
             "Decide whether it is ready to accept or must be improved before you continue. "
             "Start with the single highest-risk gap you can verify quickly. "
             "Do not approve it merely because the subworker returned text; require a concrete completed artifact or a direct verification you can defend. "
-            + readOnlyReviewRules() + " "
+            + targetedVerificationReviewRules() + " "
             "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
             + buildOriginalTaskBlock(wf) + "\n\n"
             "Your assignment from Erasmus:\n" + assignment + "\n\n"
@@ -313,7 +328,7 @@ std::string buildCompletionReviewPrompt(const TeamWorkflowState& wf,
             "Decide whether it is ready to accept or must be improved before the team can move on. "
             "Start with the highest-risk gap you can verify quickly. "
             "Do not approve it merely because the worker returned text; require a concrete completed artifact or a direct verification you can defend. "
-            + readOnlyReviewRules() + " "
+            + targetedVerificationReviewRules() + " "
             "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
             + buildOriginalTaskBlock(wf) + "\n\n"
             "Worker assignment:\n" + assignment + "\n\n"
@@ -328,7 +343,7 @@ std::string buildCompletionReviewPrompt(const TeamWorkflowState& wf,
             "Decide whether it is ready to accept or must be improved before the team can move on. "
             "Start with the highest-risk gap you can verify quickly. "
             "Do not approve it merely because the worker returned text; require a concrete completed artifact or a direct verification you can defend. "
-            + readOnlyReviewRules() + " "
+            + targetedVerificationReviewRules() + " "
             "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
             + buildOriginalTaskBlock(wf) + "\n\n"
             "Worker assignment:\n" + assignment + "\n\n"
@@ -343,7 +358,7 @@ std::string buildCompletionReviewPrompt(const TeamWorkflowState& wf,
 
 std::string buildWorkerResultsSummary(const TeamWorkflowState& wf) {
     std::ostringstream outputs;
-    for (const auto& worker : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+    for (const auto& worker : workerIdsForCount(wf.active_worker_count)) {
         auto it = wf.last_completed_response.find(worker);
         outputs << "=== " << worker << " ===\n"
                 << (it != wf.last_completed_response.end() ? it->second : std::string{}) << "\n\n";
@@ -370,6 +385,7 @@ std::string buildFinalValidationPrompt(const TeamWorkflowState& wf, const std::s
         "Erasmus synthesis:\n" + synthesis + "\n\n"
         "Worker outputs:\n" + buildWorkerResultsSummary(wf) +
         "\nWhen the task involves files or code in the target project, independently inspect the relevant artifacts before deciding. "
+        + targetedVerificationReviewRules() + " "
         "Say what you directly checked. Rate the result, note real risks, and end with VERDICT: PASS, PASS WITH NOTES, or FAIL. "
         "Use VERDICT: FAIL only when the current run must be revised before it can finish. "
         "If the current run is acceptable to finish but you found concrete next work that should continue automatically, add exactly one line "

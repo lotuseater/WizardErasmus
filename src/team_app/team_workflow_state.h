@@ -34,6 +34,7 @@ struct TeamWorkflowState {
 
     // ── Core workflow counters ─────────────────────────────────────
     bool workers_launched = false;
+    int active_worker_count = kWorkerCount;
     int review_round = 0;
     int plan_recovery_attempts = 0;
     int workers_done = 0;

@@ -387,7 +387,7 @@ TEST(TeamAppAutomationControllerTest, InitWritesBeaconAndRefreshUpdatesHeartbeat
     ASSERT_TRUE(first_entry.has_value());
     EXPECT_EQ(first_entry->value("runtime_mode", std::string{}), "standalone");
     EXPECT_EQ(first_entry->value("session_id", std::string{}), wf.session_id);
-    EXPECT_EQ(first_entry->value("cmd_path", std::string{}), storage.automation_cmd_path.u8string());
+    EXPECT_EQ(first_entry->value("cmd_path", std::string{}), storage.automation_cmd_path.string());
 
     const unsigned long long first_started_at =
         first_entry->value("started_at", static_cast<unsigned long long>(0));

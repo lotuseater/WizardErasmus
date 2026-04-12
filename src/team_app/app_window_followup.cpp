@@ -368,7 +368,7 @@ void AppWindow::handleValidationFailure(const std::string& validation) {
     setStatusText(0, L"Synthesis phase");
 
     std::ostringstream outputs;
-    for (const auto& worker : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+    for (const auto& worker : team_app::workerIdsForCount(wf_.active_worker_count)) {
         outputs << "=== " << worker << " ===\n"
                 << wf_.last_completed_response[worker] << "\n\n";
     }

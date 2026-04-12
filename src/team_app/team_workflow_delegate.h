@@ -76,6 +76,12 @@ public:
                                          bool fresh_context,
                                          bool prioritize) = 0;
 
+    // Optional diagnostic detail for the last runtime dispatch failure on an agent.
+    [[nodiscard]] virtual std::string lastRuntimeDispatchFailureDetail(
+        const std::string&) const {
+        return {};
+    }
+
     // Called after a prompt is routed to update terminal tab state.
     virtual void onTerminalAgentRouted(const std::string& agent_id) = 0;
 

@@ -16,11 +16,88 @@ $WizardRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Pat
 $BridgeBinary = Join-Path $WizardRoot "build\wizard_erasmus.exe"
 $ConfigFile = Join-Path $WizardRoot "config\default.yaml"
 
+function Test-WizardPortableExecutable {
+    param([string]$Path)
+
+    if (-not (Test-Path $Path -PathType Leaf)) {
+        return @{ Ok = $false; Reason = "missing file" }
+    }
+
+    if ([System.IO.Path]::GetExtension($Path).ToLowerInvariant() -ne ".exe") {
+        return @{ Ok = $true; Reason = "" }
+    }
+
+    try {
+        $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        try {
+            if ($stream.Length -lt 64) {
+                return @{ Ok = $false; Reason = "file too small to be a PE executable" }
+            }
+
+            $dos = New-Object byte[] 64
+            [void]$stream.Read($dos, 0, $dos.Length)
+            if ($dos[0] -ne 0x4D -or $dos[1] -ne 0x5A) {
+                return @{ Ok = $false; Reason = "missing DOS header" }
+            }
+
+            $peOffset = [BitConverter]::ToInt32($dos, 0x3C)
+            $stream.Position = $peOffset
+            $pe = New-Object byte[] 4
+            [void]$stream.Read($pe, 0, $pe.Length)
+            if ($pe[0] -ne 0x50 -or $pe[1] -ne 0x45 -or $pe[2] -ne 0x00 -or $pe[3] -ne 0x00) {
+                return @{ Ok = $false; Reason = "missing PE signature" }
+            }
+
+            return @{ Ok = $true; Reason = "" }
+        }
+        finally {
+            $stream.Dispose()
+        }
+    }
+    catch {
+        return @{ Ok = $false; Reason = $_.Exception.Message }
+    }
+}
+
+function Ensure-BridgeBinary {
+    param(
+        [string]$BridgePath,
+        [string]$RepoRoot
+    )
+
+    $probe = Test-WizardPortableExecutable -Path $BridgePath
+    if ($probe.Ok) {
+        return $true
+    }
+
+    Write-Host "Bridge binary missing or invalid ($($probe.Reason)). Rebuilding wizard_erasmus..." -ForegroundColor Yellow
+    Push-Location $RepoRoot
+    try {
+        & cmake --build build --target wizard_erasmus
+    }
+    finally {
+        Pop-Location
+    }
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "Bridge rebuild failed (exit $LASTEXITCODE)." -ForegroundColor Red
+        return $false
+    }
+
+    $probe = Test-WizardPortableExecutable -Path $BridgePath
+    if (-not $probe.Ok) {
+        Write-Host "Bridge binary is still invalid after rebuild: $($probe.Reason)" -ForegroundColor Red
+        return $false
+    }
+
+    Write-Host "Bridge binary rebuilt successfully." -ForegroundColor Green
+    return $true
+}
+
 Write-Host "=== Wizard Erasmus Startup ===" -ForegroundColor Magenta
 Write-Host "Root: $WizardRoot"
 
 # 1. Start C++ bridge service
-if (Test-Path $BridgeBinary) {
+if (Ensure-BridgeBinary -BridgePath $BridgeBinary -RepoRoot $WizardRoot) {
     Write-Host "Starting bridge service..." -ForegroundColor Cyan
     $bridgeArgs = @("--server-only")
     if (Test-Path $ConfigFile) {
@@ -29,9 +106,9 @@ if (Test-Path $BridgeBinary) {
     Start-Process -FilePath $BridgeBinary -ArgumentList $bridgeArgs -WorkingDirectory $WizardRoot -WindowStyle Hidden
     Write-Host "Bridge service started (port 19750)" -ForegroundColor Green
 } else {
-    Write-Host "Warning: Bridge binary not found at $BridgeBinary" -ForegroundColor Yellow
+    Write-Host "Warning: could not start the Wizard bridge at $BridgeBinary" -ForegroundColor Yellow
     Write-Host "The Python MCP server will still work without the bridge." -ForegroundColor Yellow
-    Write-Host "Build with: cmake --build build" -ForegroundColor Yellow
+    Write-Host "Build with: cmake --build build --target wizard_erasmus" -ForegroundColor Yellow
 }
 
 # Wait for bridge to initialize

@@ -5,11 +5,13 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -95,6 +97,9 @@ public:
                                            const std::string& cwd,
                                            int) override {
         calls.push_back({args, cwd});
+        if (on_command) {
+            on_command(calls.back());
+        }
         if (!responses.empty()) {
             CommandResult next = responses.front();
             responses.pop_front();
@@ -115,6 +120,7 @@ public:
 
     bool confirm_called = false;
     bool confirm_result = true;
+    std::function<void(const CommandCall&)> on_command;
     std::deque<CommandResult> responses;
     std::vector<CommandCall> calls;
 };
@@ -130,10 +136,30 @@ void writeText(const std::filesystem::path& path, const std::string& text) {
     out << text;
 }
 
+void writeMinimalPeExecutable(const std::filesystem::path& path) {
+    std::filesystem::create_directories(path.parent_path());
+    std::array<unsigned char, 128> bytes{};
+    bytes[0] = 'M';
+    bytes[1] = 'Z';
+    bytes[0x3C] = 0x40;
+    bytes[0x40] = 'P';
+    bytes[0x41] = 'E';
+    bytes[0x42] = 0x00;
+    bytes[0x43] = 0x00;
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out.good());
+    out.write(reinterpret_cast<const char*>(bytes.data()),
+              static_cast<std::streamsize>(bytes.size()));
+}
+
 std::string readText(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
     return std::string((std::istreambuf_iterator<char>(in)),
                        std::istreambuf_iterator<char>());
+}
+
+std::string yamlEncodedPath(const std::filesystem::path& path) {
+    return json(path.string()).dump();
 }
 
 int countProjectHeaders(const std::string& content, const std::string& project_path) {
@@ -192,6 +218,9 @@ void writeWizardRepoSkeleton(const std::filesystem::path& root,
     writeText(root / "src" / "team_app" / "project_scanner.py", "# scanner\n");
     writeText(root / "src" / "automation" / "python" / "dab.py", "# dab\n");
     writeText(root / "build-host" / "wizard_erasmus", "");
+#ifdef _WIN32
+    writeMinimalPeExecutable(root / "build" / "wizard_erasmus.exe");
+#endif
     json ladder{
         {"safe_filtered_default_tools", splitCsv(safe_filtered_tools_csv)},
         {"safe_filtered_promotion_candidate_tools", splitCsv(promotionCandidateSafeFilteredToolsCsv())},
@@ -302,8 +331,45 @@ TEST(EnvironmentServiceTest, InstallsSafeFilteredCodexBridgeWithRolloutConfig) {
     const std::filesystem::path rollout_config = temp_home.path() / ".codex" / "wizard-team-app-rollout.yaml";
     EXPECT_TRUE(commandHasArg(add_call, "WIZARD_CODEX_CONFIG=" + rollout_config.string()));
     const std::string config_text = readText(rollout_config);
-    EXPECT_NE(config_text.find(repo_root.string()), std::string::npos);
-    EXPECT_NE(config_text.find(project.string()), std::string::npos);
+    EXPECT_NE(config_text.find(yamlEncodedPath(repo_root)), std::string::npos);
+    EXPECT_NE(config_text.find(yamlEncodedPath(project)), std::string::npos);
+}
+
+TEST(EnvironmentServiceTest, RepairsInvalidBridgeBinaryBeforeInstallingCodexBridge) {
+    ScopedTempHome temp_home;
+    const std::filesystem::path repo_root = temp_home.path() / "wizard_repo";
+    const std::filesystem::path project = temp_home.path() / "project";
+    std::filesystem::create_directories(project);
+    writeWizardRepoSkeleton(repo_root);
+    writeText(repo_root / "build" / "wizard_erasmus.exe", "broken");
+    ScopedCurrentPath scoped_cwd(repo_root);
+    ScopedEnvVar codex_cli("WIZARD_CODEX_CLI", "/usr/bin/codex");
+
+    TestEnvironmentDelegate delegate;
+    delegate.on_command = [&repo_root](const TestEnvironmentDelegate::CommandCall& call) {
+        if (call.args.size() >= 4 &&
+            call.args[0] == "cmake" &&
+            call.args[1] == "--build" &&
+            call.args[2] == "build" &&
+            call.args[3] == "--target") {
+            writeMinimalPeExecutable(repo_root / "build" / "wizard_erasmus.exe");
+        }
+    };
+    delegate.responses.push_back(CommandResult{.success = true, .stdout_output = "rebuilt", .exit_code = 0});
+    delegate.responses.push_back(CommandResult{});
+    delegate.responses.push_back(CommandResult{.success = true, .stdout_output = "{\"ok\":true}", .exit_code = 0});
+
+    team_app::EnvironmentService service(delegate);
+    team_app::TeamWorkflowState wf;
+    LaunchProfile profile;
+    profile.preset = LaunchPreset::Codex;
+    profile.wizard_bridge_mode = WizardBridgeMode::SafeFiltered;
+
+    ASSERT_TRUE(service.ensureCodexMcpServer(wf, profile, project.string()));
+    ASSERT_GE(delegate.calls.size(), 3u);
+    EXPECT_EQ(delegate.calls[0].args[0], "cmake");
+    EXPECT_TRUE(commandHasArg(delegate.calls[0].args, "wizard_erasmus"));
+    EXPECT_TRUE(commandHasArg(delegate.calls.back().args, "wizard-codex"));
 }
 
 TEST(EnvironmentServiceTest, BroadCodexBridgeOmitsFilteredEnv) {
@@ -359,7 +425,7 @@ TEST(EnvironmentServiceTest, SafeFilteredBridgeReinstallsWhenRolloutConfigChange
     }
 
     const std::filesystem::path rollout_config = temp_home.path() / ".codex" / "wizard-team-app-rollout.yaml";
-    const std::filesystem::path bridge_binary = repo_root / "build-host" / "wizard_erasmus";
+    const std::filesystem::path bridge_binary = repo_root / "build" / "wizard_erasmus.exe";
     const std::filesystem::path bridge_script = repo_root / "src" / "mcp" / "codex_bridge_server.py";
     const json installed_payload = {
         {"transport",
@@ -398,8 +464,8 @@ TEST(EnvironmentServiceTest, SafeFilteredBridgeReinstallsWhenRolloutConfigChange
                               "WIZARD_CODEX_CONFIG=" + rollout_config.string()));
 
     const std::string config_text = readText(rollout_config);
-    EXPECT_NE(config_text.find(project_b.string()), std::string::npos);
-    EXPECT_EQ(config_text.find(project_a.string()), std::string::npos);
+    EXPECT_NE(config_text.find(yamlEncodedPath(project_b)), std::string::npos);
+    EXPECT_EQ(config_text.find(yamlEncodedPath(project_a)), std::string::npos);
 }
 
 TEST(EnvironmentServiceTest, SafeFilteredBridgeUsesSharedToolListFromRolloutLadder) {
@@ -457,7 +523,7 @@ TEST(EnvironmentServiceTest, ClaudeBridgePlacesServerNameBeforeEnvFlags) {
     EXPECT_EQ(add_call[2], "add");
     EXPECT_EQ(add_call[3], "wizard-claude");
     EXPECT_EQ(add_call[4], "-e");
-    EXPECT_EQ(add_call[5], "WIZARD_CLAUDE_BINARY=" + (repo_root / "build-host" / "wizard_erasmus").string());
+    EXPECT_EQ(add_call[5], "WIZARD_CLAUDE_BINARY=" + (repo_root / "build" / "wizard_erasmus.exe").string());
     EXPECT_EQ(add_call[6], "--");
     EXPECT_EQ(add_call[7], "python");
     EXPECT_EQ(add_call[8], (repo_root / "src" / "mcp" / "codex_bridge_server.py").string());

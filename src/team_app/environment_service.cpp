@@ -1,6 +1,7 @@
 #include "environment_service.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <fstream>
 #include <map>
@@ -36,7 +37,53 @@ std::string wizardBridgeBinaryName() {
 #endif
 }
 
-std::filesystem::path resolveWizardBridgeBinary(const std::filesystem::path& repo_root) {
+bool validateWizardBridgeBinaryCandidate(const std::filesystem::path& candidate,
+                                         std::string* detail) {
+    std::error_code ec;
+    if (candidate.empty() || !std::filesystem::exists(candidate, ec) ||
+        std::filesystem::is_directory(candidate, ec)) {
+        if (detail) {
+            *detail = "missing bridge binary candidate: " + candidate.string();
+        }
+        return false;
+    }
+#ifdef _WIN32
+    const std::string extension = toLowerCopy(candidate.extension().string());
+    if (extension == ".exe") {
+        std::ifstream input(candidate, std::ios::binary);
+        std::array<unsigned char, 64> dos_header{};
+        input.read(reinterpret_cast<char*>(dos_header.data()),
+                   static_cast<std::streamsize>(dos_header.size()));
+        if (!input || dos_header[0] != 'M' || dos_header[1] != 'Z') {
+            if (detail) {
+                *detail = "invalid_pe_header: missing DOS header in " + candidate.string();
+            }
+            return false;
+        }
+
+        const std::uint32_t pe_offset =
+            static_cast<std::uint32_t>(dos_header[0x3C]) |
+            (static_cast<std::uint32_t>(dos_header[0x3D]) << 8) |
+            (static_cast<std::uint32_t>(dos_header[0x3E]) << 16) |
+            (static_cast<std::uint32_t>(dos_header[0x3F]) << 24);
+        input.clear();
+        input.seekg(static_cast<std::streamoff>(pe_offset), std::ios::beg);
+        std::array<unsigned char, 4> pe_signature{};
+        input.read(reinterpret_cast<char*>(pe_signature.data()),
+                   static_cast<std::streamsize>(pe_signature.size()));
+        if (!input || pe_signature[0] != 'P' || pe_signature[1] != 'E' ||
+            pe_signature[2] != 0 || pe_signature[3] != 0) {
+            if (detail) {
+                *detail = "invalid_pe_header: missing PE signature in " + candidate.string();
+            }
+            return false;
+        }
+    }
+#endif
+    return true;
+}
+
+std::vector<std::filesystem::path> wizardBridgeBinaryCandidates(const std::filesystem::path& repo_root) {
     std::vector<std::filesystem::path> candidates;
     if (const char* env = std::getenv("WIZARD_TEAM_APP_BRIDGE_BINARY")) {
         std::string value = trimCopy(std::string(env));
@@ -47,11 +94,13 @@ std::filesystem::path resolveWizardBridgeBinary(const std::filesystem::path& rep
     if (!repo_root.empty()) {
 #ifdef _WIN32
         candidates.push_back(repo_root / "build" / wizardBridgeBinaryName());
+        candidates.push_back(repo_root / "build-host" / wizardBridgeBinaryName());
 #else
         candidates.push_back(repo_root / "build-host" / wizardBridgeBinaryName());
         candidates.push_back(repo_root / "build" / wizardBridgeBinaryName());
         candidates.push_back(repo_root / "build-mac" / wizardBridgeBinaryName());
 #endif
+        return candidates;
     }
     if (std::filesystem::path executable = currentExecutablePathPortable(); !executable.empty()) {
         for (std::filesystem::path probe = executable.parent_path(); !probe.empty();
@@ -62,13 +111,23 @@ std::filesystem::path resolveWizardBridgeBinary(const std::filesystem::path& rep
             }
         }
     }
+    return candidates;
+}
 
-    for (const auto& candidate : candidates) {
-        std::error_code ec;
-        if (!candidate.empty() && std::filesystem::exists(candidate, ec) &&
-            !std::filesystem::is_directory(candidate, ec)) {
+std::filesystem::path resolveWizardBridgeBinary(const std::filesystem::path& repo_root,
+                                                std::string* detail = nullptr) {
+    std::string first_problem;
+    for (const auto& candidate : wizardBridgeBinaryCandidates(repo_root)) {
+        std::string candidate_detail;
+        if (validateWizardBridgeBinaryCandidate(candidate, &candidate_detail)) {
             return candidate;
         }
+        if (first_problem.empty() && !candidate_detail.empty()) {
+            first_problem = candidate_detail;
+        }
+    }
+    if (detail) {
+        *detail = first_problem;
     }
     return {};
 }
@@ -527,7 +586,6 @@ bool EnvironmentService::ensureCodexMcpServer(TeamWorkflowState& wf,
     }
 
     const std::filesystem::path repo_root = resolveRepoRoot();
-    const std::filesystem::path bridge_binary = resolveWizardBridgeBinary(repo_root);
     const std::filesystem::path bridge_script =
         repo_root / "src" / "mcp" / "codex_bridge_server.py";
     const std::filesystem::path rollout_config_path =
@@ -535,12 +593,39 @@ bool EnvironmentService::ensureCodexMcpServer(TeamWorkflowState& wf,
     const std::string safe_filtered_tools_csv =
         safe_filtered ? safeFilteredCodexToolsCsv(repo_root) : std::string{};
 
-    if (repo_root.empty() || bridge_binary.empty() ||
-        !std::filesystem::exists(bridge_script)) {
+    if (repo_root.empty() || !std::filesystem::exists(bridge_script)) {
         wf.mcp_status = "missing_bridge";
         wf.mcp_detail =
             "Could not find a usable Wizard bridge binary or src/mcp/codex_bridge_server.py from the Team App repo root.";
         return false;
+    }
+
+    std::string bridge_probe_detail;
+    std::filesystem::path bridge_binary = resolveWizardBridgeBinary(repo_root, &bridge_probe_detail);
+    if (bridge_binary.empty()) {
+        const CommandResult rebuild = delegate_.runCommand(
+            {"cmake", "--build", "build", "--target", "wizard_erasmus"},
+            repo_root.string(),
+            180000);
+        if (!rebuild.success) {
+            wf.mcp_status = "bridge_rebuild_failed";
+            wf.mcp_detail = describeCommandResult("cmake --build build --target wizard_erasmus", rebuild);
+            if (!bridge_probe_detail.empty()) {
+                wf.mcp_detail += " | bridge_probe=" + bridge_probe_detail;
+            }
+            return false;
+        }
+
+        bridge_binary = resolveWizardBridgeBinary(repo_root, &bridge_probe_detail);
+        if (bridge_binary.empty()) {
+            wf.mcp_status = "bridge_rebuild_failed";
+            wf.mcp_detail = bridge_probe_detail.empty()
+                ? "Wizard bridge rebuild succeeded but no valid bridge binary was found."
+                : "Wizard bridge rebuild succeeded but the bridge binary is still invalid: " +
+                      bridge_probe_detail;
+            return false;
+        }
+        wf.mcp_detail = "Wizard bridge binary rebuilt automatically.";
     }
 
     bool rollout_config_changed = false;

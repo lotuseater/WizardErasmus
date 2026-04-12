@@ -248,8 +248,9 @@ def build_response(prompt: str, state: dict) -> str:
             + erana_plan_suffix(prompt, "WIZARD_FAKE_AGENT_ERANA_ERASMUS_BEHAVIOR")
         )
 
-    if starts.startswith("you are wizard erasmus") and "exactly three non-overlapping worker assignments" in starts:
+    if starts.startswith("you are wizard erasmus") and "worker_count" in starts and "worker assignments" in starts:
         return (
+            "WORKER_COUNT: 3\n\n"
             "## Plan\n"
             "### Worker 1\n"
             "- Inspect the requested change and prepare the smallest safe edit.\n"
@@ -305,17 +306,22 @@ def build_response(prompt: str, state: dict) -> str:
         reviewer = "Fenrus" if "you are fenrus" in lower else "Erasmus"
         return f"{reviewer} review: the worker result is concrete enough to accept.\nDECISION: APPROVE"
 
-    if "inside wizard team app. plan your assigned work before execution" in lower and "subworker 1" in lower:
+    if (
+        "inside wizard team app. plan your assigned work before execution" in lower
+        and ("execution_mode: direct" in lower or "subworker_count:" in lower)
+    ):
         worker_match = re.search(r"you are (worker-\d+)", lower)
         worker_id = worker_match.group(1) if worker_match else "worker-1"
         if env_flag("WIZARD_FAKE_REVISE_WORKER3_SUBPLAN") and worker_id == "worker-3":
             time.sleep(1.0)
-        return build_subplan(worker_id) + erana_plan_suffix(prompt, "WIZARD_FAKE_AGENT_ERANA_WORKER_BEHAVIOR")
+        return "SUBWORKER_COUNT: 3\n\n" + build_subplan(worker_id) + erana_plan_suffix(prompt, "WIZARD_FAKE_AGENT_ERANA_WORKER_BEHAVIOR")
 
-    if "revise the delegation plan instead of executing the task" in lower and "subworker 1" in lower:
+    if "revise the execution structure" in lower or (
+        "revise the delegation plan instead of executing the task" in lower and "subworker 1" in lower
+    ):
         worker_match = re.search(r"(worker-\d+)", lower)
         worker_id = worker_match.group(1) if worker_match else "worker-1"
-        return build_subplan(worker_id) + erana_plan_suffix(prompt, "WIZARD_FAKE_AGENT_ERANA_WORKER_BEHAVIOR")
+        return "SUBWORKER_COUNT: 3\n\n" + build_subplan(worker_id) + erana_plan_suffix(prompt, "WIZARD_FAKE_AGENT_ERANA_WORKER_BEHAVIOR")
 
     if "supervising a live wizard team app run" in lower and "-subworker-" in lower:
         subworkers = sorted(set(re.findall(r"(worker-\d+-subworker-\d+):", lower)))

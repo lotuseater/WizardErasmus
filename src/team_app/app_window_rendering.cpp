@@ -601,7 +601,7 @@ std::string AppWindow::buildTeamPlanMarkdown() const {
         wrote_snapshot = true;
     }
 
-    for (const auto& worker_id : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+    for (const auto& worker_id : team_app::workerIdsForCount(wf_.active_worker_count)) {
         auto it = wf_.worker_subplan_states.find(worker_id);
         if (it == wf_.worker_subplan_states.end()) {
             continue;
@@ -613,7 +613,7 @@ std::string AppWindow::buildTeamPlanMarkdown() const {
             wrote_snapshot = true;
         }
         if (!trimCopy(it->second.plan).empty()) {
-            out << "### " << worker_id << " Current Sub-plan\n\n";
+            out << "### " << worker_id << " Current Execution Structure\n\n";
             out << markdownFence(it->second.plan) << "\n";
             wrote_snapshot = true;
         }
@@ -752,7 +752,7 @@ void AppWindow::renderSummaryView() {
     } else {
         summary_document_.appendBlankLine();
         summary_document_.appendLine(L"## Worker Results", kAccent, true);
-        for (const auto& worker : { std::string("worker-1"), std::string("worker-2"), std::string("worker-3") }) {
+        for (const auto& worker : team_app::workerIdsForCount(wf_.active_worker_count)) {
             summary_document_.appendLine(L"### " + toWide(worker), RGB(255, 110, 220), true);
             std::wstring worker_text = toWide(wf_.last_completed_response[worker]);
             if (trimCopy(worker_text).empty()) {

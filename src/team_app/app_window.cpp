@@ -2,6 +2,7 @@
 #include "app_window_followup_internal.h"
 #include "launch_profile_utils.h"
 #include "local_environment_note.h"
+#include "platform_utils.h"
 #include "task_project_path.h"
 #include "team_prompt_builder.h"
 #include "win_cmdline.h"
@@ -712,10 +713,10 @@ bool launchTeamAppInstanceProcess(const std::filesystem::path& executable_path,
     }
 
     std::vector<std::string> args;
-    args.push_back(executable_path.u8string());
+    args.push_back(wideToUtf8Local(executable_path.wstring()));
     if (!restore_path.empty()) {
         args.push_back("--restore-run");
-        args.push_back(restore_path.u8string());
+        args.push_back(wideToUtf8Local(restore_path.wstring()));
     }
     if (!trimCopy(startup_task).empty()) {
         args.push_back("--startup-task");
@@ -769,9 +770,7 @@ bool startsWith(const std::wstring& text, const wchar_t* prefix) {
 }
 
 bool looksLikeRecoverableCodexExecArgvBug(std::string_view detail) {
-    return detail.find("error: unexpected argument") != std::string_view::npos &&
-        (detail.find("Usage: codex exec") != std::string_view::npos ||
-         detail.find("Usage: claude exec") != std::string_view::npos);
+    return team_app::shouldAutoRetryRecoverableCliExecFailure(detail);
 }
 
 struct FontSearchState {
@@ -3590,6 +3589,71 @@ void AppWindow::applyProfileToAgent(const std::string& agent_id, const LaunchPro
     addChatLine(L"System", L"Updated launcher override for " + displayNameForAgentId(agent_id) + L" to " + toWide(launchPresetName(resolved.preset)) + L".", kDimText);
 }
 
+bool AppWindow::switchAgentToCodexOverride(const std::string& agent_id) {
+    if (agent_id.empty() || !codexCliAvailablePortable()) {
+        return false;
+    }
+
+    const LaunchProfile current = profileForAgent(agent_id);
+    if (current.preset == LaunchPreset::Codex) {
+        if (auto* current_proc = latestProcessForAgent(agent_id);
+            current_proc && !current_proc->isDone()) {
+            current_proc->applyLaunchProfile(current);
+        }
+        return true;
+    }
+
+    LaunchProfile fallback = current;
+    fallback.use_default = false;
+    fallback.follow_default_launcher = default_profile_.preset == LaunchPreset::Codex;
+    fallback.preset = LaunchPreset::Codex;
+    fallback.interactive_backend = defaultSessionBackendForPresetPortable(LaunchPreset::Codex);
+    fallback.command.clear();
+    fallback.args.clear();
+    fallback.model.clear();
+    fallback.reasoning_effort.clear();
+    agent_overrides_[agent_id] = normalizeLaunchProfileForTeamApp(std::move(fallback));
+
+    if (agent_id == "fenrus") {
+        fenrus_launcher_override_ = LaunchPreset::Codex;
+        fenrus_launcher_sync_with_shared_profile_ = default_profile_.preset == LaunchPreset::Codex;
+        refreshFenrusLauncherUi();
+    }
+
+    if (auto* current_proc = latestProcessForAgent(agent_id); current_proc && !current_proc->isDone()) {
+        current_proc->applyLaunchProfile(agent_overrides_.at(agent_id));
+    }
+    return true;
+}
+
+bool AppWindow::autoFailoverPendingResumeToCodex(const std::string& agent_id,
+                                                 PendingResume& pending,
+                                                 unsigned long long now_tick) {
+    if (!team_app::looksLikeProviderCapacityFailure(pending.detail) ||
+        !switchAgentToCodexOverride(agent_id)) {
+        return false;
+    }
+
+    pending.wait_for_network = !wf_.network_available;
+    pending.automatic_retry = true;
+    pending.resume_attempts = 0;
+    pending.next_retry_tick =
+        wf_.network_available ? (now_tick + automaticResumeRetryDelayMs(0)) : 0;
+    if (pending.detail.find("Team App automatically switched this agent to Codex.") ==
+        std::string::npos) {
+        pending.detail = trimCopy(
+            pending.detail + " Team App automatically switched this agent to Codex.");
+    }
+
+    updateAgentStatus(agent_id, "paused");
+    markRelevantSupervisorsDirty(agent_id);
+    addChatLine(L"System",
+        displayNameForAgentId(agent_id) +
+            L" automatically switched to Codex after the previous launcher reported a capacity limit.",
+        kDimText);
+    return true;
+}
+
 // ── Commands ───────────────────────────────────────────────────────
 
 void AppWindow::onCommand(WORD id, WORD code) {
@@ -3950,6 +4014,25 @@ void AppWindow::onTimer(UINT_PTR id) {
         // paint promptly even when a session saved many runtime sessions.
         bool did_work = false;
         UINT_PTR next_delay_ms = 500;
+        const auto has_more_restore_work = [&]() {
+            for (auto* proc : runtimeSessions()) {
+                if (!proc) {
+                    continue;
+                }
+                const std::string base_id = resolveAgentIdForProcess(proc->id);
+                if (!wf_.pending_agent_resumes.contains(base_id) && !proc->isDone() &&
+                    !proc->hProcess && !proc->awaitingResponse()) {
+                    return true;
+                }
+            }
+            for (const auto& [agent_id, pending] : wf_.pending_agent_resumes) {
+                if (!pending.automatic_retry || trimCopy(pending.prompt).empty()) {
+                    continue;
+                }
+                return true;
+            }
+            return false;
+        };
         for (auto* proc : runtimeSessions()) {
             if (!proc) continue;
             std::string base_id = resolveAgentIdForProcess(proc->id);
@@ -3960,27 +4043,7 @@ void AppWindow::onTimer(UINT_PTR id) {
             }
         }
         if (!did_work && !wf_.pending_agent_resumes.empty()) {
-            // Resume one pending agent prompt per tick.
-            auto it = wf_.pending_agent_resumes.begin();
-            if (it != wf_.pending_agent_resumes.end() && it->second.automatic_retry) {
-                std::string pending_agent_id = it->first;
-                std::vector<std::string> single = { pending_agent_id };
-                const TreeAgent* agent = findTreeAgent(wf_.tree_agents, pending_agent_id);
-                std::wstring label = agent ? agent->label : displayNameForAgentId(pending_agent_id);
-                std::string role = agent ? agent->role : "worker";
-                std::string cwd = wf_.target_project_path.empty() ? "." : wf_.target_project_path;
-                PendingResume pending = it->second;
-                if (!trimCopy(pending.prompt).empty()) {
-                    std::string process_id = ensureAgentSession(pending_agent_id, label, role, cwd);
-                    if (!process_id.empty() && queueRuntimePrompt(process_id, pending.prompt, pending.tag)) {
-                        ++wf_.token_metrics.total_agent_calls;
-                        addChatLine(L"System",
-                            L"Resuming " + label + L" after session restore.", kDimText);
-                        wf_.pending_agent_resumes.erase(pending_agent_id);
-                        did_work = true;
-                    }
-                }
-            }
+            did_work = resumePendingAgentPrompts(L"Restore", true) > 0;
         }
         if (!did_work) {
             if (deferred_restore_repair_pending_) {
@@ -3997,7 +4060,8 @@ void AppWindow::onTimer(UINT_PTR id) {
                 startProjectScan("restored session");
             }
             ctrl_.runStateConsistencyAudit(StateAuditTrigger::Transition);
-        } else {
+        }
+        if (did_work || has_more_restore_work()) {
             SetTimer(hwnd_, IDT_DEFERRED_RESUME, next_delay_ms, nullptr);
         }
         break;
@@ -4558,7 +4622,7 @@ std::string AppWindow::buildAgentStatusReason(const std::string& agent_id) const
                 }
                 return out.str();
             }
-            return "drafting or revising the worker's three-way sub-plan";
+            return "drafting or revising the worker's execution structure";
         }
         return "executing worker-owned task work";
     }
@@ -4593,6 +4657,8 @@ std::string AppWindow::buildAgentAttentionSummary(const std::string& agent_id) c
             } else {
                 note << " due now";
             }
+        } else if (pendingResumeAutoRetryExhausted(pending)) {
+            note << "; automatic retry exhausted; waiting for manual resume or leader redirection";
         } else {
             note << "; waiting for manual resume or leader redirection";
         }
@@ -4662,12 +4728,14 @@ std::string AppWindow::buildAgentAttentionSummary(const std::string& agent_id) c
             if (state_it->second.review_round >= 2 && !state_it->second.subworkers_launched) {
                 notes.push_back("subplan_review_round=" + std::to_string(state_it->second.review_round));
                 notes.push_back(
-                    "sub-plan has been revised multiple times without launching subworkers; convert repeated blockers into owned execution tasks");
+                    "execution structure has been revised multiple times without launching child work; convert repeated blockers into owned execution tasks or switch to direct execution");
             }
-            if (!state_it->second.subworkers_launched && !state_it->second.plan.empty()) {
-                notes.push_back("sub-plan exists but subworkers are not launched yet");
+            if (state_it->second.execute_directly) {
+                notes.push_back("worker is set to execute directly without subworkers");
+            } else if (!state_it->second.subworkers_launched && !state_it->second.plan.empty()) {
+                notes.push_back("sub-plan exists but child execution is not launched yet");
             } else if (!state_it->second.subworkers_launched) {
-                notes.push_back("worker is still in sub-planning and has not delegated yet");
+                notes.push_back("worker is still choosing between direct execution and delegation");
             }
         }
     }
@@ -4751,7 +4819,10 @@ std::string AppWindow::cliPresetLabel() const {
         ? "Claude Code" : "Codex";
 }
 
-std::string AppWindow::codexStartupPauseDetail() const {
+std::string AppWindow::codexStartupPauseDetail(const std::string& agent_id) const {
+    if (const std::string detail = lastRuntimeDispatchFailureDetail(agent_id); !detail.empty()) {
+        return detail;
+    }
     std::string cli = cliPresetLabel();
     if (wf_.trust_status == "prompt_required") {
         return cli + " startup is blocked until project trust is approved.";
@@ -4768,8 +4839,15 @@ std::string AppWindow::codexStartupPauseDetail() const {
     if (wf_.mcp_status == "missing_bridge") {
         return cli + " startup is blocked because the MCP bridge was not found.";
     }
+    if (wf_.mcp_status == "bridge_rebuild_failed") {
+        if (!wf_.mcp_detail.empty()) {
+            return cli + " startup is blocked because Wizard bridge repair failed: " + wf_.mcp_detail;
+        }
+        return cli + " startup is blocked because Wizard bridge repair failed.";
+    }
     if (wf_.mcp_status == "query_timeout" ||
         wf_.mcp_status == "config_write_failed" ||
+        wf_.mcp_status == "config_repair_failed" ||
         wf_.mcp_status == "repair_failed" ||
         wf_.mcp_status == "repair_timeout" ||
         wf_.mcp_status == "add_failed" ||
@@ -4785,9 +4863,13 @@ std::string AppWindow::codexStartupPauseDetail() const {
     return cli + " startup failed before the prompt could run.";
 }
 
-std::wstring AppWindow::codexStartupPauseMessage(const std::wstring& label) const {
+std::wstring AppWindow::codexStartupPauseMessage(const std::wstring& label,
+                                                 const std::string& agent_id) const {
     std::wstring cli = toWide(cliPresetLabel());
     std::wstring message = label + L" paused before " + cli + L" could start. ";
+    const std::string failure_detail = codexStartupPauseDetail(agent_id);
+    const bool automatic_retry =
+        shouldAutoRetryLauncherStartupFailure(wf_.trust_status, wf_.mcp_status, failure_detail);
     if (wf_.trust_status == "prompt_required") {
         message += L"Project trust approval is still required.";
     } else if (wf_.trust_status == "denied") {
@@ -4798,17 +4880,28 @@ std::wstring AppWindow::codexStartupPauseMessage(const std::wstring& label) cons
         message += L"The " + cli + L" CLI was not found.";
     } else if (wf_.mcp_status == "missing_bridge") {
         message += L"The MCP bridge was not found.";
+    } else if (wf_.mcp_status == "bridge_rebuild_failed") {
+        message += L"Wizard bridge repair failed.";
     } else if (wf_.mcp_status == "query_timeout" ||
+               wf_.mcp_status == "config_repair_failed" ||
                wf_.mcp_status == "config_write_failed" ||
                wf_.mcp_status == "repair_failed" ||
                wf_.mcp_status == "repair_timeout" ||
                wf_.mcp_status == "add_failed" ||
                wf_.mcp_status == "add_timeout") {
         message += cli + L" startup requirements are not ready yet.";
+    } else if (!failure_detail.empty()) {
+        message += toWide(tailExcerpt(failure_detail, 220));
     } else {
         message += cli + L" startup failed.";
     }
-    message += L" The original prompt was kept. Resolve the startup issue, then type 'go on' in Chat or any terminal input to continue.";
+    if (automatic_retry) {
+        message +=
+            L" The original prompt was kept and Team App will retry automatically shortly.";
+    } else {
+        message +=
+            L" The original prompt was kept. Resolve the startup issue, then type 'go on' in Chat or any terminal input to continue.";
+    }
     return message;
 }
 
@@ -4822,17 +4915,20 @@ void AppWindow::preserveCodexPromptForRetry(const std::string& agent_id, const s
     // completion flow on transient launcher failures.
     bool is_review_critical = tag.find("-review-by-") != std::string::npos ||
         tag.find("-rework") != std::string::npos;
+    const std::string failure_detail = codexStartupPauseDetail(agent_id);
+    const bool automatic_retry = is_review_critical ||
+        shouldAutoRetryLauncherStartupFailure(wf_.trust_status, wf_.mcp_status, failure_detail);
     unsigned long long now_tick = static_cast<unsigned long long>(GetTickCount64());
 
     PendingResume pending{
         .prompt = prompt,
         .tag = tag,
-        .detail = codexStartupPauseDetail(),
+        .detail = failure_detail,
         .wait_for_network = false,
-        .automatic_retry = is_review_critical,
+        .automatic_retry = automatic_retry,
         .resume_attempts = 0,
         .queued_tick = now_tick,
-        .next_retry_tick = is_review_critical ? (now_tick + automaticResumeRetryDelayMs(0)) : 0,
+        .next_retry_tick = automatic_retry ? (now_tick + automaticResumeRetryDelayMs(0)) : 0,
     };
     if (auto it = wf_.pending_agent_resumes.find(agent_id); it != wf_.pending_agent_resumes.end()) {
         pending.resume_attempts = it->second.resume_attempts;
@@ -4840,7 +4936,7 @@ void AppWindow::preserveCodexPromptForRetry(const std::string& agent_id, const s
     }
     wf_.pending_agent_resumes[agent_id] = std::move(pending);
     updateAgentStatus(agent_id, "paused");
-    addChatLine(L"System", codexStartupPauseMessage(label), kErrorColor);
+    addChatLine(L"System", codexStartupPauseMessage(label, agent_id), kErrorColor);
 }
 
 bool AppWindow::probeNetworkAvailability() const {
@@ -4929,6 +5025,25 @@ int AppWindow::resumePendingAgentPrompts(const std::wstring& trigger_source, boo
         if (it == wf_.pending_agent_resumes.end()) {
             continue;
         }
+        auto exhaust_retry = [&](const std::wstring& label) {
+            it->second.automatic_retry = false;
+            it->second.wait_for_network = false;
+            it->second.next_retry_tick = 0;
+            if (it->second.resume_attempts < kMaxAutomaticResumeAttempts) {
+                it->second.resume_attempts = kMaxAutomaticResumeAttempts;
+            }
+            const std::string suffix =
+                " Automatic retry exhausted after " +
+                std::to_string(it->second.resume_attempts) +
+                " attempts; waiting for manual resume or leader redirection.";
+            if (it->second.detail.find("Automatic retry exhausted") == std::string::npos) {
+                it->second.detail = trimCopy(it->second.detail + suffix);
+            }
+            updateAgentStatus(agent_id, "paused");
+            addChatLine(L"System",
+                        label + L" automatic retry exhausted. Type 'go on' or let a leader redirect the work.",
+                        kErrorColor);
+        };
         if (completionReviewReachedLimit(agent_id)) {
             wf_.pending_agent_resumes.erase(agent_id);
             continue;
@@ -4950,10 +5065,14 @@ int AppWindow::resumePendingAgentPrompts(const std::wstring& trigger_source, boo
         if (process_id.empty()) {
             if (automatic_only) {
                 it->second.resume_attempts += 1;
-                it->second.wait_for_network = !wf_.network_available;
-                it->second.next_retry_tick =
-                    now_tick + automaticResumeRetryDelayMs(it->second.resume_attempts);
-                updateAgentStatus(agent_id, "paused");
+                if (it->second.resume_attempts >= kMaxAutomaticResumeAttempts) {
+                    exhaust_retry(label);
+                } else {
+                    it->second.wait_for_network = !wf_.network_available;
+                    it->second.next_retry_tick =
+                        now_tick + automaticResumeRetryDelayMs(it->second.resume_attempts);
+                    updateAgentStatus(agent_id, "paused");
+                }
             } else {
                 preserveCodexPromptForRetry(agent_id, label, pending.prompt, pending.tag);
             }
@@ -4962,10 +5081,14 @@ int AppWindow::resumePendingAgentPrompts(const std::wstring& trigger_source, boo
         if (!queueRuntimePrompt(process_id, pending.prompt, pending.tag)) {
             if (automatic_only) {
                 it->second.resume_attempts += 1;
-                it->second.wait_for_network = !wf_.network_available;
-                it->second.next_retry_tick =
-                    now_tick + automaticResumeRetryDelayMs(it->second.resume_attempts);
-                updateAgentStatus(agent_id, "paused");
+                if (it->second.resume_attempts >= kMaxAutomaticResumeAttempts) {
+                    exhaust_retry(label);
+                } else {
+                    it->second.wait_for_network = !wf_.network_available;
+                    it->second.next_retry_tick =
+                        now_tick + automaticResumeRetryDelayMs(it->second.resume_attempts);
+                    updateAgentStatus(agent_id, "paused");
+                }
             } else {
                 preserveCodexPromptForRetry(agent_id, label, pending.prompt, pending.tag);
             }
@@ -5407,6 +5530,22 @@ std::string AppWindow::ensureAgentSession(const std::string& id, const std::wstr
 
     std::string spawn_id = latestProcessForAgent(id) ? nextTag(id + "-session") : id;
     std::string process_id = spawnRuntimeSession(spawn_id, role, label, profile, "", cwd);
+    if (process_id.empty()) {
+        if (AgentProcess* failed = latestProcessForAgent(id)) {
+            std::string detail = failed->startupFailureDetail();
+            if (detail.empty()) {
+                if (std::optional<FailedRun> failed_run = failed->failedRun();
+                    failed_run && !failed_run->detail.empty()) {
+                    detail = failed_run->detail;
+                }
+            }
+            if (!detail.empty()) {
+                runtime_dispatch_failure_details_[id] = std::move(detail);
+            }
+        }
+        return {};
+    }
+    runtime_dispatch_failure_details_.erase(id);
     AgentProcess* proc = runtimeSessionByProcessId(process_id);
     if (proc && proc->status != AgentStatus::Error && proc->isInteractive()) {
         ++wf_.token_metrics.interactive_sessions;
@@ -5424,6 +5563,7 @@ bool AppWindow::dispatchPromptToRuntime(const std::string& agent_id,
     const TreeAgent* agent = findTreeAgent(wf_.tree_agents, agent_id);
     std::wstring label = agent ? agent->label : displayNameForAgentId(agent_id);
     LaunchProfile profile = profileForAgent(agent_id);
+    runtime_dispatch_failure_details_.erase(agent_id);
 
     if (usesInteractiveAgentSession(profile)) {
         std::string process_id = ensureAgentSession(agent_id, label, role, cwd);
@@ -5432,8 +5572,21 @@ bool AppWindow::dispatchPromptToRuntime(const std::string& agent_id,
         }
         bool resume_context = !fresh_context;
         if (!queueRuntimePrompt(process_id, prompt, tag, resume_context, prioritize)) {
+            if (AgentProcess* proc = runtimeSessionByProcessId(process_id)) {
+                std::string detail = proc->startupFailureDetail();
+                if (detail.empty()) {
+                    if (std::optional<FailedRun> failed = proc->failedRun();
+                        failed && !failed->detail.empty()) {
+                        detail = failed->detail;
+                    }
+                }
+                if (!detail.empty()) {
+                    runtime_dispatch_failure_details_[agent_id] = std::move(detail);
+                }
+            }
             return false;
         }
+        runtime_dispatch_failure_details_.erase(agent_id);
     } else {
         std::string proc_id = agent_id + "-" + tag;
         wf_.legacy_prompt_tags[proc_id] = tag;
@@ -5534,10 +5687,12 @@ void AppWindow::handleAgentTermination(const std::string& process_id) {
             unsigned long long now_tick = static_cast<unsigned long long>(GetTickCount64());
             wf_.network_available = online_now;
             if (failed && !failed->prompt.empty() && !failed->tag.empty()) {
+                const bool provider_capacity = team_app::looksLikeProviderCapacityFailure(failed->detail);
                 bool automatic_retry =
-                    failed->likely_transient ||
+                    !provider_capacity &&
+                    (failed->likely_transient ||
                     !online_now ||
-                    looksLikeRecoverableCodexExecArgvBug(failed->detail);
+                    looksLikeRecoverableCodexExecArgvBug(failed->detail));
                 PendingResume pending{
                     .prompt = failed->prompt,
                     .tag = failed->tag,
@@ -5549,6 +5704,7 @@ void AppWindow::handleAgentTermination(const std::string& process_id) {
                     .next_retry_tick =
                         (automatic_retry && online_now) ? (now_tick + automaticResumeRetryDelayMs(0)) : 0,
                 };
+                autoFailoverPendingResumeToCodex(base_id, pending, now_tick);
                 wf_.pending_agent_resumes[base_id] = pending;
                 proc->clearFailedRun();
                 std::wstring msg = label + L" paused after a CLI exec failure";
@@ -5861,6 +6017,7 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     wf_.initial_erana_warmup_deadline_tick = 0;
     wf_.initial_erasmus_plan_pending = false;
     wf_.pending_initial_erasmus_plan_prompt.clear();
+    wf_.active_worker_count = kWorkerCount;
     wf_.workers_done = 0;
     wf_.workers_errored = 0;
     wf_.workers_launched = false;
@@ -6925,6 +7082,12 @@ bool AppWindow::applyLoadedRestoreState(team_app::SessionRestoreService::Restore
 
     wf_ = std::move(restored.wf);
     {
+        const unsigned long long now_tick = static_cast<unsigned long long>(GetTickCount64());
+        for (auto& [agent_id, pending] : wf_.pending_agent_resumes) {
+            autoFailoverPendingResumeToCodex(agent_id, pending, now_tick);
+        }
+    }
+    {
         std::lock_guard lock(chat_mutex_);
         current_session_chat_start_index_ = restored.current_session_chat_start_index;
     }
@@ -7472,6 +7635,14 @@ std::string AppWindow::agentCurrentModel(const std::string& agent_id) const {
     return profileForAgent(agent_id).model;
 }
 
+std::string AppWindow::lastRuntimeDispatchFailureDetail(const std::string& agent_id) const {
+    if (const auto it = runtime_dispatch_failure_details_.find(agent_id);
+        it != runtime_dispatch_failure_details_.end()) {
+        return it->second;
+    }
+    return {};
+}
+
 void AppWindow::setAgentModelOverride(const std::string& agent_id,
                                       const std::string& model) {
     LaunchProfile profile = profileForAgent(agent_id);
@@ -7802,12 +7973,12 @@ bool AppWindow::launchInstanceForAutomation(const nlohmann::json& request,
         "instance_launch_requested",
         "pid=" + std::to_string(launched_pid) +
             (restore_path.empty() ? std::string{}
-                                  : " | restore=" + restore_path.u8string()));
+                                  : " | restore=" + wideToUtf8Local(restore_path.wstring())));
 
     response_payload["pid"] = launched_pid;
     response_payload["launched"] = true;
     if (!restore_path.empty()) {
-        response_payload["restore_path"] = restore_path.u8string();
+        response_payload["restore_path"] = wideToUtf8Local(restore_path.wstring());
     }
     if (!trimCopy(startup_task).empty()) {
         response_payload["startup_task_chars"] = startup_task.size();

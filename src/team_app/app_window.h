@@ -218,6 +218,7 @@ public:
     std::string agentCurrentModel(const std::string& agent_id) const override;
     void setAgentModelOverride(const std::string& agent_id,
                                const std::string& model) override;
+    std::string lastRuntimeDispatchFailureDetail(const std::string& agent_id) const override;
 
 private:
     using Phase = team_app::Phase;
@@ -349,8 +350,13 @@ private:
     bool maybeRunEranaAdvisoryPass();
     bool isResumeCommand(const std::wstring& text) const;
     std::string cliPresetLabel() const;
-    std::string codexStartupPauseDetail() const;
-    std::wstring codexStartupPauseMessage(const std::wstring& label) const;
+    std::string codexStartupPauseDetail(const std::string& agent_id) const;
+    std::wstring codexStartupPauseMessage(const std::wstring& label,
+                                          const std::string& agent_id) const;
+    bool switchAgentToCodexOverride(const std::string& agent_id);
+    bool autoFailoverPendingResumeToCodex(const std::string& agent_id,
+                                          PendingResume& pending,
+                                          unsigned long long now_tick);
     void preserveCodexPromptForRetry(const std::string& agent_id, const std::wstring& label,
                                      const std::string& prompt, const std::string& tag);
     bool probeNetworkAvailability() const;
@@ -578,6 +584,7 @@ private:
         int filtered_hidden_lines = 0;
     };
     std::map<std::string, TerminalReadableCache> terminal_readable_cache_;
+    std::map<std::string, std::string> runtime_dispatch_failure_details_;
 
     WNDPROC orig_prompt_proc_ = nullptr;
     WNDPROC orig_chat_proc_ = nullptr;

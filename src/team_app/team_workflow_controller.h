@@ -44,10 +44,12 @@ public:
     void launchWorkerPlanning(const std::string& worker_id);
     void startWorkerSubplanReview(const std::string& worker_id);
     void finishWorkerSubplanReview(const std::string& worker_id);
+    void launchWorkerExecution(const std::string& worker_id);
     void launchSubworkersFor(const std::string& worker_id);
     void recordCompletionReview(const std::string& subject_id,
                                 const std::string& reviewer_id,
-                                const std::string& response);
+                                const std::string& response,
+                                const std::string& tag);
     bool maybeEscalateSubworkerModel(const std::string& agent_id,
                                      const std::string& trigger,
                                      int failure_count);

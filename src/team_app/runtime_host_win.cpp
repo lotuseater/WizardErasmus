@@ -148,9 +148,19 @@ public:
     }
 
     [[nodiscard]] OperationResult queuePrompt(const PromptRequest& request) override {
+        const auto best_failure = [this]() {
+            if (const std::optional<::FailedRun> failed = process_->failedRun(); failed &&
+                !failed->detail.empty()) {
+                return failed->detail;
+            }
+            if (const std::string detail = process_->startupFailureDetail(); !detail.empty()) {
+                return detail;
+            }
+            return std::string("queuePrompt failed");
+        };
         return process_->queuePrompt(request.prompt, request.tag, request.resume_context, request.prioritize)
             ? OperationResult::success()
-            : OperationResult::failure("queuePrompt failed");
+            : OperationResult::failure(best_failure());
     }
 
     [[nodiscard]] OperationResult sendInput(std::string_view text, bool append_newline) override {
@@ -282,7 +292,14 @@ public:
         if (!process) {
             return {nullptr, OperationResult::failure("createSession failed")};
         }
-        return {ensureSession(process), OperationResult::success()};
+        Session* session = ensureSession(process);
+        if (process->status == ::AgentStatus::Error) {
+            const std::string detail = process->startupFailureDetail().empty()
+                ? std::string("createSession failed")
+                : process->startupFailureDetail();
+            return {session, OperationResult::failure(detail)};
+        }
+        return {session, OperationResult::success()};
     }
 
     [[nodiscard]] SessionOpenResult restoreSession(const nlohmann::json& session_state) override {
@@ -290,7 +307,14 @@ public:
         if (!process) {
             return {nullptr, OperationResult::failure("restoreSession failed")};
         }
-        return {ensureSession(process), OperationResult::success()};
+        Session* session = ensureSession(process);
+        if (process->status == ::AgentStatus::Error) {
+            const std::string detail = process->startupFailureDetail().empty()
+                ? std::string("restoreSession failed")
+                : process->startupFailureDetail();
+            return {session, OperationResult::failure(detail)};
+        }
+        return {session, OperationResult::success()};
     }
 
     [[nodiscard]] Session* findSession(std::string_view id) override {

@@ -63,6 +63,7 @@ public:
     std::vector<std::string> cleared_failed_runs;
     std::vector<std::string> terminal_routed_agents;
     std::map<std::string, bool> dispatch_result_by_agent;
+    std::map<std::string, std::string> dispatch_failure_detail_by_agent;
     std::map<std::string, bool> active_turn_by_agent;
     std::map<std::string, AgentProcessSnapshot> process_snapshot_by_agent;
     std::map<std::string, AgentFailedRunSnapshot> failed_run_by_agent;
@@ -137,6 +138,14 @@ public:
             return it->second;
         }
         return default_dispatch_result;
+    }
+
+    std::string lastRuntimeDispatchFailureDetail(const std::string& agent_id) const override {
+        if (const auto it = dispatch_failure_detail_by_agent.find(agent_id);
+            it != dispatch_failure_detail_by_agent.end()) {
+            return it->second;
+        }
+        return {};
     }
 
     void onTerminalAgentRouted(const std::string& agent_id) override {
@@ -295,6 +304,119 @@ TEST(TeamWorkflowControllerTest, SpawnWorkersDispatchesPlanningTurnsAndTransitio
     EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "fenrus")->status, "supervising");
 }
 
+TEST(TeamWorkflowControllerTest, SpawnWorkersHonorsExplicitWorkerCount) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Planning;
+    wf.current_task_utf8 = "Repair restore flow and add focused tests.";
+    wf.target_project_path = "C:/repo/team";
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "planning", {
+            makeAgent("worker-1", "Worker 1", "worker", "waiting"),
+            makeAgent("worker-2", "Worker 2", "worker", "waiting"),
+            makeAgent("worker-3", "Worker 3", "worker", "waiting"),
+        }),
+        makeAgent("fenrus", "Fenrus", "leader", "waiting"),
+    };
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.spawnWorkers(
+        "WORKER_COUNT: 2\n\n"
+        "Worker 1: Repair the runtime restore path.\n"
+        "Worker 2: Add the focused verification.");
+
+    EXPECT_EQ(wf.active_worker_count, 2);
+    ASSERT_EQ(delegate.dispatches.size(), 2u);
+    EXPECT_EQ(delegate.dispatches[0].agent_id, "worker-1");
+    EXPECT_EQ(delegate.dispatches[1].agent_id, "worker-2");
+    const TreeAgent* erasmus = team_app::findTreeAgent(wf.tree_agents, "erasmus");
+    ASSERT_NE(erasmus, nullptr);
+    ASSERT_EQ(erasmus->children.size(), 2u);
+    EXPECT_EQ(erasmus->children[0].id, "worker-1");
+    EXPECT_EQ(erasmus->children[1].id, "worker-2");
+}
+
+TEST(TeamWorkflowControllerTest, FinishWorkerSubplanReviewCanLaunchDirectWorkerExecution) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.current_task_utf8 = "Repair restore flow and verify it.";
+    wf.target_project_path = "C:/repo/team";
+    wf.active_worker_count = 1;
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "supervising", {
+            makeAgent("worker-1", "Worker 1", "worker", "planning"),
+        }),
+        makeAgent("fenrus", "Fenrus", "leader", "reviewing"),
+    };
+    wf.worker_subplan_states["worker-1"].assignment = "Own the restore lane.";
+    wf.worker_subplan_states["worker-1"].plan =
+        "EXECUTION_MODE: DIRECT\n"
+        "- Repair the restore path.\n"
+        "- Run the focused restore test.";
+    wf.worker_subplan_states["worker-1"].erasmus_review = "DECISION: APPROVE";
+    wf.worker_subplan_states["worker-1"].fenrus_review = "DECISION: APPROVE";
+    wf.worker_subplan_states["worker-1"].erasmus_review_complete = true;
+    wf.worker_subplan_states["worker-1"].fenrus_review_complete = true;
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.finishWorkerSubplanReview("worker-1");
+
+    ASSERT_EQ(delegate.dispatches.size(), 1u);
+    EXPECT_EQ(delegate.dispatches[0].agent_id, "worker-1");
+    EXPECT_TRUE(team_app::startsWith(delegate.dispatches[0].tag, "worker-1-task-"));
+    EXPECT_TRUE(wf.worker_subplan_states["worker-1"].execute_directly);
+    ASSERT_NE(team_app::findTreeAgent(wf.tree_agents, "worker-1"), nullptr);
+    EXPECT_TRUE(team_app::findTreeAgent(wf.tree_agents, "worker-1")->children.empty());
+}
+
+TEST(TeamWorkflowControllerTest, CompletionReviewRunsLeadersInParallelAndWaitsForBothApprovals) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.current_task_utf8 = "Repair restore flow and verify it.";
+    wf.target_project_path = "C:/repo/team";
+    wf.active_worker_count = 1;
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "supervising"),
+        makeAgent("fenrus", "Fenrus", "leader", "supervising"),
+        makeAgent("worker-1", "Worker 1", "worker", "working"),
+    };
+    wf.worker_subplan_states["worker-1"].assignment = "Own the restore lane.";
+    wf.worker_subplan_states["worker-1"].plan = "EXECUTION_MODE: DIRECT\n- Repair the restore path.";
+    wf.last_completed_response["worker-1"] = "Patched the restore path and ran the focused test.";
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.startCompletionReview("worker-1");
+
+    ASSERT_EQ(delegate.dispatches.size(), 2u);
+    EXPECT_EQ(delegate.dispatches[0].agent_id, "erasmus");
+    EXPECT_EQ(delegate.dispatches[1].agent_id, "fenrus");
+    EXPECT_NE(delegate.dispatches[0].tag.find("-round-1"), std::string::npos);
+    EXPECT_NE(delegate.dispatches[1].tag.find("-round-1"), std::string::npos);
+
+    controller.recordCompletionReview(
+        "worker-1",
+        "fenrus",
+        "DECISION: APPROVE",
+        delegate.dispatches[1].tag);
+    EXPECT_FALSE(wf.worker_finished["worker-1"]);
+
+    controller.recordCompletionReview(
+        "worker-1",
+        "erasmus",
+        "DECISION: APPROVE",
+        delegate.dispatches[0].tag);
+    EXPECT_TRUE(wf.worker_finished["worker-1"]);
+    EXPECT_FALSE(wf.completion_review_states.contains("worker-1"));
+}
+
 TEST(TeamWorkflowControllerTest, RoutePromptToAgentStoresPendingResumeWhenDispatchFails) {
     TeamWorkflowState wf;
     wf.cli_preset_label = "Codex";
@@ -329,6 +451,70 @@ TEST(TeamWorkflowControllerTest, RoutePromptToAgentStoresPendingResumeWhenDispat
     EXPECT_TRUE(delegate.dispatches.front().fresh_context);
     ASSERT_EQ(delegate.chat_lines.size(), 1u);
     EXPECT_EQ(delegate.chat_lines.front().first, ChatLineRole::Error);
+}
+
+TEST(TeamWorkflowControllerTest, RoutePromptToAgentUsesRuntimeDispatchFailureDetailForRecoverableCrash) {
+    TeamWorkflowState wf;
+    wf.cli_preset_label = "Codex";
+    wf.trust_status = "trusted";
+    wf.mcp_status = "ready";
+    wf.target_project_path = "C:/repo/team";
+    wf.tree_agents = {
+        makeAgent("worker-1", "Worker 1", "worker", "waiting"),
+    };
+
+    MockWorkflowDelegate delegate;
+    delegate.now_tick = 5555;
+    delegate.default_dispatch_result = false;
+    delegate.dispatch_failure_detail_by_agent["worker-1"] =
+        "FATAL ERROR: Zone Allocation failed - process out of memory\n----- Native stack trace -----";
+
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.routePromptToAgent(
+        "worker-1",
+        "Continue the implementation step.",
+        false,
+        "worker-1-plan");
+
+    ASSERT_TRUE(wf.pending_agent_resumes.contains("worker-1"));
+    const PendingResume& pending = wf.pending_agent_resumes.at("worker-1");
+    EXPECT_TRUE(pending.automatic_retry);
+    EXPECT_EQ(pending.detail, delegate.dispatch_failure_detail_by_agent["worker-1"]);
+    EXPECT_EQ(pending.next_retry_tick, 5555u + team_app::automaticResumeRetryDelayMs(0));
+}
+
+TEST(TeamWorkflowControllerTest, RoutePromptToAgentLeavesBadExecutableFailuresManual) {
+    TeamWorkflowState wf;
+    wf.cli_preset_label = "Codex";
+    wf.trust_status = "trusted";
+    wf.mcp_status = "ready";
+    wf.target_project_path = "C:/repo/team";
+    wf.tree_agents = {
+        makeAgent("worker-1", "Worker 1", "worker", "waiting"),
+    };
+
+    MockWorkflowDelegate delegate;
+    delegate.now_tick = 7777;
+    delegate.default_dispatch_result = false;
+    delegate.dispatch_failure_detail_by_agent["worker-1"] =
+        "cli exec launcher startup failed | create_process_error=193 | code=ERROR_BAD_EXE_FORMAT";
+
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.routePromptToAgent(
+        "worker-1",
+        "Continue the implementation step.",
+        false,
+        "worker-1-plan");
+
+    ASSERT_TRUE(wf.pending_agent_resumes.contains("worker-1"));
+    const PendingResume& pending = wf.pending_agent_resumes.at("worker-1");
+    EXPECT_FALSE(pending.automatic_retry);
+    EXPECT_EQ(pending.next_retry_tick, 0u);
+    EXPECT_EQ(pending.detail, delegate.dispatch_failure_detail_by_agent["worker-1"]);
 }
 
 TEST(TeamWorkflowControllerTest, RepairInconsistentAgentStatesFixesStatusesAndRefreshesRestoreEntries) {
@@ -403,6 +589,65 @@ TEST(TeamWorkflowControllerTest, RestoreMissingPendingResumeStateRecoversExecAnd
     ASSERT_EQ(delegate.cleared_failed_runs.size(), 1u);
     EXPECT_EQ(delegate.cleared_failed_runs.front(), "worker-1");
     EXPECT_EQ(delegate.state_audit_reports.size(), 2u);
+}
+
+TEST(TeamWorkflowControllerTest, RestoreMissingPendingResumeStateAutoRetriesRecoverableCliCrash) {
+    TeamWorkflowState wf;
+    wf.tree_agents = {
+        makeAgent("worker-3", "Worker 3", "worker", "working"),
+    };
+
+    MockWorkflowDelegate delegate;
+    delegate.now_tick = 9000;
+    delegate.active_exec_agents = {"worker-3"};
+    delegate.failed_run_by_agent["worker-3"] = WorkflowDelegate::AgentFailedRunSnapshot{
+        .present = true,
+        .prompt = "Continue the sub-plan.",
+        .tag = "worker-3-plan-7",
+        .detail = "FATAL ERROR: Zone Allocation failed - process out of memory\n----- Native stack trace -----",
+        .likely_transient = false,
+    };
+
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    const bool recovered = controller.restoreMissingPendingResumeState();
+
+    EXPECT_TRUE(recovered);
+    ASSERT_TRUE(wf.pending_agent_resumes.contains("worker-3"));
+    EXPECT_TRUE(wf.pending_agent_resumes.at("worker-3").automatic_retry);
+    EXPECT_EQ(wf.pending_agent_resumes.at("worker-3").next_retry_tick,
+              9000u + team_app::automaticResumeRetryDelayMs(0));
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "worker-3")->status, "paused");
+}
+
+TEST(TeamWorkflowControllerTest, RestoreMissingPendingResumeStateDoesNotAutoRetryCapacityPause) {
+    TeamWorkflowState wf;
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "working"),
+    };
+
+    MockWorkflowDelegate delegate;
+    delegate.now_tick = 9100;
+    delegate.active_exec_agents = {"erasmus"};
+    delegate.failed_run_by_agent["erasmus"] = WorkflowDelegate::AgentFailedRunSnapshot{
+        .present = true,
+        .prompt = "Continue the restored task.",
+        .tag = "manual-followup-erasmus-restored",
+        .detail = "You've hit your limit · switch launchers to continue.",
+        .likely_transient = true,
+    };
+
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    const bool recovered = controller.restoreMissingPendingResumeState();
+
+    EXPECT_TRUE(recovered);
+    ASSERT_TRUE(wf.pending_agent_resumes.contains("erasmus"));
+    EXPECT_FALSE(wf.pending_agent_resumes.at("erasmus").automatic_retry);
+    EXPECT_EQ(wf.pending_agent_resumes.at("erasmus").next_retry_tick, 0u);
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "erasmus")->status, "paused");
 }
 
 // Verifies simple mode advances after one revision round instead of looping reviews.

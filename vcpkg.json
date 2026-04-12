@@ -2,6 +2,7 @@
   "name": "wizard-erasmus",
   "version": "0.1.0",
   "description": "Secure AI-powered desktop automation assistant for coding tasks",
+  "builtin-baseline": "b472291f295551b7127359ea38fdd2ca092f6f1b",
   "dependencies": [
     "nlohmann-json",
     "spdlog",

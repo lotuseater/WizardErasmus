@@ -219,7 +219,7 @@ std::string buildStructuredSummaryText(const TeamWorkflowState& wf,
     } else {
         appendBlankLine(out);
         appendHeading(out, "## Worker Results");
-        for (const auto& worker_id : {std::string("worker-1"), std::string("worker-2"), std::string("worker-3")}) {
+        for (const auto& worker_id : workerIdsForCount(wf.active_worker_count)) {
             out << "### " << worker_id << "\n";
             out << summaryBodyOrFallback(
                        wf.last_completed_response.contains(worker_id)

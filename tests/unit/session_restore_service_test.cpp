@@ -17,6 +17,22 @@ namespace {
 
 using json = nlohmann::json;
 
+void setEnvForTest(const char* name, const std::string& value) {
+#ifdef _WIN32
+    _putenv_s(name, value.c_str());
+#else
+    ::setenv(name, value.c_str(), 1);
+#endif
+}
+
+void unsetEnvForTest(const char* name) {
+#ifdef _WIN32
+    _putenv_s(name, "");
+#else
+    ::unsetenv(name);
+#endif
+}
+
 LaunchPreset presetFromName(std::string value) {
     value = team_app::toLowerCopy(team_app::trimCopy(std::move(value)));
     if (value == "codex") {
@@ -253,14 +269,14 @@ public:
         if (const char* existing = std::getenv(name_)) {
             original_ = existing;
         }
-        ::setenv(name_, value.c_str(), 1);
+        setEnvForTest(name_, value);
     }
 
     ~ScopedEnvVar() {
         if (original_) {
-            ::setenv(name_, original_->c_str(), 1);
+            setEnvForTest(name_, *original_);
         } else {
-            ::unsetenv(name_);
+            unsetEnvForTest(name_);
         }
     }
 
@@ -330,6 +346,13 @@ TEST(SessionRestoreServiceTest, LoadRestoreStateParsesPayloadAndPreservesRestore
                   {"detail", "error: unexpected argument\\nUsage: codex exec"},
                   {"automatic_retry", false},
               }},
+             {"worker-1",
+              {
+                  {"prompt", "retry worker"},
+                  {"tag", "worker-tag"},
+                  {"detail", "FATAL ERROR: Zone Allocation failed - process out of memory"},
+                  {"automatic_retry", false},
+              }},
          }},
         {"processes",
          json::array({
@@ -366,7 +389,7 @@ TEST(SessionRestoreServiceTest, LoadRestoreStateParsesPayloadAndPreservesRestore
         .launch_profile_from_json = launchProfileFromJsonForTest,
         .is_recoverable_failed_turn =
             [](std::string_view detail) {
-                return detail.find("unexpected argument") != std::string_view::npos;
+                return team_app::looksLikeRecoverableCliExecFailure(detail);
             },
     });
 
@@ -386,6 +409,8 @@ TEST(SessionRestoreServiceTest, LoadRestoreStateParsesPayloadAndPreservesRestore
     ASSERT_TRUE(restored->wf.pending_agent_resumes.contains("erasmus"));
     EXPECT_TRUE(restored->wf.pending_agent_resumes.at("erasmus").automatic_retry);
     EXPECT_EQ(restored->wf.pending_agent_resumes.at("erasmus").queued_tick, 1234u);
+    ASSERT_TRUE(restored->wf.pending_agent_resumes.contains("worker-1"));
+    EXPECT_TRUE(restored->wf.pending_agent_resumes.at("worker-1").automatic_retry);
     ASSERT_TRUE(restored->fenrus_launcher_override.has_value());
     EXPECT_EQ(restored->fenrus_launcher_override.value(), LaunchPreset::Codex);
     EXPECT_TRUE(restored->fenrus_launcher_follows_shared_profile);
@@ -395,6 +420,58 @@ TEST(SessionRestoreServiceTest, LoadRestoreStateParsesPayloadAndPreservesRestore
     EXPECT_EQ(restored->chat_input_text, "chat text");
     EXPECT_EQ(restored->terminal_input_text, "terminal text");
     ASSERT_EQ(restored->session_states.size(), 1u);
+}
+
+TEST(SessionRestoreServiceTest, LoadRestoreStateKeepsProviderCapacityPauseManual) {
+    const auto temp_root = std::filesystem::temp_directory_path() / "wizard_restore_capacity_pause";
+    std::filesystem::remove_all(temp_root);
+    std::filesystem::create_directories(temp_root);
+    const auto state_path = temp_root / "session_restore.json";
+
+    const nlohmann::json payload = {
+        {"version", 1},
+        {"session_id", "sess-capacity"},
+        {"current_task", "Resume the blocked launcher-switch task."},
+        {"team_mode", "full"},
+        {"phase", "execution"},
+        {"session_title", "Capacity Pause"},
+        {"pending_agent_resumes",
+         {
+             {"erasmus",
+              {
+                  {"prompt", "continue"},
+                  {"tag", "manual-followup-erasmus-restored"},
+                  {"detail", "You've hit your limit · switch launchers to continue."},
+                  {"automatic_retry", true},
+              }},
+         }},
+    };
+
+    std::ofstream output(state_path, std::ios::binary);
+    output << payload.dump();
+    output.close();
+
+    team_app::SessionRestoreService service;
+    const auto restored = service.loadRestoreState({
+        .state_path = state_path,
+        .fallback_session_id = "fallback-session",
+        .current_tick_ms = 2222,
+        .erana_enabled = true,
+        .derive_session_title =
+            [](const std::string&, const std::string&) {
+                return std::string("Capacity Pause");
+            },
+        .launch_profile_from_json = launchProfileFromJsonForTest,
+        .is_recoverable_failed_turn =
+            [](std::string_view detail) {
+                return team_app::shouldAutoRetryRecoverableCliExecFailure(detail);
+            },
+    });
+
+    ASSERT_TRUE(restored.has_value());
+    ASSERT_TRUE(restored->wf.pending_agent_resumes.contains("erasmus"));
+    EXPECT_FALSE(restored->wf.pending_agent_resumes.at("erasmus").automatic_retry);
+    EXPECT_EQ(restored->wf.pending_agent_resumes.at("erasmus").queued_tick, 2222u);
 }
 
 TEST(SessionRestoreServiceTest, BuildSnapshotProducesStableJsonForMinimalState) {
@@ -454,7 +531,7 @@ TEST(SessionRestoreServiceTest, BuildSnapshotProducesStableJsonForMinimalState) 
     std::error_code beacon_ec;
     const auto beacon_path =
         (std::filesystem::temp_directory_path(beacon_ec) / "wizard_team_app" / "active_instances.json")
-            .u8string();
+            .string();
 
     const json expected = {
         {"active_provider_by_agent", json::object()},
@@ -633,6 +710,8 @@ TEST(SessionRestoreServiceTest, PersistRestorableSessionStateSanitizesInvalidUtf
 TEST(SessionRestoreServiceTest, SnapshotUsesBeaconInstanceIdsForSelfAndActiveInstances) {
     const auto temp_root = uniqueTempDir("wizard_session_restore_beacon");
     const ScopedEnvVar tmpdir_env("TMPDIR", temp_root.string());
+    const ScopedEnvVar tmp_env("TMP", temp_root.string());
+    const ScopedEnvVar temp_env("TEMP", temp_root.string());
 
     const auto beacon_dir = temp_root / "wizard_team_app";
     std::filesystem::create_directories(beacon_dir);

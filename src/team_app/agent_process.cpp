@@ -1,6 +1,7 @@
 #include "agent_process.h"
 #include "launch_profile_utils.h"
 #include "python_bridge.h"
+#include "team_types.h"
 #include "win_cmdline.h"
 
 #include <shellapi.h>
@@ -85,6 +86,56 @@ std::string wideToUtf8(const std::wstring& text) {
     WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, buffer.data(), len, nullptr, nullptr);
     buffer.resize(static_cast<size_t>(len - 1));
     return buffer;
+}
+
+std::string formatWin32ErrorMessage(DWORD error_code) {
+    if (error_code == 0) {
+        return {};
+    }
+
+    LPSTR raw = nullptr;
+    const DWORD flags = FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+                        FORMAT_MESSAGE_IGNORE_INSERTS;
+    const DWORD size = FormatMessageA(flags,
+                                      nullptr,
+                                      error_code,
+                                      MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+                                      reinterpret_cast<LPSTR>(&raw),
+                                      0,
+                                      nullptr);
+    std::string message;
+    if (size != 0 && raw != nullptr) {
+        message.assign(raw, raw + size);
+        LocalFree(raw);
+        message = trim(message);
+    }
+    return message;
+}
+
+std::string buildCreateProcessFailureDetail(std::string_view step,
+                                            DWORD error_code,
+                                            std::wstring_view command_line) {
+    std::ostringstream detail;
+    detail << step << " failed";
+    if (error_code != 0) {
+        detail << " | create_process_error=" << error_code;
+        if (error_code == ERROR_BAD_EXE_FORMAT) {
+            detail << " | code=ERROR_BAD_EXE_FORMAT";
+        } else if (error_code == ERROR_FILE_NOT_FOUND) {
+            detail << " | code=ERROR_FILE_NOT_FOUND";
+        }
+        const std::string message = formatWin32ErrorMessage(error_code);
+        if (!message.empty()) {
+            detail << " | message=" << team_app::normalizeWhitespace(message);
+        }
+    }
+    if (!command_line.empty()) {
+        detail << " | cmd="
+               << team_app::tailExcerpt(
+                      team_app::normalizeWhitespace(wideToUtf8(std::wstring(command_line))),
+                      220);
+    }
+    return detail.str();
 }
 
 void appendClaudeReasoningEffortArg(std::vector<std::string>& args,
@@ -463,6 +514,9 @@ unsigned long long fileTimeToUint64(const FILETIME& value) {
 }
 
 bool looksTransientCodexFailure(const std::string& diagnostic) {
+    if (team_app::looksLikeProviderCapacityFailure(diagnostic)) {
+        return false;
+    }
     std::string lower = diagnostic;
     std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char ch) {
         return static_cast<char>(std::tolower(ch));
@@ -603,7 +657,7 @@ json launchProfileToJson(const LaunchProfile& profile) {
         {"cwd", normalized.cwd},
         {"dangerous_mode", normalized.dangerous_mode},
         {"interactive_backend", sessionBackendName(normalized.interactive_backend)},
-        {"wizard_bridge_mode", wizardBridgeModeNamePortable(normalized.wizard_bridge_mode)},
+        {"wizard_bridge_mode", team_app::wizardBridgeModeNamePortable(normalized.wizard_bridge_mode)},
     };
 }
 
@@ -621,8 +675,8 @@ LaunchProfile launchProfileFromJson(const json& payload) {
     profile.dangerous_mode = payload.value("dangerous_mode", profile.dangerous_mode);
     profile.interactive_backend = sessionBackendFromName(
         payload.value("interactive_backend", sessionBackendName(profile.interactive_backend)));
-    profile.wizard_bridge_mode = wizardBridgeModeFromNamePortable(
-        payload.value("wizard_bridge_mode", wizardBridgeModeNamePortable(profile.wizard_bridge_mode)));
+    profile.wizard_bridge_mode = team_app::wizardBridgeModeFromNamePortable(
+        payload.value("wizard_bridge_mode", team_app::wizardBridgeModeNamePortable(profile.wizard_bridge_mode)));
     return team_app::normalizeLaunchProfileDefaultsPortable(profile);
 }
 
@@ -856,6 +910,7 @@ bool AgentProcess::spawn(const LaunchProfile& profile, const std::string& initia
     currentRunResponse_.clear();
     jsonLineBuffer_.clear();
     execLogBuffer_.clear();
+    startupFailureDetail_.clear();
     failedRun_.reset();
     currentRunTask_.reset();
     cleanupTransientFiles();
@@ -877,16 +932,32 @@ bool AgentProcess::spawn(const LaunchProfile& profile, const std::string& initia
     return spawnLegacy(initialPrompt, cwd);
 }
 
+std::string AgentProcess::startupFailureDetail() const {
+    std::lock_guard lock(outputMutex);
+    return startupFailureDetail_;
+}
+
+void AgentProcess::setStartupFailureDetail(std::string detail) {
+    std::lock_guard lock(outputMutex);
+    startupFailureDetail_ = std::move(detail);
+}
+
 bool AgentProcess::spawnLegacy(const std::string& initialPrompt, const std::string& cwd) {
     SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, TRUE };
     HANDLE outputWrite = nullptr;
     HANDLE inputRead = nullptr;
 
-    if (!CreatePipe(&hOutputRead, &outputWrite, &sa, 0)) return false;
+    if (!CreatePipe(&hOutputRead, &outputWrite, &sa, 0)) {
+        setStartupFailureDetail(buildCreateProcessFailureDetail(
+            "legacy pipe output setup", GetLastError(), {}));
+        return false;
+    }
     SetHandleInformation(hOutputRead, HANDLE_FLAG_INHERIT, 0);
     if (!CreatePipe(&inputRead, &hInputWrite, &sa, 0)) {
         CloseHandle(hOutputRead); hOutputRead = nullptr;
         CloseHandle(outputWrite);
+        setStartupFailureDetail(buildCreateProcessFailureDetail(
+            "legacy pipe input setup", GetLastError(), {}));
         return false;
     }
     SetHandleInformation(hInputWrite, HANDLE_FLAG_INHERIT, 0);
@@ -915,6 +986,10 @@ bool AgentProcess::spawnLegacy(const std::string& initialPrompt, const std::stri
     {
         std::ofstream out(promptFile, std::ios::binary | std::ios::trunc);
         out << userPrompt;
+        if (!out) {
+            setStartupFailureDetail("legacy prompt staging failed | step=write_prompt_file");
+            return false;
+        }
     }
     transientFiles_.push_back(promptPath);
 
@@ -969,6 +1044,8 @@ bool AgentProcess::spawnLegacy(const std::string& initialPrompt, const std::stri
 
     if (!ok) {
         status = AgentStatus::Error;
+        setStartupFailureDetail(buildCreateProcessFailureDetail(
+            "legacy launcher startup", GetLastError(), cmdLine));
         if (hOutputRead) CloseHandle(hOutputRead);
         if (hInputWrite) CloseHandle(hInputWrite);
         hOutputRead = nullptr;
@@ -985,6 +1062,7 @@ bool AgentProcess::spawnLegacy(const std::string& initialPrompt, const std::stri
     hProcess = pi.hProcess;
     CloseHandle(pi.hThread);
     status = AgentStatus::Running;
+    setStartupFailureDetail({});
     CloseHandle(hInputWrite);
     hInputWrite = nullptr;
 
@@ -1020,6 +1098,7 @@ bool AgentProcess::spawnConPty(const std::string& initialPrompt, const std::stri
     auto closePseudoConsole = loadClosePseudoConsole();
     if (!createPseudoConsole || !closePseudoConsole) {
         status = AgentStatus::Error;
+        setStartupFailureDetail("conpty startup failed | pseudoconsole unavailable");
         return false;
     }
 
@@ -1027,11 +1106,17 @@ bool AgentProcess::spawnConPty(const std::string& initialPrompt, const std::stri
     HANDLE inputRead = nullptr;
     HANDLE outputWrite = nullptr;
 
-    if (!CreatePipe(&inputRead, &hInputWrite, &sa, 0)) return false;
+    if (!CreatePipe(&inputRead, &hInputWrite, &sa, 0)) {
+        setStartupFailureDetail(buildCreateProcessFailureDetail(
+            "conpty input setup", GetLastError(), {}));
+        return false;
+    }
     SetHandleInformation(hInputWrite, HANDLE_FLAG_INHERIT, 0);
     if (!CreatePipe(&hOutputRead, &outputWrite, &sa, 0)) {
         CloseHandle(inputRead);
         CloseHandle(hInputWrite); hInputWrite = nullptr;
+        setStartupFailureDetail(buildCreateProcessFailureDetail(
+            "conpty output setup", GetLastError(), {}));
         return false;
     }
     SetHandleInformation(hOutputRead, HANDLE_FLAG_INHERIT, 0);
@@ -1051,6 +1136,7 @@ bool AgentProcess::spawnConPty(const std::string& initialPrompt, const std::stri
     CloseHandle(inputRead);
     CloseHandle(outputWrite);
     if (FAILED(hr)) {
+        setStartupFailureDetail("conpty startup failed | step=CreatePseudoConsole");
         return fail(nullptr);
     }
 
@@ -1059,11 +1145,13 @@ bool AgentProcess::spawnConPty(const std::string& initialPrompt, const std::stri
     std::vector<unsigned char> attrBuf(attrSize);
     auto* attrList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuf.data());
     if (!InitializeProcThreadAttributeList(attrList, 1, 0, &attrSize)) {
+        setStartupFailureDetail("conpty startup failed | step=InitializeProcThreadAttributeList");
         return fail(pseudo);
     }
     if (!UpdateProcThreadAttribute(attrList, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
                                    pseudo, sizeof(pseudo), nullptr, nullptr)) {
         DeleteProcThreadAttributeList(attrList);
+        setStartupFailureDetail("conpty startup failed | step=UpdateProcThreadAttribute");
         return fail(pseudo);
     }
 
@@ -1090,6 +1178,8 @@ bool AgentProcess::spawnConPty(const std::string& initialPrompt, const std::stri
     DeleteProcThreadAttributeList(attrList);
 
     if (!ok) {
+        setStartupFailureDetail(buildCreateProcessFailureDetail(
+            "interactive launcher startup", GetLastError(), cmdLine));
         return fail(pseudo);
     }
 
@@ -1097,6 +1187,7 @@ bool AgentProcess::spawnConPty(const std::string& initialPrompt, const std::stri
     hProcess = pi.hProcess;
     CloseHandle(pi.hThread);
     status = AgentStatus::Running;
+    setStartupFailureDetail({});
     startReader();
 
     if (!initialPrompt.empty()) {
@@ -1317,6 +1408,8 @@ bool AgentProcess::startStreamJsonRun(const QueuedTask& task) {
 
     if (!CreatePipe(&hOutputRead, &outputWrite, &sa, 0)) {
         status = AgentStatus::Error;
+        setStartupFailureDetail(buildCreateProcessFailureDetail(
+            "stream-json output setup", GetLastError(), {}));
         return false;
     }
     SetHandleInformation(hOutputRead, HANDLE_FLAG_INHERIT, 0);
@@ -1345,9 +1438,17 @@ bool AgentProcess::startStreamJsonRun(const QueuedTask& task) {
             CloseHandle(hOutputRead); hOutputRead = nullptr;
             CloseHandle(outputWrite);
             status = AgentStatus::Error;
+            setStartupFailureDetail("stream-json prompt staging failed | step=open_stdin_file");
             return false;
         }
         out.write(userPrompt.data(), static_cast<std::streamsize>(userPrompt.size()));
+        if (!out) {
+            CloseHandle(hOutputRead); hOutputRead = nullptr;
+            CloseHandle(outputWrite);
+            status = AgentStatus::Error;
+            setStartupFailureDetail("stream-json prompt staging failed | step=write_stdin_file");
+            return false;
+        }
     }
     transientFiles_.push_back(stdinPath);
 
@@ -1359,6 +1460,8 @@ bool AgentProcess::startStreamJsonRun(const QueuedTask& task) {
         CloseHandle(hOutputRead); hOutputRead = nullptr;
         CloseHandle(outputWrite);
         status = AgentStatus::Error;
+        setStartupFailureDetail(buildCreateProcessFailureDetail(
+            "stream-json stdin open", GetLastError(), {}));
         return false;
     }
 
@@ -1386,6 +1489,16 @@ bool AgentProcess::startStreamJsonRun(const QueuedTask& task) {
     if (!ok) {
         if (hOutputRead) { CloseHandle(hOutputRead); hOutputRead = nullptr; }
         status = AgentStatus::Error;
+        const std::string detail = buildCreateProcessFailureDetail(
+            "stream-json launcher startup", GetLastError(), cmdLine);
+        setStartupFailureDetail(detail);
+        failedRun_ = FailedRun{
+            .prompt = task.prompt,
+            .tag = task.tag,
+            .detail = detail,
+            .exit_code = 0,
+            .likely_transient = looksTransientCodexFailure(detail),
+        };
         return false;
     }
 
@@ -1414,6 +1527,7 @@ bool AgentProcess::startStreamJsonRun(const QueuedTask& task) {
     };
     currentRunTask_ = task;
     failedRun_.reset();
+    setStartupFailureDetail({});
     status = AgentStatus::Running;
     {
         std::lock_guard lock(outputMutex);
@@ -1548,11 +1662,22 @@ void AgentProcess::processStreamJsonLineLocked(std::string line) {
         if (activeTask_) {
             std::string response = trim(currentRunResponse_);
             if (!response.empty()) {
-                completedPrompts_.push_back({
-                    .tag = activeTask_->tag,
-                    .response = response,
-                });
-                failedRun_.reset();
+                if (team_app::looksLikeProviderCapacityFailure(response)) {
+                    failedRun_ = FailedRun{
+                        .prompt = currentRunTask_ ? currentRunTask_->prompt : std::string(),
+                        .tag = activeTask_->tag,
+                        .detail = response,
+                        .exit_code = 0,
+                        .likely_transient = false,
+                    };
+                    status = AgentStatus::Error;
+                } else {
+                    completedPrompts_.push_back({
+                        .tag = activeTask_->tag,
+                        .response = response,
+                    });
+                    failedRun_.reset();
+                }
             } else {
                 failedRun_ = FailedRun{
                     .prompt = currentRunTask_ ? currentRunTask_->prompt : std::string(),
@@ -1630,6 +1755,8 @@ bool AgentProcess::startCodexExecRun(const QueuedTask& task) {
 
     if (!CreatePipe(&hOutputRead, &outputWrite, &sa, 0)) {
         status = AgentStatus::Error;
+        setStartupFailureDetail(buildCreateProcessFailureDetail(
+            "cli exec output setup", GetLastError(), {}));
         return false;
     }
     SetHandleInformation(hOutputRead, HANDLE_FLAG_INHERIT, 0);
@@ -1642,6 +1769,7 @@ bool AgentProcess::startCodexExecRun(const QueuedTask& task) {
             hOutputRead = nullptr;
             CloseHandle(outputWrite);
             status = AgentStatus::Error;
+            setStartupFailureDetail("cli exec prompt staging failed | step=open_stdin_file");
             return false;
         }
         promptInput.write(task.prompt.data(), static_cast<std::streamsize>(task.prompt.size()));
@@ -1650,6 +1778,7 @@ bool AgentProcess::startCodexExecRun(const QueuedTask& task) {
             hOutputRead = nullptr;
             CloseHandle(outputWrite);
             status = AgentStatus::Error;
+            setStartupFailureDetail("cli exec prompt staging failed | step=write_stdin_file");
             return false;
         }
     }
@@ -1667,6 +1796,8 @@ bool AgentProcess::startCodexExecRun(const QueuedTask& task) {
         hOutputRead = nullptr;
         CloseHandle(outputWrite);
         status = AgentStatus::Error;
+        setStartupFailureDetail(buildCreateProcessFailureDetail(
+            "cli exec stdin open", GetLastError(), {}));
         return false;
     }
 
@@ -1700,6 +1831,16 @@ bool AgentProcess::startCodexExecRun(const QueuedTask& task) {
             hOutputRead = nullptr;
         }
         status = AgentStatus::Error;
+        const std::string detail = buildCreateProcessFailureDetail(
+            "cli exec launcher startup", GetLastError(), cmdLine);
+        setStartupFailureDetail(detail);
+        failedRun_ = FailedRun{
+            .prompt = task.prompt,
+            .tag = task.tag,
+            .detail = detail,
+            .exit_code = 0,
+            .likely_transient = looksTransientCodexFailure(detail),
+        };
         return false;
     }
 
@@ -1728,6 +1869,7 @@ bool AgentProcess::startCodexExecRun(const QueuedTask& task) {
     currentRunTask_ = task;
     failedRun_.reset();
     execLogBuffer_.clear();
+    setStartupFailureDetail({});
     status = AgentStatus::Running;
     {
         std::lock_guard lock(outputMutex);
@@ -1780,11 +1922,22 @@ void AgentProcess::startReader() {
                 std::string response = trim(currentRunResponse_);
                 std::string diagnostic = trim(tailForDiagnostic(execLogBuffer_));
                 if (!response.empty()) {
-                    completedPrompts_.push_back({
-                        .tag = activeTask_->tag,
-                        .response = response,
-                    });
-                    failedRun_.reset();
+                    if (team_app::looksLikeProviderCapacityFailure(response)) {
+                        failedRun_ = FailedRun{
+                            .prompt = currentRunTask_ ? currentRunTask_->prompt : std::string(),
+                            .tag = activeTask_->tag,
+                            .detail = response,
+                            .exit_code = code,
+                            .likely_transient = false,
+                        };
+                        status = AgentStatus::Error;
+                    } else {
+                        completedPrompts_.push_back({
+                            .tag = activeTask_->tag,
+                            .response = response,
+                        });
+                        failedRun_.reset();
+                    }
                 } else {
                     failedRun_ = FailedRun{
                         .prompt = currentRunTask_ ? currentRunTask_->prompt : std::string(),
@@ -1799,10 +1952,14 @@ void AgentProcess::startReader() {
                 serverTurnStartedTick_ = 0;
                 activeTask_.reset();
                 currentRunTask_.reset();
-                status = (code == 0) ? AgentStatus::Done : AgentStatus::Error;
+                if (status != AgentStatus::Error) {
+                    status = (code == 0) ? AgentStatus::Done : AgentStatus::Error;
+                }
                 runFinished_ = true;
             } else {
-                status = (code == 0 || code == STILL_ACTIVE) ? AgentStatus::Done : AgentStatus::Error;
+                if (status != AgentStatus::Error) {
+                    status = (code == 0 || code == STILL_ACTIVE) ? AgentStatus::Done : AgentStatus::Error;
+                }
                 runFinished_ = true;
             }
         } else if (codexExecTransport_) {
@@ -1827,12 +1984,23 @@ void AgentProcess::startReader() {
                 std::string response = trim(currentRunResponse_);
                 std::string diagnostic = trim(tailForDiagnostic(execLogBuffer_));
                 if (!response.empty()) {
-                    completedPrompts_.push_back({
-                        .tag = activeTask_->tag,
-                        .response = response,
-                    });
-                    failedRun_.reset();
-                    status = AgentStatus::Running;
+                    if (team_app::looksLikeProviderCapacityFailure(response)) {
+                        status = AgentStatus::Error;
+                        failedRun_ = FailedRun{
+                            .prompt = currentRunTask_ ? currentRunTask_->prompt : std::string(),
+                            .tag = activeTask_->tag,
+                            .detail = response,
+                            .exit_code = code,
+                            .likely_transient = false,
+                        };
+                    } else {
+                        completedPrompts_.push_back({
+                            .tag = activeTask_->tag,
+                            .response = response,
+                        });
+                        failedRun_.reset();
+                        status = AgentStatus::Running;
+                    }
                 } else {
                     status = AgentStatus::Error;
                     failedRun_ = FailedRun{

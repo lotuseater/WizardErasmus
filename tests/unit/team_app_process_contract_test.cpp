@@ -631,7 +631,7 @@ TEST(TeamAppProcessContractTest, ConsoleAutomationActionsMirrorRuntimeShellContr
         cmd_path,
         resp_path,
         2,
-        {{"cmd", "restore_session"}, {"path", seed_restore_path.u8string()}});
+        {{"cmd", "restore_session"}, {"path", seed_restore_path.string()}});
     ASSERT_EQ(restored.value("status", std::string{}), "ok");
 
     const json select_worker = sendAutomationRequest(
@@ -793,7 +793,7 @@ TEST(TeamAppProcessContractTest, ConsoleAutomationActionsMirrorRuntimeShellContr
         const auto restore_refs = inspect.contains("snapshot") && inspect["snapshot"].is_object()
             ? inspect["snapshot"].value("restore_refs", json::object())
             : json::object();
-        if (restore_refs.value("latest_recent_restore_state_path", std::string{}) == restore_state_path.u8string()) {
+        if (restore_refs.value("latest_recent_restore_state_path", std::string{}) == restore_state_path.string()) {
             saw_recent_restore = true;
             break;
         }
