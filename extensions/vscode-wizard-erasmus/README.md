@@ -12,12 +12,14 @@ selection, and terminal transcripts inside VS Code.
 - keeps the live chat transcript in VS Code
 - shows the active summary and recent result snippets
 - adds a live-progress view so completed lanes, blockers, and open risks are visible mid-run
+- keeps a dedicated recovery queue visible so paused resumes, attention lanes, and runtime risks stay readable
 - lets you switch between agent terminal lanes without leaving the editor
 - exposes recovery and runtime controls such as `Force Oversight`,
   `Run Health Sweep`, `Resume Paused Work`, `Flush Snapshot`, and
   `Restore Latest`
 - uses the **Sessions** tree as both a navigation surface and a compact progress summary
 - persists embedded sessions so a VS Code reload can restore them
+- starts new in-editor sessions Codex-first by default, while still falling back to another installed launcher when needed
 
 ## Runtime Modes
 
@@ -45,6 +47,12 @@ Use `wizard-erasmus.teamApp.mode` to choose the runtime path:
 - `Wizard: Run Runtime Health Sweep`
 - `Wizard: Resume Paused Work`
 - `Wizard: Restore Latest Session`
+
+## Startup Defaults
+
+- Fresh in-editor sessions now prefer `Codex` as the shared launcher.
+- If the preferred launcher is unavailable, the extension tries another installed launcher before failing.
+- The startup panel in the shell shows both the shared launcher settings and the runtime note explaining that fallback behavior.
 
 ## Compatibility Notes
 
