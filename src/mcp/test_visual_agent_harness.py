@@ -126,6 +126,9 @@ def test_suite_requests_for_returns_expected_steps():
         "inspectWizardState",
         "inspectWizardShellPresentation",
         "inspectWizardSessionTree",
+        "executeCommand",
+        "inspectWizardSessionTree",
+        "executeCommand",
         "invokeWizardTreePrimaryAction",
         "invokeWizardTreePrimaryAction",
         "invokeWizardTreePrimaryAction",
@@ -142,9 +145,16 @@ def test_suite_requests_for_returns_expected_steps():
     assert json.loads(wizard_steps[18][1])["condition"] == "restore_ready"
     assert json.loads(wizard_steps[20][1])["prompt"]
     assert json.loads(wizard_steps[21][1])["text"] == "status after restore"
-    assert json.loads(wizard_steps[25][1])["contextValue"] == "wizard-agent"
-    assert json.loads(wizard_steps[26][1])["contextValue"] == "wizard-active-instance"
-    assert json.loads(wizard_steps[27][1])["contextValue"] == "wizard-restore"
+    actions = [action for action, _ in wizard_steps]
+    first_tree = actions.index("inspectWizardSessionTree")
+    assert actions[first_tree + 1] == "executeCommand"
+    assert actions[first_tree + 2] == "inspectWizardSessionTree"
+    assert actions[first_tree + 3] == "executeCommand"
+    assert json.loads(wizard_steps[first_tree + 1][1])["command"] == "wizard-erasmus.showAttentionAgents"
+    assert json.loads(wizard_steps[first_tree + 3][1])["command"] == "wizard-erasmus.showAllAgents"
+    assert json.loads(wizard_steps[-4][1])["contextValue"] == "wizard-agent"
+    assert json.loads(wizard_steps[-3][1])["contextValue"] == "wizard-active-instance"
+    assert json.loads(wizard_steps[-2][1])["contextValue"] == "wizard-restore"
     assert [action for action, _ in MODULE.suite_requests_for("codex")] == ["openCodexSidebar", "newCodexChat", "getWindowState"]
     assert [action for action, _ in MODULE.suite_requests_for("claude")] == ["openClaudeSidebar", "newClaudeConversation", "focusClaude", "getWindowState"]
     assert [action for action, _ in MODULE.suite_requests_for("team-app")] == ["snapshot", "inspect"]

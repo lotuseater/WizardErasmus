@@ -891,6 +891,13 @@ def suite_requests_for(suite: str, state: dict | None = None) -> list[tuple[str,
             ("inspectWizardState", ""),
             ("inspectWizardShellPresentation", ""),
             ("inspectWizardSessionTree", ""),
+            ("executeCommand", json.dumps({
+                "command": "wizard-erasmus.showAttentionAgents",
+            })),
+            ("inspectWizardSessionTree", ""),
+            ("executeCommand", json.dumps({
+                "command": "wizard-erasmus.showAllAgents",
+            })),
             ("invokeWizardTreePrimaryAction", json.dumps({
                 "contextValue": "wizard-agent",
             })),
@@ -1172,6 +1179,15 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         "terminalHasContent",
     ))
     tree_payload = tree_result.get("payload", {}).get("result", {})
+    tree_filter_payload = next(
+        (
+            item.get("payload", {}).get("result", {})
+            for item in results
+            if item.get("action") == "inspectWizardSessionTree"
+            and item.get("seq", 0) > tree_result.get("seq", 0)
+        ),
+        {},
+    )
     root_items = tree_payload.get("rootItems", [])
     tree_root_ok = any(
         isinstance(entry, dict)
@@ -1179,6 +1195,21 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         and entry.get("label")
         for entry in root_items
     )
+    attention_filter_expected = any(
+        entry.get("action") == "executeCommand"
+        and entry.get("payload", {}).get("command") == "wizard-erasmus.showAttentionAgents"
+        for entry in results
+    )
+    attention_filter_ok = True
+    if attention_filter_expected:
+        attention_filter_ok = bool(tree_filter_payload) and (
+            tree_filter_payload.get("agentFilter") == "attention"
+            or any(
+                isinstance(entry, dict)
+                and entry.get("label") == "Needs Attention"
+                for entry in tree_filter_payload.get("rootItems", [])
+            )
+        )
     tree_agents_ok = any(
         isinstance(entry, dict)
         and entry.get("contextValue") == "wizard-agent"
@@ -1363,6 +1394,7 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
             and stdin_wait_banner_ok
             and meaningful_shell_content
             and tree_root_ok
+            and attention_filter_ok
             and tree_agents_ok
             and tree_active_instances_ok
             and tree_session_summary_ok
@@ -1413,6 +1445,7 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         "stdin_wait_banner_ok": stdin_wait_banner_ok,
         "meaningful_shell_content": meaningful_shell_content,
         "tree_root_ok": tree_root_ok,
+        "attention_filter_ok": attention_filter_ok,
         "tree_agents_ok": tree_agents_ok,
         "tree_active_instances_ok": tree_active_instances_ok,
         "tree_session_summary_ok": tree_session_summary_ok,
