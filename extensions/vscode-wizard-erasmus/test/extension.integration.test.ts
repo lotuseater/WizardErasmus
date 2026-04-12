@@ -43,6 +43,7 @@ function loadExtensionWithMocks() {
         restored: string[] = [];
         selectedAgents: string[] = [];
         attachedInstances: string[] = [];
+        approvePendingTrustCalls = 0;
         healthChecks = 0;
         exports = 0;
         runtimeActions: string[] = [];
@@ -199,6 +200,15 @@ function loadExtensionWithMocks() {
         async attachToActiveInstance(instanceId?: string) {
             this.attachedInstances.push(instanceId || '');
             return this.getState();
+        }
+
+        async approvePendingTrust() {
+            this.approvePendingTrustCalls += 1;
+            return {
+                ...this.getState(),
+                trustStatus: 'trusted',
+                pendingTrustProject: '',
+            };
         }
 
         async closeRuntime() {
@@ -518,6 +528,7 @@ describe('extension integration', () => {
             'wizard-erasmus.restoreLatestSession',
             'wizard-erasmus.flushRuntimeSnapshot',
             'wizard-erasmus.restoreSession',
+            'wizard-erasmus.approveProjectTrust',
             'wizard-erasmus.refreshTeams',
             'wizard-erasmus.showAllAgents',
             'wizard-erasmus.showActiveAgents',
@@ -537,6 +548,16 @@ describe('extension integration', () => {
         for (const command of expected) {
             assert.ok(harness.commandHandlers.has(command), `Missing command ${command}`);
         }
+    });
+
+    it('routes project-trust approval through the Team App client', async () => {
+        const harness = loadExtensionWithMocks();
+        harness.extension.activate(harness.context as never);
+
+        await harness.commandHandlers.get('wizard-erasmus.approveProjectTrust')?.();
+
+        assert.equal(harness.client.approvePendingTrustCalls, 1);
+        assert.equal(harness.shellProvider.openCalls, 1);
     });
 
     it('starts a Team App session from the createTeam compatibility command', async () => {

@@ -117,6 +117,33 @@ async function respondWhen(
     throw new Error(`timed out waiting for matching request file ${cmdPath}`);
 }
 
+async function respondAndCaptureWhen(
+    cmdPath: string,
+    respPath: string,
+    predicate: (request: Record<string, unknown>) => boolean,
+    payload: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+        if (fs.existsSync(cmdPath)) {
+            const content = fs.readFileSync(cmdPath, 'utf-8');
+            if (content.trim()) {
+                const request = JSON.parse(content) as Record<string, unknown>;
+                if (predicate(request)) {
+                    const response = {
+                        ...payload,
+                        seq: typeof payload.seq === 'number' ? payload.seq : request.seq,
+                    };
+                    fs.appendFileSync(respPath, `${JSON.stringify(response)}\n`, 'utf-8');
+                    return request;
+                }
+            }
+        }
+        await delay(25);
+    }
+    throw new Error(`timed out waiting for matching request file ${cmdPath}`);
+}
+
 function loadTeamAppClientModule(overrides: {
     readActiveInstances?: () => unknown[];
     resolveTeamAppRuntime?: () => unknown;
@@ -983,6 +1010,89 @@ describe('team-app client', () => {
         assert.equal(sent.instance_id, 'runtime-instance');
         assert.equal(sent.action, 'force_oversight');
         assert.equal((state as { watchdogState?: string }).watchdogState, 'healthy');
+
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+        moduleCtor._load = moduleLoad;
+    });
+
+    it('approves pending project trust through the automation contract', async () => {
+        const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-team-app-client-'));
+        const connection = makeConnection(tempRoot, 'trust-approval');
+        const store = new Map<string, unknown>([[ACTIVE_CONNECTION_KEY, connection]]);
+        const context = makeContext(store);
+        const output = { appendLine() {} };
+
+        const mod = loadTeamAppClientModule({
+            readActiveInstances: () => [{
+                runtime_mode: 'standalone' as const,
+                instance_id: 'trust-instance',
+                session_id: 'trust-instance',
+                automation_prefix: 'trust-approval',
+                pid: 111,
+                hwnd: 222,
+                phase: 'planning',
+                cmd_path: connection.cmdPath,
+                resp_path: connection.respPath,
+                events_path: connection.eventsPath,
+                artifact_dir: connection.artifactDir,
+                run_artifact_dir: connection.runArtifactDir,
+                run_log_path: path.join(connection.runArtifactDir, 'run.log'),
+                restore_state_path: path.join(connection.runArtifactDir, 'restore.json'),
+                ...beaconTimestamps(50, 40),
+            }],
+        });
+
+        const firstInspectResponder = respondWhen(connection.cmdPath, connection.respPath, (request) => (
+            request.cmd === 'inspect' && request.seq === 1
+        ), {
+            status: 'ok',
+            instance_id: 'trust-instance',
+            snapshot: {
+                session_title: 'Trust Prompt Session',
+                phase: 'planning',
+                trust_status: 'prompt_required',
+                pending_trust_project: '/repo',
+                active_provider_by_agent: {},
+                session_backend_by_agent: {},
+                agent_status_by_agent: {},
+                tree_children_by_agent: {},
+            },
+            terminals_by_agent: {},
+        });
+        const approvalResponder = respondAndCaptureWhen(connection.cmdPath, connection.respPath, (request) => (
+            request.cmd === 'answer_trust_prompt' && request.seq === 2
+        ), {
+            status: 'ok',
+            trust_status: 'trusted',
+            pending_trust_project: '',
+        });
+        const finalInspectResponder = respondWhen(connection.cmdPath, connection.respPath, (request) => (
+            request.cmd === 'inspect' && request.seq === 3
+        ), {
+            status: 'ok',
+            instance_id: 'trust-instance',
+            snapshot: {
+                session_title: 'Trust Prompt Session',
+                phase: 'planning',
+                trust_status: 'trusted',
+                pending_trust_project: '',
+                active_provider_by_agent: {},
+                session_backend_by_agent: {},
+                agent_status_by_agent: {},
+                tree_children_by_agent: {},
+            },
+            terminals_by_agent: {},
+        });
+
+        const client = new mod.TeamAppClient(context as never, output as never);
+        const state = await client.approvePendingTrust();
+        const sentApproval = await approvalResponder;
+        await Promise.all([firstInspectResponder, finalInspectResponder]);
+
+        assert.equal(sentApproval.cmd, 'answer_trust_prompt');
+        assert.equal(sentApproval.approved, true);
+        assert.equal(state.trustStatus, 'trusted');
+        assert.equal(state.pendingTrustProject, '');
 
         fs.rmSync(tempRoot, { recursive: true, force: true });
         moduleCtor._load = moduleLoad;

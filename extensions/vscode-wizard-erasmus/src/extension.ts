@@ -304,6 +304,11 @@ export function activate(context: vscode.ExtensionContext) {
         await client.restoreSession(targetPath);
     };
 
+    const approveProjectTrust = async (): Promise<void> => {
+        await shellProvider.open();
+        await client.approvePendingTrust();
+    };
+
     const runHealthCheck = async (): Promise<void> => {
         const health = await client.runHealthCheck();
         await openJsonDocument(health, 'wizard-runtime-health.json');
@@ -414,6 +419,7 @@ export function activate(context: vscode.ExtensionContext) {
         registerCommand('wizard-erasmus.restoreSession', async () => restoreSession()),
         registerCommand('wizard-erasmus.restoreSessionFromEntry', async (...args: unknown[]) =>
             restoreSession(typeof args[0] === 'string' ? args[0] : undefined)),
+        registerCommand('wizard-erasmus.approveProjectTrust', approveProjectTrust),
         registerCommand('wizard-erasmus.refreshTeams', async () => client.refresh({ autoLaunch: false })),
         registerCommand('wizard-erasmus.showAllAgents', async () => setAgentTreeFilter('all')),
         registerCommand('wizard-erasmus.showActiveAgents', async () => setAgentTreeFilter('active')),

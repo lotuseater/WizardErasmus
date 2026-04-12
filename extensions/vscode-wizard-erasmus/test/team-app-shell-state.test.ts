@@ -383,6 +383,7 @@ describe('team-app shell state', () => {
         const presentation = describeTeamAppShellPresentation(state);
         assert.equal(presentation.guidanceSeverity, 'attention');
         assert.match(presentation.guidanceStatusSnippet, /trust approval/i);
+        assert.match(presentation.guidanceNextActionSnippet, /approve project trust from this shell/i);
         assert.match(presentation.guidanceRecoverySnippet, /blocked until trust approval/i);
 
         const html = renderTeamAppShell(
@@ -401,6 +402,7 @@ describe('team-app shell state', () => {
         assert.match(html, /Trust: prompt required/i);
         assert.match(html, /Project trust approval is still required for \/repo/i);
         assert.match(html, /wizard-codex bridge executable was not found/i);
+        assert.match(html, /Approve Project Trust/i);
     });
 
     it('treats team-scoped fenrus ids as Fenrus instead of a worker lane', () => {

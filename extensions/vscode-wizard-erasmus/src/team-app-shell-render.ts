@@ -512,15 +512,15 @@ function buildRuntimeGuidance(state: TeamAppShellState, liveProgress: LiveProgre
         return {
             severity: 'attention',
             statusText: environmentIssues[0] || 'Project trust approval is still required before the runtime can continue.',
-            nextActionText: 'Approve project trust in the active runtime, then refresh this shell to confirm the run can proceed.',
+            nextActionText: 'Approve project trust from this shell, then refresh the session state if you still need to confirm the runtime moved forward.',
             recoveryText: 'Recovery is blocked until trust approval succeeds.',
             primaryAction: {
-                command: 'refresh',
-                label: 'Refresh',
+                command: 'approve-project-trust',
+                label: 'Approve Project Trust',
             },
             secondaryAction: {
-                command: 'health-sweep',
-                label: 'Run Health Sweep',
+                command: 'refresh',
+                label: 'Refresh',
             },
         };
     }

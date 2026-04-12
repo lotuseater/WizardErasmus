@@ -437,6 +437,17 @@ export class TeamAppClient implements WizardShellClient {
         return this.refresh({ autoLaunch: false });
     }
 
+    async approvePendingTrust(): Promise<TeamAppShellState> {
+        const current = await this.refresh({ autoLaunch: false });
+        if (current.trustStatus !== 'prompt_required') {
+            throw new Error('No pending project-trust approval is active in the current Wizard runtime.');
+        }
+        await this.request('answer_trust_prompt', {
+            approved: true,
+        }, DEFAULT_TIMEOUT_MS, false);
+        return this.refresh({ autoLaunch: false });
+    }
+
     async invokeRuntimeAction(action: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<TeamAppShellState> {
         const current = await this.refresh({ autoLaunch: true });
         const instanceId = this.activeInstanceId(current);
