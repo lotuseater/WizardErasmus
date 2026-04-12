@@ -607,10 +607,12 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                         "hasRuntimeToolbar": True,
                         "hasRuntimeGuidanceSection": True,
                         "hasStartupDefaultsSection": True,
+                        "hasStartupLauncherHelp": True,
                         "hasPromptSection": True,
                         "hasChatSection": True,
                         "hasSummarySection": True,
                         "hasHealthRecoverySection": True,
+                        "hasRecoveryQueueDetail": True,
                         "hasLiveProgressSection": True,
                         "hasTerminalSection": True,
                         "hasPrimaryLaunchControl": True,
@@ -645,7 +647,7 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
                             "guidanceRecoverySnippet": "Recovery is automatic unless the same lane fails repeatedly.",
                             "selectedAgentTitle": "worker 1",
                             "hasStartupPanel": True,
-                            "startupLauncherPreset": "claude-code",
+                            "startupLauncherPreset": "codex",
                             "hasTerminalSelector": True,
                             "terminalSelectableCount": 2,
                             "hasChatPanel": True,
@@ -801,6 +803,7 @@ def test_validate_suite_results_accepts_harness_local_wizard_instance(tmp_path):
     assert validation["shell_view_resolved"] is True
     assert validation["startup_panel_ok"] is True
     assert validation["startup_launcher_present"] is True
+    assert validation["startup_launcher_codex_ok"] is True
     assert validation["in_editor_launch_labels_ok"] is True
     assert validation["terminal_selector_ok"] is True
     assert validation["rendered_html_summary_ok"] is True
@@ -872,10 +875,12 @@ def test_validate_suite_results_rejects_nonlocal_wizard_instance(tmp_path):
                         "hasRuntimeToolbar": False,
                         "hasRuntimeGuidanceSection": False,
                         "hasStartupDefaultsSection": False,
+                        "hasStartupLauncherHelp": False,
                         "hasPromptSection": False,
                         "hasChatSection": False,
                         "hasSummarySection": False,
                         "hasHealthRecoverySection": False,
+                        "hasRecoveryQueueDetail": False,
                         "hasTerminalSection": False,
                         "hasPrimaryLaunchControl": False,
                         "hasSecondaryLaunchControl": False,

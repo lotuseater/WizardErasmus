@@ -288,10 +288,12 @@ describe('team-app shell state', () => {
         assert.equal(renderedSummary.hasRuntimeToolbar, true);
         assert.equal(renderedSummary.hasRuntimeGuidanceSection, true);
         assert.equal(renderedSummary.hasStartupDefaultsSection, true);
+        assert.equal(renderedSummary.hasStartupLauncherHelp, true);
         assert.equal(renderedSummary.hasPromptSection, true);
         assert.equal(renderedSummary.hasChatSection, true);
         assert.equal(renderedSummary.hasSummarySection, true);
         assert.equal(renderedSummary.hasHealthRecoverySection, true);
+        assert.equal(renderedSummary.hasRecoveryQueueDetail, true);
         assert.equal(renderedSummary.hasLiveProgressSection, true);
         assert.equal(renderedSummary.hasTerminalSection, true);
         assert.equal(renderedSummary.hasPrimaryLaunchControl, true);

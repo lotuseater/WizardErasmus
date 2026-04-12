@@ -1102,6 +1102,10 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
     rendered_html_length = int(presentation_payload.get("renderedHtmlLength", 0) or 0)
     startup_panel_ok = bool(presentation.get("hasStartupPanel"))
     startup_launcher_present = bool(presentation.get("startupLauncherPreset"))
+    startup_launcher_codex_ok = (
+        runtime_mode not in {"extension", "console"}
+        or str(presentation.get("startupLauncherPreset", "") or "").strip().lower() == "codex"
+    )
     in_editor_launch_labels_ok = (
         runtime_mode not in {"extension", "console"}
         or (
@@ -1129,10 +1133,12 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         "hasRuntimeToolbar",
         "hasRuntimeGuidanceSection",
         "hasStartupDefaultsSection",
+        "hasStartupLauncherHelp",
         "hasPromptSection",
         "hasChatSection",
         "hasSummarySection",
         "hasHealthRecoverySection",
+        "hasRecoveryQueueDetail",
         "hasTerminalSection",
         "hasPrimaryLaunchControl",
         "hasSecondaryLaunchControl",
@@ -1380,6 +1386,7 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
             and rendered_html_length > 0
             and startup_panel_ok
             and startup_launcher_present
+            and startup_launcher_codex_ok
             and in_editor_launch_labels_ok
             and terminal_selector_ok
             and rendered_html_summary_ok
@@ -1429,6 +1436,7 @@ def validate_suite_results(run_root: Path, suite: str, results: list[dict]) -> d
         "rendered_html_length": rendered_html_length,
         "startup_panel_ok": startup_panel_ok,
         "startup_launcher_present": startup_launcher_present,
+        "startup_launcher_codex_ok": startup_launcher_codex_ok,
         "in_editor_launch_labels_ok": in_editor_launch_labels_ok,
         "terminal_selector_ok": terminal_selector_ok,
         "rendered_html_summary_ok": rendered_html_summary_ok,

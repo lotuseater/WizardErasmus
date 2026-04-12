@@ -59,10 +59,12 @@ export interface TeamAppRenderedHtmlSummary {
     hasRuntimeToolbar: boolean;
     hasRuntimeGuidanceSection: boolean;
     hasStartupDefaultsSection: boolean;
+    hasStartupLauncherHelp: boolean;
     hasPromptSection: boolean;
     hasChatSection: boolean;
     hasSummarySection: boolean;
     hasHealthRecoverySection: boolean;
+    hasRecoveryQueueDetail: boolean;
     hasLiveProgressSection: boolean;
     hasTerminalSection: boolean;
     hasPrimaryLaunchControl: boolean;
@@ -720,10 +722,12 @@ export function summarizeRenderedTeamAppShell(
         hasRuntimeToolbar: html.includes('data-shell-section="runtime-toolbar"'),
         hasRuntimeGuidanceSection: html.includes('data-shell-section="runtime-guidance"'),
         hasStartupDefaultsSection: html.includes('data-shell-section="startup-defaults"'),
+        hasStartupLauncherHelp: html.includes('data-shell-control="startup-launcher-help"'),
         hasPromptSection: html.includes('data-shell-section="prompt"'),
         hasChatSection: html.includes('data-shell-section="chat"'),
         hasSummarySection: html.includes('data-shell-section="summary"'),
         hasHealthRecoverySection: html.includes('data-shell-section="health-recovery"'),
+        hasRecoveryQueueDetail: html.includes('data-shell-section="recovery-queue"'),
         hasLiveProgressSection: html.includes('data-shell-section="live-progress"'),
         hasTerminalSection: html.includes('data-shell-section="terminal"'),
         hasPrimaryLaunchControl: html.includes('data-shell-control="launch-primary"'),
@@ -889,7 +893,7 @@ export function renderTeamAppShell(
             <input id="startupDangerousMode" type="checkbox"${state.startupProfile.dangerousMode ? ' checked' : ''} />
             <span>Dangerous mode for the shared launcher</span>
         </label>
-        <p class="muted">${escapeHtml(launcherHelpText)}</p>
+        <p class="muted" data-shell-control="startup-launcher-help">${escapeHtml(launcherHelpText)}</p>
         <div class="action-row">
             <button class="btn btn-secondary" data-command="apply-startup-profile">Apply Startup Defaults</button>
         </div>
@@ -944,12 +948,14 @@ export function renderTeamAppShell(
                 [state.lastActivityEvent, state.lastActivityDetail].filter(Boolean).join(' · '),
             )}</p>` : ''}
             ${state.recentResultSummary ? `<pre class="content-block">${escapeHtml(state.recentResultSummary)}</pre>` : '<p class="muted">Recent result excerpts will appear here as the runtime progresses.</p>'}
-            <p class="muted"><strong>Recovery queue</strong></p>
-            ${pendingResumeRows(state.pendingResumeAgents)}
-            <p class="muted"><strong>Needs attention</strong></p>
-            ${listRows(liveProgress.blockerLines, 'No blocked lanes are visible right now.')}
-            <p class="muted"><strong>Open runtime risks</strong></p>
-            ${listRows(liveProgress.riskLines, 'No extra runtime risks are currently highlighted.')}
+            <div data-shell-section="recovery-queue">
+                <p class="muted"><strong>Recovery queue</strong></p>
+                ${pendingResumeRows(state.pendingResumeAgents)}
+                <p class="muted"><strong>Needs attention</strong></p>
+                ${listRows(liveProgress.blockerLines, 'No blocked lanes are visible right now.')}
+                <p class="muted"><strong>Open runtime risks</strong></p>
+                ${listRows(liveProgress.riskLines, 'No extra runtime risks are currently highlighted.')}
+            </div>
             <div class="action-row">
                 <button class="btn btn-secondary" data-command="force-oversight">Force Oversight</button>
                 <button class="btn btn-secondary" data-command="health-sweep">Run Health Sweep</button>
