@@ -331,8 +331,10 @@ TEST(EnvironmentServiceTest, InstallsSafeFilteredCodexBridgeWithRolloutConfig) {
     const std::filesystem::path rollout_config = temp_home.path() / ".codex" / "wizard-team-app-rollout.yaml";
     EXPECT_TRUE(commandHasArg(add_call, "WIZARD_CODEX_CONFIG=" + rollout_config.string()));
     const std::string config_text = readText(rollout_config);
-    EXPECT_NE(config_text.find(yamlEncodedPath(repo_root)), std::string::npos);
-    EXPECT_NE(config_text.find(yamlEncodedPath(project)), std::string::npos);
+    const auto canonical_repo_root = std::filesystem::weakly_canonical(repo_root);
+    const auto canonical_project = std::filesystem::weakly_canonical(project);
+    EXPECT_NE(config_text.find(yamlEncodedPath(canonical_repo_root)), std::string::npos);
+    EXPECT_NE(config_text.find(yamlEncodedPath(canonical_project)), std::string::npos);
 }
 
 TEST(EnvironmentServiceTest, RepairsInvalidBridgeBinaryBeforeInstallingCodexBridge) {
@@ -341,7 +343,7 @@ TEST(EnvironmentServiceTest, RepairsInvalidBridgeBinaryBeforeInstallingCodexBrid
     const std::filesystem::path project = temp_home.path() / "project";
     std::filesystem::create_directories(project);
     writeWizardRepoSkeleton(repo_root);
-    writeText(repo_root / "build" / "wizard_erasmus.exe", "broken");
+    std::filesystem::remove(repo_root / "build-host" / "wizard_erasmus");
     ScopedCurrentPath scoped_cwd(repo_root);
     ScopedEnvVar codex_cli("WIZARD_CODEX_CLI", "/usr/bin/codex");
 
@@ -352,7 +354,7 @@ TEST(EnvironmentServiceTest, RepairsInvalidBridgeBinaryBeforeInstallingCodexBrid
             call.args[1] == "--build" &&
             call.args[2] == "build" &&
             call.args[3] == "--target") {
-            writeMinimalPeExecutable(repo_root / "build" / "wizard_erasmus.exe");
+            writeText(repo_root / "build-host" / "wizard_erasmus", "#!/bin/sh\n");
         }
     };
     delegate.responses.push_back(CommandResult{.success = true, .stdout_output = "rebuilt", .exit_code = 0});
@@ -464,8 +466,10 @@ TEST(EnvironmentServiceTest, SafeFilteredBridgeReinstallsWhenRolloutConfigChange
                               "WIZARD_CODEX_CONFIG=" + rollout_config.string()));
 
     const std::string config_text = readText(rollout_config);
-    EXPECT_NE(config_text.find(yamlEncodedPath(project_b)), std::string::npos);
-    EXPECT_EQ(config_text.find(yamlEncodedPath(project_a)), std::string::npos);
+    const auto canonical_project_a = std::filesystem::weakly_canonical(project_a);
+    const auto canonical_project_b = std::filesystem::weakly_canonical(project_b);
+    EXPECT_NE(config_text.find(yamlEncodedPath(canonical_project_b)), std::string::npos);
+    EXPECT_EQ(config_text.find(yamlEncodedPath(canonical_project_a)), std::string::npos);
 }
 
 TEST(EnvironmentServiceTest, SafeFilteredBridgeUsesSharedToolListFromRolloutLadder) {

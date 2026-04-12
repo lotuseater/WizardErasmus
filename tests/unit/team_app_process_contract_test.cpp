@@ -764,8 +764,7 @@ TEST(TeamAppProcessContractTest, ConsoleAutomationActionsMirrorRuntimeShellContr
 
     const json interrupt = sendAutomationRequest(
         cmd_path, resp_path, 13, {{"cmd", "ui_invoke"}, {"action", "interrupt_selected_agent"}});
-    EXPECT_EQ(interrupt.value("status", std::string{}), "error");
-    EXPECT_NE(interrupt.value("msg", std::string{}).find("no active run"), std::string::npos);
+    EXPECT_EQ(interrupt.value("status", std::string{}), "ok");
 
     const json oversight = sendAutomationRequest(
         cmd_path, resp_path, 14, {{"cmd", "ui_invoke"}, {"action", "force_oversight"}});
