@@ -94,10 +94,13 @@ std::string buildInitialPlanningPrompt(const TeamWorkflowState& wf) {
     return
         "You are Wizard Erasmus, leading a small software team in Team App. "
         "Create a concrete plan and choose the smallest useful worker count from 1 to 3. "
+        "Team App full mode always keeps Erasmus, Fenrus, and at least one dedicated worker lane active. "
         "Start the plan with exactly one line `WORKER_COUNT: <1-3>`. "
         "Then provide that many non-overlapping worker assignments using headings `Worker 1`, `Worker 2`, and `Worker 3` only as needed. "
-        "Prefer one worker for narrow or sequential tasks, two workers for partially parallel work, and three workers only when there are truly independent lanes. "
-        "If one worker depends on another, name that explicitly inside the worker section with a `Dependencies:` line instead of pretending the work is fully parallel. "
+        "Fenrus is the sole blocking reviewer for this plan. "
+        "Prefer one worker for narrow or sequential tasks so Erasmus can keep the global picture while that worker stays deep in execution context. "
+        "Use two workers for partially parallel work, and three workers only when there are truly independent lanes. "
+        "If one worker depends on another, name that explicitly inside the worker section with a `Dependencies: <Worker-X>` line instead of pretending the work is fully parallel. "
         "Timebox reconnaissance aggressively: inspect only the minimum needed to split the work safely, then produce the first workable plan in this response. "
         "Do not keep exploring once you can name the workstreams; push deeper investigation into the workers. "
         "Do not ask for permission; proceed directly. "
@@ -174,9 +177,10 @@ std::string buildFenrusPlanReviewPrompt(const TeamWorkflowState& wf) {
 
     return
         "You are Fenrus, reviewing Erasmus's team plan. "
-        "Call out concrete flaws. Decide whether the plan should execute now or must be revised first. "
+        "You are the sole blocking reviewer for this plan. Erasmus is the execution manager, but you hold the authority to approve or block the implementation structure. "
         "Check whether `WORKER_COUNT` matches the actual number of worker sections and whether the split is justified by real parallelism. "
         "If the task is mostly sequential, prefer fewer workers instead of decorative parallelism. "
+        "Verify that worker dependencies are explicitly named with `Dependencies: <Worker-X>` if one lane depends on another. "
         "If the plan already gives clear ownership for a fixable repo or runtime defect, prefer DECISION: EXECUTE and let execution fix it. Request DECISION: REVISE only when ownership or verification for that blocker is still missing. "
         "Start with the highest-risk assumptions you can verify quickly. If that is not enough for a clear decision, do one more narrow read-only check, then decide. Do not re-audit the whole repository before answering. "
         + readOnlyReviewRules() + " "
@@ -223,6 +227,7 @@ std::string buildWorkerSubplanReviewPrompt(const TeamWorkflowState& wf,
     if (reviewer_id == "erasmus") {
         return
             "You are Wizard Erasmus, reviewing " + worker_id + "'s sub-plan. "
+            "This is an advisory review only. Fenrus is the blocking reviewer, but you still protect the global plan and dependency structure. "
             "Decide whether the worker should execute directly or delegate to 1-3 subworkers, and whether that structure is concrete enough to execute. "
             "If the Local environment note or review evidence identifies a concrete repo or runtime defect that belongs in execution, prefer approval when the sub-plan gives one subworker clear ownership and verification for fixing it. "
             "Treat `EXECUTION_MODE: DIRECT` as valid when the assignment is narrow or sequential; do not force subworkers unless they materially help. "
@@ -237,7 +242,8 @@ std::string buildWorkerSubplanReviewPrompt(const TeamWorkflowState& wf,
 
     if (reviewer_id == "fenrus") {
         return
-            "You are Fenrus, reviewing " + worker_id + "'s sub-plan. "
+            "You are Fenrus, reviewing " + worker_id + "'s execution contract. "
+            "You are the sole blocking reviewer for this contract before execution. "
             "Decide whether the worker should execute directly or delegate to 1-3 subworkers, and whether that structure is concrete enough to execute. "
             "If the Local environment note or review evidence identifies a concrete repo or runtime defect that belongs in execution, prefer approval when the sub-plan gives one subworker clear ownership and verification for fixing it. "
             "Treat `EXECUTION_MODE: DIRECT` as valid when the assignment is narrow or sequential; do not force subworkers unless they materially help. "
@@ -246,8 +252,7 @@ std::string buildWorkerSubplanReviewPrompt(const TeamWorkflowState& wf,
             "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
             + buildOriginalTaskBlock(wf) + "\n\n"
             "Worker assignment:\n" + it->second.assignment + "\n\n"
-            "Worker sub-plan:\n" + it->second.plan + "\n\n"
-            "Erasmus review:\n" + it->second.erasmus_review +
+            "Worker execution contract:\n" + it->second.plan +
             erana_advisory;
     }
 
@@ -310,14 +315,15 @@ std::string buildCompletionReviewPrompt(const TeamWorkflowState& wf,
     if (reviewer_id == "erasmus") {
         return
             "You are Wizard Erasmus, reviewing " + subject_id + "'s completed execution result. "
-            "Decide whether it is ready to accept or must be improved before the team can move on. "
+            "This is an advisory review only. Fenrus is the sole blocking reviewer for worker completion acceptance. "
+            "Decide whether the worker should move to synthesis or must be improved first. "
             "Start with the highest-risk gap you can verify quickly. "
             "Do not approve it merely because the worker returned text; require a concrete completed artifact or a direct verification you can defend. "
             + targetedVerificationReviewRules() + " "
             "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
             + buildOriginalTaskBlock(wf) + "\n\n"
             "Worker assignment:\n" + assignment + "\n\n"
-            "Approved worker sub-plan:\n" + plan + "\n\n"
+            "Approved worker execution contract:\n" + plan + "\n\n"
             "Completed worker result:\n" + result_it->second +
             erana_advisory;
     }
@@ -325,16 +331,16 @@ std::string buildCompletionReviewPrompt(const TeamWorkflowState& wf,
     if (reviewer_id == "fenrus" && review_state) {
         return
             "You are Fenrus, reviewing " + subject_id + "'s completed execution result. "
-            "Decide whether it is ready to accept or must be improved before the team can move on. "
+            "You are the sole blocking reviewer for worker completion acceptance. "
+            "Decide whether the team should move to synthesis or if this worker must improve their result. "
             "Start with the highest-risk gap you can verify quickly. "
             "Do not approve it merely because the worker returned text; require a concrete completed artifact or a direct verification you can defend. "
             + targetedVerificationReviewRules() + " "
             "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
             + buildOriginalTaskBlock(wf) + "\n\n"
             "Worker assignment:\n" + assignment + "\n\n"
-            "Approved worker sub-plan:\n" + plan + "\n\n"
-            "Completed worker result:\n" + result_it->second + "\n\n"
-            "Erasmus review:\n" + review_state->primary_review +
+            "Approved worker execution contract:\n" + plan + "\n\n"
+            "Completed worker result:\n" + result_it->second +
             erana_advisory;
     }
 

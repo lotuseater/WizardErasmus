@@ -417,6 +417,14 @@ def cmd_launch_claude(hwnd):
     j(result)
 
 
+def cmd_launch_gemini(hwnd):
+    """Launch Gemini in VS Code terminal."""
+    result = _launch_agent(hwnd, "gemini")
+    if result.get("status") == "ok":
+        result["msg"] = "Gemini launched in terminal"
+    j(result)
+
+
 def cmd_launch_agent(hwnd, command):
     """Launch an arbitrary CLI command in VS Code terminal."""
     result = _launch_agent(hwnd, command)

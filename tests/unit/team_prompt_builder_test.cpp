@@ -20,6 +20,7 @@ TEST(TeamPromptBuilderTest, InitialPlanningPromptIncludesProjectAndEnvironmentCo
 
     EXPECT_NE(prompt.find("WORKER_COUNT"), std::string::npos);
     EXPECT_NE(prompt.find("Worker 1"), std::string::npos);
+    EXPECT_NE(prompt.find("Prefer one worker for narrow or sequential tasks"), std::string::npos);
     EXPECT_NE(prompt.find("Project path: /repo"), std::string::npos);
     EXPECT_NE(prompt.find("Local environment note"), std::string::npos);
     EXPECT_NE(prompt.find("build-host"), std::string::npos);
@@ -89,9 +90,11 @@ TEST(TeamPromptBuilderTest, WorkerSubplanReviewPromptCarriesEnvironmentAndExecut
         team_app::buildWorkerSubplanReviewPrompt(wf, "worker-2", "fenrus");
 
     EXPECT_NE(erasmus_prompt.find("Local environment note"), std::string::npos);
+    EXPECT_NE(erasmus_prompt.find("advisory review only"), std::string::npos);
     EXPECT_NE(erasmus_prompt.find("EXECUTION_MODE: DIRECT"), std::string::npos);
     EXPECT_NE(erasmus_prompt.find("repo or runtime defect"), std::string::npos);
     EXPECT_NE(fenrus_prompt.find("Local environment note"), std::string::npos);
+    EXPECT_NE(fenrus_prompt.find("sole blocking reviewer"), std::string::npos);
     EXPECT_NE(fenrus_prompt.find("one subworker clear ownership"), std::string::npos);
 }
 
@@ -107,14 +110,15 @@ TEST(TeamPromptBuilderTest, CompletionReviewAndValidationPromptsAllowTargetedVer
     wf.synthesis_result = "Restore handling repaired.";
 
     team_app::CompletionReviewState review_state;
-    review_state.primary_reviewer = "erasmus";
+    review_state.primary_reviewer = "fenrus";
 
     const std::string completion_prompt =
-        team_app::buildCompletionReviewPrompt(wf, "worker-1", "erasmus", &review_state);
+        team_app::buildCompletionReviewPrompt(wf, "worker-1", "fenrus", &review_state);
     const std::string validation_prompt =
         team_app::buildFinalValidationPrompt(wf, wf.synthesis_result);
 
     EXPECT_NE(completion_prompt.find("execution-capable review turn"), std::string::npos);
+    EXPECT_NE(completion_prompt.find("sole blocking reviewer"), std::string::npos);
     EXPECT_NE(completion_prompt.find("build, test, and verification commands"), std::string::npos);
     EXPECT_NE(validation_prompt.find("execution-capable review turn"), std::string::npos);
     EXPECT_NE(validation_prompt.find("FOLLOW_UP:"), std::string::npos);

@@ -78,6 +78,14 @@ struct TeamWorkflowState {
 
     // ── Follow-up notes ───────────────────────────────────────────
     std::vector<std::string> deferred_follow_up_notes;
+    std::map<std::string, FollowUpItem> follow_up_items;
+    std::map<std::string, Intervention> interventions;
+    std::optional<PlanDraft> active_plan_draft;
+    std::map<std::string, Workstream> workstreams;
+    std::map<std::string, TaskNode> task_nodes;
+    std::map<std::string, ReviewGate> review_gates;
+    RunInspectionState inspection_state;
+    int next_workflow_object_id = 0;
 
     // ── Supervision state ─────────────────────────────────────────
     std::map<std::string, unsigned long long> supervisor_dirty_since_tick;

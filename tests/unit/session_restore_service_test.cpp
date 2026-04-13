@@ -593,8 +593,23 @@ TEST(SessionRestoreServiceTest, BuildSnapshotProducesStableJsonForMinimalState) 
         {"desired_launch_profile_by_agent", json::object()},
         {"fenrus_launcher_follows_shared_profile", false},
         {"fenrus_launcher_selection", "default"},
+        {"follow_up_items", json::object()},
         {"headless_prompts", false},
         {"hwnd", 99},
+        {"inspection_state",
+         {
+             {"active_intervention_id", ""},
+             {"blocked_workstream_ids", json::array()},
+             {"last_control_plane_heartbeat_tick", 0},
+             {"last_scheduler_tick", 0},
+             {"last_snapshot_tick", 0},
+             {"last_wait_reason", ""},
+             {"queued_follow_up_ids", json::array()},
+             {"ready_workstream_ids", json::array()},
+             {"snapshot_stale", false},
+             {"waiting_workstream_ids", json::array()},
+         }},
+        {"interventions", json::object()},
         {"local_environment_note", "Use build-host for shared C++ checks on this checkout."},
         {"mcp_detail", "configured"},
         {"mcp_status", "ready"},
@@ -627,6 +642,7 @@ TEST(SessionRestoreServiceTest, BuildSnapshotProducesStableJsonForMinimalState) 
         {"simple_supervisor_agent", ""},
         {"status", "ok"},
         {"tab", 1},
+        {"task_nodes", json::object()},
         {"task", "Ship the port"},
         {"team_mode", "simple"},
         {"team_plan_path", "C:/tmp/team_plan.md"},
@@ -649,6 +665,10 @@ TEST(SessionRestoreServiceTest, BuildSnapshotProducesStableJsonForMinimalState) 
         {"trust_status", "trusted"},
         {"window_title", "Wizard Team App"},
         {"worker_subplan_states", json::object()},
+        {"workflow_graph", json::array()},
+        {"workstreams", json::object()},
+        {"review_gates", json::object()},
+        {"reviewer_decisions", json::object()},
     };
 
     EXPECT_EQ(actual, expected.dump());
@@ -741,6 +761,150 @@ TEST(SessionRestoreServiceTest, PersistRestorableSessionStateSanitizesInvalidUtf
     ASSERT_TRUE(recent.is_array());
     ASSERT_EQ(recent.size(), 1u);
     EXPECT_EQ(recent[0].value("session_title", std::string{}), sanitized);
+}
+
+TEST(SessionRestoreServiceTest, PersistAndRestoreStructuredWorkflowState) {
+    const auto dir = uniqueTempDir("wizard_session_restore_structured_workflow");
+    const ScopedEnvVar run_root_env("WIZARD_TEAM_APP_RUN_ARTIFACT_ROOT", dir.string());
+    const auto run_dir = dir / "runs" / "session";
+    const auto state_path = run_dir / "session_restore.json";
+
+    team_app::SessionRestoreService service;
+    team_app::TeamWorkflowState wf;
+    wf.session_id = "sess-structured";
+    wf.current_task_utf8 = "Keep one worker lane active while Fenrus reviews the run.";
+    wf.session_title = "Structured Workflow";
+    wf.next_workflow_object_id = 7;
+
+    team_app::PlanDraft plan;
+    plan.id = "plan-1";
+    plan.worker_count = 1;
+    plan.plan_text = "WORKER_COUNT: 1\n\nWorker 1: own the implementation lane.";
+    plan.review_gate_id = "review-gate-1";
+    plan.approved = true;
+    plan.meta.owner = "erasmus";
+    plan.meta.status = "approved";
+    wf.active_plan_draft = plan;
+
+    team_app::Workstream workstream;
+    workstream.id = "workstream-1";
+    workstream.agent_id = "worker-1";
+    workstream.assignment = "Worker 1: own the implementation lane.";
+    workstream.execution_contract = "EXECUTION_MODE: DIRECT\nGoal: ship the change.";
+    workstream.task_node_ids = {"task-1"};
+    workstream.accepted = false;
+    workstream.ready_to_schedule = true;
+    workstream.meta.owner = "worker-1";
+    workstream.meta.status = "ready";
+    wf.workstreams[workstream.id] = workstream;
+
+    team_app::TaskNode task;
+    task.id = "task-1";
+    task.agent_id = "worker-1";
+    task.parent_workstream_id = "workstream-1";
+    task.instruction = "Execute the bounded implementation lane.";
+    task.execution_mode = "direct";
+    task.meta.owner = "worker-1";
+    task.meta.status = "working";
+    wf.task_nodes[task.id] = task;
+
+    team_app::ReviewGate gate;
+    gate.id = "review-gate-1";
+    gate.scope_id = "plan-1";
+    gate.blocking_reviewer = "fenrus";
+    gate.stage = "plan";
+    gate.decision = "approved";
+    gate.meta.owner = "fenrus";
+    gate.meta.status = "approved";
+    wf.review_gates[gate.id] = gate;
+
+    team_app::Intervention intervention;
+    intervention.id = "intervention-1";
+    intervention.source = "fenrus";
+    intervention.target_scope_id = "workstream-1";
+    intervention.target_agent_id = "worker-1";
+    intervention.type = "redirect";
+    intervention.instruction = "Tighten verification before claiming completion.";
+    intervention.active = true;
+    intervention.meta.owner = "fenrus";
+    intervention.meta.status = "active";
+    wf.interventions[intervention.id] = intervention;
+
+    team_app::FollowUpItem follow_up;
+    follow_up.id = "follow-up-1";
+    follow_up.source = "user";
+    follow_up.mode = "defer";
+    follow_up.scope_kind = "run";
+    follow_up.scope_id = "sess-structured";
+    follow_up.effect = "validate";
+    follow_up.target_owner = "erasmus";
+    follow_up.detail = "Run the slower validation after the current lane completes.";
+    follow_up.active = true;
+    follow_up.meta.owner = "erasmus";
+    follow_up.meta.status = "queued";
+    wf.follow_up_items[follow_up.id] = follow_up;
+
+    wf.inspection_state.last_wait_reason = "waiting for worker-1 to finish current implementation";
+    wf.inspection_state.ready_workstream_ids = {"workstream-1"};
+    wf.inspection_state.queued_follow_up_ids = {"follow-up-1"};
+    wf.inspection_state.active_intervention_id = "intervention-1";
+
+    MutableHost host;
+    std::mutex chat_mutex;
+    const std::map<std::string, LaunchProfile> agent_overrides;
+    const std::optional<LaunchPreset> fenrus_launcher_override = std::nullopt;
+    const LaunchProfile default_profile{};
+    service.persistRestorableSessionState({
+        .wf = wf,
+        .host = host,
+        .chat_mutex = chat_mutex,
+        .agent_overrides = agent_overrides,
+        .fenrus_launcher_override = fenrus_launcher_override,
+        .fenrus_launcher_follows_shared_profile = false,
+        .run_artifact_dir = run_dir,
+        .restore_state_path = state_path,
+        .default_profile = default_profile,
+        .current_tab = 0,
+        .current_session_chat_start_index = 0,
+        .selected_agent_id = "worker-1",
+        .selected_terminal_agent_id = "worker-1",
+        .terminal_show_low_signal = false,
+        .prompt_edit_text = {},
+        .chat_input_text = {},
+        .terminal_input_text = {},
+        .current_phase_label = [] { return std::string("execution"); },
+        .launch_profile_to_json = [](const LaunchProfile&) { return json::object(); },
+        .resolve_agent_id_for_session = [](std::string_view session_id) {
+            return std::string(session_id);
+        },
+        .refresh_recent_restore_entries = [] {},
+    }, false);
+
+    const auto restored = service.loadRestoreState({
+        .state_path = state_path,
+        .fallback_session_id = "fallback-session",
+        .current_tick_ms = 100,
+        .erana_enabled = false,
+        .derive_session_title = [](const std::string&, const std::string&) {
+            return std::string("Structured Workflow");
+        },
+        .launch_profile_from_json = launchProfileFromJsonForTest,
+        .is_recoverable_failed_turn = [](std::string_view) { return false; },
+    });
+
+    ASSERT_TRUE(restored.has_value());
+    ASSERT_TRUE(restored->wf.active_plan_draft.has_value());
+    EXPECT_EQ(restored->wf.active_plan_draft->id, "plan-1");
+    ASSERT_TRUE(restored->wf.workstreams.contains("workstream-1"));
+    EXPECT_EQ(restored->wf.workstreams.at("workstream-1").agent_id, "worker-1");
+    ASSERT_TRUE(restored->wf.task_nodes.contains("task-1"));
+    EXPECT_EQ(restored->wf.task_nodes.at("task-1").execution_mode, "direct");
+    ASSERT_TRUE(restored->wf.review_gates.contains("review-gate-1"));
+    EXPECT_EQ(restored->wf.review_gates.at("review-gate-1").blocking_reviewer, "fenrus");
+    ASSERT_TRUE(restored->wf.interventions.contains("intervention-1"));
+    ASSERT_TRUE(restored->wf.follow_up_items.contains("follow-up-1"));
+    EXPECT_EQ(restored->wf.inspection_state.active_intervention_id, "intervention-1");
+    EXPECT_EQ(restored->wf.next_workflow_object_id, 7);
 }
 
 TEST(SessionRestoreServiceTest, SnapshotUsesBeaconInstanceIdsForSelfAndActiveInstances) {

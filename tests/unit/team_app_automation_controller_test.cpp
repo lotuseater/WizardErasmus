@@ -572,6 +572,48 @@ TEST(TeamAppAutomationControllerTest, SetAgentModelOverrideUsesSelectedAgentWhen
     EXPECT_EQ(delegate.model_override_value, "gpt-5.4");
 }
 
+TEST(TeamAppAutomationControllerTest, SnapshotIncludesStructuredWorkflowHealthCounters) {
+    ScopedTempDir sandbox("wizard_team_app_auto_structured_snapshot");
+    const std::filesystem::path tmp_root = sandbox.path() / "tmp";
+    std::filesystem::create_directories(tmp_root);
+
+    const ScopedEnvVar tmpdir("TMPDIR", tmp_root.string());
+    const ScopedEnvVar temp("TEMP", tmp_root.string());
+    const ScopedEnvVar tmp("TMP", tmp_root.string());
+
+    TestAutomationDelegate delegate;
+    delegate.snapshot_json = json{{"status", "ok"}, {"phase", "execution"}};
+    team_app::AutomationController controller(delegate);
+    team_app::TeamWorkflowState wf;
+    wf.phase = team_app::Phase::Execution;
+    wf.current_task_utf8 = "Run the large-task team workflow.";
+    wf.active_worker_count = 1;
+    wf.inspection_state.ready_workstream_ids = {"workstream-1"};
+    wf.inspection_state.waiting_workstream_ids = {"workstream-2"};
+    wf.inspection_state.blocked_workstream_ids = {"workstream-3"};
+    wf.inspection_state.last_control_plane_heartbeat_tick = 4242;
+    wf.inspection_state.last_wait_reason = "waiting for worker-1 to finish";
+    ControllerStateStorage storage;
+
+    controller.init(storage.asState(), wf, static_cast<uintptr_t>(0x779));
+    writeFile(storage.automation_cmd_path, json{{"seq", 1}, {"cmd", "snapshot"}}.dump());
+
+    controller.poll(storage.asState(), wf);
+
+    const auto responses = loadJsonLines(storage.automation_resp_path);
+    ASSERT_FALSE(responses.empty());
+    const json response = responses.back();
+    EXPECT_EQ(response.value("status", std::string{}), "ok");
+    ASSERT_TRUE(response.contains("task_state"));
+    EXPECT_EQ(response["task_state"].value("ready_workstreams", 0), 1);
+    EXPECT_EQ(response["task_state"].value("waiting_workstreams", 0), 1);
+    EXPECT_EQ(response["task_state"].value("blocked_workstreams", 0), 1);
+    ASSERT_TRUE(response.contains("health"));
+    EXPECT_EQ(response["health"].value("control_plane_heartbeat_ts", 0ULL), 4242ULL);
+    EXPECT_EQ(response["health"].value("control_plane_wait_reason", std::string{}),
+              "waiting for worker-1 to finish");
+}
+
 TEST(TeamAppAutomationControllerTest, SetTerminalLowSignalUsesCheckboxAutomation) {
     ScopedTempDir sandbox("wizard_team_app_auto_terminal_low_signal");
     const std::filesystem::path tmp_root = sandbox.path() / "tmp";

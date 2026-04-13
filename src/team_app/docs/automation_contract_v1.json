@@ -441,11 +441,15 @@
         "phase",
         "run_mode",
         "task",
+        "active_worker_count",
         "workers_done",
         "workers_errored",
         "pending_resumes",
         "review_round",
-        "oversight_round"
+        "oversight_round",
+        "ready_workstreams",
+        "waiting_workstreams",
+        "blocked_workstreams"
       ]
     },
     "restore_refs": {
@@ -470,6 +474,8 @@
         "network_probe_failures",
         "had_agent_errors",
         "pending_resumes",
+        "control_plane_heartbeat_ts",
+        "control_plane_wait_reason",
         "watchdog"
       ]
     },
@@ -494,6 +500,17 @@
       "agent_server_wait_ms_by_agent",
       "desired_launch_profile_by_agent",
       "session_launch_profile_by_agent"
+    ],
+    "structured_workflow_fields": [
+      "active_plan_draft",
+      "workflow_graph",
+      "workstreams",
+      "task_nodes",
+      "review_gates",
+      "reviewer_decisions",
+      "interventions",
+      "follow_up_items",
+      "inspection_state"
     ],
     "legacy_passthrough": "delegate snapshot keys remain present for backward compatibility"
   },

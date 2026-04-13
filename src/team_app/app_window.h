@@ -194,6 +194,7 @@ public:
                                     const std::string& agent_id) const override;
     AgentProcessSnapshot agentProcessSnapshot(const std::string& agent_id) const override;
     AgentFailedRunSnapshot agentFailedRunSnapshot(const std::string& agent_id) const override;
+    std::string getAgentLatestError(const std::string& agent_id) const override;
     void clearAgentFailedRun(const std::string& agent_id) override;
     bool abortStalledAgent(const std::string& agent_id,
                            const std::string& reason) override;

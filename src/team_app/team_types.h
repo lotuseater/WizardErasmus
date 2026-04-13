@@ -123,6 +123,115 @@ struct TokenMetrics {
     int subworker_escalations = 0;
 };
 
+struct WorkflowObjectMeta {
+    std::string owner;
+    std::string status = "idle";
+    std::vector<std::string> dependencies;
+    std::vector<std::string> blockers;
+    unsigned long long created_tick = 0;
+    unsigned long long updated_tick = 0;
+    std::string source_prompt;
+    std::string source_phase;
+    std::string approval_policy;
+    std::string retry_policy;
+    std::string latest_rationale;
+    std::string latest_reviewer_note;
+};
+
+struct PlanDraft {
+    std::string id;
+    WorkflowObjectMeta meta;
+    int worker_count = 0;
+    std::vector<std::string> workstream_ids;
+    std::string plan_text;
+    std::string review_gate_id;
+    bool approved = false;
+};
+
+struct Workstream {
+    std::string id;
+    WorkflowObjectMeta meta;
+    std::string agent_id;
+    std::string assignment;
+    std::string execution_contract;
+    std::vector<std::string> task_node_ids;
+    std::string review_gate_id;
+    bool ready_to_schedule = false;
+    bool branch_frozen = false;
+    bool accepted = false;
+};
+
+struct TaskNode {
+    std::string id;
+    WorkflowObjectMeta meta;
+    std::string agent_id;
+    std::string parent_workstream_id;
+    std::string parent_task_id;
+    std::string instruction;
+    std::string execution_mode;
+    std::string result;
+    std::string review_gate_id;
+    bool helper_requested = false;
+    bool optional = false;
+};
+
+struct ReviewGate {
+    std::string id;
+    WorkflowObjectMeta meta;
+    std::string scope_id;
+    std::string requested_by;
+    std::string blocking_reviewer;
+    std::string stage;
+    std::string decision = "pending";
+    std::string decision_reason;
+    int review_round = 0;
+    bool active = false;
+    bool decision_complete = false;
+    std::string latest_review_text;
+};
+
+struct Intervention {
+    std::string id;
+    WorkflowObjectMeta meta;
+    std::string source;
+    std::string target_scope_id;
+    std::string target_agent_id;
+    std::string type;
+    std::string instruction;
+    std::string status_detail;
+    bool branch_frozen = false;
+    int priority = 0;
+    bool active = false;
+};
+
+struct FollowUpItem {
+    std::string id;
+    WorkflowObjectMeta meta;
+    std::string source;
+    std::string mode = "none";
+    std::string scope_kind = "run";
+    std::string scope_id;
+    std::string effect = "clarify";
+    std::string target_owner;
+    int priority = 0;
+    bool supersedes_current_work = false;
+    bool active = false;
+    std::string detail;
+};
+
+struct RunInspectionState {
+    unsigned long long last_snapshot_tick = 0;
+    unsigned long long last_scheduler_tick = 0;
+    unsigned long long last_control_plane_heartbeat_tick = 0;
+    bool snapshot_stale = false;
+    std::string active_intervention_id;
+    std::vector<std::string> queued_follow_up_ids;
+    std::vector<std::string> ready_workstream_ids;
+    std::vector<std::string> waiting_workstream_ids;
+    std::vector<std::string> blocked_workstream_ids;
+    std::string last_wait_reason;
+};
+
 // ── Constants ─────────────────────────────────────────────────────
 
 constexpr int kWorkerCount = 3;
@@ -624,6 +733,19 @@ inline std::string promptIdentityForAgent(std::string_view agent_id) {
     return std::string(agent_id);
 }
 
+inline std::string workflowPhaseLabel(Phase phase) {
+    switch (phase) {
+    case Phase::Planning: return "planning";
+    case Phase::Execution: return "execution";
+    case Phase::Synthesis: return "synthesis";
+    case Phase::Validation: return "validation";
+    case Phase::Complete: return "complete";
+    case Phase::Idle:
+    default:
+        return "idle";
+    }
+}
+
 // UTF-8 display name for agent IDs (platform-neutral equivalent of displayNameForAgentId).
 inline std::string displayNameForAgentIdUtf8(std::string_view agent_id) {
     if (agent_id == "erasmus") return "Erasmus";
@@ -884,6 +1006,56 @@ inline std::string matchDirectiveTarget(std::string token,
         }
     }
     return {};
+}
+
+inline std::vector<std::string> parseDependencyTargets(
+    std::string_view text,
+    const std::vector<std::string>& allowed_ids) {
+    std::vector<std::string> dependencies;
+    std::istringstream in{std::string(text)};
+    std::string line;
+    while (std::getline(in, line)) {
+        std::string trimmed = trimCopy(line);
+        if (trimmed.empty()) {
+            continue;
+        }
+        size_t split = trimmed.find(':');
+        if (split == std::string::npos) {
+            split = trimmed.find('|');
+        }
+        if (split == std::string::npos) {
+            continue;
+        }
+        const std::string key = toLowerCopy(trimCopy(trimmed.substr(0, split)));
+        if (key != "dependencies" && key != "dependency") {
+            continue;
+        }
+        std::string rest = trimCopy(trimmed.substr(split + 1));
+        std::string lower = toLowerCopy(rest);
+        if (rest.empty() || lower == "none" || lower == "n/a") {
+            return {};
+        }
+        std::string current;
+        for (char ch : rest) {
+            if (ch == ',' || ch == ';') {
+                std::string target = matchDirectiveTarget(current, allowed_ids);
+                if (!target.empty() &&
+                    std::find(dependencies.begin(), dependencies.end(), target) == dependencies.end()) {
+                    dependencies.push_back(target);
+                }
+                current.clear();
+                continue;
+            }
+            current.push_back(ch);
+        }
+        std::string target = matchDirectiveTarget(current, allowed_ids);
+        if (!target.empty() &&
+            std::find(dependencies.begin(), dependencies.end(), target) == dependencies.end()) {
+            dependencies.push_back(target);
+        }
+        break;
+    }
+    return dependencies;
 }
 
 inline std::optional<SupervisorDirective> parseSupervisorDirectiveLine(

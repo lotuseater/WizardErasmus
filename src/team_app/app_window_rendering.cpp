@@ -593,6 +593,64 @@ std::string AppWindow::buildTeamPlanMarkdown() const {
         out << "\n";
     }
 
+    out << "## Structured Follow-ups\n\n";
+    if (wf_.follow_up_items.empty()) {
+        out << "_No structured follow-up items are currently recorded._\n\n";
+    } else {
+        for (const auto& [item_id, item] : wf_.follow_up_items) {
+            out << "- `" << item_id << "` [" << item.mode << "] owner=`" << item.target_owner
+                << "` scope=`" << item.scope_kind << ":" << item.scope_id << "` status=`"
+                << item.meta.status << "`\n";
+            if (!trimCopy(item.detail).empty()) {
+                out << "  " << item.detail << "\n";
+            }
+        }
+        out << "\n";
+    }
+
+    out << "## Active Interventions\n\n";
+    if (wf_.interventions.empty()) {
+        out << "_No live interventions are currently recorded._\n\n";
+    } else {
+        for (const auto& [item_id, intervention] : wf_.interventions) {
+            out << "- `" << item_id << "` [" << intervention.type << "] source=`"
+                << intervention.source << "` target=`" << intervention.target_agent_id
+                << "` status=`" << intervention.meta.status << "`\n";
+            if (!trimCopy(intervention.instruction).empty()) {
+                out << "  " << intervention.instruction << "\n";
+            }
+        }
+        out << "\n";
+    }
+
+    out << "## Workflow Graph\n\n";
+    if (wf_.workstreams.empty()) {
+        out << "_No structured workflow graph has been captured yet._\n\n";
+    } else {
+        for (const auto& [workstream_id, workstream] : wf_.workstreams) {
+            out << "- `" << workstream_id << "` -> `" << workstream.agent_id << "` ["
+                << workstream.meta.status << "]";
+            if (!workstream.meta.dependencies.empty()) {
+                out << " deps=";
+                for (size_t index = 0; index < workstream.meta.dependencies.size(); ++index) {
+                    if (index > 0) {
+                        out << ",";
+                    }
+                    out << workstream.meta.dependencies[index];
+                }
+            }
+            if (workstream.accepted) {
+                out << " accepted";
+            }
+            out << "\n";
+        }
+        if (!trimCopy(wf_.inspection_state.last_wait_reason).empty()) {
+            out << "\nLatest wait reason: " << wf_.inspection_state.last_wait_reason << "\n\n";
+        } else {
+            out << "\n";
+        }
+    }
+
     out << "## Current Planning Snapshot\n\n";
     bool wrote_snapshot = false;
     if (!trimCopy(wf_.erasmus_plan).empty()) {

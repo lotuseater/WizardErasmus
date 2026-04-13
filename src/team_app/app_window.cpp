@@ -1588,6 +1588,7 @@ struct ProjectScanResult {
     bool ok = false;
     std::string summary;
     std::string error;
+    std::string stderr_output;
 };
 
 std::optional<bool> connectivityOverrideFromEnv() {
@@ -2357,6 +2358,9 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         wf_.project_scan_status = "error";
                         wf_.project_scan_error = result->error;
                         addChatLine(L"System", L"Project indexing failed: " + toWide(wf_.project_scan_error), kErrorColor);
+                        if (!result->stderr_output.empty()) {
+                            addChatLine(L"System", L"Scanner stderr: " + toWide(result->stderr_output), kDimText);
+                        }
                     }
                 }
             }
@@ -2615,8 +2619,8 @@ void AppWindow::onCreate(HWND hwnd) {
         }
     }
     if (!restored) {
-        addChatLine(L"Erasmus", L"Wizard Erasmus online. Codex is now the shared default launcher, and each agent can keep a live terminal session.", kErasmusColor);
-        addChatLine(L"Fenrus", L"Fenrus online. I will review the plan, challenge weak assumptions, and validate the final result.", kFenrusColor);
+        addChatLine(L"Erasmus", L"Wizard Erasmus online. Gemini is now the shared default launcher, and each agent can keep a live terminal session.", kErasmusColor);
+        addChatLine(L"Fenrus", L"Fenrus online. I am the sole blocking authority for this workflow. I will review the plan, redirect as needed, and validate the final result.", kFenrusColor);
     }
     processStartupAutomationRequests();
 
@@ -3426,6 +3430,7 @@ void AppWindow::startProjectScan(const std::string& reason) {
                 }
             }
         }
+        summary->stderr_output = scan.stderr_output;
         if (notify && IsWindow(notify)) {
             PostMessageW(notify, WM_TEAM_CREATED, 0, reinterpret_cast<LPARAM>(summary.release()));
         }
@@ -4597,6 +4602,46 @@ std::string AppWindow::buildAgentStatusReason(const std::string& agent_id) const
             }
             return out.str();
         }
+        for (const auto& [intervention_id, intervention] : wf_.interventions) {
+            if (intervention.active && intervention.target_agent_id == agent_id) {
+                return trimCopy(intervention.status_detail).empty()
+                    ? "paused or redirected by an active overseer intervention"
+                    : intervention.status_detail;
+            }
+        }
+        for (const auto& [workstream_id, workstream] : wf_.workstreams) {
+            if (workstream.agent_id != agent_id) {
+                continue;
+            }
+            if (!workstream.meta.dependencies.empty()) {
+                std::vector<std::string> unmet;
+                for (const auto& dependency_id : workstream.meta.dependencies) {
+                    if (!wf_.worker_finished.contains(dependency_id) || !wf_.worker_finished.at(dependency_id)) {
+                        unmet.push_back(dependency_id);
+                    }
+                }
+                if (!unmet.empty()) {
+                    std::ostringstream out;
+                    out << "waiting for dependency";
+                    if (unmet.size() > 1) {
+                        out << " lanes ";
+                    } else {
+                        out << " lane ";
+                    }
+                    for (size_t index = 0; index < unmet.size(); ++index) {
+                        if (index > 0) {
+                            out << ", ";
+                        }
+                        out << unmet[index];
+                    }
+                    return out.str();
+                }
+            }
+            if (!trimCopy(workstream.meta.latest_rationale).empty() &&
+                workstream.meta.status == "ready") {
+                return "ready to execute the bounded workstream contract";
+            }
+        }
         auto state_it = wf_.worker_subplan_states.find(agent_id);
         if (state_it != wf_.worker_subplan_states.end()) {
             if (state_it->second.synthesis_started) {
@@ -4723,6 +4768,34 @@ std::string AppWindow::buildAgentAttentionSummary(const std::string& agent_id) c
     }
 
     if (wf_.phase == Phase::Execution && isPrimaryWorkerId(agent_id)) {
+        for (const auto& [intervention_id, intervention] : wf_.interventions) {
+            if (!intervention.active || intervention.target_agent_id != agent_id) {
+                continue;
+            }
+            notes.push_back("active_intervention=" + intervention.type);
+            if (!trimCopy(intervention.status_detail).empty()) {
+                notes.push_back(intervention.status_detail);
+            }
+        }
+        for (const auto& [workstream_id, workstream] : wf_.workstreams) {
+            if (workstream.agent_id != agent_id) {
+                continue;
+            }
+            if (!workstream.meta.dependencies.empty()) {
+                std::ostringstream dependency_note;
+                dependency_note << "dependencies=";
+                for (size_t index = 0; index < workstream.meta.dependencies.size(); ++index) {
+                    if (index > 0) {
+                        dependency_note << ",";
+                    }
+                    dependency_note << workstream.meta.dependencies[index];
+                }
+                notes.push_back(dependency_note.str());
+            }
+            if (!trimCopy(workstream.meta.status).empty()) {
+                notes.push_back("workstream_status=" + workstream.meta.status);
+            }
+        }
         auto state_it = wf_.worker_subplan_states.find(agent_id);
         if (state_it != wf_.worker_subplan_states.end()) {
             if (state_it->second.review_round >= 2 && !state_it->second.subworkers_launched) {
@@ -7522,15 +7595,35 @@ std::vector<std::string> AppWindow::activeExecAgentIds() const {
 bool AppWindow::legacyProcessNeedsRecovery(const std::string& proc_id,
                                            const std::string& agent_id) const {
     AgentProcess* proc = const_cast<AgentManager&>(agents_).get(proc_id);
-    if (!proc || proc->backend != SessionBackend::LegacyPipe) {
+    if (!proc) {
+        return false;
+    }
+    if (proc->backend != SessionBackend::LegacyPipe) {
         return false;
     }
     if (latestProcessForAgent(agent_id) != proc) {
         return false;
     }
+    if (proc->status == AgentStatus::Starting) {
+        return false;
+    }
     if (proc->status == AgentStatus::Running && proc->hProcess) {
         return false;
     }
+    if (proc->status == AgentStatus::Done) {
+        return false;
+    }
+
+    // If we reach here, we are returning true (needs recovery).
+    // Let's log why.
+    std::wstring msg = L"DEBUG: legacyProcessNeedsRecovery returning true for " + 
+                       std::wstring(agent_id.begin(), agent_id.end()) + L" proc " + 
+                       std::wstring(proc_id.begin(), proc_id.end()) + L" status=" + 
+                       std::to_wstring(static_cast<int>(proc->status)) + L" hProcess=" + 
+                       (proc->hProcess ? L"valid" : L"null") + L" err=" +
+                       utf8ToWideLocal(proc->startupFailureDetail());
+    const_cast<AppWindow*>(this)->addChatLine(L"System", msg, 0x00888888);
+
     return true;
 }
 
@@ -7572,6 +7665,24 @@ AppWindow::agentFailedRunSnapshot(const std::string& agent_id) const {
         snap.likely_transient = failed->likely_transient;
     }
     return snap;
+}
+
+std::string AppWindow::getAgentLatestError(const std::string& agent_id) const {
+    AgentProcess* proc = latestProcessForAgent(agent_id);
+    if (!proc) {
+        return {};
+    }
+    if (proc->status == AgentStatus::Error) {
+        std::string detail = proc->startupFailureDetail();
+        if (detail.empty()) {
+            auto failed = proc->failedRun();
+            if (failed.has_value()) {
+                detail = failed->detail;
+            }
+        }
+        return detail;
+    }
+    return {};
 }
 
 void AppWindow::clearAgentFailedRun(const std::string& agent_id) {
@@ -8280,7 +8391,7 @@ bool AppWindow::applyStartupProfileForAutomation(const nlohmann::json& request,
 
     if (const std::optional<std::string> launcher =
             optionalJsonStringField(request, {"launcher_preset", "launcher", "preset"})) {
-        LaunchPreset preset = LaunchPreset::ClaudeCode;
+        LaunchPreset preset = LaunchPreset::Gemini;
         std::string preset_error;
         if (!parseLaunchPresetField(*launcher, preset, preset_error)) {
             error_code = "invalid_request";
@@ -8331,7 +8442,7 @@ bool AppWindow::applyStartupProfileForAutomation(const nlohmann::json& request,
                                       !fenrus_launcher_sync_with_shared_profile_;
             setFenrusLauncherSelection(std::nullopt, false, false);
         } else {
-            LaunchPreset preset = LaunchPreset::ClaudeCode;
+            LaunchPreset preset = LaunchPreset::Gemini;
             std::string preset_error;
             if (!parseLaunchPresetField(lower, preset, preset_error)) {
                 error_code = "invalid_request";

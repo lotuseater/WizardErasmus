@@ -22,14 +22,33 @@ os.environ.setdefault("WIZARD_HOOK", "1")
 _mcp_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mcp")
 sys.path.insert(0, _mcp_dir)
 
-try:
-    from embedding_utils import embed_text, embedding_available, EMBEDDING_DIM
-except ImportError:
-    def embed_text(text):
-        return None
-    def embedding_available():
-        return False
-    EMBEDDING_DIM = 384
+# Lazy-loaded embedding utils to avoid torch import overhead unless needed
+_embed_text = None
+_embedding_available = None
+_EMBEDDING_DIM = 384
+
+def get_embed_text():
+    global _embed_text, _embedding_available, _EMBEDDING_DIM
+    if _embed_text is None:
+        try:
+            from embedding_utils import embed_text, embedding_available, EMBEDDING_DIM
+            _embed_text = embed_text
+            _embedding_available = embedding_available
+            _EMBEDDING_DIM = EMBEDDING_DIM
+        except ImportError:
+            _embed_text = lambda text: None
+            _embedding_available = lambda: False
+            _EMBEDDING_DIM = 384
+    return _embed_text
+
+def is_embedding_available():
+    global _embedding_available
+    if _embedding_available is None:
+        get_embed_text()
+    return _embedding_available()
+
+def get_embedding_dim():
+    return _EMBEDDING_DIM
 
 # File extensions to index (code + docs)
 CODE_EXTENSIONS = {
@@ -146,7 +165,7 @@ def _init_db(db_path: str) -> sqlite3.Connection:
         sqlite_vec.load(conn)
         conn.execute(f"""
             CREATE VIRTUAL TABLE IF NOT EXISTS vec_project_files USING vec0(
-                embedding float[{EMBEDDING_DIM}] distance_metric=cosine
+                embedding float[{get_embedding_dim()}] distance_metric=cosine
             )
         """)
     except (ImportError, Exception):
@@ -335,7 +354,7 @@ def find_relevant_files(task: str, project_path: str,
     conn = _init_db(db_path)
 
     # Try embedding-based search first
-    query_emb = embed_text(task) if embedding_available() else None
+    query_emb = get_embed_text()(task) if is_embedding_available() else None
 
     results = []
 

@@ -994,30 +994,29 @@ bool AgentProcess::spawnLegacy(const std::string& initialPrompt, const std::stri
     transientFiles_.push_back(promptPath);
 
     std::wstring cmdLine;
+    std::vector<std::string> cmd_parts;
+    appendCommandPrefix(cmd_parts, resolvedCommand());
+    std::vector<std::string> extra_args = splitResolvedCommandArgs(launch_profile.args);
+    
+    std::string full_cmd;
+    for (size_t i = 0; i < cmd_parts.size(); ++i) {
+        if (i > 0) full_cmd += " ";
+        full_cmd += team_app::quoteWindowsArgForCreateProcess(cmd_parts[i]);
+    }
+    for (const auto& arg : extra_args) {
+        full_cmd += " " + team_app::quoteWindowsArgForCreateProcess(arg);
+    }
+    
     if (launch_profile.preset == LaunchPreset::Gemini) {
-        std::vector<std::string> cmd_parts;
-        appendCommandPrefix(cmd_parts, resolvedCommand());
-        std::vector<std::string> extra_args = splitResolvedCommandArgs(launch_profile.args);
-        
-        std::string full_cmd;
-        for (size_t i = 0; i < cmd_parts.size(); ++i) {
-            if (i > 0) full_cmd += " ";
-            full_cmd += team_app::quoteWindowsArgForCreateProcess(cmd_parts[i]);
-        }
-        for (const auto& arg : extra_args) {
-            full_cmd += " " + team_app::quoteWindowsArgForCreateProcess(arg);
-        }
-        
         bool has_p = std::find(extra_args.begin(), extra_args.end(), "-p") != extra_args.end();
         if (!has_p) {
             full_cmd += " -p -";
         }
-        cmdLine = utf8ToWide(full_cmd);
-    } else {
-        auto batPath = promptPath.parent_path() / (promptPath.stem().string() + ".bat");
-        transientFiles_.push_back(batPath);
-        cmdLine = buildLegacyCommandLine(promptFile, resolvedCommand(), systemPrompt);
+        if (!launch_profile.model.empty()) {
+            full_cmd += " --model " + team_app::quoteWindowsArgForCreateProcess(launch_profile.model);
+        }
     }
+    cmdLine = utf8ToWide(full_cmd);
 
     auto wcwd = resolved.wstring();
 
@@ -1035,7 +1034,7 @@ bool AgentProcess::spawnLegacy(const std::string& initialPrompt, const std::stri
         nullptr, nullptr, TRUE,
         CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
         nullptr,
-        wcwd.c_str(),
+        wcwd.empty() ? nullptr : wcwd.c_str(),
         &si, &pi
     );
 
@@ -1053,11 +1052,9 @@ bool AgentProcess::spawnLegacy(const std::string& initialPrompt, const std::stri
         return false;
     }
 
-    // Write the prompt to stdin for Gemini (matches prototype)
-    if (launch_profile.preset == LaunchPreset::Gemini) {
-        DWORD written = 0;
-        WriteFile(hInputWrite, initialPrompt.c_str(), (DWORD)initialPrompt.size(), &written, nullptr);
-    }
+    // Write the prompt to stdin for all legacy launchers (Gemini and CustomLegacy)
+    DWORD written = 0;
+    WriteFile(hInputWrite, initialPrompt.c_str(), (DWORD)initialPrompt.size(), &written, nullptr);
 
     hProcess = pi.hProcess;
     CloseHandle(pi.hThread);
@@ -1818,7 +1815,7 @@ bool AgentProcess::startCodexExecRun(const QueuedTask& task) {
         nullptr, nullptr, TRUE,
         CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
         nullptr,
-        wcwd.c_str(),
+        wcwd.empty() ? nullptr : wcwd.c_str(),
         &si, &pi
     );
 

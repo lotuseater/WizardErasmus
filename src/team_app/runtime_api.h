@@ -63,7 +63,7 @@ enum class GovernorVerdict {
 };
 
 struct LaunchProfile {
-    LaunchPreset preset = LaunchPreset::ClaudeCode;
+    LaunchPreset preset = LaunchPreset::Gemini;
     bool use_default = true;
     bool follow_default_launcher = false;
     std::string command;

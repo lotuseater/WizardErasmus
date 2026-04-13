@@ -211,6 +211,7 @@ public:
         return {};
     }
 
+    std::string getAgentLatestError(const std::string& agent_id) const override { return {}; }
     void clearAgentFailedRun(const std::string& agent_id) override {
         cleared_failed_runs.push_back(agent_id);
         failed_run_by_agent.erase(agent_id);
@@ -290,9 +291,9 @@ TEST(TeamWorkflowControllerTest, SpawnWorkersDispatchesPlanningTurnsAndTransitio
     EXPECT_EQ(delegate.dispatches[0].agent_id, "worker-1");
     EXPECT_EQ(delegate.dispatches[1].agent_id, "worker-2");
     EXPECT_EQ(delegate.dispatches[2].agent_id, "worker-3");
-    EXPECT_TRUE(team_app::startsWith(delegate.dispatches[0].tag, "worker-1-plan-"));
-    EXPECT_TRUE(team_app::startsWith(delegate.dispatches[1].tag, "worker-2-plan-"));
-    EXPECT_TRUE(team_app::startsWith(delegate.dispatches[2].tag, "worker-3-plan-"));
+    EXPECT_TRUE(team_app::startsWith(delegate.dispatches[0].tag, "worker-1-task-"));
+    EXPECT_TRUE(team_app::startsWith(delegate.dispatches[1].tag, "worker-2-task-"));
+    EXPECT_TRUE(team_app::startsWith(delegate.dispatches[2].tag, "worker-3-task-"));
     EXPECT_EQ(delegate.dispatches[0].cwd, "C:/repo/team");
     EXPECT_EQ(delegate.dispatches[0].role, "worker");
     EXPECT_FALSE(delegate.dispatches[0].fresh_context);
@@ -302,7 +303,7 @@ TEST(TeamWorkflowControllerTest, SpawnWorkersDispatchesPlanningTurnsAndTransitio
               "Worker 2: extract environment and restore services.");
     EXPECT_EQ(wf.worker_subplan_states.at("worker-3").assignment,
               "Worker 3: add parity tests for the workflow controller.");
-    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "worker-1")->status, "planning");
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "worker-1")->status, "working");
     EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "erasmus")->status, "supervising");
     EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "fenrus")->status, "supervising");
 }
@@ -377,7 +378,7 @@ TEST(TeamWorkflowControllerTest, FinishWorkerSubplanReviewCanLaunchDirectWorkerE
     EXPECT_TRUE(team_app::findTreeAgent(wf.tree_agents, "worker-1")->children.empty());
 }
 
-TEST(TeamWorkflowControllerTest, CompletionReviewRunsLeadersInParallelAndWaitsForBothApprovals) {
+TEST(TeamWorkflowControllerTest, CompletionReviewUsesFenrusAsOnlyBlockingReviewerForWorkers) {
     TeamWorkflowState wf;
     wf.phase = Phase::Execution;
     wf.current_task_utf8 = "Repair restore flow and verify it.";
@@ -398,26 +399,48 @@ TEST(TeamWorkflowControllerTest, CompletionReviewRunsLeadersInParallelAndWaitsFo
 
     controller.startCompletionReview("worker-1");
 
-    ASSERT_EQ(delegate.dispatches.size(), 2u);
-    EXPECT_EQ(delegate.dispatches[0].agent_id, "erasmus");
-    EXPECT_EQ(delegate.dispatches[1].agent_id, "fenrus");
+    ASSERT_EQ(delegate.dispatches.size(), 1u);
+    EXPECT_EQ(delegate.dispatches[0].agent_id, "fenrus");
     EXPECT_NE(delegate.dispatches[0].tag.find("-round-1"), std::string::npos);
-    EXPECT_NE(delegate.dispatches[1].tag.find("-round-1"), std::string::npos);
 
     controller.recordCompletionReview(
         "worker-1",
         "fenrus",
         "DECISION: APPROVE",
-        delegate.dispatches[1].tag);
-    EXPECT_FALSE(wf.worker_finished["worker-1"]);
-
-    controller.recordCompletionReview(
-        "worker-1",
-        "erasmus",
-        "DECISION: APPROVE",
         delegate.dispatches[0].tag);
     EXPECT_TRUE(wf.worker_finished["worker-1"]);
     EXPECT_FALSE(wf.completion_review_states.contains("worker-1"));
+    ASSERT_EQ(wf.workstreams.size(), 0u);
+}
+
+TEST(TeamWorkflowControllerTest, SchedulerWaitsForDependencyBeforeLaunchingSecondWorker) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Planning;
+    wf.current_task_utf8 = "Repair the restore lane, then add validation after it lands.";
+    wf.target_project_path = "C:/repo/team";
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "planning", {
+            makeAgent("worker-1", "Worker 1", "worker", "waiting"),
+            makeAgent("worker-2", "Worker 2", "worker", "waiting"),
+        }),
+        makeAgent("fenrus", "Fenrus", "leader", "waiting"),
+    };
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.spawnWorkers(
+        "WORKER_COUNT: 2\n\n"
+        "Worker 1: Repair the restore lane.\n"
+        "Worker 2: Add focused validation.\n"
+        "Dependencies: Worker 1\n");
+
+    ASSERT_EQ(delegate.dispatches.size(), 1u);
+    EXPECT_EQ(delegate.dispatches[0].agent_id, "worker-1");
+    ASSERT_EQ(wf.workstreams.size(), 2u);
+    EXPECT_EQ(wf.inspection_state.ready_workstream_ids.size(), 1u);
+    EXPECT_EQ(wf.inspection_state.blocked_workstream_ids.size(), 1u);
 }
 
 TEST(TeamWorkflowControllerTest, RoutePromptToAgentStoresPendingResumeWhenDispatchFails) {

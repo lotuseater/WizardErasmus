@@ -347,6 +347,9 @@ json AutomationController::buildV1Snapshot(State state, const TeamWorkflowState&
         {"pending_resumes", wf.pending_agent_resumes.size()},
         {"review_round", wf.review_round},
         {"oversight_round", wf.oversight_round},
+        {"ready_workstreams", wf.inspection_state.ready_workstream_ids.size()},
+        {"waiting_workstreams", wf.inspection_state.waiting_workstream_ids.size()},
+        {"blocked_workstreams", wf.inspection_state.blocked_workstream_ids.size()},
     };
     snapshot["restore_refs"] = json{
         {"restore_state_path", state.restore_state_path.u8string()},
@@ -365,6 +368,8 @@ json AutomationController::buildV1Snapshot(State state, const TeamWorkflowState&
         {"network_probe_failures", wf.network_probe_failures},
         {"had_agent_errors", wf.had_agent_errors},
         {"pending_resumes", wf.pending_agent_resumes.size()},
+        {"control_plane_heartbeat_ts", wf.inspection_state.last_control_plane_heartbeat_tick},
+        {"control_plane_wait_reason", wf.inspection_state.last_wait_reason},
         {"watchdog", json{
              {"state", wf.network_available ? "healthy" : "degraded"},
              {"pending_resume_count", wf.pending_agent_resumes.size()},

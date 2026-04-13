@@ -194,6 +194,317 @@ CompletionReviewState completionReviewStateFromJson(const json& payload) {
     return state;
 }
 
+json workflowObjectMetaToJson(const WorkflowObjectMeta& meta) {
+    return json{
+        {"owner", sanitizeUtf8(meta.owner)},
+        {"status", sanitizeUtf8(meta.status)},
+        {"dependencies", meta.dependencies},
+        {"blockers", meta.blockers},
+        {"created_tick", meta.created_tick},
+        {"updated_tick", meta.updated_tick},
+        {"source_prompt", sanitizeUtf8(meta.source_prompt)},
+        {"source_phase", sanitizeUtf8(meta.source_phase)},
+        {"approval_policy", sanitizeUtf8(meta.approval_policy)},
+        {"retry_policy", sanitizeUtf8(meta.retry_policy)},
+        {"latest_rationale", sanitizeUtf8(meta.latest_rationale)},
+        {"latest_reviewer_note", sanitizeUtf8(meta.latest_reviewer_note)},
+    };
+}
+
+WorkflowObjectMeta workflowObjectMetaFromJson(const json& payload) {
+    WorkflowObjectMeta meta;
+    meta.owner = payload.value("owner", std::string{});
+    meta.status = payload.value("status", std::string{"idle"});
+    if (payload.contains("dependencies") && payload["dependencies"].is_array()) {
+        for (const auto& item : payload["dependencies"]) {
+            if (item.is_string()) {
+                meta.dependencies.push_back(item.get<std::string>());
+            }
+        }
+    }
+    if (payload.contains("blockers") && payload["blockers"].is_array()) {
+        for (const auto& item : payload["blockers"]) {
+            if (item.is_string()) {
+                meta.blockers.push_back(item.get<std::string>());
+            }
+        }
+    }
+    meta.created_tick = payload.value("created_tick", 0ULL);
+    meta.updated_tick = payload.value("updated_tick", 0ULL);
+    meta.source_prompt = payload.value("source_prompt", std::string{});
+    meta.source_phase = payload.value("source_phase", std::string{});
+    meta.approval_policy = payload.value("approval_policy", std::string{});
+    meta.retry_policy = payload.value("retry_policy", std::string{});
+    meta.latest_rationale = payload.value("latest_rationale", std::string{});
+    meta.latest_reviewer_note = payload.value("latest_reviewer_note", std::string{});
+    return meta;
+}
+
+json planDraftToJson(const PlanDraft& plan) {
+    return json{
+        {"id", sanitizeUtf8(plan.id)},
+        {"meta", workflowObjectMetaToJson(plan.meta)},
+        {"worker_count", plan.worker_count},
+        {"workstream_ids", plan.workstream_ids},
+        {"plan_text", sanitizeUtf8(plan.plan_text)},
+        {"review_gate_id", sanitizeUtf8(plan.review_gate_id)},
+        {"approved", plan.approved},
+    };
+}
+
+PlanDraft planDraftFromJson(const json& payload) {
+    PlanDraft plan;
+    plan.id = payload.value("id", std::string{});
+    if (payload.contains("meta") && payload["meta"].is_object()) {
+        plan.meta = workflowObjectMetaFromJson(payload["meta"]);
+    }
+    plan.worker_count = payload.value("worker_count", 0);
+    if (payload.contains("workstream_ids") && payload["workstream_ids"].is_array()) {
+        for (const auto& item : payload["workstream_ids"]) {
+            if (item.is_string()) {
+                plan.workstream_ids.push_back(item.get<std::string>());
+            }
+        }
+    }
+    plan.plan_text = payload.value("plan_text", std::string{});
+    plan.review_gate_id = payload.value("review_gate_id", std::string{});
+    plan.approved = payload.value("approved", false);
+    return plan;
+}
+
+json workstreamToJson(const Workstream& workstream) {
+    return json{
+        {"id", sanitizeUtf8(workstream.id)},
+        {"meta", workflowObjectMetaToJson(workstream.meta)},
+        {"agent_id", sanitizeUtf8(workstream.agent_id)},
+        {"assignment", sanitizeUtf8(workstream.assignment)},
+        {"execution_contract", sanitizeUtf8(workstream.execution_contract)},
+        {"task_node_ids", workstream.task_node_ids},
+        {"review_gate_id", sanitizeUtf8(workstream.review_gate_id)},
+        {"ready_to_schedule", workstream.ready_to_schedule},
+        {"branch_frozen", workstream.branch_frozen},
+        {"accepted", workstream.accepted},
+    };
+}
+
+Workstream workstreamFromJson(const json& payload) {
+    Workstream workstream;
+    workstream.id = payload.value("id", std::string{});
+    if (payload.contains("meta") && payload["meta"].is_object()) {
+        workstream.meta = workflowObjectMetaFromJson(payload["meta"]);
+    }
+    workstream.agent_id = payload.value("agent_id", std::string{});
+    workstream.assignment = payload.value("assignment", std::string{});
+    workstream.execution_contract = payload.value("execution_contract", std::string{});
+    if (payload.contains("task_node_ids") && payload["task_node_ids"].is_array()) {
+        for (const auto& item : payload["task_node_ids"]) {
+            if (item.is_string()) {
+                workstream.task_node_ids.push_back(item.get<std::string>());
+            }
+        }
+    }
+    workstream.review_gate_id = payload.value("review_gate_id", std::string{});
+    workstream.ready_to_schedule = payload.value("ready_to_schedule", false);
+    workstream.branch_frozen = payload.value("branch_frozen", false);
+    workstream.accepted = payload.value("accepted", false);
+    return workstream;
+}
+
+json taskNodeToJson(const TaskNode& task) {
+    return json{
+        {"id", sanitizeUtf8(task.id)},
+        {"meta", workflowObjectMetaToJson(task.meta)},
+        {"agent_id", sanitizeUtf8(task.agent_id)},
+        {"parent_workstream_id", sanitizeUtf8(task.parent_workstream_id)},
+        {"parent_task_id", sanitizeUtf8(task.parent_task_id)},
+        {"instruction", sanitizeUtf8(task.instruction)},
+        {"execution_mode", sanitizeUtf8(task.execution_mode)},
+        {"result", sanitizeUtf8(task.result)},
+        {"review_gate_id", sanitizeUtf8(task.review_gate_id)},
+        {"helper_requested", task.helper_requested},
+        {"optional", task.optional},
+    };
+}
+
+TaskNode taskNodeFromJson(const json& payload) {
+    TaskNode task;
+    task.id = payload.value("id", std::string{});
+    if (payload.contains("meta") && payload["meta"].is_object()) {
+        task.meta = workflowObjectMetaFromJson(payload["meta"]);
+    }
+    task.agent_id = payload.value("agent_id", std::string{});
+    task.parent_workstream_id = payload.value("parent_workstream_id", std::string{});
+    task.parent_task_id = payload.value("parent_task_id", std::string{});
+    task.instruction = payload.value("instruction", std::string{});
+    task.execution_mode = payload.value("execution_mode", std::string{});
+    task.result = payload.value("result", std::string{});
+    task.review_gate_id = payload.value("review_gate_id", std::string{});
+    task.helper_requested = payload.value("helper_requested", false);
+    task.optional = payload.value("optional", false);
+    return task;
+}
+
+json reviewGateToJson(const ReviewGate& gate) {
+    return json{
+        {"id", sanitizeUtf8(gate.id)},
+        {"meta", workflowObjectMetaToJson(gate.meta)},
+        {"scope_id", sanitizeUtf8(gate.scope_id)},
+        {"requested_by", sanitizeUtf8(gate.requested_by)},
+        {"blocking_reviewer", sanitizeUtf8(gate.blocking_reviewer)},
+        {"stage", sanitizeUtf8(gate.stage)},
+        {"decision", sanitizeUtf8(gate.decision)},
+        {"decision_reason", sanitizeUtf8(gate.decision_reason)},
+        {"review_round", gate.review_round},
+        {"active", gate.active},
+        {"decision_complete", gate.decision_complete},
+        {"latest_review_text", sanitizeUtf8(gate.latest_review_text)},
+    };
+}
+
+ReviewGate reviewGateFromJson(const json& payload) {
+    ReviewGate gate;
+    gate.id = payload.value("id", std::string{});
+    if (payload.contains("meta") && payload["meta"].is_object()) {
+        gate.meta = workflowObjectMetaFromJson(payload["meta"]);
+    }
+    gate.scope_id = payload.value("scope_id", std::string{});
+    gate.requested_by = payload.value("requested_by", std::string{});
+    gate.blocking_reviewer = payload.value("blocking_reviewer", std::string{});
+    gate.stage = payload.value("stage", std::string{});
+    gate.decision = payload.value("decision", std::string{"pending"});
+    gate.decision_reason = payload.value("decision_reason", std::string{});
+    gate.review_round = payload.value("review_round", 0);
+    gate.active = payload.value("active", false);
+    gate.decision_complete = payload.value("decision_complete", false);
+    gate.latest_review_text = payload.value("latest_review_text", std::string{});
+    return gate;
+}
+
+json interventionToJson(const Intervention& intervention) {
+    return json{
+        {"id", sanitizeUtf8(intervention.id)},
+        {"meta", workflowObjectMetaToJson(intervention.meta)},
+        {"source", sanitizeUtf8(intervention.source)},
+        {"target_scope_id", sanitizeUtf8(intervention.target_scope_id)},
+        {"target_agent_id", sanitizeUtf8(intervention.target_agent_id)},
+        {"type", sanitizeUtf8(intervention.type)},
+        {"instruction", sanitizeUtf8(intervention.instruction)},
+        {"status_detail", sanitizeUtf8(intervention.status_detail)},
+        {"branch_frozen", intervention.branch_frozen},
+        {"priority", intervention.priority},
+        {"active", intervention.active},
+    };
+}
+
+Intervention interventionFromJson(const json& payload) {
+    Intervention intervention;
+    intervention.id = payload.value("id", std::string{});
+    if (payload.contains("meta") && payload["meta"].is_object()) {
+        intervention.meta = workflowObjectMetaFromJson(payload["meta"]);
+    }
+    intervention.source = payload.value("source", std::string{});
+    intervention.target_scope_id = payload.value("target_scope_id", std::string{});
+    intervention.target_agent_id = payload.value("target_agent_id", std::string{});
+    intervention.type = payload.value("type", std::string{});
+    intervention.instruction = payload.value("instruction", std::string{});
+    intervention.status_detail = payload.value("status_detail", std::string{});
+    intervention.branch_frozen = payload.value("branch_frozen", false);
+    intervention.priority = payload.value("priority", 0);
+    intervention.active = payload.value("active", false);
+    return intervention;
+}
+
+json followUpItemToJson(const FollowUpItem& item) {
+    return json{
+        {"id", sanitizeUtf8(item.id)},
+        {"meta", workflowObjectMetaToJson(item.meta)},
+        {"source", sanitizeUtf8(item.source)},
+        {"mode", sanitizeUtf8(item.mode)},
+        {"scope_kind", sanitizeUtf8(item.scope_kind)},
+        {"scope_id", sanitizeUtf8(item.scope_id)},
+        {"effect", sanitizeUtf8(item.effect)},
+        {"target_owner", sanitizeUtf8(item.target_owner)},
+        {"priority", item.priority},
+        {"supersedes_current_work", item.supersedes_current_work},
+        {"active", item.active},
+        {"detail", sanitizeUtf8(item.detail)},
+    };
+}
+
+FollowUpItem followUpItemFromJson(const json& payload) {
+    FollowUpItem item;
+    item.id = payload.value("id", std::string{});
+    if (payload.contains("meta") && payload["meta"].is_object()) {
+        item.meta = workflowObjectMetaFromJson(payload["meta"]);
+    }
+    item.source = payload.value("source", std::string{});
+    item.mode = payload.value("mode", std::string{"none"});
+    item.scope_kind = payload.value("scope_kind", std::string{"run"});
+    item.scope_id = payload.value("scope_id", std::string{});
+    item.effect = payload.value("effect", std::string{"clarify"});
+    item.target_owner = payload.value("target_owner", std::string{});
+    item.priority = payload.value("priority", 0);
+    item.supersedes_current_work = payload.value("supersedes_current_work", false);
+    item.active = payload.value("active", false);
+    item.detail = payload.value("detail", std::string{});
+    return item;
+}
+
+json runInspectionStateToJson(const RunInspectionState& state) {
+    return json{
+        {"last_snapshot_tick", state.last_snapshot_tick},
+        {"last_scheduler_tick", state.last_scheduler_tick},
+        {"last_control_plane_heartbeat_tick", state.last_control_plane_heartbeat_tick},
+        {"snapshot_stale", state.snapshot_stale},
+        {"active_intervention_id", sanitizeUtf8(state.active_intervention_id)},
+        {"queued_follow_up_ids", state.queued_follow_up_ids},
+        {"ready_workstream_ids", state.ready_workstream_ids},
+        {"waiting_workstream_ids", state.waiting_workstream_ids},
+        {"blocked_workstream_ids", state.blocked_workstream_ids},
+        {"last_wait_reason", sanitizeUtf8(state.last_wait_reason)},
+    };
+}
+
+RunInspectionState runInspectionStateFromJson(const json& payload) {
+    RunInspectionState state;
+    state.last_snapshot_tick = payload.value("last_snapshot_tick", 0ULL);
+    state.last_scheduler_tick = payload.value("last_scheduler_tick", 0ULL);
+    state.last_control_plane_heartbeat_tick =
+        payload.value("last_control_plane_heartbeat_tick", 0ULL);
+    state.snapshot_stale = payload.value("snapshot_stale", false);
+    state.active_intervention_id = payload.value("active_intervention_id", std::string{});
+    if (payload.contains("queued_follow_up_ids") && payload["queued_follow_up_ids"].is_array()) {
+        for (const auto& item : payload["queued_follow_up_ids"]) {
+            if (item.is_string()) {
+                state.queued_follow_up_ids.push_back(item.get<std::string>());
+            }
+        }
+    }
+    if (payload.contains("ready_workstream_ids") && payload["ready_workstream_ids"].is_array()) {
+        for (const auto& item : payload["ready_workstream_ids"]) {
+            if (item.is_string()) {
+                state.ready_workstream_ids.push_back(item.get<std::string>());
+            }
+        }
+    }
+    if (payload.contains("waiting_workstream_ids") && payload["waiting_workstream_ids"].is_array()) {
+        for (const auto& item : payload["waiting_workstream_ids"]) {
+            if (item.is_string()) {
+                state.waiting_workstream_ids.push_back(item.get<std::string>());
+            }
+        }
+    }
+    if (payload.contains("blocked_workstream_ids") && payload["blocked_workstream_ids"].is_array()) {
+        for (const auto& item : payload["blocked_workstream_ids"]) {
+            if (item.is_string()) {
+                state.blocked_workstream_ids.push_back(item.get<std::string>());
+            }
+        }
+    }
+    state.last_wait_reason = payload.value("last_wait_reason", std::string{});
+    return state;
+}
+
 LaunchPreset launchPresetFromName(std::string value) {
     value = toLowerCopy(trimCopy(value));
     if (value == "claude-code") {
@@ -520,6 +831,60 @@ std::string SessionRestoreService::buildSnapshot(const SnapshotContext& context)
     }
     snap["completion_review_states"] = completion_reviews;
 
+    if (context.wf.active_plan_draft.has_value()) {
+        snap["active_plan_draft"] = planDraftToJson(*context.wf.active_plan_draft);
+    }
+    json workstreams = json::object();
+    json workflow_graph = json::array();
+    for (const auto& [workstream_id, workstream] : context.wf.workstreams) {
+        workstreams[workstream_id] = workstreamToJson(workstream);
+        workflow_graph.push_back(json{
+            {"id", workstream_id},
+            {"agent_id", workstream.agent_id},
+            {"status", workstream.meta.status},
+            {"dependencies", workstream.meta.dependencies},
+            {"blockers", workstream.meta.blockers},
+            {"accepted", workstream.accepted},
+            {"ready_to_schedule", workstream.ready_to_schedule},
+        });
+    }
+    snap["workstreams"] = workstreams;
+    snap["workflow_graph"] = workflow_graph;
+
+    json task_nodes = json::object();
+    for (const auto& [task_id, task] : context.wf.task_nodes) {
+        task_nodes[task_id] = taskNodeToJson(task);
+    }
+    snap["task_nodes"] = task_nodes;
+
+    json review_gates = json::object();
+    json reviewer_decisions = json::object();
+    for (const auto& [gate_id, gate] : context.wf.review_gates) {
+        review_gates[gate_id] = reviewGateToJson(gate);
+        reviewer_decisions[gate.scope_id] = json{
+            {"stage", gate.stage},
+            {"blocking_reviewer", gate.blocking_reviewer},
+            {"decision", gate.decision},
+            {"reason", gate.decision_reason},
+            {"active", gate.active},
+        };
+    }
+    snap["review_gates"] = review_gates;
+    snap["reviewer_decisions"] = reviewer_decisions;
+
+    json interventions = json::object();
+    for (const auto& [item_id, intervention] : context.wf.interventions) {
+        interventions[item_id] = interventionToJson(intervention);
+    }
+    snap["interventions"] = interventions;
+
+    json follow_up_items = json::object();
+    for (const auto& [item_id, item] : context.wf.follow_up_items) {
+        follow_up_items[item_id] = followUpItemToJson(item);
+    }
+    snap["follow_up_items"] = follow_up_items;
+    snap["inspection_state"] = runInspectionStateToJson(context.wf.inspection_state);
+
     const bool has_v1_runtime_metadata =
         context.wf.startup_tick != 0 ||
         context.wf.last_activity_tick != 0 ||
@@ -700,6 +1065,63 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
             }
         }
     }
+
+    wf.follow_up_items.clear();
+    if (payload.contains("follow_up_items") && payload["follow_up_items"].is_object()) {
+        for (auto it = payload["follow_up_items"].begin();
+             it != payload["follow_up_items"].end();
+             ++it) {
+            wf.follow_up_items[it.key()] = followUpItemFromJson(it.value());
+        }
+    }
+
+    wf.interventions.clear();
+    if (payload.contains("interventions") && payload["interventions"].is_object()) {
+        for (auto it = payload["interventions"].begin();
+             it != payload["interventions"].end();
+             ++it) {
+            wf.interventions[it.key()] = interventionFromJson(it.value());
+        }
+    }
+
+    wf.active_plan_draft.reset();
+    if (payload.contains("active_plan_draft") && payload["active_plan_draft"].is_object()) {
+        wf.active_plan_draft = planDraftFromJson(payload["active_plan_draft"]);
+    }
+
+    wf.workstreams.clear();
+    if (payload.contains("workstreams") && payload["workstreams"].is_object()) {
+        for (auto it = payload["workstreams"].begin();
+             it != payload["workstreams"].end();
+             ++it) {
+            wf.workstreams[it.key()] = workstreamFromJson(it.value());
+        }
+    }
+
+    wf.task_nodes.clear();
+    if (payload.contains("task_nodes") && payload["task_nodes"].is_object()) {
+        for (auto it = payload["task_nodes"].begin();
+             it != payload["task_nodes"].end();
+             ++it) {
+            wf.task_nodes[it.key()] = taskNodeFromJson(it.value());
+        }
+    }
+
+    wf.review_gates.clear();
+    if (payload.contains("review_gates") && payload["review_gates"].is_object()) {
+        for (auto it = payload["review_gates"].begin();
+             it != payload["review_gates"].end();
+             ++it) {
+            wf.review_gates[it.key()] = reviewGateFromJson(it.value());
+        }
+    }
+
+    if (payload.contains("inspection_state") && payload["inspection_state"].is_object()) {
+        wf.inspection_state = runInspectionStateFromJson(payload["inspection_state"]);
+    } else {
+        wf.inspection_state = RunInspectionState{};
+    }
+    wf.next_workflow_object_id = payload.value("next_workflow_object_id", 0);
 
     data.current_tab = payload.value("current_tab", 0);
     data.selected_agent_id = payload.value("selected_agent_id", std::string{});
@@ -1373,6 +1795,7 @@ void SessionRestoreService::persistRestorableSessionState(const PersistContext& 
                {"erasmus_history", sanitizeUtf8(context.wf.erasmus_history)},
                {"fenrus_history", sanitizeUtf8(context.wf.fenrus_history)},
                {"deferred_follow_up_notes", context.wf.deferred_follow_up_notes},
+               {"next_workflow_object_id", context.wf.next_workflow_object_id},
                {"simple_execution_agent", context.wf.simple_execution_agent},
                {"simple_supervisor_agent", context.wf.simple_supervisor_agent},
                {"project_scan_status", context.wf.project_scan_status},
@@ -1456,6 +1879,43 @@ void SessionRestoreService::persistRestorableSessionState(const PersistContext& 
         completion_reviews[agent_id] = completionReviewStateToJson(review);
     }
     state["completion_review_states"] = completion_reviews;
+
+    json follow_up_items = json::object();
+    for (const auto& [item_id, item] : context.wf.follow_up_items) {
+        follow_up_items[item_id] = followUpItemToJson(item);
+    }
+    state["follow_up_items"] = follow_up_items;
+
+    json interventions = json::object();
+    for (const auto& [item_id, intervention] : context.wf.interventions) {
+        interventions[item_id] = interventionToJson(intervention);
+    }
+    state["interventions"] = interventions;
+
+    if (context.wf.active_plan_draft.has_value()) {
+        state["active_plan_draft"] = planDraftToJson(*context.wf.active_plan_draft);
+    } else {
+        state["active_plan_draft"] = nullptr;
+    }
+
+    json workstreams = json::object();
+    for (const auto& [workstream_id, workstream] : context.wf.workstreams) {
+        workstreams[workstream_id] = workstreamToJson(workstream);
+    }
+    state["workstreams"] = workstreams;
+
+    json task_nodes = json::object();
+    for (const auto& [task_id, task] : context.wf.task_nodes) {
+        task_nodes[task_id] = taskNodeToJson(task);
+    }
+    state["task_nodes"] = task_nodes;
+
+    json review_gates = json::object();
+    for (const auto& [gate_id, gate] : context.wf.review_gates) {
+        review_gates[gate_id] = reviewGateToJson(gate);
+    }
+    state["review_gates"] = review_gates;
+    state["inspection_state"] = runInspectionStateToJson(context.wf.inspection_state);
 
     json redirects_without_progress = json::object();
     for (const auto& [agent_id, count] : context.wf.worker_redirects_without_progress) {

@@ -98,8 +98,9 @@ std::string launchPresetNamePortable(LaunchPreset preset) {
     case LaunchPreset::Gemini:
         return "gemini";
     case LaunchPreset::ClaudeCode:
-    default:
         return "claude-code";
+    default:
+        return "gemini";
     }
 }
 
@@ -206,7 +207,9 @@ std::string defaultModelForPresetPortable(LaunchPreset preset) {
     case LaunchPreset::ClaudeLegacy:
         return "best";
     case LaunchPreset::CustomLegacy:
+        return {};
     case LaunchPreset::Gemini:
+        return "flash";
     default:
         return {};
     }

@@ -185,6 +185,37 @@ std::string buildStructuredSummaryText(const TeamWorkflowState& wf,
         }
     }
 
+    if (wf.run_mode == TeamRunMode::Full &&
+        (!wf.workstreams.empty() || wf.active_plan_draft.has_value())) {
+        appendBlankLine(out);
+        appendHeading(out, "## Workflow Graph");
+        if (wf.active_plan_draft.has_value()) {
+            out << "- active plan: " << wf.active_plan_draft->id
+                << "  [" << wf.active_plan_draft->meta.status << "]"
+                << "  worker_count=" << wf.active_plan_draft->worker_count << "\n";
+        }
+        for (const auto& [workstream_id, workstream] : wf.workstreams) {
+            out << "- " << workstream_id << " -> " << workstream.agent_id
+                << "  [" << workstream.meta.status << "]";
+            if (!workstream.meta.dependencies.empty()) {
+                out << "  deps=";
+                for (size_t index = 0; index < workstream.meta.dependencies.size(); ++index) {
+                    if (index > 0) {
+                        out << ",";
+                    }
+                    out << workstream.meta.dependencies[index];
+                }
+            }
+            if (workstream.accepted) {
+                out << "  accepted";
+            }
+            out << "\n";
+        }
+        if (!trimCopy(wf.inspection_state.last_wait_reason).empty()) {
+            out << "- wait_reason: " << wf.inspection_state.last_wait_reason << "\n";
+        }
+    }
+
     appendBlankLine(out);
     appendHeading(out, "## Providers");
     std::vector<const TreeAgent*> flat_agents;
@@ -262,6 +293,12 @@ std::string buildStructuredSummaryText(const TeamWorkflowState& wf,
     }
     if (!trimCopy(wf.shutdown_reason).empty() && wf.shutdown_reason != "destroy") {
         out << "- last shutdown reason: " << wf.shutdown_reason << "\n";
+    }
+    if (!wf.follow_up_items.empty()) {
+        out << "- queued follow-ups: " << wf.follow_up_items.size() << "\n";
+    }
+    if (!wf.interventions.empty()) {
+        out << "- recorded interventions: " << wf.interventions.size() << "\n";
     }
 
     return out.str();

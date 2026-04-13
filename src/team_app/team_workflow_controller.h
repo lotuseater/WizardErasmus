@@ -122,6 +122,43 @@ public:
 
 private:
     int maxPlanReviewRounds() const;
+    std::string nextWorkflowObjectId(const std::string& prefix);
+    std::string workstreamIdForAgent(const std::string& agent_id) const;
+    std::string taskNodeIdForAgent(const std::string& agent_id) const;
+    std::string activeReviewGateIdForScope(const std::string& scope_id,
+                                           const std::string& stage) const;
+    bool workstreamDependenciesSatisfied(const std::string& worker_id,
+                                        std::string* blocker_detail = nullptr) const;
+    void syncWorkstreamStatus(const std::string& worker_id,
+                              const std::string& status,
+                              const std::string& rationale = {});
+    void rebuildPlanWorkflowGraph(const std::string& erasmus_plan);
+    void rebuildInspectionState();
+    void scheduleExecutionWork(const std::string& reason);
+    void upsertReviewGateForPlan(bool active, const std::string& decision = {},
+                                 const std::string& reason = {});
+    void upsertCompletionReviewGate(const std::string& subject_id,
+                                    bool active,
+                                    const std::string& decision = {},
+                                    const std::string& reason = {});
+    void appendFollowUpItem(const std::string& source,
+                            const std::string& mode,
+                            const std::string& scope_kind,
+                            const std::string& scope_id,
+                            const std::string& effect,
+                            const std::string& target_owner,
+                            const std::string& detail,
+                            bool supersedes_current_work,
+                            int priority);
+    void appendIntervention(const std::string& source,
+                            const std::string& target_scope_id,
+                            const std::string& target_agent_id,
+                            const std::string& type,
+                            const std::string& instruction,
+                            const std::string& status_detail,
+                            bool branch_frozen,
+                            int priority,
+                            bool active);
 
     TeamWorkflowState& s_;
     WorkflowDelegate* delegate_ = nullptr;

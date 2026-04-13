@@ -1525,7 +1525,7 @@ bool ConsoleShell::setStartupProfileForAutomation(const nlohmann::json& request,
 
     if (const std::optional<std::string> launcher =
             optionalJsonStringField(request, {"launcher_preset", "launcher", "preset"})) {
-        LaunchPreset preset = LaunchPreset::ClaudeCode;
+        LaunchPreset preset = LaunchPreset::Gemini;
         std::string preset_error;
         if (!parsePresetField(*launcher, preset, preset_error)) {
             error_code = "invalid_request";
@@ -1785,6 +1785,12 @@ WorkflowDelegate::AgentFailedRunSnapshot ConsoleShell::agentFailedRunSnapshot(co
     snap.detail = failed->detail;
     snap.likely_transient = failed->likely_transient;
     return snap;
+}
+
+std::string ConsoleShell::getAgentLatestError(const std::string& agent_id) const {
+    std::lock_guard lock(state_mutex_);
+    auto snap = agentFailedRunSnapshot(agent_id);
+    return snap.detail;
 }
 
 void ConsoleShell::clearAgentFailedRun(const std::string& agent_id) {

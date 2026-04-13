@@ -173,6 +173,7 @@ public:
     virtual AgentFailedRunSnapshot agentFailedRunSnapshot(const std::string& agent_id) const = 0;
 
     // Clear the failed-run record for an agent's latest process.
+    virtual std::string getAgentLatestError(const std::string& agent_id) const = 0;
     virtual void clearAgentFailedRun(const std::string& agent_id) = 0;
 
     // Abort a stalled run on an agent. Returns true on success.

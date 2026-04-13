@@ -124,7 +124,19 @@ def main() -> int:
 
     command = cli_parts + ["-p", "-", "--output-format", "json", "--approval-mode", "plan"]
 
-    model = os.environ.get("WIZARD_TEAM_APP_GEMINI_MODEL", "flash").strip()
+    model = os.environ.get("WIZARD_TEAM_APP_GEMINI_MODEL", "").strip()
+    
+    # Simple manual arg parsing to avoid adding dependencies or complex argparse setup
+    # in this lightweight headless wrapper.
+    args = sys.argv[1:]
+    for i, arg in enumerate(args):
+        if arg == "--model" and i + 1 < len(args):
+            model = args[i + 1]
+            break
+
+    if not model:
+        model = "flash"
+
     if model:
         command.extend(["--model", model])
 
