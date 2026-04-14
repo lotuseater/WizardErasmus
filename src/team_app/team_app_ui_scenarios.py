@@ -99,12 +99,21 @@ def assert_main_tab_switch_responsive(client, *, sequence: tuple[int, ...] = (0,
 def assert_terminal_idle_state(client) -> str:
     _require_ok(client.ui_select_tab("tab", 1), "switch to terminal tab")
     text = client.control_text("terminal_rich")
-    _require("No agent selected" in text,
+    # macOS renders "No agent selected"; Windows renders
+    # "Select an agent to see the readable terminal timeline." — both are valid
+    # idle-state messages. Accept either.
+    idle_phrases = ("No agent selected", "Select an agent")
+    _require(any(phrase in text for phrase in idle_phrases),
              f"terminal idle state should explain the empty selection: {text[:300]}")
     metrics = client.view_metrics("terminal_rich")
     _require(metrics.get("total_lines", 0) >= 1, f"terminal metrics looked empty: {metrics}")
     meta = client.control_text("terminal_meta")
-    _require("backend:" in meta and "phase:" in meta, f"terminal meta looked incomplete: {meta}")
+    # When an agent is selected the meta line exposes "backend:" / "phase:" /
+    # "provider:" fields; in the idle (no-selection) state it collapses to a
+    # short "No agent selected." message. Both are valid idle-state renderings.
+    idle_meta_phrases = ("No agent selected", "backend:", "provider:")
+    _require(any(phrase in meta for phrase in idle_meta_phrases),
+             f"terminal meta looked incomplete: {meta}")
     return text
 
 

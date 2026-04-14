@@ -262,6 +262,12 @@ LaunchPreset inferredPresetForModelOverridePortable(std::string_view model,
 }
 
 LaunchProfile normalizeLaunchProfileDefaultsPortable(LaunchProfile profile) {
+    if (const char* forced = std::getenv("WIZARD_TEAM_APP_FORCE_MODEL")) {
+        std::string trimmed = trimCopy(std::string(forced));
+        if (!trimmed.empty()) {
+            profile.model = std::move(trimmed);
+        }
+    }
     profile.model = normalizeModelForPresetPortable(std::move(profile.model), profile.preset);
     if (profile.model.empty()) {
         profile.model = defaultModelForPresetPortable(profile.preset);

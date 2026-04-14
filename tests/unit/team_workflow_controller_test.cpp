@@ -18,10 +18,12 @@ using team_app::CompletionReviewState;
 using team_app::PendingResume;
 using team_app::Phase;
 using team_app::RecentRestoreEntry;
+using team_app::TeamRunMode;
 using team_app::TeamWorkflowController;
 using team_app::TeamWorkflowState;
 using team_app::TreeAgent;
 using team_app::WorkflowDelegate;
+using team_app::Workstream;
 
 TreeAgent makeAgent(std::string id,
                     std::string label_utf8,
@@ -441,6 +443,54 @@ TEST(TeamWorkflowControllerTest, SchedulerWaitsForDependencyBeforeLaunchingSecon
     ASSERT_EQ(wf.workstreams.size(), 2u);
     EXPECT_EQ(wf.inspection_state.ready_workstream_ids.size(), 1u);
     EXPECT_EQ(wf.inspection_state.blocked_workstream_ids.size(), 1u);
+}
+
+TEST(TeamWorkflowControllerTest, AppendInterventionSupersedesPriorBranchFreezeForSameAgent) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.run_mode = TeamRunMode::Full;
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "working", {
+            makeAgent("worker-1", "Worker 1", "worker", "working"),
+        }),
+    };
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    Workstream ws;
+    ws.id = "workstream-a";
+    ws.agent_id = "worker-1";
+    wf.workstreams[ws.id] = ws;
+
+    controller.appendIntervention("fenrus", "workstream-a", "worker-1", "pause",
+                                  "rework the lane",
+                                  "first intervention", true, 80, true);
+    ASSERT_EQ(wf.interventions.size(), 1u);
+
+    const std::size_t cleared = controller.deactivateActiveInterventionsForAgent(
+        "worker-1", "new directive superseded the previous one");
+    EXPECT_EQ(cleared, 1u);
+    controller.appendIntervention("fenrus", "workstream-a", "worker-1", "redirect",
+                                  "try the new plan",
+                                  "second intervention", true, 80, true);
+
+    int active_count = 0;
+    int frozen_count = 0;
+    bool latest_active = false;
+    for (const auto& [id, iv] : wf.interventions) {
+        if (iv.active) {
+            ++active_count;
+            latest_active = iv.instruction == "try the new plan";
+        }
+        if (iv.active && iv.branch_frozen) {
+            ++frozen_count;
+        }
+    }
+    EXPECT_EQ(active_count, 1);
+    EXPECT_EQ(frozen_count, 1);
+    EXPECT_TRUE(latest_active);
 }
 
 TEST(TeamWorkflowControllerTest, RoutePromptToAgentStoresPendingResumeWhenDispatchFails) {

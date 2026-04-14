@@ -7732,6 +7732,112 @@ def tool_tool_usage_stats(args):
 
 
 # ═══════════════════════════════════════════════════════════════════════
+#  TOOL CACHE TOOLS (cross-project, shared via user-level settings hooks)
+# ═══════════════════════════════════════════════════════════════════════
+
+def _tool_cache():
+    """Lazy import — tool_cache is a sibling module; load on first use.
+
+    We don't import at module top because the cache file lives under
+    ~/.claude/cache/ and some tests isolate a fresh DB via the env var
+    WIZARD_TOOL_CACHE_DIR. Deferring the import keeps those knobs honored.
+    """
+    try:
+        import tool_cache as tc  # type: ignore
+        return tc
+    except Exception as exc:
+        return None
+
+
+@tool("cache_stats",
+      "Show cross-project tool_cache statistics (hits, misses, bytes saved, top keys, "
+      "per-tool entry counts, invalidation count). The cache lives at "
+      "~/.claude/cache/tool_cache.sqlite and is populated by the user-level PreToolUse/"
+      "PostToolUse hooks that intercept Read/Grep/Glob/whitelisted-Bash across every "
+      "Claude Code session. Use this when the user asks 'is the cache working', "
+      "'how much are we saving', or to decide whether to prune. "
+      "AUTO-INVOKE when: 'cache stats', 'token savings', 'is the cache helping'.",
+      {"since_days": {"type": "integer", "description": "Stats window in days (default 7)"}},
+      [])
+def tool_cache_stats(args):
+    tc = _tool_cache()
+    if tc is None:
+        return {"status": "error", "error": "tool_cache module unavailable"}
+    since = int(args.get("since_days", 7))
+    data = tc.stats(since_days=since)
+    data["status"] = "ok"
+    return data
+
+
+@tool("cache_clear",
+      "Prune entries from the global tool_cache. Narrow with older_than_days / tool_name / "
+      "project_dir; omit everything to wipe the cache. Stored content is regeneratable — "
+      "clearing costs only the next few Reads/Greps, not correctness. "
+      "AUTO-INVOKE when: 'clear the cache', 'prune the cache', 'wipe stale entries'.",
+      {
+          "older_than_days": {"type": "integer",
+              "description": "Delete entries created before this many days ago"},
+          "tool_name": {"type": "string",
+              "description": "Limit to a single tool (Read / Grep / Glob / Bash)"},
+          "project_dir": {"type": "string",
+              "description": "Limit to entries tagged with this project directory"},
+      },
+      [])
+def tool_cache_clear(args):
+    tc = _tool_cache()
+    if tc is None:
+        return {"status": "error", "error": "tool_cache module unavailable"}
+    result = tc.clear(
+        older_than_days=args.get("older_than_days"),
+        tool_name=args.get("tool_name"),
+        project_dir=args.get("project_dir"),
+    )
+    result["status"] = "ok" if "deleted" in result else "error"
+    return result
+
+
+@tool("cache_inspect",
+      "Look up a single cache entry by (tool_name, input_json) and report whether it "
+      "exists, its age, hit count, and whether file_deps are still fresh. Useful for "
+      "debugging 'why didn't the cache hit' — the canonical key hashes tool+args, so "
+      "this tells you if the entry was ever populated.",
+      {
+          "tool_name": {"type": "string", "description": "Read, Grep, Glob, or Bash"},
+          "input_json": {"type": "string",
+              "description": "JSON-encoded tool_input, e.g. '{\"file_path\":\"C:/x/y.py\"}'"},
+      },
+      ["tool_name", "input_json"])
+def tool_cache_inspect(args):
+    tc = _tool_cache()
+    if tc is None:
+        return {"status": "error", "error": "tool_cache module unavailable"}
+    result = tc.inspect(args["tool_name"], args["input_json"])
+    result["status"] = "ok"
+    return result
+
+
+@tool("cache_warm",
+      "Proactively page files into the OS cache so the first Read is fast. Does NOT "
+      "pre-populate the tool_cache (the PostToolUse hook does that after a real Read); "
+      "it just forces the kernel to load the blocks. Useful before a session expecting "
+      "to read many files from the same directory.",
+      {
+          "paths": {"type": "array", "items": {"type": "string"},
+              "description": "Absolute file paths to pre-load"},
+          "project_dir": {"type": "string",
+              "description": "Optional project_dir tag passed through to the result"},
+      },
+      ["paths"])
+def tool_cache_warm(args):
+    tc = _tool_cache()
+    if tc is None:
+        return {"status": "error", "error": "tool_cache module unavailable"}
+    result = tc.warm(args["paths"], project_dir=args.get("project_dir"))
+    result["status"] = "ok"
+    return result
+
+
+# ═══════════════════════════════════════════════════════════════════════
 #  MCP PROTOCOL HANDLER
 # ═══════════════════════════════════════════════════════════════════════
 

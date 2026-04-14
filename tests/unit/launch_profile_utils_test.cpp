@@ -1,5 +1,8 @@
 #include <gtest/gtest.h>
 
+#include <cstdlib>
+#include <string>
+
 #include "team_app/launch_profile_utils.h"
 
 namespace {
@@ -79,6 +82,83 @@ TEST(LaunchProfileUtilsTest, AppliesBestPerPresetDefaultsWithoutUiState) {
     claude = team_app::normalizeLaunchProfileDefaultsPortable(claude);
     EXPECT_EQ(claude.model, "best");
     EXPECT_EQ(claude.reasoning_effort, "max");
+}
+
+// RAII guard for overriding an env var within a test and restoring whatever
+// was there before (or unsetting it). Keeps tests hermetic on Windows where
+// _putenv is the only portable way to mutate the environment.
+class ScopedEnv {
+public:
+    ScopedEnv(const char* key, const char* value) : key_(key) {
+        if (const char* existing = std::getenv(key)) {
+            prior_ = existing;
+            had_prior_ = true;
+        }
+        setOrUnset(value);
+    }
+    ~ScopedEnv() {
+        if (had_prior_) {
+            setOrUnset(prior_.c_str());
+        } else {
+            setOrUnset(nullptr);
+        }
+    }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+private:
+    void setOrUnset(const char* value) {
+#ifdef _WIN32
+        std::string entry = std::string(key_) + "=" + (value ? value : "");
+        _putenv(entry.c_str());
+#else
+        if (value) {
+            setenv(key_, value, 1);
+        } else {
+            unsetenv(key_);
+        }
+#endif
+    }
+
+    const char* key_;
+    std::string prior_;
+    bool had_prior_{false};
+};
+
+TEST(LaunchProfileUtilsTest, ForceModelEnvOverridesDefaultAcrossPresets) {
+    {
+        ScopedEnv forced("WIZARD_TEAM_APP_FORCE_MODEL", "haiku");
+        LaunchProfile claude;
+        claude.preset = LaunchPreset::ClaudeCode;
+        claude = team_app::normalizeLaunchProfileDefaultsPortable(claude);
+        EXPECT_EQ(claude.model, "haiku");
+    }
+    {
+        ScopedEnv forced("WIZARD_TEAM_APP_FORCE_MODEL", "gpt-5.3-codex");
+        LaunchProfile codex;
+        codex.preset = LaunchPreset::Codex;
+        codex = team_app::normalizeLaunchProfileDefaultsPortable(codex);
+        EXPECT_EQ(codex.model, "gpt-5.3-codex");
+    }
+    {
+        // Incompatible forced value (gpt-* on ClaudeCode) must be dropped by
+        // the per-preset normalizer — we fall back to the preset default rather
+        // than ship an invalid model to the launcher.
+        ScopedEnv forced("WIZARD_TEAM_APP_FORCE_MODEL", "gpt-5.3-codex");
+        LaunchProfile claude;
+        claude.preset = LaunchPreset::ClaudeCode;
+        claude = team_app::normalizeLaunchProfileDefaultsPortable(claude);
+        EXPECT_EQ(claude.model, "best");
+    }
+    {
+        // Blank / whitespace-only value is ignored: user pre-set wins.
+        ScopedEnv forced("WIZARD_TEAM_APP_FORCE_MODEL", "   ");
+        LaunchProfile claude;
+        claude.preset = LaunchPreset::ClaudeCode;
+        claude.model = "opus";
+        claude = team_app::normalizeLaunchProfileDefaultsPortable(claude);
+        EXPECT_EQ(claude.model, "opus");
+    }
 }
 
 TEST(LaunchProfileUtilsTest, InfersLauncherFamilyFromExplicitModelOverrides) {

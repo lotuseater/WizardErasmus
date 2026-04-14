@@ -1004,7 +1004,17 @@ class TestUiAutomation(TimeoutTestCase):
 
     def test_01b_terminal_idle_state_has_explicit_message(self):
         text = assert_terminal_idle_state(self.client)
-        self.assertIn("Start a team run or restore a session", text)
+        # Both platforms render a non-empty idle hint; the exact wording
+        # diverged (macOS: "Start a team run or restore a session ...",
+        # Windows: "Select an agent to see the readable terminal timeline.").
+        idle_hints = (
+            "Start a team run or restore a session",
+            "Select an agent to see the readable terminal timeline",
+        )
+        self.assertTrue(
+            any(hint in text for hint in idle_hints),
+            f"terminal idle state missing an onboarding hint; got: {text[:200]}",
+        )
 
     def test_02_controls_can_be_driven_in_background(self):
         self.assertEqual(self.client.ui_set_text("prompt", "background-safe task")["status"], "ok")

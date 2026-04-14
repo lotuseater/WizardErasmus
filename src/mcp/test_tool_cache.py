@@ -1,0 +1,329 @@
+"""Unit tests for src/mcp/tool_cache.py."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+# Isolate the cache to a temp directory before importing the module.
+_TMP = tempfile.mkdtemp(prefix="wizard_tool_cache_test_")
+os.environ["WIZARD_TOOL_CACHE_DIR"] = _TMP
+
+sys.path.insert(0, str(Path(__file__).parent))
+import tool_cache  # noqa: E402
+
+
+class CanonicalKeyTests(unittest.TestCase):
+    def test_path_case_and_slash_collapse(self):
+        if sys.platform != "win32":
+            self.skipTest("Windows path normalization only")
+        k1 = tool_cache.canonical_key("Read", {"file_path": r"C:\Users\X\a.py"})
+        k2 = tool_cache.canonical_key("Read", {"file_path": "c:/users/x/a.py"})
+        k3 = tool_cache.canonical_key("Read", {"file_path": "C:/Users/X/a.py"})
+        self.assertEqual(k1, k2)
+        self.assertEqual(k2, k3)
+
+    def test_ignored_keys_not_in_hash(self):
+        k1 = tool_cache.canonical_key("Bash", {"command": "git status"})
+        k2 = tool_cache.canonical_key(
+            "Bash",
+            {"command": "git status", "description": "Show working tree status"},
+        )
+        self.assertEqual(k1, k2)
+
+    def test_different_tools_different_keys(self):
+        self.assertNotEqual(
+            tool_cache.canonical_key("Read", {"file_path": "/a"}),
+            tool_cache.canonical_key("Grep", {"file_path": "/a"}),
+        )
+
+    def test_dict_order_independence(self):
+        k1 = tool_cache.canonical_key("X", {"a": 1, "b": 2})
+        k2 = tool_cache.canonical_key("X", {"b": 2, "a": 1})
+        self.assertEqual(k1, k2)
+
+
+class PutGetTests(unittest.TestCase):
+    def setUp(self):
+        # Fresh table per test.
+        c = tool_cache._conn()
+        c.execute("DELETE FROM tool_cache")
+        c.execute("DELETE FROM cache_stats_daily")
+
+    def test_put_then_get_same_key(self):
+        key = tool_cache.canonical_key("Read", {"file_path": "/fake/a.txt"})
+        tool_cache.put(key, "Read", '{"file_path":"/fake/a.txt"}',
+                       "hello world", file_deps=None)
+        hit = tool_cache.get(key)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit.output_text, "hello world")
+        self.assertEqual(hit.hit_count, 1)
+
+    def test_hit_count_increments(self):
+        key = tool_cache.canonical_key("Read", {"file_path": "/fake/b.txt"})
+        tool_cache.put(key, "Read", '{"file_path":"/fake/b.txt"}', "X")
+        for _ in range(3):
+            tool_cache.get(key)
+        row = tool_cache._conn().execute(
+            "SELECT hit_count FROM tool_cache WHERE key = ?", (key,)
+        ).fetchone()
+        self.assertEqual(row[0], 3)
+
+    def test_miss_returns_none(self):
+        self.assertIsNone(tool_cache.get("nonexistent-key-xxxxx"))
+
+    def test_mtime_invalidation(self):
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".txt", delete=False
+        ) as fh:
+            fh.write("original")
+            path = fh.name
+        try:
+            key = tool_cache.canonical_key("Read", {"file_path": path})
+            tool_cache.put(key, "Read", json.dumps({"file_path": path}),
+                           "cached-content", file_deps=[path])
+            hit = tool_cache.get(key)
+            self.assertIsNotNone(hit)
+            time.sleep(0.05)
+            # Change mtime AND size so either-or normalization still catches it.
+            with open(path, "w") as fh:
+                fh.write("changed!!")
+            self.assertIsNone(tool_cache.get(key), "mtime/size change must invalidate")
+        finally:
+            os.unlink(path)
+
+    def test_ttl_expiry(self):
+        key = tool_cache.canonical_key("Bash", {"command": "git status"})
+        tool_cache.put(key, "Bash", '{"command":"git status"}',
+                       "clean", ttl=1)
+        self.assertIsNotNone(tool_cache.get(key))
+        time.sleep(1.1)
+        self.assertIsNone(tool_cache.get(key))
+
+    def test_missing_file_dep_evicts(self):
+        fake_path = os.path.join(_TMP, "ghost.txt")
+        # Create -> cache -> delete -> should miss next time.
+        with open(fake_path, "w") as fh:
+            fh.write("x")
+        key = tool_cache.canonical_key("Read", {"file_path": fake_path})
+        tool_cache.put(key, "Read", json.dumps({"file_path": fake_path}),
+                       "cached", file_deps=[fake_path])
+        self.assertIsNotNone(tool_cache.get(key))
+        os.unlink(fake_path)
+        self.assertIsNone(tool_cache.get(key))
+
+
+class StatsTests(unittest.TestCase):
+    def setUp(self):
+        c = tool_cache._conn()
+        c.execute("DELETE FROM tool_cache")
+        c.execute("DELETE FROM cache_stats_daily")
+
+    def test_stats_reports_hits_and_misses(self):
+        key = tool_cache.canonical_key("Read", {"file_path": "/s1"})
+        tool_cache.put(key, "Read", '{"file_path":"/s1"}', "data-data")
+        for _ in range(5):
+            tool_cache.get(key)
+        for _ in range(3):
+            tool_cache.get("nonexistent")
+        s = tool_cache.stats()
+        self.assertGreaterEqual(s["hits"], 5)
+        self.assertGreaterEqual(s["misses"], 3)
+        self.assertGreater(s["bytes_saved"], 0)
+
+
+class ClearTests(unittest.TestCase):
+    def setUp(self):
+        c = tool_cache._conn()
+        c.execute("DELETE FROM tool_cache")
+
+    def test_clear_by_tool_name(self):
+        tool_cache.put(
+            tool_cache.canonical_key("Read", {"file_path": "/a"}),
+            "Read", "{}", "x",
+        )
+        tool_cache.put(
+            tool_cache.canonical_key("Grep", {"pattern": "y"}),
+            "Grep", "{}", "y",
+        )
+        r = tool_cache.clear(tool_name="Read")
+        self.assertEqual(r["deleted"], 1)
+        self.assertEqual(
+            tool_cache._conn().execute("SELECT COUNT(*) FROM tool_cache").fetchone()[0],
+            1,
+        )
+
+    def test_clear_older_than(self):
+        key = tool_cache.canonical_key("X", {"a": 1})
+        tool_cache.put(key, "X", "{}", "x")
+        tool_cache._conn().execute(
+            "UPDATE tool_cache SET created_at = ? WHERE key = ?",
+            (time.time() - 86400 * 30, key),
+        )
+        r = tool_cache.clear(older_than_days=7)
+        self.assertEqual(r["deleted"], 1)
+
+
+class DecoratorTests(unittest.TestCase):
+    def setUp(self):
+        c = tool_cache._conn()
+        c.execute("DELETE FROM tool_cache")
+
+    def test_cached_decorator_memoizes(self):
+        call_count = {"n": 0}
+
+        @tool_cache.cached("testfn")
+        def f(x, y):
+            call_count["n"] += 1
+            return {"sum": x + y}
+
+        self.assertEqual(f(1, 2), {"sum": 3})
+        self.assertEqual(f(1, 2), {"sum": 3})
+        self.assertEqual(f(1, 2), {"sum": 3})
+        self.assertEqual(call_count["n"], 1, "decorated fn should only run once")
+
+    def test_cached_decorator_different_args(self):
+        count = {"n": 0}
+
+        @tool_cache.cached("multi")
+        def g(a):
+            count["n"] += 1
+            return a * 2
+
+        g(3)
+        g(5)
+        g(3)
+        self.assertEqual(count["n"], 2)
+
+
+class InvalidationTests(unittest.TestCase):
+    def setUp(self):
+        c = tool_cache._conn()
+        c.execute("DELETE FROM tool_cache")
+        c.execute("DELETE FROM cache_deps")
+        c.execute("DELETE FROM cache_stats_daily")
+
+    def _make_file(self, name: str, content: str = "x") -> str:
+        p = os.path.join(_TMP, name)
+        with open(p, "w") as fh:
+            fh.write(content)
+        return p
+
+    def test_invalidate_by_path_hits_dependent_entry(self):
+        path = self._make_file("invalidate_a.txt", "orig")
+        key = tool_cache.canonical_key("Read", {"file_path": path})
+        tool_cache.put(key, "Read", json.dumps({"file_path": path}),
+                       "cached-body", file_deps=[path])
+        self.assertIsNotNone(tool_cache.get(key))
+        n = tool_cache.invalidate_by_path(path)
+        self.assertEqual(n, 1, "should have deleted exactly one entry")
+        self.assertIsNone(tool_cache.get(key))
+
+    def test_invalidate_by_path_skips_unrelated(self):
+        p1 = self._make_file("keep_me.txt")
+        p2 = self._make_file("kill_me.txt")
+        k1 = tool_cache.canonical_key("Read", {"file_path": p1})
+        k2 = tool_cache.canonical_key("Read", {"file_path": p2})
+        tool_cache.put(k1, "Read", "{}", "survivor", file_deps=[p1])
+        tool_cache.put(k2, "Read", "{}", "casualty", file_deps=[p2])
+        tool_cache.invalidate_by_path(p2)
+        self.assertIsNotNone(tool_cache.get(k1), "unrelated entry must remain")
+        self.assertIsNone(tool_cache.get(k2))
+
+    def test_invalidate_by_path_normalizes_case_and_slashes(self):
+        if sys.platform != "win32":
+            self.skipTest("Windows path normalization only")
+        path = self._make_file("case_test.txt")
+        key = tool_cache.canonical_key("Read", {"file_path": path})
+        tool_cache.put(key, "Read", "{}", "body", file_deps=[path])
+        self.assertEqual(
+            tool_cache.invalidate_by_path(path.replace("/", "\\").upper()),
+            1,
+            "differently-cased path must still invalidate",
+        )
+
+    def test_cache_deps_populated_and_cascade_deleted(self):
+        path = self._make_file("dep_probe.txt")
+        key = tool_cache.canonical_key("Read", {"file_path": path})
+        tool_cache.put(key, "Read", "{}", "body", file_deps=[path])
+        c = tool_cache._conn()
+        rows = c.execute(
+            "SELECT path FROM cache_deps WHERE cache_key = ?", (key,)
+        ).fetchall()
+        self.assertEqual(len(rows), 1, "cache_deps row should exist")
+        c.execute("DELETE FROM tool_cache WHERE key = ?", (key,))
+        rows = c.execute(
+            "SELECT path FROM cache_deps WHERE cache_key = ?", (key,)
+        ).fetchall()
+        self.assertEqual(rows, [], "cascade trigger should have cleaned up cache_deps")
+
+    def test_invalidate_by_project_drops_grep_glob_bash_only(self):
+        project = os.path.join(_TMP, "proj_a")
+        os.makedirs(project, exist_ok=True)
+        # Read entry in the project — should survive.
+        read_path = self._make_file("proj_a_read.txt")
+        read_key = tool_cache.canonical_key("Read", {"file_path": read_path})
+        tool_cache.put(read_key, "Read", "{}", "read-body",
+                       file_deps=[read_path], project_dir=project)
+        # Grep entry in the project — should die.
+        grep_key = tool_cache.canonical_key(
+            "Grep", {"pattern": "foo", "path": project})
+        tool_cache.put(grep_key, "Grep", "{}", "grep-body",
+                       file_deps=None, project_dir=project, ttl=300)
+        # Bash entry — should die.
+        bash_key = tool_cache.canonical_key(
+            "Bash", {"command": "git status"})
+        tool_cache.put(bash_key, "Bash", "{}", "bash-body",
+                       project_dir=project, ttl=60)
+
+        n = tool_cache.invalidate_by_project(project)
+        self.assertEqual(n, 2)
+        self.assertIsNotNone(tool_cache.get(read_key),
+                             "Read entries must survive project-scoped invalidation")
+        self.assertIsNone(tool_cache.get(grep_key))
+        self.assertIsNone(tool_cache.get(bash_key))
+
+    def test_put_updates_reverse_index_on_conflict(self):
+        # First put with dep A.
+        p1 = self._make_file("rewrite_dep_1.txt")
+        p2 = self._make_file("rewrite_dep_2.txt")
+        key = tool_cache.canonical_key("X", {"id": "rewrite"})
+        tool_cache.put(key, "X", "{}", "v1", file_deps=[p1])
+        # Second put with dep B — should replace, not append.
+        tool_cache.put(key, "X", "{}", "v2", file_deps=[p2])
+        c = tool_cache._conn()
+        paths = {r[0] for r in c.execute(
+            "SELECT path FROM cache_deps WHERE cache_key = ?", (key,)).fetchall()}
+        self.assertEqual(len(paths), 1)
+        self.assertIn(tool_cache._normalize_path(p2), paths)
+
+    def test_stats_counts_invalidations(self):
+        p = self._make_file("stats_inv.txt")
+        key = tool_cache.canonical_key("Read", {"file_path": p})
+        tool_cache.put(key, "Read", "{}", "body", file_deps=[p])
+        tool_cache.invalidate_by_path(p)
+        s = tool_cache.stats()
+        self.assertGreaterEqual(s["invalidations"], 1)
+
+
+class InspectTests(unittest.TestCase):
+    def test_inspect_missing(self):
+        r = tool_cache.inspect("Read", json.dumps({"file_path": "/does-not-exist-xxxx"}))
+        self.assertFalse(r["exists"])
+
+    def test_inspect_present(self):
+        kwargs = {"file_path": "/present-xxxx"}
+        key = tool_cache.canonical_key("Read", kwargs)
+        tool_cache.put(key, "Read", json.dumps(kwargs), "blob")
+        r = tool_cache.inspect("Read", json.dumps(kwargs))
+        self.assertTrue(r["exists"])
+        self.assertEqual(r["hit_count"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
