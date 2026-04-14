@@ -31,6 +31,21 @@ public:
                             bool add_chat_notice,
                             const std::string& tag_prefix);
 
+    // Public so tests (and future user-triggered interventions) can seed or
+    // clear branch-scoped interventions without going through the supervisor
+    // directive parser.
+    void appendIntervention(const std::string& source,
+                            const std::string& target_scope_id,
+                            const std::string& target_agent_id,
+                            const std::string& type,
+                            const std::string& instruction,
+                            const std::string& status_detail,
+                            bool branch_frozen,
+                            int priority,
+                            bool active);
+    std::size_t deactivateActiveInterventionsForAgent(const std::string& worker_id,
+                                                     const std::string& reason);
+
     // ── Completed prompt dispatch (moved from AppWindow in Step 5c)
     // Receives already-sanitized tag+response, performs tag-based routing.
     void handleCompletedPrompt(const std::string& base_agent_id,
@@ -150,16 +165,6 @@ private:
                             const std::string& detail,
                             bool supersedes_current_work,
                             int priority);
-    void appendIntervention(const std::string& source,
-                            const std::string& target_scope_id,
-                            const std::string& target_agent_id,
-                            const std::string& type,
-                            const std::string& instruction,
-                            const std::string& status_detail,
-                            bool branch_frozen,
-                            int priority,
-                            bool active);
-
     TeamWorkflowState& s_;
     WorkflowDelegate* delegate_ = nullptr;
 };

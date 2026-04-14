@@ -2555,7 +2555,11 @@ void AppWindow::onCreate(HWND hwnd) {
     status_brush_ = CreateSolidBrush(RGB(8, 16, 18));
     status_divider_brush_ = CreateSolidBrush(RGB(0, 176, 190));
 
-    default_profile_.preset = LaunchPreset::Codex;
+    // Default launcher: ClaudeCode. Fenrus, Erasmus, and every worker launch
+    // through `claude` CLI by default. The provider-capacity auto-failover path
+    // (switchAgentToCodexOverride / autoFailoverPendingResumeToCodex) remains
+    // intact and will rescue a stuck lane by switching it to Codex.
+    default_profile_.preset = LaunchPreset::ClaudeCode;
     default_profile_.use_default = false;
     default_profile_.interactive_backend =
         defaultSessionBackendForPresetPortable(default_profile_.preset);

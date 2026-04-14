@@ -382,6 +382,35 @@ void TeamWorkflowController::appendIntervention(const std::string& source,
     s_.interventions[intervention.id] = std::move(intervention);
 }
 
+std::size_t TeamWorkflowController::deactivateActiveInterventionsForAgent(
+    const std::string& worker_id, const std::string& reason) {
+    if (worker_id.empty()) {
+        return 0;
+    }
+    const std::string workstream_id = workstreamIdForAgent(worker_id);
+    const unsigned long long now_tick =
+        delegate_ ? delegate_->currentTickMs() : 0;
+    std::size_t cleared = 0;
+    for (auto& [id, intervention] : s_.interventions) {
+        if (!intervention.active) {
+            continue;
+        }
+        if (intervention.target_agent_id != worker_id &&
+            (workstream_id.empty() || intervention.target_scope_id != workstream_id)) {
+            continue;
+        }
+        intervention.active = false;
+        intervention.branch_frozen = false;
+        intervention.meta.status = "superseded";
+        intervention.meta.updated_tick = now_tick;
+        if (!trimCopy(reason).empty()) {
+            intervention.meta.latest_reviewer_note = reason;
+        }
+        ++cleared;
+    }
+    return cleared;
+}
+
 void TeamWorkflowController::rebuildPlanWorkflowGraph(const std::string& erasmus_plan) {
     s_.workstreams.clear();
     s_.task_nodes.clear();
@@ -508,10 +537,14 @@ void TeamWorkflowController::scheduleExecutionWork(const std::string& reason) {
         return;
     }
 
-    // First, sync worker_finished based on workstream accepted status
+    // First, sync worker_finished based on workstream accepted status.
+    // An accepted workstream must clear any stale branch freeze so downstream
+    // schedulers (synthesis, validation) do not wait on a resolved intervention.
     for (auto& [ws_id, ws] : s_.workstreams) {
         if (ws.accepted) {
             s_.worker_finished[ws.agent_id] = true;
+            deactivateActiveInterventionsForAgent(
+                ws.agent_id, "workstream accepted; branch freeze cleared");
         }
     }
 
@@ -3680,6 +3713,8 @@ int TeamWorkflowController::applySupervisorDirectives(const std::string& supervi
         ++s_.worker_redirects_without_progress[directive.worker_id];
         s_.worker_transcript_size_at_redirect[directive.worker_id] = transcript_size;
         s_.worker_last_redirect_instruction[directive.worker_id] = normalized_instruction;
+        deactivateActiveInterventionsForAgent(
+            directive.worker_id, "superseded by new supervisor intervention");
         appendIntervention(
             supervisor_id,
             workstreamIdForAgent(directive.worker_id).empty() ? directive.worker_id : workstreamIdForAgent(directive.worker_id),
