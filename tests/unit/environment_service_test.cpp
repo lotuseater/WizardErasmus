@@ -344,6 +344,9 @@ TEST(EnvironmentServiceTest, RepairsInvalidBridgeBinaryBeforeInstallingCodexBrid
     std::filesystem::create_directories(project);
     writeWizardRepoSkeleton(repo_root);
     std::filesystem::remove(repo_root / "build-host" / "wizard_erasmus");
+#ifdef _WIN32
+    std::filesystem::remove(repo_root / "build" / "wizard_erasmus.exe");
+#endif
     ScopedCurrentPath scoped_cwd(repo_root);
     ScopedEnvVar codex_cli("WIZARD_CODEX_CLI", "/usr/bin/codex");
 
@@ -354,7 +357,11 @@ TEST(EnvironmentServiceTest, RepairsInvalidBridgeBinaryBeforeInstallingCodexBrid
             call.args[1] == "--build" &&
             call.args[2] == "build" &&
             call.args[3] == "--target") {
+#ifdef _WIN32
+            writeMinimalPeExecutable(repo_root / "build" / "wizard_erasmus.exe");
+#else
             writeText(repo_root / "build-host" / "wizard_erasmus", "#!/bin/sh\n");
+#endif
         }
     };
     delegate.responses.push_back(CommandResult{.success = true, .stdout_output = "rebuilt", .exit_code = 0});
@@ -529,7 +536,11 @@ TEST(EnvironmentServiceTest, ClaudeBridgePlacesServerNameBeforeEnvFlags) {
     EXPECT_EQ(add_call[2], "add");
     EXPECT_EQ(add_call[3], "wizard-claude");
     EXPECT_EQ(add_call[4], "-e");
+#ifdef _WIN32
+    EXPECT_EQ(add_call[5], "WIZARD_CLAUDE_BINARY=" + (canonical_root / "build" / "wizard_erasmus.exe").string());
+#else
     EXPECT_EQ(add_call[5], "WIZARD_CLAUDE_BINARY=" + (canonical_root / "build-host" / "wizard_erasmus").string());
+#endif
     EXPECT_EQ(add_call[6], "--");
     EXPECT_EQ(add_call[7], "python");
     EXPECT_EQ(add_call[8], (canonical_root / "src" / "mcp" / "codex_bridge_server.py").string());
