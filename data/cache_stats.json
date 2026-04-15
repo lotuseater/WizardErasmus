@@ -1,0 +1,81 @@
+{
+  "window_days": 7,
+  "hits": 8,
+  "misses": 4,
+  "invalidations": 2,
+  "hit_rate": 0.6667,
+  "bytes_saved": 1863,
+  "kb_saved": 1.8,
+  "db_bytes": 45056,
+  "per_tool": [
+    {
+      "tool": "Read",
+      "entries": 3,
+      "hits": 2,
+      "bytes": 478
+    },
+    {
+      "tool": "mcp__plugin_serena_serena__find_symbol",
+      "entries": 1,
+      "hits": 1,
+      "bytes": 128
+    },
+    {
+      "tool": "mcp__plugin_serena_serena__get_symbols_overview",
+      "entries": 1,
+      "hits": 1,
+      "bytes": 117
+    },
+    {
+      "tool": "mcp__wizard__project_detect",
+      "entries": 1,
+      "hits": 1,
+      "bytes": 159
+    }
+  ],
+  "top_keys": [
+    {
+      "tool": "Read",
+      "hit_count": 1,
+      "bytes": 200,
+      "last_hit_age_s": 3.9,
+      "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\AppData\\\\Local\\\\Temp\\\\cache_hook_test_9idr2jva\\\\CaseTest.txt\"}"
+    },
+    {
+      "tool": "Read",
+      "hit_count": 1,
+      "bytes": 155,
+      "last_hit_age_s": 3.5,
+      "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\AppData\\\\Local\\\\Temp\\\\cache_hook_test_9idr2jva\\\\tmpb9svp8zc.txt\"}"
+    },
+    {
+      "tool": "mcp__plugin_serena_serena__find_symbol",
+      "hit_count": 1,
+      "bytes": 128,
+      "last_hit_age_s": 1.4,
+      "input_preview": "{\"name_path\": \"MyClass/__init__\", \"relative_path\": \"src/model.py\"}"
+    },
+    {
+      "tool": "mcp__wizard__project_detect",
+      "hit_count": 1,
+      "bytes": 159,
+      "last_hit_age_s": 0.8,
+      "input_preview": "{\"project_path\": \"/home/user/myproject\"}"
+    },
+    {
+      "tool": "mcp__plugin_serena_serena__get_symbols_overview",
+      "hit_count": 1,
+      "bytes": 117,
+      "last_hit_age_s": 0.4,
+      "input_preview": "{\"relative_path\": \"src/utils.py\"}"
+    },
+    {
+      "tool": "Read",
+      "hit_count": 0,
+      "bytes": 123,
+      "last_hit_age_s": 0.0,
+      "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\AppData\\\\Local\\\\Temp\\\\cache_hook_test_9idr2jva\\\\stats_test.txt\"}"
+    }
+  ],
+  "exported_at": "2026-04-15T11:11:51+0300"
+}

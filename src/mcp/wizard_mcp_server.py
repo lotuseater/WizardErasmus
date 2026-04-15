@@ -7838,6 +7838,85 @@ def tool_cache_warm(args):
 
 
 # ═══════════════════════════════════════════════════════════════════════
+#  SMART TEST SELECT (Phase 2)
+# ═══════════════════════════════════════════════════════════════════════
+
+@tool("smart_test_select",
+      "Select the minimal set of tests to run based on changed files. "
+      "Parses git diff, maps source files to tests via data/test_map.json, "
+      "and returns a ranked list with confidence score. "
+      "AUTO-INVOKE when: deciding which tests to run after edits, "
+      "'which tests should I run', 'what tests cover this change'.",
+      {
+          "project_path": {"type": "string",
+              "description": "Path to project root (default: cwd)"},
+          "base_ref": {"type": "string",
+              "description": "Git ref to diff against (default: HEAD)"},
+          "changed_files": {"type": "array", "items": {"type": "string"},
+              "description": "Override changed file list (auto-detected from git if omitted)"},
+      },
+      [])
+def tool_smart_test_select(args):
+    import smart_test_select
+    return smart_test_select.select_tests(
+        project_path=args.get("project_path", os.getcwd()),
+        changed_files=args.get("changed_files"),
+        base_ref=args.get("base_ref", "HEAD"),
+    )
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  SESSION CONTEXT (Phase 2)
+# ═══════════════════════════════════════════════════════════════════════
+
+@tool("session_context",
+      "Snapshot repo state at session boundaries. Save at session end, "
+      "load delta at session start to see what changed between sessions. "
+      "AUTO-INVOKE when: session starts (action=delta), session ends (action=save), "
+      "'what changed since last session', 'save session state'.",
+      {
+          "project_path": {"type": "string",
+              "description": "Path to project root (default: cwd)"},
+          "action": {"type": "string", "enum": ["save", "delta", "snapshot"],
+              "description": "save=store snapshot, delta=diff vs prior, snapshot=current state"},
+          "snapshot_path": {"type": "string",
+              "description": "Override path to snapshot file (default: data/repo_snapshot.json)"},
+      },
+      [])
+def tool_session_context(args):
+    import session_context
+    return session_context.session_context(args)
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  MANAGE PROMOTIONS (Phase 3)
+# ═══════════════════════════════════════════════════════════════════════
+
+@tool("manage_promotions",
+      "Manage the tool promotion lifecycle: list active/retired promotions, "
+      "promote a pattern from candidate to active, retire obsolete patterns, "
+      "and get stats on the promotion pipeline. "
+      "AUTO-INVOKE when: 'promote this pattern', 'retire pattern', "
+      "'list promotions', 'promotion stats'.",
+      {
+          "command": {"type": "string", "enum": ["list", "promote", "retire", "stats"],
+              "description": "Command to execute (default: list)"},
+          "name": {"type": "string",
+              "description": "Pattern name (required for promote/retire)"},
+          "pattern": {"type": "array", "items": {"type": "string"},
+              "description": "Tool sequence pattern (required for promote)"},
+          "source": {"type": "string",
+              "description": "Where the pattern came from (default: manual)"},
+          "reason": {"type": "string",
+              "description": "Reason for retirement (for retire command)"},
+      },
+      [])
+def tool_manage_promotions(args):
+    import manage_promotions
+    return manage_promotions.manage_promotions(args)
+
+
+# ═══════════════════════════════════════════════════════════════════════
 #  MCP PROTOCOL HANDLER
 # ═══════════════════════════════════════════════════════════════════════
 

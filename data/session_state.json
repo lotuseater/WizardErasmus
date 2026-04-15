@@ -1,0 +1,11 @@
+{
+  "conversation_id": "8db56ad0-8e8d-48fd-8dcf-509c1506070e",
+  "session_id": "8db56ad0-8e8d-48fd-8dcf-509c1506070e",
+  "estimated_tokens": 10749,
+  "token_budget": 200000,
+  "utilization_pct": 5.4,
+  "compaction_suggested": false,
+  "turn_count": 178,
+  "timestamp": "2026-04-15T11:12:05+0300",
+  "cwd": "C:\\Users\\Oleh\\Documents\\GitHub\\Wizard_Erasmus"
+}

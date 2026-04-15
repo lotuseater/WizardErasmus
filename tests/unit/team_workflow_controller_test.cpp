@@ -593,6 +593,78 @@ TEST(TeamWorkflowControllerTest, RoutePromptToAgentLeavesBadExecutableFailuresMa
     EXPECT_EQ(pending.detail, delegate.dispatch_failure_detail_by_agent["worker-1"]);
 }
 
+TEST(TeamWorkflowControllerTest, RoutePromptToAgentShowsWorkingForLeaderFollowUpInCompletePhase) {
+    // In Phase::Complete, leaderBaselineStatus returns "complete". But when
+    // routePromptToAgent succeeds — i.e. a user follow-up is actively running —
+    // the tree should show "working" so the user sees the CLI is active. The
+    // previous bug left it as "complete", making chat follow-ups look ignored.
+    TeamWorkflowState wf;
+    wf.phase = Phase::Complete;
+    wf.cli_preset_label = "Claude";
+    wf.trust_status = "trusted";
+    wf.mcp_status = "ready";
+    wf.target_project_path = "C:/repo/team";
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "complete"),
+    };
+
+    MockWorkflowDelegate delegate;
+    delegate.now_tick = 4242;
+    delegate.default_dispatch_result = true;
+
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.routePromptToAgent(
+        "erasmus",
+        "User follow-up: please check the plan file.",
+        false,
+        "manual-followup-erasmus");
+
+    ASSERT_NE(team_app::findTreeAgent(wf.tree_agents, "erasmus"), nullptr);
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "erasmus")->status, "working");
+    EXPECT_FALSE(wf.pending_agent_resumes.contains("erasmus"));
+    ASSERT_EQ(delegate.dispatches.size(), 1u);
+    EXPECT_EQ(delegate.dispatches.front().tag, "manual-followup-erasmus-1");
+}
+
+TEST(TeamWorkflowControllerTest, RoutePromptToAgentPausesLeaderFollowUpOnDispatchFailureInCompletePhase) {
+    // In Phase::Complete, a failed follow-up dispatch must still produce a
+    // PendingResume, paused status, and an error chat line — otherwise the user
+    // has no signal that their chat input went nowhere.
+    TeamWorkflowState wf;
+    wf.phase = Phase::Complete;
+    wf.cli_preset_label = "Claude";
+    wf.trust_status = "trusted";
+    wf.mcp_status = "ready";
+    wf.target_project_path = "C:/repo/team";
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "complete"),
+    };
+
+    MockWorkflowDelegate delegate;
+    delegate.now_tick = 8888;
+    delegate.default_dispatch_result = false;
+    delegate.dispatch_failure_detail_by_agent["erasmus"] =
+        "CLI exec failed before producing a response.";
+
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.routePromptToAgent(
+        "erasmus",
+        "User follow-up: please check the plan file.",
+        false,
+        "manual-followup-erasmus");
+
+    ASSERT_TRUE(wf.pending_agent_resumes.contains("erasmus"));
+    ASSERT_NE(team_app::findTreeAgent(wf.tree_agents, "erasmus"), nullptr);
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "erasmus")->status, "paused");
+    EXPECT_TRUE(wf.had_agent_errors);
+    ASSERT_FALSE(delegate.chat_lines.empty());
+    EXPECT_EQ(delegate.chat_lines.back().first, ChatLineRole::Error);
+}
+
 TEST(TeamWorkflowControllerTest, RepairInconsistentAgentStatesFixesStatusesAndRefreshesRestoreEntries) {
     TeamWorkflowState wf;
     wf.tree_agents = {
@@ -711,6 +783,86 @@ TEST(TeamWorkflowControllerTest, RepairInconsistentAgentStatesRepairsRestoredSub
               std::string::npos);
     EXPECT_NE(delegate.state_audit_reports.front().second.find("Expected status: `awaiting_review`"),
               std::string::npos);
+}
+
+TEST(TeamWorkflowControllerTest, RepairInconsistentAgentStatesRollsBackSuspiciousShortCompletion) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.workers_launched = true;
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "supervising"),
+    };
+    wf.worker_finished["worker-1"] = true;
+    wf.last_completed_response["worker-1"] =
+        "Starting Worker 1 assignment. First, I need to understand the existing codebase structure.";
+    Workstream ws;
+    ws.id = "workstream-2";
+    ws.agent_id = "worker-1";
+    ws.accepted = true;
+    ws.meta.status = "approved";
+    wf.workstreams[ws.id] = ws;
+
+    MockWorkflowDelegate delegate;
+    delegate.derived_status_by_agent["erasmus"] = "supervising";
+    delegate.derived_status_by_agent["worker-1"] = "paused";
+
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    const bool recovered = controller.repairInconsistentAgentStates(team_app::StateAuditTrigger::Transition);
+
+    EXPECT_TRUE(recovered);
+    EXPECT_FALSE(wf.worker_finished["worker-1"]);
+    EXPECT_FALSE(wf.workstreams["workstream-2"].accepted);
+    EXPECT_EQ(wf.workstreams["workstream-2"].meta.status, "ready");
+    EXPECT_FALSE(wf.last_completed_response.contains("worker-1"));
+    bool saw_rule = false;
+    for (const auto& [title, detail] : delegate.state_audit_reports) {
+        if (title.find("[SA-COMPLETION-001]") != std::string::npos) {
+            saw_rule = true;
+            EXPECT_NE(detail.find("Worker: `worker-1`"), std::string::npos);
+            break;
+        }
+    }
+    EXPECT_TRUE(saw_rule);
+}
+
+TEST(TeamWorkflowControllerTest, RepairInconsistentAgentStatesLeavesLegitimateCompletionAlone) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.workers_launched = true;
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "supervising"),
+    };
+    wf.worker_finished["worker-1"] = true;
+    wf.last_completed_response["worker-1"] = std::string(
+        "Completed the MCP server extensions across four phases. Phase 1 added test_trace_logger.py "
+        "and test_detect_patterns.py (17 tests, all passing). Phase 2 introduced smart_test_select "
+        "and session_context tools with bootstrap data/test_map.json (12 tests). Phase 3 delivered "
+        "manage_promotions across list/promote/retire/stats commands. All tool registrations landed "
+        "in src/mcp/mcp_server.py and tests are in tests/unit/. Total 50/50 new tests pass.");
+    Workstream ws;
+    ws.id = "workstream-2";
+    ws.agent_id = "worker-1";
+    ws.accepted = true;
+    ws.meta.status = "approved";
+    wf.workstreams[ws.id] = ws;
+
+    MockWorkflowDelegate delegate;
+    delegate.derived_status_by_agent["erasmus"] = "supervising";
+
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    const bool recovered = controller.repairInconsistentAgentStates(team_app::StateAuditTrigger::Transition);
+
+    EXPECT_FALSE(recovered);
+    EXPECT_TRUE(wf.worker_finished["worker-1"]);
+    EXPECT_TRUE(wf.workstreams["workstream-2"].accepted);
+    EXPECT_TRUE(wf.last_completed_response.contains("worker-1"));
+    for (const auto& [title, _] : delegate.state_audit_reports) {
+        EXPECT_EQ(title.find("[SA-COMPLETION-001]"), std::string::npos);
+    }
 }
 
 TEST(TeamWorkflowControllerTest, EnsureCriticalReviewTurnsActiveStartsMissingWorkerSynthesisAfterRestore) {

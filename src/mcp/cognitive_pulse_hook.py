@@ -426,6 +426,12 @@ def run_pulse(user_input: str, cwd: str = "", session_id: str = "") -> dict:
             except Exception:
                 pass
 
+        # 16b. Context compaction trigger — estimate token usage, save session state
+        try:
+            _check_context_compaction(result, cwd, session_id)
+        except Exception:
+            pass
+
         # 17. Log tool usage
         try:
             db.log_tool_usage("cognitive_pulse_hook", action, True, None)
@@ -482,6 +488,71 @@ def run_pulse(user_input: str, cwd: str = "", session_id: str = "") -> dict:
 
 _DECAY_INTERVAL = 3600  # 1 hour
 _last_decay_time = 0
+
+
+_CONTEXT_WINDOW_TOKENS = 200_000
+_COMPACTION_THRESHOLD = 0.60
+_CHARS_PER_TOKEN = 3.5
+_COMPACTION_COOLDOWN = 300
+_last_compaction_check = 0.0
+
+
+def _estimate_conversation_tokens(session_id: str) -> tuple[int, int]:
+    from hook_utils import get_recent_turns
+    turns = get_recent_turns(n=500, session_id=session_id)
+    total_chars = sum(len(t.get("content", "")) for t in turns)
+    estimated_tokens = int(total_chars / _CHARS_PER_TOKEN)
+    return estimated_tokens, len(turns)
+
+
+def _check_context_compaction(result: dict, cwd: str, session_id: str) -> None:
+    global _last_compaction_check
+    now = time.time()
+    if now - _last_compaction_check < _COMPACTION_COOLDOWN:
+        return
+    _last_compaction_check = now
+
+    estimated_tokens, turn_count = _estimate_conversation_tokens(session_id)
+    utilization = estimated_tokens / _CONTEXT_WINDOW_TOKENS if _CONTEXT_WINDOW_TOKENS else 0
+
+    if utilization >= _COMPACTION_THRESHOLD:
+        result["signals"].append(
+            f"CONTEXT SHIFT: ~{estimated_tokens:,} tokens estimated "
+            f"({utilization:.0%} of {_CONTEXT_WINDOW_TOKENS:,}). "
+            f"Save critical context to memory before compaction.")
+        if "save_memory" not in result.get("actions", []):
+            result.setdefault("actions", []).append("save_memory")
+
+    session_snapshot = {
+        "conversation_id": session_id,
+        "session_id": session_id,
+        "estimated_tokens": estimated_tokens,
+        "token_budget": _CONTEXT_WINDOW_TOKENS,
+        "utilization_pct": round(utilization * 100, 1),
+        "compaction_suggested": utilization >= _COMPACTION_THRESHOLD,
+        "turn_count": turn_count,
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "cwd": cwd,
+    }
+
+    try:
+        data_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__)))), "data")
+        os.makedirs(data_dir, exist_ok=True)
+        state_path = os.path.join(data_dir, "session_state.json")
+        import tempfile
+        fd, tmp = tempfile.mkstemp(dir=data_dir, suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(session_snapshot, f, indent=2)
+            os.replace(tmp, state_path)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    except Exception:
+        pass
 
 
 def _update_session_state(action: str, cwd: str):

@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "AfterAgent": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "name": "self-improvement",
+            "type": "command",
+            "command": "python C:/Users/Oleh/Documents/GitHub/Wizard_Erasmus/src/mcp/self_improve_hook.py"
+          }
+        ]
+      }
+    ]
+  }
+}

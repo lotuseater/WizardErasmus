@@ -1,0 +1,5 @@
+{
+  "version": 1,
+  "description": "Tool promotion lifecycle registry. Tracks candidate -> shadow -> promoted -> retired.",
+  "promotions": []
+}

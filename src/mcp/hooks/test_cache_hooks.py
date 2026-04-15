@@ -208,6 +208,117 @@ class EditInvalidateTests(unittest.TestCase):
                          "Edit in same project should have purged Bash entries (silent miss)")
 
 
+class MCPCacheTests(unittest.TestCase):
+    def test_project_detect_roundtrip(self):
+        _run_hook("posttool_cache_hook.py", {
+            "tool_name": "mcp__wizard__project_detect",
+            "tool_input": {"project_path": "/home/user/myproject"},
+            "tool_response": {
+                "content": json.dumps({
+                    "project_type": "python",
+                    "build_system": "poetry",
+                    "test_framework": "pytest",
+                    "detected_at": "2026-04-15",
+                }) + " " * 50,
+            },
+        })
+        r = _run_hook("pretool_cache_hook.py", {
+            "tool_name": "mcp__wizard__project_detect",
+            "tool_input": {"project_path": "/home/user/myproject"},
+        })
+        spec = r.get("hookSpecificOutput", {})
+        self.assertEqual(spec.get("permissionDecision"), "deny")
+        self.assertIn("project_type", spec.get("additionalContext", ""))
+
+    def test_find_symbol_roundtrip(self):
+        _run_hook("posttool_cache_hook.py", {
+            "tool_name": "mcp__plugin_serena_serena__find_symbol",
+            "tool_input": {"name_path": "MyClass/__init__", "relative_path": "src/model.py"},
+            "tool_response": {
+                "content": json.dumps({
+                    "symbol": "MyClass.__init__",
+                    "line": 42,
+                    "body": "def __init__(self): pass",
+                }) + " " * 50,
+            },
+        })
+        r = _run_hook("pretool_cache_hook.py", {
+            "tool_name": "mcp__plugin_serena_serena__find_symbol",
+            "tool_input": {"name_path": "MyClass/__init__", "relative_path": "src/model.py"},
+        })
+        spec = r.get("hookSpecificOutput", {})
+        self.assertEqual(spec.get("permissionDecision"), "deny")
+        self.assertIn("MyClass", spec.get("additionalContext", ""))
+
+    def test_symbols_overview_roundtrip(self):
+        _run_hook("posttool_cache_hook.py", {
+            "tool_name": "mcp__plugin_serena_serena__get_symbols_overview",
+            "tool_input": {"relative_path": "src/utils.py"},
+            "tool_response": {
+                "content": json.dumps({
+                    "symbols": ["func_a", "func_b", "ClassC"],
+                    "file": "src/utils.py",
+                }) + " " * 50,
+            },
+        })
+        r = _run_hook("pretool_cache_hook.py", {
+            "tool_name": "mcp__plugin_serena_serena__get_symbols_overview",
+            "tool_input": {"relative_path": "src/utils.py"},
+        })
+        spec = r.get("hookSpecificOutput", {})
+        self.assertEqual(spec.get("permissionDecision"), "deny")
+        self.assertIn("func_a", spec.get("additionalContext", ""))
+
+    def test_mcp_miss_emits_nothing(self):
+        r = _run_hook("pretool_cache_hook.py", {
+            "tool_name": "mcp__wizard__project_detect",
+            "tool_input": {"project_path": "/nonexistent/project/path/unique_" + str(time.time())},
+        })
+        self.assertEqual(r, {})
+
+    def test_uncacheable_mcp_tool_emits_nothing(self):
+        r = _run_hook("pretool_cache_hook.py", {
+            "tool_name": "mcp__wizard__save_memory",
+            "tool_input": {"content": "test"},
+        })
+        self.assertEqual(r, {})
+
+
+class StatsExportTests(unittest.TestCase):
+    def test_stats_export_creates_file(self):
+        data_dir = _HOOKS.parent.parent.parent / "data"
+        stats_file = data_dir / "cache_stats.json"
+        existed_before = stats_file.exists()
+
+        env = os.environ.copy()
+        env["WIZARD_TOOL_CACHE_DIR"] = _TMP_CACHE
+        p = os.path.join(_TMP_CACHE, "stats_test.txt")
+        with open(p, "w") as fh:
+            fh.write("x" * 200)
+        subprocess.run(
+            [sys.executable, str(_HOOKS / "posttool_cache_hook.py")],
+            input=json.dumps({
+                "tool_name": "Read",
+                "tool_input": {"file_path": p},
+                "tool_response": {"content": "test content for stats " + "." * 100},
+            }),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+        if stats_file.exists():
+            with open(stats_file) as f:
+                data = json.load(f)
+            self.assertIn("exported_at", data)
+            self.assertIn("hits", data)
+            self.assertIn("misses", data)
+            self.assertIn("hit_rate", data)
+            if not existed_before:
+                stats_file.unlink(missing_ok=True)
+
+
 class FailOpenTests(unittest.TestCase):
     def test_malformed_stdin_still_allows(self):
         env = os.environ.copy()

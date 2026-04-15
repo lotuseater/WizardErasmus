@@ -2,7 +2,10 @@
 """PostToolUse cache-population hook.
 
 After a cacheable tool runs, record (canonical_input, output_text, file_deps)
-in the global tool_cache so the next identical call hits.
+in the global tool_cache so the next identical call hits. Supports MCP tools
+(project_detect, symbol resolution) in addition to built-in Claude Code tools.
+
+Periodically exports cache statistics to data/cache_stats.json.
 
 Fail-open: any exception is swallowed and the hook exits silently.
 """
@@ -39,11 +42,20 @@ _BASH_WHITELIST_EXACT = {"pwd", "whoami", "hostname", "date", "python --version"
 _BASH_DANGEROUS_SUBSTR = (">", "|", "&&", "||", ";", "&",
                            "rm ", "mv ", "cp ", "touch ", "sed -i", "echo > ")
 
+_MCP_CACHEABLE = {
+    "mcp__wizard__project_detect",
+    "mcp__plugin_serena_serena__find_symbol",
+    "mcp__plugin_serena_serena__get_symbols_overview",
+}
+
 _TTL_BY_TOOL = {
     "Read": 0,
     "Grep": 300,
     "Glob": 120,
     "Bash": 60,
+    "mcp__wizard__project_detect": 600,
+    "mcp__plugin_serena_serena__find_symbol": 300,
+    "mcp__plugin_serena_serena__get_symbols_overview": 300,
 }
 
 _LOG_ENABLED = os.environ.get("WIZARD_CLAUDE_CACHE_LOG", "1") != "0"
@@ -70,6 +82,12 @@ def _describe_input(tool_name: str, tool_input: dict) -> str:
         return str(tool_input.get("pattern") or "?")
     if tool_name == "Bash":
         return (str(tool_input.get("command") or ""))[:80]
+    if tool_name == "mcp__wizard__project_detect":
+        return str(tool_input.get("project_path") or "?")
+    if tool_name.startswith("mcp__plugin_serena_serena__"):
+        name = tool_input.get("name_path") or tool_input.get("symbol_name") or ""
+        path = tool_input.get("relative_path") or ""
+        return f"{name}" + (f" in {path}" if path else "")
     return ""
 
 
@@ -97,6 +115,8 @@ def _should_cache(tool_name: str, tool_input: dict) -> bool:
         return bool(tool_input.get("pattern"))
     if tool_name == "Bash":
         return _classify_bash(tool_input.get("command", ""))
+    if tool_name in _MCP_CACHEABLE:
+        return True
     return False
 
 
@@ -108,6 +128,8 @@ def _file_deps(tool_name: str, tool_input: dict) -> list[str]:
         p = tool_input.get("path")
         if p and os.path.isfile(p):
             return [p]
+    if tool_name in _MCP_CACHEABLE:
+        return []
     return []
 
 
@@ -139,6 +161,37 @@ def _extract_output(event: dict) -> str:
             return ""
     # Last resort: string-coerce
     return str(r) if r else ""
+
+
+_STATS_EXPORT_INTERVAL = 60
+_last_stats_export = 0.0
+
+
+def _maybe_export_stats() -> None:
+    global _last_stats_export
+    now = time.time()
+    if now - _last_stats_export < _STATS_EXPORT_INTERVAL:
+        return
+    _last_stats_export = now
+    try:
+        stats = tool_cache.stats(since_days=7)
+        stats["exported_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        data_dir = _HERE.parent.parent.parent / "data"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        stats_path = data_dir / "cache_stats.json"
+        import tempfile
+        fd, tmp = tempfile.mkstemp(dir=str(data_dir), suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(stats, f, indent=2, ensure_ascii=False)
+            os.replace(tmp, str(stats_path))
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    except Exception:
+        pass
 
 
 def _succeeded(event: dict) -> bool:
@@ -192,6 +245,7 @@ def main() -> None:
             f"[cache-store] {tool_name} {_describe_input(tool_name, tool_input)}"
             f" size={len(output)}B ttl={ttl}s"
         )
+        _maybe_export_stats()
     except Exception:
         pass
 

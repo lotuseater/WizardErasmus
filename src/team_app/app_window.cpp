@@ -85,6 +85,7 @@ enum class StateAuditRuleId {
     StaleCompletionReview,
     MissingReviewerTurn,
     DuplicateRestoreLineage,
+    SuspiciousWorkerCompletion,
 };
 
 struct StateAuditIssue {
@@ -116,6 +117,8 @@ std::string stateAuditRuleCode(StateAuditRuleId id) {
         return "SA-REVIEW-002";
     case StateAuditRuleId::DuplicateRestoreLineage:
         return "SA-RESTORE-001";
+    case StateAuditRuleId::SuspiciousWorkerCompletion:
+        return "SA-COMPLETION-001";
     }
     return "SA-UNKNOWN";
 }
@@ -5783,7 +5786,10 @@ void AppWindow::handleAgentTermination(const std::string& process_id) {
         if (proc->usesExecTransport()) {
             proc->finalizeFinishedRun();
         }
-        if (proc->status == AgentStatus::Error && wf_.phase != Phase::Complete) {
+        // Previously suppressed in Phase::Complete — but user follow-ups dispatch
+        // during Complete, and swallowing CLI errors here leaves the user with no
+        // signal that the follow-up actually failed. Surface the pause always.
+        if (proc->status == AgentStatus::Error) {
             std::wstring label = proc->label.empty() ? displayNameForAgentId(base_id) : proc->label;
             bool online_now = applyNetworkProbeResult(
                 wf_.network_available,
@@ -5880,7 +5886,9 @@ void AppWindow::handleAgentTermination(const std::string& process_id) {
                     kErrorColor);
 
                 // Queue for retry via the same pending-resume mechanism as exec transport.
-                if (!agent_id_for_proc.empty() && wf_.phase != Phase::Complete) {
+                // Surfacing errors in Phase::Complete matters for user follow-ups that
+                // dispatch after the main run finished.
+                if (!agent_id_for_proc.empty()) {
                     unsigned long long now_tick = static_cast<unsigned long long>(GetTickCount64());
                     PendingResume pending{
                         .prompt = wf_.legacy_prompt_bodies[proc->id],
@@ -5914,7 +5922,7 @@ void AppWindow::handleAgentTermination(const std::string& process_id) {
         }
     }
 
-    if (proc->backend == SessionBackend::ConPty && wf_.phase != Phase::Complete && proc->status == AgentStatus::Error) {
+    if (proc->backend == SessionBackend::ConPty && proc->status == AgentStatus::Error) {
         std::wstring label = proc->label.empty() ? displayNameForAgentId(base_id) : proc->label;
         addChatLine(L"System", label + L" terminal session exited unexpectedly.", kErrorColor);
         updateAgentStatus(base_id, "error");

@@ -43,6 +43,7 @@ enum class StateAuditRuleId {
     StaleCompletionReview,
     MissingReviewerTurn,
     DuplicateRestoreLineage,
+    SuspiciousWorkerCompletion,
 };
 
 struct StateAuditIssue {
@@ -62,6 +63,8 @@ inline std::string stateAuditRuleCode(StateAuditRuleId id) {
         return "SA-REVIEW-002";
     case StateAuditRuleId::DuplicateRestoreLineage:
         return "SA-RESTORE-001";
+    case StateAuditRuleId::SuspiciousWorkerCompletion:
+        return "SA-COMPLETION-001";
     }
     return "SA-UNKNOWN";
 }
@@ -1899,7 +1902,16 @@ void TeamWorkflowController::routePromptToAgent(
     if (isEranaId(agent_id)) {
         updateAgentStatus(agent_id, "commenting");
     } else if (isLeaderId(agent_id)) {
-        updateAgentStatus(agent_id, leaderBaselineStatus(agent_id));
+        // In Phase::Complete, leaderBaselineStatus returns "complete" — but the
+        // CLI is actually running a follow-up prompt right now. Show "working"
+        // so the user sees the agent is active. The tag is always user-driven
+        // in this phase (manual-followup-*), and handleCompletedPrompt resets
+        // back to "complete" via leaderBaselineStatus when the response lands.
+        if (s_.phase == Phase::Complete) {
+            updateAgentStatus(agent_id, "working");
+        } else {
+            updateAgentStatus(agent_id, leaderBaselineStatus(agent_id));
+        }
     } else if (isPrimaryWorkerId(agent_id)) {
         auto state_it = s_.worker_subplan_states.find(agent_id);
         if (state_it != s_.worker_subplan_states.end()) {
@@ -3171,6 +3183,92 @@ bool TeamWorkflowController::repairInconsistentAgentStates(StateAuditTrigger) {
     }
     if (has_duplicate_lineage) {
         delegate_->refreshRecentRestoreEntries();
+        recovered = true;
+    }
+
+    // Suspicious completion rollback: a worker flagged "finished" whose recorded
+    // final response is shorter than a trivial opening sentence almost certainly
+    // reflects a CLI crash mid-turn that the old agent_process path treated as
+    // success. Roll the worker back so leaders can redirect or re-run it.
+    //
+    // Why: Worker 1 in the 2026-04-15 v1-module-plan run crashed (SIGABRT, exit
+    // 134) after emitting only "Starting Worker 1 assignment. First, I need to
+    // understand the existing codebase structure..." (145 chars). The old code
+    // pushed that as a completed prompt, the review approved it, and the state
+    // machine locked worker-1 out of the active tree so no leader directive could
+    // reach it. A real synthesis result is hundreds of characters with artifacts
+    // discussed.
+    //
+    // How to apply: only on persisted state — we don't fire during live execution
+    // because the legitimate in-flight short responses can exist briefly before a
+    // follow-up turn extends them. We gate on: worker_finished=true AND a recorded
+    // last_completed_response below the trivial-opening threshold AND the backing
+    // workstream is accepted (confirming we've already propagated the fake win).
+    constexpr std::size_t kSuspiciousCompletionLengthThreshold = 300;
+    std::vector<std::string> suspicious_workers;
+    for (const auto& [worker_id, finished] : s_.worker_finished) {
+        if (!finished) continue;
+        auto lcr_it = s_.last_completed_response.find(worker_id);
+        if (lcr_it == s_.last_completed_response.end()) continue;
+        const std::string& response = lcr_it->second;
+        if (response.empty() || response.size() >= kSuspiciousCompletionLengthThreshold) {
+            continue;
+        }
+        const std::string workstream_id = workstreamIdForAgent(worker_id);
+        auto ws_it = workstream_id.empty() ? s_.workstreams.end()
+                                           : s_.workstreams.find(workstream_id);
+        if (ws_it == s_.workstreams.end() || !ws_it->second.accepted) {
+            continue;
+        }
+        suspicious_workers.push_back(worker_id);
+    }
+    for (const auto& worker_id : suspicious_workers) {
+        std::ostringstream detail;
+        const std::string& response = s_.last_completed_response[worker_id];
+        detail << "Rule: `" << stateAuditRuleCode(StateAuditRuleId::SuspiciousWorkerCompletion) << "`\n\n"
+               << "- Worker: `" << worker_id << "`\n"
+               << "- Recorded final response length: " << response.size() << " chars (threshold "
+               << kSuspiciousCompletionLengthThreshold << ")\n"
+               << "- Response excerpt: `" << tailExcerpt(normalizeWhitespace(response), 200) << "`\n"
+               << "- Reason: result is shorter than a trivial opening sentence; likely a mid-turn CLI crash surfaced as success.\n"
+               << "- Action: rolling back worker_finished and workstream acceptance so leaders can redirect.\n";
+        issues.push_back({
+            StateAuditRuleId::SuspiciousWorkerCompletion,
+            worker_id,
+            "Rolled back suspicious worker completion",
+            detail.str(),
+        });
+
+        s_.worker_finished[worker_id] = false;
+        s_.last_completed_response.erase(worker_id);
+        if (const auto workstream_id = workstreamIdForAgent(worker_id); !workstream_id.empty()) {
+            auto ws_it = s_.workstreams.find(workstream_id);
+            if (ws_it != s_.workstreams.end()) {
+                ws_it->second.accepted = false;
+                ws_it->second.ready_to_schedule = true;
+                ws_it->second.meta.status = "ready";
+                ws_it->second.meta.latest_rationale =
+                    "rolled back by SA-COMPLETION-001: previous result was partial (mid-turn crash)";
+                ws_it->second.meta.latest_reviewer_note.clear();
+                ws_it->second.meta.updated_tick = delegate_->currentTickMs();
+            }
+        }
+        auto subplan_it = s_.worker_subplan_states.find(worker_id);
+        if (subplan_it != s_.worker_subplan_states.end()) {
+            subplan_it->second.subworkers_launched = false;
+            subplan_it->second.synthesis_started = false;
+            subplan_it->second.active_review_round = 0;
+        }
+        if (const auto task_id = taskNodeIdForAgent(worker_id); !task_id.empty()) {
+            auto task_it = s_.task_nodes.find(task_id);
+            if (task_it != s_.task_nodes.end()) {
+                task_it->second.meta.status = "ready";
+                task_it->second.result.clear();
+                task_it->second.meta.updated_tick = delegate_->currentTickMs();
+            }
+        }
+        updateAgentStatus(worker_id, "paused");
+        markRelevantSupervisorsDirty(worker_id);
         recovered = true;
     }
 

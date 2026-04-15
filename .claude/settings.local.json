@@ -1,0 +1,22 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(mkdir -p \"C:/Users/Oleh/.claude/cache\")",
+      "Bash(mkdir -p \"C:/Users/Oleh/Documents/GitHub/Wizard_Erasmus/src/mcp/hooks\")"
+    ]
+  },
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python C:/Users/Oleh/Documents/GitHub/Wizard_Erasmus/src/mcp/hooks/trace_logger_hook.py",
+            "timeout": 3
+          }
+        ]
+      }
+    ]
+  }
+}

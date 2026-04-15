@@ -2,7 +2,8 @@
 """PreToolUse cache short-circuit hook.
 
 Reads a Claude Code PreToolUse event on stdin. For cacheable tools (Read, Grep,
-Glob, whitelisted Bash commands), checks the global cache. On hit, emits a
+Glob, whitelisted Bash commands, MCP project_detect, symbol resolution), checks
+the global cache. On hit, emits a
 hookSpecificOutput that denies the tool call but provides the cached content as
 additionalContext so Claude continues with the known-good output instead of
 re-running the tool.
@@ -65,6 +66,13 @@ _BASH_WHITELIST_EXACT = {"pwd", "whoami", "hostname", "date", "python --version"
 _BASH_DANGEROUS_SUBSTR = (">", "|", "&&", "||", ";", "&",
                            "rm ", "mv ", "cp ", "touch ", "sed -i", "echo > ")
 
+# MCP tools with deterministic, short-lived outputs worth caching.
+_MCP_CACHEABLE = {
+    "mcp__wizard__project_detect",
+    "mcp__plugin_serena_serena__find_symbol",
+    "mcp__plugin_serena_serena__get_symbols_overview",
+}
+
 
 def _classify_bash(command: str) -> bool:
     """Return True if this Bash invocation is safe to memoize."""
@@ -106,6 +114,12 @@ def _describe_input(tool_name: str, tool_input: dict) -> str:
         return str(tool_input.get("pattern") or "?")
     if tool_name == "Bash":
         return (str(tool_input.get("command") or ""))[:80]
+    if tool_name == "mcp__wizard__project_detect":
+        return str(tool_input.get("project_path") or "?")
+    if tool_name.startswith("mcp__plugin_serena_serena__"):
+        name = tool_input.get("name_path") or tool_input.get("symbol_name") or ""
+        path = tool_input.get("relative_path") or ""
+        return f"{name}" + (f" in {path}" if path else "")
     return ""
 
 
@@ -138,13 +152,13 @@ def _file_deps_for(tool_name: str, tool_input: dict) -> list[str]:
     if tool_name == "Glob":
         return []
     if tool_name == "Grep":
-        # Conservative: only try to stat the path if it's a single file; otherwise
-        # the Grep cache relies on its TTL.
         p = tool_input.get("path")
         if p and os.path.isfile(p):
             return [p]
         return []
     if tool_name == "Bash":
+        return []
+    if tool_name in _MCP_CACHEABLE:
         return []
     return []
 
@@ -158,6 +172,8 @@ def _should_cache(tool_name: str, tool_input: dict) -> bool:
         return bool(tool_input.get("pattern"))
     if tool_name == "Bash":
         return _classify_bash(tool_input.get("command", ""))
+    if tool_name in _MCP_CACHEABLE:
+        return True
     return False
 
 

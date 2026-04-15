@@ -1928,27 +1928,53 @@ void AgentProcess::startReader() {
                 status = AgentStatus::Error;
                 runFinished_ = true;
             } else if (activeTask_) {
-                // Process exited while we had an active task — treat accumulated
-                // response as final if non-empty, otherwise it's a failure.
+                // Process exited while we had an active task. A clean stream-json
+                // completion ALWAYS arrives via a type:"result" event, which clears
+                // activeTask_ before we reach this branch. So if activeTask_ is
+                // still set, the process crashed or was killed mid-turn and any
+                // accumulated response is truncated — never a final answer.
+                //
+                // Treat non-zero exit as a failed run (queue for retry/pause) and
+                // preserve a tail of the partial response in the diagnostic for
+                // user/leader context. Only accept partial content as "completed"
+                // when the process exited cleanly (code == 0) without a result
+                // event, which some legacy shells still do.
                 std::string response = trim(currentRunResponse_);
                 std::string diagnostic = trim(tailForDiagnostic(execLogBuffer_));
-                if (!response.empty()) {
-                    if (team_app::looksLikeProviderCapacityFailure(response)) {
-                        failedRun_ = FailedRun{
-                            .prompt = currentRunTask_ ? currentRunTask_->prompt : std::string(),
-                            .tag = activeTask_->tag,
-                            .detail = response,
-                            .exit_code = code,
-                            .likely_transient = false,
-                        };
-                        status = AgentStatus::Error;
-                    } else {
-                        completedPrompts_.push_back({
-                            .tag = activeTask_->tag,
-                            .response = response,
-                        });
-                        failedRun_.reset();
+                if (!response.empty() && team_app::looksLikeProviderCapacityFailure(response)) {
+                    failedRun_ = FailedRun{
+                        .prompt = currentRunTask_ ? currentRunTask_->prompt : std::string(),
+                        .tag = activeTask_->tag,
+                        .detail = response,
+                        .exit_code = code,
+                        .likely_transient = false,
+                    };
+                    status = AgentStatus::Error;
+                } else if (code != 0) {
+                    std::string detail = "stream-json process crashed mid-turn (exit " +
+                                         std::to_string(code) + ")";
+                    if (!diagnostic.empty()) {
+                        detail += "; diagnostic: " + diagnostic;
                     }
+                    if (!response.empty()) {
+                        detail += "; partial response: " +
+                                  team_app::tailExcerpt(team_app::normalizeWhitespace(response), 240);
+                    }
+                    failedRun_ = FailedRun{
+                        .prompt = currentRunTask_ ? currentRunTask_->prompt : std::string(),
+                        .tag = activeTask_->tag,
+                        .detail = detail,
+                        .exit_code = code,
+                        .likely_transient = looksTransientCodexFailure(diagnostic) ||
+                                            looksTransientCodexFailure(detail),
+                    };
+                    status = AgentStatus::Error;
+                } else if (!response.empty()) {
+                    completedPrompts_.push_back({
+                        .tag = activeTask_->tag,
+                        .response = response,
+                    });
+                    failedRun_.reset();
                 } else {
                     failedRun_ = FailedRun{
                         .prompt = currentRunTask_ ? currentRunTask_->prompt : std::string(),
