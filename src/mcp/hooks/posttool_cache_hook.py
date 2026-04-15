@@ -50,8 +50,8 @@ _MCP_CACHEABLE = {
 
 _TTL_BY_TOOL = {
     "Read": 0,
-    "Grep": 300,
-    "Glob": 120,
+    "Grep": 600,
+    "Glob": 300,
     "Bash": 60,
     "mcp__wizard__project_detect": 600,
     "mcp__plugin_serena_serena__find_symbol": 300,

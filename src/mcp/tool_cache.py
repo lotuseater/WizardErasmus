@@ -298,6 +298,7 @@ def put(
         except Exception:
             c.execute("ROLLBACK")
             raise
+        _maybe_evict()
     except Exception:
         pass
 
@@ -382,6 +383,97 @@ def invalidate_by_project(
         return deleted
     except Exception:
         return 0
+
+
+def invalidate_by_dir(
+    project_dir: str,
+    affected_dir: str,
+    tool_names: tuple[str, ...] = ("Grep", "Glob", "Bash"),
+) -> int:
+    """Purge entries whose search scope overlaps `affected_dir`.
+
+    For entries with an explicit path in canonical_input, only invalidate
+    when the entry's path is an ancestor of affected_dir or vice versa.
+    Entries without a discoverable path are conservatively purged.
+    """
+    if not project_dir or not affected_dir:
+        return 0
+    try:
+        norm_proj = _normalize_path(project_dir)
+        norm_dir = _normalize_path(affected_dir).rstrip("/") + "/"
+        c = _conn()
+        names = tuple(tool_names)
+        placeholders = ",".join("?" * len(names))
+        rows = c.execute(
+            f"SELECT key, canonical_input FROM tool_cache "
+            f"WHERE project_dir = ? AND tool_name IN ({placeholders})",
+            (norm_proj, *names),
+        ).fetchall()
+        if not rows:
+            return 0
+        keys_to_delete: list[str] = []
+        for key, ci in rows:
+            entry_path = ""
+            try:
+                args = json.loads(ci)
+                raw = args.get("path") or ""
+                if raw:
+                    entry_path = _normalize_path(raw).rstrip("/") + "/"
+            except Exception:
+                pass
+            if not entry_path:
+                keys_to_delete.append(key)
+                continue
+            if norm_dir.startswith(entry_path) or entry_path.startswith(norm_dir):
+                keys_to_delete.append(key)
+        if not keys_to_delete:
+            return 0
+        ph = ",".join("?" * len(keys_to_delete))
+        deleted = c.execute(
+            f"DELETE FROM tool_cache WHERE key IN ({ph})",
+            keys_to_delete,
+        ).rowcount
+        _bump_invalidations(deleted)
+        return deleted
+    except Exception:
+        return 0
+
+
+_EVICT_THRESHOLD = 5000
+_EVICT_RATIO = 0.20
+_EVICT_ZERO_HIT_DAYS = 7
+_last_evict_check = 0.0
+_EVICT_CHECK_INTERVAL = 60
+
+
+def _maybe_evict() -> None:
+    global _last_evict_check
+    now = time.time()
+    if now - _last_evict_check < _EVICT_CHECK_INTERVAL:
+        return
+    _last_evict_check = now
+    try:
+        c = _conn()
+        count = c.execute("SELECT COUNT(*) FROM tool_cache").fetchone()[0]
+        if count <= _EVICT_THRESHOLD:
+            return
+        cutoff = now - _EVICT_ZERO_HIT_DAYS * 86400
+        c.execute(
+            "DELETE FROM tool_cache WHERE hit_count = 0 AND created_at < ?",
+            (cutoff,),
+        )
+        remaining = c.execute("SELECT COUNT(*) FROM tool_cache").fetchone()[0]
+        if remaining > _EVICT_THRESHOLD:
+            to_delete = int(remaining * _EVICT_RATIO)
+            c.execute(
+                "DELETE FROM tool_cache WHERE key IN ("
+                "  SELECT key FROM tool_cache ORDER BY last_hit_at ASC LIMIT ?"
+                ")",
+                (to_delete,),
+            )
+        c.execute("PRAGMA incremental_vacuum")
+    except Exception:
+        pass
 
 
 def stats(since_days: int = 7) -> dict:

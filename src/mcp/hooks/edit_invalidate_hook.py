@@ -357,6 +357,16 @@ def main() -> None:
         if proj:
             if scope == "all":
                 total_project = tool_cache.invalidate_by_project(proj, tool_names=None)
+            elif paths:
+                dirs_seen: set[str] = set()
+                for p in paths:
+                    try:
+                        parent = str(Path(p).resolve().parent)
+                    except Exception:
+                        parent = ""
+                    if parent and parent not in dirs_seen:
+                        dirs_seen.add(parent)
+                        total_project += tool_cache.invalidate_by_dir(proj, parent)
             else:
                 total_project = tool_cache.invalidate_by_project(proj)
 
