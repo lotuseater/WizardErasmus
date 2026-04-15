@@ -72,8 +72,11 @@ def main():
     if not built and edited_extensions & {".cpp", ".h", ".hpp", ".c", ".rs"}:
         parts.append("Also consider smart_build to verify compilation.")
 
-    # Disabled: warn instead of block
-    output = {"decision": "allow", "reason": " ".join(parts)}
+    # Disabled: warn instead of block.
+    # Stop-hook schema only accepts decision="approve"|"block", so we surface
+    # the warning via systemMessage (non-blocking) and exit 0 to allow the stop.
+    _session_end_housekeeping(state)
+    output = {"systemMessage": " ".join(parts)}
     print(json.dumps(output))
     clear_session_state(cwd, session_id)
     sys.exit(0)

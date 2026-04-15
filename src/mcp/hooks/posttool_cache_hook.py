@@ -46,6 +46,32 @@ _TTL_BY_TOOL = {
     "Bash": 60,
 }
 
+_LOG_ENABLED = os.environ.get("WIZARD_CLAUDE_CACHE_LOG", "1") != "0"
+
+
+def _log(msg: str) -> None:
+    if not _LOG_ENABLED:
+        return
+    try:
+        sys.stderr.write(msg.rstrip("\n") + "\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
+def _describe_input(tool_name: str, tool_input: dict) -> str:
+    if tool_name == "Read":
+        return str(tool_input.get("file_path") or "?")
+    if tool_name == "Grep":
+        pat = str(tool_input.get("pattern") or "?")
+        path = str(tool_input.get("path") or "")
+        return f"{pat!r}" + (f" in {path}" if path else "")
+    if tool_name == "Glob":
+        return str(tool_input.get("pattern") or "?")
+    if tool_name == "Bash":
+        return (str(tool_input.get("command") or ""))[:80]
+    return ""
+
 
 def _classify_bash(command: str) -> bool:
     c = (command or "").strip()
@@ -161,6 +187,10 @@ def main() -> None:
             file_deps=_file_deps(tool_name, tool_input),
             project_dir=project_dir,
             ttl=ttl,
+        )
+        _log(
+            f"[cache-store] {tool_name} {_describe_input(tool_name, tool_input)}"
+            f" size={len(output)}B ttl={ttl}s"
         )
     except Exception:
         pass

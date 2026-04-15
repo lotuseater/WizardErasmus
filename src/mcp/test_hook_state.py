@@ -154,5 +154,8 @@ def test_stop_hook_clears_state_after_allow_warning(tmp_path, monkeypatch):
         },
     )
 
-    assert result["decision"] == "allow"
+    # Stop-hook schema only accepts decision="approve"|"block"; the guard
+    # warns via systemMessage (non-blocking) and exits 0 so the stop proceeds.
+    assert "decision" not in result
+    assert "without running tests" in result["systemMessage"]
     assert not os.path.exists(hook_utils.session_state_path(cwd, session_id))

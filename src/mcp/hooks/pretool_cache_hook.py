@@ -82,6 +82,33 @@ def _classify_bash(command: str) -> bool:
     return False
 
 
+_LOG_ENABLED = os.environ.get("WIZARD_CLAUDE_CACHE_LOG", "1") != "0"
+
+
+def _log(msg: str) -> None:
+    if not _LOG_ENABLED:
+        return
+    try:
+        sys.stderr.write(msg.rstrip("\n") + "\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
+def _describe_input(tool_name: str, tool_input: dict) -> str:
+    if tool_name == "Read":
+        return str(tool_input.get("file_path") or "?")
+    if tool_name == "Grep":
+        pat = str(tool_input.get("pattern") or "?")
+        path = str(tool_input.get("path") or "")
+        return f"{pat!r}" + (f" in {path}" if path else "")
+    if tool_name == "Glob":
+        return str(tool_input.get("pattern") or "?")
+    if tool_name == "Bash":
+        return (str(tool_input.get("command") or ""))[:80]
+    return ""
+
+
 def _emit_allow() -> None:
     # Claude Code's PreToolUse schema rejects {"decision":"allow"} (not a valid
     # enum value). The documented way to signal "don't intervene" is to emit
@@ -165,6 +192,7 @@ def main() -> None:
         key = tool_cache.canonical_key(tool_name, tool_input)
         hit = tool_cache.get(key)
         if hit is None:
+            _log(f"[cache-miss] {tool_name} {_describe_input(tool_name, tool_input)}")
             _emit_allow()
             return
 
@@ -172,6 +200,10 @@ def main() -> None:
         # shortcut, not a policy block. The model should understand: the content
         # IS available; use it; don't treat this as denied access.
         age_s = max(0.0, hit.last_hit_at - hit.created_at)
+        _log(
+            f"[cache-hit] {tool_name} {_describe_input(tool_name, tool_input)}"
+            f" age={int(age_s)}s size={hit.bytes_out}B hits={hit.hit_count}"
+        )
         reason = (
             f"Cached tool result reused (tool_cache). This {tool_name} call "
             f"was memoized {int(age_s)}s ago against identical inputs and "
