@@ -6,6 +6,7 @@ Tables: instances, magichat_messages, progress_snapshots, instance_tasks
 """
 
 import json
+import math
 import sqlite3
 import os
 import time
@@ -455,6 +456,7 @@ def init_db(db_path: str = None):
             ("review_interval", "REAL", "1.0"),
             ("next_review", "INTEGER", "NULL"),
             ("embedding", "BLOB", "NULL"),
+            ("last_decayed_at", "INTEGER", "NULL"),
             # v9: cross-instance memory sharing
             ("instance_id", "TEXT", "NULL"),
             ("visibility", "TEXT", "'global'"),
@@ -821,8 +823,9 @@ def _freshness_score(m: dict, now: int, day_ms: int) -> float:
 
 
 def _build_filter_clause(memory_type, category, project_scope):
-    """Build WHERE conditions for type/category/scope filtering."""
-    conditions = ["epistemic_status NOT IN ('disproven', 'superseded')"]
+    """Build WHERE conditions for type/category/scope filtering.
+    Truth status penalties are applied in scoring instead of hard-filtering."""
+    conditions = []
     params = []
     if memory_type:
         conditions.append("memory_type = ?")
@@ -947,10 +950,18 @@ def recall_memories(query: str = None, memory_type: str = None,
                         continue
                     rrf = rrf_scores[mid]
                     freshness = _freshness_score(m, now, day_ms)
-                    # Blend RRF with freshness and confidence
-                    score = (rrf * 0.7 + m.get("confidence", 0.5) * 0.01) * max(freshness, 0.05)
-                    if m.get("use_count", 0) > 5:
-                        score += 0.001
+                    conf = m.get("confidence", 0.5)
+                    # Salience floor: high-confidence memories resist freshness decay
+                    if conf > 0.8:
+                        freshness = max(freshness, 0.3)
+                    score = (rrf * 0.62 + conf * 0.08) * max(freshness, 0.05)
+                    score += math.log1p(m.get("use_count", 0) or 0) / math.log(8) * 0.04
+                    # Truth status penalties (soft filter, not hard exclusion)
+                    es = m.get("epistemic_status", "believed")
+                    if es == "superseded":
+                        score *= 0.70
+                    elif es == "disproven":
+                        score *= 0.50
                     m["_score"] = round(score, 6)
                     m["_semantic_sim"] = round(1.0 - (vec_rows[vec_rank[mid] - 1]["distance"]
                                                       if mid in vec_rank else 1.0), 3)
@@ -1032,10 +1043,17 @@ def recall_memories(query: str = None, memory_type: str = None,
                 # Boost if also found by FTS5
                 fts_boost = 0.1 if m["id"] in fts_ids else 0.0
                 relevance = semantic_sim * 0.7 + keyword_score * 0.3 + fts_boost
+                conf = m.get("confidence", 0.5)
                 freshness = _freshness_score(m, now, day_ms)
-                score = (relevance * 0.8 + m.get("confidence", 0.5) * 0.2) * max(freshness, 0.05)
-                if m.get("use_count", 0) > 5:
-                    score += 0.05
+                if conf > 0.8:
+                    freshness = max(freshness, 0.3)
+                score = (relevance * 0.8 + conf * 0.2) * max(freshness, 0.05)
+                score += math.log1p(m.get("use_count", 0) or 0) / math.log(8) * 0.04
+                es = m.get("epistemic_status", "believed")
+                if es == "superseded":
+                    score *= 0.70
+                elif es == "disproven":
+                    score *= 0.50
                 m["_score"] = round(score, 3)
                 m["_semantic_sim"] = round(semantic_sim, 3)
                 scored.append(m)
@@ -1049,10 +1067,17 @@ def recall_memories(query: str = None, memory_type: str = None,
                     matches = sum(1 for w in query_words if w in searchable)
                     keyword_score = matches / len(query_words)
                 fts_boost = 0.1 if m["id"] in fts_ids else 0.0
+                conf = m.get("confidence", 0.5)
                 freshness = _freshness_score(m, now, day_ms)
-                score = ((keyword_score + fts_boost) * 0.8 + m.get("confidence", 0.5) * 0.2) * max(freshness, 0.05)
-                if m.get("use_count", 0) > 5:
-                    score += 0.05
+                if conf > 0.8:
+                    freshness = max(freshness, 0.3)
+                score = ((keyword_score + fts_boost) * 0.8 + conf * 0.2) * max(freshness, 0.05)
+                score += math.log1p(m.get("use_count", 0) or 0) / math.log(8) * 0.04
+                es = m.get("epistemic_status", "believed")
+                if es == "superseded":
+                    score *= 0.70
+                elif es == "disproven":
+                    score *= 0.50
                 m["_score"] = round(score, 3)
                 m["_semantic_sim"] = 0.0
                 scored.append(m)
@@ -1084,10 +1109,17 @@ def recall_memories(query: str = None, memory_type: str = None,
                             m = dict(row)
                             m.pop("embedding", None)
                             bm25 = rank_map.get(m["id"], 0.0)
+                            conf = m.get("confidence", 0.5)
                             freshness = _freshness_score(m, now, day_ms)
-                            score = (bm25 * 0.5 + m.get("confidence", 0.5) * 0.2) * max(freshness, 0.05)
-                            if m.get("use_count", 0) > 5:
-                                score += 0.1
+                            if conf > 0.8:
+                                freshness = max(freshness, 0.3)
+                            score = (bm25 * 0.5 + conf * 0.2) * max(freshness, 0.05)
+                            score += math.log1p(m.get("use_count", 0) or 0) / math.log(8) * 0.04
+                            es = m.get("epistemic_status", "believed")
+                            if es == "superseded":
+                                score *= 0.70
+                            elif es == "disproven":
+                                score *= 0.50
                             m["_score"] = round(score, 3)
                             scored.append(m)
                 except sqlite3.OperationalError:
@@ -1120,10 +1152,17 @@ def recall_memories(query: str = None, memory_type: str = None,
                         searchable = f"{m.get('title', '')} {m.get('content', '')} {m.get('keywords', '')}".lower()
                         matches = sum(1 for w in query_words if w in searchable)
                         score += (matches / len(query_words)) * 0.5
+                    conf = m.get("confidence", 0.5)
                     freshness = _freshness_score(m, now, day_ms)
+                    if conf > 0.8:
+                        freshness = max(freshness, 0.3)
                     score *= max(freshness, 0.05)
-                    if m.get("use_count", 0) > 5:
-                        score += 0.1
+                    score += math.log1p(m.get("use_count", 0) or 0) / math.log(8) * 0.04
+                    es = m.get("epistemic_status", "believed")
+                    if es == "superseded":
+                        score *= 0.70
+                    elif es == "disproven":
+                        score *= 0.50
                     m["_score"] = round(score, 3)
                     scored.append(m)
 
@@ -1296,29 +1335,35 @@ def decay_memories(max_age_days: int = 180, min_confidence: float = 0.1,
     import math
     now = int(time.time() * 1000)
     day_ms = 86400000
+    hour_ms = 3600000
     with get_db(db_path) as conn:
         # Get memories that haven't been accessed recently
+        # Skip memories already decayed within the last hour
         stale_threshold = now - 7 * day_ms
+        decay_skip = now - hour_ms
         rows = conn.execute(
-            "SELECT id, confidence, strength, last_accessed, created_at "
-            "FROM structured_memory WHERE last_accessed < ? AND confidence > ?",
-            (stale_threshold, min_confidence)
+            "SELECT id, confidence, decay_rate, use_count, last_accessed, created_at, "
+            "last_decayed_at "
+            "FROM structured_memory WHERE last_accessed < ? AND confidence > ? "
+            "AND (last_decayed_at IS NULL OR last_decayed_at < ?)",
+            (stale_threshold, min_confidence, decay_skip)
         ).fetchall()
 
-        # Compute all new confidence values in Python (EXP not native in SQLite)
+        # Use-count-aware decay: frequent memories resist forgetting
         updates = []
         for row in rows:
             age_days = (now - (row["last_accessed"] or row["created_at"] or now)) / day_ms
-            strength = row["strength"] or 1.0
-            retention = math.exp(-age_days / max(strength, 0.1))
+            dr = row["decay_rate"] or 0.1
+            uc = row["use_count"] or 0
+            retention = math.exp(-(age_days * dr) / (1 + math.log1p(uc)))
             new_conf = max(min_confidence, row["confidence"] * retention)
             if new_conf < row["confidence"]:
-                updates.append((round(new_conf, 4), row["id"]))
+                updates.append((round(new_conf, 4), now, row["id"]))
 
-        # Batch UPDATE — single executemany instead of N individual UPDATEs
+        # Batch UPDATE with last_decayed_at timestamp
         if updates:
             conn.executemany(
-                "UPDATE structured_memory SET confidence = ? WHERE id = ?",
+                "UPDATE structured_memory SET confidence = ?, last_decayed_at = ? WHERE id = ?",
                 updates
             )
 
@@ -2858,7 +2903,7 @@ def discover_implicit_associations(db_path: str = None) -> list[dict]:
             existing_edges.add((min(e["source_id"], e["target_id"]),
                                 max(e["source_id"], e["target_id"])))
 
-        # Find keyword overlap — pure in-memory, zero DB queries
+        # Find keyword overlap — Jaccard threshold + edge cap
         candidates = []
         for i, m1 in enumerate(memories):
             kw1 = kw_map[m1["id"]]
@@ -2869,18 +2914,19 @@ def discover_implicit_associations(db_path: str = None) -> list[dict]:
                 if not kw2:
                     continue
                 shared = kw1 & kw2
-                if len(shared) >= 2:
+                jaccard = len(shared) / max(len(kw1 | kw2), 1)
+                if jaccard >= 0.22:
                     pair = (min(m1["id"], m2["id"]), max(m1["id"], m2["id"]))
                     if pair not in existing_edges:
                         candidates.append({
                             "memory_1": {"id": m1["id"], "title": m1["title"]},
                             "memory_2": {"id": m2["id"], "title": m2["title"]},
                             "shared_keywords": list(shared),
-                            "overlap_score": len(shared) / max(len(kw1 | kw2), 1),
+                            "overlap_score": jaccard,
                         })
 
         candidates.sort(key=lambda c: c["overlap_score"], reverse=True)
-        return candidates[:15]
+        return candidates[:5]
 
 
 # ── Dung's Argumentation Framework (grounded extension) ──────────────
