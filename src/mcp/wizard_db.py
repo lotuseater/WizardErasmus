@@ -1669,6 +1669,12 @@ def wm_clear(session_id: str, db_path: str = None):
                      (session_id,))
 
 
+def wm_clear_all(db_path: str = None):
+    """Clear all working memory entries (e.g., at session start)."""
+    with get_db(db_path) as conn:
+        conn.execute("DELETE FROM working_memory")
+
+
 def wm_update_relevance(wm_id: int, relevance: float, db_path: str = None):
     """Update relevance of a working memory item."""
     with get_db(db_path) as conn:
@@ -2102,6 +2108,36 @@ def find_matching_pattern(step_prefix: str, db_path: str = None) -> list[dict]:
             (f'["{step_prefix}%',)
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+def recall_procedure(query: str, db_path: str = None) -> list[dict]:
+    """Look up compiled procedures by exact name, prefix match, or keyword search.
+    Returns a list of matching patterns sorted by success_count."""
+    # Exact name match
+    patterns = get_compiled_patterns(db_path=db_path)
+    exact = [p for p in patterns if p["pattern_name"] == query]
+    if exact:
+        return exact
+
+    # Prefix match on first step
+    prefix = find_matching_pattern(query, db_path=db_path)
+    if prefix:
+        return prefix
+
+    # Keyword search: match query words against pattern_name
+    query_words = {w.lower() for w in query.split() if len(w) >= 3}
+    if query_words:
+        scored = []
+        for p in patterns:
+            name_words = {w.lower() for w in p["pattern_name"].split("_")}
+            overlap = len(query_words & name_words)
+            if overlap > 0:
+                scored.append((overlap, p))
+        scored.sort(key=lambda x: (-x[0], -x[1].get("success_count", 0)))
+        if scored:
+            return [s[1] for s in scored[:5]]
+
+    return []
 
 
 # ── Impasse operations (SOAR-style) ─────────────────────────────────

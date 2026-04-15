@@ -3165,6 +3165,12 @@ def tool_run_cognitive_workflow(args):
 
     # ── session_start: messages + recall + context + consolidation ─────
     if workflow_name == "session_start":
+        # Clear stale working memory from previous sessions
+        try:
+            db().wm_clear_all()
+        except Exception:
+            pass
+
         results["magichat"] = tool_check_magichat_messages({})
 
         results["recent_memories"] = tool_recall_memories({
@@ -3173,7 +3179,7 @@ def tool_run_cognitive_workflow(args):
 
         results["instances"] = tool_list_instances({})
 
-        # NEW: Check for open impasses from previous sessions
+        # Check for open impasses from previous sessions
         open_impasses = db().get_open_impasses()
         if open_impasses:
             results["open_impasses"] = [{
@@ -3183,7 +3189,7 @@ def tool_run_cognitive_workflow(args):
                 "attempts": i["attempts"],
             } for i in open_impasses[:3]]
 
-        # NEW: Report compiled procedures count
+        # Report compiled procedures count
         compiled = db().get_compiled_patterns()
         results["compiled_procedures"] = len(compiled)
 
@@ -3192,6 +3198,17 @@ def tool_run_cognitive_workflow(args):
                 "task_description": task,
                 "domain": args.get("domain"),
             })
+            # Look for compiled procedures matching the task
+            try:
+                matching = db().find_matching_pattern(task)
+                if matching:
+                    results["matching_procedures"] = [{
+                        "pattern": p["pattern_name"],
+                        "steps": json.loads(p["steps"]),
+                        "success_count": p["success_count"],
+                    } for p in matching[:3]]
+            except Exception:
+                pass
 
         try:
             results["consolidation"] = tool_memory_consolidate({})
@@ -4881,35 +4898,25 @@ def tool_record_procedure(args):
       ["query"])
 def tool_recall_procedure(args):
     query = args["query"]
-    # Try exact name match first
-    patterns = db().get_compiled_patterns()
-    exact = [p for p in patterns if p["pattern_name"] == query]
-    if exact:
-        p = exact[0]
+    matches = db().recall_procedure(query=query)
+    if matches:
+        first = matches[0]
         return {
             "status": "ok",
             "found": True,
-            "pattern": p["pattern_name"],
-            "steps": json.loads(p["steps"]),
-            "success_count": p["success_count"],
-            "fail_count": p["fail_count"],
-            "message": f"Compiled procedure found ({p['success_count']} successes). Follow these steps."
-        }
-
-    # Try prefix match
-    prefix_matches = db().find_matching_pattern(query)
-    if prefix_matches:
-        return {
-            "status": "ok",
-            "found": True,
-            "matches": [{
+            "pattern": first["pattern_name"],
+            "steps": json.loads(first["steps"]),
+            "success_count": first["success_count"],
+            "fail_count": first.get("fail_count", 0),
+            "message": f"Compiled procedure found ({first['success_count']} successes). Follow these steps.",
+            "additional_matches": [{
                 "pattern": p["pattern_name"],
                 "steps": json.loads(p["steps"]),
                 "success_count": p["success_count"]
-            } for p in prefix_matches]
+            } for p in matches[1:4]]
         }
 
-    # Try memory search
+    # Fall back to procedural memory search
     memories = db().recall_memories(query=query, memory_type="procedural", max_results=3)
     if memories:
         return {
