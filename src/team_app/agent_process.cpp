@@ -1583,6 +1583,11 @@ void AgentProcess::processStreamJsonLineLocked(std::string line) {
                         currentRunResponse_ += text;
                         appendPlainLocked(text);
                     }
+                } else if (delta_type == "thinking_delta") {
+                    std::string thought = delta.value("thinking", "");
+                    if (!thought.empty()) {
+                        appendPlainLocked(thought);
+                    }
                 }
             }
             return;
@@ -1598,16 +1603,25 @@ void AgentProcess::processStreamJsonLineLocked(std::string line) {
             return;
         }
         if (inner_type == "content_block_start") {
-            // Tool use events — show a summary line.
+            // Surface tool_use and thinking blocks as terminal markers so the
+            // user sees the same cadence Claude shows in cmd/VS Code.
             if (inner.contains("content_block")) {
                 const auto& block = inner["content_block"];
-                if (block.value("type", "") == "tool_use") {
+                const std::string block_type = block.value("type", "");
+                if (block_type == "tool_use") {
                     appendPlainLocked("[Claude] tool: " + block.value("name", "unknown") + "\n");
+                } else if (block_type == "thinking") {
+                    appendPlainLocked("\n[thinking]\n");
+                    inThinkingBlock_ = true;
                 }
             }
             return;
         }
         if (inner_type == "content_block_stop") {
+            if (inThinkingBlock_) {
+                appendPlainLocked("\n[/thinking]\n");
+                inThinkingBlock_ = false;
+            }
             return;
         }
         return;

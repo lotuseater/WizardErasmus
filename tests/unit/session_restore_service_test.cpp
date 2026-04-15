@@ -475,6 +475,63 @@ TEST(SessionRestoreServiceTest, LoadRestoreStateKeepsProviderCapacityPauseManual
     EXPECT_EQ(restored->wf.pending_agent_resumes.at("erasmus").queued_tick, 2222u);
 }
 
+TEST(SessionRestoreServiceTest, LoadRestoreStateResetsExhaustedRetryStateOnRestart) {
+    // Prior session exhausted automatic retries and wrote automatic_retry=false
+    // plus a non-zero resume_attempts. A restart is an implicit "try again"
+    // from the user, so the restore should reset that bookkeeping — otherwise
+    // the periodic resume tick never pokes the agent and the user has to type
+    // "go on" by hand for every restored paused agent.
+    const auto temp_root = std::filesystem::temp_directory_path() /
+                           "wizard_restore_reset_exhausted";
+    std::filesystem::remove_all(temp_root);
+    std::filesystem::create_directories(temp_root);
+    const auto state_path = temp_root / "session_restore.json";
+
+    const nlohmann::json payload = {
+        {"version", 1},
+        {"session_id", "sess-exhausted"},
+        {"pending_agent_resumes",
+         {
+             {"worker-1",
+              {
+                  {"prompt", "pick up where you left off"},
+                  {"tag", "worker-tag"},
+                  {"detail",
+                   "Launcher refused to start. Automatic retry exhausted after 3 attempts; "
+                   "waiting for manual resume or leader redirection."},
+                  {"automatic_retry", false},
+                  {"resume_attempts", 3},
+              }},
+         }},
+    };
+
+    std::ofstream output(state_path, std::ios::binary);
+    output << payload.dump();
+    output.close();
+
+    team_app::SessionRestoreService service;
+    const auto restored = service.loadRestoreState({
+        .state_path = state_path,
+        .fallback_session_id = "fallback-session",
+        .current_tick_ms = 9999,
+        .erana_enabled = true,
+        .derive_session_title =
+            [](const std::string&, const std::string&) {
+                return std::string("Exhausted Retry");
+            },
+        .launch_profile_from_json = launchProfileFromJsonForTest,
+        .is_recoverable_failed_turn =
+            [](std::string_view) { return false; },  // prove reset doesn't depend on the classifier
+    });
+
+    ASSERT_TRUE(restored.has_value());
+    ASSERT_TRUE(restored->wf.pending_agent_resumes.contains("worker-1"));
+    const auto& resume = restored->wf.pending_agent_resumes.at("worker-1");
+    EXPECT_TRUE(resume.automatic_retry);
+    EXPECT_EQ(resume.resume_attempts, 0);
+    EXPECT_EQ(resume.next_retry_tick, 0u);
+}
+
 TEST(SessionRestoreServiceTest, LoadRestoreStateReclassifiesStaleRunningSnapshotAsAbrupt) {
     const auto dir = uniqueTempDir("wizard_session_restore_running");
     const auto state_path = dir / "session_restore.json";

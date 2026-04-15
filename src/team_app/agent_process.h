@@ -152,6 +152,7 @@ private:
     std::string sessionThreadId_;
     std::string streamJsonSessionId_;
     std::string currentRunResponse_;
+    bool inThinkingBlock_ = false;
     std::string jsonLineBuffer_;
     std::string execLogBuffer_;
     std::string startupFailureDetail_;

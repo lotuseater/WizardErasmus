@@ -168,6 +168,7 @@ nlohmann::json serializeLaunchProfile(const LaunchProfile& profile) {
         {"preset", launchPresetNamePortable(normalized.preset)},
         {"use_default", normalized.use_default},
         {"follow_default_launcher", normalized.follow_default_launcher},
+        {"user_explicit", normalized.user_explicit},
         {"command", normalized.command},
         {"args", normalized.args},
         {"model", normalized.model},
@@ -186,6 +187,7 @@ LaunchProfile deserializeLaunchProfile(const nlohmann::json& payload) {
     profile.use_default = payload.value("use_default", profile.use_default);
     profile.follow_default_launcher =
         payload.value("follow_default_launcher", profile.follow_default_launcher);
+    profile.user_explicit = payload.value("user_explicit", profile.user_explicit);
     profile.command = payload.value("command", std::string{});
     profile.args = payload.value("args", std::string{});
     profile.model = payload.value("model", std::string{});
@@ -450,6 +452,27 @@ std::string resolvedLaunchCommandPreviewPortable(const LaunchProfile& profile) {
         return "gemini";
     }
     return {};
+}
+
+bool launchProfileSharesLauncherIdentityPortable(const LaunchProfile& a,
+                                                 const LaunchProfile& b) {
+    return a.preset == b.preset &&
+        a.command == b.command &&
+        a.args == b.args &&
+        a.dangerous_mode == b.dangerous_mode &&
+        a.interactive_backend == b.interactive_backend &&
+        a.wizard_bridge_mode == b.wizard_bridge_mode;
+}
+
+bool shouldFollowDefaultLauncherHeuristicPortable(
+    const std::string& agent_id,
+    const LaunchProfile& override_profile,
+    const LaunchProfile& reference_default) {
+    const bool is_managed_role = isSubworkerId(agent_id) || isLeaderId(agent_id);
+    return is_managed_role &&
+        !override_profile.use_default &&
+        !override_profile.follow_default_launcher &&
+        launchProfileSharesLauncherIdentityPortable(override_profile, reference_default);
 }
 
 } // namespace team_app

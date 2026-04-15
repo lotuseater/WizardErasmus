@@ -1788,12 +1788,7 @@ bool isClaudeFamilyPreset(LaunchPreset preset) {
 }
 
 bool launchProfileSharesLauncherIdentity(const LaunchProfile& lhs, const LaunchProfile& rhs) {
-    return lhs.preset == rhs.preset &&
-        lhs.command == rhs.command &&
-        lhs.args == rhs.args &&
-        lhs.dangerous_mode == rhs.dangerous_mode &&
-        lhs.interactive_backend == rhs.interactive_backend &&
-        lhs.wizard_bridge_mode == rhs.wizard_bridge_mode;
+    return team_app::launchProfileSharesLauncherIdentityPortable(lhs, rhs);
 }
 
 std::string normalizeModelForPreset(std::string model, LaunchPreset preset) {
@@ -1829,10 +1824,8 @@ std::string normalizeModelForPreset(std::string model, LaunchPreset preset) {
 bool shouldFollowDefaultLauncherHeuristic(const std::string& agent_id,
                                           const LaunchProfile& override,
                                           const LaunchProfile& reference_default) {
-    return isSubworkerId(agent_id) &&
-        !override.use_default &&
-        !override.follow_default_launcher &&
-        launchProfileSharesLauncherIdentity(override, reference_default);
+    return team_app::shouldFollowDefaultLauncherHeuristicPortable(
+        agent_id, override, reference_default);
 }
 
 bool launchProfileNeedsFreshSession(const LaunchProfile& current, const LaunchProfile& desired) {
@@ -3547,10 +3540,22 @@ LaunchProfile AppWindow::profileForAgent(const std::string& agent_id) const {
 }
 
 void AppWindow::syncOverridesWithDefaultLauncher(const LaunchProfile& previous_default) {
+    const bool shared_identity_changed =
+        !launchProfileSharesLauncherIdentity(previous_default, default_profile_);
     for (auto& [agent_id, profile] : agent_overrides_) {
-        if (shouldFollowDefaultLauncherHeuristic(agent_id, profile, previous_default)) {
-            profile.follow_default_launcher = true;
+        if (!shouldFollowDefaultLauncherHeuristic(agent_id, profile, previous_default)) {
+            continue;
         }
+        profile.follow_default_launcher = true;
+        if (!shared_identity_changed || isSubworkerId(agent_id)) {
+            continue;
+        }
+        addChatLine(
+            L"System",
+            displayNameForAgentId(agent_id) +
+                L" launcher now follows the shared default (" +
+                toWide(launchPresetName(default_profile_.preset)) + L").",
+            kDimText);
     }
 }
 
@@ -3583,6 +3588,7 @@ void AppWindow::applyProfileToAgent(const std::string& agent_id, const LaunchPro
 
     LaunchProfile resolved = profile;
     resolved.use_default = false;
+    resolved.user_explicit = true;  // user picked this preset via the UI — block auto-failover from clobbering it.
     if (resolved.follow_default_launcher) {
         resolved.model = normalizeModelForPreset(resolved.model, default_profile_.preset);
     }
@@ -3600,6 +3606,19 @@ void AppWindow::applyProfileToAgent(const std::string& agent_id, const LaunchPro
 
 bool AppWindow::switchAgentToCodexOverride(const std::string& agent_id) {
     if (agent_id.empty() || !codexCliAvailablePortable()) {
+        return false;
+    }
+
+    // Respect user's explicit launcher choice — don't let auto-failover silently
+    // revert it. The user can still manually switch if they want to.
+    if (auto it = agent_overrides_.find(agent_id);
+        it != agent_overrides_.end() && it->second.user_explicit &&
+        it->second.preset != LaunchPreset::Codex) {
+        addChatLine(L"System",
+            displayNameForAgentId(agent_id) +
+                L" stayed on " + toWide(launchPresetName(it->second.preset)) +
+                L" (user-selected) despite a capacity-limit failover attempt.",
+            kDimText);
         return false;
     }
 
@@ -4014,6 +4033,15 @@ void AppWindow::onTimer(UINT_PTR id) {
     }
     case IDT_NETWORK:
         monitorConnectivityAndResume();
+        // Paused agents whose cooldown has elapsed need a periodic poke — the
+        // only other automatic triggers (network recovery, deferred-restore
+        // timer, manual "go on") don't fire during normal operation, so
+        // without this call a paused agent sits forever until the user types
+        // "go on". monitorConnectivityAndResume's WM_NETWORK_RESULT path only
+        // runs when the HTTP probe is actually issued.
+        if (!wf_.pending_agent_resumes.empty()) {
+            resumePendingAgentPrompts(L"Periodic", true);
+        }
         ctrl_.recoverStalledAgents();
         ctrl_.runStateConsistencyAudit(StateAuditTrigger::Periodic);
         break;

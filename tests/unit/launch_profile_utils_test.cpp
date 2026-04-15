@@ -39,6 +39,7 @@ TEST(LaunchProfileUtilsTest, SerializesAndDeserializesLaunchProfilesWithoutChang
     profile.preset = LaunchPreset::CustomLegacy;
     profile.use_default = false;
     profile.follow_default_launcher = true;
+    profile.user_explicit = true;
     profile.command = "/tmp/wizard-custom";
     profile.args = "--json --safe";
     profile.model = "gpt-5.4";
@@ -60,6 +61,7 @@ TEST(LaunchProfileUtilsTest, SerializesAndDeserializesLaunchProfilesWithoutChang
     EXPECT_EQ(restored.preset, profile.preset);
     EXPECT_EQ(restored.use_default, profile.use_default);
     EXPECT_EQ(restored.follow_default_launcher, profile.follow_default_launcher);
+    EXPECT_EQ(restored.user_explicit, profile.user_explicit);
     EXPECT_EQ(restored.command, profile.command);
     EXPECT_EQ(restored.args, profile.args);
     EXPECT_EQ(restored.model, profile.model);
@@ -176,6 +178,97 @@ TEST(LaunchProfileUtilsTest, InfersLauncherFamilyFromExplicitModelOverrides) {
               SessionBackend::ConPty);
     EXPECT_EQ(team_app::defaultSessionBackendForPresetPortable(LaunchPreset::ClaudeCode),
               SessionBackend::StreamJson);
+}
+
+namespace {
+
+LaunchProfile makeClaudeDefault() {
+    LaunchProfile p;
+    p.preset = LaunchPreset::ClaudeCode;
+    p.interactive_backend = SessionBackend::StreamJson;
+    p.wizard_bridge_mode = WizardBridgeMode::SafeFiltered;
+    return team_app::normalizeLaunchProfileDefaultsPortable(p);
+}
+
+LaunchProfile makeCodexDefault() {
+    LaunchProfile p;
+    p.preset = LaunchPreset::Codex;
+    p.interactive_backend = SessionBackend::ConPty;
+    p.wizard_bridge_mode = WizardBridgeMode::SafeFiltered;
+    return team_app::normalizeLaunchProfileDefaultsPortable(p);
+}
+
+} // namespace
+
+TEST(LaunchProfileUtilsTest, SharesLauncherIdentityIgnoresModelAndEffort) {
+    LaunchProfile a = makeClaudeDefault();
+    LaunchProfile b = makeClaudeDefault();
+    b.model = "opus";
+    b.reasoning_effort = "high";
+    b.cwd = "/tmp/elsewhere";
+    EXPECT_TRUE(team_app::launchProfileSharesLauncherIdentityPortable(a, b));
+
+    b.preset = LaunchPreset::Codex;
+    EXPECT_FALSE(team_app::launchProfileSharesLauncherIdentityPortable(a, b));
+
+    LaunchProfile c = makeClaudeDefault();
+    c.wizard_bridge_mode = WizardBridgeMode::Broad;
+    EXPECT_FALSE(team_app::launchProfileSharesLauncherIdentityPortable(a, c));
+}
+
+TEST(LaunchProfileUtilsTest, HeuristicCatchesStickyNamedRoleOverrides) {
+    const LaunchProfile previous_default = makeCodexDefault();
+    LaunchProfile override_profile = previous_default;
+    override_profile.use_default = false;
+    override_profile.follow_default_launcher = false;
+    override_profile.model = "gpt-5.3-codex";
+
+    EXPECT_TRUE(team_app::shouldFollowDefaultLauncherHeuristicPortable(
+        "erasmus", override_profile, previous_default));
+    EXPECT_TRUE(team_app::shouldFollowDefaultLauncherHeuristicPortable(
+        "fenrus", override_profile, previous_default));
+    EXPECT_TRUE(team_app::shouldFollowDefaultLauncherHeuristicPortable(
+        "worker-1-subworker-2", override_profile, previous_default));
+}
+
+TEST(LaunchProfileUtilsTest, HeuristicLeavesExplicitDifferentOverrideAlone) {
+    const LaunchProfile previous_default = makeClaudeDefault();
+    LaunchProfile codex_override = makeCodexDefault();
+    codex_override.use_default = false;
+    codex_override.follow_default_launcher = false;
+
+    EXPECT_FALSE(team_app::shouldFollowDefaultLauncherHeuristicPortable(
+        "erasmus", codex_override, previous_default));
+    EXPECT_FALSE(team_app::shouldFollowDefaultLauncherHeuristicPortable(
+        "fenrus", codex_override, previous_default));
+}
+
+TEST(LaunchProfileUtilsTest, HeuristicSkipsProfilesAlreadyFollowingDefault) {
+    const LaunchProfile previous_default = makeClaudeDefault();
+    LaunchProfile follower = previous_default;
+    follower.use_default = false;
+    follower.follow_default_launcher = true;
+    EXPECT_FALSE(team_app::shouldFollowDefaultLauncherHeuristicPortable(
+        "erasmus", follower, previous_default));
+
+    LaunchProfile shared = previous_default;
+    shared.use_default = true;
+    shared.follow_default_launcher = false;
+    EXPECT_FALSE(team_app::shouldFollowDefaultLauncherHeuristicPortable(
+        "erasmus", shared, previous_default));
+}
+
+TEST(LaunchProfileUtilsTest, HeuristicRejectsUnmanagedAgentIds) {
+    const LaunchProfile previous_default = makeClaudeDefault();
+    LaunchProfile override_profile = previous_default;
+    override_profile.use_default = false;
+    override_profile.follow_default_launcher = false;
+    EXPECT_FALSE(team_app::shouldFollowDefaultLauncherHeuristicPortable(
+        "leader", override_profile, previous_default));
+    EXPECT_FALSE(team_app::shouldFollowDefaultLauncherHeuristicPortable(
+        "worker1", override_profile, previous_default));
+    EXPECT_FALSE(team_app::shouldFollowDefaultLauncherHeuristicPortable(
+        "", override_profile, previous_default));
 }
 
 TEST(LaunchProfileUtilsTest, BuildsPortableCommandPreviewWithoutPlatformSpecificRenames) {

@@ -25,6 +25,11 @@ struct LaunchProfile {
     LaunchPreset preset = LaunchPreset::Gemini;
     bool use_default = true;
     bool follow_default_launcher = false;
+    // user_explicit: the user explicitly picked this preset from the UI.
+    // Automatic failover (e.g. switchAgentToCodexOverride on provider capacity
+    // errors) must NOT overwrite the profile when this flag is true; doing so
+    // silently reverts user intent. Persisted across session restore.
+    bool user_explicit = false;
     std::string command;
     std::string args;
     std::string model;

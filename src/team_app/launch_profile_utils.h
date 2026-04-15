@@ -32,4 +32,18 @@ namespace team_app {
 
 [[nodiscard]] std::string resolvedLaunchCommandPreviewPortable(const LaunchProfile& profile);
 
+// Identity of the launcher (preset family) only — ignores model/effort/cwd.
+// Used to detect when two profiles would spawn the same CLI.
+[[nodiscard]] bool launchProfileSharesLauncherIdentityPortable(const LaunchProfile& a,
+                                                               const LaunchProfile& b);
+
+// True when a managed agent's override looks like it was inherited from
+// `reference_default` rather than explicitly chosen by the user, so flipping
+// follow_default_launcher=true is safe. Managed roles today are subworkers plus
+// the two named roles "erasmus" and "fenrus".
+[[nodiscard]] bool shouldFollowDefaultLauncherHeuristicPortable(
+    const std::string& agent_id,
+    const LaunchProfile& override_profile,
+    const LaunchProfile& reference_default);
+
 } // namespace team_app

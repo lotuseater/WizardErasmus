@@ -1296,11 +1296,13 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
             resume.tag = it.value().value("tag", std::string{});
             resume.detail = it.value().value("detail", std::string{});
             resume.wait_for_network = it.value().value("wait_for_network", false);
-            resume.automatic_retry = !looksLikeProviderCapacityFailure(resume.detail) &&
-                (it.value().value("automatic_retry", true) ||
-                 (context.is_recoverable_failed_turn &&
-                  context.is_recoverable_failed_turn(resume.detail)));
-            resume.resume_attempts = it.value().value("resume_attempts", 0);
+            // A user-initiated restart is an implicit "try again" signal: drop
+            // prior retry-exhaustion bookkeeping so periodic resume can poke
+            // the agent, unless the failure is a permanent provider-capacity
+            // block (those stay paused pending manual redirection).
+            const bool capacity_block = looksLikeProviderCapacityFailure(resume.detail);
+            resume.automatic_retry = !capacity_block;
+            resume.resume_attempts = 0;
             resume.queued_tick = it.value().value("queued_tick", context.current_tick_ms);
             resume.next_retry_tick = 0;
             wf.pending_agent_resumes[it.key()] = std::move(resume);
