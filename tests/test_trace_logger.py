@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -16,17 +17,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-# Point _DATA_DIR to a temp dir before importing the hook module.
 _TMP = tempfile.mkdtemp(prefix="wizard_trace_test_")
-# The module reads _DATA_DIR at import time, so we patch the constant after import.
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src" / "mcp" / "hooks"))
 
 import trace_logger_hook as tlh  # noqa: E402
 
-# Redirect all trace output to our temp dir.
-tlh._DATA_DIR = Path(_TMP)
+# Redirect all trace output to our temp dir; force JSONL fallback by default.
+tlh._JSONL_FALLBACK_DIR = Path(_TMP)
+tlh._SIDECAR_DIR = Path(_TMP)
+tlh._DB_PATH = os.path.join(_TMP, "nonexistent.db")
 
 
 class ArgsHashTests(unittest.TestCase):
@@ -184,7 +185,7 @@ class SequenceStateTests(unittest.TestCase):
 
 
 class MainHookTests(unittest.TestCase):
-    """Test the full main() pipeline: stdin → JSONL append + sidecar update."""
+    """Test the full main() pipeline: stdin -> JSONL append + sidecar update."""
 
     def _run_hook(self, event: dict) -> None:
         event_json = json.dumps(event)
@@ -290,6 +291,82 @@ class MainHookTests(unittest.TestCase):
 
         self.assertFalse(record["result_success"])
         self.assertIn("command failed", record["result_summary"])
+
+
+class DBWriteTests(unittest.TestCase):
+    """Test the DB write path when wizard_state.db exists."""
+
+    def setUp(self):
+        self.db_path = os.path.join(_TMP, "test_wizard_state.db")
+        self._orig_db = tlh._DB_PATH
+        tlh._DB_PATH = self.db_path
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.close()
+        self.sid = "db-test-session"
+        sidecar = Path(_TMP) / f".seq_{self.sid}.json"
+        if sidecar.exists():
+            sidecar.unlink()
+
+    def tearDown(self):
+        tlh._DB_PATH = self._orig_db
+        try:
+            os.unlink(self.db_path)
+        except OSError:
+            pass
+
+    def _run_hook(self, event: dict) -> None:
+        with patch("json.load", return_value=event):
+            tlh.main()
+
+    def test_writes_to_db(self):
+        event = {
+            "tool_name": "Read",
+            "tool_input": {"file_path": "/test.py"},
+            "session_id": self.sid,
+            "tool_response": {"content": "hello"},
+        }
+        self._run_hook(event)
+
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT * FROM tool_usage_log WHERE session_id = ?", (self.sid,)
+        ).fetchone()
+        conn.close()
+
+        self.assertIsNotNone(row)
+        self.assertEqual(row["tool_name"], "Read")
+        self.assertEqual(row["session_id"], self.sid)
+        self.assertEqual(row["sequence_num"], 1)
+        self.assertIsNotNone(row["args_hash"])
+        self.assertIsNotNone(row["estimated_tokens"])
+        self.assertEqual(row["context_type"], "trace")
+
+    def test_db_migration_adds_columns(self):
+        conn = tlh._get_db()
+        self.assertIsNotNone(conn)
+        cursor = conn.execute("PRAGMA table_info(tool_usage_log)")
+        columns = {row[1] for row in cursor.fetchall()}
+        conn.close()
+        for col, _ in tlh._MIGRATION_COLUMNS:
+            self.assertIn(col, columns, f"Missing column: {col}")
+
+    def test_no_jsonl_when_db_available(self):
+        for f in Path(_TMP).glob("*.jsonl"):
+            f.unlink()
+
+        event = {
+            "tool_name": "Grep",
+            "tool_input": {"pattern": "test"},
+            "session_id": self.sid,
+            "tool_response": "results",
+        }
+        self._run_hook(event)
+
+        jsonl_files = list(Path(_TMP).glob("*.jsonl"))
+        self.assertEqual(len(jsonl_files), 0,
+                         "JSONL should not be written when DB is available")
 
 
 if __name__ == "__main__":

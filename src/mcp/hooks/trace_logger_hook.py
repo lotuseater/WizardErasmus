@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """PostToolUse trace-logging hook.
 
-Appends a structured JSONL record for every tool invocation, enabling
-pattern detection and optimization analysis.
+Writes structured trace records into wizard_state.db's tool_usage_log table
+with estimated_tokens, args_hash, and sequence_num columns (added via
+ALTER TABLE migration on first run). Falls back to JSONL append if the
+database is unavailable.
 
 Fail-open: any exception is swallowed and the hook exits silently.
 """
@@ -12,12 +14,18 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sqlite3
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-_DATA_DIR = Path(__file__).resolve().parents[3] / "data" / "tool_traces"
+_DB_PATH = os.environ.get("WIZARD_DB") or str(
+    Path(__file__).resolve().parents[3] / "wizard_state.db"
+)
+_JSONL_FALLBACK_DIR = Path(__file__).resolve().parents[3] / "data" / "tool_traces"
+_SIDECAR_DIR = Path(tempfile.gettempdir()) / "wizard_trace_seq"
 _LOG_ENABLED = os.environ.get("WIZARD_TRACE_LOG", "1") != "0"
 
 
@@ -107,7 +115,7 @@ def _estimate_token_cost(tool_name: str, tool_input: dict, event: dict) -> int:
 
 
 def _load_sequence_state(session_id: str) -> dict:
-    sidecar = _DATA_DIR / f".seq_{session_id}.json"
+    sidecar = _SIDECAR_DIR / f".seq_{session_id}.json"
     try:
         if sidecar.exists():
             return json.loads(sidecar.read_text(encoding="utf-8"))
@@ -117,9 +125,87 @@ def _load_sequence_state(session_id: str) -> dict:
 
 
 def _save_sequence_state(session_id: str, state: dict) -> None:
-    sidecar = _DATA_DIR / f".seq_{session_id}.json"
     try:
+        _SIDECAR_DIR.mkdir(parents=True, exist_ok=True)
+        sidecar = _SIDECAR_DIR / f".seq_{session_id}.json"
         sidecar.write_text(json.dumps(state), encoding="utf-8")
+    except Exception:
+        pass
+
+
+_MIGRATION_COLUMNS = [
+    ("estimated_tokens", "INTEGER"),
+    ("args_hash", "TEXT"),
+    ("sequence_num", "INTEGER"),
+    ("session_id", "TEXT"),
+    ("args_summary", "TEXT"),
+    ("result_summary", "TEXT"),
+]
+
+
+def _get_db() -> sqlite3.Connection | None:
+    if not os.path.isfile(_DB_PATH):
+        return None
+    try:
+        conn = sqlite3.connect(_DB_PATH, timeout=5, isolation_level=None)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS tool_usage_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tool_name TEXT NOT NULL,
+                context_type TEXT DEFAULT 'general',
+                success INTEGER DEFAULT 1,
+                prev_tool TEXT,
+                timestamp INTEGER NOT NULL
+            )
+        """)
+        for col_name, col_type in _MIGRATION_COLUMNS:
+            try:
+                conn.execute(
+                    f"ALTER TABLE tool_usage_log ADD COLUMN {col_name} {col_type}"
+                )
+            except sqlite3.OperationalError:
+                pass
+        return conn
+    except Exception:
+        return None
+
+
+def _write_to_db(conn: sqlite3.Connection, record: dict) -> bool:
+    try:
+        conn.execute(
+            "INSERT INTO tool_usage_log "
+            "(tool_name, context_type, success, prev_tool, timestamp, "
+            " estimated_tokens, args_hash, sequence_num, session_id, "
+            " args_summary, result_summary) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                record["tool_name"],
+                "trace",
+                1 if record["result_success"] else 0,
+                record["preceding_tool"] or None,
+                int(time.time() * 1000),
+                record["token_cost_estimate"],
+                record["args_hash"],
+                record["sequence_position"],
+                record["session_id"],
+                record.get("args_summary", "")[:500],
+                record.get("result_summary", "")[:500],
+            ),
+        )
+        return True
+    except Exception:
+        return False
+
+
+def _write_to_jsonl(record: dict) -> None:
+    try:
+        _JSONL_FALLBACK_DIR.mkdir(parents=True, exist_ok=True)
+        now = datetime.now(timezone.utc)
+        trace_file = _JSONL_FALLBACK_DIR / f"{now.strftime('%Y-%m-%d')}.jsonl"
+        with open(trace_file, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
     except Exception:
         pass
 
@@ -139,8 +225,6 @@ def main() -> None:
             or "unknown"
         )
 
-        _DATA_DIR.mkdir(parents=True, exist_ok=True)
-
         seq = _load_sequence_state(session_id)
         position = seq["position"] + 1
         preceding = seq["preceding_tool"]
@@ -159,9 +243,14 @@ def main() -> None:
             "preceding_tool": preceding,
         }
 
-        trace_file = _DATA_DIR / f"{now.strftime('%Y-%m-%d')}.jsonl"
-        with open(trace_file, "a", encoding="utf-8") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        conn = _get_db()
+        if conn is not None:
+            try:
+                _write_to_db(conn, record)
+            finally:
+                conn.close()
+        else:
+            _write_to_jsonl(record)
 
         _save_sequence_state(session_id, {
             "position": position,
