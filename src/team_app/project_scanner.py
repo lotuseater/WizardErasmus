@@ -18,6 +18,21 @@ from pathlib import Path
 # lightweight path instead of paying a full embedding-model startup cost.
 os.environ.setdefault("WIZARD_HOOK", "1")
 
+# numpy is pulled in transitively by sqlite_vec and embedding_utils, and its
+# default OpenBLAS build allocates a thread pool sized for up to 24 threads.
+# That allocation can fail on memory-pressured machines with
+# "OpenBLAS error: Memory allocation still failed after 10 retries, giving up",
+# which kills the scan. Pin BLAS to a single thread — we do no heavy linear
+# algebra here — before numpy can be imported.
+for _var in (
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OMP_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+):
+    os.environ.setdefault(_var, "1")
+
 # Add MCP directory to path for embedding_utils
 _mcp_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mcp")
 sys.path.insert(0, _mcp_dir)
@@ -221,7 +236,7 @@ def scan_project(project_path: str, db_path: str = None) -> dict:
         db_path = os.path.join(project_path, DB_NAME)
 
     conn = _init_db(db_path)
-    has_embeddings = embedding_available()
+    has_embeddings = is_embedding_available()
 
     files_indexed = 0
     languages = {}
@@ -271,7 +286,7 @@ def scan_project(project_path: str, db_path: str = None) -> dict:
                 if has_embeddings:
                     # Embed: filename + first 500 chars of content
                     embed_text_input = f"{rel_path}\n{first_500}"
-                    emb = embed_text(embed_text_input)
+                    emb = get_embed_text()(embed_text_input)
 
                 # Upsert file record
                 conn.execute("""
