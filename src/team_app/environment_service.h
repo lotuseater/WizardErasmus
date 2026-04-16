@@ -59,6 +59,8 @@ public:
         std::optional<bool>& automation_trust_decision,
         const std::string& target_project_path) const;
 
+    void reconcileProjectTrustState(TeamWorkflowState& wf) const;
+
     [[nodiscard]] std::filesystem::path resolveRepoRoot() const;
 
 private:

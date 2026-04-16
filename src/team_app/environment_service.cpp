@@ -389,6 +389,38 @@ std::optional<std::string> parseProjectSectionKey(std::string_view line) {
     return normalizedPathKey(std::filesystem::path(raw_path));
 }
 
+std::optional<std::string> parseTomlStringAssignment(std::string_view line,
+                                                     std::string_view key) {
+    const std::string trimmed = trimCopy(std::string(line));
+    if (!startsWith(trimmed, std::string(key))) {
+        return std::nullopt;
+    }
+    const std::size_t equals = trimmed.find('=');
+    if (equals == std::string::npos) {
+        return std::nullopt;
+    }
+
+    std::string value = trimCopy(trimmed.substr(equals + 1));
+    const std::size_t comment = value.find('#');
+    if (comment != std::string::npos) {
+        value = trimCopy(value.substr(0, comment));
+    }
+    if (value.size() < 2) {
+        return std::nullopt;
+    }
+
+    const char quote = value.front();
+    if ((quote != '"' && quote != '\'') || value.back() != quote) {
+        return std::nullopt;
+    }
+
+    value = value.substr(1, value.size() - 2);
+    if (quote == '"') {
+        value = unescapeTomlBasicString(std::move(value));
+    }
+    return value;
+}
+
 std::vector<std::string> readConfigLines(const std::filesystem::path& config_path) {
     std::vector<std::string> lines;
     std::ifstream in(config_path);
@@ -436,9 +468,8 @@ std::vector<std::string> flattenConfigSections(const std::vector<ConfigSection>&
 
 bool sectionHasTrustedTrustLevel(const ConfigSection& section) {
     for (const auto& line : section.body) {
-        const std::string trimmed = trimCopy(line);
-        if (startsWith(trimmed, "trust_level") &&
-            trimmed.find("\"trusted\"") != std::string::npos) {
+        const auto value = parseTomlStringAssignment(line, "trust_level");
+        if (value.has_value() && *value == "trusted") {
             return true;
         }
     }
@@ -933,6 +964,21 @@ EnvironmentService::TrustOutcome EnvironmentService::ensureProjectTrust(
 
     mark_approved();
     return outcome;
+}
+
+void EnvironmentService::reconcileProjectTrustState(TeamWorkflowState& wf) const {
+    std::filesystem::path candidate;
+    if (!trimCopy(wf.pending_trust_project).empty()) {
+        candidate = std::filesystem::u8path(wf.pending_trust_project);
+    } else if (!trimCopy(wf.target_project_path).empty()) {
+        candidate = std::filesystem::u8path(wf.target_project_path);
+    }
+    if (candidate.empty() || !isProjectTrusted(candidate)) {
+        return;
+    }
+
+    wf.trust_status = "trusted";
+    wf.pending_trust_project.clear();
 }
 
 bool EnvironmentService::isProjectTrusted(const std::filesystem::path& path) const {

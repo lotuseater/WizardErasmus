@@ -7136,6 +7136,10 @@ bool AppWindow::applyLoadedRestoreState(team_app::SessionRestoreService::Restore
 
     agent_overrides_ = restored.agent_overrides;
 
+    if (environment_service_) {
+        environment_service_->reconcileProjectTrustState(restored.wf);
+    }
+
     // Clear stale auto-failover overrides from previous sessions.
     // switchAgentToCodexOverride sets follow_default_launcher=false, so on
     // restore these agents stay on the failover preset even when the saved

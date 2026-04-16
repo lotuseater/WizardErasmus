@@ -286,6 +286,37 @@ TEST(EnvironmentServiceTest, TreatsDoubleQuotedTrustedProjectAsAlreadyTrusted) {
     EXPECT_EQ(countProjectHeaders(content, normalized), 1);
 }
 
+TEST(EnvironmentServiceTest, TreatsSingleQuotedTrustLevelAsAlreadyTrusted) {
+    ScopedTempHome temp_home;
+    const std::filesystem::path project = temp_home.path() / "repo";
+    std::filesystem::create_directories(project);
+    const std::filesystem::path config_path = configPathFor(temp_home.path());
+    const std::string normalized = std::filesystem::absolute(project).generic_string();
+    writeText(config_path,
+              "model = \"gpt-5.4\"\n\n"
+              "[projects.\"" + normalized + "\"]\n"
+              "trust_level = 'trusted'\n");
+
+    TestEnvironmentDelegate delegate;
+    team_app::EnvironmentService service(delegate);
+    team_app::TeamWorkflowState wf;
+    std::optional<bool> automation_decision = true;
+
+    const auto outcome = service.ensureProjectTrust(
+        wf,
+        project.string(),
+        "Codex",
+        true,
+        automation_decision,
+        project.string());
+
+    EXPECT_TRUE(outcome.ok);
+    EXPECT_EQ(wf.trust_status, "trusted");
+    EXPECT_FALSE(delegate.confirm_called);
+    const std::string content = readText(config_path);
+    EXPECT_EQ(countProjectHeaders(content, normalized), 1);
+}
+
 TEST(EnvironmentServiceTest, DeduplicatesMixedQuoteProjectSectionsWhenWritingTrust) {
     ScopedTempHome temp_home;
     const std::filesystem::path project = temp_home.path() / "repo";
@@ -449,6 +480,50 @@ TEST(EnvironmentServiceTest, WrittenWindowsStyleTrustedProjectIsRecognizedOnNext
 
     EXPECT_TRUE(second.ok);
     EXPECT_EQ(wf_read.trust_status, "trusted");
+    EXPECT_FALSE(delegate.confirm_called);
+}
+
+TEST(EnvironmentServiceTest, ReconcileProjectTrustStateClearsStaleRestorePromptWhenTrusted) {
+    ScopedTempHome temp_home;
+    const std::filesystem::path project = temp_home.path() / "repo";
+    std::filesystem::create_directories(project);
+    const std::filesystem::path config_path = configPathFor(temp_home.path());
+    const std::string normalized = std::filesystem::absolute(project).generic_string();
+    writeText(config_path,
+              "model = \"gpt-5.4\"\n\n"
+              "[projects.\"" + normalized + "\"]\n"
+              "trust_level = \"trusted\"\n");
+
+    TestEnvironmentDelegate delegate;
+    team_app::EnvironmentService service(delegate);
+    team_app::TeamWorkflowState wf;
+    wf.target_project_path = project.string();
+    wf.trust_status = "prompt_required";
+    wf.pending_trust_project = project.string();
+
+    service.reconcileProjectTrustState(wf);
+
+    EXPECT_EQ(wf.trust_status, "trusted");
+    EXPECT_TRUE(wf.pending_trust_project.empty());
+    EXPECT_FALSE(delegate.confirm_called);
+}
+
+TEST(EnvironmentServiceTest, ReconcileProjectTrustStateLeavesUntrustedRestorePromptAlone) {
+    ScopedTempHome temp_home;
+    const std::filesystem::path project = temp_home.path() / "repo";
+    std::filesystem::create_directories(project);
+
+    TestEnvironmentDelegate delegate;
+    team_app::EnvironmentService service(delegate);
+    team_app::TeamWorkflowState wf;
+    wf.target_project_path = project.string();
+    wf.trust_status = "prompt_required";
+    wf.pending_trust_project = project.string();
+
+    service.reconcileProjectTrustState(wf);
+
+    EXPECT_EQ(wf.trust_status, "prompt_required");
+    EXPECT_EQ(wf.pending_trust_project, project.string());
     EXPECT_FALSE(delegate.confirm_called);
 }
 
