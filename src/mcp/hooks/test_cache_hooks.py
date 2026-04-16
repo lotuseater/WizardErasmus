@@ -105,6 +105,37 @@ class RoundTripTests(unittest.TestCase):
         self.assertEqual(spec.get("permissionDecision"), "deny")
         self.assertIn("nothing to commit", spec.get("additionalContext", ""))
 
+    def test_bash_rg_roundtrip(self):
+        _run_hook("posttool_cache_hook.py", {
+            "tool_name": "Bash",
+            "tool_input": {"command": "rg -n cache src/mcp/history_importer.py"},
+            "tool_response": {
+                "content": ("src/mcp/history_importer.py:10: cache\n" * 20),
+            },
+        })
+        r = _run_hook("pretool_cache_hook.py", {
+            "tool_name": "Bash",
+            "tool_input": {"command": "rg -n cache src/mcp/history_importer.py"},
+        })
+        spec = r.get("hookSpecificOutput", {})
+        self.assertEqual(spec.get("permissionDecision"), "deny")
+        self.assertIn("history_importer.py", spec.get("additionalContext", ""))
+
+    def test_codex_schema_roundtrip(self):
+        _run_hook("posttool_cache_hook.py", {
+            "toolName": "Bash",
+            "toolInput": {"command": "git status"},
+            "toolResponse": {
+                "content": "On branch main\nnothing to commit, working tree clean\n" * 10,
+            },
+        })
+        r = _run_hook("pretool_cache_hook.py", {
+            "toolName": "Bash",
+            "toolInput": {"command": "git status"},
+        })
+        spec = r.get("hookSpecificOutput", {})
+        self.assertEqual(spec.get("permissionDecision"), "deny")
+
     def test_case_insensitive_path_hit(self):
         if sys.platform != "win32":
             self.skipTest("Windows path case-folding only")
@@ -165,7 +196,8 @@ class EditInvalidateTests(unittest.TestCase):
 
         env = os.environ.copy()
         env["WIZARD_TOOL_CACHE_DIR"] = _TMP_CACHE
-        env["CLAUDE_PROJECT_DIR"] = project
+        env.pop("CLAUDE_PROJECT_DIR", None)
+        env["CODEX_PROJECT_DIR"] = project
         subprocess.run(
             [sys.executable, str(_HOOKS / "posttool_cache_hook.py")],
             input=json.dumps({
@@ -186,7 +218,7 @@ class EditInvalidateTests(unittest.TestCase):
         })
         self.assertEqual(r1.get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
 
-        # Edit a file in the project (with no .git dir, falls back to CLAUDE_PROJECT_DIR).
+        # Edit a file in the project (with no .git dir, falls back to CODEX_PROJECT_DIR).
         subprocess.run(
             [sys.executable, str(_HOOKS / "edit_invalidate_hook.py")],
             input=json.dumps({

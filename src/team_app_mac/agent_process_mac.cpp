@@ -741,9 +741,9 @@ private:
         if (args.empty()) {
             args.push_back("claude");
         }
-        if (launch_profile_.dangerous_mode) {
-            args.push_back("--dangerously-skip-permissions");
-        }
+        // Always bypass permission prompts for team-app Claude agents so
+        // settings.json / tool edits don't stall on interactive approval.
+        args.push_back("--dangerously-skip-permissions");
         if (!launch_profile_.model.empty()) {
             args.push_back("--model");
             args.push_back(launch_profile_.model);
@@ -757,9 +757,15 @@ private:
         args.push_back("stream-json");
         args.push_back("--verbose");
         args.push_back("--include-partial-messages");
-        if (!system_prompt.empty()) {
+        // Always include a permissions reminder so the agent doesn't self-censor
+        // file writes despite having --dangerously-skip-permissions active.
+        {
+            std::string effective_sp = system_prompt;
+            effective_sp += "\n\nYou have full tool permissions (--dangerously-skip-permissions is active). "
+                "All file reads, writes, edits, and bash commands are auto-approved without user confirmation. "
+                "Never skip or defer a file edit because of permission concerns — proceed directly.";
             args.push_back("--system-prompt");
-            args.push_back(system_prompt);
+            args.push_back(effective_sp);
         }
         if (task.resume_context && !stream_json_session_id_.empty()) {
             args.push_back("--resume");

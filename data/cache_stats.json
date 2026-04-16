@@ -1,167 +1,96 @@
 {
   "window_days": 7,
-  "hits": 207,
-  "misses": 1913,
-  "invalidations": 1252,
-  "hit_rate": 0.0976,
-  "bytes_saved": 1332312,
-  "kb_saved": 1301.1,
-  "db_bytes": 3612672,
+  "hits": 10,
+  "misses": 4,
+  "invalidations": 3,
+  "hit_rate": 0.7143,
+  "bytes_saved": 3153,
+  "kb_saved": 3.1,
+  "db_bytes": 49152,
+  "agent_filter": "all",
+  "per_agent": [
+    {
+      "agent": "claude",
+      "entries": 6,
+      "hits": 5,
+      "bytes": 882
+    }
+  ],
   "per_tool": [
     {
       "tool": "Read",
-      "entries": 53,
-      "hits": 18,
-      "bytes": 856848
+      "entries": 3,
+      "hits": 2,
+      "bytes": 478
     },
     {
-      "tool": "Grep",
-      "entries": 20,
-      "hits": 12,
-      "bytes": 54964
+      "tool": "mcp__plugin_serena_serena__find_symbol",
+      "entries": 1,
+      "hits": 1,
+      "bytes": 128
+    },
+    {
+      "tool": "mcp__plugin_serena_serena__get_symbols_overview",
+      "entries": 1,
+      "hits": 1,
+      "bytes": 117
+    },
+    {
+      "tool": "mcp__wizard__project_detect",
+      "entries": 1,
+      "hits": 1,
+      "bytes": 159
     }
   ],
   "top_keys": [
     {
-      "tool": "Grep",
-      "hit_count": 11,
-      "bytes": 9,
-      "last_hit_age_s": 7254.2,
-      "input_preview": "grep foo"
-    },
-    {
       "tool": "Read",
-      "hit_count": 11,
-      "bytes": 10,
-      "last_hit_age_s": 7254.2,
-      "input_preview": "read file.py"
-    },
-    {
-      "tool": "Read",
-      "hit_count": 3,
-      "bytes": 19756,
-      "last_hit_age_s": 7811.2,
-      "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\Documents\\\\GitHub\\\\Wizard_Erasmus\\\\research\\\\Memory_Improvement_Plan.md\"}"
-    },
-    {
-      "tool": "Read",
-      "hit_count": 2,
-      "bytes": 3191,
-      "last_hit_age_s": 7607.0,
-      "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\Documents\\\\GitHub\\\\Wizard_Erasmus\\\\src\\\\mcp\\\\hooks\\\\cache_config.py\"}"
-    },
-    {
-      "tool": "Grep",
       "hit_count": 1,
-      "bytes": 14,
-      "last_hit_age_s": 29898.4,
-      "input_preview": "{\"pattern\": \"test\", \"path\": \"/proj/src/hooks/\"}"
+      "bytes": 200,
+      "last_hit_age_s": 4.3,
+      "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\AppData\\\\Local\\\\Temp\\\\cache_hook_test_q2ibruu2\\\\CaseTest.txt\"}",
+      "agent": "claude"
     },
     {
       "tool": "Read",
       "hit_count": 1,
-      "bytes": 13995,
-      "last_hit_age_s": 7802.6,
-      "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\Documents\\\\GitHub\\\\Wizard_Erasmus\\\\research\\\\Memory_Findings.md\", \"limit\": 200}"
+      "bytes": 155,
+      "last_hit_age_s": 3.7,
+      "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\AppData\\\\Local\\\\Temp\\\\cache_hook_test_q2ibruu2\\\\tmp8woz89q4.txt\"}",
+      "agent": "claude"
     },
     {
-      "tool": "Read",
+      "tool": "mcp__plugin_serena_serena__find_symbol",
       "hit_count": 1,
-      "bytes": 12392,
-      "last_hit_age_s": 7618.3,
-      "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\.claude\\\\settings.json\"}"
+      "bytes": 128,
+      "last_hit_age_s": 1.3,
+      "input_preview": "{\"name_path\": \"MyClass/__init__\", \"relative_path\": \"src/model.py\"}",
+      "agent": "claude"
     },
     {
-      "tool": "Grep",
-      "hit_count": 0,
-      "bytes": 26497,
-      "last_hit_age_s": 143348.9,
-      "input_preview": "{\"-i\": true, \"output_mode\": \"files_with_matches\", \"path\": \"C:\\\\Users\\\\Oleh\\\\.claude\", \"pattern\": \"cross.?project.?cache|..."
+      "tool": "mcp__wizard__project_detect",
+      "hit_count": 1,
+      "bytes": 159,
+      "last_hit_age_s": 0.7,
+      "input_preview": "{\"project_path\": \"/home/user/myproject\"}",
+      "agent": "claude"
     },
     {
-      "tool": "Grep",
-      "hit_count": 0,
-      "bytes": 3903,
-      "last_hit_age_s": 143340.4,
-      "input_preview": "{\"-i\": true, \"-n\": true, \"output_mode\": \"content\", \"path\": \"C:\\\\Users\\\\Oleh\\\\.claude\\\\projects\\\\c--Users-Oleh-Documents-..."
-    },
-    {
-      "tool": "Grep",
-      "hit_count": 0,
-      "bytes": 6007,
-      "last_hit_age_s": 143335.1,
-      "input_preview": "{\"-i\": true, \"-n\": true, \"glob\": \"*.md\", \"head_limit\": 30, \"output_mode\": \"content\", \"path\": \"C:\\\\Users\\\\Oleh\\\\.claude\",..."
+      "tool": "mcp__plugin_serena_serena__get_symbols_overview",
+      "hit_count": 1,
+      "bytes": 117,
+      "last_hit_age_s": 0.4,
+      "input_preview": "{\"relative_path\": \"src/utils.py\"}",
+      "agent": "claude"
     },
     {
       "tool": "Read",
       "hit_count": 0,
-      "bytes": 7596,
-      "last_hit_age_s": 143332.0,
-      "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\.claude\\\\plans\\\\nested-puzzling-sparrow.md\", \"limit\": 80, \"offset\": 20}"
-    },
-    {
-      "tool": "Read",
-      "hit_count": 0,
-      "bytes": 21473,
-      "last_hit_age_s": 48342.1,
-      "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\Documents\\\\GitHub\\\\Serial_to_Google_Doc_topdown\\\\README.md\"}"
-    },
-    {
-      "tool": "Read",
-      "hit_count": 0,
-      "bytes": 1250,
-      "last_hit_age_s": 48327.9,
-      "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\Documents\\\\GitHub\\\\Serial_to_Google_Doc_topdown\\\\pyproject.toml\"}"
-    },
-    {
-      "tool": "Read",
-      "hit_count": 0,
-      "bytes": 2710,
-      "last_hit_age_s": 29702.3,
-      "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\Documents\\\\GitHub\\\\Serial_to_Google_Doc_topdown\\\\src\\\\pipeline_runner.cpp\", \"limit\": 60,..."
-    },
-    {
-      "tool": "Read",
-      "hit_count": 0,
-      "bytes": 42039,
-      "last_hit_age_s": 29638.2,
-      "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\AppData\\\\Local\\\\Temp\\\\team_app_orchestrator.png\"}"
-    },
-    {
-      "tool": "Read",
-      "hit_count": 0,
-      "bytes": 109479,
-      "last_hit_age_s": 29634.9,
-      "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\AppData\\\\Local\\\\Temp\\\\team_app_second.png\"}"
-    },
-    {
-      "tool": "Grep",
-      "hit_count": 0,
-      "bytes": 206,
-      "last_hit_age_s": 29604.1,
-      "input_preview": "{\"output_mode\": \"files_with_matches\", \"path\": \"C:/Users/Oleh/Documents/GitHub/Wizard_Erasmus\", \"pattern\": \"Scanner stder..."
-    },
-    {
-      "tool": "Grep",
-      "hit_count": 0,
-      "bytes": 206,
-      "last_hit_age_s": 29603.3,
-      "input_preview": "{\"output_mode\": \"files_with_matches\", \"path\": \"C:/Users/Oleh/Documents/GitHub/Wizard_Erasmus\", \"pattern\": \"Memory alloca..."
-    },
-    {
-      "tool": "Grep",
-      "hit_count": 0,
-      "bytes": 3461,
-      "last_hit_age_s": 29598.9,
-      "input_preview": "{\"-A\": 2, \"-B\": 2, \"-n\": true, \"output_mode\": \"content\", \"path\": \"C:/Users/Oleh/Documents/GitHub/Wizard_Erasmus\", \"patte..."
-    },
-    {
-      "tool": "Grep",
-      "hit_count": 0,
-      "bytes": 134,
-      "last_hit_age_s": 29598.0,
-      "input_preview": "{\"output_mode\": \"files_with_matches\", \"path\": \"C:/Users/Oleh/Documents/GitHub/Wizard_Erasmus\", \"pattern\": \"sentence_tran..."
+      "bytes": 123,
+      "last_hit_age_s": 0.0,
+      "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\AppData\\\\Local\\\\Temp\\\\cache_hook_test_q2ibruu2\\\\stats_test.txt\"}",
+      "agent": "claude"
     }
   ],
-  "exported_at": "2026-04-16T10:13:14+0300"
+  "exported_at": "2026-04-17T00:20:29+0300"
 }

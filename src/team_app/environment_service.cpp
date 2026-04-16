@@ -5,6 +5,7 @@
 #include <cctype>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <sstream>
 
 #include "launch_profile_utils.h"
@@ -19,6 +20,11 @@ namespace team_app {
 
 namespace {
 
+std::mutex& projectTrustFlowMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
 bool isExecPresetLocal(LaunchPreset preset) {
     return preset == LaunchPreset::ClaudeCode || preset == LaunchPreset::Codex;
 }
@@ -28,6 +34,15 @@ struct ConfigSection {
     std::vector<std::string> body;
     std::optional<std::string> project_key;
 };
+
+bool headerMatchesManagedMcpSection(std::string_view header, std::string_view mcp_name) {
+    const std::string trimmed = trimCopy(std::string(header));
+    if (trimmed.empty() || mcp_name.empty()) {
+        return false;
+    }
+    const std::string prefix = "[mcp_servers." + std::string(mcp_name);
+    return trimmed == prefix + "]" || trimmed == prefix + ".env]";
+}
 
 std::string wizardBridgeBinaryName() {
 #ifdef _WIN32
@@ -484,6 +499,37 @@ bool writeConfigSections(const std::filesystem::path& config_path,
     return true;
 }
 
+bool restorePreservedConfigSections(const std::filesystem::path& config_path,
+                                    const std::vector<ConfigSection>& preserved_sections,
+                                    std::string_view managed_mcp_name) {
+    if (config_path.empty() || preserved_sections.empty()) {
+        return true;
+    }
+
+    std::vector<ConfigSection> current = splitConfigSections(readConfigLines(config_path));
+    bool changed = false;
+    for (const auto& preserved : preserved_sections) {
+        if (preserved.header.empty() ||
+            headerMatchesManagedMcpSection(preserved.header, managed_mcp_name)) {
+            continue;
+        }
+
+        const bool exists = std::any_of(current.begin(), current.end(), [&](const ConfigSection& section) {
+            return trimCopy(section.header) == trimCopy(preserved.header);
+        });
+        if (exists) {
+            continue;
+        }
+        current.push_back(preserved);
+        changed = true;
+    }
+
+    if (!changed) {
+        return true;
+    }
+    return writeConfigSections(config_path, current);
+}
+
 bool repairDuplicateTrustedProjectEntries(const std::filesystem::path& config_path,
                                           bool* changed = nullptr) {
     if (changed) {
@@ -578,6 +624,8 @@ bool EnvironmentService::ensureCodexMcpServer(TeamWorkflowState& wf,
 
     bool repaired_project_entries = false;
     const std::filesystem::path config_path = codexConfigPathPortable();
+    const std::vector<ConfigSection> preserved_config_sections =
+        splitConfigSections(readConfigLines(config_path));
     if (!repairDuplicateTrustedProjectEntries(config_path, &repaired_project_entries)) {
         wf.mcp_status = "config_repair_failed";
         wf.mcp_detail =
@@ -723,8 +771,16 @@ bool EnvironmentService::ensureCodexMcpServer(TeamWorkflowState& wf,
                 repo_root.string(),
                 15000);
             if (!remove.success) {
+                (void)restorePreservedConfigSections(config_path, preserved_config_sections, mcp_name);
                 wf.mcp_status = remove.timed_out ? "repair_timeout" : "repair_failed";
                 wf.mcp_detail = describeCommandResult("mcp remove " + mcp_name, remove);
+                return false;
+            }
+            if (!restorePreservedConfigSections(config_path, preserved_config_sections, mcp_name)) {
+                wf.mcp_status = "config_write_failed";
+                wf.mcp_detail =
+                    "Team App could not restore unrelated Codex config sections after removing " +
+                    mcp_name + ".";
                 return false;
             }
             wf.mcp_status = "repaired";
@@ -772,8 +828,16 @@ bool EnvironmentService::ensureCodexMcpServer(TeamWorkflowState& wf,
         }
         const CommandResult add = delegate_.runCommand(add_args, repo_root.string(), 20000);
         if (!add.success) {
+            (void)restorePreservedConfigSections(config_path, preserved_config_sections, mcp_name);
             wf.mcp_status = add.timed_out ? "add_timeout" : "add_failed";
             wf.mcp_detail = describeCommandResult("mcp add " + mcp_name, add);
+            return false;
+        }
+        if (!restorePreservedConfigSections(config_path, preserved_config_sections, mcp_name)) {
+            wf.mcp_status = "config_write_failed";
+            wf.mcp_detail =
+                "Team App could not restore unrelated Codex config sections after installing " +
+                mcp_name + ".";
             return false;
         }
         wf.mcp_detail = wf.mcp_status == "repaired"
@@ -798,6 +862,7 @@ EnvironmentService::TrustOutcome EnvironmentService::ensureProjectTrust(
     bool headless_prompts,
     std::optional<bool>& automation_trust_decision,
     const std::string& target_project_path) const {
+    std::lock_guard<std::mutex> lock(projectTrustFlowMutex());
     TrustOutcome outcome;
     const auto same_project_path = [&](const std::filesystem::path& path) {
         if (target_project_path.empty()) {

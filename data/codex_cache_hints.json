@@ -1,0 +1,256 @@
+{
+  "top_read_paths": [
+    {
+      "path": "C:/Users/Oleh/Documents/GitHub/Wizard_Erasmus/src/team_app/app_window.cpp",
+      "hits": 9221
+    },
+    {
+      "path": "C:/Users/Oleh/Documents/GitHub/AppleHedgehog/src/main.cpp",
+      "hits": 3991
+    },
+    {
+      "path": "C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/analysis_corrections.py",
+      "hits": 3781
+    },
+    {
+      "path": "C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/CMakeLists.txt",
+      "hits": 2158
+    },
+    {
+      "path": "C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/verify_mar08.py",
+      "hits": 2080
+    },
+    {
+      "path": "C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/folder_to_doc.py",
+      "hits": 1808
+    },
+    {
+      "path": "C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/Improve_Correction_4.md",
+      "hits": 1791
+    },
+    {
+      "path": "C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/analysis_ranking.py",
+      "hits": 1737
+    },
+    {
+      "path": "C:/Users/Oleh/Documents/GitHub/AppleHedgehog/src/message_store.cpp",
+      "hits": 1642
+    },
+    {
+      "path": "C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/.control_overlay/folder_to_doc.py",
+      "hits": 1638
+    },
+    {
+      "path": "C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/test_analysis_engine.py",
+      "hits": 1586
+    },
+    {
+      "path": "C:/Users/Oleh/Documents/GitHub/AppleHedgehog/tests/native_tests.cpp",
+      "hits": 1478
+    },
+    {
+      "path": "C:/Users/Oleh/Documents/GitHub/Wizard_Erasmus/src/team_app/test_team_app.py",
+      "hits": 1448
+    },
+    {
+      "path": "C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/test_gui_automation.py",
+      "hits": 1401
+    },
+    {
+      "path": "C:/Users/Oleh/Documents/GitHub/Wizard_Erasmus/src/team_app/agent_process.cpp",
+      "hits": 1287
+    },
+    {
+      "path": "C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/test_data/five_input_oof_baseline.json",
+      "hits": 1244
+    },
+    {
+      "path": "C:/Users/Oleh/Documents/GitHub/Browser_AI_Hand/TEAM_PLAN.md",
+      "hits": 1223
+    },
+    {
+      "path": "C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/test_data/five_input_protocol.json",
+      "hits": 1193
+    },
+    {
+      "path": "C:/Users/Oleh/Documents/GitHub/Wizard_Erasmus/src/team_app/resources.h",
+      "hits": 1097
+    },
+    {
+      "path": "C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/FINAL_TEAM_PLAN.md",
+      "hits": 1088
+    }
+  ],
+  "top_bash_commands": [
+    {
+      "command": "get-content -path",
+      "hits": 8699
+    },
+    {
+      "command": "rg -n",
+      "hits": 5151
+    },
+    {
+      "command": "git diff",
+      "hits": 3381
+    },
+    {
+      "command": "git status",
+      "hits": 2439
+    },
+    {
+      "command": "ctest --test-dir build --output-on-failure",
+      "hits": 1373
+    },
+    {
+      "command": "get-childitem",
+      "hits": 1032
+    },
+    {
+      "command": "git show",
+      "hits": 763
+    },
+    {
+      "command": "git log",
+      "hits": 524
+    },
+    {
+      "command": "ctest",
+      "hits": 461
+    },
+    {
+      "command": "ctest --output-on-failure -r ui_e2e_real",
+      "hits": 223
+    }
+  ],
+  "top_relative_paths": [
+    {
+      "path": "src/main.cpp",
+      "hits": 14030
+    },
+    {
+      "path": "src/team_app/app_window.cpp",
+      "hits": 10063
+    },
+    {
+      "path": "tests/native_tests.cpp",
+      "hits": 6643
+    },
+    {
+      "path": "src/message_store.cpp",
+      "hits": 4435
+    },
+    {
+      "path": "memory/SESSION_MEMORY.md",
+      "hits": 3606
+    },
+    {
+      "path": "src/gui_automation.cpp",
+      "hits": 3053
+    },
+    {
+      "path": "src/gui_main.cpp",
+      "hits": 3032
+    },
+    {
+      "path": "include/gui_test_state.hpp",
+      "hits": 2930
+    },
+    {
+      "path": "src/memory_service.cpp",
+      "hits": 2614
+    },
+    {
+      "path": "src/ui_helpers.cpp",
+      "hits": 2596
+    },
+    {
+      "path": "src/team_app/CMakeLists.txt",
+      "hits": 2345
+    },
+    {
+      "path": "memory/MEMORY.md",
+      "hits": 2264
+    },
+    {
+      "path": "memory/DECISIONS.md",
+      "hits": 2263
+    },
+    {
+      "path": "src/team_app/agent_process.cpp",
+      "hits": 1836
+    },
+    {
+      "path": "src/security/governor.h",
+      "hits": 1644
+    },
+    {
+      "path": "src/team_app/test_team_app.py",
+      "hits": 1603
+    },
+    {
+      "path": "src/team_app/resources.h",
+      "hits": 1590
+    },
+    {
+      "path": "src/bridge.cpp",
+      "hits": 1578
+    },
+    {
+      "path": "src/ai_common.cpp",
+      "hits": 1452
+    },
+    {
+      "path": "include/bridge.h",
+      "hits": 1446
+    }
+  ],
+  "warm_files": [
+    "src/main.cpp",
+    "src/team_app/app_window.cpp",
+    "tests/native_tests.cpp",
+    "src/message_store.cpp",
+    "memory/SESSION_MEMORY.md",
+    "src/gui_automation.cpp",
+    "src/gui_main.cpp",
+    "include/gui_test_state.hpp",
+    "src/memory_service.cpp",
+    "src/ui_helpers.cpp",
+    "src/team_app/CMakeLists.txt",
+    "memory/MEMORY.md",
+    "memory/DECISIONS.md",
+    "src/team_app/agent_process.cpp",
+    "src/security/governor.h",
+    "src/team_app/test_team_app.py",
+    "src/team_app/resources.h",
+    "src/bridge.cpp",
+    "src/ai_common.cpp",
+    "include/bridge.h",
+    "AGENTS.md",
+    "src/mcp/tool_cache.py",
+    "src/mcp/history_importer.py"
+  ],
+  "warm_tools": [
+    "get-content -path",
+    "rg -n",
+    "git diff",
+    "git status",
+    "ctest --test-dir build --output-on-failure",
+    "get-childitem",
+    "git show",
+    "git log",
+    "ctest",
+    "ctest --output-on-failure -r ui_e2e_real",
+    "git log --oneline -n 20",
+    "rg --files"
+  ],
+  "generated_at": "2026-04-17T00:23:21+0300",
+  "source_paths": [
+    "C:\\Users\\Oleh\\.codex\\sessions",
+    "C:\\Users\\Oleh\\.codex\\archived_sessions",
+    "C:\\Users\\Oleh\\.codex\\history.jsonl",
+    "C:\\Users\\Oleh\\Documents\\GitHub\\Wizard_Erasmus\\team_app_runs"
+  ],
+  "candidate_count": 60,
+  "skipped": {}
+}

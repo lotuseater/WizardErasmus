@@ -7,14 +7,17 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -110,7 +113,19 @@ public:
 
     [[nodiscard]] bool confirmProjectTrust(const std::wstring&,
                                            const std::wstring&) override {
-        confirm_called = true;
+        {
+            std::lock_guard<std::mutex> lock(confirm_mutex);
+            confirm_called = true;
+            ++confirm_call_count;
+            if (block_confirm_until_notified) {
+                confirm_entered = true;
+            }
+        }
+        confirm_cv.notify_all();
+        if (block_confirm_until_notified) {
+            std::unique_lock<std::mutex> lock(confirm_mutex);
+            confirm_cv.wait(lock, [&] { return allow_confirm_return; });
+        }
         return confirm_result;
     }
 
@@ -119,7 +134,13 @@ public:
     }
 
     bool confirm_called = false;
+    int confirm_call_count = 0;
     bool confirm_result = true;
+    bool block_confirm_until_notified = false;
+    bool confirm_entered = false;
+    bool allow_confirm_return = false;
+    std::mutex confirm_mutex;
+    std::condition_variable confirm_cv;
     std::function<void(const CommandCall&)> on_command;
     std::deque<CommandResult> responses;
     std::vector<CommandCall> calls;
@@ -300,6 +321,137 @@ TEST(EnvironmentServiceTest, DeduplicatesMixedQuoteProjectSectionsWhenWritingTru
     EXPECT_NE(content.find("trust_level = \"trusted\""), std::string::npos);
 }
 
+TEST(EnvironmentServiceTest, TreatsWindowsLongPathTrustedProjectAsAlreadyTrusted) {
+    ScopedTempHome temp_home;
+    const std::filesystem::path project = temp_home.path() / "repo";
+    std::filesystem::create_directories(project);
+    const std::filesystem::path config_path = configPathFor(temp_home.path());
+    const std::string normalized = std::filesystem::absolute(project).generic_string();
+    writeText(config_path,
+              "model = \"gpt-5.4\"\n\n"
+              "[projects.'\\\\?\\" + normalized + "']\n"
+              "trust_level = \"trusted\"\n");
+
+    TestEnvironmentDelegate delegate;
+    team_app::EnvironmentService service(delegate);
+    team_app::TeamWorkflowState wf;
+    std::optional<bool> automation_decision = true;
+
+    const auto outcome = service.ensureProjectTrust(
+        wf,
+        project.string(),
+        "Codex",
+        true,
+        automation_decision,
+        project.string());
+
+    EXPECT_TRUE(outcome.ok);
+    EXPECT_EQ(wf.trust_status, "trusted");
+    EXPECT_FALSE(delegate.confirm_called);
+    const std::string content = readText(config_path);
+    EXPECT_EQ(countProjectHeaders(content, normalized), 1);
+}
+
+TEST(EnvironmentServiceTest, SerializesConcurrentTrustApprovalForSameProject) {
+    ScopedTempHome temp_home;
+    const std::filesystem::path project = temp_home.path() / "repo";
+    std::filesystem::create_directories(project);
+
+    TestEnvironmentDelegate delegate;
+    delegate.block_confirm_until_notified = true;
+    team_app::EnvironmentService service(delegate);
+
+    team_app::TeamWorkflowState wf1;
+    team_app::TeamWorkflowState wf2;
+    std::optional<bool> automation_decision_1;
+    std::optional<bool> automation_decision_2;
+    team_app::EnvironmentService::TrustOutcome outcome1;
+    team_app::EnvironmentService::TrustOutcome outcome2;
+
+    std::thread first([&] {
+        outcome1 = service.ensureProjectTrust(
+            wf1,
+            project.string(),
+            "Codex",
+            false,
+            automation_decision_1,
+            project.string());
+    });
+
+    {
+        std::unique_lock<std::mutex> lock(delegate.confirm_mutex);
+        delegate.confirm_cv.wait(lock, [&] { return delegate.confirm_entered; });
+    }
+
+    std::thread second([&] {
+        outcome2 = service.ensureProjectTrust(
+            wf2,
+            project.string(),
+            "Codex",
+            false,
+            automation_decision_2,
+            project.string());
+    });
+
+    {
+        std::lock_guard<std::mutex> lock(delegate.confirm_mutex);
+        delegate.allow_confirm_return = true;
+    }
+    delegate.confirm_cv.notify_all();
+
+    first.join();
+    second.join();
+
+    EXPECT_TRUE(outcome1.ok);
+    EXPECT_TRUE(outcome2.ok);
+    EXPECT_EQ(delegate.confirm_call_count, 1);
+    EXPECT_EQ(wf1.trust_status, "trusted");
+    EXPECT_EQ(wf2.trust_status, "trusted");
+}
+
+TEST(EnvironmentServiceTest, WrittenWindowsStyleTrustedProjectIsRecognizedOnNextCheck) {
+    ScopedTempHome temp_home;
+    const std::filesystem::path project = temp_home.path() / "repo";
+    std::filesystem::create_directories(project);
+
+    TestEnvironmentDelegate delegate;
+    team_app::EnvironmentService service(delegate);
+    team_app::TeamWorkflowState wf_write;
+    std::optional<bool> automation_decision = true;
+
+    const auto first = service.ensureProjectTrust(
+        wf_write,
+        project.string(),
+        "Codex",
+        true,
+        automation_decision,
+        project.string());
+
+    ASSERT_TRUE(first.ok);
+    ASSERT_EQ(wf_write.trust_status, "trusted");
+
+    const std::filesystem::path config_path = configPathFor(temp_home.path());
+    const std::string config_text = readText(config_path);
+#ifdef _WIN32
+    EXPECT_NE(config_text.find("[projects.'\\\\?\\"), std::string::npos);
+#endif
+
+    delegate.confirm_called = false;
+    team_app::TeamWorkflowState wf_read;
+    std::optional<bool> second_decision;
+    const auto second = service.ensureProjectTrust(
+        wf_read,
+        project.string(),
+        "Codex",
+        false,
+        second_decision,
+        project.string());
+
+    EXPECT_TRUE(second.ok);
+    EXPECT_EQ(wf_read.trust_status, "trusted");
+    EXPECT_FALSE(delegate.confirm_called);
+}
+
 TEST(EnvironmentServiceTest, InstallsSafeFilteredCodexBridgeWithRolloutConfig) {
     ScopedTempHome temp_home;
     const std::filesystem::path repo_root = temp_home.path() / "wizard_repo";
@@ -335,6 +487,55 @@ TEST(EnvironmentServiceTest, InstallsSafeFilteredCodexBridgeWithRolloutConfig) {
     const auto canonical_project = std::filesystem::weakly_canonical(project);
     EXPECT_NE(config_text.find(yamlEncodedPath(canonical_repo_root)), std::string::npos);
     EXPECT_NE(config_text.find(yamlEncodedPath(canonical_project)), std::string::npos);
+}
+
+TEST(EnvironmentServiceTest, CodexMcpInstallRestoresUnrelatedConfigSectionsAfterCliRewrite) {
+    ScopedTempHome temp_home;
+    const std::filesystem::path repo_root = temp_home.path() / "wizard_repo";
+    const std::filesystem::path project = temp_home.path() / "project";
+    std::filesystem::create_directories(project);
+    writeWizardRepoSkeleton(repo_root);
+    ScopedCurrentPath scoped_cwd(repo_root);
+    ScopedEnvVar codex_cli("WIZARD_CODEX_CLI", "/usr/bin/codex");
+
+    const std::filesystem::path config_path = configPathFor(temp_home.path());
+    writeText(config_path,
+              "[projects.'\\\\?\\C:\\\\Users\\\\Oleh\\\\Documents\\\\GitHub\\\\AutoEarn']\n"
+              "trust_level = \"trusted\"\n\n"
+              "[projects.'\\\\?\\C:\\\\Users\\\\Oleh\\\\Documents\\\\GitHub\\\\Wizard_Erasmus']\n"
+              "trust_level = \"trusted\"\n\n"
+              "[windows]\n"
+              "sandbox = \"elevated\"\n");
+
+    TestEnvironmentDelegate delegate;
+    delegate.on_command = [&config_path](const TestEnvironmentDelegate::CommandCall& call) {
+        if (std::find(call.args.begin(), call.args.end(), "add") != call.args.end() &&
+            std::find(call.args.begin(), call.args.end(), "wizard-codex") != call.args.end()) {
+            writeText(config_path,
+                      "[mcp_servers.wizard-codex]\n"
+                      "command = \"python\"\n"
+                      "args = ['bridge.py']\n\n"
+                      "[mcp_servers.wizard-codex.env]\n"
+                      "WIZARD_CODEX_BINARY = 'wizard_erasmus.exe'\n");
+        }
+    };
+    delegate.responses.push_back(CommandResult{});
+    delegate.responses.push_back(CommandResult{.success = true, .stdout_output = "{\"ok\":true}", .exit_code = 0});
+
+    team_app::EnvironmentService service(delegate);
+    team_app::TeamWorkflowState wf;
+    LaunchProfile profile;
+    profile.preset = LaunchPreset::Codex;
+    profile.wizard_bridge_mode = WizardBridgeMode::SafeFiltered;
+
+    ASSERT_TRUE(service.ensureCodexMcpServer(wf, profile, project.string()));
+
+    const std::string config_text = readText(config_path);
+    EXPECT_NE(config_text.find("GitHub\\\\AutoEarn"), std::string::npos);
+    EXPECT_NE(config_text.find("GitHub\\\\Wizard_Erasmus"), std::string::npos);
+    EXPECT_NE(config_text.find("[windows]"), std::string::npos);
+    EXPECT_NE(config_text.find("sandbox = \"elevated\""), std::string::npos);
+    EXPECT_NE(config_text.find("[mcp_servers.wizard-codex]"), std::string::npos);
 }
 
 TEST(EnvironmentServiceTest, RepairsInvalidBridgeBinaryBeforeInstallingCodexBridge) {

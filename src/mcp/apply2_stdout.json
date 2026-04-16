@@ -1,0 +1,1470 @@
+{
+  "status": "ok",
+  "mode": "apply",
+  "source_paths": [
+    "C:\\Users\\Oleh\\.codex\\sessions",
+    "C:\\Users\\Oleh\\.codex\\archived_sessions",
+    "C:\\Users\\Oleh\\.codex\\history.jsonl",
+    "C:\\Users\\Oleh\\Documents\\GitHub\\Wizard_Erasmus\\team_app_runs"
+  ],
+  "files_scanned": 3948,
+  "messages_scanned": 44267,
+  "candidate_count": 60,
+  "candidates": [
+    {
+      "memory_type": "procedural",
+      "title": "Codex plugins do support hook config files. I found a sample plugin using `hooks.json`",
+      "content": "Codex plugins do support hook config files. I found a sample plugin using `hooks.json`; now I\u2019m checking whether Codex recognizes `UserPromptSubmit` there, because that would let us mirror the Claude hook path instead of building a launcher",
+      "keywords": "codex,config,files.,found,hook,plugins,sample,support",
+      "score": 0.959,
+      "trigger": "workaround",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\03\\29\\rollout-2026-03-29T04-02-18-019d371c-f5fe-7c13-8f82-5bfc1340d549.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "Subworker 1 has a callable API from the test harness. If yes, call it and verify the out",
+      "content": "Subworker 1 has a callable API from the test harness. If yes, call it and verify the output is correct post-fix. If no fixed function is externally callable, **skip** \u2014 do not write a generic `std::move` semantics test (the standard already guarantees that). 3. **Build verification.** Compile the full project to confirm all Subworker 1 & 2 edits produce no e",
+      "keywords": "call,callable,from,harness.,output,subworker,test,verify",
+      "score": 0.926,
+      "trigger": "fix",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T13-40-58-019d6cae-5926-7212-9579-7f4cdb8d35bc.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "used the wrong target name for this build graph. I\u2019m checking the declared executable ta",
+      "content": "used the wrong target name for this build graph. I\u2019m checking the declared executable target and the generated help output, then I\u2019ll rerun the build against the actual target so the CMake verification is complete rather than assumed. Review feedback: Reviewing the subworker-3 handoff by checking the highest-risk gap first: whether there is any concrete comp",
+      "keywords": "build,checking,graph.,name,target,this,used,wrong",
+      "score": 0.926,
+      "trigger": "build",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T22-44-29-019d6e9f-f260-7833-baba-aec64e26fb15.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "Semtech). - Ranging request: 15 symbols (fixed). - Ranging silence: 2 symbols (fixed)",
+      "content": "Semtech). - Ranging request: 15 symbols (fixed). - Ranging silence: 2 symbols (fixed). - Ranging response: `RANGING_RESPONSE_SYMBOLS_COUNT` symbols (currently 15, set in `app_ranging_hopping.c`). Total symbols (SF7\u2013SF12) = `12 + 4.25 + 16 + 15 + 2 + RANGING_RESPONSE_SYMBOLS_COUNT`. **Ways To Make It Shorter** Only a few parts are truly adjustable: - Reduce `",
+      "keywords": "fixed,ranging,ranging_response_symbols_count,request,response,semtech,silence,symbols",
+      "score": 0.926,
+      "trigger": "fix",
+      "source_file": "C:\\Users\\Oleh\\.codex\\archived_sessions\\rollout-2026-02-05T23-57-29-019c2fcf-6ee6-79b1-b678-2b5a8e8d5c73.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "The helper implementation is correct, but the first live baseline run exposed a separate",
+      "content": "The helper implementation is correct, but the first live baseline run exposed a separate execution blocker: full analysis still hits `cpp_bridge.requires-cv-for-ranking`, which hard-fails because `ranging_analyzer.exe` is absent. I\u2019m inspecting that path now to decide whether the smallest safe fix is a Python fallback or a narrower helper-side",
+      "keywords": "baseline,correct,exposed,first,helper,implementation,live,separate",
+      "score": 0.924,
+      "trigger": "workaround",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\02\\rollout-2026-04-02T00-11-02-019d4ae2-ac60-7e60-8201-84f9a50bfa65.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "The only miss was the build target name in the temp configure tree; the zlib-path config",
+      "content": "The only miss was the build target name in the temp configure tree; the zlib-path configure step itself passed, but I need the actual GUI target name before I can claim the build half cleanly. I\u2019m checking the owned `CMakeLists.txt` target declaration now and then I\u2019ll rerun just that",
+      "keywords": "build,configure,miss,name,only,target,temp,tree",
+      "score": 0.916,
+      "trigger": "build",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T22-36-58-019d6e99-1331-7c60-90eb-bcbeb542ab02.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "stop trying to replay that broken pending oversight turn and replace it with a fresh, si",
+      "content": "stop trying to replay that broken pending oversight turn and replace it with a fresh, simpler supervision turn for Erasmus. I\u2019m checking the per-agent override commands first in case forcing Erasmus off the brittle path is even cleaner",
+      "keywords": "broken,oversight,pending,replay,stop,that,trying,turn",
+      "score": 0.908,
+      "trigger": "workaround",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\03\\rollout-2026-04-03T01-37-18-019d5058-02db-7580-bb2c-c055ff0a6c96.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "still isn\u2019t enough in this shell. I\u2019m replacing the capture helper with a direct `System",
+      "content": "still isn\u2019t enough in this shell. I\u2019m replacing the capture helper with a direct `System.Diagnostics.Process` call so the script reads stdout/stderr itself instead of relying on PowerShell\u2019s native-command error handling",
+      "keywords": "capture,enough,helper,replacing,shell.,still,this,with",
+      "score": 0.905,
+      "trigger": "workaround",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\02\\rollout-2026-04-02T01-39-29-019d4b33-a522-7052-8f48-17a542db7a5b.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "why disabling firmware update breaks ranging logs, then patch the flow so it works even",
+      "content": "why disabling firmware update breaks ranging logs, then patch the flow so it works even when the target firmware macro is not defined. I\u2019m starting by reading the relevant files and call sites",
+      "keywords": "breaks,disabling,firmware,logs,patch,ranging,then,update",
+      "score": 0.9,
+      "trigger": "repro",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\02\\25\\rollout-2026-02-25T13-06-36-019c947a-b8c1-7df3-8ec6-236368f91252.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "out of `smtc-shields` into app layer: - Added helper `apps_common_is_led_scan_available`",
+      "content": "out of `smtc-shields` into app layer: - Added helper `apps_common_is_led_scan_available` in `lr11xx/common/apps_common.c:884` - Applied it in init/scan/fw-update paths (`lr11xx/common/apps_common.c:355`, `lr11xx/common/apps_common.c:1003`) Legacy libs restored to `main` behavior: - `libs/smtc-hal-mcu/inc/smtc_hal_mcu_spi.h` - `libs/smtc-hal-mcu-stm32l4/src/s",
+      "keywords": "added,applied,apps_common_is_led_scan_available,helper,into,layer,lr11xx/common/apps_common.c,smtc-shields",
+      "score": 0.896,
+      "trigger": "workaround",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\02\\13\\rollout-2026-02-13T13-12-51-019c56b4-1fef-7070-b392-f6f1ccf09224.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "adding `stm32l4xx_hal_flash.c` and `stm32l4xx_hal_flash_ex.c` - Previous failure 2: miss",
+      "content": "adding `stm32l4xx_hal_flash.c` and `stm32l4xx_hal_flash_ex.c` - Previous failure 2: missing `stm32l4xx_hal_conf.h` - fixed by adding the project-local HAL config header - Likely next link issue: missing `HAL_GetTick` - preemptively fixed by the compat shim **Local verification** - I ran narrow `armclang` syntax checks on the previously failing units: - `stm3",
+      "keywords": "adding,failure,fixed,missing,previous,stm32l4xx_hal_conf.h,stm32l4xx_hal_flash.c,stm32l4xx_hal_flash_ex.c",
+      "score": 0.896,
+      "trigger": "fix",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\03\\19\\rollout-2026-03-19T19-13-39-019d0716-ac9f-77e0-8996-56b080ad1679.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "the covered cases. **Subworker 3** Files: `src/bridge.cpp`, `include/bridge.h`, `bridge/",
+      "content": "the covered cases. **Subworker 3** Files: `src/bridge.cpp`, `include/bridge.h`, `bridge/index.mjs`, `bridge/package.json`, `src/memory_service.cpp`, `include/memory_service.h`, `memory/memory_service.py`, `memory/requirements.txt` only if a boundary fix requires it. Scope: harden the `bridge` and `memory_service` runtime boundary files only. Focus on boundar",
+      "keywords": "bridge/index.mjs,bridge/package.json,cases.,covered,files,include/bridge.h,src/bridge.cpp,subworker",
+      "score": 0.896,
+      "trigger": "repro",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\03\\rollout-2026-04-03T19-38-35-019d5435-f2d1-7943-a53e-8b09b1254ac7.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "Concrete revision order for worker-3-subworker-3, based on the verified current contents",
+      "content": "Concrete revision order for worker-3-subworker-3, based on the verified current contents of [`tests/native_tests.cpp`](C:\\Users\\Oleh\\Documents\\GitHub\\AppleHedgehog\\tests\\native_tests.cpp): Remove the `#define private public` test path and all direct `MemoryService` private-member access. Remove the unrelated deferred/logout/UI automation additions from this ",
+      "keywords": "based,concrete,contents,current,order,revision,verified,worker-3-subworker-3",
+      "score": 0.896,
+      "trigger": "workaround",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T15-41-15-019d6d1c-7825-7323-a0bb-f7f8000b168a.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "Subworker 2 and verify a harmless-page flow through MCP itself, not through a custom wra",
+      "content": "Subworker 2 and verify a harmless-page flow through MCP itself, not through a custom wrapper. Do not write config snippets, capability matrices, or any `browser-action` schema/controller code. Your subworker section: Subworker 1** Own the repo adoption docs that are valid regardless of any later gap decision. Create `docs/chrome-devtools-mcp-setup.md` and `d",
+      "keywords": "custom,flow,harmless-page,itself,subworker,through,verify,wrapper.",
+      "score": 0.896,
+      "trigger": "fix",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T16-54-18-019d6d5f-592c-7a93-9c62-9e595d8beab5.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "pinning the fresh-build C++ compiler in [CMakePresets.json](/C:/Users/Oleh/Documents/Git",
+      "content": "pinning the fresh-build C++ compiler in [CMakePresets.json](/C:/Users/Oleh/Documents/GitHub/Wizard_Erasmus/CMakePresets.json) - the stale Team App overview in [src/team_app/README.md](/C:/Users/Oleh/Documents/GitHub/Wizard_Erasmus/src/team_app/README.md) now reflects dynamic workers instead of a fixed 3-subtask model - the combined findings doc is in [team_a",
+      "keywords": "/users/oleh/documents/github/wizard_erasmus/cmakepresets.json,cmakepresets.json,compiler,fresh-build,overview,pinning,stale,team",
+      "score": 0.896,
+      "trigger": "fix",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\11\\rollout-2026-04-11T23-22-19-019d7e35-a890-78c1-8ae7-3225c23c2929.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "a 3-instance idle/planning run under monitoring to see whether the windows get torn down",
+      "content": "a 3-instance idle/planning run under monitoring to see whether the windows get torn down externally or whether Team App is doing something wrong under multi-instance load",
+      "keywords": "3-instance,down,idle/planning,monitoring,torn,under,whether,windows",
+      "score": 0.895,
+      "trigger": "repro",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\01\\rollout-2026-04-01T01-52-57-019d4619-9ec4-7522-a4c7-75f536bfc4a1.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "current behavior, then patch only `scripts/refresh_browserurl_proof.js` (and test/doc fi",
+      "content": "current behavior, then patch only `scripts/refresh_browserurl_proof.js` (and test/doc files if needed), and re-run the exact verification commands with captured outputs",
+      "keywords": "behavior,current,files,only,patch,scripts/refresh_browserurl_proof.js,test/doc,then",
+      "score": 0.894,
+      "trigger": "repro",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\16\\rollout-2026-04-16T23-33-19-019d97ff-87d3-7c01-90ca-fbe1ba4e324f.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "There was already a local partial fix in `main.cpp`: it tries to read `g_claude.Residual",
+      "content": "There was already a local partial fix in `main.cpp`: it tries to read `g_claude.Residual()` after exit. I\u2019m checking whether that API exists and then I\u2019ll consolidate this into a single consistent implementation instead of layering another",
+      "keywords": "already,g_claude.residual,local,main.cpp,partial,read,there,tries",
+      "score": 0.879,
+      "trigger": "workaround",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\03\\28\\rollout-2026-03-28T13-49-41-019d3447-4ea5-7b63-b5d4-888135194f9d.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "added in new modules where possible, not as large new blocks in `main.cpp`. ## Public AP",
+      "content": "added in new modules where possible, not as large new blocks in `main.cpp`. ## Public API / Interface / Type Changes 1. Update `src/core/game_types.h`: - Add `enum class ObjectiveAccentType { Beacon, CrowdFlow, PatrolSweep, RitualPulse, SignalSweep };` - Add: - `struct ObjectiveAccent { std::string poiId; int locationIndex; ObjectiveAccentType type; float in",
+      "keywords": "added,blocks,large,main.cpp,modules,possible,public,where",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\02\\15\\rollout-2026-02-15T03-01-04-019c5ed0-bf66-7d31-8d83-89d4efe9e9e2.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "diversified, not just taken from the very top few. Ensembles are lower priority for now",
+      "content": "diversified, not just taken from the very top few. Ensembles are lower priority for now because they are still diagnostics-only without their own CV. 6. Other high-payoff improvement: The biggest unrealized opportunity is still post-hoc packet-mean smoothing. The log still shows an in-sample `3.2983 / 6.8799` candidate at [last_run_log.md](c:/Users/Oleh/Docu",
+      "keywords": "diversified,ensembles,few.,from,just,lower,taken,very",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\03\\19\\rollout-2026-03-19T18-52-54-019d0703-ac5b-7e33-b8b8-f17d41e1141a.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "bypassed: ```powershell python dab_vscode.py command_palette 6031956 \"View: Toggle Termi",
+      "content": "bypassed: ```powershell python dab_vscode.py command_palette 6031956 \"View: Toggle Terminal\" ``` ## Test Plan - Confirm `python dab_vscode.py find_vscode` returns the target VS Code window. - Run the toggle command once and verify the integrated terminal opens if hidden. - Run the same command again and verify the integrated terminal closes if visible. ## As",
+      "keywords": "6031956,bypassed,command_palette,dab_vscode.py,powershell,python,toggle,view",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\03\\27\\rollout-2026-03-27T15-52-54-019d2f91-c22f-7f01-9ae9-eee2fcff6e14.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "the allowed \u201cone small verification helper or comparison report file\u201d in [FINAL_TEAM_PLA",
+      "content": "the allowed \u201cone small verification helper or comparison report file\u201d in [FINAL_TEAM_PLAN.md](C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/FINAL_TEAM_PLAN.md#L59). This is feasible, because held-out/OOF support already exists in [method_application.py](C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/method_application.py#L2533). - ",
+      "keywords": "allowed,comparison,file,final_team_plan.md,helper,report,small,verification",
+      "score": 0.876,
+      "trigger": "must_use",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\02\\rollout-2026-04-02T00-07-39-019d4adf-9291-7193-9782-c1ecec1dd92a.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "enough to make the delegation concrete without drifting into execution. I\u2019ve confirmed t",
+      "content": "enough to make the delegation concrete without drifting into execution. I\u2019ve confirmed the known failure points and the latest committed reset behavior. One last check against the current worktree diff in these two files will let me split ownership without asking subworkers to step on local changes. I read [FINAL_TEAM_PLAN.md](/C:/Users/Oleh/Documents/GitHub",
+      "keywords": "concrete,delegation,drifting,enough,execution.,into,make,without",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\02\\rollout-2026-04-02T01-19-16-019d4b21-250e-77e1-a155-c22f90ba1225.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "treated by ranking semantics alone. This subworker does not inspect or change call sites",
+      "content": "treated by ranking semantics alone. This subworker does not inspect or change call sites in other files. - Deliverable: either `no-change` or one narrow ranking safeguard in `analysis_ranking.py` with focused tests that lock the ranking contract for the candidate case. **Subworker 2** - Scope: every place [method_application.py](C:/Users/Oleh/Documents/GitHu",
+      "keywords": "alone.,does,inspect,ranking,semantics,subworker,this,treated",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\02\\rollout-2026-04-02T01-25-27-019d4b26-cd13-79f2-a642-c397e12573d7.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "it. worker-3: STOP | Restart in execution mode only; keep ownership of `tests/codex_smok",
+      "content": "it. worker-3: STOP | Restart in execution mode only; keep ownership of `tests/codex_smoke.ps1`, do not supervise, and once worker-2's regression is in place run the assigned `cmake`/build/`ctest`/smoke sequence, report raw pass/fail/skip to worker-1, and leave `README.md` alone unless only the short manual UI-check note is still needed. LEADER_NOTE | Worker-",
+      "keywords": "execution,keep,mode,only,ownership,restart,stop,worker-3",
+      "score": 0.876,
+      "trigger": "requires",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\02\\rollout-2026-04-02T02-22-01-019d4b5a-9872-7172-ae0c-3bd1b38defa3.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "ignored, and add only neutral fixture or harness plumbing that does not assume Worker 1\u2019",
+      "content": "ignored, and add only neutral fixture or harness plumbing that does not assume Worker 1\u2019s recency verdict or Worker 2\u2019s AI policy. Do not touch `CMakeLists.txt`, `README.md`, `FINAL_TEAM_PLAN.md`, `tests/native_tests.cpp`, or any smoke assertions. Deliverable: a short handoff note listing reusable fixtures/helpers and any neutral harness cleanup completed. *",
+      "keywords": "does,fixture,harness,ignored,neutral,only,plumbing,that",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\02\\rollout-2026-04-02T18-46-38-019d4ee0-0878-7323-823a-c774833c2fce.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "part of the repo contract, add or extend it in [protocol.h](C:/Users/Oleh/Documents/GitH",
+      "content": "part of the repo contract, add or extend it in [protocol.h](C:/Users/Oleh/Documents/GitHub/MagicHat/core/include/magichat/protocol.h) and add semantic tests in [protocol_test.cpp](C:/Users/Oleh/Documents/GitHub/MagicHat/core/tests/protocol_test.cpp), not just envelope round-trip tests; if a behavior is only a bridge concern, define it in a checked-in typed A",
+      "keywords": "/users/oleh/documents/github/magichat/core/include/magichat/protocol.h,contract,extend,part,protocol.h,repo,semantic,tests",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\02\\rollout-2026-04-02T23-34-00-019d4fe7-1ece-7261-b4a1-c06a3db3ed41.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "revised to validate the existing protocol, manifest, control config, and OOF baseline, a",
+      "content": "revised to validate the existing protocol, manifest, control config, and OOF baseline, and only regenerate them if the source-log membership or protocol itself changes. 2. The plan treats `verify_mar08.py` as a neutral verifier, but it is not purely observational. It temporarily swaps the repo `config.json` when using an alternate config path in [verify_mar0",
+      "keywords": "baseline,config,control,existing,manifest,protocol,revised,validate",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\02\\rollout-2026-04-02T23-40-08-019d4fec-be1b-72a2-be56-608e58022f22.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "verification. - No spam, fake reviews, black-hat SEO, account farming, captcha work, or",
+      "content": "verification. - No spam, fake reviews, black-hat SEO, account farming, captcha work, or \u201cengagement bots.\u201d - Every affiliate page must disclose affiliate links. - All payment credentials stay in local secret storage, not in the repository. 2. Initialize `AutoEarn` as a build-and-operations repo. - Create the repo, add `.gitignore`, `README.md`, and a small c",
+      "keywords": "account,black-hat,captcha,fake,farming,reviews,spam,verification.",
+      "score": 0.876,
+      "trigger": "requires",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\03\\rollout-2026-04-03T00-15-10-019d500c-d167-7572-989c-71051545da7e.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "revised so the first execute-now step resolves the protocol source of truth and the conn",
+      "content": "revised so the first execute-now step resolves the protocol source of truth and the connection-state owner before the refactor scope is locked. DECISION: REVISE [ERASMUS] Revised plan: 1. Use the checked-in MHP contract as the repo-local source of truth. Start from [protocol.h](C:/Users/Oleh/Documents/GitHub/MagicHat/core/include/magichat/protocol.h) and [pr",
+      "keywords": "execute-now,first,protocol,resolves,revised,source,step,truth",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\03\\rollout-2026-04-03T01-11-04-019d503f-fdcb-7f80-b9c6-0dbdc0050ba2.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "cleanup of tracked files, sample configs, prompts, logs, generated reports, screenshots",
+      "content": "cleanup of tracked files, sample configs, prompts, logs, generated reports, screenshots, issue text, commit messages, and fixtures; Subworker 1 plus Subworker 2 cover those surfaces, and Subworker 1 explicitly includes ignored files still sitting inside the repo. - Weak verification remains on enforcement. \u201cSet local `core.hooksPath` and prove one reject/one",
+      "keywords": "cleanup,configs,files,generated,logs,prompts,sample,tracked",
+      "score": 0.876,
+      "trigger": "requires",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\03\\rollout-2026-04-03T02-40-01-019d5091-6d41-7fb0-8277-cbf402fcd8dc.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "|should keep|once that inbox is live|once launch details are final|later adds|Confirm SI",
+      "content": "|should keep|once that inbox is live|once launch details are final|later adds|Confirm SITE_OPERATOR|Publish SUPPORT_EMAIL|Do not invite users|replace the remaining\" site/privacy.html site/cookies.html site/terms.html site/disclosure.html' [Team App health watchdog] state audit recovered a blocked critical turn after 183s of server wait === worker-1-subworker",
+      "keywords": "details,inbox,keep,launch,live,once,should,that",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\03\\rollout-2026-04-03T07-56-44-019d51b3-62d9-7543-a2da-181fc1499224.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "code list or a blocked memo if the contract drifts. worker-3: STOP | Replace the delegat",
+      "content": "code list or a blocked memo if the contract drifts. worker-3: STOP | Replace the delegation tree with one dependency-gated pass: do a read-only trace of `correction_models.py` and `analysis_corrections.py` to map the exact single-change surface, then wait for Worker 2\u2019s ranked packet before implementing one bounded change with focused tests and no further su",
+      "keywords": "blocked,code,contract,drifts.,list,memo,stop,worker-3",
+      "score": 0.876,
+      "trigger": "requires",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\03\\rollout-2026-04-03T09-15-18-019d51fb-51cf-76a1-8cac-e22f3880c758.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "regenerated, ignored, or pruned. - Guardrails: treat `docs/` as source of truth unless t",
+      "content": "regenerated, ignored, or pruned. - Guardrails: treat `docs/` as source of truth unless the investigation proves the app actively consumes the build copy; do not rebuild to refresh generated docs during this pass. Approved worker sub-plan: **Subworker 1** - Timebox: 15 minutes. - Create exactly one new canonical file: `src/team_app/docs/build_copy_policy.md`.",
+      "keywords": "docs/,guardrails,ignored,pruned.,regenerated,source,treat,truth",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\03\\rollout-2026-04-03T19-57-32-019d5447-4ce7-7360-82e1-b5d68dc462bf.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "enough to decide whether the delegation is executable or still underspecified. [Codex] c",
+      "content": "enough to decide whether the delegation is executable or still underspecified. [Codex] command_execution: \"C:\\\\Program Files\\\\PowerShell\\\\7\\\\pwsh.exe\" -Command 'rg -n -C 3 \"session_restore|restore-run|health watchdog|recent-session|session title|run artifact\" README.md' [Codex] command_execution: \"C:\\\\Program Files\\\\PowerShell\\\\7\\\\pwsh.exe\" -Command 'rg -n -",
+      "keywords": "codex,decide,delegation,enough,executable,still,underspecified.,whether",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\03\\rollout-2026-04-03T20-19-35-019d545b-7e3d-7c52-a7af-99c8a8a1f333.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "removed from AppWindow once the seam exists, and 4) any minimal UI-surface changes neede",
+      "content": "removed from AppWindow once the seam exists, and 4) any minimal UI-surface changes needed to report typed scan outcomes cleanly. Constraints: no edits to agent_process.*, project_scanner.py, tests, or docs; do not retarget this assignment back to onGoClicked because startProjectScan is the actual scan caller. You are not alone in the codebase; other workers ",
+      "keywords": "appwindow,exists,from,minimal,once,removed,seam,ui-surface",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T14-38-15-019d6ce2-cc1a-7120-8383-b1e82f07fe48.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "it. worker-3: STOP | Restart on the real runtime seam: drop the nonexistent `local_llm",
+      "content": "it. worker-3: STOP | Restart on the real runtime seam: drop the nonexistent `local_llm -> gemini_headless` path, harden `gemini_headless.py` itself with focused tests for CLI discovery, timeout, nonzero exit, and malformed or empty output, and do not touch `local_llm.py` or `director_preprocessor.py` unless you first prove a live Team App call path. LEADER_N",
+      "keywords": "drop,nonexistent,real,restart,runtime,seam,stop,worker-3",
+      "score": 0.876,
+      "trigger": "requires",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T14-40-49-019d6ce5-231f-7c00-b117-30bcf8d12d03.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "absolute path. Need cite exact file lines maybe from diff not exact new line numbers. We",
+      "content": "absolute path. Need cite exact file lines maybe from diff not exact new line numbers. We need absolute path references. Let's craft with paths. Need maybe line refs from diff? We don't have exact line numbers for malformed lines: around 1058 and 1118 from diff. We can reference absolute path plus line numbers from diff. Use `[src/main.cpp:1058](/C:/Users/Ole",
+      "keywords": "absolute,cite,exact,file,lines,maybe,need,path.",
+      "score": 0.876,
+      "trigger": "must_use",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T15-41-13-019d6d1c-709e-78e1-94e4-699cb95ba06c.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "** a file upload (image selection). The plan acknowledges this in USER_ACTIONS.md (\"comp",
+      "content": "** a file upload (image selection). The plan acknowledges this in USER_ACTIONS.md (\"completing any user-gesture-gated flow\") but has no concrete mitigation strategy. Worker 3's \"pixel-art asset plan\" implies programmatic posting, but there's no plan for how the image actually gets into Instagram's upload flow. This is the single hardest part of the Instagram",
+      "keywords": "acknowledges,file,image,plan,selection,this,upload,user_actions.md",
+      "score": 0.876,
+      "trigger": "requires",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T16-19-22-019d6d3f-5c65-7013-808b-4feb4f5237dc.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "path. Use label and absolute path. Example `[native_tests.cpp:119](/C:/Users/Oleh/Docume",
+      "content": "path. Use label and absolute path. Example `[native_tests.cpp:119](/C:/Users/Oleh/Documents/GitHub/AppleHedgehog/tests/native_tests.cpp#L119)`? The instructions say path target must be an absolute filesystem path. Likely path can be `/C:/Users/...`? Hmm they said don't use file://. In previous experiences absolute Windows path as `/mnt/...`? For Windows mayb",
+      "keywords": "/users/oleh/documents/github/applehedgehog/tests/native_tests.cpp#l119,absolute,example,instructions,label,native_tests.cpp,path,path.",
+      "score": 0.876,
+      "trigger": "requires",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T16-20-39-019d6d40-8bab-7ed2-8465-bedc72980b05.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "`verify_mar08.py` and end-to-end `folder_to_doc.py` runs for ranking-affecting changes",
+      "content": "`verify_mar08.py` and end-to-end `folder_to_doc.py` runs for ranking-affecting changes. Subworker 2 owns `verify_mar08.py` verification but not the algorithm files \u2014 so if Subworker 1 makes a fix that shifts ranking output, Subworker 2's verify run would catch it only by accident. **Subworker 1 must run `verify_mar08.py` after any algorithm fix.** ### 5. Sub",
+      "keywords": "changes.,end-to-end,folder_to_doc.py,owns,ranking-affecting,runs,subworker,verify_mar08.py",
+      "score": 0.876,
+      "trigger": "requires",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T16-30-12-019d6d49-482e-7f70-86e1-207a6760cd9e.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "separate/shared-infra handling. Current-tree issues I personally verified in owned files",
+      "content": "separate/shared-infra handling. Current-tree issues I personally verified in owned files: - [analysis_corrections.py](C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/analysis_corrections.py): the remaining diff is a large readability refactor; the defensible subset is the `_populate_bias_candidate()` deduplication plus adjacent clarifying comment",
+      "keywords": "current-tree,files,handling.,issues,owned,personally,separate/shared-infra,verified",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T16-30-12-019d6d49-482e-7f70-86e1-207a6760cd9e.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "replaced by these smaller commits, in this order: 1. `Ignore control overlay bytecode ar",
+      "content": "replaced by these smaller commits, in this order: 1. `Ignore control overlay bytecode artifacts` Files: [.gitignore](C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/.gitignore) and the `.control_overlay/__pycache__/` bytecode artifacts 2. `Add control overlay ranking and bridge copies` Files: [.control_overlay/analysis_ranking.py](C:/Users/Oleh/D",
+      "keywords": "commits,control,ignore,order,replaced,smaller,these,this",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T16-30-18-019d6d49-61a5-7e23-bf2a-1a386d2e6eb5.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "dropped or split out, which is directly relevant to the \u201cshould bigger commits be split\u201d",
+      "content": "dropped or split out, which is directly relevant to the \u201cshould bigger commits be split\u201d part of the original task. Verification is also weak in one place: Subworker 3 says \u201cuse `build_and_verify.sh` with the smallest appropriate scope\u201d if C++ changes are made, but that script is a broad build/import/snapshot workflow from [AGENTS.md](C:/Users/Oleh/Documents",
+      "keywords": "bigger,commits,directly,dropped,relevant,should,split,which",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T16-41-50-019d6d53-f004-7ed3-a122-7c5a480411ad.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "`8879cbc-0` `Delete tracked control-overlay pyc artifacts` - only after that, `8879cbc-a",
+      "content": "`8879cbc-0` `Delete tracked control-overlay pyc artifacts` - only after that, `8879cbc-a/b/c` - if a `.gitignore` change is ever added, it must come after the delete-only `8879cbc-0` cleanup commit, not before I also added the exact file boundary for `8879cbc-0`: - `.control_overlay/__pycache__/analysis_ranking.cpython-314.pyc` - `.control_overlay/__pycache_",
+      "keywords": "8879cbc-0,after,artifacts,control-overlay,delete,only,that,tracked",
+      "score": 0.876,
+      "trigger": "requires",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T19-51-57-019d6e01-fec7-7ff0-b844-0baa19431f5c.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "any keep-set including `config.json` or `test_data/analysis_fixture_short_100_200_300_sn",
+      "content": "any keep-set including `config.json` or `test_data/analysis_fixture_short_100_200_300_snapshot.json` is invalid, and give the smallest corrected commit split with 1-2 sentence rationale per split. Original task: please see C:\\Users\\Oleh\\Documents\\GitHub\\Serial_to_Google_Doc_topdown look at commits, changes since April 6.Try to fix, improve if find any issues",
+      "keywords": "config.json,corrected,give,including,invalid,keep-set,smallest,test_data/analysis_fixture_short_100_200_300_snapshot.json",
+      "score": 0.876,
+      "trigger": "note",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T22-36-59-019d6e99-1355-7ec0-b0d7-5f57012bf942.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "snapshot refresh is isolated from cleanup, and explicit confirmation dirty local config",
+      "content": "snapshot refresh is isolated from cleanup, and explicit confirmation dirty local config.json is excluded. Original task: please see C:\\Users\\Oleh\\Documents\\GitHub\\Serial_to_Google_Doc_topdown look at commits, changes since April 6.Try to fix, improve if find any issues. Make code more readable, add comment in code. Also please look, if bigger commits should ",
+      "keywords": "cleanup,confirmation,dirty,explicit,from,isolated,refresh,snapshot",
+      "score": 0.876,
+      "trigger": "note",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T22-36-59-019d6e99-1355-7ec0-b0d7-5f57012bf942.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "accepted only as two commits, not as one. [analysis_ranking.py](/C:/Users/Oleh/Documents",
+      "content": "accepted only as two commits, not as one. [analysis_ranking.py](/C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/analysis_ranking.py) is docstring-only because the risky null-metric bridge change was removed, [analysis_corrections.py](/C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/analysis_corrections.py) is the safe readability/com",
+      "keywords": "/users/oleh/documents/github/serial_to_google_doc_topdown/analysis_ranking.py,accepted,analysis_ranking.py,because,commits,docstring-only,one.,only",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\09\\rollout-2026-04-09T00-33-25-019d6f03-ace4-7083-b3df-aedb9f0bc677.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "accepted only as a two-commit split, not as one commit. [analysis_ranking.py](/C:/Users/",
+      "content": "accepted only as a two-commit split, not as one commit. [analysis_ranking.py](/C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/analysis_ranking.py) is now docstring-only because the risky null-metric bridge change was removed, [analysis_corrections.py](/C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/analysis_corrections.py) is the sa",
+      "keywords": "/users/oleh/documents/github/serial_to_google_doc_topdown/analysis_ranking.py,accepted,analysis_ranking.py,commit.,docstring-only,only,split,two-commit",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\09\\rollout-2026-04-09T00-33-25-019d6f03-ace4-7083-b3df-aedb9f0bc677.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": ", and the remaining requirement is the split, not another logic change. [analysis_rankin",
+      "content": ", and the remaining requirement is the split, not another logic change. [analysis_ranking.py](/C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/analysis_ranking.py) is now docstring-only because the risky null-metric bridge change was removed, [analysis_corrections.py](/C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/analysis_correctio",
+      "keywords": "/users/oleh/documents/github/serial_to_google_doc_topdown/analysis_ranking.py,analysis_ranking.py,another,change.,logic,remaining,requirement,split",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\09\\rollout-2026-04-09T00-33-25-019d6f03-ace4-7083-b3df-aedb9f0bc677.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": ", and the right action is to accept it only as a split. [analysis_ranking.py](/C:/Users/",
+      "content": ", and the right action is to accept it only as a split. [analysis_ranking.py](/C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/analysis_ranking.py) is now docstring-only because the risky null-metric bridge change was removed, [analysis_corrections.py](/C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/analysis_corrections.py) is the sa",
+      "keywords": "/users/oleh/documents/github/serial_to_google_doc_topdown/analysis_ranking.py,accept,action,analysis_ranking.py,docstring-only,only,right,split.",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\09\\rollout-2026-04-09T00-33-25-019d6f03-ace4-7083-b3df-aedb9f0bc677.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": ", and the remaining required action is the split, not another logic fix. [analysis_ranki",
+      "content": ", and the remaining required action is the split, not another logic fix. [analysis_ranking.py](/C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/analysis_ranking.py) is now docstring-only because the risky null-metric bridge change was removed, [analysis_corrections.py](/C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/analysis_correcti",
+      "keywords": "action,analysis_ranking.py,another,fix.,logic,remaining,required,split",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\09\\rollout-2026-04-09T00-33-25-019d6f03-ace4-7083-b3df-aedb9f0bc677.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": ", and the remaining action is to accept it only as a two-commit split. [analysis_ranking",
+      "content": ", and the remaining action is to accept it only as a two-commit split. [analysis_ranking.py](/C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/analysis_ranking.py) is now docstring-only because the risky null-metric bridge change was removed, [analysis_corrections.py](/C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/analysis_correction",
+      "keywords": "/users/oleh/documents/github/serial_to_google_doc_topdown/analysis_ranking.py,accept,action,analysis_ranking.py,only,remaining,split.,two-commit",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\09\\rollout-2026-04-09T00-33-25-019d6f03-ace4-7083-b3df-aedb9f0bc677.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "The worker\u2019s own blocker note says the snapshot refresh is only acceptable when landed t",
+      "content": "The worker\u2019s own blocker note says the snapshot refresh is only acceptable when landed together with the cache-isolation fix in `test_analysis_engine.py` and that the current live result is \"still not a clean Commit A\" because the snapshot artifact returns during required verification in [WORKER1_ACCEPT_BLOCKERS.md](/C:/Users/Oleh/Documents/GitHub/Serial_to_",
+      "keywords": "acceptable,blocker,note,only,refresh,says,snapshot,worker",
+      "score": 0.876,
+      "trigger": "requires",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\09\\rollout-2026-04-09T08-43-42-019d70c4-8dca-7392-abd6-7f9076a54072.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "the real-fixture snapshot refresh to stay paired with `test_analysis_engine.py`, and [WO",
+      "content": "the real-fixture snapshot refresh to stay paired with `test_analysis_engine.py`, and [WORKER1_ACCEPT_BLOCKERS.md:34](/C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/WORKER1_ACCEPT_BLOCKERS.md#L34) says the current live result is not a clean landing. A minimal read-only diff check confirms the owned diff set is `analysis_corrections.py`, `analysi",
+      "keywords": "paired,real-fixture,refresh,snapshot,stay,test_analysis_engine.py,with,worker1_accept_blockers.md",
+      "score": 0.876,
+      "trigger": "requires",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\09\\rollout-2026-04-09T08-58-34-019d70d2-2a2d-7a91-8788-f69bc9d7f02f.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "revised to either narrow the claim or add a concrete bootstrap/session strategy. 3. The",
+      "content": "revised to either narrow the claim or add a concrete bootstrap/session strategy. 3. The highest-risk end step is still unproven. The evidence says `no real publish action was attempted` and `no user-auth challenge flow was exercised`. See [instagram-session-blocker.md:27](C:/Users/Oleh/Documents/GitHub/Browser_AI_Hand/docs/worker3/instagram-session-blocker.m",
+      "keywords": "bootstrap/session,claim,concrete,either,highest-risk,narrow,revised,strategy.",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\09\\rollout-2026-04-09T10-14-46-019d7117-ed22-74c0-87c7-88d528d4c685.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "explicit enablement, or write exactly `Gate evidence missing: merge blocked.` - Under `S",
+      "content": "explicit enablement, or write exactly `Gate evidence missing: merge blocked.` - Under `Supervised Live-Publish Evidence`, add evidence only if approval and an actual executed publish exist; otherwise write exactly `No supervised live-publish evidence is recorded in this repo state.` **Subworker 3** - Own operator-facing docs only: [USER_ACTIONS.md](C:/Users/",
+      "keywords": "enablement,evidence,exactly,explicit,gate,merge,missing,write",
+      "score": 0.876,
+      "trigger": "requires",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\09\\rollout-2026-04-09T11-44-45-019d716a-4b28-7333-ad7f-21c5de70ebd6.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "`SESSION_READY` before retry. - Tightened [direct-handoff.md](C:/Users/Oleh/Documents/Gi",
+      "content": "`SESSION_READY` before retry. - Tightened [direct-handoff.md](C:/Users/Oleh/Documents/GitHub/Browser_AI_Hand/docs/direct-handoff.md) so the handoff contract, blocked-state behavior, and next-step instructions all use the same wording. Direct repo check: `git status --short -- USER_ACTIONS.md docs/direct-handoff.md` currently reports both files as untracked (",
+      "keywords": "/users/oleh/documents/github/browser_ai_hand/docs/direct-handoff.md,before,contract,direct-handoff.md,handoff,retry.,session_ready,tightened",
+      "score": 0.876,
+      "trigger": "requires",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\09\\rollout-2026-04-09T13-53-16-019d71df-f61e-72b0-a384-ca8182f99cc9.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "a three-state test matrix covering invalid session, challenge encountered, and valid-ses",
+      "content": "a three-state test matrix covering invalid session, challenge encountered, and valid-session dry-run at [TEAM_PLAN.md](/C:/Users/Oleh/Documents/GitHub/Browser_AI_Hand/TEAM_PLAN.md#L154), but the sub-plan never names an owner or destination for that matrix. `closure-decision.md` may summarize status, but that is not the same as assigning the matrix work concr",
+      "keywords": "challenge,covering,encountered,invalid,matrix,session,test,three-state",
+      "score": 0.876,
+      "trigger": "requires",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\09\\rollout-2026-04-09T13-53-17-019d71df-fa1c-7be2-a86c-b4aaac150a59.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "split; this file belongs in a startup/build patch, not bundled with the GUI-test slice",
+      "content": "split; this file belongs in a startup/build patch, not bundled with the GUI-test slice. **Subworker 3** [`test_gui_automation.py`](C:\\Users\\Oleh\\Documents\\GitHub\\Serial_to_Google_Doc_topdown\\test_gui_automation.py): `keep` in the validation patch as the real GUI-test fix. The staged hunks switch response-file reads to binary mode, use byte offsets, and decod",
+      "keywords": "belongs,bundled,file,patch,split,startup/build,this,with",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\09\\rollout-2026-04-09T14-15-05-019d71f3-e769-7a72-8837-3dc335520e6d.jsonl",
+      "role": "assistant"
+    }
+  ],
+  "imported_ids": [],
+  "applied": [],
+  "duplicates": [
+    {
+      "memory_type": "procedural",
+      "title": "Codex plugins do support hook config files. I found a sample plugin using `hooks.json`",
+      "content": "Codex plugins do support hook config files. I found a sample plugin using `hooks.json`; now I\u2019m checking whether Codex recognizes `UserPromptSubmit` there, because that would let us mirror the Claude hook path instead of building a launcher",
+      "keywords": "codex,config,files.,found,hook,plugins,sample,support",
+      "score": 0.959,
+      "trigger": "workaround",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\03\\29\\rollout-2026-03-29T04-02-18-019d371c-f5fe-7c13-8f82-5bfc1340d549.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "Subworker 1 has a callable API from the test harness. If yes, call it and verify the out",
+      "content": "Subworker 1 has a callable API from the test harness. If yes, call it and verify the output is correct post-fix. If no fixed function is externally callable, **skip** \u2014 do not write a generic `std::move` semantics test (the standard already guarantees that). 3. **Build verification.** Compile the full project to confirm all Subworker 1 & 2 edits produce no e",
+      "keywords": "call,callable,from,harness.,output,subworker,test,verify",
+      "score": 0.926,
+      "trigger": "fix",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T13-40-58-019d6cae-5926-7212-9579-7f4cdb8d35bc.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "used the wrong target name for this build graph. I\u2019m checking the declared executable ta",
+      "content": "used the wrong target name for this build graph. I\u2019m checking the declared executable target and the generated help output, then I\u2019ll rerun the build against the actual target so the CMake verification is complete rather than assumed. Review feedback: Reviewing the subworker-3 handoff by checking the highest-risk gap first: whether there is any concrete comp",
+      "keywords": "build,checking,graph.,name,target,this,used,wrong",
+      "score": 0.926,
+      "trigger": "build",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T22-44-29-019d6e9f-f260-7833-baba-aec64e26fb15.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "Semtech). - Ranging request: 15 symbols (fixed). - Ranging silence: 2 symbols (fixed)",
+      "content": "Semtech). - Ranging request: 15 symbols (fixed). - Ranging silence: 2 symbols (fixed). - Ranging response: `RANGING_RESPONSE_SYMBOLS_COUNT` symbols (currently 15, set in `app_ranging_hopping.c`). Total symbols (SF7\u2013SF12) = `12 + 4.25 + 16 + 15 + 2 + RANGING_RESPONSE_SYMBOLS_COUNT`. **Ways To Make It Shorter** Only a few parts are truly adjustable: - Reduce `",
+      "keywords": "fixed,ranging,ranging_response_symbols_count,request,response,semtech,silence,symbols",
+      "score": 0.926,
+      "trigger": "fix",
+      "source_file": "C:\\Users\\Oleh\\.codex\\archived_sessions\\rollout-2026-02-05T23-57-29-019c2fcf-6ee6-79b1-b678-2b5a8e8d5c73.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "The helper implementation is correct, but the first live baseline run exposed a separate",
+      "content": "The helper implementation is correct, but the first live baseline run exposed a separate execution blocker: full analysis still hits `cpp_bridge.requires-cv-for-ranking`, which hard-fails because `ranging_analyzer.exe` is absent. I\u2019m inspecting that path now to decide whether the smallest safe fix is a Python fallback or a narrower helper-side",
+      "keywords": "baseline,correct,exposed,first,helper,implementation,live,separate",
+      "score": 0.924,
+      "trigger": "workaround",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\02\\rollout-2026-04-02T00-11-02-019d4ae2-ac60-7e60-8201-84f9a50bfa65.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "The only miss was the build target name in the temp configure tree; the zlib-path config",
+      "content": "The only miss was the build target name in the temp configure tree; the zlib-path configure step itself passed, but I need the actual GUI target name before I can claim the build half cleanly. I\u2019m checking the owned `CMakeLists.txt` target declaration now and then I\u2019ll rerun just that",
+      "keywords": "build,configure,miss,name,only,target,temp,tree",
+      "score": 0.916,
+      "trigger": "build",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T22-36-58-019d6e99-1331-7c60-90eb-bcbeb542ab02.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "stop trying to replay that broken pending oversight turn and replace it with a fresh, si",
+      "content": "stop trying to replay that broken pending oversight turn and replace it with a fresh, simpler supervision turn for Erasmus. I\u2019m checking the per-agent override commands first in case forcing Erasmus off the brittle path is even cleaner",
+      "keywords": "broken,oversight,pending,replay,stop,that,trying,turn",
+      "score": 0.908,
+      "trigger": "workaround",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\03\\rollout-2026-04-03T01-37-18-019d5058-02db-7580-bb2c-c055ff0a6c96.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "still isn\u2019t enough in this shell. I\u2019m replacing the capture helper with a direct `System",
+      "content": "still isn\u2019t enough in this shell. I\u2019m replacing the capture helper with a direct `System.Diagnostics.Process` call so the script reads stdout/stderr itself instead of relying on PowerShell\u2019s native-command error handling",
+      "keywords": "capture,enough,helper,replacing,shell.,still,this,with",
+      "score": 0.905,
+      "trigger": "workaround",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\02\\rollout-2026-04-02T01-39-29-019d4b33-a522-7052-8f48-17a542db7a5b.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "why disabling firmware update breaks ranging logs, then patch the flow so it works even",
+      "content": "why disabling firmware update breaks ranging logs, then patch the flow so it works even when the target firmware macro is not defined. I\u2019m starting by reading the relevant files and call sites",
+      "keywords": "breaks,disabling,firmware,logs,patch,ranging,then,update",
+      "score": 0.9,
+      "trigger": "repro",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\02\\25\\rollout-2026-02-25T13-06-36-019c947a-b8c1-7df3-8ec6-236368f91252.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "out of `smtc-shields` into app layer: - Added helper `apps_common_is_led_scan_available`",
+      "content": "out of `smtc-shields` into app layer: - Added helper `apps_common_is_led_scan_available` in `lr11xx/common/apps_common.c:884` - Applied it in init/scan/fw-update paths (`lr11xx/common/apps_common.c:355`, `lr11xx/common/apps_common.c:1003`) Legacy libs restored to `main` behavior: - `libs/smtc-hal-mcu/inc/smtc_hal_mcu_spi.h` - `libs/smtc-hal-mcu-stm32l4/src/s",
+      "keywords": "added,applied,apps_common_is_led_scan_available,helper,into,layer,lr11xx/common/apps_common.c,smtc-shields",
+      "score": 0.896,
+      "trigger": "workaround",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\02\\13\\rollout-2026-02-13T13-12-51-019c56b4-1fef-7070-b392-f6f1ccf09224.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "adding `stm32l4xx_hal_flash.c` and `stm32l4xx_hal_flash_ex.c` - Previous failure 2: miss",
+      "content": "adding `stm32l4xx_hal_flash.c` and `stm32l4xx_hal_flash_ex.c` - Previous failure 2: missing `stm32l4xx_hal_conf.h` - fixed by adding the project-local HAL config header - Likely next link issue: missing `HAL_GetTick` - preemptively fixed by the compat shim **Local verification** - I ran narrow `armclang` syntax checks on the previously failing units: - `stm3",
+      "keywords": "adding,failure,fixed,missing,previous,stm32l4xx_hal_conf.h,stm32l4xx_hal_flash.c,stm32l4xx_hal_flash_ex.c",
+      "score": 0.896,
+      "trigger": "fix",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\03\\19\\rollout-2026-03-19T19-13-39-019d0716-ac9f-77e0-8996-56b080ad1679.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "the covered cases. **Subworker 3** Files: `src/bridge.cpp`, `include/bridge.h`, `bridge/",
+      "content": "the covered cases. **Subworker 3** Files: `src/bridge.cpp`, `include/bridge.h`, `bridge/index.mjs`, `bridge/package.json`, `src/memory_service.cpp`, `include/memory_service.h`, `memory/memory_service.py`, `memory/requirements.txt` only if a boundary fix requires it. Scope: harden the `bridge` and `memory_service` runtime boundary files only. Focus on boundar",
+      "keywords": "bridge/index.mjs,bridge/package.json,cases.,covered,files,include/bridge.h,src/bridge.cpp,subworker",
+      "score": 0.896,
+      "trigger": "repro",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\03\\rollout-2026-04-03T19-38-35-019d5435-f2d1-7943-a53e-8b09b1254ac7.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "Concrete revision order for worker-3-subworker-3, based on the verified current contents",
+      "content": "Concrete revision order for worker-3-subworker-3, based on the verified current contents of [`tests/native_tests.cpp`](C:\\Users\\Oleh\\Documents\\GitHub\\AppleHedgehog\\tests\\native_tests.cpp): Remove the `#define private public` test path and all direct `MemoryService` private-member access. Remove the unrelated deferred/logout/UI automation additions from this ",
+      "keywords": "based,concrete,contents,current,order,revision,verified,worker-3-subworker-3",
+      "score": 0.896,
+      "trigger": "workaround",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T15-41-15-019d6d1c-7825-7323-a0bb-f7f8000b168a.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "Subworker 2 and verify a harmless-page flow through MCP itself, not through a custom wra",
+      "content": "Subworker 2 and verify a harmless-page flow through MCP itself, not through a custom wrapper. Do not write config snippets, capability matrices, or any `browser-action` schema/controller code. Your subworker section: Subworker 1** Own the repo adoption docs that are valid regardless of any later gap decision. Create `docs/chrome-devtools-mcp-setup.md` and `d",
+      "keywords": "custom,flow,harmless-page,itself,subworker,through,verify,wrapper.",
+      "score": 0.896,
+      "trigger": "fix",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T16-54-18-019d6d5f-592c-7a93-9c62-9e595d8beab5.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "pinning the fresh-build C++ compiler in [CMakePresets.json](/C:/Users/Oleh/Documents/Git",
+      "content": "pinning the fresh-build C++ compiler in [CMakePresets.json](/C:/Users/Oleh/Documents/GitHub/Wizard_Erasmus/CMakePresets.json) - the stale Team App overview in [src/team_app/README.md](/C:/Users/Oleh/Documents/GitHub/Wizard_Erasmus/src/team_app/README.md) now reflects dynamic workers instead of a fixed 3-subtask model - the combined findings doc is in [team_a",
+      "keywords": "/users/oleh/documents/github/wizard_erasmus/cmakepresets.json,cmakepresets.json,compiler,fresh-build,overview,pinning,stale,team",
+      "score": 0.896,
+      "trigger": "fix",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\11\\rollout-2026-04-11T23-22-19-019d7e35-a890-78c1-8ae7-3225c23c2929.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "a 3-instance idle/planning run under monitoring to see whether the windows get torn down",
+      "content": "a 3-instance idle/planning run under monitoring to see whether the windows get torn down externally or whether Team App is doing something wrong under multi-instance load",
+      "keywords": "3-instance,down,idle/planning,monitoring,torn,under,whether,windows",
+      "score": 0.895,
+      "trigger": "repro",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\01\\rollout-2026-04-01T01-52-57-019d4619-9ec4-7522-a4c7-75f536bfc4a1.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "current behavior, then patch only `scripts/refresh_browserurl_proof.js` (and test/doc fi",
+      "content": "current behavior, then patch only `scripts/refresh_browserurl_proof.js` (and test/doc files if needed), and re-run the exact verification commands with captured outputs",
+      "keywords": "behavior,current,files,only,patch,scripts/refresh_browserurl_proof.js,test/doc,then",
+      "score": 0.894,
+      "trigger": "repro",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\16\\rollout-2026-04-16T23-33-19-019d97ff-87d3-7c01-90ca-fbe1ba4e324f.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "There was already a local partial fix in `main.cpp`: it tries to read `g_claude.Residual",
+      "content": "There was already a local partial fix in `main.cpp`: it tries to read `g_claude.Residual()` after exit. I\u2019m checking whether that API exists and then I\u2019ll consolidate this into a single consistent implementation instead of layering another",
+      "keywords": "already,g_claude.residual,local,main.cpp,partial,read,there,tries",
+      "score": 0.879,
+      "trigger": "workaround",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\03\\28\\rollout-2026-03-28T13-49-41-019d3447-4ea5-7b63-b5d4-888135194f9d.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "added in new modules where possible, not as large new blocks in `main.cpp`. ## Public AP",
+      "content": "added in new modules where possible, not as large new blocks in `main.cpp`. ## Public API / Interface / Type Changes 1. Update `src/core/game_types.h`: - Add `enum class ObjectiveAccentType { Beacon, CrowdFlow, PatrolSweep, RitualPulse, SignalSweep };` - Add: - `struct ObjectiveAccent { std::string poiId; int locationIndex; ObjectiveAccentType type; float in",
+      "keywords": "added,blocks,large,main.cpp,modules,possible,public,where",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\02\\15\\rollout-2026-02-15T03-01-04-019c5ed0-bf66-7d31-8d83-89d4efe9e9e2.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "diversified, not just taken from the very top few. Ensembles are lower priority for now",
+      "content": "diversified, not just taken from the very top few. Ensembles are lower priority for now because they are still diagnostics-only without their own CV. 6. Other high-payoff improvement: The biggest unrealized opportunity is still post-hoc packet-mean smoothing. The log still shows an in-sample `3.2983 / 6.8799` candidate at [last_run_log.md](c:/Users/Oleh/Docu",
+      "keywords": "diversified,ensembles,few.,from,just,lower,taken,very",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\03\\19\\rollout-2026-03-19T18-52-54-019d0703-ac5b-7e33-b8b8-f17d41e1141a.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "bypassed: ```powershell python dab_vscode.py command_palette 6031956 \"View: Toggle Termi",
+      "content": "bypassed: ```powershell python dab_vscode.py command_palette 6031956 \"View: Toggle Terminal\" ``` ## Test Plan - Confirm `python dab_vscode.py find_vscode` returns the target VS Code window. - Run the toggle command once and verify the integrated terminal opens if hidden. - Run the same command again and verify the integrated terminal closes if visible. ## As",
+      "keywords": "6031956,bypassed,command_palette,dab_vscode.py,powershell,python,toggle,view",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\03\\27\\rollout-2026-03-27T15-52-54-019d2f91-c22f-7f01-9ae9-eee2fcff6e14.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "the allowed \u201cone small verification helper or comparison report file\u201d in [FINAL_TEAM_PLA",
+      "content": "the allowed \u201cone small verification helper or comparison report file\u201d in [FINAL_TEAM_PLAN.md](C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/FINAL_TEAM_PLAN.md#L59). This is feasible, because held-out/OOF support already exists in [method_application.py](C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/method_application.py#L2533). - ",
+      "keywords": "allowed,comparison,file,final_team_plan.md,helper,report,small,verification",
+      "score": 0.876,
+      "trigger": "must_use",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\02\\rollout-2026-04-02T00-07-39-019d4adf-9291-7193-9782-c1ecec1dd92a.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "enough to make the delegation concrete without drifting into execution. I\u2019ve confirmed t",
+      "content": "enough to make the delegation concrete without drifting into execution. I\u2019ve confirmed the known failure points and the latest committed reset behavior. One last check against the current worktree diff in these two files will let me split ownership without asking subworkers to step on local changes. I read [FINAL_TEAM_PLAN.md](/C:/Users/Oleh/Documents/GitHub",
+      "keywords": "concrete,delegation,drifting,enough,execution.,into,make,without",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\02\\rollout-2026-04-02T01-19-16-019d4b21-250e-77e1-a155-c22f90ba1225.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "treated by ranking semantics alone. This subworker does not inspect or change call sites",
+      "content": "treated by ranking semantics alone. This subworker does not inspect or change call sites in other files. - Deliverable: either `no-change` or one narrow ranking safeguard in `analysis_ranking.py` with focused tests that lock the ranking contract for the candidate case. **Subworker 2** - Scope: every place [method_application.py](C:/Users/Oleh/Documents/GitHu",
+      "keywords": "alone.,does,inspect,ranking,semantics,subworker,this,treated",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\02\\rollout-2026-04-02T01-25-27-019d4b26-cd13-79f2-a642-c397e12573d7.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "it. worker-3: STOP | Restart in execution mode only; keep ownership of `tests/codex_smok",
+      "content": "it. worker-3: STOP | Restart in execution mode only; keep ownership of `tests/codex_smoke.ps1`, do not supervise, and once worker-2's regression is in place run the assigned `cmake`/build/`ctest`/smoke sequence, report raw pass/fail/skip to worker-1, and leave `README.md` alone unless only the short manual UI-check note is still needed. LEADER_NOTE | Worker-",
+      "keywords": "execution,keep,mode,only,ownership,restart,stop,worker-3",
+      "score": 0.876,
+      "trigger": "requires",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\02\\rollout-2026-04-02T02-22-01-019d4b5a-9872-7172-ae0c-3bd1b38defa3.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "ignored, and add only neutral fixture or harness plumbing that does not assume Worker 1\u2019",
+      "content": "ignored, and add only neutral fixture or harness plumbing that does not assume Worker 1\u2019s recency verdict or Worker 2\u2019s AI policy. Do not touch `CMakeLists.txt`, `README.md`, `FINAL_TEAM_PLAN.md`, `tests/native_tests.cpp`, or any smoke assertions. Deliverable: a short handoff note listing reusable fixtures/helpers and any neutral harness cleanup completed. *",
+      "keywords": "does,fixture,harness,ignored,neutral,only,plumbing,that",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\02\\rollout-2026-04-02T18-46-38-019d4ee0-0878-7323-823a-c774833c2fce.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "part of the repo contract, add or extend it in [protocol.h](C:/Users/Oleh/Documents/GitH",
+      "content": "part of the repo contract, add or extend it in [protocol.h](C:/Users/Oleh/Documents/GitHub/MagicHat/core/include/magichat/protocol.h) and add semantic tests in [protocol_test.cpp](C:/Users/Oleh/Documents/GitHub/MagicHat/core/tests/protocol_test.cpp), not just envelope round-trip tests; if a behavior is only a bridge concern, define it in a checked-in typed A",
+      "keywords": "/users/oleh/documents/github/magichat/core/include/magichat/protocol.h,contract,extend,part,protocol.h,repo,semantic,tests",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\02\\rollout-2026-04-02T23-34-00-019d4fe7-1ece-7261-b4a1-c06a3db3ed41.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "revised to validate the existing protocol, manifest, control config, and OOF baseline, a",
+      "content": "revised to validate the existing protocol, manifest, control config, and OOF baseline, and only regenerate them if the source-log membership or protocol itself changes. 2. The plan treats `verify_mar08.py` as a neutral verifier, but it is not purely observational. It temporarily swaps the repo `config.json` when using an alternate config path in [verify_mar0",
+      "keywords": "baseline,config,control,existing,manifest,protocol,revised,validate",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\02\\rollout-2026-04-02T23-40-08-019d4fec-be1b-72a2-be56-608e58022f22.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "verification. - No spam, fake reviews, black-hat SEO, account farming, captcha work, or",
+      "content": "verification. - No spam, fake reviews, black-hat SEO, account farming, captcha work, or \u201cengagement bots.\u201d - Every affiliate page must disclose affiliate links. - All payment credentials stay in local secret storage, not in the repository. 2. Initialize `AutoEarn` as a build-and-operations repo. - Create the repo, add `.gitignore`, `README.md`, and a small c",
+      "keywords": "account,black-hat,captcha,fake,farming,reviews,spam,verification.",
+      "score": 0.876,
+      "trigger": "requires",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\03\\rollout-2026-04-03T00-15-10-019d500c-d167-7572-989c-71051545da7e.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "revised so the first execute-now step resolves the protocol source of truth and the conn",
+      "content": "revised so the first execute-now step resolves the protocol source of truth and the connection-state owner before the refactor scope is locked. DECISION: REVISE [ERASMUS] Revised plan: 1. Use the checked-in MHP contract as the repo-local source of truth. Start from [protocol.h](C:/Users/Oleh/Documents/GitHub/MagicHat/core/include/magichat/protocol.h) and [pr",
+      "keywords": "execute-now,first,protocol,resolves,revised,source,step,truth",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\03\\rollout-2026-04-03T01-11-04-019d503f-fdcb-7f80-b9c6-0dbdc0050ba2.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "cleanup of tracked files, sample configs, prompts, logs, generated reports, screenshots",
+      "content": "cleanup of tracked files, sample configs, prompts, logs, generated reports, screenshots, issue text, commit messages, and fixtures; Subworker 1 plus Subworker 2 cover those surfaces, and Subworker 1 explicitly includes ignored files still sitting inside the repo. - Weak verification remains on enforcement. \u201cSet local `core.hooksPath` and prove one reject/one",
+      "keywords": "cleanup,configs,files,generated,logs,prompts,sample,tracked",
+      "score": 0.876,
+      "trigger": "requires",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\03\\rollout-2026-04-03T02-40-01-019d5091-6d41-7fb0-8277-cbf402fcd8dc.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "|should keep|once that inbox is live|once launch details are final|later adds|Confirm SI",
+      "content": "|should keep|once that inbox is live|once launch details are final|later adds|Confirm SITE_OPERATOR|Publish SUPPORT_EMAIL|Do not invite users|replace the remaining\" site/privacy.html site/cookies.html site/terms.html site/disclosure.html' [Team App health watchdog] state audit recovered a blocked critical turn after 183s of server wait === worker-1-subworker",
+      "keywords": "details,inbox,keep,launch,live,once,should,that",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\03\\rollout-2026-04-03T07-56-44-019d51b3-62d9-7543-a2da-181fc1499224.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "code list or a blocked memo if the contract drifts. worker-3: STOP | Replace the delegat",
+      "content": "code list or a blocked memo if the contract drifts. worker-3: STOP | Replace the delegation tree with one dependency-gated pass: do a read-only trace of `correction_models.py` and `analysis_corrections.py` to map the exact single-change surface, then wait for Worker 2\u2019s ranked packet before implementing one bounded change with focused tests and no further su",
+      "keywords": "blocked,code,contract,drifts.,list,memo,stop,worker-3",
+      "score": 0.876,
+      "trigger": "requires",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\03\\rollout-2026-04-03T09-15-18-019d51fb-51cf-76a1-8cac-e22f3880c758.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "regenerated, ignored, or pruned. - Guardrails: treat `docs/` as source of truth unless t",
+      "content": "regenerated, ignored, or pruned. - Guardrails: treat `docs/` as source of truth unless the investigation proves the app actively consumes the build copy; do not rebuild to refresh generated docs during this pass. Approved worker sub-plan: **Subworker 1** - Timebox: 15 minutes. - Create exactly one new canonical file: `src/team_app/docs/build_copy_policy.md`.",
+      "keywords": "docs/,guardrails,ignored,pruned.,regenerated,source,treat,truth",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\03\\rollout-2026-04-03T19-57-32-019d5447-4ce7-7360-82e1-b5d68dc462bf.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "enough to decide whether the delegation is executable or still underspecified. [Codex] c",
+      "content": "enough to decide whether the delegation is executable or still underspecified. [Codex] command_execution: \"C:\\\\Program Files\\\\PowerShell\\\\7\\\\pwsh.exe\" -Command 'rg -n -C 3 \"session_restore|restore-run|health watchdog|recent-session|session title|run artifact\" README.md' [Codex] command_execution: \"C:\\\\Program Files\\\\PowerShell\\\\7\\\\pwsh.exe\" -Command 'rg -n -",
+      "keywords": "codex,decide,delegation,enough,executable,still,underspecified.,whether",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\03\\rollout-2026-04-03T20-19-35-019d545b-7e3d-7c52-a7af-99c8a8a1f333.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "removed from AppWindow once the seam exists, and 4) any minimal UI-surface changes neede",
+      "content": "removed from AppWindow once the seam exists, and 4) any minimal UI-surface changes needed to report typed scan outcomes cleanly. Constraints: no edits to agent_process.*, project_scanner.py, tests, or docs; do not retarget this assignment back to onGoClicked because startProjectScan is the actual scan caller. You are not alone in the codebase; other workers ",
+      "keywords": "appwindow,exists,from,minimal,once,removed,seam,ui-surface",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T14-38-15-019d6ce2-cc1a-7120-8383-b1e82f07fe48.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "it. worker-3: STOP | Restart on the real runtime seam: drop the nonexistent `local_llm",
+      "content": "it. worker-3: STOP | Restart on the real runtime seam: drop the nonexistent `local_llm -> gemini_headless` path, harden `gemini_headless.py` itself with focused tests for CLI discovery, timeout, nonzero exit, and malformed or empty output, and do not touch `local_llm.py` or `director_preprocessor.py` unless you first prove a live Team App call path. LEADER_N",
+      "keywords": "drop,nonexistent,real,restart,runtime,seam,stop,worker-3",
+      "score": 0.876,
+      "trigger": "requires",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T14-40-49-019d6ce5-231f-7c00-b117-30bcf8d12d03.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "absolute path. Need cite exact file lines maybe from diff not exact new line numbers. We",
+      "content": "absolute path. Need cite exact file lines maybe from diff not exact new line numbers. We need absolute path references. Let's craft with paths. Need maybe line refs from diff? We don't have exact line numbers for malformed lines: around 1058 and 1118 from diff. We can reference absolute path plus line numbers from diff. Use `[src/main.cpp:1058](/C:/Users/Ole",
+      "keywords": "absolute,cite,exact,file,lines,maybe,need,path.",
+      "score": 0.876,
+      "trigger": "must_use",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T15-41-13-019d6d1c-709e-78e1-94e4-699cb95ba06c.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "** a file upload (image selection). The plan acknowledges this in USER_ACTIONS.md (\"comp",
+      "content": "** a file upload (image selection). The plan acknowledges this in USER_ACTIONS.md (\"completing any user-gesture-gated flow\") but has no concrete mitigation strategy. Worker 3's \"pixel-art asset plan\" implies programmatic posting, but there's no plan for how the image actually gets into Instagram's upload flow. This is the single hardest part of the Instagram",
+      "keywords": "acknowledges,file,image,plan,selection,this,upload,user_actions.md",
+      "score": 0.876,
+      "trigger": "requires",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T16-19-22-019d6d3f-5c65-7013-808b-4feb4f5237dc.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "path. Use label and absolute path. Example `[native_tests.cpp:119](/C:/Users/Oleh/Docume",
+      "content": "path. Use label and absolute path. Example `[native_tests.cpp:119](/C:/Users/Oleh/Documents/GitHub/AppleHedgehog/tests/native_tests.cpp#L119)`? The instructions say path target must be an absolute filesystem path. Likely path can be `/C:/Users/...`? Hmm they said don't use file://. In previous experiences absolute Windows path as `/mnt/...`? For Windows mayb",
+      "keywords": "/users/oleh/documents/github/applehedgehog/tests/native_tests.cpp#l119,absolute,example,instructions,label,native_tests.cpp,path,path.",
+      "score": 0.876,
+      "trigger": "requires",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T16-20-39-019d6d40-8bab-7ed2-8465-bedc72980b05.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "`verify_mar08.py` and end-to-end `folder_to_doc.py` runs for ranking-affecting changes",
+      "content": "`verify_mar08.py` and end-to-end `folder_to_doc.py` runs for ranking-affecting changes. Subworker 2 owns `verify_mar08.py` verification but not the algorithm files \u2014 so if Subworker 1 makes a fix that shifts ranking output, Subworker 2's verify run would catch it only by accident. **Subworker 1 must run `verify_mar08.py` after any algorithm fix.** ### 5. Sub",
+      "keywords": "changes.,end-to-end,folder_to_doc.py,owns,ranking-affecting,runs,subworker,verify_mar08.py",
+      "score": 0.876,
+      "trigger": "requires",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T16-30-12-019d6d49-482e-7f70-86e1-207a6760cd9e.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "separate/shared-infra handling. Current-tree issues I personally verified in owned files",
+      "content": "separate/shared-infra handling. Current-tree issues I personally verified in owned files: - [analysis_corrections.py](C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/analysis_corrections.py): the remaining diff is a large readability refactor; the defensible subset is the `_populate_bias_candidate()` deduplication plus adjacent clarifying comment",
+      "keywords": "current-tree,files,handling.,issues,owned,personally,separate/shared-infra,verified",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T16-30-12-019d6d49-482e-7f70-86e1-207a6760cd9e.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "replaced by these smaller commits, in this order: 1. `Ignore control overlay bytecode ar",
+      "content": "replaced by these smaller commits, in this order: 1. `Ignore control overlay bytecode artifacts` Files: [.gitignore](C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/.gitignore) and the `.control_overlay/__pycache__/` bytecode artifacts 2. `Add control overlay ranking and bridge copies` Files: [.control_overlay/analysis_ranking.py](C:/Users/Oleh/D",
+      "keywords": "commits,control,ignore,order,replaced,smaller,these,this",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T16-30-18-019d6d49-61a5-7e23-bf2a-1a386d2e6eb5.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "dropped or split out, which is directly relevant to the \u201cshould bigger commits be split\u201d",
+      "content": "dropped or split out, which is directly relevant to the \u201cshould bigger commits be split\u201d part of the original task. Verification is also weak in one place: Subworker 3 says \u201cuse `build_and_verify.sh` with the smallest appropriate scope\u201d if C++ changes are made, but that script is a broad build/import/snapshot workflow from [AGENTS.md](C:/Users/Oleh/Documents",
+      "keywords": "bigger,commits,directly,dropped,relevant,should,split,which",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T16-41-50-019d6d53-f004-7ed3-a122-7c5a480411ad.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "`8879cbc-0` `Delete tracked control-overlay pyc artifacts` - only after that, `8879cbc-a",
+      "content": "`8879cbc-0` `Delete tracked control-overlay pyc artifacts` - only after that, `8879cbc-a/b/c` - if a `.gitignore` change is ever added, it must come after the delete-only `8879cbc-0` cleanup commit, not before I also added the exact file boundary for `8879cbc-0`: - `.control_overlay/__pycache__/analysis_ranking.cpython-314.pyc` - `.control_overlay/__pycache_",
+      "keywords": "8879cbc-0,after,artifacts,control-overlay,delete,only,that,tracked",
+      "score": 0.876,
+      "trigger": "requires",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T19-51-57-019d6e01-fec7-7ff0-b844-0baa19431f5c.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "any keep-set including `config.json` or `test_data/analysis_fixture_short_100_200_300_sn",
+      "content": "any keep-set including `config.json` or `test_data/analysis_fixture_short_100_200_300_snapshot.json` is invalid, and give the smallest corrected commit split with 1-2 sentence rationale per split. Original task: please see C:\\Users\\Oleh\\Documents\\GitHub\\Serial_to_Google_Doc_topdown look at commits, changes since April 6.Try to fix, improve if find any issues",
+      "keywords": "config.json,corrected,give,including,invalid,keep-set,smallest,test_data/analysis_fixture_short_100_200_300_snapshot.json",
+      "score": 0.876,
+      "trigger": "note",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T22-36-59-019d6e99-1355-7ec0-b0d7-5f57012bf942.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "snapshot refresh is isolated from cleanup, and explicit confirmation dirty local config",
+      "content": "snapshot refresh is isolated from cleanup, and explicit confirmation dirty local config.json is excluded. Original task: please see C:\\Users\\Oleh\\Documents\\GitHub\\Serial_to_Google_Doc_topdown look at commits, changes since April 6.Try to fix, improve if find any issues. Make code more readable, add comment in code. Also please look, if bigger commits should ",
+      "keywords": "cleanup,confirmation,dirty,explicit,from,isolated,refresh,snapshot",
+      "score": 0.876,
+      "trigger": "note",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T22-36-59-019d6e99-1355-7ec0-b0d7-5f57012bf942.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "accepted only as two commits, not as one. [analysis_ranking.py](/C:/Users/Oleh/Documents",
+      "content": "accepted only as two commits, not as one. [analysis_ranking.py](/C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/analysis_ranking.py) is docstring-only because the risky null-metric bridge change was removed, [analysis_corrections.py](/C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/analysis_corrections.py) is the safe readability/com",
+      "keywords": "/users/oleh/documents/github/serial_to_google_doc_topdown/analysis_ranking.py,accepted,analysis_ranking.py,because,commits,docstring-only,one.,only",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\09\\rollout-2026-04-09T00-33-25-019d6f03-ace4-7083-b3df-aedb9f0bc677.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "accepted only as a two-commit split, not as one commit. [analysis_ranking.py](/C:/Users/",
+      "content": "accepted only as a two-commit split, not as one commit. [analysis_ranking.py](/C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/analysis_ranking.py) is now docstring-only because the risky null-metric bridge change was removed, [analysis_corrections.py](/C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/analysis_corrections.py) is the sa",
+      "keywords": "/users/oleh/documents/github/serial_to_google_doc_topdown/analysis_ranking.py,accepted,analysis_ranking.py,commit.,docstring-only,only,split,two-commit",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\09\\rollout-2026-04-09T00-33-25-019d6f03-ace4-7083-b3df-aedb9f0bc677.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": ", and the remaining requirement is the split, not another logic change. [analysis_rankin",
+      "content": ", and the remaining requirement is the split, not another logic change. [analysis_ranking.py](/C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/analysis_ranking.py) is now docstring-only because the risky null-metric bridge change was removed, [analysis_corrections.py](/C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/analysis_correctio",
+      "keywords": "/users/oleh/documents/github/serial_to_google_doc_topdown/analysis_ranking.py,analysis_ranking.py,another,change.,logic,remaining,requirement,split",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\09\\rollout-2026-04-09T00-33-25-019d6f03-ace4-7083-b3df-aedb9f0bc677.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": ", and the right action is to accept it only as a split. [analysis_ranking.py](/C:/Users/",
+      "content": ", and the right action is to accept it only as a split. [analysis_ranking.py](/C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/analysis_ranking.py) is now docstring-only because the risky null-metric bridge change was removed, [analysis_corrections.py](/C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/analysis_corrections.py) is the sa",
+      "keywords": "/users/oleh/documents/github/serial_to_google_doc_topdown/analysis_ranking.py,accept,action,analysis_ranking.py,docstring-only,only,right,split.",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\09\\rollout-2026-04-09T00-33-25-019d6f03-ace4-7083-b3df-aedb9f0bc677.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": ", and the remaining required action is the split, not another logic fix. [analysis_ranki",
+      "content": ", and the remaining required action is the split, not another logic fix. [analysis_ranking.py](/C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/analysis_ranking.py) is now docstring-only because the risky null-metric bridge change was removed, [analysis_corrections.py](/C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/analysis_correcti",
+      "keywords": "action,analysis_ranking.py,another,fix.,logic,remaining,required,split",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\09\\rollout-2026-04-09T00-33-25-019d6f03-ace4-7083-b3df-aedb9f0bc677.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": ", and the remaining action is to accept it only as a two-commit split. [analysis_ranking",
+      "content": ", and the remaining action is to accept it only as a two-commit split. [analysis_ranking.py](/C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/analysis_ranking.py) is now docstring-only because the risky null-metric bridge change was removed, [analysis_corrections.py](/C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/analysis_correction",
+      "keywords": "/users/oleh/documents/github/serial_to_google_doc_topdown/analysis_ranking.py,accept,action,analysis_ranking.py,only,remaining,split.,two-commit",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\09\\rollout-2026-04-09T00-33-25-019d6f03-ace4-7083-b3df-aedb9f0bc677.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "The worker\u2019s own blocker note says the snapshot refresh is only acceptable when landed t",
+      "content": "The worker\u2019s own blocker note says the snapshot refresh is only acceptable when landed together with the cache-isolation fix in `test_analysis_engine.py` and that the current live result is \"still not a clean Commit A\" because the snapshot artifact returns during required verification in [WORKER1_ACCEPT_BLOCKERS.md](/C:/Users/Oleh/Documents/GitHub/Serial_to_",
+      "keywords": "acceptable,blocker,note,only,refresh,says,snapshot,worker",
+      "score": 0.876,
+      "trigger": "requires",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\09\\rollout-2026-04-09T08-43-42-019d70c4-8dca-7392-abd6-7f9076a54072.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "the real-fixture snapshot refresh to stay paired with `test_analysis_engine.py`, and [WO",
+      "content": "the real-fixture snapshot refresh to stay paired with `test_analysis_engine.py`, and [WORKER1_ACCEPT_BLOCKERS.md:34](/C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/WORKER1_ACCEPT_BLOCKERS.md#L34) says the current live result is not a clean landing. A minimal read-only diff check confirms the owned diff set is `analysis_corrections.py`, `analysi",
+      "keywords": "paired,real-fixture,refresh,snapshot,stay,test_analysis_engine.py,with,worker1_accept_blockers.md",
+      "score": 0.876,
+      "trigger": "requires",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\09\\rollout-2026-04-09T08-58-34-019d70d2-2a2d-7a91-8788-f69bc9d7f02f.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "revised to either narrow the claim or add a concrete bootstrap/session strategy. 3. The",
+      "content": "revised to either narrow the claim or add a concrete bootstrap/session strategy. 3. The highest-risk end step is still unproven. The evidence says `no real publish action was attempted` and `no user-auth challenge flow was exercised`. See [instagram-session-blocker.md:27](C:/Users/Oleh/Documents/GitHub/Browser_AI_Hand/docs/worker3/instagram-session-blocker.m",
+      "keywords": "bootstrap/session,claim,concrete,either,highest-risk,narrow,revised,strategy.",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\09\\rollout-2026-04-09T10-14-46-019d7117-ed22-74c0-87c7-88d528d4c685.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "explicit enablement, or write exactly `Gate evidence missing: merge blocked.` - Under `S",
+      "content": "explicit enablement, or write exactly `Gate evidence missing: merge blocked.` - Under `Supervised Live-Publish Evidence`, add evidence only if approval and an actual executed publish exist; otherwise write exactly `No supervised live-publish evidence is recorded in this repo state.` **Subworker 3** - Own operator-facing docs only: [USER_ACTIONS.md](C:/Users/",
+      "keywords": "enablement,evidence,exactly,explicit,gate,merge,missing,write",
+      "score": 0.876,
+      "trigger": "requires",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\09\\rollout-2026-04-09T11-44-45-019d716a-4b28-7333-ad7f-21c5de70ebd6.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "`SESSION_READY` before retry. - Tightened [direct-handoff.md](C:/Users/Oleh/Documents/Gi",
+      "content": "`SESSION_READY` before retry. - Tightened [direct-handoff.md](C:/Users/Oleh/Documents/GitHub/Browser_AI_Hand/docs/direct-handoff.md) so the handoff contract, blocked-state behavior, and next-step instructions all use the same wording. Direct repo check: `git status --short -- USER_ACTIONS.md docs/direct-handoff.md` currently reports both files as untracked (",
+      "keywords": "/users/oleh/documents/github/browser_ai_hand/docs/direct-handoff.md,before,contract,direct-handoff.md,handoff,retry.,session_ready,tightened",
+      "score": 0.876,
+      "trigger": "requires",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\09\\rollout-2026-04-09T13-53-16-019d71df-f61e-72b0-a384-ca8182f99cc9.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "a three-state test matrix covering invalid session, challenge encountered, and valid-ses",
+      "content": "a three-state test matrix covering invalid session, challenge encountered, and valid-session dry-run at [TEAM_PLAN.md](/C:/Users/Oleh/Documents/GitHub/Browser_AI_Hand/TEAM_PLAN.md#L154), but the sub-plan never names an owner or destination for that matrix. `closure-decision.md` may summarize status, but that is not the same as assigning the matrix work concr",
+      "keywords": "challenge,covering,encountered,invalid,matrix,session,test,three-state",
+      "score": 0.876,
+      "trigger": "requires",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\09\\rollout-2026-04-09T13-53-17-019d71df-fa1c-7be2-a86c-b4aaac150a59.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "semantic",
+      "title": "split; this file belongs in a startup/build patch, not bundled with the GUI-test slice",
+      "content": "split; this file belongs in a startup/build patch, not bundled with the GUI-test slice. **Subworker 3** [`test_gui_automation.py`](C:\\Users\\Oleh\\Documents\\GitHub\\Serial_to_Google_Doc_topdown\\test_gui_automation.py): `keep` in the validation patch as the real GUI-test fix. The staged hunks switch response-file reads to binary mode, use byte offsets, and decod",
+      "keywords": "belongs,bundled,file,patch,split,startup/build,this,with",
+      "score": 0.876,
+      "trigger": "should_be",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\09\\rollout-2026-04-09T14-15-05-019d71f3-e769-7a72-8837-3dc335520e6d.jsonl",
+      "role": "assistant"
+    }
+  ],
+  "skipped": {},
+  "hints": {
+    "hints_path": "C:\\Users\\Oleh\\Documents\\GitHub\\Wizard_Erasmus\\data\\codex_cache_hints.json",
+    "top_read_paths": [
+      {
+        "path": "C:/Users/Oleh/Documents/GitHub/Wizard_Erasmus/src/team_app/app_window.cpp",
+        "hits": 9220
+      },
+      {
+        "path": "C:/Users/Oleh/Documents/GitHub/AppleHedgehog/src/main.cpp",
+        "hits": 3991
+      },
+      {
+        "path": "C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/analysis_corrections.py",
+        "hits": 3781
+      },
+      {
+        "path": "C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/CMakeLists.txt",
+        "hits": 2158
+      },
+      {
+        "path": "C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/verify_mar08.py",
+        "hits": 2080
+      },
+      {
+        "path": "C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/folder_to_doc.py",
+        "hits": 1808
+      },
+      {
+        "path": "C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/Improve_Correction_4.md",
+        "hits": 1791
+      },
+      {
+        "path": "C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/analysis_ranking.py",
+        "hits": 1737
+      },
+      {
+        "path": "C:/Users/Oleh/Documents/GitHub/AppleHedgehog/src/message_store.cpp",
+        "hits": 1642
+      },
+      {
+        "path": "C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/.control_overlay/folder_to_doc.py",
+        "hits": 1638
+      },
+      {
+        "path": "C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/test_analysis_engine.py",
+        "hits": 1586
+      },
+      {
+        "path": "C:/Users/Oleh/Documents/GitHub/AppleHedgehog/tests/native_tests.cpp",
+        "hits": 1478
+      },
+      {
+        "path": "C:/Users/Oleh/Documents/GitHub/Wizard_Erasmus/src/team_app/test_team_app.py",
+        "hits": 1448
+      },
+      {
+        "path": "C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/test_gui_automation.py",
+        "hits": 1401
+      },
+      {
+        "path": "C:/Users/Oleh/Documents/GitHub/Wizard_Erasmus/src/team_app/agent_process.cpp",
+        "hits": 1287
+      },
+      {
+        "path": "C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/test_data/five_input_oof_baseline.json",
+        "hits": 1244
+      },
+      {
+        "path": "C:/Users/Oleh/Documents/GitHub/Browser_AI_Hand/TEAM_PLAN.md",
+        "hits": 1223
+      },
+      {
+        "path": "C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/test_data/five_input_protocol.json",
+        "hits": 1193
+      },
+      {
+        "path": "C:/Users/Oleh/Documents/GitHub/Wizard_Erasmus/src/team_app/resources.h",
+        "hits": 1097
+      },
+      {
+        "path": "C:/Users/Oleh/Documents/GitHub/Serial_to_Google_Doc_topdown/FINAL_TEAM_PLAN.md",
+        "hits": 1088
+      }
+    ],
+    "top_bash_commands": [
+      {
+        "command": "get-content -path",
+        "hits": 8591
+      },
+      {
+        "command": "rg -n",
+        "hits": 5093
+      },
+      {
+        "command": "git diff",
+        "hits": 3313
+      },
+      {
+        "command": "git status",
+        "hits": 2432
+      },
+      {
+        "command": "ctest --test-dir build --output-on-failure",
+        "hits": 1357
+      },
+      {
+        "command": "get-childitem",
+        "hits": 1030
+      },
+      {
+        "command": "git show",
+        "hits": 763
+      },
+      {
+        "command": "git log",
+        "hits": 510
+      },
+      {
+        "command": "ctest",
+        "hits": 460
+      },
+      {
+        "command": "ctest --output-on-failure -r ui_e2e_real",
+        "hits": 223
+      }
+    ],
+    "top_relative_paths": [
+      {
+        "path": "src/main.cpp",
+        "hits": 14030
+      },
+      {
+        "path": "src/team_app/app_window.cpp",
+        "hits": 10062
+      },
+      {
+        "path": "tests/native_tests.cpp",
+        "hits": 6643
+      },
+      {
+        "path": "src/message_store.cpp",
+        "hits": 4435
+      },
+      {
+        "path": "memory/SESSION_MEMORY.md",
+        "hits": 3606
+      },
+      {
+        "path": "src/gui_automation.cpp",
+        "hits": 3053
+      },
+      {
+        "path": "src/gui_main.cpp",
+        "hits": 3032
+      },
+      {
+        "path": "include/gui_test_state.hpp",
+        "hits": 2930
+      },
+      {
+        "path": "src/memory_service.cpp",
+        "hits": 2614
+      },
+      {
+        "path": "src/ui_helpers.cpp",
+        "hits": 2596
+      },
+      {
+        "path": "src/team_app/CMakeLists.txt",
+        "hits": 2345
+      },
+      {
+        "path": "memory/MEMORY.md",
+        "hits": 2249
+      },
+      {
+        "path": "memory/DECISIONS.md",
+        "hits": 2248
+      },
+      {
+        "path": "src/team_app/agent_process.cpp",
+        "hits": 1836
+      },
+      {
+        "path": "src/security/governor.h",
+        "hits": 1629
+      },
+      {
+        "path": "src/team_app/test_team_app.py",
+        "hits": 1603
+      },
+      {
+        "path": "src/team_app/resources.h",
+        "hits": 1590
+      },
+      {
+        "path": "src/bridge.cpp",
+        "hits": 1578
+      },
+      {
+        "path": "src/ai_common.cpp",
+        "hits": 1452
+      },
+      {
+        "path": "include/bridge.h",
+        "hits": 1446
+      }
+    ],
+    "warm_files": [
+      "src/main.cpp",
+      "src/team_app/app_window.cpp",
+      "tests/native_tests.cpp",
+      "src/message_store.cpp",
+      "memory/SESSION_MEMORY.md",
+      "src/gui_automation.cpp",
+      "src/gui_main.cpp",
+      "include/gui_test_state.hpp",
+      "src/memory_service.cpp",
+      "src/ui_helpers.cpp",
+      "src/team_app/CMakeLists.txt",
+      "memory/MEMORY.md",
+      "memory/DECISIONS.md",
+      "src/team_app/agent_process.cpp",
+      "src/security/governor.h",
+      "src/team_app/test_team_app.py",
+      "src/team_app/resources.h",
+      "src/bridge.cpp",
+      "src/ai_common.cpp",
+      "include/bridge.h",
+      "AGENTS.md",
+      "src/mcp/tool_cache.py",
+      "src/mcp/history_importer.py"
+    ],
+    "warm_tools": [
+      "get-content -path",
+      "rg -n",
+      "git diff",
+      "git status",
+      "ctest --test-dir build --output-on-failure",
+      "get-childitem",
+      "git show",
+      "git log",
+      "ctest",
+      "ctest --output-on-failure -r ui_e2e_real",
+      "git log --oneline -n 20",
+      "rg --files"
+    ],
+    "generated_at": "2026-04-17T00:04:06+0300",
+    "skipped": {}
+  }
+}

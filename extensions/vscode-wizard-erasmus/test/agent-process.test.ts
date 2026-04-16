@@ -299,30 +299,36 @@ describe('AgentProcess properties', () => {
             }
         }
 
-        const { AgentProcessRegistry } = loadWithMockVscode({
-            spawn: (...spawnArgs: unknown[]) => {
-                const cli = String(spawnArgs[0]);
-                const args = Array.isArray(spawnArgs[1]) ? spawnArgs[1].map((value) => String(value)) : [];
-                const options = spawnArgs[2] as { shell?: boolean | string } | undefined;
-                spawnCalls.push({ cli, args, shell: options?.shell });
-                return new FakeChildProcess();
-            },
-        });
-        const registry = new AgentProcessRegistry();
-        registry.spawn('codex-worker', {
-            cli: 'codex',
-            args: ['--model', 'gpt-5.3-codex', '-c', 'model_reasoning_effort=\"xhigh\"', 'Ship it'],
-            cwd: '.',
-            role: 'worker',
-            subtask: 'Ship it',
-        });
+        const originalPlatform = process.platform;
+        Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+        try {
+            const { AgentProcessRegistry } = loadWithMockVscode({
+                spawn: (...spawnArgs: unknown[]) => {
+                    const cli = String(spawnArgs[0]);
+                    const args = Array.isArray(spawnArgs[1]) ? spawnArgs[1].map((value) => String(value)) : [];
+                    const options = spawnArgs[2] as { shell?: boolean | string } | undefined;
+                    spawnCalls.push({ cli, args, shell: options?.shell });
+                    return new FakeChildProcess();
+                },
+            });
+            const registry = new AgentProcessRegistry();
+            registry.spawn('codex-worker', {
+                cli: 'codex',
+                args: ['--model', 'gpt-5.4', '-c', 'model_reasoning_effort=\"xhigh\"', 'Ship it'],
+                cwd: '.',
+                role: 'worker',
+                subtask: 'Ship it',
+            });
 
-        assert.deepEqual(spawnCalls, [{
-            cli: 'codex',
-            args: ['--model', 'gpt-5.3-codex', '-c', 'model_reasoning_effort=\"xhigh\"', 'Ship it'],
-            shell: false,
-        }]);
-        registry.dispose();
+            assert.deepEqual(spawnCalls, [{
+                cli: 'codex',
+                args: ['--model', 'gpt-5.4', '-c', 'model_reasoning_effort=\"xhigh\"', 'Ship it'],
+                shell: false,
+            }]);
+            registry.dispose();
+        } finally {
+            Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+        }
     });
 
     it('keeps shell launching for Windows CLI wrappers', () => {

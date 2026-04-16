@@ -204,7 +204,7 @@ LaunchProfile deserializeLaunchProfile(const nlohmann::json& payload) {
 std::string defaultModelForPresetPortable(LaunchPreset preset) {
     switch (preset) {
     case LaunchPreset::Codex:
-        return "gpt-5.3-codex";
+        return "gpt-5.4";
     case LaunchPreset::ClaudeCode:
     case LaunchPreset::ClaudeLegacy:
         return "best";
@@ -479,22 +479,25 @@ std::vector<std::string> clearStaleFailoverOverridesPortable(
     std::map<std::string, LaunchProfile>& overrides,
     const LaunchProfile& restored_default) {
     std::vector<std::string> reset_ids;
-    for (auto& [agent_id, profile] : overrides) {
-        if (profile.user_explicit || profile.follow_default_launcher ||
-            profile.use_default) {
+    for (auto it = overrides.begin(); it != overrides.end(); ) {
+        const std::string& agent_id = it->first;
+        const LaunchProfile& profile = it->second;
+        const bool keep =
+            profile.user_explicit ||
+            profile.use_default ||
+            launchProfileSharesLauncherIdentityPortable(profile, restored_default) ||
+            !(isPrimaryWorkerId(agent_id) || isSubworkerId(agent_id) ||
+              isLeaderId(agent_id));
+        if (keep) {
+            ++it;
             continue;
         }
-        if (launchProfileSharesLauncherIdentityPortable(profile, restored_default)) {
-            continue;
-        }
-        const bool is_team_agent =
-            isPrimaryWorkerId(agent_id) || isSubworkerId(agent_id) ||
-            isLeaderId(agent_id);
-        if (!is_team_agent) {
-            continue;
-        }
-        profile.follow_default_launcher = true;
+        // Drop the override entirely so the agent falls back to the default
+        // profile (use_default=true behavior in profileForAgent).  Previously
+        // we only flipped follow_default_launcher=true, which left a stale
+        // codex preset/model in the saved state and confused later code paths.
         reset_ids.push_back(agent_id);
+        it = overrides.erase(it);
     }
     return reset_ids;
 }

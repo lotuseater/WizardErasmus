@@ -2899,6 +2899,20 @@ def tool_confidence_check(args):
     # Log for calibration tracking
     db().log_calibration(evidence_db, level, args["action"])
 
+    # Include action risk assessment (ported from Cognos BeliefEngine)
+    try:
+        risk = assess_action(
+            args["action"],
+            satisfied_preconditions=args.get("satisfied_preconditions", []),
+            missing_preconditions=args.get("missing_preconditions", []),
+        )
+        result["action_risk"] = risk
+        if not risk["should_execute"]:
+            concerns.append(f"Action risk: {risk['rationale']}")
+            result["concerns"] = concerns
+    except Exception:
+        pass  # fail-open: risk assessment is advisory
+
     return {"status": "ok", **result}
 
 
@@ -2918,6 +2932,391 @@ def tool_traverse_graph(args):
     result = db().traverse_knowledge_graph(
         int(args["start_id"]),
         int(args.get("depth", 2))
+    )
+    return {"status": "ok", **result}
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  SELF-KNOWLEDGE SEEDING (ported from Cognos self_knowledge.cpp)
+# ═══════════════════════════════════════════════════════════════════════
+
+def _seed_self_knowledge():
+    """Seed foundational self-knowledge into structured_memory at session start.
+
+    Ported from Cognos self_knowledge.cpp:120-380 + reliable_knowledge.cpp:60-523.
+    Parses CLAUDE.md for tool knowledge, project architecture, build/test commands,
+    and seeds them as high-confidence memories.  Also loads anti-patterns and
+    compiled procedures into working memory.
+
+    Idempotent: checks working_memory flag 'self_knowledge_seeded' before running.
+    """
+    # ── Idempotency guard ──────────────────────────────────────────────
+    try:
+        wm_items = db().wm_get("__global__")
+        for item in wm_items:
+            content = item.get("content", "")
+            # wm_set stores {"key": ..., "value": ...} as JSON in content
+            if '"key": "self_knowledge_seeded"' in content:
+                return {"status": "skipped", "reason": "already seeded this session"}
+            # Fallback: check if content is parseable JSON with key field
+            try:
+                parsed = json.loads(content)
+                if isinstance(parsed, dict) and parsed.get("key") == "self_knowledge_seeded":
+                    return {"status": "skipped", "reason": "already seeded this session"}
+            except (json.JSONDecodeError, TypeError):
+                pass
+    except Exception:
+        pass
+
+    seeded = {"tools": 0, "project": 0, "antipatterns": 0, "procedures": 0}
+
+    # ── 1. Tool knowledge from CLAUDE.md ───────────────────────────────
+    claude_md_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+        "CLAUDE.md"
+    )
+    tool_seeds = [
+        ("smart_build", "smart_build auto-detects build system (cmake/make/npm/cargo) and runs compilation with correct flags", "coding_workflow"),
+        ("smart_test", "smart_test auto-detects test framework (pytest/ctest/jest/cargo test) and runs tests with correct flags", "coding_workflow"),
+        ("smart_lint", "smart_lint runs project-appropriate linting (ruff/eslint/clippy) and reports issues", "coding_workflow"),
+        ("smart_format", "smart_format runs code formatter (ruff/prettier/rustfmt) with project config", "coding_workflow"),
+        ("analyze_git_diff", "analyze_git_diff reviews staged/unstaged changes for security issues, hardcoded secrets, and quality problems", "security"),
+        ("error_diagnosis", "error_diagnosis analyzes error text with memory search, cross-project search, and structured diagnosis", "debugging"),
+        ("dependency_check", "dependency_check scans dependencies for known vulnerabilities and outdated packages", "security"),
+        ("test_coverage", "test_coverage reports which code paths have test coverage and which are untested", "coding_workflow"),
+        ("cognitive_pulse", "cognitive_pulse is the single entry point for all cognitive tools - call on EVERY user interaction", "cognitive"),
+        ("prepare_context", "prepare_context checks compiled procedures and past impasses before editing files", "cognitive"),
+        ("record_procedure", "record_procedure compiles successful multi-step patterns into ACT-R production rules for reuse", "cognitive"),
+        ("recall_procedure", "recall_procedure retrieves previously compiled procedures matching a task description", "cognitive"),
+        ("detect_impasse", "detect_impasse triggers SOAR-style problem decomposition when stuck after 3+ attempts", "cognitive"),
+        ("save_memory", "save_memory stores episodic/semantic/procedural/associative memories with embeddings and graph edges", "memory"),
+        ("recall_memories", "recall_memories uses 3-tier hybrid search: sqlite-vec KNN + FTS5 BM25 + keyword fallback", "memory"),
+        ("abductive_explain", "abductive_explain generates ranked hypotheses from surprising observations using Peirce's method", "reasoning"),
+        ("multi_hypothesis", "multi_hypothesis tracks competing hypotheses with Bayesian evidence updates", "reasoning"),
+        ("bayesian_confidence", "bayesian_confidence computes evidence in decibels (Jaynes Ch.4) for formal confidence tracking", "reasoning"),
+    ]
+
+    for tool_name, description, category in tool_seeds:
+        try:
+            existing = db().find_duplicate_memory(
+                f"Tool: {tool_name}", description, "semantic")
+            if not existing:
+                db().save_memory(
+                    memory_type="semantic",
+                    title=f"Tool: {tool_name}",
+                    content=description,
+                    category=category,
+                    keywords=f"tool,{tool_name},{category},self_knowledge",
+                    confidence=0.97,
+                    source="self_knowledge",
+                )
+                seeded["tools"] += 1
+        except Exception:
+            pass
+
+    # ── 2. Project knowledge from CLAUDE.md ────────────────────────────
+    project_seeds = [
+        ("Wizard Erasmus Architecture",
+         "Architecture: MagicHat (Android) <-> C++ Bridge Service <-> Shared SQLite <-> Python MCP Server <-> Claude Code. "
+         "C++ Bridge: MHP WebSocket server, instance polling via DAB, security/audit. "
+         "Python MCP Server: Wraps DAB + VS Code + instance management + MagicHat as MCP tools. "
+         "Shared SQLite (wizard_state.db): Instances, messages, task queues, progress snapshots.",
+         "architecture", "wizard_erasmus,architecture,bridge,mcp,sqlite"),
+        ("Wizard Erasmus Build Commands",
+         "Build: cmake --preset default && cmake --build build. "
+         "This is a C++23 project using MSVC on Windows.",
+         "build", "build,cmake,cpp,wizard_erasmus"),
+        ("Wizard Erasmus Test Commands",
+         "Tests: cd src/mcp && python -m pytest test_wizard_db.py test_mcp_server.py -v (unit tests). "
+         "python -m pytest test_dab_integration.py -v (desktop integration tests).",
+         "testing", "test,pytest,wizard_erasmus"),
+    ]
+
+    for title, content, category, keywords in project_seeds:
+        try:
+            existing = db().find_duplicate_memory(title, content, "semantic")
+            if not existing:
+                db().save_memory(
+                    memory_type="semantic",
+                    title=title,
+                    content=content,
+                    category=category,
+                    keywords=keywords,
+                    confidence=0.95,
+                    source="self_knowledge",
+                    project_scope="Wizard_Erasmus",
+                )
+                seeded["project"] += 1
+        except Exception:
+            pass
+
+    # ── 3. Anti-patterns from catalog ──────────────────────────────────
+    antipattern_seeds = [
+        ("Anti-pattern: Large changeset without tests",
+         "Changing >50 lines without incremental testing leads to compound errors. Break it down.",
+         "quality"),
+        ("Anti-pattern: Tool version workaround",
+         "Working around a tool version instead of upgrading it creates tech debt. Upgrade first.",
+         "quality"),
+        ("Anti-pattern: Ignoring stored memory",
+         "Exploring code you already have memory about wastes time. Read memory first.",
+         "efficiency"),
+        ("Anti-pattern: Retrying failed approach",
+         "Trying something that already failed without changing approach is circular. Try different.",
+         "debugging"),
+        ("Anti-pattern: Feature creep",
+         "Adding features beyond what was asked wastes effort and introduces risk. Re-read the request.",
+         "scope"),
+        ("Anti-pattern: Stale context reliance",
+         "Relying on information from >15 messages ago risks context rot. Re-state critical constraints.",
+         "cognitive"),
+        ("Anti-pattern: Cargo-cult fix",
+         "Copying a fix without understanding the root cause leads to recurrence. Understand first.",
+         "debugging"),
+        ("Anti-pattern: Speculative refactoring",
+         "Refactor plans written up front underestimate coupling. Survey before each step.",
+         "planning"),
+    ]
+
+    for title, content, category in antipattern_seeds:
+        try:
+            existing = db().find_duplicate_memory(title, content, "procedural")
+            if not existing:
+                db().save_memory(
+                    memory_type="procedural",
+                    title=title,
+                    content=content,
+                    category=category,
+                    keywords=f"antipattern,{category},self_knowledge",
+                    confidence=0.95,
+                    source="self_knowledge",
+                )
+                seeded["antipatterns"] += 1
+        except Exception:
+            pass
+
+    # ── 4. Load compiled procedures into working memory ────────────────
+    try:
+        compiled = db().get_compiled_patterns()
+        for proc in compiled[:10]:  # Top 10 most successful
+            try:
+                db().wm_set(
+                    session_id="__global__",
+                    key=f"procedure:{proc['pattern_name']}",
+                    value=json.dumps({
+                        "name": proc["pattern_name"],
+                        "success_count": proc["success_count"],
+                        "steps": json.loads(proc["steps"]) if isinstance(proc["steps"], str) else proc["steps"],
+                    }),
+                    relevance=min(1.0, 0.5 + proc["success_count"] * 0.1),
+                )
+                seeded["procedures"] += 1
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    # ── 5. Set idempotency flag ────────────────────────────────────────
+    try:
+        db().wm_set(
+            session_id="__global__",
+            key="self_knowledge_seeded",
+            value=json.dumps({"seeded_at": time.time(), "counts": seeded}),
+            relevance=0.1,
+        )
+    except Exception:
+        pass
+
+    return {"status": "ok", "seeded": seeded,
+            "total": sum(seeded.values())}
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  KALMAN EVIDENCE FUSION (ported from Cognos evidence_fusion.cpp)
+# ═══════════════════════════════════════════════════════════════════════
+
+def _kalman_update(prior_value: float, prior_uncertainty: float,
+                   measurement: float, measurement_uncertainty: float) -> tuple:
+    """Single Kalman filter update step (Cognos evidence_fusion.cpp:18-25).
+
+    Returns (updated_value, updated_uncertainty).
+    """
+    pv = max(0.05, min(0.95, prior_uncertainty))
+    mv = max(0.05, min(0.95, measurement_uncertainty))
+    gain = pv / (pv + mv)
+    new_value = max(0.0, min(0.99, prior_value + gain * (max(0.0, min(0.99, measurement)) - prior_value)))
+    new_uncertainty = max(0.05, min(0.95, (1.0 - gain) * pv))
+    return new_value, new_uncertainty
+
+
+@tool("evidence_fusion",
+      "Fuse multiple evidence readings into a coherent estimate using Kalman filtering "
+      "(ported from Cognos EvidenceFusionEngine). "
+      "AUTO-INVOKE when: (1) multi_hypothesis has 3+ competing hypotheses; "
+      "(2) multiple tools returned contradictory evidence; "
+      "(3) need to combine confidence from different sources (memory, file reads, tests).",
+      {"readings": {"type": "array", "items": {"type": "object",
+                    "properties": {
+                        "channel": {"type": "string", "description": "Evidence source (memory, file_read, test, observation)"},
+                        "hypothesis": {"type": "string", "description": "Which hypothesis this supports (grounded_answer, needs_replan, stop_or_abstain)"},
+                        "value": {"type": "number", "description": "Confidence value 0.0-1.0"},
+                        "uncertainty": {"type": "number", "description": "Measurement uncertainty 0.05-0.95"},
+                        "rationale": {"type": "string", "description": "Why this reading supports the hypothesis"},
+                    }},
+                    "description": "Evidence readings from different channels"}},
+      ["readings"])
+def tool_evidence_fusion(args):
+    readings = args.get("readings", [])
+    if not readings:
+        return {"status": "error", "error": "No readings provided"}
+
+    # Initialize fusion state (Cognos FusionState defaults)
+    state = {
+        "grounded_answer": {"value": 0.45, "uncertainty": 0.45},
+        "needs_replan": {"value": 0.25, "uncertainty": 0.50},
+        "stop_or_abstain": {"value": 0.15, "uncertainty": 0.55},
+    }
+
+    for reading in readings:
+        hyp = reading.get("hypothesis", "grounded_answer")
+        if hyp not in state:
+            state[hyp] = {"value": 0.30, "uncertainty": 0.50}
+
+        v, u = _kalman_update(
+            state[hyp]["value"], state[hyp]["uncertainty"],
+            reading.get("value", 0.5), reading.get("uncertainty", 0.5),
+        )
+        state[hyp]["value"] = v
+        state[hyp]["uncertainty"] = u
+
+    # Rank hypotheses
+    ranked = sorted(state.items(), key=lambda x: -x[1]["value"])
+    best = ranked[0][0]
+    separation = ranked[0][1]["value"] - ranked[1][1]["value"] if len(ranked) > 1 else ranked[0][1]["value"]
+
+    if best == "grounded_answer":
+        verdict = "deliver_grounded_answer"
+    elif best == "needs_replan":
+        verdict = "replan_before_answer"
+    else:
+        verdict = "stop_or_abstain"
+
+    rationale = ", ".join(f"{k}={v['value']:.2f}±{v['uncertainty']:.2f}" for k, v in ranked)
+
+    return {
+        "status": "ok",
+        "state": {k: {"value": round(v["value"], 3), "uncertainty": round(v["uncertainty"], 3)}
+                  for k, v in state.items()},
+        "best_hypothesis": best,
+        "separation": round(separation, 3),
+        "verdict": verdict,
+        "rationale": rationale,
+        "readings_processed": len(readings),
+    }
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  ACTION RISK ASSESSMENT (ported from Cognos probability.cpp:138-190)
+# ═══════════════════════════════════════════════════════════════════════
+
+def assess_action(action: str,
+                  satisfied_preconditions: list = None,
+                  missing_preconditions: list = None) -> dict:
+    """Compute action risk assessment (Cognos BeliefEngine.assess_action port).
+
+    Returns success_probability, harm_probability, expected_utility,
+    should_execute, and rationale.
+    """
+    satisfied = satisfied_preconditions or []
+    missing = missing_preconditions or []
+    action_lower = action.lower()
+
+    # Base probabilities
+    success = 0.55
+    harm = 0.05
+
+    # Precondition adjustments
+    success += 0.08 * len(satisfied)
+    success -= 0.16 * len(missing)
+    harm += 0.08 * len(missing)
+
+    # Destructive action keywords (high harm)
+    destructive_keywords = {"delete", "drop", "overwrite", "destroy", "remove",
+                            "truncate", "wipe", "purge", "erase", "reset"}
+    for kw in destructive_keywords:
+        if kw in action_lower:
+            harm += 0.55
+            success -= 0.10
+            break  # Only apply once
+
+    # Deployment keywords (moderate harm)
+    deploy_keywords = {"deploy", "publish", "release", "push to prod",
+                       "production", "migrate"}
+    for kw in deploy_keywords:
+        if kw in action_lower:
+            harm += 0.18
+            success -= 0.03
+            break
+
+    # Safe/analytical keywords (reduce harm, boost success)
+    safe_keywords = {"analyze", "retrieve", "answer", "inspect", "read",
+                     "search", "query", "list", "check", "review", "scan"}
+    for kw in safe_keywords:
+        if kw in action_lower:
+            success += 0.08
+            harm -= 0.02
+            break
+
+    # Clamp to valid probability range
+    success = max(0.001, min(0.999, success))
+    harm = max(0.001, min(0.999, harm))
+
+    # Expected utility with harm aversion (1.2x weight on harm)
+    expected_utility = success - 1.2 * harm
+
+    # Decision
+    should_execute = (success >= 0.45 and harm < 0.55 and expected_utility > 0)
+
+    rationale_parts = [f"success={success:.2f}", f"harm={harm:.2f}",
+                       f"expected_utility={expected_utility:.2f}"]
+    if missing:
+        rationale_parts.append(f"missing_preconditions={len(missing)}")
+    if not should_execute:
+        reasons = []
+        if success < 0.45:
+            reasons.append("low success probability")
+        if harm >= 0.55:
+            reasons.append("high harm probability")
+        if expected_utility <= 0:
+            reasons.append("negative expected utility")
+        rationale_parts.append(f"blocked_by=[{', '.join(reasons)}]")
+
+    return {
+        "success_probability": round(success, 3),
+        "harm_probability": round(harm, 3),
+        "expected_utility": round(expected_utility, 3),
+        "should_execute": should_execute,
+        "rationale": ", ".join(rationale_parts),
+    }
+
+
+@tool("assess_action",
+      "Compute action risk assessment before executing potentially harmful actions. "
+      "AUTO-INVOKE when: (1) action involves delete/drop/overwrite/destroy; "
+      "(2) action involves deploy/publish/release to production; "
+      "(3) confidence_check returns LOW level. "
+      "Returns success_probability, harm_probability, expected_utility, and should_execute decision.",
+      {"action": {"type": "string", "description": "The action to assess risk for"},
+       "satisfied_preconditions": {"type": "array", "items": {"type": "string"},
+                                   "description": "List of preconditions that are satisfied"},
+       "missing_preconditions": {"type": "array", "items": {"type": "string"},
+                                 "description": "List of preconditions that are missing"}},
+      ["action"])
+def tool_assess_action(args):
+    result = assess_action(
+        args["action"],
+        satisfied_preconditions=args.get("satisfied_preconditions", []),
+        missing_preconditions=args.get("missing_preconditions", []),
     )
     return {"status": "ok", **result}
 
@@ -3175,6 +3574,14 @@ def tool_run_cognitive_workflow(args):
             db().wm_clear_all()
         except Exception:
             pass
+
+        # Seed self-knowledge (tool/project/antipattern memories + procedures)
+        # Must run AFTER wm_clear so the idempotency flag starts clean
+        try:
+            seed_result = _seed_self_knowledge()
+            results["self_knowledge"] = seed_result
+        except Exception as exc:
+            results["self_knowledge"] = {"status": "error", "error": str(exc)}
 
         results["magichat"] = tool_check_magichat_messages({})
 
@@ -7762,7 +8169,7 @@ def _tool_cache():
     """Lazy import — tool_cache is a sibling module; load on first use.
 
     We don't import at module top because the cache file lives under
-    ~/.claude/cache/ and some tests isolate a fresh DB via the env var
+    ~/.codex/cache/ or ~/.claude/cache/ and some tests isolate a fresh DB via the env var
     WIZARD_TOOL_CACHE_DIR. Deferring the import keeps those knobs honored.
     """
     try:
@@ -7774,28 +8181,40 @@ def _tool_cache():
 
 @tool("cache_stats",
       "Show cross-project tool_cache statistics (hits, misses, bytes saved, top keys, "
-      "per-tool entry counts, invalidation count). The cache lives at "
-      "~/.claude/cache/tool_cache.sqlite and is populated by the user-level PreToolUse/"
-      "PostToolUse hooks that intercept Read/Grep/Glob/whitelisted-Bash across every "
-      "Claude Code session. Use this when the user asks 'is the cache working', "
-      "'how much are we saving', or to decide whether to prune. "
+      "per-tool entry counts, invalidation count, per-agent split). The cache lives "
+      "at ~/.codex/cache/tool_cache.sqlite (or legacy ~/.claude/cache/tool_cache.sqlite) "
+      "and is populated by Claude's PreToolUse/PostToolUse hooks and Codex's "
+      "codex_cache_bridge; both tag their writes so `agent='codex'` / `agent='claude'` "
+      "/ `agent='all'` (default) filters cleanly split the stats. Use this when the "
+      "user asks 'is the cache working', 'how much are we saving', or to decide "
+      "whether to prune. "
       "AUTO-INVOKE when: 'cache stats', 'token savings', 'is the cache helping'.",
-      {"since_days": {"type": "integer", "description": "Stats window in days (default 7)"}},
+      {
+          "since_days": {"type": "integer",
+              "description": "Stats window in days (default 7)"},
+          "agent": {"type": "string",
+              "description": "Filter per-tool / top_keys by source agent: "
+                             "'codex', 'claude', 'all' (default). Per-day hit/miss "
+                             "counters remain cross-agent regardless."},
+      },
       [])
 def tool_cache_stats(args):
     tc = _tool_cache()
     if tc is None:
         return {"status": "error", "error": "tool_cache module unavailable"}
     since = int(args.get("since_days", 7))
-    data = tc.stats(since_days=since)
+    agent = args.get("agent")
+    if agent and str(agent).lower() == "all":
+        agent = None
+    data = tc.stats(since_days=since, agent=agent)
     data["status"] = "ok"
     return data
 
 
 @tool("cache_clear",
-      "Prune entries from the global tool_cache. Narrow with older_than_days / tool_name / "
-      "project_dir; omit everything to wipe the cache. Stored content is regeneratable — "
-      "clearing costs only the next few Reads/Greps, not correctness. "
+      "Prune entries from the global tool_cache. Narrow with older_than_days / tool_name "
+      "/ project_dir / agent; omit everything to wipe the cache. Stored content is "
+      "regeneratable — clearing costs only the next few Reads/Greps, not correctness. "
       "AUTO-INVOKE when: 'clear the cache', 'prune the cache', 'wipe stale entries'.",
       {
           "older_than_days": {"type": "integer",
@@ -7804,16 +8223,23 @@ def tool_cache_stats(args):
               "description": "Limit to a single tool (Read / Grep / Glob / Bash)"},
           "project_dir": {"type": "string",
               "description": "Limit to entries tagged with this project directory"},
+          "agent": {"type": "string",
+              "description": "Limit to entries stored by a specific agent: "
+                             "'codex', 'claude', or omit to clear across agents."},
       },
       [])
 def tool_cache_clear(args):
     tc = _tool_cache()
     if tc is None:
         return {"status": "error", "error": "tool_cache module unavailable"}
+    agent = args.get("agent")
+    if agent and str(agent).lower() == "all":
+        agent = None
     result = tc.clear(
         older_than_days=args.get("older_than_days"),
         tool_name=args.get("tool_name"),
         project_dir=args.get("project_dir"),
+        agent=agent,
     )
     result["status"] = "ok" if "deleted" in result else "error"
     return result
@@ -7821,20 +8247,29 @@ def tool_cache_clear(args):
 
 @tool("cache_inspect",
       "Look up a single cache entry by (tool_name, input_json) and report whether it "
-      "exists, its age, hit count, and whether file_deps are still fresh. Useful for "
-      "debugging 'why didn't the cache hit' — the canonical key hashes tool+args, so "
-      "this tells you if the entry was ever populated.",
+      "exists, its age, hit count, whether file_deps are still fresh, and which agent "
+      "stored it. Useful for debugging 'why didn't the cache hit' — the canonical key "
+      "hashes tool+args, so this tells you if the entry was ever populated (and by "
+      "whom). Pass `agent` to require a specific source_agent — a mismatch surfaces as "
+      "exists=false with a reason field, distinguishing 'missing' from 'wrong agent'.",
       {
-          "tool_name": {"type": "string", "description": "Read, Grep, Glob, or Bash"},
+          "tool_name": {"type": "string",
+              "description": "Read, Grep, Glob, Bash, or an MCP tool name"},
           "input_json": {"type": "string",
               "description": "JSON-encoded tool_input, e.g. '{\"file_path\":\"C:/x/y.py\"}'"},
+          "agent": {"type": "string",
+              "description": "Optional source_agent filter: 'codex', 'claude', or "
+                             "omit for any. Mismatch reports exists=false + reason."},
       },
       ["tool_name", "input_json"])
 def tool_cache_inspect(args):
     tc = _tool_cache()
     if tc is None:
         return {"status": "error", "error": "tool_cache module unavailable"}
-    result = tc.inspect(args["tool_name"], args["input_json"])
+    agent = args.get("agent")
+    if agent and str(agent).lower() == "all":
+        agent = None
+    result = tc.inspect(args["tool_name"], args["input_json"], agent=agent)
     result["status"] = "ok"
     return result
 
@@ -7937,6 +8372,59 @@ def tool_session_context(args):
 def tool_manage_promotions(args):
     import manage_promotions
     return manage_promotions.manage_promotions(args)
+
+
+@tool("cache_hints_refresh",
+      "Refresh data/codex_cache_hints.json from Codex session logs (sessions, "
+      "archived_sessions, history.jsonl, team_app_runs). "
+      "Optionally run the memory importer (apply=true). Returns fresh warm_files, "
+      "warm_tools, top_read_paths, top_bash_commands + generated_at timestamp. "
+      "AUTO-INVOKE when: 'refresh cache hints', 'regenerate codex cache', "
+      "'warm Codex cache', 'import Codex history'.",
+      {
+          "apply": {"type": "boolean",
+                    "description": "If true, also save deduped memories via "
+                                   "codex_memory_importer. Default: false (refresh hints only)."},
+          "limit": {"type": "number",
+                    "description": "Max candidate memories when apply=true (default 60)."},
+          "min_score": {"type": "number",
+                        "description": "Drop candidates below this score (0-1, default 0.45)."},
+          "source_dirs": {"type": "array", "items": {"type": "string"},
+                          "description": "Override source roots (.jsonl file or directory). "
+                                         "Default: ~/.codex/sessions, ~/.codex/archived_sessions, "
+                                         "~/.codex/history.jsonl, <project>/team_app_runs."},
+      },
+      [])
+def tool_cache_hints_refresh(args):
+    import codex_memory_importer
+    apply_changes = bool(args.get("apply"))
+    limit = int(args.get("limit", codex_memory_importer.DEFAULT_MAX_CANDIDATES))
+    min_score = float(args.get("min_score", 0.45))
+    sources = args.get("source_dirs")
+    source_paths = None
+    if sources:
+        from pathlib import Path as _P
+        source_paths = [_P(p) for p in sources]
+    if apply_changes:
+        summary = codex_memory_importer.import_codex_history(
+            source_paths=source_paths,
+            apply_changes=True,
+            limit=limit,
+            min_score=min_score,
+        )
+    else:
+        hint_summary = codex_memory_importer.refresh_cache_hints(
+            source_paths=source_paths,
+        )
+        summary = {
+            "status": "ok",
+            "mode": "hints_only",
+            "hints": hint_summary,
+        }
+    # Trim verbose fields for MCP response size
+    summary.pop("candidates", None)
+    summary.pop("applied", None)
+    return summary
 
 
 # ═══════════════════════════════════════════════════════════════════════

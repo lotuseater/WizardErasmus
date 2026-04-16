@@ -1,4 +1,4 @@
-"""Global cross-project tool-result cache for Claude Code.
+"""Global cross-project tool-result cache for Wizard agent sessions.
 
 Stores deterministic tool outputs keyed on canonical (tool_name, inputs) plus
 file-dependency mtimes. One SQLite file at the user level covers every project:
@@ -8,7 +8,7 @@ Design:
   - keys are sha256(tool_name + canonical_input_json). Paths are case-folded
     and slash-normalized on Windows, so "c:\\Users\\X" and "C:/users/x" collide.
   - get() revalidates file_deps mtimes before returning; drift = evict + miss.
-  - WAL + autocommit so concurrent Claude sessions never block each other.
+  - WAL + autocommit so concurrent agent sessions never block each other.
   - All public functions fail-open: any exception is logged and treated as miss.
 """
 
@@ -28,8 +28,51 @@ from typing import Any, Callable, Iterable, Optional
 
 _IS_WIN = sys.platform == "win32"
 
-CACHE_DIR = Path(os.environ.get("WIZARD_TOOL_CACHE_DIR") or
-                 (Path.home() / ".claude" / "cache"))
+
+def _resolve_default_cache_dir() -> Path:
+    """Pick a user-level cache dir with Codex/Claude compatibility.
+
+    Priority:
+      1) explicit WIZARD_TOOL_CACHE_DIR override
+      2) if Codex context detected, prefer ~/.codex/cache
+      3) if Claude context detected, prefer ~/.claude/cache
+      4) if one legacy dir exists, keep using it
+      5) default to ~/.codex/cache for new installs
+    """
+    explicit = (
+        os.environ.get("WIZARD_TOOL_CACHE_DIR")
+        or os.environ.get("CODEX_TOOL_CACHE_DIR")
+        or os.environ.get("CLAUDE_TOOL_CACHE_DIR")
+    )
+    if explicit:
+        return Path(explicit)
+
+    home = Path.home()
+    codex_cache = home / ".codex" / "cache"
+    claude_cache = home / ".claude" / "cache"
+
+    in_codex = bool(
+        os.environ.get("CODEX_HOME")
+        or os.environ.get("CODEX_PROJECT_DIR")
+        or os.environ.get("CODEX_SESSION_ID")
+    )
+    in_claude = bool(
+        os.environ.get("CLAUDE_PROJECT_DIR")
+        or os.environ.get("CLAUDE_SESSION_ID")
+    )
+
+    if in_codex:
+        return codex_cache if codex_cache.exists() or not claude_cache.exists() else claude_cache
+    if in_claude:
+        return claude_cache if claude_cache.exists() or not codex_cache.exists() else codex_cache
+    if codex_cache.exists() and not claude_cache.exists():
+        return codex_cache
+    if claude_cache.exists():
+        return claude_cache
+    return codex_cache
+
+
+CACHE_DIR = _resolve_default_cache_dir()
 DB_PATH = CACHE_DIR / "tool_cache.sqlite"
 
 # 512 MB cap; ~64 KB SQLite page -> max_page_count ~= 8192
@@ -57,6 +100,17 @@ def _conn() -> sqlite3.Connection:
             c.execute("ALTER TABLE cache_stats_daily ADD COLUMN invalidations INTEGER NOT NULL DEFAULT 0")
         except sqlite3.OperationalError:
             pass
+        # Migrate pre-existing DBs to add the source_agent tag column if absent.
+        # Tag identifies which agent ("claude"/"codex"/"unknown") stored the entry,
+        # so the user can see cross-agent savings via cache_stats --agent=codex.
+        try:
+            c.execute("ALTER TABLE tool_cache ADD COLUMN source_agent TEXT NOT NULL DEFAULT 'unknown'")
+        except sqlite3.OperationalError:
+            pass
+        try:
+            c.execute("CREATE INDEX IF NOT EXISTS tool_cache_agent ON tool_cache(source_agent)")
+        except sqlite3.OperationalError:
+            pass
         _LOCAL.conn = c
     return c
 
@@ -73,11 +127,13 @@ CREATE TABLE IF NOT EXISTS tool_cache (
     last_hit_at REAL NOT NULL,
     hit_count INTEGER NOT NULL DEFAULT 0,
     bytes_out INTEGER NOT NULL,
-    ttl_seconds INTEGER NOT NULL DEFAULT 0
+    ttl_seconds INTEGER NOT NULL DEFAULT 0,
+    source_agent TEXT NOT NULL DEFAULT 'unknown'
 );
 CREATE INDEX IF NOT EXISTS tool_cache_tool ON tool_cache(tool_name);
 CREATE INDEX IF NOT EXISTS tool_cache_last_hit ON tool_cache(last_hit_at);
 CREATE INDEX IF NOT EXISTS tool_cache_project ON tool_cache(project_dir);
+CREATE INDEX IF NOT EXISTS tool_cache_agent ON tool_cache(source_agent);
 
 -- Reverse index: path -> cache_keys. Primary lookup for invalidate_by_path
 -- and a future drift-check path that avoids re-parsing file_deps JSON.
@@ -178,6 +234,7 @@ class CacheHit:
     hit_count: int
     created_at: float
     last_hit_at: float
+    source_agent: str = "unknown"
 
 
 def _stat_dep(path: str) -> Optional[dict]:
@@ -215,13 +272,15 @@ def get(key: str) -> Optional[CacheHit]:
         c = _conn()
         row = c.execute(
             "SELECT tool_name, output_text, file_deps, created_at, last_hit_at, "
-            "hit_count, bytes_out, ttl_seconds FROM tool_cache WHERE key = ?",
+            "hit_count, bytes_out, ttl_seconds, COALESCE(source_agent,'unknown') "
+            "FROM tool_cache WHERE key = ?",
             (key,),
         ).fetchone()
         if not row:
             _bump_stats(hit=False)
             return None
-        tool_name, output_text, deps_json, created_at, last_hit_at, hit_count, bytes_out, ttl = row
+        (tool_name, output_text, deps_json, created_at, last_hit_at,
+         hit_count, bytes_out, ttl, source_agent) = row
         now = time.time()
         if ttl and now - created_at > ttl:
             c.execute("DELETE FROM tool_cache WHERE key = ?", (key,))
@@ -244,9 +303,22 @@ def get(key: str) -> Optional[CacheHit]:
             hit_count=hit_count + 1,
             created_at=created_at,
             last_hit_at=now,
+            source_agent=source_agent or "unknown",
         )
     except Exception:
         return None
+
+
+_VALID_AGENTS = frozenset({"claude", "codex", "unknown"})
+
+
+def _normalize_agent(agent: Optional[str]) -> str:
+    if not agent:
+        return "unknown"
+    a = agent.strip().lower()
+    if a in _VALID_AGENTS:
+        return a
+    return "unknown"
 
 
 def put(
@@ -257,6 +329,7 @@ def put(
     file_deps: Optional[Iterable[str]] = None,
     project_dir: Optional[str] = None,
     ttl: int = 0,
+    source_agent: Optional[str] = None,
 ) -> None:
     try:
         now = time.time()
@@ -266,6 +339,7 @@ def put(
         deps_json = json.dumps(deps_records, sort_keys=True, ensure_ascii=False) if deps_records else None
         bytes_out = len(output_text.encode("utf-8"))
         normalized_project = _normalize_path(project_dir) if project_dir else None
+        agent_tag = _normalize_agent(source_agent)
         c = _conn()
         c.execute("BEGIN IMMEDIATE")
         try:
@@ -273,8 +347,8 @@ def put(
                 """
                 INSERT INTO tool_cache(key, tool_name, canonical_input, output_text,
                                        file_deps, project_dir, created_at, last_hit_at,
-                                       hit_count, bytes_out, ttl_seconds)
-                VALUES(?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                                       hit_count, bytes_out, ttl_seconds, source_agent)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
                 ON CONFLICT(key) DO UPDATE SET
                     output_text = excluded.output_text,
                     file_deps = excluded.file_deps,
@@ -282,10 +356,11 @@ def put(
                     created_at = excluded.created_at,
                     last_hit_at = excluded.last_hit_at,
                     bytes_out = excluded.bytes_out,
-                    ttl_seconds = excluded.ttl_seconds
+                    ttl_seconds = excluded.ttl_seconds,
+                    source_agent = excluded.source_agent
                 """,
                 (key, tool_name, canonical_input, output_text, deps_json,
-                 normalized_project, now, now, bytes_out, ttl),
+                 normalized_project, now, now, bytes_out, ttl, agent_tag),
             )
             # Rebuild the reverse index for this key. Cheap: deps_records is tiny.
             c.execute("DELETE FROM cache_deps WHERE cache_key = ?", (key,))
@@ -476,9 +551,17 @@ def _maybe_evict() -> None:
         pass
 
 
-def stats(since_days: int = 7) -> dict:
+def stats(since_days: int = 7, agent: Optional[str] = None) -> dict:
+    """Return cross-agent or per-agent cache statistics.
+
+    The `agent` filter scopes per_tool / top_keys / per_agent counters to a
+    single agent ("claude" or "codex"). The daily hits/misses counters come
+    from the cache_stats_daily aggregator which is not tagged by agent, so
+    those remain global for now and are reported alongside the filtered view.
+    """
     try:
         c = _conn()
+        agent_norm = _normalize_agent(agent) if agent else None
         cutoff = time.strftime("%Y-%m-%d", time.localtime(time.time() - since_days * 86400))
         totals = c.execute(
             """
@@ -493,28 +576,68 @@ def stats(since_days: int = 7) -> dict:
         total = hits + misses
         hit_rate = (hits / total) if total else 0.0
 
-        per_tool = c.execute(
+        # Per-agent entry/byte counters give the user the "Codex savings" view.
+        per_agent_rows = c.execute(
             """
-            SELECT tool_name, COUNT(*) AS n, SUM(hit_count) AS hits,
-                   SUM(bytes_out) AS total_bytes
+            SELECT COALESCE(source_agent,'unknown') AS a,
+                   COUNT(*) AS n, COALESCE(SUM(hit_count),0) AS h,
+                   COALESCE(SUM(bytes_out),0) AS b
             FROM tool_cache
-            GROUP BY tool_name
-            ORDER BY hits DESC
+            GROUP BY a
+            ORDER BY h DESC
             """
         ).fetchall()
+        per_agent = [
+            {"agent": a, "entries": n, "hits": h, "bytes": b}
+            for (a, n, h, b) in per_agent_rows
+        ]
 
-        top = c.execute(
-            """
-            SELECT tool_name, hit_count, bytes_out, last_hit_at, canonical_input
-            FROM tool_cache
-            ORDER BY hit_count DESC
-            LIMIT 20
-            """
-        ).fetchall()
+        if agent_norm:
+            per_tool_rows = c.execute(
+                """
+                SELECT tool_name, COUNT(*) AS n, SUM(hit_count) AS hits,
+                       SUM(bytes_out) AS total_bytes
+                FROM tool_cache
+                WHERE source_agent = ?
+                GROUP BY tool_name
+                ORDER BY hits DESC
+                """,
+                (agent_norm,),
+            ).fetchall()
+            top = c.execute(
+                """
+                SELECT tool_name, hit_count, bytes_out, last_hit_at, canonical_input,
+                       COALESCE(source_agent,'unknown') AS a
+                FROM tool_cache
+                WHERE source_agent = ?
+                ORDER BY hit_count DESC
+                LIMIT 20
+                """,
+                (agent_norm,),
+            ).fetchall()
+        else:
+            per_tool_rows = c.execute(
+                """
+                SELECT tool_name, COUNT(*) AS n, SUM(hit_count) AS hits,
+                       SUM(bytes_out) AS total_bytes
+                FROM tool_cache
+                GROUP BY tool_name
+                ORDER BY hits DESC
+                """
+            ).fetchall()
+            top = c.execute(
+                """
+                SELECT tool_name, hit_count, bytes_out, last_hit_at, canonical_input,
+                       COALESCE(source_agent,'unknown') AS a
+                FROM tool_cache
+                ORDER BY hit_count DESC
+                LIMIT 20
+                """
+            ).fetchall()
 
         db_size = DB_PATH.stat().st_size if DB_PATH.exists() else 0
 
-        return {
+        result = {
             "window_days": since_days,
             "hits": hits,
             "misses": misses,
@@ -523,9 +646,11 @@ def stats(since_days: int = 7) -> dict:
             "bytes_saved": bytes_saved,
             "kb_saved": round(bytes_saved / 1024, 1),
             "db_bytes": db_size,
+            "agent_filter": agent_norm or "all",
+            "per_agent": per_agent,
             "per_tool": [
                 {"tool": t, "entries": n, "hits": h or 0, "bytes": b or 0}
-                for (t, n, h, b) in per_tool
+                for (t, n, h, b) in per_tool_rows
             ],
             "top_keys": [
                 {
@@ -534,10 +659,12 @@ def stats(since_days: int = 7) -> dict:
                     "bytes": b,
                     "last_hit_age_s": round(time.time() - lh, 1) if lh else None,
                     "input_preview": (ci[:120] + "...") if ci and len(ci) > 120 else ci,
+                    "agent": a,
                 }
-                for (t, h, b, lh, ci) in top
+                for (t, h, b, lh, ci, a) in top
             ],
         }
+        return result
     except Exception as exc:
         return {"error": str(exc)}
 
@@ -546,6 +673,7 @@ def clear(
     older_than_days: Optional[int] = None,
     tool_name: Optional[str] = None,
     project_dir: Optional[str] = None,
+    agent: Optional[str] = None,
 ) -> dict:
     try:
         c = _conn()
@@ -560,6 +688,9 @@ def clear(
         if project_dir:
             where.append("project_dir = ?")
             params.append(_normalize_path(project_dir))
+        if agent:
+            where.append("source_agent = ?")
+            params.append(_normalize_agent(agent))
         clause = (" WHERE " + " AND ".join(where)) if where else ""
         before = c.execute("SELECT COUNT(*) FROM tool_cache" + clause, params).fetchone()[0]
         c.execute("DELETE FROM tool_cache" + clause, params)
@@ -568,7 +699,7 @@ def clear(
         return {"error": str(exc)}
 
 
-def inspect(tool_name: str, input_json: str) -> dict:
+def inspect(tool_name: str, input_json: str, agent: Optional[str] = None) -> dict:
     try:
         kwargs = json.loads(input_json) if input_json else {}
     except Exception:
@@ -578,12 +709,23 @@ def inspect(tool_name: str, input_json: str) -> dict:
         c = _conn()
         row = c.execute(
             "SELECT file_deps, created_at, last_hit_at, hit_count, bytes_out, "
-            "ttl_seconds FROM tool_cache WHERE key = ?",
+            "ttl_seconds, COALESCE(source_agent,'unknown') "
+            "FROM tool_cache WHERE key = ?",
             (key,),
         ).fetchone()
         if not row:
-            return {"key": key, "exists": False}
-        deps_json, created_at, last_hit_at, hit_count, bytes_out, ttl = row
+            return {"key": key, "exists": False, "agent_filter": _normalize_agent(agent) if agent else "all"}
+        deps_json, created_at, last_hit_at, hit_count, bytes_out, ttl, stored_agent = row
+        if agent:
+            agent_norm = _normalize_agent(agent)
+            if stored_agent != agent_norm:
+                return {
+                    "key": key,
+                    "exists": False,
+                    "agent_filter": agent_norm,
+                    "stored_agent": stored_agent,
+                    "reason": "entry exists but source_agent mismatch",
+                }
         return {
             "key": key,
             "exists": True,
@@ -594,6 +736,8 @@ def inspect(tool_name: str, input_json: str) -> dict:
             "ttl_seconds": ttl,
             "deps_fresh": _deps_fresh(deps_json),
             "file_deps": json.loads(deps_json) if deps_json else [],
+            "source_agent": stored_agent,
+            "agent_filter": _normalize_agent(agent) if agent else "all",
         }
     except Exception as exc:
         return {"error": str(exc)}
@@ -604,6 +748,7 @@ def cached(
     file_deps_fn: Optional[Callable[..., Iterable[str]]] = None,
     ttl: int = 0,
     project_dir_fn: Optional[Callable[..., Optional[str]]] = None,
+    source_agent: Optional[str] = None,
 ):
     """Decorator. Memoizes a function's return value in the global cache.
 
@@ -652,6 +797,7 @@ def cached(
                 file_deps=deps,
                 project_dir=project_dir,
                 ttl=ttl,
+                source_agent=source_agent,
             )
             return result
 

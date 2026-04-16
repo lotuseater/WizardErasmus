@@ -28,7 +28,7 @@ try:
 except Exception:
     tool_cache = None  # fail-open
 from cache_config import (  # type: ignore
-    _MCP_CACHEABLE, _classify_bash, _describe_input, _log,
+    _MCP_CACHEABLE, _classify_bash, _describe_input, _extract_tool_event_fields, _log,
 )
 
 
@@ -106,8 +106,7 @@ def main() -> None:
         _emit_allow()
         return
 
-    tool_name = event.get("tool_name", "")
-    tool_input = event.get("tool_input", {}) or {}
+    tool_name, tool_input = _extract_tool_event_fields(event)
 
     try:
         if not _should_cache(tool_name, tool_input):

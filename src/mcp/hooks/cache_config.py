@@ -14,16 +14,28 @@ _BASH_WHITELIST = (
     "git status", "git log", "git show", "git diff", "git branch",
     "git stash list", "git worktree list", "git remote -v",
     "ls ", "dir ", "pwd", "pwd\n",
+    "rg ", "rg --files",
+    # PowerShell read-only probes — Codex uses these heavily on Windows
+    # (data/codex_cache_hints.json: 603 `rg -n`, 573 `get-content`, 134
+    # `get-childitem` hits). Include both casings since Codex round-trips
+    # through multiple shell layers.
+    "get-content ", "get-childitem ",
+    "Get-Content ", "Get-ChildItem ",
+    "gci ", "Get-Item ", "get-item ",
+    "Test-Path ", "test-path ",
+    "Select-String ", "select-string ",
     "python --version", "python3 --version", "cmake --version", "cmake -L",
     "node --version", "npm --version",
     "pytest --collect-only", "ctest -N",
+    "ctest --test-dir build -N",
     "cat /etc/os-release", "whoami", "hostname", "date",
 )
 
 _BASH_WHITELIST_EXACT = {
     "pwd", "whoami", "hostname", "date", "python --version",
     "python3 --version", "cmake --version", "node --version",
-    "npm --version",
+    "npm --version", "rg --files", "get-childitem", "Get-ChildItem",
+    "gci",
 }
 
 _BASH_DANGEROUS_SUBSTR = (
@@ -32,12 +44,67 @@ _BASH_DANGEROUS_SUBSTR = (
 )
 
 _MCP_CACHEABLE = {
+    # Wizard — deterministic project-level info
     "mcp__wizard__project_detect",
+    "mcp__wizard__get_taxonomy",
+    # Serena — symbol/file/tree lookups (edit_invalidate_hook purges these on
+    # Edit/Write/MultiEdit/NotebookEdit + Bash mutators, so stale reads are
+    # bounded by TTL only on pure-read sessions)
     "mcp__plugin_serena_serena__find_symbol",
     "mcp__plugin_serena_serena__get_symbols_overview",
+    "mcp__plugin_serena_serena__list_dir",
+    "mcp__plugin_serena_serena__find_file",
+    "mcp__plugin_serena_serena__search_for_pattern",
+    # Context7 — library doc fetches are extremely deterministic and expensive;
+    # a library ID lookup hits the same answer for weeks, and `query-docs` is
+    # immutable within a session. These are the biggest token savings on the
+    # MCP side for both Codex and Claude.
+    "mcp__plugin_context7_context7__resolve-library-id",
+    "mcp__plugin_context7_context7__query-docs",
 }
 
-_LOG_ENABLED = os.environ.get("WIZARD_CLAUDE_CACHE_LOG", "1") != "0"
+# Single source of truth for how long a cached entry is considered fresh.
+# Extracted here so codex_cache_bridge.py (Codex path) and
+# posttool_cache_hook.py (Claude path) both import the same table — adding an
+# entry here propagates to both agents without manual sync. 0 = rely on
+# file-dep mtime only (no time-based expiry); positive = seconds.
+_TTL_BY_TOOL: dict[str, int] = {
+    # Built-in tools
+    "Read": 0,       # deps: the file itself — mtime invalidates
+    "Grep": 600,     # pattern search; no precise deps
+    "Glob": 300,     # directory listing; purged by edit_invalidate on mutation
+    "Bash": 60,      # whitelisted read-only shell; short TTL guards against
+                     # tree mutations the whitelist can't see
+    # Wizard MCP
+    "mcp__wizard__project_detect": 600,
+    "mcp__wizard__get_taxonomy": 1800,
+    # Serena MCP — symbol/file inspection
+    "mcp__plugin_serena_serena__find_symbol": 300,
+    "mcp__plugin_serena_serena__get_symbols_overview": 300,
+    "mcp__plugin_serena_serena__list_dir": 300,
+    "mcp__plugin_serena_serena__find_file": 300,
+    "mcp__plugin_serena_serena__search_for_pattern": 600,
+    # Context7 MCP — library docs (biggest TTLs, content is highly stable)
+    "mcp__plugin_context7_context7__resolve-library-id": 3600,
+    "mcp__plugin_context7_context7__query-docs": 1800,
+}
+
+
+def _ttl_for(tool_name: str) -> int:
+    """Return the configured TTL (seconds) for ``tool_name``. 0 = no TTL gate.
+
+    Every cache write goes through this helper so Codex and Claude stay
+    synchronized: expanding ``_TTL_BY_TOOL`` above automatically updates both
+    Codex bridge and Claude posttool storage paths, because both read TTLs via
+    this helper.
+    """
+    return _TTL_BY_TOOL.get(tool_name, 0)
+
+_LOG_ENABLED = (
+    os.environ.get("WIZARD_AGENT_CACHE_LOG")
+    or os.environ.get("WIZARD_CLAUDE_CACHE_LOG")
+    or "1"
+) != "0"
 
 
 def _log(msg: str) -> None:
@@ -84,3 +151,275 @@ def _describe_input(tool_name: str, tool_input: dict) -> str:
         path = tool_input.get("relative_path") or ""
         return f"{name}" + (f" in {path}" if path else "")
     return ""
+
+
+def _project_dir_from_env() -> str:
+    """Resolve active project dir for either Codex or Claude runtime."""
+    return (
+        os.environ.get("CODEX_PROJECT_DIR")
+        or os.environ.get("CLAUDE_PROJECT_DIR")
+        or os.getcwd()
+    )
+
+
+def _extract_tool_event_fields(event: dict) -> tuple[str, dict]:
+    """Parse compatible tool event schemas from Codex/Claude hooks.
+
+    Codex emits `arguments` as either a JSON-encoded string (the shape we see
+    in rollouts for `function_call`) or a dict (some wrappers pre-parse it).
+    Claude emits `tool_input` / `toolInput` as a dict. This helper flattens
+    both shapes into a (name, dict) tuple so the hook logic is schema-agnostic.
+    """
+    tool_name = (
+        event.get("tool_name")
+        or event.get("toolName")
+        or event.get("name")
+        or ""
+    )
+    raw_input = (
+        event.get("tool_input")
+        if event.get("tool_input") is not None
+        else event.get("toolInput")
+        if event.get("toolInput") is not None
+        else event.get("input")
+        if event.get("input") is not None
+        else event.get("arguments")
+    )
+    tool_input: dict
+    if isinstance(raw_input, str):
+        # Codex `function_call` arguments arrive as a JSON string.
+        try:
+            import json as _json
+            parsed = _json.loads(raw_input)
+            tool_input = parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            tool_input = {}
+    elif isinstance(raw_input, dict):
+        tool_input = raw_input
+    else:
+        tool_input = {}
+    return str(tool_name), tool_input
+
+
+# ---------------------------------------------------------------------------
+# Agent detection
+# ---------------------------------------------------------------------------
+
+def _agent_from_env() -> str:
+    """Identify the calling agent ("codex" / "claude" / "unknown") from env.
+
+    Priority: explicit WIZARD_AGENT overrides, then Codex/Claude session
+    markers, then "unknown". Never raises — treat as best-effort tagging.
+    """
+    explicit = (os.environ.get("WIZARD_AGENT") or "").strip().lower()
+    if explicit in ("claude", "codex", "unknown"):
+        return explicit
+    if (
+        os.environ.get("CODEX_HOME")
+        or os.environ.get("CODEX_PROJECT_DIR")
+        or os.environ.get("CODEX_SESSION_ID")
+    ):
+        return "codex"
+    if (
+        os.environ.get("CLAUDE_PROJECT_DIR")
+        or os.environ.get("CLAUDE_SESSION_ID")
+    ):
+        return "claude"
+    return "unknown"
+
+
+# ---------------------------------------------------------------------------
+# Codex shell_command → Claude canonical Read/Grep/Bash
+# ---------------------------------------------------------------------------
+# Codex's tool surface collapses Read/Grep/Glob/Bash into a single
+# `shell_command` function call whose `command` arg is a shell string like
+# "Get-Content -Path src/main.cpp" or "rg -n pattern src/". To make Codex's
+# cache entries *collide* with Claude's (same sha256 key), we translate
+# well-known command shapes back into the (tool_name, tool_input) tuple the
+# Claude hooks emit, then let canonical_key() derive the shared key.
+#
+# Conservative design: only translate shapes we recognize. Anything else
+# stays as Bash with the verbatim command, which still works — just won't
+# share the key with a Claude `Read(file_path=X)` call.
+
+import re
+import shlex
+
+# `Get-Content [-Path] FILE` (PS), `cat FILE`, `type FILE`, `head FILE`, `tail FILE`, `nl FILE`.
+_READ_HEADS = (
+    "get-content", "type", "cat", "head", "tail", "nl", "more", "less",
+)
+
+# `rg ...` for grep, `Select-String` for PS grep.
+_GREP_HEADS = ("rg", "select-string", "grep")
+
+# `Get-ChildItem`, `gci`, `ls`, `dir` for globbing / listing.
+_GLOB_HEADS = ("get-childitem", "gci", "ls", "dir")
+
+
+def _strip_ps_param_prefix(tokens: list[str]) -> list[str]:
+    """Drop PowerShell named-param flags, keep the value.
+
+    `Get-Content -Path src/main.cpp` → ['src/main.cpp']
+    `Get-Content src/main.cpp`        → ['src/main.cpp']
+    `Get-Content -Raw src/main.cpp`   → ['src/main.cpp']  (-Raw is a switch)
+
+    PowerShell allows both named (`-Path X`) and positional (`X`) args;
+    for keying purposes we keep only the positional value so both forms
+    hash identically. Value-params drop the flag; switch-params drop
+    themselves entirely.
+    """
+    if not tokens:
+        return tokens
+    out: list[str] = []
+    i = 0
+    # Params whose next non-flag token IS the value we want to keep.
+    value_params = {
+        "-path", "-literalpath", "-filter", "-include", "-exclude",
+        "-pattern", "-simplematch",
+    }
+    # Params whose next non-flag token is a cache-key-irrelevant scalar
+    # (encoding, read count, tail count). Drop BOTH.
+    value_params_drop = {
+        "-encoding", "-readcount", "-totalcount", "-tail", "-head",
+        "-allmatches",
+    }
+    # Switches take no value — drop just the flag.
+    switch_params = {
+        "-force", "-raw", "-wait", "-recurse", "-file", "-directory",
+        "-hidden", "-caseinsensitive", "-casesensitive", "-list",
+        "-quiet", "-notmatch",
+    }
+    while i < len(tokens):
+        t = tokens[i]
+        tl = t.lower()
+        if tl in value_params:
+            # Skip the flag; keep the value by letting the loop visit it.
+            i += 1
+            continue
+        if tl in value_params_drop:
+            if i + 1 < len(tokens) and not tokens[i + 1].startswith("-"):
+                i += 2
+            else:
+                i += 1
+            continue
+        if tl in switch_params:
+            i += 1
+            continue
+        out.append(t)
+        i += 1
+    return out
+
+
+def _tokenize_shell_command(command: str) -> list[str]:
+    """Windows-safe shell tokenizer.
+
+    POSIX mode (``shlex.split(..., posix=True)``) eats backslashes, which
+    destroys Windows paths like ``C:\\Users\\Oleh\\file.py`` — a fatal bug
+    when Codex's ``Get-Content -Path C:\\Users\\...`` needs to hash to the
+    same key as Claude's ``Read(file_path=C:\\Users\\...)``.
+
+    We default to ``posix=False`` so backslashes survive, then manually peel
+    off matched outer single/double quotes. Falls back to whitespace split
+    if shlex chokes on malformed input.
+    """
+    if not command:
+        return []
+    try:
+        raw = shlex.split(command, posix=False)
+    except Exception:
+        try:
+            raw = shlex.split(command, posix=True)
+        except Exception:
+            raw = command.split()
+    out: list[str] = []
+    for tok in raw:
+        if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
+            tok = tok[1:-1]
+        out.append(tok)
+    return out
+
+
+def _shell_to_canonical(command: str) -> tuple[str, dict] | None:
+    """Translate a Codex shell_command to a Claude-equivalent (tool, args) pair.
+
+    Returns None if the command doesn't match a cacheable read shape — the
+    caller should then fall back to treating it as a Bash command and
+    applying _classify_bash().
+    """
+    if not command:
+        return None
+    tokens = _tokenize_shell_command(command)
+    if not tokens:
+        return None
+
+    head = tokens[0].lower()
+
+    # Read-like: collapse to Read{file_path}
+    if head in _READ_HEADS:
+        args = _strip_ps_param_prefix(tokens[1:])
+        # `head -n 20 FILE`, `tail -n 50 FILE`: skip numeric flag + count
+        filtered: list[str] = []
+        i = 0
+        while i < len(args):
+            t = args[i]
+            if t in ("-n", "--lines") and i + 1 < len(args):
+                i += 2
+                continue
+            if t.startswith("-") and t != "-":
+                i += 1
+                continue
+            filtered.append(t)
+            i += 1
+        if len(filtered) == 1:
+            return ("Read", {"file_path": filtered[0]})
+        return None  # ambiguous; leave as Bash
+
+    # Grep-like: collapse to Grep{pattern, path?}
+    if head in _GREP_HEADS:
+        # Strip flags that don't affect the cache key (contextual lines).
+        # Keep the pattern (first non-flag positional) and optional path.
+        positionals: list[str] = []
+        i = 1
+        skip_next = False
+        flag_with_value = {
+            "-A", "-B", "-C", "--max-count", "-m", "--context",
+            "--before-context", "--after-context",
+            "-e", "--regexp", "-f", "--file", "-g", "--glob",
+            "-t", "--type", "-T", "--type-not", "--iglob",
+            "--max-columns", "--max-filesize", "--threads", "-j",
+            "--replace", "-r",
+        }
+        while i < len(tokens):
+            t = tokens[i]
+            if skip_next:
+                skip_next = False
+                i += 1
+                continue
+            if t in flag_with_value:
+                skip_next = True
+                i += 1
+                continue
+            if t.startswith("-") and t != "-":
+                i += 1
+                continue
+            positionals.append(t)
+            i += 1
+        if not positionals:
+            return None
+        pattern = positionals[0]
+        path = positionals[1] if len(positionals) > 1 else ""
+        out = {"pattern": pattern}
+        if path:
+            out["path"] = path
+        return ("Grep", out)
+
+    # Glob-like: collapse to Glob{pattern}
+    if head in _GLOB_HEADS:
+        args = _strip_ps_param_prefix(tokens[1:])
+        positionals = [t for t in args if not t.startswith("-")]
+        if positionals:
+            return ("Glob", {"pattern": positionals[0]})
+        return None
+
+    return None

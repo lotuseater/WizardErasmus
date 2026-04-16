@@ -267,6 +267,75 @@ def test_unparseable_command_does_not_crash():
     assert scope in ("none", "tree")
 
 
+# ---------- pwsh / PowerShell mutators (Codex shell_command shape) -----------
+
+def test_pwsh_set_content_extracts_path_not_value():
+    # Set-Content: pos0=Path, pos1=Value (the content body) — must NOT leak.
+    paths, scope = H._bash_mutation_scope(
+        "Set-Content foo.txt 'hello world, do not cache me'"
+    )
+    assert "foo.txt" in paths
+    assert "hello world, do not cache me" not in paths
+    assert scope == "tree"
+
+
+def test_pwsh_add_content_named_path():
+    paths, scope = H._bash_mutation_scope(
+        "Add-Content -Path notes.md -Value 'line'"
+    )
+    assert "notes.md" in paths
+    assert "line" not in paths
+    assert scope == "tree"
+
+
+def test_pwsh_out_file_single_path():
+    paths, scope = H._bash_mutation_scope("Out-File -FilePath build.log -Append")
+    assert "build.log" in paths
+    assert scope == "tree"
+
+
+def test_pwsh_remove_item_force_recurse():
+    paths, scope = H._bash_mutation_scope("Remove-Item -Path build -Recurse -Force")
+    assert "build" in paths
+    assert scope == "tree"
+
+
+def test_pwsh_copy_item_captures_both_endpoints():
+    paths, scope = H._bash_mutation_scope("Copy-Item a.txt b.txt -Force")
+    assert "a.txt" in paths
+    assert "b.txt" in paths
+    assert scope == "tree"
+
+
+def test_pwsh_move_item_named_destination():
+    paths, scope = H._bash_mutation_scope(
+        "Move-Item -Path old.py -Destination new.py"
+    )
+    assert "old.py" in paths
+    assert "new.py" in paths
+    assert scope == "tree"
+
+
+def test_pwsh_wrapper_unwraps_inner():
+    # `pwsh -Command "<inner>"` — outer wrapper isn't a mutator; inner is.
+    paths, scope = H._bash_mutation_scope(
+        "pwsh -Command \"Set-Content inner.txt 'body'\""
+    )
+    assert "inner.txt" in paths
+    assert "body" not in paths
+    assert scope == "tree"
+
+
+def test_pwsh_windows_backslash_path_preserved():
+    # Regression: shlex posix=True used to eat backslashes, collapsing
+    # "C:\Users\Oleh\file.txt" into "C:UsersOlehfile.txt". The tokenizer
+    # must now keep the path intact.
+    win_path = r"C:\Users\Oleh\proj\src\main.cpp"
+    paths, scope = H._bash_mutation_scope(f"Remove-Item -Path {win_path}")
+    assert win_path in paths, f"expected {win_path}, got {paths}"
+    assert scope == "tree"
+
+
 def test_read_tool_not_a_mutation():
     # The parser is never called for Read, but guard against accidental call
     # with an empty command.
@@ -407,3 +476,40 @@ def test_read_bash_does_not_invalidate(tmp_path, monkeypatch):
     H.main()
 
     assert tc.get(key) is not None, "read-only Bash must not purge cache"
+
+
+def test_codex_event_schema_invalidates(tmp_path, monkeypatch):
+    """Codex-style event field names should still trigger invalidation."""
+    import json
+    import io
+    import importlib
+
+    monkeypatch.setenv("WIZARD_TOOL_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("CODEX_PROJECT_DIR", str(tmp_path))
+    monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
+    import tool_cache as tc
+    importlib.reload(tc)
+    importlib.reload(H)
+
+    target = tmp_path / "file.txt"
+    target.write_text("content")
+    key = tc.canonical_key("Read", {"file_path": str(target)})
+    tc.put(
+        key=key,
+        tool_name="Read",
+        canonical_input=json.dumps({"file_path": str(target)}, sort_keys=True),
+        output_text="content",
+        file_deps=[str(target)],
+        project_dir=str(tmp_path),
+    )
+    assert tc.get(key) is not None
+
+    evt = {
+        "toolName": "Bash",
+        "toolInput": {"command": f"echo x > {target}"},
+        "toolResponse": {"output": ""},
+    }
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(evt)))
+    H.main()
+
+    assert tc.get(key) is None, "Codex event schema should invalidate like Claude schema"

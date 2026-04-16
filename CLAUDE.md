@@ -221,6 +221,9 @@ You have the `wizard` MCP server providing 90+ tools organized into:
 - **Coding workflow** (v5): `smart_build`, `smart_test`, `parse_build_errors`, `analyze_git_diff`, `generate_commit_msg`, `error_diagnosis`, `project_detect` — automated build/test/review
 - **Code quality** (v8): `smart_lint`, `smart_format`, `dependency_check`, `test_coverage` — linting, formatting, vulnerability scanning, coverage
 - **Self-healing routing** (v8): `get_alternative_tools` — when a tool fails, suggests alternatives from transition graph
+- **Evidence fusion** (v10, Cognos port): `evidence_fusion` — Kalman filter fusion of multi-source evidence readings into ranked hypotheses
+- **Action risk assessment** (v10, Cognos port): `assess_action` — success/harm probability with precondition analysis, blocks destructive actions
+- **Self-knowledge seeding** (v10, Cognos port): Auto-seeds tool/project/anti-pattern memories at `session_start`; cold-start elimination
 
 ## Build (C++ Bridge Service)
 
@@ -362,6 +365,36 @@ Use all three, in the right order:
    - Use `multi_hypothesis` or `bayesian_confidence` to evaluate generated hypotheses
 3. **DEDUCTION** (verification): "Given these premises, what necessarily follows?"
    - Use `prolog_query` to formally verify conclusions
+
+### Blackboard Protocol (Cognos pattern)
+
+For tasks requiring multiple evidence sources, accumulate findings in working_memory
+before deciding. Don't act on partial evidence — gather, fuse, then act.
+
+1. **Gather phase**: Use tools (Read, Grep, recall_memories) to collect evidence cards
+2. **Fuse phase**: Call `evidence_fusion` with all readings to get a coherent estimate
+3. **Decide phase**: Act on the fused verdict (deliver_grounded_answer / replan / stop)
+
+This prevents premature conclusions from a single evidence source.
+
+### Grounding Mode Selection (Cognos pattern)
+
+Match the reasoning mode to the query type:
+- **Factual codebase questions** ("Where is X defined?", "What does Y do?") → **Ground in file reads**.
+  Always Read/Grep the actual source before answering. Never rely on memory alone for code state.
+- **Strategy/approach questions** ("How should I refactor X?", "What's the best approach?") → **Reason freely**.
+  Use memory, procedures, analogical transfer. File reads are supporting evidence, not primary.
+- **Hybrid questions** ("Why did X break?") → **Ground first, then reason**.
+  Read the error context, then use abductive_explain + multi_hypothesis.
+
+### Action Risk Protocol (Cognos port)
+
+Before executing potentially destructive actions, call `assess_action`:
+- Destructive keywords (delete, drop, overwrite, destroy) → `harm += 0.55`
+- Deploy keywords (deploy, publish, release) → `harm += 0.18`
+- Missing preconditions → `success -= 0.16` per missing, `harm += 0.08` per missing
+- If `should_execute == False` → **STOP and ask the user**
+- `confidence_check` now automatically includes action risk assessment
 
 ### Epistemic Status Protocol (Know vs. Believe)
 

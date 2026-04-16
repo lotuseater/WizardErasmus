@@ -1,11 +1,11 @@
 {
-  "conversation_id": "4ab1d57d-95dd-40a8-8d68-19d343c48419",
-  "session_id": "4ab1d57d-95dd-40a8-8d68-19d343c48419",
-  "estimated_tokens": 6673,
+  "conversation_id": "1204c4b2-beac-4a78-b655-11f08e08326d",
+  "session_id": "1204c4b2-beac-4a78-b655-11f08e08326d",
+  "estimated_tokens": 10,
   "token_budget": 200000,
-  "utilization_pct": 3.3,
+  "utilization_pct": 0.0,
   "compaction_suggested": false,
-  "turn_count": 235,
-  "timestamp": "2026-04-16T12:48:40+0300",
-  "cwd": "C:\\Users\\Oleh\\Documents\\GitHub\\Wizard_Erasmus"
+  "turn_count": 1,
+  "timestamp": "2026-04-17T01:13:43+0300",
+  "cwd": "c:\\Users\\Oleh\\Documents\\GitHub\\Wizard_Erasmus"
 }

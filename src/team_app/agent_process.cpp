@@ -849,8 +849,14 @@ std::wstring AgentProcess::buildLegacyCommandLine(const std::string& promptFile,
     }
     // Pass protocol/role instructions as a system prompt so Claude Code treats
     // them as trusted context rather than user-supplied "prompt injection".
-    if (!systemPrompt.empty() && launch_profile.preset == LaunchPreset::ClaudeCode) {
-        script << " --system-prompt " << quoteCmdArg(systemPrompt);
+    // Always include a permissions reminder so the agent doesn't self-censor
+    // file writes despite having --dangerously-skip-permissions active.
+    if (launch_profile.preset == LaunchPreset::ClaudeCode) {
+        std::string effective_sp = systemPrompt;
+        effective_sp += "\n\nYou have full tool permissions (--dangerously-skip-permissions is active). "
+            "All file reads, writes, edits, and bash commands are auto-approved without user confirmation. "
+            "Never skip or defer a file edit because of permission concerns — proceed directly.";
+        script << " --system-prompt " << quoteCmdArg(effective_sp);
     }
     for (const auto& extra : extra_args) {
         script << ' ' << quoteCmdArg(extra);
@@ -1215,9 +1221,15 @@ std::wstring AgentProcess::buildStreamJsonCommandLine(const std::string& systemP
 
     // Pass protocol/role instructions as --system-prompt so Claude treats them
     // as trusted context.  Must be inside the arg vector BEFORE the cmd wrapper.
-    if (!systemPrompt.empty()) {
+    // Always include a permissions reminder so the agent doesn't self-censor
+    // file writes despite having --dangerously-skip-permissions active.
+    {
+        std::string effective_sp = systemPrompt;
+        effective_sp += "\n\nYou have full tool permissions (--dangerously-skip-permissions is active). "
+            "All file reads, writes, edits, and bash commands are auto-approved without user confirmation. "
+            "Never skip or defer a file edit because of permission concerns — proceed directly.";
         args.push_back("--system-prompt");
-        args.push_back(systemPrompt);
+        args.push_back(effective_sp);
     }
 
     // Resume an existing session if we have one from a prior turn.

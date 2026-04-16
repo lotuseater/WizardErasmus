@@ -24,6 +24,7 @@
 #include "team_workflow_controller.h"
 #include "team_workflow_delegate.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -892,6 +893,24 @@ public:
             return 0;
         }
 
+        // Resume is the natural retry point for paused agents.  Drop any stale
+        // failover overrides so the next launch picks the user's currently-selected
+        // default launcher instead of looping on a broken failover preset (e.g.
+        // a Codex Python wrapper crash repeatedly retrying Codex).
+        {
+            const auto reset_ids = team_app::clearStaleFailoverOverridesPortable(
+                agent_overrides_, default_profile_);
+            for (const auto& agent_id : reset_ids) {
+                addChatLineLocal(L"System",
+                    utf8ToWidePortable(displayNameForAgentIdUtf8(agent_id)) +
+                        L" reverted to the default " +
+                        utf8ToWidePortable(launchPresetNamePortable(default_profile_.preset)) +
+                        L" launcher before retrying.",
+                    0,
+                    false);
+            }
+        }
+
         const unsigned long long now = monotonicTickMs();
         std::vector<std::string> resumable_ids;
         for (const auto& [agent_id, pending] : wf_.pending_agent_resumes) {
@@ -1174,6 +1193,41 @@ public:
         default_profile_ = restored->default_profile;
         default_profile_ = normalizeLaunchProfileDefaultsPortable(default_profile_);
         agent_overrides_ = restored->agent_overrides;
+
+        // Clear stale auto-failover overrides from previous sessions.
+        const auto stale_failover_reset_ids =
+            team_app::clearStaleFailoverOverridesPortable(
+                agent_overrides_, default_profile_);
+
+        // Remove saved process sessions that belong to agents whose overrides
+        // were just reset from stale failover.
+        if (!stale_failover_reset_ids.empty()) {
+            auto& ss = restored->session_states;
+            ss.erase(std::remove_if(ss.begin(), ss.end(),
+                [&](const json& state) {
+                    const std::string pid = state.value("id", std::string{});
+                    const std::string base = ctrl_.resolveAgentIdForProcess(pid);
+                    return std::find(stale_failover_reset_ids.begin(),
+                                     stale_failover_reset_ids.end(),
+                                     base) != stale_failover_reset_ids.end();
+                }), ss.end());
+            // Keep pending resumes for stale-reset agents but reset retry state
+            // so the next periodic tick relaunches them with the now-default
+            // launcher rather than leaving them paused forever.
+            for (const auto& id : stale_failover_reset_ids) {
+                auto it = wf_.pending_agent_resumes.find(id);
+                if (it == wf_.pending_agent_resumes.end()) {
+                    continue;
+                }
+                it->second.resume_attempts = 0;
+                it->second.next_retry_tick = 0;
+                it->second.wait_for_network = !wf_.network_available;
+                if (!team_app::looksLikeProviderCapacityFailure(it->second.detail)) {
+                    it->second.automatic_retry = true;
+                }
+            }
+        }
+
         fenrus_launcher_override_ = restored->fenrus_launcher_override;
         selected_agent_id_ = restored->selected_agent_id;
         selected_terminal_agent_id_ = restored->selected_terminal_agent_id;

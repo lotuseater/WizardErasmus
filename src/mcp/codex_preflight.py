@@ -26,6 +26,95 @@ from wizard_binary import (
     resolve_config_path as resolve_wizard_config_path,
 )
 
+# Cap warm_files at 20 paths per session start. The hints file emits up to 60
+# candidate paths; 20 covers the top-of-funnel reads (per data analysis in
+# data/codex_cache_hints.json most sessions touch <15 distinct files) without
+# burning too much I/O at startup.
+_WARM_CAP = 20
+
+# Filename of the hints file relative to data/. Tests can monkeypatch
+# `_cache_hints_path()` instead of this constant.
+_HINTS_FILENAME = "codex_cache_hints.json"
+
+
+def _cache_hints_path() -> Path:
+    """Locate data/codex_cache_hints.json relative to the repo root."""
+    return REPO_ROOT / "data" / _HINTS_FILENAME
+
+
+def _load_warm_files(cwd: str) -> list[str]:
+    """Read codex_cache_hints.json and return absolute paths to warm.
+
+    The hints file stores relative paths (`src/main.cpp`, `memory/MEMORY.md`,
+    etc.) which are resolved against the provided cwd. Only paths that
+    currently resolve to existing files are returned — missing files get
+    silently filtered so the warm pass doesn't waste syscalls on stale hints.
+    """
+    if not cwd:
+        return []
+    try:
+        hints_path = _cache_hints_path()
+        if not hints_path.exists():
+            return []
+        data = json.loads(hints_path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    raw = data.get("warm_files")
+    if not isinstance(raw, list):
+        return []
+    cwd_path = Path(cwd)
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for entry in raw[:_WARM_CAP]:
+        if not isinstance(entry, str) or not entry:
+            continue
+        candidate = Path(entry)
+        if not candidate.is_absolute():
+            candidate = cwd_path / candidate
+        try:
+            if candidate.is_file():
+                abs_str = str(candidate.resolve())
+                if abs_str not in seen:
+                    seen.add(abs_str)
+                    resolved.append(abs_str)
+        except OSError:
+            continue
+    return resolved
+
+
+def _warm_cache_for_session(binary: Path, cwd: str, session_state: dict[str, Any]) -> dict[str, Any]:
+    """Touch warm_files paths into OS page cache. Runs once per session_id.
+
+    Returns a diagnostic dict suitable for embedding in the preflight result
+    (`warm` key). Fail-open — exceptions are caught and reported but never
+    raise out of preflight. The session_state flag prevents re-warming on
+    every turn within the same session.
+    """
+    if session_state.get("codex_cache_warmed"):
+        return {"status": "skipped", "reason": "already_warmed_this_session"}
+    paths = _load_warm_files(cwd)
+    if not paths:
+        session_state["codex_cache_warmed"] = True
+        return {"status": "skipped", "reason": "no_hints_or_cwd"}
+    try:
+        args = {"paths": paths, "project_dir": cwd or None}
+        # Preferred governed MCP tool path for Codex warm-start.
+        try:
+            result = _run_governed_tool(binary, "mcp__wizard__cache_warm", args)
+        except Exception:
+            # Backward-compatible fallback for environments exposing bare names.
+            result = _run_governed_tool(binary, "cache_warm", args)
+        session_state["codex_cache_warmed"] = True
+        return {
+            "status": "ok",
+            "touched": result.get("touched", 0),
+            "missing": result.get("missing", 0),
+            "paths_tried": len(paths),
+        }
+    except Exception as exc:
+        # Don't flip codex_cache_warmed — next preflight may succeed.
+        return {"status": "error", "error": str(exc)}
+
 
 def resolve_binary_path() -> Path:
     return resolve_wizard_binary_path("WIZARD_CODEX_BINARY", REPO_ROOT)
@@ -226,10 +315,20 @@ def codex_preflight(prompt: str,
     session_state = _load_session_state(hook_utils, cwd, session_id)
     key = _cache_key(prompt, cwd, session_id, file_hints, session_state)
 
+    # Warm the OS page cache from the Codex hints file. Gated on a
+    # per-session `codex_cache_warmed` flag so repeated preflight calls
+    # within the same session don't re-stat the top-20 file list on every
+    # turn. Runs BEFORE the cache check so the warming state is recorded
+    # even when we return a cached preflight result.
+    warm_result = _warm_cache_for_session(binary, cwd, session_state)
+
     cache = session_state.get("codex_preflight_cache")
     if isinstance(cache, dict) and cache.get("key") == key and isinstance(cache.get("result"), dict):
         cached = dict(cache["result"])
         cached["cache_hit"] = True
+        if warm_result:
+            cached["warm"] = warm_result
+        _save_session_state(hook_utils, session_state, cwd, session_id)
         return cached
 
     pulse = _run_governed_tool(binary, "cognitive_pulse", {
@@ -278,6 +377,8 @@ def codex_preflight(prompt: str,
         "should_inject_preflight": should_inject,
         "preflight_block": block,
     }
+    if warm_result:
+        result["warm"] = warm_result
 
     session_state["codex_preflight_cache"] = {"key": key, "result": result}
     _save_session_state(hook_utils, session_state, cwd, session_id)

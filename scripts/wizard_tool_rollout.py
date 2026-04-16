@@ -1103,13 +1103,47 @@ def _prewarm_if_needed(step: dict[str, Any], project_root: Path, config_path: Pa
     _run_binary_tool(prewarm, args, REPO_ROOT, config_path)
 
 
+def _run_build_tree_precheck(project_root: Path, build_dir_arg: str):
+    verify_script = REPO_ROOT / "scripts" / "verify_build_tree.py"
+    build_dir = Path(build_dir_arg).expanduser()
+    if not build_dir.is_absolute():
+        build_dir = project_root / build_dir
+    build_dir = build_dir.resolve()
+    print(f"Running build-tree precheck for {build_dir}")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(verify_script),
+            "--repo",
+            str(project_root),
+            "--build-dir",
+            str(build_dir),
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.stdout.strip():
+        print(proc.stdout.strip())
+    if proc.stderr.strip():
+        print(proc.stderr.strip(), file=sys.stderr)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            "Build-tree precheck failed before rollout canaries ran. "
+            "Fix the build directory and rerun verify-step."
+        )
+    print("Build-tree precheck passed.")
+
+
 def verify_step(args: argparse.Namespace) -> int:
     steps = _steps_by_id()
     step = steps[args.step]
     baseline_ids = _parse_step_csv(args.baseline_enabled)
     _validate_progression(baseline_ids, args.step)
     candidate_ids = [*baseline_ids, args.step]
-    project_root = Path(args.project_root) if args.project_root else REPO_ROOT
+    project_root = (Path(args.project_root) if args.project_root else REPO_ROOT).resolve()
+    _run_build_tree_precheck(project_root, args.build_dir)
     workspace_roots = _workspace_roots(args.workspace_root, project_root)
     runtime_dir = REPO_ROOT / ".wizard_tool_rollout" / "verify" / args.step
     config_path = _write_rollout_config(runtime_dir / "wizard.rollout.config.yaml", workspace_roots)
@@ -1359,6 +1393,11 @@ def build_parser() -> argparse.ArgumentParser:
     verify_parser.add_argument("--step", required=True, choices=_all_step_ids())
     verify_parser.add_argument("--baseline-enabled", default="", help="Comma-separated previously promoted step IDs")
     verify_parser.add_argument("--project-root", default="", help="Project root used for direct tool canaries")
+    verify_parser.add_argument(
+        "--build-dir",
+        default="build",
+        help="Build directory to validate before running rollout canaries (default: build).",
+    )
     verify_parser.add_argument(
         "--workspace-root",
         action="append",

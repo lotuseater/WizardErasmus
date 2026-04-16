@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 
 import codex_cli_wrapper
 
@@ -142,3 +143,27 @@ def test_resolve_real_codex_executable_finds_latest_extension_binary(monkeypatch
     resolved = codex_cli_wrapper.resolve_real_codex_executable()
 
     assert resolved == newer
+
+
+def test_build_windows_command_wraps_cmd_shim(monkeypatch):
+    monkeypatch.setattr(codex_cli_wrapper.os, "name", "nt")
+
+    command = codex_cli_wrapper._build_windows_command(
+        Path(r"C:\Users\Oleh\.dotnet\tools\codex.cmd"),
+        ["exec", "Reply with exactly: alive"],
+    )
+
+    assert command[:3] == ["cmd.exe", "/d", "/c"]
+    assert "codex.cmd" in command[3]
+    assert "Reply with exactly: alive" in command[3]
+
+
+def test_build_windows_command_leaves_exe_direct(monkeypatch):
+    monkeypatch.setattr(codex_cli_wrapper.os, "name", "nt")
+
+    command = codex_cli_wrapper._build_windows_command(
+        Path(r"C:\Tools\codex.exe"),
+        ["exec", "status"],
+    )
+
+    assert command == [r"C:\Tools\codex.exe", "exec", "status"]

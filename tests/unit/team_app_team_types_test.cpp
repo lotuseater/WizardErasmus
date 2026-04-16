@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include "team_app/review_attention_utils.h"
 #include "team_app/team_types.h"
 
 namespace {
@@ -59,6 +60,57 @@ TEST(TeamAppTeamTypesTest, ParseFollowUpDecisionAcceptsColonDelimitedBeginDirect
 
 TEST(TeamAppTeamTypesTest, ParseFollowUpDecisionReturnsNulloptWhenNoReplyOrActionExists) {
     EXPECT_FALSE(team_app::parseFollowUpDecision("Plain output without directives").has_value());
+}
+
+TEST(TeamAppTeamTypesTest, CompletionReviewNeedsRecoveryAttentionIgnoresHighRoundWhenReviewerIsActive) {
+    const team_app::CompletionReviewState state{
+        .primary_reviewer = "fenrus",
+        .review_round = 2,
+    };
+
+    EXPECT_FALSE(team_app::completionReviewNeedsRecoveryAttention(
+        state,
+        false,
+        false,
+        true,
+        false));
+}
+
+TEST(TeamAppTeamTypesTest, CompletionReviewNeedsRecoveryAttentionFlagsMissingPrimaryReviewerTurn) {
+    const team_app::CompletionReviewState state{
+        .primary_reviewer = "fenrus",
+        .review_round = 2,
+    };
+
+    EXPECT_TRUE(team_app::completionReviewNeedsRecoveryAttention(
+        state,
+        false,
+        false,
+        false,
+        false));
+}
+
+TEST(TeamAppTeamTypesTest, CompletionReviewNeedsRecoveryAttentionRequiresResumeForRevisionRequests) {
+    const team_app::CompletionReviewState state{
+        .primary_reviewer = "fenrus",
+        .primary_review = "DECISION: REVISE",
+        .review_round = 2,
+        .primary_review_complete = true,
+        .primary_wants_revision = true,
+    };
+
+    EXPECT_TRUE(team_app::completionReviewNeedsRecoveryAttention(
+        state,
+        false,
+        false,
+        true,
+        false));
+    EXPECT_FALSE(team_app::completionReviewNeedsRecoveryAttention(
+        state,
+        false,
+        true,
+        true,
+        false));
 }
 
 } // namespace

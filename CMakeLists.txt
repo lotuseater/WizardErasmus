@@ -42,6 +42,7 @@ if(NOT WIZARD_BUILD_TEAM_APP_ONLY)
         src/security/url_classifier.cpp
         src/security/window_classifier.cpp
         src/automation/bridge.cpp
+        src/automation/dab_contract.cpp
         src/automation/dab_subprocess.cpp
         src/tools/filesystem_tool.cpp
         src/tools/screenshot_tool.cpp

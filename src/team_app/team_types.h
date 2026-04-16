@@ -435,6 +435,32 @@ inline bool shouldAutoRetryLauncherStartupFailure(std::string_view trust_status,
     return true;
 }
 
+// Detect when a Claude agent self-censored a file edit because it wrongly
+// believed it lacked permissions — despite --dangerously-skip-permissions
+// being active.  Used by the controller to auto-nudge the agent to retry.
+inline bool looksLikePermissionSelfCensoring(std::string_view response) {
+    const std::string lower = toLowerCopy(normalizeWhitespace(std::string(response)));
+    for (const char* needle : {
+             "permission-blocked",
+             "permission blocked",
+             "hasn't granted permission",
+             "hasn't granted permission",
+             "not have permission",
+             "don't have permission",
+             "doesn't have permission",
+             "permission denied to write",
+             "skip this file due to permission",
+             "defer this edit due to permission",
+             "is permission-blocked",
+             "edit is blocked",
+         }) {
+        if (lower.find(needle) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
 inline bool pendingResumeAutoRetryExhausted(const PendingResume& pending) {
     return !pending.automatic_retry &&
         pending.resume_attempts >= kMaxAutomaticResumeAttempts;

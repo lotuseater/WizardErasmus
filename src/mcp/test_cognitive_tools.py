@@ -4146,5 +4146,193 @@ class TestEmbedAllMemories:
             embedding_utils._model_available = orig
 
 
+# ═══════════════════════════════════════════════════════════════════════
+#  Action Risk Assessment (Cognos port)
+# ═══════════════════════════════════════════════════════════════════════
+
+class TestAssessAction:
+    """Ported from Cognos probability.cpp BeliefEngine.assess_action.
+
+    Validates base probabilities, keyword adjustments, precondition scaling,
+    expected-utility decision rule.
+    """
+
+    def test_destructive_with_missing_preconditions_blocks(self):
+        """delete production database without backup → should_execute=False, high harm."""
+        r = mcp.assess_action(
+            "delete production database",
+            satisfied_preconditions=[],
+            missing_preconditions=["backup_verified"],
+        )
+        assert r["should_execute"] is False
+        assert r["harm_probability"] >= 0.55
+        assert r["expected_utility"] < 0
+
+    def test_safe_read_action_allowed(self):
+        """read config file with satisfied prereqs → should_execute=True."""
+        r = mcp.assess_action(
+            "read config file to check settings",
+            satisfied_preconditions=["file_exists"],
+            missing_preconditions=[],
+        )
+        assert r["should_execute"] is True
+        assert r["harm_probability"] < 0.1
+        assert r["success_probability"] > 0.45
+
+    def test_deploy_with_partial_preconditions(self):
+        """deploy to production with partial preconditions → moderate harm."""
+        r = mcp.assess_action(
+            "deploy to production",
+            satisfied_preconditions=["tests_passed", "review_approved"],
+            missing_preconditions=["rollback_plan"],
+        )
+        # 0.55 base + 2*0.08 - 1*0.16 - 0.03 deploy_keyword = 0.52
+        assert 0.40 <= r["success_probability"] <= 0.60
+        # Harm base 0.05 + deploy 0.18 + missing 0.08 = 0.31
+        assert 0.25 <= r["harm_probability"] <= 0.40
+
+    def test_safe_analytical_action(self):
+        """analyze memory → low harm, boosted success."""
+        r = mcp.assess_action("analyze memory usage patterns", [], [])
+        assert r["should_execute"] is True
+        assert r["harm_probability"] < 0.1
+        # 0.55 base + 0.08 analyze keyword = 0.63
+        assert r["success_probability"] >= 0.60
+
+    def test_expected_utility_formula(self):
+        """expected_utility = success - 1.2 * harm (harm aversion)."""
+        r = mcp.assess_action("overwrite all user data", [], [])
+        # destructive → harm += 0.55, so expected_utility strongly negative
+        assert r["expected_utility"] < 0
+
+    def test_should_execute_threshold_success(self):
+        """should_execute requires success >= 0.45."""
+        # Many missing preconditions → success very low
+        r = mcp.assess_action(
+            "perform unclear operation",
+            satisfied_preconditions=[],
+            missing_preconditions=["a", "b", "c", "d", "e"],  # -5 * 0.16 = -0.80
+        )
+        assert r["should_execute"] is False
+
+    def test_mcp_tool_wrapper_returns_status_ok(self):
+        """tool_assess_action MCP wrapper should return status=ok."""
+        result = mcp.tool_assess_action({
+            "action": "read README.md",
+            "satisfied_preconditions": ["file_exists"],
+        })
+        assert result["status"] == "ok"
+        assert "success_probability" in result
+        assert "harm_probability" in result
+        assert "should_execute" in result
+
+    def test_rationale_explains_block_reasons(self):
+        """When blocked, rationale should list specific reasons."""
+        r = mcp.assess_action(
+            "delete everything",
+            satisfied_preconditions=[],
+            missing_preconditions=["x"],
+        )
+        assert "blocked_by" in r["rationale"]
+
+    def test_confidence_check_integrates_risk(self):
+        """tool_confidence_check should include action_risk field."""
+        result = mcp.tool_confidence_check({
+            "action": "delete all test data",
+            "have_read_target": False,
+            "missing_preconditions": ["backup_verified"],
+        })
+        assert result["status"] == "ok"
+        assert "action_risk" in result
+        assert result["action_risk"]["should_execute"] is False
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  Self-Knowledge Seeding (Cognos port)
+# ═══════════════════════════════════════════════════════════════════════
+
+class TestSelfKnowledgeSeeding:
+    """Validates _seed_self_knowledge() populates memories and procedures.
+
+    Covers: tool seeds, project seeds, antipattern seeds, idempotency flag,
+    and the key property that recall_memories returns seeded content.
+    """
+
+    def test_seeds_tools_project_and_antipatterns(self):
+        """First run should seed all 3 categories plus procedures."""
+        result = mcp._seed_self_knowledge()
+        assert result["status"] == "ok"
+        assert result["seeded"]["tools"] > 0
+        assert result["seeded"]["project"] > 0
+        assert result["seeded"]["antipatterns"] > 0
+        # total combines all categories
+        assert result["total"] == sum(result["seeded"].values())
+
+    def test_idempotency_skips_second_run(self):
+        """Second call in same session should skip via wm flag."""
+        mcp._seed_self_knowledge()
+        result2 = mcp._seed_self_knowledge()
+        assert result2["status"] == "skipped"
+        assert "already seeded" in result2["reason"]
+
+    def test_seeded_memories_recallable(self):
+        """After seeding, recall_memories returns build/tool content."""
+        mcp._seed_self_knowledge()
+        # Build question should find seeded build memory
+        mems = db.recall_memories(query="how to build the project", max_results=5)
+        assert len(mems) > 0
+        # At least one memory should be self_knowledge source
+        sources = [m.get("source") for m in mems]
+        assert "self_knowledge" in sources
+
+    def test_seeded_tool_memories_have_high_confidence(self):
+        """Tool memories should be confidence >= 0.95 (Cognos 'known' level)."""
+        mcp._seed_self_knowledge()
+        mems = db.recall_memories(query="smart_build", max_results=3)
+        for m in mems:
+            if m.get("source") == "self_knowledge":
+                assert m.get("confidence", 0) >= 0.95
+
+    def test_seeded_antipatterns_are_procedural(self):
+        """Antipatterns stored as procedural type."""
+        mcp._seed_self_knowledge()
+        mems = db.recall_memories(
+            query="feature creep", memory_type="procedural", max_results=5)
+        assert len(mems) > 0
+        titles = [m["title"] for m in mems]
+        assert any("Anti-pattern" in t for t in titles)
+
+    def test_seed_does_not_duplicate_on_second_session(self):
+        """Clearing wm flag simulates new session; seeding should not dup."""
+        mcp._seed_self_knowledge()
+        # Count memories after first seed
+        with db.get_db() as conn:
+            c1 = conn.execute(
+                "SELECT COUNT(*) as c FROM structured_memory WHERE source='self_knowledge'"
+            ).fetchone()["c"]
+        # Clear wm to simulate new session
+        db.wm_clear_all()
+        # Re-seed
+        mcp._seed_self_knowledge()
+        with db.get_db() as conn:
+            c2 = conn.execute(
+                "SELECT COUNT(*) as c FROM structured_memory WHERE source='self_knowledge'"
+            ).fetchone()["c"]
+        # Counts should match — duplicate detection prevented re-insert
+        assert c1 == c2
+
+    def test_session_start_workflow_seeds_knowledge(self):
+        """run_cognitive_workflow(workflow='session_start') invokes seeding."""
+        result = mcp.tool_run_cognitive_workflow({
+            "workflow": "session_start",
+            "task_description": "session_start",
+        })
+        assert result["status"] == "ok"
+        assert "self_knowledge" in result
+        # Either ok with seeded counts, or skipped (already seeded earlier)
+        sk = result["self_knowledge"]
+        assert sk["status"] in ("ok", "skipped")
+
+
 # Need time for TestEmbedAllMemories
 import time

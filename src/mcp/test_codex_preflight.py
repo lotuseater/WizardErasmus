@@ -20,6 +20,8 @@ def test_preflight_runs_prepare_only_when_needed(monkeypatch):
 
     def fake_run(binary, tool_name, arguments):
         calls.append(tool_name)
+        if tool_name in ("mcp__wizard__cache_warm", "cache_warm"):
+            return {"touched": len(arguments.get("paths", [])), "missing": 0}
         if tool_name == "cognitive_pulse":
             return {
                 "summary": "pulse summary",
@@ -65,6 +67,8 @@ def test_preflight_cache_skips_repeat_tool_calls(monkeypatch):
 
     def fake_run(binary, tool_name, arguments):
         calls.append((tool_name, json.dumps(arguments, sort_keys=True)))
+        if tool_name in ("mcp__wizard__cache_warm", "cache_warm"):
+            return {"touched": len(arguments.get("paths", [])), "missing": 0}
         return {
             "summary": "pulse summary",
             "needs_prepare_context": False,
@@ -97,7 +101,10 @@ def test_preflight_cache_skips_repeat_tool_calls(monkeypatch):
     assert second["cache_hit"] is True
     assert second["should_inject_preflight"] is False
     assert second["preflight_block"] == ""
-    assert len(calls) == 1
+    pulse_calls = [name for name, _ in calls if name == "cognitive_pulse"]
+    warm_calls = [name for name, _ in calls if name in ("mcp__wizard__cache_warm", "cache_warm")]
+    assert len(pulse_calls) == 1
+    assert len(warm_calls) == 1
 
 
 def test_run_governed_tool_passes_config_flag(monkeypatch, tmp_path):

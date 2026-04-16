@@ -3,6 +3,7 @@
 #include "launch_profile_utils.h"
 #include "local_environment_note.h"
 #include "platform_utils.h"
+#include "review_attention_utils.h"
 #include "task_project_path.h"
 #include "team_prompt_builder.h"
 #include "win_cmdline.h"
@@ -4523,18 +4524,12 @@ bool AppWindow::agentNeedsRecoveryAttention(const std::string& agent_id) const {
         const CompletionReviewState& state = review_it->second;
         auto finished_it = wf_.worker_finished.find(agent_id);
         const bool is_finished = finished_it != wf_.worker_finished.end() && finished_it->second;
-        if (!is_finished && state.review_round >= 2) {
-            return true;
-        }
-        if (!state.primary_review_complete &&
-            (!agentHasActiveOrPendingTurn(state.primary_reviewer) || state.primary_reviewer.empty())) {
-            return true;
-        }
-        if (!state.secondary_reviewer.empty() &&
-            state.primary_review_complete &&
-            !state.primary_wants_revision &&
-            !state.secondary_review_complete &&
-            !agentHasActiveOrPendingTurn(state.secondary_reviewer)) {
+        if (completionReviewNeedsRecoveryAttention(
+                state,
+                is_finished,
+                hasPendingResume(agent_id),
+                agentHasActiveOrPendingTurn(state.primary_reviewer),
+                agentHasActiveOrPendingTurn(state.secondary_reviewer))) {
             return true;
         }
     }
@@ -5024,8 +5019,9 @@ void AppWindow::preserveCodexPromptForRetry(const std::string& agent_id, const s
     bool is_review_critical = tag.find("-review-by-") != std::string::npos ||
         tag.find("-rework") != std::string::npos;
     const std::string failure_detail = codexStartupPauseDetail(agent_id);
-    const bool automatic_retry = is_review_critical ||
+    const bool retry_allowed =
         shouldAutoRetryLauncherStartupFailure(wf_.trust_status, wf_.mcp_status, failure_detail);
+    const bool automatic_retry = retry_allowed && (is_review_critical || retry_allowed);
     unsigned long long now_tick = static_cast<unsigned long long>(GetTickCount64());
 
     PendingResume pending{
@@ -5100,6 +5096,23 @@ bool AppWindow::probeNetworkAvailability() const {
 int AppWindow::resumePendingAgentPrompts(const std::wstring& trigger_source, bool automatic_only) {
     if (automatic_only && !wf_.network_available) {
         return 0;
+    }
+
+    // Resume is the natural retry point for paused agents.  Drop any stale
+    // failover overrides so the next launch picks the user's currently-selected
+    // default launcher instead of looping on a broken failover preset (e.g.
+    // a Codex Python wrapper crash repeatedly retrying Codex).
+    {
+        const auto reset_ids = team_app::clearStaleFailoverOverridesPortable(
+            agent_overrides_, default_profile_);
+        for (const auto& agent_id : reset_ids) {
+            addChatLine(L"System",
+                displayNameForAgentId(agent_id) +
+                    L" reverted to the default " +
+                    toWide(launchPresetName(default_profile_.preset)) +
+                    L" launcher before retrying.",
+                kDimText);
+        }
     }
 
     unsigned long long now_tick = static_cast<unsigned long long>(GetTickCount64());
@@ -7259,14 +7272,19 @@ bool AppWindow::applyLoadedRestoreState(team_app::SessionRestoreService::Restore
             if (std::find(stale_failover_reset_ids.begin(),
                           stale_failover_reset_ids.end(),
                           agent_id) != stale_failover_reset_ids.end()) {
-                continue;  // Override was just reset from stale failover — skip.
+                // Override was just reset from stale failover — don't try to
+                // auto-failover to Codex again, but keep the pending resume so
+                // the next periodic tick relaunches the agent with the default
+                // launcher (e.g. Claude) rather than leaving it paused forever.
+                pending.resume_attempts = 0;
+                pending.next_retry_tick = 0;
+                pending.wait_for_network = !wf_.network_available;
+                if (!team_app::looksLikeProviderCapacityFailure(pending.detail)) {
+                    pending.automatic_retry = true;
+                }
+                continue;
             }
             autoFailoverPendingResumeToCodex(agent_id, pending, now_tick);
-        }
-        // Erase stale pending resumes so they don't re-trigger failover
-        // during normal tick processing later.
-        for (const auto& id : stale_failover_reset_ids) {
-            wf_.pending_agent_resumes.erase(id);
         }
     }
     {

@@ -1,4 +1,6 @@
 #include "core/instance_manager.h"
+#include "automation/dab_contract.h"
+#include "tools/subprocess_runner.h"
 
 #include <spdlog/spdlog.h>
 #include <nlohmann/json.hpp>
@@ -68,44 +70,41 @@ static json runPythonScript(const std::string& python_cmd,
                              const std::string& script,
                              const std::vector<std::string>& args,
                              int timeout_ms = 30000) {
-    // Build command line — avoid double-quoting the executable on Windows,
-    // as _popen goes through cmd.exe which misparses "exe" "arg" sequences.
-    std::string cmd = python_cmd + " \"" + script + "\"";
-    for (const auto& a : args) {
-        cmd += " \"" + a + "\"";
+    std::vector<std::string> full_args;
+    full_args.reserve(args.size() + 1);
+    full_args.push_back(script);
+    full_args.insert(full_args.end(), args.begin(), args.end());
+
+    const int timeout_seconds = std::max(1, (timeout_ms + 999) / 1000);
+    auto run = tools::runSubprocess(
+        python_cmd,
+        full_args,
+        {},
+        timeout_seconds);
+    if (!run) {
+        return {{"status", "error"}, {"msg", run.error()}};
     }
 
-    // Use _popen on Windows to capture output
-#ifdef _WIN32
-    FILE* pipe = _popen(cmd.c_str(), "r");
-#else
-    FILE* pipe = popen(cmd.c_str(), "r");
-#endif
-    if (!pipe) {
-        return {{"status", "error"}, {"msg", "Failed to run command"}};
+    const auto& proc = *run;
+    if (proc.timed_out) {
+        return {
+            {"status", "error"},
+            {"msg", std::format("Command timed out after {}ms", timeout_ms)},
+        };
+    }
+    if (proc.exit_code != 0) {
+        return {
+            {"status", "error"},
+            {"msg", std::format("Command exited with code {}", proc.exit_code)},
+        };
     }
 
-    std::string output;
-    char buf[4096];
-    while (fgets(buf, sizeof(buf), pipe)) {
-        output += buf;
+    auto parsed = automation::parseAndValidateDabResponse(proc.output, "Python automation command");
+    if (!parsed) {
+        return {{"status", "error"}, {"msg", parsed.error()}};
     }
 
-#ifdef _WIN32
-    int rc = _pclose(pipe);
-#else
-    int rc = pclose(pipe);
-#endif
-
-    // Parse JSON output
-    if (!output.empty()) {
-        try {
-            return json::parse(output);
-        } catch (...) {
-            return {{"status", "ok"}, {"raw_output", output}};
-        }
-    }
-    return {{"status", rc == 0 ? "ok" : "error"}};
+    return *parsed;
 }
 
 // ── InstanceManager ──────────────────────────────────────────────────

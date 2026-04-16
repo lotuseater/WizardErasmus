@@ -514,7 +514,7 @@ describe('embedded wizard client', () => {
             fenrusLauncherFollowsSharedProfile: true,
             dangerousMode: false,
             command: 'codex',
-            model: 'gpt-5.3-codex',
+            model: 'gpt-5.4',
             reasoningEffort: 'xhigh',
         });
         const client = new mod.EmbeddedWizardClient(context as never, { appendLine() {} } as never, service as never);
@@ -526,7 +526,7 @@ describe('embedded wizard client', () => {
         assert.deepEqual(createdOptions, [{
             workerLaunchCommand: 'codex',
             fenrusLaunchCommand: 'codex',
-            workerModel: 'gpt-5.3-codex',
+            workerModel: 'gpt-5.4',
             workerReasoningEffort: 'xhigh',
             dangerousMode: false,
         }]);

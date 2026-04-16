@@ -36,6 +36,9 @@ try:
     import tool_cache  # type: ignore
 except Exception:
     tool_cache = None
+from cache_config import (  # type: ignore
+    _extract_tool_event_fields,
+)
 
 
 def _target_paths(tool_name: str, tool_input: dict) -> list[str]:
@@ -93,6 +96,30 @@ _INPLACE_FORMATTERS = (
 # File-op commands (first non-flag args are file targets)
 _FILE_OP_COMMANDS = {"mv", "cp", "rm", "touch", "chmod", "chown", "ln"}
 
+# PowerShell mutators that Codex emits on Windows. Codex round-trips through
+# pwsh.exe for Set-Content / Out-File / Remove-Item / etc.; these never reach
+# the redirect regex or the unix-shell parsers, so we need a dedicated head
+# match. Names are case-insensitive (_is_pwsh_mutator_head lowercases tokens).
+# Keep the set tight: only cmdlets we have actual session hits for + the
+# obviously-destructive aliases. Expanding this list blindly risks churning
+# the cache on read-only commands that happen to share a prefix.
+_PWSH_MUTATOR_CMDLETS = frozenset({
+    "set-content", "add-content", "clear-content",
+    "out-file",
+    "remove-item", "move-item", "copy-item", "rename-item", "new-item",
+    # Short aliases PowerShell ships with
+    "ri", "rm", "mi", "mv", "cpi", "cp", "rni", "ni",
+    # `sc` is both Set-Content and the service-control exe — we stay
+    # conservative and DO NOT list it (false positives on service-control).
+})
+
+# Named parameters on pwsh mutators that carry the target path. Order matters
+# for readability only; the parser looks them up as a set.
+_PWSH_PATH_PARAMS = frozenset({
+    "-path", "-literalpath", "-filepath", "-destination",
+    "-newname",  # Rename-Item / Move-Item rename target
+})
+
 
 def _strip_quotes(s: str) -> str:
     if len(s) >= 2 and s[0] in "\"'" and s[-1] == s[0]:
@@ -131,13 +158,27 @@ def _extract_redirect_targets(command: str) -> list[str]:
 
 
 def _try_shlex(command: str) -> list[str] | None:
+    """Windows-safe shell tokenizer.
+
+    POSIX mode eats backslashes in Windows paths (``C:\\foo\\bar`` →
+    ``C:foobar``), which breaks every downstream path extractor on pwsh
+    commands. We tokenize with ``posix=False`` to keep backslashes, then
+    manually strip matched outer quotes so downstream code gets the
+    unquoted path.
+    """
     try:
-        return shlex.split(command, posix=True)
-    except ValueError:
+        raw = shlex.split(command, posix=False)
+    except Exception:
         try:
-            return shlex.split(command, posix=False)
+            raw = shlex.split(command, posix=True)
         except Exception:
             return None
+    out: list[str] = []
+    for tok in raw:
+        if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
+            tok = tok[1:-1]
+        out.append(tok)
+    return out
 
 
 def _split_subcommands(tokens: list[str]) -> list[list[str]]:
@@ -237,12 +278,130 @@ def _extract_file_op_targets(command: str) -> list[str]:
     return out
 
 
+def _extract_pwsh_mutator_targets(command: str) -> list[str]:
+    """Extract target paths from PowerShell mutator cmdlets.
+
+    Positional binding in PowerShell:
+      Set-Content / Add-Content / Clear-Content  : pos0=Path  pos1=Value (content, NOT a path)
+      Out-File / Remove-Item / New-Item          : pos0=Path  (rest ignored)
+      Move-Item / Copy-Item / Rename-Item        : pos0=Path  pos1=Destination (BOTH paths)
+      ri / rm / ni                               : single-path aliases
+      mi / mv / cpi / cp / rni                   : two-path aliases
+
+    We keep:
+      - any `-Path` / `-LiteralPath` / `-FilePath` / `-Destination` / `-NewName` value
+      - positional tokens bounded by the cmdlet's positional-arity
+    We drop:
+      - `-Value` / `-InputObject` / `-Encoding` / `-ItemType` / filters etc. with their value
+      - switches like `-Force` / `-Recurse`
+    """
+    tokens = _try_shlex(command)
+    if not tokens:
+        return []
+    # Classify each cmdlet by how many positional slots are paths.
+    content_cmdlets = {"set-content", "add-content", "clear-content"}  # pos0 path
+    single_path_cmdlets = {
+        "out-file", "remove-item", "new-item",
+        "ri", "rm", "ni",
+    }
+    two_path_cmdlets = {
+        "move-item", "copy-item", "rename-item",
+        "mi", "mv", "cpi", "cp", "rni",
+    }
+    out: list[str] = []
+    # PS parameters whose NEXT token is value-to-drop (content, filters, etc.)
+    drop_next = frozenset({
+        "-value", "-inputobject", "-encoding", "-itemtype",
+        "-filter", "-include", "-exclude", "-stream",
+    })
+    # PS switches with no value — drop the token itself only.
+    drop_flag = frozenset({
+        "-force", "-recurse", "-confirm", "-whatif", "-passthru",
+        "-append", "-noclobber", "-notypeinformation",
+        "-erroraction", "-warningaction",
+        "-verbose", "-debug", "-nonewline",
+    })
+    for sub in _split_subcommands(tokens):
+        if not sub:
+            continue
+        head = sub[0].lower()
+        if head not in _PWSH_MUTATOR_CMDLETS:
+            continue
+        if head in content_cmdlets:
+            path_slots = 1
+        elif head in two_path_cmdlets:
+            path_slots = 2
+        else:
+            path_slots = 1
+        positional_seen = 0
+        i = 1
+        while i < len(sub):
+            t = sub[i]
+            tl = t.lower()
+            if tl in _PWSH_PATH_PARAMS:
+                if i + 1 < len(sub):
+                    out.append(sub[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if tl in drop_next:
+                i += 2 if i + 1 < len(sub) else 1
+                continue
+            if tl in drop_flag:
+                i += 1
+                continue
+            if t.startswith("-"):
+                # Unknown named param — skip conservatively. If it happens to
+                # carry a path we miss it, but a miss just means the Read
+                # entry for that file survives until its mtime tick moves.
+                i += 1
+                continue
+            if positional_seen < path_slots:
+                out.append(t)
+            positional_seen += 1
+            i += 1
+    return out
+
+
 def _starts_with_any(command: str, prefixes: tuple[str, ...]) -> bool:
     c = command.strip().lower()
     for p in prefixes:
         if c.startswith(p):
             return True
     return False
+
+
+_PWSH_WRAPPER_PREFIXES = (
+    "pwsh ", "pwsh.exe", "pwsh -", "powershell ", "powershell.exe",
+    "powershell -",
+)
+
+
+def _strip_pwsh_wrapper(command: str) -> str:
+    """If the command is `pwsh -Command "<inner>"`, return `<inner>`.
+
+    Codex on Windows routinely wraps scriptlets in pwsh.exe -Command / -c.
+    The outer wrapper isn't itself a mutator, but the inner command may be.
+    Returning the unwrapped script lets every parser below run against the
+    actual Set-Content / Remove-Item invocation.
+    """
+    if not command:
+        return command
+    head = command.lstrip().lower()
+    if not any(head.startswith(p) for p in _PWSH_WRAPPER_PREFIXES):
+        return command
+    tokens = _try_shlex(command)
+    if not tokens:
+        return command
+    # Find -Command / -c position; the next token is the script.
+    for i, t in enumerate(tokens):
+        tl = t.lower()
+        if tl in ("-command", "-c", "-encodedcommand"):
+            if i + 1 < len(tokens):
+                return tokens[i + 1]
+            break
+    return command
 
 
 def _bash_mutation_scope(command: str) -> tuple[list[str], str]:
@@ -257,11 +416,25 @@ def _bash_mutation_scope(command: str) -> tuple[list[str], str]:
     if not command or not command.strip():
         return [], "none"
 
+    # Codex wraps shell scripts as `pwsh -Command "<inner>"`. Unwrap so the
+    # inner `Set-Content ...` / `Remove-Item ...` is visible to every parser.
+    # We analyze BOTH the wrapper string and the inner script so redirects
+    # in either layer get caught.
+    effective = command
+    inner = _strip_pwsh_wrapper(command)
+    if inner != command:
+        effective = inner
+
     paths: list[str] = []
-    paths.extend(_extract_redirect_targets(command))
-    paths.extend(_extract_sed_inplace_targets(command))
-    paths.extend(_extract_formatter_targets(command))
-    paths.extend(_extract_file_op_targets(command))
+    paths.extend(_extract_redirect_targets(effective))
+    paths.extend(_extract_sed_inplace_targets(effective))
+    paths.extend(_extract_formatter_targets(effective))
+    paths.extend(_extract_file_op_targets(effective))
+    paths.extend(_extract_pwsh_mutator_targets(effective))
+    if effective is not command:
+        # Also scan the outer command — Codex sometimes redirects the pwsh
+        # output with a trailing `>out.txt` which lives in the wrapper layer.
+        paths.extend(_extract_redirect_targets(command))
 
     seen: set[str] = set()
     deduped: list[str] = []
@@ -273,7 +446,13 @@ def _bash_mutation_scope(command: str) -> tuple[list[str], str]:
 
     if _starts_with_any(command, _FULL_PROJECT_MUTATORS):
         return paths, "all"
-    if paths or _starts_with_any(command, _TREE_MUTATORS):
+    if _starts_with_any(effective, _FULL_PROJECT_MUTATORS):
+        return paths, "all"
+    if (
+        paths
+        or _starts_with_any(command, _TREE_MUTATORS)
+        or _starts_with_any(effective, _TREE_MUTATORS)
+    ):
         return paths, "tree"
     return [], "none"
 
@@ -290,14 +469,26 @@ def _project_dir_for(path: str) -> str:
                 return str(ancestor)
     except Exception:
         pass
-    return os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+    return (
+        os.environ.get("CODEX_PROJECT_DIR")
+        or os.environ.get("CLAUDE_PROJECT_DIR")
+        or os.getcwd()
+    )
 
 
 def _project_dir_default() -> str:
-    return os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+    return (
+        os.environ.get("CODEX_PROJECT_DIR")
+        or os.environ.get("CLAUDE_PROJECT_DIR")
+        or os.getcwd()
+    )
 
 
-_LOG_ENABLED = os.environ.get("WIZARD_CLAUDE_CACHE_LOG", "1") != "0"
+_LOG_ENABLED = (
+    os.environ.get("WIZARD_AGENT_CACHE_LOG")
+    or os.environ.get("WIZARD_CLAUDE_CACHE_LOG")
+    or "1"
+) != "0"
 
 
 def _log(msg: str) -> None:
@@ -322,8 +513,7 @@ def main() -> None:
     if tool_cache is None:
         return
     try:
-        tool_name = event.get("tool_name", "")
-        tool_input = event.get("tool_input", {}) or {}
+        tool_name, tool_input = _extract_tool_event_fields(event)
 
         paths: list[str] = []
         scope = "tree"  # default for Edit/Write/etc.

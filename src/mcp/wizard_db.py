@@ -815,11 +815,47 @@ def save_memory(memory_type: str, title: str, content: str,
 
 
 def _freshness_score(m: dict, now: int, day_ms: int) -> float:
-    """Ebbinghaus retention: R = e^(-t/S). Shared by all search paths."""
+    """Cognos-consistent retention: R = e^(-(age * dr) / (1 + log1p(uc))).
+
+    Matches the decay formula in decay_memories() so retrieval scoring
+    and background decay agree on which memories are fresh.
+    use_count lets frequently-accessed memories resist forgetting.
+    strength floor of 5.0 prevents old rows from vanishing.
+    """
     import math
     age_days = (now - (m.get("last_accessed") or m.get("created_at") or now)) / day_ms
-    strength = max(m.get("strength") or 30.0, 5.0)  # 5-day floor: old rows with strength=1.0 don't vanish
-    return math.exp(-age_days / strength) if age_days > 0 else 1.0
+    if age_days <= 0:
+        return 1.0
+    dr = m.get("decay_rate") or 0.1
+    uc = m.get("use_count") or 0
+    strength = max(m.get("strength") or 30.0, 5.0)
+    # Cognos formula: use_count dampens decay via log1p denominator
+    cognos = math.exp(-(age_days * dr) / (1 + math.log1p(uc)))
+    # Blend with Ebbinghaus strength curve to keep the strength floor meaningful
+    ebbinghaus = math.exp(-age_days / strength)
+    return max(cognos, ebbinghaus)
+
+
+def _bigram_score(query_words: list[str], text: str) -> float:
+    """Compute bigram overlap between query and text.
+
+    Returns matching_bigrams / query_bigrams (0.0-1.0).
+    Helps "build C++ bridge" rank higher for a memory containing
+    that exact phrase vs one with those words scattered.
+    """
+    if len(query_words) < 2 or not text:
+        return 0.0
+    q_bigrams = set()
+    for i in range(len(query_words) - 1):
+        q_bigrams.add((query_words[i], query_words[i + 1]))
+    if not q_bigrams:
+        return 0.0
+    text_lower = text.lower().split()
+    t_bigrams = set()
+    for i in range(len(text_lower) - 1):
+        t_bigrams.add((text_lower[i], text_lower[i + 1]))
+    matching = len(q_bigrams & t_bigrams)
+    return matching / len(q_bigrams)
 
 
 def _build_filter_clause(memory_type, category, project_scope):
@@ -954,6 +990,10 @@ def recall_memories(query: str = None, memory_type: str = None,
                         freshness = max(freshness, 0.3)
                     score = (rrf * 0.62 + conf * 0.08) * max(freshness, 0.05)
                     score += math.log1p(m.get("use_count", 0) or 0) / math.log(8) * 0.04
+                    # Bigram phrase bonus: exact phrases rank higher
+                    if len(query_words) >= 2:
+                        searchable_t1 = f"{m.get('title', '')} {m.get('content', '')} {m.get('keywords', '')}".lower()
+                        score += _bigram_score(query_words, searchable_t1) * 0.06
                     # Truth status penalties (soft filter, not hard exclusion)
                     es = m.get("epistemic_status", "believed")
                     if es == "superseded":
@@ -1047,6 +1087,8 @@ def recall_memories(query: str = None, memory_type: str = None,
                     freshness = max(freshness, 0.3)
                 score = (relevance * 0.8 + conf * 0.2) * max(freshness, 0.05)
                 score += math.log1p(m.get("use_count", 0) or 0) / math.log(8) * 0.04
+                if len(query_words) >= 2:
+                    score += _bigram_score(query_words, searchable) * 0.06
                 es = m.get("epistemic_status", "believed")
                 if es == "superseded":
                     score *= 0.70
@@ -1071,6 +1113,9 @@ def recall_memories(query: str = None, memory_type: str = None,
                     freshness = max(freshness, 0.3)
                 score = ((keyword_score + fts_boost) * 0.8 + conf * 0.2) * max(freshness, 0.05)
                 score += math.log1p(m.get("use_count", 0) or 0) / math.log(8) * 0.04
+                if len(query_words) >= 2:
+                    kw_searchable = f"{m.get('title', '')} {m.get('content', '')} {m.get('keywords', '')}".lower()
+                    score += _bigram_score(query_words, kw_searchable) * 0.06
                 es = m.get("epistemic_status", "believed")
                 if es == "superseded":
                     score *= 0.70
@@ -1113,6 +1158,9 @@ def recall_memories(query: str = None, memory_type: str = None,
                                 freshness = max(freshness, 0.3)
                             score = (bm25 * 0.5 + conf * 0.2) * max(freshness, 0.05)
                             score += math.log1p(m.get("use_count", 0) or 0) / math.log(8) * 0.04
+                            if len(query_words) >= 2:
+                                bm_searchable = f"{m.get('title', '')} {m.get('content', '')} {m.get('keywords', '')}".lower()
+                                score += _bigram_score(query_words, bm_searchable) * 0.06
                             es = m.get("epistemic_status", "believed")
                             if es == "superseded":
                                 score *= 0.70
@@ -1150,6 +1198,8 @@ def recall_memories(query: str = None, memory_type: str = None,
                         searchable = f"{m.get('title', '')} {m.get('content', '')} {m.get('keywords', '')}".lower()
                         matches = sum(1 for w in query_words if w in searchable)
                         score += (matches / len(query_words)) * 0.5
+                        if len(query_words) >= 2:
+                            score += _bigram_score(query_words, searchable) * 0.06
                     conf = m.get("confidence", 0.5)
                     freshness = _freshness_score(m, now, day_ms)
                     if conf > 0.8:
@@ -1692,6 +1742,44 @@ def wm_load(session_id: str, memory_id: int = None, content: str = None,
             (session_id, session_id)
         )
         return wm_id
+
+
+def wm_set(session_id: str, key: str, value: str,
+           relevance: float = 1.0, db_path: str = None) -> int:
+    """Set a key-value pair in working memory (upsert semantics).
+
+    Stores as JSON {"key": key, "value": value} in the content column.
+    If a matching key already exists for this session, updates it in place.
+    Unlike wm_load, wm_set entries don't count against the 7-item eviction
+    limit because they serve as infrastructure flags (idempotency, etc.).
+    """
+    import json as _json
+    now = int(time.time() * 1000)
+    content_json = _json.dumps({"key": key, "value": value})
+    key_pattern = f'"key": "{key}"'
+
+    with get_db(db_path) as conn:
+        # Check for existing entry with same key
+        existing = conn.execute(
+            "SELECT id FROM working_memory "
+            "WHERE session_id = ? AND content LIKE ?",
+            (session_id, f'%{key_pattern}%')
+        ).fetchone()
+
+        if existing:
+            conn.execute(
+                "UPDATE working_memory SET content = ?, relevance = ?, added_at = ? "
+                "WHERE id = ?",
+                (content_json, relevance, now, existing["id"])
+            )
+            return existing["id"]
+        else:
+            cursor = conn.execute(
+                "INSERT INTO working_memory (session_id, memory_id, content, relevance, added_at) "
+                "VALUES (?, NULL, ?, ?, ?)",
+                (session_id, content_json, relevance, now)
+            )
+            return cursor.lastrowid
 
 
 def wm_get(session_id: str, db_path: str = None) -> list[dict]:

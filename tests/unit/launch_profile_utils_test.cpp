@@ -76,7 +76,7 @@ TEST(LaunchProfileUtilsTest, AppliesBestPerPresetDefaultsWithoutUiState) {
     LaunchProfile codex;
     codex.preset = LaunchPreset::Codex;
     codex = team_app::normalizeLaunchProfileDefaultsPortable(codex);
-    EXPECT_EQ(codex.model, "gpt-5.3-codex");
+    EXPECT_EQ(codex.model, "gpt-5.4");
     EXPECT_EQ(codex.reasoning_effort, "xhigh");
 
     LaunchProfile claude;
@@ -136,17 +136,17 @@ TEST(LaunchProfileUtilsTest, ForceModelEnvOverridesDefaultAcrossPresets) {
         EXPECT_EQ(claude.model, "haiku");
     }
     {
-        ScopedEnv forced("WIZARD_TEAM_APP_FORCE_MODEL", "gpt-5.3-codex");
+        ScopedEnv forced("WIZARD_TEAM_APP_FORCE_MODEL", "gpt-5.4");
         LaunchProfile codex;
         codex.preset = LaunchPreset::Codex;
         codex = team_app::normalizeLaunchProfileDefaultsPortable(codex);
-        EXPECT_EQ(codex.model, "gpt-5.3-codex");
+        EXPECT_EQ(codex.model, "gpt-5.4");
     }
     {
         // Incompatible forced value (gpt-* on ClaudeCode) must be dropped by
         // the per-preset normalizer — we fall back to the preset default rather
         // than ship an invalid model to the launcher.
-        ScopedEnv forced("WIZARD_TEAM_APP_FORCE_MODEL", "gpt-5.3-codex");
+        ScopedEnv forced("WIZARD_TEAM_APP_FORCE_MODEL", "gpt-5.4");
         LaunchProfile claude;
         claude.preset = LaunchPreset::ClaudeCode;
         claude = team_app::normalizeLaunchProfileDefaultsPortable(claude);
@@ -221,7 +221,7 @@ TEST(LaunchProfileUtilsTest, HeuristicCatchesStickyNamedRoleOverrides) {
     LaunchProfile override_profile = previous_default;
     override_profile.use_default = false;
     override_profile.follow_default_launcher = false;
-    override_profile.model = "gpt-5.3-codex";
+    override_profile.model = "gpt-5.4";
 
     EXPECT_TRUE(team_app::shouldFollowDefaultLauncherHeuristicPortable(
         "erasmus", override_profile, previous_default));
@@ -269,6 +269,113 @@ TEST(LaunchProfileUtilsTest, HeuristicRejectsUnmanagedAgentIds) {
         "worker1", override_profile, previous_default));
     EXPECT_FALSE(team_app::shouldFollowDefaultLauncherHeuristicPortable(
         "", override_profile, previous_default));
+}
+
+TEST(LaunchProfileUtilsTest, ClearStaleFailoverErasesStickyCodexOverrideOnClaudeDefault) {
+    // Regression: worker-1 paused on a Codex failover after Claude hit a
+    // capacity error; on restore the codex override stayed sticky and the
+    // resume loop kept re-launching the broken codex preset. Erase semantics
+    // mean profileForAgent() falls back to the default (use_default=true).
+    std::map<std::string, LaunchProfile> overrides;
+    LaunchProfile codex_override = makeCodexDefault();
+    codex_override.use_default = false;
+    codex_override.follow_default_launcher = false;
+    codex_override.user_explicit = false;
+    overrides["worker-1"] = codex_override;
+
+    const auto reset_ids =
+        team_app::clearStaleFailoverOverridesPortable(overrides, makeClaudeDefault());
+
+    ASSERT_EQ(reset_ids.size(), 1u);
+    EXPECT_EQ(reset_ids.front(), "worker-1");
+    EXPECT_EQ(overrides.count("worker-1"), 0u);
+}
+
+TEST(LaunchProfileUtilsTest, ClearStaleFailoverPreservesUserExplicitOverrides) {
+    std::map<std::string, LaunchProfile> overrides;
+    LaunchProfile codex_override = makeCodexDefault();
+    codex_override.use_default = false;
+    codex_override.follow_default_launcher = false;
+    codex_override.user_explicit = true; // user picked Codex on purpose
+    overrides["worker-1"] = codex_override;
+
+    const auto reset_ids =
+        team_app::clearStaleFailoverOverridesPortable(overrides, makeClaudeDefault());
+
+    EXPECT_TRUE(reset_ids.empty());
+    EXPECT_EQ(overrides.count("worker-1"), 1u);
+    EXPECT_EQ(overrides["worker-1"].preset, LaunchPreset::Codex);
+}
+
+TEST(LaunchProfileUtilsTest, ClearStaleFailoverPreservesMatchingIdentity) {
+    // Override matches default launcher family — nothing to clean up.
+    std::map<std::string, LaunchProfile> overrides;
+    LaunchProfile codex_override = makeCodexDefault();
+    codex_override.use_default = false;
+    codex_override.follow_default_launcher = false;
+    overrides["worker-1"] = codex_override;
+
+    const auto reset_ids =
+        team_app::clearStaleFailoverOverridesPortable(overrides, makeCodexDefault());
+
+    EXPECT_TRUE(reset_ids.empty());
+    EXPECT_EQ(overrides.count("worker-1"), 1u);
+}
+
+TEST(LaunchProfileUtilsTest, ClearStaleFailoverPreservesUseDefaultOverrides) {
+    // use_default=true profiles already follow the default — leave alone.
+    std::map<std::string, LaunchProfile> overrides;
+    LaunchProfile follower;
+    follower.preset = LaunchPreset::Codex;
+    follower.use_default = true;
+    follower.follow_default_launcher = false;
+    overrides["worker-1"] = follower;
+
+    const auto reset_ids =
+        team_app::clearStaleFailoverOverridesPortable(overrides, makeClaudeDefault());
+
+    EXPECT_TRUE(reset_ids.empty());
+    EXPECT_EQ(overrides.count("worker-1"), 1u);
+}
+
+TEST(LaunchProfileUtilsTest, ClearStaleFailoverIgnoresUnmanagedAgentIds) {
+    // Only worker / subworker / leader (erasmus, fenrus) IDs are in scope.
+    // Anything else was chosen by some other code path — leave it alone.
+    std::map<std::string, LaunchProfile> overrides;
+    LaunchProfile codex_override = makeCodexDefault();
+    codex_override.use_default = false;
+    codex_override.follow_default_launcher = false;
+    overrides["agent-1"] = codex_override;
+    overrides["custom-instance"] = codex_override;
+
+    const auto reset_ids =
+        team_app::clearStaleFailoverOverridesPortable(overrides, makeClaudeDefault());
+
+    EXPECT_TRUE(reset_ids.empty());
+    EXPECT_EQ(overrides.count("agent-1"), 1u);
+    EXPECT_EQ(overrides.count("custom-instance"), 1u);
+}
+
+TEST(LaunchProfileUtilsTest, ClearStaleFailoverErasesAlreadyFlippedStaleOverrides) {
+    // Older sessions ran the previous fix that only set follow_default_launcher=true.
+    // Those entries still leak the stale codex preset/model into saved state.
+    // The current pass should erase them too so every code path sees the default.
+    std::map<std::string, LaunchProfile> overrides;
+    LaunchProfile already_flipped = makeCodexDefault();
+    already_flipped.use_default = false;
+    already_flipped.follow_default_launcher = true; // previous fix flipped this
+    already_flipped.user_explicit = false;
+    overrides["worker-1"] = already_flipped;
+    overrides["worker-2-subworker-1"] = already_flipped;
+    overrides["erasmus"] = already_flipped;
+
+    const auto reset_ids =
+        team_app::clearStaleFailoverOverridesPortable(overrides, makeClaudeDefault());
+
+    EXPECT_EQ(reset_ids.size(), 3u);
+    EXPECT_EQ(overrides.count("worker-1"), 0u);
+    EXPECT_EQ(overrides.count("worker-2-subworker-1"), 0u);
+    EXPECT_EQ(overrides.count("erasmus"), 0u);
 }
 
 TEST(LaunchProfileUtilsTest, BuildsPortableCommandPreviewWithoutPlatformSpecificRenames) {

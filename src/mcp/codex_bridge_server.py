@@ -14,11 +14,23 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any
 
 from wizard_binary import REPO_ROOT, resolve_binary_path, resolve_config_path
 
 _tool_cache: list[dict[str, Any]] | None = None
+
+# Codex tool-cache bridge (mirror of Claude's PreTool/PostTool hooks).
+# The bridge lives under hooks/ and is safe to import — it fails open if the
+# tool_cache module itself is unavailable.
+try:
+    _HOOKS_DIR = Path(__file__).resolve().parent / "hooks"
+    if str(_HOOKS_DIR) not in sys.path:
+        sys.path.insert(0, str(_HOOKS_DIR))
+    import codex_cache_bridge  # type: ignore
+except Exception:  # pragma: no cover — bridge is best-effort
+    codex_cache_bridge = None
 
 
 def _binary_path():
@@ -167,6 +179,21 @@ def _handle_tools_call(request_id: Any, params: dict[str, Any]):
         })
         return
 
+    # PreTool: short-circuit on cache hit. The bridge returns None on miss or
+    # non-cacheable tools; we then fall through to the binary call. A None
+    # bridge module (import failure) disables caching but never blocks.
+    cache_event = {"tool_name": tool_name, "arguments": arguments}
+    if codex_cache_bridge is not None:
+        hit = codex_cache_bridge.pretool_lookup(cache_event)
+        if hit is not None:
+            # Strip bridge-internal diagnostic fields before responding — they
+            # would otherwise leak into Codex's reply envelope.
+            response = {
+                k: v for k, v in hit.items() if not k.startswith("_")
+            }
+            _respond(request_id, response)
+            return
+
     payload = _run_binary([
         "--tool", tool_name,
         "--input", json.dumps(arguments),
@@ -178,10 +205,22 @@ def _handle_tools_call(request_id: Any, params: dict[str, Any]):
         "content": payload.get("content", ""),
         "success": payload.get("success", True),
     }
+    response_text = json.dumps(text_payload)
+    success = payload.get("success", True)
     _respond(request_id, {
-        "content": [{"type": "text", "text": json.dumps(text_payload)}],
-        "isError": not payload.get("success", True),
+        "content": [{"type": "text", "text": response_text}],
+        "isError": not success,
     })
+
+    # PostTool: record the result so the next identical call hits. Gated on
+    # `success` so error responses never contaminate the cache.
+    if codex_cache_bridge is not None:
+        try:
+            codex_cache_bridge.posttool_store(
+                cache_event, output=response_text, success=bool(success),
+            )
+        except Exception:
+            pass
 
 
 def main():

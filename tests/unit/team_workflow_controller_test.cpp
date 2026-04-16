@@ -517,9 +517,9 @@ TEST(TeamWorkflowControllerTest, RoutePromptToAgentStoresPendingResumeWhenDispat
 
     ASSERT_TRUE(wf.pending_agent_resumes.contains("worker-1"));
     const PendingResume& pending = wf.pending_agent_resumes.at("worker-1");
-    EXPECT_TRUE(pending.automatic_retry);
+    EXPECT_FALSE(pending.automatic_retry);
     EXPECT_EQ(pending.queued_tick, 3210u);
-    EXPECT_EQ(pending.next_retry_tick, 3210u + team_app::automaticResumeRetryDelayMs(0));
+    EXPECT_EQ(pending.next_retry_tick, 0u);
     EXPECT_NE(pending.detail.find("project trust is approved"), std::string::npos);
     EXPECT_TRUE(wf.had_agent_errors);
     EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "worker-1")->status, "paused");

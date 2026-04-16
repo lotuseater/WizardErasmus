@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
-"""PostToolUse trace-logging hook.
+"""DEPRECATED — PostToolUse trace-logging hook.
 
+This hook is NOT registered in any settings.json (global or project).
+Tool usage tracking is handled by the `tool_usage_log` table in
+wizard_state.db, written directly by the MCP server's tool routing.
+Registering this hook would double-write every tool invocation.
+
+Retained for reference only. Do not register in settings.json hooks.
+
+Original description:
 Writes structured trace records into wizard_state.db's tool_usage_log table
 with estimated_tokens, args_hash, and sequence_num columns (added via
 ALTER TABLE migration on first run). Falls back to JSONL append if the

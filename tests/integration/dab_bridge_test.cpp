@@ -62,6 +62,13 @@ elif cmd == "list_windows":
     print(json.dumps({"status": "ok", "windows": [{"hwnd": 321, "title": "fake"}]}))
 elif cmd == "screenshot":
     print(json.dumps({"status": "ok", "hwnd": int(sys.argv[2]), "path": sys.argv[3]}))
+elif cmd == "missing_status":
+    print(json.dumps({"hwnd": 777}))
+elif cmd == "bad_status":
+    print(json.dumps({"status": "maybe"}))
+elif cmd == "fail_exit":
+    print(json.dumps({"status": "error", "msg": "explicit failure"}))
+    sys.exit(2)
 else:
     print(json.dumps({"status": "ok"}))
 )PY";
@@ -141,6 +148,24 @@ TEST_F(FakeDabBridgeTest, AmbiguousWindowTitleFailsDeterministically) {
     auto result = bridge_->screenshot("ambiguous", 0, "C:/Temp/fake.png");
     ASSERT_FALSE(result.has_value());
     EXPECT_NE(result.error().find("matched 2 windows"), std::string::npos);
+}
+
+TEST_F(FakeDabBridgeTest, MissingStatusIsRejected) {
+    auto result = bridge_->runCommand("missing_status", {});
+    ASSERT_FALSE(result.has_value());
+    EXPECT_NE(result.error().find("status"), std::string::npos);
+}
+
+TEST_F(FakeDabBridgeTest, InvalidStatusValueIsRejected) {
+    auto result = bridge_->runCommand("bad_status", {});
+    ASSERT_FALSE(result.has_value());
+    EXPECT_NE(result.error().find("unsupported status"), std::string::npos);
+}
+
+TEST_F(FakeDabBridgeTest, NonZeroExitIsRejected) {
+    auto result = bridge_->runCommand("fail_exit", {});
+    ASSERT_FALSE(result.has_value());
+    EXPECT_NE(result.error().find("exited with code"), std::string::npos);
 }
 
 // Test that the governor blocks screenshots of blocked windows

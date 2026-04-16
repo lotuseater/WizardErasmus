@@ -1,8 +1,9 @@
 #include "automation/dab_subprocess.h"
+#include "automation/dab_contract.h"
+#include "tools/subprocess_runner.h"
 
 #include <spdlog/spdlog.h>
-#include <cstdio>
-#include <array>
+#include <algorithm>
 #include <format>
 #include <vector>
 
@@ -67,70 +68,42 @@ std::expected<json, std::string> DabSubprocess::runDab(
     const std::vector<std::string>& args,
     int timeout_ms) const {
 
-    // Build command line with proper shell-escaping to prevent injection.
-    // Every argument is quoted and internal quotes/backslashes are escaped.
-    auto shell_escape = [](const std::string& s) -> std::string {
-        std::string escaped;
-        escaped.reserve(s.size() + 4);
-        escaped += '"';
-        for (char c : s) {
-            if (c == '"' || c == '\\') escaped += '\\';
-            escaped += c;
+    std::vector<std::string> full_args;
+    full_args.reserve(args.size() + 1);
+    full_args.push_back(dab_script_.string());
+    full_args.insert(full_args.end(), args.begin(), args.end());
+
+    const int timeout_seconds = std::max(1, (timeout_ms + 999) / 1000);
+    auto run = tools::runSubprocess(
+        python_cmd_,
+        full_args,
+        {},
+        timeout_seconds);
+    if (!run) {
+        return std::unexpected(std::format(
+            "Failed to run DAB subprocess: {}", run.error()));
+    }
+
+    const auto& proc = *run;
+    spdlog::debug("DAB command: {}", proc.command_line);
+
+    if (proc.timed_out) {
+        return std::unexpected(std::format(
+            "DAB command timed out after {}ms", timeout_ms));
+    }
+
+    if (proc.exit_code != 0) {
+        auto parsed = parseAndValidateDabResponse(proc.output, "DAB command");
+        if (!parsed) {
+            return std::unexpected(std::format(
+                "DAB exited with code {} and invalid payload: {}",
+                proc.exit_code, parsed.error()));
         }
-        escaped += '"';
-        return escaped;
-    };
-
-    std::string cmd = std::format("{} {}", python_cmd_, shell_escape(dab_script_.string()));
-    for (const auto& arg : args) {
-        cmd += " " + shell_escape(arg);
+        return std::unexpected(std::format(
+            "DAB exited with code {}", proc.exit_code));
     }
 
-    spdlog::debug("DAB command: {}", cmd);
-
-    // Run subprocess and capture stdout
-    std::array<char, 4096> buffer;
-    std::string output;
-
-#ifdef _WIN32
-    FILE* pipe = _popen(cmd.c_str(), "r");
-#else
-    FILE* pipe = popen(cmd.c_str(), "r");
-#endif
-
-    if (!pipe) {
-        return std::unexpected("Failed to spawn DAB subprocess");
-    }
-
-    while (fgets(buffer.data(), static_cast<int>(buffer.size()), pipe) != nullptr) {
-        output += buffer.data();
-        // Safety limit: 1MB output
-        if (output.size() > 1'048'576) {
-            break;
-        }
-    }
-
-#ifdef _WIN32
-    [[maybe_unused]] int status = _pclose(pipe);
-#else
-    [[maybe_unused]] int status = pclose(pipe);
-#endif
-
-    if (output.empty()) {
-        return std::unexpected("DAB returned empty output");
-    }
-
-    try {
-        auto j = json::parse(output);
-        auto dab_status = j.value("status", "");
-        if (dab_status == "error") {
-            return std::unexpected(j.value("msg", "Unknown DAB error"));
-        }
-        return j;
-    } catch (const json::exception& e) {
-        return std::unexpected(
-            std::format("Failed to parse DAB output: {}", e.what()));
-    }
+    return parseAndValidateDabResponse(proc.output, "DAB command");
 }
 
 std::expected<int, std::string> DabSubprocess::resolveHwnd(

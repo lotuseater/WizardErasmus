@@ -1,0 +1,108 @@
+{
+  "files_scanned": 3912,
+  "messages_scanned": 43970,
+  "candidate_count": 60,
+  "skipped": {},
+  "sample_candidates": [
+    {
+      "memory_type": "procedural",
+      "title": "Codex plugins do support hook config files. I found a sample plugin using `hooks.json`",
+      "content": "Codex plugins do support hook config files. I found a sample plugin using `hooks.json`; now I\u2019m checking whether Codex recognizes `UserPromptSubmit` there, because that would let us mirror the Claude hook path instead of building a launcher",
+      "keywords": "codex,config,files.,found,hook,plugins,sample,support",
+      "score": 0.959,
+      "trigger": "workaround",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\03\\29\\rollout-2026-03-29T04-02-18-019d371c-f5fe-7c13-8f82-5bfc1340d549.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "Subworker 1 has a callable API from the test harness. If yes, call it and verify the out",
+      "content": "Subworker 1 has a callable API from the test harness. If yes, call it and verify the output is correct post-fix. If no fixed function is externally callable, **skip** \u2014 do not write a generic `std::move` semantics test (the standard already guarantees that). 3. **Build verification.** Compile the full project to confirm all Subworker 1 & 2 edits produce no e",
+      "keywords": "call,callable,from,harness.,output,subworker,test,verify",
+      "score": 0.926,
+      "trigger": "fix",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T13-40-58-019d6cae-5926-7212-9579-7f4cdb8d35bc.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "used the wrong target name for this build graph. I\u2019m checking the declared executable ta",
+      "content": "used the wrong target name for this build graph. I\u2019m checking the declared executable target and the generated help output, then I\u2019ll rerun the build against the actual target so the CMake verification is complete rather than assumed. Review feedback: Reviewing the subworker-3 handoff by checking the highest-risk gap first: whether there is any concrete comp",
+      "keywords": "build,checking,graph.,name,target,this,used,wrong",
+      "score": 0.926,
+      "trigger": "build",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T22-44-29-019d6e9f-f260-7833-baba-aec64e26fb15.jsonl",
+      "role": "user"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "Semtech). - Ranging request: 15 symbols (fixed). - Ranging silence: 2 symbols (fixed)",
+      "content": "Semtech). - Ranging request: 15 symbols (fixed). - Ranging silence: 2 symbols (fixed). - Ranging response: `RANGING_RESPONSE_SYMBOLS_COUNT` symbols (currently 15, set in `app_ranging_hopping.c`). Total symbols (SF7\u2013SF12) = `12 + 4.25 + 16 + 15 + 2 + RANGING_RESPONSE_SYMBOLS_COUNT`. **Ways To Make It Shorter** Only a few parts are truly adjustable: - Reduce `",
+      "keywords": "fixed,ranging,ranging_response_symbols_count,request,response,semtech,silence,symbols",
+      "score": 0.926,
+      "trigger": "fix",
+      "source_file": "C:\\Users\\Oleh\\.codex\\archived_sessions\\rollout-2026-02-05T23-57-29-019c2fcf-6ee6-79b1-b678-2b5a8e8d5c73.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "The helper implementation is correct, but the first live baseline run exposed a separate",
+      "content": "The helper implementation is correct, but the first live baseline run exposed a separate execution blocker: full analysis still hits `cpp_bridge.requires-cv-for-ranking`, which hard-fails because `ranging_analyzer.exe` is absent. I\u2019m inspecting that path now to decide whether the smallest safe fix is a Python fallback or a narrower helper-side",
+      "keywords": "baseline,correct,exposed,first,helper,implementation,live,separate",
+      "score": 0.924,
+      "trigger": "workaround",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\02\\rollout-2026-04-02T00-11-02-019d4ae2-ac60-7e60-8201-84f9a50bfa65.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "The only miss was the build target name in the temp configure tree; the zlib-path config",
+      "content": "The only miss was the build target name in the temp configure tree; the zlib-path configure step itself passed, but I need the actual GUI target name before I can claim the build half cleanly. I\u2019m checking the owned `CMakeLists.txt` target declaration now and then I\u2019ll rerun just that",
+      "keywords": "build,configure,miss,name,only,target,temp,tree",
+      "score": 0.916,
+      "trigger": "build",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\08\\rollout-2026-04-08T22-36-58-019d6e99-1331-7c60-90eb-bcbeb542ab02.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "stop trying to replay that broken pending oversight turn and replace it with a fresh, si",
+      "content": "stop trying to replay that broken pending oversight turn and replace it with a fresh, simpler supervision turn for Erasmus. I\u2019m checking the per-agent override commands first in case forcing Erasmus off the brittle path is even cleaner",
+      "keywords": "broken,oversight,pending,replay,stop,that,trying,turn",
+      "score": 0.908,
+      "trigger": "workaround",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\03\\rollout-2026-04-03T01-37-18-019d5058-02db-7580-bb2c-c055ff0a6c96.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "still isn\u2019t enough in this shell. I\u2019m replacing the capture helper with a direct `System",
+      "content": "still isn\u2019t enough in this shell. I\u2019m replacing the capture helper with a direct `System.Diagnostics.Process` call so the script reads stdout/stderr itself instead of relying on PowerShell\u2019s native-command error handling",
+      "keywords": "capture,enough,helper,replacing,shell.,still,this,with",
+      "score": 0.905,
+      "trigger": "workaround",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\04\\02\\rollout-2026-04-02T01-39-29-019d4b33-a522-7052-8f48-17a542db7a5b.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "why disabling firmware update breaks ranging logs, then patch the flow so it works even",
+      "content": "why disabling firmware update breaks ranging logs, then patch the flow so it works even when the target firmware macro is not defined. I\u2019m starting by reading the relevant files and call sites",
+      "keywords": "breaks,disabling,firmware,logs,patch,ranging,then,update",
+      "score": 0.9,
+      "trigger": "repro",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\02\\25\\rollout-2026-02-25T13-06-36-019c947a-b8c1-7df3-8ec6-236368f91252.jsonl",
+      "role": "assistant"
+    },
+    {
+      "memory_type": "procedural",
+      "title": "out of `smtc-shields` into app layer: - Added helper `apps_common_is_led_scan_available`",
+      "content": "out of `smtc-shields` into app layer: - Added helper `apps_common_is_led_scan_available` in `lr11xx/common/apps_common.c:884` - Applied it in init/scan/fw-update paths (`lr11xx/common/apps_common.c:355`, `lr11xx/common/apps_common.c:1003`) Legacy libs restored to `main` behavior: - `libs/smtc-hal-mcu/inc/smtc_hal_mcu_spi.h` - `libs/smtc-hal-mcu-stm32l4/src/s",
+      "keywords": "added,applied,apps_common_is_led_scan_available,helper,into,layer,lr11xx/common/apps_common.c,smtc-shields",
+      "score": 0.896,
+      "trigger": "workaround",
+      "source_file": "C:\\Users\\Oleh\\.codex\\sessions\\2026\\02\\13\\rollout-2026-02-13T13-12-51-019c56b4-1fef-7070-b392-f6f1ccf09224.jsonl",
+      "role": "assistant"
+    }
+  ]
+}

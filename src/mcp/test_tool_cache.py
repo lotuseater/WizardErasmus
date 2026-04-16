@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 # Isolate the cache to a temp directory before importing the module.
@@ -46,6 +47,65 @@ class CanonicalKeyTests(unittest.TestCase):
         k1 = tool_cache.canonical_key("X", {"a": 1, "b": 2})
         k2 = tool_cache.canonical_key("X", {"b": 2, "a": 1})
         self.assertEqual(k1, k2)
+
+    def test_cache_dir_prefers_codex_tool_cache_env(self):
+        with mock.patch.dict(os.environ, {
+            "WIZARD_TOOL_CACHE_DIR": "",
+            "CODEX_TOOL_CACHE_DIR": "/tmp/codex_cache",
+            "CLAUDE_TOOL_CACHE_DIR": "/tmp/claude_cache",
+        }, clear=False):
+            p = tool_cache._resolve_default_cache_dir()
+        self.assertEqual(str(p).replace("\\", "/"), "/tmp/codex_cache")
+
+    def test_cache_dir_prefers_codex_default_when_codex_context(self):
+        fake_home = Path(tempfile.mkdtemp(prefix="wizard_home_"))
+        with mock.patch.object(tool_cache.Path, "home", return_value=fake_home):
+            with mock.patch.dict(os.environ, {
+                "WIZARD_TOOL_CACHE_DIR": "",
+                "CODEX_TOOL_CACHE_DIR": "",
+                "CLAUDE_TOOL_CACHE_DIR": "",
+                "CODEX_PROJECT_DIR": "/tmp/project",
+                "CLAUDE_PROJECT_DIR": "",
+                "CODEX_HOME": "",
+                "CODEX_SESSION_ID": "",
+                "CLAUDE_SESSION_ID": "",
+            }, clear=False):
+                p = tool_cache._resolve_default_cache_dir()
+        self.assertTrue(str(p).replace("\\", "/").endswith("/.codex/cache"))
+
+    def test_default_cache_dir_prefers_codex_context(self):
+        old = {
+            "WIZARD_TOOL_CACHE_DIR": os.environ.get("WIZARD_TOOL_CACHE_DIR"),
+            "CODEX_PROJECT_DIR": os.environ.get("CODEX_PROJECT_DIR"),
+            "CLAUDE_PROJECT_DIR": os.environ.get("CLAUDE_PROJECT_DIR"),
+        }
+        try:
+            os.environ.pop("WIZARD_TOOL_CACHE_DIR", None)
+            os.environ["CODEX_PROJECT_DIR"] = r"C:\tmp\proj"
+            os.environ.pop("CLAUDE_PROJECT_DIR", None)
+            resolved = tool_cache._resolve_default_cache_dir()
+            self.assertTrue(
+                str(resolved).replace("\\", "/").endswith("/.codex/cache"),
+                f"expected .codex/cache, got {resolved}",
+            )
+        finally:
+            for key, value in old.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+    def test_default_cache_dir_respects_explicit_override(self):
+        old = os.environ.get("WIZARD_TOOL_CACHE_DIR")
+        try:
+            os.environ["WIZARD_TOOL_CACHE_DIR"] = r"C:\tmp\custom-cache"
+            resolved = tool_cache._resolve_default_cache_dir()
+            self.assertEqual(str(resolved), r"C:\tmp\custom-cache")
+        finally:
+            if old is None:
+                os.environ.pop("WIZARD_TOOL_CACHE_DIR", None)
+            else:
+                os.environ["WIZARD_TOOL_CACHE_DIR"] = old
 
 
 class PutGetTests(unittest.TestCase):

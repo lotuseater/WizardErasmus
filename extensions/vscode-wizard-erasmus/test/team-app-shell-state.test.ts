@@ -41,8 +41,8 @@ describe('team-app shell state', () => {
                         dangerous_mode: false,
                         command: 'codex',
                         args: '--cd /repo',
-                        model: 'gpt-5.3-codex',
-                        reasoning_effort: 'high',
+                        model: 'gpt-5.4',
+                        reasoning_effort: 'xhigh',
                     },
                     fenrus_launcher_selection: 'claude-code',
                     fenrus_launcher_follows_shared_profile: false,
@@ -80,8 +80,8 @@ describe('team-app shell state', () => {
                             preset: 'codex',
                             use_default: false,
                             follow_default_launcher: false,
-                            model: 'gpt-5.3-codex',
-                            reasoning_effort: 'high',
+                            model: 'gpt-5.4',
+                            reasoning_effort: 'xhigh',
                         },
                     },
                     tree_children_by_agent: { erasmus: ['worker-1'], 'worker-1': [] },
@@ -150,7 +150,7 @@ describe('team-app shell state', () => {
         assert.equal(state.selectedAgentDetails?.needsAttention, true);
         assert.match(state.selectedAgentDetails?.attentionSummary || '', /operator intervention/i);
         assert.equal(state.selectedAgentDetails?.launcherPreset, 'codex');
-        assert.equal(state.selectedAgentDetails?.model, 'gpt-5.3-codex');
+        assert.equal(state.selectedAgentDetails?.model, 'gpt-5.4');
         assert.equal(state.selectedAgentDetails?.usesDefaultProfile, false);
         assert.match(state.selectedAgentDetails?.assignment || '', /launch profile defaults/i);
         assert.match(state.selectedAgentDetails?.latestReview || '', /Primary review says/i);
@@ -161,8 +161,8 @@ describe('team-app shell state', () => {
         assert.equal(state.startupProfile.fenrusLauncherFollowsSharedProfile, false);
         assert.equal(state.startupProfile.dangerousMode, false);
         assert.equal(state.startupProfile.command, 'codex --cd /repo');
-        assert.equal(state.startupProfile.model, 'gpt-5.3-codex');
-        assert.equal(state.startupProfile.reasoningEffort, 'high');
+        assert.equal(state.startupProfile.model, 'gpt-5.4');
+        assert.equal(state.startupProfile.reasoningEffort, 'xhigh');
 
         const presentation = describeTeamAppShellPresentation(state);
 

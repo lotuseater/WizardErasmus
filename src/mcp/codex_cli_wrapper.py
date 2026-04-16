@@ -50,21 +50,29 @@ def _log(message: str):
     print(f"[wizard-codex] {message}", file=sys.stderr, flush=True)
 
 
-def _self_paths() -> set[Path]:
-    paths = {Path(__file__).resolve()}
+def _normalize_path_text(path_text: str) -> str:
+    try:
+        expanded = os.path.expanduser(path_text)
+        resolved = os.path.realpath(expanded)
+    except OSError:
+        return ""
+    return os.path.normcase(os.path.normpath(resolved))
+
+
+def _self_paths() -> set[str]:
+    current = _normalize_path_text(__file__)
+    paths = {current} if current else set()
     argv0 = (sys.argv[0] or "").strip()
     if argv0:
-        try:
-            paths.add(Path(argv0).expanduser().resolve())
-        except OSError:
-            pass
+        normalized = _normalize_path_text(argv0)
+        if normalized:
+            paths.add(normalized)
     return paths
 
 
 def _is_wrapper_path(candidate: Path) -> bool:
-    try:
-        resolved = candidate.expanduser().resolve()
-    except OSError:
+    resolved = _normalize_path_text(str(candidate))
+    if not resolved:
         return False
     return resolved in _self_paths()
 
@@ -413,10 +421,22 @@ def _forward_stream(stream_in, stream_out, prefix: str = ""):
         stream_out.flush()
 
 
+def _needs_cmd_wrapper(executable: Path) -> bool:
+    return executable.suffix.lower() in {".cmd", ".bat"}
+
+
+def _build_windows_command(real_executable: Path, args: list[str]) -> list[str]:
+    command = [str(real_executable), *args]
+    if os.name != "nt" or not _needs_cmd_wrapper(real_executable):
+        return command
+    return ["cmd.exe", "/d", "/c", subprocess.list2cmdline(command)]
+
+
 def proxy_app_server(real_executable: Path, passthrough_args: list[str]) -> int:
+    command = _build_windows_command(real_executable, passthrough_args)
     state = ProxyState()
     proc = subprocess.Popen(
-        [str(real_executable), *passthrough_args],
+        command,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -483,7 +503,7 @@ def proxy_app_server(real_executable: Path, passthrough_args: list[str]) -> int:
 
 
 def forward_cli(real_executable: Path, args: list[str]) -> int:
-    completed = subprocess.run([str(real_executable), *args], check=False)
+    completed = subprocess.run(_build_windows_command(real_executable, args), check=False)
     return completed.returncode
 
 

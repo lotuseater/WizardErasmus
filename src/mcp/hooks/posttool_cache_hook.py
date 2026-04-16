@@ -27,18 +27,17 @@ except Exception:
     tool_cache = None
 
 from cache_config import (  # type: ignore
-    _MCP_CACHEABLE, _classify_bash, _describe_input, _log,
+    _MCP_CACHEABLE, _agent_from_env, _classify_bash, _describe_input,
+    _extract_tool_event_fields, _log, _ttl_for,
 )
 
-_TTL_BY_TOOL = {
-    "Read": 0,
-    "Grep": 600,
-    "Glob": 300,
-    "Bash": 60,
-    "mcp__wizard__project_detect": 600,
-    "mcp__plugin_serena_serena__find_symbol": 300,
-    "mcp__plugin_serena_serena__get_symbols_overview": 300,
-}
+
+def _project_dir_env() -> str:
+    return (
+        os.environ.get("CODEX_PROJECT_DIR")
+        or os.environ.get("CLAUDE_PROJECT_DIR")
+        or os.getcwd()
+    )
 
 
 def _should_cache(tool_name: str, tool_input: dict) -> bool:
@@ -71,6 +70,8 @@ def _file_deps(tool_name: str, tool_input: dict) -> list[str]:
 def _extract_output(event: dict) -> str:
     """Accept several output-shape variants Claude Code uses."""
     r = event.get("tool_response")
+    if r is None:
+        r = event.get("toolResponse")
     if isinstance(r, str):
         return r
     if isinstance(r, dict):
@@ -131,6 +132,8 @@ def _maybe_export_stats() -> None:
 
 def _succeeded(event: dict) -> bool:
     r = event.get("tool_response")
+    if r is None:
+        r = event.get("toolResponse")
     if isinstance(r, dict):
         if r.get("is_error") is True:
             return False
@@ -149,8 +152,7 @@ def main() -> None:
         return
 
     try:
-        tool_name = event.get("tool_name", "")
-        tool_input = event.get("tool_input", {}) or {}
+        tool_name, tool_input = _extract_tool_event_fields(event)
         if not _should_cache(tool_name, tool_input):
             return
         if not _succeeded(event):
@@ -164,9 +166,16 @@ def main() -> None:
 
         key = tool_cache.canonical_key(tool_name, tool_input)
         canonical_input = json.dumps(tool_input, sort_keys=True, ensure_ascii=False)
-        project_dir = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
-        ttl = _TTL_BY_TOOL.get(tool_name, 0)
+        project_dir = _project_dir_env()
+        ttl = _ttl_for(tool_name)
 
+        # The Claude posttool hook always runs from a Claude session, but defer
+        # to _agent_from_env so the user can override via WIZARD_AGENT (handy for
+        # testing). Default falls back to "claude" so the per-agent stats split
+        # is meaningful even when env markers aren't set.
+        agent = _agent_from_env()
+        if agent == "unknown":
+            agent = "claude"
         tool_cache.put(
             key=key,
             tool_name=tool_name,
@@ -175,9 +184,10 @@ def main() -> None:
             file_deps=_file_deps(tool_name, tool_input),
             project_dir=project_dir,
             ttl=ttl,
+            source_agent=agent,
         )
         _log(
-            f"[cache-store] {tool_name} {_describe_input(tool_name, tool_input)}"
+            f"[cache-store] {agent} {tool_name} {_describe_input(tool_name, tool_input)}"
             f" size={len(output)}B ttl={ttl}s"
         )
         _maybe_export_stats()

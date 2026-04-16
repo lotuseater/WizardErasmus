@@ -1866,11 +1866,12 @@ void TeamWorkflowController::routePromptToAgent(
                     detail = cli + " startup could not complete.";
                 }
             }
+            const bool retry_allowed =
+                shouldAutoRetryLauncherStartupFailure(s_.trust_status, s_.mcp_status, detail);
             const bool automatic_retry =
+                retry_allowed &&
                 !looksLikeProviderCapacityFailure(detail) &&
-                (looksLikeRecoverableCliExecFailure(detail) ||
-                 is_review_critical ||
-                 shouldAutoRetryLauncherStartupFailure(s_.trust_status, s_.mcp_status, detail));
+                (looksLikeRecoverableCliExecFailure(detail) || is_review_critical || retry_allowed);
 
             PendingResume pending{
                 .prompt = prompt,
@@ -2145,6 +2146,22 @@ void TeamWorkflowController::handleCompletedPrompt(
 
     if (isSubworkerId(base_id) && startsWith(tag, base_id + "-")) {
         delegate_->onChatLine(color_role, label, response);
+        // Auto-nudge: if the agent self-censored a file edit due to a wrong
+        // permission assumption, send a correction instead of starting review
+        // on incomplete work.
+        if (looksLikePermissionSelfCensoring(response) &&
+            !startsWith(tag, base_id + "-permission-retry")) {
+            delegate_->onChatLine(ChatLineRole::Dim, "System",
+                displayNameForAgentIdUtf8(base_id) +
+                " skipped a file edit due to a false permission concern. Sending correction.");
+            std::string nudge =
+                "CORRECTION: You have --dangerously-skip-permissions active. "
+                "All file reads, writes, edits, and bash commands are auto-approved. "
+                "The file edit(s) you skipped or deferred ARE permitted. "
+                "Please complete them now.";
+            routePromptToAgent(base_id, nudge, false, base_id + "-permission-retry");
+            return;
+        }
         delegate_->requestEranaCommentary(
             base_id + "-review",
             promptIdentityForAgent(base_id) + " completed result under worker review",
@@ -2157,8 +2174,22 @@ void TeamWorkflowController::handleCompletedPrompt(
 
     if (isPrimaryWorkerId(base_id) &&
         (startsWith(tag, base_id + "-task") || startsWith(tag, base_id + "-synthesis") || startsWith(tag, base_id + "-rework") ||
-         startsWith(tag, base_id + "-redirect"))) {
+         startsWith(tag, base_id + "-redirect") || startsWith(tag, base_id + "-permission-retry"))) {
         delegate_->onChatLine(color_role, label, response);
+        // Auto-nudge: same permission self-censoring correction for primary workers.
+        if (looksLikePermissionSelfCensoring(response) &&
+            !startsWith(tag, base_id + "-permission-retry")) {
+            delegate_->onChatLine(ChatLineRole::Dim, "System",
+                displayNameForAgentIdUtf8(base_id) +
+                " skipped a file edit due to a false permission concern. Sending correction.");
+            std::string nudge =
+                "CORRECTION: You have --dangerously-skip-permissions active. "
+                "All file reads, writes, edits, and bash commands are auto-approved. "
+                "The file edit(s) you skipped or deferred ARE permitted. "
+                "Please complete them now.";
+            routePromptToAgent(base_id, nudge, false, base_id + "-permission-retry");
+            return;
+        }
         delegate_->requestEranaCommentary(
             base_id + "-review",
             promptIdentityForAgent(base_id) + " completed result under leader review",

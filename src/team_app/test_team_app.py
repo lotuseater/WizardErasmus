@@ -1397,7 +1397,7 @@ class TestRestoreLauncherSwitchRecovery(TimeoutTestCase):
             )
             self.assertEqual(
                 snap["desired_launch_profile_by_agent"]["worker-1-subworker-1"]["model"],
-                "gpt-5.3-codex",
+                "gpt-5.4",
             )
             captures = self._read_capture_lines(capture_path)
             self.assertTrue(captures, captures)
@@ -1477,7 +1477,7 @@ class TestRestoreLauncherSwitchRecovery(TimeoutTestCase):
             "follow_default_launcher": False,
             "command": "",
             "args": "",
-            "model": "gpt-5.3-codex",
+            "model": "gpt-5.4",
             "cwd": "",
             "dangerous_mode": True,
             "interactive_backend": "pty",

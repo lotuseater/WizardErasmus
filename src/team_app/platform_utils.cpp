@@ -59,6 +59,21 @@ bool executableExistsPortable(const std::filesystem::path& path) {
 #endif
 }
 
+std::filesystem::path stripWindowsLongPathPrefix(std::filesystem::path path) {
+#ifdef _WIN32
+    std::wstring value = path.native();
+    constexpr std::wstring_view kLongPathPrefix = L"\\\\?\\";
+    constexpr std::wstring_view kUncLongPathPrefix = L"\\\\?\\UNC\\";
+    if (value.rfind(kUncLongPathPrefix, 0) == 0) {
+        return std::filesystem::path(L"\\\\" + value.substr(kUncLongPathPrefix.size()));
+    }
+    if (value.rfind(kLongPathPrefix, 0) == 0) {
+        return std::filesystem::path(value.substr(kLongPathPrefix.size()));
+    }
+#endif
+    return path;
+}
+
 std::vector<std::filesystem::path> pathSearchRootsPortable() {
     std::vector<std::filesystem::path> roots;
     if (const char* raw_path = std::getenv("PATH")) {
@@ -89,14 +104,15 @@ std::filesystem::path normalizePathPortable(const std::filesystem::path& path) {
     if (path.empty()) {
         return {};
     }
+    const std::filesystem::path de_prefixed = stripWindowsLongPathPrefix(path);
     std::error_code ec;
-    std::filesystem::path normalized = std::filesystem::weakly_canonical(path, ec);
+    std::filesystem::path normalized = std::filesystem::weakly_canonical(de_prefixed, ec);
     if (ec) {
         ec.clear();
-        normalized = std::filesystem::absolute(path, ec);
+        normalized = std::filesystem::absolute(de_prefixed, ec);
         if (ec) {
             ec.clear();
-            normalized = path.lexically_normal();
+            normalized = de_prefixed.lexically_normal();
         }
     }
     return normalized;
