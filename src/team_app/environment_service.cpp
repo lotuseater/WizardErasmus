@@ -14,6 +14,10 @@
 #include "platform_utils.h"
 #include "team_types.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 using json = nlohmann::json;
 
 namespace team_app {
@@ -24,6 +28,42 @@ std::mutex& projectTrustFlowMutex() {
     static std::mutex mutex;
     return mutex;
 }
+
+std::mutex& codexConfigMutationMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+class ScopedCodexConfigMutationLock {
+public:
+    ScopedCodexConfigMutationLock()
+        : local_lock_(codexConfigMutationMutex()) {
+#ifdef _WIN32
+        mutex_handle_ = ::CreateMutexW(nullptr, FALSE, L"Local\\WizardErasmusCodexConfigMutationLock");
+        if (mutex_handle_ != nullptr) {
+            ::WaitForSingleObject(mutex_handle_, INFINITE);
+        }
+#endif
+    }
+
+    ~ScopedCodexConfigMutationLock() {
+#ifdef _WIN32
+        if (mutex_handle_ != nullptr) {
+            ::ReleaseMutex(mutex_handle_);
+            ::CloseHandle(mutex_handle_);
+        }
+#endif
+    }
+
+    ScopedCodexConfigMutationLock(const ScopedCodexConfigMutationLock&) = delete;
+    ScopedCodexConfigMutationLock& operator=(const ScopedCodexConfigMutationLock&) = delete;
+
+private:
+    std::lock_guard<std::mutex> local_lock_;
+#ifdef _WIN32
+    HANDLE mutex_handle_ = nullptr;
+#endif
+};
 
 bool isExecPresetLocal(LaunchPreset preset) {
     return preset == LaunchPreset::ClaudeCode || preset == LaunchPreset::Codex;
@@ -633,6 +673,7 @@ EnvironmentService::EnvironmentCheckResult EnvironmentService::ensureCodexEnviro
 bool EnvironmentService::ensureCodexMcpServer(TeamWorkflowState& wf,
                                               const LaunchProfile& profile,
                                               const std::string& target_project_path) const {
+    ScopedCodexConfigMutationLock config_lock;
     if (wf.codex_mcp_ready) {
         return true;
     }
@@ -894,6 +935,7 @@ EnvironmentService::TrustOutcome EnvironmentService::ensureProjectTrust(
     std::optional<bool>& automation_trust_decision,
     const std::string& target_project_path) const {
     std::lock_guard<std::mutex> lock(projectTrustFlowMutex());
+    ScopedCodexConfigMutationLock config_lock;
     TrustOutcome outcome;
     const auto same_project_path = [&](const std::filesystem::path& path) {
         if (target_project_path.empty()) {

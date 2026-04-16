@@ -527,6 +527,97 @@ TEST(EnvironmentServiceTest, ReconcileProjectTrustStateLeavesUntrustedRestorePro
     EXPECT_FALSE(delegate.confirm_called);
 }
 
+TEST(EnvironmentServiceTest, CodexMcpRewriteDoesNotDropConcurrentTrustWrite) {
+    ScopedTempHome temp_home;
+    const std::filesystem::path repo_root = temp_home.path() / "wizard_repo";
+    const std::filesystem::path project_mcp = temp_home.path() / "project_mcp";
+    const std::filesystem::path project_trust = temp_home.path() / "project_trust";
+    std::filesystem::create_directories(project_mcp);
+    std::filesystem::create_directories(project_trust);
+    writeWizardRepoSkeleton(repo_root);
+    ScopedCurrentPath scoped_cwd(repo_root);
+    ScopedEnvVar codex_cli("WIZARD_CODEX_CLI", "/usr/bin/codex");
+
+    const std::filesystem::path config_path = configPathFor(temp_home.path());
+    writeText(config_path,
+              "[projects.'\\\\?\\C:\\\\Users\\\\Oleh\\\\Documents\\\\GitHub\\\\DonutGame']\n"
+              "trust_level = \"trusted\"\n");
+
+    TestEnvironmentDelegate delegate;
+    std::mutex barrier_mutex;
+    std::condition_variable barrier_cv;
+    bool get_started = false;
+    bool allow_get_return = false;
+    bool trust_write_finished = false;
+
+    delegate.on_command =
+        [&](const TestEnvironmentDelegate::CommandCall& call) {
+            if (call.args.size() >= 3 && call.args[1] == "mcp" && call.args[2] == "get") {
+                {
+                    std::lock_guard<std::mutex> lock(barrier_mutex);
+                    get_started = true;
+                }
+                barrier_cv.notify_all();
+                std::unique_lock<std::mutex> lock(barrier_mutex);
+                barrier_cv.wait(lock, [&] { return allow_get_return; });
+                return;
+            }
+            if (call.args.size() >= 3 && call.args[1] == "mcp" && call.args[2] == "add") {
+                writeText(config_path,
+                          "[mcp_servers.wizard-codex]\n"
+                          "command = \"python\"\n"
+                          "args = ['bridge.py']\n");
+            }
+        };
+    delegate.responses.push_back(CommandResult{.success = false, .stderr_output = "missing", .exit_code = 1});
+    delegate.responses.push_back(CommandResult{.success = true, .stdout_output = "{\"ok\":true}", .exit_code = 0});
+
+    team_app::EnvironmentService service(delegate);
+    team_app::TeamWorkflowState wf_mcp;
+    team_app::TeamWorkflowState wf_trust;
+    LaunchProfile profile;
+    profile.preset = LaunchPreset::Codex;
+    profile.wizard_bridge_mode = WizardBridgeMode::SafeFiltered;
+
+    std::thread mcp_thread([&] {
+        ASSERT_TRUE(service.ensureCodexMcpServer(wf_mcp, profile, project_mcp.string()));
+    });
+
+    {
+        std::unique_lock<std::mutex> lock(barrier_mutex);
+        barrier_cv.wait(lock, [&] { return get_started; });
+    }
+
+    std::thread trust_thread([&] {
+        std::optional<bool> automation_decision = true;
+        const auto outcome = service.ensureProjectTrust(
+            wf_trust,
+            project_trust.string(),
+            "Codex",
+            true,
+            automation_decision,
+            project_trust.string());
+        EXPECT_TRUE(outcome.ok);
+        std::lock_guard<std::mutex> lock(barrier_mutex);
+        trust_write_finished = true;
+    });
+
+    {
+        std::unique_lock<std::mutex> lock(barrier_mutex);
+        barrier_cv.wait_for(lock, std::chrono::milliseconds(200), [&] { return trust_write_finished; });
+        allow_get_return = true;
+    }
+    barrier_cv.notify_all();
+
+    mcp_thread.join();
+    trust_thread.join();
+
+    const std::string config_text = readText(config_path);
+    EXPECT_NE(config_text.find(project_trust.string()), std::string::npos);
+    EXPECT_NE(config_text.find("trust_level = \"trusted\""), std::string::npos);
+    EXPECT_EQ(wf_trust.trust_status, "trusted");
+}
+
 TEST(EnvironmentServiceTest, InstallsSafeFilteredCodexBridgeWithRolloutConfig) {
     ScopedTempHome temp_home;
     const std::filesystem::path repo_root = temp_home.path() / "wizard_repo";
