@@ -818,8 +818,8 @@ def _freshness_score(m: dict, now: int, day_ms: int) -> float:
     """Ebbinghaus retention: R = e^(-t/S). Shared by all search paths."""
     import math
     age_days = (now - (m.get("last_accessed") or m.get("created_at") or now)) / day_ms
-    strength = m.get("strength") or 1.0
-    return math.exp(-age_days / max(strength, 0.1)) if age_days > 0 else 1.0
+    strength = max(m.get("strength") or 30.0, 5.0)  # 5-day floor: old rows with strength=1.0 don't vanish
+    return math.exp(-age_days / strength) if age_days > 0 else 1.0
 
 
 def _build_filter_clause(memory_type, category, project_scope):
@@ -893,8 +893,6 @@ def recall_memories(query: str = None, memory_type: str = None,
                 if category and m.get("category") != category:
                     continue
                 if project_scope and m.get("project_scope") not in (project_scope, None):
-                    continue
-                if m.get("epistemic_status") in ("disproven", "superseded"):
                     continue
                 vec_rank[mid] = rank
 
@@ -2169,15 +2167,18 @@ def recall_procedure(query: str, db_path: str = None) -> list[dict]:
     if prefix:
         return prefix
 
-    # Keyword search: match query words against pattern_name
+    # Keyword search: match query words against pattern_name AND steps content
     query_words = {w.lower() for w in query.split() if len(w) >= 3}
     if query_words:
         scored = []
         for p in patterns:
-            name_words = {w.lower() for w in p["pattern_name"].split("_")}
-            overlap = len(query_words & name_words)
-            if overlap > 0:
-                scored.append((overlap, p))
+            name_words = {w.lower() for w in p["pattern_name"].replace("-", "_").split("_")}
+            steps_text = (p.get("steps") or "").lower()
+            name_overlap = len(query_words & name_words)
+            steps_overlap = sum(1 for w in query_words if w in steps_text)
+            total = name_overlap + steps_overlap * 0.5
+            if total > 0:
+                scored.append((total, p))
         scored.sort(key=lambda x: (-x[0], -x[1].get("success_count", 0)))
         if scored:
             return [s[1] for s in scored[:5]]
@@ -3210,7 +3211,7 @@ CREATE TABLE IF NOT EXISTS structured_memory (
     visibility TEXT DEFAULT 'private',
     shared_global_id INTEGER,
     epistemic_status TEXT DEFAULT 'believed',
-    strength REAL DEFAULT 1.0,
+    strength REAL DEFAULT 30.0,
     embedding BLOB
 );
 CREATE INDEX IF NOT EXISTS idx_memory_type ON structured_memory(memory_type);
@@ -4050,6 +4051,9 @@ def append_team_event(team_id: str, event_type: str, summary: str,
         details_text = details_json
     else:
         details_text = json.dumps(details_json, ensure_ascii=True)
+    # Cap details_json at 10 KB to prevent DB bloat (966 MB incident 2026-04-16)
+    if details_text and len(details_text) > 10240:
+        details_text = details_text[:10240] + "... [truncated]"
     with get_db(db_path) as conn:
         cursor = conn.execute(
             "INSERT INTO team_events "

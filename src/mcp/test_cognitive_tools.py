@@ -60,6 +60,16 @@ def clean_db():
             conn.execute("DELETE FROM tool_usage_log")
         except Exception:
             pass
+        # Rebuild FTS5 index to match now-empty structured_memory
+        try:
+            conn.execute("INSERT INTO memory_fts(memory_fts) VALUES('rebuild')")
+        except Exception:
+            pass
+        # Clean sqlite-vec virtual table
+        try:
+            conn.execute("DELETE FROM vec_memory")
+        except Exception:
+            pass
     yield
 
 
@@ -2396,6 +2406,29 @@ class TestEpistemicStatus:
         assert len(found) == 1
         assert found[0]["epistemic_status"] == "known"
 
+    def test_recall_soft_filters_disproven_and_superseded(self):
+        """Disproven/superseded memories should appear with reduced score, not be excluded."""
+        good_id = db.save_memory("semantic", "Unique zygomorphic fact good",
+                                 "Zygomorphic flowers have bilateral symmetry good version",
+                                 keywords="zygomorphic,botany,good")
+        bad_id = db.save_memory("semantic", "Unique zygomorphic fact disproven",
+                                "Zygomorphic flowers have bilateral symmetry disproven version",
+                                keywords="zygomorphic,botany,disproven")
+        sup_id = db.save_memory("semantic", "Unique zygomorphic fact superseded",
+                                "Zygomorphic flowers have bilateral symmetry superseded version",
+                                keywords="zygomorphic,botany,superseded")
+        db.set_epistemic_status(bad_id, "disproven", "test_evidence")
+        db.set_epistemic_status(sup_id, "superseded", "test_evidence")
+        result = mcp.tool_recall_memories({"query": "zygomorphic botany", "max_results": 10})
+        assert result["count"] >= 3
+        ids_returned = {m["id"] for m in result["memories"]}
+        assert good_id in ids_returned, "believed memory should be returned"
+        assert bad_id in ids_returned, "disproven memory should be returned (soft filter)"
+        assert sup_id in ids_returned, "superseded memory should be returned (soft filter)"
+        scores = {m["id"]: m.get("score", 0) for m in result["memories"]}
+        assert scores[good_id] > scores[bad_id], "disproven should score lower than believed"
+        assert scores[good_id] > scores[sup_id], "superseded should score lower than believed"
+
 
 # ═══════════════════════════════════════════════════════════════════════
 #  LOGIC v4: Defeasible Reasoning (Pollock's Defeaters)
@@ -3009,6 +3042,28 @@ class TestSpacedRepetition:
         # With strength=10, 30 days: R = e^(-30/10) = e^(-3) ≈ 0.05
         # New conf = 0.9 * 0.05 ≈ 0.045, but floored at min_confidence
         assert row["confidence"] < 0.9
+
+    def test_freshness_default_strength_gentle_decay(self):
+        """Default strength should give gentle weekly decay, not catastrophic."""
+        import time, math
+        mem_id = db.save_memory("semantic", "freshness gentledecay test",
+                                "Testing that default strength gives reasonable freshness",
+                                keywords="freshness,gentledecay")
+        now_ms = int(time.time() * 1000)
+        with db.get_db() as conn:
+            conn.execute(
+                "UPDATE structured_memory SET last_accessed = ? WHERE id = ?",
+                (now_ms - 7 * 86400000, mem_id)
+            )
+        result = mcp.tool_recall_memories({"query": "freshness gentledecay"})
+        assert result["count"] >= 1
+        found = [m for m in result["memories"] if m["id"] == mem_id]
+        assert len(found) == 1
+        score = found[0].get("score", 0)
+        # Tier 1 (sqlite-vec RRF) produces structurally lower scores (~0.02)
+        # than Tier 2/3 (~0.2+).  The test's intent is "memory doesn't vanish",
+        # so use a tier-agnostic floor.
+        assert score > 0.005, f"7-day-old memory should score > 0.005 with default strength, got {score}"
 
     def test_strength_increases_with_multiple_recalls(self):
         """Multiple recalls should progressively increase strength."""

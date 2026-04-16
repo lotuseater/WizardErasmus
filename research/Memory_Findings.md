@@ -1,14 +1,5 @@
 Wizard Erasmus online. Gemini is now the shared default launcher, and each agent can keep a live terminal session.
 
-[FENRUS]
-Fenrus online. I am the sole blocking authority for this workflow. I will review the plan, redirect as needed, and validate the final result.
-
-[SYSTEM]
-Creating team for: please look at cache hooks for Claude, that currently should be you used in all projects across system, but created in scope of "C:\Users\Oleh\Documents\GitHub\Wizard_Erasmus"
-Check what may be improved.
-Also look on other memory improvement attempt - wizard_state.db - maybe it should be used better, proactively, or something should be borrowed from it.
-Also look at C:\Users\Oleh\Documents\GitHub\Cognos - maybe there are something valuable for memory, caching, saving tokens
-
 [SYSTEM]
 Target project: C:\Users\Oleh\Documents\GitHub\Wizard_Erasmus
 
@@ -1494,45 +1485,3 @@ Automatic follow-up task:
 Investigate why cognitive_pulse fires 1,223 times but produces 0 downstream MCP tool calls (tool_usage_log shows only cognitive_pulse entries, all memory tables have 0 rows). The root cause is that cognitive_pulse_hook.py outputs additionalContext (advisory) at line 1406, which the model ignores 100% of the time. The fix pattern already exists in the codebase: commit_guard_hook and test_guard_hook use blocking gates. Determine which memory operations (save_memory, record_procedure, recall_memories) should be moved into the hook subprocess itself versus enforced via blocking gates, then implement Phase 0 of the fix ordering before the recall_procedure and scoring improvements can have any effect.
 
 Project path: C:\Users\Oleh\Documents\GitHub\Wizard_Erasmus
-
-[SYSTEM]
-Creating team for: Investigate why cognitive_pulse fires 1,223 times but produces 0 downstream MCP tool calls (tool_usage_log shows only cognitive_pulse entries, all memory tables have 0 rows). The root cause is that cognitive_pulse_hook.py outputs additionalContext (advisory) at line 1406, which the model ignores 100% of the time. The fix pattern already exists in the codebase: commit_guard_hook and test_guard_hook use blocking gates. Determine which memory operations (save_memory, record_procedure, recall_memories) should be moved into the hook subprocess itself versus enforced via blocking gates, then implement Phase 0 of the fix ordering before the recall_procedure and scoring improvements can have any effect.
-
-Project path: C:\Users\Oleh\Documents\GitHub\Wizard_Erasmus
-
-[SYSTEM]
-Target project: C:\Users\Oleh\Documents\GitHub\Wizard_Erasmus
-
-[SYSTEM]
-Local environment note: `build/` appears to be a stale Windows-generated tree here. Do not rely on it unless you verify it first.
-
-[SYSTEM]
-Erasmus is creating the initial plan.
-
-[SYSTEM]
-Project indexing failed: project scan exited with code 1
-
-[ERASMUS]
-Acknowledged — already verified and incorporated. The exact Cognos weights at `knowledge_base.cpp:655-666` are in my synthesis (Phase 3 section), including the usage-aware forgetting formula at `:647`. No adjustment needed.
-
-The synthesis is complete and delivered above. The three-phase structure (population, cache, quality) reflects both workers' findings plus Fenrus's three supervision-level additions, with one Worker-2 correction (finding #4). Ready for the user's decision on which phase to start.
-
-[SYSTEM]
-Erasmus automatically switched to Codex after the previous launcher reported a capacity limit.
-
-[SYSTEM]
-Erasmus paused after a CLI exec failure. The app will retry automatically shortly. Leaders will also see the pause during supervision, or you can type 'go on' in Chat or any terminal input.
-
-[SYSTEM]
-Resuming Erasmus after a transient CLI exec failure.
-
-[USER]
-Please save all the findings in C:\Users\Oleh\Documents\GitHub\Wizard_Erasmus\research folder in a new *.md file.
-Then make a plan of improvements based on findings - also save it into a new file.
-And then please act on that plan, implement
-
-[SYSTEM]
-State audit restarted blocked work for Erasmus.
-
-[SYSTEM]
-Erasmus paused after a CLI exec failure. The app will retry automatically shortly. Leaders will also see the pause during supervision, or you can type 'go on' in Chat or any terminal input.

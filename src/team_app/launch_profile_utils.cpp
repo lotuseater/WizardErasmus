@@ -475,4 +475,28 @@ bool shouldFollowDefaultLauncherHeuristicPortable(
         launchProfileSharesLauncherIdentityPortable(override_profile, reference_default);
 }
 
+std::vector<std::string> clearStaleFailoverOverridesPortable(
+    std::map<std::string, LaunchProfile>& overrides,
+    const LaunchProfile& restored_default) {
+    std::vector<std::string> reset_ids;
+    for (auto& [agent_id, profile] : overrides) {
+        if (profile.user_explicit || profile.follow_default_launcher ||
+            profile.use_default) {
+            continue;
+        }
+        if (launchProfileSharesLauncherIdentityPortable(profile, restored_default)) {
+            continue;
+        }
+        const bool is_team_agent =
+            isPrimaryWorkerId(agent_id) || isSubworkerId(agent_id) ||
+            isLeaderId(agent_id);
+        if (!is_team_agent) {
+            continue;
+        }
+        profile.follow_default_launcher = true;
+        reset_ids.push_back(agent_id);
+    }
+    return reset_ids;
+}
+
 } // namespace team_app

@@ -6306,7 +6306,12 @@ void AppWindow::appendRunLogEvent(const std::string& event, const std::string& d
 void AppWindow::appendUiTraceTiming(const std::string& section,
                                     unsigned long long elapsed_ms,
                                     const std::string& detail) {
-    if (!ui_trace_enabled_) {
+    // Always surface UI-thread stalls >= 2s so freeze diagnosis does not
+    // require the user to have enabled ui_trace beforehand. Normal timings
+    // remain behind ui_trace_enabled_.
+    constexpr unsigned long long kUiStallThresholdMs = 2000;
+    const bool slow = elapsed_ms >= kUiStallThresholdMs;
+    if (!ui_trace_enabled_ && !slow) {
         return;
     }
     std::ostringstream trace;
@@ -6314,7 +6319,7 @@ void AppWindow::appendUiTraceTiming(const std::string& section,
     if (!detail.empty()) {
         trace << " | " << detail;
     }
-    appendRunLogEvent("ui_timing", trace.str());
+    appendRunLogEvent(slow ? "ui_stall" : "ui_timing", trace.str());
 }
 
 void AppWindow::cleanupAutomationArtifactsOnExit() {
@@ -7117,7 +7122,61 @@ bool AppWindow::applyLoadedRestoreState(team_app::SessionRestoreService::Restore
     refreshDefaultLauncherUi();
 
     agent_overrides_ = restored.agent_overrides;
+
+    // Clear stale auto-failover overrides from previous sessions.
+    // switchAgentToCodexOverride sets follow_default_launcher=false, so on
+    // restore these agents stay on the failover preset even when the saved
+    // default is something else (e.g. Claude).
+    // Keep the list of reset IDs — we must suppress re-failover for these
+    // agents in the post-restore autoFailoverPendingResumeToCodex loop below.
+    std::vector<std::string> stale_failover_reset_ids;
+    {
+        stale_failover_reset_ids = team_app::clearStaleFailoverOverridesPortable(
+            agent_overrides_, default_profile_);
+        for (const auto& agent_id : stale_failover_reset_ids) {
+            addChatLine(L"System",
+                displayNameForAgentId(agent_id) +
+                    L" was on a stale failover preset \u2014 reset to " +
+                    toWide(launchPresetName(default_profile_.preset)) + L".",
+                kDimText);
+        }
+    }
+
     syncOverridesWithDefaultLauncher(default_profile_);
+
+    // Remove saved process sessions that belong to agents whose overrides
+    // were just reset from stale failover.  These sessions carry old Codex
+    // command lines and would re-spawn Codex processes on restore.
+    if (!stale_failover_reset_ids.empty()) {
+        auto& ss = restored.session_states;
+        const auto& wf_ref = restored.wf;
+        ss.erase(std::remove_if(ss.begin(), ss.end(),
+            [&](const nlohmann::json& state) {
+                const std::string pid = state.value("id", std::string{});
+                // Resolve process ID → agent ID using the same logic as
+                // resolve_restored_agent_id (defined below), inlined here
+                // because we need to filter before that lambda is available.
+                std::string base;
+                if (auto it = wf_ref.legacy_prompt_agents.find(pid);
+                    it != wf_ref.legacy_prompt_agents.end()) {
+                    base = it->second;
+                } else {
+                    std::vector<const TreeAgent*> flat;
+                    flattenTreeAgents(wf_ref.tree_agents, flat);
+                    for (const TreeAgent* a : flat) {
+                        if (!a) continue;
+                        if (pid == a->id ||
+                            startsWith(pid, a->id + "-") ||
+                            startsWith(pid, a->id + " ")) {
+                            if (a->id.size() > base.size()) base = a->id;
+                        }
+                    }
+                }
+                return std::find(stale_failover_reset_ids.begin(),
+                                 stale_failover_reset_ids.end(),
+                                 base) != stale_failover_reset_ids.end();
+            }), ss.end());
+    }
 
     fenrus_launcher_override_ = restored.fenrus_launcher_override;
     fenrus_launcher_sync_with_shared_profile_ =
@@ -7197,7 +7256,17 @@ bool AppWindow::applyLoadedRestoreState(team_app::SessionRestoreService::Restore
     {
         const unsigned long long now_tick = static_cast<unsigned long long>(GetTickCount64());
         for (auto& [agent_id, pending] : wf_.pending_agent_resumes) {
+            if (std::find(stale_failover_reset_ids.begin(),
+                          stale_failover_reset_ids.end(),
+                          agent_id) != stale_failover_reset_ids.end()) {
+                continue;  // Override was just reset from stale failover — skip.
+            }
             autoFailoverPendingResumeToCodex(agent_id, pending, now_tick);
+        }
+        // Erase stale pending resumes so they don't re-trigger failover
+        // during normal tick processing later.
+        for (const auto& id : stale_failover_reset_ids) {
+            wf_.pending_agent_resumes.erase(id);
         }
     }
     {

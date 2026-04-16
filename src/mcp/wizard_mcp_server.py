@@ -2404,6 +2404,11 @@ def tool_recall_memories(args):
         except Exception:
             pass
 
+    # Normalize internal _score to public score field
+    for m in memories:
+        if "_score" in m:
+            m["score"] = m.pop("_score")
+
     # Enhance results with epistemic status and defeater warnings
     defeated_memories = []
     for m in memories:
@@ -4865,16 +4870,20 @@ def tool_multi_hypothesis(args):
       ["pattern_name", "steps"])
 def tool_record_procedure(args):
     if args.get("success", True):
+        # Parse steps: MCP passes JSON string, internal callers may pass a list
+        steps = args["steps"]
+        if isinstance(steps, str):
+            steps = json.loads(steps)
         result = db().record_pattern_step(
             args["pattern_name"],
-            args["steps"],
+            steps,
             args.get("duration_ms"),
             preconditions=args.get("preconditions"),
             postconditions=args.get("postconditions"),
         )
         # If newly compiled, also save as procedural memory
         if result.get("compiled") and result.get("count") == 3:
-            steps_text = "\n".join(f"{i+1}. {s}" for i, s in enumerate(args["steps"]))
+            steps_text = "\n".join(f"{i+1}. {s}" for i, s in enumerate(steps))
             db().save_memory(
                 memory_type="procedural",
                 title=f"Compiled procedure: {args['pattern_name']}",
@@ -4900,18 +4909,25 @@ def tool_recall_procedure(args):
     query = args["query"]
     matches = db().recall_procedure(query=query)
     if matches:
+        def _parse_steps(raw):
+            """Parse steps, handling both proper JSON and double-encoded legacy data."""
+            parsed = json.loads(raw) if isinstance(raw, str) else raw
+            if isinstance(parsed, str):
+                parsed = json.loads(parsed)  # Double-encoded legacy fix
+            return parsed
+
         first = matches[0]
         return {
             "status": "ok",
             "found": True,
             "pattern": first["pattern_name"],
-            "steps": json.loads(first["steps"]),
+            "steps": _parse_steps(first["steps"]),
             "success_count": first["success_count"],
             "fail_count": first.get("fail_count", 0),
             "message": f"Compiled procedure found ({first['success_count']} successes). Follow these steps.",
             "additional_matches": [{
                 "pattern": p["pattern_name"],
-                "steps": json.loads(p["steps"]),
+                "steps": _parse_steps(p["steps"]),
                 "success_count": p["success_count"]
             } for p in matches[1:4]]
         }

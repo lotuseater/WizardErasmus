@@ -2,8 +2,10 @@
 
 #include "launch_profile.h"
 
+#include <map>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -45,5 +47,16 @@ namespace team_app {
     const std::string& agent_id,
     const LaunchProfile& override_profile,
     const LaunchProfile& reference_default);
+
+// Clear stale auto-failover overrides on session restore.
+// When switchAgentToCodexOverride fires during a session, it sets
+// follow_default_launcher=false so the override persists.  On the next
+// session restore these agents stay on the failover preset even though the
+// saved default may be different.  This resets non-user-explicit overrides
+// that diverge from `restored_default` back to follow_default_launcher=true.
+// Returns the agent IDs that were reset (caller can log them).
+[[nodiscard]] std::vector<std::string> clearStaleFailoverOverridesPortable(
+    std::map<std::string, LaunchProfile>& overrides,
+    const LaunchProfile& restored_default);
 
 } // namespace team_app

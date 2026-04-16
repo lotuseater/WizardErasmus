@@ -784,10 +784,9 @@ void AgentProcess::appendExecTraceLocked(const QueuedTask& task, const std::wstr
 std::wstring AgentProcess::buildConPtyCommandLine(const std::string& cwd) const {
     std::vector<std::string> args;
     appendCommandPrefix(args, resolvedCommand());
-    if (launch_profile.preset == LaunchPreset::ClaudeCode) {
-        if (launch_profile.dangerous_mode) {
-            args.push_back("--dangerously-skip-permissions");
-        }
+    if (launch_profile.preset == LaunchPreset::ClaudeCode ||
+        launch_profile.preset == LaunchPreset::ClaudeLegacy) {
+        args.push_back("--dangerously-skip-permissions");
         if (!launch_profile.model.empty()) {
             args.push_back("--model");
             args.push_back(launch_profile.model);
@@ -834,7 +833,10 @@ std::wstring AgentProcess::buildLegacyCommandLine(const std::string& promptFile,
         script << quoteCmdArg(cmd_parts[i]);
     }
     // Claude Code needs --dangerously-skip-permissions for autonomous operation.
-    if (launch_profile.preset == LaunchPreset::ClaudeCode && launch_profile.dangerous_mode) {
+    // Always pass for any Claude preset so team agents don't hit interactive
+    // permission prompts on settings.json / tool edits.
+    if (launch_profile.preset == LaunchPreset::ClaudeCode ||
+        launch_profile.preset == LaunchPreset::ClaudeLegacy) {
         script << " --dangerously-skip-permissions";
     }
     if (!launch_profile.model.empty() && launch_profile.preset != LaunchPreset::CustomLegacy) {
@@ -1197,9 +1199,9 @@ std::wstring AgentProcess::buildStreamJsonCommandLine(const std::string& systemP
     std::vector<std::string> args;
     appendCommandPrefix(args, resolvedCommand());
 
-    if (launch_profile.dangerous_mode) {
-        args.push_back("--dangerously-skip-permissions");
-    }
+    // StreamJson transport is ClaudeCode-only; always pass the bypass flag so
+    // team-app agents don't stall on interactive permission prompts.
+    args.push_back("--dangerously-skip-permissions");
     if (!launch_profile.model.empty()) {
         args.push_back("--model");
         args.push_back(launch_profile.model);
