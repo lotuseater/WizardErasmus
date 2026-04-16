@@ -72,7 +72,10 @@ public:
                 ("wizard_env_service_test_" +
                  std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))),
           home_("HOME", path_.string()),
-          userprofile_("USERPROFILE", path_.string()) {
+          userprofile_("USERPROFILE", path_.string()),
+          localappdata_("LOCALAPPDATA", (path_ / "localappdata").string()),
+          run_artifact_root_("WIZARD_TEAM_APP_RUN_ARTIFACT_ROOT",
+                             (path_ / "localappdata" / "wizard_team_app" / "runs").string()) {
         std::filesystem::create_directories(path_);
     }
 
@@ -87,6 +90,8 @@ private:
     std::filesystem::path path_;
     ScopedEnvVar home_;
     ScopedEnvVar userprofile_;
+    ScopedEnvVar localappdata_;
+    ScopedEnvVar run_artifact_root_;
 };
 
 class TestEnvironmentDelegate final : public team_app::EnvironmentService::Delegate {
@@ -616,6 +621,83 @@ TEST(EnvironmentServiceTest, CodexMcpRewriteDoesNotDropConcurrentTrustWrite) {
     EXPECT_NE(config_text.find(project_trust.string()), std::string::npos);
     EXPECT_NE(config_text.find("trust_level = \"trusted\""), std::string::npos);
     EXPECT_EQ(wf_trust.trust_status, "trusted");
+}
+
+TEST(EnvironmentServiceTest, LocalTrustedRegistryRewritesMissingCodexTrustWithoutPrompt) {
+    ScopedTempHome temp_home;
+    const std::filesystem::path project = temp_home.path() / "repo";
+    std::filesystem::create_directories(project);
+
+    TestEnvironmentDelegate delegate;
+    team_app::EnvironmentService service(delegate);
+
+    team_app::TeamWorkflowState wf_write;
+    std::optional<bool> automation_decision = true;
+    const auto first = service.ensureProjectTrust(
+        wf_write,
+        project.string(),
+        "Codex",
+        true,
+        automation_decision,
+        project.string());
+    ASSERT_TRUE(first.ok);
+    ASSERT_EQ(wf_write.trust_status, "trusted");
+
+    const std::filesystem::path config_path = configPathFor(temp_home.path());
+    writeText(config_path, "model = \"gpt-5.4\"\n");
+
+    delegate.confirm_called = false;
+    team_app::TeamWorkflowState wf_read;
+    std::optional<bool> second_decision;
+    const auto second = service.ensureProjectTrust(
+        wf_read,
+        project.string(),
+        "Codex",
+        false,
+        second_decision,
+        project.string());
+
+    EXPECT_TRUE(second.ok);
+    EXPECT_EQ(wf_read.trust_status, "trusted");
+    EXPECT_FALSE(delegate.confirm_called);
+
+    const std::string config_text = readText(config_path);
+    EXPECT_NE(config_text.find("trust_level = \"trusted\""), std::string::npos);
+    EXPECT_NE(config_text.find(project.filename().string()), std::string::npos);
+}
+
+TEST(EnvironmentServiceTest, ReconcileProjectTrustStateUsesLocalRegistryToClearRestorePrompt) {
+    ScopedTempHome temp_home;
+    const std::filesystem::path project = temp_home.path() / "repo";
+    std::filesystem::create_directories(project);
+
+    TestEnvironmentDelegate delegate;
+    team_app::EnvironmentService service(delegate);
+
+    team_app::TeamWorkflowState wf_write;
+    std::optional<bool> automation_decision = true;
+    const auto first = service.ensureProjectTrust(
+        wf_write,
+        project.string(),
+        "Codex",
+        true,
+        automation_decision,
+        project.string());
+    ASSERT_TRUE(first.ok);
+
+    const std::filesystem::path config_path = configPathFor(temp_home.path());
+    writeText(config_path, "model = \"gpt-5.4\"\n");
+
+    team_app::TeamWorkflowState wf_restore;
+    wf_restore.target_project_path = project.string();
+    wf_restore.pending_trust_project = project.string();
+    wf_restore.trust_status = "prompt_required";
+
+    service.reconcileProjectTrustState(wf_restore);
+
+    EXPECT_EQ(wf_restore.trust_status, "trusted");
+    EXPECT_TRUE(wf_restore.pending_trust_project.empty());
+    EXPECT_NE(readText(config_path).find("trust_level = \"trusted\""), std::string::npos);
 }
 
 TEST(EnvironmentServiceTest, InstallsSafeFilteredCodexBridgeWithRolloutConfig) {

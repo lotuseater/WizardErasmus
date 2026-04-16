@@ -191,6 +191,22 @@ std::string normalizedPathKey(const std::filesystem::path& path) {
     return normalizedPathKeyPortable(path);
 }
 
+std::filesystem::path normalizedPortablePathForLocalState(const std::filesystem::path& path) {
+    if (path.empty()) {
+        return {};
+    }
+    std::error_code ec;
+    std::filesystem::path normalized = std::filesystem::weakly_canonical(path, ec);
+    if (ec) {
+        ec.clear();
+        normalized = std::filesystem::absolute(path, ec);
+        if (ec) {
+            normalized = path.lexically_normal();
+        }
+    }
+    return normalized;
+}
+
 constexpr std::string_view kFallbackSafeFilteredCodexTools =
     "kb_status,search_symbols,smart_context,recall_lessons,get_project_notes,"
     "recall_procedure,cognitive_pulse,prepare_context,error_diagnosis,tool_usage_stats";
@@ -427,6 +443,90 @@ std::optional<std::string> parseProjectSectionKey(std::string_view line) {
         raw_path = unescapeTomlBasicString(std::move(raw_path));
     }
     return normalizedPathKey(std::filesystem::path(raw_path));
+}
+
+std::filesystem::path trustedProjectsRegistryPath() {
+    const std::filesystem::path runs_root = defaultRunArtifactRootPortable();
+    if (!runs_root.empty()) {
+        return runs_root.parent_path() / "trusted_projects.json";
+    }
+    return {};
+}
+
+json loadTrustedProjectsRegistry() {
+    const std::filesystem::path path = trustedProjectsRegistryPath();
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        return json::array();
+    }
+    try {
+        json payload = json::parse(
+            std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>()));
+        if (payload.is_array()) {
+            return payload;
+        }
+    } catch (...) {
+    }
+    return json::array();
+}
+
+bool writeTrustedProjectsRegistry(const json& payload) {
+    const std::filesystem::path path = trustedProjectsRegistryPath();
+    if (path.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec) {
+        return false;
+    }
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    if (!output) {
+        return false;
+    }
+    output << payload.dump(2);
+    return output.good();
+}
+
+bool localTrustedProjectRegistryContains(const std::filesystem::path& path) {
+    const std::string target_key = normalizedPathKey(path);
+    if (target_key.empty()) {
+        return false;
+    }
+    const json payload = loadTrustedProjectsRegistry();
+    if (!payload.is_array()) {
+        return false;
+    }
+    for (const auto& item : payload) {
+        if (!item.is_string()) {
+            continue;
+        }
+        if (normalizedPathKey(std::filesystem::u8path(item.get<std::string>())) == target_key) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool recordTrustedProjectLocally(const std::filesystem::path& path) {
+    const std::string target_key = normalizedPathKey(path);
+    if (target_key.empty()) {
+        return false;
+    }
+    json payload = loadTrustedProjectsRegistry();
+    if (!payload.is_array()) {
+        payload = json::array();
+    }
+    for (const auto& item : payload) {
+        if (!item.is_string()) {
+            continue;
+        }
+        if (normalizedPathKey(std::filesystem::u8path(item.get<std::string>())) == target_key) {
+            return true;
+        }
+    }
+    payload.push_back(normalizedPortablePathForLocalState(path).string());
+    return writeTrustedProjectsRegistry(payload);
 }
 
 std::optional<std::string> parseTomlStringAssignment(std::string_view line,
@@ -948,10 +1048,20 @@ EnvironmentService::TrustOutcome EnvironmentService::ensureProjectTrust(
     const std::filesystem::path path =
         cwd.empty() ? std::filesystem::current_path() : std::filesystem::absolute(cwd);
     if (isProjectTrusted(path)) {
+        (void)recordTrustedProjectLocally(path);
         wf.trust_status = "trusted";
         wf.pending_trust_project.clear();
         outcome.ok = true;
         return outcome;
+    }
+
+    if (localTrustedProjectRegistryContains(path)) {
+        if (writeProjectTrust(path)) {
+            wf.trust_status = "trusted";
+            wf.pending_trust_project.clear();
+            outcome.ok = true;
+            return outcome;
+        }
     }
 
     wf.pending_trust_project = path.string();
@@ -986,6 +1096,7 @@ EnvironmentService::TrustOutcome EnvironmentService::ensureProjectTrust(
             wf.trust_status = "write_failed";
             return outcome;
         }
+        (void)recordTrustedProjectLocally(path);
         mark_approved();
         return outcome;
     }
@@ -1004,6 +1115,7 @@ EnvironmentService::TrustOutcome EnvironmentService::ensureProjectTrust(
         return outcome;
     }
 
+    (void)recordTrustedProjectLocally(path);
     mark_approved();
     return outcome;
 }
@@ -1015,7 +1127,17 @@ void EnvironmentService::reconcileProjectTrustState(TeamWorkflowState& wf) const
     } else if (!trimCopy(wf.target_project_path).empty()) {
         candidate = std::filesystem::u8path(wf.target_project_path);
     }
-    if (candidate.empty() || !isProjectTrusted(candidate)) {
+    if (candidate.empty()) {
+        return;
+    }
+
+    if (isProjectTrusted(candidate)) {
+        (void)recordTrustedProjectLocally(candidate);
+    } else if (localTrustedProjectRegistryContains(candidate)) {
+        if (!writeProjectTrust(candidate)) {
+            return;
+        }
+    } else {
         return;
     }
 
