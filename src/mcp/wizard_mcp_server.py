@@ -2559,6 +2559,14 @@ def tool_prepare_context(args):
             }
             break
 
+    # 0.5. Retrieve reusable schemas before raw memories for abstract transfer.
+    schemas = []
+    try:
+        schemas = _dedup(db().recall_schema_memories(
+            query=task, domain_scope=domain, max_results=3))
+    except Exception:
+        schemas = []
+
     # 1. Recall relevant memories (scored by relevance)
     memories = _dedup(db().recall_memories(query=task, max_results=5))
     if domain:
@@ -2608,7 +2616,17 @@ def tool_prepare_context(args):
             entry["relevance_score"] = m["_score"]
         return entry
 
+    def _fmt_schema(m):
+        entry = _fmt(m, max_len=220)
+        entry["id"] = m.get("id")
+        entry["schema_type"] = m.get("schema_type")
+        entry["relation_pattern"] = m.get("relation_pattern")
+        entry["roles"] = m.get("role_labels", [])
+        entry["transfer_success_rate"] = m.get("transfer_success_rate")
+        return entry
+
     briefing = {
+        "schemas": [_fmt_schema(m) for m in schemas],
         "relevant_memories": [_fmt(m) for m in memories],
         "procedures": [_fmt(m) for m in procedures],
         "past_episodes": [_fmt(m) for m in episodes],
@@ -3398,19 +3416,37 @@ def tool_assess_action(args):
        "goal": {"type": "string", "description": "Original user goal (for after_edit/full_task)"},
        "current_state": {"type": "string", "description": "Current state (for after_edit)"},
        "lesson_learned": {"type": "string", "description": "What was learned (for after_edit)"},
+       "session_id": {"type": "string",
+                      "description": "Optional stable session identifier for persisting schema handoff across workflow calls"},
        "attempts": {"type": "number", "description": "Number of attempts (for on_error/test_failure)"},
        "hypotheses": {"type": "array", "items": {"type": "object"},
                       "description": "Pre-formed hypotheses for debugging workflow"},
        "steps_taken": {"type": "array", "items": {"type": "string"},
-                       "description": "Steps taken (for after_success procedure recording)"}},
+                       "description": "Steps taken (for after_success procedure recording)"},
+       "schema_memory_ids": {"type": "array", "items": {"type": "number"},
+                             "description": "Schema IDs that informed the successful or failed transfer"},
+       "schema_example_memory_id": {"type": "number",
+                                    "description": "Optional example memory to attach to schema calibration"},
+       "schema_outcome": {"type": "string", "enum": ["success", "failure", "partial"],
+                          "description": "Outcome for matched schemas in after_success"}},
       ["workflow", "task_description"])
 def tool_run_cognitive_workflow(args):
     workflow_name = args["workflow"]
     task = args["task_description"]
     results = {}
+    workflow_session_id = _workflow_session_id(workflow_name, args)
 
     # ── on_error: search + hypothesize + check impasse ────────────────
     if workflow_name == "on_error":
+        try:
+            results["diagnosis"] = tool_error_diagnosis({
+                "error_text": task,
+                "context": args.get("current_state", args.get("goal", "")),
+                "domain": args.get("domain", "debugging"),
+            })
+        except Exception:
+            pass
+
         results["local_memories"] = tool_recall_memories({
             "query": task, "memory_type": "episodic", "max_results": 5,
         })
@@ -3455,6 +3491,9 @@ def tool_run_cognitive_workflow(args):
                 f"Found {local_count} local + {cross_count} cross-project memories. "
                 f"Review them before attempting a fix."
             )
+        results["matched_schema_ids"] = _collect_schema_memory_ids(results)
+        if results["matched_schema_ids"]:
+            _store_recent_schema_ids(workflow_session_id, results["matched_schema_ids"])
         return {"status": "ok", "workflow": workflow_name, **results}
 
     # ── debugging: abduction → hypothesis → impasse ─────────────────
@@ -3497,6 +3536,9 @@ def tool_run_cognitive_workflow(args):
                 "attempts": attempts,
             })
 
+        results["matched_schema_ids"] = _collect_schema_memory_ids(results)
+        if results["matched_schema_ids"]:
+            _store_recent_schema_ids(workflow_session_id, results["matched_schema_ids"])
         return {"status": "ok", "workflow": workflow_name, **results}
 
     # ── test_failure: hypothesis about why + impasse if repeated ──────
@@ -3535,6 +3577,9 @@ def tool_run_cognitive_workflow(args):
                 "Use multi_hypothesis to enumerate possible causes of the test failure "
                 "before attempting another fix."
             )
+        results["matched_schema_ids"] = _collect_schema_memory_ids(results)
+        if results["matched_schema_ids"]:
+            _store_recent_schema_ids(workflow_session_id, results["matched_schema_ids"])
         return {"status": "ok", "workflow": workflow_name, **results}
 
     # ── code_review: security + dependencies + confidence ─────────────
@@ -3585,6 +3630,11 @@ def tool_run_cognitive_workflow(args):
     if workflow_name == "after_success":
         goal = args.get("goal", task)
         steps = args.get("steps_taken", [])
+        schema_ids = [int(v) for v in args.get("schema_memory_ids", [])]
+        if not schema_ids:
+            schema_ids = _load_recent_schema_ids(workflow_session_id)
+        schema_example_memory_id = args.get("schema_example_memory_id")
+        schema_outcome = args.get("schema_outcome", "success")
 
         # Step 1: Record procedure for compilation (ACT-R)
         if steps:
@@ -3607,6 +3657,20 @@ def tool_run_cognitive_workflow(args):
                 "keywords": ",".join(task.lower().split()[:5]),
             })
 
+        # Step 2.5: Calibrate schema-guided transfer if caller provides schema IDs.
+        if schema_ids:
+            example_id = schema_example_memory_id
+            if example_id is None and isinstance(results.get("memory"), dict):
+                example_id = results["memory"].get("memory_id")
+            results["schema_outcomes"] = []
+            for schema_id in schema_ids:
+                results["schema_outcomes"].append(tool_record_schema_outcome({
+                    "schema_memory_id": schema_id,
+                    "outcome": schema_outcome,
+                    "example_memory_id": example_id,
+                    "note": f"Workflow after_success for task: {task[:120]}",
+                }))
+
         # Step 3: Reflect (should be on-track)
         results["reflection"] = tool_reflect({
             "goal": goal,
@@ -3619,6 +3683,7 @@ def tool_run_cognitive_workflow(args):
             "If you had a confidence prediction for this task, "
             "call record_outcome with outcome='success' to improve calibration."
         )
+        results["matched_schema_ids"] = schema_ids
 
         return {"status": "ok", "workflow": workflow_name, **results}
 
@@ -3793,6 +3858,9 @@ def tool_run_cognitive_workflow(args):
                 results["recommendation"] = "CAUTION — anti-pattern warnings detected. Review before proceeding."
             else:
                 results["recommendation"] = "PROCEED — context loaded, confidence OK, no anti-patterns."
+        results["matched_schema_ids"] = _collect_schema_memory_ids(results)
+        if results["matched_schema_ids"]:
+            _store_recent_schema_ids(workflow_session_id, results["matched_schema_ids"])
 
     # ── after_edit: reflect + save lesson + record procedure ──────────
     if workflow_name in ("after_edit", "full_task"):
@@ -3825,6 +3893,9 @@ def tool_run_cognitive_workflow(args):
                 "steps": steps,
                 "success": True,
             })
+        results["matched_schema_ids"] = _collect_schema_memory_ids(results)
+        if results["matched_schema_ids"]:
+            _store_recent_schema_ids(workflow_session_id, results["matched_schema_ids"])
 
     return {"status": "ok", "workflow": workflow_name, **results}
 
@@ -5657,6 +5728,64 @@ def tool_record_outcome(args):
     return {"status": "ok", "message": "Outcome recorded for calibration"}
 
 
+@tool("record_schema_outcome",
+      "Record whether a schema-guided transfer actually helped. "
+      "Use after applying or rejecting a schema-backed suggestion from analogical_transfer, "
+      "error_diagnosis, abductive_explain, or counterfactual_reason.",
+      {"schema_memory_id": {"type": "number", "description": "Schema memory ID to update"},
+       "session_id": {"type": "string",
+                      "description": "Optional session identifier. If schema_memory_id is omitted, consume recent schema handoff from this session."},
+       "outcome": {"type": "string", "enum": ["success", "failure", "partial"],
+                   "description": "Did the schema transfer help?"},
+       "example_memory_id": {"type": "number",
+                             "description": "Optional episodic/procedural memory grounded by the outcome"},
+       "note": {"type": "string", "description": "Optional note about why the transfer succeeded or failed"}} ,
+      ["outcome"])
+def tool_record_schema_outcome(args):
+    outcome = args["outcome"]
+    if outcome == "partial":
+        # Treat partial as a conservative failure for calibration until a richer
+        # ternary schema confidence model exists.
+        success = False
+    else:
+        success = outcome == "success"
+    schema_ids = []
+    if args.get("schema_memory_id") is not None:
+        schema_ids = [int(args["schema_memory_id"])]
+    else:
+        session_id = (args.get("session_id") or "").strip()
+        if session_id:
+            schema_ids = _load_recent_schema_ids(session_id)
+    if not schema_ids:
+        return {
+            "status": "error",
+            "message": "Provide schema_memory_id or session_id with recent schema handoff.",
+        }
+
+    updates = []
+    for schema_id in schema_ids:
+        updated = db().record_schema_outcome(
+            int(schema_id),
+            success=success,
+            example_memory_id=args.get("example_memory_id"),
+            note=args.get("note"),
+        )
+        updates.append({
+            "schema_memory_id": updated["id"],
+            "schema_type": updated.get("schema_type"),
+            "transfer_success_count": updated.get("transfer_success_count"),
+            "transfer_failure_count": updated.get("transfer_failure_count"),
+            "transfer_success_rate": updated.get("transfer_success_rate"),
+        })
+
+    primary = updates[0]
+    return {
+        "status": "ok",
+        **primary,
+        "updated_schemas": updates,
+    }
+
+
 # ═══════════════════════════════════════════════════════════════════════
 #  ABDUCTIVE REASONING (Peirce — hypothesis generation)
 # ═══════════════════════════════════════════════════════════════════════
@@ -5671,6 +5800,8 @@ def tool_record_outcome(args):
                         "description": "Surprising facts observed (what happened that was unexpected)"},
        "context": {"type": "string", "description": "What were you doing when the surprise occurred"},
        "domain": {"type": "string", "description": "Domain: build, test, security, ui, debugging"},
+       "session_id": {"type": "string",
+                      "description": "Optional stable session identifier for persisting matched schema handoff"},
        "max_hypotheses": {"type": "number", "description": "Max hypotheses to generate (default 5)"}},
       ["observations"])
 def tool_abductive_explain(args):
@@ -5686,6 +5817,11 @@ def tool_abductive_explain(args):
     search_query = " ".join(observations[:3])
     past_memories = db().recall_memories(query=search_query, max_results=5)
     past_impasses = db().find_similar_impasse(search_query)
+    matched_schemas = _schema_templates_for_text(
+        " ".join(observations[:3]) + (" " + context if context else ""),
+        domain,
+        max_results=3,
+    )
 
     # Step 2: Generate hypotheses using domain-specific templates
     hypotheses = []
@@ -5729,9 +5865,27 @@ def tool_abductive_explain(args):
     }
 
     domain_templates = templates.get(domain, templates["general"])
+    schema_templates = []
+    for schema in matched_schemas:
+        schema_type = schema.get("schema_type", "relation")
+        statement = schema.get("canonical_statement") or schema.get("content", "")
+        relation_pattern = schema.get("relation_pattern") or schema_type
+        roles = schema.get("role_labels", [])
+        schema_templates.append((
+            f"Schema match: {schema_type}",
+            statement,
+            3,
+            {
+                "schema_memory_id": schema["id"],
+                "schema_type": schema_type,
+                "relation_pattern": relation_pattern,
+                "roles": roles,
+            }
+        ))
+    combined_templates = [(n, r, b, None) for n, r, b in domain_templates] + schema_templates
 
     # Score each template hypothesis against observations
-    for name, reasoning, base_plausibility in domain_templates:
+    for name, reasoning, base_plausibility, schema_meta in combined_templates:
         # Explanatory power: how many observations does this explain?
         obs_lower = [o.lower() for o in observations]
         name_words = set(name.lower().split())
@@ -5759,6 +5913,8 @@ def tool_abductive_explain(args):
             res = (imp.get("resolution") or "").lower()
             if any(w in res for w in name.lower().split() if len(w) >= 4):
                 memory_boost += 1.0
+        if schema_meta:
+            memory_boost += 0.8
 
         plausibility = min(1.0, (base_plausibility / 3) + memory_boost * 0.3)
 
@@ -5801,6 +5957,8 @@ def tool_abductive_explain(args):
                 f"Look for evidence in: {domain} context",
             ]
         })
+        if schema_meta:
+            hypotheses[-1]["schema_template"] = schema_meta
 
     # Sort by score descending, take top N
     hypotheses.sort(key=lambda h: h["score"], reverse=True)
@@ -5827,15 +5985,25 @@ def tool_abductive_explain(args):
     else:
         recommendation = "Could not generate hypotheses. Check observations."
 
-    return {
+    result = {
         "status": "ok",
         "hypotheses": hypotheses,
         "observation_count": len(observations),
         "memory_hits": len(past_memories),
+        "matched_schemas": [{
+            "memory_id": s["id"],
+            "schema_type": s.get("schema_type"),
+            "canonical_statement": s.get("canonical_statement"),
+            "relation_pattern": s.get("relation_pattern"),
+        } for s in matched_schemas],
         "past_impasse_matches": len(past_impasses),
         "recommendation": recommendation,
         "next_step": "Use multi_hypothesis or bayesian_confidence to evaluate these with evidence"
     }
+    schema_ids = _persist_tool_schema_handoff("abductive_explain", args, result)
+    if schema_ids:
+        result["persisted_schema_ids"] = schema_ids
+    return result
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -6537,7 +6705,9 @@ def tool_generate_commit_msg(args):
        "context": {"type": "string",
                    "description": "What you were doing when the error occurred"},
        "domain": {"type": "string",
-                  "description": "Domain: build, test, runtime, security, config"}},
+                  "description": "Domain: build, test, runtime, security, config"},
+       "session_id": {"type": "string",
+                      "description": "Optional stable session identifier for persisting matched schema handoff"}},
       ["error_text"])
 def tool_error_diagnosis(args):
     error_text = args["error_text"][:500]
@@ -6556,6 +6726,19 @@ def tool_error_diagnosis(args):
         } for m in memories]
     except Exception:
         results["past_occurrences"] = []
+
+    try:
+        schema_query = " ".join([error_text[:200], context[:120]]) if context else error_text[:200]
+        matched_schemas = _schema_templates_for_text(schema_query, domain, max_results=3)
+        results["schemas"] = [{
+            "memory_id": s["id"],
+            "schema_type": s.get("schema_type"),
+            "canonical_statement": s.get("canonical_statement"),
+            "relation_pattern": s.get("relation_pattern"),
+        } for s in matched_schemas]
+    except Exception:
+        matched_schemas = []
+        results["schemas"] = []
 
     # Step 2: Check compiled procedures for known fixes
     try:
@@ -6593,6 +6776,8 @@ def tool_error_diagnosis(args):
     # Compile recommendation
     if results["known_fixes"]:
         rec = f"Known fix found: {results['known_fixes'][0]['pattern']}. Follow the compiled procedure."
+    elif results["schemas"]:
+        rec = f"Schema match: {results['schemas'][0]['schema_type']} — {results['schemas'][0]['canonical_statement'][:150]}"
     elif results["past_impasses"] and results["past_impasses"][0].get("resolution"):
         rec = f"Similar impasse resolved before: {results['past_impasses'][0]['resolution'][:150]}"
     elif results["hypotheses"]:
@@ -6603,11 +6788,15 @@ def tool_error_diagnosis(args):
     else:
         rec = "No prior knowledge found. Start with the error message and work backwards."
 
-    return {
+    result = {
         "status": "ok",
         "recommendation": rec,
         **results,
     }
+    schema_ids = _persist_tool_schema_handoff("error_diagnosis", args, result)
+    if schema_ids:
+        result["persisted_schema_ids"] = schema_ids
+    return result
 
 
 @tool("project_detect",
@@ -7156,13 +7345,20 @@ def tool_resolve_metacognitive(args):
        "context": {"type": "string",
                    "description": "Additional context about the situation"},
        "domain": {"type": "string",
-                  "description": "Domain: build, test, runtime, security, config"}},
+                  "description": "Domain: build, test, runtime, security, config"},
+       "session_id": {"type": "string",
+                      "description": "Optional stable session identifier for persisting matched schema handoff"}},
       ["observed_outcome", "what_if"])
 def tool_counterfactual_reason(args):
     observed = args["observed_outcome"]
     what_if = args["what_if"]
     context = args.get("context", "")
     domain = args.get("domain", "debugging")
+    matched_schemas = _schema_templates_for_text(
+        f"{observed} {what_if} {context}".strip(),
+        domain,
+        max_results=3,
+    )
 
     # Step 1: Search memory for similar situations with different conditions
     similar_situations = []
@@ -7262,6 +7458,14 @@ def tool_counterfactual_reason(args):
                 "confidence": "medium",
             })
 
+    for schema in matched_schemas[:2]:
+        analysis["alternative_outcomes"].append({
+            "changed_factor": schema.get("schema_type", "schema"),
+            "likely_outcome": schema.get("canonical_statement") or schema.get("content", ""),
+            "confidence": "schema-guided",
+            "schema_memory_id": schema["id"],
+        })
+
     # Add past evidence
     if similar_situations:
         success_count = sum(1 for s in similar_situations if s["outcome_type"] == "success")
@@ -7273,9 +7477,15 @@ def tool_counterfactual_reason(args):
         }
         analysis["similar_situations"] = similar_situations[:3]
 
-    return {
+    result = {
         "status": "ok",
         **analysis,
+        "matched_schemas": [{
+            "memory_id": s["id"],
+            "schema_type": s.get("schema_type"),
+            "canonical_statement": s.get("canonical_statement"),
+            "relation_pattern": s.get("relation_pattern"),
+        } for s in matched_schemas],
         "reasoning_steps": [
             "1. Identified the counterfactual variable",
             f"2. Assessed causal role: {analysis['causal_assessment']}",
@@ -7283,6 +7493,10 @@ def tool_counterfactual_reason(args):
             f"4. Suggested test: {analysis['test_suggestion']}",
         ],
     }
+    schema_ids = _persist_tool_schema_handoff("counterfactual_reason", args, result)
+    if schema_ids:
+        result["persisted_schema_ids"] = schema_ids
+    return result
 
 
 @tool("experience_replay",
@@ -7393,6 +7607,262 @@ def tool_experience_replay(args):
     return {"status": "ok", **results}
 
 
+_RELATION_MARKERS = {
+    "depends_on": ["depends on", "requires", "needs", "blocked by", "uses"],
+    "causes": ["causes", "leads to", "results in", "breaks", "triggers"],
+    "fixed_by": ["fixed by", "solved by", "resolved with", "workaround", "mitigated by"],
+    "conflicts_with": ["conflicts with", "mismatch", "incompatible with", "diverges from"],
+    "enables": ["enables", "allows", "unlocks", "makes possible"],
+}
+_ROLE_STOPWORDS = {
+    "the", "and", "that", "this", "from", "with", "into", "onto", "your",
+    "our", "their", "when", "then", "than", "have", "has", "had", "was",
+    "were", "are", "for", "but", "not", "does", "did", "can", "could",
+    "should", "would", "likely", "current",
+}
+
+
+def _extract_role_terms(fragment: str, reverse: bool = False) -> str:
+    tokens = [
+        token for token in re.findall(r"[a-z0-9_./:-]+", (fragment or "").lower())
+        if len(token) >= 3 and token not in _ROLE_STOPWORDS
+    ]
+    if not tokens:
+        return ""
+    tokens = tokens[-4:] if reverse else tokens[:4]
+    return " ".join(tokens)
+
+
+def _extract_relation_patterns(text: str, domain: str = "") -> list[dict]:
+    text = text or ""
+    lowered = text.lower()
+    patterns = []
+    seen = set()
+    for relation, cues in _RELATION_MARKERS.items():
+        for cue in sorted(cues, key=len, reverse=True):
+            for match in re.finditer(re.escape(cue), lowered):
+                left = _extract_role_terms(text[:match.start()], reverse=True)
+                right = _extract_role_terms(text[match.end():], reverse=False)
+                key = (relation, cue, left, right)
+                if key in seen:
+                    continue
+                seen.add(key)
+                patterns.append({
+                    "relation": relation,
+                    "cue": cue,
+                    "roles": {"left": left, "right": right},
+                })
+    if patterns:
+        return patterns
+
+    fallback_by_domain = {
+        "build": ("depends_on", "missing dependency"),
+        "test": ("conflicts_with", "fixture expectation"),
+        "security": ("causes", "unsafe input"),
+        "automation": ("depends_on", "focus timing"),
+        "ui": ("causes", "state render"),
+        "data": ("depends_on", "schema migration"),
+    }
+    relation, default_rhs = fallback_by_domain.get(domain or "", ("causes", "unexpected effect"))
+    patterns.append({
+        "relation": relation,
+        "cue": "domain_fallback",
+        "roles": {
+            "left": _extract_role_terms(text, reverse=True),
+            "right": default_rhs,
+        },
+    })
+    return patterns
+
+
+def _token_set(text: str) -> set[str]:
+    return {
+        token for token in re.findall(r"[a-z0-9_./:-]+", (text or "").lower())
+        if len(token) >= 3 and token not in _ROLE_STOPWORDS
+    }
+
+
+def _lexical_overlap_score(a: str, b: str) -> float:
+    a_tokens = _token_set(a)
+    b_tokens = _token_set(b)
+    if not a_tokens or not b_tokens:
+        return 0.0
+    return len(a_tokens & b_tokens) / len(a_tokens | b_tokens)
+
+
+def _score_structural_fit(problem_patterns: list[dict], candidate_patterns: list[dict]) -> tuple[float, list[dict]]:
+    if not problem_patterns or not candidate_patterns:
+        return 0.0, []
+
+    matched = []
+    best_scores = []
+    for problem_pattern in problem_patterns:
+        best_score = 0.0
+        best_mapping = None
+        for candidate_pattern in candidate_patterns:
+            relation_match = 1.0 if problem_pattern["relation"] == candidate_pattern["relation"] else 0.0
+            left_overlap = _lexical_overlap_score(
+                problem_pattern["roles"].get("left", ""),
+                candidate_pattern["roles"].get("left", ""),
+            )
+            right_overlap = _lexical_overlap_score(
+                problem_pattern["roles"].get("right", ""),
+                candidate_pattern["roles"].get("right", ""),
+            )
+            role_overlap = (left_overlap + right_overlap) / 2.0
+            score = relation_match * 0.7 + role_overlap * 0.3
+            if score > best_score:
+                best_score = score
+                best_mapping = {
+                    "relation": candidate_pattern["relation"],
+                    "query_left": problem_pattern["roles"].get("left", ""),
+                    "query_right": problem_pattern["roles"].get("right", ""),
+                    "candidate_left": candidate_pattern["roles"].get("left", ""),
+                    "candidate_right": candidate_pattern["roles"].get("right", ""),
+                }
+        if best_mapping:
+            matched.append(best_mapping)
+            best_scores.append(best_score)
+    if not best_scores:
+        return 0.0, []
+    return sum(best_scores) / len(best_scores), matched
+
+
+def _resolution_evidence_score(memory: dict) -> float:
+    combined = f"{memory.get('title', '')} {memory.get('content', '')}".lower()
+    score = 0.0
+    if memory.get("memory_type") == "procedural":
+        score += 0.35
+    if any(marker in combined for marker in [
+            "fixed by", "resolved with", "workaround", "solution:", "solved by",
+            "the fix was", "resolved", "mitigated by"]):
+        score += 0.45
+    if any(marker in combined for marker in ["fixed", "works", "passing", "successful", "validated"]):
+        score += 0.20
+    return min(score, 1.0)
+
+
+def _build_analogy_confidence_notes(structural_score: float,
+                                    resolution_score: float,
+                                    lexical_score: float,
+                                    candidate_patterns: list[dict]) -> list[str]:
+    notes = []
+    if structural_score >= 0.45:
+        notes.append("relation structure matched explicitly")
+    elif structural_score <= 0.15:
+        notes.append("relation structure match is weak")
+    if resolution_score >= 0.45:
+        notes.append("candidate includes concrete resolution evidence")
+    else:
+        notes.append("candidate is descriptive more than prescriptive")
+    if lexical_score > structural_score:
+        notes.append("lexical overlap is stronger than structural fit")
+    if candidate_patterns:
+        notes.append("matched patterns: " + ", ".join(
+            sorted({pattern["relation"] for pattern in candidate_patterns})
+        ))
+    return notes
+
+
+def _schema_templates_for_text(text: str, domain: str = "", max_results: int = 3) -> list[dict]:
+    """Recall schemas aligned to the dominant relation pattern in the text."""
+    try:
+        patterns = _extract_relation_patterns(text, domain)
+        dominant_relation = patterns[0]["relation"] if patterns else None
+        return db().recall_schema_memories(
+            query=text,
+            schema_type=dominant_relation,
+            domain_scope=domain or None,
+            max_results=max_results,
+        )
+    except Exception:
+        return []
+
+
+def _collect_schema_memory_ids(payload) -> list[int]:
+    """Collect schema memory IDs from nested workflow/tool results."""
+    found = []
+
+    def _walk(value):
+        if isinstance(value, dict):
+            if "id" in value and isinstance(value.get("id"), int) and (
+                    "schema_type" in value or "relation_pattern" in value or "transfer_success_rate" in value):
+                found.append(int(value["id"]))
+            if "memory_id" in value and isinstance(value.get("memory_id"), int) and (
+                    "schema_type" in value or "canonical_statement" in value or "relation_pattern" in value):
+                found.append(int(value["memory_id"]))
+            if "schema_memory_id" in value and isinstance(value.get("schema_memory_id"), int):
+                found.append(int(value["schema_memory_id"]))
+            for nested in value.values():
+                _walk(nested)
+        elif isinstance(value, list):
+            for item in value:
+                _walk(item)
+
+    _walk(payload)
+    unique = []
+    seen = set()
+    for item in found:
+        if item in seen:
+            continue
+        seen.add(item)
+        unique.append(item)
+    return unique
+
+
+def _workflow_session_id(workflow_name: str, args: dict) -> str:
+    """Resolve the session bucket used for schema handoff persistence."""
+    explicit = (args.get("session_id") or "").strip()
+    if explicit:
+        return explicit
+    domain = (args.get("domain") or "general").strip()
+    task = (args.get("goal") or args.get("task_description") or "").strip().lower()
+    task_slug = re.sub(r"[^a-z0-9]+", "_", task)[:80].strip("_") or "task"
+    return f"workflow:{workflow_name}:{domain}:{task_slug}"
+
+
+def _store_recent_schema_ids(session_id: str, schema_ids: list[int]) -> None:
+    if not session_id:
+        return
+    payload = json.dumps({"schema_ids": schema_ids})
+    db().wm_set(session_id, "recent_schema_ids", payload, relevance=1.0)
+
+
+def _load_recent_schema_ids(session_id: str) -> list[int]:
+    if not session_id:
+        return []
+    for item in db().wm_get(session_id):
+        content = item.get("content", "")
+        try:
+            parsed = json.loads(content)
+        except Exception:
+            continue
+        if parsed.get("key") != "recent_schema_ids":
+            continue
+        value = parsed.get("value")
+        try:
+            inner = json.loads(value) if isinstance(value, str) else value
+        except Exception:
+            inner = {}
+        schema_ids = inner.get("schema_ids", [])
+        return [int(v) for v in schema_ids if str(v).strip()]
+    return []
+
+
+def _persist_tool_schema_handoff(tool_name: str, args: dict, payload: dict) -> list[int]:
+    """Persist matched schema IDs for direct tool calls when session_id is provided."""
+    session_id = (args.get("session_id") or "").strip()
+    if not session_id:
+        return []
+    schema_ids = _collect_schema_memory_ids(payload)
+    if schema_ids:
+        _store_recent_schema_ids(session_id, schema_ids)
+        bucket_id = _workflow_session_id(tool_name, args)
+        if bucket_id != session_id:
+            _store_recent_schema_ids(bucket_id, schema_ids)
+    return schema_ids
+
+
 @tool("analogical_transfer",
       "Find structurally similar problems across projects and transfer solutions. "
       "Uses Gentner's structure mapping: matches relationships, not just surface features. "
@@ -7402,14 +7872,16 @@ def tool_experience_replay(args):
        "domain": {"type": "string",
                   "description": "Problem domain: build, test, security, automation, ui, data"},
        "source_project": {"type": "string",
-                          "description": "Specific project to search (optional, searches all if empty)"}},
+                          "description": "Specific project to search (optional, searches all if empty)"},
+       "session_id": {"type": "string",
+                      "description": "Optional stable session identifier for persisting matched schema handoff"}},
       ["problem_description"])
 def tool_analogical_transfer(args):
     problem = args["problem_description"]
     domain = args.get("domain", "")
     source_project = args.get("source_project", "")
 
-    # Step 1: Extract structural features (relationships, not surface)
+    # Step 1: Extract structural features (relationships and roles, not markers alone)
     structural_keywords = {
         "build": ["dependency", "order", "link", "compile", "include", "missing"],
         "test": ["mock", "assert", "fixture", "coverage", "flaky", "isolation"],
@@ -7423,6 +7895,19 @@ def tool_analogical_transfer(args):
     search_words = [w.lower() for w in problem.split() if len(w) >= 3]
     if domain and domain in structural_keywords:
         search_words.extend(structural_keywords[domain])
+    problem_patterns = _extract_relation_patterns(problem, domain)
+    dominant_relation = problem_patterns[0]["relation"] if problem_patterns else None
+
+    matched_schemas = []
+    try:
+        matched_schemas = db().recall_schema_memories(
+            query=problem,
+            schema_type=dominant_relation,
+            domain_scope=domain or None,
+            max_results=3,
+        )
+    except Exception:
+        matched_schemas = []
 
     # Step 2: Search across all projects
     try:
@@ -7436,62 +7921,55 @@ def tool_analogical_transfer(args):
     except Exception:
         cross_results = []
 
-    # Step 3: Score by structural similarity (relationship matching)
+    # Step 3: Score by structural similarity first, then resolution evidence, then lexical overlap
     analogies = []
-    problem_lower = problem.lower()
-
-    # Extract relationship patterns from problem
-    relationship_patterns = []
-    rel_markers = [
-        ("causes", ["causes", "leads to", "results in", "breaks"]),
-        ("depends_on", ["depends on", "requires", "needs", "uses"]),
-        ("fixed_by", ["fixed by", "solved by", "resolved with", "workaround"]),
-        ("similar_to", ["similar to", "like", "same as", "analogous"]),
-    ]
-    for rel_name, markers in rel_markers:
-        if any(m in problem_lower for m in markers):
-            relationship_patterns.append(rel_name)
 
     for m in cross_results:
         content = (m.get("content") or "").lower()
         title = (m.get("title") or "").lower()
         combined = f"{title} {content}"
+        candidate_patterns = _extract_relation_patterns(combined, domain)
+        structural_score, mappings = _score_structural_fit(problem_patterns, candidate_patterns)
+        resolution_score = _resolution_evidence_score(m)
+        lexical_score = _lexical_overlap_score(problem, combined)
+        schema_bonus = 0.0
+        if dominant_relation and any(
+                schema.get("schema_type") == dominant_relation for schema in matched_schemas):
+            if any(p.get("relation") == dominant_relation for p in candidate_patterns):
+                schema_bonus = 0.08
 
-        # Surface similarity (keyword overlap)
-        surface_score = m.get("_score", 0)
+        total_score = (
+            structural_score * 0.55 +
+            resolution_score * 0.30 +
+            lexical_score * 0.15 +
+            schema_bonus
+        )
 
-        # Structural similarity (relationship overlap)
-        structural_score = 0
-        for rel_name, markers in rel_markers:
-            if any(marker in combined for marker in markers):
-                if rel_name in relationship_patterns:
-                    structural_score += 0.3  # Same relationship type
-                else:
-                    structural_score += 0.1  # Different but relevant relationship
-
-        # Domain match bonus
-        domain_score = 0.2 if domain and domain.lower() in combined else 0
-
-        # Resolution indicator (has a solution to transfer)
-        has_resolution = any(w in combined for w in
-                           ["fixed", "resolved", "solution", "workaround", "works"])
-        resolution_bonus = 0.3 if has_resolution else 0
-
-        total_score = surface_score + structural_score + domain_score + resolution_bonus
-
-        if total_score > 0.3:
+        if total_score > 0.2:
             analogy = {
                 "source_memory_id": m["id"],
                 "source_title": m.get("title", ""),
                 "source_project": m.get("project_scope", "unknown"),
                 "content_preview": (m.get("content") or "")[:200],
-                "surface_similarity": round(surface_score, 3),
+                "lexical_similarity": round(lexical_score, 3),
                 "structural_similarity": round(structural_score, 3),
+                "resolution_evidence": round(resolution_score, 3),
                 "total_score": round(total_score, 3),
-                "has_resolution": has_resolution,
+                "has_resolution": resolution_score >= 0.45,
                 "memory_type": m.get("memory_type"),
+                "matched_relation_patterns": [p.get("relation") for p in candidate_patterns],
+                "role_mapping": mappings[0] if mappings else {},
+                "confidence_notes": _build_analogy_confidence_notes(
+                    structural_score, resolution_score, lexical_score, candidate_patterns),
             }
-            if has_resolution:
+            if matched_schemas:
+                analogy["matched_schema"] = {
+                    "memory_id": matched_schemas[0]["id"],
+                    "schema_type": matched_schemas[0].get("schema_type"),
+                    "canonical_statement": matched_schemas[0].get("canonical_statement"),
+                    "relation_pattern": matched_schemas[0].get("relation_pattern"),
+                }
+            if analogy["has_resolution"]:
                 # Extract the solution part
                 for marker in ["fixed by", "solution:", "workaround:", "resolved with",
                               "the fix was", "solved by"]:
@@ -7513,21 +7991,40 @@ def tool_analogical_transfer(args):
                 f"Strongest analogy from {best['source_project']}: "
                 f"'{best['source_title']}' — try adapting this solution."
             )
-        if best["structural_similarity"] > best["surface_similarity"]:
+        if best["structural_similarity"] > best["lexical_similarity"]:
             recommendations.append(
                 "Structural similarity is high — the underlying pattern may be the same "
                 "even if surface details differ."
             )
+        if best.get("matched_schema"):
+            recommendations.append(
+                f"Matched schema: {best['matched_schema']['schema_type']} — "
+                f"{best['matched_schema']['canonical_statement']}"
+            )
     if not top_analogies:
         recommendations.append("No strong analogies found. This may be a novel problem.")
 
-    return {
+    result = {
         "status": "ok",
         "analogies_found": len(top_analogies),
         "analogies": top_analogies,
-        "relationship_patterns_in_problem": relationship_patterns,
+        "relationship_patterns_in_problem": [p["relation"] for p in problem_patterns],
+        "matched_schemas": [
+            {
+                "memory_id": schema["id"],
+                "schema_type": schema.get("schema_type"),
+                "canonical_statement": schema.get("canonical_statement"),
+                "relation_pattern": schema.get("relation_pattern"),
+                "transfer_success_rate": schema.get("transfer_success_rate"),
+            }
+            for schema in matched_schemas
+        ],
         "recommendations": recommendations,
     }
+    schema_ids = _persist_tool_schema_handoff("analogical_transfer", args, result)
+    if schema_ids:
+        result["persisted_schema_ids"] = schema_ids
+    return result
 
 
 # ═══════════════════════════════════════════════════════════════════════

@@ -211,6 +211,86 @@ class TestWizardDb(unittest.TestCase):
             mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
             self.assertEqual(mode, "wal")
 
+    def test_save_and_recall_schema_memory(self):
+        """Schema memories persist metadata and connect to grounded examples."""
+        positive_id = wizard_db.save_memory(
+            "procedural",
+            "Pin protobuf version",
+            "Build break was fixed by pinning protobuf and regenerating generated files.",
+            category="build",
+            db_path=self.db_path,
+        )
+        negative_id = wizard_db.save_memory(
+            "episodic",
+            "Wrong analogy",
+            "A UI repaint issue did not match the dependency mismatch pattern.",
+            category="ui",
+            db_path=self.db_path,
+        )
+
+        schema = wizard_db.save_schema_memory(
+            schema_type="depends_on",
+            canonical_statement="Build success depends on dependency compatibility.",
+            relation_pattern="artifact depends_on compatible dependency",
+            roles=["artifact", "dependency"],
+            positive_examples=[positive_id],
+            negative_examples=[negative_id],
+            domain_scope="build",
+            provenance=["unit-test"],
+            db_path=self.db_path,
+        )
+
+        self.assertEqual(schema["memory_type"], "schema")
+        self.assertEqual(schema["schema_type"], "depends_on")
+        self.assertEqual(schema["role_labels"], ["artifact", "dependency"])
+        self.assertEqual(schema["positive_examples"], [positive_id])
+        self.assertEqual(schema["negative_examples"], [negative_id])
+
+        recalled = wizard_db.recall_schema_memories(
+            query="dependency compatibility",
+            schema_type="depends_on",
+            domain_scope="build",
+            db_path=self.db_path,
+        )
+        self.assertEqual(len(recalled), 1)
+        self.assertEqual(recalled[0]["id"], schema["id"])
+
+        neighbors = wizard_db.get_neighbors(schema["id"], db_path=self.db_path)
+        relationships = {(n["target_id"], n["relationship"]) for n in neighbors if n["direction"] == "outgoing"}
+        self.assertIn((positive_id, "schema_example"), relationships)
+        self.assertIn((negative_id, "schema_counterexample"), relationships)
+
+    def test_record_schema_outcome_updates_transfer_rate(self):
+        """Schema outcome logging updates calibration counters."""
+        example_id = wizard_db.save_memory(
+            "episodic",
+            "Migration fix",
+            "Data migration was fixed by applying the schema in dependency order.",
+            category="data",
+            db_path=self.db_path,
+        )
+        schema = wizard_db.save_schema_memory(
+            schema_type="fixed_by",
+            canonical_statement="Migration failures are often fixed by restoring dependency order.",
+            relation_pattern="failure fixed_by dependency-order correction",
+            roles=["failure", "fix"],
+            domain_scope="data",
+            db_path=self.db_path,
+        )
+
+        updated = wizard_db.record_schema_outcome(
+            schema["id"], success=True, example_memory_id=example_id, db_path=self.db_path
+        )
+        updated = wizard_db.record_schema_outcome(
+            schema["id"], success=False, example_memory_id=example_id, db_path=self.db_path
+        )
+
+        self.assertEqual(updated["transfer_success_count"], 1)
+        self.assertEqual(updated["transfer_failure_count"], 1)
+        self.assertAlmostEqual(updated["transfer_success_rate"], 0.5)
+        self.assertIn(example_id, updated["positive_examples"])
+        self.assertIn(example_id, updated["negative_examples"])
+
     # ── Team recovery tests ──────────────────────────────────────────
 
     def test_extension_snapshot_includes_team_events(self):

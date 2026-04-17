@@ -257,6 +257,391 @@ class TestInstanceToolsWithDb(unittest.TestCase):
         msgs = wizard_db.get_unread_messages("incoming", db_path=self.db_path)
         self.assertEqual(len(msgs), 0)
 
+    def test_prepare_context_includes_schema_briefing(self):
+        """prepare_context surfaces schema memories before raw recall."""
+        wizard_db.save_schema_memory(
+            schema_type="depends_on",
+            canonical_statement="Build stability depends on dependency compatibility.",
+            relation_pattern="artifact depends_on dependency compatibility",
+            roles=["artifact", "dependency"],
+            domain_scope="build",
+            db_path=self.db_path,
+        )
+
+        result = wizard_mcp_server.tool_prepare_context({
+            "task_description": "Fix a build dependency compatibility problem",
+            "domain": "build",
+        })
+
+        self.assertEqual(result["status"], "ok")
+        self.assertTrue(result["briefing"]["schemas"])
+        self.assertEqual(result["briefing"]["schemas"][0]["schema_type"], "depends_on")
+
+    def test_analogical_transfer_returns_schema_and_role_mapping(self):
+        """analogical_transfer explains matched relation patterns, not just overlap."""
+        wizard_db.save_schema_memory(
+            schema_type="depends_on",
+            canonical_statement="Build stability depends on dependency compatibility.",
+            relation_pattern="artifact depends_on dependency compatibility",
+            roles=["artifact", "dependency"],
+            domain_scope="build",
+            db_path=self.db_path,
+        )
+        wizard_db.save_memory(
+            "procedural",
+            "Protobuf mismatch fix",
+            "The CI build depends on a compatible protobuf version and was fixed by pinning "
+            "protobuf 5.0, regenerating sources, and rebuilding.",
+            category="build",
+            project_scope="Cognos",
+            db_path=self.db_path,
+        )
+
+        result = wizard_mcp_server.tool_analogical_transfer({
+            "problem_description": "Our current CI build depends on the right protobuf version "
+                                   "and the mismatch is breaking linking.",
+            "domain": "build",
+        })
+
+        self.assertEqual(result["status"], "ok")
+        self.assertGreaterEqual(result["analogies_found"], 1)
+        self.assertTrue(result["matched_schemas"])
+        best = result["analogies"][0]
+        self.assertEqual(best["matched_schema"]["schema_type"], "depends_on")
+        self.assertEqual(best["role_mapping"]["relation"], "depends_on")
+        self.assertIn("relation structure matched explicitly", best["confidence_notes"])
+
+    def test_abductive_explain_returns_schema_templates(self):
+        """abductive_explain should expose schema-backed hypotheses."""
+        wizard_db.save_schema_memory(
+            schema_type="fixed_by",
+            canonical_statement="Linker failures are often fixed by restoring dependency order.",
+            relation_pattern="failure fixed_by dependency-order correction",
+            roles=["failure", "fix"],
+            domain_scope="build",
+            db_path=self.db_path,
+        )
+
+        result = wizard_mcp_server.tool_abductive_explain({
+            "observations": ["The linker failure was resolved by rebuilding dependencies in order."],
+            "context": "CI build issue after dependency upgrade",
+            "domain": "build",
+            "max_hypotheses": 4,
+        })
+
+        self.assertEqual(result["status"], "ok")
+        self.assertTrue(result["matched_schemas"])
+        self.assertTrue(any("schema_template" in h for h in result["hypotheses"]))
+        schema_hypothesis = next(h for h in result["hypotheses"] if "schema_template" in h)
+        self.assertEqual(schema_hypothesis["schema_template"]["schema_type"], "fixed_by")
+
+    def test_abductive_explain_persists_schema_handoff_with_session_id(self):
+        """Direct abductive_explain calls should persist matched schema IDs when session_id is provided."""
+        schema = wizard_db.save_schema_memory(
+            schema_type="fixed_by",
+            canonical_statement="Linker failures are often fixed by restoring dependency order.",
+            relation_pattern="failure fixed_by dependency-order correction",
+            roles=["failure", "fix"],
+            domain_scope="build",
+            db_path=self.db_path,
+        )
+
+        result = wizard_mcp_server.tool_abductive_explain({
+            "observations": ["The linker failure was resolved by restoring dependency order."],
+            "context": "CI build issue",
+            "domain": "build",
+            "session_id": "direct-abductive",
+        })
+
+        self.assertEqual(result["status"], "ok")
+        self.assertIn(schema["id"], result["persisted_schema_ids"])
+
+    def test_counterfactual_reason_returns_matched_schemas(self):
+        """counterfactual_reason should use schemas as causal templates."""
+        wizard_db.save_schema_memory(
+            schema_type="depends_on",
+            canonical_statement="A successful build depends on compatible library versions.",
+            relation_pattern="build depends_on library compatibility",
+            roles=["build", "library version"],
+            domain_scope="build",
+            db_path=self.db_path,
+        )
+
+        result = wizard_mcp_server.tool_counterfactual_reason({
+            "observed_outcome": "The build failed after upgrading protobuf.",
+            "what_if": "What if the library version had stayed compatible?",
+            "context": "Linking started failing in CI",
+            "domain": "build",
+        })
+
+        self.assertEqual(result["status"], "ok")
+        self.assertTrue(result["matched_schemas"])
+        self.assertTrue(any(o.get("confidence") == "schema-guided"
+                            for o in result["alternative_outcomes"]))
+
+    def test_counterfactual_reason_persists_schema_handoff_with_session_id(self):
+        """Direct counterfactual calls should persist matched schema IDs when session_id is provided."""
+        schema = wizard_db.save_schema_memory(
+            schema_type="depends_on",
+            canonical_statement="A successful build depends on compatible library versions.",
+            relation_pattern="build depends_on library compatibility",
+            roles=["build", "library version"],
+            domain_scope="build",
+            db_path=self.db_path,
+        )
+
+        result = wizard_mcp_server.tool_counterfactual_reason({
+            "observed_outcome": "The build failed after upgrading protobuf.",
+            "what_if": "What if the library version had stayed compatible?",
+            "context": "Linking started failing in CI",
+            "domain": "build",
+            "session_id": "direct-counterfactual",
+        })
+
+        self.assertEqual(result["status"], "ok")
+        self.assertIn(schema["id"], result["persisted_schema_ids"])
+
+    def test_error_diagnosis_returns_schema_matches(self):
+        """error_diagnosis should surface matched schemas before generic hypotheses."""
+        wizard_db.save_schema_memory(
+            schema_type="depends_on",
+            canonical_statement="Linking success depends on dependency version compatibility.",
+            relation_pattern="link step depends_on dependency compatibility",
+            roles=["link step", "dependency version"],
+            domain_scope="build",
+            db_path=self.db_path,
+        )
+
+        result = wizard_mcp_server.tool_error_diagnosis({
+            "error_text": "undefined reference errors after protobuf upgrade",
+            "context": "CI link step started failing after dependency bump",
+            "domain": "build",
+        })
+
+        self.assertEqual(result["status"], "ok")
+        self.assertTrue(result["schemas"])
+        self.assertIn("Schema match:", result["recommendation"])
+
+    def test_error_diagnosis_persists_schema_handoff_with_session_id(self):
+        """Direct error diagnosis calls should persist matched schema IDs when session_id is provided."""
+        schema = wizard_db.save_schema_memory(
+            schema_type="depends_on",
+            canonical_statement="Linking success depends on dependency version compatibility.",
+            relation_pattern="link step depends_on dependency compatibility",
+            roles=["link step", "dependency version"],
+            domain_scope="build",
+            db_path=self.db_path,
+        )
+
+        result = wizard_mcp_server.tool_error_diagnosis({
+            "error_text": "undefined reference errors after protobuf upgrade",
+            "context": "CI link step started failing after dependency bump",
+            "domain": "build",
+            "session_id": "direct-error",
+        })
+
+        self.assertEqual(result["status"], "ok")
+        self.assertIn(schema["id"], result["persisted_schema_ids"])
+
+    def test_record_schema_outcome_tool_updates_transfer_stats(self):
+        """record_schema_outcome should calibrate schema trust directly."""
+        schema = wizard_db.save_schema_memory(
+            schema_type="fixed_by",
+            canonical_statement="Link failures are fixed by restoring dependency order.",
+            relation_pattern="failure fixed_by dependency-order correction",
+            roles=["failure", "fix"],
+            domain_scope="build",
+            db_path=self.db_path,
+        )
+
+        result = wizard_mcp_server.tool_record_schema_outcome({
+            "schema_memory_id": schema["id"],
+            "outcome": "success",
+            "note": "Direct calibration from tool test",
+        })
+
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["schema_type"], "fixed_by")
+        self.assertEqual(result["transfer_success_count"], 1)
+        self.assertEqual(result["transfer_failure_count"], 0)
+        self.assertEqual(result["transfer_success_rate"], 1.0)
+
+    def test_record_schema_outcome_can_consume_recent_session_handoff(self):
+        """record_schema_outcome should reuse recent persisted schema IDs from session_id."""
+        schema = wizard_db.save_schema_memory(
+            schema_type="depends_on",
+            canonical_statement="Build stability depends on dependency compatibility.",
+            relation_pattern="artifact depends_on dependency compatibility",
+            roles=["artifact", "dependency"],
+            domain_scope="build",
+            db_path=self.db_path,
+        )
+        wizard_db.save_memory(
+            "procedural",
+            "Protobuf mismatch fix",
+            "The CI build depends on a compatible protobuf version and was fixed by pinning "
+            "protobuf 5.0, regenerating sources, and rebuilding.",
+            category="build",
+            project_scope="Cognos",
+            db_path=self.db_path,
+        )
+
+        handoff = wizard_mcp_server.tool_analogical_transfer({
+            "problem_description": "Our CI build depends on the right protobuf version and the mismatch breaks linking.",
+            "domain": "build",
+            "session_id": "record-via-session",
+        })
+        self.assertIn(schema["id"], handoff["persisted_schema_ids"])
+
+        result = wizard_mcp_server.tool_record_schema_outcome({
+            "session_id": "record-via-session",
+            "outcome": "success",
+            "note": "Recorded without manually copying schema IDs",
+        })
+
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["schema_memory_id"], schema["id"])
+        self.assertEqual(result["transfer_success_count"], 1)
+        self.assertEqual(len(result["updated_schemas"]), 1)
+
+    def test_analogical_transfer_persists_schema_handoff_with_session_id(self):
+        """Direct analogical_transfer calls should persist matched schema IDs when session_id is provided."""
+        schema = wizard_db.save_schema_memory(
+            schema_type="depends_on",
+            canonical_statement="Build stability depends on dependency compatibility.",
+            relation_pattern="artifact depends_on dependency compatibility",
+            roles=["artifact", "dependency"],
+            domain_scope="build",
+            db_path=self.db_path,
+        )
+        wizard_db.save_memory(
+            "procedural",
+            "Protobuf mismatch fix",
+            "The CI build depends on a compatible protobuf version and was fixed by pinning "
+            "protobuf 5.0, regenerating sources, and rebuilding.",
+            category="build",
+            project_scope="Cognos",
+            db_path=self.db_path,
+        )
+
+        result = wizard_mcp_server.tool_analogical_transfer({
+            "problem_description": "Our CI build depends on the right protobuf version and the mismatch breaks linking.",
+            "domain": "build",
+            "session_id": "direct-analogy",
+        })
+
+        self.assertEqual(result["status"], "ok")
+        self.assertIn(schema["id"], result["persisted_schema_ids"])
+
+    def test_after_success_workflow_records_schema_outcomes(self):
+        """after_success workflow should log schema-guided wins when schema IDs are supplied."""
+        schema = wizard_db.save_schema_memory(
+            schema_type="depends_on",
+            canonical_statement="Build success depends on compatible dependency versions.",
+            relation_pattern="build depends_on dependency compatibility",
+            roles=["build", "dependency version"],
+            domain_scope="build",
+            db_path=self.db_path,
+        )
+
+        result = wizard_mcp_server.tool_run_cognitive_workflow({
+            "workflow": "after_success",
+            "task_description": "Fix protobuf linker issue",
+            "domain": "build",
+            "goal": "Restore CI build",
+            "steps_taken": ["Pin protobuf version", "Regenerate sources", "Rebuild"],
+            "lesson_learned": "Dependency compatibility mattered more than code changes.",
+            "schema_memory_ids": [schema["id"]],
+            "schema_outcome": "success",
+        })
+
+        self.assertEqual(result["status"], "ok")
+        self.assertIn("schema_outcomes", result)
+        self.assertEqual(len(result["schema_outcomes"]), 1)
+        self.assertEqual(result["schema_outcomes"][0]["transfer_success_count"], 1)
+
+    def test_on_error_workflow_collects_schema_ids_from_diagnosis(self):
+        """on_error should expose reusable schema IDs from the diagnosis bundle."""
+        schema = wizard_db.save_schema_memory(
+            schema_type="depends_on",
+            canonical_statement="Linking depends on dependency version compatibility.",
+            relation_pattern="link step depends_on dependency compatibility",
+            roles=["link step", "dependency version"],
+            domain_scope="build",
+            db_path=self.db_path,
+        )
+
+        result = wizard_mcp_server.tool_run_cognitive_workflow({
+            "workflow": "on_error",
+            "task_description": "undefined reference errors after protobuf upgrade",
+            "domain": "build",
+            "current_state": "CI link step failing after dependency bump",
+        })
+
+        self.assertEqual(result["status"], "ok")
+        self.assertIn("diagnosis", result)
+        self.assertIn(schema["id"], result["matched_schema_ids"])
+
+    def test_full_task_workflow_collects_schema_ids_from_context(self):
+        """full_task should expose schema IDs from prepare_context for later after_success reuse."""
+        schema = wizard_db.save_schema_memory(
+            schema_type="depends_on",
+            canonical_statement="Build stability depends on dependency compatibility.",
+            relation_pattern="artifact depends_on dependency compatibility",
+            roles=["artifact", "dependency"],
+            domain_scope="build",
+            db_path=self.db_path,
+        )
+
+        result = wizard_mcp_server.tool_run_cognitive_workflow({
+            "workflow": "full_task",
+            "task_description": "Fix a dependency compatibility issue in CI",
+            "domain": "build",
+            "have_read_target": True,
+            "current_state": "completed successfully",
+            "steps_taken": ["Pin dependency", "Rebuild"],
+        })
+
+        self.assertEqual(result["status"], "ok")
+        self.assertIn(schema["id"], result["matched_schema_ids"])
+
+    def test_after_success_workflow_uses_session_schema_handoff(self):
+        """after_success should reuse persisted schema IDs from an earlier workflow in the same session."""
+        schema = wizard_db.save_schema_memory(
+            schema_type="depends_on",
+            canonical_statement="Build success depends on compatible dependency versions.",
+            relation_pattern="build depends_on dependency compatibility",
+            roles=["build", "dependency version"],
+            domain_scope="build",
+            db_path=self.db_path,
+        )
+
+        preflight = wizard_mcp_server.tool_run_cognitive_workflow({
+            "workflow": "full_task",
+            "task_description": "Fix protobuf dependency compatibility in CI",
+            "domain": "build",
+            "session_id": "sess-1",
+            "have_read_target": True,
+            "current_state": "completed successfully",
+            "steps_taken": ["Pin dependency", "Rebuild"],
+        })
+        self.assertIn(schema["id"], preflight["matched_schema_ids"])
+
+        result = wizard_mcp_server.tool_run_cognitive_workflow({
+            "workflow": "after_success",
+            "task_description": "Fix protobuf dependency compatibility in CI",
+            "domain": "build",
+            "session_id": "sess-1",
+            "goal": "Restore CI build",
+            "steps_taken": ["Pin dependency", "Rebuild"],
+            "lesson_learned": "Dependency compatibility mattered more than source changes.",
+        })
+
+        self.assertEqual(result["status"], "ok")
+        self.assertIn(schema["id"], result["matched_schema_ids"])
+        self.assertEqual(len(result.get("schema_outcomes", [])), 1)
+        self.assertEqual(result["schema_outcomes"][0]["transfer_success_count"], 1)
+
     def test_suggest_team_recovery_reads_output_before_reminding(self):
         """Stale workers should be inspected before stronger recovery is applied."""
         team_id, instance_id = self._create_worker_team()

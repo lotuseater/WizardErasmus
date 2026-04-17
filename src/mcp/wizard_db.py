@@ -166,6 +166,29 @@ CREATE INDEX IF NOT EXISTS idx_edges_source ON memory_edges(source_id);
 CREATE INDEX IF NOT EXISTS idx_edges_target ON memory_edges(target_id);
 CREATE INDEX IF NOT EXISTS idx_edges_weight ON memory_edges(weight DESC);
 
+-- ── Relational schemas: reusable abstractions above individual memories ──
+CREATE TABLE IF NOT EXISTS schema_memories (
+    memory_id INTEGER PRIMARY KEY,
+    schema_type TEXT NOT NULL,
+    role_labels TEXT DEFAULT '[]',
+    relation_pattern TEXT,
+    canonical_statement TEXT NOT NULL,
+    positive_examples TEXT DEFAULT '[]',
+    negative_examples TEXT DEFAULT '[]',
+    transfer_success_count INTEGER DEFAULT 0,
+    transfer_failure_count INTEGER DEFAULT 0,
+    transfer_success_rate REAL DEFAULT 0.5,
+    domain_scope TEXT,
+    provenance TEXT DEFAULT '[]',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    FOREIGN KEY (memory_id) REFERENCES structured_memory(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_schema_type ON schema_memories(schema_type);
+CREATE INDEX IF NOT EXISTS idx_schema_domain ON schema_memories(domain_scope);
+CREATE INDEX IF NOT EXISTS idx_schema_success_rate ON schema_memories(transfer_success_rate DESC);
+
 -- ── Working memory: session-scoped, ~7 items like human WM ──────────
 CREATE TABLE IF NOT EXISTS working_memory (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -862,6 +885,40 @@ def _decay_rate_for_type(memory_type: str) -> float:
     return _TYPE_DECAY_RATES.get((memory_type or "").lower(), 0.1)
 
 
+def _json_list(value) -> list:
+    """Normalize JSON-backed list fields to a list."""
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return value
+    if isinstance(value, tuple):
+        return list(value)
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return []
+        try:
+            parsed = json.loads(value)
+            if isinstance(parsed, list):
+                return parsed
+        except json.JSONDecodeError:
+            return [value]
+    return [value]
+
+
+def _unique_list(values) -> list:
+    """Deduplicate while preserving order."""
+    seen = set()
+    result = []
+    for item in _json_list(values):
+        key = json.dumps(item, sort_keys=True) if isinstance(item, (dict, list)) else str(item)
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(item)
+    return result
+
+
 def save_memory(memory_type: str, title: str, content: str,
                 category: str = None, keywords: str = None,
                 confidence: float = 0.8, project_scope: str = None,
@@ -919,6 +976,218 @@ def save_memory(memory_type: str, title: str, content: str,
                 pass
 
         return rowid
+
+
+def get_schema_memory(memory_id: int, db_path: str = None) -> Optional[dict]:
+    """Fetch a schema memory and its structured-memory payload."""
+    with get_db(db_path) as conn:
+        row = conn.execute(
+            "SELECT sm.*, sc.schema_type, sc.role_labels, sc.relation_pattern, "
+            "sc.canonical_statement, sc.positive_examples, sc.negative_examples, "
+            "sc.transfer_success_count, sc.transfer_failure_count, "
+            "sc.transfer_success_rate, sc.domain_scope, sc.provenance "
+            "FROM structured_memory sm "
+            "JOIN schema_memories sc ON sc.memory_id = sm.id "
+            "WHERE sm.id = ?",
+            (memory_id,)
+        ).fetchone()
+        if not row:
+            return None
+        result = dict(row)
+        result.pop("embedding", None)
+        for key in ("role_labels", "positive_examples", "negative_examples", "provenance"):
+            result[key] = _json_list(result.get(key))
+        return result
+
+
+def save_schema_memory(schema_type: str, canonical_statement: str,
+                       relation_pattern: str = None, roles: list[str] = None,
+                       positive_examples: list[int] = None,
+                       negative_examples: list[int] = None,
+                       domain_scope: str = None, confidence: float = 0.7,
+                       provenance: list[str] = None,
+                       project_scope: str = None,
+                       source: str = "schema_induction",
+                       db_path: str = None) -> dict:
+    """Create or update a reusable relation schema backed by structured_memory."""
+    now = int(time.time() * 1000)
+    roles = _unique_list(roles)
+    positive_examples = [int(v) for v in _unique_list(positive_examples) if str(v).strip()]
+    negative_examples = [int(v) for v in _unique_list(negative_examples) if str(v).strip()]
+    provenance = _unique_list(provenance)
+    schema_type = (schema_type or "").strip()
+    canonical_statement = (canonical_statement or "").strip()
+    relation_pattern = (relation_pattern or "").strip() or None
+    domain_scope = (domain_scope or "").strip() or None
+    if not schema_type or not canonical_statement:
+        raise ValueError("schema_type and canonical_statement are required")
+
+    title = f"{schema_type} schema"
+    content_parts = [canonical_statement]
+    if relation_pattern:
+        content_parts.append(f"Pattern: {relation_pattern}")
+    if roles:
+        content_parts.append(f"Roles: {', '.join(roles)}")
+    content = "\n".join(content_parts)
+    keywords = ",".join(_unique_list([schema_type, domain_scope, *roles]))
+
+    with get_db(db_path) as conn:
+        existing = conn.execute(
+            "SELECT memory_id, role_labels, positive_examples, negative_examples, provenance "
+            "FROM schema_memories WHERE schema_type = ? AND canonical_statement = ? "
+            "AND COALESCE(domain_scope, '') = COALESCE(?, '')",
+            (schema_type, canonical_statement, domain_scope)
+        ).fetchone()
+
+    if existing:
+        memory_id = existing["memory_id"]
+        merged_roles = _unique_list(_json_list(existing["role_labels"]) + roles)
+        merged_pos = _unique_list(_json_list(existing["positive_examples"]) + positive_examples)
+        merged_neg = _unique_list(_json_list(existing["negative_examples"]) + negative_examples)
+        merged_prov = _unique_list(_json_list(existing["provenance"]) + provenance)
+        with get_db(db_path) as conn:
+            conn.execute(
+                "UPDATE structured_memory SET title = ?, content = ?, keywords = ?, "
+                "confidence = MAX(confidence, ?), category = ?, project_scope = COALESCE(project_scope, ?), "
+                "source = COALESCE(source, ?) WHERE id = ?",
+                (title, content, keywords, confidence, "relation_schema", project_scope, source, memory_id)
+            )
+            conn.execute(
+                "UPDATE schema_memories SET role_labels = ?, relation_pattern = ?, "
+                "positive_examples = ?, negative_examples = ?, domain_scope = COALESCE(?, domain_scope), "
+                "provenance = ?, updated_at = ? WHERE memory_id = ?",
+                (
+                    json.dumps(merged_roles),
+                    relation_pattern,
+                    json.dumps(merged_pos),
+                    json.dumps(merged_neg),
+                    domain_scope,
+                    json.dumps(merged_prov),
+                    now,
+                    memory_id,
+                )
+            )
+    else:
+        memory_id = save_memory(
+            memory_type="schema",
+            title=title,
+            content=content,
+            category="relation_schema",
+            keywords=keywords,
+            confidence=confidence,
+            project_scope=project_scope,
+            source=source,
+            db_path=db_path,
+        )
+        with get_db(db_path) as conn:
+            conn.execute(
+                "INSERT INTO schema_memories "
+                "(memory_id, schema_type, role_labels, relation_pattern, canonical_statement, "
+                "positive_examples, negative_examples, domain_scope, provenance, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    memory_id,
+                    schema_type,
+                    json.dumps(roles),
+                    relation_pattern,
+                    canonical_statement,
+                    json.dumps(positive_examples),
+                    json.dumps(negative_examples),
+                    domain_scope,
+                    json.dumps(provenance),
+                    now,
+                    now,
+                )
+            )
+
+    for example_id in positive_examples:
+        add_edge(memory_id, example_id, "schema_example", weight=1.4, db_path=db_path)
+        add_edge(example_id, memory_id, "instantiates_schema", weight=1.1, db_path=db_path)
+    for example_id in negative_examples:
+        add_edge(memory_id, example_id, "schema_counterexample", weight=1.1, db_path=db_path)
+        add_edge(example_id, memory_id, "counterexample_to_schema", weight=0.9, db_path=db_path)
+
+    return get_schema_memory(memory_id, db_path)
+
+
+def recall_schema_memories(query: str = None, schema_type: str = None,
+                           domain_scope: str = None, max_results: int = 5,
+                           db_path: str = None) -> list[dict]:
+    """Recall reusable schemas, preferring structurally-relevant matches."""
+    seed_query = query or schema_type or domain_scope
+    candidates = recall_memories(
+        query=seed_query,
+        memory_type="schema",
+        category="relation_schema",
+        max_results=max_results * 3,
+        db_path=db_path,
+    )
+    results = []
+    for memory in candidates:
+        schema = get_schema_memory(memory["id"], db_path=db_path)
+        if not schema:
+            continue
+        if schema_type and schema.get("schema_type") != schema_type:
+            continue
+        if domain_scope and schema.get("domain_scope") not in (None, "", domain_scope):
+            continue
+        bonus = 0.0
+        if schema_type and schema.get("schema_type") == schema_type:
+            bonus += 0.15
+        if domain_scope and schema.get("domain_scope") == domain_scope:
+            bonus += 0.10
+        schema["_score"] = round(memory.get("_score", memory.get("confidence", 0.0)) + bonus, 6)
+        results.append(schema)
+    results.sort(key=lambda item: item.get("_score", 0.0), reverse=True)
+    return results[:max_results]
+
+
+def record_schema_outcome(schema_memory_id: int, success: bool,
+                          example_memory_id: int = None,
+                          note: str = None,
+                          db_path: str = None) -> dict:
+    """Update transfer calibration for a schema and optionally link an example."""
+    now = int(time.time() * 1000)
+    with get_db(db_path) as conn:
+        row = conn.execute(
+            "SELECT transfer_success_count, transfer_failure_count, positive_examples, negative_examples "
+            "FROM schema_memories WHERE memory_id = ?",
+            (schema_memory_id,)
+        ).fetchone()
+        if not row:
+            raise ValueError(f"Schema memory {schema_memory_id} not found")
+        success_count = int(row["transfer_success_count"] or 0)
+        failure_count = int(row["transfer_failure_count"] or 0)
+        positive_examples = _json_list(row["positive_examples"])
+        negative_examples = _json_list(row["negative_examples"])
+        if success:
+            success_count += 1
+            if example_memory_id is not None:
+                positive_examples = _unique_list(positive_examples + [int(example_memory_id)])
+        else:
+            failure_count += 1
+            if example_memory_id is not None:
+                negative_examples = _unique_list(negative_examples + [int(example_memory_id)])
+        total = success_count + failure_count
+        success_rate = success_count / total if total else 0.5
+        conn.execute(
+            "UPDATE schema_memories SET transfer_success_count = ?, transfer_failure_count = ?, "
+            "transfer_success_rate = ?, positive_examples = ?, negative_examples = ?, updated_at = ? "
+            "WHERE memory_id = ?",
+            (
+                success_count,
+                failure_count,
+                success_rate,
+                json.dumps(positive_examples),
+                json.dumps(negative_examples),
+                now,
+                schema_memory_id,
+            )
+        )
+    if example_memory_id is not None:
+        relation = "schema_validated_by" if success else "schema_failed_on"
+        add_edge(schema_memory_id, int(example_memory_id), relation, weight=1.2, db_path=db_path)
+    return get_schema_memory(schema_memory_id, db_path)
 
 
 def _freshness_score(m: dict, now: int, day_ms: int) -> float:
