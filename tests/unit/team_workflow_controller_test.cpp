@@ -344,6 +344,44 @@ TEST(TeamWorkflowControllerTest, SpawnWorkersHonorsExplicitWorkerCount) {
     EXPECT_EQ(erasmus->children[1].id, "worker-2");
 }
 
+TEST(TeamWorkflowControllerTest, InvalidCyclicPlanIsRejectedBeforeFenrusReview) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Planning;
+    wf.run_mode = TeamRunMode::Full;
+    wf.current_task_utf8 = "Split two lanes with a bad dependency cycle.";
+    wf.target_project_path = "C:/repo/team";
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "planning", {
+            makeAgent("worker-1", "Worker 1", "worker", "waiting"),
+            makeAgent("worker-2", "Worker 2", "worker", "waiting"),
+        }),
+        makeAgent("fenrus", "Fenrus", "leader", "waiting"),
+    };
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.handleCompletedPrompt(
+        "erasmus",
+        "erasmus-plan-1",
+        "WORKER_COUNT: 2\n\n"
+        "Worker 1\n"
+        "Dependencies: Worker 2\n"
+        "- Own the first lane.\n\n"
+        "Worker 2\n"
+        "Dependencies: Worker 1\n"
+        "- Own the second lane.\n");
+
+    EXPECT_FALSE(wf.plan_review_pending);
+    EXPECT_EQ(wf.phase, Phase::Planning);
+    ASSERT_EQ(delegate.dispatches.size(), 1u);
+    EXPECT_EQ(delegate.dispatches[0].agent_id, "erasmus");
+    EXPECT_TRUE(team_app::startsWith(delegate.dispatches[0].tag, "erasmus-adjust-structure-"));
+    EXPECT_NE(delegate.dispatches[0].prompt.find("dependency cycles"), std::string::npos);
+    EXPECT_TRUE(wf.review_gates.empty());
+}
+
 TEST(TeamWorkflowControllerTest, FinishWorkerSubplanReviewCanLaunchDirectWorkerExecution) {
     TeamWorkflowState wf;
     wf.phase = Phase::Execution;

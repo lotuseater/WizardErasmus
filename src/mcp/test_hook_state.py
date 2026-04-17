@@ -159,3 +159,39 @@ def test_stop_hook_clears_state_after_allow_warning(tmp_path, monkeypatch):
     assert "decision" not in result
     assert "without running tests" in result["systemMessage"]
     assert not os.path.exists(hook_utils.session_state_path(cwd, session_id))
+
+
+def test_session_tracker_auto_saves_episodic_on_smart_test(tmp_path, monkeypatch):
+    """PostToolUse on smart_test should write an auto_episodic memory row (#37)."""
+    import wizard_db
+
+    monkeypatch.setattr(hook_utils, "TEMP", str(tmp_path))
+    monkeypatch.setattr(
+        hook_utils,
+        "LEGACY_SESSION_STATE_FILE",
+        str(tmp_path / "claude_cognitive_session.json"),
+    )
+    monkeypatch.setattr(hook_utils, "CONVERSATION_DB", str(tmp_path / "wizard_conversation.db"))
+    monkeypatch.setenv("WIZARD_DB_PATH", str(tmp_path / "wizard.db"))
+
+    event = {
+        "tool_name": "mcp__wizard__smart_test",
+        "tool_input": {"project_path": "."},
+        "tool_output": "== 12 passed, 0 failed in 3.4s ==",
+        "cwd": "C:/Projects/Wizard_Erasmus",
+        "session_id": "sess-episodic",
+    }
+
+    _run_hook(session_tracker_hook, event)
+
+    # Should have written an auto_episodic memory
+    rows = wizard_db.recall_memories(source="auto_episodic", max_results=5)
+    titles = [r["title"] for r in rows]
+    assert any("smart_test success" in t for t in titles), (
+        f"expected smart_test success row; got titles={titles}")
+
+    # Re-firing the identical event within the 10-min window should not duplicate
+    _run_hook(session_tracker_hook, event)
+    rows2 = wizard_db.recall_memories(source="auto_episodic", max_results=10)
+    count_success = sum(1 for r in rows2 if r["title"] == "smart_test success")
+    assert count_success == 1, f"dedup failed: {count_success} rows"

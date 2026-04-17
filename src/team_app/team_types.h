@@ -612,36 +612,67 @@ inline std::string baseAgentIdFromProcess(const std::string& id) {
 inline std::string extractIndexedSection(const std::string& plan,
                                           const std::string& noun,
                                           int index, int max_index) {
-    std::string lower = toLowerCopy(plan);
-    std::vector<std::string> patterns = {
-        noun + " " + std::to_string(index),
-        noun + " #" + std::to_string(index),
-        noun + "-" + std::to_string(index),
+    auto heading_matches = [&](std::string line, int target_index) {
+        line = toLowerCopy(trimCopy(std::move(line)));
+        while (!line.empty() &&
+               (line.front() == '#' || line.front() == '-' || line.front() == '*' || line.front() == '>')) {
+            line = trimCopy(line.substr(1));
+        }
+        for (const auto& pattern : {
+                 std::string(noun + " " + std::to_string(target_index)),
+                 std::string(noun + " #" + std::to_string(target_index)),
+                 std::string(noun + "-" + std::to_string(target_index)),
+             }) {
+            if (!startsWith(line, pattern)) {
+                continue;
+            }
+            if (line.size() == pattern.size()) {
+                return true;
+            }
+            const char next = line[pattern.size()];
+            if (next == ':' || next == '|' || next == '-' ||
+                std::isspace(static_cast<unsigned char>(next)) != 0) {
+                return true;
+            }
+        }
+        return false;
     };
 
     size_t begin = std::string::npos;
-    for (const auto& pattern : patterns) {
-        begin = lower.find(pattern);
-        if (begin != std::string::npos) {
-            break;
-        }
-    }
-    if (begin == std::string::npos) {
-        return {};
-    }
-
     size_t end = plan.size();
-    for (int next = index + 1; next <= max_index; ++next) {
-        for (const auto& pattern : {
-            std::string(noun + " " + std::to_string(next)),
-            std::string(noun + " #" + std::to_string(next)),
-            std::string(noun + "-" + std::to_string(next))
-        }) {
-            size_t pos = lower.find(pattern, begin + 1);
-            if (pos != std::string::npos) {
-                end = std::min(end, pos);
+    size_t line_start = 0;
+
+    while (line_start < plan.size()) {
+        size_t line_end = plan.find('\n', line_start);
+        if (line_end == std::string::npos) {
+            line_end = plan.size();
+        }
+        const std::string line = plan.substr(line_start, line_end - line_start);
+        if (begin == std::string::npos) {
+            if (heading_matches(line, index)) {
+                begin = line_start;
+            }
+        } else {
+            bool found_next = false;
+            for (int next = index + 1; next <= max_index; ++next) {
+                if (heading_matches(line, next)) {
+                    end = line_start;
+                    found_next = true;
+                    break;
+                }
+            }
+            if (found_next) {
+                break;
             }
         }
+        if (line_end == plan.size()) {
+            break;
+        }
+        line_start = line_end + 1;
+    }
+
+    if (begin == std::string::npos || begin >= end) {
+        return {};
     }
     return trimCopy(plan.substr(begin, end - begin));
 }

@@ -39,6 +39,16 @@ BROADCAST_TOOLS = {
     "mcp__wizard__resolve_impasse",   # Impasse resolution
 }
 
+# Tools whose outcomes should be persisted as episodic memory (item #37).
+# Keep this narrow — every save becomes recall noise. Prefer tools whose
+# pass/fail carries session-level meaning over chatty informational tools.
+EPISODIC_OUTCOME_TOOLS = {
+    "mcp__wizard__smart_test",       # test pass/fail is high-value history
+    "mcp__wizard__smart_build",      # build success/fail ditto
+    "mcp__wizard__error_diagnosis",  # error → diagnosis mapping worth recalling
+    "mcp__wizard__analyze_git_diff", # security/quality flags on a commit
+}
+
 # Bash commands that count as "manual test"
 TEST_COMMANDS = ["pytest", "ctest", "jest", "cargo test", "go test", "npm test", "yarn test"]
 BUILD_COMMANDS = ["cmake --build", "make", "ninja", "cargo build", "msbuild", "dotnet build"]
@@ -128,6 +138,10 @@ def main():
         # Auto-broadcast shareable knowledge to peer instances
         if tool_name in BROADCAST_TOOLS:
             _auto_broadcast_knowledge(tool_name, tool_input, event, cwd, session_id)
+
+        # Auto-save high-signal tool outcomes as episodic memories (item #37)
+        if tool_name in EPISODIC_OUTCOME_TOOLS:
+            _auto_save_tool_outcome(tool_name, tool_input, event, cwd, session_id)
 
         state["last_tool"] = tool_name
         save_session_state(state, cwd, session_id)
@@ -349,6 +363,81 @@ def _auto_broadcast_knowledge(tool_name: str, tool_input: dict, event: dict,
                 broadcast_type="alert",
                 message=f"Impasse resolved: {goal}",
             )
+    except Exception:
+        pass  # Never fail the hook
+
+
+def _summarize_outcome(tool_name: str, output: str) -> tuple[str, str, str]:
+    """Return (title, content, keywords) for an episodic outcome row.
+
+    Heuristic parsing of tool_output — avoids importing tool internals.
+    Caller is responsible for deduping.
+    """
+    short = tool_name.replace("mcp__wizard__", "")
+    out_lower = output.lower()
+    # Rough outcome classification
+    if any(kw in out_lower for kw in ("passed", "ok", "success", "no issues", "clean")):
+        outcome = "success"
+    elif any(kw in out_lower for kw in ("fail", "error", "fatal", "exception", "traceback")):
+        outcome = "failure"
+    else:
+        outcome = "neutral"
+    title = f"{short} {outcome}"
+    # Keep content compact — the full output is noisy and slow to embed.
+    snippet = output.strip().replace("\r", "")[:400]
+    content = f"{short} outcome={outcome}. Excerpt: {snippet}"
+    keywords = f"{short},{outcome},auto_episodic"
+    return title, content, keywords
+
+
+def _auto_save_tool_outcome(tool_name: str, tool_input: dict, event: dict,
+                             cwd: str = "", session_id: str = "") -> None:
+    """Persist a high-signal tool outcome as an episodic memory.
+
+    Dedup: skip if we already wrote an identical-title auto_episodic memory
+    within the last 10 minutes (avoid spam for test reruns).
+    """
+    try:
+        WIZARD_DIR = os.path.dirname(os.path.abspath(__file__))
+        if WIZARD_DIR not in sys.path:
+            sys.path.insert(0, WIZARD_DIR)
+        import wizard_db as db
+        from hook_utils import get_instance_id
+
+        output = str(event.get("tool_output") or event.get("tool_response") or "")
+        if not output or len(output) < 16:
+            return  # Nothing meaningful to record
+
+        title, content, keywords = _summarize_outcome(tool_name, output)
+
+        # Dedup window: 10 minutes
+        now_ms = int(time.time() * 1000)
+        dedup_ms = 10 * 60 * 1000
+        try:
+            recent = db.recall_memories(
+                memory_type="episodic",
+                source="auto_episodic",
+                max_results=5,
+            )
+            for m in recent:
+                if m.get("title") == title:
+                    ts = m.get("created_at") or 0
+                    if (now_ms - int(ts)) < dedup_ms:
+                        return  # Recent duplicate; skip
+        except Exception:
+            pass
+
+        inst_id = get_instance_id(cwd, session_id)
+        db.save_memory(
+            memory_type="episodic",
+            title=title,
+            content=content,
+            keywords=keywords,
+            confidence=0.7,
+            source="auto_episodic",
+            instance_id=inst_id,
+            visibility="global",
+        )
     except Exception:
         pass  # Never fail the hook
 

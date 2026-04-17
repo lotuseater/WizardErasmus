@@ -90,6 +90,34 @@ def embedding_available() -> bool:
     return get_model() is not None
 
 
+def warmup_async() -> bool:
+    """Kick off model loading in a background thread (fire-and-forget).
+
+    Returns True if a warmup thread was started, False if the model is
+    already loaded or disabled (WIZARD_HOOK=1). Call at session_start
+    so the first user query doesn't pay the 5-30s model load latency.
+    """
+    global _model_available
+    if _model_available is True:
+        return False  # Already loaded
+    if os.environ.get("WIZARD_HOOK") == "1":
+        return False  # Hooks skip model loading
+    import threading
+
+    def _warm():
+        try:
+            m = get_model()
+            if m is not None:
+                # Tiny encode primes the tokenizer beyond just model load
+                m.encode("warmup", normalize_embeddings=True)
+        except Exception:
+            pass  # Best-effort
+
+    t = threading.Thread(target=_warm, daemon=True, name="embedding-warmup")
+    t.start()
+    return True
+
+
 # Dimension of the embedding vectors (all-MiniLM-L6-v2)
 EMBEDDING_DIM = 384
 EMBEDDING_BYTES = EMBEDDING_DIM * 4  # float32 = 4 bytes per dim = 1536 bytes

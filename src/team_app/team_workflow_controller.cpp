@@ -102,6 +102,101 @@ std::vector<std::string> activeWorkerIds(const TeamWorkflowState& state) {
     return workerIdsForCount(state.active_worker_count);
 }
 
+struct PlanStructureDiagnostics {
+    int declared_worker_count = 0;
+    int materialized_worker_count = 0;
+    std::vector<std::string> issues;
+};
+
+PlanStructureDiagnostics analyzePlanStructure(const std::string& plan) {
+    PlanStructureDiagnostics diagnostics;
+    diagnostics.declared_worker_count = parsePlannedWorkerCount(plan);
+    if (diagnostics.declared_worker_count <= 0) {
+        diagnostics.issues.push_back(
+            "missing a launchable `WORKER_COUNT` line or usable worker sections");
+        return diagnostics;
+    }
+
+    const std::vector<std::string> allowed_workers =
+        workerIdsForCount(diagnostics.declared_worker_count);
+    std::map<std::string, std::vector<std::string>> dependency_graph;
+    std::set<std::string> present_workers;
+
+    for (const auto& worker_id : allowed_workers) {
+        const int index = std::max(
+            1, std::atoi(worker_id.substr(std::string("worker-").size()).c_str()));
+        const std::string section = extractWorkerSection(plan, index);
+        if (trimCopy(section).empty()) {
+            diagnostics.issues.push_back(
+                worker_id + " is counted but has no extractable section");
+            continue;
+        }
+
+        ++diagnostics.materialized_worker_count;
+        present_workers.insert(worker_id);
+        auto& deps = dependency_graph[worker_id];
+        deps = parseDependencyTargets(section, allowed_workers);
+
+        for (const auto& dep : deps) {
+            if (dep == worker_id) {
+                diagnostics.issues.push_back(worker_id + " depends on itself");
+            }
+        }
+
+        const std::string raw_dependencies =
+            trimCopy(parseTaggedDirectiveValue(section, "dependencies"));
+        const std::string lower_dependencies = toLowerCopy(raw_dependencies);
+        if (!raw_dependencies.empty() &&
+            lower_dependencies != "none" &&
+            lower_dependencies != "n/a" &&
+            deps.empty()) {
+            diagnostics.issues.push_back(
+                worker_id + " names dependencies, but Team App could not map them to Worker 1-3");
+        }
+    }
+
+    if (diagnostics.materialized_worker_count != diagnostics.declared_worker_count) {
+        diagnostics.issues.push_back(
+            "declared worker count does not match the number of extractable worker sections");
+    }
+
+    enum class VisitState { NotVisited, Visiting, Visited };
+    std::map<std::string, VisitState> visit_state;
+    std::function<bool(const std::string&)> has_cycle = [&](const std::string& worker_id) {
+        VisitState& state = visit_state[worker_id];
+        if (state == VisitState::Visiting) {
+            return true;
+        }
+        if (state == VisitState::Visited) {
+            return false;
+        }
+        state = VisitState::Visiting;
+        auto it = dependency_graph.find(worker_id);
+        if (it != dependency_graph.end()) {
+            for (const auto& dep : it->second) {
+                if (!present_workers.contains(dep)) {
+                    continue;
+                }
+                if (has_cycle(dep)) {
+                    return true;
+                }
+            }
+        }
+        state = VisitState::Visited;
+        return false;
+    };
+
+    for (const auto& worker_id : present_workers) {
+        if (has_cycle(worker_id)) {
+            diagnostics.issues.push_back(
+                "worker dependencies contain a cycle, so at least one lane can never start");
+            break;
+        }
+    }
+
+    return diagnostics;
+}
+
 bool planHasLaunchableWorkerStructure(const std::string& plan, int worker_count) {
     if (worker_count <= 0) {
         return false;
@@ -131,6 +226,28 @@ bool subplanHasLaunchableStructure(const WorkerSubplanState& state) {
 
 std::string withReviewRoundTag(const std::string& prefix, int round) {
     return prefix + "-round-" + std::to_string(std::max(1, round));
+}
+
+std::string buildStructuralPlanRepairPrompt(const TeamWorkflowState& state,
+                                            const std::string& plan,
+                                            const PlanStructureDiagnostics& diagnostics) {
+    std::ostringstream prompt;
+    prompt
+        << "Team App could not schedule your plan yet because its worker structure is not safely launchable.\n\n"
+        << "Fix these concrete structural issues before Fenrus reviews it:\n";
+    for (const auto& issue : diagnostics.issues) {
+        prompt << "- " << issue << "\n";
+    }
+    prompt
+        << "\nReturn a corrected team plan with:\n"
+        << "- exactly one line `WORKER_COUNT: <1-3>`\n"
+        << "- that many extractable `Worker N` sections\n"
+        << "- `Dependencies: Worker-X` only when a lane truly waits on another lane\n"
+        << "- no self-dependencies and no dependency cycles\n\n"
+        << "Do not continue broad repo exploration here. Rewrite the structure so Team App can launch it directly.\n\n"
+        << buildOriginalTaskBlock(state)
+        << "\n\nCurrent plan:\n" << plan;
+    return prompt.str();
 }
 
 }  // namespace
@@ -975,6 +1092,33 @@ void TeamWorkflowController::markRelevantSupervisorsDirty(const std::string& age
 // ── Phase transition methods ────────────────────────────────────
 
 void TeamWorkflowController::spawnWorkers(const std::string& erasmus_plan) {
+    const PlanStructureDiagnostics diagnostics = analyzePlanStructure(erasmus_plan);
+    if (!diagnostics.issues.empty()) {
+        s_.workers_launched = false;
+        s_.plan_review_pending = false;
+        setPhase(Phase::Planning, "repair_invalid_team_plan");
+        if (delegate_) {
+            std::ostringstream detail;
+            for (const auto& issue : diagnostics.issues) {
+                detail << "- " << issue << "\n";
+            }
+            delegate_->onChatLine(
+                ChatLineRole::Error,
+                "System",
+                "Fenrus approved the plan, but Team App blocked execution because the worker structure was not launchable:\n" +
+                    trimCopy(detail.str()),
+                true);
+        }
+        routePromptToAgent(
+            "erasmus",
+            buildStructuralPlanRepairPrompt(s_, erasmus_plan, diagnostics),
+            false,
+            "erasmus-adjust-structure");
+        updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
+        updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
+        return;
+    }
+
     int desired_worker_count = parsePlannedWorkerCount(erasmus_plan);
     if (!s_.active_plan_draft.has_value() || s_.active_plan_draft->plan_text != erasmus_plan ||
         s_.active_plan_draft->worker_count != desired_worker_count) {
@@ -1965,6 +2109,26 @@ void TeamWorkflowController::handleCompletedPrompt(
         s_.erasmus_plan = response;
         s_.erasmus_history += "\n" + response;
         delegate_->onChatLine(ChatLineRole::Erasmus, "Erasmus", response, true);
+        const PlanStructureDiagnostics diagnostics = analyzePlanStructure(response);
+        if (!diagnostics.issues.empty() && s_.run_mode == TeamRunMode::Full) {
+            std::ostringstream detail;
+            for (const auto& issue : diagnostics.issues) {
+                detail << "- " << issue << "\n";
+            }
+            delegate_->onChatLine(
+                ChatLineRole::Error,
+                "System",
+                "Team App needs one structural rewrite before Fenrus reviews the plan:\n" +
+                    trimCopy(detail.str()),
+                true);
+            routePromptToAgent(
+                "erasmus",
+                buildStructuralPlanRepairPrompt(s_, response, diagnostics),
+                false,
+                "erasmus-adjust-structure");
+            updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
+            return;
+        }
         s_.plan_review_pending = true;
         rebuildPlanWorkflowGraph(response);
         upsertReviewGateForPlan(true, "pending", "waiting for Fenrus's blocking plan review");
