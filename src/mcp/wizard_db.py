@@ -192,6 +192,12 @@ CREATE TABLE IF NOT EXISTS prolog_facts (
 CREATE INDEX IF NOT EXISTS idx_prolog_kb ON prolog_facts(kb_name);
 
 -- ── Bayesian confidence: track hypotheses with evidence in decibels ──
+-- P1 (2026-04-17, Cognos port from probability.cpp:56-118):
+-- alpha/beta added so the posterior is a proper Beta distribution.
+-- Posterior variance = (a*b) / ((a+b)^2 * (a+b+1)) strictly decreases
+-- as supporting evidence accumulates, distinguishing 10 observations
+-- of the same belief from 2 observations (which the additive-decibel
+-- model alone cannot capture).
 CREATE TABLE IF NOT EXISTS bayesian_hypotheses (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL,
@@ -200,6 +206,8 @@ CREATE TABLE IF NOT EXISTS bayesian_hypotheses (
     prior_db REAL DEFAULT 0.0,
     current_db REAL DEFAULT 0.0,
     evidence_log TEXT DEFAULT '[]',
+    alpha REAL DEFAULT 5.0,
+    beta REAL DEFAULT 5.0,
     status TEXT DEFAULT 'active',
     outcome TEXT,
     created_at INTEGER NOT NULL,
@@ -600,6 +608,22 @@ def init_db(db_path: str = None):
             except sqlite3.OperationalError:
                 pass
 
+        # P1 (2026-04-17): Beta-binomial posterior tracking on bayesian_hypotheses.
+        # Cognos port from src/core/probability.cpp:75-76, 92-110.
+        # Existing rows get alpha=beta=5.0 (prior Beta(5,5) ≈ uniform-ish),
+        # which is consistent with prior_db=0.0 (50/50). Subsequent
+        # update_hypothesis_evidence calls evolve them into the proper posterior.
+        for col, typ, default in [
+            ("alpha", "REAL", "5.0"),
+            ("beta", "REAL", "5.0"),
+        ]:
+            try:
+                conn.execute(
+                    f"ALTER TABLE bayesian_hypotheses ADD COLUMN {col} {typ} DEFAULT {default}"
+                )
+            except sqlite3.OperationalError:
+                pass
+
         # ── sqlite-vec: native vector KNN search ──
         # Creates vec0 virtual table for 384-dim cosine similarity search.
         # Replaces Python-side brute-force cosine loop with C-native KNN.
@@ -822,6 +846,22 @@ def list_recent_snapshots(instance_id: str, limit: int = 5,
 
 # ── Structured memory operations ─────────────────────────────────────
 
+# Per-memory-type decay rates (Cognos port — slower decay for durable knowledge).
+# Lower decay_rate = memory is retained longer (SOAR/ACT-R inspired).
+# Applied in _freshness_score: R = exp(-(age * dr) / (1 + log1p(uc))).
+_TYPE_DECAY_RATES = {
+    "semantic":    0.008,  # timeless facts decay slowest
+    "procedural":  0.015,  # compiled patterns, how-to knowledge
+    "associative": 0.012,  # graph relations between concepts
+    "episodic":    0.020,  # specific events, faster decay
+}
+
+
+def _decay_rate_for_type(memory_type: str) -> float:
+    """Lookup Cognos-style per-type decay rate. Falls back to 0.1 for unknown types."""
+    return _TYPE_DECAY_RATES.get((memory_type or "").lower(), 0.1)
+
+
 def save_memory(memory_type: str, title: str, content: str,
                 category: str = None, keywords: str = None,
                 confidence: float = 0.8, project_scope: str = None,
@@ -833,6 +873,7 @@ def save_memory(memory_type: str, title: str, content: str,
     visibility: 'global' (all instances), 'project' (same project), 'private' (owner only).
     """
     now = int(time.time() * 1000)
+    decay_rate = _decay_rate_for_type(memory_type)
 
     # Compute embedding OUTSIDE the transaction to avoid holding the DB lock
     # during model loading (which can take seconds on first call).
@@ -849,10 +890,10 @@ def save_memory(memory_type: str, title: str, content: str,
             "INSERT INTO structured_memory "
             "(memory_type, category, title, content, keywords, confidence, "
             "created_at, last_accessed, project_scope, source, embedding, "
-            "instance_id, visibility) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "instance_id, visibility, decay_rate) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (memory_type, category, title, content, keywords, confidence,
-             now, now, project_scope, source, emb, instance_id, visibility)
+             now, now, project_scope, source, emb, instance_id, visibility, decay_rate)
         )
         rowid = cursor.lastrowid
 
@@ -1007,8 +1048,8 @@ def _focus_coverage(query_tokens: list[str], title, content, keywords) -> float:
     return blended if blended < 1.0 else 1.0
 
 
-def _build_filter_clause(memory_type, category, project_scope):
-    """Build WHERE conditions for type/category/scope filtering.
+def _build_filter_clause(memory_type, category, project_scope, source=None):
+    """Build WHERE conditions for type/category/scope/source filtering.
     Truth status penalties are applied in scoring instead of hard-filtering."""
     conditions = []
     params = []
@@ -1021,12 +1062,16 @@ def _build_filter_clause(memory_type, category, project_scope):
     if project_scope:
         conditions.append("(project_scope = ? OR project_scope IS NULL)")
         params.append(project_scope)
+    if source:
+        conditions.append("source = ?")
+        params.append(source)
     return conditions, params
 
 
 def recall_memories(query: str = None, memory_type: str = None,
                     category: str = None, project_scope: str = None,
-                    max_results: int = 10, db_path: str = None) -> list[dict]:
+                    max_results: int = 10, source: str = None,
+                    db_path: str = None) -> list[dict]:
     """Recall memories with hybrid search, type filter, and freshness decay.
 
     Three-tier search strategy (best available wins):
@@ -1057,7 +1102,7 @@ def recall_memories(query: str = None, memory_type: str = None,
             _filtered = [w for w in query_words if w not in _LOW_SIGNAL_TERMS]
             if _filtered:
                 query_words = _filtered
-        filter_conds, filter_params = _build_filter_clause(memory_type, category, project_scope)
+        filter_conds, filter_params = _build_filter_clause(memory_type, category, project_scope, source)
 
         # ── Tier 1: sqlite-vec KNN + FTS5 bm25 + RRF ──
         if query_embedding is not None and _sqlite_vec_available:
@@ -1084,6 +1129,8 @@ def recall_memories(query: str = None, memory_type: str = None,
                 if category and m.get("category") != category:
                     continue
                 if project_scope and m.get("project_scope") not in (project_scope, None):
+                    continue
+                if source and m.get("source") != source:
                     continue
                 vec_rank[mid] = rank
 
@@ -1122,9 +1169,12 @@ def recall_memories(query: str = None, memory_type: str = None,
                 pass
             else:
                 placeholders = ",".join("?" for _ in top_ids)
+                # Apply filter_conds to the final SELECT so FTS-ranked candidates
+                # also honor memory_type / category / project_scope / source filters.
+                extra_filter = (" AND " + " AND ".join(filter_conds)) if filter_conds else ""
                 mem_rows = conn.execute(
-                    f"SELECT * FROM structured_memory WHERE id IN ({placeholders})",
-                    top_ids
+                    f"SELECT * FROM structured_memory WHERE id IN ({placeholders}){extra_filter}",
+                    top_ids + list(filter_params)
                 ).fetchall()
                 mem_map = {}
                 for row in mem_rows:
@@ -1143,23 +1193,35 @@ def recall_memories(query: str = None, memory_type: str = None,
                     # Salience floor: high-confidence memories resist freshness decay
                     if conf > 0.8:
                         freshness = max(freshness, 0.3)
-                    score = (rrf * 0.62 + conf * 0.08) * max(freshness, 0.05)
-                    score += math.log1p(m.get("use_count", 0) or 0) / math.log(8) * 0.04
-                    # Bigram phrase bonus: exact phrases rank higher
+                    base = (rrf * 0.62 + conf * 0.08) * max(freshness, 0.05)
+                    use_bonus = math.log1p(m.get("use_count", 0) or 0) / math.log(8) * 0.04
+                    bigram_bonus = 0.0
                     if len(query_words) >= 2:
                         searchable_t1 = f"{m.get('title', '')} {m.get('content', '')} {m.get('keywords', '')}".lower()
-                        score += _bigram_score(query_words, searchable_t1) * 0.06
-                    # P5: curated source trust bonus (self-knowledge/procedure outrank incidentals)
-                    score += _curated_source_bonus(m.get("source"))
-                    # P6: exact title match bonus (deterministic hit on normalized title)
-                    score += _exact_title_match_bonus(query, m.get("title", ""))
+                        bigram_bonus = _bigram_score(query_words, searchable_t1) * 0.06
+                    source_bonus = _curated_source_bonus(m.get("source"))
+                    exact_bonus = _exact_title_match_bonus(query, m.get("title", ""))
+                    score = base + use_bonus + bigram_bonus + source_bonus + exact_bonus
                     # Truth status penalties (soft filter, not hard exclusion)
                     es = m.get("epistemic_status", "believed")
+                    es_mul = 1.0
                     if es == "superseded":
-                        score *= 0.70
+                        es_mul = 0.70
                     elif es == "disproven":
-                        score *= 0.50
+                        es_mul = 0.50
+                    score *= es_mul
                     m["_score"] = round(score, 6)
+                    m["_score_breakdown"] = {
+                        "tier": "vec_rrf",
+                        "rrf": round(rrf, 4),
+                        "freshness": round(freshness, 4),
+                        "confidence": round(conf, 4),
+                        "use_bonus": round(use_bonus, 4),
+                        "bigram_bonus": round(bigram_bonus, 4),
+                        "source_bonus": round(source_bonus, 4),
+                        "exact_title_bonus": round(exact_bonus, 4),
+                        "epistemic_multiplier": es_mul,
+                    }
                     m["_semantic_sim"] = round(1.0 - (vec_rows[vec_rank[mid] - 1]["distance"]
                                                       if mid in vec_rank else 1.0), 3)
                     scored.append(m)
@@ -2165,22 +2227,71 @@ def enhanced_stats(db_path: str = None) -> dict:
 
 # ── Bayesian confidence operations ───────────────────────────────────
 
+# P1 (2026-04-17): Beta-binomial helpers ported from Cognos probability.cpp.
+# Rationale: the additive-decibel model can sum to the same `current_db` from
+# 2 confident observations or 10 weak observations, but a downstream caller
+# needs to distinguish those — only Beta(α, β) tracks accumulated evidence
+# count via the spread of the posterior.
+#   db_to_probability:    inverse of 10*log10(p/(1-p)); maps current_db → p.
+#   probability_to_db:    forward direction (used at result-building time).
+#   beta_variance:        Var[Beta(α,β)] = αβ / ((α+β)²·(α+β+1)).
+#                         Strictly decreases as α and β grow with more
+#                         observations of the same kind, exposing the
+#                         "10 vs 2" distinction Cognos relies on.
+#   evidence_strength:    |likelihood_db| / 10 (so 10db ≈ one unit of
+#                         observation, matching Cognos init scale of α≈p*10).
+
+def _db_to_probability(db_value: float) -> float:
+    odds = 10.0 ** (db_value / 10.0)
+    return odds / (1.0 + odds)
+
+
+def _probability_to_db(p: float) -> float:
+    p = max(1e-9, min(1.0 - 1e-9, p))
+    import math as _math
+    return 10.0 * _math.log10(p / (1.0 - p))
+
+
+def _beta_variance(alpha: float, beta: float) -> float:
+    s = alpha + beta
+    if s <= 0.0:
+        return 0.0
+    return (alpha * beta) / (s * s * (s + 1.0))
+
+
+def _evidence_strength(likelihood_db: float) -> float:
+    """Map evidence in decibels to a Beta-update strength.
+    10db ≈ one observation (matches Cognos's α₀ = p·10 init scale).
+    Floor at 0.05 prevents zero-weight evidence from being silently ignored."""
+    return max(0.05, abs(float(likelihood_db)) / 10.0)
+
+
 def create_hypothesis_set(session_id: str, task_context: str,
                           hypotheses: list[dict],
                           db_path: str = None) -> list[int]:
     """Create a set of competing hypotheses for Bayesian evaluation.
     Each hypothesis dict: {"name": str, "prior_db": float}.
-    Returns list of hypothesis IDs."""
+    Returns list of hypothesis IDs.
+
+    P1: Initialises α/β from the prior so subsequent update_hypothesis_evidence
+    calls produce a proper Beta posterior whose variance decreases with
+    repeated supporting evidence (Cognos probability.cpp:75-76)."""
     now = int(time.time() * 1000)
     ids = []
     with get_db(db_path) as conn:
         for h in hypotheses:
+            prior_db = float(h.get("prior_db", 0.0))
+            prior_p = _db_to_probability(prior_db)
+            # Cognos init: alpha = max(1, p*10), beta = max(1, (1-p)*10)
+            alpha0 = max(1.0, prior_p * 10.0)
+            beta0 = max(1.0, (1.0 - prior_p) * 10.0)
             cursor = conn.execute(
                 "INSERT INTO bayesian_hypotheses "
-                "(session_id, task_context, hypothesis, prior_db, current_db, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
+                "(session_id, task_context, hypothesis, prior_db, current_db, "
+                " alpha, beta, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (session_id, task_context, h["name"],
-                 h.get("prior_db", 0.0), h.get("prior_db", 0.0), now)
+                 prior_db, prior_db, alpha0, beta0, now)
             )
             ids.append(cursor.lastrowid)
     return ids
@@ -2191,7 +2302,12 @@ def update_hypothesis_evidence(hypothesis_id: int, evidence_desc: str,
                                 db_path: str = None) -> dict:
     """Update a hypothesis with new evidence (in decibels).
     likelihood_db = 10 * log10(P(evidence|H) / P(evidence|not-H))
-    Positive = supports hypothesis, negative = undermines it."""
+    Positive = supports hypothesis, negative = undermines it.
+
+    P1 (2026-04-17, Cognos port): Also updates α/β so the caller can read
+    posterior_variance and observation_count (α+β-prior_mass) from the result.
+    Variance strictly decreases when consistent supporting evidence is added,
+    even when current_db's increase saturates."""
     now = int(time.time() * 1000)
     with get_db(db_path) as conn:
         row = conn.execute(
@@ -2208,16 +2324,43 @@ def update_hypothesis_evidence(hypothesis_id: int, evidence_desc: str,
             "timestamp": now
         })
         new_db = h["current_db"] + likelihood_db
+
+        # Beta update: positive likelihood_db → α += strength, negative → β += strength
+        # Defensively coalesce alpha/beta in case migration just ran on a row
+        # written before the column existed (DEFAULT applies on read but not retroactively
+        # in some sqlite versions).
+        alpha = float(h.get("alpha") or 5.0)
+        beta = float(h.get("beta") or 5.0)
+        strength = _evidence_strength(likelihood_db)
+        if likelihood_db >= 0.0:
+            alpha += strength
+        else:
+            beta += strength
+
+        new_p = alpha / (alpha + beta)
+        variance = _beta_variance(alpha, beta)
+        # Effective observation count above the Beta(5,5) baseline prior.
+        # Surfaces "we've seen 10 confirmations" vs "we've seen 2".
+        observation_count = max(0.0, (alpha + beta) - 10.0)
+
         conn.execute(
-            "UPDATE bayesian_hypotheses SET current_db = ?, evidence_log = ? WHERE id = ?",
-            (new_db, json.dumps(evidence_log), hypothesis_id)
+            "UPDATE bayesian_hypotheses "
+            "SET current_db = ?, evidence_log = ?, alpha = ?, beta = ? "
+            "WHERE id = ?",
+            (new_db, json.dumps(evidence_log), alpha, beta, hypothesis_id)
         )
         return {
             "hypothesis": h["hypothesis"],
             "prior_db": h["prior_db"],
             "current_db": round(new_db, 2),
             "evidence_count": len(evidence_log),
-            "level": "HIGH" if new_db > 10 else "MEDIUM" if new_db > 0 else "LOW"
+            "level": "HIGH" if new_db > 10 else "MEDIUM" if new_db > 0 else "LOW",
+            # P1 additions (Cognos parity):
+            "alpha": round(alpha, 4),
+            "beta": round(beta, 4),
+            "posterior_probability": round(new_p, 4),
+            "posterior_variance": round(variance, 6),
+            "observation_count": round(observation_count, 2),
         }
 
 

@@ -2348,12 +2348,15 @@ def tool_save_memory(args):
                        "description": "Filter by memory type"},
        "category": {"type": "string", "description": "Filter by category"},
        "max_results": {"type": "number", "description": "Max results (default 10)"},
+       "source": {"type": "string",
+                  "description": "Filter by source field (e.g. 'self_knowledge', 'procedure', 'auto')"},
        "instance_id": {"type": "string",
                        "description": "Instance ID — if given, also searches instance's private DB and merges results"}},
       [])
 def tool_recall_memories(args):
     max_results = int(args.get("max_results", 10))
     inst_id = args.get("instance_id")
+    source = args.get("source")
 
     # If instance_id given, use scoped recall (private + shared merged)
     if inst_id:
@@ -2364,12 +2367,15 @@ def tool_recall_memories(args):
             category=args.get("category"),
             max_results=max_results
         )
+        if source:
+            memories = [m for m in memories if m.get("source") == source]
     else:
         memories = db().recall_memories(
             query=args.get("query"),
             memory_type=args.get("memory_type"),
             category=args.get("category"),
-            max_results=max_results
+            max_results=max_results,
+            source=source
         )
 
     # Spreading activation: if we found memories, activate their neighborhood
@@ -2948,23 +2954,52 @@ def _seed_self_knowledge():
     and seeds them as high-confidence memories.  Also loads anti-patterns and
     compiled procedures into working memory.
 
-    Idempotent: checks working_memory flag 'self_knowledge_seeded' before running.
+    Idempotent: returns skipped only if BOTH the working_memory flag
+    'self_knowledge_seeded' is set AND at least one row with
+    `source='self_knowledge'` exists in structured_memory. This prevents the
+    R2 false-idempotent bug (2026-04-17, Memory_Structural_Validation doc):
+    if rows get deleted by decay/consolidation but the WM flag persists, we
+    MUST re-seed rather than claim "already seeded".
     """
-    # ── Idempotency guard ──────────────────────────────────────────────
+    # ── Idempotency guard (two-factor: WM flag AND DB presence) ───────
     try:
+        wm_flag_set = False
         wm_items = db().wm_get("__global__")
         for item in wm_items:
             content = item.get("content", "")
             # wm_set stores {"key": ..., "value": ...} as JSON in content
             if '"key": "self_knowledge_seeded"' in content:
-                return {"status": "skipped", "reason": "already seeded this session"}
+                wm_flag_set = True
+                break
             # Fallback: check if content is parseable JSON with key field
             try:
                 parsed = json.loads(content)
                 if isinstance(parsed, dict) and parsed.get("key") == "self_knowledge_seeded":
-                    return {"status": "skipped", "reason": "already seeded this session"}
+                    wm_flag_set = True
+                    break
             except (json.JSONDecodeError, TypeError):
                 pass
+
+        if wm_flag_set:
+            # Ground the WM flag in the DB — if self_knowledge rows are
+            # actually present, honor the skip; if they're gone (decayed,
+            # consolidated, manually purged), fall through and re-seed.
+            try:
+                with db().get_db() as conn:
+                    row = conn.execute(
+                        "SELECT COUNT(*) FROM structured_memory "
+                        "WHERE source = 'self_knowledge'"
+                    ).fetchone()
+                    present = (row[0] if row else 0)
+            except Exception:
+                present = 0
+
+            if present > 0:
+                return {"status": "skipped",
+                        "reason": "already seeded this session",
+                        "self_knowledge_rows_present": present}
+            # WM flag set but 0 rows in DB → false-idempotent state; fall
+            # through to re-seed and let wm_set below overwrite the flag.
     except Exception:
         pass
 
@@ -3574,6 +3609,16 @@ def tool_run_cognitive_workflow(args):
             db().wm_clear_all()
         except Exception:
             pass
+
+        # Fire-and-forget embedding model warmup so the first recall_memories
+        # call doesn't pay the 5-30s sentence-transformers load latency.
+        try:
+            import embedding_utils
+            results["embedding_warmup"] = {
+                "started": embedding_utils.warmup_async()
+            }
+        except Exception as exc:
+            results["embedding_warmup"] = {"error": str(exc)}
 
         # Seed self-knowledge (tool/project/antipattern memories + procedures)
         # Must run AFTER wm_clear so the idempotency flag starts clean
@@ -4985,6 +5030,12 @@ def tool_bayesian_confidence(args):
     results = []
     for i, (h, h_id) in enumerate(zip(hypotheses, h_ids)):
         current_db = h.get("prior_db", 0.0)
+        # P1 (2026-04-17): track Beta posterior for the live hypothesis
+        last_alpha = None
+        last_beta = None
+        last_variance = None
+        last_probability = None
+        last_obs_count = 0.0
         for ev in evidence_items:
             # Evidence supports a specific hypothesis by name
             target = ev.get("supports_hypothesis", hypotheses[0]["name"])
@@ -4996,14 +5047,31 @@ def tool_bayesian_confidence(args):
             result = db().update_hypothesis_evidence(h_id, ev["description"], likelihood_db)
             if "current_db" in result:
                 current_db = result["current_db"]
+            if "alpha" in result:
+                last_alpha = result["alpha"]
+                last_beta = result["beta"]
+                last_variance = result["posterior_variance"]
+                last_probability = result["posterior_probability"]
+                last_obs_count = result.get("observation_count", 0.0)
 
-        results.append({
+        result_row = {
             "hypothesis": h["name"],
             "prior_db": round(h.get("prior_db", 0.0), 1),
             "posterior_db": round(current_db, 1),
             "level": "HIGH" if current_db > 10 else "MEDIUM" if current_db > 0 else "LOW",
             "id": h_id,
-        })
+        }
+        # P1: Surface Beta posterior fields (Cognos parity).
+        # Only present when at least one evidence update has occurred — for
+        # priors-only hypotheses these are the unobserved Beta(α₀, β₀) values
+        # which would mislead callers into thinking the prior alone is data.
+        if last_alpha is not None:
+            result_row["alpha"] = last_alpha
+            result_row["beta"] = last_beta
+            result_row["posterior_probability"] = last_probability
+            result_row["posterior_variance"] = last_variance
+            result_row["observation_count"] = last_obs_count
+        results.append(result_row)
 
     # Sort by posterior
     results.sort(key=lambda r: r["posterior_db"], reverse=True)

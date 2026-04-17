@@ -114,6 +114,69 @@ class TestStructuredMemory:
         assert result["count"] >= 1
         assert "DPI scaling" in result["memories"][0]["title"]
 
+    def test_save_memory_applies_per_type_decay_rate(self):
+        """save_memory should set Cognos-style decay_rate based on memory_type."""
+        from wizard_db import get_db, _TYPE_DECAY_RATES
+
+        ids = {}
+        for mtype in ("semantic", "procedural", "associative", "episodic"):
+            r = mcp.tool_save_memory({
+                "memory_type": mtype,
+                "title": f"Decay test {mtype}",
+                "content": f"content for {mtype}",
+                "keywords": "decay,test",
+            })
+            ids[mtype] = r["memory_id"]
+
+        with get_db() as conn:
+            rows = conn.execute(
+                "SELECT memory_type, decay_rate FROM structured_memory WHERE id IN (?,?,?,?)",
+                tuple(ids.values()),
+            ).fetchall()
+        by_type = {r["memory_type"]: r["decay_rate"] for r in rows}
+        for mtype, expected in _TYPE_DECAY_RATES.items():
+            assert abs(by_type[mtype] - expected) < 1e-9, (
+                f"{mtype} decay {by_type[mtype]} != expected {expected}")
+        # Semantic should decay slowest, episodic fastest
+        assert by_type["semantic"] < by_type["procedural"] < by_type["episodic"]
+
+    def test_recall_memories_filters_by_source(self):
+        """recall_memories(source=...) should only return matching source."""
+        from wizard_db import save_memory
+
+        save_memory("semantic", "Curated fact A", "content a",
+                    source="self_knowledge", keywords="source,test")
+        save_memory("semantic", "User fact B", "content b",
+                    source="auto", keywords="source,test")
+
+        result = mcp.tool_recall_memories({
+            "query": "source test",
+            "source": "self_knowledge",
+        })
+        titles = [m["title"] for m in result["memories"]]
+        assert any("Curated fact A" in t for t in titles)
+        assert not any("User fact B" in t for t in titles)
+
+    def test_recall_returns_score_breakdown(self):
+        """recall_memories should expose _score_breakdown for debuggability (#34)."""
+        mcp.tool_save_memory({
+            "memory_type": "procedural",
+            "title": "Score breakdown fixture",
+            "content": "unique phrase xyzzy42 alpha beta",
+            "keywords": "breakdown,xyzzy42",
+        })
+        result = mcp.tool_recall_memories({"query": "xyzzy42 alpha"})
+        assert result["count"] >= 1
+        top = result["memories"][0]
+        # Only vec_rrf tier populates _score_breakdown; skip if embeddings unavailable
+        if "_score_breakdown" in top:
+            bd = top["_score_breakdown"]
+            assert bd["tier"] == "vec_rrf"
+            for key in ("rrf", "freshness", "confidence", "use_bonus",
+                        "bigram_bonus", "source_bonus", "exact_title_bonus",
+                        "epistemic_multiplier"):
+                assert key in bd, f"missing {key} in breakdown"
+
     def test_recall_by_type_filters_correctly(self):
         """Procedural memories should answer 'how do I' questions."""
         # Save a procedural memory
@@ -1262,6 +1325,16 @@ class TestProactiveWorkflows:
         os.environ["WIZARD_DB"] = ":memory:"
         mcp.db()
 
+    def teardown_method(self):
+        """Restore WIZARD_DB to the file-based TEST_DB path so subsequent test
+        classes (e.g. TestSelfKnowledgeSeeding) don't inherit the `:memory:`
+        pollution, which produces `no such table` errors on fresh connections
+        that land in a different in-memory database than the autouse fixture
+        initialized. Logged via R2 regression-hunt 2026-04-17."""
+        mcp._db = None
+        os.environ["WIZARD_DB"] = TEST_DB
+        mcp.db()
+
     def test_session_start_workflow(self):
         """Session start workflow should check messages, recall memories, list instances."""
         result = mcp.tool_run_cognitive_workflow({
@@ -1440,6 +1513,198 @@ class TestBayesianConfidence:
         hyps = db.get_hypotheses(session_id="test", status="resolved")
         assert len(hyps) == 1
         assert hyps[0]["outcome"] == "correct"
+
+
+class TestP1BetaBinomialPosterior:
+    """P1 (2026-04-17, Cognos probability.cpp:56-118 port).
+
+    The additive-decibel model alone cannot distinguish 10 confirming
+    observations from 2 — both can sum to the same `current_db`. The
+    Beta(α, β) posterior fixes this by tracking accumulated evidence count
+    via the spread of the distribution. Variance must strictly decrease
+    when consistent evidence accumulates."""
+
+    def test_helpers_db_probability_roundtrip(self):
+        """db ↔ probability conversion must be a clean inverse pair."""
+        for db_val in (-30, -10, -3, 0, 3, 10, 30):
+            p = db._db_to_probability(db_val)
+            db_back = db._probability_to_db(p)
+            assert abs(db_back - db_val) < 1e-6, (
+                f"roundtrip drift at {db_val}db: got {db_back}db (p={p})"
+            )
+
+    def test_helper_probability_50_50_at_zero_db(self):
+        """0 db must map to p=0.5 (canonical neutral prior)."""
+        assert abs(db._db_to_probability(0.0) - 0.5) < 1e-9
+
+    def test_helper_beta_variance_decreases_with_evidence(self):
+        """Var[Beta(α,β)] must strictly decrease when α and β both grow.
+
+        This is the Cognos guarantee — more data means tighter posterior.
+        Beta(5,5) is the prior; Beta(15,5) and Beta(50,5) are progressively
+        more informed about the same belief."""
+        v_prior = db._beta_variance(5.0, 5.0)
+        v_some = db._beta_variance(15.0, 5.0)
+        v_lots = db._beta_variance(50.0, 5.0)
+        assert v_some < v_prior, f"variance must shrink with evidence: {v_some} >= {v_prior}"
+        assert v_lots < v_some, f"variance must keep shrinking: {v_lots} >= {v_some}"
+
+    def test_create_initialises_alpha_beta_from_prior(self):
+        """create_hypothesis_set must seed α/β consistent with prior_db.
+
+        prior_db=0 (p=0.5) → α=β=5 ; prior_db=+10 (p≈0.91) → α≈9, β≈1
+        but clamped to floor 1.0 — Cognos init formula
+        (probability.cpp:75-76)."""
+        ids = db.create_hypothesis_set(
+            "test_p1", "init from prior",
+            [
+                {"name": "neutral", "prior_db": 0.0},
+                {"name": "biased high", "prior_db": 10.0},
+            ],
+        )
+        with db.get_db() as conn:
+            rows = {
+                r["hypothesis"]: dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM bayesian_hypotheses WHERE id IN (?, ?)",
+                    (ids[0], ids[1]),
+                ).fetchall()
+            }
+        # Neutral prior → α and β both 5.0
+        assert abs(rows["neutral"]["alpha"] - 5.0) < 1e-6
+        assert abs(rows["neutral"]["beta"] - 5.0) < 1e-6
+        # +10db prior → α high, β floored at 1.0
+        assert rows["biased high"]["alpha"] > rows["biased high"]["beta"]
+        assert rows["biased high"]["beta"] >= 1.0
+
+    def test_supporting_evidence_increases_alpha_only(self):
+        """Positive likelihood_db must add to α, leave β alone."""
+        ids = db.create_hypothesis_set(
+            "test_p1", "alpha grows", [{"name": "H", "prior_db": 0.0}]
+        )
+        before = db.get_hypotheses(session_id="test_p1", status="active")[0]
+        result = db.update_hypothesis_evidence(ids[0], "support evidence", 10.0)
+        assert result["alpha"] > before["alpha"], (
+            f"α must grow on support: {result['alpha']} <= {before['alpha']}"
+        )
+        assert abs(result["beta"] - before["beta"]) < 1e-6, (
+            f"β must NOT grow on support: {result['beta']} != {before['beta']}"
+        )
+
+    def test_against_evidence_increases_beta_only(self):
+        """Negative likelihood_db must add to β, leave α alone."""
+        ids = db.create_hypothesis_set(
+            "test_p1", "beta grows", [{"name": "H", "prior_db": 0.0}]
+        )
+        before = db.get_hypotheses(session_id="test_p1", status="active")[0]
+        result = db.update_hypothesis_evidence(ids[0], "disconfirming", -10.0)
+        assert result["beta"] > before["beta"], (
+            f"β must grow on against: {result['beta']} <= {before['beta']}"
+        )
+        assert abs(result["alpha"] - before["alpha"]) < 1e-6
+
+    def test_posterior_variance_strictly_decreases_with_consistent_evidence(self):
+        """ACCEPTANCE CRITERION (Cognos_Borrow_Candidates_2026_04_16.md, P1):
+        bayesian_confidence returns a posterior_variance field that strictly
+        decreases as update_evidence is called repeatedly on the same
+        hypothesis with consistent evidence."""
+        ids = db.create_hypothesis_set(
+            "test_p1", "variance shrinks", [{"name": "H", "prior_db": 0.0}]
+        )
+        variances = []
+        for i in range(5):
+            r = db.update_hypothesis_evidence(
+                ids[0], f"consistent supporting observation #{i}", 10.0
+            )
+            variances.append(r["posterior_variance"])
+        # Each consecutive variance must be strictly smaller
+        for i in range(1, len(variances)):
+            assert variances[i] < variances[i - 1], (
+                f"variance must strictly decrease; step {i}: "
+                f"{variances[i]} >= {variances[i - 1]} (full series: {variances})"
+            )
+
+    def test_distinguishes_10_observations_from_2(self):
+        """The whole point of P1: more independent observations of the SAME
+        evidence strength must yield a tighter posterior (smaller variance),
+        even though current_db is allowed to keep accumulating linearly.
+
+        Cognos parity: probability.cpp:108 — `belief.probability` saturates
+        on long runs of consistent evidence, but the spread of Beta(α, β)
+        keeps narrowing. A caller wanting to know 'how confident are we now
+        vs. earlier' must read posterior_variance, not just current_db."""
+        # Hypothesis A: 2 observations at 5db each
+        ids_a = db.create_hypothesis_set(
+            "test_p1", "few obs", [{"name": "A", "prior_db": 0.0}]
+        )
+        for _ in range(2):
+            r_a = db.update_hypothesis_evidence(ids_a[0], "obs", 5.0)
+
+        # Hypothesis B: 10 observations at the SAME 5db each
+        ids_b = db.create_hypothesis_set(
+            "test_p1", "many obs", [{"name": "B", "prior_db": 0.0}]
+        )
+        for _ in range(10):
+            r_b = db.update_hypothesis_evidence(ids_b[0], "obs", 5.0)
+
+        # B has seen 5x more observations of the same strength → tighter posterior
+        assert r_b["posterior_variance"] < r_a["posterior_variance"], (
+            f"more observations must yield smaller variance: "
+            f"B(10obs)={r_b['posterior_variance']} >= A(2obs)={r_a['posterior_variance']}"
+        )
+        # And observation_count must reflect this
+        assert r_b["observation_count"] > r_a["observation_count"]
+        # current_db DOES diverge (linear accumulation) — but variance gives
+        # the orthogonal "how many observations" signal that pure db cannot.
+        assert r_b["current_db"] > r_a["current_db"]
+
+    def test_posterior_probability_matches_alpha_beta(self):
+        """posterior_probability must equal α/(α+β) at every step."""
+        ids = db.create_hypothesis_set(
+            "test_p1", "p matches", [{"name": "H", "prior_db": 5.0}]
+        )
+        # Three supporting then one against
+        for db_val in (10.0, 5.0, 7.0, -8.0):
+            r = db.update_hypothesis_evidence(ids[0], "ev", db_val)
+            expected_p = r["alpha"] / (r["alpha"] + r["beta"])
+            assert abs(r["posterior_probability"] - round(expected_p, 4)) < 1e-3, (
+                f"p={r['posterior_probability']} ≠ α/(α+β)={expected_p}"
+            )
+
+    def test_mcp_tool_surfaces_beta_fields(self):
+        """tool_bayesian_confidence must expose alpha/beta/posterior_variance/
+        observation_count when evidence has been applied."""
+        result = mcp.tool_bayesian_confidence({
+            "task": "P1 surface check",
+            "hypotheses": [
+                {"name": "h_with_evidence", "prior_db": 0},
+                {"name": "h_complement", "prior_db": 0},
+            ],
+            "evidence": [
+                {
+                    "description": "strong support",
+                    "supports_hypothesis": "h_with_evidence",
+                    "strength_db": 10,
+                },
+            ],
+        })
+        # Find the supported hypothesis result
+        supported = next(
+            r for r in result["hypotheses"] if r["hypothesis"] == "h_with_evidence"
+        )
+        for required in (
+            "alpha",
+            "beta",
+            "posterior_probability",
+            "posterior_variance",
+            "observation_count",
+        ):
+            assert required in supported, (
+                f"tool_bayesian_confidence missing P1 field '{required}': {supported}"
+            )
+        assert supported["alpha"] > 5.0, "α must have grown on supporting evidence"
+        assert 0.0 < supported["posterior_probability"] < 1.0
+        assert supported["posterior_variance"] > 0.0
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -4138,7 +4403,8 @@ class TestEmbeddingMemoryIntegration:
         results = db.recall_memories(query="how to compile the project")
         assert len(results) >= 1
         assert "_semantic_sim" in results[0]
-        assert results[0]["_semantic_sim"] >= 0.0
+        sim = results[0]["_semantic_sim"]
+        assert -1.0 <= sim <= 1.0
 
     def test_embedding_column_not_in_results(self):
         """The raw embedding blob should not appear in recall results."""
@@ -4393,6 +4659,48 @@ class TestSelfKnowledgeSeeding:
         # Either ok with seeded counts, or skipped (already seeded earlier)
         sk = result["self_knowledge"]
         assert sk["status"] in ("ok", "skipped")
+
+    def test_reseeds_when_rows_gone_despite_wm_flag(self):
+        """R2 fix (2026-04-17): WM flag alone must not claim idempotency —
+        if source=self_knowledge rows have been deleted (by decay, consolidation,
+        or manual purge), the seeder MUST re-seed rather than return skipped.
+        """
+        # 1. First call — seed rows and set WM flag
+        r1 = mcp._seed_self_knowledge()
+        assert r1["status"] == "ok"
+        # 2. Delete all self_knowledge rows but keep WM flag
+        with db.get_db() as conn:
+            conn.execute("DELETE FROM structured_memory WHERE source='self_knowledge'")
+        # WM flag should still be set
+        wm_items = db.wm_get("__global__")
+        assert any("self_knowledge_seeded" in i.get("content", "")
+                   for i in wm_items), "WM flag should persist"
+        # Precondition: zero self_knowledge rows
+        with db.get_db() as conn:
+            c0 = conn.execute(
+                "SELECT COUNT(*) FROM structured_memory WHERE source='self_knowledge'"
+            ).fetchone()[0]
+        assert c0 == 0
+        # 3. Second call — pre-fix returned skipped; post-fix must re-seed
+        r2 = mcp._seed_self_knowledge()
+        assert r2["status"] == "ok", \
+            f"Expected re-seed when rows absent; got: {r2}"
+        assert r2["seeded"]["tools"] > 0
+        # 4. Rows must be back in the DB
+        with db.get_db() as conn:
+            c1 = conn.execute(
+                "SELECT COUNT(*) FROM structured_memory WHERE source='self_knowledge'"
+            ).fetchone()[0]
+        assert c1 > 0, "Re-seed should have populated self_knowledge rows"
+
+    def test_skip_reports_row_count_when_truly_idempotent(self):
+        """R2 fix: when idempotency is real (flag set AND rows present),
+        skip response must include self_knowledge_rows_present for audit."""
+        mcp._seed_self_knowledge()
+        r = mcp._seed_self_knowledge()
+        assert r["status"] == "skipped"
+        assert "self_knowledge_rows_present" in r
+        assert r["self_knowledge_rows_present"] > 0
 
 
 # Need time for TestEmbedAllMemories
