@@ -19,6 +19,13 @@ constexpr COLORREF kDocumentFocusBorder = RGB(255, 0, 255);
 constexpr COLORREF kSelectionBg = RGB(74, 26, 88);
 constexpr COLORREF kSelectionFg = RGB(255, 248, 190);
 constexpr COLORREF kDefaultText = RGB(236, 236, 236);
+constexpr COLORREF kScrollbarTrack = RGB(18, 26, 34);
+constexpr COLORREF kScrollbarTrackHover = RGB(24, 36, 46);
+constexpr COLORREF kScrollbarTrackEdge = RGB(34, 56, 68);
+constexpr COLORREF kScrollbarThumb = RGB(58, 176, 188);
+constexpr COLORREF kScrollbarThumbHover = RGB(88, 208, 220);
+constexpr COLORREF kScrollbarThumbGlow = RGB(255, 228, 112);
+constexpr COLORREF kScrollbarGrip = RGB(8, 24, 28);
 
 void fillSolidRect(HDC hdc, const RECT& rc, COLORREF color) {
     HBRUSH brush = CreateSolidBrush(color);
@@ -30,6 +37,30 @@ void frameSolidRect(HDC hdc, const RECT& rc, COLORREF color) {
     HBRUSH brush = CreateSolidBrush(color);
     FrameRect(hdc, &rc, brush);
     DeleteObject(brush);
+}
+
+bool pointInRect(const RECT& rc, int x, int y) {
+    return x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom;
+}
+
+void drawScrollbarGrip(HDC hdc, const RECT& thumb, COLORREF color) {
+    const int thumb_height = static_cast<int>(thumb.bottom - thumb.top);
+    if (thumb_height < 24) {
+        return;
+    }
+    const int grip_width = std::max(2, static_cast<int>(thumb.right - thumb.left) - 6);
+    const int grip_left =
+        thumb.left + ((static_cast<int>(thumb.right - thumb.left) - grip_width) / 2);
+    const int center_y = thumb.top + (thumb_height / 2);
+    for (int offset : {-4, 0, 4}) {
+        RECT grip{
+            grip_left,
+            center_y + offset,
+            grip_left + grip_width,
+            center_y + offset + 1,
+        };
+        fillSolidRect(hdc, grip, color);
+    }
 }
 
 bool isBefore(const DocumentView::Position& lhs, const DocumentView::Position& rhs) {
@@ -145,7 +176,8 @@ int DocumentView::visibleCols() const {
     }
     RECT rc{};
     GetClientRect(hwnd_, &rc);
-    const int width = static_cast<int>(rc.right - rc.left);
+    const int scrollbar_width = isScrollbarVisible() ? (kScrollbarWidth + kScrollbarMargin) : 0;
+    const int width = static_cast<int>(rc.right - rc.left) - scrollbar_width;
     return std::max(1, (width - (kPaddingX * 2)) / std::max(char_width_, 1));
 }
 
@@ -214,9 +246,23 @@ LRESULT DocumentView::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONUP:
         onMouseUp();
         return 0;
+    case WM_MOUSELEAVE:
+        onMouseLeave();
+        return 0;
     case WM_MOUSEWHEEL:
         onMouseWheel(GET_WHEEL_DELTA_WPARAM(wp));
         return 0;
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT) {
+            POINT cursor{};
+            GetCursorPos(&cursor);
+            ScreenToClient(hwnd, &cursor);
+            if (isPointInScrollbar(cursor.x, cursor.y)) {
+                SetCursor(LoadCursor(nullptr, IDC_HAND));
+                return TRUE;
+            }
+        }
+        break;
     case WM_KEYDOWN:
         onKeyDown(wp);
         return 0;
@@ -294,6 +340,87 @@ void DocumentView::rebuildLayoutIfNeeded() {
     scroll_offset_ = std::clamp(scroll_offset_, 0, maxScrollOffset());
 }
 
+bool DocumentView::isScrollbarVisible() const {
+    return hwnd_ && static_cast<int>(visual_lines_.size()) > visibleRows();
+}
+
+RECT DocumentView::scrollbarTrackRect() const {
+    RECT rc{};
+    if (!hwnd_) {
+        return rc;
+    }
+    GetClientRect(hwnd_, &rc);
+    rc.left = std::max(rc.left, rc.right - kScrollbarWidth - kScrollbarMargin);
+    rc.right = std::max(rc.left + kScrollbarWidth, rc.right - kScrollbarMargin);
+    rc.top += kPaddingY;
+    rc.bottom -= kPaddingY;
+    return rc;
+}
+
+RECT DocumentView::scrollbarThumbRect() const {
+    RECT track = scrollbarTrackRect();
+    if (!isScrollbarVisible()) {
+        return track;
+    }
+    const int track_height = std::max(1, static_cast<int>(track.bottom - track.top));
+    const int total_lines = std::max(1, static_cast<int>(visual_lines_.size()));
+    const int visible_rows = std::max(1, visibleRows());
+    const int thumb_height = std::clamp(
+        (track_height * visible_rows) / total_lines,
+        kScrollbarMinThumbHeight,
+        track_height);
+    const int thumb_top = thumbTopForScrollOffset(scroll_offset_);
+    return RECT{ track.left, thumb_top, track.right, thumb_top + thumb_height };
+}
+
+int DocumentView::thumbTopForScrollOffset(int scroll_offset) const {
+    RECT track = scrollbarTrackRect();
+    if (!isScrollbarVisible()) {
+        return static_cast<int>(track.top);
+    }
+
+    const int track_height = std::max(1, static_cast<int>(track.bottom - track.top));
+    const int total_lines = std::max(1, static_cast<int>(visual_lines_.size()));
+    const int visible_rows = std::max(1, visibleRows());
+    const int thumb_height = std::clamp(
+        (track_height * visible_rows) / total_lines,
+        kScrollbarMinThumbHeight,
+        track_height);
+    const int max_offset = std::max(0, maxScrollOffset());
+    if (max_offset <= 0) {
+        return static_cast<int>(track.top);
+    }
+
+    const int travel = std::max(0, static_cast<int>(track_height - thumb_height));
+    const int scroll_from_top = max_offset - std::clamp(scroll_offset, 0, max_offset);
+    return static_cast<int>(track.top + ((travel * scroll_from_top) / max_offset));
+}
+
+bool DocumentView::isPointInScrollbar(int x, int y) const {
+    if (!isScrollbarVisible()) {
+        return false;
+    }
+    const RECT track = scrollbarTrackRect();
+    return x >= track.left && x < track.right && y >= track.top && y < track.bottom;
+}
+
+void DocumentView::syncScrollOffsetFromThumbTop(int thumb_top) {
+    const RECT track = scrollbarTrackRect();
+    const RECT thumb = scrollbarThumbRect();
+    const int travel = std::max(1, static_cast<int>((track.bottom - track.top) - (thumb.bottom - thumb.top)));
+    const int clamped_top = std::clamp(
+        thumb_top,
+        static_cast<int>(track.top),
+        static_cast<int>(track.bottom - (thumb.bottom - thumb.top)));
+    const int max_offset = std::max(0, maxScrollOffset());
+    if (max_offset <= 0) {
+        scroll_offset_ = 0;
+        return;
+    }
+    const int scroll_from_top = ((clamped_top - static_cast<int>(track.top)) * max_offset) / travel;
+    scroll_offset_ = std::clamp(max_offset - scroll_from_top, 0, max_offset);
+}
+
 DocumentView::Position DocumentView::hitTest(int x, int y) {
     rebuildLayoutIfNeeded();
     Position pos{};
@@ -317,6 +444,21 @@ DocumentView::Position DocumentView::hitTest(int x, int y) {
 }
 
 void DocumentView::onMouseDown(int x, int y) {
+    if (isPointInScrollbar(x, y)) {
+        SetFocus(hwnd_);
+        const RECT thumb = scrollbarThumbRect();
+        if (pointInRect(thumb, x, y)) {
+            dragging_scrollbar_ = true;
+            drag_scroll_anchor_y_ = y;
+            drag_scroll_anchor_offset_ = scroll_offset_;
+            SetCapture(hwnd_);
+        } else {
+            const int thumb_height = std::max(1, static_cast<int>(thumb.bottom - thumb.top));
+            syncScrollOffsetFromThumbTop(y - (thumb_height / 2));
+            invalidate();
+        }
+        return;
+    }
     selecting_ = true;
     has_selection_ = true;
     sel_anchor_ = hitTest(x, y);
@@ -326,6 +468,33 @@ void DocumentView::onMouseDown(int x, int y) {
 }
 
 void DocumentView::onMouseMove(int x, int y, WPARAM flags) {
+    if (!tracking_mouse_leave_ && hwnd_) {
+        TRACKMOUSEEVENT track_mouse{};
+        track_mouse.cbSize = sizeof(track_mouse);
+        track_mouse.dwFlags = TME_LEAVE;
+        track_mouse.hwndTrack = hwnd_;
+        tracking_mouse_leave_ = TrackMouseEvent(&track_mouse) != FALSE;
+    }
+
+    const bool was_hover = scrollbar_hover_;
+    const bool was_thumb_hover = scrollbar_thumb_hover_;
+    if (isScrollbarVisible()) {
+        scrollbar_hover_ = isPointInScrollbar(x, y);
+        scrollbar_thumb_hover_ = scrollbar_hover_ && pointInRect(scrollbarThumbRect(), x, y);
+    } else {
+        scrollbar_hover_ = false;
+        scrollbar_thumb_hover_ = false;
+    }
+    if (was_hover != scrollbar_hover_ || was_thumb_hover != scrollbar_thumb_hover_) {
+        invalidate();
+    }
+
+    if (dragging_scrollbar_) {
+        const int anchor_thumb_top = thumbTopForScrollOffset(drag_scroll_anchor_offset_);
+        syncScrollOffsetFromThumbTop(anchor_thumb_top + (y - drag_scroll_anchor_y_));
+        invalidate();
+        return;
+    }
     if (!selecting_ || !(flags & MK_LBUTTON)) {
         return;
     }
@@ -334,11 +503,27 @@ void DocumentView::onMouseMove(int x, int y, WPARAM flags) {
 }
 
 void DocumentView::onMouseUp() {
+    if (dragging_scrollbar_) {
+        dragging_scrollbar_ = false;
+        ReleaseCapture();
+        invalidate();
+        return;
+    }
     if (!selecting_) {
         return;
     }
     selecting_ = false;
     ReleaseCapture();
+    invalidate();
+}
+
+void DocumentView::onMouseLeave() {
+    tracking_mouse_leave_ = false;
+    if (!scrollbar_hover_ && !scrollbar_thumb_hover_) {
+        return;
+    }
+    scrollbar_hover_ = false;
+    scrollbar_thumb_hover_ = false;
     invalidate();
 }
 
@@ -460,7 +645,9 @@ void DocumentView::onPaint() {
         RECT row_rect{
             kPaddingX,
             y,
-            std::max(kPaddingX, static_cast<int>(rc.right) - kPaddingX),
+            isScrollbarVisible()
+                ? std::max(kPaddingX, static_cast<int>(scrollbarTrackRect().left - kScrollbarMargin))
+                : std::max(kPaddingX, static_cast<int>(rc.right) - kPaddingX),
             y + line_height_,
         };
         fillSolidRect(mem_dc, row_rect, row_fill);
@@ -507,6 +694,18 @@ void DocumentView::onPaint() {
                 1,
                 nullptr);
         }
+    }
+
+    if (isScrollbarVisible()) {
+        const RECT track = scrollbarTrackRect();
+        const RECT thumb = scrollbarThumbRect();
+        fillSolidRect(mem_dc, track, scrollbar_hover_ ? kScrollbarTrackHover : kScrollbarTrack);
+        frameSolidRect(mem_dc, track, scrollbar_hover_ ? kScrollbarThumb : kScrollbarTrackEdge);
+        fillSolidRect(mem_dc, thumb,
+            dragging_scrollbar_ ? kScrollbarThumbGlow :
+            (scrollbar_thumb_hover_ ? kScrollbarThumbHover : kScrollbarThumb));
+        frameSolidRect(mem_dc, thumb, has_focus_ ? kDocumentFocusBorder : kDocumentBorder);
+        drawScrollbarGrip(mem_dc, thumb, dragging_scrollbar_ ? kScrollbarGrip : kDocumentInnerBg);
     }
 
     if (old_font) {

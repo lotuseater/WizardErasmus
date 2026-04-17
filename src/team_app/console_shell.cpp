@@ -684,7 +684,6 @@ void ConsoleShell::persistRestorableSessionState(bool shutdown_snapshot) {
         .selected_agent_id = selected_agent_id_,
         .selected_terminal_agent_id = selected_terminal_agent_id_,
         .terminal_show_low_signal = terminal_show_low_signal_,
-        .prompt_edit_text = wf_.current_task_utf8,
         .chat_input_text = {},
         .terminal_input_text = {},
         .current_phase_label = [this]() { return currentPhaseLabel(); },
