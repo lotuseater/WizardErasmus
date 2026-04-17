@@ -5,6 +5,7 @@
 #include "win_cmdline.h"
 
 #include <shellapi.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
 #include <cctype>
@@ -47,6 +48,58 @@ ClosePseudoConsoleFn loadClosePseudoConsole() {
     static auto fn = reinterpret_cast<ClosePseudoConsoleFn>(
         GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "ClosePseudoConsole"));
     return fn;
+}
+
+void collectDescendantProcessIds(DWORD root_pid,
+                                 const std::vector<PROCESSENTRY32W>& snapshot,
+                                 std::vector<DWORD>& ordered_descendants) {
+    for (const auto& entry : snapshot) {
+        if (entry.th32ParentProcessID != root_pid) {
+            continue;
+        }
+        collectDescendantProcessIds(entry.th32ProcessID, snapshot, ordered_descendants);
+        ordered_descendants.push_back(entry.th32ProcessID);
+    }
+}
+
+void terminateProcessTree(DWORD root_pid) {
+    if (root_pid == 0) {
+        return;
+    }
+
+    HANDLE snapshot_handle = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot_handle != INVALID_HANDLE_VALUE) {
+        std::vector<PROCESSENTRY32W> snapshot;
+        PROCESSENTRY32W entry{};
+        entry.dwSize = sizeof(entry);
+        if (Process32FirstW(snapshot_handle, &entry)) {
+            do {
+                snapshot.push_back(entry);
+                entry.dwSize = sizeof(entry);
+            } while (Process32NextW(snapshot_handle, &entry));
+        }
+        CloseHandle(snapshot_handle);
+
+        std::vector<DWORD> descendants;
+        collectDescendantProcessIds(root_pid, snapshot, descendants);
+        for (DWORD pid : descendants) {
+            HANDLE child = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+            if (!child) {
+                continue;
+            }
+            TerminateProcess(child, 1);
+            WaitForSingleObject(child, 2000);
+            CloseHandle(child);
+        }
+    }
+
+    HANDLE root = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, root_pid);
+    if (!root) {
+        return;
+    }
+    TerminateProcess(root, 1);
+    WaitForSingleObject(root, 3000);
+    CloseHandle(root);
 }
 
 std::string trim(std::string value) {
@@ -283,17 +336,17 @@ std::optional<std::filesystem::path> discoverCodexCliPathImpl() {
     if (auto override_path = executableOverridePath("WIZARD_CODEX_CLI")) {
         return override_path;
     }
-    if (auto wrapper = searchPathForExecutable(L"codex.cmd")) {
-        return wrapper;
-    }
-    if (auto dotnet = discoverDotnetCodexWrapper()) {
-        return dotnet;
-    }
     if (auto direct = searchPathForExecutable(L"codex.exe")) {
         return direct;
     }
     if (auto vscode = discoverVsCodeCodexExecutable()) {
         return vscode;
+    }
+    if (auto wrapper = searchPathForExecutable(L"codex.cmd")) {
+        return wrapper;
+    }
+    if (auto dotnet = discoverDotnetCodexWrapper()) {
+        return dotnet;
     }
     return std::nullopt;
 }
@@ -2758,7 +2811,8 @@ void AgentProcess::kill() {
         hInputWrite = nullptr;
     }
     if (hProcess) {
-        TerminateProcess(hProcess, 1);
+        const DWORD pid = GetProcessId(hProcess);
+        terminateProcessTree(pid);
     }
     // Close the pseudo console BEFORE closing hOutputRead / joining the reader
     // thread.  ConPTY keeps the output pipe alive as long as the pseudo console

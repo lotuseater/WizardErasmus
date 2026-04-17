@@ -368,7 +368,6 @@ TEST(SessionRestoreServiceTest, LoadRestoreStateParsesPayloadAndPreservesRestore
              },
          })},
         {"shutdown_state", "clean"},
-        {"prompt_edit", "prompt text"},
         {"chat_input", "chat text"},
         {"terminal_input", "terminal text"},
     };
@@ -417,7 +416,6 @@ TEST(SessionRestoreServiceTest, LoadRestoreStateParsesPayloadAndPreservesRestore
     EXPECT_TRUE(restored->fenrus_launcher_follows_shared_profile);
     EXPECT_EQ(restored->default_profile.preset, LaunchPreset::Codex);
     EXPECT_EQ(restored->default_profile.interactive_backend, SessionBackend::StreamJson);
-    EXPECT_EQ(restored->prompt_edit_text, "prompt text");
     EXPECT_EQ(restored->chat_input_text, "chat text");
     EXPECT_EQ(restored->terminal_input_text, "terminal text");
     ASSERT_EQ(restored->session_states.size(), 1u);
@@ -781,7 +779,6 @@ TEST(SessionRestoreServiceTest, PersistRestorableSessionStateSanitizesInvalidUtf
         .selected_agent_id = "worker-3",
         .selected_terminal_agent_id = "worker-3",
         .terminal_show_low_signal = false,
-        .prompt_edit_text = invalid_utf8,
         .chat_input_text = invalid_utf8,
         .terminal_input_text = invalid_utf8,
         .current_phase_label = [] { return std::string("execution"); },
@@ -798,7 +795,7 @@ TEST(SessionRestoreServiceTest, PersistRestorableSessionStateSanitizesInvalidUtf
         std::string((std::istreambuf_iterator<char>(state_input)),
                     std::istreambuf_iterator<char>()));
     EXPECT_EQ(persisted.value("session_title", std::string{}), sanitized);
-    EXPECT_EQ(persisted.value("prompt_edit", std::string{}), sanitized);
+    EXPECT_EQ(persisted.value("chat_input", std::string{}), sanitized);
     ASSERT_TRUE(persisted.contains("deferred_follow_up_notes"));
     ASSERT_TRUE(persisted["deferred_follow_up_notes"].is_array());
     ASSERT_FALSE(persisted["deferred_follow_up_notes"].empty());
@@ -926,7 +923,6 @@ TEST(SessionRestoreServiceTest, PersistAndRestoreStructuredWorkflowState) {
         .selected_agent_id = "worker-1",
         .selected_terminal_agent_id = "worker-1",
         .terminal_show_low_signal = false,
-        .prompt_edit_text = {},
         .chat_input_text = {},
         .terminal_input_text = {},
         .current_phase_label = [] { return std::string("execution"); },

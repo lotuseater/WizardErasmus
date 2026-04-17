@@ -716,11 +716,22 @@ TEST(TeamAppAutomationControllerTest, ContractSchemaAndReadmeContainV1CommandSur
         "set_startup_profile",
         "restore_session",
     };
+    const std::vector<std::string> required_actions = {
+        "restore_latest_session",
+        "close_app",
+        "rebuild_all_instances",
+    };
 
     for (const std::string& command : required_commands) {
         EXPECT_NE(schema_text.find(command), std::string::npos)
             << "schema missing command token: " << command;
         EXPECT_NE(readme_text.find(command), std::string::npos)
             << "README missing command token: " << command;
+    }
+    for (const std::string& action : required_actions) {
+        EXPECT_NE(schema_text.find(action), std::string::npos)
+            << "schema missing automation action token: " << action;
+        EXPECT_NE(readme_text.find(action), std::string::npos)
+            << "README missing automation action token: " << action;
     }
 }

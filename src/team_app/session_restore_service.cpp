@@ -1329,8 +1329,8 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
         }
     }
 
-    data.prompt_edit_text = payload.value("prompt_edit", std::string{});
-    data.chat_input_text = payload.value("chat_input", std::string{});
+    data.chat_input_text = payload.value("chat_input",
+        payload.value("prompt_edit", std::string{}));
     data.terminal_input_text = payload.value("terminal_input", std::string{});
     return data;
 }
@@ -1777,7 +1777,6 @@ void SessionRestoreService::persistRestorableSessionState(const PersistContext& 
                {"recent_result_summary", context.wf.recent_result_summary},
                {"target_project_path", context.wf.target_project_path},
                {"local_environment_note", context.wf.local_environment_note},
-               {"prompt_edit", context.prompt_edit_text},
                {"chat_input", context.chat_input_text},
                {"terminal_input", context.terminal_input_text},
                {"current_tab", context.current_tab},

@@ -1,8 +1,6 @@
 #pragma once
 
 // ── Control IDs ────────────────────────────────────────────────────
-#define IDC_PROMPT_EDIT     1001
-#define IDC_GO_BUTTON       1002
 #define IDC_TEAM_TREE       1003
 #define IDC_TAB_CTRL        1004
 #define IDC_CHAT_DISPLAY    1005
@@ -33,6 +31,7 @@
 #define IDM_AGENT_FORCE_CLAUDE_CODE 2005
 #define IDM_SELF_REBUILD           2006
 #define IDM_RECENT_RESTORE_BASE    2100
+#define IDI_TEAM_APP_ICON          3001
 
 // ── Timer IDs ──────────────────────────────────────────────────────
 #define IDT_OUTPUT_POLL     1       // 100ms — pump agent stdout
@@ -50,26 +49,27 @@
 #define WM_AUTO_CMD         (WM_APP + 4)
 #define WM_NETWORK_RESULT   (WM_APP + 5)
 #define WM_RESTORE_READY    (WM_APP + 6)
+#define WM_INITIAL_REPAINT  (WM_APP + 7)
 
 // ── Window geometry ────────────────────────────────────────────────
 constexpr int kWindowWidth  = 1100;
 constexpr int kWindowHeight = 864;
-constexpr int kToolbarHeight = 196;
-constexpr int kTreeWidth     = 260;
+constexpr int kToolbarHeight = 128;
+constexpr int kTreeWidth     = 272;
 constexpr int kSidebarArtWidth = 92;
 constexpr int kSidebarArtHeight = 184;
-constexpr int kStatusHeight  = 30;
+constexpr int kStatusHeight  = 36;
 
 // ── Colors ─────────────────────────────────────────────────────────
-constexpr COLORREF kBgColor       = RGB(0, 0, 0);
-constexpr COLORREF kPanelBg       = RGB(10, 10, 14);
-constexpr COLORREF kToolbarBg     = RGB(0, 0, 0);
-constexpr COLORREF kEditBg        = RGB(18, 18, 18);
-constexpr COLORREF kTextColor     = RGB(0, 232, 232);
-constexpr COLORREF kDimText       = RGB(150, 150, 118);
-constexpr COLORREF kAccent        = RGB(255, 253, 85);
-constexpr COLORREF kLabelColor    = RGB(255, 0, 255);
-constexpr COLORREF kBorderColor   = RGB(76, 76, 76);
+constexpr COLORREF kBgColor       = RGB(10, 13, 20);
+constexpr COLORREF kPanelBg       = RGB(18, 22, 32);
+constexpr COLORREF kToolbarBg     = RGB(14, 18, 28);
+constexpr COLORREF kEditBg        = RGB(24, 29, 42);
+constexpr COLORREF kTextColor     = RGB(202, 230, 244);
+constexpr COLORREF kDimText       = RGB(126, 141, 162);
+constexpr COLORREF kAccent        = RGB(255, 210, 92);
+constexpr COLORREF kLabelColor    = RGB(135, 164, 214);
+constexpr COLORREF kBorderColor   = RGB(48, 56, 72);
 constexpr COLORREF kErasmusColor  = RGB(0, 232, 255);
 constexpr COLORREF kFenrusColor   = RGB(255, 208, 70);
 constexpr COLORREF kEranaColor    = RGB(255, 110, 220);

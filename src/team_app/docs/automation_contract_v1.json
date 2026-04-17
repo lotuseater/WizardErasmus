@@ -398,6 +398,7 @@
         "agent_force_claude",
         "agent_force_claude_code",
         "flush_snapshot",
+        "rebuild_all_instances",
         "restore_latest_session",
         "close_app"
       ]

@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstddef>
 #include <cwctype>
 #include <cstdio>
 #include <cstdlib>
@@ -838,9 +839,9 @@ void fillSolidRect(HDC hdc, const RECT& rc, COLORREF color) {
 }
 
 void drawStatusBarPart(HDC hdc, const RECT& rc, const std::wstring& text, bool primary) {
-    const COLORREF fill = primary ? RGB(8, 16, 18) : RGB(14, 14, 18);
-    const COLORREF border = primary ? RGB(0, 176, 190) : RGB(92, 82, 34);
-    const COLORREF text_color = primary ? kAccent : kTextColor;
+    const COLORREF fill = primary ? RGB(18, 28, 32) : RGB(16, 20, 30);
+    const COLORREF border = primary ? RGB(62, 146, 166) : RGB(68, 84, 104);
+    const COLORREF text_color = primary ? kAccent : RGB(190, 214, 232);
 
     fillSolidRect(hdc, rc, fill);
 
@@ -949,10 +950,10 @@ void drawOwnerCombo(const DRAWITEMSTRUCT* dis) {
     const bool combo_field = (dis->itemState & ODS_COMBOBOXEDIT) != 0 || dis->itemID == static_cast<UINT>(-1);
 
     COLORREF fill = kEditBg;
-    COLORREF text = disabled ? kDimText : kTextColor;
+    COLORREF text = disabled ? kDimText : RGB(214, 232, 244);
     if (selected && !combo_field) {
-        fill = RGB(42, 32, 0);
-        text = RGB(255, 248, 170);
+        fill = RGB(35, 46, 62);
+        text = RGB(255, 236, 170);
     }
 
     fillSolidRect(dis->hDC, rc, fill);
@@ -988,17 +989,17 @@ void drawOwnerButton(const DRAWITEMSTRUCT* dis) {
     }
     const bool disabled = (dis->itemState & ODS_DISABLED) != 0;
     const bool pressed = (dis->itemState & ODS_SELECTED) != 0;
-    COLORREF fill = RGB(34, 31, 18);
-    COLORREF border = RGB(176, 162, 66);
-    COLORREF text = kAccent;
+    COLORREF fill = RGB(32, 40, 58);
+    COLORREF border = RGB(82, 116, 164);
+    COLORREF text = RGB(225, 236, 248);
     if (disabled) {
-        fill = RGB(24, 24, 24);
+        fill = RGB(26, 28, 34);
         border = kBorderColor;
         text = kDimText;
     } else if (pressed) {
-        fill = RGB(48, 43, 20);
-        border = RGB(214, 200, 92);
-        text = RGB(255, 255, 170);
+        fill = RGB(40, 52, 76);
+        border = RGB(110, 150, 208);
+        text = RGB(255, 247, 204);
     }
 
     drawFrame(dis->hDC, dis->rcItem, fill, border);
@@ -1040,9 +1041,9 @@ void drawOwnerTab(const DRAWITEMSTRUCT* dis) {
     TabCtrl_GetItem(dis->hwndItem, dis->itemID, &item);
 
     const bool selected = (dis->itemState & ODS_SELECTED) != 0;
-    COLORREF fill = selected ? RGB(34, 30, 16) : RGB(8, 8, 12);
-    COLORREF border = selected ? RGB(184, 170, 82) : RGB(54, 54, 62);
-    COLORREF text = selected ? kAccent : RGB(170, 170, 136);
+    COLORREF fill = selected ? RGB(28, 36, 52) : RGB(16, 20, 30);
+    COLORREF border = selected ? RGB(76, 120, 180) : RGB(50, 58, 74);
+    COLORREF text = selected ? RGB(242, 246, 252) : RGB(140, 154, 176);
     if ((dis->itemState & ODS_DISABLED) != 0) {
         text = RGB(100, 100, 100);
     }
@@ -1052,7 +1053,7 @@ void drawOwnerTab(const DRAWITEMSTRUCT* dis) {
     if (selected) {
         RECT glow = rc;
         glow.bottom = glow.top + 3;
-        HBRUSH glow_br = CreateSolidBrush(kAccent);
+        HBRUSH glow_br = CreateSolidBrush(RGB(255, 196, 88));
         FillRect(dis->hDC, &glow, glow_br);
         DeleteObject(glow_br);
     }
@@ -1070,6 +1071,60 @@ void drawOwnerTab(const DRAWITEMSTRUCT* dis) {
     if (old_font) {
         SelectObject(dis->hDC, old_font);
     }
+}
+
+bool saveBitmapToFile(const std::filesystem::path& path, HBITMAP bitmap) {
+    if (!bitmap) {
+        return false;
+    }
+
+    BITMAP bm{};
+    if (GetObjectW(bitmap, sizeof(bm), &bm) != sizeof(bm) || bm.bmWidth <= 0 || bm.bmHeight <= 0) {
+        return false;
+    }
+
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = bm.bmWidth;
+    bi.bmiHeader.biHeight = -bm.bmHeight;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    const DWORD image_bytes = static_cast<DWORD>(bm.bmWidth * bm.bmHeight * 4);
+    std::vector<std::byte> pixels(image_bytes);
+
+    HDC screen = GetDC(nullptr);
+    bool ok = false;
+    if (screen) {
+        ok = GetDIBits(screen,
+                       bitmap,
+                       0,
+                       static_cast<UINT>(bm.bmHeight),
+                       pixels.data(),
+                       &bi,
+                       DIB_RGB_COLORS) != 0;
+        ReleaseDC(nullptr, screen);
+    }
+    if (!ok) {
+        return false;
+    }
+
+    BITMAPFILEHEADER file_header{};
+    file_header.bfType = 0x4D42;
+    file_header.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+    file_header.bfSize = file_header.bfOffBits + image_bytes;
+
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        return false;
+    }
+    out.write(reinterpret_cast<const char*>(&file_header), sizeof(file_header));
+    out.write(reinterpret_cast<const char*>(&bi.bmiHeader), sizeof(bi.bmiHeader));
+    out.write(reinterpret_cast<const char*>(pixels.data()), static_cast<std::streamsize>(pixels.size()));
+    return out.good();
 }
 
 std::wstring controlText(HWND hwnd) {
@@ -1187,7 +1242,7 @@ void finishRich(HWND rich) {
         return;
     }
     SendMessageW(rich, WM_SETREDRAW, TRUE, 0);
-    InvalidateRect(rich, nullptr, TRUE);
+    InvalidateRect(rich, nullptr, FALSE);
 }
 
 bool startsWithWide(std::wstring_view value, std::wstring_view prefix) {
@@ -2234,14 +2289,18 @@ int AppWindow::run(HINSTANCE hInstance, int nCmdShow) {
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.hbrBackground = nullptr;
     wc.lpszClassName = kClassName;
-    wc.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
+    wc.hIcon = static_cast<HICON>(LoadImageW(
+        hInstance, MAKEINTRESOURCEW(IDI_TEAM_APP_ICON), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR));
+    if (!wc.hIcon) {
+        wc.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
+    }
     RegisterClassExW(&wc);
 
     g_app = this;
 
     HWND hwnd = CreateWindowExW(
         0, kClassName, L"Wizard Erasmus - Team Orchestrator",
-        WS_OVERLAPPEDWINDOW,
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
         CW_USEDEFAULT, CW_USEDEFAULT, kWindowWidth, kWindowHeight,
         nullptr, nullptr, hInstance, nullptr);
 
@@ -2293,6 +2352,28 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SIZE:
         onSize(LOWORD(lp), HIWORD(lp));
         return 0;
+    case WM_INITIAL_REPAINT:
+        RedrawWindow(hwnd_, nullptr, nullptr,
+            RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        paintChrome(hdc, rc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_PRINTCLIENT: {
+        HDC hdc = reinterpret_cast<HDC>(wp);
+        if (hdc) {
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            paintChrome(hdc, rc);
+        }
+        return 0;
+    }
     case WM_COMMAND:
         onCommand(LOWORD(wp), HIWORD(wp));
         return 0;
@@ -2423,13 +2504,13 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HDC hdc = reinterpret_cast<HDC>(wp);
         HWND target = reinterpret_cast<HWND>(lp);
         if (target == status_bar_) {
-            SetTextColor(hdc, kTextColor);
-            SetBkColor(hdc, RGB(8, 16, 18));
+            SetTextColor(hdc, RGB(194, 216, 232));
+            SetBkColor(hdc, RGB(16, 20, 30));
             return reinterpret_cast<LRESULT>(status_brush_);
         }
         if (target == status_top_glow_ || target == status_divider_1_ || target == status_divider_2_) {
-            SetTextColor(hdc, RGB(0, 176, 190));
-            SetBkColor(hdc, RGB(0, 176, 190));
+            SetTextColor(hdc, RGB(68, 84, 104));
+            SetBkColor(hdc, RGB(68, 84, 104));
             return reinterpret_cast<LRESULT>(status_divider_brush_);
         }
         if (target == status_primary_) {
@@ -2445,18 +2526,38 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (target == session_title_label_) {
             SetTextColor(hdc, kAccent);
             SetBkMode(hdc, TRANSPARENT);
-            return reinterpret_cast<LRESULT>(bg_brush_);
+            return reinterpret_cast<LRESULT>(toolbar_brush_);
         }
-        if (target == task_label_ || target == launcher_label_ ||
+        if (target == app_icon_badge_) {
+            SetBkMode(hdc, TRANSPARENT);
+            return reinterpret_cast<LRESULT>(toolbar_brush_);
+        }
+        if (target == launcher_label_ ||
             target == command_label_ || target == chat_hint_label_ || target == terminal_hint_label_) {
             SetTextColor(hdc, kLabelColor);
             SetBkMode(hdc, TRANSPARENT);
-            return reinterpret_cast<LRESULT>(bg_brush_);
+            return reinterpret_cast<LRESULT>(
+                (target == chat_hint_label_ || target == terminal_hint_label_) ? panel_brush_ : toolbar_brush_);
         }
-        if (target == task_hint_label_ || target == danger_check_) {
+        if (target == team_mode_label_) {
+            SetTextColor(hdc, kErasmusColor);
+            SetBkMode(hdc, TRANSPARENT);
+            return reinterpret_cast<LRESULT>(toolbar_brush_);
+        }
+        if (target == fenrus_label_) {
+            SetTextColor(hdc, kFenrusColor);
+            SetBkMode(hdc, TRANSPARENT);
+            return reinterpret_cast<LRESULT>(toolbar_brush_);
+        }
+        if (target == terminal_meta_label_) {
             SetTextColor(hdc, kDimText);
             SetBkMode(hdc, TRANSPARENT);
-            return reinterpret_cast<LRESULT>(bg_brush_);
+            return reinterpret_cast<LRESULT>(panel_brush_);
+        }
+        if (target == danger_check_) {
+            SetTextColor(hdc, kDimText);
+            SetBkMode(hdc, TRANSPARENT);
+            return reinterpret_cast<LRESULT>(toolbar_brush_);
         }
         SetTextColor(hdc, kTextColor);
         SetBkColor(hdc, kEditBg);
@@ -2465,10 +2566,10 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CTLCOLORBTN: {
         HDC hdc = reinterpret_cast<HDC>(wp);
         HWND target = reinterpret_cast<HWND>(lp);
-        if (target == danger_check_) {
-            SetTextColor(hdc, kDimText);
+        if (target == danger_check_ || target == terminal_trace_check_) {
+            SetTextColor(hdc, target == terminal_trace_check_ ? kTextColor : kDimText);
             SetBkMode(hdc, TRANSPARENT);
-            return reinterpret_cast<LRESULT>(bg_brush_);
+            return reinterpret_cast<LRESULT>(target == terminal_trace_check_ ? panel_brush_ : toolbar_brush_);
         }
         break;
     }
@@ -2521,9 +2622,58 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 }
 
+void AppWindow::paintChrome(HDC hdc, const RECT& rc) const {
+    const int outer = 12;
+    const int gutter = 12;
+    const int content_top = kToolbarHeight + 8;
+    const int status_y = std::max(content_top + 140, static_cast<int>(rc.bottom) - kStatusHeight - 8);
+    const int left_x = outer;
+    const int left_w = std::min(kTreeWidth, std::max(220, (static_cast<int>(rc.right) - outer * 2 - gutter) / 3));
+    const int right_x = left_x + left_w + gutter;
+    const int right_w = std::max(200, static_cast<int>(rc.right) - outer - right_x);
+
+    fillSolidRect(hdc, rc, kBgColor);
+
+    RECT header{ outer, 10, std::max(outer + 240, static_cast<int>(rc.right) - outer), kToolbarHeight - 4 };
+    drawFrame(hdc, header, kToolbarBg, RGB(34, 42, 58));
+
+    RECT toolbar_strip = header;
+    toolbar_strip.bottom = toolbar_strip.top + 3;
+    fillSolidRect(hdc, toolbar_strip, RGB(70, 126, 198));
+
+    RECT left_panel{ left_x, content_top, left_x + left_w, status_y - 6 };
+    drawFrame(hdc, left_panel, kPanelBg, RGB(40, 48, 64));
+
+    RECT right_panel{ right_x, content_top, right_x + right_w, status_y - 6 };
+    drawFrame(hdc, right_panel, RGB(15, 19, 29), RGB(40, 48, 64));
+
+    RECT center_glow{ right_panel.left, right_panel.top, right_panel.right, std::min(right_panel.bottom, right_panel.top + 3) };
+    fillSolidRect(hdc, center_glow, RGB(74, 94, 126));
+}
+
 void AppWindow::onCreate(HWND hwnd) {
     hwnd_ = hwnd;
     AllowDarkModeForWindow(hwnd);
+    app_icon_small_ = static_cast<HICON>(LoadImageW(
+        reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(hwnd, GWLP_HINSTANCE)),
+        MAKEINTRESOURCEW(IDI_TEAM_APP_ICON),
+        IMAGE_ICON,
+        28,
+        28,
+        LR_DEFAULTCOLOR));
+    app_icon_large_ = static_cast<HICON>(LoadImageW(
+        reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(hwnd, GWLP_HINSTANCE)),
+        MAKEINTRESOURCEW(IDI_TEAM_APP_ICON),
+        IMAGE_ICON,
+        48,
+        48,
+        LR_DEFAULTCOLOR));
+    if (app_icon_small_) {
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(app_icon_small_));
+    }
+    if (app_icon_large_) {
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(app_icon_large_));
+    }
 
     HDC hdc = GetDC(hwnd);
     int dpi = GetDeviceCaps(hdc, LOGPIXELSY);
@@ -2547,10 +2697,11 @@ void AppWindow::onCreate(HWND hwnd) {
         DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
 
     bg_brush_ = CreateSolidBrush(kBgColor);
+    toolbar_brush_ = CreateSolidBrush(kToolbarBg);
     panel_brush_ = CreateSolidBrush(kPanelBg);
     edit_brush_ = CreateSolidBrush(kEditBg);
-    status_brush_ = CreateSolidBrush(RGB(8, 16, 18));
-    status_divider_brush_ = CreateSolidBrush(RGB(0, 176, 190));
+    status_brush_ = CreateSolidBrush(RGB(16, 20, 30));
+    status_divider_brush_ = CreateSolidBrush(RGB(68, 84, 104));
 
     // Default launcher: ClaudeCode. Fenrus, Erasmus, and every worker launch
     // through `claude` CLI by default. The provider-capacity auto-failover path
@@ -2587,6 +2738,7 @@ void AppWindow::onCreate(HWND hwnd) {
     createTreeView(hwnd, hinst);
     createTabPanel(hwnd, hinst);
     createStatusBar(hwnd, hinst);
+    loadUserMessageHistory();
     refreshSessionTitleUi();
 
     agents_.setNotifyHwnd(hwnd_);
@@ -2630,36 +2782,23 @@ void AppWindow::onCreate(HWND hwnd) {
     RECT rc{};
     GetClientRect(hwnd_, &rc);
     onSize(rc.right, rc.bottom);
+    // One posted repaint after startup fixes first-show child surfaces that can
+    // remain visually stale until the user moves or resizes the window.
+    PostMessageW(hwnd_, WM_INITIAL_REPAINT, 0, 0);
 }
 
 void AppWindow::createToolbar(HWND parent, HINSTANCE hInst) {
+    app_icon_badge_ = CreateWindowExW(0, L"STATIC", L"",
+        WS_CHILD | WS_VISIBLE | SS_ICON | SS_CENTERIMAGE,
+        0, 0, 0, 0, parent, nullptr, hInst, nullptr);
+    if (app_icon_small_) {
+        SendMessageW(app_icon_badge_, STM_SETIMAGE, IMAGE_ICON, reinterpret_cast<LPARAM>(app_icon_small_));
+    }
+
     session_title_label_ = CreateWindowExW(0, L"STATIC", defaultSessionTitleLabel().c_str(),
         WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP,
         0, 0, 0, 0, parent, nullptr, hInst, nullptr);
     SendMessageW(session_title_label_, WM_SETFONT, reinterpret_cast<WPARAM>(font_title_ ? font_title_ : font_bold_), TRUE);
-
-    task_label_ = CreateWindowExW(0, L"STATIC", L"Task Prompt",
-        WS_CHILD | WS_VISIBLE,
-        0, 0, 0, 0, parent, nullptr, hInst, nullptr);
-    SendMessageW(task_label_, WM_SETFONT, reinterpret_cast<WPARAM>(font_bold_), TRUE);
-
-    task_hint_label_ = CreateWindowExW(0, L"STATIC", L"Enter sends. Shift+Enter adds a newline.",
-        WS_CHILD | WS_VISIBLE,
-        0, 0, 0, 0, parent, nullptr, hInst, nullptr);
-    SendMessageW(task_hint_label_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
-
-    prompt_edit_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
-        ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
-        0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_PROMPT_EDIT), hInst, nullptr);
-    enableDarkChrome(prompt_edit_);
-    SendMessageW(prompt_edit_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
-    SendMessageW(prompt_edit_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(8, 8));
-
-    go_button_ = CreateWindowExW(0, L"BUTTON", L"Go",
-        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
-        0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_GO_BUTTON), hInst, nullptr);
-    SendMessageW(go_button_, WM_SETFONT, reinterpret_cast<WPARAM>(font_bold_), TRUE);
 
     restore_button_ = CreateWindowExW(0, L"BUTTON", L"Restore...",
         WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
@@ -2735,8 +2874,6 @@ void AppWindow::createToolbar(HWND parent, HINSTANCE hInst) {
     SendMessageW(command_edit_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(8, 8));
     SendMessageW(command_edit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Optional launch command override, e.g. codex.exe or python wrapper"));
 
-    orig_prompt_proc_ = reinterpret_cast<WNDPROC>(
-        SetWindowLongPtrW(prompt_edit_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(promptSubclass)));
 }
 
 LRESULT CALLBACK AppWindow::sidebarArtSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -2822,7 +2959,7 @@ void AppWindow::createTabPanel(HWND parent, HINSTANCE hInst) {
     chat_view_.setBoldFont(font_mono_bold_);
     chat_view_.setModel(&chat_document_);
 
-    chat_hint_label_ = CreateWindowExW(0, L"STATIC", L"Chat  Enter sends. Shift+Enter adds a newline.",
+    chat_hint_label_ = CreateWindowExW(0, L"STATIC", L"Message  Enter sends. Shift+Enter adds a newline. Up/Down recalls history.",
         WS_CHILD | WS_VISIBLE,
         0, 0, 0, 0, parent, nullptr, hInst, nullptr);
     SendMessageW(chat_hint_label_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
@@ -2834,6 +2971,7 @@ void AppWindow::createTabPanel(HWND parent, HINSTANCE hInst) {
     enableDarkChrome(chat_input_);
     SendMessageW(chat_input_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
     SendMessageW(chat_input_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(8, 8));
+    SendMessageW(chat_input_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Start a task or send a follow-up"));
 
     chat_send_ = CreateWindowExW(0, L"BUTTON", L"Send",
         WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
@@ -3690,11 +3828,6 @@ bool AppWindow::autoFailoverPendingResumeToCodex(const std::string& agent_id,
 
 void AppWindow::onCommand(WORD id, WORD code) {
     switch (id) {
-    case IDC_GO_BUTTON:
-        if (code == BN_CLICKED) {
-            onGoClicked();
-        }
-        break;
     case IDC_RESTORE_BUTTON:
         if (code == BN_CLICKED) {
             showRecentRestoreMenu();
@@ -4191,10 +4324,13 @@ void AppWindow::onDestroy() {
     if (font_mono_bold_) DeleteObject(font_mono_bold_);
     if (font_bold_) DeleteObject(font_bold_);
     if (bg_brush_) DeleteObject(bg_brush_);
+    if (toolbar_brush_) DeleteObject(toolbar_brush_);
     if (panel_brush_) DeleteObject(panel_brush_);
     if (edit_brush_) DeleteObject(edit_brush_);
     if (status_brush_) DeleteObject(status_brush_);
     if (status_divider_brush_) DeleteObject(status_divider_brush_);
+    if (app_icon_small_) DestroyIcon(app_icon_small_);
+    if (app_icon_large_) DestroyIcon(app_icon_large_);
 }
 
 void AppWindow::sendTerminalInputToSelectedAgent() {
@@ -6027,6 +6163,42 @@ void AppWindow::scheduleSelfRebuild() {
     PostMessageW(hwnd_, WM_CLOSE, 0, 0);
 }
 
+void AppWindow::scheduleRebuildAllInstances() {
+    std::filesystem::path repo_root = resolveRepoRoot();
+    if (repo_root.empty()) {
+        addChatLine(L"System", L"Rebuild-all failed: could not locate the Wizard Erasmus repo root.", kErrorColor);
+        return;
+    }
+
+    const std::filesystem::path script_path = repo_root / "build_team_app.bat";
+    if (!std::filesystem::exists(script_path)) {
+        addChatLine(L"System", L"Rebuild-all failed: build_team_app.bat is missing.", kErrorColor);
+        return;
+    }
+
+    addChatLine(
+        L"System",
+        L"Rebuild-all scheduled. Running Team App windows will close, rebuild, and restore automatically.",
+        kAccent);
+    appendRunLogEvent("rebuild_all_instances", "script=" + script_path.string());
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_MINIMIZE;
+    PROCESS_INFORMATION pi{};
+    std::wstring cmd = L"cmd.exe /c \"" + script_path.wstring() + L" --startup-delay-ms 750\"";
+    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE,
+                       CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS,
+                       nullptr, repo_root.wstring().c_str(), &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return;
+    }
+
+    addChatLine(L"System", L"Rebuild-all failed: could not launch rebuild script.", kErrorColor);
+}
+
 void AppWindow::handleBuildFailedOnStartup() {
     if (build_failed_log_path_.empty() || !std::filesystem::exists(build_failed_log_path_)) {
         return;
@@ -6085,11 +6257,11 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
 
     abandonProjectScanThread();
 
-    std::wstring task = taskOverride.empty() ? controlText(prompt_edit_) : taskOverride;
+    std::wstring task = taskOverride.empty() ? controlText(chat_input_) : taskOverride;
     if (task.empty()) {
         return;
     }
-    SetWindowTextW(prompt_edit_, L"");
+    SetWindowTextW(chat_input_, L"");
 
     if (taskOverride.empty()) {
         std::lock_guard lock(chat_mutex_);
@@ -6103,6 +6275,7 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
         ? std::string{}
         : team_app::detectLocalEnvironmentNote(std::filesystem::path(wf_.target_project_path));
     wf_.session_title = deriveSessionTitle(wf_.current_task_utf8, wf_.target_project_path);
+    loadUserMessageHistory();
     refreshSessionTitleUi();
     wf_.project_scan_retry_count = 0;
     wf_.retry_project_scan_after_trust_approval = false;
@@ -6365,8 +6538,8 @@ void AppWindow::noteShutdownReason(const std::string& reason) {
 
 HWND AppWindow::automationControl(const std::string& name) const {
     std::string key = toLowerCopy(trimCopy(name));
-    if (key == "prompt" || key == "prompt_edit") return prompt_edit_;
-    if (key == "go" || key == "go_button") return go_button_;
+    if (key == "prompt") return chat_input_;
+    if (key == "go") return chat_send_;
     if (key == "restore" || key == "restore_button") return restore_button_;
     if (key == "team_mode" || key == "mode" || key == "mode_combo") return team_mode_combo_;
     if (key == "launcher" || key == "launcher_combo") return launcher_combo_;
@@ -6441,7 +6614,7 @@ bool AppWindow::automationSendKey(const std::string& control, const std::string&
 
     if ((normalized == "enter" || normalized == "return") && !ctrl && !alt) {
         if (shift) {
-            if (hwnd == prompt_edit_ || hwnd == chat_input_ || hwnd == terminal_input_) {
+            if (hwnd == chat_input_ || hwnd == terminal_input_) {
                 SendMessageW(hwnd, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(L"\r\n"));
                 SendMessageW(hwnd, EM_SCROLLCARET, 0, 0);
                 return true;
@@ -6450,10 +6623,6 @@ bool AppWindow::automationSendKey(const std::string& control, const std::string&
             return false;
         }
 
-        if (hwnd == prompt_edit_) {
-            onCommand(IDC_GO_BUTTON, BN_CLICKED);
-            return true;
-        }
         if (hwnd == chat_input_) {
             onCommand(IDC_CHAT_SEND, BN_CLICKED);
             return true;
@@ -6466,7 +6635,11 @@ bool AppWindow::automationSendKey(const std::string& control, const std::string&
         return true;
     }
 
-    if ((hwnd == prompt_edit_ || hwnd == chat_input_ || hwnd == terminal_input_) && !shift && !ctrl && !alt) {
+    if ((hwnd == chat_input_ || hwnd == terminal_input_) && !shift && !ctrl && !alt) {
+        if (hwnd == chat_input_ && (normalized == "up" || normalized == "down")) {
+            SendMessageW(hwnd, WM_KEYDOWN, normalized == "up" ? VK_UP : VK_DOWN, 0);
+            return true;
+        }
         if (raw.size() == 1) {
             std::wstring text = toWide(raw);
             SendMessageW(hwnd, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(text.c_str()));
@@ -6700,6 +6873,10 @@ bool AppWindow::automationInvoke(const std::string& action, std::string& error) 
         PostMessageW(hwnd_, WM_CLOSE, 0, 0);
         return true;
     }
+    else if (key == "rebuild_all_instances" || key == "rebuild_all") {
+        scheduleRebuildAllInstances();
+        return true;
+    }
     else if (key == "self_rebuild" || key == "rebuild") {
         scheduleSelfRebuild();
         return true;
@@ -6808,10 +6985,51 @@ nlohmann::json AppWindow::automationViewMetrics(const std::string& control, std:
     return nlohmann::json::object();
 }
 
-bool AppWindow::captureWindowForAutomation(const std::filesystem::path&,
+bool AppWindow::captureWindowForAutomation(const std::filesystem::path& path,
                                            std::string& error) {
-    error = "capture_window is not implemented for the Win32 shell";
-    return false;
+    RECT rc{};
+    if (!hwnd_ || !GetWindowRect(hwnd_, &rc)) {
+        error = "window rect unavailable";
+        return false;
+    }
+    const int width = std::max(1, static_cast<int>(rc.right - rc.left));
+    const int height = std::max(1, static_cast<int>(rc.bottom - rc.top));
+
+    HDC screen = GetDC(nullptr);
+    if (!screen) {
+        error = "failed to acquire screen dc";
+        return false;
+    }
+    HDC mem = CreateCompatibleDC(screen);
+    HBITMAP bitmap = CreateCompatibleBitmap(screen, width, height);
+    HGDIOBJ old_bitmap = mem && bitmap ? SelectObject(mem, bitmap) : nullptr;
+    bool ok = false;
+    if (mem && bitmap) {
+        constexpr UINT kPrintWindowRenderFullContent = 0x00000002;
+        ok = PrintWindow(hwnd_, mem, kPrintWindowRenderFullContent) != FALSE;
+        if (!ok) {
+            ok = PrintWindow(hwnd_, mem, 0) != FALSE;
+        }
+        if (ok) {
+            ok = saveBitmapToFile(path, bitmap);
+        }
+    }
+
+    if (old_bitmap) {
+        SelectObject(mem, old_bitmap);
+    }
+    if (bitmap) {
+        DeleteObject(bitmap);
+    }
+    if (mem) {
+        DeleteDC(mem);
+    }
+    ReleaseDC(nullptr, screen);
+
+    if (!ok) {
+        error = "failed to capture window bitmap";
+    }
+    return ok;
 }
 
 std::string AppWindow::buildAgentTranscript(const std::string& agent_id) const {
@@ -6872,7 +7090,7 @@ std::string AppWindow::buildSnapshot() {
         .hwnd_value = reinterpret_cast<uintptr_t>(hwnd_),
         .current_tab = current_tab_,
         .phase_label = currentPhaseLabel(),
-        .prompt_text = toUtf8(controlText(prompt_edit_)),
+        .prompt_text = toUtf8(controlText(chat_input_)),
         .window_title = toUtf8(controlText(hwnd_)),
         .background_launch_mode = background_launch_mode_,
         .team_plan_path = teamPlanPath(),
@@ -7003,7 +7221,6 @@ void AppWindow::persistRestorableSessionState(bool shutdown_snapshot) {
         .selected_agent_id = selected_agent_id_,
         .selected_terminal_agent_id = selected_terminal_agent_id_,
         .terminal_show_low_signal = terminal_show_low_signal_,
-        .prompt_edit_text = toUtf8(controlText(prompt_edit_)),
         .chat_input_text = toUtf8(controlText(chat_input_)),
         .terminal_input_text = toUtf8(controlText(terminal_input_)),
         .current_phase_label = [this]() { return currentPhaseLabel(); },
@@ -7304,8 +7521,8 @@ bool AppWindow::applyLoadedRestoreState(team_app::SessionRestoreService::Restore
         chat_display_dirty_ = false;
     }
     refreshTeamPlanFile();
+    loadUserMessageHistory();
 
-    SetWindowTextW(prompt_edit_, toWide(restored.prompt_edit_text).c_str());
     SetWindowTextW(chat_input_, toWide(restored.chat_input_text).c_str());
     SetWindowTextW(terminal_input_, toWide(restored.terminal_input_text).c_str());
     refreshSessionTitleUi();
@@ -7602,28 +7819,13 @@ int AppWindow::comboIndexForTeamRunMode(TeamRunMode mode) {
     }
 }
 
-LRESULT CALLBACK AppWindow::promptSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (msg == WM_KEYDOWN && wp == VK_RETURN) {
-        if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) {
-            return CallWindowProcW(g_app->orig_prompt_proc_, hwnd, msg, wp, lp);
-        }
-        PostMessageW(GetParent(hwnd), WM_COMMAND, MAKEWPARAM(IDC_GO_BUTTON, BN_CLICKED), 0);
-        return 0;
-    }
-    if (msg == WM_CHAR && wp == VK_RETURN && (GetKeyState(VK_SHIFT) & 0x8000) == 0) {
-        return 0;
-    }
-    if (msg == WM_GETDLGCODE) {
-        return DLGC_WANTALLKEYS | CallWindowProcW(g_app->orig_prompt_proc_, hwnd, msg, wp, lp);
-    }
-    LRESULT result = CallWindowProcW(g_app->orig_prompt_proc_, hwnd, msg, wp, lp);
-    if (msg == WM_PASTE || msg == WM_SETTEXT) {
-        SendMessageW(hwnd, EM_SCROLLCARET, 0, 0);
-    }
-    return result;
-}
-
 LRESULT CALLBACK AppWindow::chatSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_KEYDOWN && (wp == VK_UP || wp == VK_DOWN) &&
+        g_app->canUseHistoryNavigation(hwnd, wp == VK_UP)) {
+        if (g_app->navigateUserMessageHistory(wp == VK_UP)) {
+            return 0;
+        }
+    }
     if (msg == WM_KEYDOWN && wp == VK_RETURN) {
         if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) {
             return CallWindowProcW(g_app->orig_chat_proc_, hwnd, msg, wp, lp);
@@ -8019,8 +8221,8 @@ nlohmann::json AppWindow::buildTerminalSnapshots() const {
 }
 
 void AppWindow::queueTeamCreation(const std::string& task) {
-    SetWindowTextW(prompt_edit_, toWide(task).c_str());
-    PostMessageW(go_button_, BM_CLICK, 0, 0);
+    SetWindowTextW(chat_input_, toWide(task).c_str());
+    PostMessageW(chat_send_, BM_CLICK, 0, 0);
 }
 
 void AppWindow::selectAgentForAutomation(const std::string& agent_id,

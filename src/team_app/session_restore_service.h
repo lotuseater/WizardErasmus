@@ -79,7 +79,6 @@ public:
         std::string selected_agent_id;
         std::string selected_terminal_agent_id;
         bool terminal_show_low_signal = false;
-        std::string prompt_edit_text;
         std::string chat_input_text;
         std::string terminal_input_text;
         std::function<std::string()> current_phase_label;
@@ -109,7 +108,6 @@ public:
         std::map<std::string, LaunchProfile> agent_overrides;
         std::optional<LaunchPreset> fenrus_launcher_override;
         bool fenrus_launcher_follows_shared_profile = false;
-        std::string prompt_edit_text;
         std::string chat_input_text;
         std::string terminal_input_text;
         std::vector<nlohmann::json> session_states;

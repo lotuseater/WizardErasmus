@@ -122,6 +122,10 @@ Legacy-compatible commands retained in v1:
 - `get_control_text`, `get_view_metrics`, `capture_window`, `get_terminal_text`
 - `set_headless_prompts`, `answer_trust_prompt`, `request_project_trust`, `get_automation_paths`
 
+Notable `ui_invoke` actions:
+
+- `restore_latest_session`, `close_app`, `rebuild_all_instances`
+
 ### Snapshot and Inspect Schema
 
 `snapshot` returns the current UI/workflow snapshot with v1 control blocks:

@@ -366,7 +366,7 @@ std::string resolveCodexCliPathImpl() {
         return override_path;
     }
 #ifdef _WIN32
-    constexpr std::array<const char*, 2> kNames = {"codex.cmd", "codex.exe"};
+    constexpr std::array<const char*, 2> kNames = {"codex.exe", "codex.cmd"};
 #else
     constexpr std::array<const char*, 1> kNames = {"codex"};
 #endif
@@ -378,15 +378,20 @@ std::string resolveCodexCliPathImpl() {
 #ifdef _WIN32
     if (std::filesystem::path home = homeDirectoryPortable(); !home.empty()) {
         const std::filesystem::path dotnet = home / ".dotnet" / "tools" / "codex.cmd";
+        const std::string vscode = searchEditorExtensionBinary("openai.chatgpt-", kNames);
+        if (!vscode.empty()) {
+            return vscode;
+        }
         if (std::filesystem::exists(dotnet)) {
             return dotnet.string();
         }
     }
-#endif
+#else
     if (std::string vscode = searchEditorExtensionBinary("openai.chatgpt-", kNames);
         !vscode.empty()) {
         return vscode;
     }
+#endif
     return {};
 }
 

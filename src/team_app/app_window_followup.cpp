@@ -1,11 +1,16 @@
 #include "app_window.h"
 #include "app_window_followup_internal.h"
+#include "platform_utils.h"
+#include "task_project_path.h"
 #include "team_prompt_builder.h"
 
 #include "resources.h"
 
 #include <algorithm>
 #include <cctype>
+#include <fstream>
+#include <functional>
+#include <iomanip>
 #include <sstream>
 #include <string_view>
 
@@ -14,6 +19,30 @@ namespace {
 using team_app::trimCopy;
 using team_app::toLowerCopy;
 using team_app::startsWith;
+
+constexpr size_t kMaxUserMessageHistoryEntries = 200;
+
+std::filesystem::path historyRootPath() {
+    std::filesystem::path root = team_app::defaultRunArtifactRootPortable().parent_path();
+    if (root.empty()) {
+        root = team_app::homeDirectoryPortable();
+    }
+    return root;
+}
+
+std::filesystem::path legacyUserMessageHistoryPath() {
+    return historyRootPath() / "message_history.json";
+}
+
+std::string historyFileNameForProject(const std::filesystem::path& project_path) {
+    const std::string project_key = team_app::normalizedPathKeyPortable(project_path);
+    if (project_key.empty()) {
+        return "message_history.json";
+    }
+    std::ostringstream name;
+    name << "message_history_" << std::hex << std::hash<std::string>{}(project_key) << ".json";
+    return name.str();
+}
 
 // trimCopy, toLowerCopy, startsWith — now in team_types.h
 
@@ -122,6 +151,36 @@ bool isUserFollowUpPreemptibleLeaderTurn(const std::string& tag) {
     return startsWith(tag, "leader-note-") || startsWith(tag, "oversight-");
 }
 
+std::vector<std::wstring> loadHistoryEntries(const nlohmann::json& entries) {
+    std::vector<std::wstring> loaded;
+    if (!entries.is_array()) {
+        return loaded;
+    }
+    for (const auto& item : entries) {
+        if (!item.is_string()) {
+            continue;
+        }
+        std::wstring text = team_app::utf8ToWidePortable(item.get<std::string>());
+        if (!trimCopy(text).empty()) {
+            loaded.push_back(std::move(text));
+        }
+    }
+    if (loaded.size() > kMaxUserMessageHistoryEntries) {
+        loaded.erase(
+            loaded.begin(),
+            loaded.end() - static_cast<std::ptrdiff_t>(kMaxUserMessageHistoryEntries));
+    }
+    return loaded;
+}
+
+nlohmann::json saveHistoryEntries(const std::vector<std::wstring>& entries) {
+    nlohmann::json payload = nlohmann::json::array();
+    for (const auto& entry : entries) {
+        payload.push_back(team_app::wideToUtf8Portable(entry));
+    }
+    return payload;
+}
+
 }  // namespace
 
 ValidationVerdict parseValidationVerdict(std::string text) {
@@ -213,6 +272,9 @@ void AppWindow::sendChatToErasmus() {
         return;
     }
     SetWindowTextW(chat_input_, L"");
+    user_message_history_index_ = -1;
+    user_message_history_draft_.clear();
+    recordUserMessageHistory(text);
     bool plan_related = wf_.phase == Phase::Planning;
 
     if (wf_.tree_agents.empty()) {
@@ -228,6 +290,11 @@ void AppWindow::sendChatToErasmus() {
 
     {
         std::string utf8 = toLowerCopy(trimCopy(AppWindow::toUtf8(text)));
+        if (utf8 == "/rebuild-all" || utf8 == "/rebuild_all") {
+            addChatLine(L"User", text, kUserColor);
+            scheduleRebuildAllInstances();
+            return;
+        }
         if (utf8 == "/rebuild" || utf8 == "/self-rebuild") {
             addChatLine(L"User", text, kUserColor);
             scheduleSelfRebuild();
@@ -327,6 +394,149 @@ void AppWindow::sendChatToErasmus() {
     }
     prompt << "User follow-up:\n" << AppWindow::toUtf8(text);
     ctrl_.routePromptToAgent("erasmus", prompt.str(), false, "manual-followup-erasmus");
+}
+
+std::filesystem::path AppWindow::userMessageHistoryPath() const {
+    return historyRootPath() / "history" / historyFileNameForProject(userMessageHistoryProjectPath());
+}
+
+std::filesystem::path AppWindow::userMessageHistoryProjectPath(std::wstring_view text) const {
+    std::filesystem::path project_path;
+    if (!trimCopy(wf_.target_project_path).empty()) {
+        project_path = std::filesystem::u8path(wf_.target_project_path);
+    }
+
+    if (project_path.empty() && !text.empty()) {
+        const std::string inferred =
+            team_app::inferTaskProjectPath(team_app::wideToUtf8Portable(std::wstring(text)));
+        if (!trimCopy(inferred).empty()) {
+            project_path = std::filesystem::u8path(inferred);
+        }
+    }
+
+    if (project_path.empty()) {
+        project_path = resolveRepoRoot();
+    }
+
+    if (project_path.empty()) {
+        std::error_code ec;
+        project_path = std::filesystem::current_path(ec);
+        if (ec) {
+            project_path = team_app::homeDirectoryPortable();
+        }
+    }
+
+    return project_path.lexically_normal();
+}
+
+void AppWindow::loadUserMessageHistory() {
+    user_message_history_.clear();
+    user_message_history_index_ = -1;
+    user_message_history_draft_.clear();
+
+    std::ifstream input(userMessageHistoryPath(), std::ios::binary);
+    if (!input) {
+        input.open(legacyUserMessageHistoryPath(), std::ios::binary);
+    }
+    if (!input) {
+        return;
+    }
+
+    try {
+        nlohmann::json payload = nlohmann::json::parse(
+            std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>()));
+        if (payload.is_object()) {
+            if (payload.contains("entries")) {
+                user_message_history_ = loadHistoryEntries(payload["entries"]);
+            }
+            return;
+        }
+        user_message_history_ = loadHistoryEntries(payload);
+    } catch (...) {
+    }
+}
+
+void AppWindow::persistUserMessageHistory() const {
+    std::error_code ec;
+    const std::filesystem::path project_path =
+        userMessageHistoryProjectPath(user_message_history_.empty() ? std::wstring_view{}
+                                                                   : std::wstring_view(user_message_history_.back()));
+    const std::filesystem::path path =
+        historyRootPath() / "history" / historyFileNameForProject(project_path);
+    std::filesystem::create_directories(path.parent_path(), ec);
+
+    nlohmann::json payload = nlohmann::json::object();
+    payload["version"] = 2;
+    payload["project_path"] = project_path.u8string();
+    payload["entries"] = saveHistoryEntries(user_message_history_);
+
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    if (!output) {
+        return;
+    }
+    output << payload.dump(2);
+}
+
+void AppWindow::recordUserMessageHistory(const std::wstring& text) {
+    const std::wstring normalized = trimCopy(text);
+    if (normalized.empty()) {
+        return;
+    }
+    if (!user_message_history_.empty() && user_message_history_.back() == normalized) {
+        return;
+    }
+    user_message_history_.push_back(normalized);
+    if (user_message_history_.size() > kMaxUserMessageHistoryEntries) {
+        user_message_history_.erase(user_message_history_.begin());
+    }
+    persistUserMessageHistory();
+}
+
+bool AppWindow::canUseHistoryNavigation(HWND hwnd, bool older) const {
+    if (hwnd != chat_input_) {
+        return false;
+    }
+    if ((GetKeyState(VK_SHIFT) & 0x8000) != 0 ||
+        (GetKeyState(VK_CONTROL) & 0x8000) != 0 ||
+        (GetKeyState(VK_MENU) & 0x8000) != 0) {
+        return false;
+    }
+    DWORD start = 0;
+    DWORD end = 0;
+    SendMessageW(hwnd, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
+    const int line_count = std::max(1, static_cast<int>(SendMessageW(hwnd, EM_GETLINECOUNT, 0, 0)));
+    const int current_line = static_cast<int>(SendMessageW(hwnd, EM_LINEFROMCHAR, static_cast<WPARAM>(start), 0));
+    return older ? (current_line <= 0 && start == end) : (current_line >= line_count - 1 && start == end);
+}
+
+bool AppWindow::navigateUserMessageHistory(bool older) {
+    if (user_message_history_.empty()) {
+        return false;
+    }
+
+    if (older) {
+        if (user_message_history_index_ < 0) {
+            user_message_history_draft_ = controlTextLocal(chat_input_);
+            user_message_history_index_ = static_cast<int>(user_message_history_.size()) - 1;
+        } else if (user_message_history_index_ > 0) {
+            --user_message_history_index_;
+        }
+    } else {
+        if (user_message_history_index_ < 0) {
+            return false;
+        }
+        ++user_message_history_index_;
+    }
+
+    if (user_message_history_index_ >= static_cast<int>(user_message_history_.size())) {
+        user_message_history_index_ = -1;
+        SetWindowTextW(chat_input_, user_message_history_draft_.c_str());
+    } else {
+        SetWindowTextW(chat_input_, user_message_history_[static_cast<size_t>(user_message_history_index_)].c_str());
+    }
+    SendMessageW(chat_input_, EM_SETSEL, static_cast<WPARAM>(-1), static_cast<LPARAM>(-1));
+    SendMessageW(chat_input_, EM_SCROLLCARET, 0, 0);
+    return true;
 }
 
 void AppWindow::handleValidationFailure(const std::string& validation) {

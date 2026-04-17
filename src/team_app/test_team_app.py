@@ -1016,6 +1016,17 @@ class TestUiAutomation(TimeoutTestCase):
             f"terminal idle state missing an onboarding hint; got: {text[:200]}",
         )
 
+    def test_01c_capture_window_writes_bitmap(self):
+        target = artifact_file_for(self.automation_prefix, "ui_shell_capture.bmp")
+        if target.exists():
+            target.unlink()
+        response = self.client.capture_window(target)
+        self.assertEqual(response["status"], "ok", response)
+        self.assertTrue(target.exists(), target)
+        payload = target.read_bytes()
+        self.assertTrue(payload.startswith(b"BM"), payload[:8])
+        self.assertGreater(len(payload), 4096)
+
     def test_02_controls_can_be_driven_in_background(self):
         self.assertEqual(self.client.ui_set_text("prompt", "background-safe task")["status"], "ok")
         self.assertEqual(self.client.control_text("prompt"), "background-safe task")
@@ -5087,6 +5098,109 @@ class TestTrustPromptAutomation(TimeoutTestCase):
         config_path = self.temp_home / ".codex" / "config.toml"
         self.assertTrue(config_path.exists())
         self.assertIn("trust_level = \"trusted\"", config_path.read_text(encoding="utf-8"))
+
+
+class TestChatPromptEntryAndHistory(TimeoutTestCase):
+    def setUp(self):
+        super().setUp()
+        self.history_path = artifact_root() / "message_history.json"
+        if self.history_path.exists():
+            self.history_path.unlink()
+
+    def tearDown(self):
+        if self.history_path.exists():
+            self.history_path.unlink()
+        super().tearDown()
+
+    def test_chat_send_starts_a_run_and_shift_enter_keeps_draft_local(self):
+        prefix = make_automation_prefix("chat_prompt_entry")
+        proc = launch_app(automation_prefix=prefix)
+        client = AutomationClient(prefix)
+        try:
+            configure_fake_backend(client, team_mode="simple")
+            self.assertEqual(client.ui_set_text("chat_input", "line one")["status"], "ok")
+            self.assertEqual(client.ui_send_key("chat_input", "enter", shift=True)["status"], "ok")
+            self.assertEqual(client.ui_send_key("chat_input", "x")["status"], "ok")
+            self.assertEqual(client.control_text("chat_input"), "line one\r\nx")
+
+            idle = client.snapshot()
+            self.assertEqual(idle["phase"], "idle")
+
+            self.assertEqual(client.ui_click("chat_send")["status"], "ok")
+            started = client.wait_for(
+                lambda current: current["phase"] != "idle" and current["agents"] >= 2,
+                PIPELINE_TIMEOUT,
+                "chat_send did not start a run from the shared chat input",
+            )
+            self.assertNotEqual(started["phase"], "idle")
+            self.assertEqual(client.control_text("chat_input"), "")
+
+            chat = client.get_chat()
+            self.assertTrue(
+                any(line.get("text") == "Chat bootstrapped a new team run." for line in chat),
+                chat[-8:],
+            )
+
+            self.assertTrue(self.history_path.exists(), self.history_path)
+            payload = json.loads(self.history_path.read_text(encoding="utf-8"))
+            self.assertEqual(payload.get("entries"), ["line one\r\nx"])
+            self.assertNotIn(str(ROOT / "build"), str(self.history_path))
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+
+    def test_up_down_history_recall_restores_draft_and_survives_restart(self):
+        first_prefix = make_automation_prefix("chat_history_first")
+        proc_first = launch_app(automation_prefix=first_prefix)
+        client_first = AutomationClient(first_prefix)
+        try:
+            configure_fake_backend(client_first, team_mode="simple")
+
+            self.assertEqual(client_first.ui_set_text("chat_input", "first task")["status"], "ok")
+            self.assertEqual(client_first.ui_click("chat_send")["status"], "ok")
+            client_first.wait_for(
+                lambda current: current["phase"] != "idle" and current["agents"] >= 2,
+                PIPELINE_TIMEOUT,
+                "first task did not start from the shared chat input",
+            )
+
+            self.assertEqual(client_first.ui_set_text("chat_input", "follow up")["status"], "ok")
+            self.assertEqual(client_first.ui_click("chat_send")["status"], "ok")
+            client_first.wait_for_chat_text("follow up", SHORT_TIMEOUT)
+
+            self.assertEqual(client_first.ui_set_text("chat_input", "draft text")["status"], "ok")
+            self.assertEqual(client_first.ui_send_key("chat_input", "up")["status"], "ok")
+            self.assertEqual(client_first.control_text("chat_input"), "follow up")
+            self.assertEqual(client_first.ui_send_key("chat_input", "up")["status"], "ok")
+            self.assertEqual(client_first.control_text("chat_input"), "first task")
+            self.assertEqual(client_first.ui_send_key("chat_input", "down")["status"], "ok")
+            self.assertEqual(client_first.control_text("chat_input"), "follow up")
+            self.assertEqual(client_first.ui_send_key("chat_input", "down")["status"], "ok")
+            self.assertEqual(client_first.control_text("chat_input"), "draft text")
+        finally:
+            kill_app(proc_first)
+            clean_auto_files(first_prefix)
+
+        self.assertTrue(self.history_path.exists(), self.history_path)
+        payload = json.loads(self.history_path.read_text(encoding="utf-8"))
+        self.assertEqual(payload.get("entries"), ["first task", "follow up"])
+
+        second_prefix = make_automation_prefix("chat_history_second")
+        proc_second = launch_app(automation_prefix=second_prefix)
+        client_second = AutomationClient(second_prefix)
+        try:
+            self.assertEqual(client_second.control_text("chat_input"), "")
+            self.assertEqual(client_second.ui_send_key("chat_input", "up")["status"], "ok")
+            self.assertEqual(client_second.control_text("chat_input"), "follow up")
+            self.assertEqual(client_second.ui_send_key("chat_input", "up")["status"], "ok")
+            self.assertEqual(client_second.control_text("chat_input"), "first task")
+            self.assertEqual(client_second.ui_send_key("chat_input", "down")["status"], "ok")
+            self.assertEqual(client_second.control_text("chat_input"), "follow up")
+            self.assertEqual(client_second.ui_send_key("chat_input", "down")["status"], "ok")
+            self.assertEqual(client_second.control_text("chat_input"), "")
+        finally:
+            kill_app(proc_second)
+            clean_auto_files(second_prefix)
 
 
 class TestProjectScanRecovery(TimeoutTestCase):

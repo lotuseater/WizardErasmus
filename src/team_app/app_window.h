@@ -246,6 +246,7 @@ private:
     void createStatusBar(HWND parent, HINSTANCE hInst);
     void refreshContentZOrder();
     void setStatusText(int part, const std::wstring& text);
+    void paintChrome(HDC hdc, const RECT& rc) const;
     void reloadChatDisplay();
     void refreshSessionTitleUi();
     void startProjectScan(const std::string& reason = {});
@@ -302,6 +303,14 @@ private:
     bool completionReviewReachedLimit(const std::string& subject_id) const;
     std::vector<std::string> pendingReviewSubjectsForReviewer(const std::string& reviewer_id) const;
     void sendChatToErasmus();
+    void recordUserMessageHistory(const std::wstring& text);
+    void loadUserMessageHistory();
+    void persistUserMessageHistory() const;
+    bool navigateUserMessageHistory(bool older);
+    bool canUseHistoryNavigation(HWND hwnd, bool older) const;
+    std::filesystem::path userMessageHistoryPath() const;
+    std::filesystem::path userMessageHistoryProjectPath(
+        std::wstring_view text = {}) const;
     void markSupervisorDirty(const std::string& supervisor_id);
     void markRelevantSupervisorsDirty(const std::string& agent_id);
     std::vector<std::string> teamChatDirectiveTargetIds() const;
@@ -387,6 +396,7 @@ private:
     void handleCompletedPrompt(const std::string& process_id, const CompletedPrompt& prompt);
     void handleAgentTermination(const std::string& process_id);
     void scheduleSelfRebuild();
+    void scheduleRebuildAllInstances();
     void handleBuildFailedOnStartup();
 
     void initAutomation();
@@ -441,11 +451,8 @@ private:
     static LRESULT CALLBACK sidebarArtSubclass(HWND, UINT, WPARAM, LPARAM);
 
     HWND hwnd_ = nullptr;
+    HWND app_icon_badge_ = nullptr;
     HWND session_title_label_ = nullptr;
-    HWND task_label_ = nullptr;
-    HWND task_hint_label_ = nullptr;
-    HWND prompt_edit_ = nullptr;
-    HWND go_button_ = nullptr;
     HWND restore_button_ = nullptr;
     HWND launcher_label_ = nullptr;
     HWND launcher_combo_ = nullptr;
@@ -487,6 +494,8 @@ private:
     team_app::DocumentModel chat_document_;
     team_app::DocumentModel terminal_placeholder_document_;
     team_app::DocumentModel summary_document_;
+    HICON app_icon_small_ = nullptr;
+    HICON app_icon_large_ = nullptr;
 
     HFONT font_ui_ = nullptr;
     HFONT font_title_ = nullptr;
@@ -494,6 +503,7 @@ private:
     HFONT font_mono_bold_ = nullptr;
     HFONT font_bold_ = nullptr;
     HBRUSH bg_brush_ = nullptr;
+    HBRUSH toolbar_brush_ = nullptr;
     HBRUSH panel_brush_ = nullptr;
     HBRUSH edit_brush_ = nullptr;
     HBRUSH status_brush_ = nullptr;
@@ -511,6 +521,9 @@ private:
     bool terminal_show_low_signal_ = false;
     bool ui_trace_enabled_ = false;
     bool restore_in_progress_ = false;
+    std::vector<std::wstring> user_message_history_;
+    int user_message_history_index_ = -1;
+    std::wstring user_message_history_draft_;
     mutable std::mutex chat_mutex_;
     size_t current_session_chat_start_index_ = 0;
     std::string selected_agent_id_;
@@ -587,10 +600,8 @@ private:
     std::map<std::string, TerminalReadableCache> terminal_readable_cache_;
     std::map<std::string, std::string> runtime_dispatch_failure_details_;
 
-    WNDPROC orig_prompt_proc_ = nullptr;
     WNDPROC orig_chat_proc_ = nullptr;
     WNDPROC orig_terminal_proc_ = nullptr;
-    static LRESULT CALLBACK promptSubclass(HWND, UINT, WPARAM, LPARAM);
     static LRESULT CALLBACK chatSubclass(HWND, UINT, WPARAM, LPARAM);
     static LRESULT CALLBACK terminalSubclass(HWND, UINT, WPARAM, LPARAM);
 };

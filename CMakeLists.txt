@@ -100,6 +100,7 @@ add_subdirectory(src/team_app)
 # Tests
 option(BUILD_TESTS "Build unit tests" ON)
 if(BUILD_TESTS AND NOT WIZARD_BUILD_TEAM_APP_ONLY)
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
     find_package(GTest CONFIG REQUIRED)
     enable_testing()
 
@@ -206,4 +207,9 @@ if(BUILD_TESTS AND NOT WIZARD_BUILD_TEAM_APP_ONLY)
     endif()
     include(GoogleTest)
     gtest_discover_tests(wizard_tests)
+
+    add_test(
+        NAME rebuild_team_app_script_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/python/rebuild_team_app_test.py
+    )
 endif()

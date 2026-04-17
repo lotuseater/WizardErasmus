@@ -89,6 +89,7 @@ void AppWindow::refreshContentZOrder() {
         }
     };
 
+    raise(app_icon_badge_);
     raise(session_title_label_);
     raise(team_mode_label_);
     raise(team_mode_combo_);
@@ -132,38 +133,58 @@ void AppWindow::onSize(int w, int h) {
         return;
     }
 
+    const int outer = 12;
+    const int gutter = 12;
+    const int toolbar_left = outer;
+    const int toolbar_right = std::max(toolbar_left + 180, w - outer);
+    const int content_top = kToolbarHeight + 8;
+    const int status_y = std::max(content_top + 140, h - kStatusHeight - 8);
+    const int content_h = std::max(120, status_y - content_top);
+    const int left_x = outer;
+    const int left_w = std::min(kTreeWidth, std::max(220, (w - outer * 2 - gutter) / 3));
+    const int right_x = left_x + left_w + gutter;
+    const int right_w = std::max(200, toolbar_right - right_x);
+
     // Suppress redraws while repositioning all controls, then do a single
     // batched redraw at the end to eliminate flicker.
     SendMessageW(hwnd_, WM_SETREDRAW, FALSE, 0);
 
-    MoveWindow(session_title_label_, 12, 8, std::max(220, w - 24), 24, FALSE);
-    MoveWindow(task_label_, 12, 38, 180, 20, FALSE);
-    MoveWindow(task_hint_label_, std::max(220, w - 392), 38, 380, 20, FALSE);
-    MoveWindow(prompt_edit_, 12, 60, std::max(200, w - 224), 68, FALSE);
-    MoveWindow(restore_button_, w - 196, 60, 104, 68, FALSE);
-    MoveWindow(go_button_, w - 84, 60, 72, 68, FALSE);
-    MoveWindow(team_mode_label_, 12, 136, 120, 20, FALSE);
-    MoveWindow(launcher_label_, 146, 136, 120, 20, FALSE);
-    MoveWindow(fenrus_label_, 290, 136, 120, 20, FALSE);
-    MoveWindow(command_label_, 566, 136, 190, 20, FALSE);
-    moveDropDownListCombo(team_mode_combo_, 12, 158, 120, 32);
-    moveDropDownListCombo(launcher_combo_, 146, 158, 130, 32);
-    moveDropDownListCombo(fenrus_combo_, 290, 158, 130, 32);
-    MoveWindow(danger_check_, 434, 160, 118, 28, FALSE);
-    MoveWindow(command_edit_, 566, 158, std::max(120, w - 578), 32, FALSE);
+    const int restore_w = 124;
+    const int restore_x = toolbar_right - restore_w;
+    const int title_x = toolbar_left + 40;
+    const int title_w = std::max(240, restore_x - title_x - 14);
+    MoveWindow(app_icon_badge_, toolbar_left, 14, 28, 28, FALSE);
+    MoveWindow(session_title_label_, title_x, 14, title_w, 28, FALSE);
+    MoveWindow(restore_button_, restore_x, 10, restore_w, 36, FALSE);
 
-    int content_top = kToolbarHeight;
-    int content_h = h - kToolbarHeight - kStatusHeight;
-    int right_x = kTreeWidth;
-    int right_w = std::max(100, w - kTreeWidth);
+    const int label_y = 54;
+    const int control_y = 74;
+    const int control_h = 32;
+    const int team_w = 128;
+    const int launcher_w = 148;
+    const int fenrus_w = 148;
+    const int danger_w = 130;
+    const int danger_x = toolbar_left + team_w + launcher_w + fenrus_w + 36;
+    const int command_x = danger_x + danger_w + 20;
+    const int command_w = std::max(180, toolbar_right - command_x);
+    MoveWindow(team_mode_label_, toolbar_left, label_y, team_w, 18, FALSE);
+    MoveWindow(launcher_label_, toolbar_left + team_w + 12, label_y, launcher_w, 18, FALSE);
+    MoveWindow(fenrus_label_, toolbar_left + team_w + launcher_w + 24, label_y, fenrus_w, 18, FALSE);
+    MoveWindow(command_label_, command_x, label_y, command_w, 18, FALSE);
+    moveDropDownListCombo(team_mode_combo_, toolbar_left, control_y, team_w, control_h);
+    moveDropDownListCombo(launcher_combo_, toolbar_left + team_w + 12, control_y, launcher_w, control_h);
+    moveDropDownListCombo(fenrus_combo_, toolbar_left + team_w + launcher_w + 24, control_y, fenrus_w, control_h);
+    MoveWindow(danger_check_, danger_x, control_y + 4, danger_w, 24, FALSE);
+    MoveWindow(command_edit_, command_x, control_y, command_w, control_h, FALSE);
+
     int tree_h = content_h;
     if (sidebar_art_) {
         int art_h = std::min(kSidebarArtHeight, std::max(112, content_h / 3));
         tree_h = std::max(96, content_h - art_h);
-        MoveWindow(sidebar_art_, 0, content_top + tree_h, kTreeWidth, art_h, FALSE);
+        MoveWindow(sidebar_art_, left_x, content_top + tree_h, left_w, art_h, FALSE);
     }
 
-    MoveWindow(tree_view_, 0, content_top, kTreeWidth, tree_h, FALSE);
+    MoveWindow(tree_view_, left_x, content_top, left_w, tree_h, FALSE);
     MoveWindow(tab_ctrl_, right_x, content_top, right_w, content_h, FALSE);
 
     RECT tab_rc{};
@@ -173,9 +194,9 @@ void AppWindow::onSize(int w, int h) {
     int cy = content_top + tab_rc.top;
     int cw = tab_rc.right - tab_rc.left;
     int ch = tab_rc.bottom - tab_rc.top;
-    int hint_h = 24;
-    int input_h = 74;
-    int send_w = 76;
+    int hint_h = 22;
+    int input_h = 76;
+    int send_w = 88;
     int terminal_header_h = 28;
 
     MoveWindow(chat_display_, cx, cy, cw, std::max(50, ch - input_h - hint_h - 10), FALSE);
@@ -204,22 +225,31 @@ void AppWindow::onSize(int w, int h) {
     MoveWindow(terminal_send_, tcx + tcw - send_w, tcy + tch - input_h, send_w, input_h, FALSE);
 
     MoveWindow(summary_text_, cx, cy, cw, ch, FALSE);
-    int status_y = std::max(0, h - kStatusHeight);
-    MoveWindow(status_bar_, 0, status_y, w, kStatusHeight, FALSE);
-    MoveWindow(status_top_glow_, 0, status_y, w, 2, FALSE);
-    MoveWindow(status_divider_1_, 330, status_y + 6, 1, std::max(8, kStatusHeight - 12), FALSE);
-    MoveWindow(status_divider_2_, 570, status_y + 6, 1, std::max(8, kStatusHeight - 12), FALSE);
-    MoveWindow(status_primary_, 12, status_y + 6, 306, kStatusHeight - 10, FALSE);
-    MoveWindow(status_agents_, 344, status_y + 6, 214, kStatusHeight - 10, FALSE);
-    MoveWindow(status_meta_, 584, status_y + 6, std::max(120, w - 596), kStatusHeight - 10, FALSE);
+    const int status_x = outer;
+    const int status_w = std::max(220, w - outer * 2);
+    const int divider_h = std::max(10, kStatusHeight - 14);
+    const int primary_w = std::clamp(status_w / 3, 220, 360);
+    const int agents_w = std::clamp(status_w / 4, 180, 260);
+    const int divider1_x = status_x + primary_w + 12;
+    const int divider2_x = divider1_x + 1 + agents_w + 12;
+    MoveWindow(status_bar_, status_x, status_y, status_w, kStatusHeight, FALSE);
+    MoveWindow(status_top_glow_, status_x, status_y, status_w, 2, FALSE);
+    MoveWindow(status_divider_1_, divider1_x, status_y + 7, 1, divider_h, FALSE);
+    MoveWindow(status_divider_2_, divider2_x, status_y + 7, 1, divider_h, FALSE);
+    MoveWindow(status_primary_, status_x + 12, status_y + 6, primary_w - 8, kStatusHeight - 12, FALSE);
+    MoveWindow(status_agents_, divider1_x + 12, status_y + 6, agents_w - 8, kStatusHeight - 12, FALSE);
+    MoveWindow(status_meta_, divider2_x + 12, status_y + 6,
+        std::max(140, status_x + status_w - (divider2_x + 20)), kStatusHeight - 12, FALSE);
     SendMessageW(tab_ctrl_, TCM_SETITEMSIZE, 0, MAKELPARAM(144, 32));
     SendMessageW(agent_tab_ctrl_, TCM_SETITEMSIZE, 0, MAKELPARAM(132, 30));
     refreshContentZOrder();
     updateTerminalSelection();
 
-    // Re-enable drawing and do a single full redraw pass for all children.
+    // Re-enable drawing and queue a repaint for the window plus all children.
+    // Avoid synchronous update, but make sure newly-shown controls do not stay
+    // visually stale after startup or a resize.
     SendMessageW(hwnd_, WM_SETREDRAW, TRUE, 0);
-    RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
 }
 
 void AppWindow::showTab(int index) {
@@ -232,10 +262,21 @@ void AppWindow::showTab(int index) {
     auto show = [](HWND hwnd, bool visible) {
         showWindowIfNeeded(hwnd, visible);
     };
+    auto repaint = [](HWND hwnd) {
+        if (hwnd) {
+            RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME);
+        }
+    };
 
     bool chat = (index == 0);
     bool terminals = (index == 1);
     bool summary = (index == 2);
+
+    SendMessageW(hwnd_, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(tab_ctrl_, WM_SETREDRAW, FALSE, 0);
+    if (agent_tab_ctrl_) {
+        SendMessageW(agent_tab_ctrl_, WM_SETREDRAW, FALSE, 0);
+    }
 
     show(chat_display_, chat);
     show(chat_hint_label_, chat);
@@ -261,19 +302,34 @@ void AppWindow::showTab(int index) {
 
     if (summary) {
         ensureSummaryVisibleContent();
-        if (summary_text_) {
-            RedrawWindow(summary_text_, nullptr, nullptr,
-                RDW_INVALIDATE | RDW_UPDATENOW | RDW_ERASE | RDW_FRAME);
-        }
     }
 
     if (terminals) {
         syncTerminalTabs();
         updateTerminalSelection();
     }
-    InvalidateRect(tab_ctrl_, nullptr, TRUE);
-    InvalidateRect(agent_tab_ctrl_, nullptr, TRUE);
-    InvalidateRect(status_bar_, nullptr, TRUE);
+
+    SendMessageW(tab_ctrl_, WM_SETREDRAW, TRUE, 0);
+    if (agent_tab_ctrl_) {
+        SendMessageW(agent_tab_ctrl_, WM_SETREDRAW, TRUE, 0);
+    }
+    SendMessageW(hwnd_, WM_SETREDRAW, TRUE, 0);
+
+    repaint(tab_ctrl_);
+    repaint(status_bar_);
+    if (chat) {
+        repaint(chat_display_);
+        repaint(chat_input_);
+        repaint(chat_send_);
+    } else if (terminals) {
+        repaint(agent_tab_ctrl_);
+        repaint(terminal_rich_);
+        repaint(terminal_input_);
+        repaint(terminal_send_);
+    } else if (summary) {
+        repaint(summary_text_);
+    }
+    RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN);
     refreshContentZOrder();
     appendUiTraceTiming("tab_switch", GetTickCount64() - start_tick,
         "tab=" + std::to_string(index));
@@ -328,7 +384,7 @@ void AppWindow::syncTerminalTabs() {
             TabCtrl_InsertItem(agent_tab_ctrl_, static_cast<int>(i), &item);
         }
         SendMessageW(agent_tab_ctrl_, WM_SETREDRAW, TRUE, 0);
-        InvalidateRect(agent_tab_ctrl_, nullptr, TRUE);
+        InvalidateRect(agent_tab_ctrl_, nullptr, FALSE);
     }
 
     if (selected_terminal_agent_id_.empty() && !terminal_tab_order_.empty()) {
@@ -460,5 +516,5 @@ void AppWindow::refreshTree() {
         }
     }
     SendMessageW(tree_view_, WM_SETREDRAW, TRUE, 0);
-    InvalidateRect(tree_view_, nullptr, TRUE);
+    InvalidateRect(tree_view_, nullptr, FALSE);
 }
