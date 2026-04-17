@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import importlib.util
 import json
 import os
 import platform
@@ -29,9 +30,6 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 MCP_DIR = REPO_ROOT / "src" / "mcp"
 if str(MCP_DIR) not in sys.path:
     sys.path.insert(0, str(MCP_DIR))
-
-import codex_preflight  # noqa: E402
-from wizard_binary import resolve_binary_path as resolve_wizard_binary_path  # noqa: E402
 
 
 WIZARD_SERVER_NAMES = {
@@ -62,6 +60,28 @@ FALLBACK_SAFE_FILTERED_PROMOTION_CANDIDATE_TOOLS = [
     "error_diagnosis",
     "tool_usage_stats",
 ]
+
+
+def resolve_wizard_binary_path() -> Path:
+    from wizard_binary import resolve_binary_path
+
+    return resolve_binary_path()
+
+
+def _codex_preflight_module():
+    import codex_preflight
+
+    return codex_preflight
+
+
+def _portable_tier0_main(argv: list[str]) -> int:
+    script_path = Path(__file__).with_name("portable_tier0_pack.py")
+    spec = importlib.util.spec_from_file_location("portable_tier0_pack", script_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"failed to load portable Tier 0 helper: {script_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return int(module.main(argv))
 
 
 def _load_json(path: Path) -> dict[str, Any]:
@@ -1180,7 +1200,7 @@ def verify_step(args: argparse.Namespace) -> int:
 
         print("Bridge canary passed.")
     else:
-        result = codex_preflight.codex_preflight(
+        result = _codex_preflight_module().codex_preflight(
             prompt=step["sample_prompt"],
             cwd=str(project_root),
             session_id="wizard-rollout-canary",
@@ -1290,7 +1310,7 @@ def verify_visual_pilot(args: argparse.Namespace) -> int:
             fake_server_cmd = temp_dir / "fake_codex_app_server.cmd"
             _write_text(
                 fake_server_cmd,
-                f'@echo off\r\n"{sys.executable}" "{fake_server}" %*\r\n',
+                f'@echo off\r\ncall "{sys.executable}" "{fake_server}" %*\r\n',
             )
             real_executable = fake_server_cmd
 
@@ -1441,8 +1461,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(argv) if argv is not None else sys.argv[1:]
+    if raw_argv and raw_argv[0] == "portable-tier0":
+        return _portable_tier0_main(raw_argv[1:])
+
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
     return args.func(args)
 
 

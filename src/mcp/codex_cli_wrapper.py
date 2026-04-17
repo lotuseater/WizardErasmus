@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -31,6 +32,31 @@ TURN_METHODS = {
     "turn/start",
     "turn/steer",
 }
+CONTINUATION_PROMPT_PATTERNS = (
+    re.compile(r"^(?:please\s+)?go\s+on\b", re.IGNORECASE),
+    re.compile(r"^(?:please\s+)?continue\b", re.IGNORECASE),
+    re.compile(r"^(?:please\s+)?carry\s+on\b", re.IGNORECASE),
+    re.compile(r"^(?:please\s+)?resume\b", re.IGNORECASE),
+    re.compile(r"^(?:please\s+)?keep\s+going\b", re.IGNORECASE),
+    re.compile(r"^(?:please\s+)?go\s+ahead\b", re.IGNORECASE),
+    re.compile(r"^(?:please\s+)?finish\s+it\b", re.IGNORECASE),
+    re.compile(r"^(?:please\s+)?fix\s+it\b", re.IGNORECASE),
+    re.compile(r"^(?:please\s+)?do\s+it\b", re.IGNORECASE),
+)
+CONTINUATION_BLOCK = """<codex-continuation>
+Continuation hook fired: the user's prompt is a continuation cue.
+- Continue the most relevant unfinished work from the immediately preceding turn and current repo state.
+- Inspect repo state and any partially completed work first, then continue from the verified state.
+- Do not stop at summaries, next-step suggestions, or restating the plan when an obvious implementation or verification step remains.
+- Only stop when there is no clear repo-controlled next step left or a real external blocker requires user input.
+</codex-continuation>"""
+AUTO_CONTINUE_BLOCK = """<codex-auto-continue>
+End-of-turn completion hook fired.
+- Before ending the turn, decide whether the requested work is actually complete.
+- If the task is still unfinished and the next repo-controlled implementation or verification step is clear, do that work now in the same turn.
+- Do not end with phrases like "next obvious slice", "next steps", "I can also", or similar handoffs when you can still execute directly.
+- Stop only when the user's requested outcome is complete, no clear repo-controlled next step remains, or a real external blocker requires user input, credentials, approval, or off-repo action.
+</codex-auto-continue>"""
 
 
 def _repo_root() -> Path:
@@ -217,6 +243,14 @@ def _shift_text_elements(text_elements: list[dict[str, Any]], byte_delta: int) -
 
 
 def inject_preflight_block(input_items: list[dict[str, Any]], block: str) -> list[dict[str, Any]]:
+    return inject_instruction_block(
+        input_items,
+        block=block,
+        marker="<codex-preflight>",
+    )
+
+
+def inject_instruction_block(input_items: list[dict[str, Any]], *, block: str, marker: str) -> list[dict[str, Any]]:
     if not block.strip():
         return input_items
 
@@ -227,7 +261,7 @@ def inject_preflight_block(input_items: list[dict[str, Any]], block: str) -> lis
         original_text = item.get("text")
         if not isinstance(original_text, str):
             continue
-        if "<codex-preflight>" in original_text:
+        if marker in original_text:
             return input_items
         prefix = f"{block}\n\n" if original_text else block
         item["text"] = prefix + original_text
@@ -247,6 +281,32 @@ def should_run_preflight(prompt: str) -> bool:
     if "<codex-preflight>" in stripped:
         return False
     if os.environ.get("WIZARD_CODEX_DISABLE_PREFLIGHT") == "1":
+        return False
+    return True
+
+
+def should_inject_continuation(prompt: str) -> bool:
+    stripped = (prompt or "").strip()
+    if not stripped:
+        return False
+    if stripped.startswith("/"):
+        return False
+    if "<codex-continuation>" in stripped:
+        return False
+    if os.environ.get("WIZARD_CODEX_DISABLE_CONTINUATION_HOOK") == "1":
+        return False
+    return any(pattern.search(stripped) for pattern in CONTINUATION_PROMPT_PATTERNS)
+
+
+def should_inject_auto_continue(prompt: str) -> bool:
+    stripped = (prompt or "").strip()
+    if not stripped:
+        return False
+    if stripped.startswith("/"):
+        return False
+    if "<codex-auto-continue>" in stripped:
+        return False
+    if os.environ.get("WIZARD_CODEX_DISABLE_AUTO_CONTINUE_HOOK") == "1":
         return False
     return True
 
@@ -375,7 +435,32 @@ def maybe_rewrite_client_request(
         cwd = state.resolve_thread_cwd(thread_id)
 
     prompt = _extract_prompt_text(input_items)
+    rewritten_input = input_items
+    request_rewritten = False
+
+    if should_inject_auto_continue(prompt):
+        rewritten_input = inject_instruction_block(
+            rewritten_input,
+            block=AUTO_CONTINUE_BLOCK,
+            marker="<codex-auto-continue>",
+        )
+        request_rewritten = request_rewritten or rewritten_input != input_items
+
+    if should_inject_continuation(prompt):
+        rewritten_input = inject_instruction_block(
+            rewritten_input,
+            block=CONTINUATION_BLOCK,
+            marker="<codex-continuation>",
+        )
+        request_rewritten = request_rewritten or rewritten_input != input_items
+
     if not should_run_preflight(prompt):
+        if request_rewritten:
+            rewritten = copy.deepcopy(message)
+            rewritten["params"]["input"] = rewritten_input
+            if thread_id and cwd:
+                state.set_thread_cwd(thread_id, cwd)
+            return rewritten
         if thread_id and cwd:
             state.set_thread_cwd(thread_id, cwd)
         return message
@@ -389,18 +474,31 @@ def maybe_rewrite_client_request(
         )
     except Exception as exc:
         _log(f"preflight failed for {method}: {exc}")
+        if request_rewritten:
+            rewritten = copy.deepcopy(message)
+            rewritten["params"]["input"] = rewritten_input
+            if thread_id and cwd:
+                state.set_thread_cwd(thread_id, cwd)
+            return rewritten
         if thread_id and cwd:
             state.set_thread_cwd(thread_id, cwd)
         return message
 
     if not should_inject_preflight_result(result):
+        if request_rewritten:
+            rewritten = copy.deepcopy(message)
+            rewritten["params"]["input"] = rewritten_input
+            if thread_id and cwd:
+                state.set_thread_cwd(thread_id, cwd)
+            return rewritten
         if thread_id and cwd:
             state.set_thread_cwd(thread_id, cwd)
         return message
 
     block = result.get("preflight_block", "")
-    rewritten_input = inject_preflight_block(input_items, block)
-    if rewritten_input == input_items:
+    rewritten_input = inject_preflight_block(rewritten_input, block)
+    request_rewritten = request_rewritten or rewritten_input != input_items
+    if not request_rewritten:
         if thread_id and cwd:
             state.set_thread_cwd(thread_id, cwd)
         return message

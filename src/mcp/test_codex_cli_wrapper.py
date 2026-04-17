@@ -43,7 +43,7 @@ def test_turn_start_injects_preflight_block_and_preserves_cwd():
     assert text_item["text_elements"][0]["byteRange"]["start"] > 0
 
 
-def test_turn_start_skips_quiet_preflight_block():
+def test_turn_start_skips_quiet_preflight_block_but_keeps_auto_continue():
     state = codex_cli_wrapper.ProxyState()
     state.set_thread_cwd("thread-quiet", "/repo")
 
@@ -65,7 +65,10 @@ def test_turn_start_skips_quiet_preflight_block():
         },
     )
 
-    assert rewritten == message
+    text_item = rewritten["params"]["input"][0]
+    assert "<codex-preflight>" not in text_item["text"]
+    assert "<codex-auto-continue>" in text_item["text"]
+    assert text_item["text"].endswith("show status")
 
 
 def test_turn_request_skips_slash_command():
@@ -86,6 +89,57 @@ def test_turn_request_skips_slash_command():
     )
 
     assert rewritten == message
+
+
+def test_turn_request_injects_continuation_block_for_go_on_prompt():
+    state = codex_cli_wrapper.ProxyState()
+    state.set_thread_cwd("thread-continue", r"c:\repo")
+    message = {
+        "id": "4b",
+        "method": "turn/steer",
+        "params": {
+            "threadId": "thread-continue",
+            "input": [{"type": "text", "text": "go on, sorry"}],
+        },
+    }
+
+    rewritten = codex_cli_wrapper.maybe_rewrite_client_request(
+        message,
+        state,
+        preflight_runner=lambda **_: {
+            "should_inject_preflight": False,
+            "preflight_block": "<codex-preflight>\nquiet\n</codex-preflight>",
+        },
+    )
+
+    text_item = rewritten["params"]["input"][0]
+    assert "<codex-continuation>" in text_item["text"]
+    assert text_item["text"].endswith("go on, sorry")
+
+
+def test_turn_request_injects_auto_continue_for_normal_prompt():
+    state = codex_cli_wrapper.ProxyState()
+    message = {
+        "id": "4c",
+        "method": "turn/steer",
+        "params": {
+            "threadId": "thread-normal",
+            "input": [{"type": "text", "text": "please add tests for the parser"}],
+        },
+    }
+
+    rewritten = codex_cli_wrapper.maybe_rewrite_client_request(
+        message,
+        state,
+        preflight_runner=lambda **_: {
+            "should_inject_preflight": False,
+            "preflight_block": "<codex-preflight>\nquiet\n</codex-preflight>",
+        },
+    )
+
+    text_item = rewritten["params"]["input"][0]
+    assert "<codex-auto-continue>" in text_item["text"]
+    assert text_item["text"].endswith("please add tests for the parser")
 
 
 def test_server_response_updates_thread_context():

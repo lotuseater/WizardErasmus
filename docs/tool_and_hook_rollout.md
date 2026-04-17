@@ -10,9 +10,10 @@ caused instability. Treat rollout as an experiment ladder: one new MCP tool or
 one new advisory hook per step, with canaries after every change.
 
 The shared Team App safe-tier definitions live in
-`config/tool_rollout/ladder.json`. The shared `SafeFiltered` default is now the
-verified 10-tool read-mostly tier, and Team App uses that same list when it
-provisions the safe Codex bridge.
+`config/tool_rollout/ladder.json`. In this repo, that file defines the current
+Wizard adapter default. Do not treat that branded tool set as the portable
+Codex-wide baseline; the portable baseline is tracked separately in
+`docs/worker2_portable_codex_rollout.md`.
 
 ## Safe Default
 
@@ -82,7 +83,7 @@ one to mirror there as well.
 
 ### Phase 4: broader availability
 - The filtered `wizard-codex` bridge now defaults to the verified 10-tool
-  read-mostly tier for Team App and rollout packs.
+  read-mostly tier for Team App and Wizard rollout packs.
 - Keep hooks project-local and opt-in until they pass their own pilots.
 
 ## What Is Safe, Useful, Or Deferred
@@ -93,11 +94,11 @@ one to mirror there as well.
 - `smart_context`: high value for repo navigation with no mutation.
 - `recall_lessons`: safe first-tier lesson lookup, even though it increments lesson usage metadata.
 
-### Safe read-mostly default
+### Safe read-mostly Wizard adapter
 - `kb_status`, `search_symbols`, `smart_context`, `recall_lessons`, `get_project_notes`, `recall_procedure`, `cognitive_pulse`, `prepare_context`, `error_diagnosis`, `tool_usage_stats`
 - This tier is intentionally read-mostly, not strictly read-only.
 - `recall_lessons`, `cognitive_pulse`, and `prepare_context` may refresh access or tool-usage metadata.
-- This is the default `SafeFiltered` tier for Team App and generated rollout packs.
+- This is the default `SafeFiltered` tier for Team App and generated rollout packs in this repo.
 
 ### Useful later, but not day-one global defaults
 - `codex_preflight`: useful, but enable only after the read-only bridge tools
@@ -315,6 +316,8 @@ transport proof even if the extension log does not emit a fresh post-apply
   mutation-capable Wizard tools in this rollout wave.
 - `broad` mode remains available as an opt-in launch-profile setting for Codex
   sessions when you explicitly want the wider bridge behavior.
+- This Team App section describes the Wizard adapter default, not the portable
+  Codex-wide baseline.
 
 ## Promotion Rule
 

@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -45,7 +46,7 @@ def test_create_pack_generates_filtered_candidate(monkeypatch, tmp_path):
     wrapper_env = json.loads((output_dir / "candidate.codex-wrapper.env.json").read_text(encoding="utf-8"))
     output_dir = output_dir.resolve()
     rollout_config = output_dir / "wizard.rollout.config.yaml"
-    candidate_launcher = output_dir / "candidate-codex-wrapper.sh"
+    candidate_launcher = output_dir / MODULE._platform_wrapper_launcher_name("candidate")
     rollback_launcher = output_dir / "rollback-codex-wrapper.cmd"
     vscode_settings = json.loads((output_dir / "candidate.vscode-user-settings.json").read_text(encoding="utf-8"))
 
@@ -62,7 +63,8 @@ def test_create_pack_generates_filtered_candidate(monkeypatch, tmp_path):
     assert rollback_launcher.exists()
     assert "rollback.codex-wrapper.env.json" in rollback_launcher.read_text(encoding="utf-8")
     assert vscode_settings["chatgpt.cliExecutable"] == str(candidate_launcher)
-    assert str(MODULE.REPO_ROOT.parent) in rollout_config.read_text(encoding="utf-8")
+    config_text = rollout_config.read_text(encoding="utf-8")
+    assert json.dumps(str(MODULE.REPO_ROOT))[1:-1] in config_text
 
 
 def test_apply_and_rollback_visual_pilot(monkeypatch, tmp_path):
@@ -105,7 +107,9 @@ def test_apply_and_rollback_visual_pilot(monkeypatch, tmp_path):
     applied_settings = json.loads(settings_path.read_text(encoding="utf-8"))
     assert "wizard-codex-rollout" in applied_mcp["mcpServers"]
     assert applied_settings["window.zoomLevel"] == 1
-    assert applied_settings["chatgpt.cliExecutable"] == str(output_dir / "candidate-codex-wrapper.sh")
+    assert applied_settings["chatgpt.cliExecutable"] == str(
+        output_dir / MODULE._platform_wrapper_launcher_name("candidate")
+    )
     pilot_state = json.loads((output_dir / "live_visual_pilot_state.json").read_text(encoding="utf-8"))
     assert "applied_at" in pilot_state
 
@@ -263,7 +267,7 @@ def test_create_pack_readme_mentions_shared_safe_filtered_tiers(monkeypatch, tmp
     assert rc == 0
     readme = (output_dir / "README.md").read_text(encoding="utf-8")
     assert "current Team App `SafeFiltered` default: `kb_status, search_symbols`" in readme
-    assert "pending broadened read-mostly tier after verified visual UI proof: `kb_status, tool_usage_stats`" in readme
+    assert "broader read-mostly tier verified earlier in rollout work: `kb_status, tool_usage_stats`" in readme
     assert "read-mostly rather than strictly read-only" in readme
 
 
@@ -307,6 +311,9 @@ def test_create_sandbox_writes_expected_files(tmp_path):
 
 
 def test_verify_visual_pilot_uses_candidate_launcher(tmp_path):
+    if os.name == "nt":
+        pytest.skip("visual pilot wrapper integration is exercised separately from portable Tier 0 on Windows")
+
     binary = MODULE.resolve_wizard_binary_path()
     if not binary.exists():
         pytest.skip("real Wizard binary is required for the visual pilot integration test")
@@ -322,9 +329,52 @@ def test_verify_visual_pilot_uses_candidate_launcher(tmp_path):
 
     rc = MODULE.main([
         "verify-visual-pilot",
-        "--launcher", str(output_dir / "candidate-codex-wrapper.sh"),
+        "--launcher", str(output_dir / MODULE._platform_wrapper_launcher_name("candidate")),
         "--env-json", str(output_dir / "candidate.codex-wrapper.env.json"),
         "--cwd", str(MODULE.REPO_ROOT),
     ])
 
     assert rc == 0
+
+
+def test_portable_tier0_entrypoint_is_wizard_free(monkeypatch, tmp_path):
+    repo = tmp_path / "ExternalRepo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    (repo / "README.md").write_text("# External Repo\n" + ("text " * 80), encoding="utf-8")
+    (repo / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.20)\nproject(ExternalRepo)\n",
+        encoding="utf-8",
+    )
+    pack = tmp_path / "tier0-pack"
+
+    monkeypatch.setattr(
+        MODULE,
+        "resolve_wizard_binary_path",
+        lambda: (_ for _ in ()).throw(AssertionError("portable Tier 0 must not resolve Wizard binary")),
+    )
+    monkeypatch.setattr(
+        MODULE,
+        "_codex_preflight_module",
+        lambda: (_ for _ in ()).throw(AssertionError("portable Tier 0 must not import codex_preflight")),
+    )
+
+    rc = MODULE.main([
+        "portable-tier0",
+        "verify",
+        "--output-dir", str(pack),
+        "--target-repo", str(repo),
+        "--workspace-root", str(repo),
+    ])
+
+    assert rc == 0
+    proof = json.loads((pack / "verification_result.json").read_text(encoding="utf-8"))
+    assert proof["verified"] is True
+    assert proof["target_repo"] == str(repo.resolve())
+    assert proof["contract"]["mode"] == "portable_tier0"
+    assert proof["contract"]["judgment_basis"] == "generated_artifacts_and_nonwizard_fixture"
+    assert "wizard_binary_resolution" in proof["contract"]["forbidden_dependencies"]
+    assert proof["checks"]["surface_check_passed"] is True
+    assert proof["checks"]["pinned_workspace_enforcement"] is True
+    assert proof["checks"]["fail_open_advisory_hooks"] is True
+    assert proof["checks"]["surface_leakage"] is False

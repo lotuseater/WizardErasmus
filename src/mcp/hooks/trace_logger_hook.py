@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""DEPRECATED — PostToolUse trace-logging hook.
+"""PostToolUse trace-logging hook — LIVE in project settings.local.json.
 
-This hook is NOT registered in any settings.json (global or project).
-Tool usage tracking is handled by the `tool_usage_log` table in
-wizard_state.db, written directly by the MCP server's tool routing.
-Registering this hook would double-write every tool invocation.
+STATUS (2026-04-17): Registered in `.claude/settings.local.json` (project-scoped
+PostToolUse with empty matcher — fires on every tool call in Wizard_Erasmus).
+Writes to `tool_usage_log` in wizard_state.db with `context_type='trace'`.
 
-Retained for reference only. Do not register in settings.json hooks.
+Note: This duplicates session_tracker_hook's 7-MCP-tool write, but trace_logger
+captures ALL tool invocations with richer metadata (estimated_tokens, args_hash,
+sequence_num, args_summary, result_summary). Session_tracker only logs 7
+specific MCP tools. The ALTER TABLE migration to add these columns runs on
+first invocation and is idempotent.
 
-Original description:
 Writes structured trace records into wizard_state.db's tool_usage_log table
 with estimated_tokens, args_hash, and sequence_num columns (added via
 ALTER TABLE migration on first run). Falls back to JSONL append if the
