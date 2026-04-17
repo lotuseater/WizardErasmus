@@ -8,6 +8,7 @@ stay in sync without duplicating constants.
 from __future__ import annotations
 
 import os
+import re
 import sys
 
 _BASH_WHITELIST = (
@@ -152,9 +153,50 @@ def _log(msg: str) -> None:
         pass
 
 
+_CD_PREFIX_RE = re.compile(
+    r'^cd\s+(?:"[^"]*"|\'[^\']*\'|\S+)\s*&&\s*(.+)$'
+)
+
+# Safe read-only pipe suffixes: ` | head|tail|wc <flags/nums>`. We don't
+# widen the whitelist itself — if the LEFT side of the pipe is already
+# read-only (git status, cat, rg, etc.), appending one of these tools is
+# still read-only. Anything else stays blocked by _BASH_DANGEROUS_SUBSTR.
+_SAFE_PIPE_RE = re.compile(
+    r'^(.+?)\s*\|\s*(?:head|tail|wc)(?:\s+[\-\w]+)*\s*$'
+)
+
+
+def _normalize_bash_for_cache(command: str) -> str:
+    """Fold out read-only shell idioms that produce different command strings
+    for semantically identical cache outputs.
+
+    1. ``cd <dir> && <rest>`` → ``<rest>`` (the hook runs in the
+       active project dir already; cd into a peer dir is a read-only
+       relocation for probes like ``git status``).
+    2. Trailing ``| head -N`` / ``| tail -N`` / ``| wc -l`` → dropped.
+       Claude_Cache_Audit identified these as the single biggest source
+       of distinct-but-equivalent Bash keys.
+
+    Stripping runs before the danger-substring scan so the trailing
+    ``&&`` / ``|`` that triggered the normalization aren't also counted
+    as danger evidence. Idempotent; we apply each rule at most once per
+    call.
+    """
+    c = (command or "").strip()
+    if not c:
+        return c
+    m = _CD_PREFIX_RE.match(c)
+    if m:
+        c = m.group(1).strip()
+    m2 = _SAFE_PIPE_RE.match(c)
+    if m2:
+        c = m2.group(1).strip()
+    return c
+
+
 def _classify_bash(command: str) -> bool:
     """Return True if this Bash invocation is safe to memoize."""
-    c = (command or "").strip()
+    c = _normalize_bash_for_cache(command or "")
     if not c:
         return False
     for bad in _BASH_DANGEROUS_SUBSTR:

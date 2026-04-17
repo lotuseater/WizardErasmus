@@ -1,0 +1,80 @@
+"""Unit tests for T2.2 — Bash normalization for cache classification + keying.
+
+Claude_Cache_Audit_2026_04_17 finding #3: the classifier rejected
+`cd <path> && git status` and `git status | tail -40` as unsafe even
+though the left side was whitelisted read-only. These tests lock in the
+normalization-before-classification behavior and confirm that equivalent
+shell forms collapse onto the same canonical cache key.
+"""
+
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+
+class BashNormalizationTests(unittest.TestCase):
+
+    def setUp(self):
+        src_mcp = Path(__file__).resolve().parent
+        hooks_dir = src_mcp / "hooks"
+        for d in (hooks_dir, src_mcp):
+            if str(d) not in sys.path:
+                sys.path.insert(0, str(d))
+        import cache_config  # type: ignore
+        self.cc = cache_config
+        import tool_cache  # type: ignore
+        self.tc = tool_cache
+
+    def test_cd_prefix_stripped_for_classifier(self):
+        self.assertTrue(self.cc._classify_bash("cd /tmp && git status"))
+        self.assertTrue(self.cc._classify_bash('cd "C:/Users/Oleh/proj" && git status'))
+
+    def test_safe_pipe_suffix_stripped_for_classifier(self):
+        self.assertTrue(self.cc._classify_bash("git log | tail -40"))
+        self.assertTrue(self.cc._classify_bash("git status | wc -l"))
+        self.assertTrue(self.cc._classify_bash("git diff | head -n 200"))
+
+    def test_combined_cd_and_pipe_still_classified(self):
+        self.assertTrue(
+            self.cc._classify_bash("cd /tmp/foo && git log --oneline | head -20")
+        )
+
+    def test_dangerous_command_still_rejected_after_strip(self):
+        # `cd /x && rm -rf /` normalizes to `rm -rf /` — still blocked.
+        self.assertFalse(self.cc._classify_bash("cd /x && rm -rf /"))
+        # `git status ; rm` normalizes without changes; `;` still in danger substr.
+        self.assertFalse(self.cc._classify_bash("git status ; rm -rf /"))
+        # `grep X file > out.txt` — `>` is dangerous even with safe-looking left.
+        self.assertFalse(self.cc._classify_bash("git status > out.txt"))
+
+    def test_non_safe_pipe_still_rejected(self):
+        # `git log | grep secret` — `grep` is read-only but isn't in the safe
+        # pipe whitelist (head/tail/wc). Classifier should still reject.
+        self.assertFalse(self.cc._classify_bash("git log | grep secret"))
+
+    def test_canonical_key_folds_cd_prefix(self):
+        k1 = self.tc.canonical_key("Bash", {"command": "git status"})
+        k2 = self.tc.canonical_key("Bash", {"command": "cd /tmp && git status"})
+        self.assertEqual(k1, k2)
+
+    def test_canonical_key_folds_safe_pipe(self):
+        k1 = self.tc.canonical_key("Bash", {"command": "git log"})
+        k2 = self.tc.canonical_key("Bash", {"command": "git log | tail -40"})
+        self.assertEqual(k1, k2)
+
+    def test_canonical_key_unchanged_for_non_bash(self):
+        """Non-Bash tools must not be touched by the normalization."""
+        k1 = self.tc.canonical_key("Read", {"file_path": "/tmp/x"})
+        k2 = self.tc.canonical_key("Read", {"file_path": "/tmp/x"})
+        self.assertEqual(k1, k2)
+        # And a Read with a path that *looks* like a shell command must keep
+        # its own distinct key, not accidentally collide with Bash.
+        kr = self.tc.canonical_key("Read", {"file_path": "git status"})
+        kb = self.tc.canonical_key("Bash", {"command": "git status"})
+        self.assertNotEqual(kr, kb)
+
+
+if __name__ == "__main__":
+    unittest.main()

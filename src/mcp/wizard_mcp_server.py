@@ -5035,6 +5035,7 @@ def tool_bayesian_confidence(args):
         last_beta = None
         last_variance = None
         last_probability = None
+        last_credible = None
         last_obs_count = 0.0
         for ev in evidence_items:
             # Evidence supports a specific hypothesis by name
@@ -5052,6 +5053,7 @@ def tool_bayesian_confidence(args):
                 last_beta = result["beta"]
                 last_variance = result["posterior_variance"]
                 last_probability = result["posterior_probability"]
+                last_credible = result.get("credible_interval_95")
                 last_obs_count = result.get("observation_count", 0.0)
 
         result_row = {
@@ -5070,6 +5072,8 @@ def tool_bayesian_confidence(args):
             result_row["beta"] = last_beta
             result_row["posterior_probability"] = last_probability
             result_row["posterior_variance"] = last_variance
+            if last_credible is not None:
+                result_row["credible_interval_95"] = last_credible
             result_row["observation_count"] = last_obs_count
         results.append(result_row)
 

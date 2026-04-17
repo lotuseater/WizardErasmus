@@ -284,8 +284,43 @@ def _canonicalize(value: Any) -> Any:
 _IGNORED_KEYS = frozenset({"description", "rerun"})
 
 
+# T2.2: Bash normalization. Kept local to avoid cross-package imports
+# from hooks/ into tool_cache.py (hooks is only importable when its
+# directory is on sys.path, which is hook-invocation-only). Pattern
+# mirrors hooks.cache_config._normalize_bash_for_cache — keep them in
+# sync when either end changes.
+import re as _re
+_CD_PREFIX_RE = _re.compile(
+    r'^cd\s+(?:"[^"]*"|\'[^\']*\'|\S+)\s*&&\s*(.+)$'
+)
+_SAFE_PIPE_RE = _re.compile(
+    r'^(.+?)\s*\|\s*(?:head|tail|wc)(?:\s+[\-\w]+)*\s*$'
+)
+
+
+def _normalize_bash_command(command: str) -> str:
+    c = (command or "").strip()
+    if not c:
+        return c
+    m = _CD_PREFIX_RE.match(c)
+    if m:
+        c = m.group(1).strip()
+    m2 = _SAFE_PIPE_RE.match(c)
+    if m2:
+        c = m2.group(1).strip()
+    return c
+
+
 def canonical_key(tool_name: str, kwargs: dict) -> str:
     clean = {k: v for k, v in kwargs.items() if k not in _IGNORED_KEYS}
+    # T2.2: fold equivalent Bash forms to the same key. Must happen before
+    # _canonicalize path-rewrites and before JSON serialization so `cd X &&
+    # git status` and `git status` hash identically. Guarded by a local
+    # import so unit tests that exercise canonical_key in isolation don't
+    # drag the hooks package in unless Bash is actually the tool.
+    if tool_name == "Bash" and isinstance(clean.get("command"), str):
+        clean = dict(clean)
+        clean["command"] = _normalize_bash_command(clean["command"])
     canon = {"tool": tool_name, "args": _canonicalize(clean)}
     blob = json.dumps(canon, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()

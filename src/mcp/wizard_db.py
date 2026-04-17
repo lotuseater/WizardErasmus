@@ -2259,6 +2259,43 @@ def _beta_variance(alpha: float, beta: float) -> float:
     return (alpha * beta) / (s * s * (s + 1.0))
 
 
+def _beta_credible_interval(alpha: float, beta: float, level: float = 0.95) -> tuple[float, float]:
+    """Return a (lower, upper) equal-tailed credible interval for Beta(α,β).
+
+    Plan T2.1: the Cognos port left posterior mean and variance on
+    bayesian_confidence but not the uncertainty bounds the plan
+    requested (scipy.stats.beta.interval(0.95, α, β)). Adding them
+    lets callers see "mean 0.72, 95% CI [0.54, 0.87]" instead of only
+    the point estimate.
+
+    Falls back to a normal approximation μ ± 1.96·σ when scipy isn't
+    available so the hook never hard-fails on environments that strip
+    scipy. The approximation is tighter-than-exact at very small α+β
+    and wider-than-exact near 0/1 — callers should treat small-n CIs
+    as advisory.
+    """
+    if alpha <= 0.0 or beta <= 0.0:
+        return (0.0, 1.0)
+    try:
+        from scipy.stats import beta as _beta_dist  # type: ignore
+        lo, hi = _beta_dist.interval(level, alpha, beta)
+        return (float(max(0.0, lo)), float(min(1.0, hi)))
+    except Exception:
+        import math as _math
+        mean = alpha / (alpha + beta)
+        var = _beta_variance(alpha, beta)
+        sigma = _math.sqrt(max(var, 0.0))
+        if level >= 0.99:
+            z = 2.576
+        elif level >= 0.95:
+            z = 1.96
+        elif level >= 0.9:
+            z = 1.645
+        else:
+            z = 1.0
+        return (max(0.0, mean - z * sigma), min(1.0, mean + z * sigma))
+
+
 def _evidence_strength(likelihood_db: float) -> float:
     """Map evidence in decibels to a Beta-update strength.
     10db ≈ one observation (matches Cognos's α₀ = p·10 init scale).
@@ -2339,6 +2376,7 @@ def update_hypothesis_evidence(hypothesis_id: int, evidence_desc: str,
 
         new_p = alpha / (alpha + beta)
         variance = _beta_variance(alpha, beta)
+        ci_lo, ci_hi = _beta_credible_interval(alpha, beta, 0.95)
         # Effective observation count above the Beta(5,5) baseline prior.
         # Surfaces "we've seen 10 confirmations" vs "we've seen 2".
         observation_count = max(0.0, (alpha + beta) - 10.0)
@@ -2360,6 +2398,7 @@ def update_hypothesis_evidence(hypothesis_id: int, evidence_desc: str,
             "beta": round(beta, 4),
             "posterior_probability": round(new_p, 4),
             "posterior_variance": round(variance, 6),
+            "credible_interval_95": [round(ci_lo, 4), round(ci_hi, 4)],
             "observation_count": round(observation_count, 2),
         }
 
