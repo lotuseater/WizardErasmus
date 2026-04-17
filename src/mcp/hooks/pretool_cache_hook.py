@@ -110,11 +110,15 @@ def main() -> None:
 
     try:
         if not _should_cache(tool_name, tool_input):
+            try:
+                tool_cache.record_miss_reason(tool_name, "disabled_for_tool")
+            except Exception:
+                pass
             _emit_allow()
             return
 
         key = tool_cache.canonical_key(tool_name, tool_input)
-        hit = tool_cache.get(key)
+        hit = tool_cache.get(key, tool_name_hint=tool_name)
         if hit is None:
             _log(f"[cache-miss] {tool_name} {_describe_input(tool_name, tool_input)}")
             _emit_allow()

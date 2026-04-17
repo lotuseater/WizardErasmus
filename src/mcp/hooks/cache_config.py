@@ -13,6 +13,8 @@ import sys
 _BASH_WHITELIST = (
     "git status", "git log", "git show", "git diff", "git branch",
     "git stash list", "git worktree list", "git remote -v",
+    "git config --list", "git config --get",
+    "git describe", "git rev-parse", "git tag",
     "ls ", "dir ", "pwd", "pwd\n",
     "rg ", "rg --files",
     # PowerShell read-only probes — Codex uses these heavily on Windows
@@ -28,7 +30,13 @@ _BASH_WHITELIST = (
     "node --version", "npm --version",
     "pytest --collect-only", "ctest -N",
     "ctest --test-dir build -N",
+    "ctest --test-dir", "cmake --build",  # only matched for read-only variants (e.g. --list-targets)
+    "npm run", "npm ls", "npm config list",
     "cat /etc/os-release", "whoami", "hostname", "date",
+    "env", "printenv",
+    "find ",  # restricted by _BASH_DANGEROUS_SUBSTR (no -exec / -delete)
+    "file ",
+    "head ", "tail ", "wc ",
 )
 
 _BASH_WHITELIST_EXACT = {
@@ -47,6 +55,19 @@ _MCP_CACHEABLE = {
     # Wizard — deterministic project-level info
     "mcp__wizard__project_detect",
     "mcp__wizard__get_taxonomy",
+    # Wizard — read-only memory/cache introspection. Short TTLs mean these
+    # refresh quickly when we're actively writing, but a single session that
+    # calls recall_memories twice on the same query no longer pays twice.
+    "mcp__wizard__recall_memories",
+    "mcp__wizard__memory_stats",
+    "mcp__wizard__enhanced_memory_stats",
+    "mcp__wizard__cache_stats",
+    "mcp__wizard__check_magichat_messages",
+    "mcp__wizard__list_instances",
+    "mcp__wizard__list_instance_dbs",
+    "mcp__wizard__calibration_stats",
+    "mcp__wizard__spaced_review",
+    "mcp__wizard__session_context",
     # Serena — symbol/file/tree lookups (edit_invalidate_hook purges these on
     # Edit/Write/MultiEdit/NotebookEdit + Bash mutators, so stale reads are
     # bounded by TTL only on pure-read sessions)
@@ -72,12 +93,26 @@ _TTL_BY_TOOL: dict[str, int] = {
     # Built-in tools
     "Read": 0,       # deps: the file itself — mtime invalidates
     "Grep": 600,     # pattern search; no precise deps
-    "Glob": 300,     # directory listing; purged by edit_invalidate on mutation
+    "Glob": 1200,    # directory listing; purged by edit_invalidate on mutation.
+                     # Raised 300→1200 (2026-04-17): tree_mutated invalidation
+                     # covers correctness, so the TTL is only a belt for edge
+                     # cases. 20 min gives repeated Glob in the same session
+                     # a real chance to hit.
     "Bash": 60,      # whitelisted read-only shell; short TTL guards against
                      # tree mutations the whitelist can't see
     # Wizard MCP
     "mcp__wizard__project_detect": 600,
     "mcp__wizard__get_taxonomy": 1800,
+    "mcp__wizard__recall_memories": 300,
+    "mcp__wizard__memory_stats": 60,
+    "mcp__wizard__enhanced_memory_stats": 60,
+    "mcp__wizard__cache_stats": 30,
+    "mcp__wizard__check_magichat_messages": 30,
+    "mcp__wizard__list_instances": 30,
+    "mcp__wizard__list_instance_dbs": 120,
+    "mcp__wizard__calibration_stats": 300,
+    "mcp__wizard__spaced_review": 120,
+    "mcp__wizard__session_context": 120,
     # Serena MCP — symbol/file inspection
     "mcp__plugin_serena_serena__find_symbol": 300,
     "mcp__plugin_serena_serena__get_symbols_overview": 300,

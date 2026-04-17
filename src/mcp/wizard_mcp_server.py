@@ -8264,6 +8264,17 @@ def _tool_cache():
               "description": "Filter per-tool / top_keys by source agent: "
                              "'codex', 'claude', 'all' (default). Per-day hit/miss "
                              "counters remain cross-agent regardless."},
+          "breakdown": {"type": "string",
+              "description": "Optional sub-report: 'miss_reasons' returns per-tool "
+                             "miss-reason distribution (no_entry / ttl_expired / "
+                             "file_dep_changed / disabled_for_tool / ...) used to "
+                             "decide which lever (TTL, whitelist, dep scope) to "
+                             "pull for hit-rate tuning."},
+          "group_by": {"type": "string",
+              "description": "Optional grouping: 'session' returns per-session "
+                             "entry/hit distribution (proves subagent cache "
+                             "sharing — two sessions hitting the same key show "
+                             "as one entry with split hits)."},
       },
       [])
 def tool_cache_stats(args):
@@ -8275,6 +8286,18 @@ def tool_cache_stats(args):
     if agent and str(agent).lower() == "all":
         agent = None
     data = tc.stats(since_days=since, agent=agent)
+    breakdown = (args.get("breakdown") or "").strip().lower()
+    if breakdown == "miss_reasons":
+        try:
+            data["miss_reasons"] = tc.miss_reason_stats(since_days=since)
+        except Exception as exc:
+            data["miss_reasons"] = {"error": str(exc)}
+    group_by = (args.get("group_by") or "").strip().lower()
+    if group_by == "session":
+        try:
+            data["per_session"] = tc.session_stats()
+        except Exception as exc:
+            data["per_session"] = {"error": str(exc)}
     data["status"] = "ok"
     return data
 

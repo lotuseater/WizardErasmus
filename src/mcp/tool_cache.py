@@ -111,6 +111,16 @@ def _conn() -> sqlite3.Connection:
             c.execute("CREATE INDEX IF NOT EXISTS tool_cache_agent ON tool_cache(source_agent)")
         except sqlite3.OperationalError:
             pass
+        # Migrate pre-existing DBs to add session_scope for subagent visibility
+        # (Phase D, 2026-04-17). Never part of the cache key; write-only tag.
+        try:
+            c.execute("ALTER TABLE tool_cache ADD COLUMN session_scope TEXT")
+        except sqlite3.OperationalError:
+            pass
+        try:
+            c.execute("CREATE INDEX IF NOT EXISTS tool_cache_session ON tool_cache(session_scope)")
+        except sqlite3.OperationalError:
+            pass
         _LOCAL.conn = c
     return c
 
@@ -160,11 +170,55 @@ CREATE TABLE IF NOT EXISTS cache_stats_daily (
     bytes_saved INTEGER NOT NULL DEFAULT 0,
     invalidations INTEGER NOT NULL DEFAULT 0
 );
+
+-- Per-miss reason log. Populated by get() (ttl_expired, file_dep_changed,
+-- no_entry) and by pretool_cache_hook (disabled_for_tool, key_not_canonical,
+-- tree_mutated). Drives Phase C decisions: which TTLs to raise, which tools
+-- to add to the Bash whitelist, which file-dep policies are too tight.
+CREATE TABLE IF NOT EXISTS cache_miss_reasons (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tool_name TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    ts REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS cache_miss_reasons_tool ON cache_miss_reasons(tool_name);
+CREATE INDEX IF NOT EXISTS cache_miss_reasons_reason ON cache_miss_reasons(reason);
+CREATE INDEX IF NOT EXISTS cache_miss_reasons_ts ON cache_miss_reasons(ts);
 """
+
+_MISS_REASONS = frozenset({
+    "no_entry",
+    "ttl_expired",
+    "file_dep_changed",
+    "tree_mutated",
+    "disabled_for_tool",
+    "key_not_canonical",
+})
 
 
 def _today() -> str:
     return time.strftime("%Y-%m-%d")
+
+
+def record_miss_reason(tool_name: Optional[str], reason: str) -> None:
+    """Log why a cache lookup missed. Fail-open, bounded cost.
+
+    Called from inside get() for internal reasons (no_entry, ttl_expired,
+    file_dep_changed) and from pretool_cache_hook for external reasons
+    (disabled_for_tool, key_not_canonical, tree_mutated). Populates the
+    cache_miss_reasons table which cache_stats(breakdown='miss_reasons')
+    aggregates for Phase-C tuning.
+    """
+    if not reason or reason not in _MISS_REASONS:
+        return
+    try:
+        c = _conn()
+        c.execute(
+            "INSERT INTO cache_miss_reasons(tool_name, reason, ts) VALUES(?, ?, ?)",
+            ((tool_name or "unknown"), reason, time.time()),
+        )
+    except Exception:
+        pass
 
 
 def _bump_stats(hit: bool, bytes_saved: int = 0) -> None:
@@ -267,7 +321,7 @@ def _deps_fresh(stored_deps_json: Optional[str]) -> bool:
     return True
 
 
-def get(key: str) -> Optional[CacheHit]:
+def get(key: str, tool_name_hint: Optional[str] = None) -> Optional[CacheHit]:
     try:
         c = _conn()
         row = c.execute(
@@ -278,6 +332,7 @@ def get(key: str) -> Optional[CacheHit]:
         ).fetchone()
         if not row:
             _bump_stats(hit=False)
+            record_miss_reason(tool_name_hint, "no_entry")
             return None
         (tool_name, output_text, deps_json, created_at, last_hit_at,
          hit_count, bytes_out, ttl, source_agent) = row
@@ -285,10 +340,12 @@ def get(key: str) -> Optional[CacheHit]:
         if ttl and now - created_at > ttl:
             c.execute("DELETE FROM tool_cache WHERE key = ?", (key,))
             _bump_stats(hit=False)
+            record_miss_reason(tool_name, "ttl_expired")
             return None
         if not _deps_fresh(deps_json):
             c.execute("DELETE FROM tool_cache WHERE key = ?", (key,))
             _bump_stats(hit=False)
+            record_miss_reason(tool_name, "file_dep_changed")
             return None
         c.execute(
             "UPDATE tool_cache SET last_hit_at = ?, hit_count = hit_count + 1 WHERE key = ?",
@@ -321,6 +378,25 @@ def _normalize_agent(agent: Optional[str]) -> str:
     return "unknown"
 
 
+def _detect_session_scope() -> Optional[str]:
+    """Best-effort session identifier for write-time tagging.
+
+    Prefers explicit env vars. Falls back to None if we cannot tell which
+    session produced this write. Never used in keys — only as a label so
+    `stats(group_by='session')` can show subagent cache sharing.
+    """
+    for key in ("CLAUDE_SESSION_ID", "CODEX_SESSION_ID", "WIZARD_AGENT_SESSION"):
+        v = os.environ.get(key)
+        if v:
+            return v[:64]
+    # Weak fallback: project dir hash — lets us at least distinguish parent
+    # projects when no session id is exported.
+    cwd = os.environ.get("CLAUDE_PROJECT_DIR") or os.environ.get("CODEX_PROJECT_DIR")
+    if cwd:
+        return "proj:" + hashlib.sha1(cwd.encode("utf-8", "replace")).hexdigest()[:12]
+    return None
+
+
 def put(
     key: str,
     tool_name: str,
@@ -330,6 +406,7 @@ def put(
     project_dir: Optional[str] = None,
     ttl: int = 0,
     source_agent: Optional[str] = None,
+    session_scope: Optional[str] = None,
 ) -> None:
     try:
         now = time.time()
@@ -340,6 +417,8 @@ def put(
         bytes_out = len(output_text.encode("utf-8"))
         normalized_project = _normalize_path(project_dir) if project_dir else None
         agent_tag = _normalize_agent(source_agent)
+        if session_scope is None:
+            session_scope = _detect_session_scope()
         c = _conn()
         c.execute("BEGIN IMMEDIATE")
         try:
@@ -347,8 +426,9 @@ def put(
                 """
                 INSERT INTO tool_cache(key, tool_name, canonical_input, output_text,
                                        file_deps, project_dir, created_at, last_hit_at,
-                                       hit_count, bytes_out, ttl_seconds, source_agent)
-                VALUES(?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                                       hit_count, bytes_out, ttl_seconds, source_agent,
+                                       session_scope)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
                 ON CONFLICT(key) DO UPDATE SET
                     output_text = excluded.output_text,
                     file_deps = excluded.file_deps,
@@ -357,10 +437,12 @@ def put(
                     last_hit_at = excluded.last_hit_at,
                     bytes_out = excluded.bytes_out,
                     ttl_seconds = excluded.ttl_seconds,
-                    source_agent = excluded.source_agent
+                    source_agent = excluded.source_agent,
+                    session_scope = excluded.session_scope
                 """,
                 (key, tool_name, canonical_input, output_text, deps_json,
-                 normalized_project, now, now, bytes_out, ttl, agent_tag),
+                 normalized_project, now, now, bytes_out, ttl, agent_tag,
+                 session_scope),
             )
             # Rebuild the reverse index for this key. Cheap: deps_records is tiny.
             c.execute("DELETE FROM cache_deps WHERE cache_key = ?", (key,))
@@ -549,6 +631,76 @@ def _maybe_evict() -> None:
         c.execute("PRAGMA incremental_vacuum")
     except Exception:
         pass
+
+
+def miss_reason_stats(since_days: int = 7) -> dict:
+    """Aggregate cache_miss_reasons over the last `since_days`.
+
+    Returns a grid keyed by (tool_name, reason) and totals by reason. Used by
+    Phase C to decide which lever to pull:
+      - ttl_expired dominates → raise TTL for that tool
+      - file_dep_changed dominates Read → narrow dep tracking
+      - disabled_for_tool dominates Bash → expand _BASH_WHITELIST
+      - no_entry dominates Grep → the tool isn't repeatable in practice; expected
+    """
+    try:
+        c = _conn()
+        cutoff = time.time() - since_days * 86400
+        rows = c.execute(
+            """
+            SELECT tool_name, reason, COUNT(*) AS n
+            FROM cache_miss_reasons
+            WHERE ts >= ?
+            GROUP BY tool_name, reason
+            ORDER BY n DESC
+            """,
+            (cutoff,),
+        ).fetchall()
+        per_tool: dict = {}
+        by_reason: dict = {r: 0 for r in _MISS_REASONS}
+        total = 0
+        for tool, reason, n in rows:
+            per_tool.setdefault(tool, {})[reason] = n
+            by_reason[reason] = by_reason.get(reason, 0) + n
+            total += n
+        return {
+            "window_days": since_days,
+            "total_misses_logged": total,
+            "by_reason": by_reason,
+            "per_tool": per_tool,
+        }
+    except Exception as exc:
+        return {"error": str(exc)}
+
+
+def session_stats() -> list[dict]:
+    """Per-session entry/hit distribution. Useful to prove subagent sharing.
+
+    Two subagents running the same Grep should show up as two sessions with
+    overlapping `tool_name` patterns but only one entry (written by whichever
+    ran first) and split hits. Returns rows sorted by hit count descending.
+    """
+    try:
+        c = _conn()
+        rows = c.execute(
+            """
+            SELECT COALESCE(session_scope, '(no-session)') AS s,
+                   COUNT(*) AS entries,
+                   COALESCE(SUM(hit_count), 0) AS hits,
+                   COALESCE(SUM(bytes_out), 0) AS bytes,
+                   COALESCE(source_agent, 'unknown') AS agent
+            FROM tool_cache
+            GROUP BY s, agent
+            ORDER BY hits DESC
+            LIMIT 30
+            """
+        ).fetchall()
+        return [
+            {"session": s, "agent": a, "entries": n, "hits": h, "bytes": b}
+            for (s, n, h, b, a) in rows
+        ]
+    except Exception:
+        return []
 
 
 def stats(since_days: int = 7, agent: Optional[str] = None) -> dict:
