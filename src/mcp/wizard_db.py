@@ -1000,6 +1000,20 @@ def get_schema_memory(memory_id: int, db_path: str = None) -> Optional[dict]:
         return result
 
 
+def get_memory(memory_id: int, db_path: str = None) -> Optional[dict]:
+    """Fetch one structured memory row by ID."""
+    with get_db(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM structured_memory WHERE id = ?",
+            (memory_id,)
+        ).fetchone()
+        if not row:
+            return None
+        result = dict(row)
+        result.pop("embedding", None)
+        return result
+
+
 def save_schema_memory(schema_type: str, canonical_statement: str,
                        relation_pattern: str = None, roles: list[str] = None,
                        positive_examples: list[int] = None,
@@ -1136,7 +1150,27 @@ def recall_schema_memories(query: str = None, schema_type: str = None,
             bonus += 0.15
         if domain_scope and schema.get("domain_scope") == domain_scope:
             bonus += 0.10
-        schema["_score"] = round(memory.get("_score", memory.get("confidence", 0.0)) + bonus, 6)
+        success_count = int(schema.get("transfer_success_count") or 0)
+        failure_count = int(schema.get("transfer_failure_count") or 0)
+        total_outcomes = success_count + failure_count
+        success_rate_value = schema.get("transfer_success_rate")
+        success_rate = 0.5 if success_rate_value is None else float(success_rate_value)
+
+        calibration = 0.0
+        if total_outcomes > 0:
+            # Neutral prior at 0.5. Reward proven schemas modestly, but penalize
+            # repeated failures harder so bad transfer patterns stop dominating recall.
+            calibration += (success_rate - 0.5) * 0.40
+            calibration += min(total_outcomes, 6) * 0.02
+            if failure_count >= 2 and success_count == 0:
+                calibration -= 0.28
+            elif failure_count > success_count:
+                calibration -= min(0.18, (failure_count - success_count) * 0.06)
+
+        schema["_score"] = round(
+            memory.get("_score", memory.get("confidence", 0.0)) + bonus + calibration,
+            6,
+        )
         results.append(schema)
     results.sort(key=lambda item: item.get("_score", 0.0), reverse=True)
     return results[:max_results]
@@ -1150,7 +1184,7 @@ def record_schema_outcome(schema_memory_id: int, success: bool,
     now = int(time.time() * 1000)
     with get_db(db_path) as conn:
         row = conn.execute(
-            "SELECT transfer_success_count, transfer_failure_count, positive_examples, negative_examples "
+            "SELECT transfer_success_count, transfer_failure_count, positive_examples, negative_examples, provenance "
             "FROM schema_memories WHERE memory_id = ?",
             (schema_memory_id,)
         ).fetchone()
@@ -1160,6 +1194,7 @@ def record_schema_outcome(schema_memory_id: int, success: bool,
         failure_count = int(row["transfer_failure_count"] or 0)
         positive_examples = _json_list(row["positive_examples"])
         negative_examples = _json_list(row["negative_examples"])
+        provenance = _json_list(row["provenance"])
         if success:
             success_count += 1
             if example_memory_id is not None:
@@ -1168,11 +1203,14 @@ def record_schema_outcome(schema_memory_id: int, success: bool,
             failure_count += 1
             if example_memory_id is not None:
                 negative_examples = _unique_list(negative_examples + [int(example_memory_id)])
+        if note:
+            label = "success" if success else "failure"
+            provenance = _unique_list(provenance + [f"outcome:{label}:{note.strip()[:240]}"])
         total = success_count + failure_count
         success_rate = success_count / total if total else 0.5
         conn.execute(
             "UPDATE schema_memories SET transfer_success_count = ?, transfer_failure_count = ?, "
-            "transfer_success_rate = ?, positive_examples = ?, negative_examples = ?, updated_at = ? "
+            "transfer_success_rate = ?, positive_examples = ?, negative_examples = ?, provenance = ?, updated_at = ? "
             "WHERE memory_id = ?",
             (
                 success_count,
@@ -1180,6 +1218,7 @@ def record_schema_outcome(schema_memory_id: int, success: bool,
                 success_rate,
                 json.dumps(positive_examples),
                 json.dumps(negative_examples),
+                json.dumps(provenance),
                 now,
                 schema_memory_id,
             )

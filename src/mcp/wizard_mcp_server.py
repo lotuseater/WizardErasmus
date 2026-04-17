@@ -2561,14 +2561,19 @@ def tool_prepare_context(args):
 
     # 0.5. Retrieve reusable schemas before raw memories for abstract transfer.
     schemas = []
+    schema_examples = []
+    schema_counterexamples = []
     try:
-        schemas = _dedup(db().recall_schema_memories(
-            query=task, domain_scope=domain, max_results=3))
+        schemas, schema_examples, schema_counterexamples = _schema_context_for_text(
+            task, domain, max_schemas=3, examples_per_schema=2)
+        schemas = _dedup(schemas)
     except Exception:
         schemas = []
+        schema_examples = []
+        schema_counterexamples = []
 
     # 1. Recall relevant memories (scored by relevance)
-    memories = _dedup(db().recall_memories(query=task, max_results=5))
+    memories = _dedup(schema_examples + db().recall_memories(query=task, max_results=5))
     if domain:
         domain_memories = _dedup(db().recall_memories(category=domain, max_results=3))
         memories.extend(domain_memories)
@@ -2623,10 +2628,22 @@ def tool_prepare_context(args):
         entry["relation_pattern"] = m.get("relation_pattern")
         entry["roles"] = m.get("role_labels", [])
         entry["transfer_success_rate"] = m.get("transfer_success_rate")
+        entry["grounded_examples"] = len(_schema_examples_for_schema(m, domain, max_results=4))
+        return entry
+
+    def _fmt_schema_example(m):
+        entry = _fmt(m, max_len=220)
+        entry["id"] = m.get("id")
+        grounded_schema = m.get("grounded_schema") or {}
+        entry["schema_memory_id"] = grounded_schema.get("memory_id")
+        entry["schema_type"] = grounded_schema.get("schema_type")
+        entry["relation_pattern"] = grounded_schema.get("relation_pattern")
         return entry
 
     briefing = {
         "schemas": [_fmt_schema(m) for m in schemas],
+        "schema_examples": [_fmt_schema_example(m) for m in schema_examples],
+        "schema_counterexamples": [_fmt_schema_example(m) for m in schema_counterexamples],
         "relevant_memories": [_fmt(m) for m in memories],
         "procedures": [_fmt(m) for m in procedures],
         "past_episodes": [_fmt(m) for m in episodes],
@@ -3428,7 +3445,7 @@ def tool_assess_action(args):
        "schema_example_memory_id": {"type": "number",
                                     "description": "Optional example memory to attach to schema calibration"},
        "schema_outcome": {"type": "string", "enum": ["success", "failure", "partial"],
-                          "description": "Outcome for matched schemas in after_success"}},
+                          "description": "Outcome for matched schemas in after_success/after_edit/full_task"}},
       ["workflow", "task_description"])
 def tool_run_cognitive_workflow(args):
     workflow_name = args["workflow"]
@@ -3633,6 +3650,7 @@ def tool_run_cognitive_workflow(args):
         schema_ids = [int(v) for v in args.get("schema_memory_ids", [])]
         if not schema_ids:
             schema_ids = _load_recent_schema_ids(workflow_session_id)
+        schema_ids, degraded_schema_ids = _trusted_schema_ids(schema_ids)
         schema_example_memory_id = args.get("schema_example_memory_id")
         schema_outcome = args.get("schema_outcome", "success")
 
@@ -3684,6 +3702,12 @@ def tool_run_cognitive_workflow(args):
             "call record_outcome with outcome='success' to improve calibration."
         )
         results["matched_schema_ids"] = schema_ids
+        if degraded_schema_ids:
+            results["skipped_schema_ids"] = degraded_schema_ids
+            results["schema_skip_note"] = (
+                "Some recent schema handoffs were skipped because repeated failures "
+                "have degraded their transfer trust."
+            )
 
         return {"status": "ok", "workflow": workflow_name, **results}
 
@@ -3893,6 +3917,38 @@ def tool_run_cognitive_workflow(args):
                 "steps": steps,
                 "success": True,
             })
+
+        schema_outcome = args.get("schema_outcome")
+        if schema_outcome:
+            schema_ids = [int(v) for v in args.get("schema_memory_ids", [])]
+            if not schema_ids:
+                schema_ids = _load_recent_schema_ids(workflow_session_id)
+            schema_ids, degraded_schema_ids = _trusted_schema_ids(schema_ids)
+            example_id = args.get("schema_example_memory_id")
+            if example_id is None and isinstance(results.get("memory"), dict):
+                example_id = results["memory"].get("memory_id")
+            note = args.get("lesson_learned") or current
+            if schema_ids:
+                results["schema_outcomes"] = []
+                for schema_id in schema_ids:
+                    outcome_args = {
+                        "schema_memory_id": schema_id,
+                        "outcome": schema_outcome,
+                        "example_memory_id": example_id,
+                        "note": note,
+                    }
+                    if example_id is None and note:
+                        outcome_args["example_title"] = f"Schema outcome: {schema_outcome} for {task[:40]}"
+                        outcome_args["example_content"] = (
+                            f"Task: {task}\nState: {current}\nGoal: {goal}"
+                        )
+                        outcome_args["example_category"] = args.get("domain", "general")
+                    results["schema_outcomes"].append(tool_record_schema_outcome(outcome_args))
+            if schema_ids:
+                results["matched_schema_ids"] = schema_ids
+            if degraded_schema_ids:
+                results["skipped_schema_ids"] = degraded_schema_ids
+
         results["matched_schema_ids"] = _collect_schema_memory_ids(results)
         if results["matched_schema_ids"]:
             _store_recent_schema_ids(workflow_session_id, results["matched_schema_ids"])
@@ -5739,6 +5795,14 @@ def tool_record_outcome(args):
                    "description": "Did the schema transfer help?"},
        "example_memory_id": {"type": "number",
                              "description": "Optional episodic/procedural memory grounded by the outcome"},
+       "example_title": {"type": "string",
+                         "description": "Optional title for a generated outcome memory when no example_memory_id is given"},
+       "example_content": {"type": "string",
+                           "description": "Optional content for a generated grounded outcome memory"},
+       "example_category": {"type": "string",
+                            "description": "Optional category/domain for a generated outcome memory"},
+       "project_scope": {"type": "string",
+                         "description": "Optional project scope for a generated outcome memory"},
        "note": {"type": "string", "description": "Optional note about why the transfer succeeded or failed"}} ,
       ["outcome"])
 def tool_record_schema_outcome(args):
@@ -5762,12 +5826,35 @@ def tool_record_schema_outcome(args):
             "message": "Provide schema_memory_id or session_id with recent schema handoff.",
         }
 
+    example_memory_id = args.get("example_memory_id")
+    created_example_memory = None
+    if example_memory_id is None and (args.get("example_content") or args.get("note")):
+        title = (args.get("example_title") or f"Schema outcome: {outcome}").strip()
+        content_parts = []
+        if args.get("example_content"):
+            content_parts.append(args["example_content"].strip())
+        if args.get("note"):
+            content_parts.append(f"Note: {args['note'].strip()}")
+        example_memory_id = db().save_memory(
+            memory_type="episodic",
+            title=title,
+            content="\n".join(part for part in content_parts if part).strip(),
+            category=args.get("example_category") or "general",
+            project_scope=args.get("project_scope"),
+            source="schema_outcome",
+        )
+        created_example_memory = {
+            "memory_id": example_memory_id,
+            "title": title,
+            "category": args.get("example_category") or "general",
+        }
+
     updates = []
     for schema_id in schema_ids:
         updated = db().record_schema_outcome(
             int(schema_id),
             success=success,
-            example_memory_id=args.get("example_memory_id"),
+            example_memory_id=example_memory_id,
             note=args.get("note"),
         )
         updates.append({
@@ -5776,14 +5863,20 @@ def tool_record_schema_outcome(args):
             "transfer_success_count": updated.get("transfer_success_count"),
             "transfer_failure_count": updated.get("transfer_failure_count"),
             "transfer_success_rate": updated.get("transfer_success_rate"),
+            "positive_examples": updated.get("positive_examples", []),
+            "negative_examples": updated.get("negative_examples", []),
+            "provenance": updated.get("provenance", []),
         })
 
     primary = updates[0]
-    return {
+    result = {
         "status": "ok",
         **primary,
         "updated_schemas": updates,
     }
+    if created_example_memory:
+        result["created_example_memory"] = created_example_memory
+    return result
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -5817,11 +5910,14 @@ def tool_abductive_explain(args):
     search_query = " ".join(observations[:3])
     past_memories = db().recall_memories(query=search_query, max_results=5)
     past_impasses = db().find_similar_impasse(search_query)
-    matched_schemas = _schema_templates_for_text(
-        " ".join(observations[:3]) + (" " + context if context else ""),
+    schema_query = " ".join(observations[:3]) + (" " + context if context else "")
+    matched_schemas, schema_examples, schema_counterexamples = _schema_context_for_text(
+        schema_query,
         domain,
-        max_results=3,
+        max_schemas=3,
+        examples_per_schema=2,
     )
+    past_memories = schema_examples + past_memories
 
     # Step 2: Generate hypotheses using domain-specific templates
     hypotheses = []
@@ -5996,6 +6092,16 @@ def tool_abductive_explain(args):
             "canonical_statement": s.get("canonical_statement"),
             "relation_pattern": s.get("relation_pattern"),
         } for s in matched_schemas],
+        "schema_examples": [{
+            "memory_id": m["id"],
+            "title": m.get("title"),
+            "schema_type": (m.get("grounded_schema") or {}).get("schema_type"),
+        } for m in schema_examples],
+        "schema_counterexamples": [{
+            "memory_id": m["id"],
+            "title": m.get("title"),
+            "schema_type": (m.get("grounded_schema") or {}).get("schema_type"),
+        } for m in schema_counterexamples],
         "past_impasse_matches": len(past_impasses),
         "recommendation": recommendation,
         "next_step": "Use multi_hypothesis or bayesian_confidence to evaluate these with evidence"
@@ -6729,16 +6835,33 @@ def tool_error_diagnosis(args):
 
     try:
         schema_query = " ".join([error_text[:200], context[:120]]) if context else error_text[:200]
-        matched_schemas = _schema_templates_for_text(schema_query, domain, max_results=3)
+        matched_schemas, schema_examples, schema_counterexamples = _schema_context_for_text(
+            schema_query,
+            domain,
+            max_schemas=3,
+            examples_per_schema=2,
+        )
         results["schemas"] = [{
             "memory_id": s["id"],
             "schema_type": s.get("schema_type"),
             "canonical_statement": s.get("canonical_statement"),
             "relation_pattern": s.get("relation_pattern"),
         } for s in matched_schemas]
+        results["schema_examples"] = [{
+            "memory_id": m["id"],
+            "title": m.get("title"),
+            "schema_type": (m.get("grounded_schema") or {}).get("schema_type"),
+        } for m in schema_examples]
+        results["schema_counterexamples"] = [{
+            "memory_id": m["id"],
+            "title": m.get("title"),
+            "schema_type": (m.get("grounded_schema") or {}).get("schema_type"),
+        } for m in schema_counterexamples]
     except Exception:
         matched_schemas = []
         results["schemas"] = []
+        results["schema_examples"] = []
+        results["schema_counterexamples"] = []
 
     # Step 2: Check compiled procedures for known fixes
     try:
@@ -7354,10 +7477,11 @@ def tool_counterfactual_reason(args):
     what_if = args["what_if"]
     context = args.get("context", "")
     domain = args.get("domain", "debugging")
-    matched_schemas = _schema_templates_for_text(
+    matched_schemas, schema_examples, schema_counterexamples = _schema_context_for_text(
         f"{observed} {what_if} {context}".strip(),
         domain,
-        max_results=3,
+        max_schemas=3,
+        examples_per_schema=2,
     )
 
     # Step 1: Search memory for similar situations with different conditions
@@ -7486,6 +7610,16 @@ def tool_counterfactual_reason(args):
             "canonical_statement": s.get("canonical_statement"),
             "relation_pattern": s.get("relation_pattern"),
         } for s in matched_schemas],
+        "schema_examples": [{
+            "memory_id": m["id"],
+            "title": m.get("title"),
+            "schema_type": (m.get("grounded_schema") or {}).get("schema_type"),
+        } for m in schema_examples],
+        "schema_counterexamples": [{
+            "memory_id": m["id"],
+            "title": m.get("title"),
+            "schema_type": (m.get("grounded_schema") or {}).get("schema_type"),
+        } for m in schema_counterexamples],
         "reasoning_steps": [
             "1. Identified the counterfactual variable",
             f"2. Assessed causal role: {analysis['causal_assessment']}",
@@ -7620,6 +7754,18 @@ _ROLE_STOPWORDS = {
     "were", "are", "for", "but", "not", "does", "did", "can", "could",
     "should", "would", "likely", "current",
 }
+_RELATION_CANONICAL = {
+    "depends_on": "depends_on",
+    "causes": "causes",
+    "caused_by": "causes",
+    "fixed_by": "fixed_by",
+    "fixed_with": "fixed_by",
+    "resolved_with": "fixed_by",
+    "schema_validated_by": "fixed_by",
+    "conflicts_with": "conflicts_with",
+    "enables": "enables",
+    "similar_to": "enables",
+}
 
 
 def _extract_role_terms(fragment: str, reverse: bool = False) -> str:
@@ -7675,6 +7821,98 @@ def _extract_relation_patterns(text: str, domain: str = "") -> list[dict]:
     return patterns
 
 
+def _canonical_relation_name(value: str) -> str:
+    return _RELATION_CANONICAL.get((value or "").strip().lower(), (value or "").strip().lower())
+
+
+def _patterns_from_schema_memory(schema: dict) -> list[dict]:
+    relation = _canonical_relation_name(schema.get("schema_type", ""))
+    if not relation:
+        return []
+    roles = schema.get("role_labels") or []
+    left = roles[0] if len(roles) >= 1 else ""
+    right = roles[1] if len(roles) >= 2 else ""
+    patterns = [{
+        "relation": relation,
+        "cue": "schema_memory",
+        "roles": {"left": left, "right": right},
+        "source": "schema",
+    }]
+    relation_pattern = schema.get("relation_pattern") or ""
+    if relation_pattern:
+        patterns.extend(_extract_relation_patterns(relation_pattern, schema.get("domain_scope") or ""))
+    return patterns
+
+
+def _patterns_from_memory_graph(memory: dict, domain: str = "") -> list[dict]:
+    memory_id = memory.get("id")
+    if not memory_id:
+        return []
+    patterns = []
+    try:
+        neighbors = db().get_neighbors(memory_id, direction="both", min_weight=0.6)
+    except Exception:
+        neighbors = []
+
+    seen = set()
+    for edge in neighbors:
+        relationship = _canonical_relation_name(edge.get("relationship", ""))
+        if not relationship:
+            continue
+        if relationship in ("schema_example", "schema_counterexample", "instantiates_schema",
+                            "counterexample_to_schema"):
+            related_id = edge.get("target_id") if edge.get("direction") == "outgoing" else edge.get("source_id")
+            if related_id:
+                try:
+                    schema = db().get_schema_memory(int(related_id))
+                except Exception:
+                    schema = None
+                if schema:
+                    for pattern in _patterns_from_schema_memory(schema):
+                        key = (pattern["relation"], pattern["roles"].get("left", ""),
+                               pattern["roles"].get("right", ""), pattern.get("cue", ""))
+                        if key not in seen:
+                            seen.add(key)
+                            patterns.append(pattern)
+            continue
+
+        title = (edge.get("title") or "").lower()
+        left = _extract_role_terms(memory.get("title", "") + " " + memory.get("keywords", ""), reverse=True)
+        right = _extract_role_terms(title, reverse=False)
+        key = (relationship, left, right, "memory_edge")
+        if key in seen:
+            continue
+        seen.add(key)
+        patterns.append({
+            "relation": relationship,
+            "cue": edge.get("relationship", ""),
+            "roles": {"left": left, "right": right},
+            "source": "graph",
+        })
+    return patterns
+
+
+def _candidate_patterns_for_memory(memory: dict, domain: str = "") -> list[dict]:
+    combined = f"{memory.get('title', '')} {memory.get('content', '')}"
+    patterns = _extract_relation_patterns(combined, domain)
+    patterns.extend(_patterns_from_memory_graph(memory, domain))
+    deduped = []
+    seen = set()
+    for pattern in patterns:
+        relation = _canonical_relation_name(pattern.get("relation", ""))
+        key = (relation,
+               pattern.get("roles", {}).get("left", ""),
+               pattern.get("roles", {}).get("right", ""),
+               pattern.get("source", "text"))
+        if not relation or key in seen:
+            continue
+        seen.add(key)
+        normalized = dict(pattern)
+        normalized["relation"] = relation
+        deduped.append(normalized)
+    return deduped
+
+
 def _token_set(text: str) -> set[str]:
     return {
         token for token in re.findall(r"[a-z0-9_./:-]+", (text or "").lower())
@@ -7700,7 +7938,8 @@ def _score_structural_fit(problem_patterns: list[dict], candidate_patterns: list
         best_score = 0.0
         best_mapping = None
         for candidate_pattern in candidate_patterns:
-            relation_match = 1.0 if problem_pattern["relation"] == candidate_pattern["relation"] else 0.0
+            relation_match = 1.0 if _canonical_relation_name(problem_pattern["relation"]) == \
+                                    _canonical_relation_name(candidate_pattern["relation"]) else 0.0
             left_overlap = _lexical_overlap_score(
                 problem_pattern["roles"].get("left", ""),
                 candidate_pattern["roles"].get("left", ""),
@@ -7709,16 +7948,28 @@ def _score_structural_fit(problem_patterns: list[dict], candidate_patterns: list
                 problem_pattern["roles"].get("right", ""),
                 candidate_pattern["roles"].get("right", ""),
             )
-            role_overlap = (left_overlap + right_overlap) / 2.0
-            score = relation_match * 0.7 + role_overlap * 0.3
+            swapped_left_overlap = _lexical_overlap_score(
+                problem_pattern["roles"].get("left", ""),
+                candidate_pattern["roles"].get("right", ""),
+            )
+            swapped_right_overlap = _lexical_overlap_score(
+                problem_pattern["roles"].get("right", ""),
+                candidate_pattern["roles"].get("left", ""),
+            )
+            direct_overlap = (left_overlap + right_overlap) / 2.0
+            swapped_overlap = (swapped_left_overlap + swapped_right_overlap) / 2.0
+            role_overlap = max(direct_overlap, swapped_overlap * 0.85)
+            explicit_source_bonus = 0.08 if candidate_pattern.get("source") in ("graph", "schema") else 0.0
+            score = relation_match * 0.72 + role_overlap * 0.28 + explicit_source_bonus
             if score > best_score:
                 best_score = score
                 best_mapping = {
-                    "relation": candidate_pattern["relation"],
+                    "relation": _canonical_relation_name(candidate_pattern["relation"]),
                     "query_left": problem_pattern["roles"].get("left", ""),
                     "query_right": problem_pattern["roles"].get("right", ""),
                     "candidate_left": candidate_pattern["roles"].get("left", ""),
                     "candidate_right": candidate_pattern["roles"].get("right", ""),
+                    "candidate_source": candidate_pattern.get("source", "text"),
                 }
         if best_mapping:
             matched.append(best_mapping)
@@ -7769,14 +8020,205 @@ def _schema_templates_for_text(text: str, domain: str = "", max_results: int = 3
     try:
         patterns = _extract_relation_patterns(text, domain)
         dominant_relation = patterns[0]["relation"] if patterns else None
-        return db().recall_schema_memories(
+        schemas = db().recall_schema_memories(
             query=text,
             schema_type=dominant_relation,
             domain_scope=domain or None,
             max_results=max_results,
         )
+        if not schemas:
+            schemas = db().recall_schema_memories(
+                query=text,
+                domain_scope=domain or None,
+                max_results=max_results,
+            )
+        return schemas
     except Exception:
         return []
+
+
+def _schema_examples_for_schema(schema: dict, domain: str = "", max_results: int = 2) -> list[dict]:
+    """Resolve grounded example memories attached to a schema."""
+    schema_id = schema.get("id")
+    if not schema_id:
+        return []
+
+    candidate_ids = []
+    seen = set()
+
+    def _remember(memory_id):
+        try:
+            mid = int(memory_id)
+        except Exception:
+            return
+        if mid == schema_id or mid in seen:
+            return
+        seen.add(mid)
+        candidate_ids.append(mid)
+
+    for memory_id in schema.get("positive_examples", []) or []:
+        _remember(memory_id)
+
+    try:
+        neighbors = db().get_neighbors(int(schema_id), direction="both", min_weight=0.6)
+    except Exception:
+        neighbors = []
+
+    for edge in neighbors:
+        relation = (edge.get("relationship") or "").strip().lower()
+        direction = edge.get("direction")
+        if relation in ("schema_example", "schema_validated_by") and direction == "outgoing":
+            _remember(edge.get("target_id"))
+        elif relation == "instantiates_schema" and direction == "incoming":
+            _remember(edge.get("source_id"))
+
+    examples = []
+    for memory_id in candidate_ids:
+        try:
+            memory = db().get_memory(memory_id)
+        except Exception:
+            memory = None
+        if not memory or memory.get("memory_type") == "relation_schema":
+            continue
+        if domain and memory.get("category") not in (None, "", domain):
+            continue
+        boosted = dict(memory)
+        boosted["_score"] = round(
+            float(schema.get("_score", schema.get("confidence", 0.0)) or 0.0) * 0.7 +
+            float(memory.get("confidence", 0.0) or 0.0) * 0.3 +
+            0.2,
+            6,
+        )
+        boosted["grounded_schema"] = {
+            "memory_id": schema_id,
+            "schema_type": schema.get("schema_type"),
+            "relation_pattern": schema.get("relation_pattern"),
+            "canonical_statement": schema.get("canonical_statement"),
+        }
+        examples.append(boosted)
+        if len(examples) >= max_results:
+            break
+    return examples
+
+
+def _schema_counterexamples_for_schema(schema: dict, domain: str = "", max_results: int = 2) -> list[dict]:
+    """Resolve grounded negative examples attached to a schema."""
+    schema_id = schema.get("id")
+    if not schema_id:
+        return []
+
+    candidate_ids = []
+    seen = set()
+
+    def _remember(memory_id):
+        try:
+            mid = int(memory_id)
+        except Exception:
+            return
+        if mid == schema_id or mid in seen:
+            return
+        seen.add(mid)
+        candidate_ids.append(mid)
+
+    for memory_id in schema.get("negative_examples", []) or []:
+        _remember(memory_id)
+
+    try:
+        neighbors = db().get_neighbors(int(schema_id), direction="both", min_weight=0.6)
+    except Exception:
+        neighbors = []
+
+    for edge in neighbors:
+        relation = (edge.get("relationship") or "").strip().lower()
+        direction = edge.get("direction")
+        if relation == "schema_counterexample" and direction == "outgoing":
+            _remember(edge.get("target_id"))
+        elif relation == "counterexample_to_schema" and direction == "incoming":
+            _remember(edge.get("source_id"))
+
+    examples = []
+    for memory_id in candidate_ids:
+        try:
+            memory = db().get_memory(memory_id)
+        except Exception:
+            memory = None
+        if not memory or memory.get("memory_type") == "relation_schema":
+            continue
+        if domain and memory.get("category") not in (None, "", domain):
+            continue
+        boosted = dict(memory)
+        boosted["_score"] = round(
+            float(schema.get("_score", schema.get("confidence", 0.0)) or 0.0) * 0.65 +
+            float(memory.get("confidence", 0.0) or 0.0) * 0.35 +
+            0.12,
+            6,
+        )
+        boosted["grounded_schema"] = {
+            "memory_id": schema_id,
+            "schema_type": schema.get("schema_type"),
+            "relation_pattern": schema.get("relation_pattern"),
+            "canonical_statement": schema.get("canonical_statement"),
+            "kind": "counterexample",
+        }
+        examples.append(boosted)
+        if len(examples) >= max_results:
+            break
+    return examples
+
+
+def _schema_context_for_text(text: str, domain: str = "",
+                             max_schemas: int = 3,
+                             examples_per_schema: int = 2) -> tuple[list[dict], list[dict], list[dict]]:
+    """Return reusable schemas plus grounded positive and negative example memories for a query."""
+    schemas = _schema_templates_for_text(text, domain, max_results=max_schemas)
+    grounded_examples = []
+    grounded_counterexamples = []
+    seen_examples = set()
+    seen_counterexamples = set()
+    for schema in schemas:
+        for example in _schema_examples_for_schema(schema, domain, max_results=examples_per_schema):
+            if example["id"] in seen_examples:
+                continue
+            seen_examples.add(example["id"])
+            grounded_examples.append(example)
+        for example in _schema_counterexamples_for_schema(schema, domain, max_results=examples_per_schema):
+            if example["id"] in seen_counterexamples:
+                continue
+            seen_counterexamples.add(example["id"])
+            grounded_counterexamples.append(example)
+    grounded_examples.sort(key=lambda item: item.get("_score", item.get("confidence", 0.0)), reverse=True)
+    grounded_counterexamples.sort(key=lambda item: item.get("_score", item.get("confidence", 0.0)), reverse=True)
+    return schemas, grounded_examples, grounded_counterexamples
+
+
+def _schema_is_degraded(schema: dict) -> bool:
+    """Return True when a schema has a poor enough transfer record to distrust reuse."""
+    success_count = int(schema.get("transfer_success_count") or 0)
+    failure_count = int(schema.get("transfer_failure_count") or 0)
+    total = success_count + failure_count
+    if total < 2:
+        return False
+    success_rate_value = schema.get("transfer_success_rate")
+    success_rate = 0.5 if success_rate_value is None else float(success_rate_value)
+    return failure_count > success_count and success_rate < 0.35
+
+
+def _trusted_schema_ids(schema_ids: list[int]) -> tuple[list[int], list[int]]:
+    """Split schema IDs into trusted and degraded buckets."""
+    trusted = []
+    degraded = []
+    for schema_id in schema_ids:
+        try:
+            schema = db().get_schema_memory(int(schema_id))
+        except Exception:
+            schema = None
+        if not schema:
+            continue
+        if _schema_is_degraded(schema):
+            degraded.append(int(schema_id))
+        else:
+            trusted.append(int(schema_id))
+    return trusted, degraded
 
 
 def _collect_schema_memory_ids(payload) -> list[int]:
@@ -7906,6 +8348,12 @@ def tool_analogical_transfer(args):
             domain_scope=domain or None,
             max_results=3,
         )
+        if not matched_schemas:
+            matched_schemas = db().recall_schema_memories(
+                query=problem,
+                domain_scope=domain or None,
+                max_results=5,
+            )
     except Exception:
         matched_schemas = []
 
@@ -7928,20 +8376,39 @@ def tool_analogical_transfer(args):
         content = (m.get("content") or "").lower()
         title = (m.get("title") or "").lower()
         combined = f"{title} {content}"
-        candidate_patterns = _extract_relation_patterns(combined, domain)
+        candidate_patterns = _candidate_patterns_for_memory(m, domain)
         structural_score, mappings = _score_structural_fit(problem_patterns, candidate_patterns)
         resolution_score = _resolution_evidence_score(m)
         lexical_score = _lexical_overlap_score(problem, combined)
         schema_bonus = 0.0
-        if dominant_relation and any(
-                schema.get("schema_type") == dominant_relation for schema in matched_schemas):
-            if any(p.get("relation") == dominant_relation for p in candidate_patterns):
-                schema_bonus = 0.08
+        matched_schema = None
+        candidate_relations = [_canonical_relation_name(p.get("relation")) for p in candidate_patterns]
+        for relation in candidate_relations:
+            matched_schema = next(
+                (schema for schema in matched_schemas
+                 if _canonical_relation_name(schema.get("schema_type")) == relation),
+                None,
+            )
+            if matched_schema:
+                break
+        if matched_schema is None and dominant_relation:
+            matched_schema = next(
+                (schema for schema in matched_schemas
+                 if _canonical_relation_name(schema.get("schema_type")) == dominant_relation),
+                None,
+            )
+        if matched_schema and any(
+                _canonical_relation_name(p.get("relation")) ==
+                _canonical_relation_name(matched_schema.get("schema_type"))
+                for p in candidate_patterns):
+            success_rate_value = matched_schema.get("transfer_success_rate")
+            schema_success_rate = 0.5 if success_rate_value is None else float(success_rate_value)
+            schema_bonus = 0.12 + 0.08 * schema_success_rate
 
         total_score = (
-            structural_score * 0.55 +
-            resolution_score * 0.30 +
-            lexical_score * 0.15 +
+            structural_score * 0.65 +
+            resolution_score * 0.25 +
+            lexical_score * 0.10 +
             schema_bonus
         )
 
@@ -7952,6 +8419,7 @@ def tool_analogical_transfer(args):
                 "source_project": m.get("project_scope", "unknown"),
                 "content_preview": (m.get("content") or "")[:200],
                 "lexical_similarity": round(lexical_score, 3),
+                "surface_similarity": round(lexical_score, 3),
                 "structural_similarity": round(structural_score, 3),
                 "resolution_evidence": round(resolution_score, 3),
                 "total_score": round(total_score, 3),
@@ -7962,12 +8430,13 @@ def tool_analogical_transfer(args):
                 "confidence_notes": _build_analogy_confidence_notes(
                     structural_score, resolution_score, lexical_score, candidate_patterns),
             }
-            if matched_schemas:
+            if matched_schema:
                 analogy["matched_schema"] = {
-                    "memory_id": matched_schemas[0]["id"],
-                    "schema_type": matched_schemas[0].get("schema_type"),
-                    "canonical_statement": matched_schemas[0].get("canonical_statement"),
-                    "relation_pattern": matched_schemas[0].get("relation_pattern"),
+                    "memory_id": matched_schema["id"],
+                    "schema_type": matched_schema.get("schema_type"),
+                    "canonical_statement": matched_schema.get("canonical_statement"),
+                    "relation_pattern": matched_schema.get("relation_pattern"),
+                    "transfer_success_rate": matched_schema.get("transfer_success_rate"),
                 }
             if analogy["has_resolution"]:
                 # Extract the solution part
