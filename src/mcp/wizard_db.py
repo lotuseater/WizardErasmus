@@ -1548,6 +1548,182 @@ def memory_stats(db_path: str = None) -> dict:
         }
 
 
+def memory_audit(sample_size: int = 5, check_paths: bool = True,
+                 db_path: str = None) -> dict:
+    """T3.3 — scan the corpus for memory-health issues.
+
+    Returns per-issue buckets with ``count`` and up to ``sample_size``
+    representative memory_ids. This is a read-only probe — nothing is
+    modified; the caller decides which issues to remediate via
+    delete_memory / memory_revise / add_defeater.
+
+    Issues surfaced (each is cheap — O(n) over structured_memory +
+    memory_edges):
+
+    - empty_or_trivial: content length < 20 chars
+    - duplicate_titles: groups of 2+ memories with identical titles
+    - disproven_without_defeater: epistemic_status='disproven' but no
+      rebutting/undercutting edges exist pointing to the memory
+    - orphan_memories: zero edges in either direction
+    - unvalidated_old: created > 60 days ago AND last_validated IS NULL
+    - stale_file_references: content mentions an absolute file path that
+      no longer exists on disk (sampled; path check gated by check_paths)
+    """
+    import os as _os
+    import re as _re
+    now = int(time.time() * 1000)
+    day_ms = 86400000
+    with get_db(db_path) as conn:
+        total = conn.execute(
+            "SELECT COUNT(*) AS c FROM structured_memory"
+        ).fetchone()["c"]
+
+        # empty_or_trivial
+        trivial = conn.execute(
+            "SELECT id FROM structured_memory WHERE length(COALESCE(content,'')) < 20 "
+            "ORDER BY id LIMIT ?",
+            (sample_size,),
+        ).fetchall()
+        trivial_count = conn.execute(
+            "SELECT COUNT(*) AS c FROM structured_memory "
+            "WHERE length(COALESCE(content,'')) < 20"
+        ).fetchone()["c"]
+
+        # duplicate_titles — group by title HAVING count > 1
+        dup_rows = conn.execute(
+            "SELECT title, COUNT(*) AS c FROM structured_memory "
+            "GROUP BY title HAVING COUNT(*) > 1 ORDER BY c DESC LIMIT ?",
+            (sample_size,),
+        ).fetchall()
+        dup_groups = [{"title": r["title"], "count": r["c"]} for r in dup_rows]
+        dup_total = conn.execute(
+            "SELECT COUNT(*) AS c FROM (SELECT title FROM structured_memory "
+            "GROUP BY title HAVING COUNT(*) > 1)"
+        ).fetchone()["c"]
+
+        # disproven_without_defeater — 'disproven' rows that have NO edge
+        # of type rebutting_defeater / undercutting_defeater pointing at them.
+        disproven = conn.execute(
+            "SELECT sm.id FROM structured_memory sm "
+            "WHERE sm.epistemic_status = 'disproven' "
+            "  AND NOT EXISTS ("
+            "    SELECT 1 FROM memory_edges e "
+            "    WHERE e.target_id = sm.id AND e.relationship IN "
+            "          ('rebutting_defeater', 'undercutting_defeater')"
+            "  ) "
+            "ORDER BY sm.id LIMIT ?",
+            (sample_size,),
+        ).fetchall()
+        disproven_count = conn.execute(
+            "SELECT COUNT(*) AS c FROM structured_memory sm "
+            "WHERE sm.epistemic_status = 'disproven' "
+            "  AND NOT EXISTS ("
+            "    SELECT 1 FROM memory_edges e "
+            "    WHERE e.target_id = sm.id AND e.relationship IN "
+            "          ('rebutting_defeater', 'undercutting_defeater')"
+            "  )"
+        ).fetchone()["c"]
+
+        # orphan_memories — zero edges in either direction
+        orphans = conn.execute(
+            "SELECT sm.id FROM structured_memory sm "
+            "WHERE NOT EXISTS (SELECT 1 FROM memory_edges e WHERE e.source_id = sm.id) "
+            "  AND NOT EXISTS (SELECT 1 FROM memory_edges e WHERE e.target_id = sm.id) "
+            "ORDER BY sm.id LIMIT ?",
+            (sample_size,),
+        ).fetchall()
+        orphan_count = conn.execute(
+            "SELECT COUNT(*) AS c FROM structured_memory sm "
+            "WHERE NOT EXISTS (SELECT 1 FROM memory_edges e WHERE e.source_id = sm.id) "
+            "  AND NOT EXISTS (SELECT 1 FROM memory_edges e WHERE e.target_id = sm.id)"
+        ).fetchone()["c"]
+
+        # unvalidated_old — older than 60 days with no last_validated
+        cutoff = now - 60 * day_ms
+        unvalidated = conn.execute(
+            "SELECT id FROM structured_memory "
+            "WHERE last_validated IS NULL AND created_at < ? "
+            "ORDER BY id LIMIT ?",
+            (cutoff, sample_size),
+        ).fetchall()
+        unvalidated_count = conn.execute(
+            "SELECT COUNT(*) AS c FROM structured_memory "
+            "WHERE last_validated IS NULL AND created_at < ?",
+            (cutoff,),
+        ).fetchone()["c"]
+
+        # stale_file_references — optional, sampled to avoid N disk stats.
+        # Scan up to 200 memories that mention absolute paths; report the
+        # first `sample_size` whose paths are missing on disk.
+        stale_refs: list[dict] = []
+        stale_ref_count = 0
+        if check_paths:
+            # Match Windows absolute paths (C:/..., C:\...) and Unix absolute paths (/foo/bar).
+            # Intentionally conservative — we do not want to flag `~/foo`, `./foo`, or
+            # relative refs, since those are evaluated against unpredictable cwds.
+            path_re = _re.compile(
+                r'(?:[A-Za-z]:[\\/][^\s\'"<>()`]+|/[^\s\'"<>()`]{2,})'
+            )
+            scanned = 0
+            candidates = conn.execute(
+                "SELECT id, content FROM structured_memory "
+                "WHERE content LIKE '%:\\%' OR content LIKE '%:/%' OR content LIKE '/%' "
+                "ORDER BY id DESC LIMIT 200"
+            ).fetchall()
+            for row in candidates:
+                scanned += 1
+                text = row["content"] or ""
+                for m in path_re.findall(text):
+                    # Strip common trailing punctuation that path_re may grab
+                    p = m.rstrip(".,;:!?")
+                    if len(p) < 3:
+                        continue
+                    try:
+                        if _os.path.isabs(p) and not _os.path.exists(p):
+                            stale_ref_count += 1
+                            if len(stale_refs) < sample_size:
+                                stale_refs.append(
+                                    {"id": row["id"], "missing_path": p}
+                                )
+                            break  # Only report one missing path per memory
+                    except (OSError, ValueError):
+                        # Windows path handling can raise ValueError on malformed input;
+                        # treat as "can't verify, skip" rather than as a stale reference.
+                        continue
+
+        return {
+            "total_memories": total,
+            "issues": {
+                "empty_or_trivial": {
+                    "count": trivial_count,
+                    "samples": [r["id"] for r in trivial],
+                },
+                "duplicate_titles": {
+                    "count": dup_total,
+                    "samples": dup_groups,
+                },
+                "disproven_without_defeater": {
+                    "count": disproven_count,
+                    "samples": [r["id"] for r in disproven],
+                },
+                "orphan_memories": {
+                    "count": orphan_count,
+                    "samples": [r["id"] for r in orphans],
+                },
+                "unvalidated_old": {
+                    "count": unvalidated_count,
+                    "samples": [r["id"] for r in unvalidated],
+                    "threshold_days": 60,
+                },
+                "stale_file_references": {
+                    "count": stale_ref_count,
+                    "samples": stale_refs,
+                    "checked": check_paths,
+                },
+            },
+        }
+
+
 def delete_memory(memory_id: int, db_path: str = None):
     """Delete a memory by ID."""
     with get_db(db_path) as conn:

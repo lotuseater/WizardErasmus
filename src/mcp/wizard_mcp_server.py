@@ -2471,6 +2471,26 @@ def tool_memory_stats(args):
     return {"status": "ok", **stats}
 
 
+@tool("memory_audit",
+      "Corpus-audit read-only probe (Cognos P7 port, plan T3.3). Surfaces "
+      "empty/trivial memories, duplicate titles, disproven rows missing a "
+      "defeater edge, orphan memories with no edges, old rows never validated, "
+      "and content citing absolute paths that no longer exist on disk. "
+      "Returns per-issue counts and sample memory_ids — nothing is modified; "
+      "the caller decides which entries to delete/revise/defeat. "
+      "AUTO-INVOKE when: user asks 'audit memory', 'memory health', 'clean up memory'.",
+      {"sample_size": {"type": "number",
+                        "description": "Max sample IDs per issue bucket (default 5)"},
+       "check_paths": {"type": "boolean",
+                        "description": "Whether to sample content for stale file paths (default true; disable for speed)"}},
+      [])
+def tool_memory_audit(args):
+    sample_size = max(1, int(args.get("sample_size", 5)))
+    check_paths = bool(args.get("check_paths", True))
+    report = db().memory_audit(sample_size=sample_size, check_paths=check_paths)
+    return {"status": "ok", **report}
+
+
 @tool("embed_memories",
       "Backfill embeddings for all memories. Run once after installing sentence-transformers. "
       "Enables semantic search: find 'DPI issue' when memory says 'display scaling problem'. "
