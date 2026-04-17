@@ -121,6 +121,18 @@ def _conn() -> sqlite3.Connection:
             c.execute("CREATE INDEX IF NOT EXISTS tool_cache_session ON tool_cache(session_scope)")
         except sqlite3.OperationalError:
             pass
+        # T1.4 (2026-04-17): segregate synthetic test traffic from production
+        # stats. Rows tagged 'test' are excluded from stats() by default so
+        # the Claude_Cache_Audit hit-rate numbers reflect real user workflows,
+        # not unit-test fixtures.
+        try:
+            c.execute("ALTER TABLE tool_cache ADD COLUMN source_trust TEXT NOT NULL DEFAULT 'prod'")
+        except sqlite3.OperationalError:
+            pass
+        try:
+            c.execute("CREATE INDEX IF NOT EXISTS tool_cache_trust ON tool_cache(source_trust)")
+        except sqlite3.OperationalError:
+            pass
         _LOCAL.conn = c
     return c
 
@@ -397,6 +409,22 @@ def _detect_session_scope() -> Optional[str]:
     return None
 
 
+_VALID_TRUST = frozenset({"prod", "test"})
+
+
+def _normalize_trust(trust: Optional[str]) -> str:
+    """Resolve the trust tag from arg + env; default 'prod'.
+
+    T1.4 (2026-04-17): let tests tag their writes as ``test`` so production
+    stats can exclude them by default. Accepts an explicit arg, falls back
+    to ``WIZARD_TOOL_CACHE_TRUST`` env, otherwise ``prod``.
+    """
+    candidate = (trust or os.environ.get("WIZARD_TOOL_CACHE_TRUST") or "prod").strip().lower()
+    if candidate in _VALID_TRUST:
+        return candidate
+    return "prod"
+
+
 def put(
     key: str,
     tool_name: str,
@@ -407,6 +435,7 @@ def put(
     ttl: int = 0,
     source_agent: Optional[str] = None,
     session_scope: Optional[str] = None,
+    source_trust: Optional[str] = None,
 ) -> None:
     try:
         now = time.time()
@@ -417,6 +446,7 @@ def put(
         bytes_out = len(output_text.encode("utf-8"))
         normalized_project = _normalize_path(project_dir) if project_dir else None
         agent_tag = _normalize_agent(source_agent)
+        trust_tag = _normalize_trust(source_trust)
         if session_scope is None:
             session_scope = _detect_session_scope()
         c = _conn()
@@ -427,8 +457,8 @@ def put(
                 INSERT INTO tool_cache(key, tool_name, canonical_input, output_text,
                                        file_deps, project_dir, created_at, last_hit_at,
                                        hit_count, bytes_out, ttl_seconds, source_agent,
-                                       session_scope)
-                VALUES(?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+                                       session_scope, source_trust)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
                 ON CONFLICT(key) DO UPDATE SET
                     output_text = excluded.output_text,
                     file_deps = excluded.file_deps,
@@ -438,11 +468,12 @@ def put(
                     bytes_out = excluded.bytes_out,
                     ttl_seconds = excluded.ttl_seconds,
                     source_agent = excluded.source_agent,
-                    session_scope = excluded.session_scope
+                    session_scope = excluded.session_scope,
+                    source_trust = excluded.source_trust
                 """,
                 (key, tool_name, canonical_input, output_text, deps_json,
                  normalized_project, now, now, bytes_out, ttl, agent_tag,
-                 session_scope),
+                 session_scope, trust_tag),
             )
             # Rebuild the reverse index for this key. Cheap: deps_records is tiny.
             c.execute("DELETE FROM cache_deps WHERE cache_key = ?", (key,))
@@ -703,13 +734,18 @@ def session_stats() -> list[dict]:
         return []
 
 
-def stats(since_days: int = 7, agent: Optional[str] = None) -> dict:
+def stats(since_days: int = 7, agent: Optional[str] = None,
+          include_test: bool = False) -> dict:
     """Return cross-agent or per-agent cache statistics.
 
     The `agent` filter scopes per_tool / top_keys / per_agent counters to a
     single agent ("claude" or "codex"). The daily hits/misses counters come
     from the cache_stats_daily aggregator which is not tagged by agent, so
     those remain global for now and are reported alongside the filtered view.
+
+    ``include_test``: T1.4 (2026-04-17). When False (default) synthetic rows
+    tagged ``source_trust='test'`` are excluded so the hit-rate picture
+    reflects real user workflows. Pass True to see the full cache.
     """
     try:
         c = _conn()
@@ -728,13 +764,16 @@ def stats(since_days: int = 7, agent: Optional[str] = None) -> dict:
         total = hits + misses
         hit_rate = (hits / total) if total else 0.0
 
+        trust_clause = "" if include_test else " WHERE source_trust = 'prod'"
+        trust_and = "" if include_test else " AND source_trust = 'prod'"
+
         # Per-agent entry/byte counters give the user the "Codex savings" view.
         per_agent_rows = c.execute(
-            """
+            f"""
             SELECT COALESCE(source_agent,'unknown') AS a,
                    COUNT(*) AS n, COALESCE(SUM(hit_count),0) AS h,
                    COALESCE(SUM(bytes_out),0) AS b
-            FROM tool_cache
+            FROM tool_cache{trust_clause}
             GROUP BY a
             ORDER BY h DESC
             """
@@ -746,22 +785,22 @@ def stats(since_days: int = 7, agent: Optional[str] = None) -> dict:
 
         if agent_norm:
             per_tool_rows = c.execute(
-                """
+                f"""
                 SELECT tool_name, COUNT(*) AS n, SUM(hit_count) AS hits,
                        SUM(bytes_out) AS total_bytes
                 FROM tool_cache
-                WHERE source_agent = ?
+                WHERE source_agent = ?{trust_and}
                 GROUP BY tool_name
                 ORDER BY hits DESC
                 """,
                 (agent_norm,),
             ).fetchall()
             top = c.execute(
-                """
+                f"""
                 SELECT tool_name, hit_count, bytes_out, last_hit_at, canonical_input,
                        COALESCE(source_agent,'unknown') AS a
                 FROM tool_cache
-                WHERE source_agent = ?
+                WHERE source_agent = ?{trust_and}
                 ORDER BY hit_count DESC
                 LIMIT 20
                 """,
@@ -769,19 +808,19 @@ def stats(since_days: int = 7, agent: Optional[str] = None) -> dict:
             ).fetchall()
         else:
             per_tool_rows = c.execute(
-                """
+                f"""
                 SELECT tool_name, COUNT(*) AS n, SUM(hit_count) AS hits,
                        SUM(bytes_out) AS total_bytes
-                FROM tool_cache
+                FROM tool_cache{trust_clause}
                 GROUP BY tool_name
                 ORDER BY hits DESC
                 """
             ).fetchall()
             top = c.execute(
-                """
+                f"""
                 SELECT tool_name, hit_count, bytes_out, last_hit_at, canonical_input,
                        COALESCE(source_agent,'unknown') AS a
-                FROM tool_cache
+                FROM tool_cache{trust_clause}
                 ORDER BY hit_count DESC
                 LIMIT 20
                 """
@@ -798,6 +837,7 @@ def stats(since_days: int = 7, agent: Optional[str] = None) -> dict:
             "bytes_saved": bytes_saved,
             "kb_saved": round(bytes_saved / 1024, 1),
             "db_bytes": db_size,
+            "include_test": bool(include_test),
             "agent_filter": agent_norm or "all",
             "per_agent": per_agent,
             "per_tool": [

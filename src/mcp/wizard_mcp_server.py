@@ -8275,6 +8275,10 @@ def _tool_cache():
                              "entry/hit distribution (proves subagent cache "
                              "sharing — two sessions hitting the same key show "
                              "as one entry with split hits)."},
+          "include_test": {"type": "boolean",
+              "description": "Include rows tagged source_trust='test' (unit-test "
+                             "fixtures). Default False so stats reflect real "
+                             "user workflows (T1.4, 2026-04-17)."},
       },
       [])
 def tool_cache_stats(args):
@@ -8285,7 +8289,8 @@ def tool_cache_stats(args):
     agent = args.get("agent")
     if agent and str(agent).lower() == "all":
         agent = None
-    data = tc.stats(since_days=since, agent=agent)
+    include_test = bool(args.get("include_test", False))
+    data = tc.stats(since_days=since, agent=agent, include_test=include_test)
     breakdown = (args.get("breakdown") or "").strip().lower()
     if breakdown == "miss_reasons":
         try:

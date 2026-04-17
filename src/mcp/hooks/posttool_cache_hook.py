@@ -142,6 +142,60 @@ def _succeeded(event: dict) -> bool:
     return True
 
 
+_READ_FULL_FILE_MAX_BYTES = 1024 * 1024  # 1 MB ceiling; matches Read tool.
+
+
+def _maybe_cache_full_file(tool_input: dict, project_dir: str, ttl: int, agent: str) -> None:
+    """When Read was called with offset/limit, also cache the *whole* file
+    under the full-file key so subsequent partial reads of the same path
+    can slice it in-process (T1.3).
+
+    Bounded to 1 MB (the Read tool's own ceiling) so we don't blow the
+    cache on large logs/binaries. Skipped when the full-file entry is
+    already present and fresh.
+    """
+    path = tool_input.get("file_path")
+    if not path or not os.path.isfile(path):
+        return
+    offset = tool_input.get("offset")
+    limit = tool_input.get("limit")
+    if offset in (None, 0, 1) and limit in (None, 0):
+        # Already a whole-file read — the normal put() covered it.
+        return
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return
+    if size <= 0 or size > _READ_FULL_FILE_MAX_BYTES:
+        return
+    full_key = tool_cache.canonical_key("Read", {"file_path": path})
+    existing = tool_cache.get(full_key, tool_name_hint="Read")
+    if existing is not None:
+        return  # Already cached and deps are fresh; skip the disk read.
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            raw = f.read()
+    except Exception:
+        return
+    envelope = {
+        "type": "text",
+        "file": {"filePath": path, "content": raw},
+    }
+    full_output = json.dumps(envelope, ensure_ascii=False)
+    full_canonical_input = json.dumps({"file_path": path}, sort_keys=True, ensure_ascii=False)
+    tool_cache.put(
+        key=full_key,
+        tool_name="Read",
+        canonical_input=full_canonical_input,
+        output_text=full_output,
+        file_deps=[path],
+        project_dir=project_dir,
+        ttl=ttl,
+        source_agent=agent,
+    )
+    _log(f"[cache-store-full] {agent} Read {path} size={len(full_output)}B")
+
+
 def main() -> None:
     try:
         event = json.load(sys.stdin)
@@ -190,6 +244,8 @@ def main() -> None:
             f"[cache-store] {agent} {tool_name} {_describe_input(tool_name, tool_input)}"
             f" size={len(output)}B ttl={ttl}s"
         )
+        if tool_name == "Read":
+            _maybe_cache_full_file(tool_input, project_dir, ttl, agent)
         _maybe_export_stats()
     except Exception:
         pass

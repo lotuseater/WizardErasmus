@@ -95,6 +95,76 @@ def _excerpt(text: str, max_chars: int = 4000) -> str:
     return text[:head] + f"\n[... truncated {len(text) - max_chars} chars; full content in prior tool result ...]"
 
 
+def _slice_read_output(full_output: str, offset: int, limit: int | None) -> str | None:
+    """Return a sliced Read output derived from a cached whole-file entry.
+
+    Claude Code's Read tool emits a JSON envelope shaped like
+    ``{"type":"text","file":{"filePath":"...","content":"<raw>"}}`` — the
+    content is the raw file text (no line-number prefix). ``offset`` is
+    1-based; ``limit`` is optional. Returns ``None`` if the envelope is not
+    the expected shape so the caller can fall through to a real tool call
+    rather than serve garbage.
+    """
+    try:
+        env = json.loads(full_output)
+    except Exception:
+        return None
+    if not isinstance(env, dict):
+        return None
+    file_obj = env.get("file")
+    if not isinstance(file_obj, dict):
+        return None
+    content = file_obj.get("content")
+    if not isinstance(content, str):
+        return None
+    lines = content.splitlines(keepends=True)
+    start = max(0, int(offset or 1) - 1)
+    if limit is not None and int(limit) > 0:
+        end = start + int(limit)
+    else:
+        end = len(lines)
+    sliced = "".join(lines[start:end])
+    new_env = dict(env)
+    new_file = dict(file_obj)
+    new_file["content"] = sliced
+    new_env["file"] = new_file
+    return json.dumps(new_env, ensure_ascii=False)
+
+
+def _maybe_read_slice_hit(tool_input: dict):
+    """If this is a partial Read and the whole-file entry is cached, return
+    a synthesized CacheHit for the sliced content. Else ``None``.
+    """
+    if tool_cache is None:
+        return None
+    path = tool_input.get("file_path")
+    if not path:
+        return None
+    offset = tool_input.get("offset")
+    limit = tool_input.get("limit")
+    if offset in (None, 0, 1) and limit in (None, 0):
+        # Already a whole-file read — caller handles the normal lookup path.
+        return None
+    full_key = tool_cache.canonical_key("Read", {"file_path": path})
+    hit = tool_cache.get(full_key, tool_name_hint="Read")
+    if hit is None:
+        return None
+    sliced_text = _slice_read_output(hit.output_text, offset or 1, limit)
+    if sliced_text is None:
+        return None
+    synth = tool_cache.CacheHit(
+        key=hit.key,
+        tool_name="Read",
+        output_text=sliced_text,
+        bytes_out=len(sliced_text.encode("utf-8", errors="ignore")),
+        hit_count=hit.hit_count,
+        created_at=hit.created_at,
+        last_hit_at=hit.last_hit_at,
+        source_agent=hit.source_agent,
+    )
+    return synth
+
+
 def main() -> None:
     try:
         event = json.load(sys.stdin)
@@ -120,6 +190,31 @@ def main() -> None:
         key = tool_cache.canonical_key(tool_name, tool_input)
         hit = tool_cache.get(key, tool_name_hint=tool_name)
         if hit is None:
+            # T1.3: partial Read slice-satisfaction. Before giving up, check
+            # whether a whole-file cache of the same path is available; if so,
+            # slice it in-process. Claude_Cache_Audit identified this as the
+            # single biggest local-cache gap — slice keys are currently 1-of-21
+            # on real hit rate because every {offset,limit} pair is a different
+            # key.
+            if tool_name == "Read":
+                slice_hit = _maybe_read_slice_hit(tool_input)
+                if slice_hit is not None:
+                    age_s = max(0.0, slice_hit.last_hit_at - slice_hit.created_at)
+                    _log(
+                        f"[cache-hit-slice] Read {_describe_input('Read', tool_input)}"
+                        f" age={int(age_s)}s sliced_size={slice_hit.bytes_out}B"
+                    )
+                    reason = (
+                        f"Cached tool result reused (tool_cache slice). The "
+                        f"whole file was cached {int(age_s)}s ago and its "
+                        f"mtime is unchanged; the requested offset/limit slice "
+                        f"was computed in-process. If you believe the "
+                        f"underlying file changed, call with different "
+                        f"arguments or invoke mcp__wizard__cache_clear."
+                    )
+                    context = _excerpt(slice_hit.output_text, max_chars=4000)
+                    _emit_cache_hit("PreToolUse", reason, context)
+                    return
             _log(f"[cache-miss] {tool_name} {_describe_input(tool_name, tool_input)}")
             _emit_allow()
             return

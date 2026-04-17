@@ -62,6 +62,7 @@ def _sanitize_generic_text(text: str) -> str:
     text = text.replace("WIZARD_AGENT_CACHE_LOG", "CODEX_HOOK_CACHE_LOG")
     text = text.replace("WIZARD_CLAUDE_CACHE_LOG", "CLAUDE_HOOK_CACHE_LOG")
     text = text.replace("WIZARD_TOOL_CACHE_DIR", "CODEX_TOOL_CACHE_DIR")
+    text = text.replace("WIZARD_TOOL_CACHE_TRUST", "CODEX_TOOL_CACHE_TRUST")
     text = text.replace("WIZARD_AGENT", "CODEX_AGENT")
     text = text.replace("Wizard agent sessions", "portable Codex hook-pack sessions")
     return text.replace("Wizard", "Portable")
