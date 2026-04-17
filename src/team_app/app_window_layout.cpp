@@ -36,7 +36,8 @@ bool showWindowIfNeeded(HWND hwnd, bool visible) {
     if (!hwnd) {
         return false;
     }
-    bool currently_visible = IsWindowVisible(hwnd) != FALSE;
+    const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    bool currently_visible = (style & WS_VISIBLE) != 0;
     if (currently_visible == visible) {
         return false;
     }
@@ -447,7 +448,19 @@ void AppWindow::updateTerminalSelection() {
     refreshTerminalPresentationVisibility();
     EnableWindow(terminal_mode_combo_, !selected_terminal_agent_id_.empty());
     EnableWindow(terminal_trace_check_, !selected_terminal_agent_id_.empty());
-    EnableWindow(terminal_input_, !selected_terminal_agent_id_.empty());
+    if (terminal_input_) {
+        const bool has_terminal_target = !selected_terminal_agent_id_.empty();
+        EnableWindow(terminal_input_, TRUE);
+        SendMessageW(terminal_input_, EM_SETREADONLY, has_terminal_target ? FALSE : TRUE, 0);
+        SendMessageW(
+            terminal_input_,
+            EM_SETCUEBANNER,
+            TRUE,
+            reinterpret_cast<LPARAM>(
+                has_terminal_target
+                    ? L"Send a note to the selected agent"
+                    : L"Select an agent to enable input"));
+    }
     EnableWindow(terminal_send_, !selected_terminal_agent_id_.empty());
     refreshContentZOrder();
 

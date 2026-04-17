@@ -210,6 +210,54 @@ def rgb_color(r: int, g: int, b: int) -> int:
     return (r & 0xFF) | ((g & 0xFF) << 8) | ((b & 0xFF) << 16)
 
 
+def bmp_pixel_rgb(path: Path, x: int, y: int) -> tuple[int, int, int]:
+    payload = path.read_bytes()
+    if payload[:2] != b"BM":
+        raise ValueError(f"unsupported bitmap header for {path}")
+    pixel_offset = int.from_bytes(payload[10:14], "little")
+    dib_size = int.from_bytes(payload[14:18], "little")
+    if dib_size < 40:
+        raise ValueError(f"unsupported DIB header for {path}")
+    width = int.from_bytes(payload[18:22], "little", signed=True)
+    height = int.from_bytes(payload[22:26], "little", signed=True)
+    bpp = int.from_bytes(payload[28:30], "little")
+    compression = int.from_bytes(payload[30:34], "little")
+    if compression != 0 or bpp not in (24, 32):
+        raise ValueError(f"unsupported bitmap format bpp={bpp} compression={compression}")
+
+    actual_width = abs(width)
+    actual_height = abs(height)
+    if not (0 <= x < actual_width and 0 <= y < actual_height):
+        raise ValueError(f"pixel ({x}, {y}) outside bitmap bounds {actual_width}x{actual_height}")
+
+    bytes_per_pixel = bpp // 8
+    stride = ((actual_width * bytes_per_pixel + 3) // 4) * 4
+    row_index = (actual_height - 1 - y) if height > 0 else y
+    pixel_index = pixel_offset + row_index * stride + x * bytes_per_pixel
+    blue = payload[pixel_index]
+    green = payload[pixel_index + 1]
+    red = payload[pixel_index + 2]
+    return red, green, blue
+
+
+def relative_rect_center(rect: dict) -> tuple[int, int]:
+    return (
+        int(rect["left"] + (rect["width"] // 2)),
+        int(rect["top"] + (rect["height"] // 2)),
+    )
+
+
+def assert_dark_control_surface(testcase: unittest.TestCase, bmp_path: Path, rect: dict, label: str) -> None:
+    sample_x, sample_y = relative_rect_center(rect)
+    red, green, blue = bmp_pixel_rgb(bmp_path, sample_x, sample_y)
+    brightness = (red + green + blue) / 3.0
+    testcase.assertLess(
+        brightness,
+        120.0,
+        f"{label} surface regressed bright: rgb=({red},{green},{blue}) brightness={brightness:.1f} path={bmp_path}",
+    )
+
+
 def create_large_viewer_restore_state(prefix: str) -> Path:
     restore_state_path = scratch_file_for(prefix + "_seed", "session_restore.json")
     restore_state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -749,6 +797,9 @@ class AutomationClient:
     def terminal_text(self, agent_id: str) -> str:
         return self.send("get_terminal_text", agent_id=agent_id).get("text", "")
 
+    def capture_window(self, path: str | Path) -> dict:
+        return self.send("capture_window", path=str(path))
+
     def set_headless_prompts(self, enabled: bool) -> dict:
         return self.send("set_headless_prompts", enabled=enabled)
 
@@ -1027,6 +1078,41 @@ class TestUiAutomation(TimeoutTestCase):
         self.assertTrue(payload.startswith(b"BM"), payload[:8])
         self.assertGreater(len(payload), 4096)
 
+    def test_01d_chat_tab_hides_terminal_composer_until_selected(self):
+        self.assertEqual(self.client.ui_select_tab("tab", 0)["status"], "ok")
+        self.assertEqual(self.client.snapshot()["tab"], 0)
+        chat_metrics = self.client.view_metrics("chat_input")
+        terminal_metrics = self.client.view_metrics("terminal_input")
+        self.assertTrue(chat_metrics.get("visible"), chat_metrics)
+        self.assertFalse(terminal_metrics.get("visible"), terminal_metrics)
+
+        self.assertEqual(self.client.ui_select_tab("tab", 1)["status"], "ok")
+        chat_metrics = self.client.view_metrics("chat_input")
+        terminal_metrics = self.client.view_metrics("terminal_input")
+        self.assertFalse(chat_metrics.get("visible"), chat_metrics)
+        self.assertTrue(terminal_metrics.get("visible"), terminal_metrics)
+
+    def test_01e_input_surfaces_stay_dark_after_editing(self):
+        self.assertEqual(self.client.ui_select_tab("tab", 0)["status"], "ok")
+        chat_metrics = self.client.view_metrics("chat_input")
+        self.assertIn("rect", chat_metrics, chat_metrics)
+        self.assertEqual(self.client.ui_set_text("chat_input", "hello dark world")["status"], "ok")
+        chat_capture = artifact_file_for(self.automation_prefix, "chat_input_surface.bmp")
+        if chat_capture.exists():
+            chat_capture.unlink()
+        self.assertEqual(self.client.capture_window(chat_capture)["status"], "ok")
+        assert_dark_control_surface(self, chat_capture, chat_metrics["rect"], "chat input")
+
+        self.assertEqual(self.client.ui_select_tab("tab", 1)["status"], "ok")
+        terminal_metrics = self.client.view_metrics("terminal_input")
+        self.assertIn("rect", terminal_metrics, terminal_metrics)
+        self.assertEqual(self.client.ui_set_text("terminal_input", "terminal dark world")["status"], "ok")
+        terminal_capture = artifact_file_for(self.automation_prefix, "terminal_input_surface.bmp")
+        if terminal_capture.exists():
+            terminal_capture.unlink()
+        self.assertEqual(self.client.capture_window(terminal_capture)["status"], "ok")
+        assert_dark_control_surface(self, terminal_capture, terminal_metrics["rect"], "terminal input")
+
     def test_02_controls_can_be_driven_in_background(self):
         self.assertEqual(self.client.ui_set_text("prompt", "background-safe task")["status"], "ok")
         self.assertEqual(self.client.control_text("prompt"), "background-safe task")
@@ -1067,17 +1153,24 @@ class TestUiAutomation(TimeoutTestCase):
         self.assertEqual(snap["active_provider_by_agent"]["worker-1"], "claude-legacy")
 
     def test_06_file_paths_are_normalized_to_project_directory(self):
-        configure_fake_backend(self.client)
-        before = self.client.snapshot()["chat_lines"]
-        self.client.ui_set_text("prompt", f"Please inspect {self.detect_path_file} and continue the work there.")
-        self.client.ui_click("go")
-        self.client.wait_for(lambda snap: snap["chat_lines"] > before, PIPELINE_TIMEOUT, "file-path prompt was not processed")
-        self.client.wait_for_chat_text(f"Target project: {self.detect_path_dir}", PIPELINE_TIMEOUT)
-        chat = self.client.get_chat()
-        target_lines = [line["text"] for line in chat if line.get("sender") == "System" and line.get("text", "").startswith("Target project: ")]
-        self.assertTrue(target_lines, chat)
-        self.assertIn(str(self.detect_path_dir), target_lines[-1])
-        self.assertNotIn(str(self.detect_path_file), target_lines[-1])
+        prefix = make_automation_prefix("detect_path")
+        proc = launch_app(automation_prefix=prefix)
+        client = AutomationClient(prefix)
+        try:
+            configure_fake_backend(client)
+            before = client.snapshot()["chat_lines"]
+            client.ui_set_text("prompt", f"Please inspect {self.detect_path_file} and continue the work there.")
+            client.ui_click("go")
+            client.wait_for(lambda snap: snap["chat_lines"] > before, PIPELINE_TIMEOUT, "file-path prompt was not processed")
+            client.wait_for_chat_text(f"Target project: {self.detect_path_dir}", PIPELINE_TIMEOUT)
+            chat = client.get_chat()
+            target_lines = [line["text"] for line in chat if line.get("sender") == "System" and line.get("text", "").startswith("Target project: ")]
+            self.assertTrue(target_lines, chat)
+            self.assertIn(str(self.detect_path_dir), target_lines[-1])
+            self.assertNotIn(str(self.detect_path_file), target_lines[-1])
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
 
 
 class TestFenrusLauncherSelector(TimeoutTestCase):
@@ -5103,14 +5196,23 @@ class TestTrustPromptAutomation(TimeoutTestCase):
 class TestChatPromptEntryAndHistory(TimeoutTestCase):
     def setUp(self):
         super().setUp()
-        self.history_path = artifact_root() / "message_history.json"
-        if self.history_path.exists():
-            self.history_path.unlink()
+        self.history_dir = artifact_root() / "history"
+        shutil.rmtree(self.history_dir, ignore_errors=True)
 
     def tearDown(self):
-        if self.history_path.exists():
-            self.history_path.unlink()
+        shutil.rmtree(self.history_dir, ignore_errors=True)
         super().tearDown()
+
+    def _history_files(self) -> list[Path]:
+        if not self.history_dir.exists():
+            return []
+        return sorted(self.history_dir.glob("message_history*.json"))
+
+    def _read_single_history_payload(self) -> dict:
+        files = self._history_files()
+        self.assertTrue(files, self.history_dir)
+        self.assertEqual(len(files), 1, files)
+        return json.loads(files[0].read_text(encoding="utf-8"))
 
     def test_chat_send_starts_a_run_and_shift_enter_keeps_draft_local(self):
         prefix = make_automation_prefix("chat_prompt_entry")
@@ -5141,10 +5243,10 @@ class TestChatPromptEntryAndHistory(TimeoutTestCase):
                 chat[-8:],
             )
 
-            self.assertTrue(self.history_path.exists(), self.history_path)
-            payload = json.loads(self.history_path.read_text(encoding="utf-8"))
+            payload = self._read_single_history_payload()
             self.assertEqual(payload.get("entries"), ["line one\r\nx"])
-            self.assertNotIn(str(ROOT / "build"), str(self.history_path))
+            self.assertEqual(payload.get("version"), 2)
+            self.assertNotIn(str(ROOT / "build"), json.dumps(payload))
         finally:
             kill_app(proc)
             clean_auto_files(prefix)
@@ -5181,8 +5283,7 @@ class TestChatPromptEntryAndHistory(TimeoutTestCase):
             kill_app(proc_first)
             clean_auto_files(first_prefix)
 
-        self.assertTrue(self.history_path.exists(), self.history_path)
-        payload = json.loads(self.history_path.read_text(encoding="utf-8"))
+        payload = self._read_single_history_payload()
         self.assertEqual(payload.get("entries"), ["first task", "follow up"])
 
         second_prefix = make_automation_prefix("chat_history_second")

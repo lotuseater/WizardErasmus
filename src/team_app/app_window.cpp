@@ -871,6 +871,25 @@ void enableDarkChrome(HWND hwnd, const wchar_t* theme = nullptr) {
     }
 }
 
+void enableDarkEditChrome(HWND hwnd) {
+    if (!hwnd) {
+        return;
+    }
+    enableDarkChrome(hwnd, L"");
+    SetWindowTheme(hwnd, L"", L"");
+}
+
+void repaintEditChrome(HWND hwnd) {
+    if (!hwnd) {
+        return;
+    }
+    InvalidateRect(hwnd, nullptr, TRUE);
+    UpdateWindow(hwnd);
+    if (HWND parent = GetParent(hwnd)) {
+        InvalidateRect(parent, nullptr, FALSE);
+    }
+}
+
 void configureDropDownListCombo(HWND hwnd) {
     if (!hwnd) {
         return;
@@ -1153,7 +1172,8 @@ bool showWindowIfNeeded(HWND hwnd, bool visible) {
     if (!hwnd) {
         return false;
     }
-    bool currently_visible = IsWindowVisible(hwnd) != FALSE;
+    const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    bool currently_visible = (style & WS_VISIBLE) != 0;
     if (currently_visible == visible) {
         return false;
     }
@@ -2503,6 +2523,12 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CTLCOLORSTATIC: {
         HDC hdc = reinterpret_cast<HDC>(wp);
         HWND target = reinterpret_cast<HWND>(lp);
+        if (target == chat_input_ || target == terminal_input_ || target == command_edit_) {
+            SetTextColor(hdc, IsWindowEnabled(target) ? kTextColor : kDimText);
+            SetBkColor(hdc, kEditBg);
+            SetBkMode(hdc, OPAQUE);
+            return reinterpret_cast<LRESULT>(edit_brush_);
+        }
         if (target == status_bar_) {
             SetTextColor(hdc, RGB(194, 216, 232));
             SetBkColor(hdc, RGB(16, 20, 30));
@@ -2561,6 +2587,7 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         SetTextColor(hdc, kTextColor);
         SetBkColor(hdc, kEditBg);
+        SetBkMode(hdc, OPAQUE);
         return reinterpret_cast<LRESULT>(edit_brush_);
     }
     case WM_CTLCOLORBTN: {
@@ -2869,7 +2896,7 @@ void AppWindow::createToolbar(HWND parent, HINSTANCE hInst) {
     command_edit_ = CreateWindowExW(0, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
         0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_COMMAND_EDIT), hInst, nullptr);
-    enableDarkChrome(command_edit_);
+    enableDarkEditChrome(command_edit_);
     SendMessageW(command_edit_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
     SendMessageW(command_edit_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(8, 8));
     SendMessageW(command_edit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Optional launch command override, e.g. codex.exe or python wrapper"));
@@ -2968,7 +2995,7 @@ void AppWindow::createTabPanel(HWND parent, HINSTANCE hInst) {
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
         ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
         0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_CHAT_INPUT), hInst, nullptr);
-    enableDarkChrome(chat_input_);
+    enableDarkEditChrome(chat_input_);
     SendMessageW(chat_input_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
     SendMessageW(chat_input_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(8, 8));
     SendMessageW(chat_input_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Start a task or send a follow-up"));
@@ -3029,9 +3056,10 @@ void AppWindow::createTabPanel(HWND parent, HINSTANCE hInst) {
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
         ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
         0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_TERMINAL_INPUT), hInst, nullptr);
-    enableDarkChrome(terminal_input_);
+    enableDarkEditChrome(terminal_input_);
     SendMessageW(terminal_input_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
     SendMessageW(terminal_input_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(8, 8));
+    SendMessageW(terminal_input_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Select an agent to enable input"));
 
     terminal_send_ = CreateWindowExW(0, L"BUTTON", L"Send",
         WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
@@ -6956,33 +6984,52 @@ nlohmann::json AppWindow::automationViewMetrics(const std::string& control, std:
         return nlohmann::json::object();
     }
 
-    if (hwnd == chat_display_) {
-        auto metrics = chat_view_.metrics();
-        return {
-            {"first_visible_line", metrics.first_visible_line},
-            {"total_lines", metrics.total_lines},
-            {"pinned_to_bottom", metrics.pinned_to_bottom},
-        };
-    }
-    if (hwnd == terminal_rich_) {
-        auto metrics = readable_terminal_view_.metrics();
-        return {
-            {"first_visible_line", metrics.first_visible_line},
-            {"total_lines", metrics.total_lines},
-            {"pinned_to_bottom", metrics.pinned_to_bottom},
-        };
-    }
-    if (hwnd == summary_text_) {
-        auto metrics = summary_view_.metrics();
-        return {
-            {"first_visible_line", metrics.first_visible_line},
-            {"total_lines", metrics.total_lines},
-            {"pinned_to_bottom", metrics.pinned_to_bottom},
-        };
+    nlohmann::json metrics = {
+        {"visible", IsWindowVisible(hwnd) != FALSE},
+        {"enabled", IsWindowEnabled(hwnd) != FALSE},
+    };
+    RECT screen_rect{};
+    if (GetWindowRect(hwnd, &screen_rect)) {
+        RECT window_rect{};
+        if (hwnd_ && GetWindowRect(hwnd_, &window_rect)) {
+            const int left = screen_rect.left - window_rect.left;
+            const int top = screen_rect.top - window_rect.top;
+            const int right = screen_rect.right - window_rect.left;
+            const int bottom = screen_rect.bottom - window_rect.top;
+            metrics["rect"] = {
+                {"left", left},
+                {"top", top},
+                {"right", right},
+                {"bottom", bottom},
+                {"width", right - left},
+                {"height", bottom - top},
+            };
+        }
     }
 
-    error = "view metrics are only available for output panes";
-    return nlohmann::json::object();
+    if (hwnd == chat_display_) {
+        auto view_metrics = chat_view_.metrics();
+        metrics["first_visible_line"] = view_metrics.first_visible_line;
+        metrics["total_lines"] = view_metrics.total_lines;
+        metrics["pinned_to_bottom"] = view_metrics.pinned_to_bottom;
+        return metrics;
+    }
+    if (hwnd == terminal_rich_) {
+        auto view_metrics = readable_terminal_view_.metrics();
+        metrics["first_visible_line"] = view_metrics.first_visible_line;
+        metrics["total_lines"] = view_metrics.total_lines;
+        metrics["pinned_to_bottom"] = view_metrics.pinned_to_bottom;
+        return metrics;
+    }
+    if (hwnd == summary_text_) {
+        auto view_metrics = summary_view_.metrics();
+        metrics["first_visible_line"] = view_metrics.first_visible_line;
+        metrics["total_lines"] = view_metrics.total_lines;
+        metrics["pinned_to_bottom"] = view_metrics.pinned_to_bottom;
+        return metrics;
+    }
+
+    return metrics;
 }
 
 bool AppWindow::captureWindowForAutomation(const std::filesystem::path& path,
@@ -7820,6 +7867,10 @@ int AppWindow::comboIndexForTeamRunMode(TeamRunMode mode) {
 }
 
 LRESULT CALLBACK AppWindow::chatSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS || msg == WM_ENABLE ||
+        msg == WM_THEMECHANGED || msg == WM_STYLECHANGED) {
+        repaintEditChrome(hwnd);
+    }
     if (msg == WM_KEYDOWN && (wp == VK_UP || wp == VK_DOWN) &&
         g_app->canUseHistoryNavigation(hwnd, wp == VK_UP)) {
         if (g_app->navigateUserMessageHistory(wp == VK_UP)) {
@@ -7847,6 +7898,10 @@ LRESULT CALLBACK AppWindow::chatSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
 }
 
 LRESULT CALLBACK AppWindow::terminalSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS || msg == WM_ENABLE ||
+        msg == WM_THEMECHANGED || msg == WM_STYLECHANGED) {
+        repaintEditChrome(hwnd);
+    }
     if (msg == WM_KEYDOWN && wp == VK_RETURN) {
         if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) {
             return CallWindowProcW(g_app->orig_terminal_proc_, hwnd, msg, wp, lp);
