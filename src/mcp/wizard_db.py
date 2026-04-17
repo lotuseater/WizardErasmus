@@ -27,6 +27,72 @@ INSTANCE_DB_DIR = os.environ.get("WIZARD_INSTANCE_DB_DIR", os.path.join(
 _sqlite_vec_available: Optional[bool] = None
 _fts5_available: Optional[bool] = None
 
+# ── P4: Low-signal query term filter (Cognos knowledge_base.cpp:523-530) ──
+# These English tokens dilute IDF-weighted scoring without contributing meaning.
+# Stripped from `query_words` before scoring, with fallback to original tokens
+# if filtering would empty the list (e.g. user typed only stopwords).
+_LOW_SIGNAL_TERMS = frozenset({
+    "about", "briefly", "compare", "describe", "difference", "explain",
+    "general", "grounded", "lesson", "tell", "using", "works",
+})
+
+# ── P8: Word-boundary negation detection (fixes contradiction false-positives) ──
+# Issue verified 2026-04-17: original `any(neg in content for neg in negations)`
+# substring check matched "no" inside "Cognos", "monitor", "annotation" etc.,
+# producing false-positive contradictions on lexically-similar but non-conflicting
+# memories. Three reproductions today (memories 122, 123 and earlier worker-1
+# scenario in research/Memory_RealTask_Verification_2026_04_17.md).
+# Fix: word-boundary regex tokenization + strip common positive-report phrases
+# ("no regressions", "no issues") that contain negation words but report success.
+_NEGATION_WORDS = frozenset({
+    "not", "no", "never", "without", "removed", "deleted",
+    "wrong", "incorrect", "false", "broken", "failed",
+    "unnecessary", "deprecated", "obsolete", "replaced",
+    # Common contractions (apostrophe stripped by tokenizer)
+    "isnt", "arent", "wasnt", "werent", "dont", "doesnt",
+    "didnt", "wont", "wouldnt", "cant", "cannot",
+})
+# Phrases where a negation word appears but reports a positive outcome.
+# These are stripped from text before negation detection. Order matters:
+# longer phrases first so "no regressions" is removed before "no" is sought.
+_POSITIVE_REPORT_PATTERNS = (
+    "no regressions", "no regression", "no issues", "no issue",
+    "no errors", "no error", "no bugs", "no bug", "no warnings",
+    "no warning", "no problems", "no problem", "no failures",
+    "no failure", "no leaks", "no leak", "no breaking changes",
+    "no breaking", "no false positives", "no side effects",
+    "no duplicates", "no skipped", "without issues",
+    "without errors", "without problems", "not a bug",
+    "not a regression", "not a problem",
+)
+# Lazy-initialized at first call (re is imported at line ~905 of this module).
+_NEGATION_TOKEN_RE = None
+
+
+def _has_negation(text: str) -> bool:
+    """Word-boundary negation detection with positive-report phrase exclusion.
+
+    Replaces the buggy `any(neg in text for neg in NEGATIONS)` substring check
+    that matched "no" inside "Cognos", "monitor", etc. See P8 comment above.
+    """
+    global _NEGATION_TOKEN_RE
+    if not text:
+        return False
+    text_lower = text.lower()
+    # Strip positive-report phrases (longest-first to avoid partial overlap)
+    for phrase in _POSITIVE_REPORT_PATTERNS:
+        if phrase in text_lower:
+            text_lower = text_lower.replace(phrase, " ")
+    # Lazy-init the tokenizer regex (avoids forward reference to `re` at module load)
+    if _NEGATION_TOKEN_RE is None:
+        import re as _re_neg
+        _NEGATION_TOKEN_RE = _re_neg.compile(r"[a-z0-9']+")
+    # Tokenize on alphanumeric+apostrophe runs, strip apostrophes for contraction match
+    for token in _NEGATION_TOKEN_RE.findall(text_lower):
+        if token.replace("'", "") in _NEGATION_WORDS:
+            return True
+    return False
+
 # ── Embedding import helper ──
 # embedding_utils.py lives alongside this file. Bare `from embedding_utils`
 # only works if src/mcp is on sys.path (set by MCP server main()). This
@@ -858,6 +924,89 @@ def _bigram_score(query_words: list[str], text: str) -> float:
     return matching / len(q_bigrams)
 
 
+# ── P5: Curated source trust bonus (Cognos knowledge_base.cpp:631-640) ──
+# Memories created by trusted internal seeders (self-knowledge, validated
+# procedures) should outrank incidental episodic memories on equal lexical
+# overlap. Returned bonus is added to the post-freshness score so it has
+# the same magnitude impact as a high bigram match.
+_CURATED_SOURCE_BONUS = {
+    "self_knowledge":           0.10,  # seeded curated facts (D3 ports)
+    "self_knowledge_fact":      0.10,  # alt name used by some seeders
+    "self_knowledge_doc":       0.08,
+    "reliable_knowledge_fact":  0.12,
+    "reliable_knowledge":       0.12,
+    "command_catalog":          0.08,
+    "procedure":                0.08,  # compiled production patterns
+    "validated":                0.08,  # promoted believed -> known
+}
+
+
+def _curated_source_bonus(source) -> float:
+    """Lookup additive bonus for a memory's source field.
+
+    Returns 0.0 for unknown / NULL / 'auto' (the default user-saved source).
+    Magnitudes mirror the Cognos curated weights so seeded self-knowledge
+    outranks incidental memories on otherwise-equal queries.
+    """
+    if not source:
+        return 0.0
+    return _CURATED_SOURCE_BONUS.get(source, 0.0)
+
+
+# ── P6: Exact title match bonus (Cognos knowledge_base.cpp:669-671) ──
+# When the normalized user query is identical to the normalized memory
+# title, treat that memory as a near-deterministic hit. The Cognos value
+# of +0.40 is large enough to overcome lexical overlap from larger but
+# less specific memories. Normalization strips punctuation and collapses
+# whitespace so "build c++ bridge" matches "Build C++ Bridge!".
+import re as _re_p6
+_NORMALIZE_RE = _re_p6.compile(r"[^a-z0-9\s]+")
+
+
+def _normalize_for_exact_match(text: str) -> str:
+    """Lowercase, strip non-alphanumeric, collapse whitespace."""
+    if not text:
+        return ""
+    s = _NORMALIZE_RE.sub(" ", text.lower())
+    return " ".join(s.split())
+
+
+def _exact_title_match_bonus(query: str, title: str) -> float:
+    """Return 0.40 if normalized query exactly matches normalized title."""
+    if not query or not title:
+        return 0.0
+    if _normalize_for_exact_match(query) == _normalize_for_exact_match(title):
+        return 0.40
+    return 0.0
+
+
+# ── P2: Focus coverage split (Cognos knowledge_base.cpp:589-591) ──
+# Cognos computes metadata_focus and content_focus separately (from per-field
+# IDF sums) and blends them 0.65 / 0.35 — a memory whose *title/keywords*
+# match the query ranks higher than one where the query only appears buried
+# in content. Wizard lacks precomputed IDF per field, so we approximate with
+# coverage ratios (fraction of query tokens present in the field). A token
+# appearing in BOTH metadata AND content is counted toward both sums, so a
+# full title+body match returns 1.0, title-only 0.65, body-only 0.35.
+def _focus_coverage(query_tokens: list[str], title, content, keywords) -> float:
+    """Return Cognos-style blended focus score in [0, 1].
+
+    metadata := title + keywords (weight 0.65)
+    content  := content body     (weight 0.35)
+
+    Falls back to 0.0 on empty query or all-empty fields.
+    """
+    if not query_tokens:
+        return 0.0
+    n = len(query_tokens)
+    metadata = f"{title or ''} {keywords or ''}".lower()
+    body = (content or "").lower()
+    meta_match = sum(1 for w in query_tokens if w in metadata) / n
+    cont_match = sum(1 for w in query_tokens if w in body) / n
+    blended = 0.65 * meta_match + 0.35 * cont_match
+    return blended if blended < 1.0 else 1.0
+
+
 def _build_filter_clause(memory_type, category, project_scope):
     """Build WHERE conditions for type/category/scope filtering.
     Truth status penalties are applied in scoring instead of hard-filtering."""
@@ -902,6 +1051,12 @@ def recall_memories(query: str = None, memory_type: str = None,
         now = int(time.time() * 1000)
         day_ms = 86400000
         query_words = [w.lower() for w in query.strip().split() if len(w) >= 2] if query else []
+        # P4: strip low-signal terms (about, explain, etc.) — fall back to
+        # original tokens if filtering empties the list (Cognos pattern).
+        if query_words:
+            _filtered = [w for w in query_words if w not in _LOW_SIGNAL_TERMS]
+            if _filtered:
+                query_words = _filtered
         filter_conds, filter_params = _build_filter_clause(memory_type, category, project_scope)
 
         # ── Tier 1: sqlite-vec KNN + FTS5 bm25 + RRF ──
@@ -994,6 +1149,10 @@ def recall_memories(query: str = None, memory_type: str = None,
                     if len(query_words) >= 2:
                         searchable_t1 = f"{m.get('title', '')} {m.get('content', '')} {m.get('keywords', '')}".lower()
                         score += _bigram_score(query_words, searchable_t1) * 0.06
+                    # P5: curated source trust bonus (self-knowledge/procedure outrank incidentals)
+                    score += _curated_source_bonus(m.get("source"))
+                    # P6: exact title match bonus (deterministic hit on normalized title)
+                    score += _exact_title_match_bonus(query, m.get("title", ""))
                     # Truth status penalties (soft filter, not hard exclusion)
                     es = m.get("epistemic_status", "believed")
                     if es == "superseded":
@@ -1073,14 +1232,19 @@ def recall_memories(query: str = None, memory_type: str = None,
             scored = []
             for m in mem_dicts:
                 semantic_sim = m.pop("_semantic_sim", 0.0)
-                keyword_score = 0.0
+                # P2: focus coverage split — title/keywords weight 0.65,
+                # content weight 0.35. Replaces the flat unified keyword match.
                 if query_words:
+                    focus_score = _focus_coverage(
+                        query_words, m.get("title", ""), m.get("content", ""),
+                        m.get("keywords", ""))
                     searchable = f"{m.get('title', '')} {m.get('content', '')} {m.get('keywords', '')}".lower()
-                    matches = sum(1 for w in query_words if w in searchable)
-                    keyword_score = matches / len(query_words)
+                else:
+                    focus_score = 0.0
+                    searchable = ""
                 # Boost if also found by FTS5
                 fts_boost = 0.1 if m["id"] in fts_ids else 0.0
-                relevance = semantic_sim * 0.7 + keyword_score * 0.3 + fts_boost
+                relevance = semantic_sim * 0.7 + focus_score * 0.3 + fts_boost
                 conf = m.get("confidence", 0.5)
                 freshness = _freshness_score(m, now, day_ms)
                 if conf > 0.8:
@@ -1089,6 +1253,10 @@ def recall_memories(query: str = None, memory_type: str = None,
                 score += math.log1p(m.get("use_count", 0) or 0) / math.log(8) * 0.04
                 if len(query_words) >= 2:
                     score += _bigram_score(query_words, searchable) * 0.06
+                # P5: curated source trust bonus
+                score += _curated_source_bonus(m.get("source"))
+                # P6: exact title match bonus
+                score += _exact_title_match_bonus(query, m.get("title", ""))
                 es = m.get("epistemic_status", "believed")
                 if es == "superseded":
                     score *= 0.70
@@ -1101,21 +1269,27 @@ def recall_memories(query: str = None, memory_type: str = None,
             for row in kw_rows:
                 m = dict(row)
                 m.pop("embedding", None)
-                keyword_score = 0.0
+                # P2: focus coverage split (metadata 0.65, content 0.35)
                 if query_words:
-                    searchable = f"{m.get('title', '')} {m.get('content', '')} {m.get('keywords', '')}".lower()
-                    matches = sum(1 for w in query_words if w in searchable)
-                    keyword_score = matches / len(query_words)
+                    focus_score = _focus_coverage(
+                        query_words, m.get("title", ""), m.get("content", ""),
+                        m.get("keywords", ""))
+                else:
+                    focus_score = 0.0
                 fts_boost = 0.1 if m["id"] in fts_ids else 0.0
                 conf = m.get("confidence", 0.5)
                 freshness = _freshness_score(m, now, day_ms)
                 if conf > 0.8:
                     freshness = max(freshness, 0.3)
-                score = ((keyword_score + fts_boost) * 0.8 + conf * 0.2) * max(freshness, 0.05)
+                score = ((focus_score + fts_boost) * 0.8 + conf * 0.2) * max(freshness, 0.05)
                 score += math.log1p(m.get("use_count", 0) or 0) / math.log(8) * 0.04
                 if len(query_words) >= 2:
                     kw_searchable = f"{m.get('title', '')} {m.get('content', '')} {m.get('keywords', '')}".lower()
                     score += _bigram_score(query_words, kw_searchable) * 0.06
+                # P5: curated source trust bonus
+                score += _curated_source_bonus(m.get("source"))
+                # P6: exact title match bonus
+                score += _exact_title_match_bonus(query, m.get("title", ""))
                 es = m.get("epistemic_status", "believed")
                 if es == "superseded":
                     score *= 0.70
@@ -1161,6 +1335,10 @@ def recall_memories(query: str = None, memory_type: str = None,
                             if len(query_words) >= 2:
                                 bm_searchable = f"{m.get('title', '')} {m.get('content', '')} {m.get('keywords', '')}".lower()
                                 score += _bigram_score(query_words, bm_searchable) * 0.06
+                            # P5: curated source trust bonus
+                            score += _curated_source_bonus(m.get("source"))
+                            # P6: exact title match bonus
+                            score += _exact_title_match_bonus(query, m.get("title", ""))
                             es = m.get("epistemic_status", "believed")
                             if es == "superseded":
                                 score *= 0.70
@@ -1195,9 +1373,12 @@ def recall_memories(query: str = None, memory_type: str = None,
                     m.pop("embedding", None)
                     score = m.get("confidence", 0.5)
                     if query_words:
+                        # P2: focus coverage split (metadata 0.65, content 0.35)
+                        focus_score = _focus_coverage(
+                            query_words, m.get("title", ""), m.get("content", ""),
+                            m.get("keywords", ""))
+                        score += focus_score * 0.5
                         searchable = f"{m.get('title', '')} {m.get('content', '')} {m.get('keywords', '')}".lower()
-                        matches = sum(1 for w in query_words if w in searchable)
-                        score += (matches / len(query_words)) * 0.5
                         if len(query_words) >= 2:
                             score += _bigram_score(query_words, searchable) * 0.06
                     conf = m.get("confidence", 0.5)
@@ -1206,6 +1387,10 @@ def recall_memories(query: str = None, memory_type: str = None,
                         freshness = max(freshness, 0.3)
                     score *= max(freshness, 0.05)
                     score += math.log1p(m.get("use_count", 0) or 0) / math.log(8) * 0.04
+                    # P5: curated source trust bonus
+                    score += _curated_source_bonus(m.get("source"))
+                    # P6: exact title match bonus
+                    score += _exact_title_match_bonus(query, m.get("title", ""))
                     es = m.get("epistemic_status", "believed")
                     if es == "superseded":
                         score *= 0.70
@@ -2454,13 +2639,19 @@ def find_contradicting_memories(content: str, keywords: str = None,
     if not words:
         return []
 
-    # Negation indicators that flip meaning
+    # Negation indicators that flip meaning. Used for two purposes:
+    #  1) topic-word filtering (token-level, keep as-is).
+    #  2) Polarity check via _has_negation() — uses word-boundary regex + positive-
+    #     report exclusions to avoid the substring false-positives ("no" in "Cognos")
+    #     that motivated P8. See module-level _NEGATION_WORDS for the full set used
+    #     by _has_negation().
     negations = {"not", "no", "never", "without", "removed", "deleted",
                  "wrong", "incorrect", "false", "broken", "failed",
                  "unnecessary", "deprecated", "obsolete", "replaced"}
 
     content_lower = content.lower()
-    content_has_negation = any(neg in content_lower for neg in negations)
+    # P8: word-boundary negation detection (was substring-match → false positives)
+    content_has_negation = _has_negation(content)
 
     # Try embedding-based candidate retrieval
     content_emb = None
@@ -2544,8 +2735,10 @@ def find_contradicting_memories(content: str, keywords: str = None,
         # Negation polarity analysis on candidates
         contradictions = []
         for m in candidates:
-            m_content = m.get("content", "").lower()
-            m_has_negation = any(neg in m_content for neg in negations)
+            m_content_raw = m.get("content", "")
+            m_content = m_content_raw.lower()
+            # P8: word-boundary negation detection (was substring-match → false positives)
+            m_has_negation = _has_negation(m_content_raw)
 
             if content_has_negation != m_has_negation:
                 topic_words = [w for w in words if w not in negations]

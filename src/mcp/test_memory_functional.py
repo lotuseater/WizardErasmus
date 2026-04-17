@@ -365,5 +365,73 @@ class TestCacheNarrowInvalidation(unittest.TestCase):
         self.assertIsNone(hit_a1, "Project A grep entry should be invalidated")
 
 
+class TestLowSignalFilter(_TempDBMixin, unittest.TestCase):
+    """P4: Low-signal query terms (about, explain, works, ...) should be
+    stripped before scoring so they don't dilute the IDF-weighted match.
+
+    Acceptance criterion (Cognos_Borrow_Candidates_2026_04_16.md, P4):
+    query "explain how memory works" returns the same top result as query "memory".
+    """
+
+    def test_low_signal_terms_constant_present(self):
+        # Sanity: the constant exists with the expected Cognos terms.
+        self.assertIn("explain", wizard_db._LOW_SIGNAL_TERMS)
+        self.assertIn("works", wizard_db._LOW_SIGNAL_TERMS)
+        self.assertIn("about", wizard_db._LOW_SIGNAL_TERMS)
+        self.assertIn("describe", wizard_db._LOW_SIGNAL_TERMS)
+
+    def test_low_signal_filter_preserves_top_match(self):
+        # A target memory clearly about "memory"
+        target_id = wizard_db.save_memory(
+            "semantic", "Memory subsystem overview",
+            "The memory subsystem stores structured memories with FTS5 and vec search",
+            keywords="memory,recall,store",
+            confidence=0.85,
+            db_path=self.db_path,
+        )
+        # A noise memory that mentions "explain" / "works" but not "memory"
+        wizard_db.save_memory(
+            "semantic", "How tracing works",
+            "This document explains how tracing generally works in the system",
+            keywords="tracing,explain,works,general",
+            confidence=0.85,
+            db_path=self.db_path,
+        )
+
+        bare = wizard_db.recall_memories(query="memory", max_results=3, db_path=self.db_path)
+        wordy = wizard_db.recall_memories(
+            query="explain how memory works", max_results=3, db_path=self.db_path
+        )
+        self.assertTrue(bare, "bare query should return at least one result")
+        self.assertTrue(wordy, "wordy query should return at least one result")
+        # Both queries should surface the target as the top result.
+        self.assertEqual(
+            bare[0]["id"], target_id,
+            f"bare query top result was {bare[0].get('title')!r}, expected target",
+        )
+        self.assertEqual(
+            wordy[0]["id"], target_id,
+            f"wordy query top result was {wordy[0].get('title')!r}, expected target — "
+            "low-signal filter should strip 'explain'/'how'/'works' so 'memory' dominates",
+        )
+
+    def test_pure_stopword_query_falls_back(self):
+        # If the query is ONLY low-signal terms, fall back to the originals
+        # so we still attempt to match rather than scoring against an empty
+        # token list. Cognos pattern: filtered or original.
+        wizard_db.save_memory(
+            "semantic", "Explain command",
+            "The explain command works to describe behavior",
+            keywords="explain,works,describe",
+            confidence=0.7,
+            db_path=self.db_path,
+        )
+        results = wizard_db.recall_memories(
+            query="explain works describe", max_results=3, db_path=self.db_path
+        )
+        # Filter would produce []; fallback uses originals so we still match.
+        self.assertTrue(results, "all-stopword query should fall back to originals, got 0 results")
+
+
 if __name__ == "__main__":
     unittest.main()

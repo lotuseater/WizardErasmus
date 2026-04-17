@@ -2594,6 +2594,67 @@ class TestContradictionDetection:
         assert len(contradictions) == 0
 
 
+class TestP8NegationWordBoundary:
+    """P8 (2026-04-17): word-boundary negation detection.
+
+    Reproduces the false-positive class observed during real E2E:
+    saving a fingerprint memory triggered 5 spurious 'contradiction'
+    flags because `"no" in "Cognos"` and `"no" in "no regressions"`
+    were both treated as polarity flips.
+    """
+
+    def test_no_substring_match_in_cognos(self):
+        """'Cognos' contains the substring 'no' but is not a negation."""
+        from wizard_db import _has_negation
+        assert _has_negation("Cognos port complete") is False
+        assert _has_negation("monitoring annotation tokens") is False
+        assert _has_negation("snowflake connector") is False
+
+    def test_positive_report_phrases_not_negation(self):
+        """'no regressions' / 'no issues' report SUCCESS, not contradiction."""
+        from wizard_db import _has_negation
+        assert _has_negation("Tests pass: no regressions, no issues") is False
+        assert _has_negation("Build succeeded with no errors") is False
+        assert _has_negation("Deploy completed without issues") is False
+
+    def test_real_negation_still_detected(self):
+        """Genuine negation must still be detected — guards the contraction
+        of P8 from over-correcting and missing real contradictions."""
+        from wizard_db import _has_negation
+        assert _has_negation("CMake does not require vcpkg") is True
+        assert _has_negation("This feature is broken") is True
+        assert _has_negation("The API is deprecated") is True
+
+    def test_contraction_negation_detected(self):
+        """Contractions like 'doesn't' should be detected as negations
+        (was missed by the original substring set, which had no contractions)."""
+        from wizard_db import _has_negation
+        assert _has_negation("CMake doesn't require vcpkg") is True
+        assert _has_negation("The build won't succeed without ninja") is True
+
+    def test_fingerprint_scenario_no_false_positive(self):
+        """Real reproduction: lexically similar memories with shared technical
+        keywords ("P4", "low-signal", "memory") and one having "no regressions"
+        should NOT contradict a positive verification memory."""
+        db.save_memory(
+            "episodic",
+            "P4 low-signal port complete",
+            "Implemented P4 low-signal filter. No regressions: 15/15 tests pass.",
+            keywords="P4,low-signal,filter,cognos",
+        )
+        # New memory describes the same topic but is a verification report,
+        # not a contradiction. With the substring-bug, "no" in "no regressions"
+        # vs no negation in this content → polarity flip → false positive.
+        contradictions = db.find_contradicting_memories(
+            "Verified P4 low-signal filter end-to-end with quokka fingerprint memory id=122",
+            keywords="P4,low-signal,verification,quokka",
+        )
+        assert len(contradictions) == 0, (
+            f"Expected 0 false-positive contradictions, got {len(contradictions)}: "
+            f"{[c.get('title') for c in contradictions]}"
+        )
+
+
 # ═══════════════════════════════════════════════════════════════════════
 #  LOGIC v4: Belief Revision History & Audit
 # ═══════════════════════════════════════════════════════════════════════
@@ -4336,3 +4397,241 @@ class TestSelfKnowledgeSeeding:
 
 # Need time for TestEmbedAllMemories
 import time
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  COGNOS BORROW PORTS: P4 (low-signal), P5 (curated source), P6 (exact title)
+#  Source: research/Cognos_Borrow_Candidates_2026_04_16.md
+#  Cognos refs: knowledge_base.cpp:523-530 (P4), :631-640 (P5), :669-671 (P6)
+# ═══════════════════════════════════════════════════════════════════════
+
+class TestCognosScoringPorts:
+    """Verify the P4/P5/P6 scoring ports rank curated/exact memories higher."""
+
+    # ── P4: Low-signal query term filter ──
+
+    def test_low_signal_terms_constant_defined(self):
+        """The _LOW_SIGNAL_TERMS frozenset must include the Cognos stopwords."""
+        # Spot-check a few of the canonical low-signal tokens
+        assert "explain" in db._LOW_SIGNAL_TERMS
+        assert "about" in db._LOW_SIGNAL_TERMS
+        assert "describe" in db._LOW_SIGNAL_TERMS
+        assert "tell" in db._LOW_SIGNAL_TERMS
+        # Real content words should NOT be filtered
+        assert "memory" not in db._LOW_SIGNAL_TERMS
+        assert "build" not in db._LOW_SIGNAL_TERMS
+
+    def test_low_signal_filter_does_not_break_recall(self):
+        """A query containing a low-signal stopword + content word must still
+        return the memory containing the content word."""
+        mem_id = db.save_memory(
+            "semantic",
+            "MemoryFilter test target P4",
+            "This memory exists to verify the low-signal filter works correctly.",
+            keywords="memoryfilter,p4target",
+        )
+        # Query has 'explain' (low-signal) + 'memoryfilter' (content)
+        results = db.recall_memories(query="explain memoryfilter")
+        ids = [r["id"] for r in results]
+        assert mem_id in ids, (
+            f"Low-signal filter should not have stripped the content word; "
+            f"expected {mem_id} in {ids}"
+        )
+
+    def test_low_signal_filter_falls_back_when_only_stopwords(self):
+        """If query is ONLY stopwords, the filter must NOT empty the token list
+        (Cognos fallback semantics) — recall should still return something based
+        on the original tokens rather than crashing or returning everything."""
+        db.save_memory("semantic", "Stopword fallback canary",
+                       "Body content for stopword fallback test.")
+        # Query is entirely low-signal terms
+        results = db.recall_memories(query="explain about briefly")
+        # Should not crash and should return a list (possibly empty, possibly
+        # with the canary if fallback applied keyword search on originals)
+        assert isinstance(results, list)
+
+    # ── P5: Curated source trust bonus ──
+
+    def test_curated_source_bonus_helper(self):
+        """The helper must return correct additive bonuses per source."""
+        assert db._curated_source_bonus("self_knowledge") == 0.10
+        assert db._curated_source_bonus("reliable_knowledge_fact") == 0.12
+        assert db._curated_source_bonus("procedure") == 0.08
+        assert db._curated_source_bonus("validated") == 0.08
+        # Default user-saved source → no bonus
+        assert db._curated_source_bonus("auto") == 0.0
+        assert db._curated_source_bonus(None) == 0.0
+        assert db._curated_source_bonus("") == 0.0
+        # Unknown source → no bonus (fail-closed)
+        assert db._curated_source_bonus("random_unknown") == 0.0
+
+    def test_curated_source_outranks_auto_with_equal_content(self):
+        """Two memories with identical text — the curated one must rank first."""
+        # Save the user-saved (auto source) memory first
+        auto_id = db.save_memory(
+            "semantic",
+            "P5 cognos curated rank",
+            "P5 curated rank verification body identical content",
+            keywords="p5cognoscurated",
+            source="auto",
+        )
+        # Then the curated (self_knowledge) memory with identical text
+        curated_id = db.save_memory(
+            "semantic",
+            "P5 cognos curated rank",
+            "P5 curated rank verification body identical content",
+            keywords="p5cognoscurated",
+            source="self_knowledge",
+        )
+        results = db.recall_memories(query="p5cognoscurated", max_results=5)
+        ids = [r["id"] for r in results]
+        assert curated_id in ids and auto_id in ids, (
+            f"Both memories must be returned; got {ids}"
+        )
+        # Curated must come first (or at minimum strictly ahead of auto)
+        assert ids.index(curated_id) < ids.index(auto_id), (
+            f"Curated source memory must outrank auto-source memory of identical "
+            f"content; got order {ids} (curated_id={curated_id}, auto_id={auto_id})"
+        )
+
+    # ── P6: Exact title match bonus ──
+
+    def test_exact_title_match_helper(self):
+        """The helper normalizes case, punctuation, and whitespace."""
+        # Identical → 0.40
+        assert db._exact_title_match_bonus("foo bar", "foo bar") == 0.40
+        # Case-insensitive → 0.40
+        assert db._exact_title_match_bonus("Build C++ Bridge", "build c++ bridge") == 0.40
+        # Punctuation-insensitive → 0.40
+        assert db._exact_title_match_bonus("build c++ bridge",
+                                          "Build C++ Bridge!") == 0.40
+        # Whitespace-collapse → 0.40
+        assert db._exact_title_match_bonus("build  c++   bridge",
+                                          "Build C++ Bridge") == 0.40
+        # Different → 0.0
+        assert db._exact_title_match_bonus("foo bar", "baz qux") == 0.0
+        # Empty → 0.0
+        assert db._exact_title_match_bonus("", "anything") == 0.0
+        assert db._exact_title_match_bonus("anything", "") == 0.0
+
+    def test_exact_title_match_outranks_lexical_overlap(self):
+        """A short exact-title-match memory must outrank a longer memory with
+        higher raw lexical overlap."""
+        # Memory A: title is exactly the query, short body
+        exact_id = db.save_memory(
+            "semantic",
+            "p6 exact match target",
+            "Short body.",
+            keywords="p6exact",
+        )
+        # Memory B: title differs, body has higher lexical overlap with query
+        # (mentions all the words multiple times)
+        verbose_id = db.save_memory(
+            "semantic",
+            "Different verbose title for P6 verification",
+            "p6 exact match target appears here. p6 exact match target also "
+            "appears here. p6 exact match target appears yet again.",
+            keywords="p6exact,verbose",
+        )
+        results = db.recall_memories(query="p6 exact match target", max_results=5)
+        ids = [r["id"] for r in results]
+        assert exact_id in ids and verbose_id in ids, (
+            f"Both memories must be returned; got {ids}"
+        )
+        # Exact title match must beat lexical overlap
+        assert ids.index(exact_id) < ids.index(verbose_id), (
+            f"Exact title match must outrank verbose lexical overlap; "
+            f"got order {ids} (exact_id={exact_id}, verbose_id={verbose_id})"
+        )
+
+    def test_exact_title_match_bonus_is_additive_with_curated(self):
+        """A curated memory with an exact title match must accumulate BOTH
+        bonuses (P5 + P6) and beat a non-curated exact-match memory."""
+        # Both have exactly-matching titles; one is curated, one is not
+        non_curated_id = db.save_memory(
+            "semantic",
+            "p5 plus p6 stack target",
+            "Body.",
+            source="auto",
+        )
+        curated_id = db.save_memory(
+            "semantic",
+            "p5 plus p6 stack target",
+            "Body.",
+            source="self_knowledge",
+        )
+        results = db.recall_memories(query="p5 plus p6 stack target", max_results=5)
+        ids = [r["id"] for r in results]
+        assert curated_id in ids and non_curated_id in ids
+        assert ids.index(curated_id) < ids.index(non_curated_id), (
+            f"Curated + exact-match memory must beat non-curated exact-match; "
+            f"got order {ids}"
+        )
+
+    # ── P2: Focus coverage split (Cognos knowledge_base.cpp:589-591) ──
+
+    def test_focus_coverage_helper_metadata_weighted_higher(self):
+        """_focus_coverage weights metadata (title+keywords, 0.65) above
+        content (0.35) — a title-only match must outscore a body-only match."""
+        qtoks = ["alpha", "beta"]
+        title_only = db._focus_coverage(qtoks, "alpha beta title", "", "")
+        body_only = db._focus_coverage(qtoks, "", "alpha beta body text", "")
+        both = db._focus_coverage(qtoks, "alpha beta title", "alpha beta body text", "")
+        no_match = db._focus_coverage(qtoks, "zeta eta", "gamma delta", "")
+        # Title-only: 0.65 * 1.0 + 0.35 * 0.0 = 0.65
+        assert abs(title_only - 0.65) < 1e-9
+        # Body-only: 0.65 * 0.0 + 0.35 * 1.0 = 0.35
+        assert abs(body_only - 0.35) < 1e-9
+        # Both: min(1.0, 0.65 * 1.0 + 0.35 * 1.0) = 1.0
+        assert abs(both - 1.0) < 1e-9
+        # No match: 0.0
+        assert no_match == 0.0
+        # Title beats body in the weighting
+        assert title_only > body_only
+
+    def test_focus_coverage_empty_query_returns_zero(self):
+        """_focus_coverage must return 0.0 on empty query tokens."""
+        assert db._focus_coverage([], "some title", "some content", "kw") == 0.0
+        assert db._focus_coverage(None or [], "t", "c", "k") == 0.0
+
+    def test_focus_coverage_counts_keywords_as_metadata(self):
+        """A token found only in the keywords field is metadata (weight 0.65),
+        same as a title match — NOT content (weight 0.35)."""
+        qtoks = ["keywordonly"]
+        kw_only = db._focus_coverage(qtoks, "unrelated title", "unrelated body",
+                                     "keywordonly")
+        body_only = db._focus_coverage(qtoks, "unrelated title",
+                                       "keywordonly is in body", "")
+        # kw_only path: metadata_match = 1/1 = 1.0 → 0.65; content_match = 0 → 0.0
+        assert abs(kw_only - 0.65) < 1e-9
+        # body_only path: metadata_match = 0; content_match = 1/1 → 0.35
+        assert abs(body_only - 0.35) < 1e-9
+        assert kw_only > body_only
+
+    def test_title_match_outranks_content_match_via_focus(self):
+        """End-to-end: memory with query word in TITLE must rank above
+        memory with the same query word only in CONTENT (same length, same
+        source, same freshness)."""
+        title_id = db.save_memory(
+            "semantic",
+            "p2focuscanary alpha token",  # query token is in title
+            "Short neutral body.",
+            keywords="neutral",
+            source="auto",
+        )
+        content_id = db.save_memory(
+            "semantic",
+            "Neutral title for P2",
+            "p2focuscanary alpha token appears here in body only.",
+            keywords="neutral",
+            source="auto",
+        )
+        results = db.recall_memories(query="p2focuscanary", max_results=5)
+        ids = [r["id"] for r in results]
+        assert title_id in ids and content_id in ids, (
+            f"Both P2 memories must be returned; got {ids}"
+        )
+        assert ids.index(title_id) < ids.index(content_id), (
+            f"Title-match memory must outrank content-only match after P2 port; "
+            f"got order {ids} (title_id={title_id}, content_id={content_id})"
+        )
