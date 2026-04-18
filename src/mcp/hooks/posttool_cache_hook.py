@@ -223,6 +223,26 @@ def main() -> None:
         project_dir = _project_dir_env()
         ttl = _ttl_for(tool_name)
 
+        # Phase C (2026-04-19) — size-aware write gate. For outputs
+        # above _SIZE_CEILING_BYTES (256 KB) only store when this
+        # (tool, project) has accumulated enough reuse evidence that
+        # the posterior hit probability clears _HIT_PROB_THRESHOLD
+        # (0.25). New combos sit exactly on the prior and pass, so
+        # evidence can build. Oversized outputs from combos that
+        # have produced many entries and zero hits get dropped here
+        # instead of crowding the DB and thrashing eviction.
+        bytes_out = len(output.encode("utf-8"))
+        allow, gate_reason = tool_cache.should_store(
+            tool_name, bytes_out, project_dir=project_dir
+        )
+        if not allow:
+            _log(
+                f"[cache-skip-size] {tool_name} "
+                f"{_describe_input(tool_name, tool_input)} "
+                f"size={bytes_out}B reason={gate_reason}"
+            )
+            return
+
         # The Claude posttool hook always runs from a Claude session, but defer
         # to _agent_from_env so the user can override via WIZARD_AGENT (handy for
         # testing). Default falls back to "claude" so the per-agent stats split

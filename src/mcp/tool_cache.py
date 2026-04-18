@@ -411,6 +411,21 @@ class CacheHit:
 # bumps mtime without changing content and today evicts uselessly.
 _CONTENT_HASH_BYTES_CAP = 256 * 1024
 
+# Phase C — size-aware write policy ---------------------------------------
+# Cap beyond which an output is only stored if the (tool, project) combo
+# has empirical evidence of reuse. 256 KB matches _CONTENT_HASH_BYTES_CAP
+# on purpose: above this size, we're already outside the content-hash
+# fallback lane, and a single oversized entry with a poor hit prospect
+# tends to crowd out several small high-hit-rate entries after eviction.
+_SIZE_CEILING_BYTES = 256 * 1024
+
+# Laplace-smoothed hit probability below which an oversized output is
+# dropped. Matches the uninformed prior (α/(α+β) = 1/4) so a brand-new
+# (tool, project) combination sits exactly on the threshold and the
+# first few large outputs can build evidence. Only when accumulated
+# data drives the posterior strictly below 0.25 does the gate fire.
+_HIT_PROB_THRESHOLD = 0.25
+
 
 def _read_content_hash(path: str, max_bytes: int = _CONTENT_HASH_BYTES_CAP) -> Optional[str]:
     """Return sha256 hexdigest of the file bytes, or None if the file is
@@ -833,6 +848,84 @@ def _maybe_evict() -> None:
         c.execute("PRAGMA incremental_vacuum")
     except Exception:
         pass
+
+
+def hit_prob_score(tool_name: str, project_dir: Optional[str] = None) -> float:
+    """Posterior p(hit | tool_name, project_dir) with a Laplace prior.
+
+    Phase C gate helper for the size-aware write policy in
+    posttool_cache_hook. Large outputs (>256 KB) only survive the write
+    if this score is >= _HIT_PROB_THRESHOLD (0.25). Small outputs bypass
+    the check entirely so fresh (tool, project) combinations can still
+    accumulate evidence.
+
+    Smoothing:
+      p_hit = (hits + α) / (hits + entries + α + β)
+    with α = 1, β = 3 so the uninformed prior is exactly 0.25. A brand-
+    new combination therefore sits right on the threshold — subsequent
+    observations decide whether large writes stay welcome.
+
+    ``entries`` is the count of currently-resident rows for the
+    (tool, project) pair. It's a one-sided proxy for "write events" —
+    evictions and UPSERTs collapse multiple writes into one row — but
+    it tracks the exact quantity the gate should respond to: if we
+    already wrote 20 entries and none ever hit, writing a 21st large
+    one is a net DB loss.
+
+    Excludes ``source_trust='test'`` so synthetic traffic from the test
+    suite never inflates the prior for real tools.
+    """
+    try:
+        c = _conn()
+        if project_dir:
+            norm = _normalize_path(project_dir)
+            row = c.execute(
+                """
+                SELECT COALESCE(SUM(hit_count), 0), COUNT(*)
+                FROM tool_cache
+                WHERE tool_name = ?
+                  AND project_dir = ?
+                  AND source_trust = 'prod'
+                """,
+                (tool_name, norm),
+            ).fetchone()
+        else:
+            row = c.execute(
+                """
+                SELECT COALESCE(SUM(hit_count), 0), COUNT(*)
+                FROM tool_cache
+                WHERE tool_name = ?
+                  AND source_trust = 'prod'
+                """,
+                (tool_name,),
+            ).fetchone()
+        hits, entries = (row or (0, 0))
+        hits = int(hits or 0)
+        entries = int(entries or 0)
+        alpha = 1.0
+        beta = 3.0
+        return (hits + alpha) / (hits + entries + alpha + beta)
+    except Exception:
+        # Prior-only fallback on any DB error — matches _HIT_PROB_THRESHOLD
+        # so the gate behaves as "allow" on a new combo, never spurious skip.
+        return _HIT_PROB_THRESHOLD
+
+
+def should_store(tool_name: str, bytes_out: int,
+                 project_dir: Optional[str] = None) -> tuple[bool, str]:
+    """Phase C gate for posttool_cache_hook.
+
+    Returns (allow, reason). Small outputs always pass. Oversized
+    outputs only pass when hit_prob_score meets _HIT_PROB_THRESHOLD.
+    The reason string is for telemetry / log lines; it's never shown
+    to the user.
+    """
+    if bytes_out <= _SIZE_CEILING_BYTES:
+        return True, "under_ceiling"
+    score = hit_prob_score(tool_name, project_dir)
+    if score >= _HIT_PROB_THRESHOLD:
+        return True, f"oversize_but_hit_prob={score:.3f}"
+    return False, f"oversize_low_hit_prob={score:.3f}"
 
 
 def miss_reason_stats(since_days: int = 7) -> dict:

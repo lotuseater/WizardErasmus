@@ -483,5 +483,179 @@ class InspectTests(unittest.TestCase):
         self.assertEqual(r["hit_count"], 0)
 
 
+# ---------------------------------------------------------------------------
+# Phase C — size-aware write policy
+# ---------------------------------------------------------------------------
+
+class HitProbScoreTests(unittest.TestCase):
+    """hit_prob_score returns a Laplace-smoothed posterior over
+    (tool_name, project_dir). Sits at the core of the size-aware write
+    gate in posttool_cache_hook and directly controls whether large
+    outputs survive the write."""
+
+    def setUp(self):
+        c = tool_cache._conn()
+        c.execute("DELETE FROM tool_cache")
+        c.execute("DELETE FROM cache_stats_daily")
+
+    def test_unknown_tool_returns_prior(self):
+        """Brand-new (tool, project) combo = 0 hits, 0 entries →
+        posterior = α/(α+β) = 1/4 = 0.25. Sits exactly on the gate
+        threshold so the first few big writes aren't blocked."""
+        score = tool_cache.hit_prob_score("Nonexistent-Tool", project_dir="/tmp/fresh")
+        self.assertAlmostEqual(score, 0.25, places=6)
+
+    def test_prior_matches_threshold_exactly(self):
+        """Regression guard: a fresh combo must hit the threshold
+        with == and never be rejected by should_store."""
+        score = tool_cache.hit_prob_score("Fresh-Tool")
+        self.assertEqual(score, tool_cache._HIT_PROB_THRESHOLD)
+
+    def test_entries_with_no_hits_drags_posterior_below_prior(self):
+        """After inserting 10 entries that never hit, posterior falls
+        below 0.25. This is exactly the population the size gate should
+        start refusing oversized writes from."""
+        for i in range(10):
+            key = tool_cache.canonical_key("SpammyTool", {"pattern": f"p{i}"})
+            tool_cache.put(
+                key, "SpammyTool", json.dumps({"pattern": f"p{i}"}),
+                "body" * 10, project_dir="/tmp/spammy",
+            )
+        score = tool_cache.hit_prob_score("SpammyTool", project_dir="/tmp/spammy")
+        self.assertLess(score, tool_cache._HIT_PROB_THRESHOLD)
+
+    def test_hits_drive_posterior_above_prior(self):
+        """After some entries that do hit, posterior rises above 0.25
+        → gate stays open for oversized writes. Exactly the intent of
+        the Laplace prior: reward demonstrated reuse."""
+        for i in range(3):
+            key = tool_cache.canonical_key("HittyTool", {"pattern": f"q{i}"})
+            tool_cache.put(
+                key, "HittyTool", json.dumps({"pattern": f"q{i}"}),
+                "body" * 10, project_dir="/tmp/hitty",
+            )
+            # Simulate some hits on each one
+            for _ in range(5):
+                tool_cache.get(key, tool_name_hint="HittyTool")
+        score = tool_cache.hit_prob_score("HittyTool", project_dir="/tmp/hitty")
+        self.assertGreater(score, tool_cache._HIT_PROB_THRESHOLD)
+
+    def test_project_dir_scopes_score(self):
+        """Same tool, different project: the spammy project's score
+        must not drag the fresh project's score."""
+        for i in range(10):
+            key = tool_cache.canonical_key("T", {"x": i})
+            tool_cache.put(
+                key, "T", json.dumps({"x": i}), "body" * 10,
+                project_dir="/tmp/bad_project",
+            )
+        bad = tool_cache.hit_prob_score("T", project_dir="/tmp/bad_project")
+        fresh = tool_cache.hit_prob_score("T", project_dir="/tmp/untouched_project")
+        self.assertLess(bad, tool_cache._HIT_PROB_THRESHOLD)
+        self.assertAlmostEqual(fresh, 0.25, places=6)
+
+    def test_test_trust_excluded_from_score(self):
+        """Synthetic rows (source_trust='test') must NOT inflate the
+        hit-prob posterior — only real production traffic counts."""
+        for i in range(10):
+            key = tool_cache.canonical_key("TestTrustTool", {"x": i})
+            tool_cache.put(
+                key, "TestTrustTool", json.dumps({"x": i}),
+                "body" * 10, project_dir="/tmp/tt",
+                source_trust="test",
+            )
+        score = tool_cache.hit_prob_score("TestTrustTool", project_dir="/tmp/tt")
+        self.assertAlmostEqual(score, 0.25, places=6,
+                               msg="test-trust rows must not move the posterior")
+
+
+class ShouldStoreTests(unittest.TestCase):
+    """Gate-level tests for the should_store() wrapper used by
+    posttool_cache_hook. Small outputs always pass; oversized outputs
+    only pass when hit_prob_score clears the threshold."""
+
+    def setUp(self):
+        c = tool_cache._conn()
+        c.execute("DELETE FROM tool_cache")
+        c.execute("DELETE FROM cache_stats_daily")
+
+    def test_small_output_always_stored(self):
+        """Under the 256 KB ceiling the gate never fires — even for a
+        tool with a terrible hit rate."""
+        # Pollute history for this tool
+        for i in range(20):
+            key = tool_cache.canonical_key("BadTool", {"x": i})
+            tool_cache.put(
+                key, "BadTool", json.dumps({"x": i}), "body" * 10,
+                project_dir="/tmp/badproj",
+            )
+        allow, reason = tool_cache.should_store(
+            "BadTool", bytes_out=100, project_dir="/tmp/badproj"
+        )
+        self.assertTrue(allow)
+        self.assertEqual(reason, "under_ceiling")
+
+    def test_oversize_new_tool_passes_at_prior(self):
+        """A brand-new (tool, project) combo has score == 0.25 which
+        is >= the 0.25 threshold. The first big write is allowed so
+        evidence can accrue."""
+        allow, reason = tool_cache.should_store(
+            "NewTool",
+            bytes_out=tool_cache._SIZE_CEILING_BYTES + 1,
+            project_dir="/tmp/new",
+        )
+        self.assertTrue(allow, reason)
+        self.assertIn("oversize_but_hit_prob", reason)
+
+    def test_oversize_spammy_combo_blocked(self):
+        """After 20 entries with 0 hits, posterior drops below 0.25
+        and oversized writes get dropped. This is the exact behavior
+        telemetry wants: protect the cache from tools that never reuse."""
+        for i in range(20):
+            key = tool_cache.canonical_key("SpamTool", {"x": i})
+            tool_cache.put(
+                key, "SpamTool", json.dumps({"x": i}),
+                "body" * 10, project_dir="/tmp/spam",
+            )
+        allow, reason = tool_cache.should_store(
+            "SpamTool",
+            bytes_out=tool_cache._SIZE_CEILING_BYTES + 1,
+            project_dir="/tmp/spam",
+        )
+        self.assertFalse(allow, reason)
+        self.assertIn("oversize_low_hit_prob", reason)
+
+    def test_oversize_hit_tool_passes(self):
+        """A tool with accumulated hit evidence keeps its oversized
+        writes — don't starve known-good tools."""
+        for i in range(3):
+            key = tool_cache.canonical_key("GoldTool", {"x": i})
+            tool_cache.put(
+                key, "GoldTool", json.dumps({"x": i}),
+                "body" * 10, project_dir="/tmp/gold",
+            )
+            for _ in range(5):
+                tool_cache.get(key, tool_name_hint="GoldTool")
+        allow, reason = tool_cache.should_store(
+            "GoldTool",
+            bytes_out=tool_cache._SIZE_CEILING_BYTES + 1,
+            project_dir="/tmp/gold",
+        )
+        self.assertTrue(allow, reason)
+        self.assertIn("oversize_but_hit_prob", reason)
+
+    def test_boundary_exactly_at_ceiling(self):
+        """Size == _SIZE_CEILING_BYTES is allowed (inclusive upper
+        bound). Only strictly-above triggers the gate — matches
+        _read_content_hash's inclusive cap."""
+        allow, reason = tool_cache.should_store(
+            "BoundaryTool",
+            bytes_out=tool_cache._SIZE_CEILING_BYTES,
+            project_dir="/tmp/boundary",
+        )
+        self.assertTrue(allow)
+        self.assertEqual(reason, "under_ceiling")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
