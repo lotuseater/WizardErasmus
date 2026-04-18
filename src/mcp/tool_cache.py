@@ -315,6 +315,43 @@ def _normalize_bash_command(command: str) -> str:
     return c
 
 
+def _normalize_grep_args(clean: dict) -> dict:
+    """B4 (telemetry row 4 — Grep no_entry 123/7.3%): tool-specific
+    key-normalization so semantically identical Grep calls hash to the
+    same key.
+
+    Three folds, each documented on the Grep tool surface:
+
+    1. ``-C`` is an alias for ``context``; Claude sometimes sends one
+       form, sometimes the other. Collapse to ``context``.
+    2. ``-n`` defaults to ``True``; an explicit ``-n: True`` must
+       hash identically to its absence. An explicit ``-n: False`` is
+       a real override and is preserved.
+    3. ``path`` is often a relative string (``src/mcp/hooks`` vs.
+       ``Src/MCP/Hooks``). ``_canonicalize`` only case-folds absolute
+       paths; for Grep, case-fold relative paths too on the one
+       platform (Windows) where the filesystem is case-insensitive.
+
+    Guarded to Grep only so tools with their own meaning for ``path``
+    (e.g. a user-defined MCP tool that treats ``path`` as an opaque
+    label) stay untouched.
+    """
+    out = dict(clean)
+    # (1) -C / --context alias fold
+    if "-C" in out:
+        if "context" not in out:
+            out["context"] = out["-C"]
+        out.pop("-C", None)
+    # (2) drop -n when it equals the documented default (True).
+    if out.get("-n") is True:
+        out.pop("-n", None)
+    # (3) fold relative path case on Windows.
+    p = out.get("path")
+    if isinstance(p, str) and p:
+        out["path"] = _normalize_path(p)
+    return out
+
+
 def canonical_key(tool_name: str, kwargs: dict) -> str:
     clean = {k: v for k, v in kwargs.items() if k not in _IGNORED_KEYS}
     # T2.2: fold equivalent Bash forms to the same key. Must happen before
@@ -325,6 +362,10 @@ def canonical_key(tool_name: str, kwargs: dict) -> str:
     if tool_name == "Bash" and isinstance(clean.get("command"), str):
         clean = dict(clean)
         clean["command"] = _normalize_bash_command(clean["command"])
+    # B4: Grep-specific key folds. Applied before _canonicalize so the
+    # normalized `path` survives the generic absolute-path rewriter.
+    if tool_name == "Grep":
+        clean = _normalize_grep_args(clean)
     canon = {"tool": tool_name, "args": _canonicalize(clean)}
     blob = json.dumps(canon, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()

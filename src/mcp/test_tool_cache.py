@@ -48,6 +48,71 @@ class CanonicalKeyTests(unittest.TestCase):
         k2 = tool_cache.canonical_key("X", {"b": 2, "a": 1})
         self.assertEqual(k1, k2)
 
+    # ----- B4: Grep-specific canonicalization (telemetry row 4) -----
+
+    def test_grep_minus_C_folds_to_context(self):
+        """The Grep tool doc lists -C as an alias for `context`; both
+        forms must hash to the same key."""
+        k1 = tool_cache.canonical_key("Grep", {"pattern": "foo", "context": 3})
+        k2 = tool_cache.canonical_key("Grep", {"pattern": "foo", "-C": 3})
+        self.assertEqual(k1, k2)
+
+    def test_grep_minus_C_yields_to_explicit_context(self):
+        """If both `-C` and `context` are provided, the canonical form
+        wins (we drop the alias, keep the documented key)."""
+        k1 = tool_cache.canonical_key("Grep", {"pattern": "foo", "context": 5})
+        k2 = tool_cache.canonical_key(
+            "Grep", {"pattern": "foo", "context": 5, "-C": 99}
+        )
+        self.assertEqual(k1, k2)
+
+    def test_grep_minus_n_default_dropped(self):
+        """`-n: True` is the documented default for Grep; its presence
+        must not produce a different cache key."""
+        k1 = tool_cache.canonical_key("Grep", {"pattern": "bar"})
+        k2 = tool_cache.canonical_key("Grep", {"pattern": "bar", "-n": True})
+        self.assertEqual(k1, k2)
+
+    def test_grep_minus_n_false_preserved(self):
+        """`-n: False` is an explicit override and must be part of the
+        key — otherwise cached output with line numbers would satisfy
+        a caller that explicitly asked for no line numbers."""
+        k1 = tool_cache.canonical_key("Grep", {"pattern": "bar"})
+        k2 = tool_cache.canonical_key("Grep", {"pattern": "bar", "-n": False})
+        self.assertNotEqual(k1, k2)
+
+    def test_grep_relative_path_case_folded_on_windows(self):
+        """Relative Grep paths differing only by case must fold to the
+        same key on Windows. On POSIX this is a no-op (case matters)."""
+        k1 = tool_cache.canonical_key("Grep", {"pattern": "x", "path": "src/mcp/hooks"})
+        k2 = tool_cache.canonical_key("Grep", {"pattern": "x", "path": "Src/MCP/Hooks"})
+        if sys.platform == "win32":
+            self.assertEqual(k1, k2)
+        else:
+            self.assertNotEqual(k1, k2)
+
+    def test_grep_backslash_path_folded_to_forward(self):
+        """`src\\mcp` and `src/mcp` describe the same subtree on Windows
+        and must hash identically for Grep."""
+        if sys.platform != "win32":
+            self.skipTest("slash normalization is Windows-only")
+        k1 = tool_cache.canonical_key("Grep", {"pattern": "x", "path": r"src\mcp"})
+        k2 = tool_cache.canonical_key("Grep", {"pattern": "x", "path": "src/mcp"})
+        self.assertEqual(k1, k2)
+
+    def test_grep_normalization_guarded_to_grep_tool(self):
+        """A non-Grep tool sending `path` / `-C` / `-n` must be untouched.
+        This keeps the fold from leaking into user-defined MCP tools
+        whose `path` is an opaque label, not a filesystem path."""
+        # -C stays distinct on a non-Grep tool
+        k1 = tool_cache.canonical_key("Other", {"pattern": "x", "context": 3})
+        k2 = tool_cache.canonical_key("Other", {"pattern": "x", "-C": 3})
+        self.assertNotEqual(k1, k2)
+        # -n: True stays part of the key on non-Grep
+        k3 = tool_cache.canonical_key("Other", {"pattern": "x"})
+        k4 = tool_cache.canonical_key("Other", {"pattern": "x", "-n": True})
+        self.assertNotEqual(k3, k4)
+
     def test_cache_dir_prefers_codex_tool_cache_env(self):
         with mock.patch.dict(os.environ, {
             "WIZARD_TOOL_CACHE_DIR": "",
