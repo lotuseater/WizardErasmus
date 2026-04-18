@@ -16,6 +16,10 @@ _BASH_WHITELIST = (
     "git stash list", "git worktree list", "git remote -v",
     "git config --list", "git config --get",
     "git describe", "git rev-parse", "git tag",
+    # B1 (telemetry row 1 — Bash disabled_for_tool 732/43.2%): pure read-only
+    # enumeration, analogous to `ls` but Git-scoped; used in code archaeology
+    # workflows. No path escape because the output is git's index view only.
+    "git ls-files", "git ls-tree",
     "ls ", "dir ", "pwd", "pwd\n",
     "rg ", "rg --files",
     # PowerShell read-only probes — Codex uses these heavily on Windows
@@ -153,8 +157,13 @@ def _log(msg: str) -> None:
         pass
 
 
+# B1 (telemetry row 1 — Bash disabled_for_tool 732/43.2%): accept both
+# ``cd X && cmd`` and ``cd X ; cmd`` separators. The capture is applied
+# once, so `cd X ; cmd ; rm` → `cmd ; rm` — and the residual `;` keeps
+# the command in ``_BASH_DANGEROUS_SUBSTR``'s blocked set. Safety
+# unchanged; cacheable surface widens to the semicolon form.
 _CD_PREFIX_RE = re.compile(
-    r'^cd\s+(?:"[^"]*"|\'[^\']*\'|\S+)\s*&&\s*(.+)$'
+    r'^cd\s+(?:"[^"]*"|\'[^\']*\'|\S+)\s*(?:&&|;)\s*(.+)$'
 )
 
 # Safe read-only pipe suffixes: ` | head|tail|wc <flags/nums>`. We don't

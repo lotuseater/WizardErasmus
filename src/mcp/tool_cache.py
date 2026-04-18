@@ -290,8 +290,12 @@ _IGNORED_KEYS = frozenset({"description", "rerun"})
 # mirrors hooks.cache_config._normalize_bash_for_cache — keep them in
 # sync when either end changes.
 import re as _re
+# B1 (telemetry row 1 — Bash disabled_for_tool 732/43.2%): mirror the
+# semicolon-separator extension from hooks/cache_config.py. Must stay in
+# sync with that module's _CD_PREFIX_RE — canonical_key and the hook's
+# classifier both apply this prefix-strip.
 _CD_PREFIX_RE = _re.compile(
-    r'^cd\s+(?:"[^"]*"|\'[^\']*\'|\S+)\s*&&\s*(.+)$'
+    r'^cd\s+(?:"[^"]*"|\'[^\']*\'|\S+)\s*(?:&&|;)\s*(.+)$'
 )
 _SAFE_PIPE_RE = _re.compile(
     r'^(.+?)\s*\|\s*(?:head|tail|wc)(?:\s+[\-\w]+)*\s*$'

@@ -31,6 +31,23 @@ class BashNormalizationTests(unittest.TestCase):
         self.assertTrue(self.cc._classify_bash("cd /tmp && git status"))
         self.assertTrue(self.cc._classify_bash('cd "C:/Users/Oleh/proj" && git status'))
 
+    def test_cd_semicolon_prefix_stripped_for_classifier(self):
+        # B1 (telemetry row 1 — Bash disabled_for_tool 732/43.2%): the
+        # semicolon separator is how bash-style `cd X ; cmd` arrives from
+        # Claude's tool surface when the model writes a shell-ish one-liner.
+        # Must classify as cacheable after prefix strip, same as `&&`.
+        self.assertTrue(self.cc._classify_bash("cd /tmp ; git status"))
+        self.assertTrue(self.cc._classify_bash('cd "C:/Users/Oleh/proj" ; git status'))
+        self.assertTrue(self.cc._classify_bash("cd /tmp/foo ; git log --oneline | head -20"))
+
+    def test_git_ls_files_and_ls_tree_classified(self):
+        # B1 additions to the read-only whitelist. Pure index reads, no
+        # filesystem mutation. Include both a bare invocation and flagged
+        # variants Claude has run in the wild.
+        self.assertTrue(self.cc._classify_bash("git ls-files"))
+        self.assertTrue(self.cc._classify_bash("git ls-files --cached"))
+        self.assertTrue(self.cc._classify_bash("git ls-tree HEAD --name-only"))
+
     def test_safe_pipe_suffix_stripped_for_classifier(self):
         self.assertTrue(self.cc._classify_bash("git log | tail -40"))
         self.assertTrue(self.cc._classify_bash("git status | wc -l"))
@@ -44,7 +61,15 @@ class BashNormalizationTests(unittest.TestCase):
     def test_dangerous_command_still_rejected_after_strip(self):
         # `cd /x && rm -rf /` normalizes to `rm -rf /` — still blocked.
         self.assertFalse(self.cc._classify_bash("cd /x && rm -rf /"))
-        # `git status ; rm` normalizes without changes; `;` still in danger substr.
+        # B1: the semicolon-form must apply the same danger-substring gate.
+        # `cd /x ; rm -rf /` normalizes to `rm -rf /` — still blocked by `rm `.
+        self.assertFalse(self.cc._classify_bash("cd /x ; rm -rf /"))
+        # Residual semicolon after one-shot strip still trips danger substr.
+        # `cd /x ; git status ; rm -rf /` → `git status ; rm -rf /` (still has `;`).
+        self.assertFalse(
+            self.cc._classify_bash("cd /x ; git status ; rm -rf /")
+        )
+        # `git status ; rm` has no cd prefix — strip never runs; `;` remains.
         self.assertFalse(self.cc._classify_bash("git status ; rm -rf /"))
         # `grep X file > out.txt` — `>` is dangerous even with safe-looking left.
         self.assertFalse(self.cc._classify_bash("git status > out.txt"))
