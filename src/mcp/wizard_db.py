@@ -37,6 +37,14 @@ RETROACTIVE_LINK_THRESHOLD = float(os.environ.get(
     "WIZARD_RETROACTIVE_LINK_THRESHOLD", "0.70"))
 RETROACTIVE_LINK_TOP_K = int(os.environ.get("WIZARD_RETROACTIVE_LINK_TOP_K", "5"))
 
+# ── T3.2: Neighbor-support reranking (Cognos P3) ──
+# After primary scoring in recall_memories, give each top-N candidate a small
+# bonus proportional to the scores of its graph neighbors that are also in
+# the top-N. Lets well-connected candidates edge past isolated ones.
+NEIGHBOR_RERANK_ENABLED = os.environ.get("WIZARD_NEIGHBOR_RERANK", "1") != "0"
+NEIGHBOR_RERANK_ALPHA = float(os.environ.get("WIZARD_NEIGHBOR_RERANK_ALPHA", "0.10"))
+NEIGHBOR_RERANK_TOP_N = int(os.environ.get("WIZARD_NEIGHBOR_RERANK_TOP_N", "30"))
+
 # ── P4: Low-signal query term filter (Cognos knowledge_base.cpp:523-530) ──
 # These English tokens dilute IDF-weighted scoring without contributing meaning.
 # Stripped from `query_words` before scoring, with fallback to original tokens
@@ -1001,6 +1009,71 @@ def _retroactive_link(conn, new_rowid: int, emb: Optional[bytes],
         return 0
 
 
+def _neighbor_rerank(conn, scored: list,
+                     alpha: float = None,
+                     top_n: int = None) -> None:
+    """T3.2 neighbor-support reranking.
+
+    Within the top-N of `scored`, each candidate receives a score boost
+    proportional to the scores of its graph neighbors that are *also* in the
+    top-N. Mutates `scored` in place (updates `_score`, records the boost in
+    `_score_breakdown`) and re-sorts.
+
+    Why bounded to top-N: only "coherent neighborhoods" in the current
+    retrieval window should compound. A well-connected but off-topic memory
+    shouldn't be pulled up just because its neighbors are off-topic too.
+    """
+    if not NEIGHBOR_RERANK_ENABLED or not scored:
+        return
+    if alpha is None:
+        alpha = NEIGHBOR_RERANK_ALPHA
+    if top_n is None:
+        top_n = NEIGHBOR_RERANK_TOP_N
+
+    top = scored[:top_n]
+    ids = [int(m["id"]) for m in top if "id" in m]
+    if len(ids) < 2:
+        return
+    score_by_id = {int(m["id"]): float(m.get("_score", 0.0))
+                   for m in top if "id" in m}
+
+    placeholders = ",".join("?" * len(ids))
+    try:
+        rows = conn.execute(
+            f"SELECT source_id, target_id, weight FROM memory_edges "
+            f"WHERE source_id IN ({placeholders}) "
+            f"  AND target_id IN ({placeholders})",
+            (*ids, *ids)
+        ).fetchall()
+    except Exception:
+        return
+    if not rows:
+        return
+
+    support = {mid: 0.0 for mid in score_by_id}
+    for r in rows:
+        src = int(r["source_id"])
+        tgt = int(r["target_id"])
+        w = float(r["weight"])
+        # Candidate `src` is boosted by the in-set score of its neighbor `tgt`.
+        if src in score_by_id and tgt in score_by_id:
+            support[src] += w * score_by_id[tgt]
+
+    changed = False
+    for m in top:
+        mid = int(m.get("id", -1))
+        s = support.get(mid, 0.0)
+        if s > 0:
+            boost = alpha * s
+            m["_score"] = round(float(m.get("_score", 0.0)) + boost, 6)
+            bd = m.setdefault("_score_breakdown", {})
+            bd["neighbor_support"] = round(s, 4)
+            bd["neighbor_boost"] = round(boost, 4)
+            changed = True
+    if changed:
+        scored.sort(key=lambda x: x.get("_score", 0.0), reverse=True)
+
+
 def save_memory(memory_type: str, title: str, content: str,
                 category: str = None, keywords: str = None,
                 confidence: float = 0.8, project_scope: str = None,
@@ -1128,7 +1201,9 @@ def save_schema_memory(schema_type: str, canonical_statement: str,
     if roles:
         content_parts.append(f"Roles: {', '.join(roles)}")
     content = "\n".join(content_parts)
-    keywords = ",".join(_unique_list([schema_type, domain_scope, *roles]))
+    keywords = ",".join(
+        v for v in _unique_list([schema_type, domain_scope, *roles]) if v
+    )
 
     with get_db(db_path) as conn:
         existing = conn.execute(
@@ -1620,6 +1695,7 @@ def recall_memories(query: str = None, memory_type: str = None,
                     scored.append(m)
 
                 scored.sort(key=lambda m: m["_score"], reverse=True)
+                _neighbor_rerank(conn, scored)
                 results = scored[:max_results]
                 _update_access(conn, results, now)
                 return results
@@ -1856,6 +1932,7 @@ def recall_memories(query: str = None, memory_type: str = None,
 
         # Sort by computed score descending, take top N
         scored.sort(key=lambda m: m["_score"], reverse=True)
+        _neighbor_rerank(conn, scored)
         results = scored[:max_results]
         _update_access(conn, results, now)
         return results
@@ -2472,12 +2549,144 @@ def memory_centrality(top_n: int = 10, db_path: str = None) -> list[dict]:
         return [dict(r) for r in rows]
 
 
+# ── Relation-schema induction: auto-create reusable schemas during consolidation ──
+# Mirrors the Cognos MemoryConsolidator pattern (cross_repo_relational_schema_plan,
+# Wizard Phase 2→3). When the same relation cue appears in >= _SCHEMA_MIN_EXAMPLES
+# distinct memories within a scope, we induce a schema/<relation> row and link
+# contributing memories as schema_example edges. Conservative: uses cue markers,
+# not LLM inference; thresholds keep induction above the noise floor.
+_SCHEMA_INDUCTION_MARKERS = {
+    "depends_on": ["depends on", "requires", "needs ", "blocked by", "relies on"],
+    "causes": ["causes", "leads to", "results in", "breaks", "triggers"],
+    "fixed_by": ["fixed by", "solved by", "resolved with", "workaround for",
+                 "mitigated by", "patched by"],
+    "conflicts_with": ["conflicts with", "incompatible with", "diverges from",
+                       "mismatch between"],
+    "enables": ["enables", "allows", "unlocks", "makes possible"],
+    "explains": ["explains why", "accounts for", "because", "reason is"],
+}
+_SCHEMA_INDUCTION_CANONICAL_STATEMENT = {
+    "depends_on": "One thing depends on another when the first cannot function without the second.",
+    "causes": "One event causes another when its occurrence produces the second as an effect.",
+    "fixed_by": "A problem is fixed by a change when that change removes the failure condition.",
+    "conflicts_with": "Two artifacts conflict when applying both violates an invariant.",
+    "enables": "A capability enables an outcome when it removes a precondition barrier.",
+    "explains": "An explanation accounts for an observation by giving a sufficient cause or rule.",
+}
+_SCHEMA_INDUCTION_ROLE_LABELS = {
+    "depends_on": ["dependent", "dependency"],
+    "causes": ["cause", "effect"],
+    "fixed_by": ["problem", "remedy"],
+    "conflicts_with": ["party_a", "party_b"],
+    "enables": ["capability", "outcome"],
+    "explains": ["explanation", "observation"],
+}
+_SCHEMA_INDUCTION_MIN_EXAMPLES = 2
+_SCHEMA_INDUCTION_MAX_EXAMPLES = 5
+_SCHEMA_INDUCTION_WINDOW_DAYS = 60
+
+
+def induce_relation_schemas(db_path: str = None,
+                            window_days: int = _SCHEMA_INDUCTION_WINDOW_DAYS,
+                            min_examples: int = _SCHEMA_INDUCTION_MIN_EXAMPLES,
+                            max_examples: int = _SCHEMA_INDUCTION_MAX_EXAMPLES) -> dict:
+    """Scan recent memories for recurring relation cues and induce schemas.
+
+    Returns per-relation counts: {"depends_on": {"created": 1, "updated": 0,
+    "examples": 3}, ...}. Conservative: requires >= min_examples distinct
+    memories to create/update a schema. Idempotent via save_schema_memory's
+    canonical upsert.
+    """
+    now_ms = int(time.time() * 1000)
+    window_ms = window_days * 86400000
+    summary: dict = {"relations": {}, "schemas_created": 0, "schemas_updated": 0,
+                     "examples_linked": 0}
+
+    # 1. Collect recent memories (episodic + semantic + procedural). Skip
+    #    memories that already *are* schemas so we don't feed induction back
+    #    into itself.
+    with get_db(db_path) as conn:
+        rows = conn.execute(
+            "SELECT id, title, content, project_scope, memory_type "
+            "FROM structured_memory "
+            "WHERE memory_type != 'schema' "
+            "AND (category IS NULL OR category != 'relation_schema') "
+            "AND last_accessed >= ? "
+            "LIMIT 500",
+            (now_ms - window_ms,)
+        ).fetchall()
+
+    # 2. Bucket memory IDs per relation based on cue hits.
+    per_relation: dict = {}  # relation -> {scope -> set(memory_id)}
+    for row in rows:
+        m = dict(row)
+        haystack = f"{m.get('title') or ''} {m.get('content') or ''}".lower()
+        if not haystack.strip():
+            continue
+        scope = (m.get("project_scope") or "").strip() or None
+        for relation, cues in _SCHEMA_INDUCTION_MARKERS.items():
+            if not any(cue in haystack for cue in cues):
+                continue
+            per_relation.setdefault(relation, {}).setdefault(scope, set()).add(m["id"])
+
+    # 3. For each (relation, scope) bucket above threshold, upsert a schema.
+    for relation, by_scope in per_relation.items():
+        for scope, example_ids in by_scope.items():
+            if len(example_ids) < min_examples:
+                continue
+            examples = sorted(example_ids)[:max_examples]
+            canonical = _SCHEMA_INDUCTION_CANONICAL_STATEMENT.get(
+                relation, f"Generalized {relation} relation between two entities.")
+            roles = list(_SCHEMA_INDUCTION_ROLE_LABELS.get(relation, ["left", "right"]))
+            pattern = f"{roles[0]} {relation} {roles[1]}"
+            existing_before = None
+            try:
+                existing_rows = None
+                with get_db(db_path) as conn:
+                    existing_rows = conn.execute(
+                        "SELECT memory_id FROM schema_memories "
+                        "WHERE schema_type = ? AND canonical_statement = ?",
+                        (relation, canonical)
+                    ).fetchall()
+                existing_before = existing_rows[0]["memory_id"] if existing_rows else None
+            except Exception:
+                existing_before = None
+
+            schema = save_schema_memory(
+                schema_type=relation,
+                canonical_statement=canonical,
+                relation_pattern=pattern,
+                roles=roles,
+                positive_examples=examples,
+                domain_scope=scope,
+                project_scope=scope,
+                confidence=0.68,
+                provenance=["consolidator:auto_induced"],
+                source="schema_induction",
+                db_path=db_path,
+            )
+            if not schema:
+                continue
+            bucket = summary["relations"].setdefault(relation, {
+                "created": 0, "updated": 0, "examples": 0})
+            bucket["examples"] += len(examples)
+            summary["examples_linked"] += len(examples)
+            if existing_before is None:
+                bucket["created"] += 1
+                summary["schemas_created"] += 1
+            else:
+                bucket["updated"] += 1
+                summary["schemas_updated"] += 1
+    return summary
+
+
 def consolidate_memories(db_path: str = None) -> dict:
     """Memory consolidation (like sleep).
     1. Strengthen frequently co-activated edges
     2. Promote high-use episodic → semantic
     3. Prune orphan low-confidence nodes
-    4. Decay weak edges"""
+    4. Decay weak edges
+    5. Induce relation schemas from recurring cue patterns"""
     stats = {"promoted": 0, "pruned_orphans": 0, "decayed_edges": 0, "merged": 0}
     now = int(time.time() * 1000)
     day_ms = 86400000
@@ -2522,6 +2731,13 @@ def consolidate_memories(db_path: str = None) -> dict:
 
         # 4. Delete very weak edges
         conn.execute("DELETE FROM memory_edges WHERE weight < 0.05")
+
+    # 5. Induce relation schemas outside the write txn so save_schema_memory
+    #    can open its own connection without nested-tx contention.
+    try:
+        stats["schema_induction"] = induce_relation_schemas(db_path=db_path)
+    except Exception as exc:
+        stats["schema_induction"] = {"error": str(exc)}
 
     return stats
 

@@ -70,6 +70,10 @@ class RetroactiveLinkingTests(unittest.TestCase):
             os.remove(self.db_path)
         except OSError:
             pass
+        for key in ("WIZARD_DB", "WIZARD_RETROACTIVE_LINKING",
+                    "WIZARD_RETROACTIVE_LINK_THRESHOLD",
+                    "WIZARD_RETROACTIVE_LINK_TOP_K"):
+            os.environ.pop(key, None)
 
     def _get_edges(self, memory_id: int):
         with self.wizard_db.get_db(self.db_path) as conn:
