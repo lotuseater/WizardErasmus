@@ -1284,14 +1284,14 @@ def cmd_type_text(hwnd, text, *flags):
             })
             return
         time.sleep(0.1)
-        typing_method = "send_keys"
+        typing_method = "clipboard_paste"
         try:
-            pw_send_keys(text, with_spaces=True, pause=0.01)
-        except Exception:
-            typing_method = "clipboard_paste"
             _clipboard_set(text)
             time.sleep(0.05)
             pw_send_keys("^v")  # Ctrl+V
+        except Exception:
+            typing_method = "send_keys"
+            pw_send_keys(text, with_spaces=True, pause=0.01)
         time.sleep(0.05)
         after_capture = _maybe_capture_action(
             hwnd,
@@ -1325,11 +1325,21 @@ def cmd_get_cursor():
 
 
 def _clipboard_set(text):
-    """Set clipboard text. Uses clip.exe for reliability."""
-    proc = subprocess.Popen(["clip.exe"], stdin=subprocess.PIPE)
-    # clip.exe expects UTF-16LE with BOM on Windows
-    proc.communicate(input=(b"\xff\xfe" + text.encode("utf-16-le")))
-    proc.wait()
+    """Set clipboard text without leaking a BOM into the stored content."""
+    result = subprocess.run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-Command",
+            "Set-Clipboard -Value ([Console]::In.ReadToEnd())",
+        ],
+        input=text,
+        text=True,
+        capture_output=True,
+        timeout=5,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or "Set-Clipboard failed")
 
 
 def _clipboard_get():
@@ -1338,7 +1348,7 @@ def _clipboard_get():
         ["powershell.exe", "-NoProfile", "-Command", "Get-Clipboard"],
         capture_output=True, text=True, timeout=5
     )
-    return result.stdout.rstrip("\r\n")
+    return result.stdout.rstrip("\r\n").lstrip("\ufeff")
 
 
 def cmd_clipboard_get():

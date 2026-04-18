@@ -25,6 +25,11 @@ if os.path.exists(TEST_DB):
 import wizard_db as db
 import wizard_mcp_server as mcp
 
+# Pin both modules to the temp DB even when this file is imported after other
+# test modules that already initialized wizard_db.
+db.DEFAULT_DB_PATH = TEST_DB
+mcp._db = db
+
 # Force subprocess path even if dab_inline was loaded by a prior test module
 mcp._HAS_DAB_INLINE = False
 
@@ -32,6 +37,9 @@ mcp._HAS_DAB_INLINE = False
 @pytest.fixture(autouse=True)
 def clean_db():
     """Reset DB between tests."""
+    os.environ["WIZARD_DB"] = TEST_DB
+    db.DEFAULT_DB_PATH = TEST_DB
+    mcp._db = db
     db.init_db()
     with db.get_db() as conn:
         conn.execute("DELETE FROM structured_memory")

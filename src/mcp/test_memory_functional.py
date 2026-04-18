@@ -175,12 +175,15 @@ class TestSalienceFloor(_TempDBMixin, unittest.TestCase):
             db_path=self.db_path,
         )
 
-        # Age it 90 days
+        # Age it 90 days and force a high decay rate so the salience-floor path
+        # is still exercised under the newer Cognos-style retention formula.
         old_time = now_ms - 90 * day_ms
         with wizard_db.get_db(self.db_path) as conn:
             conn.execute(
-                "UPDATE structured_memory SET last_accessed = ?, created_at = ? WHERE id = ?",
-                (old_time, old_time, mid),
+                "UPDATE structured_memory "
+                "SET last_accessed = ?, created_at = ?, decay_rate = ? "
+                "WHERE id = ?",
+                (old_time, old_time, 0.1, mid),
             )
 
         # The freshness score should be floored at 0.3 due to high confidence
@@ -188,8 +191,9 @@ class TestSalienceFloor(_TempDBMixin, unittest.TestCase):
             row = conn.execute("SELECT * FROM structured_memory WHERE id = ?", (mid,)).fetchone()
         m = dict(row)
         raw_freshness = wizard_db._freshness_score(m, now_ms, day_ms)
-        # With strength=30, exp(-90/30) = exp(-3) ≈ 0.0498
-        # But the salience floor in recall should clamp it to 0.3
+        # With decay_rate=0.1 and strength=30, both the Cognos and Ebbinghaus
+        # terms are exp(-9) / exp(-3) territory, so the recall-time salience
+        # floor should be what keeps the memory meaningfully retrievable.
 
         # Verify the raw freshness IS low
         self.assertLess(raw_freshness, 0.1, f"Raw freshness should be very low for 90-day-old memory, got {raw_freshness:.4f}")

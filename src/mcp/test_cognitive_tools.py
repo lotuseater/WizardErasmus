@@ -37,6 +37,11 @@ if os.path.exists(TEST_DB):
 import wizard_db as db
 import wizard_mcp_server as mcp
 
+# Pin both modules to the temp DB even when this file is imported after other
+# test modules that already initialized wizard_db.
+db.DEFAULT_DB_PATH = TEST_DB
+mcp._db = db
+
 
 @pytest.fixture(autouse=True)
 def clean_db():

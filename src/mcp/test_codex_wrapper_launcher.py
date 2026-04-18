@@ -1,6 +1,7 @@
 import json
 import os
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -81,7 +82,7 @@ def test_main_execs_wrapper_with_loaded_env(monkeypatch, tmp_path):
         raise AssertionError("expected fake execvpe to terminate main")
 
     assert captured["executable"] == "python3"
-    assert captured["command"][1].endswith("src/mcp/codex_cli_wrapper.py")
+    assert Path(captured["command"][1]) == codex_wrapper_launcher.WRAPPER_PATH
     assert captured["command"][2:] == ["exec", "Reply with exactly: alive"]
     assert captured["env"]["WIZARD_CODEX_BINARY"] == "/tmp/wizard"
     assert captured["env"]["WIZARD_CODEX_CONFIG"] == "/tmp/config.yaml"

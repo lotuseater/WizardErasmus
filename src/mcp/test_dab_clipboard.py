@@ -15,35 +15,38 @@ import dab
 
 
 class _FakeProc:
-    def __init__(self):
-        self.communicated = None
-        self.wait_called = False
-
-    def communicate(self, input=None):
-        self.communicated = input
-        return (b"", b"")
-
-    def wait(self):
-        self.wait_called = True
-        return 0
+    pass
 
 
-def test_clipboard_set_writes_utf16le_with_bom(monkeypatch):
-    fake = _FakeProc()
+def test_clipboard_set_uses_powershell_without_bom(monkeypatch):
+    calls = {}
 
-    def fake_popen(args, stdin=None):
-        assert args == ["clip.exe"]
-        return fake
+    def fake_run(args, input=None, text=None, capture_output=None, timeout=None):
+        calls["args"] = args
+        calls["input"] = input
+        calls["text"] = text
+        calls["capture_output"] = capture_output
+        calls["timeout"] = timeout
+        return type("FakeCompleted", (), {"returncode": 0, "stderr": ""})()
 
-    monkeypatch.setattr(dab.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(dab.subprocess, "run", fake_run)
     dab._clipboard_set("Wizard")
-    assert fake.communicated == (b"\xff\xfe" + "Wizard".encode("utf-16-le"))
-    assert fake.wait_called
+    assert calls["args"] == [
+        "powershell.exe",
+        "-NoProfile",
+        "-Command",
+        "Set-Clipboard -Value ([Console]::In.ReadToEnd())",
+    ]
+    assert calls["input"] == "Wizard"
+    assert calls["text"] is True
+    assert calls["capture_output"] is True
+    assert calls["timeout"] == 5
 
 
-def test_cmd_type_text_prefers_literal_send_keys(monkeypatch):
+def test_cmd_type_text_prefers_clipboard_paste(monkeypatch):
     payload = {}
     send_calls = []
+    clipboard_calls = []
 
     monkeypatch.setattr(dab, "_require_pywinauto", lambda: None)
     monkeypatch.setattr(dab, "_is_own_window", lambda hwnd: False)
@@ -51,11 +54,13 @@ def test_cmd_type_text_prefers_literal_send_keys(monkeypatch):
     monkeypatch.setattr(dab, "_verify_foreground_target", lambda hwnd: {"ok": True})
     monkeypatch.setattr(dab, "_maybe_capture_action", lambda *args, **kwargs: None)
     monkeypatch.setattr(dab.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(dab, "_clipboard_set", lambda text: clipboard_calls.append(text))
     monkeypatch.setattr(dab, "pw_send_keys", lambda text, **kwargs: send_calls.append((text, kwargs)))
     monkeypatch.setattr(dab, "j", lambda result: payload.update(result))
 
     dab.cmd_type_text(123, "Wizard Open Automation")
 
     assert payload["status"] == "ok"
-    assert payload["typing_method"] == "send_keys"
-    assert send_calls == [("Wizard Open Automation", {"with_spaces": True, "pause": 0.01})]
+    assert payload["typing_method"] == "clipboard_paste"
+    assert clipboard_calls == ["Wizard Open Automation"]
+    assert send_calls == [("^v", {})]
