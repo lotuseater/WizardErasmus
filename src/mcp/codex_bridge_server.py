@@ -130,6 +130,16 @@ def _run_binary(args: list[str]) -> dict[str, Any]:
     return payload
 
 
+def _normalize_input_schema(schema: Any) -> dict[str, Any]:
+    if not isinstance(schema, dict):
+        return {"type": "object", "properties": {}}
+
+    normalized = dict(schema)
+    if normalized.get("type") == "object" and normalized.get("properties") is None:
+        normalized["properties"] = {}
+    return normalized
+
+
 def _load_tools() -> list[dict[str, Any]]:
     global _tool_cache
     if _tool_cache is not None:
@@ -142,7 +152,7 @@ def _load_tools() -> list[dict[str, Any]]:
         tool_list.append({
             "name": tool.get("name", ""),
             "description": tool.get("description", ""),
-            "inputSchema": tool.get("input_schema", {}),
+            "inputSchema": _normalize_input_schema(tool.get("input_schema", {})),
         })
     _tool_cache = _filter_tools(tool_list)
     return _tool_cache
@@ -243,13 +253,15 @@ def main():
         try:
             if method == "initialize":
                 _handle_initialize(request_id)
+            elif method == "notifications/initialized":
+                continue
             elif method == "tools/list":
                 _handle_tools_list(request_id)
             elif method == "tools/call":
                 _handle_tools_call(request_id, params)
             elif method == "ping":
                 _respond(request_id, {})
-            else:
+            elif request_id is not None:
                 _respond_error(request_id, -32601, f"Method not found: {method}")
         except Exception as exc:
             _respond_error(request_id, -32000, str(exc))

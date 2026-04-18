@@ -12,12 +12,10 @@
     "wizard-codex-rollout": {
       "command": "python",
       "args": [
-        "/Users/oleh/Documents/GitHub/Wizard_Erasmus/src/mcp/codex_bridge_server.py"
+        "src/mcp/codex_bridge_server.py"
       ],
       "env": {
-        "WIZARD_CODEX_ALLOWED_TOOLS": "kb_status,search_symbols,smart_context,recall_lessons",
-        "WIZARD_CODEX_BINARY": "/Users/oleh/Documents/GitHub/Wizard_Erasmus/build-host/wizard_erasmus",
-        "WIZARD_CODEX_CONFIG": "/Users/oleh/Documents/GitHub/Wizard_Erasmus/.wizard_tool_rollout/codex_preflight/wizard.rollout.config.yaml"
+        "WIZARD_CODEX_ALLOWED_TOOLS": "kb_status,search_symbols,smart_context,recall_lessons"
       }
     }
   }

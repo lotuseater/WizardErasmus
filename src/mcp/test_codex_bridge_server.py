@@ -29,6 +29,24 @@ def test_load_tools_applies_filter(monkeypatch):
     assert [tool["name"] for tool in tools] == ["kb_status"]
 
 
+def test_load_tools_normalizes_object_schema_without_properties(monkeypatch):
+    monkeypatch.delenv("WIZARD_CODEX_ALLOWED_TOOLS", raising=False)
+    monkeypatch.setattr(bridge, "_tool_cache", None)
+    monkeypatch.setattr(bridge, "_run_binary", lambda args: {
+        "tools": [
+            {
+                "name": "kb_status",
+                "description": "status",
+                "input_schema": {"type": "object", "properties": None},
+            },
+        ]
+    })
+
+    tools = bridge._load_tools()
+
+    assert tools[0]["inputSchema"] == {"type": "object", "properties": {}}
+
+
 def test_handle_tools_call_rejects_unlisted_tool(monkeypatch):
     monkeypatch.setenv("WIZARD_CODEX_ALLOWED_TOOLS", "kb_status")
     responses = []
@@ -90,3 +108,32 @@ def test_run_binary_passes_config_flag(monkeypatch, tmp_path):
 
     assert payload["success"] is True
     assert captured["command"][:3] == [str(binary), "--config", str(config)]
+
+
+def test_main_ignores_initialized_notification(monkeypatch):
+    messages = iter([
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+    ])
+    responses = []
+
+    def fake_read_message():
+        try:
+            return next(messages)
+        except StopIteration:
+            raise EOFError
+
+    monkeypatch.setattr(bridge, "_read_message", fake_read_message)
+    monkeypatch.setattr(bridge, "_write_message", lambda message: responses.append(message))
+
+    bridge.main()
+
+    assert responses == [{
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "wizard-codex-bridge", "version": "1.0.0"},
+        },
+    }]
