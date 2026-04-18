@@ -24,3 +24,10 @@
 
 ## Remaining Follow-Up
 - Repo-wide disk cleanup is still a manual review task for untracked user files that are not clearly Team App-generated scratch.
+
+## Cache And Memory Policy (Codex + Claude)
+- Shared tool cache now supports both Claude and Codex sessions through compatible env resolution (`CODEX_PROJECT_DIR`/`CLAUDE_PROJECT_DIR` and shared cache-dir overrides).
+- Only deterministic read-only tool outputs are cached (Read, Grep, Glob, strict Bash whitelist, selected read-only MCP calls).
+- Codex-heavy read shells are first-class cache targets: `rg`, `rg --files`, `Get-Content`, and `Get-ChildItem` (without pipes/redirection).
+- Never cache mutating tool calls, dangerous shell commands, or side-effecting MCP tools.
+- History import reads both Claude and Codex local session roots and extracts only high-signal memory candidates plus repeated file/tool hints for cache warming.

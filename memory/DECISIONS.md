@@ -33,3 +33,15 @@ Sources: Microsoft OpenClaw safety blog, OWASP AI Agent Security Cheat Sheet, No
 - Plan approval is intentionally a short Wizard↔Fenrus exchange with strict round and bullet limits
 - Fenrus has explicit authority to challenge weak plans, redirect or stop workers, require stronger verification, or take over a fix and then report the correction back to the worker
 - Wizard and Fenrus are expected to audit each other periodically and say directly when one of them is missing a risk or pushing the wrong approach
+
+
+## 2026-04-16: Codex local-history cache artifact
+- Persist Codex-only cache hints to `data/codex_cache_hints.json` as an artifact generated from local `~/.codex/*` histories.
+- Normalize command families to reduce cache key drift (`rg` -> `rg -n`, `Get-Content` -> `get-content -path`, `Get-ChildItem` -> `get-childitem`).
+- Whitelist only read-only Codex shell patterns for cache reuse; keep pipe/redirection/compound-command blocks as non-cacheable.
+
+## 2026-04-16: Codex cache/memory parity with Claude
+- Cache/env resolution is agent-neutral: Codex and Claude both resolve project scope and user-level cache directories without breaking existing Claude defaults.
+- Safety policy is unchanged: cache only deterministic read-only outputs; keep dangerous-command exclusions and fail-open hook behavior.
+- History import now includes Codex local roots (`~/.codex/sessions`, `~/.codex/archived_sessions`, `~/.codex/history.jsonl`) to mine reusable high-signal memory candidates.
+- Importer emits repeated file/tool hints as cache-warming candidates to reduce token/latency on common lookup paths.

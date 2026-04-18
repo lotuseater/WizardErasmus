@@ -396,6 +396,42 @@ Before executing potentially destructive actions, call `assess_action`:
 - If `should_execute == False` → **STOP and ask the user**
 - `confidence_check` now automatically includes action risk assessment
 
+### Structural Over Advisory (2026-04-17 Cognos insight)
+
+The biggest architectural lesson from the Cognos port: **advisory hooks have ~0% effectiveness**.
+
+- **Advisory hook** (e.g., `cognitive_pulse_hook` injecting `additionalContext`): The model SEES
+  the recommendation and is free to ignore it. Prior analysis: 1,223 pulses, 0 downstream tool
+  calls. Claude ignores advisory recommendations ~100% of the time when they compete with the
+  user's actual request.
+- **Structural hook** (e.g., `commit_guard_hook`, `test_guard_hook`, `pretool_cache_hook`): The
+  hook BLOCKS or DOES the action itself via `hookSpecificOutput` — the model cannot route around
+  it. This is the only pattern that actually changes behavior system-wide.
+- **Design rule**: If you want a cognitive operation to happen on every X event, put it in a
+  hook that self-executes (writes to DB directly, not injects advice). "Remind Claude to call
+  save_memory" does not work; "hook that calls save_memory itself when it sees Edit/Write" does.
+
+This insight applies cross-project to any Claude deployment that wants to enforce policy.
+
+### Verify Before Declaring Done (Self-Honesty Protocol)
+
+Never mark work complete based on code inspection alone. A correct-looking implementation may
+not actually run. Before saying "done":
+
+1. **Trigger the feature** (call the function, run the test, exercise the hook)
+2. **Observe the side effect** (DB row appears, cache entry created, log line written)
+3. **Check a counter-example** (second call should be cached; different input should not hit cache)
+4. **Look for stale documentation** — if a file's docstring says DEPRECATED but the feature is
+   writing 1,998 rows to the DB, the docstring is lying. Correct the docstring.
+
+Lessons from 2026-04-17 infrastructure audit:
+- `trace_logger_hook` docstring said "DEPRECATED, not registered" — but it was registered in
+  `settings.local.json` and had written 1,998 `context_type='trace'` rows. Docstring fixed.
+- Cache hit verification: called `mcp__wizard__project_detect` twice; second call returned
+  `{status: "Cached tool result reused"}` — structural proof the matcher fix works.
+- `_seed_self_knowledge` verification: ran it, saw idempotency flag; second call returned
+  `{status: "skipped"}` — structural proof it runs once per session.
+
 ### Epistemic Status Protocol (Know vs. Believe)
 
 Memories have epistemic status: `known`, `believed`, `suspected`, `disproven`, `superseded`.

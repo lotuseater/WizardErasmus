@@ -28,9 +28,12 @@ All Wizard paths are rooted at `C:/Users/Oleh/Documents/GitHub/Wizard_Erasmus/`.
 |--------|-------|
 | DONE (ported in prior sessions) | 6 |
 | DONE (ported 2026-04-17, P4 / P5 / P6 / P2 / P8) | 5 |
-| PENDING (recommended next work) | 2 |
+| PENDING (recommended next work — P1, P3, P7) | 3 |
 | DECIDED-NO (explored, not worth porting) | 3 |
 | **Total candidates** | **17** |
+
+_Count note (2026-04-17 synthesis close): prior versions of this table said 2
+PENDING, but the body of §2 lists three (P1, P3, P7). Corrected above._
 
 **2026-04-17 update (third pass — discovered during E2E verification)**:
 **P8 (word-boundary negation in contradiction detector) now DONE.** Discovered

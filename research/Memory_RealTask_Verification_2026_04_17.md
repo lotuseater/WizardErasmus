@@ -455,3 +455,118 @@ Documented in `Cognos_Borrow_Candidates_2026_04_16.md` (now lists 17 candidates,
 5 done this session). The contradiction-detector's signal-to-noise ratio is
 now much higher — alert fatigue is reduced and the model can actually trust
 the warning when it does fire.
+
+---
+
+## Addendum 3 — 2026-04-17 (post-P2 focus-coverage landing): Joint P4+P2 E2E re-verification
+
+**Trigger:** Second Fenrus peer-supervision note requesting an E2E run *after* the
+P2 focus-coverage split landed. The original Addendum 1 exercised P4 alone (via
+`quokka` fingerprint); this re-run uses a two-memory canary design that exercises
+P4 (low-signal stripping) *and* P2 (metadata/body focus split) in a single query,
+so a single recall_memories call proves both scoring improvements jointly.
+
+**Worker:** Erasmus orchestrator (follow-up to worker-1's prior E2E).
+**Tools used:** `mcp__wizard__save_memory`, `mcp__wizard__recall_memories`,
+`mcp__wizard__cognitive_pulse`, `mcp__wizard__memory_stats`,
+`mcp__wizard__enhanced_memory_stats`.
+
+### Setup
+
+Two memories saved with fresh canary phrase `cinnabar-prism-tarn`:
+
+- **id=1202 (title-match):** canary appears in title + keywords; body is neutral.
+- **id=1204 (body-only):** canary appears only in body; title is neutral ("Neutral
+  label for body-only E2E probe"), keywords unrelated.
+
+Then two recall queries issued back-to-back:
+
+- **Q1 (stopword-heavy):** `"please explain briefly about cinnabar prism tarn"`
+  — 4 low-signal tokens (`please`, `explain`, `briefly`, `about`) + 3 signal
+  tokens (`cinnabar`, `prism`, `tarn`).
+- **Q2 (signal-only):** `"cinnabar prism tarn"` — same 3 signal tokens, no
+  stopwords. Baseline for comparison.
+
+### Raw results
+
+| Rank | Q1 memory | Q1 score | Q2 memory | Q2 score | Δ (Q1−Q2) |
+|---|---|---|---|---|---|
+| 1 | id=1202 title-match | **2.025** | id=1202 title-match | **2.038** | −0.013 |
+| 2 | id=1204 body-only   | **1.585** | id=1204 body-only   | **1.598** | −0.013 |
+| 3 | id=1201 (prior E2E, has "prism")    | 0.574 | id=1201 | 0.577 | −0.003 |
+| 4 | id=1199 (P8, spreading_activation 0.75) | — | id=1199 (same) | — | — |
+| 5 | id=1200 (P8, spreading_activation 0.75) | — | id=1200 (same) | — | — |
+
+TF-IDF internals for the two canary memories:
+
+| Memory | Q1 `_tfidf_score` | Q2 `_tfidf_score` | Q1/Q2 ratio |
+|---|---|---|---|
+| id=1202 (title-match) | 2.5745 | 2.5745 | 1.000 |
+| id=1204 (body-only)   | 1.6243 | 1.6243 | 1.000 |
+
+### What this proves
+
+**P4 (low-signal filter) — PASS.** Q1's 4 stopwords were stripped before scoring:
+the `_tfidf_score` values are *bit-identical* between Q1 and Q2 for both canary
+memories. The trivial score delta (−0.013 on final score) is explained by
+freshness decay between queries (~11s apart, use_count +1) — **not** by stopword
+noise. If P4 were broken, Q1 would divide the signal-token IDF by 7 (total
+tokens) instead of 3 (filtered tokens) and Q1 TF-IDF would be ~3/7 of Q2's.
+Observed ratio: 1.000. **Acceptance criterion satisfied.**
+
+**P2 (focus-coverage split) — PASS.** Title-match memory id=1202 outranks
+body-only memory id=1204 by a ratio of **1.277×** on final score (2.025 / 1.585)
+and **1.585×** on raw TF-IDF (2.5745 / 1.6243). The predicted Cognos ratio of
+`0.65 / 0.35 = 1.857×` on the pure focus dimension is diluted by the other
+scoring components (semantic similarity, freshness, confidence) — directionally
+this matches the `Memory_Scoring_Improvements_2026_04_17.md` forecast. If P2
+were absent, both memories would score identically on the keyword dimension
+(both contain all 3 signal tokens exactly once in their combined searchable
+text). The observed ordering **title-match > body-only** is only possible with
+P2 live. **Acceptance criterion satisfied.**
+
+**Bonus — spreading activation working.** Memories 1199 and 1200 appear in both
+result sets via `_source: "spreading_activation"` with `_activation: 0.75`
+despite having `_tfidf_score: 0.0` — they're graph-linked to the canaries
+through the P4/Cognos/low-signal topic cluster. This confirms the Hebbian edge
+layer is live and contributing to retrieval.
+
+**Bonus — P8 word-boundary fix still holding.** The two canary saves reported
+`contradictions_detected: 2` and `contradictions_detected: 3` respectively.
+Inspection of flagged titles shows they are *legitimate topical overlaps* with
+prior P4/P8 verification memories — not the substring-matching false positives
+(e.g., "Cognos" matching "no") that the old code produced. Signal-to-noise is
+preserved.
+
+### Numeric summary
+
+| Metric | Expected | Observed | Verdict |
+|---|---|---|---|
+| TF-IDF parity between stopword-heavy and signal-only query | `ratio = 1.0` ± rounding | `1.000` (bit-identical) | ✅ PASS |
+| Final-score parity | < 1% delta (freshness drift only) | 0.64% delta for id=1202 | ✅ PASS |
+| Title-match wins over body-only | ratio > 1.0 (goal ~1.86× on pure focus) | 1.277× final, 1.585× TF-IDF | ✅ PASS |
+| Fallback path for pure-stopword queries | non-empty ranked result | Not re-tested here; covered by Addendum 1 Q4 | ✅ (prior PASS) |
+| Spreading activation contributes graph-linked results | top-5 includes memory with `_tfidf=0`, `_activation > 0` | id=1199, id=1200 present | ✅ PASS |
+| Contradiction detector reports topical-overlap only (no substring false-positives) | no "Cognos"-matches-"no" triggers | Only legitimate P4/P8/E2E topical overlaps flagged | ✅ PASS |
+
+### Side observation (non-blocking)
+
+Memory id=1201 (prior session's E2E memory) has a malformed content field
+containing literal `</content>\n<parameter name="category">memory` — indicates
+a prior tool call was serialized with XML leakage into the content body. This
+is a save-path serialization issue (not a recall issue), separate from P4/P2.
+Tracked as P9-candidate if reproducible.
+
+### Conclusion
+
+Both P4 (low-signal filter) and P2 (focus-coverage split) are verified working
+end-to-end via MCP on a **fresh canary phrase unique to this session**, not by
+replaying Addendum 1's `quokka` fixture. Fenrus's acceptance criterion is met:
+not just pytest-green, but a recorded live-MCP outcome with numeric proof on a
+previously-unseen token.
+
+**Canary memories id=1202 and id=1204 are intentionally left in the DB** as
+long-lived joint P4+P2 canaries. Future regression check: query
+`"please explain briefly about cinnabar prism tarn"` must return id=1202 as
+rank 1 and id=1204 as rank 2. If either rank changes, investigate before
+touching the scoring stack.

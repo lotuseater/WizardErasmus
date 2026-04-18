@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""SessionStart hook — structurally runs the session_start workflow.
+
+Before this hook existed, CLAUDE.md told Claude: "call
+`run_cognitive_workflow(workflow='session_start')` at the start of every
+session." That is advisory — the model sees the instruction, decides whether
+to comply, and usually ignores it when the user's first message competes for
+attention.
+
+This hook makes it structural. On SessionStart it:
+- clears stale working memory
+- fires embedding model warmup (daemon thread)
+- seeds self-knowledge memories (idempotent)
+- checks MagicHat messages
+- enumerates open impasses
+- reports compiled procedure counts
+- emits a compact additionalContext block so the model sees the results
+  without having to call the MCP tool itself
+
+Fail-open: any exception exits 0 with no output. A broken hook must never
+block session startup.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+# Load MCP server deps but disable the heavy sentence-transformers model in
+# the hook subprocess — warmup_async() will start it in a detached daemon.
+os.environ.setdefault("WIZARD_HOOK", "1")
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
+
+def _safe_dump(obj, max_chars: int = 1200) -> str:
+    try:
+        text = json.dumps(obj, indent=2, default=str)
+    except Exception:
+        text = str(obj)
+    if len(text) > max_chars:
+        return text[: max_chars - 40] + "\n... (truncated)"
+    return text
+
+
+def _build_context(results: dict, elapsed_ms: int) -> str:
+    lines = [
+        "Session start hook fired — the following was executed automatically,",
+        "you don't need to call `run_cognitive_workflow(session_start)` again:",
+        "",
+    ]
+
+    if results.get("self_knowledge", {}).get("status") == "ok":
+        sk = results["self_knowledge"]
+        lines.append(
+            f"- self_knowledge: seeded (tools={sk.get('tools_seeded', 0)}, "
+            f"projects={sk.get('projects_seeded', 0)}, "
+            f"antipatterns={sk.get('antipatterns_seeded', 0)})"
+        )
+    elif results.get("self_knowledge", {}).get("status") == "skipped":
+        lines.append("- self_knowledge: already seeded this session")
+
+    warm = results.get("embedding_warmup") or {}
+    if warm.get("started"):
+        lines.append("- embedding model: warmup thread started (first recall will be warm)")
+
+    mh = results.get("magichat") or {}
+    msgs = mh.get("messages") or []
+    if msgs:
+        lines.append(f"- MagicHat: {len(msgs)} unread message(s). "
+                     f"Check via `check_magichat_messages()`.")
+    else:
+        lines.append("- MagicHat: no unread messages")
+
+    impasses = results.get("open_impasses") or []
+    if impasses:
+        lines.append(f"- open impasses ({len(impasses)}):")
+        for imp in impasses:
+            lines.append(f"    - {imp.get('goal', '?')} — stuck on: {imp.get('stuck', '?')}")
+
+    procs = results.get("compiled_procedures")
+    if isinstance(procs, int):
+        lines.append(f"- compiled procedures in DB: {procs}")
+
+    rm = results.get("recent_memories") or {}
+    recent = rm.get("memories") or []
+    if recent:
+        lines.append(f"- recent episodic memories ({len(recent)}):")
+        for m in recent[:3]:
+            title = m.get("title") or "(untitled)"
+            lines.append(f"    - {title[:80]}")
+
+    lines.append("")
+    lines.append(f"(hook took {elapsed_ms}ms — structural, not advisory)")
+    return "\n".join(lines)
+
+
+def _run() -> dict:
+    try:
+        import wizard_mcp_server as wms  # type: ignore
+    except Exception as exc:
+        return {"error": f"wizard_mcp_server import failed: {exc}"}
+
+    try:
+        return wms.tool_run_cognitive_workflow({
+            "workflow": "session_start",
+            "task_description": "session_start hook",
+        })
+    except Exception as exc:
+        return {"error": f"session_start workflow failed: {exc}"}
+
+
+def main() -> None:
+    try:
+        _ = sys.stdin.read()  # drain but don't use — SessionStart event payload unused
+    except Exception:
+        pass
+
+    started = time.time()
+    try:
+        results = _run()
+    except Exception:
+        sys.exit(0)
+
+    elapsed_ms = int((time.time() - started) * 1000)
+    if results.get("error"):
+        sys.exit(0)
+
+    context = _build_context(results, elapsed_ms)
+    payload = {
+        "hookSpecificOutput": {
+            "hookEventName": "SessionStart",
+            "additionalContext": context,
+        }
+    }
+    try:
+        print(json.dumps(payload))
+    except Exception:
+        pass
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()

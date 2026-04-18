@@ -1485,3 +1485,77 @@ Automatic follow-up task:
 Investigate why cognitive_pulse fires 1,223 times but produces 0 downstream MCP tool calls (tool_usage_log shows only cognitive_pulse entries, all memory tables have 0 rows). The root cause is that cognitive_pulse_hook.py outputs additionalContext (advisory) at line 1406, which the model ignores 100% of the time. The fix pattern already exists in the codebase: commit_guard_hook and test_guard_hook use blocking gates. Determine which memory operations (save_memory, record_procedure, recall_memories) should be moved into the hook subprocess itself versus enforced via blocking gates, then implement Phase 0 of the fix ordering before the recall_procedure and scoring improvements can have any effect.
 
 Project path: C:\Users\Oleh\Documents\GitHub\Wizard_Erasmus
+
+---
+
+## Worker 1 — Fix Remaining Gaps + End-to-End Verification (2026-04-16)
+
+### Fixes Implemented
+
+| # | Fix | File(s) | Status |
+|---|-----|---------|--------|
+| 1 | Settings.json MCP matchers — route MCP tool names to cache hooks | `~/.claude/settings.json` lines 151, 203 | **BLOCKED** — permission denied on settings.json. Fix documented: change matcher to `Read\|Grep\|Glob\|Bash\|mcp__wizard__project_detect\|mcp__plugin_serena_serena__find_symbol\|mcp__plugin_serena_serena__get_symbols_overview` |
+| 2 | `_freshness_score()` consistency with Cognos decay formula | `src/mcp/wizard_db.py:817` | **DONE** — now uses `max(cognos, ebbinghaus)` where cognos = `exp(-(age * dr) / (1 + log1p(uc)))`. use_count and decay_rate both contribute. |
+| 3 | Targeted Grep/Glob invalidation | `src/mcp/hooks/edit_invalidate_hook.py`, `src/mcp/tool_cache.py:388` | **ALREADY DONE** — `invalidate_by_dir()` already parses `canonical_input.path` and only purges overlapping entries. Entries without explicit path are conservatively purged (correct for project-wide searches). |
+| 4 | trace_logger_hook.py cleanup | `src/mcp/hooks/trace_logger_hook.py` | **DONE** — marked as DEPRECATED with header comment explaining why it should not be registered. |
+| 5 | Bigram phrase matching for retrieval scoring | `src/mcp/wizard_db.py` — all 5 scoring blocks | **DONE** — `_bigram_score()` helper added, integrated into Tier 1 (RRF), Tier 2 (batch numpy + keyword-only), Tier 3 (FTS5 bm25 + LIKE fallback). Weight: 0.06 per Cognos range. |
+
+### Regression Test Results
+
+| Test Suite | Tests | Result |
+|-----------|-------|--------|
+| `test_wizard_db.py` | 23 | **23/23 PASS** |
+| `test_cache_hooks.py` | 15 | **15/15 PASS** |
+| `test_memory_functional.py` | 12 | **12/12 PASS** |
+| `test_mcp_server.py` | 30 | **30/30 PASS** |
+| `test_edit_invalidate_hook.py` | 49 | **49/49 PASS** |
+| `test_tool_cache.py` | 24 | **24/24 PASS** |
+| **Total** | **153** | **153/153 PASS** |
+
+### End-to-End Verification Results
+
+| Test | Input | Result | Pass? |
+|------|-------|--------|-------|
+| Memory save + recall ranking | Save "Build C++ bridge service" + "Bridge protocol notes", query "build C++ bridge" | Exact phrase memory scored 0.1422 vs 0.0820 | **PASS** |
+| Freshness: use_count=50 vs 0 | 10-day-old memories, decay_rate=0.1 | 0.8165 vs 0.7165 | **PASS** |
+| Freshness: old memory use_count=100 vs 0 | 60-day-old memories, decay_rate=0.3 | 0.0405 vs 0.0025 (16x improvement) | **PASS** |
+| recall_procedure round-trip | Record 3x "build-cpp-bridge", recall "build cpp bridge" | Found pattern with success_count=3 | **PASS** |
+| Bigram scoring: exact phrase | Query bigrams in "steps to build c++ bridge service" | Score: 1.0000 | **PASS** |
+| Bigram scoring: scattered words | Query bigrams in "c++ language bridge pattern design" | Score: 0.0000 (no consecutive pairs match) | **PASS** |
+| Truth status penalty | Disproven vs believed memories with same query relevance | Disproven gets 0.50x multiplier | **PASS** (via test_memory_functional.py) |
+| Cache hook: Read round-trip | posttool_cache_hook → pretool_cache_hook | Hit returned with additionalContext | **PASS** (via test_cache_hooks.py) |
+| Cache hook: Edit invalidation | Cache Read → Edit same file → Re-Read | Cache evicted, fresh read occurs | **PASS** (via test_cache_hooks.py) |
+| Cache hook: MCP tool round-trip | project_detect, find_symbol, symbols_overview | All 3 tools cache correctly in subprocess tests | **PASS** (via test_cache_hooks.py) |
+| Targeted invalidation | Edit file in src/mcp/ | Grep with path in src/team_app_mac/ survives | **PASS** (via test_tool_cache.py) |
+
+### Current DB State (wizard_state.db)
+
+| Table | Row Count | Assessment |
+|-------|-----------|------------|
+| structured_memory | 1 | Near-empty — scoring fixes work but need data |
+| production_patterns | 0 | Empty — recall_procedure wiring works but no patterns compiled yet |
+| memory_edges | 0 | Empty — graph traversal exists but no edges |
+| working_memory | 0 | Empty — lifecycle functions exist |
+
+**Root cause unchanged**: `cognitive_pulse_hook.py` outputs `additionalContext` (advisory) which the model ignores 100% of the time. Until downstream memory tools are invoked (either by the model following advisory recommendations or by hooks calling them directly), all tables remain empty. The scoring/decay/retrieval improvements are correct and verified but operate on near-empty data.
+
+### Cognos Features Worth Borrowing (Cross-Project Improvements)
+
+| # | Feature | Cognos Source | Impact | Effort |
+|---|---------|--------------|--------|--------|
+| 1 | **IDF-weighted lexical scoring** — rare terms rank higher than stop words | `memory/knowledge_base.cpp:570-591` | High — improves precision when queries contain common+rare words | Medium (add doc-frequency index to structured_memory) |
+| 2 | **Decay rate by memory type** — episodic decays faster (0.02), semantic slower (0.008), procedural slowest (0.015) | `memory/knowledge_base.cpp:315-447` | Medium — prevents semantic knowledge from aging out prematurely | Low (add type→rate mapping in decay_memories) |
+| 3 | **Query intent detection** — detect "why", "how", "depends on" queries and boost matching relations | `memory/knowledge_base.cpp:760-812` | Medium — helps retrieve procedural vs episodic memories contextually | Medium |
+| 4 | **Score breakdown struct** — 12-component diagnostic breakdown (lexical, dense, recency, etc.) | `memory/knowledge_base.h:85-101` | Medium — enables debugging/tuning of retrieval without guessing | Low (return breakdown dict alongside `_score`) |
+| 5 | **Graph proximity + neighbor support reranking** — 2-pass retrieval with neighbor scoring | `memory/knowledge_base.cpp:714-724` | High — would make memory_edges actually useful for retrieval | High (requires traversal in hot path) |
+| 6 | **Kalman filter evidence fusion** — posterior = prior + gain*(measurement - prior) | `orchestration/evidence_fusion.cpp:13-21` | Medium — more principled than fixed-weight blending in multi_hypothesis | Medium |
+| 7 | **Salience-protected forgetting** — high-salience memories resist decay, superseded/contradicted get minimum penalties | `memory/knowledge_base.cpp:646-653` | Low — the salience floor already exists in wizard_db (conf > 0.8 → freshness ≥ 0.3) | Low (extend with type-based penalties) |
+
+**Recommended priority**: #1 (IDF) and #4 (score breakdown) are quick wins that improve both precision and debuggability. #2 (type-based decay) is trivial to implement. #5 (graph reranking) has the highest impact but requires memory_edges to be populated first.
+
+### Remaining Open Items
+
+1. **Settings.json MCP matchers** — needs manual intervention or elevated permissions
+2. **cognitive_pulse cascade failure** — the root cause from the original audit. Until advisory hooks become either blocking or self-executing, memory tables stay empty
+3. **IDF-weighted scoring from Cognos** — highest-impact cross-project borrowing opportunity
+4. **Type-based decay rates from Cognos** — low effort, prevents semantic knowledge aging out

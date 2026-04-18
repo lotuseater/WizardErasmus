@@ -404,8 +404,22 @@ def _get_conversation_context(cwd: str) -> tuple[str, str, str]:
             if role == "assistant" and not last_assistant:
                 last_assistant = text
             elif role == "user" and len(user_messages) < 3:
-                # Skip very short system/interrupt messages and hook feedback
-                if len(text) > 3 and not text.startswith("[Request") and not text.startswith("Stop hook feedback:"):
+                # Skip very short system/interrupt messages, hook feedback,
+                # and team-app peer-supervision notes (which arrive as
+                # user-role messages but originate from a peer leader,
+                # not the actual user — treating them as user prods causes
+                # false-positive Stop blocks).
+                head = text[:300]
+                is_peer_note = (
+                    text.startswith("Peer supervision note from")
+                    or "Current phase:" in head
+                    or "Peer leader state:" in head
+                    or "Current supervisee state:" in head
+                )
+                if (len(text) > 3
+                        and not text.startswith("[Request")
+                        and not text.startswith("Stop hook feedback:")
+                        and not is_peer_note):
                     user_messages.append(text)
             if last_assistant and len(user_messages) >= 2:
                 break

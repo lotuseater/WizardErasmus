@@ -382,12 +382,15 @@ def load_jsonl_turns(jsonl_path: str, last_n: int = 20) -> list[dict]:
                         continue
                     content = ""
                     raw = msg.get("content", "")
+                    # Cap at 5000 chars: enough headroom for the
+                    # premature_stop_hook 1200-char gate to be reachable
+                    # while still bounding memory for hook execution.
                     if isinstance(raw, str):
-                        content = raw[:500]
+                        content = raw[:5000]
                     elif isinstance(raw, list):
                         for block in raw:
                             if isinstance(block, dict) and block.get("type") == "text":
-                                content = block.get("text", "")[:500]
+                                content = block.get("text", "")[:5000]
                                 break
                     if content and len(content) > 5:
                         turns.append({"role": role, "content": content})
