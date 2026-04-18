@@ -100,4 +100,26 @@ TEST(TeamShellPreviewTest, LeavesChatTranscriptEmptyUntilConversationStarts) {
     EXPECT_FALSE(preview.summary.empty());
 }
 
+TEST(TeamShellPreviewTest, PreservesUnicodeChatInPreviewTranscript) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.run_mode = TeamRunMode::Simple;
+    wf.chat_lines = {
+        ChatLine{.sender = L"User", .text = L"Привіт, перевір будь ласка чат.", .color = 0, .plan_related = false},
+        ChatLine{.sender = L"Erasmus", .text = L"Unicode має лишитися читабельним.", .color = 0, .plan_related = false},
+    };
+
+    const SessionPreview preview = team_app::buildSessionPreview({
+        .wf = wf,
+        .backend_label = "preview-shell",
+    });
+
+    const std::string user_line =
+        team_app::wideToUtf8Portable(L"User: Привіт, перевір будь ласка чат.");
+    const std::string erasmus_line =
+        team_app::wideToUtf8Portable(L"Erasmus: Unicode має лишитися читабельним.");
+    EXPECT_NE(preview.chat_transcript.find(user_line), std::string::npos);
+    EXPECT_NE(preview.chat_transcript.find(erasmus_line), std::string::npos);
+}
+
 } // namespace

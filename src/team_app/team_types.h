@@ -14,6 +14,8 @@
 #include <string_view>
 #include <vector>
 
+#include "platform_utils.h"
+
 namespace team_app {
 
 // ── Enums ─────────────────────────────────────────────────────────
@@ -821,18 +823,9 @@ inline std::string displayNameForAgentIdUtf8(std::string_view agent_id) {
     return std::string(agent_id);
 }
 
-// Narrow a wstring to UTF-8 (only safe for ASCII content; used for agent labels).
+// Narrow a wstring to real UTF-8 so shared previews/shells preserve Unicode chat.
 inline std::string toUtf8(const std::wstring& ws) {
-    std::string s;
-    s.reserve(ws.size());
-    for (wchar_t ch : ws) {
-        if (ch < 128) {
-            s.push_back(static_cast<char>(ch));
-        } else {
-            s += "\xEF\xBF\xBD"; // Use U+FFFD so non-ASCII input stays valid UTF-8.
-        }
-    }
-    return s;
+    return wideToUtf8Portable(ws);
 }
 
 inline void appendUniqueScope(std::vector<std::string>& scopes, const std::string& scope) {
