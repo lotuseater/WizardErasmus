@@ -297,5 +297,35 @@ def test_unrecognized_shell_returns_none(isolated_cache):
     assert bridge.pretool_lookup(event) is None
 
 
+# ---------------------------------------------------------------------------
+# 8. B2 attribution: Codex bridge misses land under the canonicalized
+#    tool, not 'unknown'
+# ---------------------------------------------------------------------------
+
+def test_codex_bridge_miss_attributes_to_named_tool(isolated_cache, tmp_path):
+    """B2 (telemetry row 3 — unknown no_entry 181/10.7%): before this
+    fix, codex_cache_bridge.pretool_lookup called tool_cache.get(key)
+    with no tool_name_hint, so every Codex miss got bucketed under
+    `tool_name='unknown'`. With the hint propagated, a Codex
+    `Get-Content` miss must land under `Read`.
+    """
+    tool_cache, bridge = isolated_cache
+    f = tmp_path / "attr_target.py"
+    f.write_text("# attribution\n" + "q" * 300)
+
+    event = _codex_shell_event(f"Get-Content -Path {f}")
+    miss = bridge.pretool_lookup(event)
+    assert miss is None  # cache is empty, so this is a genuine miss
+
+    report = tool_cache.miss_reason_stats(since_days=1)
+    # Miss must be attributed to `Read`, not `unknown`.
+    assert "Read" in report["per_tool"], report
+    assert report["per_tool"]["Read"].get("no_entry", 0) >= 1, report
+    # And `unknown` must not have grown from this Codex call.
+    assert report["per_tool"].get("unknown", {}).get("no_entry", 0) == 0, (
+        f"Codex pretool_lookup must not leak into 'unknown' bucket: {report}"
+    )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

@@ -89,6 +89,32 @@ class MissReasonTests(unittest.TestCase):
         self.assertGreaterEqual(report["by_reason"]["no_entry"], 1)
         self.assertEqual(report["by_reason"]["ttl_expired"], 0)
 
+    def test_get_without_hint_attributes_to_unknown(self):
+        """B2 regression guard: get() without tool_name_hint records
+        a miss under 'unknown'. This is the bucket telemetry row 3
+        (unknown no_entry 181/10.7%) was feeding — B2 removes the
+        last caller that left the hint off, so 'unknown' should now
+        only come from code paths that genuinely lack a tool name.
+        """
+        self.assertIsNone(self.tc.get("absent-no-hint"))
+        report = self.tc.miss_reason_stats(since_days=1)
+        self.assertIn("unknown", report["per_tool"])
+        self.assertIn("no_entry", report["per_tool"]["unknown"])
+
+    def test_get_with_hint_attributes_to_named_tool(self):
+        """Dual of the above: a hinted get() miss must NOT fall into
+        'unknown' — it lands under the named tool, which is how the
+        Codex bridge now behaves after B2."""
+        self.assertIsNone(self.tc.get("absent-with-hint", tool_name_hint="Grep"))
+        report = self.tc.miss_reason_stats(since_days=1)
+        self.assertIn("Grep", report["per_tool"])
+        self.assertIn("no_entry", report["per_tool"]["Grep"])
+        # And the hinted call must not have leaked into 'unknown'.
+        unknown = report["per_tool"].get("unknown", {}).get("no_entry", 0)
+        named = report["per_tool"]["Grep"]["no_entry"]
+        self.assertGreaterEqual(named, 1)
+        self.assertEqual(unknown, 0)
+
 
 class SessionScopeTests(unittest.TestCase):
 

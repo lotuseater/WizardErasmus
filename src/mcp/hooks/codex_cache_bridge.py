@@ -168,7 +168,12 @@ def pretool_lookup(event: dict) -> Optional[dict]:
         if not _should_cache(tool_name, tool_input):
             return None
         key = tool_cache.canonical_key(tool_name, tool_input)
-        hit = tool_cache.get(key)
+        # B2 (telemetry row 3 — unknown no_entry 181/10.7%): the Codex
+        # pretool bridge was the only production get() path not
+        # passing tool_name_hint, so every Codex miss recorded with
+        # tool_name='unknown'. Attribute by the canonicalized tool so
+        # the miss_reason_stats breakdown matches real traffic.
+        hit = tool_cache.get(key, tool_name_hint=tool_name)
         if hit is None:
             _log(
                 f"[cache-miss] codex {tool_name} "
