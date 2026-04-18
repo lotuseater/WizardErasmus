@@ -247,3 +247,63 @@ over time without opening a SQLite shell.
 Memory store, Beta-binomial, memory_audit scheduling, and metaphor
 relations are Worker 2's territory. This lane does not touch
 `src/mcp/wizard_db.py` or anything memory-side.
+
+## Addendum — baseline contamination notice (2026-04-19, post-W2 cache_clear)
+
+After this document was written, Worker 2 invoked `mcp__wizard__cache_clear`
+twice during their lane (no `tool_name=` filter, no `confirm_full_clear`
+gate — see episodic memory id 10315 for the destructive-default writeup).
+A re-run of `cache_stats(since_days=7, include_test=false)` at the start
+of Worker 1's Phase B work returned the following:
+
+| metric                              | this doc's baseline | post-W2 re-check |
+|-------------------------------------|--------------------:|-----------------:|
+| window hits                         | 51                  | 57               |
+| window misses                       | 322                 | 374              |
+| total miss-reason rows              | 1693                | 1782             |
+| **prod live entries (per_tool sum)**| **72**              | **10**           |
+| cumulative hits in live entries     | 20                  | 0                |
+| per_tool snapshot                   | Read 56 / Grep 8 / Glob 3 / Bash 5 | Read 9 / Glob 1 |
+
+The daily counters (`cache_stats_daily.hits/misses`) survived because they
+are append-only aggregations, not row scans of `tool_cache`. The live-entry
+view above (the Phase C size-policy denominator and the natural input to any
+hit-rate before/after measurement) did not — every surviving entry is from
+the verifying session itself, age ≤ 325 s, hit_count = 0.
+
+**Implication for Phase B acceptance criteria.** The "row 1 drops > 50 %,
+row 3 drops to near zero, overall hit-rate moves into 25–35 %" target in
+the previous section was written against the 72-entry / 13.67 %-hit-rate
+state above the line. A naive re-run of `cache_stats` after Phase B lands
+will instead compare against a near-empty cache and either over-credit or
+under-credit the canonicalization work depending on how warmup races the
+measurement window.
+
+**Adjusted protocol** (do this BEFORE measuring Phase B impact):
+
+1. After all 5 Phase B commits land, **do not** measure immediately.
+2. Run a 4-hour real-use warmup window (the same one called out in the
+   "Definition of done" section, but now mandatory rather than nominal).
+3. Re-snapshot per-tool live entries with the prod-only query in
+   "Exact queries used → 3" and confirm Read entry count is back into
+   the same order of magnitude as the original 56. If it isn't, extend
+   the warmup; the canonicalization work may be folding more keys (good)
+   but you cannot tell apart fold-from-canonicalization vs. low-throughput
+   without that recovered baseline.
+4. Then compare miss-reason percentages and hit-rate. The acceptance
+   criteria from "Definition of done" still hold, but they are now read
+   against the post-warmup re-baseline, not the 2026-04-18..19 numbers
+   in this document.
+5. Note the warmup-and-re-baseline step in the Phase B PR description so
+   the comparison can be reproduced.
+
+**Not a Phase B blocker.** B1–B5 code can land on schedule; the addendum
+only constrains the *measurement* step at the end of the lane. The
+existing test pack (57 tests in "Baseline verification") still gates
+correctness independently of cache warmth.
+
+**Cross-reference.** The destructive-default pattern that caused this
+contamination is logged as episodic memory 10315 alongside the parallel
+`memory_revise` matcher incident — same shape, different domain. A
+follow-up lane (not this one) should add precondition gates to both
+tools.
