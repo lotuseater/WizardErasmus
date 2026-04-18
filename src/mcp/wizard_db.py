@@ -27,6 +27,16 @@ INSTANCE_DB_DIR = os.environ.get("WIZARD_INSTANCE_DB_DIR", os.path.join(
 _sqlite_vec_available: Optional[bool] = None
 _fts5_available: Optional[bool] = None
 
+# ── T3.4: A-MEM retroactive linking (arXiv 2502.12110) ──
+# Every save_memory call, after INSERT, scans prior memories in the same
+# project_scope for the top-K most cosine-similar and adds bidirectional
+# 'similar_to' edges weighted by similarity. Creates the neighborhood graph
+# that T3.2 neighbor-support reranking will later traverse.
+RETROACTIVE_LINKING_ENABLED = os.environ.get("WIZARD_RETROACTIVE_LINKING", "1") != "0"
+RETROACTIVE_LINK_THRESHOLD = float(os.environ.get(
+    "WIZARD_RETROACTIVE_LINK_THRESHOLD", "0.70"))
+RETROACTIVE_LINK_TOP_K = int(os.environ.get("WIZARD_RETROACTIVE_LINK_TOP_K", "5"))
+
 # ── P4: Low-signal query term filter (Cognos knowledge_base.cpp:523-530) ──
 # These English tokens dilute IDF-weighted scoring without contributing meaning.
 # Stripped from `query_words` before scoring, with fallback to original tokens
@@ -919,6 +929,78 @@ def _unique_list(values) -> list:
     return result
 
 
+def _retroactive_link(conn, new_rowid: int, emb: Optional[bytes],
+                      project_scope: Optional[str], now_ms: int) -> int:
+    """A-MEM retroactive linking (arXiv 2502.12110).
+
+    After a new memory is inserted, find the top-K existing memories with
+    highest cosine similarity (in the same project_scope) and create
+    bidirectional `similar_to` edges weighted by similarity. Returns the
+    number of (src,tgt,rel) edge rows inserted or updated.
+
+    Fails silently on any error — linking is an optimization, never a
+    blocker on save.
+    """
+    if not RETROACTIVE_LINKING_ENABLED or emb is None:
+        return 0
+    try:
+        try:
+            from embedding_utils import batch_cosine_similarity
+        except ImportError:
+            from .embedding_utils import batch_cosine_similarity  # type: ignore
+
+        if project_scope is None:
+            rows = conn.execute(
+                "SELECT id, embedding FROM structured_memory "
+                "WHERE id != ? AND embedding IS NOT NULL "
+                "  AND project_scope IS NULL",
+                (new_rowid,)
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT id, embedding FROM structured_memory "
+                "WHERE id != ? AND embedding IS NOT NULL "
+                "  AND (project_scope = ? OR project_scope IS NULL)",
+                (new_rowid, project_scope)
+            ).fetchall()
+        if not rows:
+            return 0
+
+        ids = [int(r["id"]) for r in rows]
+        embs = [r["embedding"] for r in rows]
+        sims = batch_cosine_similarity(emb, embs)
+
+        scored = [(ids[i], float(sims[i])) for i in range(len(ids))
+                  if float(sims[i]) >= RETROACTIVE_LINK_THRESHOLD]
+        scored.sort(key=lambda p: p[1], reverse=True)
+        scored = scored[:RETROACTIVE_LINK_TOP_K]
+
+        edges = 0
+        for nbr_id, sim in scored:
+            for src, tgt in ((new_rowid, nbr_id), (nbr_id, new_rowid)):
+                try:
+                    conn.execute(
+                        "INSERT INTO memory_edges "
+                        "(source_id, target_id, relationship, weight, "
+                        " created_at, last_activated) "
+                        "VALUES (?, ?, 'similar_to', ?, ?, ?)",
+                        (src, tgt, sim, now_ms, now_ms)
+                    )
+                    edges += 1
+                except sqlite3.IntegrityError:
+                    conn.execute(
+                        "UPDATE memory_edges "
+                        "SET weight = MAX(weight, ?), last_activated = ? "
+                        "WHERE source_id = ? AND target_id = ? "
+                        "  AND relationship = 'similar_to'",
+                        (sim, now_ms, src, tgt)
+                    )
+                    edges += 1
+        return edges
+    except Exception:
+        return 0
+
+
 def save_memory(memory_type: str, title: str, content: str,
                 category: str = None, keywords: str = None,
                 confidence: float = 0.8, project_scope: str = None,
@@ -953,6 +1035,9 @@ def save_memory(memory_type: str, title: str, content: str,
              now, now, project_scope, source, emb, instance_id, visibility, decay_rate)
         )
         rowid = cursor.lastrowid
+
+        # T3.4 A-MEM retroactive linking: link to semantically-similar neighbors.
+        _retroactive_link(conn, rowid, emb, project_scope, now)
 
         # Sync FTS5 index
         if _fts5_available:
