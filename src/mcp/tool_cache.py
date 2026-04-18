@@ -342,7 +342,41 @@ class CacheHit:
     source_agent: str = "unknown"
 
 
+# B3 (telemetry rows 2+6 — Read no_entry 475/28.1% + file_dep_changed
+# 40/2.4%): cap at 256 KB above which content hashing becomes too
+# expensive to justify the hit-rate win. Small files (source code,
+# configs, tests) dominate Read traffic; the same file saved with no
+# real change (format-on-save, `git checkout` of the same revision)
+# bumps mtime without changing content and today evicts uselessly.
+_CONTENT_HASH_BYTES_CAP = 256 * 1024
+
+
+def _read_content_hash(path: str, max_bytes: int = _CONTENT_HASH_BYTES_CAP) -> Optional[str]:
+    """Return sha256 hexdigest of the file bytes, or None if the file is
+    unreadable or exceeds ``max_bytes``. Double-checks the size during the
+    read to avoid TOCTOU races where the file grew between the _stat_dep
+    size check and the actual read.
+    """
+    try:
+        h = hashlib.sha256()
+        n = 0
+        with open(path, "rb") as fh:
+            while True:
+                chunk = fh.read(64 * 1024)
+                if not chunk:
+                    break
+                n += len(chunk)
+                if n > max_bytes:
+                    return None
+                h.update(chunk)
+        return h.hexdigest()
+    except Exception:
+        return None
+
+
 def _stat_dep(path: str) -> Optional[dict]:
+    """mtime + size snapshot. Used on the hot get() path where reading the
+    whole file for every freshness check would be prohibitive."""
     try:
         s = os.stat(path)
         return {"path": _normalize_path(path), "mtime_ns": s.st_mtime_ns, "size": s.st_size}
@@ -350,6 +384,24 @@ def _stat_dep(path: str) -> Optional[dict]:
         return {"path": _normalize_path(path), "mtime_ns": 0, "size": -1}
     except Exception:
         return None
+
+
+def _stat_dep_with_hash(path: str) -> Optional[dict]:
+    """Same as ``_stat_dep`` but also stamps a ``sha256`` field when the
+    file is small enough (``<= _CONTENT_HASH_BYTES_CAP``). Used on the
+    write (``put``) path so the stored deps record carries content-hash
+    evidence for the ``_deps_fresh`` fallback. Hot-path reads keep using
+    the lighter ``_stat_dep`` and only compute the hash on mtime drift.
+    """
+    rec = _stat_dep(path)
+    if rec is None:
+        return None
+    size = rec.get("size", -1)
+    if isinstance(size, int) and 0 <= size <= _CONTENT_HASH_BYTES_CAP:
+        digest = _read_content_hash(path)
+        if digest is not None:
+            rec["sha256"] = digest
+    return rec
 
 
 def _deps_fresh(stored_deps_json: Optional[str]) -> bool:
@@ -367,8 +419,24 @@ def _deps_fresh(stored_deps_json: Optional[str]) -> bool:
         cur = _stat_dep(dep.get("path", ""))
         if cur is None:
             return False
-        if cur["mtime_ns"] != dep.get("mtime_ns") or cur["size"] != dep.get("size"):
-            return False
+        if cur["mtime_ns"] == dep.get("mtime_ns") and cur["size"] == dep.get("size"):
+            continue  # fast path: mtime + size unchanged, no hash needed
+        # B3 fallback: mtime or size drifted. If the stored record has a
+        # sha256 and the live file is still under the size cap, recompute
+        # the hash and compare. A matching hash means same content — treat
+        # dep as fresh despite the mtime bump. Any mismatch or absence of
+        # a stored hash falls through to the existing eviction path.
+        stored_hash = dep.get("sha256")
+        cur_size = cur.get("size", -1)
+        if (
+            stored_hash
+            and isinstance(cur_size, int)
+            and 0 <= cur_size <= _CONTENT_HASH_BYTES_CAP
+        ):
+            cur_hash = _read_content_hash(dep.get("path", ""))
+            if cur_hash == stored_hash:
+                continue
+        return False
     return True
 
 
@@ -480,7 +548,10 @@ def put(
         now = time.time()
         deps_records: list[dict] = []
         if file_deps:
-            deps_records = [d for d in (_stat_dep(p) for p in file_deps) if d is not None]
+            # B3: use _stat_dep_with_hash on write so the stored deps
+            # record carries sha256 for files <= 256 KB. Hot-path get()
+            # still uses _stat_dep and only computes the hash on drift.
+            deps_records = [d for d in (_stat_dep_with_hash(p) for p in file_deps) if d is not None]
         deps_json = json.dumps(deps_records, sort_keys=True, ensure_ascii=False) if deps_records else None
         bytes_out = len(output_text.encode("utf-8"))
         normalized_project = _normalize_path(project_dir) if project_dir else None
