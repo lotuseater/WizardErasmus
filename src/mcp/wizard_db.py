@@ -3597,11 +3597,40 @@ def chunk_memories(source_id: int, target_id: int, chunk_title: str,
 # ── Belief revision operations (AGM framework) ─────────────────────
 
 def find_contradicting_memories(content: str, keywords: str = None,
-                                 db_path: str = None) -> list[dict]:
+                                 db_path: str = None, *,
+                                 memory_type: str = None,
+                                 cosine_floor: float = 0.82,
+                                 new_embedding: bytes = None) -> list[dict]:
     """Find memories that may contradict the given content.
-    Uses embedding similarity to find semantically related memories,
-    then negation-polarity analysis to detect contradictions.
-    Falls back to keyword overlap if embeddings unavailable."""
+
+    Uses embedding similarity to find semantically related memories, then
+    negation-polarity analysis to detect contradictions. Falls back to
+    keyword overlap if embeddings unavailable.
+
+    Gating controls (additive; defaults preserve backward compat for pure
+    embedding-present callers that previously relied on the 0.3 soft filter):
+
+    ``memory_type``
+        When provided, restricts candidate retrieval to rows whose
+        ``memory_type`` matches exactly. Use this from revise_belief so a
+        ``semantic`` revise can never contract a ``procedural`` anti-pattern
+        row via keyword overlap alone. Motivated by the 2026-04-19
+        over-revision incident (10 false positives from 'test'/'memory'
+        co-occurrence). See research/Memory_Audit_FirstRun_2026_04_19.md.
+
+    ``cosine_floor``
+        Minimum cosine similarity (default 0.82) that a candidate must clear
+        before any lexical / negation-polarity scoring. Replaces the old
+        0.3 soft-threshold + 0.3x score boost that let lexically-adjacent
+        rows survive at ~0.4-0.65 cosine. Candidates without a
+        ``_semantic_sim`` (embedding-less fallback path) are not subject to
+        this floor; each such row is tagged ``cosine_gated=False`` so audits
+        can detect un-gated runs.
+
+    ``new_embedding``
+        Pre-computed embedding for ``content``. If set, skips the embedder
+        call. Primarily for tests and hot-path callers.
+    """
     words = [w.lower() for w in content.strip().split() if len(w) >= 3]
     if not words:
         return []
@@ -3621,9 +3650,9 @@ def find_contradicting_memories(content: str, keywords: str = None,
     content_has_negation = _has_negation(content)
 
     # Try embedding-based candidate retrieval
-    content_emb = None
+    content_emb = new_embedding
     mod = _get_embedding_mod()
-    if mod is not None:
+    if content_emb is None and mod is not None:
         try:
             content_emb = mod.embed_text(content)
         except Exception:
@@ -3636,12 +3665,16 @@ def find_contradicting_memories(content: str, keywords: str = None,
             # Tier 1: sqlite-vec KNN (single C-native query)
             if _sqlite_vec_available:
                 try:
-                    vec_rows = conn.execute(
+                    sql = (
                         "SELECT v.rowid, v.distance, m.* FROM vec_memory v "
                         "JOIN structured_memory m ON v.rowid = m.id "
-                        "WHERE v.embedding MATCH ? AND k = 50",
-                        (content_emb,)
-                    ).fetchall()
+                        "WHERE v.embedding MATCH ? AND k = 50"
+                    )
+                    params_vec: list = [content_emb]
+                    if memory_type:
+                        sql += " AND m.memory_type = ?"
+                        params_vec.append(memory_type)
+                    vec_rows = conn.execute(sql, params_vec).fetchall()
                     for row in vec_rows:
                         m = dict(row)
                         m.pop("embedding", None)
@@ -3655,11 +3688,16 @@ def find_contradicting_memories(content: str, keywords: str = None,
 
             # Tier 2: Batch numpy cosine
             if not candidates:
-                rows = conn.execute(
+                sql = (
                     "SELECT * FROM structured_memory "
-                    "WHERE embedding IS NOT NULL AND epistemic_status != 'disproven' "
-                    "ORDER BY last_accessed DESC LIMIT 500"
-                ).fetchall()
+                    "WHERE embedding IS NOT NULL AND epistemic_status != 'disproven'"
+                )
+                params_bc: list = []
+                if memory_type:
+                    sql += " AND memory_type = ?"
+                    params_bc.append(memory_type)
+                sql += " ORDER BY last_accessed DESC LIMIT 500"
+                rows = conn.execute(sql, params_bc).fetchall()
                 mem_dicts = []
                 emb_bytes_list = []
                 for row in rows:
@@ -3689,17 +3727,39 @@ def find_contradicting_memories(content: str, keywords: str = None,
             if not conditions:
                 return []
             where = " OR ".join(conditions)
-            rows = conn.execute(
+            sql = (
                 f"SELECT * FROM structured_memory WHERE ({where}) "
-                f"AND epistemic_status != 'disproven' "
-                f"ORDER BY confidence DESC LIMIT 20",
-                params
-            ).fetchall()
+                f"AND epistemic_status != 'disproven'"
+            )
+            if memory_type:
+                sql += " AND memory_type = ?"
+                params.append(memory_type)
+            sql += " ORDER BY confidence DESC LIMIT 20"
+            rows = conn.execute(sql, params).fetchall()
             candidates = [dict(r) for r in rows]
             for c in candidates:
                 c.pop("embedding", None)
 
-        # Negation polarity analysis on candidates
+        # Cosine-similarity floor (2026-04-19 mitigation):
+        # Drop candidates below cosine_floor BEFORE any lexical / negation-polarity
+        # scoring runs. This replaces the old 0.3 soft-threshold + 0.3x score
+        # boost that allowed lexically-adjacent rows (shared 'test'/'memory' tokens
+        # at ~0.45 cosine) to be surfaced as contradictions. Candidates without a
+        # cosine score (embedding-less fallback path) pass through the floor gate
+        # but are tagged so audits/tests can see the detector ran un-gated.
+        gated_candidates = []
+        for m in candidates:
+            if "_semantic_sim" in m:
+                if m["_semantic_sim"] >= cosine_floor:
+                    m["cosine_gated"] = True
+                    gated_candidates.append(m)
+                # else: below floor -> drop silently
+            else:
+                m["cosine_gated"] = False
+                gated_candidates.append(m)
+        candidates = gated_candidates
+
+        # Negation polarity analysis on gated candidates
         contradictions = []
         for m in candidates:
             m_content_raw = m.get("content", "")
@@ -3781,8 +3841,12 @@ def revise_belief(new_content: str, new_title: str, memory_type: str = "semantic
     Returns dict with new_memory_id, contracted_ids, contradictions_found."""
     now = int(time.time() * 1000)
 
-    # Step 1: Find contradicting memories (contraction candidates)
-    contradictions = find_contradicting_memories(new_content, keywords, db_path)
+    # Step 1: Find contradicting memories (contraction candidates).
+    # Pass memory_type so the type-scope filter is engaged by default (2026-04-19
+    # mitigation). See research/Memory_Audit_FirstRun_2026_04_19.md for context.
+    contradictions = find_contradicting_memories(
+        new_content, keywords, db_path, memory_type=memory_type
+    )
     contracted_ids = []
 
     # Step 2: Contract — mark contradicting beliefs as superseded
