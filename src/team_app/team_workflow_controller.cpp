@@ -3210,7 +3210,8 @@ bool TeamWorkflowController::restoreMissingPendingResumeState() {
                 failed.tag,
                 failed.detail,
                 !looksLikeProviderCapacityFailure(failed.detail) &&
-                    (failed.likely_transient ||
+                    (!trimCopy(failed.detail).empty() ||
+                     failed.likely_transient ||
                      looksLikeRecoverableCodexExecArgvBug(failed.detail)));
             delegate_->clearAgentFailedRun(agent_id);
             continue;

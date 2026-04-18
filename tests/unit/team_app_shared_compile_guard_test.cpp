@@ -52,11 +52,23 @@ TEST(TeamAppSharedCompileGuard, CapacityFailuresRequireManualOrLauncherFailoverI
 TEST(TeamAppSharedCompileGuard, LauncherStartupAutoRetryOnlySkipsHardBlocks) {
     EXPECT_TRUE(team_app::shouldAutoRetryLauncherStartupFailure("trusted", "add_failed"));
     EXPECT_TRUE(team_app::shouldAutoRetryLauncherStartupFailure("trusted", "ready"));
-    EXPECT_FALSE(team_app::shouldAutoRetryLauncherStartupFailure("prompt_required", "ready"));
-    EXPECT_FALSE(team_app::shouldAutoRetryLauncherStartupFailure("trusted", "missing_codex"));
-    EXPECT_FALSE(team_app::shouldAutoRetryLauncherStartupFailure(
+    EXPECT_TRUE(team_app::shouldAutoRetryLauncherStartupFailure("prompt_required", "ready"));
+    EXPECT_TRUE(team_app::shouldAutoRetryLauncherStartupFailure("trusted", "missing_codex"));
+    EXPECT_TRUE(team_app::shouldAutoRetryLauncherStartupFailure(
         "trusted", "ready", "create_process_error=193 | code=ERROR_BAD_EXE_FORMAT"));
-    EXPECT_FALSE(team_app::shouldAutoRetryLauncherStartupFailure("trusted", "bridge_rebuild_failed"));
+    EXPECT_TRUE(team_app::shouldAutoRetryLauncherStartupFailure("trusted", "bridge_rebuild_failed"));
+    EXPECT_FALSE(team_app::shouldAutoRetryLauncherStartupFailure("denied", "ready"));
+    EXPECT_FALSE(team_app::shouldAutoRetryLauncherStartupFailure(
+        "trusted", "ready", "You've hit your limit · switch launchers to continue."));
+}
+
+TEST(TeamAppSharedCompileGuard, StartupBlocksDoNotBurnAutomaticResumeAttemptsUntilFixed) {
+    EXPECT_FALSE(team_app::shouldConsumeAutomaticResumeAttempt("prompt_required", "ready"));
+    EXPECT_FALSE(team_app::shouldConsumeAutomaticResumeAttempt("trusted", "missing_codex"));
+    EXPECT_FALSE(team_app::shouldConsumeAutomaticResumeAttempt(
+        "trusted", "ready", "create_process_error=2 | message=The system cannot find the file specified"));
+    EXPECT_TRUE(team_app::shouldConsumeAutomaticResumeAttempt(
+        "trusted", "ready", "network timeout while contacting Codex service"));
 }
 
 TEST(TeamAppSharedCompileGuard, TeamPlanParsingSupportsDynamicWorkersAndDirectExecution) {

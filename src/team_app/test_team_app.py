@@ -4337,6 +4337,76 @@ class TestCodexStartupTrustRecovery(TimeoutTestCase):
             shutil.rmtree(temp_home, ignore_errors=True)
             shutil.rmtree(project_dir, ignore_errors=True)
 
+    def test_startup_launcher_failure_auto_resumes_after_command_fix(self):
+        prefix = make_automation_prefix("codex_startup_command_fix")
+        temp_home = fixture_home_dir("_team_app_startup_command_fix_home")
+        project_dir = fixture_project_dir("_team_app_startup_command_fix_project")
+        artifact_path = project_dir / "startup_command_fix.txt"
+        capture_path = artifact_file_for(prefix, "startup_command_fix_capture.jsonl")
+        ensure_clean_dir(temp_home)
+        ensure_clean_dir(project_dir)
+        (project_dir / "README.md").write_text("# Startup Command Fix Fixture\n", encoding="utf-8")
+        if capture_path.exists():
+            capture_path.unlink()
+
+        proc = launch_app(
+            automation_prefix=prefix,
+            home_override=temp_home,
+            extra_env={"WIZARD_FAKE_CODEX_CAPTURE_PATH": str(capture_path)},
+        )
+        client = AutomationClient(prefix)
+        try:
+            client.set_headless_prompts(True)
+            configure_fake_codex_backend(client, team_mode="simple")
+            self.assertEqual(
+                client.ui_set_text("command", "python definitely_missing_fake_codex.py")["status"],
+                "ok",
+            )
+            prompt = (
+                f"Please inspect {project_dir} and create a file called '{artifact_path.name}' "
+                "containing the text 'startup command fix pass'"
+            )
+            self.assertEqual(client.ui_set_text("prompt", prompt)["status"], "ok")
+            self.assertEqual(client.ui_click("go")["status"], "ok")
+
+            trust = client.answer_trust_prompt(True)
+            self.assertEqual(trust["trust_status"], "trusted")
+
+            blocked = client.wait_for(
+                lambda snap: snap["trust_status"] == "trusted" and snap["pending_resumes"] == 1,
+                PIPELINE_TIMEOUT,
+                "startup launcher failure did not preserve a paused pending resume",
+            )
+            self.assertEqual(blocked["agent_protocol_state_by_agent"]["erasmus"], "paused")
+            client.wait_for_chat_text(
+                "retry automatically when the startup issue clears",
+                PIPELINE_TIMEOUT,
+            )
+            self.assertFalse(capture_path.exists(), capture_path)
+
+            self.assertEqual(
+                client.ui_set_text("command", "python src/team_app/fake_codex_exec.py")["status"],
+                "ok",
+            )
+
+            summary = client.wait_for_summary("VERDICT: PASS", PIPELINE_TIMEOUT)
+            self.assertIn("VERDICT: PASS", summary)
+            self.assertTrue(artifact_path.exists(), artifact_path)
+            self.assertEqual(
+                artifact_path.read_text(encoding="utf-8"),
+                "startup command fix pass",
+            )
+            self.assertEqual(client.snapshot()["pending_resumes"], 0)
+            captures = self._read_capture_lines(capture_path)
+            self.assertTrue(captures, captures)
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            shutil.rmtree(temp_home, ignore_errors=True)
+            shutil.rmtree(project_dir, ignore_errors=True)
+            if capture_path.exists():
+                capture_path.unlink()
+
 
 class TestHealthRecovery(TimeoutTestCase):
     @classmethod

@@ -555,9 +555,9 @@ TEST(TeamWorkflowControllerTest, RoutePromptToAgentStoresPendingResumeWhenDispat
 
     ASSERT_TRUE(wf.pending_agent_resumes.contains("worker-1"));
     const PendingResume& pending = wf.pending_agent_resumes.at("worker-1");
-    EXPECT_FALSE(pending.automatic_retry);
+    EXPECT_TRUE(pending.automatic_retry);
     EXPECT_EQ(pending.queued_tick, 3210u);
-    EXPECT_EQ(pending.next_retry_tick, 0u);
+    EXPECT_EQ(pending.next_retry_tick, 3210u + team_app::automaticResumeRetryDelayMs(0));
     EXPECT_NE(pending.detail.find("project trust is approved"), std::string::npos);
     EXPECT_TRUE(wf.had_agent_errors);
     EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "worker-1")->status, "paused");
@@ -599,7 +599,7 @@ TEST(TeamWorkflowControllerTest, RoutePromptToAgentUsesRuntimeDispatchFailureDet
     EXPECT_EQ(pending.next_retry_tick, 5555u + team_app::automaticResumeRetryDelayMs(0));
 }
 
-TEST(TeamWorkflowControllerTest, RoutePromptToAgentLeavesBadExecutableFailuresManual) {
+TEST(TeamWorkflowControllerTest, RoutePromptToAgentKeepsBadExecutableFailuresAutoResumable) {
     TeamWorkflowState wf;
     wf.cli_preset_label = "Codex";
     wf.trust_status = "trusted";
@@ -626,8 +626,8 @@ TEST(TeamWorkflowControllerTest, RoutePromptToAgentLeavesBadExecutableFailuresMa
 
     ASSERT_TRUE(wf.pending_agent_resumes.contains("worker-1"));
     const PendingResume& pending = wf.pending_agent_resumes.at("worker-1");
-    EXPECT_FALSE(pending.automatic_retry);
-    EXPECT_EQ(pending.next_retry_tick, 0u);
+    EXPECT_TRUE(pending.automatic_retry);
+    EXPECT_EQ(pending.next_retry_tick, 7777u + team_app::automaticResumeRetryDelayMs(0));
     EXPECT_EQ(pending.detail, delegate.dispatch_failure_detail_by_agent["worker-1"]);
 }
 
@@ -1114,6 +1114,36 @@ TEST(TeamWorkflowControllerTest, RestoreMissingPendingResumeStateAutoRetriesReco
     EXPECT_EQ(wf.pending_agent_resumes.at("worker-3").next_retry_tick,
               9000u + team_app::automaticResumeRetryDelayMs(0));
     EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "worker-3")->status, "paused");
+}
+
+TEST(TeamWorkflowControllerTest, RestoreMissingPendingResumeStateAutoRetriesNonCapacityExecFailure) {
+    TeamWorkflowState wf;
+    wf.tree_agents = {
+        makeAgent("worker-2", "Worker 2", "worker", "working"),
+    };
+
+    MockWorkflowDelegate delegate;
+    delegate.now_tick = 9050;
+    delegate.active_exec_agents = {"worker-2"};
+    delegate.failed_run_by_agent["worker-2"] = WorkflowDelegate::AgentFailedRunSnapshot{
+        .present = true,
+        .prompt = "Continue the interrupted implementation.",
+        .tag = "worker-2-plan-3",
+        .detail = "Codex returned no final response.",
+        .likely_transient = false,
+    };
+
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    const bool recovered = controller.restoreMissingPendingResumeState();
+
+    EXPECT_TRUE(recovered);
+    ASSERT_TRUE(wf.pending_agent_resumes.contains("worker-2"));
+    EXPECT_TRUE(wf.pending_agent_resumes.at("worker-2").automatic_retry);
+    EXPECT_EQ(wf.pending_agent_resumes.at("worker-2").next_retry_tick,
+              9050u + team_app::automaticResumeRetryDelayMs(0));
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "worker-2")->status, "paused");
 }
 
 TEST(TeamWorkflowControllerTest, RestoreMissingPendingResumeStateDoesNotAutoRetryCapacityPause) {

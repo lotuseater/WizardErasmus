@@ -5147,6 +5147,8 @@ std::wstring AppWindow::codexStartupPauseMessage(const std::wstring& label,
     const std::string failure_detail = codexStartupPauseDetail(agent_id);
     const bool automatic_retry =
         shouldAutoRetryLauncherStartupFailure(wf_.trust_status, wf_.mcp_status, failure_detail);
+    const bool consume_attempt =
+        shouldConsumeAutomaticResumeAttempt(wf_.trust_status, wf_.mcp_status, failure_detail);
     if (wf_.trust_status == "prompt_required") {
         message += L"Project trust approval is still required.";
     } else if (wf_.trust_status == "denied") {
@@ -5173,8 +5175,9 @@ std::wstring AppWindow::codexStartupPauseMessage(const std::wstring& label,
         message += cli + L" startup failed.";
     }
     if (automatic_retry) {
-        message +=
-            L" The original prompt was kept and Team App will retry automatically shortly.";
+        message += consume_attempt
+            ? L" The original prompt was kept and Team App will retry automatically shortly."
+            : L" The original prompt was kept and Team App will retry automatically when the startup issue clears.";
     } else {
         message +=
             L" The original prompt was kept. Resolve the startup issue, then type 'go on' in Chat or any terminal input to continue.";
@@ -5359,11 +5362,20 @@ int AppWindow::resumePendingAgentPrompts(const std::wstring& trigger_source, boo
         std::string process_id = ensureAgentSession(agent_id, label, role, cwd);
         if (process_id.empty()) {
             if (automatic_only) {
-                it->second.resume_attempts += 1;
-                if (it->second.resume_attempts >= kMaxAutomaticResumeAttempts) {
-                    exhaust_retry(label);
+                const std::string failure_detail = codexStartupPauseDetail(agent_id);
+                it->second.detail = failure_detail;
+                it->second.wait_for_network = !wf_.network_available;
+                if (shouldConsumeAutomaticResumeAttempt(
+                        wf_.trust_status, wf_.mcp_status, failure_detail)) {
+                    it->second.resume_attempts += 1;
+                    if (it->second.resume_attempts >= kMaxAutomaticResumeAttempts) {
+                        exhaust_retry(label);
+                    } else {
+                        it->second.next_retry_tick =
+                            now_tick + automaticResumeRetryDelayMs(it->second.resume_attempts);
+                        updateAgentStatus(agent_id, "paused");
+                    }
                 } else {
-                    it->second.wait_for_network = !wf_.network_available;
                     it->second.next_retry_tick =
                         now_tick + automaticResumeRetryDelayMs(it->second.resume_attempts);
                     updateAgentStatus(agent_id, "paused");
@@ -5375,11 +5387,20 @@ int AppWindow::resumePendingAgentPrompts(const std::wstring& trigger_source, boo
         }
         if (!queueRuntimePrompt(process_id, pending.prompt, pending.tag)) {
             if (automatic_only) {
-                it->second.resume_attempts += 1;
-                if (it->second.resume_attempts >= kMaxAutomaticResumeAttempts) {
-                    exhaust_retry(label);
+                const std::string failure_detail = codexStartupPauseDetail(agent_id);
+                it->second.detail = failure_detail;
+                it->second.wait_for_network = !wf_.network_available;
+                if (shouldConsumeAutomaticResumeAttempt(
+                        wf_.trust_status, wf_.mcp_status, failure_detail)) {
+                    it->second.resume_attempts += 1;
+                    if (it->second.resume_attempts >= kMaxAutomaticResumeAttempts) {
+                        exhaust_retry(label);
+                    } else {
+                        it->second.next_retry_tick =
+                            now_tick + automaticResumeRetryDelayMs(it->second.resume_attempts);
+                        updateAgentStatus(agent_id, "paused");
+                    }
                 } else {
-                    it->second.wait_for_network = !wf_.network_available;
                     it->second.next_retry_tick =
                         now_tick + automaticResumeRetryDelayMs(it->second.resume_attempts);
                     updateAgentStatus(agent_id, "paused");
@@ -5988,9 +6009,10 @@ void AppWindow::handleAgentTermination(const std::string& process_id) {
                 const bool provider_capacity = team_app::looksLikeProviderCapacityFailure(failed->detail);
                 bool automatic_retry =
                     !provider_capacity &&
-                    (failed->likely_transient ||
-                    !online_now ||
-                    looksLikeRecoverableCodexExecArgvBug(failed->detail));
+                    (!trimCopy(failed->detail).empty() ||
+                     failed->likely_transient ||
+                     !online_now ||
+                     looksLikeRecoverableCodexExecArgvBug(failed->detail));
                 PendingResume pending{
                     .prompt = failed->prompt,
                     .tag = failed->tag,

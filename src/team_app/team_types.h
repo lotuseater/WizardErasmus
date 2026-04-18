@@ -424,11 +424,29 @@ inline bool shouldAutoRetryLauncherStartupFailure(std::string_view trust_status,
     const std::string trust = toLowerCopy(std::string(trust_status));
     const std::string mcp = toLowerCopy(std::string(mcp_status));
 
-    if (trust == "prompt_required" || trust == "denied" || trust == "write_failed") {
+    if (trust == "denied") {
+        return false;
+    }
+    if (looksLikeProviderCapacityFailure(detail)) {
+        return false;
+    }
+    return true;
+}
+
+inline bool shouldConsumeAutomaticResumeAttempt(std::string_view trust_status,
+                                                std::string_view mcp_status,
+                                                std::string_view detail = {}) {
+    const std::string trust = toLowerCopy(std::string(trust_status));
+    const std::string mcp = toLowerCopy(std::string(mcp_status));
+
+    if (trust == "prompt_required" || trust == "write_failed") {
         return false;
     }
     if (mcp == "missing_codex" || mcp == "missing_claude" || mcp == "missing_bridge" ||
-        mcp == "bridge_rebuild_failed") {
+        mcp == "bridge_rebuild_failed" || mcp == "query_timeout" ||
+        mcp == "config_write_failed" || mcp == "config_repair_failed" ||
+        mcp == "repair_failed" || mcp == "repair_timeout" ||
+        mcp == "add_failed" || mcp == "add_timeout") {
         return false;
     }
     if (looksLikeNonRecoverableLauncherFailure(detail)) {
