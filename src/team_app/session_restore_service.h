@@ -84,7 +84,13 @@ public:
         std::function<std::string()> current_phase_label;
         std::function<nlohmann::json(const LaunchProfile&)> launch_profile_to_json;
         std::function<std::string(std::string_view)> resolve_agent_id_for_session;
-        std::function<void()> refresh_recent_restore_entries;
+    };
+
+    struct PersistWriteContext {
+        TeamWorkflowState wf;
+        std::filesystem::path run_artifact_dir;
+        std::filesystem::path restore_state_path;
+        std::string phase_label;
     };
 
     struct LoadRestoreContext {
@@ -150,6 +156,12 @@ public:
     [[nodiscard]] RestoreRepairResult repairRestoredRuntimeState(
         const RestoreRepairContext& context) const;
     void refreshRecentRestoreEntries(RefreshContext context) const;
+    [[nodiscard]] nlohmann::json buildRestorableSessionState(
+        const PersistContext& context,
+        bool shutdown_snapshot) const;
+    void writeRestorableSessionState(const PersistWriteContext& context,
+                                     const nlohmann::json& state,
+                                     bool shutdown_snapshot) const;
     void persistRestorableSessionState(const PersistContext& context,
                                        bool shutdown_snapshot) const;
 };

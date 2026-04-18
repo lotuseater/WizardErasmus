@@ -195,7 +195,7 @@ DocumentView::Metrics DocumentView::metrics() {
     rebuildLayoutIfNeeded();
     Metrics metrics{};
     metrics.first_visible_line = firstVisibleLineIndex();
-    metrics.total_lines = static_cast<int>(visual_lines_.size());
+    metrics.total_lines = model_ ? static_cast<int>(model_->lineCount()) : 0;
     metrics.pinned_to_bottom = (scroll_offset_ == 0);
     return metrics;
 }

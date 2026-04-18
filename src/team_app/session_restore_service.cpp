@@ -1702,61 +1702,12 @@ void SessionRestoreService::refreshRecentRestoreEntries(RefreshContext context) 
     }
 }
 
-void SessionRestoreService::persistRestorableSessionState(const PersistContext& context,
-                                                          bool shutdown_snapshot) const {
-    if (context.restore_state_path.empty()) {
-        return;
-    }
-
-    const auto recent_index_path = sharedRecentSessionIndexPath();
-    const auto write_recent_index = [&](const json& entries) {
-        std::error_code ec;
-        std::filesystem::create_directories(recent_index_path.parent_path(), ec);
-        auto tmp = recent_index_path;
-        tmp += ".tmp";
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        out << sanitizeJsonForDump(entries).dump(2);
-        out.close();
-        std::filesystem::rename(tmp, recent_index_path, ec);
-        if (ec) {
-            std::filesystem::remove(recent_index_path, ec);
-            ec.clear();
-            std::filesystem::rename(tmp, recent_index_path, ec);
-        }
-    };
-
-    const auto load_recent_index = [&]() -> json {
-        std::ifstream input(recent_index_path, std::ios::binary);
-        if (!input) {
-            return json::array();
-        }
-        try {
-            json parsed = json::parse(
-                std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>()));
-            return parsed.is_array() ? parsed : json::array();
-        } catch (...) {
-            return json::array();
-        }
-    };
-
+json SessionRestoreService::buildRestorableSessionState(const PersistContext& context,
+                                                        bool shutdown_snapshot) const {
     const bool has_meaningful_state =
         !context.wf.current_task_utf8.empty() || !context.wf.tree_agents.empty();
     if (!has_meaningful_state) {
-        std::error_code ec;
-        std::filesystem::remove(context.restore_state_path, ec);
-        json entries = load_recent_index();
-        json kept = json::array();
-        for (const auto& item : entries) {
-            if (item.value("session_id", std::string{}) == context.wf.session_id) {
-                continue;
-            }
-            kept.push_back(item);
-        }
-        write_recent_index(kept);
-        if (context.refresh_recent_restore_entries) {
-            context.refresh_recent_restore_entries();
-        }
-        return;
+        return json{};
     }
 
     json state{{"version", 1},
@@ -2045,15 +1996,69 @@ void SessionRestoreService::persistRestorableSessionState(const PersistContext& 
     }
     state["pending_agent_resumes"] = pending;
     state["processes"] = processes;
+    return sanitizeJsonForDump(state);
+}
+
+void SessionRestoreService::writeRestorableSessionState(const PersistWriteContext& context,
+                                                        const nlohmann::json& state,
+                                                        bool shutdown_snapshot) const {
+    if (context.restore_state_path.empty()) {
+        return;
+    }
+
+    const auto recent_index_path = sharedRecentSessionIndexPath();
+    const auto write_recent_index = [&](const json& entries) {
+        std::error_code ec;
+        std::filesystem::create_directories(recent_index_path.parent_path(), ec);
+        auto tmp = recent_index_path;
+        tmp += ".tmp";
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        out << sanitizeJsonForDump(entries).dump(2);
+        out.close();
+        std::filesystem::rename(tmp, recent_index_path, ec);
+        if (ec) {
+            std::filesystem::remove(recent_index_path, ec);
+            ec.clear();
+            std::filesystem::rename(tmp, recent_index_path, ec);
+        }
+    };
+
+    const auto load_recent_index = [&]() -> json {
+        std::ifstream input(recent_index_path, std::ios::binary);
+        if (!input) {
+            return json::array();
+        }
+        try {
+            json parsed = json::parse(
+                std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>()));
+            return parsed.is_array() ? parsed : json::array();
+        } catch (...) {
+            return json::array();
+        }
+    };
+
+    if (state.is_null() || state.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(context.restore_state_path, ec);
+        json entries = load_recent_index();
+        json kept = json::array();
+        for (const auto& item : entries) {
+            if (item.value("session_id", std::string{}) == context.wf.session_id) {
+                continue;
+            }
+            kept.push_back(item);
+        }
+        write_recent_index(kept);
+        return;
+    }
 
     std::error_code ec;
     std::filesystem::create_directories(context.restore_state_path.parent_path(), ec);
     auto tmp = context.restore_state_path;
     tmp += ".tmp";
-    const json sanitized_state = sanitizeJsonForDump(state);
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        out << sanitized_state.dump(2);
+        out << state.dump(2);
     }
     std::filesystem::rename(tmp, context.restore_state_path, ec);
     if (ec) {
@@ -2080,11 +2085,11 @@ void SessionRestoreService::persistRestorableSessionState(const PersistContext& 
                         {"run_dir", context.run_artifact_dir.u8string()},
                         {"session_title", context.wf.session_title},
                         {"task_excerpt", tailExcerpt(context.wf.current_task_utf8, 180)},
-                        {"phase", context.current_phase_label ? context.current_phase_label() : std::string{}},
-                        {"saved_at", sanitized_state.value("saved_at", std::string{})},
+                        {"phase", context.phase_label},
+                        {"saved_at", state.value("saved_at", std::string{})},
                         {"project_path", context.wf.target_project_path},
                         {"session_pid", currentProcessIdPortable()},
-                        {"shutdown_state", sanitized_state.value("shutdown_state", std::string{"running"})}});
+                        {"shutdown_state", state.value("shutdown_state", std::string{"running"})}});
 
     std::sort(kept.begin(), kept.end(), [](const json& lhs, const json& rhs) {
         return lhs.value("saved_at", std::string{}) > rhs.value("saved_at", std::string{});
@@ -2119,9 +2124,18 @@ void SessionRestoreService::persistRestorableSessionState(const PersistContext& 
     }
 
     write_recent_index(kept);
-    if (context.refresh_recent_restore_entries) {
-        context.refresh_recent_restore_entries();
-    }
+}
+
+void SessionRestoreService::persistRestorableSessionState(const PersistContext& context,
+                                                          bool shutdown_snapshot) const {
+    const json state = buildRestorableSessionState(context, shutdown_snapshot);
+    writeRestorableSessionState(
+        {.wf = context.wf,
+         .run_artifact_dir = context.run_artifact_dir,
+         .restore_state_path = context.restore_state_path,
+         .phase_label = context.current_phase_label ? context.current_phase_label() : std::string{}},
+        state,
+        shutdown_snapshot);
 }
 
 } // namespace team_app

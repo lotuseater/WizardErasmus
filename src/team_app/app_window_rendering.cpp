@@ -722,36 +722,19 @@ void AppWindow::refreshTeamPlanFile() {
         return;
     }
 
-    std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
-    if (ec) {
-        return;
-    }
-
     std::string markdown = buildTeamPlanMarkdown();
     if (markdown.empty()) {
         return;
     }
-
-    std::filesystem::path tmp = path;
-    tmp += ".tmp";
     {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            return;
-        }
-        out << markdown;
-        if (!out) {
-            return;
-        }
+        std::lock_guard lock(background_write_mutex_);
+        queued_team_plan_write_ = PendingTeamPlanWrite{
+            .generation = ++team_plan_write_generation_,
+            .path = std::move(path),
+            .markdown = std::move(markdown),
+        };
     }
-
-    std::filesystem::rename(tmp, path, ec);
-    if (ec) {
-        std::filesystem::remove(path, ec);
-        ec.clear();
-        std::filesystem::rename(tmp, path, ec);
-    }
+    startQueuedTeamPlanWrite();
 }
 
 void AppWindow::renderSummaryView() {
@@ -861,6 +844,7 @@ void AppWindow::renderSummaryView() {
 
     summary_view_.setModel(&summary_document_);
     summary_view_.scrollToTop();
+    summary_dirty_ = false;
     appendUiTraceTiming("summary_update", GetTickCount64() - start_tick,
         "lines=" + std::to_string(summary_document_.lineCount()));
 }
@@ -1305,5 +1289,6 @@ void AppWindow::addChatLine(const std::wstring& sender, const std::wstring& text
     }
     renderChatLine(line);
     chat_view_.setModel(&chat_document_);
+    markSummaryDirty();
     refreshTeamPlanFile();
 }

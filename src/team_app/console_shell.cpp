@@ -693,7 +693,6 @@ void ConsoleShell::persistRestorableSessionState(bool shutdown_snapshot) {
         .resolve_agent_id_for_session = [this](std::string_view id) {
             return ctrl_.resolveAgentIdForProcess(std::string(id));
         },
-        .refresh_recent_restore_entries = [this]() { refreshRecentRestoreEntries(); },
     }, shutdown_snapshot);
     wf_.last_restore_state_persist_tick = steadyTickMs();
 }

@@ -246,11 +246,10 @@ void AppWindow::onSize(int w, int h) {
     refreshContentZOrder();
     updateTerminalSelection();
 
-    // Re-enable drawing and queue a repaint for the window plus all children.
-    // Avoid synchronous update, but make sure newly-shown controls do not stay
-    // visually stale after startup or a resize.
+    // Re-enable drawing and queue a repaint without forcing an erase pass
+    // across every child; the child surfaces already handle their own paint.
     SendMessageW(hwnd_, WM_SETREDRAW, TRUE, 0);
-    RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+    RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME);
 }
 
 void AppWindow::showTab(int index) {
@@ -330,7 +329,7 @@ void AppWindow::showTab(int index) {
     } else if (summary) {
         repaint(summary_text_);
     }
-    RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN);
+    RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME);
     refreshContentZOrder();
     appendUiTraceTiming("tab_switch", GetTickCount64() - start_tick,
         "tab=" + std::to_string(index));

@@ -2381,7 +2381,7 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_INITIAL_REPAINT:
         RedrawWindow(hwnd_, nullptr, nullptr,
-            RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
+            RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME | RDW_UPDATENOW);
         return 0;
     case WM_PAINT: {
         PAINTSTRUCT ps{};
@@ -2508,6 +2508,33 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else {
                 processStartupAutomationRequests();
             }
+        }
+        return 0;
+    case WM_PERSIST_COMPLETE:
+        if (lp) {
+            std::unique_ptr<unsigned long long> generation(
+                reinterpret_cast<unsigned long long*>(lp));
+            {
+                std::lock_guard lock(background_write_mutex_);
+                persist_write_in_flight_ = false;
+            }
+            appendUiTraceTiming("persist_complete", 0,
+                                "generation=" + std::to_string(*generation));
+            refreshRecentRestoreEntries();
+            startQueuedPersistWrite();
+        }
+        return 0;
+    case WM_TEAM_PLAN_WRITE_COMPLETE:
+        if (lp) {
+            std::unique_ptr<unsigned long long> generation(
+                reinterpret_cast<unsigned long long*>(lp));
+            {
+                std::lock_guard lock(background_write_mutex_);
+                team_plan_write_in_flight_ = false;
+            }
+            appendUiTraceTiming("team_plan_write_complete", 0,
+                                "generation=" + std::to_string(*generation));
+            startQueuedTeamPlanWrite();
         }
         return 0;
     case WM_NETWORK_RESULT: {
@@ -4145,28 +4172,49 @@ void AppWindow::onTimer(UINT_PTR id) {
 
         pollAutomation();
         bool state_transition = false;
+        bool has_more_work = false;
         pollRuntimeOutput();
 
+        int transition_budget = 8;
         for (auto* proc : runtimeSessions()) {
-            while (auto completed = proc->drainCompletedPrompt()) {
+            while (transition_budget > 0) {
+                auto completed = proc->drainCompletedPrompt();
+                if (!completed) {
+                    break;
+                }
                 handleCompletedPrompt(proc->id, *completed);
                 state_transition = true;
-                pollAutomation();
+                --transition_budget;
+            }
+            if (transition_budget == 0) {
+                has_more_work = true;
+                break;
             }
             if (proc->hasFinishedRun() && !proc->completionHandled) {
                 handleAgentTermination(proc->id);
                 markRuntimeSessionCompletionHandled(proc->id);
                 state_transition = true;
-                pollAutomation();
+                --transition_budget;
+                if (transition_budget == 0) {
+                    has_more_work = true;
+                    break;
+                }
             }
         }
         if (state_transition) {
             ctrl_.runStateConsistencyAudit(StateAuditTrigger::Transition);
             ctrl_.runOversight(false);
             maybeRunEranaAdvisoryPass();
+            markSummaryDirty();
         }
         dispatchInitialErasmusPlanIfReady(false);
         processStartupAutomationRequests();
+        if (state_transition || has_more_work) {
+            flushDeferredUiRefreshes(false);
+        }
+        if (has_more_work) {
+            PostMessage(hwnd_, WM_TIMER, IDT_OUTPUT_POLL, 0);
+        }
         break;
     }
     case IDT_AUTOMATION:
@@ -4186,7 +4234,7 @@ void AppWindow::onTimer(UINT_PTR id) {
         setStatusText(1, status);
         std::wstring mcp = L"MCP: " + toWide(wf_.mcp_status) + L"  Trust: " + toWide(wf_.trust_status);
         setStatusText(2, mcp);
-        ensureSummaryVisibleContent();
+        flushDeferredUiRefreshes(current_tab_ == 2);
         unsigned long long now_tick = static_cast<unsigned long long>(GetTickCount64());
         if (wf_.last_restore_state_persist_tick == 0 ||
             now_tick <= wf_.last_restore_state_persist_tick ||
@@ -4279,7 +4327,7 @@ void AppWindow::onTimer(UINT_PTR id) {
     case IDT_SIDEBAR_ART:
         if (sidebar_art_ && IsWindow(sidebar_art_)) {
             bool active = GetForegroundWindow() == hwnd_ && !IsIconic(hwnd_);
-            if (active || (sidebar_art_frame_ % 3ULL) == 0ULL) {
+            if ((active || (sidebar_art_frame_ % 3ULL) == 0ULL) && !output_poll_in_progress_) {
                 ++sidebar_art_frame_;
                 InvalidateRect(sidebar_art_, nullptr, FALSE);
             } else {
@@ -7314,7 +7362,14 @@ void AppWindow::persistRestorableSessionState(bool shutdown_snapshot) {
     if (!session_restore_service_ || !runtime_host_) {
         return;
     }
-    session_restore_service_->persistRestorableSessionState({
+    PendingPersistWrite request;
+    request.generation = ++persist_generation_;
+    request.shutdown_snapshot = shutdown_snapshot;
+    request.wf = wf_;
+    request.run_artifact_dir = run_artifact_dir_;
+    request.restore_state_path = restore_state_path_;
+    request.phase_label = currentPhaseLabel();
+    request.state = session_restore_service_->buildRestorableSessionState({
         .wf = wf_,
         .host = *runtime_host_,
         .chat_mutex = chat_mutex_,
@@ -7338,9 +7393,111 @@ void AppWindow::persistRestorableSessionState(bool shutdown_snapshot) {
         .resolve_agent_id_for_session = [this](std::string_view id) {
             return resolveAgentIdForProcess(std::string(id));
         },
-        .refresh_recent_restore_entries = [this]() { refreshRecentRestoreEntries(); },
     }, shutdown_snapshot);
+    {
+        std::lock_guard lock(background_write_mutex_);
+        queued_persist_write_ = std::move(request);
+    }
+    startQueuedPersistWrite();
     wf_.last_restore_state_persist_tick = static_cast<unsigned long long>(GetTickCount64());
+}
+
+void AppWindow::startQueuedPersistWrite() {
+    PendingPersistWrite request;
+    {
+        std::lock_guard lock(background_write_mutex_);
+        if (persist_write_in_flight_ || !queued_persist_write_.has_value()) {
+            return;
+        }
+        persist_write_in_flight_ = true;
+        request = std::move(*queued_persist_write_);
+        queued_persist_write_.reset();
+    }
+
+    HWND notify = hwnd_;
+    std::thread([notify, request = std::move(request)]() mutable {
+        team_app::SessionRestoreService restore_service;
+        restore_service.writeRestorableSessionState(
+            {.wf = request.wf,
+             .run_artifact_dir = request.run_artifact_dir,
+             .restore_state_path = request.restore_state_path,
+             .phase_label = request.phase_label},
+            request.state,
+            request.shutdown_snapshot);
+        if (notify && IsWindow(notify)) {
+            auto* generation = new unsigned long long(request.generation);
+            PostMessageW(notify, WM_PERSIST_COMPLETE, 0, reinterpret_cast<LPARAM>(generation));
+        }
+    }).detach();
+}
+
+void AppWindow::startQueuedTeamPlanWrite() {
+    PendingTeamPlanWrite request;
+    {
+        std::lock_guard lock(background_write_mutex_);
+        if (team_plan_write_in_flight_ || !queued_team_plan_write_.has_value()) {
+            return;
+        }
+        team_plan_write_in_flight_ = true;
+        request = std::move(*queued_team_plan_write_);
+        queued_team_plan_write_.reset();
+    }
+
+    HWND notify = hwnd_;
+    std::thread([notify, request = std::move(request)]() mutable {
+        std::error_code ec;
+        if (!request.path.empty() && !request.markdown.empty()) {
+            std::filesystem::create_directories(request.path.parent_path(), ec);
+            if (!ec) {
+                std::filesystem::path tmp = request.path;
+                tmp += ".tmp";
+                {
+                    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+                    if (out) {
+                        out << request.markdown;
+                    }
+                }
+                ec.clear();
+                std::filesystem::rename(tmp, request.path, ec);
+                if (ec) {
+                    std::filesystem::remove(request.path, ec);
+                    ec.clear();
+                    std::filesystem::rename(tmp, request.path, ec);
+                }
+            }
+        }
+        if (notify && IsWindow(notify)) {
+            auto* generation = new unsigned long long(request.generation);
+            PostMessageW(notify, WM_TEAM_PLAN_WRITE_COMPLETE, 0, reinterpret_cast<LPARAM>(generation));
+        }
+    }).detach();
+}
+
+void AppWindow::queueTreeRefresh() {
+    tree_refresh_dirty_ = true;
+}
+
+void AppWindow::queueTerminalTabsRefresh() {
+    terminal_tabs_dirty_ = true;
+}
+
+void AppWindow::markSummaryDirty() {
+    summary_dirty_ = true;
+}
+
+void AppWindow::flushDeferredUiRefreshes(bool force_summary) {
+    if (tree_refresh_dirty_) {
+        refreshTree();
+        tree_refresh_dirty_ = false;
+    }
+    if (terminal_tabs_dirty_) {
+        syncTerminalTabs();
+        terminal_tabs_dirty_ = false;
+    }
+    if (force_summary || summary_dirty_) {
+        ensureSummaryVisibleContent();
+        summary_dirty_ = false;
+    }
 }
 
 bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_path, bool interactive_request) {
@@ -8247,11 +8404,11 @@ void AppWindow::onStatusBarUpdate(int part, const std::string& text_utf8) {
 }
 
 void AppWindow::onTreeRefreshNeeded() {
-    refreshTree();
+    queueTreeRefresh();
 }
 
 void AppWindow::onTerminalTabsChanged() {
-    syncTerminalTabs();
+    queueTerminalTabsRefresh();
 }
 
 void AppWindow::onTeamPlanRefreshNeeded() {

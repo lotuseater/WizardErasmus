@@ -802,7 +802,6 @@ TEST(SessionRestoreServiceTest, PersistRestorableSessionStateSanitizesInvalidUtf
         .resolve_agent_id_for_session = [](std::string_view session_id) {
             return std::string(session_id);
         },
-        .refresh_recent_restore_entries = [] {},
     }, false));
 
     std::ifstream state_input(state_path, std::ios::binary);
@@ -897,7 +896,6 @@ TEST(SessionRestoreServiceTest, PersistRestorableSessionStateSanitizesInvalidUtf
         .resolve_agent_id_for_session = [](std::string_view session_id) {
             return std::string(session_id);
         },
-        .refresh_recent_restore_entries = [] {},
     }, false));
 
     std::ifstream state_input(state_path, std::ios::binary);
@@ -1036,7 +1034,6 @@ TEST(SessionRestoreServiceTest, PersistAndRestoreStructuredWorkflowState) {
         .resolve_agent_id_for_session = [](std::string_view session_id) {
             return std::string(session_id);
         },
-        .refresh_recent_restore_entries = [] {},
     }, false);
 
     const auto restored = service.loadRestoreState({

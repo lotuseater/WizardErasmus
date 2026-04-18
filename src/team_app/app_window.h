@@ -384,6 +384,12 @@ private:
                                  unsigned long long last_team_plan_refresh_tick);
     void applyDeferredRestoreRepair();
     void persistRestorableSessionState(bool shutdown_snapshot);
+    void startQueuedPersistWrite();
+    void startQueuedTeamPlanWrite();
+    void flushDeferredUiRefreshes(bool force_summary);
+    void queueTreeRefresh();
+    void queueTerminalTabsRefresh();
+    void markSummaryDirty();
     void processStartupAutomationRequests();
     void noteWorkflowActivity(const std::string& event, const std::string& detail = {});
     void launchWorkerPlanning(const std::string& worker_id);
@@ -589,6 +595,34 @@ private:
     bool startup_requests_completed_ = true;
     std::optional<bool> automation_trust_decision_;
     unsigned long long restore_request_generation_ = 0;
+    bool tree_refresh_dirty_ = false;
+    bool terminal_tabs_dirty_ = false;
+    bool summary_dirty_ = true;
+    bool workflow_state_follow_up_pending_ = false;
+    unsigned long long persist_generation_ = 0;
+    unsigned long long team_plan_write_generation_ = 0;
+
+    struct PendingPersistWrite {
+        unsigned long long generation = 0;
+        bool shutdown_snapshot = false;
+        nlohmann::json state;
+        team_app::TeamWorkflowState wf;
+        std::filesystem::path run_artifact_dir;
+        std::filesystem::path restore_state_path;
+        std::string phase_label;
+    };
+
+    struct PendingTeamPlanWrite {
+        unsigned long long generation = 0;
+        std::filesystem::path path;
+        std::string markdown;
+    };
+
+    std::mutex background_write_mutex_;
+    bool persist_write_in_flight_ = false;
+    bool team_plan_write_in_flight_ = false;
+    std::optional<PendingPersistWrite> queued_persist_write_;
+    std::optional<PendingTeamPlanWrite> queued_team_plan_write_;
 
     struct TerminalReadableCache {
         std::string transcript;
