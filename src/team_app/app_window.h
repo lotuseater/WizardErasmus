@@ -236,6 +236,7 @@ private:
     void onCommand(WORD id, WORD code);
     LRESULT onNotify(NMHDR* nmhdr);
     void onTimer(UINT_PTR id);
+    void beginShutdown();
     void onDestroy();
     void flushDeferredUiWorkAfterMoveSize();
 
@@ -560,6 +561,7 @@ private:
     std::vector<nlohmann::json> deferred_restore_session_states_;
     std::thread project_scan_thread_;
     std::atomic<bool> shutting_down_{ false };
+    bool shutdown_started_ = false;
     bool output_poll_in_progress_{ false };
     std::atomic<unsigned long long> project_scan_generation_{ 0 };
     std::atomic<bool> network_probe_in_flight_{ false };

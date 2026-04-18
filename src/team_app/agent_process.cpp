@@ -2658,8 +2658,8 @@ nlohmann::json AgentProcess::snapshotState() const {
 
     auto queuedTaskToJson = [](const QueuedTask& task) {
         return json{
-            {"prompt", task.prompt},
-            {"tag", task.tag},
+            {"prompt", team_app::sanitizeUtf8(task.prompt)},
+            {"tag", team_app::sanitizeUtf8(task.tag)},
             {"resume_context", task.resume_context},
         };
     };
@@ -2682,14 +2682,14 @@ nlohmann::json AgentProcess::snapshotState() const {
         {"backend", sessionBackendName(backend)},
         {"status", agentStatusName(status)},
         {"exit_code", exitCode},
-        {"working_directory", workingDirectory_},
-        {"session_thread_id", sessionThreadId_},
-        {"raw_output_buffer", tailBuffer(rawOutputBuffer, 25000)},
-        {"output_buffer", tailBuffer(outputBuffer, 25000)},
+        {"working_directory", team_app::sanitizeUtf8(workingDirectory_)},
+        {"session_thread_id", team_app::sanitizeUtf8(sessionThreadId_)},
+        {"raw_output_buffer", team_app::sanitizeUtf8(tailBuffer(rawOutputBuffer, 25000))},
+        {"output_buffer", team_app::sanitizeUtf8(tailBuffer(outputBuffer, 25000))},
         {"queued_tasks", queued},
         {"codex_exec_transport", codexExecTransport_},
         {"stream_json_transport", streamJsonTransport_},
-        {"stream_json_session_id", streamJsonSessionId_},
+        {"stream_json_session_id", team_app::sanitizeUtf8(streamJsonSessionId_)},
     };
 
     if (currentRunTask_) {
@@ -2697,9 +2697,9 @@ nlohmann::json AgentProcess::snapshotState() const {
     }
     if (failedRun_) {
         payload["failed_run"] = json{
-            {"prompt", failedRun_->prompt},
-            {"tag", failedRun_->tag},
-            {"detail", failedRun_->detail},
+            {"prompt", team_app::sanitizeUtf8(failedRun_->prompt)},
+            {"tag", team_app::sanitizeUtf8(failedRun_->tag)},
+            {"detail", team_app::sanitizeUtf8(failedRun_->detail)},
             {"exit_code", failedRun_->exit_code},
             {"likely_transient", failedRun_->likely_transient},
         };

@@ -438,6 +438,40 @@ TEST(TeamAppAutomationControllerTest, WriteBeaconFileRemovesStaleEntries) {
     ASSERT_TRUE(findBeaconEntryForPid(beacon, team_app::currentProcessIdPortable()).has_value());
 }
 
+TEST(TeamAppAutomationControllerTest, WriteBeaconFileSanitizesInvalidUtf8WorkflowFields) {
+    ScopedTempDir sandbox("wizard_team_app_auto_utf8");
+    const std::filesystem::path tmp_root = sandbox.path() / "tmp";
+    std::filesystem::create_directories(tmp_root);
+
+    const ScopedEnvVar tmpdir("TMPDIR", tmp_root.string());
+    const ScopedEnvVar temp("TEMP", tmp_root.string());
+    const ScopedEnvVar tmp("TMP", tmp_root.string());
+
+    TestAutomationDelegate delegate;
+    team_app::AutomationController controller(delegate);
+    team_app::TeamWorkflowState wf;
+    ControllerStateStorage storage;
+
+    std::string invalid_utf8 = "prefix ";
+    invalid_utf8.push_back(static_cast<char>(0xD0));
+    invalid_utf8 += " suffix";
+    const std::string sanitized = team_app::sanitizeUtf8(invalid_utf8);
+
+    wf.session_title = invalid_utf8;
+    wf.current_task_utf8 = invalid_utf8;
+    wf.validation_result = invalid_utf8;
+
+    controller.init(storage.asState(), wf, static_cast<uintptr_t>(0x201));
+    EXPECT_NO_THROW(controller.writeBeaconFile(storage.asState(), wf, static_cast<uintptr_t>(0x201)));
+
+    const json beacon = loadJsonFile(team_app::beaconPathPortable());
+    const auto entry = findBeaconEntryForPid(beacon, team_app::currentProcessIdPortable());
+    ASSERT_TRUE(entry.has_value());
+    EXPECT_EQ(entry->value("session_title", std::string{}), sanitized);
+    EXPECT_EQ(entry->at("current_task_state").value("task", std::string{}), sanitized);
+    EXPECT_EQ(entry->at("result_summary").value("short_text", std::string{}), sanitized);
+}
+
 TEST(TeamAppAutomationControllerTest, ShutdownRemovesBeaconEntryAndWritesSessionEndEvent) {
     ScopedTempDir sandbox("wizard_team_app_auto_shutdown");
     const std::filesystem::path tmp_root = sandbox.path() / "tmp";

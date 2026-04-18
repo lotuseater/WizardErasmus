@@ -2616,6 +2616,7 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CLOSE:
         noteShutdownReason("wm_close");
         appendRunLogEvent("wm_close");
+        beginShutdown();
         break;
     case WM_QUERYENDSESSION:
         noteShutdownReason("query_end_session");
@@ -4316,21 +4317,7 @@ void AppWindow::flushDeferredUiWorkAfterMoveSize() {
 }
 
 void AppWindow::onDestroy() {
-    KillTimer(hwnd_, IDT_OUTPUT_POLL);
-    KillTimer(hwnd_, IDT_AUTOMATION);
-    KillTimer(hwnd_, IDT_TREE_REFRESH);
-    KillTimer(hwnd_, IDT_OVERSIGHT);
-    KillTimer(hwnd_, IDT_NETWORK);
-    KillTimer(hwnd_, IDT_SIDEBAR_ART);
-    KillTimer(hwnd_, IDT_DEFERRED_RESUME);
-    shutting_down_ = true;
-    ++project_scan_generation_;
-
-    // Kill agents first — they're the time-critical path for clean exit.
-    appendRunLogEvent("run_end");
-    persistRestorableSessionState(true);
-    shutdownAutomation();
-    clearRuntimeSessions();
+    beginShutdown();
 
     // Bounded wait for the project scan thread — it may be blocked on a
     // subprocess with a 15-second timeout, so we give it at most 3 seconds
@@ -4359,6 +4346,29 @@ void AppWindow::onDestroy() {
     if (status_divider_brush_) DeleteObject(status_divider_brush_);
     if (app_icon_small_) DestroyIcon(app_icon_small_);
     if (app_icon_large_) DestroyIcon(app_icon_large_);
+}
+
+void AppWindow::beginShutdown() {
+    if (shutdown_started_) {
+        return;
+    }
+    shutdown_started_ = true;
+
+    KillTimer(hwnd_, IDT_OUTPUT_POLL);
+    KillTimer(hwnd_, IDT_AUTOMATION);
+    KillTimer(hwnd_, IDT_TREE_REFRESH);
+    KillTimer(hwnd_, IDT_OVERSIGHT);
+    KillTimer(hwnd_, IDT_NETWORK);
+    KillTimer(hwnd_, IDT_SIDEBAR_ART);
+    KillTimer(hwnd_, IDT_DEFERRED_RESUME);
+    shutting_down_ = true;
+    ++project_scan_generation_;
+
+    // Kill agents first — they're the time-critical path for clean exit.
+    appendRunLogEvent("run_end");
+    persistRestorableSessionState(true);
+    shutdownAutomation();
+    clearRuntimeSessions();
 }
 
 void AppWindow::sendTerminalInputToSelectedAgent() {

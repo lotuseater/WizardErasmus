@@ -190,11 +190,27 @@ public:
         return snapshot_;
     }
     [[nodiscard]] nlohmann::json snapshotState() const override {
-        return {
+        json state = {
             {"id", snapshot_.id},
             {"output_buffer", snapshot_.output_buffer},
             {"raw_output_buffer", snapshot_.raw_output_buffer},
         };
+        if (snapshot_.current_run_turn.has_value()) {
+            state["current_run_task"] = {
+                {"prompt", snapshot_.current_run_turn->prompt},
+                {"tag", snapshot_.current_run_turn->tag},
+            };
+        }
+        if (snapshot_.failed_turn.has_value()) {
+            state["failed_run"] = {
+                {"prompt", snapshot_.failed_turn->prompt},
+                {"tag", snapshot_.failed_turn->tag},
+                {"detail", snapshot_.failed_turn->detail},
+                {"exit_code", snapshot_.failed_turn->exit_code},
+                {"likely_transient", snapshot_.failed_turn->likely_transient},
+            };
+        }
+        return state;
     }
 
 private:
@@ -815,6 +831,96 @@ TEST(SessionRestoreServiceTest, PersistRestorableSessionStateSanitizesInvalidUtf
     ASSERT_TRUE(recent.is_array());
     ASSERT_EQ(recent.size(), 1u);
     EXPECT_EQ(recent[0].value("session_title", std::string{}), sanitized);
+}
+
+TEST(SessionRestoreServiceTest, PersistRestorableSessionStateSanitizesInvalidUtf8InPendingAndFailedTurns) {
+    const auto dir = uniqueTempDir("wizard_session_restore_pending_failed_utf8");
+    const ScopedEnvVar run_root_env("WIZARD_TEAM_APP_RUN_ARTIFACT_ROOT", dir.string());
+    const auto run_dir = dir / "runs" / "session";
+    const auto state_path = run_dir / "session_restore.json";
+
+    std::string invalid_utf8 = "before-bytes ";
+    invalid_utf8.push_back(static_cast<char>(0xE2));
+    invalid_utf8.push_back(static_cast<char>(0x82));
+    invalid_utf8 += " after";
+    const std::string sanitized = team_app::sanitizeUtf8(invalid_utf8);
+
+    team_app::SessionRestoreService service;
+    team_app::TeamWorkflowState wf;
+    wf.session_id = "sess-pending-failed";
+    wf.current_task_utf8 = "Persist invalid pending and failed turn strings";
+
+    team_app::runtime::SessionSnapshot snapshot;
+    snapshot.id = "worker-2-session";
+    snapshot.role = "worker";
+    snapshot.label = L"Worker 2";
+    snapshot.status = team_app::runtime::SessionStatus::Running;
+    snapshot.current_run_turn = team_app::runtime::QueuedTurn{
+        .prompt = invalid_utf8,
+        .tag = invalid_utf8,
+        .resume_context = true,
+    };
+    snapshot.failed_turn = team_app::runtime::FailedTurn{
+        .prompt = invalid_utf8,
+        .tag = invalid_utf8,
+        .detail = invalid_utf8,
+        .exit_code = 7,
+        .likely_transient = true,
+    };
+
+    MutableHost host;
+    host.add(std::move(snapshot));
+
+    std::mutex chat_mutex;
+    const std::map<std::string, LaunchProfile> agent_overrides;
+    const std::optional<LaunchPreset> fenrus_launcher_override = std::nullopt;
+    const LaunchProfile default_profile{};
+    EXPECT_NO_THROW(service.persistRestorableSessionState({
+        .wf = wf,
+        .host = host,
+        .chat_mutex = chat_mutex,
+        .agent_overrides = agent_overrides,
+        .fenrus_launcher_override = fenrus_launcher_override,
+        .fenrus_launcher_follows_shared_profile = false,
+        .run_artifact_dir = run_dir,
+        .restore_state_path = state_path,
+        .default_profile = default_profile,
+        .current_tab = 0,
+        .current_session_chat_start_index = 0,
+        .selected_agent_id = "worker-2",
+        .selected_terminal_agent_id = "worker-2",
+        .terminal_show_low_signal = false,
+        .chat_input_text = {},
+        .terminal_input_text = {},
+        .current_phase_label = [] { return std::string("execution"); },
+        .launch_profile_to_json = [](const LaunchProfile&) { return json::object(); },
+        .resolve_agent_id_for_session = [](std::string_view session_id) {
+            return std::string(session_id);
+        },
+        .refresh_recent_restore_entries = [] {},
+    }, false));
+
+    std::ifstream state_input(state_path, std::ios::binary);
+    ASSERT_TRUE(state_input.is_open());
+    const json persisted = json::parse(
+        std::string((std::istreambuf_iterator<char>(state_input)),
+                    std::istreambuf_iterator<char>()));
+
+    ASSERT_TRUE(persisted.contains("pending_agent_resumes"));
+    ASSERT_TRUE(persisted["pending_agent_resumes"].contains("worker-2-session"));
+    EXPECT_EQ(persisted["pending_agent_resumes"]["worker-2-session"]["prompt"].get<std::string>(), sanitized);
+    EXPECT_EQ(persisted["pending_agent_resumes"]["worker-2-session"]["tag"].get<std::string>(), sanitized);
+    EXPECT_EQ(
+        persisted["pending_agent_resumes"]["worker-2-session"]["detail"].get<std::string>(),
+        "This Codex turn was interrupted when Team App closed. Restore and continue this step.");
+    EXPECT_TRUE(persisted["pending_agent_resumes"]["worker-2-session"]["automatic_retry"].get<bool>());
+    ASSERT_TRUE(persisted.contains("processes"));
+    ASSERT_EQ(persisted["processes"].size(), 1u);
+    EXPECT_EQ(persisted["processes"][0]["current_run_task"]["prompt"].get<std::string>(), sanitized);
+    EXPECT_EQ(persisted["processes"][0]["current_run_task"]["tag"].get<std::string>(), sanitized);
+    EXPECT_EQ(persisted["processes"][0]["failed_run"]["prompt"].get<std::string>(), sanitized);
+    EXPECT_EQ(persisted["processes"][0]["failed_run"]["tag"].get<std::string>(), sanitized);
+    EXPECT_EQ(persisted["processes"][0]["failed_run"]["detail"].get<std::string>(), sanitized);
 }
 
 TEST(SessionRestoreServiceTest, PersistAndRestoreStructuredWorkflowState) {

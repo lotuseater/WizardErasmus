@@ -23,6 +23,27 @@ constexpr unsigned long long kDefaultBeaconStaleMs = 15000ULL;
 constexpr unsigned long long kDefaultBeaconWriteThrottleMs = 750ULL;
 constexpr std::size_t kSummaryExcerptMaxChars = 280U;
 
+json sanitizeJsonForDump(const json& value) {
+    if (value.is_string()) {
+        return sanitizeUtf8(value.get_ref<const std::string&>());
+    }
+    if (value.is_array()) {
+        json sanitized = json::array();
+        for (const auto& item : value) {
+            sanitized.push_back(sanitizeJsonForDump(item));
+        }
+        return sanitized;
+    }
+    if (value.is_object()) {
+        json sanitized = json::object();
+        for (auto it = value.begin(); it != value.end(); ++it) {
+            sanitized[sanitizeUtf8(it.key())] = sanitizeJsonForDump(it.value());
+        }
+        return sanitized;
+    }
+    return value;
+}
+
 std::filesystem::path defaultRunArtifactRoot() {
     return defaultRunArtifactRootPortable();
 }
@@ -233,7 +254,7 @@ void AutomationController::appendRunLogEvent(State state,
     if (!detail.empty()) {
         payload["detail"] = detail;
     }
-    appendFile(state.run_log_path, payload.dump());
+    appendFile(state.run_log_path, sanitizeJsonForDump(payload).dump());
 }
 
 void AutomationController::cleanupArtifacts(State state, const TeamWorkflowState& wf) const {
@@ -530,15 +551,16 @@ void AutomationController::refreshBeaconLifecycle(State state,
     const bool first_registration = last_beacon_write_ms_ == 0;
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     if (out) {
-        out << remaining.dump(2);
+        out << sanitizeJsonForDump(remaining).dump(2);
         last_beacon_write_ms_ = now_ms;
         appendFile(state.automation_events_path,
-                   json{{"ts", now_ms},
-                        {"type", first_registration ? "beacon_register" : "beacon_heartbeat"},
-                        {"pid", my_pid},
-                        {"instance_id", instance_id_},
-                        {"contract_version", contractVersion()},
-                        {"stale_entries_removed", stale_removed}}
+                   sanitizeJsonForDump(
+                       json{{"ts", now_ms},
+                            {"type", first_registration ? "beacon_register" : "beacon_heartbeat"},
+                            {"pid", my_pid},
+                            {"instance_id", instance_id_},
+                            {"contract_version", contractVersion()},
+                            {"stale_entries_removed", stale_removed}})
                        .dump());
     }
 }
@@ -1027,21 +1049,22 @@ void AutomationController::poll(State state, TeamWorkflowState& wf) const {
     }
 
     attachResponseEnvelope(resp, wf);
-    appendFile(state.automation_resp_path, resp.dump());
+    appendFile(state.automation_resp_path, sanitizeJsonForDump(resp).dump());
     refreshBeaconLifecycle(state, wf, hwnd_value_, true);
 }
 
 void AutomationController::shutdown(State state, const TeamWorkflowState& wf) const {
     refreshBeaconLifecycle(state, wf, hwnd_value_, true);
     appendFile(state.automation_events_path,
-               json{{"ts", delegate_.currentTickMs()},
-                    {"type", "session_end"},
-                    {"pid", currentProcessIdPortable()},
-                    {"instance_id", instance_id_},
-                    {"contract_version", contractVersion()},
-                    {"automation_prefix", state.automation_prefix},
-                    {"shutdown_reason", wf.shutdown_reason},
-                    {"run_log_path", state.run_log_path.u8string()}}
+               sanitizeJsonForDump(
+                   json{{"ts", delegate_.currentTickMs()},
+                        {"type", "session_end"},
+                        {"pid", currentProcessIdPortable()},
+                        {"instance_id", instance_id_},
+                        {"contract_version", contractVersion()},
+                        {"automation_prefix", state.automation_prefix},
+                        {"shutdown_reason", wf.shutdown_reason},
+                        {"run_log_path", state.run_log_path.u8string()}})
                    .dump());
     removeBeaconEntry();
 }
