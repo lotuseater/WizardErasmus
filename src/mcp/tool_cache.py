@@ -315,6 +315,22 @@ def _normalize_bash_command(command: str) -> str:
     return c
 
 
+def _normalize_glob_args(clean: dict) -> dict:
+    """B5 (telemetry row 7 — Glob no_entry 21/1.2%): drop ``path`` when it
+    is unset, ``None``, or the empty string. Glob treats all three of
+    those as "search from the working directory" at the tool surface,
+    so they are already semantically identical — only the cache key
+    shape was distinct. Folding them collapses three keys into one
+    per pattern.
+    """
+    out = dict(clean)
+    if "path" in out:
+        p = out["path"]
+        if p is None or (isinstance(p, str) and p == ""):
+            out.pop("path", None)
+    return out
+
+
 def _normalize_grep_args(clean: dict) -> dict:
     """B4 (telemetry row 4 — Grep no_entry 123/7.3%): tool-specific
     key-normalization so semantically identical Grep calls hash to the
@@ -366,6 +382,10 @@ def canonical_key(tool_name: str, kwargs: dict) -> str:
     # normalized `path` survives the generic absolute-path rewriter.
     if tool_name == "Grep":
         clean = _normalize_grep_args(clean)
+    # B5: Glob — drop empty `path` so None / "" / missing all hash
+    # identically. Pattern-only Glob calls are the common case.
+    if tool_name == "Glob":
+        clean = _normalize_glob_args(clean)
     canon = {"tool": tool_name, "args": _canonicalize(clean)}
     blob = json.dumps(canon, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()

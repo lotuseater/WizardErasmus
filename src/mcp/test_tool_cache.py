@@ -113,6 +113,39 @@ class CanonicalKeyTests(unittest.TestCase):
         k4 = tool_cache.canonical_key("Other", {"pattern": "x", "-n": True})
         self.assertNotEqual(k3, k4)
 
+    # ----- B5: Glob empty-path fold (telemetry row 7) -----
+
+    def test_glob_missing_path_equals_empty_string(self):
+        """`{pattern: X}` and `{pattern: X, path: ""}` are semantically
+        identical Glob calls and must hash to the same key."""
+        k1 = tool_cache.canonical_key("Glob", {"pattern": "**/*.py"})
+        k2 = tool_cache.canonical_key("Glob", {"pattern": "**/*.py", "path": ""})
+        self.assertEqual(k1, k2)
+
+    def test_glob_missing_path_equals_none(self):
+        """`None` is how some callers send "no path" — same canonical form."""
+        k1 = tool_cache.canonical_key("Glob", {"pattern": "**/*.py"})
+        k2 = tool_cache.canonical_key("Glob", {"pattern": "**/*.py", "path": None})
+        self.assertEqual(k1, k2)
+
+    def test_glob_nonempty_path_still_distinct(self):
+        """An explicit `path` is a real scoping signal and must NOT be
+        folded away — the returned file set would differ."""
+        k1 = tool_cache.canonical_key("Glob", {"pattern": "**/*.py"})
+        k2 = tool_cache.canonical_key(
+            "Glob", {"pattern": "**/*.py", "path": "src/mcp"}
+        )
+        self.assertNotEqual(k1, k2)
+
+    def test_glob_fold_guarded_to_glob_tool(self):
+        """A non-Glob tool with an empty `path` must keep the key — the
+        fold is Glob-specific per the B5 telemetry citation."""
+        k1 = tool_cache.canonical_key("Other", {"pattern": "x"})
+        k2 = tool_cache.canonical_key("Other", {"pattern": "x", "path": ""})
+        # `path=""` is a real distinguishing arg for tools we don't know
+        # about; we only strip it for Glob.
+        self.assertNotEqual(k1, k2)
+
     def test_cache_dir_prefers_codex_tool_cache_env(self):
         with mock.patch.dict(os.environ, {
             "WIZARD_TOOL_CACHE_DIR": "",
