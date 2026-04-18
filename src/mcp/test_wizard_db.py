@@ -291,6 +291,57 @@ class TestWizardDb(unittest.TestCase):
         self.assertIn(example_id, updated["positive_examples"])
         self.assertIn(example_id, updated["negative_examples"])
 
+    def test_induce_relation_schemas_from_repeated_cues(self):
+        """consolidate_memories should auto-induce schemas when cues recur."""
+        wizard_db.save_memory(
+            "episodic", "Build fix A",
+            "The build depends on the vcpkg cache being present.",
+            category="build", db_path=self.db_path,
+        )
+        wizard_db.save_memory(
+            "episodic", "Build fix B",
+            "CI depends on the shared toolchain update landing first.",
+            category="build", db_path=self.db_path,
+        )
+        wizard_db.save_memory(
+            "episodic", "One-off observation",
+            "Random note about telemetry, unrelated to any dependency.",
+            category="telemetry", db_path=self.db_path,
+        )
+
+        stats = wizard_db.consolidate_memories(db_path=self.db_path)
+        induction = stats.get("schema_induction") or {}
+        self.assertIsInstance(induction, dict)
+        self.assertGreaterEqual(induction.get("schemas_created", 0), 1)
+        self.assertIn("depends_on", induction.get("relations", {}))
+
+        schema_rows = wizard_db.recall_schema_memories(
+            schema_type="depends_on", db_path=self.db_path)
+        self.assertTrue(schema_rows)
+        sample = schema_rows[0]
+        self.assertEqual(sample["schema_type"], "depends_on")
+        self.assertGreaterEqual(len(sample.get("positive_examples") or []), 2)
+
+    def test_induce_relation_schemas_is_idempotent(self):
+        """Running consolidation twice should not duplicate schemas."""
+        wizard_db.save_memory(
+            "episodic", "Remediation 1",
+            "Startup crash was fixed by upgrading the CRT runtime.",
+            category="build", db_path=self.db_path,
+        )
+        wizard_db.save_memory(
+            "episodic", "Remediation 2",
+            "Memory leak was fixed by tightening the lifetime of the cache.",
+            category="build", db_path=self.db_path,
+        )
+
+        first = wizard_db.consolidate_memories(db_path=self.db_path)
+        second = wizard_db.consolidate_memories(db_path=self.db_path)
+        created_first = first.get("schema_induction", {}).get("schemas_created", 0)
+        created_second = second.get("schema_induction", {}).get("schemas_created", 0)
+        self.assertGreaterEqual(created_first, 1)
+        self.assertEqual(created_second, 0)
+
     # ── Team recovery tests ──────────────────────────────────────────
 
     def test_extension_snapshot_includes_team_events(self):
