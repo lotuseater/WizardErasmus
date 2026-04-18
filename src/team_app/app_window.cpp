@@ -2234,6 +2234,13 @@ bool isUserFollowUpPreemptibleLeaderTurn(const std::string& tag) {
     return startsWith(tag, "leader-note-") || startsWith(tag, "oversight-");
 }
 
+bool isNonBlockingLeaderSupervisionTag(const std::string& agent_id, const std::string& tag) {
+    if (!isLeaderId(agent_id)) {
+        return false;
+    }
+    return startsWith(tag, "leader-note-") || startsWith(tag, "oversight-");
+}
+
 size_t meaningfulOutputSize(AgentProcess* proc) {
     if (!proc) {
         return 0;
@@ -4386,9 +4393,8 @@ void AppWindow::sendTerminalInputToSelectedAgent() {
     bool plan_related = wf_.phase == Phase::Planning || (agent && agent->status == "planning");
     addChatLine(L"User", L"[To " + label + L"] " + text, kUserColor, plan_related);
     if (isResumeCommand(text)) {
-        if (resumePendingAgentPrompts(L"User", false) > 0) {
-            return;
-        }
+        resumePendingAgentPrompts(L"User", false);
+        return;
     }
     ctrl_.routePromptToAgent(selected_terminal_agent_id_, toUtf8(text), false,
         "manual-" + selected_terminal_agent_id_);
@@ -5312,7 +5318,14 @@ int AppWindow::resumePendingAgentPrompts(const std::wstring& trigger_source, boo
     }
     if (resumable_ids.empty()) {
         if (!automatic_only) {
-            addChatLine(L"System", L"No paused agent task was available to resume.", kDimText);
+            if (wf_.phase == Phase::Complete && wf_.pending_agent_resumes.empty()) {
+                addChatLine(
+                    L"System",
+                    L"No paused agent task is waiting. This restored session is already complete; describe the next follow-up task instead of typing 'go on'.",
+                    kDimText);
+            } else {
+                addChatLine(L"System", L"No paused agent task was available to resume.", kDimText);
+            }
         }
         return 0;
     }
@@ -6006,6 +6019,22 @@ void AppWindow::handleAgentTermination(const std::string& process_id) {
             unsigned long long now_tick = static_cast<unsigned long long>(GetTickCount64());
             wf_.network_available = online_now;
             if (failed && !failed->prompt.empty() && !failed->tag.empty()) {
+                if (isNonBlockingLeaderSupervisionTag(base_id, failed->tag)) {
+                    proc->clearFailedRun();
+                    updateAgentStatus(base_id, leaderBaselineStatus(base_id));
+                    if (startsWith(failed->tag, "leader-note-")) {
+                        markSupervisorDirty("erasmus");
+                        markSupervisorDirty("fenrus");
+                    } else {
+                        markSupervisorDirty(base_id);
+                    }
+                    addChatLine(
+                        L"System",
+                        label +
+                            L" supervision turn was interrupted, but it was non-blocking. Team App will rerun leader supervision automatically if it is still needed.",
+                        kDimText);
+                    return;
+                }
                 const bool provider_capacity = team_app::looksLikeProviderCapacityFailure(failed->detail);
                 bool automatic_retry =
                     !provider_capacity &&

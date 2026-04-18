@@ -250,6 +250,13 @@ std::string buildStructuralPlanRepairPrompt(const TeamWorkflowState& state,
     return prompt.str();
 }
 
+bool isNonBlockingLeaderSupervisionTag(const std::string& agent_id, const std::string& tag) {
+    if (!isLeaderId(agent_id)) {
+        return false;
+    }
+    return startsWith(tag, "oversight-") || startsWith(tag, "leader-note-");
+}
+
 }  // namespace
 
 TeamWorkflowController::TeamWorkflowController(TeamWorkflowState& state)
@@ -3204,6 +3211,12 @@ bool TeamWorkflowController::restoreMissingPendingResumeState() {
 
         auto failed = delegate_->agentFailedRunSnapshot(agent_id);
         if (failed.present) {
+            if (isNonBlockingLeaderSupervisionTag(agent_id, failed.tag)) {
+                delegate_->clearAgentFailedRun(agent_id);
+                updateAgentStatus(agent_id, leaderBaselineStatus(agent_id));
+                markSupervisorDirty(agent_id);
+                continue;
+            }
             queue_pending(
                 agent_id,
                 failed.prompt,
@@ -3247,6 +3260,42 @@ bool TeamWorkflowController::restoreMissingPendingResumeState() {
     }
 
     return changed;
+}
+
+bool TeamWorkflowController::clearNonBlockingLeaderPendingResumes() {
+    if (!delegate_) {
+        return false;
+    }
+
+    std::vector<std::pair<std::string, std::string>> cleared;
+    for (const auto& [agent_id, pending] : s_.pending_agent_resumes) {
+        if (!isNonBlockingLeaderSupervisionTag(agent_id, pending.tag)) {
+            continue;
+        }
+        cleared.push_back({agent_id, pending.tag});
+    }
+
+    if (cleared.empty()) {
+        return false;
+    }
+
+    for (const auto& [agent_id, tag] : cleared) {
+        s_.pending_agent_resumes.erase(agent_id);
+        delegate_->clearAgentFailedRun(agent_id);
+        updateAgentStatus(agent_id, leaderBaselineStatus(agent_id));
+        if (startsWith(tag, "leader-note-")) {
+            markSupervisorDirty("erasmus");
+            markSupervisorDirty("fenrus");
+        } else {
+            markSupervisorDirty(agent_id);
+        }
+        delegate_->onStateAuditIssue(
+            "Cleared Non-Blocking Leader Resume",
+            "Removed the saved paused resume for `" + agent_id +
+                "` because `" + tag +
+                "` is a low-priority leader supervision turn, not blocking execution.");
+    }
+    return true;
 }
 
 bool TeamWorkflowController::repairInconsistentAgentStates(StateAuditTrigger) {
@@ -3696,7 +3745,8 @@ void TeamWorkflowController::runStateConsistencyAudit(StateAuditTrigger trigger)
     }
 
     s_.state_audit_running = true;
-    bool recovered = repairInconsistentAgentStates(trigger);
+    bool recovered = clearNonBlockingLeaderPendingResumes();
+    recovered = repairInconsistentAgentStates(trigger) || recovered;
     bool should_resume = false;
 
     if (restoreMissingPendingResumeState()) {

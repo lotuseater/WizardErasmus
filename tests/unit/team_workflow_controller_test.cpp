@@ -1278,6 +1278,75 @@ TEST(TeamWorkflowControllerTest, RestoreMissingPendingResumeStateSkipsLegacyReco
     EXPECT_TRUE(delegate.state_audit_reports.empty());
 }
 
+TEST(TeamWorkflowControllerTest, RestoreMissingPendingResumeStateSkipsLowPriorityLeaderSupervisionFailure) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "paused"),
+        makeAgent("fenrus", "Fenrus", "leader", "supervising"),
+    };
+
+    MockWorkflowDelegate delegate;
+    delegate.active_exec_agents = {"erasmus"};
+    delegate.failed_run_by_agent["erasmus"] = WorkflowDelegate::AgentFailedRunSnapshot{
+        .present = true,
+        .prompt = "Review the worker progress and react if needed.",
+        .tag = "oversight-erasmus-11",
+        .detail = "state audit recovered a blocked critical turn after 182s of server wait",
+        .likely_transient = true,
+    };
+
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    const bool recovered = controller.restoreMissingPendingResumeState();
+
+    EXPECT_FALSE(recovered);
+    EXPECT_FALSE(wf.pending_agent_resumes.contains("erasmus"));
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "erasmus")->status, "supervising");
+    ASSERT_EQ(delegate.cleared_failed_runs.size(), 1u);
+    EXPECT_EQ(delegate.cleared_failed_runs.front(), "erasmus");
+    EXPECT_TRUE(delegate.state_audit_reports.empty());
+}
+
+TEST(TeamWorkflowControllerTest, StateAuditClearsStaleNonBlockingLeaderResume) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "paused"),
+        makeAgent("worker-1", "Worker 1", "worker", "awaiting_review"),
+        makeAgent("fenrus", "Fenrus", "leader", "supervising"),
+    };
+    wf.pending_agent_resumes["erasmus"] = PendingResume{
+        .prompt = "Review the worker progress and react if needed.",
+        .tag = "oversight-erasmus-12",
+        .detail = "leader supervision stalled",
+        .wait_for_network = false,
+        .automatic_retry = true,
+        .resume_attempts = 1,
+        .queued_tick = 1000,
+        .next_retry_tick = 1100,
+    };
+
+    MockWorkflowDelegate delegate;
+    delegate.derived_status_by_agent["erasmus"] = "supervising";
+    delegate.derived_status_by_agent["worker-1"] = "awaiting_review";
+    delegate.derived_status_by_agent["fenrus"] = "supervising";
+
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.runStateConsistencyAudit(team_app::StateAuditTrigger::Periodic);
+
+    EXPECT_FALSE(wf.pending_agent_resumes.contains("erasmus"));
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "erasmus")->status, "supervising");
+    ASSERT_EQ(delegate.cleared_failed_runs.size(), 1u);
+    EXPECT_EQ(delegate.cleared_failed_runs.front(), "erasmus");
+    ASSERT_FALSE(delegate.state_audit_reports.empty());
+    EXPECT_NE(delegate.state_audit_reports.front().first.find("Cleared Non-Blocking Leader Resume"),
+              std::string::npos);
+}
+
 TEST(TeamWorkflowControllerTest, ManualFollowUpStartsNewTaskForCompletedSession) {
     TeamWorkflowState wf;
     wf.phase = Phase::Complete;

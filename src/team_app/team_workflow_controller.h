@@ -83,6 +83,7 @@ public:
     bool ensurePhaseCriticalTurnActive();
 
     // ── State audit & repair (Step 5e) ───────────────────────────
+    bool clearNonBlockingLeaderPendingResumes();
     bool restoreMissingPendingResumeState();
     bool repairInconsistentAgentStates(StateAuditTrigger trigger);
     int countOpenStateAuditIssues() const;
