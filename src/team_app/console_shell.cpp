@@ -2,7 +2,9 @@
 
 #include "app_window_followup_internal.h"
 #include "launch_profile_utils.h"
+#include "local_environment_note.h"
 #include "platform_utils.h"
+#include "task_project_path.h"
 #include "team_prompt_builder.h"
 #include "team_shell_presentation.h"
 #include "team_types.h"
@@ -18,7 +20,9 @@ namespace team_app {
 
 namespace {
 
-constexpr unsigned long long kConsoleRestoreStatePersistIntervalMs = 30000ULL;
+// Console runtime owns the durable Team App state. Runtime checkpoints can be
+// less frequent because shutdown still forces a final snapshot.
+constexpr unsigned long long kConsoleRestoreStatePersistIntervalMs = 60000ULL;
 
 unsigned long long steadyTickMs() {
     return static_cast<unsigned long long>(
@@ -598,6 +602,10 @@ void ConsoleShell::cmdTerminal(const std::string& args) {
 
 void ConsoleShell::startTask(const std::string& task_text) {
     wf_.current_task_utf8 = task_text;
+    wf_.target_project_path = inferTaskProjectPath(task_text, std::filesystem::current_path());
+    wf_.local_environment_note = wf_.target_project_path.empty()
+        ? std::string{}
+        : detectLocalEnvironmentNote(std::filesystem::path(wf_.target_project_path));
     wf_.session_title = normalizeWhitespace(task_text).substr(0, 80);
     wf_.phase = Phase::Idle;
     wf_.tree_agents.clear();
@@ -639,10 +647,31 @@ void ConsoleShell::startTask(const std::string& task_text) {
         std::lock_guard lock(chat_mutex_);
         wf_.chat_lines.push_back(ChatLine{
             .sender = L"User",
-            .text = std::wstring(task_text.begin(), task_text.end()),
+            .text = utf8ToWidePortable(task_text),
             .color = 0,
             .plan_related = true,
         });
+        auto append_system_line = [this](const std::string& text, bool plan_related = true) {
+            wf_.chat_lines.push_back(ChatLine{
+                .sender = L"System",
+                .text = utf8ToWidePortable(text),
+                .color = 0,
+                .plan_related = plan_related,
+            });
+            syncPrint("System: " + text);
+        };
+        append_system_line("Creating team for: " + task_text);
+        if (wf_.erana_enabled) {
+            append_system_line(
+                "Erana will add optional Gemini commentary on planning and review stages when available.");
+        }
+        if (!wf_.target_project_path.empty()) {
+            append_system_line("Target project: " + wf_.target_project_path);
+        }
+        if (!trimCopy(wf_.local_environment_note).empty()) {
+            append_system_line("Local environment note: " + wf_.local_environment_note);
+        }
+        append_system_line("Erasmus is creating the initial plan.");
     }
 
     if (wf_.run_mode == TeamRunMode::Agent) {

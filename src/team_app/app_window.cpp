@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cstddef>
 #include <cwctype>
 #include <cstdio>
@@ -79,6 +80,8 @@ using team_app::promptIdentityForAgent;
 AppWindow* g_app = nullptr;
 constexpr wchar_t kClassName[] = L"WizardTeamApp";
 constexpr size_t kMeaningfulSupervisorProgressBytes = 200;
+constexpr UINT WM_DEFERRED_STARTUP = WM_APP + 0x31;
+constexpr UINT WM_DEFERRED_CONSOLE_UI_APPLY = WM_APP + 0x32;
 // kEranaId — now in team_types.h
 constexpr unsigned long long kSidebarArtFrameMs = 1400ULL;
 
@@ -253,6 +256,20 @@ struct ActiveTeamAppInstance {
     std::filesystem::path run_artifact_dir;
 };
 
+struct ConsoleRuntimeLaunchResult {
+    bool ok = false;
+    unsigned int launched_pid = 0;
+    ActiveTeamAppInstance instance;
+    std::string error;
+};
+
+struct ConsoleRuntimeInspectResult {
+    bool ok = false;
+    bool target_running = true;
+    nlohmann::json response = nlohmann::json::object();
+    std::string error;
+};
+
 struct ParsedAutomationInvokeAction {
     std::string key;
     json params = json::object();
@@ -319,6 +336,71 @@ std::vector<ActiveTeamAppInstance> readActiveTeamAppInstances() {
     } catch (...) {
     }
     return instances;
+}
+
+json normalizeConsoleSnapshotForUi(const json& snapshot) {
+    if (!snapshot.is_object()) {
+        return json::object();
+    }
+
+    json normalized = json::object();
+    const std::initializer_list<const char*> passthrough_keys = {
+        "phase",
+        "team_mode",
+        "task",
+        "project_scan_status",
+        "project_scan_error",
+        "project_summary",
+        "local_environment_note",
+        "session_title",
+        "project_path",
+        "mcp_status",
+        "mcp_detail",
+        "trust_status",
+        "pending_trust_project",
+        "network_available",
+        "simple_execution_agent",
+        "simple_supervisor_agent",
+        "session_id",
+        "default_profile",
+        "fenrus_launcher_selection",
+        "fenrus_launcher_follows_shared_profile",
+        "agent_status_reason_by_agent",
+        "agent_status_by_agent",
+        "recent_restore_sessions",
+        "tree_agents",
+        "tree_children_by_agent",
+        "desired_launch_profile_by_agent",
+        "selected_agent",
+        "selected_terminal_id",
+        "terminal_show_low_signal",
+    };
+    for (const char* key : passthrough_keys) {
+        if (const auto it = snapshot.find(key); it != snapshot.end()) {
+            normalized[key] = *it;
+        }
+    }
+    return normalized;
+}
+
+void appendStartupTraceLine(const std::filesystem::path& run_log_path,
+                            const std::string& stage) {
+    if (run_log_path.empty()) {
+        return;
+    }
+    try {
+        std::ofstream output(run_log_path, std::ios::binary | std::ios::app);
+        if (!output) {
+            return;
+        }
+        output << json{
+            {"event", "startup_trace"},
+            {"stage", stage},
+            {"pid", currentProcessIdPortable()},
+            {"ts", static_cast<unsigned long long>(GetTickCount64())},
+        }.dump() << "\n";
+    } catch (...) {
+    }
 }
 
 void ensureSelfInstanceInList(std::vector<ActiveTeamAppInstance>& instances,
@@ -699,6 +781,8 @@ bool sendAutomationCommandToInstance(const ActiveTeamAppInstance& instance,
                                      DWORD timeout_ms,
                                      json& response,
                                      std::string& error) {
+    static std::mutex automation_command_mutex;
+    std::lock_guard<std::mutex> lock(automation_command_mutex);
     const long long next_seq =
         std::max(maxResponseSeq(instance.resp_path), maxCommandSeq(instance.cmd_path)) + 1LL;
     json command = command_without_seq;
@@ -876,6 +960,53 @@ bool launchHiddenTeamAppInstanceProcess(const std::filesystem::path& executable_
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return true;
+}
+
+ConsoleRuntimeLaunchResult launchAndAttachHiddenConsoleRuntime(
+    const std::filesystem::path& executable_path,
+    const std::filesystem::path& restore_path,
+    const std::string& startup_task,
+    const std::string& startup_follow_up,
+    const std::string& startup_follow_up_agent,
+    const std::string& automation_prefix,
+    const std::filesystem::path& artifact_dir,
+    const std::filesystem::path& run_artifact_dir,
+    const std::filesystem::path& run_artifact_root,
+    unsigned long timeout_ms) {
+    ConsoleRuntimeLaunchResult result;
+    if (!launchHiddenTeamAppInstanceProcess(executable_path,
+                                            restore_path,
+                                            startup_task,
+                                            startup_follow_up,
+                                            startup_follow_up_agent,
+                                            automation_prefix,
+                                            artifact_dir,
+                                            run_artifact_dir,
+                                            run_artifact_root,
+                                            &result.launched_pid,
+                                            result.error)) {
+        return result;
+    }
+
+    const unsigned long long deadline = GetTickCount64() + timeout_ms;
+    while (GetTickCount64() < deadline) {
+        for (const auto& instance : readActiveTeamAppInstances()) {
+            if (instance.pid != result.launched_pid) {
+                continue;
+            }
+            result.instance = instance;
+            result.ok = true;
+            return result;
+        }
+        if (result.launched_pid != 0 && !isProcessRunningPortable(result.launched_pid)) {
+            result.error = "hidden console runtime exited before publishing automation endpoints";
+            return result;
+        }
+        Sleep(50);
+    }
+
+    result.error = "timed out waiting for the console runtime to publish automation endpoints";
+    return result;
 }
 
 Phase phaseFromLabel(std::string value) {
@@ -1107,8 +1238,7 @@ void repaintEditChrome(HWND hwnd) {
     if (!hwnd) {
         return;
     }
-    InvalidateRect(hwnd, nullptr, TRUE);
-    UpdateWindow(hwnd);
+    RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME);
     if (HWND parent = GetParent(hwnd)) {
         InvalidateRect(parent, nullptr, FALSE);
     }
@@ -1867,7 +1997,11 @@ constexpr unsigned long long kStateAuditRuntimeMs = 180000;
 constexpr unsigned long long kStateAuditServerWaitMs = 180000;
 constexpr unsigned long long kStateAuditRecoveryCooldownMs = 30000;
 constexpr unsigned long long kNetworkFullProbeIntervalMs = 60000;
-constexpr unsigned long long kRestoreStatePersistIntervalMs = 30000;
+// Restore snapshots are useful for crash recovery, but rewriting them too
+// often adds avoidable disk churn while the UI is active. Keep runtime
+// checkpointing fairly infrequent and rely on explicit shutdown snapshots for
+// the final state.
+constexpr unsigned long long kRestoreStatePersistIntervalMs = 60000;
 constexpr wchar_t kRestoreStateFileName[] = L"session_restore.json";
 constexpr size_t kMaxRecentRestoreSessions = 5;
 
@@ -2572,7 +2706,15 @@ int AppWindow::run(HINSTANCE hInstance, int nCmdShow) {
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0)) {
-        if (!IsDialogMessageW(hwnd, &msg)) {
+        const bool dialog_navigation_message =
+            msg.hwnd != nullptr &&
+            (msg.message == WM_KEYDOWN ||
+             msg.message == WM_KEYUP ||
+             msg.message == WM_CHAR ||
+             msg.message == WM_SYSKEYDOWN ||
+             msg.message == WM_SYSKEYUP ||
+             msg.message == WM_SYSCHAR);
+        if (!(dialog_navigation_message && IsDialogMessageW(hwnd, &msg))) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -2603,17 +2745,34 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SIZE:
         onSize(LOWORD(lp), HIWORD(lp));
         return 0;
+    case WM_DEFERRED_STARTUP:
+        finishDeferredStartup();
+        return 0;
+    case WM_DEFERRED_CONSOLE_UI_APPLY:
+        console_ui_apply_deferred_for_move_size_ = false;
+        flushPendingConsoleUiState(true);
+        flushDeferredUiRefreshes(current_tab_ == 2);
+        return 0;
     case WM_INITIAL_REPAINT:
         RedrawWindow(hwnd_, nullptr, nullptr,
             RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
         return 0;
     case WM_PAINT: {
+        static int paint_trace_count = 0;
+        const bool trace_paint = paint_trace_count < 8;
+        if (trace_paint) {
+            ++paint_trace_count;
+            appendRunLogEvent("wm_paint_start", "count=" + std::to_string(paint_trace_count));
+        }
         PAINTSTRUCT ps{};
         HDC hdc = BeginPaint(hwnd, &ps);
         RECT rc{};
         GetClientRect(hwnd, &rc);
         paintChrome(hdc, rc);
         EndPaint(hwnd, &ps);
+        if (trace_paint) {
+            appendRunLogEvent("wm_paint_end", "count=" + std::to_string(paint_trace_count));
+        }
         return 0;
     }
     case WM_PRINTCLIENT: {
@@ -2632,25 +2791,63 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return onNotify(reinterpret_cast<NMHDR*>(lp));
     case WM_DRAWITEM: {
         auto* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
+        static int drawitem_trace_count = 0;
+        const bool trace_drawitem = drawitem_trace_count < 24;
+        if (trace_drawitem && dis) {
+            ++drawitem_trace_count;
+            appendRunLogEvent(
+                "wm_drawitem_start",
+                "count=" + std::to_string(drawitem_trace_count) +
+                    " | ctl=" + std::to_string(static_cast<unsigned long long>(dis->CtlID)) +
+                    " | type=" + std::to_string(static_cast<unsigned long long>(dis->CtlType)));
+        }
         if (dis && dis->CtlType == ODT_BUTTON) {
             drawOwnerButton(dis);
+            if (trace_drawitem) {
+                appendRunLogEvent("wm_drawitem_end", "handled=button");
+            }
             return TRUE;
         }
         if (dis && dis->CtlType == ODT_COMBOBOX) {
             drawOwnerCombo(dis);
+            if (trace_drawitem) {
+                appendRunLogEvent("wm_drawitem_end", "handled=combo");
+            }
             return TRUE;
         }
         if (dis && dis->CtlType == ODT_TAB) {
             drawOwnerTab(dis);
+            if (trace_drawitem) {
+                appendRunLogEvent("wm_drawitem_end", "handled=tab");
+            }
             return TRUE;
+        }
+        if (trace_drawitem) {
+            appendRunLogEvent("wm_drawitem_end", "handled=none");
         }
         break;
     }
     case WM_MEASUREITEM: {
         auto* mis = reinterpret_cast<MEASUREITEMSTRUCT*>(lp);
+        static int measureitem_trace_count = 0;
+        const bool trace_measureitem = measureitem_trace_count < 12;
+        if (trace_measureitem && mis) {
+            ++measureitem_trace_count;
+            appendRunLogEvent(
+                "wm_measureitem_start",
+                "count=" + std::to_string(measureitem_trace_count) +
+                    " | ctl=" + std::to_string(static_cast<unsigned long long>(mis->CtlID)) +
+                    " | type=" + std::to_string(static_cast<unsigned long long>(mis->CtlType)));
+        }
         if (mis && mis->CtlType == ODT_COMBOBOX) {
             mis->itemHeight = 24;
+            if (trace_measureitem) {
+                appendRunLogEvent("wm_measureitem_end", "handled=combo");
+            }
             return TRUE;
+        }
+        if (trace_measureitem) {
+            appendRunLogEvent("wm_measureitem_end", "handled=none");
         }
         break;
     }
@@ -3024,7 +3221,9 @@ void AppWindow::onCreate(HWND hwnd) {
     createTreeView(hwnd, hinst);
     createTabPanel(hwnd, hinst);
     createStatusBar(hwnd, hinst);
+    appendStartupTraceLine(run_log_path_, "after_create_controls");
     loadUserMessageHistory();
+    appendStartupTraceLine(run_log_path_, "after_load_user_history");
     refreshSessionTitleUi();
 
     agents_.setNotifyHwnd(hwnd_);
@@ -3032,13 +3231,29 @@ void AppWindow::onCreate(HWND hwnd) {
     automation_controller_ = std::make_unique<team_app::AutomationController>(*this);
     environment_service_ = std::make_unique<team_app::EnvironmentService>(*this);
     session_restore_service_ = std::make_unique<team_app::SessionRestoreService>();
+    appendStartupTraceLine(run_log_path_, "before_init_automation");
     initAutomation();
+    appendStartupTraceLine(run_log_path_, "after_init_automation");
+    appendStartupTraceLine(run_log_path_, "before_initialize_console_wrapper");
     initializeConsoleWrapperMode();
+    appendStartupTraceLine(run_log_path_, "after_initialize_console_wrapper");
+    PostMessageW(hwnd_, WM_DEFERRED_STARTUP, 0, 0);
+    appendStartupTraceLine(run_log_path_, "after_deferred_startup_post");
+}
+
+void AppWindow::finishDeferredStartup() {
+    if (deferred_startup_complete_) {
+        return;
+    }
+    deferred_startup_complete_ = true;
+
+    appendStartupTraceLine(run_log_path_, "before_network_probe");
     // Fast non-blocking check; the full HTTP probe runs async on the first
     // IDT_NETWORK timer tick (5 seconds later) to avoid blocking the UI thread.
     DWORD conn_flags = 0;
     wf_.network_available = InternetGetConnectedState(&conn_flags, 0) != FALSE;
     wf_.network_probe_failures = wf_.network_available ? 0 : kNetworkFailureConfirmationCount;
+    appendStartupTraceLine(run_log_path_, "after_network_probe");
 
     SetTimer(hwnd_, IDT_OUTPUT_POLL, 250, nullptr);
     SetTimer(hwnd_, IDT_AUTOMATION, 250, nullptr);
@@ -3046,8 +3261,11 @@ void AppWindow::onCreate(HWND hwnd) {
     SetTimer(hwnd_, IDT_OVERSIGHT, 60000, nullptr);
     SetTimer(hwnd_, IDT_NETWORK, 5000, nullptr);
     SetTimer(hwnd_, IDT_SIDEBAR_ART, static_cast<UINT>(kSidebarArtFrameMs), nullptr);
+    appendStartupTraceLine(run_log_path_, "after_startup_timers");
 
+    appendStartupTraceLine(run_log_path_, "before_refresh_default_launcher_ui");
     refreshDefaultLauncherUi();
+    appendStartupTraceLine(run_log_path_, "after_refresh_default_launcher_ui");
 
     bool restored = false;
     if (!console_wrapper_mode_ && !requested_restore_path_.empty()) {
@@ -3066,14 +3284,19 @@ void AppWindow::onCreate(HWND hwnd) {
         processStartupAutomationRequests();
     }
 
+    appendStartupTraceLine(run_log_path_, "before_handle_build_failed");
     handleBuildFailedOnStartup();
+    appendStartupTraceLine(run_log_path_, "after_handle_build_failed");
 
     RECT rc{};
     GetClientRect(hwnd_, &rc);
+    appendStartupTraceLine(run_log_path_, "before_on_size");
     onSize(rc.right, rc.bottom);
+    appendStartupTraceLine(run_log_path_, "after_on_size");
     // One posted repaint after startup fixes first-show child surfaces that can
     // remain visually stale until the user moves or resizes the window.
     PostMessageW(hwnd_, WM_INITIAL_REPAINT, 0, 0);
+    appendStartupTraceLine(run_log_path_, "after_initial_repaint_post");
 }
 
 void AppWindow::createToolbar(HWND parent, HINSTANCE hInst) {
@@ -3090,7 +3313,7 @@ void AppWindow::createToolbar(HWND parent, HINSTANCE hInst) {
     SendMessageW(session_title_label_, WM_SETFONT, reinterpret_cast<WPARAM>(font_title_ ? font_title_ : font_bold_), TRUE);
 
     restore_button_ = CreateWindowExW(0, L"BUTTON", L"Restore...",
-        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
         0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_RESTORE_BUTTON), hInst, nullptr);
     SendMessageW(restore_button_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
 
@@ -3105,7 +3328,7 @@ void AppWindow::createToolbar(HWND parent, HINSTANCE hInst) {
     SendMessageW(team_mode_label_, WM_SETFONT, reinterpret_cast<WPARAM>(font_bold_), TRUE);
 
     team_mode_combo_ = CreateWindowExW(0, WC_COMBOBOXW, L"",
-        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_TABSTOP,
+        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_TABSTOP,
         0, 0, 0, 200, parent, reinterpret_cast<HMENU>(IDC_TEAM_MODE), hInst, nullptr);
     enableDarkChrome(team_mode_combo_);
     SendMessageW(team_mode_combo_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
@@ -3116,7 +3339,7 @@ void AppWindow::createToolbar(HWND parent, HINSTANCE hInst) {
     configureDropDownListCombo(team_mode_combo_);
 
     launcher_combo_ = CreateWindowExW(0, WC_COMBOBOXW, L"",
-        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_TABSTOP,
+        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_TABSTOP,
         0, 0, 0, 200, parent, reinterpret_cast<HMENU>(IDC_LAUNCHER_COMBO), hInst, nullptr);
     enableDarkChrome(launcher_combo_);
     SendMessageW(launcher_combo_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
@@ -3133,7 +3356,7 @@ void AppWindow::createToolbar(HWND parent, HINSTANCE hInst) {
     SendMessageW(fenrus_label_, WM_SETFONT, reinterpret_cast<WPARAM>(font_bold_), TRUE);
 
     fenrus_combo_ = CreateWindowExW(0, WC_COMBOBOXW, L"",
-        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_TABSTOP,
+        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_TABSTOP,
         0, 0, 0, 200, parent, reinterpret_cast<HMENU>(IDC_FENRUS_LAUNCHER_COMBO), hInst, nullptr);
     enableDarkChrome(fenrus_combo_);
     SendMessageW(fenrus_combo_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
@@ -3230,7 +3453,7 @@ void AppWindow::createTreeView(HWND parent, HINSTANCE hInst) {
 
 void AppWindow::createTabPanel(HWND parent, HINSTANCE hInst) {
     tab_ctrl_ = CreateWindowExW(0, WC_TABCONTROLW, L"",
-        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | TCS_OWNERDRAWFIXED,
+        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
         0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_TAB_CTRL), hInst, nullptr);
     enableDarkChrome(tab_ctrl_, L"");
     SendMessageW(tab_ctrl_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
@@ -3264,12 +3487,12 @@ void AppWindow::createTabPanel(HWND parent, HINSTANCE hInst) {
     SendMessageW(chat_input_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Start a task or send a follow-up"));
 
     chat_send_ = CreateWindowExW(0, L"BUTTON", L"Send",
-        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
         0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_CHAT_SEND), hInst, nullptr);
     SendMessageW(chat_send_, WM_SETFONT, reinterpret_cast<WPARAM>(font_bold_), TRUE);
 
     agent_tab_ctrl_ = CreateWindowExW(0, WC_TABCONTROLW, L"",
-        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_TABSTOP | TCS_OWNERDRAWFIXED,
+        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_TABSTOP,
         0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_AGENT_TAB_CTRL), hInst, nullptr);
     enableDarkChrome(agent_tab_ctrl_, L"");
     SendMessageW(agent_tab_ctrl_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
@@ -3280,7 +3503,7 @@ void AppWindow::createTabPanel(HWND parent, HINSTANCE hInst) {
     SendMessageW(terminal_meta_label_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
 
     terminal_mode_combo_ = CreateWindowExW(0, WC_COMBOBOXW, L"",
-        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_TABSTOP,
+        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_TABSTOP,
         0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_TERMINAL_MODE), hInst, nullptr);
     enableDarkChrome(terminal_mode_combo_);
     SendMessageW(terminal_mode_combo_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
@@ -3325,7 +3548,7 @@ void AppWindow::createTabPanel(HWND parent, HINSTANCE hInst) {
     SendMessageW(terminal_input_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Select an agent to enable input"));
 
     terminal_send_ = CreateWindowExW(0, L"BUTTON", L"Send",
-        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
         0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_TERMINAL_SEND), hInst, nullptr);
     SendMessageW(terminal_send_, WM_SETFONT, reinterpret_cast<WPARAM>(font_bold_), TRUE);
 
@@ -4176,7 +4399,7 @@ void AppWindow::onCommand(WORD id, WORD code) {
         }
         break;
     case IDC_TEAM_MODE:
-        if (code == CBN_SELCHANGE) {
+        if (code == CBN_SELCHANGE && !suppress_profile_ui_sync_) {
             if (console_wrapper_mode_) {
                 syncConsoleStartupProfileFromUi();
                 break;
@@ -4412,10 +4635,28 @@ void AppWindow::onTimer(UINT_PTR id) {
     switch (id) {
     case IDT_OUTPUT_POLL: {
         if (console_wrapper_mode_) {
-            pollAutomation();
+            static bool logged_first_wrapper_output_poll = false;
+            const bool trace_this_poll = !logged_first_wrapper_output_poll;
+            if (trace_this_poll) {
+                logged_first_wrapper_output_poll = true;
+                appendRunLogEvent("wrapper_output_poll_start");
+            }
+            pollConsoleRuntimeLaunch();
+            if (trace_this_poll) {
+                appendRunLogEvent("wrapper_output_poll_after_launch");
+            }
             pollConsoleRuntime();
+            if (trace_this_poll) {
+                appendRunLogEvent("wrapper_output_poll_after_console");
+            }
             flushPendingConsoleUiState(false);
+            if (trace_this_poll) {
+                appendRunLogEvent("wrapper_output_poll_after_flush");
+            }
             flushDeferredUiRefreshes(current_tab_ == 2);
+            if (trace_this_poll) {
+                appendRunLogEvent("wrapper_output_poll_after_refresh");
+            }
             break;
         }
         // Re-entrancy guard: handleCompletedPrompt and pollAutomation can
@@ -4473,9 +4714,35 @@ void AppWindow::onTimer(UINT_PTR id) {
         break;
     }
     case IDT_AUTOMATION:
+        if (console_wrapper_mode_) {
+            static bool logged_first_wrapper_automation_poll = false;
+            const bool trace_this_poll = !logged_first_wrapper_automation_poll;
+            if (trace_this_poll) {
+                logged_first_wrapper_automation_poll = true;
+                appendRunLogEvent("wrapper_automation_poll_start");
+            }
+            pollConsoleRuntimeLaunch();
+            if (trace_this_poll) {
+                appendRunLogEvent("wrapper_automation_poll_after_launch");
+            }
+            pollAutomation();
+            if (trace_this_poll) {
+                appendRunLogEvent("wrapper_automation_poll_after_automation");
+            }
+            break;
+        }
         pollAutomation();
         break;
     case IDT_TREE_REFRESH: {
+        if (console_wrapper_mode_) {
+            std::wstring status =
+                std::to_wstring(countTreeAgents(wf_.tree_agents)) + L" agents";
+            setStatusText(1, status);
+            std::wstring mcp = L"MCP: " + toWide(wf_.mcp_status) + L"  Trust: " + toWide(wf_.trust_status);
+            setStatusText(2, mcp);
+            flushDeferredUiRefreshes(current_tab_ == 2);
+            break;
+        }
         int alive = 0;
         for (auto* proc : runtimeSessions()) {
             if (!proc->isDone()) {
@@ -4596,33 +4863,27 @@ void AppWindow::onTimer(UINT_PTR id) {
 }
 
 void AppWindow::flushDeferredUiWorkAfterMoveSize() {
-    // Post deferred work back to the message queue instead of executing
-    // synchronously.  This spreads the work across multiple message-loop
-    // iterations so paint and input messages are processed in between,
-    // keeping the UI responsive after a move/resize.
-    if (deferred_automation_poll_) {
-        deferred_automation_poll_ = false;
-        PostMessage(hwnd_, WM_TIMER, IDT_AUTOMATION, 0);
-    }
-    if (deferred_output_poll_) {
-        deferred_output_poll_ = false;
-        PostMessage(hwnd_, WM_TIMER, IDT_OUTPUT_POLL, 0);
-    }
-    if (deferred_tree_refresh_) {
-        deferred_tree_refresh_ = false;
-        PostMessage(hwnd_, WM_TIMER, IDT_TREE_REFRESH, 0);
-    }
-    if (deferred_oversight_poll_) {
-        deferred_oversight_poll_ = false;
-        PostMessage(hwnd_, WM_TIMER, IDT_OVERSIGHT, 0);
-    }
-    if (deferred_network_poll_) {
-        deferred_network_poll_ = false;
-        PostMessage(hwnd_, WM_TIMER, IDT_NETWORK, 0);
+    // Do not burst deferred work immediately after WM_EXITSIZEMOVE.
+    // The regular timers are already periodic, so posting every deferred poll
+    // right away only creates a large catch-up spike exactly when Windows is
+    // finishing move/size bookkeeping and repainting the window.
+    deferred_automation_poll_ = false;
+    deferred_output_poll_ = false;
+    deferred_tree_refresh_ = false;
+    deferred_oversight_poll_ = false;
+    deferred_network_poll_ = false;
+    if (console_wrapper_mode_ &&
+        (console_pending_snapshot_dirty_ ||
+         console_pending_chat_dirty_ ||
+         console_pending_terminals_dirty_ ||
+         console_pending_summary_dirty_) &&
+        !console_ui_apply_deferred_for_move_size_) {
+        console_ui_apply_deferred_for_move_size_ = true;
+        PostMessageW(hwnd_, WM_DEFERRED_CONSOLE_UI_APPLY, 0, 0);
     }
     if (deferred_resume_poll_) {
         deferred_resume_poll_ = false;
-        PostMessage(hwnd_, WM_TIMER, IDT_DEFERRED_RESUME, 0);
+        SetTimer(hwnd_, IDT_DEFERRED_RESUME, 150, nullptr);
     }
 }
 
@@ -5400,6 +5661,10 @@ std::vector<std::string> AppWindow::superviseeIds(const std::string& supervisor_
 
 std::string AppWindow::currentPhaseLabel() const {
     return ctrl_.currentPhaseLabel();
+}
+
+std::string AppWindow::runtimeModeLabel() const {
+    return console_wrapper_mode_ ? "gui_wrapper" : "standalone";
 }
 
 std::string AppWindow::leaderBaselineStatus(const std::string& leader_id) const {
@@ -6860,23 +7125,108 @@ void AppWindow::initAutomation() {
 }
 
 void AppWindow::initializeConsoleWrapperMode() {
-    std::string error;
-    if (!launchOwnedConsoleRuntime(error)) {
+    console_runtime_launch_failed_ = false;
+    console_runtime_launch_inflight_ = true;
+    startup_requests_completed_ = false;
+    setStatusText(0, L"Starting hidden console runtime...");
+    appendRunLogEvent("console_wrapper_launch_started");
+
+    const std::filesystem::path console_path = teamAppConsoleBinaryPathPortable();
+    const std::filesystem::path restore_path = requested_restore_path_;
+    const std::string startup_task = startup_initial_prompt_;
+    const std::string startup_follow_up = startup_follow_up_prompt_;
+    const std::string startup_follow_up_agent = startup_follow_up_agent_id_;
+    const std::string automation_prefix = automation_prefix_;
+    const std::filesystem::path artifact_dir = artifact_dir_;
+    const std::filesystem::path run_artifact_dir = run_artifact_dir_;
+    const std::filesystem::path run_artifact_root = defaultRunArtifactRoot();
+
+    auto promise = std::make_shared<std::promise<nlohmann::json>>();
+    console_runtime_launch_future_ = promise->get_future();
+    std::thread([promise,
+                 console_path,
+                 restore_path,
+                 startup_task,
+                 startup_follow_up,
+                 startup_follow_up_agent,
+                 automation_prefix,
+                 artifact_dir,
+                 run_artifact_dir,
+                 run_artifact_root]() {
+        const ConsoleRuntimeLaunchResult result = launchAndAttachHiddenConsoleRuntime(
+            console_path,
+            restore_path,
+            startup_task,
+            startup_follow_up,
+            startup_follow_up_agent,
+            automation_prefix,
+            artifact_dir,
+            run_artifact_dir,
+            run_artifact_root,
+            15000);
+        nlohmann::json payload{
+            {"ok", result.ok},
+            {"launched_pid", result.launched_pid},
+            {"error", result.error},
+        };
+        if (result.ok) {
+            payload["instance_id"] = effectiveInstanceId(result.instance);
+            payload["session_id"] = result.instance.session_id;
+            payload["cmd_path"] = result.instance.cmd_path.u8string();
+            payload["resp_path"] = result.instance.resp_path.u8string();
+            payload["events_path"] = result.instance.events_path.u8string();
+            payload["pid"] = result.instance.pid;
+        }
+        promise->set_value(std::move(payload));
+    }).detach();
+}
+
+void AppWindow::pollConsoleRuntimeLaunch() {
+    if (!console_wrapper_mode_ || !console_runtime_launch_inflight_ ||
+        !console_runtime_launch_future_.valid()) {
+        return;
+    }
+
+    if (console_runtime_launch_future_.wait_for(std::chrono::milliseconds(0)) !=
+        std::future_status::ready) {
+        return;
+    }
+
+    console_runtime_launch_inflight_ = false;
+    const nlohmann::json result = console_runtime_launch_future_.get();
+    if (!result.value("ok", false)) {
         console_runtime_launch_failed_ = true;
+        const std::string error = result.value("error", std::string("unknown launch failure"));
         addChatLine(L"System",
                     L"Console runtime launch failed. The GUI stays in wrapper mode and cannot continue until the hidden runtime starts.\n" +
                         toWide(error),
                     kErrorColor);
         setStatusText(0, L"Console runtime launch failed");
+        appendRunLogEvent("console_wrapper_launch_failed", error);
         startup_requests_completed_ = true;
         return;
     }
 
+    console_runtime_pid_ = result.value("pid", 0u);
+    console_runtime_instance_id_ = result.value("instance_id", std::string{});
+    console_runtime_session_id_ = result.value("session_id", std::string{});
+    console_runtime_cmd_path_ = std::filesystem::u8path(result.value("cmd_path", std::string{}));
+    console_runtime_resp_path_ = std::filesystem::u8path(result.value("resp_path", std::string{}));
+    console_runtime_events_path_ = std::filesystem::u8path(result.value("events_path", std::string{}));
+    owns_console_runtime_ = true;
+    console_runtime_connected_ = !console_runtime_cmd_path_.empty() &&
+                                 !console_runtime_resp_path_.empty();
+    startup_initial_prompt_.clear();
+    startup_follow_up_prompt_.clear();
+    startup_follow_up_agent_id_.clear();
     setStatusText(0, L"Connecting to console runtime...");
     addChatLine(L"System",
                 L"GUI connected to a hidden Team App console runtime.",
                 kDimText);
+    appendRunLogEvent("console_wrapper_launch_connected",
+                      "pid=" + std::to_string(console_runtime_pid_));
     startup_requests_completed_ = true;
+    console_force_ui_apply_ = true;
 }
 
 bool AppWindow::launchOwnedConsoleRuntime(std::string& error) {
@@ -6963,43 +7313,110 @@ bool AppWindow::sendCommandToConsoleRuntime(const nlohmann::json& command_withou
     return sendAutomationCommandToInstance(instance, command_without_seq, timeout_ms, response, error);
 }
 
+void AppWindow::startConsoleInspectRequest() {
+    if (!console_wrapper_mode_ || !console_runtime_connected_ || console_inspect_inflight_) {
+        return;
+    }
+
+    ActiveTeamAppInstance instance;
+    instance.pid = console_runtime_pid_;
+    instance.instance_id = console_runtime_instance_id_;
+    instance.session_id = console_runtime_session_id_;
+    instance.cmd_path = console_runtime_cmd_path_;
+    instance.resp_path = console_runtime_resp_path_;
+    instance.events_path = console_runtime_events_path_;
+    if (instance.cmd_path.empty() || instance.resp_path.empty()) {
+        return;
+    }
+
+    console_inspect_inflight_ = true;
+    auto promise = std::make_shared<std::promise<nlohmann::json>>();
+    console_inspect_future_ = promise->get_future();
+    std::thread([promise, instance = std::move(instance)]() mutable {
+        ConsoleRuntimeInspectResult result;
+        result.target_running = instance.pid == 0 || isProcessRunningPortable(instance.pid);
+        if (!result.target_running) {
+            result.error = "console runtime process exited";
+            promise->set_value(nlohmann::json{
+                {"ok", false},
+                {"target_running", false},
+                {"error", result.error},
+            });
+            return;
+        }
+
+        result.ok = sendAutomationCommandToInstance(
+            instance,
+            nlohmann::json{{"cmd", "inspect"},
+                           {"include_chat", true},
+                           {"include_summary", true},
+                           {"include_terminals", true}},
+            500,
+            result.response,
+            result.error);
+        promise->set_value(nlohmann::json{
+            {"ok", result.ok},
+            {"target_running", result.target_running},
+            {"error", result.error},
+            {"response", result.response},
+        });
+    }).detach();
+}
+
 void AppWindow::pollConsoleRuntime() {
     if (!console_wrapper_mode_ || !console_runtime_connected_) {
         return;
     }
 
-    nlohmann::json response;
-    std::string error;
-    if (!sendCommandToConsoleRuntime(
-            nlohmann::json{{"cmd", "inspect"},
-                           {"include_chat", true},
-                           {"include_summary", true},
-                           {"include_terminals", true}},
-            150,
-            response,
-            error)) {
-        if (console_runtime_pid_ != 0 && !isProcessRunningPortable(console_runtime_pid_)) {
-            setStatusText(0, L"Console runtime disconnected");
-            console_runtime_connected_ = false;
-        } else {
-            setStatusText(0, L"Console runtime syncing...");
+    if (console_inspect_inflight_) {
+        if (!console_inspect_future_.valid() ||
+            console_inspect_future_.wait_for(std::chrono::milliseconds(0)) !=
+                std::future_status::ready) {
+            return;
         }
-        return;
+
+        console_inspect_inflight_ = false;
+        const nlohmann::json result = console_inspect_future_.get();
+        if (!result.value("ok", false)) {
+            if (!result.value("target_running", true) ||
+                (console_runtime_pid_ != 0 && !isProcessRunningPortable(console_runtime_pid_))) {
+                setStatusText(0, L"Console runtime disconnected");
+                console_runtime_connected_ = false;
+            } else {
+                setStatusText(0, L"Console runtime syncing...");
+            }
+            return;
+        }
+
+        const nlohmann::json response =
+            result.value("response", nlohmann::json::object());
+        if (response.value("status", std::string{}) != "ok") {
+            setStatusText(0, L"Console runtime error");
+            return;
+        }
+        applyConsoleInspectPayload(response);
+    } else {
+        startConsoleInspectRequest();
     }
-    if (response.value("status", std::string{}) != "ok") {
-        setStatusText(0, L"Console runtime error");
-        return;
+
+    if (!console_inspect_inflight_ && console_runtime_pid_ != 0 &&
+        !isProcessRunningPortable(console_runtime_pid_)) {
+        setStatusText(0, L"Console runtime disconnected");
+        console_runtime_connected_ = false;
+    } else if (!console_inspect_inflight_) {
+        // Keep the next fetch in flight without blocking the UI thread.
+        startConsoleInspectRequest();
     }
-    applyConsoleInspectPayload(response);
 }
 
 void AppWindow::applyConsoleInspectPayload(const nlohmann::json& payload) {
     const auto snapshot_it = payload.find("snapshot");
     if (snapshot_it != payload.end() && snapshot_it->is_object()) {
-        const std::string serialized = snapshot_it->dump();
+        const json normalized_snapshot = normalizeConsoleSnapshotForUi(*snapshot_it);
+        const std::string serialized = normalized_snapshot.dump();
         if (serialized != console_last_snapshot_payload_) {
             console_last_snapshot_payload_ = serialized;
-            console_pending_snapshot_ = *snapshot_it;
+            console_pending_snapshot_ = normalized_snapshot;
             console_pending_snapshot_dirty_ = true;
         }
     }
@@ -7034,6 +7451,10 @@ void AppWindow::applyConsoleInspectPayload(const nlohmann::json& payload) {
 
 void AppWindow::flushPendingConsoleUiState(bool force) {
     if (!console_wrapper_mode_) {
+        return;
+    }
+    if (in_move_size_loop_) {
+        console_ui_apply_deferred_for_move_size_ = true;
         return;
     }
 
@@ -7077,6 +7498,7 @@ void AppWindow::flushPendingConsoleUiState(bool force) {
     }
 
     console_force_ui_apply_ = false;
+    console_ui_apply_deferred_for_move_size_ = false;
     console_last_ui_apply_tick_ = now;
 }
 
@@ -7225,18 +7647,53 @@ void AppWindow::applyConsoleSnapshot(const nlohmann::json& snapshot) {
         }
     }
 
-    refreshDefaultLauncherUi();
+    nlohmann::json profile_state = {
+        {"team_mode", snapshot.value("team_mode", std::string{})},
+        {"default_profile", snapshot.value("default_profile", nlohmann::json::object())},
+        {"fenrus_launcher_selection",
+         snapshot.value("fenrus_launcher_selection", std::string("default"))},
+        {"fenrus_launcher_follows_shared_profile",
+         snapshot.value("fenrus_launcher_follows_shared_profile", false)},
+    };
+    const std::string profile_payload = profile_state.dump();
+    if (profile_payload != console_last_applied_profile_payload_) {
+        console_last_applied_profile_payload_ = profile_payload;
+        refreshDefaultLauncherUi();
+    }
     refreshSessionTitleUi();
 
     suppress_console_selection_sync_ = true;
-    selected_agent_id_ = snapshot.value("selected_agent", selected_agent_id_);
-    selected_terminal_agent_id_ =
+    const std::string next_selected_agent =
+        snapshot.value("selected_agent", selected_agent_id_);
+    const std::string next_selected_terminal =
         snapshot.value("selected_terminal_id", selected_terminal_agent_id_);
-    terminal_show_low_signal_ = snapshot.value("terminal_show_low_signal", terminal_show_low_signal_);
+    const bool next_show_low_signal =
+        snapshot.value("terminal_show_low_signal", terminal_show_low_signal_);
+    const std::string selection_payload = nlohmann::json{
+        {"selected_agent", next_selected_agent},
+        {"selected_terminal_id", next_selected_terminal},
+        {"terminal_show_low_signal", next_show_low_signal},
+    }.dump();
+    const std::string tree_payload = nlohmann::json{
+        {"tree_agents", snapshot.value("tree_agents", nlohmann::json::array())},
+        {"agent_status_by_agent", snapshot.value("agent_status_by_agent", nlohmann::json::object())},
+        {"agent_status_reason_by_agent",
+         snapshot.value("agent_status_reason_by_agent", nlohmann::json::object())},
+    }.dump();
+
+    selected_agent_id_ = next_selected_agent;
+    selected_terminal_agent_id_ = next_selected_terminal;
+    terminal_show_low_signal_ = next_show_low_signal;
     Button_SetCheck(terminal_trace_check_, terminal_show_low_signal_ ? BST_CHECKED : BST_UNCHECKED);
-    refreshTree();
-    syncTerminalTabs();
-    updateTerminalSelection();
+    if (tree_payload != console_last_applied_tree_payload_) {
+        console_last_applied_tree_payload_ = tree_payload;
+        refreshTree();
+        syncTerminalTabs();
+    }
+    if (selection_payload != console_last_applied_selection_payload_) {
+        console_last_applied_selection_payload_ = selection_payload;
+        updateTerminalSelection();
+    }
     suppress_console_selection_sync_ = false;
 
     const std::wstring phase_label = toWide(snapshot.value("phase", std::string("idle")));
@@ -7253,7 +7710,11 @@ void AppWindow::applyConsoleChatSnapshot(const nlohmann::json& chat) {
         std::lock_guard lock(chat_mutex_);
         wf_.chat_lines = std::move(lines);
     }
-    reloadChatDisplay();
+    if (current_tab_ == 0) {
+        reloadChatDisplay();
+    } else {
+        chat_display_dirty_ = true;
+    }
 }
 
 void AppWindow::applyConsoleTerminalSnapshots(const nlohmann::json& terminals) {
@@ -7263,7 +7724,9 @@ void AppWindow::applyConsoleTerminalSnapshots(const nlohmann::json& terminals) {
             remote_terminal_snapshots_[it.key()] = it.value().get<std::string>();
         }
     }
-    renderSelectedTerminalReadable();
+    if (current_tab_ == 1) {
+        renderSelectedTerminalReadable();
+    }
 }
 
 void AppWindow::applyConsoleSummaryText(const std::string& summary_text) {
@@ -8036,6 +8499,9 @@ void AppWindow::pollAutomation() {
     if (!automation_controller_) {
         return;
     }
+    if (console_wrapper_mode_ && automation_cmd_path_.empty()) {
+        return;
+    }
     unsigned long long start_tick = GetTickCount64();
     automation_controller_->poll(
         {automation_prefix_,
@@ -8054,7 +8520,44 @@ void AppWindow::pollAutomation() {
     appendUiTraceTiming("automation_poll", GetTickCount64() - start_tick);
 }
 
+std::string AppWindow::buildWrapperShellSnapshot() const {
+    nlohmann::json snapshot = nlohmann::json::object();
+    try {
+        if (!trimCopy(console_last_snapshot_payload_).empty()) {
+            snapshot = nlohmann::json::parse(console_last_snapshot_payload_);
+        }
+    } catch (...) {
+        snapshot = nlohmann::json::object();
+    }
+    if (!snapshot.is_object()) {
+        snapshot = nlohmann::json::object();
+    }
+
+    snapshot["status"] = "ok";
+    snapshot["tab"] = current_tab_;
+    snapshot["prompt"] = toUtf8(controlText(chat_input_));
+    snapshot["window_title"] = toUtf8(controlText(hwnd_));
+    snapshot["background_launch_mode"] = background_launch_mode_;
+    snapshot["selected_agent"] = selected_agent_id_;
+    snapshot["selected_terminal_id"] = selected_terminal_agent_id_;
+    snapshot["terminal_tab_count"] = terminal_tab_order_.size();
+    snapshot["terminal_show_low_signal"] = terminal_show_low_signal_;
+    snapshot["automation_prefix"] = automation_prefix_;
+    snapshot["artifact_dir"] = artifact_dir_.u8string();
+    snapshot["cmd_path"] = automation_cmd_path_.u8string();
+    snapshot["resp_path"] = automation_resp_path_.u8string();
+    snapshot["run_artifact_dir"] = run_artifact_dir_.u8string();
+    snapshot["restore_state_path"] = restore_state_path_.u8string();
+    snapshot["session_title"] = wf_.session_title;
+    snapshot["phase"] = currentPhaseLabel();
+    snapshot["team_mode"] = teamRunModeWireValue(wf_.run_mode);
+    return snapshot.dump();
+}
+
 std::string AppWindow::buildSnapshot() {
+    if (console_wrapper_mode_) {
+        return buildWrapperShellSnapshot();
+    }
     if (!session_restore_service_ || !runtime_host_) {
         return "{}";
     }
@@ -8113,6 +8616,9 @@ std::string AppWindow::buildSnapshot() {
 }
 
 void AppWindow::refreshRecentRestoreEntries() {
+    if (console_wrapper_mode_) {
+        return;
+    }
     if (!session_restore_service_) {
         return;
     }
@@ -8131,10 +8637,10 @@ void AppWindow::refreshRecentRestoreEntries() {
 void AppWindow::showRecentRestoreMenu() {
     constexpr unsigned long long kRestoreEntryCacheMs = 5000;
     unsigned long long now = static_cast<unsigned long long>(GetTickCount64());
-    if (wf_.recent_restore_entries.empty() ||
+    if (!console_wrapper_mode_ && (wf_.recent_restore_entries.empty() ||
         wf_.recent_restore_entries_refresh_tick == 0 ||
         now < wf_.recent_restore_entries_refresh_tick ||
-        now - wf_.recent_restore_entries_refresh_tick >= kRestoreEntryCacheMs) {
+        now - wf_.recent_restore_entries_refresh_tick >= kRestoreEntryCacheMs)) {
         refreshRecentRestoreEntries();
     }
 
@@ -9325,10 +9831,20 @@ nlohmann::json AppWindow::buildChatSnapshot() const {
 }
 
 std::string AppWindow::summaryTextUtf8() const {
+    if (console_wrapper_mode_) {
+        return console_summary_text_;
+    }
     return toUtf8(summary_document_.plainText());
 }
 
 nlohmann::json AppWindow::buildTerminalSnapshots() const {
+    if (console_wrapper_mode_) {
+        nlohmann::json terminals = nlohmann::json::object();
+        for (const auto& [agent_id, transcript] : remote_terminal_snapshots_) {
+            terminals[agent_id] = transcript;
+        }
+        return terminals;
+    }
     nlohmann::json terminals = nlohmann::json::object();
     std::function<void(const std::vector<TreeAgent>&)> append =
         [&](const std::vector<TreeAgent>& agents) {

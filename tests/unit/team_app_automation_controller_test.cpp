@@ -374,13 +374,18 @@ TEST(TeamAppAutomationControllerTest, InitWritesBeaconAndRefreshUpdatesHeartbeat
 
     controller.init(storage.asState(), wf, static_cast<uintptr_t>(0xCAFE));
 
-    ASSERT_EQ(delegate.refresh_calls, 1);
+    ASSERT_EQ(delegate.refresh_calls, 0);
     ASSERT_FALSE(storage.automation_cmd_path.empty());
     ASSERT_TRUE(std::filesystem::exists(storage.automation_cmd_path.parent_path()));
     ASSERT_TRUE(std::filesystem::exists(storage.automation_resp_path));
     ASSERT_TRUE(std::filesystem::exists(storage.automation_events_path));
 
     const std::filesystem::path beacon_path = team_app::beaconPathPortable();
+    ASSERT_FALSE(std::filesystem::exists(beacon_path));
+
+    controller.writeBeaconFile(storage.asState(), wf, static_cast<uintptr_t>(0xCAFE));
+    ASSERT_EQ(delegate.refresh_calls, 0);
+
     ASSERT_TRUE(std::filesystem::exists(beacon_path));
     const json first_beacon = loadJsonFile(beacon_path);
     const auto first_entry = findBeaconEntryForPid(first_beacon, team_app::currentProcessIdPortable());
@@ -429,6 +434,7 @@ TEST(TeamAppAutomationControllerTest, WriteBeaconFileRemovesStaleEntries) {
     ControllerStateStorage storage;
 
     controller.init(storage.asState(), wf, static_cast<uintptr_t>(0x100));
+    controller.writeBeaconFile(storage.asState(), wf, static_cast<uintptr_t>(0x100));
 
     const json beacon = loadJsonFile(beacon_path);
     ASSERT_TRUE(beacon.is_array());

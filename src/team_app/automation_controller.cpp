@@ -218,12 +218,21 @@ void AutomationController::init(State state,
                     {"pid", currentProcessIdPortable()},
                     {"instance_id", instance_id_},
                     {"contract_version", contractVersion()},
-                    {"automation_prefix", state.automation_prefix},
-                    {"run_log_path", state.run_log_path.u8string()}}
+                   {"automation_prefix", state.automation_prefix},
+                   {"run_log_path", state.run_log_path.u8string()}}
                    .dump());
     appendRunLogEvent(state, wf, "session_start");
-    refreshBeaconLifecycle(state, wf, hwnd_value_, true);
-    delegate_.refreshRecentRestoreEntries();
+    // Avoid blocking the GUI's WM_CREATE path on beacon file maintenance.
+    // The first regular poll will publish the GUI beacon shortly after the
+    // window becomes responsive. Headless/console runtimes still register
+    // immediately because wrapper attach depends on their beacon entry.
+    if (hwnd_value_ == 0) {
+        refreshBeaconLifecycle(state, wf, hwnd_value_, true);
+    }
+    // Do not refresh recent restore entries during startup. The fallback scan
+    // can be expensive on large artifact trees and block the first paint,
+    // which makes the GUI appear white and hung. Restore surfaces refresh on
+    // demand after startup instead.
 }
 
 void AutomationController::initRunLog(State state, const TeamWorkflowState& wf) const {

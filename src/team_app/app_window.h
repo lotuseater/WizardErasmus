@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <future>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -97,6 +98,7 @@ public:
     nlohmann::json buildChatSnapshot() const override;
     std::string summaryTextUtf8() const override;
     nlohmann::json buildTerminalSnapshots() const override;
+    [[nodiscard]] std::string runtimeModeLabel() const override;
     void queueTeamCreation(const std::string& task) override;
     void selectAgentForAutomation(const std::string& agent_id,
                                   bool switch_to_terminal) override;
@@ -408,6 +410,9 @@ private:
     void scheduleRebuildAllInstances();
     void handleBuildFailedOnStartup();
     void initializeConsoleWrapperMode();
+    void pollConsoleRuntimeLaunch();
+    void finishDeferredStartup();
+    void startConsoleInspectRequest();
     bool launchOwnedConsoleRuntime(std::string& error);
     bool attachConsoleRuntimeByPid(unsigned int pid,
                                    unsigned long timeout_ms,
@@ -423,6 +428,7 @@ private:
     void applyConsoleChatSnapshot(const nlohmann::json& chat);
     void applyConsoleTerminalSnapshots(const nlohmann::json& terminals);
     void applyConsoleSummaryText(const std::string& summary_text);
+    [[nodiscard]] std::string buildWrapperShellSnapshot() const;
     void syncConsoleStartupProfileFromUi();
     void closeOwnedConsoleRuntime();
 
@@ -623,6 +629,10 @@ private:
     bool console_pending_terminals_dirty_ = false;
     bool console_pending_summary_dirty_ = false;
     bool console_force_ui_apply_ = false;
+    bool console_runtime_launch_inflight_ = false;
+    bool console_inspect_inflight_ = false;
+    bool console_ui_apply_deferred_for_move_size_ = false;
+    bool deferred_startup_complete_ = false;
     std::optional<bool> automation_trust_decision_;
     unsigned long long restore_request_generation_ = 0;
     bool terminal_input_target_enabled_ = false;
@@ -654,6 +664,8 @@ private:
     bool team_plan_write_in_flight_ = false;
     std::optional<PendingPersistWrite> queued_persist_write_;
     std::optional<PendingTeamPlanWrite> queued_team_plan_write_;
+    std::future<nlohmann::json> console_runtime_launch_future_;
+    std::future<nlohmann::json> console_inspect_future_;
 
     struct TerminalReadableCache {
         std::string transcript;
@@ -679,6 +691,9 @@ private:
     std::string console_last_chat_payload_;
     std::string console_last_terminals_payload_;
     std::string console_last_summary_text_;
+    std::string console_last_applied_profile_payload_;
+    std::string console_last_applied_tree_payload_;
+    std::string console_last_applied_selection_payload_;
     nlohmann::json console_pending_snapshot_;
     nlohmann::json console_pending_chat_;
     nlohmann::json console_pending_terminals_;

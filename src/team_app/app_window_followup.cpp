@@ -283,7 +283,7 @@ void AppWindow::sendChatToErasmus() {
         std::string error;
         const bool has_active_or_restored_session =
             !trimCopy(wf_.current_task_utf8).empty() ||
-            !trimCopy(wf_.session_id).empty() ||
+            !wf_.tree_agents.empty() ||
             wf_.phase != Phase::Idle;
         if (!has_active_or_restored_session) {
             if (!sendCommandToConsoleRuntime(
@@ -291,10 +291,17 @@ void AppWindow::sendChatToErasmus() {
                                    {"task", AppWindow::toUtf8(text)}},
                     10000,
                     response,
-                    error)) {
+                    error) ||
+                response.value("status", std::string{}) != "ok") {
+                const std::string detail = error.empty()
+                    ? response.value(
+                          "msg",
+                          response.value("error", nlohmann::json::object())
+                              .value("message", std::string("create_team failed")))
+                    : error;
                 addChatLine(L"System",
                             L"Failed to start the task in the console runtime.\n" +
-                                AppWindow::toWide(error),
+                                AppWindow::toWide(detail),
                             kErrorColor);
             } else {
                 console_force_ui_apply_ = true;
@@ -313,10 +320,17 @@ void AppWindow::sendChatToErasmus() {
                                {"target_agent_id", target_agent}},
                 10000,
                 response,
-                error)) {
+                error) ||
+            response.value("status", std::string{}) != "ok") {
+            const std::string detail = error.empty()
+                ? response.value(
+                      "msg",
+                      response.value("error", nlohmann::json::object())
+                          .value("message", std::string("submit_follow_up failed")))
+                : error;
             addChatLine(L"System",
                         L"Failed to send the follow-up to the console runtime.\n" +
-                            AppWindow::toWide(error),
+                            AppWindow::toWide(detail),
                         kErrorColor);
         } else {
             console_force_ui_apply_ = true;

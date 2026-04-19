@@ -59,8 +59,10 @@ from team_app_ui_test_support import (
 
 
 APP_EXE = ROOT / "build" / "wizard_team_app.exe"
+DAB_EXE = ROOT / "src" / "automation" / "python" / "dab.py"
 SW_SHOWNOACTIVATE = 4
 MAX_TRACKED_INSTANCES = 6      # hard cap — launch_app() refuses beyond this
+SMTO_ABORTIFHUNG = 0x0002
 
 # ---------------------------------------------------------------------------
 # Global process tracker — prevents orphaned wizard_team_app.exe instances.
@@ -198,6 +200,37 @@ def move_window(hwnd: int, dx: int = 40, dy: int = 30, dw: int = 40, dh: int = 2
     height = max(160, (rect.bottom - rect.top) + dh)
     if not ctypes.windll.user32.MoveWindow(hwnd, rect.left + dx, rect.top + dy, width, height, True):
         raise OSError(f"MoveWindow failed for hwnd={hwnd}")
+
+
+def window_responds(hwnd: int, timeout_ms: int = 1500) -> bool:
+    result = ctypes.c_size_t()
+    ok = ctypes.windll.user32.SendMessageTimeoutW(
+        hwnd,
+        0,
+        0,
+        0,
+        SMTO_ABORTIFHUNG,
+        timeout_ms,
+        ctypes.byref(result),
+    )
+    return bool(ok)
+
+
+def drag_title_bar(hwnd: int, *, start_x: int = 200, start_y: int = 10, end_x: int = 360, end_y: int = 42) -> None:
+    if not DAB_EXE.exists():
+        raise FileNotFoundError(f"DAB script not found: {DAB_EXE}")
+    result = subprocess.run(
+        [sys.executable, str(DAB_EXE), "drag", str(hwnd), str(start_x), str(start_y), str(end_x), str(end_y)],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"title-bar drag failed rc={result.returncode}: "
+            f"{result.stderr.strip() or result.stdout.strip()}"
+        )
 
 
 def create_file_prompt(path: Path, text: str, extra: str = "") -> str:
@@ -1566,8 +1599,6 @@ class TestRestoreLauncherSwitchRecovery(TimeoutTestCase):
         finally:
             kill_app(proc)
             clean_auto_files(prefix)
-            if restore_state_path.exists():
-                restore_state_path.unlink()
             if capture_path.exists():
                 capture_path.unlink()
 
@@ -5163,6 +5194,34 @@ class TestGuiConsoleWrapper(TimeoutTestCase):
         super().setUp()
         reset_shared_recent_index()
 
+    def test_gui_new_task_keeps_legacy_kickoff_chat_lines_via_console_runtime(self):
+        prefix = make_automation_prefix("gui_wrapper_kickoff_chat")
+        project_dir = ensure_clean_dir(fixture_project_dir("_gui_wrapper_kickoff_chat"))
+        proc = launch_app(automation_prefix=prefix)
+        client = AutomationClient(prefix)
+        try:
+            wait_for_active_instance(
+                lambda entry: entry.get("automation_prefix") == f"{prefix}_console",
+                PIPELINE_TIMEOUT,
+                "hidden console runtime never appeared in the beacon",
+            )
+            configure_fake_backend(client)
+            prompt = f"Please inspect {project_dir} and continue the work there."
+            self.assertEqual(client.ui_set_text("prompt", prompt)["status"], "ok")
+            self.assertEqual(client.ui_click("go")["status"], "ok")
+            client.wait_for_chat_text(f"Target project: {project_dir}", PIPELINE_TIMEOUT)
+            client.wait_for_chat_text("Erasmus is creating the initial plan.", PIPELINE_TIMEOUT)
+            chat = client.get_chat()
+            system_lines = [line["text"] for line in chat if line.get("sender") == "System"]
+            self.assertIn(f"Creating team for: {prompt}", system_lines)
+            self.assertIn(f"Target project: {project_dir}", system_lines)
+            self.assertIn("Erasmus is creating the initial plan.", system_lines)
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            clean_auto_files(f"{prefix}_console")
+            shutil.rmtree(project_dir, ignore_errors=True)
+
     def test_gui_launches_hidden_console_and_closes_it(self):
         prefix = make_automation_prefix("gui_wrapper_close")
         proc = launch_app(automation_prefix=prefix)
@@ -5222,6 +5281,38 @@ class TestGuiConsoleWrapper(TimeoutTestCase):
             self.assertEqual(profile.get("preset"), "codex")
             self.assertFalse(profile.get("dangerous_mode", True))
             self.assertIn("fake_codex_exec.py", profile.get("command", ""))
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            clean_auto_files(f"{prefix}_console")
+
+    def test_gui_wrapper_snapshot_reports_wrapper_runtime_mode(self):
+        prefix = make_automation_prefix("gui_wrapper_snapshot_mode")
+        proc = launch_app(automation_prefix=prefix)
+        try:
+            client = AutomationClient(prefix)
+            wait_for_active_instance(
+                lambda entry: entry.get("automation_prefix") == f"{prefix}_console",
+                PIPELINE_TIMEOUT,
+                "hidden console runtime never appeared in the beacon",
+            )
+            snap = client.snapshot()
+            self.assertEqual((snap.get("instance") or {}).get("runtime_mode"), "gui_wrapper")
+            self.assertEqual(snap.get("status"), "ok")
+            child = AutomationClient(f"{prefix}_console")
+            deadline = time.time() + PIPELINE_TIMEOUT
+            last_exc = None
+            child_snap = None
+            while time.time() < deadline:
+                try:
+                    child_snap = child.snapshot()
+                    break
+                except TimeoutError as exc:
+                    last_exc = exc
+                    time.sleep(POLL_INTERVAL)
+            if child_snap is None:
+                raise last_exc if last_exc is not None else AssertionError("child snapshot never became ready")
+            self.assertEqual((child_snap.get("instance") or {}).get("runtime_mode"), "console")
         finally:
             kill_app(proc)
             clean_auto_files(prefix)
@@ -5950,8 +6041,52 @@ class TestRestoreResponsiveness(TimeoutTestCase):
         finally:
             kill_app(proc)
             clean_auto_files(prefix)
-            if restore_state_path.exists():
-                restore_state_path.unlink()
+
+
+class TestVisibleWrapperDragResponsiveness(TimeoutTestCase):
+    def test_title_bar_drag_during_active_task_keeps_window_responsive(self):
+        prefix = make_automation_prefix("visible_drag_live")
+        proc = launch_app(
+            automation_prefix=prefix,
+            background=False,
+            extra_env={
+                "WIZARD_TEAM_APP_UI_TRACE": "1",
+                "WIZARD_FAKE_AGENT_DELAY_MS": "800",
+            },
+        )
+        client = AutomationClient(prefix)
+        try:
+            configure_fake_backend(client)
+            response = client.send(
+                "create_team",
+                timeout=5.0,
+                task="Create a file called visible_drag_live.txt containing the text 'ok'.",
+            )
+            self.assertEqual(response["status"], "ok", response)
+            client.wait_for(
+                lambda current: current["phase"] == "execution",
+                SHORT_TIMEOUT,
+                "task never entered execution before title-bar drag",
+            )
+
+            snap = client.snapshot()
+            hwnd = int((snap.get("instance") or {}).get("hwnd") or 0)
+            self.assertTrue(hwnd, snap)
+            self.assertTrue(window_responds(hwnd), "window stopped responding before title-bar drag")
+
+            drag_title_bar(hwnd)
+            time.sleep(0.5)
+
+            self.assertTrue(window_responds(hwnd), "window stopped responding after title-bar drag")
+            for _ in range(4):
+                follow_up = client.send("snapshot", timeout=2.0)
+                self.assertEqual(follow_up["status"], "ok")
+                self.assertIn(follow_up["phase"], {"execution", "complete"})
+                self.assertTrue(window_responds(hwnd), "window became unresponsive during follow-up snapshots")
+                time.sleep(0.5)
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
 
     def test_restore_latest_session_uses_index_quickly(self):
         prefix = make_automation_prefix("restore_resp_latest")

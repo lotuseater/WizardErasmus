@@ -376,7 +376,6 @@ void AppWindow::refreshTerminalPresentationVisibility() {
     showWindowIfNeeded(terminal_trace_check_, terminals);
     showWindowIfNeeded(terminal_view_.hwnd(), false);
     showWindowIfNeeded(terminal_rich_, terminals);
-    refreshContentZOrder();
 }
 
 void AppWindow::setTerminalPresentationMode(TerminalPresentationMode mode) {
@@ -513,7 +512,6 @@ void AppWindow::updateTerminalSelection() {
         }
     }
     EnableWindow(terminal_send_, !selected_terminal_agent_id_.empty());
-    refreshContentZOrder();
 
     if (console_wrapper_mode_ && console_runtime_connected_ &&
         !suppress_console_selection_sync_ && !selected_terminal_agent_id_.empty()) {
