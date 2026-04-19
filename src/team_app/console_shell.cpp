@@ -148,6 +148,10 @@ bool parseRunModeField(const nlohmann::json& payload,
         return false;
     }
     const std::string lower = toLowerCopy(*raw);
+    if (lower == "agent") {
+        mode = TeamRunMode::Agent;
+        return true;
+    }
     if (lower == "simple") {
         mode = TeamRunMode::Simple;
         return true;
@@ -156,7 +160,7 @@ bool parseRunModeField(const nlohmann::json& payload,
         mode = TeamRunMode::Full;
         return true;
     }
-    error_message = "team_mode must be simple or full";
+    error_message = "team_mode must be agent, simple, or full";
     return false;
 }
 
@@ -198,6 +202,9 @@ int ConsoleShell::run(int argc, char** argv) {
 
     std::vector<std::string> scripted_commands;
     std::string restore_path;
+    std::string startup_task;
+    std::string startup_follow_up;
+    std::string startup_follow_up_agent;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -205,6 +212,12 @@ int ConsoleShell::run(int argc, char** argv) {
             scripted_commands.emplace_back(argv[++i]);
         } else if (arg == "--restore-run" && i + 1 < argc) {
             restore_path = argv[++i];
+        } else if (arg == "--startup-task" && i + 1 < argc) {
+            startup_task = argv[++i];
+        } else if (arg == "--startup-follow-up" && i + 1 < argc) {
+            startup_follow_up = argv[++i];
+        } else if (arg == "--startup-follow-up-agent" && i + 1 < argc) {
+            startup_follow_up_agent = argv[++i];
         }
     }
 
@@ -230,6 +243,19 @@ int ConsoleShell::run(int argc, char** argv) {
     }
 
     startBackgroundPoller();
+
+    if (!trimCopy(startup_task).empty()) {
+        startTask(startup_task);
+    }
+    if (!trimCopy(startup_follow_up).empty()) {
+        if (!trimCopy(startup_follow_up_agent).empty()) {
+            selected_agent_id_ = startup_follow_up_agent;
+            selected_terminal_agent_id_ = startup_follow_up_agent;
+        }
+        if (!dispatchFollowUpText(startup_follow_up)) {
+            syncPrint("Failed to dispatch startup follow-up: no active session.");
+        }
+    }
 
     if (!scripted_commands.empty()) {
         for (const auto& cmd : scripted_commands) {
@@ -257,12 +283,16 @@ int ConsoleShell::run(int argc, char** argv) {
     while (running_) {
         {
             std::lock_guard lock(print_mutex_);
-            std::cout << "> " << std::flush;
+            std::cout << consolePrompt() << std::flush;
         }
         if (!std::getline(std::cin, line)) break;
         std::string trimmed = trimCopy(line);
         if (trimmed.empty()) continue;
-        processCommand(trimmed);
+        if (terminal_mode_active_) {
+            processTerminalLine(trimmed);
+        } else {
+            processCommand(trimmed);
+        }
     }
 
     shutdown_runtime();
@@ -276,12 +306,14 @@ void ConsoleShell::processCommand(const std::string& line) {
     if (cmd == "help" || cmd == "?") cmdHelp();
     else if (cmd == "options") cmdOptions();
     else if (cmd == "set") cmdSet(args);
+    else if (cmd == "launcher") cmdLauncher(args);
+    else if (cmd == "fenrus") cmdFenrus(args);
     else if (cmd == "prompt") cmdPrompt(args);
     else if (cmd == "followup" || cmd == "follow-up") cmdFollowUp(args);
     else if (cmd == "restore") cmdRestore(args);
     else if (cmd == "sessions") cmdSessions();
     else if (cmd == "status") cmdStatus();
-    else if (cmd == "agents") cmdAgents();
+    else if (cmd == "agents" || cmd == "tree") cmdAgents();
     else if (cmd == "select") cmdSelect(args);
     else if (cmd == "chat") cmdChat(args);
     else if (cmd == "summary") cmdSummary();
@@ -297,26 +329,28 @@ void ConsoleShell::cmdHelp() {
         "Commands:\n"
         "  help                   Show this help\n"
         "  options                Show current settings\n"
-        "  set mode simple|full   Set run mode\n"
+        "  set mode agent|simple|full   Set run mode\n"
+        "  launcher <preset>      Set default launcher preset\n"
+        "  fenrus <preset|default> Set Fenrus launcher override\n"
         "  set launcher <preset>  Set default launcher (claude-code, codex, claude-legacy, custom-legacy, gemini)\n"
         "  set fenrus <preset>    Set Fenrus launcher override (or 'default')\n"
         "  set dangerous on|off   Toggle dangerous mode\n"
         "  set command <cmd>      Set custom command override\n"
         "  prompt [text]          Start a new task (multiline if no text given)\n"
         "  followup [text]        Send follow-up to running/completed session\n"
-        "  restore <path|latest>  Restore a session\n"
+        "  restore <path|latest|index> Restore a session\n"
         "  sessions               List recent restorable sessions\n"
         "  status                 Show phase, options, and agent summary\n"
-        "  agents                 List agent tree with statuses\n"
+        "  agents | tree          List agent tree with statuses\n"
         "  select <agent_id>      Select an agent for inspection\n"
         "  chat [n]               Show last n chat lines (default: all)\n"
         "  summary                Show session summary\n"
-        "  terminal [agent_id]    Show agent terminal output\n"
+        "  terminal [agent_id]    Enter focused terminal mode for an agent\n"
         "  exit                   Quit\n";
 }
 
 void ConsoleShell::cmdOptions() {
-    std::cout << "Mode:      " << (wf_.run_mode == TeamRunMode::Simple ? "simple" : "full") << "\n"
+    std::cout << "Mode:      " << teamRunModeWireValue(wf_.run_mode) << "\n"
               << "Launcher:  " << presetName(default_profile_.preset) << "\n"
               << "Fenrus:    " << (fenrus_launcher_override_ ? presetName(*fenrus_launcher_override_) : "(default)") << "\n"
               << "Dangerous: " << (default_profile_.dangerous_mode ? "on" : "off") << "\n"
@@ -329,14 +363,17 @@ void ConsoleShell::cmdSet(const std::string& args) {
     std::string value = trimCopy(restAfterToken(args));
 
     if (key == "mode") {
-        if (toLowerCopy(value) == "simple") {
+        if (toLowerCopy(value) == "agent") {
+            wf_.run_mode = TeamRunMode::Agent;
+            std::cout << "Mode set to agent.\n";
+        } else if (toLowerCopy(value) == "simple") {
             wf_.run_mode = TeamRunMode::Simple;
             std::cout << "Mode set to simple.\n";
         } else if (toLowerCopy(value) == "full") {
             wf_.run_mode = TeamRunMode::Full;
             std::cout << "Mode set to full.\n";
         } else {
-            std::cout << "Usage: set mode simple|full\n";
+            std::cout << "Usage: set mode agent|simple|full\n";
         }
     } else if (key == "launcher") {
         default_profile_.preset = presetFromName(value);
@@ -375,6 +412,24 @@ void ConsoleShell::cmdSet(const std::string& args) {
     }
 }
 
+void ConsoleShell::cmdLauncher(const std::string& args) {
+    const std::string preset = trimCopy(args);
+    if (preset.empty()) {
+        std::cout << "Usage: launcher <claude-code|codex|claude-legacy|custom-legacy|gemini>\n";
+        return;
+    }
+    cmdSet("launcher " + preset);
+}
+
+void ConsoleShell::cmdFenrus(const std::string& args) {
+    const std::string preset = trimCopy(args);
+    if (preset.empty()) {
+        std::cout << "Usage: fenrus <claude-code|codex|claude-legacy|custom-legacy|gemini|default>\n";
+        return;
+    }
+    cmdSet("fenrus " + preset);
+}
+
 void ConsoleShell::cmdPrompt(const std::string& args) {
     std::string task = trimCopy(args);
     if (task.empty()) {
@@ -408,7 +463,7 @@ void ConsoleShell::cmdFollowUp(const std::string& args) {
 void ConsoleShell::cmdRestore(const std::string& args) {
     std::string path_str = trimCopy(args);
     if (path_str.empty()) {
-        std::cout << "Usage: restore <path> or restore latest\n";
+        std::cout << "Usage: restore <path> | restore latest | restore <session-index>\n";
         return;
     }
 
@@ -422,6 +477,20 @@ void ConsoleShell::cmdRestore(const std::string& args) {
         }
         path_str = wf_.recent_restore_entries.front().state_path.string();
         std::cout << "Restoring latest: " << path_str << "\n";
+    } else {
+        try {
+            const int index = std::stoi(path_str);
+            if (wf_.recent_restore_entries.empty()) {
+                refreshRecentRestoreEntries();
+            }
+            if (index <= 0 || static_cast<size_t>(index) > wf_.recent_restore_entries.size()) {
+                std::cout << "Session index out of range.\n";
+                return;
+            }
+            path_str = wf_.recent_restore_entries[static_cast<size_t>(index - 1)].state_path.string();
+            std::cout << "Restoring session " << index << ": " << path_str << "\n";
+        } catch (...) {
+        }
     }
 
     if (!restoreSessionFromPath(std::filesystem::path(path_str), false)) {
@@ -518,17 +587,11 @@ void ConsoleShell::cmdTerminal(const std::string& args) {
         std::cout << "No agent selected. Usage: terminal <agent_id>\n";
         return;
     }
-
-    runtime::Session* session = host_ ? host_->findLatestSessionByPrefix(agent_id) : nullptr;
-    if (session) {
-        std::string output = session->drainOutput();
-        if (!output.empty()) {
-            std::cout << output;
-            if (output.back() != '\n') std::cout << "\n";
-            return;
-        }
+    if (!findTreeAgent(wf_.tree_agents, agent_id)) {
+        std::cout << "Unknown agent: " << agent_id << "\n";
+        return;
     }
-    std::cout << "No terminal output available for " << agent_id << ".\n";
+    enterTerminalMode(agent_id);
 }
 
 // ── Internal helpers ─────────────────────────────────────────────
@@ -563,7 +626,9 @@ void ConsoleShell::startTask(const std::string& task_text) {
         erasmus.children.push_back({ "worker-3", L"Worker 3", "worker", "waiting", {} });
     }
     wf_.tree_agents.push_back(std::move(erasmus));
-    wf_.tree_agents.push_back({ "fenrus", L"Fenrus", "leader", "waiting", {} });
+    if (wf_.run_mode != TeamRunMode::Agent) {
+        wf_.tree_agents.push_back({ "fenrus", L"Fenrus", "leader", "waiting", {} });
+    }
     if (wf_.erana_enabled) {
         wf_.tree_agents.push_back({ kEranaId, L"Erana", "overseer", "waiting", {} });
     }
@@ -580,15 +645,19 @@ void ConsoleShell::startTask(const std::string& task_text) {
         });
     }
 
-    if (wf_.run_mode == TeamRunMode::Simple) {
+    if (wf_.run_mode == TeamRunMode::Agent) {
+        ctrl_.setPhase(Phase::Planning, "console_task_start");
+        std::string prompt = buildInitialPlanningPrompt(wf_);
+        ctrl_.routePromptToAgent("erasmus", prompt, true, "erasmus-plan");
+    } else if (wf_.run_mode == TeamRunMode::Simple) {
         ctrl_.launchSimpleExecution();
     } else {
         ctrl_.setPhase(Phase::Planning, "console_task_start");
-        std::string prompt = buildFenrusPlanReviewPrompt(wf_);
+        std::string prompt = buildInitialPlanningPrompt(wf_);
         ctrl_.routePromptToAgent("erasmus", prompt, true, "erasmus-plan");
     }
 
-    std::cout << "Task started in " << (wf_.run_mode == TeamRunMode::Simple ? "simple" : "full") << " mode.\n";
+    std::cout << "Task started in " << teamRunModeWireValue(wf_.run_mode) << " mode.\n";
 }
 
 bool ConsoleShell::dispatchFollowUpText(const std::string& text) {
@@ -633,6 +702,23 @@ bool ConsoleShell::dispatchFollowUpText(const std::string& text) {
         << "User follow-up:\n" << text;
     ctrl_.routePromptToAgent("erasmus", prompt.str(), false, "manual-followup-erasmus");
     return true;
+}
+
+bool ConsoleShell::dispatchTerminalInput(const std::string& agent_id,
+                                         const std::string& text) {
+    if (agent_id.empty() || text.empty() || !host_) {
+        return false;
+    }
+    runtime::Session* session = host_->findLatestSessionByPrefix(agent_id);
+    if (!session) {
+        return false;
+    }
+    if (session->isInteractive()) {
+        auto result = session->sendInput(text, true);
+        return result.ok();
+    }
+    auto result = session->queuePrompt({text, "console-terminal-input", true, true});
+    return result.ok();
 }
 
 bool ConsoleShell::restoreSessionFromPath(const std::filesystem::path& path,
@@ -758,13 +844,96 @@ void ConsoleShell::syncPrint(const std::string& text) {
     std::cout << std::flush;
 }
 
+void ConsoleShell::enterTerminalMode(const std::string& agent_id) {
+    selected_agent_id_ = agent_id;
+    selected_terminal_agent_id_ = agent_id;
+    terminal_mode_active_ = true;
+    std::cout << "Terminal mode for " << agent_id
+              << ". Type /exit to return to command mode.\n";
+    const std::string transcript = requestAgentTranscript(agent_id);
+    if (!trimCopy(transcript).empty()) {
+        syncPrint(transcript);
+    } else {
+        std::cout << "No terminal output available for " << agent_id << ".\n";
+    }
+}
+
+void ConsoleShell::exitTerminalMode() {
+    if (!terminal_mode_active_) {
+        return;
+    }
+    terminal_mode_active_ = false;
+    std::cout << "Exited terminal mode.\n";
+}
+
+void ConsoleShell::processTerminalLine(const std::string& line) {
+    const std::string trimmed = trimCopy(line);
+    const std::string command = toLowerCopy(trimCopy(firstToken(trimmed)));
+    const std::string args = restAfterToken(trimmed);
+
+    if (command == "/exit") {
+        exitTerminalMode();
+        return;
+    }
+    if (command == "/help") {
+        std::cout << "Terminal mode commands: /exit, /help, /trace on|off, /switch <agent_id>\n";
+        return;
+    }
+    if (command == "/trace") {
+        const std::string lower = toLowerCopy(trimCopy(args));
+        if (lower == "on") {
+            terminal_show_low_signal_ = true;
+            std::cout << "Terminal trace enabled.\n";
+            return;
+        }
+        if (lower == "off") {
+            terminal_show_low_signal_ = false;
+            std::cout << "Terminal trace disabled.\n";
+            return;
+        }
+        std::cout << "Usage: /trace on|off\n";
+        return;
+    }
+    if (command == "/switch") {
+        const std::string agent_id = trimCopy(args);
+        if (agent_id.empty()) {
+            std::cout << "Usage: /switch <agent_id>\n";
+            return;
+        }
+        if (!findTreeAgent(wf_.tree_agents, agent_id)) {
+            std::cout << "Unknown agent: " << agent_id << "\n";
+            return;
+        }
+        enterTerminalMode(agent_id);
+        return;
+    }
+
+    if (!dispatchTerminalInput(selected_terminal_agent_id_, trimmed)) {
+        std::cout << "Failed to send input to " << selected_terminal_agent_id_
+                  << ". The agent may not have an active session yet.\n";
+    }
+}
+
+std::string ConsoleShell::consolePrompt() const {
+    if (terminal_mode_active_) {
+        const std::string focus = trimCopy(selected_terminal_agent_id_);
+        return (focus.empty() ? "terminal" : focus) + "> ";
+    }
+    return "> ";
+}
+
 void ConsoleShell::startBackgroundPoller() {
     poll_stop_ = false;
     poll_thread_ = std::thread([this] {
         while (!poll_stop_.load(std::memory_order_relaxed)) {
             if (host_) {
-                host_->pollOutput([this](runtime::Session& /*session*/, const std::string& output) {
-                    if (!output.empty()) {
+                host_->pollOutput([this](runtime::Session& session, const std::string& output) {
+                    if (!terminal_mode_active_ || output.empty()) {
+                        return;
+                    }
+                    const std::string agent_id =
+                        ctrl_.resolveAgentIdForProcess(std::string(session.id()));
+                    if (agent_id == selected_terminal_agent_id_) {
                         syncPrint(output);
                     }
                 });
@@ -990,10 +1159,16 @@ void ConsoleShell::printAgentTree(const std::vector<AgentPreview>& agents, int i
 
 void ConsoleShell::onChatLine(ChatLineRole, const std::string& sender_utf8,
                               const std::string& text_utf8, bool) {
+    if (terminal_mode_active_) {
+        return;
+    }
     syncPrint(sender_utf8 + ": " + text_utf8);
 }
 
 void ConsoleShell::onRunLogEvent(const std::string& event, const std::string& detail) {
+    if (terminal_mode_active_) {
+        return;
+    }
     std::string msg = "[log] " + event;
     if (!detail.empty()) msg += " — " + detail;
     syncPrint(msg);
@@ -1006,11 +1181,18 @@ void ConsoleShell::onAgentStatusChanged(const std::string& agent_id, const std::
 }
 
 void ConsoleShell::onPhaseChanged(Phase, Phase new_phase, const std::string& reason) {
+    (void)new_phase;
+    if (terminal_mode_active_) {
+        return;
+    }
     syncPrint("[phase] " + ctrl_.currentPhaseLabel() + " (" + reason + ")");
     preview_dirty_ = true;
 }
 
 void ConsoleShell::onStatusBarUpdate(int, const std::string& text_utf8) {
+    if (terminal_mode_active_) {
+        return;
+    }
     syncPrint("[status] " + text_utf8);
 }
 
@@ -1211,12 +1393,7 @@ void ConsoleShell::selectAgentForAutomation(const std::string& agent_id,
 
 void ConsoleShell::sendTerminalForAutomation(const std::string& agent_id,
                                              const std::string& text) {
-    if (agent_id.empty() || text.empty() || !host_) {
-        return;
-    }
-    if (runtime::Session* session = host_->findLatestSessionByPrefix(agent_id)) {
-        (void)session->queuePrompt({text, "console-terminal-input", true, true});
-    }
+    (void)dispatchTerminalInput(agent_id, text);
 }
 
 bool ConsoleShell::setAgentModelOverrideForAutomation(const std::string& agent_id,
@@ -1605,7 +1782,7 @@ bool ConsoleShell::setStartupProfileForAutomation(const nlohmann::json& request,
     response_payload = nlohmann::json{
         {"instance_id", wf_.session_id},
         {"pid", currentProcessIdPortable()},
-        {"team_mode", wf_.run_mode == TeamRunMode::Simple ? "simple" : "full"},
+        {"team_mode", teamRunModeWireValue(wf_.run_mode)},
         {"default_profile", serializeLaunchProfile(default_profile_)},
         {"fenrus_launcher_selection",
          fenrus_launcher_override_ ? presetName(*fenrus_launcher_override_) : std::string("default")},
@@ -1616,7 +1793,7 @@ bool ConsoleShell::setStartupProfileForAutomation(const nlohmann::json& request,
 
 nlohmann::json ConsoleShell::startupProfileSnapshotForAutomation() const {
     return nlohmann::json{
-        {"team_mode", wf_.run_mode == TeamRunMode::Simple ? "simple" : "full"},
+        {"team_mode", teamRunModeWireValue(wf_.run_mode)},
         {"default_profile", serializeLaunchProfile(default_profile_)},
         {"fenrus_launcher_selection",
          fenrus_launcher_override_ ? presetName(*fenrus_launcher_override_) : std::string("default")},
@@ -1657,6 +1834,9 @@ bool ConsoleShell::dispatchPromptToRuntime(const std::string& agent_id,
 
 void ConsoleShell::onTerminalAgentRouted(const std::string& agent_id) {
     selected_terminal_agent_id_ = agent_id;
+    if (terminal_mode_active_) {
+        selected_agent_id_ = agent_id;
+    }
 }
 
 void ConsoleShell::requestEranaCommentary(const std::string&, const std::string&,

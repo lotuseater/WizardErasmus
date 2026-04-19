@@ -16,6 +16,7 @@ namespace team_app {
 [[nodiscard]] std::string localTimestampForFilenamePortable(bool include_millis = false);
 
 [[nodiscard]] std::filesystem::path currentExecutablePathPortable();
+[[nodiscard]] std::filesystem::path teamAppConsoleBinaryPathPortable();
 [[nodiscard]] std::filesystem::path homeDirectoryPortable();
 [[nodiscard]] std::filesystem::path codexConfigPathPortable();
 [[nodiscard]] std::filesystem::path defaultRunArtifactRootPortable();

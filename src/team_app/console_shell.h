@@ -33,6 +33,8 @@ private:
     void cmdHelp();
     void cmdOptions();
     void cmdSet(const std::string& args);
+    void cmdLauncher(const std::string& args);
+    void cmdFenrus(const std::string& args);
     void cmdPrompt(const std::string& args);
     void cmdFollowUp(const std::string& args);
     void cmdRestore(const std::string& args);
@@ -48,6 +50,8 @@ private:
     [[nodiscard]] AutomationController::State automationState();
     void startTask(const std::string& task_text);
     [[nodiscard]] bool dispatchFollowUpText(const std::string& text);
+    [[nodiscard]] bool dispatchTerminalInput(const std::string& agent_id,
+                                             const std::string& text);
     void persistRestorableSessionState(bool shutdown_snapshot);
     void pollUntilIdle();
     void pollRuntimeOnceLocked();
@@ -64,6 +68,10 @@ private:
     void startBackgroundPoller();
     void stopBackgroundPoller();
     std::string readMultilineInput();
+    void enterTerminalMode(const std::string& agent_id);
+    void exitTerminalMode();
+    void processTerminalLine(const std::string& line);
+    [[nodiscard]] std::string consolePrompt() const;
     SessionPreview buildPreview();
     void printAgentTree(const std::vector<AgentPreview>& agents, int indent);
 
@@ -255,6 +263,7 @@ private:
     bool running_ = false;
     bool preview_dirty_ = true;
     bool recent_restore_fallback_scanned_ = false;
+    bool terminal_mode_active_ = false;
 
     std::atomic<bool> poll_stop_{false};
     std::thread poll_thread_;

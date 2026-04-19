@@ -501,6 +501,69 @@ TEST(TeamAppProcessContractTest, PromptAndFollowUpDispatchWithFakeBackend) {
     std::filesystem::remove_all(temp_root, ec);
 }
 
+TEST(TeamAppProcessContractTest, FocusedTerminalModeRoutesUserInputToSelectedAgent) {
+    const std::filesystem::path binary = resolveConsoleBinaryPath();
+    if (binary.empty() || !std::filesystem::exists(binary)) {
+        GTEST_SKIP() << "console Team App binary not found: " << binary;
+    }
+
+    const std::filesystem::path root = repoRoot();
+    const std::filesystem::path fake_agent = root / "src" / "team_app" / "fake_agent.py";
+    if (!std::filesystem::exists(fake_agent)) {
+        GTEST_SKIP() << "fake_agent.py missing: " << fake_agent;
+    }
+
+    const std::filesystem::path temp_root = std::filesystem::temp_directory_path() /
+        ("team_app_console_terminal_mode_" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(temp_root);
+
+    const std::filesystem::path capture_path = temp_root / "fake_agent_capture.jsonl";
+    const std::filesystem::path state_path = temp_root / "fake_agent_state.json";
+
+    auto runtime = RunningConsoleInstance::launch(binary, {
+        {"WIZARD_FAKE_AGENT_CAPTURE_PATH", capture_path.string()},
+        {"WIZARD_FAKE_AGENT_STATE", state_path.string()},
+    });
+    ASSERT_TRUE(runtime.has_value());
+
+    runtime->sendLine("set mode simple");
+    runtime->sendLine("launcher custom-legacy");
+    runtime->sendLine(std::string("set command python3 ") + fake_agent.string());
+    runtime->sendLine("prompt Build a focused terminal routing test");
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    runtime->sendLine("terminal erasmus");
+    runtime->sendLine("Send a terminal-focused follow-up");
+    runtime->sendLine("/exit");
+    runtime->sendLine("exit");
+
+    const auto exit_code = runtime->waitForExit(5000);
+    ASSERT_TRUE(exit_code.has_value());
+    EXPECT_EQ(*exit_code, 0);
+
+    ASSERT_TRUE(std::filesystem::exists(capture_path));
+    const std::vector<json> entries = loadJsonLines(capture_path);
+    ASSERT_GE(entries.size(), 2u);
+
+    bool saw_initial_prompt = false;
+    bool saw_terminal_prompt = false;
+    for (const auto& entry : entries) {
+        const std::string prompt = entry.value("prompt", std::string{});
+        if (prompt.find("Build a focused terminal routing test") != std::string::npos) {
+            saw_initial_prompt = true;
+        }
+        if (prompt.find("Send a terminal-focused follow-up") != std::string::npos) {
+            saw_terminal_prompt = true;
+        }
+    }
+
+    EXPECT_TRUE(saw_initial_prompt);
+    EXPECT_TRUE(saw_terminal_prompt);
+
+    std::error_code ec;
+    std::filesystem::remove_all(temp_root, ec);
+}
+
 TEST(TeamAppProcessContractTest, RestoreRoundTripAcrossSpawnedInstances) {
     const std::filesystem::path binary = resolveConsoleBinaryPath();
     if (binary.empty() || !std::filesystem::exists(binary)) {
@@ -540,6 +603,24 @@ TEST(TeamAppProcessContractTest, RestoreRoundTripAcrossSpawnedInstances) {
 
     std::error_code ec;
     std::filesystem::remove_all(temp_root, ec);
+}
+
+TEST(TeamAppProcessContractTest, StartupTaskArgumentBootstrapsConsoleRun) {
+    const std::filesystem::path binary = resolveConsoleBinaryPath();
+    if (binary.empty() || !std::filesystem::exists(binary)) {
+        GTEST_SKIP() << "console Team App binary not found: " << binary;
+    }
+
+    const ExecResult result = runScriptedConsole(
+        binary,
+        {"status", "exit"},
+        {"--startup-task", "Bootstrap from startup argument"});
+
+    EXPECT_EQ(result.exit_code, 0);
+    EXPECT_NE(result.output.find("Task started in"), std::string::npos)
+        << result.output;
+    EXPECT_NE(result.output.find("Bootstrap from startup argument"), std::string::npos)
+        << result.output;
 }
 
 TEST(TeamAppProcessContractTest, ConsoleAutomationActionsMirrorRuntimeShellControls) {

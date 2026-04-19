@@ -276,6 +276,42 @@ std::filesystem::path currentExecutablePathPortable() {
 #endif
 }
 
+std::filesystem::path teamAppConsoleBinaryPathPortable() {
+    if (const char* env = std::getenv("WIZARD_TEAM_APP_CONSOLE_BINARY")) {
+        if (*env) {
+            const std::filesystem::path path = std::filesystem::u8path(env);
+            if (executableExistsPortable(path)) {
+                return normalizePathPortable(path);
+            }
+        }
+    }
+
+    const std::filesystem::path current = currentExecutablePathPortable();
+    if (!current.empty()) {
+        const std::filesystem::path sibling =
+#ifdef _WIN32
+            current.parent_path() / L"wizard_team_app_console.exe";
+#else
+            current.parent_path() / "wizard_team_app_console";
+#endif
+        if (executableExistsPortable(sibling)) {
+            return normalizePathPortable(sibling);
+        }
+    }
+
+#ifdef _WIN32
+    const std::vector<std::string> candidates = {"wizard_team_app_console.exe", "wizard_team_app_console"};
+#else
+    const std::vector<std::string> candidates = {"wizard_team_app_console"};
+#endif
+    const std::string resolved = searchPathForExecutablePortable(candidates);
+    if (!resolved.empty()) {
+        return normalizePathPortable(std::filesystem::u8path(resolved));
+    }
+
+    return current;
+}
+
 std::filesystem::path homeDirectoryPortable() {
     if (const char* env = std::getenv("HOME")) {
         if (*env) {
