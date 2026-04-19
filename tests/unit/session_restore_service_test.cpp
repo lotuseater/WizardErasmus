@@ -987,6 +987,11 @@ TEST(SessionRestoreServiceTest, PersistAndRestoreStructuredWorkflowState) {
     intervention.meta.owner = "fenrus";
     intervention.meta.status = "active";
     wf.interventions[intervention.id] = intervention;
+    wf.worker_redirects_without_progress["worker-1"] = 2;
+    wf.worker_progress_marker_at_redirect["worker-1"] = "derived=planning;launch=0";
+    wf.worker_transcript_size_at_redirect["worker-1"] = 128;
+    wf.worker_last_redirect_instruction["worker-1"] =
+        "Ship the smallest concrete fix now.";
 
     team_app::FollowUpItem follow_up;
     follow_up.id = "follow-up-1";
@@ -1059,6 +1064,16 @@ TEST(SessionRestoreServiceTest, PersistAndRestoreStructuredWorkflowState) {
     EXPECT_EQ(restored->wf.review_gates.at("review-gate-1").blocking_reviewer, "fenrus");
     ASSERT_TRUE(restored->wf.interventions.contains("intervention-1"));
     ASSERT_TRUE(restored->wf.follow_up_items.contains("follow-up-1"));
+    ASSERT_TRUE(restored->wf.worker_redirects_without_progress.contains("worker-1"));
+    EXPECT_EQ(restored->wf.worker_redirects_without_progress.at("worker-1"), 2);
+    ASSERT_TRUE(restored->wf.worker_progress_marker_at_redirect.contains("worker-1"));
+    EXPECT_EQ(restored->wf.worker_progress_marker_at_redirect.at("worker-1"),
+              "derived=planning;launch=0");
+    ASSERT_TRUE(restored->wf.worker_transcript_size_at_redirect.contains("worker-1"));
+    EXPECT_EQ(restored->wf.worker_transcript_size_at_redirect.at("worker-1"), 128u);
+    ASSERT_TRUE(restored->wf.worker_last_redirect_instruction.contains("worker-1"));
+    EXPECT_EQ(restored->wf.worker_last_redirect_instruction.at("worker-1"),
+              "Ship the smallest concrete fix now.");
     EXPECT_EQ(restored->wf.inspection_state.active_intervention_id, "intervention-1");
     EXPECT_EQ(restored->wf.next_workflow_object_id, 7);
 }

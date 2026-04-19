@@ -1143,6 +1143,7 @@ void TeamWorkflowController::spawnWorkers(const std::string& erasmus_plan) {
     s_.worker_finished.clear();
     s_.worker_redirects_without_progress.clear();
     s_.worker_transcript_size_at_redirect.clear();
+    s_.worker_progress_marker_at_redirect.clear();
     s_.worker_last_redirect_instruction.clear();
     s_.leader_transcript_size_at_note.clear();
     s_.leader_last_peer_note.clear();
@@ -3974,15 +3975,21 @@ int TeamWorkflowController::applySupervisorDirectives(const std::string& supervi
         }
         bool made_meaningful_progress =
             transcript_size >= last_size + kMeaningfulSupervisorProgressBytes;
-        bool instruction_changed =
-            s_.worker_last_redirect_instruction[directive.worker_id] != normalized_instruction;
-        if (made_meaningful_progress || instruction_changed) {
+        const std::string current_progress_marker =
+            buildWorkerRedirectProgressMarker(directive.worker_id);
+        bool made_structural_progress = false;
+        if (auto marker_it = s_.worker_progress_marker_at_redirect.find(directive.worker_id);
+            marker_it != s_.worker_progress_marker_at_redirect.end() &&
+            !marker_it->second.empty()) {
+            made_structural_progress = marker_it->second != current_progress_marker;
+        }
+        if (made_meaningful_progress || made_structural_progress) {
             s_.worker_redirects_without_progress[directive.worker_id] = 0;
         }
         if (s_.worker_redirects_without_progress[directive.worker_id] >= kMaxRedirectsWithoutProgress) {
             delegate_->onChatLine(ChatLineRole::Error, "System",
                 displayNameForAgentIdUtf8(supervisor_id) + " wanted to redirect " + label +
-                " again, but it has not shown meaningful new output since the last "
+                " again, but it has not shown meaningful new output or changed state since the last "
                 + std::to_string(kMaxRedirectsWithoutProgress) + " redirects.");
             continue;
         }
@@ -4056,6 +4063,8 @@ int TeamWorkflowController::applySupervisorDirectives(const std::string& supervi
         }
         ++s_.worker_redirects_without_progress[directive.worker_id];
         s_.worker_transcript_size_at_redirect[directive.worker_id] = transcript_size;
+        s_.worker_progress_marker_at_redirect[directive.worker_id] =
+            buildWorkerRedirectProgressMarker(directive.worker_id);
         s_.worker_last_redirect_instruction[directive.worker_id] = normalized_instruction;
         deactivateActiveInterventionsForAgent(
             directive.worker_id, "superseded by new supervisor intervention");
@@ -4146,6 +4155,66 @@ std::string TeamWorkflowController::buildLeaderSupervisionProgressMarker(
         marker << ";erasmus_history=" << s_.erasmus_history.size()
                << ";fenrus_history=" << s_.fenrus_history.size();
     }
+    return marker.str();
+}
+
+std::string TeamWorkflowController::buildWorkerRedirectProgressMarker(
+    const std::string& worker_id) const {
+    std::ostringstream marker;
+    marker << "agent=" << worker_id
+           << ";derived="
+           << (delegate_ ? delegate_->agentDerivedVisibleStatus(worker_id) : std::string{})
+           << ";pending=" << (hasPendingResume(worker_id) ? 1 : 0)
+           << ";active="
+           << (delegate_ && delegate_->agentHasActiveOrPendingTurn(worker_id) ? 1 : 0)
+           << ";finished="
+           << (s_.worker_finished.contains(worker_id) && s_.worker_finished.at(worker_id) ? 1 : 0);
+
+    if (const TreeAgent* agent = findTreeAgent(s_.tree_agents, worker_id)) {
+        marker << ";tree=" << agent->status
+               << ";children=" << agent->children.size();
+        std::size_t done_children = 0;
+        for (const auto& child : agent->children) {
+            auto done_it = s_.worker_finished.find(child.id);
+            if (done_it != s_.worker_finished.end() && done_it->second) {
+                ++done_children;
+            }
+        }
+        marker << ";done_children=" << done_children;
+    }
+
+    if (delegate_) {
+        const auto snap = delegate_->agentProcessSnapshot(worker_id);
+        marker << ";awaiting=" << (snap.awaiting_response ? 1 : 0)
+               << ";server_wait=" << (snap.waiting_for_server_reply ? 1 : 0)
+               << ";tag=" << snap.active_task_tag;
+    }
+
+    if (auto review_it = s_.completion_review_states.find(worker_id);
+        review_it != s_.completion_review_states.end()) {
+        const auto& review = review_it->second;
+        marker << ";primary=" << review.primary_reviewer
+               << ";primary_done=" << (review.primary_review_complete ? 1 : 0)
+               << ";primary_revise=" << (review.primary_wants_revision ? 1 : 0)
+               << ";secondary=" << review.secondary_reviewer
+               << ";secondary_done=" << (review.secondary_review_complete ? 1 : 0)
+               << ";secondary_revise=" << (review.secondary_wants_revision ? 1 : 0);
+    }
+
+    if (auto subplan_it = s_.worker_subplan_states.find(worker_id);
+        subplan_it != s_.worker_subplan_states.end()) {
+        const auto& subplan = subplan_it->second;
+        marker << ";subplan=" << subplan.plan.size()
+               << ";planned_children=" << subplan.planned_subworker_count
+               << ";launch=" << (subplan.subworkers_launched ? 1 : 0)
+               << ";synth=" << (subplan.synthesis_started ? 1 : 0)
+               << ";er=" << (subplan.erasmus_review_complete ? 1 : 0)
+               << ";fr=" << (subplan.fenrus_review_complete ? 1 : 0)
+               << ";er_revise=" << (subplan.erasmus_wants_revision ? 1 : 0)
+               << ";fr_revise=" << (subplan.fenrus_wants_revision ? 1 : 0)
+               << ";direct=" << (subplan.execute_directly ? 1 : 0);
+    }
+
     return marker.str();
 }
 

@@ -382,6 +382,57 @@ TEST(TeamWorkflowControllerTest, InvalidCyclicPlanIsRejectedBeforeFenrusReview) 
     EXPECT_TRUE(wf.review_gates.empty());
 }
 
+TEST(TeamWorkflowControllerTest, RedirectGuardDoesNotResetOnInstructionTextAlone) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.current_task_utf8 = "Keep worker-2 moving without replanning loops.";
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "supervising"),
+        makeAgent("fenrus", "Fenrus", "leader", "supervising"),
+        makeAgent("worker-2", "Worker 2", "worker", "planning"),
+    };
+
+    team_app::WorkerSubplanState state;
+    state.assignment = "Implement the bounded cache fix.";
+    state.plan = "SUBWORKER_COUNT: 0";
+    state.subworkers_launched = false;
+    state.synthesis_started = false;
+    wf.worker_subplan_states["worker-2"] = state;
+    wf.worker_redirects_without_progress["worker-2"] = 1;
+    wf.worker_transcript_size_at_redirect["worker-2"] = 0;
+    wf.worker_last_redirect_instruction["worker-2"] = "tighten the implementation plan";
+
+    MockWorkflowDelegate delegate;
+    delegate.derived_status_by_agent["worker-2"] = "planning";
+    delegate.active_turn_by_agent["worker-2"] = false;
+    delegate.transcript_by_agent["worker-2"] = "";
+
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+    wf.worker_progress_marker_at_redirect["worker-2"] =
+        controller.buildWorkerRedirectProgressMarker("worker-2");
+
+    const int applied = controller.applySupervisorDirectives(
+        "fenrus",
+        "worker-2: REDIRECT | Switch to a direct implementation plan now.");
+
+    EXPECT_EQ(applied, 1);
+    ASSERT_EQ(delegate.dispatches.size(), 1u);
+    EXPECT_EQ(delegate.dispatches.front().agent_id, "worker-2");
+    EXPECT_EQ(wf.worker_redirects_without_progress["worker-2"], 2);
+
+    const int blocked = controller.applySupervisorDirectives(
+        "fenrus",
+        "worker-2: REDIRECT | Stop replanning and just implement the change.");
+
+    EXPECT_EQ(blocked, 0);
+    EXPECT_EQ(delegate.dispatches.size(), 1u);
+    ASSERT_FALSE(delegate.chat_lines.empty());
+    EXPECT_NE(delegate.chat_lines.back().second.find(
+                  "has not shown meaningful new output or changed state"),
+              std::string::npos);
+}
+
 TEST(TeamWorkflowControllerTest, FinishWorkerSubplanReviewCanLaunchDirectWorkerExecution) {
     TeamWorkflowState wf;
     wf.phase = Phase::Execution;

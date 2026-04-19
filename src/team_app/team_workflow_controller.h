@@ -99,6 +99,7 @@ public:
     // Build a deterministic marker describing leader supervision state — used
     // by stall recovery to detect whether progress occurred between checks.
     std::string buildLeaderSupervisionProgressMarker(const std::string& leader_id) const;
+    std::string buildWorkerRedirectProgressMarker(const std::string& worker_id) const;
 
     // ── Oversight (Step 5f) ──────────────────────────────────────
     // Picks the best supervisor for the current phase and dispatches an

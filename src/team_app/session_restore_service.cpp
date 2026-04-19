@@ -1226,6 +1226,16 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
         }
     }
 
+    wf.worker_progress_marker_at_redirect.clear();
+    if (payload.contains("worker_progress_marker_at_redirect") &&
+        payload["worker_progress_marker_at_redirect"].is_object()) {
+        for (auto it = payload["worker_progress_marker_at_redirect"].begin();
+             it != payload["worker_progress_marker_at_redirect"].end();
+             ++it) {
+            wf.worker_progress_marker_at_redirect[it.key()] = it.value().get<std::string>();
+        }
+    }
+
     wf.worker_transcript_size_at_redirect.clear();
     if (payload.contains("worker_transcript_size_at_redirect") &&
         payload["worker_transcript_size_at_redirect"].is_object()) {
@@ -1654,7 +1664,7 @@ void SessionRestoreService::refreshRecentRestoreEntries(RefreshContext context) 
         }
     }
 
-    if (!index_loaded && context.wf.recent_restore_entries.empty() &&
+    if (context.wf.recent_restore_entries.empty() &&
         !context.recent_restore_fallback_scanned) {
         context.recent_restore_fallback_scanned = true;
         for (const auto& root : recentSessionDiscoveryRoots()) {
@@ -1874,6 +1884,12 @@ json SessionRestoreService::buildRestorableSessionState(const PersistContext& co
         redirects_without_progress[agent_id] = count;
     }
     state["worker_redirects_without_progress"] = redirects_without_progress;
+
+    json redirect_progress_markers = json::object();
+    for (const auto& [agent_id, marker] : context.wf.worker_progress_marker_at_redirect) {
+        redirect_progress_markers[agent_id] = sanitizeUtf8(marker);
+    }
+    state["worker_progress_marker_at_redirect"] = redirect_progress_markers;
 
     json transcript_sizes = json::object();
     for (const auto& [agent_id, size] : context.wf.worker_transcript_size_at_redirect) {

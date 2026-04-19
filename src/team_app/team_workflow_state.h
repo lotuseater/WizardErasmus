@@ -70,6 +70,7 @@ struct TeamWorkflowState {
     // ── Redirect/progress tracking ────────────────────────────────
     std::map<std::string, int> worker_redirects_without_progress;
     std::map<std::string, size_t> worker_transcript_size_at_redirect;
+    std::map<std::string, std::string> worker_progress_marker_at_redirect;
     std::map<std::string, std::string> worker_last_redirect_instruction;
     std::map<std::string, size_t> leader_transcript_size_at_note;
     std::map<std::string, std::string> leader_last_peer_note;

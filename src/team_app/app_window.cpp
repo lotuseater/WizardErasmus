@@ -6444,6 +6444,7 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     wf_.agent_stall_recovery_count.clear();
     wf_.agent_stall_recovery_scope.clear();
     wf_.agent_stall_progress_marker.clear();
+    wf_.worker_progress_marker_at_redirect.clear();
     wf_.supervisor_dirty_since_tick.clear();
     wf_.erana_advice_by_scope.clear();
     wf_.subworker_escalation_count.clear();
