@@ -2381,7 +2381,7 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_INITIAL_REPAINT:
         RedrawWindow(hwnd_, nullptr, nullptr,
-            RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME | RDW_UPDATENOW);
+            RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
         return 0;
     case WM_PAINT: {
         PAINTSTRUCT ps{};
