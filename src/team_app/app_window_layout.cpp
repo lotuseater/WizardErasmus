@@ -129,6 +129,38 @@ void AppWindow::refreshContentZOrder() {
     raise(status_meta_);
 }
 
+void AppWindow::invalidateVisibleControl(HWND hwnd, bool erase) {
+    if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd)) {
+        return;
+    }
+    RedrawWindow(hwnd, nullptr, nullptr,
+        RDW_INVALIDATE | RDW_FRAME | (erase ? RDW_ERASE : RDW_NOERASE));
+}
+
+void AppWindow::invalidateCurrentTabControls() {
+    invalidateVisibleControl(tab_ctrl_);
+    if (current_tab_ == 0) {
+        invalidateVisibleControl(chat_display_);
+        invalidateVisibleControl(chat_input_);
+        invalidateVisibleControl(chat_send_);
+        invalidateVisibleControl(chat_hint_label_);
+        return;
+    }
+    if (current_tab_ == 1) {
+        invalidateVisibleControl(agent_tab_ctrl_);
+        invalidateVisibleControl(terminal_meta_label_);
+        invalidateVisibleControl(terminal_trace_check_);
+        invalidateVisibleControl(terminal_rich_);
+        invalidateVisibleControl(terminal_input_);
+        invalidateVisibleControl(terminal_send_);
+        invalidateVisibleControl(terminal_hint_label_);
+        return;
+    }
+    if (current_tab_ == 2) {
+        invalidateVisibleControl(summary_text_);
+    }
+}
+
 void AppWindow::onSize(int w, int h) {
     if (w <= 0 || h <= 0) {
         return;
@@ -246,13 +278,30 @@ void AppWindow::onSize(int w, int h) {
     refreshContentZOrder();
     updateTerminalSelection();
 
-    // Re-enable drawing and invalidate all children after a full layout pass.
-    // Keep the no-erase policy to avoid the worst flicker, but child controls
-    // still need an explicit repaint here or parts of the window can stay
-    // visually stale until the next expose/tab switch.
+    // Re-enable drawing and repaint only the controls that are actually
+    // visible. A full parent + all-children redraw fixes stale regions but
+    // also makes edit controls flicker.
     SendMessageW(hwnd_, WM_SETREDRAW, TRUE, 0);
-    RedrawWindow(hwnd_, nullptr, nullptr,
-        RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME | RDW_ALLCHILDREN);
+    RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME);
+    invalidateVisibleControl(app_icon_badge_);
+    invalidateVisibleControl(session_title_label_);
+    invalidateVisibleControl(restore_button_);
+    invalidateVisibleControl(team_mode_label_);
+    invalidateVisibleControl(team_mode_combo_);
+    invalidateVisibleControl(launcher_label_);
+    invalidateVisibleControl(launcher_combo_);
+    invalidateVisibleControl(fenrus_label_);
+    invalidateVisibleControl(fenrus_combo_);
+    invalidateVisibleControl(danger_check_);
+    invalidateVisibleControl(command_label_);
+    invalidateVisibleControl(command_edit_);
+    invalidateVisibleControl(tree_view_);
+    invalidateVisibleControl(sidebar_art_);
+    invalidateVisibleControl(status_bar_);
+    invalidateVisibleControl(status_primary_);
+    invalidateVisibleControl(status_agents_);
+    invalidateVisibleControl(status_meta_);
+    invalidateCurrentTabControls();
 }
 
 void AppWindow::showTab(int index) {
@@ -265,12 +314,6 @@ void AppWindow::showTab(int index) {
     auto show = [](HWND hwnd, bool visible) {
         showWindowIfNeeded(hwnd, visible);
     };
-    auto repaint = [](HWND hwnd) {
-        if (hwnd) {
-            RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME);
-        }
-    };
-
     bool chat = (index == 0);
     bool terminals = (index == 1);
     bool summary = (index == 2);
@@ -318,21 +361,9 @@ void AppWindow::showTab(int index) {
     }
     SendMessageW(hwnd_, WM_SETREDRAW, TRUE, 0);
 
-    repaint(tab_ctrl_);
-    repaint(status_bar_);
-    if (chat) {
-        repaint(chat_display_);
-        repaint(chat_input_);
-        repaint(chat_send_);
-    } else if (terminals) {
-        repaint(agent_tab_ctrl_);
-        repaint(terminal_rich_);
-        repaint(terminal_input_);
-        repaint(terminal_send_);
-    } else if (summary) {
-        repaint(summary_text_);
-    }
     RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME);
+    invalidateVisibleControl(status_bar_);
+    invalidateCurrentTabControls();
     refreshContentZOrder();
     appendUiTraceTiming("tab_switch", GetTickCount64() - start_tick,
         "tab=" + std::to_string(index));
@@ -452,16 +483,21 @@ void AppWindow::updateTerminalSelection() {
     EnableWindow(terminal_trace_check_, !selected_terminal_agent_id_.empty());
     if (terminal_input_) {
         const bool has_terminal_target = !selected_terminal_agent_id_.empty();
-        EnableWindow(terminal_input_, TRUE);
-        SendMessageW(terminal_input_, EM_SETREADONLY, has_terminal_target ? FALSE : TRUE, 0);
-        SendMessageW(
-            terminal_input_,
-            EM_SETCUEBANNER,
-            TRUE,
-            reinterpret_cast<LPARAM>(
-                has_terminal_target
-                    ? L"Send a note to the selected agent"
-                    : L"Select an agent to enable input"));
+        if ((IsWindowEnabled(terminal_input_) != FALSE) == false) {
+            EnableWindow(terminal_input_, TRUE);
+        }
+        if (terminal_input_target_enabled_ != has_terminal_target) {
+            SendMessageW(terminal_input_, EM_SETREADONLY, has_terminal_target ? FALSE : TRUE, 0);
+            SendMessageW(
+                terminal_input_,
+                EM_SETCUEBANNER,
+                TRUE,
+                reinterpret_cast<LPARAM>(
+                    has_terminal_target
+                        ? L"Send a note to the selected agent"
+                        : L"Select an agent to enable input"));
+            terminal_input_target_enabled_ = has_terminal_target;
+        }
     }
     EnableWindow(terminal_send_, !selected_terminal_agent_id_.empty());
     refreshContentZOrder();

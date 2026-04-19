@@ -246,6 +246,8 @@ private:
     void createTabPanel(HWND parent, HINSTANCE hInst);
     void createStatusBar(HWND parent, HINSTANCE hInst);
     void refreshContentZOrder();
+    void invalidateVisibleControl(HWND hwnd, bool erase = false);
+    void invalidateCurrentTabControls();
     void setStatusText(int part, const std::wstring& text);
     void paintChrome(HDC hdc, const RECT& rc) const;
     void reloadChatDisplay();
@@ -595,6 +597,7 @@ private:
     bool startup_requests_completed_ = true;
     std::optional<bool> automation_trust_decision_;
     unsigned long long restore_request_generation_ = 0;
+    bool terminal_input_target_enabled_ = false;
     bool tree_refresh_dirty_ = false;
     bool terminal_tabs_dirty_ = false;
     bool summary_dirty_ = true;
