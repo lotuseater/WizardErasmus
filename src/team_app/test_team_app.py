@@ -5202,6 +5202,31 @@ class TestGuiConsoleWrapper(TimeoutTestCase):
             clean_auto_files(prefix)
             clean_auto_files(child_prefix)
 
+    def test_gui_syncs_startup_profile_to_hidden_console_runtime(self):
+        prefix = make_automation_prefix("gui_wrapper_profile_sync")
+        proc = launch_app(automation_prefix=prefix)
+        try:
+            client = AutomationClient(prefix)
+            wait_for_active_instance(
+                lambda entry: entry.get("automation_prefix") == f"{prefix}_console",
+                PIPELINE_TIMEOUT,
+                "hidden console runtime never appeared in the beacon",
+            )
+
+            configure_fake_codex_backend(client, team_mode="full")
+            time.sleep(1.0)
+
+            child = AutomationClient(f"{prefix}_console")
+            snap = child.snapshot()
+            profile = snap.get("default_profile") or {}
+            self.assertEqual(profile.get("preset"), "codex")
+            self.assertFalse(profile.get("dangerous_mode", True))
+            self.assertIn("fake_codex_exec.py", profile.get("command", ""))
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            clean_auto_files(f"{prefix}_console")
+
 
 class TestWorkerSubplanRevision(TimeoutTestCase):
     @classmethod
