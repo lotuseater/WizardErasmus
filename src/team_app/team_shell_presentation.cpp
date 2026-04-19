@@ -20,7 +20,7 @@ std::string phaseLabel(Phase phase) {
 }
 
 std::string runModeLabel(TeamRunMode mode) {
-    return mode == TeamRunMode::Simple ? "Simple" : "Full";
+    return teamRunModeLabel(mode);
 }
 
 bool isLowSignalReadableLine(std::string_view line) {
@@ -39,7 +39,7 @@ std::string normalizeReadableTerminalLine(std::string line) {
 }
 
 std::string resolveSynthesisAgentId(const TeamWorkflowState& wf) {
-    if (wf.run_mode == TeamRunMode::Simple && !trimCopy(wf.simple_execution_agent).empty()) {
+    if (wf.run_mode != TeamRunMode::Full && !trimCopy(wf.simple_execution_agent).empty()) {
         return wf.simple_execution_agent;
     }
     if (!trimCopy(wf.synthesis_agent_id).empty()) {
@@ -153,7 +153,7 @@ std::string buildStructuredSummaryText(const TeamWorkflowState& wf,
                                        const SummaryPresentationOptions& options) {
     std::ostringstream out;
     appendHeading(out, "SUMMARY");
-    if (wf.run_mode == TeamRunMode::Simple) {
+    if (wf.run_mode != TeamRunMode::Full) {
         out << "Outcome, executor result, validation, and run metrics.\n";
     } else {
         out << "Outcome, worker results, validation, and run metrics.\n";
@@ -237,7 +237,7 @@ std::string buildStructuredSummaryText(const TeamWorkflowState& wf,
     const std::string synthesis_agent_id = resolveSynthesisAgentId(wf);
     const std::string validation_agent_id = resolveValidationAgentId(wf);
 
-    if (wf.run_mode == TeamRunMode::Simple) {
+    if (wf.run_mode != TeamRunMode::Full) {
         appendBlankLine(out);
         appendHeading(out, "## Executor Result");
         out << "### " << synthesis_agent_id << "\n";
@@ -263,7 +263,7 @@ std::string buildStructuredSummaryText(const TeamWorkflowState& wf,
 
     appendHeading(out,
                   "## " + synthesis_agent_id +
-                      (wf.run_mode == TeamRunMode::Simple ? " Execution Summary" : " Synthesis"));
+                      (wf.run_mode == TeamRunMode::Full ? " Synthesis" : " Execution Summary"));
     out << summaryBodyOrFallback(
                wf.synthesis_result,
                "No synthesis summary was captured. The app reconstructed this summary from the available agent outputs.")

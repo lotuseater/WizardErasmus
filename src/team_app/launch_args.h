@@ -9,7 +9,7 @@
 
 namespace team_app {
 
-enum class TeamMode { Simple, Full };
+enum class TeamMode { Agent, Simple, Full };
 
 struct LaunchArguments {
     std::filesystem::path restore_run_path;
@@ -60,6 +60,19 @@ constexpr std::wstring_view teamModeFlagPrefix<wchar_t>() {
 
 template <typename CharT>
 constexpr std::basic_string_view<CharT> teamModeSimpleValue();
+
+template <typename CharT>
+constexpr std::basic_string_view<CharT> teamModeAgentValue();
+
+template <>
+constexpr std::string_view teamModeAgentValue<char>() {
+    return "agent";
+}
+
+template <>
+constexpr std::wstring_view teamModeAgentValue<wchar_t>() {
+    return L"agent";
+}
 
 template <>
 constexpr std::string_view teamModeSimpleValue<char>() {
@@ -115,7 +128,9 @@ LaunchArguments parseTeamAppLaunchArguments(const std::vector<StringView>& args)
         if (current.starts_with(detail::teamModeFlagPrefix<CharT>())) {
             const auto value = current.substr(
                 detail::teamModeFlagPrefix<CharT>().size());
-            if (value == detail::teamModeSimpleValue<CharT>()) {
+            if (value == detail::teamModeAgentValue<CharT>()) {
+                parsed.team_mode = TeamMode::Agent;
+            } else if (value == detail::teamModeSimpleValue<CharT>()) {
                 parsed.team_mode = TeamMode::Simple;
             } else if (value == detail::teamModeFullValue<CharT>()) {
                 parsed.team_mode = TeamMode::Full;

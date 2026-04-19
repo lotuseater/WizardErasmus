@@ -263,7 +263,7 @@ TeamWorkflowController::TeamWorkflowController(TeamWorkflowState& state)
     : s_(state) {}
 
 int TeamWorkflowController::maxPlanReviewRounds() const {
-    return s_.run_mode == TeamRunMode::Simple ? kMaxSimplePlanReviewRounds : kMaxReviewRounds;
+    return s_.run_mode == TeamRunMode::Full ? kMaxReviewRounds : kMaxSimplePlanReviewRounds;
 }
 
 std::string TeamWorkflowController::nextWorkflowObjectId(const std::string& prefix) {
@@ -738,10 +738,16 @@ std::string TeamWorkflowController::currentPhaseLabel() const {
 }
 
 std::string TeamWorkflowController::synthesisAgentId() const {
+    if (s_.run_mode == TeamRunMode::Agent && !s_.simple_execution_agent.empty()) {
+        return s_.simple_execution_agent;
+    }
     return s_.synthesis_agent_id.empty() ? std::string("erasmus") : s_.synthesis_agent_id;
 }
 
 std::string TeamWorkflowController::validationAgentId() const {
+    if (s_.run_mode == TeamRunMode::Agent && !s_.simple_execution_agent.empty()) {
+        return s_.simple_execution_agent;
+    }
     return s_.validation_agent_id.empty() ? std::string("fenrus") : s_.validation_agent_id;
 }
 
@@ -757,6 +763,13 @@ std::string TeamWorkflowController::leaderBaselineStatus(const std::string& lead
         }
         return s_.plan_review_pending ? "reviewing" : "waiting";
     case Phase::Execution:
+        if (s_.run_mode == TeamRunMode::Agent) {
+            if (leader_id == "erasmus") {
+                auto finished_it = s_.worker_finished.find(leader_id);
+                return (finished_it != s_.worker_finished.end() && finished_it->second) ? "done" : "working";
+            }
+            return "waiting";
+        }
         if (s_.run_mode == TeamRunMode::Simple) {
             if (leader_id == s_.simple_execution_agent) {
                 auto finished_it = s_.worker_finished.find(leader_id);
@@ -770,6 +783,9 @@ std::string TeamWorkflowController::leaderBaselineStatus(const std::string& lead
     case Phase::Synthesis:
         return leader_id == synthesisAgentId() ? "synthesizing" : "supervising";
     case Phase::Validation:
+        if (s_.run_mode == TeamRunMode::Agent) {
+            return leader_id == "erasmus" ? "reviewing" : "waiting";
+        }
         if (s_.run_mode == TeamRunMode::Simple && leader_id == s_.simple_execution_agent) {
             auto finished_it = s_.worker_finished.find(leader_id);
             return (finished_it != s_.worker_finished.end() && finished_it->second) ? "done" : "awaiting_review";
@@ -884,6 +900,15 @@ std::vector<std::string> TeamWorkflowController::teamChatDirectiveTargetIds() co
 
 std::vector<std::string> TeamWorkflowController::leaderExecutionWorkerIds() const {
     std::vector<std::string> ids;
+    if (s_.run_mode == TeamRunMode::Agent) {
+        if (!s_.simple_execution_agent.empty()) {
+            auto finished_it = s_.worker_finished.find(s_.simple_execution_agent);
+            if (finished_it == s_.worker_finished.end() || !finished_it->second) {
+                ids.push_back(s_.simple_execution_agent);
+            }
+        }
+        return ids;
+    }
     if (s_.run_mode == TeamRunMode::Simple) {
         if (!s_.simple_execution_agent.empty()) {
             auto finished_it = s_.worker_finished.find(s_.simple_execution_agent);
@@ -909,6 +934,9 @@ std::vector<std::string> TeamWorkflowController::leaderExecutionWorkerIds() cons
 
 std::vector<std::string> TeamWorkflowController::executionSupervisorIds() const {
     std::vector<std::string> ids;
+    if (s_.run_mode == TeamRunMode::Agent) {
+        return ids;
+    }
     if (s_.run_mode == TeamRunMode::Simple) {
         if (!s_.simple_supervisor_agent.empty() && !leaderExecutionWorkerIds().empty()) {
             ids.push_back(s_.simple_supervisor_agent);
@@ -932,6 +960,9 @@ std::vector<std::string> TeamWorkflowController::executionSupervisorIds() const 
 std::vector<std::string> TeamWorkflowController::superviseeIds(
     const std::string& supervisor_id) const {
     if (isLeaderId(supervisor_id)) {
+        if (s_.run_mode == TeamRunMode::Agent) {
+            return {};
+        }
         if (s_.run_mode == TeamRunMode::Simple) {
             if (supervisor_id == s_.simple_supervisor_agent && !s_.simple_execution_agent.empty()) {
                 return { s_.simple_execution_agent };
@@ -1881,6 +1912,31 @@ void TeamWorkflowController::launchSimpleExecution() {
         "simple-execution-" + s_.simple_execution_agent);
 }
 
+void TeamWorkflowController::launchAgentExecution() {
+    s_.workers_launched = true;
+    s_.plan_recovery_attempts = 0;
+    setPhase(Phase::Execution, "agent_execution_started");
+    s_.oversight_round = 0;
+    s_.simple_execution_agent = "erasmus";
+    s_.simple_supervisor_agent.clear();
+    s_.synthesis_agent_id = "erasmus";
+    s_.validation_agent_id = "erasmus";
+    s_.worker_finished[s_.simple_execution_agent] = false;
+
+    updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
+    updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
+
+    if (delegate_) {
+        delegate_->onChatLine(
+            ChatLineRole::Dim,
+            "System",
+            "Agent mode is active. Erasmus will execute the task directly with the selected launcher.");
+        delegate_->onStatusBarUpdate(0, "Execution phase");
+    }
+
+    routePromptToAgent("erasmus", buildAgentExecutionPrompt(s_), false, "agent-execution-erasmus");
+}
+
 void TeamWorkflowController::onSimpleExecutionDone(const std::string& executor_id,
                                                     const std::string& result) {
     s_.synthesis_result = result;
@@ -2137,6 +2193,17 @@ void TeamWorkflowController::handleCompletedPrompt(
             updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
             return;
         }
+        if (s_.run_mode == TeamRunMode::Agent) {
+            s_.plan_review_pending = false;
+            delegate_->requestEranaCommentary(
+                startsWith(tag, "erasmus-adjust") ? "revised-plan" : "initial-plan",
+                startsWith(tag, "erasmus-adjust") ? "Erasmus revised plan" : "Erasmus initial plan",
+                response);
+            if (!s_.workers_launched) {
+                launchAgentExecution();
+            }
+            return;
+        }
         s_.plan_review_pending = true;
         rebuildPlanWorkflowGraph(response);
         upsertReviewGateForPlan(true, "pending", "waiting for Fenrus's blocking plan review");
@@ -2313,6 +2380,19 @@ void TeamWorkflowController::handleCompletedPrompt(
     if (startsWith(tag, "simple-execution-")) {
         delegate_->onChatLine(color_role, label, response);
         onSimpleExecutionDone(base_id, response);
+        return;
+    }
+
+    if (startsWith(tag, "agent-execution-")) {
+        delegate_->onChatLine(color_role, label, response);
+        s_.synthesis_result = response;
+        s_.validation_result =
+            "VERDICT: PASS\nFOLLOW_UP: NONE\n\nAgent mode completed without a separate reviewer.";
+        s_.worker_finished[base_id] = true;
+        setPhase(Phase::Validation, "agent_execution_done");
+        updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
+        updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
+        delegate_->onValidationDone(s_.validation_result);
         return;
     }
 

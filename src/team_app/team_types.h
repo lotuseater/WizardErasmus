@@ -24,7 +24,7 @@ enum class Phase { Idle, Planning, Execution, Synthesis, Validation, Complete };
 
 enum class WorkerMode { Direct, Preprocessed, Tips };
 
-enum class TeamRunMode { Simple, Full };
+enum class TeamRunMode { Agent, Simple, Full };
 
 enum class StateAuditTrigger { Transition, Periodic };
 
@@ -431,6 +431,30 @@ inline bool shouldAutoRetryLauncherStartupFailure(std::string_view trust_status,
         return false;
     }
     return true;
+}
+
+inline std::string teamRunModeWireValue(TeamRunMode mode) {
+    switch (mode) {
+    case TeamRunMode::Agent:
+        return "agent";
+    case TeamRunMode::Simple:
+        return "simple";
+    case TeamRunMode::Full:
+        return "full";
+    }
+    return "full";
+}
+
+inline std::string teamRunModeLabel(TeamRunMode mode) {
+    switch (mode) {
+    case TeamRunMode::Agent:
+        return "Agent";
+    case TeamRunMode::Simple:
+        return "Simple";
+    case TeamRunMode::Full:
+        return "Full";
+    }
+    return "Full";
 }
 
 inline bool shouldConsumeAutomaticResumeAttempt(std::string_view trust_status,

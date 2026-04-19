@@ -337,8 +337,7 @@ json AutomationController::buildV1Snapshot(State state, const TeamWorkflowState&
     }
 
     const std::string phase_label = snapshot.value("phase", delegate_.currentPhaseLabel());
-    const std::string team_mode =
-        wf.run_mode == TeamRunMode::Simple ? "simple" : "full";
+    const std::string team_mode = teamRunModeWireValue(wf.run_mode);
 
     snapshot["contract_version"] = contractVersion();
     snapshot["contract_schema"] = kContractSchemaName;
@@ -607,7 +606,7 @@ json AutomationController::buildBeaconEntry(State state,
         {"phase", delegate_.currentPhaseLabel()},
         {"current_task_state", json{
              {"phase", delegate_.currentPhaseLabel()},
-             {"run_mode", wf.run_mode == TeamRunMode::Simple ? "simple" : "full"},
+             {"run_mode", teamRunModeWireValue(wf.run_mode)},
              {"task", wf.current_task_utf8},
              {"active_worker_count", wf.active_worker_count},
              {"pending_resumes", wf.pending_agent_resumes.size()},

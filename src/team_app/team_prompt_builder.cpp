@@ -78,6 +78,15 @@ std::string targetedVerificationReviewRules() {
 }
 
 std::string buildInitialPlanningPrompt(const TeamWorkflowState& wf) {
+    if (wf.run_mode == TeamRunMode::Agent) {
+        return
+            "You are Wizard Erasmus in Team App agent mode. "
+            "You are the only execution agent for this run. Create a short, directly actionable plan for yourself. "
+            "Do not split the work into teams, workers, or future delegation. "
+            "Timebox reconnaissance aggressively: inspect only the minimum needed to name the exact edit and the exact verification. "
+            "This is the planning stage only: do not execute the task yet and do not claim the work is already complete.\n\n"
+            "Task:\n" + wf.current_task_utf8 + buildProjectAndEnvironmentContext(wf);
+    }
     if (wf.run_mode == TeamRunMode::Simple) {
         return
             "You are Wizard Erasmus, working with Fenrus in Team App simple mode. "
@@ -136,6 +145,17 @@ std::string buildSimpleExecutionPrompt(const TeamWorkflowState& wf) {
         "Execute the task directly using the agreed plan. "
         "Work end-to-end, make the necessary changes, and report only concrete completed results and direct verification. "
         "Do not invent extra delegation. Expect supervision notes from " + wf.simple_supervisor_agent + " if adjustments are needed.\n\n"
+        + buildOriginalTaskBlock(wf) + "\n\n"
+        "Agreed plan:\n" + wf.erasmus_plan +
+        buildOptionalEranaAdvisory(wf, { "task", "plan" });
+}
+
+std::string buildAgentExecutionPrompt(const TeamWorkflowState& wf) {
+    return
+        "You are Wizard Erasmus inside Wizard Team App agent mode. "
+        "Execute the task directly yourself. "
+        "Work end-to-end, make the necessary changes, and report only concrete completed results and direct verification. "
+        "Do not invent extra delegation or refer to a separate reviewer.\n\n"
         + buildOriginalTaskBlock(wf) + "\n\n"
         "Agreed plan:\n" + wf.erasmus_plan +
         buildOptionalEranaAdvisory(wf, { "task", "plan" });

@@ -16,6 +16,7 @@ std::string readOnlyReviewRules();
 std::string buildInitialPlanningPrompt(const TeamWorkflowState& wf);
 std::string buildPlanRevisionPrompt(const TeamWorkflowState& wf);
 std::string buildSimpleExecutionPrompt(const TeamWorkflowState& wf);
+std::string buildAgentExecutionPrompt(const TeamWorkflowState& wf);
 std::string buildSimpleValidationPrompt(const TeamWorkflowState& wf,
                                         const std::string& executor_id,
                                         const std::string& result);

@@ -28,7 +28,7 @@ std::string phaseLabel(Phase phase) {
 }
 
 std::string runModeLabel(TeamRunMode mode) {
-    return mode == TeamRunMode::Simple ? "Simple" : "Full";
+    return teamRunModeLabel(mode);
 }
 
 std::string defaultSessionTitle(const TeamWorkflowState& wf) {

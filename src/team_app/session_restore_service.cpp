@@ -641,7 +641,7 @@ std::string SessionRestoreService::buildSnapshot(const SnapshotContext& context)
     snap["hwnd"] = static_cast<unsigned long long>(context.hwnd_value);
     snap["tab"] = context.current_tab;
     snap["phase"] = context.phase_label;
-    snap["team_mode"] = context.wf.run_mode == TeamRunMode::Simple ? "simple" : "full";
+    snap["team_mode"] = teamRunModeWireValue(context.wf.run_mode);
     snap["agents"] = countTreeAgents(context.wf.tree_agents);
     snap["chat_lines"] = context.wf.chat_lines.size();
     snap["prompt"] = context.prompt_text;
@@ -923,7 +923,7 @@ std::string SessionRestoreService::buildSnapshot(const SnapshotContext& context)
         }
         snap["task_state"] = json{
             {"phase", context.phase_label},
-            {"team_mode", context.wf.run_mode == TeamRunMode::Simple ? "simple" : "full"},
+            {"team_mode", teamRunModeWireValue(context.wf.run_mode)},
             {"current_task", context.wf.current_task_utf8},
             {"workers_launched", context.wf.workers_launched},
             {"active_worker_count", context.wf.active_worker_count},
@@ -1006,9 +1006,16 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
     } else if (context.derive_session_title) {
         wf.session_title = context.derive_session_title(wf.current_task_utf8, wf.target_project_path);
     }
-    wf.run_mode = toLowerCopy(payload.value("team_mode", std::string{"full"})) == "full"
-        ? TeamRunMode::Full
-        : TeamRunMode::Simple;
+    {
+        const std::string run_mode = toLowerCopy(payload.value("team_mode", std::string{"full"}));
+        if (run_mode == "agent") {
+            wf.run_mode = TeamRunMode::Agent;
+        } else if (run_mode == "simple") {
+            wf.run_mode = TeamRunMode::Simple;
+        } else {
+            wf.run_mode = TeamRunMode::Full;
+        }
+    }
     wf.erasmus_plan = payload.value("erasmus_plan", std::string{});
     wf.erasmus_history = payload.value("erasmus_history", std::string{});
     wf.fenrus_history = payload.value("fenrus_history", std::string{});
@@ -1728,7 +1735,7 @@ json SessionRestoreService::buildRestorableSessionState(const PersistContext& co
                {"shutdown_snapshot", shutdown_snapshot},
                {"shutdown_reason", context.wf.shutdown_reason},
                {"phase", context.current_phase_label ? context.current_phase_label() : std::string{}},
-               {"team_mode", context.wf.run_mode == TeamRunMode::Simple ? "simple" : "full"},
+               {"team_mode", teamRunModeWireValue(context.wf.run_mode)},
                {"current_task", context.wf.current_task_utf8},
                {"session_title", context.wf.session_title},
                {"startup_tick", context.wf.startup_tick},

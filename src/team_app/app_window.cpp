@@ -390,6 +390,10 @@ bool parseTeamRunModeField(const json& payload,
         return false;
     }
     const std::string lower = toLowerCopy(*raw);
+    if (lower == "agent") {
+        mode = team_app::TeamRunMode::Agent;
+        return true;
+    }
     if (lower == "simple") {
         mode = team_app::TeamRunMode::Simple;
         return true;
@@ -398,7 +402,7 @@ bool parseTeamRunModeField(const json& payload,
         mode = team_app::TeamRunMode::Full;
         return true;
     }
-    error_message = "team_mode must be simple or full";
+    error_message = "team_mode must be agent, simple, or full";
     return false;
 }
 
@@ -2882,9 +2886,10 @@ void AppWindow::createToolbar(HWND parent, HINSTANCE hInst) {
         0, 0, 0, 200, parent, reinterpret_cast<HMENU>(IDC_TEAM_MODE), hInst, nullptr);
     enableDarkChrome(team_mode_combo_);
     SendMessageW(team_mode_combo_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
+    ComboBox_AddString(team_mode_combo_, L"Agent");
     ComboBox_AddString(team_mode_combo_, L"Simple");
     ComboBox_AddString(team_mode_combo_, L"Full");
-    ComboBox_SetCurSel(team_mode_combo_, 1);
+    ComboBox_SetCurSel(team_mode_combo_, 2);
     configureDropDownListCombo(team_mode_combo_);
 
     launcher_combo_ = CreateWindowExW(0, WC_COMBOBOXW, L"",
@@ -6482,7 +6487,9 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
         erasmus.children.push_back({ "worker-3", L"Worker 3", "worker", "waiting", {} });
     }
     wf_.tree_agents.push_back(std::move(erasmus));
-    wf_.tree_agents.push_back({ "fenrus", L"Fenrus", "leader", "waiting", {} });
+    if (wf_.run_mode != TeamRunMode::Agent) {
+        wf_.tree_agents.push_back({ "fenrus", L"Fenrus", "leader", "waiting", {} });
+    }
     if (wf_.erana_enabled) {
         wf_.tree_agents.push_back({ kEranaId, L"Erana", "overseer", "waiting", {} });
     }
@@ -8067,19 +8074,23 @@ int AppWindow::comboIndexForPreset(LaunchPreset preset) {
 
 AppWindow::TeamRunMode AppWindow::teamRunModeFromComboIndex(int idx) {
     switch (idx) {
-    case 1:
+    case 2:
         return TeamRunMode::Full;
+    case 1:
+        return TeamRunMode::Simple;
     case 0:
     default:
-        return TeamRunMode::Simple;
+        return TeamRunMode::Agent;
     }
 }
 
 int AppWindow::comboIndexForTeamRunMode(TeamRunMode mode) {
     switch (mode) {
     case TeamRunMode::Full:
-        return 1;
+        return 2;
     case TeamRunMode::Simple:
+        return 1;
+    case TeamRunMode::Agent:
     default:
         return 0;
     }
@@ -8674,7 +8685,7 @@ bool AppWindow::launchInstanceForAutomation(const nlohmann::json& request,
 
     unsigned int launched_pid = 0;
     std::string launch_error;
-    if (!launchTeamAppInstanceProcess(currentExecutablePathPortable(),
+    if (!launchTeamAppInstanceProcess(teamAppConsoleBinaryPathPortable(),
                                       restore_path,
                                       startup_task,
                                       startup_follow_up,
@@ -9111,7 +9122,7 @@ bool AppWindow::setStartupProfileForAutomation(const nlohmann::json& request,
         {"instance_id", resolveSelfInstanceIdForResponse(instances, self_pid, wf_.session_id)},
         {"session_id", wf_.session_id},
         {"pid", self_pid},
-        {"team_mode", wf_.run_mode == TeamRunMode::Simple ? "simple" : "full"},
+        {"team_mode", team_app::teamRunModeWireValue(wf_.run_mode)},
         {"default_profile", launchProfileToJson(default_profile_)},
         {"fenrus_launcher_selection",
          fenrus_launcher_override_ ? launchPresetName(*fenrus_launcher_override_) : std::string("default")},
@@ -9122,7 +9133,7 @@ bool AppWindow::setStartupProfileForAutomation(const nlohmann::json& request,
 
 json AppWindow::startupProfileSnapshotForAutomation() const {
     return json{
-        {"team_mode", wf_.run_mode == TeamRunMode::Simple ? "simple" : "full"},
+        {"team_mode", team_app::teamRunModeWireValue(wf_.run_mode)},
         {"default_profile", launchProfileToJson(default_profile_)},
         {"fenrus_launcher_selection",
          fenrus_launcher_override_ ? launchPresetName(*fenrus_launcher_override_) : std::string("default")},
@@ -9158,7 +9169,7 @@ bool AppWindow::restoreSessionForAutomation(const nlohmann::json& request,
     const auto launch_new_instance = [&]() -> bool {
         unsigned int launched_pid = 0;
         std::string launch_error;
-        if (!launchTeamAppInstanceProcess(currentExecutablePathPortable(),
+        if (!launchTeamAppInstanceProcess(teamAppConsoleBinaryPathPortable(),
                                           restore_path,
                                           {},
                                           {},

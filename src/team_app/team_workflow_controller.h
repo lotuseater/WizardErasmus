@@ -72,6 +72,7 @@ public:
     void onWorkersDone();
     bool demoteToExecutionPhase(const std::string& reason, const std::string& message_utf8);
     void onSynthesisDone(const std::string& synthesis);
+    void launchAgentExecution();
     void launchSimpleExecution();
     void onSimpleExecutionDone(const std::string& executor_id, const std::string& result);
     void startCompletionReview(const std::string& subject_id);
