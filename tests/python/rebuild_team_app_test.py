@@ -111,6 +111,28 @@ class RebuildTeamAppTest(unittest.TestCase):
         self.assertEqual(launched[0][1], state_a)
         self.assertEqual(launched[0][2], self.build_dir / "rebuild_team_app.log")
 
+    def test_run_build_builds_console_then_gui_targets(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(args, **kwargs):
+            calls.append(list(args))
+            return SimpleNamespace(returncode=0)
+
+        with mock.patch.object(rebuild_team_app.subprocess, "run", side_effect=fake_run):
+            exit_code = rebuild_team_app.run_build(
+                self.repo_root,
+                self.build_dir / "rebuild_team_app.log",
+            )
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(
+            calls,
+            [
+                ["cmake", "--build", "build", "--target", "wizard_team_app_console"],
+                ["cmake", "--build", "build", "--target", "wizard_team_app"],
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

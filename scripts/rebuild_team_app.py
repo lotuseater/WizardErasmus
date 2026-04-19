@@ -246,14 +246,17 @@ def run_build(repo_root: Path, log_path: Path) -> int:
             )
             if configure.returncode != 0:
                 return configure.returncode
-        build = subprocess.run(
-            ["cmake", "--build", "build", "--target", "wizard_team_app"],
-            cwd=str(repo_root),
-            stdout=handle,
-            stderr=subprocess.STDOUT,
-            check=False,
-        )
-    return build.returncode
+        for target in ("wizard_team_app_console", "wizard_team_app"):
+            build = subprocess.run(
+                ["cmake", "--build", "build", "--target", target],
+                cwd=str(repo_root),
+                stdout=handle,
+                stderr=subprocess.STDOUT,
+                check=False,
+            )
+            if build.returncode != 0:
+                return build.returncode
+    return 0
 
 
 def launch_instance(exe_path: Path,
@@ -333,7 +336,7 @@ def rebuild_and_restore(repo_root: Path,
 
     backup_path = backup_existing_exe(repo_root)
     log_path = build_log_path(repo_root)
-    print("Building wizard_team_app...")
+    print("Building wizard_team_app_console and wizard_team_app...")
     build_exit = run_build(repo_root, log_path)
     if build_exit == 0:
         exe_path = build_output_path(repo_root)

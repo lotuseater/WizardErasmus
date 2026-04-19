@@ -14,6 +14,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 import ctypes
@@ -684,6 +685,59 @@ def reset_shared_recent_index() -> None:
     tmp = recent_index.with_suffix(".json.tmp")
     tmp.write_text("[]", encoding="utf-8")
     os.replace(tmp, recent_index)
+
+
+def active_instances_path() -> Path:
+    return Path(tempfile.gettempdir()) / "wizard_team_app" / "active_instances.json"
+
+
+def read_active_instances() -> list[dict]:
+    path = active_instances_path()
+    if not path.exists():
+        return []
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return []
+
+
+def wait_for_active_instance(predicate, timeout: float, message: str) -> dict:
+    deadline = time.time() + timeout
+    last: list[dict] = []
+    while time.time() < deadline:
+        last = read_active_instances()
+        for entry in last:
+            if predicate(entry):
+                return entry
+        time.sleep(POLL_INTERVAL)
+    raise TimeoutError(f"{message}: last={last}")
+
+
+def wait_for_active_instance_absence(predicate, timeout: float, message: str) -> None:
+    deadline = time.time() + timeout
+    last: list[dict] = []
+    while time.time() < deadline:
+        last = read_active_instances()
+        if not any(predicate(entry) for entry in last):
+            return
+        time.sleep(POLL_INTERVAL)
+    raise TimeoutError(f"{message}: last={last}")
+
+
+def wait_for_process_exit(pid: int, timeout: float, message: str) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        result = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        rows = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+        if not rows or rows == ['INFO: No tasks are running which match the specified criteria.']:
+            return
+        time.sleep(POLL_INTERVAL)
+    raise TimeoutError(message)
 
 
 def read_jsonl(path: Path) -> list[dict]:
@@ -5069,6 +5123,84 @@ class TestTeamChatFollowUps(TimeoutTestCase):
                 state_file.unlink()
             if restore_state_path.exists():
                 restore_state_path.unlink()
+
+    def test_completed_session_go_on_reports_no_paused_resume(self):
+        prefix = make_automation_prefix("chat_followup_complete_resume")
+        restore_state_path, state_file, project_root = self._prepare_completed_restore_fixture(prefix)
+        proc = launch_app(
+            automation_prefix=prefix,
+            extra_env={"WIZARD_FAKE_AGENT_STATE": str(state_file)},
+            args=["--restore-run", str(restore_state_path)],
+        )
+        client = AutomationClient(prefix)
+        try:
+            snap = client.wait_for(
+                lambda current: current["phase"] == "complete" and current["session_title"] == "completed follow-up fixture",
+                PIPELINE_TIMEOUT,
+                "completed follow-up fixture never restored",
+            )
+            self.assertEqual(client.ui_set_text("chat_input", "go on")["status"], "ok")
+            self.assertEqual(client.ui_click("chat_send")["status"], "ok")
+            client.wait_for_chat_text(
+                "This restored session is already complete; describe the next follow-up task instead of typing 'go on'.",
+                PIPELINE_TIMEOUT,
+            )
+            after = client.snapshot()
+            self.assertEqual(after["phase"], "complete")
+            self.assertEqual(after["task"], snap["task"])
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            shutil.rmtree(project_root, ignore_errors=True)
+            if state_file.exists():
+                state_file.unlink()
+            if restore_state_path.exists():
+                restore_state_path.unlink()
+
+
+class TestGuiConsoleWrapper(TimeoutTestCase):
+    def setUp(self):
+        super().setUp()
+        reset_shared_recent_index()
+
+    def test_gui_launches_hidden_console_and_closes_it(self):
+        prefix = make_automation_prefix("gui_wrapper_close")
+        proc = launch_app(automation_prefix=prefix)
+        client = AutomationClient(prefix)
+        child_prefix = f"{prefix}_console"
+        try:
+            wait_for_active_instance(
+                lambda entry: entry.get("automation_prefix") == child_prefix,
+                PIPELINE_TIMEOUT,
+                "hidden console runtime never appeared in the beacon",
+            )
+            gui_entry = wait_for_active_instance(
+                lambda entry: entry.get("automation_prefix") == prefix,
+                PIPELINE_TIMEOUT,
+                "GUI wrapper instance never appeared in the beacon",
+            )
+            child_entry = wait_for_active_instance(
+                lambda entry: entry.get("automation_prefix") == child_prefix,
+                PIPELINE_TIMEOUT,
+                "hidden console runtime never appeared in the beacon",
+            )
+            self.assertNotEqual(gui_entry.get("pid"), child_entry.get("pid"))
+            snap = client.snapshot()
+            self.assertIn(snap["phase"], {"idle", "planning", "execution", "complete"})
+
+            response = client.ui_invoke("close_app")
+            self.assertEqual(response["status"], "ok")
+            proc.wait(timeout=SHORT_TIMEOUT)
+            wait_for_process_exit(
+                int(child_entry["pid"]),
+                PIPELINE_TIMEOUT,
+                "hidden console runtime stayed alive after GUI close",
+            )
+        finally:
+            if proc.poll() is None:
+                kill_app(proc)
+            clean_auto_files(prefix)
+            clean_auto_files(child_prefix)
 
 
 class TestWorkerSubplanRevision(TimeoutTestCase):

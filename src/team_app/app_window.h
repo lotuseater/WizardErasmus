@@ -407,6 +407,24 @@ private:
     void scheduleSelfRebuild();
     void scheduleRebuildAllInstances();
     void handleBuildFailedOnStartup();
+    void initializeConsoleWrapperMode();
+    bool launchOwnedConsoleRuntime(std::string& error);
+    bool attachConsoleRuntimeByPid(unsigned int pid,
+                                   unsigned long timeout_ms,
+                                   std::string& error);
+    bool sendCommandToConsoleRuntime(const nlohmann::json& command_without_seq,
+                                     unsigned long timeout_ms,
+                                     nlohmann::json& response,
+                                     std::string& error) const;
+    void pollConsoleRuntime();
+    void applyConsoleInspectPayload(const nlohmann::json& payload);
+    void flushPendingConsoleUiState(bool force);
+    void applyConsoleSnapshot(const nlohmann::json& snapshot);
+    void applyConsoleChatSnapshot(const nlohmann::json& chat);
+    void applyConsoleTerminalSnapshots(const nlohmann::json& terminals);
+    void applyConsoleSummaryText(const std::string& summary_text);
+    void syncConsoleStartupProfileFromUi();
+    void closeOwnedConsoleRuntime();
 
     void initAutomation();
     void pollAutomation();
@@ -595,6 +613,16 @@ private:
     bool keep_automation_artifacts_ = false;
     bool deferred_restore_repair_pending_ = false;
     bool startup_requests_completed_ = true;
+    bool console_wrapper_mode_ = true;
+    bool console_runtime_connected_ = false;
+    bool console_runtime_launch_failed_ = false;
+    bool owns_console_runtime_ = false;
+    bool suppress_console_selection_sync_ = false;
+    bool console_pending_snapshot_dirty_ = false;
+    bool console_pending_chat_dirty_ = false;
+    bool console_pending_terminals_dirty_ = false;
+    bool console_pending_summary_dirty_ = false;
+    bool console_force_ui_apply_ = false;
     std::optional<bool> automation_trust_decision_;
     unsigned long long restore_request_generation_ = 0;
     bool terminal_input_target_enabled_ = false;
@@ -638,6 +666,24 @@ private:
     };
     std::map<std::string, TerminalReadableCache> terminal_readable_cache_;
     std::map<std::string, std::string> runtime_dispatch_failure_details_;
+    std::map<std::string, std::string> remote_terminal_snapshots_;
+    std::map<std::string, std::string> remote_status_reason_by_agent_;
+    unsigned int console_runtime_pid_ = 0;
+    std::string console_runtime_instance_id_;
+    std::string console_runtime_session_id_;
+    std::filesystem::path console_runtime_cmd_path_;
+    std::filesystem::path console_runtime_resp_path_;
+    std::filesystem::path console_runtime_events_path_;
+    std::string console_summary_text_;
+    std::string console_last_snapshot_payload_;
+    std::string console_last_chat_payload_;
+    std::string console_last_terminals_payload_;
+    std::string console_last_summary_text_;
+    nlohmann::json console_pending_snapshot_;
+    nlohmann::json console_pending_chat_;
+    nlohmann::json console_pending_terminals_;
+    std::string console_pending_summary_text_;
+    unsigned long long console_last_ui_apply_tick_ = 0;
 
     WNDPROC orig_chat_proc_ = nullptr;
     WNDPROC orig_terminal_proc_ = nullptr;

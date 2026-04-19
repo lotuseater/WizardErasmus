@@ -665,6 +665,34 @@ bool ConsoleShell::dispatchFollowUpText(const std::string& text) {
         return false;
     }
 
+    const std::string normalized = toLowerCopy(normalizeWhitespace(text));
+    const bool resume_command =
+        normalized == "go on" ||
+        normalized == "continue" ||
+        normalized == "resume" ||
+        normalized == "go ahead" ||
+        normalized == "carry on";
+    if (resume_command) {
+        if (!wf_.pending_agent_resumes.empty()) {
+            requestResumePendingAgentPrompts("User", false);
+            return true;
+        }
+        if (wf_.phase == Phase::Complete) {
+            {
+                std::lock_guard lock(chat_mutex_);
+                wf_.chat_lines.push_back(ChatLine{
+                    .sender = L"System",
+                    .text = L"No paused agent task is waiting. This restored session is already complete; describe the next follow-up task instead of typing 'go on'.",
+                    .color = 0,
+                    .plan_related = false,
+                });
+            }
+            syncPrint("System: No paused agent task is waiting. This restored session is already complete; describe the next follow-up task instead of typing 'go on'.");
+            preview_dirty_ = true;
+            return true;
+        }
+    }
+
     if (wf_.phase == Phase::Complete) {
         std::ostringstream prompt;
         prompt

@@ -771,6 +771,226 @@ bool launchTeamAppInstanceProcess(const std::filesystem::path& executable_path,
     return true;
 }
 
+bool launchHiddenTeamAppInstanceProcess(const std::filesystem::path& executable_path,
+                                        const std::filesystem::path& restore_path,
+                                        const std::string& startup_task,
+                                        const std::string& startup_follow_up,
+                                        const std::string& startup_follow_up_agent,
+                                        const std::string& automation_prefix,
+                                        const std::filesystem::path& artifact_dir,
+                                        const std::filesystem::path& run_artifact_dir,
+                                        const std::filesystem::path& run_artifact_root,
+                                        unsigned int* launched_pid,
+                                        std::string& error) {
+    if (executable_path.empty()) {
+        error = "unable to resolve Team App executable path";
+        return false;
+    }
+
+    std::vector<std::string> args;
+    args.push_back(wideToUtf8Local(executable_path.wstring()));
+    if (!restore_path.empty()) {
+        args.push_back("--restore-run");
+        args.push_back(wideToUtf8Local(restore_path.wstring()));
+    }
+    if (!trimCopy(startup_task).empty()) {
+        args.push_back("--startup-task");
+        args.push_back(startup_task);
+    }
+    if (!trimCopy(startup_follow_up).empty()) {
+        args.push_back("--startup-follow-up");
+        args.push_back(startup_follow_up);
+    }
+    if (!trimCopy(startup_follow_up_agent).empty()) {
+        args.push_back("--startup-follow-up-agent");
+        args.push_back(startup_follow_up_agent);
+    }
+
+    std::wstring command_line =
+        utf8ToWideLocal(team_app::joinWindowsCommandArgsForCreateProcess(args));
+    std::vector<wchar_t> mutable_cmd(command_line.begin(), command_line.end());
+    mutable_cmd.push_back(L'\0');
+
+    std::map<std::wstring, std::wstring> env_overrides;
+    const std::string child_prefix = trimCopy(automation_prefix).empty()
+        ? std::string("_auto_gui_wrapper_console")
+        : trimCopy(automation_prefix) + "_console";
+    env_overrides.emplace(L"WIZARD_TEAM_APP_AUTOMATION_PREFIX", utf8ToWideLocal(child_prefix));
+    if (!artifact_dir.empty()) {
+        env_overrides.emplace(
+            L"WIZARD_TEAM_APP_TEMP_DIR",
+            (artifact_dir.parent_path().parent_path() / child_prefix / "transient").wstring());
+    }
+    if (!run_artifact_dir.empty()) {
+        env_overrides.emplace(
+            L"WIZARD_TEAM_APP_RUN_ARTIFACT_DIR",
+            (run_artifact_dir.parent_path().parent_path() / child_prefix / "runs").wstring());
+    }
+    if (!run_artifact_root.empty()) {
+        env_overrides.emplace(
+            L"WIZARD_TEAM_APP_RUN_ARTIFACT_ROOT",
+            run_artifact_root.wstring());
+    }
+    env_overrides.emplace(L"WIZARD_TEAM_APP_GUI_WRAPPER_CHILD", L"1");
+    std::map<std::wstring, std::optional<std::wstring>> previous_env_values;
+    for (const auto& [key, value] : env_overrides) {
+        DWORD len = GetEnvironmentVariableW(key.c_str(), nullptr, 0);
+        if (len > 0) {
+            std::wstring existing(static_cast<size_t>(len), L'\0');
+            GetEnvironmentVariableW(key.c_str(), existing.data(), len);
+            existing.resize(existing.find(L'\0'));
+            previous_env_values.emplace(key, existing);
+        } else {
+            previous_env_values.emplace(key, std::nullopt);
+        }
+        SetEnvironmentVariableW(key.c_str(), value.c_str());
+    }
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    const BOOL created = CreateProcessW(nullptr,
+                                        mutable_cmd.data(),
+                                        nullptr,
+                                        nullptr,
+                                        FALSE,
+                                        CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW,
+                                        nullptr,
+                                        nullptr,
+                                        &si,
+                                        &pi);
+    for (const auto& [key, value] : previous_env_values) {
+        SetEnvironmentVariableW(key.c_str(), value ? value->c_str() : nullptr);
+    }
+    if (!created) {
+        error = "failed to launch hidden Team App console process, win32=" +
+                std::to_string(static_cast<unsigned long>(GetLastError()));
+        return false;
+    }
+
+    if (launched_pid) {
+        *launched_pid = static_cast<unsigned int>(pi.dwProcessId);
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+Phase phaseFromLabel(std::string value) {
+    value = toLowerCopy(trimCopy(std::move(value)));
+    if (value == "planning") {
+        return Phase::Planning;
+    }
+    if (value == "execution") {
+        return Phase::Execution;
+    }
+    if (value == "synthesis") {
+        return Phase::Synthesis;
+    }
+    if (value == "validation") {
+        return Phase::Validation;
+    }
+    if (value == "complete") {
+        return Phase::Complete;
+    }
+    return Phase::Idle;
+}
+
+ChatLine chatLineFromAutomationJson(const json& payload) {
+    ChatLine line;
+    const std::string sender = payload.value("sender", std::string{});
+    const std::string text = payload.value("text", std::string{});
+    line.sender = utf8ToWideLocal(sender);
+    line.text = utf8ToWideLocal(text);
+    line.plan_related = payload.value("plan_related", false);
+
+    const std::string lower = toLowerCopy(trimCopy(sender));
+    if (lower == "erasmus") {
+        line.color = kErasmusColor;
+    } else if (lower == "fenrus") {
+        line.color = kFenrusColor;
+    } else if (lower == "erana") {
+        line.color = kEranaColor;
+    } else if (lower == "system") {
+        line.color = kDimText;
+    } else if (lower == "user") {
+        line.color = kUserColor;
+    } else if (startsWith(lower, "worker") || startsWith(lower, "subworker")) {
+        line.color = kWorkerColor;
+    } else {
+        line.color = kTextColor;
+    }
+    return line;
+}
+
+TreeAgent treeAgentFromAutomationJson(const json& payload) {
+    TreeAgent agent;
+    agent.id = payload.value("id", std::string{});
+    agent.label = utf8ToWideLocal(payload.value("label", std::string{}));
+    agent.role = payload.value("role", std::string{});
+    agent.status = payload.value("status", std::string{});
+    if (const auto it = payload.find("children");
+        it != payload.end() && it->is_array()) {
+        for (const auto& child : *it) {
+            agent.children.push_back(treeAgentFromAutomationJson(child));
+        }
+    }
+    return agent;
+}
+
+std::string roleForAgentId(std::string_view agent_id) {
+    if (agent_id == "erasmus" || agent_id == "fenrus") {
+        return "leader";
+    }
+    if (agent_id == kEranaId) {
+        return "overseer";
+    }
+    if (agent_id.find("-subworker-") != std::string_view::npos) {
+        return "subworker";
+    }
+    if (agent_id.find("worker-") == 0) {
+        return "worker";
+    }
+    return "agent";
+}
+
+TreeAgent buildTreeAgentFromSnapshotMaps(
+    const std::string& agent_id,
+    const std::map<std::string, std::vector<std::string>>& children_by_agent,
+    const std::map<std::string, std::string>& status_by_agent) {
+    TreeAgent agent;
+    agent.id = agent_id;
+    agent.label = displayNameForAgentId(agent_id);
+    agent.role = roleForAgentId(agent_id);
+    if (const auto it = status_by_agent.find(agent_id); it != status_by_agent.end()) {
+        agent.status = it->second;
+    }
+    if (const auto it = children_by_agent.find(agent_id); it != children_by_agent.end()) {
+        for (const auto& child_id : it->second) {
+            agent.children.push_back(
+                buildTreeAgentFromSnapshotMaps(child_id, children_by_agent, status_by_agent));
+        }
+    }
+    return agent;
+}
+
+RecentRestoreEntry recentRestoreEntryFromAutomationJson(const json& payload) {
+    RecentRestoreEntry entry;
+    entry.state_path = std::filesystem::u8path(payload.value("state_path", std::string{}));
+    entry.run_dir = std::filesystem::u8path(payload.value("run_dir", std::string{}));
+    entry.session_id = payload.value("session_id", std::string{});
+    entry.session_title = payload.value("session_title", std::string{});
+    entry.task_excerpt = payload.value("task_excerpt", std::string{});
+    entry.phase = payload.value("phase", std::string{});
+    entry.saved_at = payload.value("saved_at", std::string{});
+    entry.project_path = payload.value("project_path", std::string{});
+    entry.session_pid = payload.value("session_pid", 0u);
+    entry.shutdown_state = payload.value("shutdown_state", std::string{});
+    return entry;
+}
+
 // startsWith, endsWith (string_view) — now in team_types.h
 
 bool startsWith(const std::wstring& text, const wchar_t* prefix) {
@@ -2813,6 +3033,7 @@ void AppWindow::onCreate(HWND hwnd) {
     environment_service_ = std::make_unique<team_app::EnvironmentService>(*this);
     session_restore_service_ = std::make_unique<team_app::SessionRestoreService>();
     initAutomation();
+    initializeConsoleWrapperMode();
     // Fast non-blocking check; the full HTTP probe runs async on the first
     // IDT_NETWORK timer tick (5 seconds later) to avoid blocking the UI thread.
     DWORD conn_flags = 0;
@@ -2829,7 +3050,7 @@ void AppWindow::onCreate(HWND hwnd) {
     refreshDefaultLauncherUi();
 
     bool restored = false;
-    if (!requested_restore_path_.empty()) {
+    if (!console_wrapper_mode_ && !requested_restore_path_.empty()) {
         restored = restoreSessionFromPath(requested_restore_path_, false);
         if (!restored) {
             addChatLine(L"System",
@@ -2837,11 +3058,13 @@ void AppWindow::onCreate(HWND hwnd) {
                 kErrorColor);
         }
     }
-    if (!restored) {
+    if (!restored && !console_wrapper_mode_) {
         addChatLine(L"Erasmus", L"Wizard Erasmus online. Gemini is now the shared default launcher, and each agent can keep a live terminal session.", kErasmusColor);
         addChatLine(L"Fenrus", L"Fenrus online. I am the sole blocking authority for this workflow. I will review the plan, redirect as needed, and validate the final result.", kFenrusColor);
     }
-    processStartupAutomationRequests();
+    if (!console_wrapper_mode_) {
+        processStartupAutomationRequests();
+    }
 
     handleBuildFailedOnStartup();
 
@@ -3928,6 +4151,10 @@ void AppWindow::onCommand(WORD id, WORD code) {
         break;
     case IDC_LAUNCHER_COMBO:
         if (code == CBN_SELCHANGE && !suppress_profile_ui_sync_) {
+            if (console_wrapper_mode_) {
+                syncConsoleStartupProfileFromUi();
+                break;
+            }
             LaunchProfile previous_default = default_profile_;
             default_profile_ = buildProfileFromToolbar(false);
             syncManagedFenrusLauncherOverride();
@@ -3936,6 +4163,10 @@ void AppWindow::onCommand(WORD id, WORD code) {
         break;
     case IDC_FENRUS_LAUNCHER_COMBO:
         if (code == CBN_SELCHANGE && !suppress_profile_ui_sync_) {
+            if (console_wrapper_mode_) {
+                syncConsoleStartupProfileFromUi();
+                break;
+            }
             int index = ComboBox_GetCurSel(fenrus_combo_);
             if (index <= 0) {
                 setFenrusLauncherSelection(std::nullopt, false, true);
@@ -3946,11 +4177,19 @@ void AppWindow::onCommand(WORD id, WORD code) {
         break;
     case IDC_TEAM_MODE:
         if (code == CBN_SELCHANGE) {
+            if (console_wrapper_mode_) {
+                syncConsoleStartupProfileFromUi();
+                break;
+            }
             wf_.run_mode = teamRunModeFromComboIndex(ComboBox_GetCurSel(team_mode_combo_));
         }
         break;
     case IDC_COMMAND_EDIT:
         if (code == EN_CHANGE && !suppress_profile_ui_sync_) {
+            if (console_wrapper_mode_) {
+                syncConsoleStartupProfileFromUi();
+                break;
+            }
             LaunchProfile previous_default = default_profile_;
             default_profile_ = buildProfileFromToolbar(false);
             syncManagedFenrusLauncherOverride();
@@ -3964,6 +4203,10 @@ void AppWindow::onCommand(WORD id, WORD code) {
         break;
     case IDC_DANGER_CHECK:
         if (code == BN_CLICKED && !suppress_profile_ui_sync_) {
+            if (console_wrapper_mode_) {
+                syncConsoleStartupProfileFromUi();
+                break;
+            }
             LaunchProfile previous_default = default_profile_;
             default_profile_ = buildProfileFromToolbar(false);
             syncManagedFenrusLauncherOverride();
@@ -4168,6 +4411,13 @@ void AppWindow::onTimer(UINT_PTR id) {
 
     switch (id) {
     case IDT_OUTPUT_POLL: {
+        if (console_wrapper_mode_) {
+            pollAutomation();
+            pollConsoleRuntime();
+            flushPendingConsoleUiState(false);
+            flushDeferredUiRefreshes(current_tab_ == 2);
+            break;
+        }
         // Re-entrancy guard: handleCompletedPrompt and pollAutomation can
         // post messages that recurse back into this poll case while we still
         // hold raw pointers from runtimeSessions().
@@ -4426,9 +4676,13 @@ void AppWindow::beginShutdown() {
 
     // Kill agents first — they're the time-critical path for clean exit.
     appendRunLogEvent("run_end");
-    persistRestorableSessionState(true);
-    shutdownAutomation();
-    clearRuntimeSessions();
+    if (console_wrapper_mode_) {
+        closeOwnedConsoleRuntime();
+    } else {
+        persistRestorableSessionState(true);
+        shutdownAutomation();
+        clearRuntimeSessions();
+    }
 }
 
 void AppWindow::sendTerminalInputToSelectedAgent() {
@@ -4447,6 +4701,25 @@ void AppWindow::sendTerminalInputToSelectedAgent() {
     addChatLine(L"User", L"[To " + label + L"] " + text, kUserColor, plan_related);
     if (isResumeCommand(text)) {
         resumePendingAgentPrompts(L"User", false);
+        return;
+    }
+    if (console_wrapper_mode_) {
+        nlohmann::json response;
+        std::string error;
+        if (!sendCommandToConsoleRuntime(
+                nlohmann::json{{"cmd", "send_terminal"},
+                               {"agent_id", selected_terminal_agent_id_},
+                               {"text", toUtf8(text)}},
+                5000,
+                response,
+                error)) {
+            addChatLine(L"System",
+                        L"Failed to dispatch terminal input to the console runtime.\n" +
+                            toWide(error),
+                        kErrorColor);
+        } else {
+            console_force_ui_apply_ = true;
+        }
         return;
     }
     ctrl_.routePromptToAgent(selected_terminal_agent_id_, toUtf8(text), false,
@@ -4790,6 +5063,13 @@ bool AppWindow::agentNeedsRecoveryAttention(const std::string& agent_id) const {
 std::string AppWindow::buildAgentStatusReason(const std::string& agent_id) const {
     if (agent_id.empty()) {
         return "no agent selected";
+    }
+    if (console_wrapper_mode_) {
+        auto remote_it = remote_status_reason_by_agent_.find(agent_id);
+        if (remote_it != remote_status_reason_by_agent_.end() &&
+            !trimCopy(remote_it->second).empty()) {
+            return remote_it->second;
+        }
     }
     if (hasPendingResume(agent_id)) {
         return buildAgentAttentionSummary(agent_id);
@@ -6267,7 +6547,12 @@ void AppWindow::scheduleSelfRebuild() {
         << ")\r\n"
         << "echo Building...\r\n"
         << "cd /d \"" << repo_root.string() << "\"\r\n"
-        << "cmake --build build --target wizard_team_app > \"" << build_log.string() << "\" 2>&1\r\n"
+        << "cmake --build build --target wizard_team_app_console > \"" << build_log.string() << "\" 2>&1\r\n"
+        << "if errorlevel 1 goto build_failed\r\n"
+        << "cmake --build build --target wizard_team_app >> \"" << build_log.string() << "\" 2>&1\r\n"
+        << "if errorlevel 1 goto build_failed\r\n"
+        << "goto build_ok\r\n"
+        << ":build_failed\r\n"
         << "if errorlevel 1 (\r\n"
         << "    echo Build FAILED. Relaunching previous build...\r\n"
         << "    if exist \"" << prev_exe.string() << "\" (\r\n"
@@ -6277,6 +6562,7 @@ void AppWindow::scheduleSelfRebuild() {
         << "    )\r\n"
         << "    exit /b 1\r\n"
         << ")\r\n"
+        << ":build_ok\r\n"
         << "echo Build succeeded. Launching new build...\r\n"
         << "start \"\" \"" << exe_path.string() << "\" --restore-run \"" << state_path.string() << "\"\r\n";
     script.close();
@@ -6375,7 +6661,7 @@ void AppWindow::handleBuildFailedOnStartup() {
         "Please investigate the build errors below, fix the source code, and then "
         "trigger another self-rebuild by typing '/rebuild' in chat when ready.\n\n"
         "Build log:\n```\n" + truncated + "\n```\n\n"
-        "The build command was: cmake --build build --target wizard_team_app\n"
+        "The build commands were: cmake --build build --target wizard_team_app_console && cmake --build build --target wizard_team_app\n"
         "Fix the errors and reply with what you changed.";
 
     // Route to whichever leader is available.
@@ -6392,6 +6678,29 @@ void AppWindow::onSimpleExecutionDone(const std::string& executor_id, const std:
 }
 
 void AppWindow::onGoClicked(const std::wstring& taskOverride) {
+    if (console_wrapper_mode_) {
+        std::wstring task = taskOverride.empty() ? controlText(chat_input_) : taskOverride;
+        if (task.empty()) {
+            return;
+        }
+        SetWindowTextW(chat_input_, L"");
+        nlohmann::json response;
+        std::string error;
+        if (!sendCommandToConsoleRuntime(
+                nlohmann::json{{"cmd", "create_team"},
+                               {"task", toUtf8(task)}},
+                10000,
+                response,
+                error)) {
+            addChatLine(L"System",
+                        L"Failed to create the team in the console runtime.\n" +
+                            toWide(error),
+                        kErrorColor);
+        } else {
+            console_force_ui_apply_ = true;
+        }
+        return;
+    }
     if (restore_in_progress_) {
         addChatLine(L"System", L"Wait for the current restore to finish before starting a new task.", kDimText);
         return;
@@ -6548,6 +6857,500 @@ void AppWindow::initAutomation() {
          automation_trust_decision_},
         wf_,
         reinterpret_cast<uintptr_t>(hwnd_));
+}
+
+void AppWindow::initializeConsoleWrapperMode() {
+    std::string error;
+    if (!launchOwnedConsoleRuntime(error)) {
+        console_runtime_launch_failed_ = true;
+        addChatLine(L"System",
+                    L"Console runtime launch failed. The GUI stays in wrapper mode and cannot continue until the hidden runtime starts.\n" +
+                        toWide(error),
+                    kErrorColor);
+        setStatusText(0, L"Console runtime launch failed");
+        startup_requests_completed_ = true;
+        return;
+    }
+
+    setStatusText(0, L"Connecting to console runtime...");
+    addChatLine(L"System",
+                L"GUI connected to a hidden Team App console runtime.",
+                kDimText);
+    startup_requests_completed_ = true;
+}
+
+bool AppWindow::launchOwnedConsoleRuntime(std::string& error) {
+    error.clear();
+    const std::filesystem::path console_path = teamAppConsoleBinaryPathPortable();
+    unsigned int launched_pid = 0;
+    if (!launchHiddenTeamAppInstanceProcess(console_path,
+                                            requested_restore_path_,
+                                            startup_initial_prompt_,
+                                            startup_follow_up_prompt_,
+                                            startup_follow_up_agent_id_,
+                                            automation_prefix_,
+                                            artifact_dir_,
+                                            run_artifact_dir_,
+                                            defaultRunArtifactRoot(),
+                                            &launched_pid,
+                                            error)) {
+        return false;
+    }
+
+    if (!attachConsoleRuntimeByPid(launched_pid, 15000, error)) {
+        HANDLE process = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, launched_pid);
+        if (process) {
+            TerminateProcess(process, 0);
+            WaitForSingleObject(process, 1000);
+            CloseHandle(process);
+        }
+        return false;
+    }
+
+    owns_console_runtime_ = true;
+    console_runtime_connected_ = true;
+    console_runtime_pid_ = launched_pid;
+    startup_initial_prompt_.clear();
+    startup_follow_up_prompt_.clear();
+    startup_follow_up_agent_id_.clear();
+    return true;
+}
+
+bool AppWindow::attachConsoleRuntimeByPid(unsigned int pid,
+                                          unsigned long timeout_ms,
+                                          std::string& error) {
+    const unsigned long long deadline = GetTickCount64() + timeout_ms;
+    while (GetTickCount64() < deadline) {
+        for (const auto& instance : readActiveTeamAppInstances()) {
+            if (instance.pid != pid) {
+                continue;
+            }
+            console_runtime_pid_ = instance.pid;
+            console_runtime_instance_id_ = effectiveInstanceId(instance);
+            console_runtime_session_id_ = instance.session_id;
+            console_runtime_cmd_path_ = instance.cmd_path;
+            console_runtime_resp_path_ = instance.resp_path;
+            console_runtime_events_path_ = instance.events_path;
+            console_runtime_connected_ = !console_runtime_cmd_path_.empty() &&
+                                         !console_runtime_resp_path_.empty();
+            return console_runtime_connected_;
+        }
+        Sleep(50);
+    }
+
+    error = "timed out waiting for the console runtime to publish automation endpoints";
+    return false;
+}
+
+bool AppWindow::sendCommandToConsoleRuntime(const nlohmann::json& command_without_seq,
+                                            unsigned long timeout_ms,
+                                            nlohmann::json& response,
+                                            std::string& error) const {
+    if (!console_runtime_connected_ ||
+        console_runtime_cmd_path_.empty() ||
+        console_runtime_resp_path_.empty()) {
+        error = "console runtime is not connected";
+        return false;
+    }
+
+    ActiveTeamAppInstance instance;
+    instance.pid = console_runtime_pid_;
+    instance.instance_id = console_runtime_instance_id_;
+    instance.session_id = console_runtime_session_id_;
+    instance.cmd_path = console_runtime_cmd_path_;
+    instance.resp_path = console_runtime_resp_path_;
+    instance.events_path = console_runtime_events_path_;
+    return sendAutomationCommandToInstance(instance, command_without_seq, timeout_ms, response, error);
+}
+
+void AppWindow::pollConsoleRuntime() {
+    if (!console_wrapper_mode_ || !console_runtime_connected_) {
+        return;
+    }
+
+    nlohmann::json response;
+    std::string error;
+    if (!sendCommandToConsoleRuntime(
+            nlohmann::json{{"cmd", "inspect"},
+                           {"include_chat", true},
+                           {"include_summary", true},
+                           {"include_terminals", true}},
+            150,
+            response,
+            error)) {
+        if (console_runtime_pid_ != 0 && !isProcessRunningPortable(console_runtime_pid_)) {
+            setStatusText(0, L"Console runtime disconnected");
+            console_runtime_connected_ = false;
+        } else {
+            setStatusText(0, L"Console runtime syncing...");
+        }
+        return;
+    }
+    if (response.value("status", std::string{}) != "ok") {
+        setStatusText(0, L"Console runtime error");
+        return;
+    }
+    applyConsoleInspectPayload(response);
+}
+
+void AppWindow::applyConsoleInspectPayload(const nlohmann::json& payload) {
+    const auto snapshot_it = payload.find("snapshot");
+    if (snapshot_it != payload.end() && snapshot_it->is_object()) {
+        const std::string serialized = snapshot_it->dump();
+        if (serialized != console_last_snapshot_payload_) {
+            console_last_snapshot_payload_ = serialized;
+            console_pending_snapshot_ = *snapshot_it;
+            console_pending_snapshot_dirty_ = true;
+        }
+    }
+
+    const auto chat_it = payload.find("chat");
+    if (chat_it != payload.end() && chat_it->is_array()) {
+        const std::string serialized = chat_it->dump();
+        if (serialized != console_last_chat_payload_) {
+            console_last_chat_payload_ = serialized;
+            console_pending_chat_ = *chat_it;
+            console_pending_chat_dirty_ = true;
+        }
+    }
+
+    const auto terminals_it = payload.find("terminals_by_agent");
+    if (terminals_it != payload.end() && terminals_it->is_object()) {
+        const std::string serialized = terminals_it->dump();
+        if (serialized != console_last_terminals_payload_) {
+            console_last_terminals_payload_ = serialized;
+            console_pending_terminals_ = *terminals_it;
+            console_pending_terminals_dirty_ = true;
+        }
+    }
+
+    const std::string summary_text = payload.value("summary_text", std::string{});
+    if (summary_text != console_last_summary_text_) {
+        console_last_summary_text_ = summary_text;
+        console_pending_summary_text_ = summary_text;
+        console_pending_summary_dirty_ = true;
+    }
+}
+
+void AppWindow::flushPendingConsoleUiState(bool force) {
+    if (!console_wrapper_mode_) {
+        return;
+    }
+
+    const bool has_pending =
+        console_pending_snapshot_dirty_ ||
+        console_pending_chat_dirty_ ||
+        console_pending_terminals_dirty_ ||
+        console_pending_summary_dirty_;
+    if (!has_pending) {
+        return;
+    }
+
+    const unsigned long long now = static_cast<unsigned long long>(GetTickCount64());
+    const unsigned long long min_interval_ms =
+        envUnsignedLongLongOrDefault("WIZARD_TEAM_APP_CONSOLE_UI_APPLY_MS", 500);
+    const bool allow_apply =
+        force ||
+        console_force_ui_apply_ ||
+        console_last_ui_apply_tick_ == 0 ||
+        now <= console_last_ui_apply_tick_ ||
+        now - console_last_ui_apply_tick_ >= min_interval_ms;
+    if (!allow_apply) {
+        return;
+    }
+
+    if (console_pending_snapshot_dirty_) {
+        applyConsoleSnapshot(console_pending_snapshot_);
+        console_pending_snapshot_dirty_ = false;
+    }
+    if (console_pending_chat_dirty_) {
+        applyConsoleChatSnapshot(console_pending_chat_);
+        console_pending_chat_dirty_ = false;
+    }
+    if (console_pending_terminals_dirty_) {
+        applyConsoleTerminalSnapshots(console_pending_terminals_);
+        console_pending_terminals_dirty_ = false;
+    }
+    if (force || console_pending_summary_dirty_) {
+        applyConsoleSummaryText(console_pending_summary_text_);
+        console_pending_summary_dirty_ = false;
+    }
+
+    console_force_ui_apply_ = false;
+    console_last_ui_apply_tick_ = now;
+}
+
+void AppWindow::applyConsoleSnapshot(const nlohmann::json& snapshot) {
+    wf_.phase = phaseFromLabel(snapshot.value("phase", std::string{}));
+    wf_.run_mode = teamRunModeFromComboIndex(comboIndexForTeamRunMode(wf_.run_mode));
+    const std::string remote_team_mode = toLowerCopy(snapshot.value("team_mode", std::string{}));
+    if (remote_team_mode == "agent") {
+        wf_.run_mode = TeamRunMode::Agent;
+    } else if (remote_team_mode == "simple") {
+        wf_.run_mode = TeamRunMode::Simple;
+    } else if (remote_team_mode == "full") {
+        wf_.run_mode = TeamRunMode::Full;
+    }
+    wf_.current_task_utf8 = snapshot.value("task", std::string{});
+    wf_.project_scan_status = snapshot.value("project_scan_status", std::string{});
+    wf_.project_scan_error = snapshot.value("project_scan_error", std::string{});
+    wf_.project_summary = snapshot.value("project_summary", std::string{});
+    wf_.local_environment_note = snapshot.value("local_environment_note", std::string{});
+    wf_.session_title = snapshot.value("session_title", std::string{});
+    wf_.target_project_path = snapshot.value("project_path", wf_.target_project_path);
+    wf_.mcp_status = snapshot.value("mcp_status", std::string{});
+    wf_.mcp_detail = snapshot.value("mcp_detail", std::string{});
+    wf_.trust_status = snapshot.value("trust_status", std::string{});
+    wf_.pending_trust_project = snapshot.value("pending_trust_project", std::string{});
+    wf_.network_available = snapshot.value("network_available", wf_.network_available);
+    wf_.simple_execution_agent = snapshot.value("simple_execution_agent", std::string{});
+    wf_.simple_supervisor_agent = snapshot.value("simple_supervisor_agent", std::string{});
+    wf_.session_id = snapshot.value("session_id", wf_.session_id);
+    console_runtime_session_id_ = wf_.session_id;
+
+    if (const auto it = snapshot.find("default_profile");
+        it != snapshot.end() && it->is_object()) {
+        default_profile_ = launchProfileFromJson(*it);
+    }
+    const std::string fenrus_value =
+        toLowerCopy(snapshot.value("fenrus_launcher_selection", std::string("default")));
+    if (fenrus_value.empty() || fenrus_value == "default") {
+        fenrus_launcher_override_.reset();
+    } else {
+        fenrus_launcher_override_ = launchPresetFromName(fenrus_value);
+    }
+    fenrus_launcher_sync_with_shared_profile_ =
+        snapshot.value("fenrus_launcher_follows_shared_profile", false);
+
+    remote_status_reason_by_agent_.clear();
+    std::map<std::string, std::string> remote_status_by_agent;
+    if (const auto it = snapshot.find("agent_status_reason_by_agent");
+        it != snapshot.end() && it->is_object()) {
+        for (auto iter = it->begin(); iter != it->end(); ++iter) {
+            if (iter.value().is_string()) {
+                remote_status_reason_by_agent_[iter.key()] = iter.value().get<std::string>();
+            }
+        }
+    }
+    if (const auto it = snapshot.find("agent_status_by_agent");
+        it != snapshot.end() && it->is_object()) {
+        for (auto iter = it->begin(); iter != it->end(); ++iter) {
+            if (iter.value().is_string()) {
+                remote_status_by_agent[iter.key()] = iter.value().get<std::string>();
+            }
+        }
+    }
+
+    wf_.recent_restore_entries.clear();
+    if (const auto it = snapshot.find("recent_restore_sessions");
+        it != snapshot.end() && it->is_array()) {
+        for (const auto& entry : *it) {
+            wf_.recent_restore_entries.push_back(recentRestoreEntryFromAutomationJson(entry));
+        }
+    }
+
+    wf_.tree_agents.clear();
+    if (const auto it = snapshot.find("tree_agents");
+        it != snapshot.end() && it->is_array()) {
+        for (const auto& item : *it) {
+            wf_.tree_agents.push_back(treeAgentFromAutomationJson(item));
+        }
+    } else if (const auto children_it = snapshot.find("tree_children_by_agent");
+               children_it != snapshot.end() && children_it->is_object()) {
+        std::map<std::string, std::vector<std::string>> children_by_agent;
+        std::set<std::string> child_ids;
+        for (auto iter = children_it->begin(); iter != children_it->end(); ++iter) {
+            if (!iter.value().is_array()) {
+                continue;
+            }
+            auto& children = children_by_agent[iter.key()];
+            for (const auto& child_value : iter.value()) {
+                if (!child_value.is_string()) {
+                    continue;
+                }
+                const std::string child_id = child_value.get<std::string>();
+                children.push_back(child_id);
+                child_ids.insert(child_id);
+            }
+        }
+
+        std::vector<std::string> roots;
+        for (const auto& [agent_id, _] : children_by_agent) {
+            if (!child_ids.contains(agent_id)) {
+                roots.push_back(agent_id);
+            }
+        }
+        for (const auto& [agent_id, _] : remote_status_by_agent) {
+            if (!children_by_agent.contains(agent_id) && !child_ids.contains(agent_id)) {
+                roots.push_back(agent_id);
+            }
+        }
+        if (std::find(roots.begin(), roots.end(), "erasmus") != roots.end()) {
+            std::stable_sort(
+                roots.begin(),
+                roots.end(),
+                [](const std::string& left, const std::string& right) {
+                    if (left == "erasmus") {
+                        return true;
+                    }
+                    if (right == "erasmus") {
+                        return false;
+                    }
+                    if (left == "fenrus") {
+                        return true;
+                    }
+                    if (right == "fenrus") {
+                        return false;
+                    }
+                    return left < right;
+                });
+        }
+        for (const auto& root_id : roots) {
+            wf_.tree_agents.push_back(
+                buildTreeAgentFromSnapshotMaps(root_id, children_by_agent, remote_status_by_agent));
+        }
+    }
+
+    agent_overrides_.clear();
+    if (const auto it = snapshot.find("desired_launch_profile_by_agent");
+        it != snapshot.end() && it->is_object()) {
+        for (auto iter = it->begin(); iter != it->end(); ++iter) {
+            if (!iter.value().is_object()) {
+                continue;
+            }
+            LaunchProfile profile = launchProfileFromJson(iter.value());
+            if (!profile.use_default) {
+                agent_overrides_[iter.key()] = std::move(profile);
+            }
+        }
+    }
+
+    refreshDefaultLauncherUi();
+    refreshSessionTitleUi();
+
+    suppress_console_selection_sync_ = true;
+    selected_agent_id_ = snapshot.value("selected_agent", selected_agent_id_);
+    selected_terminal_agent_id_ =
+        snapshot.value("selected_terminal_id", selected_terminal_agent_id_);
+    terminal_show_low_signal_ = snapshot.value("terminal_show_low_signal", terminal_show_low_signal_);
+    Button_SetCheck(terminal_trace_check_, terminal_show_low_signal_ ? BST_CHECKED : BST_UNCHECKED);
+    refreshTree();
+    syncTerminalTabs();
+    updateTerminalSelection();
+    suppress_console_selection_sync_ = false;
+
+    const std::wstring phase_label = toWide(snapshot.value("phase", std::string("idle")));
+    setStatusText(0, phase_label.empty() ? L"Console runtime connected" : phase_label);
+}
+
+void AppWindow::applyConsoleChatSnapshot(const nlohmann::json& chat) {
+    std::vector<ChatLine> lines;
+    lines.reserve(chat.size());
+    for (const auto& item : chat) {
+        lines.push_back(chatLineFromAutomationJson(item));
+    }
+    {
+        std::lock_guard lock(chat_mutex_);
+        wf_.chat_lines = std::move(lines);
+    }
+    reloadChatDisplay();
+}
+
+void AppWindow::applyConsoleTerminalSnapshots(const nlohmann::json& terminals) {
+    remote_terminal_snapshots_.clear();
+    for (auto it = terminals.begin(); it != terminals.end(); ++it) {
+        if (it.value().is_string()) {
+            remote_terminal_snapshots_[it.key()] = it.value().get<std::string>();
+        }
+    }
+    renderSelectedTerminalReadable();
+}
+
+void AppWindow::applyConsoleSummaryText(const std::string& summary_text) {
+    console_summary_text_ = summary_text;
+    markSummaryDirty();
+    if (current_tab_ == 2) {
+        ensureSummaryVisibleContent();
+    }
+}
+
+void AppWindow::syncConsoleStartupProfileFromUi() {
+    if (!console_wrapper_mode_ || !console_runtime_connected_) {
+        return;
+    }
+
+    TeamRunMode run_mode = teamRunModeFromComboIndex(ComboBox_GetCurSel(team_mode_combo_));
+    LaunchProfile profile = buildProfileFromToolbar(false);
+    nlohmann::json command{
+        {"cmd", "set_startup_profile"},
+        {"team_mode", team_app::teamRunModeWireValue(run_mode)},
+        {"launcher_preset", launchPresetName(profile.preset)},
+        {"dangerous_mode", profile.dangerous_mode},
+    };
+    if (!trimCopy(profile.command).empty()) {
+        command["command"] = profile.command;
+    }
+    if (!trimCopy(profile.model).empty()) {
+        command["model"] = profile.model;
+    }
+    if (!trimCopy(profile.reasoning_effort).empty()) {
+        command["reasoning_effort"] = profile.reasoning_effort;
+    }
+
+    int fenrus_index = fenrus_combo_ ? ComboBox_GetCurSel(fenrus_combo_) : 0;
+    if (fenrus_index <= 0) {
+        command["fenrus_launcher"] = "default";
+    } else {
+        command["fenrus_launcher"] = launchPresetName(presetFromComboIndex(fenrus_index - 1));
+    }
+
+    nlohmann::json response;
+    std::string error;
+    if (!sendCommandToConsoleRuntime(command, 5000, response, error) ||
+        response.value("status", std::string{}) != "ok") {
+        addChatLine(L"System",
+                    L"Failed to update console runtime startup profile.\n" +
+                        toWide(error.empty() ? response.value("msg", std::string("unknown error")) : error),
+                    kErrorColor);
+    } else {
+        console_force_ui_apply_ = true;
+    }
+}
+
+void AppWindow::closeOwnedConsoleRuntime() {
+    if (!owns_console_runtime_ || console_runtime_pid_ == 0) {
+        return;
+    }
+
+    nlohmann::json response;
+    std::string error;
+    (void)sendCommandToConsoleRuntime(
+        nlohmann::json{{"cmd", "ui_invoke"}, {"action", "close_app"}},
+        3000,
+        response,
+        error);
+
+    const unsigned long long deadline = GetTickCount64() + 3000;
+    while (GetTickCount64() < deadline) {
+        if (!isProcessRunningPortable(console_runtime_pid_)) {
+            break;
+        }
+        Sleep(50);
+    }
+
+    if (isProcessRunningPortable(console_runtime_pid_)) {
+        HANDLE process =
+            OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, console_runtime_pid_);
+        if (process) {
+            TerminateProcess(process, 0);
+            WaitForSingleObject(process, 1000);
+            CloseHandle(process);
+        }
+    }
+
+    owns_console_runtime_ = false;
+    console_runtime_connected_ = false;
+    console_runtime_pid_ = 0;
 }
 
 void AppWindow::noteWorkflowActivity(const std::string& event, const std::string& detail) {
@@ -7057,7 +7860,9 @@ bool AppWindow::automationInvoke(const std::string& action, std::string& error) 
         return true;
     }
     else if (key == "restore_latest_session") {
-        refreshRecentRestoreEntries();
+        if (!console_wrapper_mode_) {
+            refreshRecentRestoreEntries();
+        }
         if (wf_.recent_restore_entries.empty()) {
             error = "no recent sessions";
             return false;
@@ -7199,6 +8004,12 @@ bool AppWindow::captureWindowForAutomation(const std::filesystem::path& path,
 std::string AppWindow::buildAgentTranscript(const std::string& agent_id) const {
     if (agent_id.empty()) {
         return {};
+    }
+    if (console_wrapper_mode_) {
+        auto remote_it = remote_terminal_snapshots_.find(agent_id);
+        if (remote_it != remote_terminal_snapshots_.end()) {
+            return remote_it->second;
+        }
     }
     // Concatenate output from ALL processes for this agent (not just the latest).
     // Legacy pipe creates a separate process per prompt, and oversight prompts can
@@ -7509,6 +8320,31 @@ void AppWindow::flushDeferredUiRefreshes(bool force_summary) {
 }
 
 bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_path, bool interactive_request) {
+    if (console_wrapper_mode_) {
+        std::filesystem::path state_path = normalizedRestoreStatePath(requested_path);
+        if (state_path.empty()) {
+            return false;
+        }
+        const unsigned long long started = currentTickMs();
+        nlohmann::json response;
+        std::string error;
+        if (!sendCommandToConsoleRuntime(
+                nlohmann::json{{"cmd", "restore_session"},
+                               {"path", state_path.u8string()},
+                               {"interactive_request", interactive_request}},
+                15000,
+                response,
+                error)) {
+            addChatLine(L"System",
+                        L"Restore failed in console runtime.\n" + toWide(error),
+                        kErrorColor);
+            return false;
+        }
+        appendUiTraceTiming("restore_load",
+                            currentTickMs() - started,
+                            "wrapper path=" + state_path.string());
+        return response.value("status", std::string{}) == "ok";
+    }
     if (!session_restore_service_ || !runtime_host_ || restore_in_progress_) {
         return false;
     }
@@ -8506,6 +9342,24 @@ nlohmann::json AppWindow::buildTerminalSnapshots() const {
 }
 
 void AppWindow::queueTeamCreation(const std::string& task) {
+    if (console_wrapper_mode_) {
+        nlohmann::json response;
+        std::string error;
+        if (!sendCommandToConsoleRuntime(
+                nlohmann::json{{"cmd", "create_team"},
+                               {"task", task}},
+                10000,
+                response,
+                error)) {
+            addChatLine(L"System",
+                        L"Failed to queue a task in the console runtime.\n" +
+                            toWide(error),
+                        kErrorColor);
+        } else {
+            console_force_ui_apply_ = true;
+        }
+        return;
+    }
     SetWindowTextW(chat_input_, toWide(task).c_str());
     PostMessageW(chat_send_, BM_CLICK, 0, 0);
 }
@@ -8518,6 +9372,19 @@ void AppWindow::selectAgentForAutomation(const std::string& agent_id,
 void AppWindow::sendTerminalForAutomation(const std::string& agent_id,
                                           const std::string& text) {
     if (agent_id.empty() || text.empty()) {
+        return;
+    }
+    if (console_wrapper_mode_) {
+        nlohmann::json response;
+        std::string error;
+        (void)sendCommandToConsoleRuntime(
+            nlohmann::json{{"cmd", "send_terminal"},
+                           {"agent_id", agent_id},
+                           {"text", text}},
+            10000,
+            response,
+            error);
+        console_force_ui_apply_ = true;
         return;
     }
     selected_terminal_agent_id_ = agent_id;
@@ -8941,10 +9808,11 @@ bool AppWindow::submitFollowUpForAutomation(const nlohmann::json& request,
         sendTerminalForAutomation(resolved_agent, prompt);
         agent_id = resolved_agent;
     } else {
-        nlohmann::json command{{"cmd", "send_terminal"},
-                               {"text", prompt}};
+        nlohmann::json command{{"cmd", "submit_follow_up"},
+                               {"prompt", prompt},
+                               {"target", "self"}};
         if (!trimCopy(agent_id).empty()) {
-            command["agent_id"] = agent_id;
+            command["target_agent_id"] = agent_id;
         }
         nlohmann::json response;
         std::string command_error;
@@ -8952,7 +9820,7 @@ bool AppWindow::submitFollowUpForAutomation(const nlohmann::json& request,
                 *target, command, 10000, response, command_error)) {
             error_code = "command_failed";
             error_message =
-                command_error.empty() ? "send_terminal command failed" : command_error;
+                command_error.empty() ? "submit_follow_up command failed" : command_error;
             return false;
         }
         if (response.value("status", std::string{}) != "ok") {
@@ -8962,7 +9830,7 @@ bool AppWindow::submitFollowUpForAutomation(const nlohmann::json& request,
             error_message = response.value(
                 "msg",
                 response.value("error", nlohmann::json::object())
-                    .value("message", std::string("send_terminal failed")));
+                    .value("message", std::string("submit_follow_up failed")));
             return false;
         }
     }
@@ -9110,6 +9978,30 @@ bool AppWindow::setStartupProfileForAutomation(const nlohmann::json& request,
                                                std::string& error_code,
                                                std::string& error_message) {
     response_payload = nlohmann::json::object();
+    if (console_wrapper_mode_) {
+        nlohmann::json command = request;
+        command["cmd"] = "set_startup_profile";
+        nlohmann::json response;
+        if (!sendCommandToConsoleRuntime(command, 5000, response, error_message)) {
+            error_code = "command_failed";
+            if (error_message.empty()) {
+                error_message = "set_startup_profile failed";
+            }
+            return false;
+        }
+        if (response.value("status", std::string{}) != "ok") {
+            error_code =
+                response.value("error", nlohmann::json::object()).value("code", "command_failed");
+            error_message = response.value(
+                "msg",
+                response.value("error", nlohmann::json::object())
+                    .value("message", std::string("set_startup_profile failed")));
+            return false;
+        }
+        response_payload = response;
+        console_force_ui_apply_ = true;
+        return true;
+    }
     if (!applyStartupProfileForAutomation(request, error_code, error_message)) {
         return false;
     }

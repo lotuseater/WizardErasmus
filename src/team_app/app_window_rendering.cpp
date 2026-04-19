@@ -875,6 +875,22 @@ void AppWindow::ensureSummaryVisibleContent() {
     if (!summary_text_) {
         return;
     }
+    if (console_wrapper_mode_) {
+        summary_document_.clear();
+        summary_document_.appendLine(L"SUMMARY", kAccent, true);
+        summary_document_.appendBlankLine();
+        if (trimCopy(console_summary_text_).empty()) {
+            summary_document_.appendLine(L"Waiting for the console runtime summary.", kDimText, false);
+        } else {
+            appendStructuredDocument(summary_document_,
+                                     toWide(console_summary_text_),
+                                     kTextColor,
+                                     false,
+                                     true);
+        }
+        summary_view_.setModel(&summary_document_);
+        return;
+    }
 
     bool settled = areAllTreeAgentsSettled();
     if (!settled && wf_.phase != Phase::Complete && wf_.phase != Phase::Idle) {

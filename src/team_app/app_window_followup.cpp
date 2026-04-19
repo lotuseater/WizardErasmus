@@ -277,6 +277,53 @@ void AppWindow::sendChatToErasmus() {
     recordUserMessageHistory(text);
     bool plan_related = wf_.phase == Phase::Planning;
 
+    if (console_wrapper_mode_) {
+        addChatLine(L"User", text, kUserColor, plan_related);
+        nlohmann::json response;
+        std::string error;
+        const bool has_active_or_restored_session =
+            !trimCopy(wf_.current_task_utf8).empty() ||
+            !trimCopy(wf_.session_id).empty() ||
+            wf_.phase != Phase::Idle;
+        if (!has_active_or_restored_session) {
+            if (!sendCommandToConsoleRuntime(
+                    nlohmann::json{{"cmd", "create_team"},
+                                   {"task", AppWindow::toUtf8(text)}},
+                    10000,
+                    response,
+                    error)) {
+                addChatLine(L"System",
+                            L"Failed to start the task in the console runtime.\n" +
+                                AppWindow::toWide(error),
+                            kErrorColor);
+            } else {
+                console_force_ui_apply_ = true;
+            }
+            return;
+        }
+
+        std::string target_agent = trimCopy(selected_terminal_agent_id_);
+        if (target_agent.empty()) {
+            target_agent = trimCopy(selected_agent_id_);
+        }
+        if (!sendCommandToConsoleRuntime(
+                nlohmann::json{{"cmd", "submit_follow_up"},
+                               {"prompt", AppWindow::toUtf8(text)},
+                               {"target", "self"},
+                               {"target_agent_id", target_agent}},
+                10000,
+                response,
+                error)) {
+            addChatLine(L"System",
+                        L"Failed to send the follow-up to the console runtime.\n" +
+                            AppWindow::toWide(error),
+                        kErrorColor);
+        } else {
+            console_force_ui_apply_ = true;
+        }
+        return;
+    }
+
     if (wf_.tree_agents.empty()) {
         {
             std::lock_guard lock(chat_mutex_);
@@ -304,9 +351,8 @@ void AppWindow::sendChatToErasmus() {
 
     addChatLine(L"User", text, kUserColor, plan_related);
     if (isResumeCommand(text)) {
-        if (resumePendingAgentPrompts(L"User", false) > 0) {
-            return;
-        }
+        resumePendingAgentPrompts(L"User", false);
+        return;
     }
 
     bool preempted_leader_turn = false;
