@@ -246,10 +246,13 @@ void AppWindow::onSize(int w, int h) {
     refreshContentZOrder();
     updateTerminalSelection();
 
-    // Re-enable drawing and queue a repaint without forcing an erase pass
-    // across every child; the child surfaces already handle their own paint.
+    // Re-enable drawing and invalidate all children after a full layout pass.
+    // Keep the no-erase policy to avoid the worst flicker, but child controls
+    // still need an explicit repaint here or parts of the window can stay
+    // visually stale until the next expose/tab switch.
     SendMessageW(hwnd_, WM_SETREDRAW, TRUE, 0);
-    RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME);
+    RedrawWindow(hwnd_, nullptr, nullptr,
+        RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME | RDW_ALLCHILDREN);
 }
 
 void AppWindow::showTab(int index) {
