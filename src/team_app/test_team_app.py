@@ -5452,6 +5452,92 @@ class TestGuiConsoleWrapper(TimeoutTestCase):
             clean_auto_files(f"{prefix}_console")
 
 
+class TestConsoleShellInteractive(TimeoutTestCase):
+    """Regression tests for the standalone `wizard_team_app_console.exe`.
+
+    The shipped console must both print its interactive prompt and process
+    user commands when launched directly from a terminal. A prior regression
+    had init_automation() setting WIZARD_TEAM_APP_TEMP_DIR in the process
+    env, which the run loop then read back to decide `automation_mode = true`,
+    silently diverting every interactive launch into the sleep-only automation
+    branch — no prompt, no command handling.
+    """
+
+    CONSOLE_EXE = ROOT / "build" / "wizard_team_app_console.exe"
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        if not cls.CONSOLE_EXE.exists():
+            raise unittest.SkipTest(
+                f"{cls.CONSOLE_EXE} not built; run cmake --build build first"
+            )
+
+    def _clean_env(self) -> dict:
+        env = os.environ.copy()
+        # Ensure we simulate a fresh user terminal: no automation hints.
+        for key in (
+            "WIZARD_TEAM_APP_AUTOMATION_PREFIX",
+            "WIZARD_TEAM_APP_TEMP_DIR",
+            "WIZARD_TEAM_APP_ARTIFACT_DIR",
+            "WIZARD_TEAM_APP_RUN_ARTIFACT_DIR",
+            "WIZARD_TEAM_APP_GUI_WRAPPER_CHILD",
+        ):
+            env.pop(key, None)
+        return env
+
+    def test_interactive_stdin_prints_prompt_and_handles_options(self):
+        proc = subprocess.Popen(
+            [str(self.CONSOLE_EXE)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=self._clean_env(),
+        )
+        try:
+            out, _ = proc.communicate(
+                input=b"options\nexit\n",
+                timeout=SHORT_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate(timeout=SHORT_TIMEOUT)
+            self.fail(
+                "console shell hung on piped stdin — automation_mode likely "
+                "auto-triggered by init_automation() setting env vars"
+            )
+        text = out.decode("utf-8", errors="replace")
+        self.assertEqual(proc.returncode, 0, f"non-zero exit; output:\n{text}")
+        self.assertIn(
+            "Wizard Team App Console", text,
+            f"header never flushed to stdout; got:\n{text!r}",
+        )
+        # The interactive prompt uses the `>` character; confirm we reached
+        # the read loop and actually processed the piped `options` command.
+        self.assertIn("Launcher:", text, f"`options` output missing:\n{text!r}")
+        self.assertIn("Mode:", text, f"`options` output missing:\n{text!r}")
+
+    def test_interactive_scripted_cmd_flag_still_works(self):
+        # Keep the pre-existing --cmd path green so the fix doesn't regress it.
+        proc = subprocess.Popen(
+            [str(self.CONSOLE_EXE), "--cmd", "options", "--cmd", "exit"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=self._clean_env(),
+        )
+        try:
+            out, _ = proc.communicate(timeout=SHORT_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate(timeout=SHORT_TIMEOUT)
+            self.fail("console shell hung on scripted --cmd invocation")
+        text = out.decode("utf-8", errors="replace")
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("Wizard Team App Console", text)
+        self.assertIn("Launcher:", text)
+
+
 class TestWorkerSubplanRevision(TimeoutTestCase):
     @classmethod
     def setUpClass(cls):

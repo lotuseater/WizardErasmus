@@ -204,6 +204,19 @@ int ConsoleShell::run(int argc, char** argv) {
         headless_prompts_ = std::string_view(env) == "1";
     }
 
+    // Capture the automation-mode signal from the inherited environment BEFORE
+    // automation_controller_.init() runs. init() calls setEnvVarPortable() for
+    // WIZARD_TEAM_APP_TEMP_DIR / WIZARD_TEAM_APP_RUN_ARTIFACT_DIR so the
+    // children it spawns inherit the right artifact paths, but reading those
+    // env vars AFTER init() would always return non-null and mask every
+    // interactive launch as automation. WIZARD_TEAM_APP_GUI_WRAPPER_CHILD is
+    // the explicit signal the GUI wrapper sets on its hidden console child.
+    const bool automation_mode =
+        std::getenv("WIZARD_TEAM_APP_AUTOMATION_PREFIX") != nullptr ||
+        std::getenv("WIZARD_TEAM_APP_TEMP_DIR") != nullptr ||
+        std::getenv("WIZARD_TEAM_APP_ARTIFACT_DIR") != nullptr ||
+        std::getenv("WIZARD_TEAM_APP_GUI_WRAPPER_CHILD") != nullptr;
+
     std::vector<std::string> scripted_commands;
     std::string restore_path;
     std::string startup_task;
@@ -227,6 +240,7 @@ int ConsoleShell::run(int argc, char** argv) {
 
     std::cout << "Wizard Team App Console\n";
     std::cout << "Type 'help' for available commands.\n\n";
+    std::cout.flush();
 
     automation_controller_.init(automationState(), wf_, 0);
 
@@ -271,10 +285,6 @@ int ConsoleShell::run(int argc, char** argv) {
         return 0;
     }
 
-    const bool automation_mode =
-        std::getenv("WIZARD_TEAM_APP_AUTOMATION_PREFIX") != nullptr ||
-        std::getenv("WIZARD_TEAM_APP_TEMP_DIR") != nullptr ||
-        std::getenv("WIZARD_TEAM_APP_ARTIFACT_DIR") != nullptr;
     if (automation_mode) {
         while (running_) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
