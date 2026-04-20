@@ -1,96 +1,209 @@
 {
   "window_days": 7,
-  "hits": 10,
-  "misses": 4,
-  "invalidations": 3,
-  "hit_rate": 0.7143,
-  "bytes_saved": 3153,
-  "kb_saved": 3.1,
-  "db_bytes": 49152,
+  "hits": 14,
+  "misses": 50,
+  "invalidations": 34,
+  "hit_rate": 0.2188,
+  "bytes_saved": 89623,
+  "kb_saved": 87.5,
+  "db_bytes": 3772416,
+  "include_test": false,
   "agent_filter": "all",
   "per_agent": [
     {
+      "agent": "codex",
+      "entries": 5,
+      "hits": 9,
+      "bytes": 2064
+    },
+    {
       "agent": "claude",
-      "entries": 6,
-      "hits": 5,
-      "bytes": 882
+      "entries": 17,
+      "hits": 3,
+      "bytes": 188932
+    },
+    {
+      "agent": "unknown",
+      "entries": 20,
+      "hits": 0,
+      "bytes": 800
     }
   ],
   "per_tool": [
     {
       "tool": "Read",
-      "entries": 3,
-      "hits": 2,
-      "bytes": 478
+      "entries": 22,
+      "hits": 12,
+      "bytes": 190996
     },
     {
-      "tool": "mcp__plugin_serena_serena__find_symbol",
-      "entries": 1,
-      "hits": 1,
-      "bytes": 128
-    },
-    {
-      "tool": "mcp__plugin_serena_serena__get_symbols_overview",
-      "entries": 1,
-      "hits": 1,
-      "bytes": 117
-    },
-    {
-      "tool": "mcp__wizard__project_detect",
-      "entries": 1,
-      "hits": 1,
-      "bytes": 159
+      "tool": "BadTool",
+      "entries": 20,
+      "hits": 0,
+      "bytes": 800
     }
   ],
   "top_keys": [
     {
       "tool": "Read",
+      "hit_count": 2,
+      "bytes": 425,
+      "last_hit_age_s": 989.9,
+      "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\AppData\\\\Local\\\\Temp\\\\pytest-of-Oleh\\\\pytest-335\\\\test_fake_codex_second_read_hi0\\\\hot_f...",
+      "agent": "codex"
+    },
+    {
+      "tool": "Read",
+      "hit_count": 2,
+      "bytes": 425,
+      "last_hit_age_s": 985.6,
+      "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\AppData\\\\Local\\\\Temp\\\\pytest-of-Oleh\\\\pytest-337\\\\test_fake_codex_second_read_hi0\\\\hot_f...",
+      "agent": "codex"
+    },
+    {
+      "tool": "Read",
+      "hit_count": 2,
+      "bytes": 425,
+      "last_hit_age_s": 509.2,
+      "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\AppData\\\\Local\\\\Temp\\\\pytest-of-Oleh\\\\pytest-361\\\\test_fake_codex_second_read_hi0\\\\hot_f...",
+      "agent": "codex"
+    },
+    {
+      "tool": "Read",
+      "hit_count": 2,
+      "bytes": 425,
+      "last_hit_age_s": 188.7,
+      "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\AppData\\\\Local\\\\Temp\\\\pytest-of-Oleh\\\\pytest-365\\\\test_fake_codex_second_read_hi0\\\\hot_f...",
+      "agent": "codex"
+    },
+    {
+      "tool": "Read",
       "hit_count": 1,
-      "bytes": 200,
-      "last_hit_age_s": 4.3,
-      "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\AppData\\\\Local\\\\Temp\\\\cache_hook_test_q2ibruu2\\\\CaseTest.txt\"}",
+      "bytes": 21022,
+      "last_hit_age_s": 444.7,
+      "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\Documents\\\\GitHub\\\\Wizard_Erasmus\\\\src\\\\mcp\\\\test_xproj_cache.py\"}",
       "agent": "claude"
     },
     {
       "tool": "Read",
       "hit_count": 1,
-      "bytes": 155,
-      "last_hit_age_s": 3.7,
-      "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\AppData\\\\Local\\\\Temp\\\\cache_hook_test_q2ibruu2\\\\tmp8woz89q4.txt\"}",
-      "agent": "claude"
-    },
-    {
-      "tool": "mcp__plugin_serena_serena__find_symbol",
-      "hit_count": 1,
-      "bytes": 128,
-      "last_hit_age_s": 1.3,
-      "input_preview": "{\"name_path\": \"MyClass/__init__\", \"relative_path\": \"src/model.py\"}",
-      "agent": "claude"
-    },
-    {
-      "tool": "mcp__wizard__project_detect",
-      "hit_count": 1,
-      "bytes": 159,
-      "last_hit_age_s": 0.7,
-      "input_preview": "{\"project_path\": \"/home/user/myproject\"}",
-      "agent": "claude"
-    },
-    {
-      "tool": "mcp__plugin_serena_serena__get_symbols_overview",
-      "hit_count": 1,
-      "bytes": 117,
-      "last_hit_age_s": 0.4,
-      "input_preview": "{\"relative_path\": \"src/utils.py\"}",
+      "bytes": 11747,
+      "last_hit_age_s": 523.8,
+      "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\Documents\\\\GitHub\\\\Wizard_Erasmus\\\\src\\\\mcp\\\\test_read_slice_cache.py\"}",
       "agent": "claude"
     },
     {
       "tool": "Read",
+      "hit_count": 1,
+      "bytes": 364,
+      "last_hit_age_s": 408.2,
+      "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\AppData\\\\Local\\\\Temp\\\\hot_iea0k6ax\"}",
+      "agent": "codex"
+    },
+    {
+      "tool": "Read",
+      "hit_count": 1,
+      "bytes": 278,
+      "last_hit_age_s": 188.7,
+      "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\AppData\\\\Local\\\\Temp\\\\pytest-of-Oleh\\\\pytest-365\\\\test_fake_codex_claude_seeded_0\\\\claud...",
+      "agent": "claude"
+    },
+    {
+      "tool": "BadTool",
       "hit_count": 0,
-      "bytes": 123,
-      "last_hit_age_s": 0.0,
-      "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\AppData\\\\Local\\\\Temp\\\\cache_hook_test_q2ibruu2\\\\stats_test.txt\"}",
-      "agent": "claude"
+      "bytes": 40,
+      "last_hit_age_s": 989.9,
+      "input_preview": "{\"x\": 0}",
+      "agent": "unknown"
+    },
+    {
+      "tool": "BadTool",
+      "hit_count": 0,
+      "bytes": 40,
+      "last_hit_age_s": 989.9,
+      "input_preview": "{\"x\": 1}",
+      "agent": "unknown"
+    },
+    {
+      "tool": "BadTool",
+      "hit_count": 0,
+      "bytes": 40,
+      "last_hit_age_s": 989.9,
+      "input_preview": "{\"x\": 2}",
+      "agent": "unknown"
+    },
+    {
+      "tool": "BadTool",
+      "hit_count": 0,
+      "bytes": 40,
+      "last_hit_age_s": 989.9,
+      "input_preview": "{\"x\": 3}",
+      "agent": "unknown"
+    },
+    {
+      "tool": "BadTool",
+      "hit_count": 0,
+      "bytes": 40,
+      "last_hit_age_s": 989.9,
+      "input_preview": "{\"x\": 4}",
+      "agent": "unknown"
+    },
+    {
+      "tool": "BadTool",
+      "hit_count": 0,
+      "bytes": 40,
+      "last_hit_age_s": 989.9,
+      "input_preview": "{\"x\": 5}",
+      "agent": "unknown"
+    },
+    {
+      "tool": "BadTool",
+      "hit_count": 0,
+      "bytes": 40,
+      "last_hit_age_s": 989.9,
+      "input_preview": "{\"x\": 6}",
+      "agent": "unknown"
+    },
+    {
+      "tool": "BadTool",
+      "hit_count": 0,
+      "bytes": 40,
+      "last_hit_age_s": 989.9,
+      "input_preview": "{\"x\": 7}",
+      "agent": "unknown"
+    },
+    {
+      "tool": "BadTool",
+      "hit_count": 0,
+      "bytes": 40,
+      "last_hit_age_s": 989.9,
+      "input_preview": "{\"x\": 8}",
+      "agent": "unknown"
+    },
+    {
+      "tool": "BadTool",
+      "hit_count": 0,
+      "bytes": 40,
+      "last_hit_age_s": 989.9,
+      "input_preview": "{\"x\": 9}",
+      "agent": "unknown"
+    },
+    {
+      "tool": "BadTool",
+      "hit_count": 0,
+      "bytes": 40,
+      "last_hit_age_s": 989.9,
+      "input_preview": "{\"x\": 10}",
+      "agent": "unknown"
+    },
+    {
+      "tool": "BadTool",
+      "hit_count": 0,
+      "bytes": 40,
+      "last_hit_age_s": 989.9,
+      "input_preview": "{\"x\": 11}",
+      "agent": "unknown"
     }
   ],
-  "exported_at": "2026-04-17T00:20:29+0300"
+  "exported_at": "2026-04-20T04:56:49+0300"
 }
