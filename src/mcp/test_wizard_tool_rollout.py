@@ -203,6 +203,7 @@ def test_install_and_rollback_system_wrapper(monkeypatch, tmp_path):
     ])
     assert rc == 0
     assert (wrapper_dir / "codex.cmd").exists()
+    assert (wrapper_dir / "codex-agent.cmd").exists()
     installed_settings = json.loads(settings_path.read_text(encoding="utf-8"))
     assert installed_settings["chatgpt.cliExecutable"] == str(wrapper_dir / "codex.cmd")
     assert user_path_state["value"].split(os.pathsep)[0] == str(wrapper_dir.resolve())
@@ -211,6 +212,7 @@ def test_install_and_rollback_system_wrapper(monkeypatch, tmp_path):
     assert env_payload["WIZARD_CODEX_REAL_EXE"] == str(real_codex.resolve())
     assert env_payload["WIZARD_CODEX_WRAPPER_MODE"] == "system"
     assert env_payload["WIZARD_CODEX_DISABLE_PREFLIGHT"] == "1"
+    assert "--agent-bridge" in (wrapper_dir / "codex-agent.cmd").read_text(encoding="utf-8")
 
     rc = MODULE.main([
         "rollback-system-wrapper",
@@ -220,6 +222,7 @@ def test_install_and_rollback_system_wrapper(monkeypatch, tmp_path):
     rolled_back_settings = json.loads(settings_path.read_text(encoding="utf-8"))
     assert rolled_back_settings == {"window.zoomLevel": 1}
     assert user_path_state["value"] == r"C:\Windows\System32;C:\Users\Oleh\.dotnet\tools"
+    assert not (wrapper_dir / "codex-agent.cmd").exists()
 
 
 def test_fresh_shell_codex_probe_parses_wrapper_first(monkeypatch, tmp_path):

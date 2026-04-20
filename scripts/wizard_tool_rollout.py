@@ -299,25 +299,27 @@ def _wrapper_env(preflight_enabled: bool, config_path: Path, stop_hooks: list[st
     return env
 
 
-def _wrapper_shell_launcher(env_file: str) -> str:
+def _wrapper_shell_launcher(env_file: str, *, agent_bridge: bool = False) -> str:
     launcher = REPO_ROOT / "src" / "mcp" / "codex_wrapper_launcher.py"
+    bridge_flag = " --agent-bridge" if agent_bridge else ""
     return textwrap.dedent(
         f"""\
         #!/usr/bin/env bash
         set -euo pipefail
         SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-        exec python {json.dumps(str(launcher))} --env-json "$SCRIPT_DIR/{env_file}" -- "$@"
+        exec python {json.dumps(str(launcher))} --env-json "$SCRIPT_DIR/{env_file}"{bridge_flag} -- "$@"
         """
     )
 
 
-def _wrapper_cmd_launcher(env_file: str) -> str:
+def _wrapper_cmd_launcher(env_file: str, *, agent_bridge: bool = False) -> str:
     launcher = REPO_ROOT / "src" / "mcp" / "codex_wrapper_launcher.py"
+    bridge_flag = " --agent-bridge" if agent_bridge else ""
     return (
         "@echo off\r\n"
         "setlocal\r\n"
         "set SCRIPT_DIR=%~dp0\r\n"
-        f'python "{launcher}" --env-json "%SCRIPT_DIR%{env_file}" -- %*\r\n'
+        f'python "{launcher}" --env-json "%SCRIPT_DIR%{env_file}"{bridge_flag} -- %*\r\n'
     )
 
 
@@ -1009,6 +1011,8 @@ def install_system_wrapper(args: argparse.Namespace) -> int:
 
     launcher = wrapper_dir / "codex.cmd"
     _write_text(launcher, _wrapper_cmd_launcher("system.codex-wrapper.env.json"))
+    agent_launcher = wrapper_dir / "codex-agent.cmd"
+    _write_text(agent_launcher, _wrapper_cmd_launcher("system.codex-wrapper.env.json", agent_bridge=True))
 
     updated_settings = dict(current_settings)
     updated_settings["chatgpt.cliExecutable"] = str(launcher)
@@ -1029,6 +1033,7 @@ def install_system_wrapper(args: argparse.Namespace) -> int:
 
     print(f"Installed system wrapper from {pack_dir}")
     print(f"- wrapper launcher: {launcher}")
+    print(f"- agent launcher: {agent_launcher}")
     print(f"- real codex: {real_codex}")
     print(f"- VS Code settings: {settings_path}")
     print(f"- prepend PATH entry: {wrapper_dir}")
@@ -1058,7 +1063,7 @@ def rollback_system_wrapper(args: argparse.Namespace) -> int:
         current_path = _read_user_path_from_registry()
         _write_user_path_to_registry(_remove_user_path_entry(current_path, wrapper_dir))
 
-    for path in (wrapper_dir / "codex.cmd", wrapper_dir / "system.codex-wrapper.env.json", state_path):
+    for path in (wrapper_dir / "codex.cmd", wrapper_dir / "codex-agent.cmd", wrapper_dir / "system.codex-wrapper.env.json", state_path):
         if path.exists():
             path.unlink()
 
@@ -1083,6 +1088,7 @@ def inspect_system_wrapper(args: argparse.Namespace) -> int:
     print(f"System wrapper active: yes")
     print(f"- wrapper dir: {wrapper_dir}")
     print(f"- launcher exists: {'yes' if (wrapper_dir / 'codex.cmd').exists() else 'no'}")
+    print(f"- agent launcher exists: {'yes' if (wrapper_dir / 'codex-agent.cmd').exists() else 'no'}")
     print(f"- first PATH entry: {first_entry or '(none)'}")
     print(f"- PATH points to wrapper first: {'yes' if os.path.normcase(os.path.normpath(first_entry)) == os.path.normcase(os.path.normpath(str(wrapper_dir))) else 'no'}")
     print(f"- chatgpt.cliExecutable: {settings.get('chatgpt.cliExecutable', '(unset)')}")

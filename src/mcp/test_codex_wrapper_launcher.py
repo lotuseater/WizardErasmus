@@ -84,6 +84,35 @@ def test_main_execs_wrapper_with_loaded_env(monkeypatch, tmp_path):
     assert captured["env"]["PATH"] == os.environ["PATH"]
 
 
+def test_main_execs_agent_bridge_with_loaded_env(monkeypatch, tmp_path):
+    env_path = tmp_path / "wrapper.json"
+    env_path.write_text(json.dumps({"WIZARD_CODEX_CONFIG": "/tmp/config.yaml"}), encoding="utf-8")
+
+    captured = {}
+
+    def fake_run(command, env, check):
+        captured["command"] = command
+        captured["env"] = env
+        return type("Completed", (), {"returncode": 0})()
+
+    monkeypatch.setattr(codex_wrapper_launcher.subprocess, "run", fake_run)
+
+    rc = codex_wrapper_launcher.main([
+        "--env-json", str(env_path),
+        "--python", "python3",
+        "--agent-bridge",
+        "--",
+        "--automation-prefix",
+        "demo",
+    ])
+
+    assert rc == 0
+    assert captured["command"][0] == "python3"
+    assert Path(captured["command"][1]) == codex_wrapper_launcher.AGENT_BRIDGE_PATH
+    assert captured["command"][2:] == ["--automation-prefix", "demo"]
+    assert captured["env"]["WIZARD_CODEX_CONFIG"] == "/tmp/config.yaml"
+
+
 def test_build_exec_command_basic():
     cmd = codex_wrapper_launcher.build_exec_command("/usr/bin/python3", ["app-server"])
     assert cmd[0] == "/usr/bin/python3"
@@ -99,6 +128,12 @@ def test_build_exec_command_no_args():
 def test_build_exec_command_multiple_args():
     cmd = codex_wrapper_launcher.build_exec_command("python", ["--verbose", "--port", "8080"])
     assert cmd[2:] == ["--verbose", "--port", "8080"]
+
+
+def test_build_exec_command_agent_bridge():
+    cmd = codex_wrapper_launcher.build_exec_command("python", ["--automation-prefix", "demo"], agent_bridge=True)
+    assert Path(cmd[1]) == codex_wrapper_launcher.AGENT_BRIDGE_PATH
+    assert cmd[2:] == ["--automation-prefix", "demo"]
 
 
 def test_main_preserves_existing_env(monkeypatch, tmp_path):

@@ -18,6 +18,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WRAPPER_PATH = REPO_ROOT / "src" / "mcp" / "codex_cli_wrapper.py"
+AGENT_BRIDGE_PATH = REPO_ROOT / "src" / "mcp" / "codex_agent_bridge.py"
 
 
 def load_wrapper_env(path: Path) -> dict[str, str]:
@@ -34,14 +35,16 @@ def load_wrapper_env(path: Path) -> dict[str, str]:
     return env
 
 
-def build_exec_command(python_executable: str, forwarded_args: list[str]) -> list[str]:
-    return [python_executable, str(WRAPPER_PATH), *forwarded_args]
+def build_exec_command(python_executable: str, forwarded_args: list[str], *, agent_bridge: bool = False) -> list[str]:
+    target = AGENT_BRIDGE_PATH if agent_bridge else WRAPPER_PATH
+    return [python_executable, str(target), *forwarded_args]
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Launch Codex via the Wizard wrapper")
     parser.add_argument("--env-json", required=True, help="Path to baseline/candidate/rollback wrapper env JSON")
     parser.add_argument("--python", default="python", help="Python interpreter used for the wrapper")
+    parser.add_argument("--agent-bridge", action="store_true", help="Launch the Team App-compatible Codex agent bridge instead of the plain wrapper")
     parser.add_argument("args", nargs=argparse.REMAINDER, help="Arguments forwarded to the Codex wrapper")
     parsed = parser.parse_args(argv)
 
@@ -51,7 +54,7 @@ def main(argv: list[str] | None = None) -> int:
 
     env = os.environ.copy()
     env.update(load_wrapper_env(Path(parsed.env_json)))
-    command = build_exec_command(parsed.python, forwarded_args)
+    command = build_exec_command(parsed.python, forwarded_args, agent_bridge=parsed.agent_bridge)
     if os.name == "nt":
         completed = subprocess.run(command, env=env, check=False)
         return int(completed.returncode)
