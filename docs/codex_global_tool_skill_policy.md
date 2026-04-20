@@ -81,8 +81,17 @@ For global Codex hook additions, promote one hook at a time:
 
 1. `syntax_check`
 2. `edit_quality`
-3. `visual_verify`
-4. `commit_guard`
+3. `visual_verify` as an opt-in staged profile
+4. `commit_guard` as an opt-in staged profile
+
+Global-safe native hook profile:
+- `syntax_check`
+- `edit_quality`
+
+Staged-only native hook profiles:
+- `visual_stage`
+- `commit_stage`
+- `full_stage`
 
 Each hook should pass:
 - direct unit tests

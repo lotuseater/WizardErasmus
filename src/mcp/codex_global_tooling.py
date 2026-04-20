@@ -32,6 +32,14 @@ HOOK_DEFINITIONS: dict[str, dict[str, Any]] = {
     },
 }
 
+HOOK_PROFILES: dict[str, list[str]] = {
+    "global_safe": ["syntax_check", "edit_quality"],
+    "quality_only": ["syntax_check", "edit_quality"],
+    "visual_stage": ["syntax_check", "edit_quality", "visual_verify"],
+    "commit_stage": ["syntax_check", "edit_quality", "commit_guard"],
+    "full_stage": ["syntax_check", "edit_quality", "visual_verify", "commit_guard"],
+}
+
 
 def repo_skill_dirs(source_root: Path | None = None) -> list[Path]:
     root = source_root or SKILLS_ROOT
@@ -100,10 +108,35 @@ def build_hooks_config(
     return {"hooks": hooks}
 
 
+def resolve_enabled_hooks(
+    *,
+    enabled_hooks: list[str] | None = None,
+    profile: str = "",
+) -> list[str]:
+    selected: list[str] = []
+    seen: set[str] = set()
+    if profile:
+        profile_hooks = HOOK_PROFILES.get(profile)
+        if profile_hooks is None:
+            raise ValueError(f"unknown native hook profile: {profile}")
+        for hook_name in profile_hooks:
+            if hook_name not in seen:
+                selected.append(hook_name)
+                seen.add(hook_name)
+    for hook_name in enabled_hooks or []:
+        if hook_name not in HOOK_DEFINITIONS:
+            raise ValueError(f"unknown native hook: {hook_name}")
+        if hook_name not in seen:
+            selected.append(hook_name)
+            seen.add(hook_name)
+    return selected
+
+
 def install_hooks(
     *,
     hooks_path: Path,
-    enabled_hooks: list[str],
+    enabled_hooks: list[str] | None = None,
+    profile: str = "",
     python_executable: str,
     backup_dir: Path | None = None,
 ) -> Path:
@@ -113,7 +146,8 @@ def install_hooks(
         backup_target.mkdir(parents=True, exist_ok=True)
         backup_path = backup_target / f"{hooks_path.name}.backup"
         shutil.copy2(hooks_path, backup_path)
-    payload = build_hooks_config(enabled_hooks, python_executable=python_executable)
+    resolved = resolve_enabled_hooks(enabled_hooks=enabled_hooks, profile=profile)
+    payload = build_hooks_config(resolved, python_executable=python_executable)
     hooks_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     return hooks_path
 
@@ -133,4 +167,16 @@ def read_hooks_summary(hooks_path: Path) -> dict[str, Any]:
                 for item in entries
                 if isinstance(item, dict)
             ]
-    return {"exists": True, "events": summary}
+    commands: dict[str, list[str]] = {}
+    if isinstance(hooks, dict):
+        for event, entries in hooks.items():
+            if not isinstance(entries, list):
+                continue
+            commands[event] = []
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                for hook_entry in item.get("hooks", []):
+                    if isinstance(hook_entry, dict) and isinstance(hook_entry.get("command"), str):
+                        commands[event].append(hook_entry["command"])
+    return {"exists": True, "events": summary, "commands": commands}

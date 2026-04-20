@@ -21,6 +21,19 @@ def test_build_hooks_config_for_syntax_check_contains_expected_matcher():
     assert "syntax_check_hook.py" in command
 
 
+def test_resolve_enabled_hooks_profile_expands_global_safe():
+    resolved = tooling.resolve_enabled_hooks(profile="global_safe")
+    assert resolved == ["syntax_check", "edit_quality"]
+
+
+def test_resolve_enabled_hooks_profile_and_explicit_dedup():
+    resolved = tooling.resolve_enabled_hooks(
+        profile="global_safe",
+        enabled_hooks=["edit_quality", "visual_verify"],
+    )
+    assert resolved == ["syntax_check", "edit_quality", "visual_verify"]
+
+
 def test_install_skills_copies_selected_skill(tmp_path: Path):
     target = tmp_path / "skills"
     installed = tooling.install_skills(target_root=target, selected=["repo-triage"])
@@ -43,3 +56,11 @@ def test_install_hooks_writes_backup_when_file_exists(tmp_path: Path):
     payload = json.loads(hooks_path.read_text(encoding="utf-8"))
     assert "PostToolUse" in payload["hooks"]
     assert (backup_dir / "hooks.json.backup").exists()
+
+
+def test_read_hooks_summary_includes_commands(tmp_path: Path):
+    hooks_path = tmp_path / "hooks.json"
+    hooks_path.write_text(json.dumps(tooling.build_hooks_config(["syntax_check"], python_executable=sys.executable)), encoding="utf-8")
+    summary = tooling.read_hooks_summary(hooks_path)
+    assert "PostToolUse" in summary["events"]
+    assert any("syntax_check_hook.py" in command for command in summary["commands"]["PostToolUse"])

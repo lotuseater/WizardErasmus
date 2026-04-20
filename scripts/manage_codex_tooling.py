@@ -44,7 +44,8 @@ def cmd_install_skills(args: argparse.Namespace) -> int:
 
 def cmd_build_hooks(args: argparse.Namespace) -> int:
     enabled = [item.strip() for item in args.hooks.split(",") if item.strip()]
-    payload = tooling.build_hooks_config(enabled, python_executable=sys.executable)
+    resolved = tooling.resolve_enabled_hooks(enabled_hooks=enabled, profile=args.profile)
+    payload = tooling.build_hooks_config(resolved, python_executable=sys.executable)
     output = Path(args.output).expanduser()
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
@@ -59,6 +60,7 @@ def cmd_install_hooks(args: argparse.Namespace) -> int:
     tooling.install_hooks(
         hooks_path=target,
         enabled_hooks=enabled,
+        profile=args.profile,
         python_executable=sys.executable,
         backup_dir=backup_dir,
     )
@@ -69,6 +71,11 @@ def cmd_install_hooks(args: argparse.Namespace) -> int:
 def cmd_inspect_hooks(args: argparse.Namespace) -> int:
     summary = tooling.read_hooks_summary(Path(args.hooks_path).expanduser())
     print(json.dumps(summary, indent=2))
+    return 0
+
+
+def cmd_list_hook_profiles(_: argparse.Namespace) -> int:
+    print(json.dumps(tooling.HOOK_PROFILES, indent=2))
     return 0
 
 
@@ -86,11 +93,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     build_hooks = sub.add_parser("build-hooks", help="Write a hooks.json payload without installing it")
     build_hooks.add_argument("--hooks", default="syntax_check", help="Comma-separated native hook names")
+    build_hooks.add_argument("--profile", default="", help="Named native hook profile")
     build_hooks.add_argument("--output", required=True)
     build_hooks.set_defaults(func=cmd_build_hooks)
 
     install_hooks = sub.add_parser("install-hooks", help="Install native Codex hooks into ~/.codex/hooks.json")
     install_hooks.add_argument("--hooks", default="syntax_check", help="Comma-separated native hook names")
+    install_hooks.add_argument("--profile", default="", help="Named native hook profile")
     install_hooks.add_argument("--hooks-path", default=str(_default_hooks_path()))
     install_hooks.add_argument("--backup-dir", default="")
     install_hooks.set_defaults(func=cmd_install_hooks)
@@ -98,6 +107,9 @@ def build_parser() -> argparse.ArgumentParser:
     inspect_hooks = sub.add_parser("inspect-hooks", help="Summarize the installed ~/.codex/hooks.json")
     inspect_hooks.add_argument("--hooks-path", default=str(_default_hooks_path()))
     inspect_hooks.set_defaults(func=cmd_inspect_hooks)
+
+    list_profiles = sub.add_parser("list-hook-profiles", help="List managed native hook profiles")
+    list_profiles.set_defaults(func=cmd_list_hook_profiles)
     return parser
 
 
