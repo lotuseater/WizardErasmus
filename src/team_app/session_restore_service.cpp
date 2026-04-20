@@ -1010,10 +1010,13 @@ std::string SessionRestoreService::buildSnapshot(const SnapshotContext& context)
 
 std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRestoreState(
     const LoadRestoreContext& context) const {
+    std::string stage = "initial";
+    try {
     if (context.state_path.empty()) {
         return std::nullopt;
     }
 
+    stage = "open";
     std::ifstream input(context.state_path, std::ios::binary);
     if (!input) {
         return std::nullopt;
@@ -1021,20 +1024,24 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
 
     json payload;
     try {
+        stage = "parse";
         payload = json::parse(
             std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>()));
     } catch (...) {
         return std::nullopt;
     }
 
+    stage = "sidecars";
     if (payload.contains("payload_sidecars") && payload["payload_sidecars"].is_object()) {
         const auto load_sidecar = [&](std::string_view key) {
             auto it = payload["payload_sidecars"].find(std::string(key));
             if (it == payload["payload_sidecars"].end() || !it->is_object()) {
                 return;
             }
+            const std::string default_sidecar_path =
+                wideToUtf8Portable(restoreSidecarPath(context.state_path, key).wstring());
             const std::filesystem::path sidecar_path = std::filesystem::u8path(
-                it->value("path", restoreSidecarPath(context.state_path, key).u8string()));
+                it->value("path", default_sidecar_path));
             const auto sidecar = readJsonFile(sidecar_path);
             if (!sidecar.has_value()) {
                 return;
@@ -1048,8 +1055,12 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
             }
         };
         load_sidecar("summary_payload");
+        load_sidecar("chat_lines");
+        load_sidecar("tree_agents");
+        load_sidecar("processes");
     }
 
+    stage = "restore_header";
     RestoreData data;
     data.wf.erana_enabled = context.erana_enabled;
     data.restored_shutdown_state = classifyPersistedShutdownState(
@@ -1091,6 +1102,7 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
         wf.session_title = context.derive_session_title(wf.current_task_utf8, wf.target_project_path);
     }
     {
+        stage = "run_mode";
         const std::string run_mode = toLowerCopy(payload.value("team_mode", std::string{"full"}));
         if (run_mode == "agent") {
             wf.run_mode = TeamRunMode::Agent;
@@ -1100,6 +1112,7 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
             wf.run_mode = TeamRunMode::Full;
         }
     }
+    stage = "basic_fields";
     wf.erasmus_plan = payload.value("erasmus_plan", std::string{});
     wf.erasmus_history = payload.value("erasmus_history", std::string{});
     wf.fenrus_history = payload.value("fenrus_history", std::string{});
@@ -1136,6 +1149,7 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
     wf.last_activity_detail = payload.value("last_activity_detail", std::string{});
     wf.recent_result_summary = payload.value("recent_result_summary", std::string{});
 
+    stage = "erana_advice";
     wf.erana_advice_by_scope.clear();
     if (payload.contains("erana_advice_by_scope") && payload["erana_advice_by_scope"].is_object()) {
         for (auto it = payload["erana_advice_by_scope"].begin();
@@ -1147,6 +1161,7 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
         }
     }
 
+    stage = "deferred_follow_up_notes";
     wf.deferred_follow_up_notes.clear();
     if (payload.contains("deferred_follow_up_notes") &&
         payload["deferred_follow_up_notes"].is_array()) {
@@ -1157,6 +1172,7 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
         }
     }
 
+    stage = "follow_up_items";
     wf.follow_up_items.clear();
     if (payload.contains("follow_up_items") && payload["follow_up_items"].is_object()) {
         for (auto it = payload["follow_up_items"].begin();
@@ -1166,6 +1182,7 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
         }
     }
 
+    stage = "interventions";
     wf.interventions.clear();
     if (payload.contains("interventions") && payload["interventions"].is_object()) {
         for (auto it = payload["interventions"].begin();
@@ -1175,11 +1192,13 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
         }
     }
 
+    stage = "active_plan_draft";
     wf.active_plan_draft.reset();
     if (payload.contains("active_plan_draft") && payload["active_plan_draft"].is_object()) {
         wf.active_plan_draft = planDraftFromJson(payload["active_plan_draft"]);
     }
 
+    stage = "workstreams";
     wf.workstreams.clear();
     if (payload.contains("workstreams") && payload["workstreams"].is_object()) {
         for (auto it = payload["workstreams"].begin();
@@ -1189,6 +1208,7 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
         }
     }
 
+    stage = "task_nodes";
     wf.task_nodes.clear();
     if (payload.contains("task_nodes") && payload["task_nodes"].is_object()) {
         for (auto it = payload["task_nodes"].begin();
@@ -1198,6 +1218,7 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
         }
     }
 
+    stage = "review_gates";
     wf.review_gates.clear();
     if (payload.contains("review_gates") && payload["review_gates"].is_object()) {
         for (auto it = payload["review_gates"].begin();
@@ -1207,6 +1228,7 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
         }
     }
 
+    stage = "inspection_state";
     if (payload.contains("inspection_state") && payload["inspection_state"].is_object()) {
         wf.inspection_state = runInspectionStateFromJson(payload["inspection_state"]);
     } else {
@@ -1214,6 +1236,7 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
     }
     wf.next_workflow_object_id = payload.value("next_workflow_object_id", 0);
 
+    stage = "selection";
     data.current_tab = payload.value("current_tab", 0);
     data.selected_agent_id = payload.value("selected_agent_id", std::string{});
     data.selected_terminal_agent_id =
@@ -1225,6 +1248,7 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
         ? launchProfileFromJson(payload["default_profile"], context.launch_profile_from_json)
         : LaunchProfile{};
 
+    stage = "agent_overrides";
     data.agent_overrides.clear();
     if (payload.contains("agent_overrides") && payload["agent_overrides"].is_object()) {
         for (auto it = payload["agent_overrides"].begin();
@@ -1237,6 +1261,7 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
         }
     }
 
+    stage = "fenrus_selection";
     std::string fenrus_selection = toLowerCopy(trimCopy(
         payload.value("fenrus_launcher_selection", std::string{})));
     if (!fenrus_selection.empty() && fenrus_selection != "default") {
@@ -1248,6 +1273,7 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
         data.fenrus_launcher_override = it->second.preset;
     }
 
+    stage = "tree_agents";
     wf.tree_agents.clear();
     if (payload.contains("tree_agents") && payload["tree_agents"].is_array()) {
         for (const auto& item : payload["tree_agents"]) {
@@ -1258,6 +1284,7 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
         wf.tree_agents.push_back({kEranaId, L"Erana", "overseer", "waiting", {}});
     }
 
+    stage = "chat_lines";
     wf.chat_lines.clear();
     if (payload.contains("chat_lines") && payload["chat_lines"].is_array()) {
         for (const auto& line : payload["chat_lines"]) {
@@ -1268,6 +1295,7 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
         payload.value("current_session_chat_start_index", static_cast<size_t>(0)),
         wf.chat_lines.size());
 
+    stage = "worker_finished";
     wf.worker_finished.clear();
     if (payload.contains("worker_finished") && payload["worker_finished"].is_object()) {
         for (auto it = payload["worker_finished"].begin();
@@ -1277,6 +1305,7 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
         }
     }
 
+    stage = "last_completed_response";
     wf.last_completed_response.clear();
     if (payload.contains("last_completed_response") &&
         payload["last_completed_response"].is_object()) {
@@ -1287,6 +1316,7 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
         }
     }
 
+    stage = "worker_subplans";
     wf.worker_subplan_states.clear();
     if (payload.contains("worker_subplan_states") &&
         payload["worker_subplan_states"].is_object()) {
@@ -1297,6 +1327,7 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
         }
     }
 
+    stage = "completion_reviews";
     wf.completion_review_states.clear();
     if (payload.contains("completion_review_states") &&
         payload["completion_review_states"].is_object()) {
@@ -1307,6 +1338,7 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
         }
     }
 
+    stage = "worker_redirects";
     wf.worker_redirects_without_progress.clear();
     if (payload.contains("worker_redirects_without_progress") &&
         payload["worker_redirects_without_progress"].is_object()) {
@@ -1317,6 +1349,7 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
         }
     }
 
+    stage = "worker_progress_markers";
     wf.worker_progress_marker_at_redirect.clear();
     if (payload.contains("worker_progress_marker_at_redirect") &&
         payload["worker_progress_marker_at_redirect"].is_object()) {
@@ -1327,6 +1360,7 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
         }
     }
 
+    stage = "worker_transcript_sizes";
     wf.worker_transcript_size_at_redirect.clear();
     if (payload.contains("worker_transcript_size_at_redirect") &&
         payload["worker_transcript_size_at_redirect"].is_object()) {
@@ -1337,6 +1371,7 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
         }
     }
 
+    stage = "worker_redirect_instruction";
     wf.worker_last_redirect_instruction.clear();
     if (payload.contains("worker_last_redirect_instruction") &&
         payload["worker_last_redirect_instruction"].is_object()) {
@@ -1347,6 +1382,7 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
         }
     }
 
+    stage = "leader_transcript_sizes";
     wf.leader_transcript_size_at_note.clear();
     if (payload.contains("leader_transcript_size_at_note") &&
         payload["leader_transcript_size_at_note"].is_object()) {
@@ -1357,6 +1393,7 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
         }
     }
 
+    stage = "leader_last_peer_note";
     wf.leader_last_peer_note.clear();
     if (payload.contains("leader_last_peer_note") &&
         payload["leader_last_peer_note"].is_object()) {
@@ -1367,6 +1404,7 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
         }
     }
 
+    stage = "token_metrics";
     wf.token_metrics = {};
     if (payload.contains("token_metrics") && payload["token_metrics"].is_object()) {
         const auto& metrics = payload["token_metrics"];
@@ -1383,6 +1421,7 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
         wf.token_metrics.subworker_escalations = metrics.value("subworker_escalations", 0);
     }
 
+    stage = "pending_resumes";
     wf.pending_agent_resumes.clear();
     wf.legacy_prompt_tags.clear();
     wf.legacy_prompt_agents.clear();
@@ -1410,6 +1449,7 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
         }
     }
 
+    stage = "legacy_prompt_processes";
     if (payload.contains("legacy_prompt_processes") &&
         payload["legacy_prompt_processes"].is_object()) {
         for (auto it = payload["legacy_prompt_processes"].begin();
@@ -1422,6 +1462,7 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
         }
     }
 
+    stage = "processes";
     data.session_states.clear();
     if (payload.contains("processes") && payload["processes"].is_array()) {
         data.session_states.reserve(payload["processes"].size());
@@ -1434,6 +1475,9 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
         payload.value("prompt_edit", std::string{}));
     data.terminal_input_text = payload.value("terminal_input", std::string{});
     return data;
+    } catch (const std::exception& ex) {
+        throw std::runtime_error("loadRestoreState(" + stage + "): " + ex.what());
+    }
 }
 
 SessionRestoreService::ReplayRestoreResult SessionRestoreService::replayRestoreSessions(
@@ -1632,8 +1676,10 @@ void SessionRestoreService::refreshRecentRestoreEntries(RefreshContext context) 
                 std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>()));
             RecentRestoreEntry entry;
             entry.state_path = state_path;
+            const std::string default_run_dir =
+                wideToUtf8Portable(state_path.parent_path().wstring());
             entry.run_dir =
-                std::filesystem::u8path(state.value("run_artifact_dir", state_path.parent_path().u8string()));
+                std::filesystem::u8path(state.value("run_artifact_dir", default_run_dir));
             entry.session_id = state.value("session_id", std::string{});
             entry.session_title = state.value("session_title", std::string{});
             entry.task_excerpt = tailExcerpt(state.value("current_task", std::string{}), 180);
@@ -2163,7 +2209,7 @@ void SessionRestoreService::writeRestorableSessionState(const PersistWriteContex
     json main_state = state;
     json sidecars = json::object();
 
-    const auto extract_sidecar = [&](std::string_view key) -> json {
+    const auto move_sidecar_payload = [&](std::string_view key) -> json {
         json payload = json();
         auto it = main_state.find(std::string(key));
         if (it != main_state.end()) {
@@ -2171,6 +2217,18 @@ void SessionRestoreService::writeRestorableSessionState(const PersistWriteContex
             main_state.erase(it);
         }
         return payload;
+    };
+
+    const auto persist_sidecar = [&](std::string_view key, const json& payload) {
+        const auto path = restoreSidecarPath(context.restore_state_path, key);
+        if ((payload.is_array() && payload.empty()) ||
+            (payload.is_object() && payload.empty()) ||
+            payload.is_null()) {
+            removeIfExists(path);
+            return;
+        }
+        writeJsonAtomic(path, payload);
+        attachSidecarRef(sidecars, key, path, payload);
     };
 
     json summary_payload = json::object();
@@ -2193,6 +2251,11 @@ void SessionRestoreService::writeRestorableSessionState(const PersistWriteContex
     } else {
         removeIfExists(restoreSidecarPath(context.restore_state_path, "summary_payload"));
     }
+
+    persist_sidecar("chat_lines", move_sidecar_payload("chat_lines"));
+    persist_sidecar("tree_agents", move_sidecar_payload("tree_agents"));
+    persist_sidecar("processes", move_sidecar_payload("processes"));
+
     if (!sidecars.empty()) {
         main_state["payload_sidecars"] = std::move(sidecars);
     } else {

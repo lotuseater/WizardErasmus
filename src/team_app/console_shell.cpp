@@ -780,88 +780,100 @@ bool ConsoleShell::dispatchTerminalInput(const std::string& agent_id,
 
 bool ConsoleShell::restoreSessionFromPath(const std::filesystem::path& path,
                                           bool /*interactive_request*/) {
-    auto data = restore_service_.loadRestoreState({
-        .state_path = path,
-        .current_tick_ms = steadyTickMs(),
-        .derive_session_title = [](const std::string& id, const std::string& task) {
-            return task.empty() ? id : normalizeWhitespace(task).substr(0, 80);
-        },
-        .launch_profile_from_json = [](const nlohmann::json& j) -> LaunchProfile {
-            return deserializeLaunchProfile(j);
-        },
-    });
+    std::string stage = "load";
+    try {
+        auto data = restore_service_.loadRestoreState({
+            .state_path = path,
+            .current_tick_ms = steadyTickMs(),
+            .derive_session_title = [](const std::string& id, const std::string& task) {
+                return task.empty() ? id : normalizeWhitespace(task).substr(0, 80);
+            },
+            .launch_profile_from_json = [](const nlohmann::json& j) -> LaunchProfile {
+                return deserializeLaunchProfile(j);
+            },
+        });
 
-    if (!data) {
-        return false;
-    }
-
-    const auto resolve_restored_agent_id = [&data](std::string_view process_id) {
-        if (auto it = data->wf.legacy_prompt_agents.find(std::string(process_id));
-            it != data->wf.legacy_prompt_agents.end()) {
-            return it->second;
+        if (!data) {
+            return false;
         }
 
-        std::vector<const TreeAgent*> flat;
-        flattenTreeAgents(data->wf.tree_agents, flat);
-        std::string best;
-        for (const TreeAgent* agent : flat) {
-            if (!agent) {
-                continue;
+        const auto resolve_restored_agent_id = [&data](std::string_view process_id) {
+            if (auto it = data->wf.legacy_prompt_agents.find(std::string(process_id));
+                it != data->wf.legacy_prompt_agents.end()) {
+                return it->second;
             }
-            if (process_id == agent->id ||
-                startsWith(process_id, agent->id + "-") ||
-                startsWith(process_id, agent->id + " ")) {
-                if (agent->id.size() > best.size()) {
-                    best = agent->id;
+
+            std::vector<const TreeAgent*> flat;
+            flattenTreeAgents(data->wf.tree_agents, flat);
+            std::string best;
+            for (const TreeAgent* agent : flat) {
+                if (!agent) {
+                    continue;
+                }
+                if (process_id == agent->id ||
+                    startsWith(process_id, agent->id + "-") ||
+                    startsWith(process_id, agent->id + " ")) {
+                    if (agent->id.size() > best.size()) {
+                        best = agent->id;
+                    }
                 }
             }
-        }
-        return best;
-    };
+            return best;
+        };
 
-    const auto replay = restore_service_.replayRestoreSessions({
-        .data = *data,
-        .current_tick_ms = steadyTickMs(),
-        .restore_runtime_session = {},
-        .resolve_agent_id_for_session = resolve_restored_agent_id,
-        .is_recoverable_failed_turn = [](std::string_view) { return false; },
-        .parse_validation_follow_up_task = [](std::string_view response) {
-            return parseValidationFollowUpTask(response);
-        },
-        .ensure_validation_follow_up_indicator =
-            [](std::string validation, std::string_view follow_up_task) {
-                return ensureValidationFollowUpIndicator(std::move(validation), follow_up_task);
+        stage = "replay";
+        const auto replay = restore_service_.replayRestoreSessions({
+            .data = *data,
+            .current_tick_ms = steadyTickMs(),
+            .restore_runtime_session = {},
+            .resolve_agent_id_for_session = resolve_restored_agent_id,
+            .is_recoverable_failed_turn = [](std::string_view) { return false; },
+            .parse_validation_follow_up_task = [](std::string_view response) {
+                return parseValidationFollowUpTask(response);
             },
-    });
+            .ensure_validation_follow_up_indicator =
+                [](std::string validation, std::string_view follow_up_task) {
+                    return ensureValidationFollowUpIndicator(std::move(validation), follow_up_task);
+                },
+        });
 
-    wf_ = std::move(data->wf);
-    default_profile_ = data->default_profile;
-    agent_overrides_ = std::move(data->agent_overrides);
-    fenrus_launcher_override_ = data->fenrus_launcher_override;
-    selected_agent_id_ = data->selected_agent_id;
-    selected_terminal_agent_id_ = data->selected_terminal_agent_id;
-    terminal_show_low_signal_ = data->terminal_show_low_signal;
-    wf_.last_restore_state_persist_tick = 0;
-    preview_dirty_ = true;
-    refreshRecentRestoreEntries();
-    const bool has_live_runtime_sessions = host_ && !host_->allSessions().empty();
-    const bool needs_task_restart =
-        !has_live_runtime_sessions &&
-        wf_.pending_agent_resumes.empty() &&
-        !trimCopy(wf_.current_task_utf8).empty() &&
-        (wf_.phase == Phase::Planning || wf_.phase == Phase::Execution) &&
-        countTreeAgents(wf_.tree_agents) > 0;
-    if (needs_task_restart) {
-        const std::string task = wf_.current_task_utf8;
-        startTask(task);
+        stage = "apply";
+        wf_ = std::move(data->wf);
+        default_profile_ = data->default_profile;
+        agent_overrides_ = std::move(data->agent_overrides);
+        fenrus_launcher_override_ = data->fenrus_launcher_override;
+        selected_agent_id_ = data->selected_agent_id;
+        selected_terminal_agent_id_ = data->selected_terminal_agent_id;
+        terminal_show_low_signal_ = data->terminal_show_low_signal;
+        wf_.last_restore_state_persist_tick = 0;
+        preview_dirty_ = true;
+
+        stage = "recent";
+        refreshRecentRestoreEntries();
+        const bool has_live_runtime_sessions = host_ && !host_->allSessions().empty();
+        const bool needs_task_restart =
+            !has_live_runtime_sessions &&
+            wf_.pending_agent_resumes.empty() &&
+            !trimCopy(wf_.current_task_utf8).empty() &&
+            (wf_.phase == Phase::Planning || wf_.phase == Phase::Execution) &&
+            countTreeAgents(wf_.tree_agents) > 0;
+        if (needs_task_restart) {
+            stage = "restart";
+            const std::string task = wf_.current_task_utf8;
+            startTask(task);
+            return true;
+        }
+        if (!replay.restored_follow_up_task.empty()) {
+            stage = "follow_up";
+            startTask(replay.restored_follow_up_task);
+        } else if (!wf_.pending_agent_resumes.empty()) {
+            stage = "resume";
+            requestResumePendingAgentPrompts("System", false);
+        }
         return true;
+    } catch (const std::exception& ex) {
+        throw std::runtime_error("restoreSessionFromPath(" + stage + "): " + ex.what());
     }
-    if (!replay.restored_follow_up_task.empty()) {
-        startTask(replay.restored_follow_up_task);
-    } else if (!wf_.pending_agent_resumes.empty()) {
-        requestResumePendingAgentPrompts("System", false);
-    }
-    return true;
 }
 
 void ConsoleShell::persistRestorableSessionState(bool shutdown_snapshot) {

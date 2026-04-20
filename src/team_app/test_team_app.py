@@ -793,13 +793,18 @@ def load_restore_payload(restore_state_path: Path) -> dict:
     sidecars = payload.get("payload_sidecars") or {}
     if not isinstance(sidecars, dict):
         return payload
-    summary_sidecar = sidecars.get("summary_payload")
-    if isinstance(summary_sidecar, dict):
-        sidecar_path = Path(
-            summary_sidecar.get("path") or restore_sidecar_path(restore_state_path, "summary_payload")
-        )
-        if sidecar_path.exists():
-            payload.update(json.loads(sidecar_path.read_text(encoding="utf-8")))
+    for name in ("summary_payload", "chat_lines", "tree_agents", "processes"):
+        sidecar = sidecars.get(name)
+        if not isinstance(sidecar, dict):
+            continue
+        sidecar_path = Path(sidecar.get("path") or restore_sidecar_path(restore_state_path, name))
+        if not sidecar_path.exists():
+            continue
+        sidecar_payload = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        if name == "summary_payload" and isinstance(sidecar_payload, dict):
+            payload.update(sidecar_payload)
+        else:
+            payload[name] = sidecar_payload
     return payload
 
 
@@ -822,6 +827,13 @@ def write_restore_payload(restore_state_path: Path, payload: dict) -> None:
         write_sidecar("summary_payload", summary_payload)
     else:
         sidecars.pop("summary_payload", None)
+
+    for key in ("chat_lines", "tree_agents", "processes"):
+        value = payload.pop(key, None)
+        if value:
+            write_sidecar(key, value)
+        else:
+            sidecars.pop(key, None)
 
     if sidecars:
         payload["payload_sidecars"] = sidecars
