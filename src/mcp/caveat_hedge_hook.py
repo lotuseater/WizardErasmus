@@ -91,6 +91,30 @@ def _tail(text: str) -> str:
     return t[-TAIL_CHARS:]
 
 
+# Regex for content the matcher should IGNORE — quoted examples, code
+# fences, inline backticks, and block quotes. Matching inside these is
+# documentation of the anti-pattern, not the anti-pattern itself.
+# Order matters: longer structural forms first.
+_STRIP_PATTERNS = [
+    re.compile(r"```[\s\S]*?```", re.MULTILINE),     # fenced code blocks
+    re.compile(r"`[^`\n]*`"),                         # inline `code`
+    re.compile(r'"[^"\n]{1,200}"'),                   # "double quoted"
+    re.compile(r"'[^'\n]{1,200}'"),                   # 'single quoted'
+    re.compile(r"[“”][^“”\n]{1,200}[“”]"),            # smart quotes
+    re.compile(r"‘[^’\n]{1,200}’"),                   # smart single quotes
+    re.compile(r"^\s*>\s.*$", re.MULTILINE),          # > blockquote lines
+]
+
+
+def _strip_quotes_and_code(text: str) -> str:
+    """Remove quoted, backticked, and blockquoted content so the matcher
+    does not fire on the hook's own documentation."""
+    out = text
+    for pat in _STRIP_PATTERNS:
+        out = pat.sub("", out)
+    return out
+
+
 def _load_last_assistant(transcript_path: str) -> str:
     """Return the concatenated text of the most recent assistant turn."""
     if not transcript_path or not os.path.exists(transcript_path):
@@ -133,11 +157,13 @@ def _load_last_assistant(transcript_path: str) -> str:
 
 def _find_hedge(text: str) -> tuple[str, str] | None:
     """Return (matched_phrase, reason) or None."""
-    tail = _tail(text).lower()
+    tail = _tail(text)
     if not tail:
         return None
+    # Ignore quoted examples and code — those are documentation, not hedges.
+    scanned = _strip_quotes_and_code(tail).lower()
     for pattern, reason in HEDGE_PATTERNS:
-        m = re.search(pattern, tail)
+        m = re.search(pattern, scanned)
         if m:
             return (m.group(0), reason)
     return None
