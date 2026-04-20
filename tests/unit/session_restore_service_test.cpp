@@ -6,6 +6,7 @@
 #include <fstream>
 #include <mutex>
 #include <optional>
+#include <thread>
 
 #include <nlohmann/json.hpp>
 
@@ -1198,6 +1199,74 @@ TEST(SessionRestoreServiceTest, PersistWritesBulkyPayloadSidecarsAndLoadsThemBac
     EXPECT_EQ(restored->wf.chat_lines.front().text, L"Large chat payload line");
     ASSERT_EQ(restored->session_states.size(), 1u);
     EXPECT_EQ(restored->wf.project_summary, "This project summary should live in a sidecar.");
+}
+
+TEST(SessionRestoreServiceTest, PersistSkipsUnchangedSidecarWrites) {
+    const auto dir = uniqueTempDir("wizard_session_restore_skip_unchanged");
+    const ScopedEnvVar run_root_env("WIZARD_TEAM_APP_RUN_ARTIFACT_ROOT", dir.string());
+    const auto run_dir = dir / "runs" / "session";
+    const auto state_path = run_dir / "session_restore.json";
+
+    team_app::SessionRestoreService service;
+    team_app::TeamWorkflowState wf;
+    wf.session_id = "sess-skip-unchanged";
+    wf.current_task_utf8 = "Keep hot restore writes cheap when nothing changed.";
+    wf.session_title = "Skip Unchanged Writes";
+    wf.project_summary = "Large summary payload for sidecar stability.";
+    wf.chat_lines.push_back(team_app::ChatLine{L"System", L"Stable chat payload", 0, false});
+    wf.tree_agents.push_back({"worker-1", L"Worker 1", "worker", "running", {}});
+
+    MutableHost host;
+    team_app::runtime::SessionSnapshot snapshot;
+    snapshot.id = "worker-1-session";
+    snapshot.role = "worker";
+    snapshot.label = L"Worker 1";
+    snapshot.status = team_app::runtime::SessionStatus::Running;
+    snapshot.output_buffer = "worker output";
+    host.add(std::move(snapshot));
+
+    std::mutex chat_mutex;
+    const std::map<std::string, LaunchProfile> agent_overrides;
+    const std::optional<LaunchPreset> fenrus_launcher_override = std::nullopt;
+    const LaunchProfile default_profile{};
+    const team_app::SessionRestoreService::PersistContext persist_context{
+        .wf = wf,
+        .host = host,
+        .chat_mutex = chat_mutex,
+        .agent_overrides = agent_overrides,
+        .fenrus_launcher_override = fenrus_launcher_override,
+        .fenrus_launcher_follows_shared_profile = false,
+        .run_artifact_dir = run_dir,
+        .restore_state_path = state_path,
+        .default_profile = default_profile,
+        .current_tab = 0,
+        .current_session_chat_start_index = 0,
+        .selected_agent_id = "worker-1",
+        .selected_terminal_agent_id = "worker-1",
+        .terminal_show_low_signal = false,
+        .chat_input_text = {},
+        .terminal_input_text = {},
+        .current_phase_label = [] { return std::string("execution"); },
+        .launch_profile_to_json = [](const LaunchProfile&) { return json::object(); },
+        .resolve_agent_id_for_session = [](std::string_view session_id) {
+            return std::string(session_id);
+        },
+    };
+
+    service.persistRestorableSessionState(persist_context, false);
+    const json persisted = readJsonFileForTest(state_path);
+    const auto summary_path = std::filesystem::u8path(
+        persisted["payload_sidecars"]["summary_payload"].value("path", std::string{}));
+    const auto chat_path = std::filesystem::u8path(
+        persisted["payload_sidecars"]["chat_lines"].value("path", std::string{}));
+    const auto summary_time_before = std::filesystem::last_write_time(summary_path);
+    const auto chat_time_before = std::filesystem::last_write_time(chat_path);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    service.persistRestorableSessionState(persist_context, false);
+
+    EXPECT_EQ(std::filesystem::last_write_time(summary_path), summary_time_before);
+    EXPECT_EQ(std::filesystem::last_write_time(chat_path), chat_time_before);
 }
 
 TEST(SessionRestoreServiceTest, SnapshotUsesBeaconInstanceIdsForSelfAndActiveInstances) {

@@ -60,9 +60,20 @@ void removeIfExists(const std::filesystem::path& path) {
     std::filesystem::remove(path, ec);
 }
 
-void writeJsonAtomic(const std::filesystem::path& path, const json& payload) {
+bool writeTextAtomicIfChanged(const std::filesystem::path& path, const std::string& serialized) {
     if (path.empty()) {
-        return;
+        return false;
+    }
+    {
+        std::ifstream existing(path, std::ios::binary);
+        if (existing) {
+            const std::string current(
+                (std::istreambuf_iterator<char>(existing)),
+                std::istreambuf_iterator<char>());
+            if (current == serialized) {
+                return false;
+            }
+        }
     }
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
@@ -70,7 +81,7 @@ void writeJsonAtomic(const std::filesystem::path& path, const json& payload) {
     tmp += ".tmp";
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        out << sanitizeJsonForDump(payload).dump(2);
+        out << serialized;
     }
     std::filesystem::rename(tmp, path, ec);
     if (ec) {
@@ -78,6 +89,17 @@ void writeJsonAtomic(const std::filesystem::path& path, const json& payload) {
         ec.clear();
         std::filesystem::rename(tmp, path, ec);
     }
+    return true;
+}
+
+bool writeJsonAtomic(const std::filesystem::path& path,
+                     const json& payload,
+                     int indent = 2) {
+    if (path.empty()) {
+        return false;
+    }
+    const std::string serialized = sanitizeJsonForDump(payload).dump(indent);
+    return writeTextAtomicIfChanged(path, serialized);
 }
 
 std::optional<json> readJsonFile(const std::filesystem::path& path) {
@@ -2161,19 +2183,7 @@ void SessionRestoreService::writeRestorableSessionState(const PersistWriteContex
 
     const auto recent_index_path = sharedRecentSessionIndexPath();
     const auto write_recent_index = [&](const json& entries) {
-        std::error_code ec;
-        std::filesystem::create_directories(recent_index_path.parent_path(), ec);
-        auto tmp = recent_index_path;
-        tmp += ".tmp";
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        out << sanitizeJsonForDump(entries).dump(2);
-        out.close();
-        std::filesystem::rename(tmp, recent_index_path, ec);
-        if (ec) {
-            std::filesystem::remove(recent_index_path, ec);
-            ec.clear();
-            std::filesystem::rename(tmp, recent_index_path, ec);
-        }
+        writeJsonAtomic(recent_index_path, entries, -1);
     };
 
     const auto load_recent_index = [&]() -> json {
@@ -2227,7 +2237,7 @@ void SessionRestoreService::writeRestorableSessionState(const PersistWriteContex
             removeIfExists(path);
             return;
         }
-        writeJsonAtomic(path, payload);
+        writeJsonAtomic(path, payload, -1);
         attachSidecarRef(sidecars, key, path, payload);
     };
 
@@ -2246,7 +2256,7 @@ void SessionRestoreService::writeRestorableSessionState(const PersistWriteContex
     }
     if (!summary_payload.empty()) {
         const auto path = restoreSidecarPath(context.restore_state_path, "summary_payload");
-        writeJsonAtomic(path, summary_payload);
+        writeJsonAtomic(path, summary_payload, -1);
         attachSidecarRef(sidecars, "summary_payload", path, summary_payload);
     } else {
         removeIfExists(restoreSidecarPath(context.restore_state_path, "summary_payload"));
@@ -2264,7 +2274,7 @@ void SessionRestoreService::writeRestorableSessionState(const PersistWriteContex
 
     std::error_code ec;
     std::filesystem::create_directories(context.restore_state_path.parent_path(), ec);
-    writeJsonAtomic(context.restore_state_path, main_state);
+    writeJsonAtomic(context.restore_state_path, main_state, 2);
 
     json entries = load_recent_index();
     json kept = json::array();
