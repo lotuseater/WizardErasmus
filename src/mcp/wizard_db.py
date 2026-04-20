@@ -2798,7 +2798,118 @@ def consolidate_memories(db_path: str = None) -> dict:
     except Exception as exc:
         stats["schema_induction"] = {"error": str(exc)}
 
+    # 6. M2 (memory_system_audit_2026_04_20.md): auto-invoke memory_audit
+    #    so orphan / stale / duplicate warnings surface on every consolidate
+    #    run instead of requiring a separate manual call. Bounded sample_size
+    #    keeps it cheap; path-existence check catches stale refs that would
+    #    otherwise bias recall scoring.
+    try:
+        stats["audit"] = memory_audit(
+            sample_size=10, check_paths=True, db_path=db_path
+        )
+    except Exception as exc:
+        stats["audit"] = {"error": str(exc)}
+
     return stats
+
+
+def sync_memory_index(index_path: str = None, db_path: str = None) -> dict:
+    """M2 (memory_system_audit_2026_04_20.md): return a drift diff for
+    MEMORY.md.
+
+    Compares the index file's link targets against the .md files present
+    on disk in the memory directory and (best-effort) against the DB.
+    Returns:
+        {
+          "index_path": "...",
+          "index_entries": [...],         # "- [title](file.md) — hook" lines
+          "duplicate_entries": [           # same target appears twice
+              {"target": "file.md", "line_numbers": [18, 72]}
+          ],
+          "missing_files": [               # index references a file that
+              "feedback_foo.md"            # doesn't exist on disk
+          ],
+          "orphan_files": [                # .md file not referenced in index
+              "notes_scratch.md"
+          ],
+        }
+
+    Idempotent and read-only — computes and returns the diff but does NOT
+    rewrite MEMORY.md. Caller decides whether to apply.
+    """
+    import os as _os
+    import re as _re
+
+    result: dict = {
+        "index_path": "",
+        "index_entries": 0,
+        "duplicate_entries": [],
+        "missing_files": [],
+        "orphan_files": [],
+    }
+
+    if not index_path:
+        # Default: the current session's MEMORY.md under ~/.claude/projects/.
+        candidate = _os.environ.get("CLAUDE_PROJECT_DIR") or _os.getcwd()
+        safe = candidate.replace(":", "-").replace("\\", "-").replace("/", "-")
+        default = _os.path.join(
+            _os.path.expanduser("~"),
+            ".claude",
+            "projects",
+            f"C--{safe.lstrip('-')}",
+            "memory",
+            "MEMORY.md",
+        )
+        index_path = default
+
+    result["index_path"] = index_path
+    if not _os.path.isfile(index_path):
+        result["error"] = f"index file not found: {index_path}"
+        return result
+
+    memory_dir = _os.path.dirname(index_path)
+    # Parse index: one link per line like `- [Title](target.md) — hook`.
+    link_re = _re.compile(r"\(([^)]+\.md)\)")
+    targets_by_line: list[tuple[int, str]] = []
+    try:
+        with open(index_path, "r", encoding="utf-8") as f:
+            for lineno, line in enumerate(f, start=1):
+                m = link_re.search(line)
+                if not m:
+                    continue
+                target = m.group(1).strip()
+                if target:
+                    targets_by_line.append((lineno, target))
+    except OSError as exc:
+        result["error"] = f"read failed: {exc}"
+        return result
+
+    result["index_entries"] = len(targets_by_line)
+
+    # Duplicate: same target on more than one line.
+    by_target: dict[str, list[int]] = {}
+    for lineno, target in targets_by_line:
+        by_target.setdefault(target, []).append(lineno)
+    for target, lines in by_target.items():
+        if len(lines) > 1:
+            result["duplicate_entries"].append(
+                {"target": target, "line_numbers": lines}
+            )
+
+    # Missing: target referenced but file absent.
+    on_disk: set[str] = set()
+    try:
+        for name in _os.listdir(memory_dir):
+            if name.endswith(".md") and name != "MEMORY.md":
+                on_disk.add(name)
+    except OSError:
+        pass
+
+    referenced: set[str] = {t for _, t in targets_by_line}
+    result["missing_files"] = sorted(referenced - on_disk)
+    result["orphan_files"] = sorted(on_disk - referenced)
+
+    return result
 
 
 # ── Working memory operations ────────────────────────────────────────

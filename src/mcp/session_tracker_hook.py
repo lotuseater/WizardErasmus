@@ -410,6 +410,26 @@ def _auto_save_tool_outcome(tool_name: str, tool_input: dict, event: dict,
 
         title, content, keywords = _summarize_outcome(tool_name, output)
 
+        # M1 (memory_system_audit_2026_04_20.md): with proactive testing
+        # after every edit, smart_test/smart_build fire on every cycle
+        # and the "success" outcomes drown out genuine signal. Gate
+        # episodic saves to failure and neutral (= unclear/diagnostic)
+        # outcomes. Override with WIZARD_MEMORY_SAVE_ALL_OUTCOMES=1 if
+        # the older behavior is wanted for audit runs.
+        save_all = os.environ.get("WIZARD_MEMORY_SAVE_ALL_OUTCOMES") == "1"
+        if not save_all and ",success," in f",{keywords},":
+            # analyze_git_diff success is still worth saving when the
+            # content includes "flagged" (security warning) or "secret".
+            content_lower = content.lower()
+            high_signal_on_success = (
+                "flagged" in content_lower
+                or "secret" in content_lower
+                or "vulnerab" in content_lower
+                or "warning" in content_lower
+            )
+            if not high_signal_on_success:
+                return
+
         # Dedup window: 10 minutes
         now_ms = int(time.time() * 1000)
         dedup_ms = 10 * 60 * 1000

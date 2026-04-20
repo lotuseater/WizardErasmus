@@ -2541,6 +2541,22 @@ def tool_memory_audit(args):
     return {"status": "ok", **report}
 
 
+@tool("sync_memory_index",
+      "M2 (memory_system_audit_2026_04_20.md): inspect the MEMORY.md index "
+      "for drift — duplicate entries, links to missing files, and orphan "
+      ".md files on disk that aren't indexed. Read-only; returns the diff "
+      "so the caller decides whether to edit MEMORY.md. "
+      "AUTO-INVOKE when: user asks 'sync memory index', 'dedupe MEMORY.md', "
+      "or as part of memory_consolidate follow-ups.",
+      {"index_path": {"type": "string",
+                       "description": "Path to MEMORY.md (default: resolves under ~/.claude/projects for the current project)"}},
+      [])
+def tool_sync_memory_index(args):
+    index_path = (args.get("index_path") or "").strip() or None
+    report = db().sync_memory_index(index_path=index_path)
+    return {"status": "ok", **report}
+
+
 @tool("embed_memories",
       "Backfill embeddings for all memories. Run once after installing sentence-transformers. "
       "Enables semantic search: find 'DPI issue' when memory says 'display scaling problem'. "

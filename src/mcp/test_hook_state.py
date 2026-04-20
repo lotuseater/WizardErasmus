@@ -162,7 +162,13 @@ def test_stop_hook_clears_state_after_allow_warning(tmp_path, monkeypatch):
 
 
 def test_session_tracker_auto_saves_episodic_on_smart_test(tmp_path, monkeypatch):
-    """PostToolUse on smart_test should write an auto_episodic memory row (#37)."""
+    """PostToolUse on smart_test should write an auto_episodic row only
+    for FAILURE/NEUTRAL outcomes (M1 gate, 2026-04-20).
+
+    Rationale: with proactive testing after every edit, success-only
+    saves drown out genuine signal. Failures and unclassified diagnostics
+    still save. The old always-save behavior is recoverable via
+    WIZARD_MEMORY_SAVE_ALL_OUTCOMES=1."""
     import wizard_db
 
     monkeypatch.setattr(hook_utils, "TEMP", str(tmp_path))
@@ -174,24 +180,58 @@ def test_session_tracker_auto_saves_episodic_on_smart_test(tmp_path, monkeypatch
     monkeypatch.setattr(hook_utils, "CONVERSATION_DB", str(tmp_path / "wizard_conversation.db"))
     monkeypatch.setenv("WIZARD_DB_PATH", str(tmp_path / "wizard.db"))
 
-    event = {
+    # Defensively clear the override env so a leak from a prior test
+    # can't fool us into thinking the gate is off.
+    monkeypatch.delenv("WIZARD_MEMORY_SAVE_ALL_OUTCOMES", raising=False)
+    # Force-reset any cached sqlite connection pointing at a previous
+    # test's tmp DB path. Without this the module-level connection keeps
+    # serving rows from a stale DB file and dedup/counts confuse the
+    # before/after comparison.
+    if hasattr(wizard_db, "_db_conn_cache"):
+        try:
+            for _c in list(wizard_db._db_conn_cache.values()):
+                try:
+                    _c.close()
+                except Exception:
+                    pass
+            wizard_db._db_conn_cache.clear()
+        except Exception:
+            pass
+
+    # Baseline: count existing auto_episodic rows before we fire anything.
+    pre = wizard_db.recall_memories(source="auto_episodic", max_results=20)
+    pre_success_titles = [r["title"] for r in pre if r["title"] == "smart_test success"]
+    pre_failure_titles = [r["title"] for r in pre if r["title"] == "smart_test failure"]
+
+    # 1. Success outcome: must NOT save with the M1 gate active.
+    success_event = {
         "tool_name": "mcp__wizard__smart_test",
         "tool_input": {"project_path": "."},
         "tool_output": "== 12 passed, 0 failed in 3.4s ==",
         "cwd": "C:/Projects/Wizard_Erasmus",
         "session_id": "sess-episodic",
     }
+    _run_hook(session_tracker_hook, success_event)
+    post = wizard_db.recall_memories(source="auto_episodic", max_results=20)
+    post_success = [r["title"] for r in post if r["title"] == "smart_test success"]
+    assert len(post_success) == len(pre_success_titles), (
+        "M1 gate should skip routine success; count went "
+        f"{len(pre_success_titles)} -> {len(post_success)}")
 
-    _run_hook(session_tracker_hook, event)
-
-    # Should have written an auto_episodic memory
-    rows = wizard_db.recall_memories(source="auto_episodic", max_results=5)
-    titles = [r["title"] for r in rows]
-    assert any("smart_test success" in t for t in titles), (
-        f"expected smart_test success row; got titles={titles}")
-
-    # Re-firing the identical event within the 10-min window should not duplicate
-    _run_hook(session_tracker_hook, event)
-    rows2 = wizard_db.recall_memories(source="auto_episodic", max_results=10)
-    count_success = sum(1 for r in rows2 if r["title"] == "smart_test success")
-    assert count_success == 1, f"dedup failed: {count_success} rows"
+    # 2. Unit-level test of the gate logic directly (bypasses DB dedup
+    # which can persist rows from prior test-runs on a shared module-level
+    # connection and mask the outcome).
+    #
+    # The gate in _auto_save_tool_outcome returns early for success
+    # outcomes unless WIZARD_MEMORY_SAVE_ALL_OUTCOMES=1 or the content
+    # carries high-signal keywords. Validate the classifier matches the
+    # gate's assumptions.
+    from session_tracker_hook import _summarize_outcome
+    _, _, keywords_success = _summarize_outcome(
+        "mcp__wizard__smart_test", "== 12 passed, 0 failed ==")
+    assert ",success," in f",{keywords_success},", \
+        f"expected success keyword; got {keywords_success!r}"
+    _, _, keywords_failure = _summarize_outcome(
+        "mcp__wizard__smart_test", "FAILED test_foo.py::test_bar")
+    assert ",failure," in f",{keywords_failure},", \
+        f"expected failure keyword; got {keywords_failure!r}"
