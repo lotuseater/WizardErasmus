@@ -899,6 +899,51 @@ inline void appendUniqueScope(std::vector<std::string>& scopes, const std::strin
     }
 }
 
+inline bool isTinyConversationalTask(std::string text) {
+    text = toLowerCopy(normalizeWhitespace(std::move(text)));
+    if (text.empty()) {
+        return false;
+    }
+
+    std::string cleaned;
+    cleaned.reserve(text.size());
+    for (char ch : text) {
+        if (std::isalnum(static_cast<unsigned char>(ch)) != 0 ||
+            ch == ' ' || ch == '\'' || ch == '-') {
+            cleaned.push_back(ch);
+        }
+    }
+    cleaned = trimCopy(normalizeWhitespace(std::move(cleaned)));
+    if (cleaned.empty()) {
+        return false;
+    }
+
+    std::vector<std::string> tokens;
+    std::istringstream in(cleaned);
+    std::string token;
+    while (in >> token) {
+        tokens.push_back(token);
+        if (tokens.size() > 3) {
+            return false;
+        }
+    }
+    if (tokens.empty() || tokens.size() > 3) {
+        return false;
+    }
+
+    static const std::vector<std::string> kTinyPhrases = {
+        "hi", "hey", "hej", "hello", "yo", "sup", "hola", "ciao",
+        "good morning", "good afternoon", "good evening",
+        "how are you", "thanks", "thank you",
+    };
+    if (std::find(kTinyPhrases.begin(), kTinyPhrases.end(), cleaned) != kTinyPhrases.end()) {
+        return true;
+    }
+
+    return tokens.size() == 1 &&
+           std::find(kTinyPhrases.begin(), kTinyPhrases.end(), tokens.front()) != kTinyPhrases.end();
+}
+
 // ── Review/parsing enums and types ───────────────────────────────
 
 enum class ReviewDecision { Unknown, Approve, Revise };

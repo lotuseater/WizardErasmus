@@ -65,6 +65,11 @@ private:
     void clearSelectedAgentOverride();
     void setSelectedAgentLauncherPreset(LaunchPreset preset);
     void syncPrint(const std::string& text);
+    void appendChatLine(ChatLineRole role,
+                        const std::string& sender_utf8,
+                        const std::string& text_utf8,
+                        bool plan_related);
+    void persistVisibleStateSoon(bool force = false);
     void startBackgroundPoller();
     void stopBackgroundPoller();
     std::string readMultilineInput();
@@ -262,8 +267,11 @@ private:
 
     bool running_ = false;
     bool preview_dirty_ = true;
+    unsigned long long last_visible_state_persist_tick_ = 0;
     bool recent_restore_fallback_scanned_ = false;
     bool terminal_mode_active_ = false;
+    unsigned int wrapper_parent_pid_ = 0;
+    std::string wrapper_instance_id_;
 
     std::atomic<bool> poll_stop_{false};
     std::thread poll_thread_;

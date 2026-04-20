@@ -751,14 +751,14 @@ std::string TeamWorkflowController::currentPhaseLabel() const {
 }
 
 std::string TeamWorkflowController::synthesisAgentId() const {
-    if (s_.run_mode == TeamRunMode::Agent && !s_.simple_execution_agent.empty()) {
+    if (s_.run_mode == TeamRunMode::Simple && !s_.simple_execution_agent.empty()) {
         return s_.simple_execution_agent;
     }
     return s_.synthesis_agent_id.empty() ? std::string("erasmus") : s_.synthesis_agent_id;
 }
 
 std::string TeamWorkflowController::validationAgentId() const {
-    if (s_.run_mode == TeamRunMode::Agent && !s_.simple_execution_agent.empty()) {
+    if (s_.run_mode == TeamRunMode::Simple && !s_.simple_execution_agent.empty()) {
         return s_.simple_execution_agent;
     }
     return s_.validation_agent_id.empty() ? std::string("fenrus") : s_.validation_agent_id;

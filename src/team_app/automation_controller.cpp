@@ -653,6 +653,18 @@ json AutomationController::buildBeaconEntry(State state,
         latest_recent_restore_path = wf.recent_restore_entries.front().state_path.string();
     }
 
+    unsigned int wrapper_parent_pid = 0;
+    if (const char* env = std::getenv("WIZARD_TEAM_APP_GUI_WRAPPER_PARENT_PID")) {
+        try {
+            wrapper_parent_pid = static_cast<unsigned int>(std::stoul(trimCopy(std::string(env))));
+        } catch (...) {
+        }
+    }
+    const std::string wrapper_instance_id = trimCopy(
+        std::getenv("WIZARD_TEAM_APP_GUI_WRAPPER_INSTANCE_ID")
+            ? std::string(std::getenv("WIZARD_TEAM_APP_GUI_WRAPPER_INSTANCE_ID"))
+            : std::string{});
+
     return json{
         {"contract_version", contractVersion()},
         {"beacon_schema_version", beaconSchemaVersion()},
@@ -663,6 +675,8 @@ json AutomationController::buildBeaconEntry(State state,
         {"hwnd", static_cast<unsigned long long>(hwnd_value)},
         {"session_id", wf.session_id},
         {"session_title", wf.session_title},
+        {"wrapper_parent_pid", wrapper_parent_pid},
+        {"wrapper_instance_id", wrapper_instance_id},
         {"phase", delegate_.currentPhaseLabel()},
         {"current_task_state", json{
              {"phase", delegate_.currentPhaseLabel()},

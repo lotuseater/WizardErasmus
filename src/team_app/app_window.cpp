@@ -249,6 +249,9 @@ struct ActiveTeamAppInstance {
     unsigned long long started_at = 0;
     std::string instance_id;
     std::string session_id;
+    std::string automation_prefix;
+    unsigned int wrapper_parent_pid = 0;
+    std::string wrapper_instance_id;
     std::filesystem::path cmd_path;
     std::filesystem::path resp_path;
     std::filesystem::path events_path;
@@ -270,6 +273,11 @@ struct ConsoleRuntimeInspectResult {
     std::string error;
 };
 
+struct HiddenConsoleLaunchHandles {
+    HANDLE process = nullptr;
+    HANDLE job = nullptr;
+};
+
 struct ParsedAutomationInvokeAction {
     std::string key;
     json params = json::object();
@@ -285,6 +293,9 @@ std::optional<ActiveTeamAppInstance> parseActiveInstance(const json& entry) {
     out.started_at = entry.value("started_at", 0ULL);
     out.instance_id = entry.value("instance_id", std::string{});
     out.session_id = entry.value("session_id", std::string{});
+    out.automation_prefix = entry.value("automation_prefix", std::string{});
+    out.wrapper_parent_pid = entry.value("wrapper_parent_pid", 0u);
+    out.wrapper_instance_id = entry.value("wrapper_instance_id", std::string{});
     out.cmd_path = std::filesystem::u8path(entry.value("cmd_path", std::string{}));
     out.resp_path = std::filesystem::u8path(entry.value("resp_path", std::string{}));
     out.events_path = std::filesystem::u8path(entry.value("events_path", std::string{}));
@@ -573,6 +584,49 @@ unsigned long envDelayMs(const char* name) {
         return parsed;
     } catch (...) {
         return 0;
+    }
+}
+
+bool terminateProcessByPid(unsigned int pid, DWORD timeout_ms) {
+    if (pid == 0) {
+        return true;
+    }
+    HANDLE process = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+    if (!process) {
+        return !isProcessRunningPortable(pid);
+    }
+    TerminateProcess(process, 0);
+    WaitForSingleObject(process, timeout_ms);
+    CloseHandle(process);
+    return !isProcessRunningPortable(pid);
+}
+
+bool configureKillOnCloseJob(HANDLE job, std::string& error) {
+    if (!job) {
+        error = "failed to create job object";
+        return false;
+    }
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(job,
+                                 JobObjectExtendedLimitInformation,
+                                 &info,
+                                 sizeof(info))) {
+        error = "failed to configure kill-on-close job, win32=" +
+                std::to_string(static_cast<unsigned long>(GetLastError()));
+        return false;
+    }
+    return true;
+}
+
+void closeHiddenConsoleLaunchHandles(HiddenConsoleLaunchHandles& handles) {
+    if (handles.process) {
+        CloseHandle(handles.process);
+        handles.process = nullptr;
+    }
+    if (handles.job) {
+        CloseHandle(handles.job);
+        handles.job = nullptr;
     }
 }
 
@@ -883,9 +937,12 @@ bool launchHiddenTeamAppInstanceProcess(const std::filesystem::path& executable_
                                         const std::string& startup_follow_up,
                                         const std::string& startup_follow_up_agent,
                                         const std::string& automation_prefix,
+                                        const std::string& wrapper_instance_id,
+                                        unsigned int wrapper_parent_pid,
                                         const std::filesystem::path& artifact_dir,
                                         const std::filesystem::path& run_artifact_dir,
                                         const std::filesystem::path& run_artifact_root,
+                                        HiddenConsoleLaunchHandles* launch_handles,
                                         unsigned int* launched_pid,
                                         std::string& error) {
     if (executable_path.empty()) {
@@ -944,6 +1001,10 @@ bool launchHiddenTeamAppInstanceProcess(const std::filesystem::path& executable_
             run_artifact_root.wstring());
     }
     env_overrides.emplace(L"WIZARD_TEAM_APP_GUI_WRAPPER_CHILD", L"1");
+    env_overrides.emplace(L"WIZARD_TEAM_APP_GUI_WRAPPER_PARENT_PID",
+                          std::to_wstring(wrapper_parent_pid));
+    env_overrides.emplace(L"WIZARD_TEAM_APP_GUI_WRAPPER_INSTANCE_ID",
+                          utf8ToWideLocal(wrapper_instance_id));
     std::map<std::wstring, std::optional<std::wstring>> previous_env_values;
     for (const auto& [key, value] : env_overrides) {
         DWORD len = GetEnvironmentVariableW(key.c_str(), nullptr, 0);
@@ -982,11 +1043,39 @@ bool launchHiddenTeamAppInstanceProcess(const std::filesystem::path& executable_
         return false;
     }
 
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (!configureKillOnCloseJob(job, error)) {
+        TerminateProcess(pi.hProcess, 0);
+        WaitForSingleObject(pi.hProcess, 1000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        if (job) {
+            CloseHandle(job);
+        }
+        return false;
+    }
+    if (!AssignProcessToJobObject(job, pi.hProcess)) {
+        error = "failed to assign hidden console to job object, win32=" +
+                std::to_string(static_cast<unsigned long>(GetLastError()));
+        TerminateProcess(pi.hProcess, 0);
+        WaitForSingleObject(pi.hProcess, 1000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        CloseHandle(job);
+        return false;
+    }
+
     if (launched_pid) {
         *launched_pid = static_cast<unsigned int>(pi.dwProcessId);
     }
     CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
+    if (launch_handles) {
+        launch_handles->process = pi.hProcess;
+        launch_handles->job = job;
+    } else {
+        CloseHandle(pi.hProcess);
+        CloseHandle(job);
+    }
     return true;
 }
 
@@ -997,9 +1086,12 @@ ConsoleRuntimeLaunchResult launchAndAttachHiddenConsoleRuntime(
     const std::string& startup_follow_up,
     const std::string& startup_follow_up_agent,
     const std::string& automation_prefix,
+    const std::string& wrapper_instance_id,
+    unsigned int wrapper_parent_pid,
     const std::filesystem::path& artifact_dir,
     const std::filesystem::path& run_artifact_dir,
     const std::filesystem::path& run_artifact_root,
+    HiddenConsoleLaunchHandles* launch_handles,
     unsigned long timeout_ms) {
     ConsoleRuntimeLaunchResult result;
     if (!launchHiddenTeamAppInstanceProcess(executable_path,
@@ -1008,9 +1100,12 @@ ConsoleRuntimeLaunchResult launchAndAttachHiddenConsoleRuntime(
                                             startup_follow_up,
                                             startup_follow_up_agent,
                                             automation_prefix,
+                                            wrapper_instance_id,
+                                            wrapper_parent_pid,
                                             artifact_dir,
                                             run_artifact_dir,
                                             run_artifact_root,
+                                            launch_handles,
                                             &result.launched_pid,
                                             result.error)) {
         return result;
@@ -7081,6 +7176,9 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     wf_.leader_last_peer_note.clear();
 
     wf_.run_mode = teamRunModeFromComboIndex(ComboBox_GetCurSel(team_mode_combo_));
+    if (team_app::isTinyConversationalTask(wf_.current_task_utf8)) {
+        wf_.run_mode = TeamRunMode::Agent;
+    }
     default_profile_ = buildProfileFromToolbar(false);
 
     wf_.tree_agents.clear();
@@ -7164,8 +7262,26 @@ void AppWindow::initializeConsoleWrapperMode() {
     console_runtime_launch_failed_ = false;
     console_runtime_launch_inflight_ = true;
     startup_requests_completed_ = false;
+    console_wrapper_instance_id_ =
+        automation_prefix_ + "_" + std::to_string(currentProcessIdPortable()) + "_" +
+        std::to_string(static_cast<unsigned long long>(GetTickCount64()));
+    console_runtime_child_prefix_ = trimCopy(automation_prefix_).empty()
+        ? std::string("_auto_gui_wrapper_console")
+        : trimCopy(automation_prefix_) + "_console";
     setStatusText(0, L"Starting hidden console runtime...");
     appendRunLogEvent("console_wrapper_launch_started");
+
+    for (const auto& instance : readActiveTeamAppInstances()) {
+        if (instance.pid == currentProcessIdPortable()) {
+            continue;
+        }
+        if (trimCopy(instance.automation_prefix) != console_runtime_child_prefix_) {
+            continue;
+        }
+        appendRunLogEvent("console_wrapper_stale_child_cleanup",
+                          "pid=" + std::to_string(instance.pid));
+        terminateProcessByPid(instance.pid, 1000);
+    }
 
     const std::filesystem::path console_path = teamAppConsoleBinaryPathPortable();
     const std::filesystem::path restore_path = requested_restore_path_;
@@ -7173,6 +7289,8 @@ void AppWindow::initializeConsoleWrapperMode() {
     const std::string startup_follow_up = startup_follow_up_prompt_;
     const std::string startup_follow_up_agent = startup_follow_up_agent_id_;
     const std::string automation_prefix = automation_prefix_;
+    const std::string wrapper_instance_id = console_wrapper_instance_id_;
+    const unsigned int wrapper_parent_pid = currentProcessIdPortable();
     const std::filesystem::path artifact_dir = artifact_dir_;
     const std::filesystem::path run_artifact_dir = run_artifact_dir_;
     const std::filesystem::path run_artifact_root = defaultRunArtifactRoot();
@@ -7186,9 +7304,12 @@ void AppWindow::initializeConsoleWrapperMode() {
                  startup_follow_up,
                  startup_follow_up_agent,
                  automation_prefix,
+                 wrapper_instance_id,
+                 wrapper_parent_pid,
                  artifact_dir,
                  run_artifact_dir,
                  run_artifact_root]() {
+        HiddenConsoleLaunchHandles handles;
         const ConsoleRuntimeLaunchResult result = launchAndAttachHiddenConsoleRuntime(
             console_path,
             restore_path,
@@ -7196,14 +7317,21 @@ void AppWindow::initializeConsoleWrapperMode() {
             startup_follow_up,
             startup_follow_up_agent,
             automation_prefix,
+            wrapper_instance_id,
+            wrapper_parent_pid,
             artifact_dir,
             run_artifact_dir,
             run_artifact_root,
+            &handles,
             15000);
         nlohmann::json payload{
             {"ok", result.ok},
             {"launched_pid", result.launched_pid},
             {"error", result.error},
+            {"process_handle", static_cast<unsigned long long>(
+                reinterpret_cast<uintptr_t>(handles.process))},
+            {"job_handle", static_cast<unsigned long long>(
+                reinterpret_cast<uintptr_t>(handles.job))},
         };
         if (result.ok) {
             payload["instance_id"] = effectiveInstanceId(result.instance);
@@ -7231,6 +7359,13 @@ void AppWindow::pollConsoleRuntimeLaunch() {
     console_runtime_launch_inflight_ = false;
     const nlohmann::json result = console_runtime_launch_future_.get();
     if (!result.value("ok", false)) {
+        HiddenConsoleLaunchHandles handles{
+            reinterpret_cast<HANDLE>(static_cast<uintptr_t>(
+                result.value("process_handle", 0ULL))),
+            reinterpret_cast<HANDLE>(static_cast<uintptr_t>(
+                result.value("job_handle", 0ULL))),
+        };
+        closeHiddenConsoleLaunchHandles(handles);
         console_runtime_launch_failed_ = true;
         const std::string error = result.value("error", std::string("unknown launch failure"));
         addChatLine(L"System",
@@ -7244,6 +7379,10 @@ void AppWindow::pollConsoleRuntimeLaunch() {
     }
 
     console_runtime_pid_ = result.value("pid", 0u);
+    console_runtime_process_handle_ = reinterpret_cast<HANDLE>(
+        static_cast<uintptr_t>(result.value("process_handle", 0ULL)));
+    console_runtime_job_handle_ = reinterpret_cast<HANDLE>(
+        static_cast<uintptr_t>(result.value("job_handle", 0ULL)));
     console_runtime_instance_id_ = result.value("instance_id", std::string{});
     console_runtime_session_id_ = result.value("session_id", std::string{});
     console_runtime_cmd_path_ = std::filesystem::u8path(result.value("cmd_path", std::string{}));
@@ -7269,33 +7408,35 @@ bool AppWindow::launchOwnedConsoleRuntime(std::string& error) {
     error.clear();
     const std::filesystem::path console_path = teamAppConsoleBinaryPathPortable();
     unsigned int launched_pid = 0;
+    HiddenConsoleLaunchHandles handles;
     if (!launchHiddenTeamAppInstanceProcess(console_path,
                                             requested_restore_path_,
                                             startup_initial_prompt_,
                                             startup_follow_up_prompt_,
                                             startup_follow_up_agent_id_,
                                             automation_prefix_,
+                                            console_wrapper_instance_id_,
+                                            currentProcessIdPortable(),
                                             artifact_dir_,
                                             run_artifact_dir_,
                                             defaultRunArtifactRoot(),
+                                            &handles,
                                             &launched_pid,
                                             error)) {
         return false;
     }
 
     if (!attachConsoleRuntimeByPid(launched_pid, 15000, error)) {
-        HANDLE process = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, launched_pid);
-        if (process) {
-            TerminateProcess(process, 0);
-            WaitForSingleObject(process, 1000);
-            CloseHandle(process);
-        }
+        terminateProcessByPid(launched_pid, 1000);
+        closeHiddenConsoleLaunchHandles(handles);
         return false;
     }
 
     owns_console_runtime_ = true;
     console_runtime_connected_ = true;
     console_runtime_pid_ = launched_pid;
+    console_runtime_process_handle_ = handles.process;
+    console_runtime_job_handle_ = handles.job;
     startup_initial_prompt_.clear();
     startup_follow_up_prompt_.clear();
     startup_follow_up_agent_id_.clear();
@@ -7837,6 +7978,13 @@ void AppWindow::syncConsoleStartupProfileFromUi() {
 
 void AppWindow::closeOwnedConsoleRuntime() {
     if (!owns_console_runtime_ || console_runtime_pid_ == 0) {
+        HiddenConsoleLaunchHandles handles{
+            console_runtime_process_handle_,
+            console_runtime_job_handle_,
+        };
+        closeHiddenConsoleLaunchHandles(handles);
+        console_runtime_process_handle_ = nullptr;
+        console_runtime_job_handle_ = nullptr;
         return;
     }
 
@@ -7857,14 +8005,21 @@ void AppWindow::closeOwnedConsoleRuntime() {
     }
 
     if (isProcessRunningPortable(console_runtime_pid_)) {
-        HANDLE process =
-            OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, console_runtime_pid_);
-        if (process) {
-            TerminateProcess(process, 0);
-            WaitForSingleObject(process, 1000);
-            CloseHandle(process);
+        if (console_runtime_process_handle_) {
+            TerminateProcess(console_runtime_process_handle_, 0);
+            WaitForSingleObject(console_runtime_process_handle_, 1000);
+        } else {
+            terminateProcessByPid(console_runtime_pid_, 1000);
         }
     }
+
+    HiddenConsoleLaunchHandles handles{
+        console_runtime_process_handle_,
+        console_runtime_job_handle_,
+    };
+    closeHiddenConsoleLaunchHandles(handles);
+    console_runtime_process_handle_ = nullptr;
+    console_runtime_job_handle_ = nullptr;
 
     owns_console_runtime_ = false;
     console_runtime_connected_ = false;

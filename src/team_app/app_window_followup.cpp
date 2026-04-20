@@ -755,6 +755,19 @@ void AppWindow::onValidationDone(const std::string& validation) {
     }
     updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
     updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
+    const std::string executor_id = synthesisAgentId();
+    if (!executor_id.empty()) {
+        if (auto it = wf_.last_completed_response.find(executor_id);
+            it != wf_.last_completed_response.end() && !trimCopy(it->second).empty()) {
+            COLORREF color = kTextColor;
+            if (executor_id == "erasmus") {
+                color = kErasmusColor;
+            } else if (executor_id == "fenrus") {
+                color = kFenrusColor;
+            }
+            addChatLine(toWide(team_app::displayNameForAgentIdUtf8(executor_id)), toWide(it->second), color);
+        }
+    }
     addChatLine(L"System", L"Task complete. Summary is available in the Summary tab.", kDimText);
     if (!wf_.deferred_follow_up_notes.empty()) {
         addChatLine(

@@ -116,6 +116,20 @@ std::string providerNameForAgent(const std::string& agent_id, const LaunchProfil
     return launchPresetNamePortable(profile.preset);
 }
 
+std::uint32_t colorForChatRole(ChatLineRole role) {
+    switch (role) {
+    case ChatLineRole::System:  return 0x00F4E6D6;
+    case ChatLineRole::Erasmus: return 0x00FFE800;
+    case ChatLineRole::Fenrus:  return 0x0046D0FF;
+    case ChatLineRole::Erana:   return 0x00B685FF;
+    case ChatLineRole::Worker:  return 0x00A0D9FF;
+    case ChatLineRole::Error:   return 0x005A5AFF;
+    case ChatLineRole::User:    return 0x00FFC4BE;
+    case ChatLineRole::Dim:     return 0x00A28D7E;
+    }
+    return 0x00F4E6D6;
+}
+
 std::string jsonStringField(const nlohmann::json& payload,
                             std::initializer_list<const char*> keys) {
     for (const char* key : keys) {
@@ -216,6 +230,16 @@ int ConsoleShell::run(int argc, char** argv) {
         std::getenv("WIZARD_TEAM_APP_TEMP_DIR") != nullptr ||
         std::getenv("WIZARD_TEAM_APP_ARTIFACT_DIR") != nullptr ||
         std::getenv("WIZARD_TEAM_APP_GUI_WRAPPER_CHILD") != nullptr;
+    if (const char* env = std::getenv("WIZARD_TEAM_APP_GUI_WRAPPER_PARENT_PID")) {
+        try {
+            wrapper_parent_pid_ = static_cast<unsigned int>(std::stoul(trimCopy(std::string(env))));
+        } catch (...) {
+            wrapper_parent_pid_ = 0;
+        }
+    }
+    if (const char* env = std::getenv("WIZARD_TEAM_APP_GUI_WRAPPER_INSTANCE_ID")) {
+        wrapper_instance_id_ = trimCopy(std::string(env));
+    }
 
     std::vector<std::string> scripted_commands;
     std::string restore_path;
@@ -612,6 +636,9 @@ void ConsoleShell::cmdTerminal(const std::string& args) {
 
 void ConsoleShell::startTask(const std::string& task_text) {
     wf_.current_task_utf8 = task_text;
+    if (isTinyConversationalTask(task_text)) {
+        wf_.run_mode = TeamRunMode::Agent;
+    }
     wf_.target_project_path = inferTaskProjectPath(task_text, std::filesystem::current_path());
     wf_.local_environment_note = wf_.target_project_path.empty()
         ? std::string{}
@@ -986,6 +1013,36 @@ void ConsoleShell::syncPrint(const std::string& text) {
     std::cout << std::flush;
 }
 
+void ConsoleShell::appendChatLine(ChatLineRole role,
+                                  const std::string& sender_utf8,
+                                  const std::string& text_utf8,
+                                  bool plan_related) {
+    std::lock_guard lock(chat_mutex_);
+    wf_.chat_lines.push_back(ChatLine{
+        .sender = utf8ToWidePortable(sender_utf8),
+        .text = utf8ToWidePortable(text_utf8),
+        .color = colorForChatRole(role),
+        .plan_related = plan_related,
+    });
+    preview_dirty_ = true;
+}
+
+void ConsoleShell::persistVisibleStateSoon(bool force) {
+    if (!host_ || restore_state_path_.empty()) {
+        return;
+    }
+    const unsigned long long now_tick = steadyTickMs();
+    constexpr unsigned long long kMinPersistGapMs = 250ULL;
+    if (!force &&
+        last_visible_state_persist_tick_ != 0 &&
+        now_tick > last_visible_state_persist_tick_ &&
+        now_tick - last_visible_state_persist_tick_ < kMinPersistGapMs) {
+        return;
+    }
+    persistRestorableSessionState(false);
+    last_visible_state_persist_tick_ = wf_.last_restore_state_persist_tick;
+}
+
 void ConsoleShell::enterTerminalMode(const std::string& agent_id) {
     selected_agent_id_ = agent_id;
     selected_terminal_agent_id_ = agent_id;
@@ -1137,6 +1194,18 @@ void ConsoleShell::startBackgroundPoller() {
                 persistRestorableSessionState(false);
             }
             automation_controller_.poll(automationState(), wf_);
+            if (wrapper_parent_pid_ != 0 &&
+                !isProcessRunningPortable(wrapper_parent_pid_)) {
+                onRunLogEvent(
+                    "wrapper_parent_exited",
+                    "parent_pid=" + std::to_string(wrapper_parent_pid_) +
+                        " instance=" + (wrapper_instance_id_.empty()
+                                            ? std::string("<unknown>")
+                                            : wrapper_instance_id_));
+                running_ = false;
+                poll_stop_.store(true, std::memory_order_relaxed);
+                continue;
+            }
 
             // Periodic stall recovery — without this the child orchestrator
             // only runs recoverStalledAgents when the user (or automation)
@@ -1348,8 +1417,10 @@ void ConsoleShell::printAgentTree(const std::vector<AgentPreview>& agents, int i
 
 // ── WorkflowDelegate implementation ──────────────────────────────
 
-void ConsoleShell::onChatLine(ChatLineRole, const std::string& sender_utf8,
-                              const std::string& text_utf8, bool) {
+void ConsoleShell::onChatLine(ChatLineRole role, const std::string& sender_utf8,
+                              const std::string& text_utf8, bool plan_related) {
+    appendChatLine(role, sender_utf8, text_utf8, plan_related);
+    persistVisibleStateSoon();
     if (terminal_mode_active_) {
         return;
     }
@@ -1376,10 +1447,12 @@ void ConsoleShell::onAgentStatusChanged(const std::string& agent_id, const std::
     TreeAgent* agent = findTreeAgentMutable(wf_.tree_agents, agent_id);
     if (agent) agent->status = new_status;
     preview_dirty_ = true;
+    persistVisibleStateSoon();
 }
 
 void ConsoleShell::onPhaseChanged(Phase, Phase new_phase, const std::string& reason) {
     (void)new_phase;
+    persistVisibleStateSoon(new_phase == Phase::Complete);
     if (terminal_mode_active_) {
         return;
     }
@@ -1394,7 +1467,10 @@ void ConsoleShell::onStatusBarUpdate(int, const std::string& text_utf8) {
     syncPrint("[status] " + text_utf8);
 }
 
-void ConsoleShell::onTreeRefreshNeeded() { preview_dirty_ = true; }
+void ConsoleShell::onTreeRefreshNeeded() {
+    preview_dirty_ = true;
+    persistVisibleStateSoon();
+}
 void ConsoleShell::onTerminalTabsChanged() { preview_dirty_ = true; }
 void ConsoleShell::onTeamPlanRefreshNeeded() { preview_dirty_ = true; }
 
@@ -2076,6 +2152,36 @@ void ConsoleShell::onValidationDone(const std::string& response) {
     }
 
     ctrl_.setPhase(Phase::Complete, "validation_done");
+    if (wf_.run_mode == TeamRunMode::Simple && !wf_.simple_execution_agent.empty()) {
+        wf_.worker_finished[wf_.simple_execution_agent] = true;
+        ctrl_.updateAgentStatus(wf_.simple_execution_agent, "done");
+    }
+    ctrl_.updateAgentStatus("erasmus", ctrl_.leaderBaselineStatus("erasmus"));
+    ctrl_.updateAgentStatus("fenrus", ctrl_.leaderBaselineStatus("fenrus"));
+    const std::string executor_id = ctrl_.synthesisAgentId();
+    if (!executor_id.empty()) {
+        auto it = wf_.last_completed_response.find(executor_id);
+        if (it != wf_.last_completed_response.end() && !trimCopy(it->second).empty()) {
+            ChatLineRole role = ChatLineRole::Worker;
+            if (executor_id == "erasmus") {
+                role = ChatLineRole::Erasmus;
+            } else if (executor_id == "fenrus") {
+                role = ChatLineRole::Fenrus;
+            }
+            appendChatLine(role, displayNameForAgentIdUtf8(executor_id), it->second, false);
+        }
+    }
+    appendChatLine(ChatLineRole::Dim,
+                   "System",
+                   "Task complete. Summary is available in the Summary tab.",
+                   false);
+    if (!wf_.deferred_follow_up_notes.empty()) {
+        appendChatLine(ChatLineRole::Dim,
+                       "System",
+                       "Deferred follow-up notes are queued in TEAM_PLAN.md for the next run.",
+                       true);
+    }
+    persistVisibleStateSoon(true);
     syncPrint("[validation] Passed. Task complete.");
 }
 

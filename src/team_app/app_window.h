@@ -684,9 +684,13 @@ private:
     unsigned int console_runtime_pid_ = 0;
     std::string console_runtime_instance_id_;
     std::string console_runtime_session_id_;
+    std::string console_runtime_child_prefix_;
+    std::string console_wrapper_instance_id_;
     std::filesystem::path console_runtime_cmd_path_;
     std::filesystem::path console_runtime_resp_path_;
     std::filesystem::path console_runtime_events_path_;
+    HANDLE console_runtime_process_handle_ = nullptr;
+    HANDLE console_runtime_job_handle_ = nullptr;
     std::string console_summary_text_;
     std::string console_last_snapshot_payload_;
     std::string console_last_chat_payload_;

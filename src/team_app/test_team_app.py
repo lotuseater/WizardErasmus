@@ -5323,6 +5323,8 @@ class TestTeamChatFollowUps(TimeoutTestCase):
 
 
 class TestGuiConsoleWrapper(TimeoutTestCase):
+    CONSOLE_EXE = ROOT / "build" / "wizard_team_app_console.exe"
+
     def setUp(self):
         super().setUp()
         reset_shared_recent_index()
@@ -5427,6 +5429,92 @@ class TestGuiConsoleWrapper(TimeoutTestCase):
         finally:
             if proc.poll() is None:
                 kill_app(proc)
+            clean_auto_files(prefix)
+            clean_auto_files(child_prefix)
+
+    def test_force_killing_gui_also_kills_hidden_console(self):
+        prefix = make_automation_prefix("gui_wrapper_force_kill")
+        proc = launch_app(automation_prefix=prefix)
+        child_prefix = f"{prefix}_console"
+        try:
+            child_entry = wait_for_active_instance(
+                lambda entry: entry.get("automation_prefix") == child_prefix,
+                PIPELINE_TIMEOUT,
+                "hidden console runtime never appeared in the beacon",
+            )
+            subprocess.run(
+                ["taskkill", "/F", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+            proc.wait(timeout=SHORT_TIMEOUT)
+            wait_for_process_exit(
+                int(child_entry["pid"]),
+                PIPELINE_TIMEOUT,
+                "hidden console runtime survived force-killing the GUI wrapper",
+            )
+        finally:
+            if proc.poll() is None:
+                kill_app(proc)
+            clean_auto_files(prefix)
+            clean_auto_files(child_prefix)
+
+    def test_gui_launch_cleans_up_stale_hidden_console_with_same_prefix(self):
+        if not self.CONSOLE_EXE.exists():
+            raise unittest.SkipTest(
+                f"{self.CONSOLE_EXE} not built; run cmake --build build first"
+            )
+
+        prefix = make_automation_prefix("gui_wrapper_stale_child_cleanup")
+        child_prefix = f"{prefix}_console"
+        stale_artifact_dir = artifact_dir_for(child_prefix) / "stale_child" / "transient"
+        stale_run_dir = run_artifact_dir_for(child_prefix) / "stale_child" / "runs"
+        stale_artifact_dir.mkdir(parents=True, exist_ok=True)
+        stale_run_dir.mkdir(parents=True, exist_ok=True)
+
+        stale_env = os.environ.copy()
+        stale_env["WIZARD_TEAM_APP_AUTOMATION_PREFIX"] = child_prefix
+        stale_env["WIZARD_TEAM_APP_HEADLESS_PROMPTS"] = "1"
+        stale_env["WIZARD_TEAM_APP_KEEP_AUTOMATION_ARTIFACTS"] = "1"
+        stale_env["WIZARD_TEAM_APP_TEMP_DIR"] = str(stale_artifact_dir)
+        stale_env["WIZARD_TEAM_APP_RUN_ARTIFACT_DIR"] = str(stale_run_dir)
+        stale_env["WIZARD_TEAM_APP_RUN_ARTIFACT_ROOT"] = str(shared_run_artifact_root())
+        stale_env["WIZARD_TEAM_APP_GUI_WRAPPER_CHILD"] = "1"
+        stale_env["WIZARD_TEAM_APP_GUI_WRAPPER_PARENT_PID"] = str(os.getpid())
+        stale_env["WIZARD_TEAM_APP_GUI_WRAPPER_INSTANCE_ID"] = "legacy_stale_console"
+        stale_proc = subprocess.Popen(
+            [str(self.CONSOLE_EXE)],
+            cwd=str(ROOT),
+            env=stale_env,
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+        )
+        proc = None
+        try:
+            stale_entry = wait_for_active_instance(
+                lambda entry: entry.get("pid") == stale_proc.pid,
+                PIPELINE_TIMEOUT,
+                "stale hidden console never appeared in the beacon",
+            )
+            self.assertEqual(stale_entry.get("automation_prefix"), child_prefix)
+
+            proc = launch_app(automation_prefix=prefix)
+            new_child = wait_for_active_instance(
+                lambda entry: entry.get("automation_prefix") == child_prefix and entry.get("pid") != stale_proc.pid,
+                PIPELINE_TIMEOUT,
+                "new hidden console runtime never appeared after stale-child cleanup",
+            )
+            wait_for_process_exit(
+                stale_proc.pid,
+                PIPELINE_TIMEOUT,
+                "stale hidden console survived GUI startup cleanup",
+            )
+            self.assertNotEqual(new_child.get("pid"), stale_proc.pid)
+        finally:
+            if proc is not None and proc.poll() is None:
+                kill_app(proc)
+            if stale_proc.poll() is None:
+                kill_app(stale_proc, cooldown=0.0)
             clean_auto_files(prefix)
             clean_auto_files(child_prefix)
 
@@ -5562,6 +5650,62 @@ class TestGuiConsoleWrapper(TimeoutTestCase):
             clean_auto_files(prefix)
             clean_auto_files(f"{prefix}_console")
 
+    def test_gui_hej_completion_persists_final_visible_state(self):
+        """Regression: short agent-mode runs must flush final visible state to
+        the hidden console restore payload immediately instead of leaving the
+        saved chat/tree frozen in validation."""
+        prefix = make_automation_prefix("hej_complete")
+        proc = launch_app(automation_prefix=prefix, keep_artifacts=True)
+        client = AutomationClient(prefix)
+        restore_state_path = run_artifact_dir_for(f"{prefix}_console") / "session_restore.json"
+        try:
+            wait_for_active_instance(
+                lambda entry: entry.get("automation_prefix") == f"{prefix}_console",
+                PIPELINE_TIMEOUT,
+                "hidden console runtime never appeared in the beacon",
+            )
+            configure_fake_codex_backend(client)
+            self.assertEqual(client.ui_set_text("prompt", "hej")["status"], "ok")
+            self.assertEqual(client.ui_click("go")["status"], "ok")
+
+            wait_for_active_instance(
+                lambda item: item.get("automation_prefix") == f"{prefix}_console"
+                and item.get("phase") == "complete",
+                PIPELINE_TIMEOUT,
+                "hidden console runtime never reached complete in the beacon",
+            )
+
+            deadline = time.time() + 5.0
+            payload = {}
+            while time.time() < deadline:
+                payload = load_restore_payload(restore_state_path)
+                if payload.get("phase") == "complete":
+                    break
+                time.sleep(POLL_INTERVAL)
+
+            self.assertEqual(payload.get("phase"), "complete")
+            self.assertEqual(payload.get("team_mode"), "agent")
+            self.assertEqual(payload.get("validation_agent_id"), "fenrus")
+            self.assertEqual(payload.get("synthesis_agent_id"), "erasmus")
+            self.assertEqual(
+                sorted((payload.get("last_completed_response") or {}).keys()),
+                ["erasmus", "fenrus"],
+            )
+
+            tree_agents = payload.get("tree_agents") or []
+            self.assertTrue(tree_agents, "restore payload did not persist any visible agents")
+            self.assertEqual(tree_agents[0].get("id"), "erasmus")
+            self.assertEqual(tree_agents[0].get("status"), "complete")
+
+            chat_lines = payload.get("chat_lines") or []
+            chat_texts = [line.get("text", "") for line in chat_lines]
+            self.assertIn("Fenrus is reviewing Erasmus's final result.", chat_texts)
+            self.assertIn("Validation complete. VERDICT: PASS", chat_texts)
+            self.assertIn("Task complete. Summary is available in the Summary tab.", chat_texts)
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            clean_auto_files(f"{prefix}_console")
 
 class TestConsoleShellInteractive(TimeoutTestCase):
     """Regression tests for the standalone `wizard_team_app_console.exe`.
