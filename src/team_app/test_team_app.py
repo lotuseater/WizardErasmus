@@ -5451,6 +5451,55 @@ class TestGuiConsoleWrapper(TimeoutTestCase):
             clean_auto_files(prefix)
             clean_auto_files(f"{prefix}_console")
 
+    def test_gui_hej_kickoff_advances_phase_to_execution(self):
+        """Regression: a trivial "hej" kickoff must advance the workflow beyond
+        planning. Prior bug: ConsoleShell::dispatchPromptToRuntime passed the
+        real prompt to requestAgentSession as the initial prompt, which made
+        AgentProcess::spawn queue it under the auto-generated
+        "<id>-bootstrap" tag. handleCompletedPrompt has no handler for that
+        tag, so the plan response was recorded but phase never advanced past
+        planning — user saw "Erasmus planning" forever while the agent's
+        terminal showed "turn completed"."""
+        prefix = make_automation_prefix("hej_advance")
+        proc = launch_app(automation_prefix=prefix)
+        client = AutomationClient(prefix)
+        try:
+            wait_for_active_instance(
+                lambda entry: entry.get("automation_prefix") == f"{prefix}_console",
+                PIPELINE_TIMEOUT,
+                "hidden console runtime never appeared in the beacon",
+            )
+            # fake_codex matches the live bug's transport (ConPty + codex exec)
+            configure_fake_codex_backend(client)
+            self.assertEqual(client.ui_set_text("prompt", "hej")["status"], "ok")
+            self.assertEqual(client.ui_click("go")["status"], "ok")
+
+            child = AutomationClient(f"{prefix}_console")
+            deadline = time.time() + PIPELINE_TIMEOUT
+            advanced = False
+            stuck_states = []
+            while time.time() < deadline:
+                try:
+                    snap = child.snapshot()
+                except TimeoutError:
+                    time.sleep(POLL_INTERVAL)
+                    continue
+                phase = snap.get("phase")
+                if phase in ("execution", "synthesis", "validation", "complete"):
+                    advanced = True
+                    break
+                stuck_states.append(phase)
+                time.sleep(POLL_INTERVAL)
+            self.assertTrue(
+                advanced,
+                f"phase never advanced past planning (observed: {stuck_states[-5:]}) — "
+                f"the 'erasmus-bootstrap' tag regression may have returned",
+            )
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            clean_auto_files(f"{prefix}_console")
+
 
 class TestConsoleShellInteractive(TimeoutTestCase):
     """Regression tests for the standalone `wizard_team_app_console.exe`.

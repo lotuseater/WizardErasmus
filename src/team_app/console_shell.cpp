@@ -1993,15 +1993,31 @@ bool ConsoleShell::dispatchPromptToRuntime(const std::string& agent_id,
                                             const std::string& role,
                                             const std::string& cwd,
                                             bool fresh_context,
-                                            bool) {
+                                            bool prioritize) {
     runtime::Session* session = host_ ? host_->findLatestSessionByPrefix(agent_id) : nullptr;
     if (session && !fresh_context) {
-        auto result = session->queuePrompt({prompt, tag, true, false});
+        auto result = session->queuePrompt({prompt, tag, true, prioritize});
         return result.ok();
     }
+    // Creating a new session: passing `prompt` as the initial prompt would
+    // make `AgentProcess::spawn` queue it under the auto-generated
+    // "<id>-bootstrap" tag, which handleCompletedPrompt has no handler for —
+    // the completion arrives, last_completed_response is updated, but no
+    // phase advancement is triggered (erasmus-plan / worker-N-plan branches
+    // never fire), so the workflow stalls in "planning". Create the session
+    // with an empty initial prompt and then queue the real prompt under the
+    // orchestrator's tag.
     std::string proc_id = requestAgentSession(agent_id, displayNameForAgentIdUtf8(agent_id),
-                                               role, LaunchProfileRef{.cwd = cwd}, prompt, cwd);
-    return !proc_id.empty();
+                                               role, LaunchProfileRef{.cwd = cwd}, "", cwd);
+    if (proc_id.empty()) {
+        return false;
+    }
+    runtime::Session* new_session = host_ ? host_->findSession(proc_id) : nullptr;
+    if (!new_session) {
+        return false;
+    }
+    auto result = new_session->queuePrompt({prompt, tag, true, prioritize});
+    return result.ok();
 }
 
 void ConsoleShell::onTerminalAgentRouted(const std::string& agent_id) {
