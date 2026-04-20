@@ -189,6 +189,34 @@ def main():
                     print(json.dumps(output))
         sys.exit(0)
 
+    # T2 (token_usage_patterns_2026_04_20.md): on the 3rd Read of the
+    # same large source file, save a compact symbol outline as a
+    # procedural memory so subsequent turns can Grep line ranges
+    # instead of re-Reading the whole file. Pure Python — no MCP
+    # dependency — so it runs reliably in every session.
+    if tool_name == "Read":
+        file_path = ""
+        if isinstance(tool_input, dict):
+            file_path = tool_input.get("file_path", "")
+        if file_path:
+            ext = os.path.splitext(file_path)[1].lower()
+            if ext in (".py", ".cpp", ".cc", ".cxx", ".h", ".hh", ".hpp",
+                       ".ts", ".tsx", ".js", ".jsx", ".mjs"):
+                file_reads = state.get("file_reads", {})
+                # Normalize to abs path so `foo.py` and `/abs/foo.py`
+                # aggregate into the same counter.
+                try:
+                    key = os.path.abspath(file_path)
+                except Exception:
+                    key = file_path
+                file_reads[key] = file_reads.get(key, 0) + 1
+                state["file_reads"] = file_reads
+                save_session_state(state, cwd, session_id)
+                # Trigger on exactly the 3rd Read (not 4, 5, ...).
+                if file_reads[key] == 3:
+                    _maybe_save_hot_file_outline(key, cwd, session_id)
+        sys.exit(0)
+
     # Track Bash commands for manual test/build detection
     if tool_name == "Bash":
         command = ""
@@ -455,6 +483,65 @@ def _auto_save_tool_outcome(tool_name: str, tool_input: dict, event: dict,
             keywords=keywords,
             confidence=0.7,
             source="auto_episodic",
+            instance_id=inst_id,
+            visibility="global",
+        )
+    except Exception:
+        pass  # Never fail the hook
+
+
+def _maybe_save_hot_file_outline(abs_path: str, cwd: str = "",
+                                  session_id: str = "") -> None:
+    """T2: extract a symbol outline for a hot-read file and save it as a
+    procedural memory. Called on the 3rd Read of the same file.
+
+    Dedup via recall_memories: if we already saved an outline for this
+    path in the last 30 minutes, skip.
+    """
+    try:
+        WIZARD_DIR = os.path.dirname(os.path.abspath(__file__))
+        if WIZARD_DIR not in sys.path:
+            sys.path.insert(0, WIZARD_DIR)
+        import wizard_db as db
+        from hook_utils import get_instance_id
+        from symbol_outline import extract_outline
+
+        if not os.path.isfile(abs_path):
+            return
+        outline = extract_outline(abs_path)
+        if not outline:
+            return
+
+        basename = os.path.basename(abs_path)
+        title = f"outline: {basename}"
+
+        # Dedup within 30 minutes using an in-process lookup for recent
+        # entries. Avoids regenerating the same outline when the file
+        # hasn't changed meaningfully.
+        now_ms = int(time.time() * 1000)
+        dedup_ms = 30 * 60 * 1000
+        try:
+            recent = db.recall_memories(
+                memory_type="procedural",
+                source="hot_file_outline",
+                max_results=10,
+            )
+            for m in recent:
+                if m.get("title") == title:
+                    ts = m.get("created_at") or 0
+                    if (now_ms - int(ts)) < dedup_ms:
+                        return
+        except Exception:
+            pass
+
+        inst_id = get_instance_id(cwd, session_id)
+        db.save_memory(
+            memory_type="procedural",
+            title=title,
+            content=outline,
+            keywords=f"outline,{basename},hot_file,{os.path.splitext(basename)[1]}",
+            confidence=0.8,
+            source="hot_file_outline",
             instance_id=inst_id,
             visibility="global",
         )
