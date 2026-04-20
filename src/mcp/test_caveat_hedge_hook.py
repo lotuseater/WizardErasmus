@@ -81,11 +81,35 @@ def test_blocks_next_step_trailer():
     assert "next step is" in stderr.lower()
 
 
+def test_blocks_generic_step_is_straightforward_trailer():
+    with tempfile.TemporaryDirectory(prefix="caveat_hook_") as tmp:
+        transcript = _write_transcript(
+            Path(tmp),
+            "The host launch path is fixed and verified. Step is straightforward: "
+            "expand the query execution path so fewer requests fall back.",
+        )
+        code, stderr = _run_main(transcript)
+    assert code == 2
+    assert "step is straightforward" in stderr.lower()
+
+
 def test_quoted_next_step_example_does_not_block():
     with tempfile.TemporaryDirectory(prefix="caveat_hook_") as tmp:
         transcript = _write_transcript(
             Path(tmp),
             'The matcher should also catch "Next step is straightforward" when it appears '
+            "as a final trailer, and this test documents that behavior.",
+        )
+        code, stderr = _run_main(transcript)
+    assert code == 0
+    assert stderr == ""
+
+
+def test_quoted_generic_step_example_does_not_block():
+    with tempfile.TemporaryDirectory(prefix="caveat_hook_") as tmp:
+        transcript = _write_transcript(
+            Path(tmp),
+            'The matcher should also catch "Step is straightforward" when it appears '
             "as a final trailer, and this test documents that behavior.",
         )
         code, stderr = _run_main(transcript)

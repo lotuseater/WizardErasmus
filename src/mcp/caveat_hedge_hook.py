@@ -103,6 +103,8 @@ HEDGE_PATTERNS: list[tuple[str, str]] = [
      "'next step is …' trailer punts the next concrete action"),
     (r"\bnext step(s)? (now|here) (is|are)\b",
      "'next steps are …' trailer punts the next concrete action"),
+    (r"\b(step|step now|step here) (is|would be|will be)\s+(straightforward|simple|clear)\b",
+     "'step is straightforward' trailer punts the next concrete action"),
 ]
 
 
