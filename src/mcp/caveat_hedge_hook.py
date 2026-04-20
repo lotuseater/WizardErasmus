@@ -85,6 +85,24 @@ HEDGE_PATTERNS: list[tuple[str, str]] = [
      "deferring diagnosis to user's next run"),
     (r"next (repro|run|time) will (tell|show|reveal)",
      "deferring diagnosis to user's next run"),
+    # Softer residual-gap phrasing that still punts the next concrete action.
+    (r"\bone residual (issue|gap|problem) remains\b",
+     "'one residual issue remains' punts the next concrete step"),
+    (r"\bone remaining (issue|gap|problem) remains?\b",
+     "'one remaining issue remains' punts the next concrete step"),
+    (r"\bthe remaining (issue|gap|problem) (is|remains)\b",
+     "'the remaining gap is' punts the next concrete step"),
+    (r"\b(still|remaining)\s+(needs|need)\s+(concrete\s+)?follow[- ]up\b",
+     "'still needs follow-up' punts the next concrete step"),
+    (r"\b(residual|remaining)\s+(issue|gap|problem)\s+(still\s+)?needs\b",
+     "'remaining gap still needs …' punts the next concrete step"),
+    (r"\b(one|the)\s+remaining\s+(behavioral|product|automation)\s+gap\b",
+     "'remaining ... gap' punts the next concrete step"),
+    # Generic "next step is ..." trailers often punt the next real action.
+    (r"\bnext step (is|would be|will be)\b",
+     "'next step is …' trailer punts the next concrete action"),
+    (r"\bnext step(s)? (now|here) (is|are)\b",
+     "'next steps are …' trailer punts the next concrete action"),
 ]
 
 

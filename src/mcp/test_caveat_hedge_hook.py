@@ -1,0 +1,93 @@
+from __future__ import annotations
+
+import io
+import json
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
+
+import caveat_hedge_hook
+
+
+def _write_transcript(tmp_path: Path, assistant_text: str) -> Path:
+    transcript = tmp_path / "session.jsonl"
+    entries = [
+        {"role": "user", "content": "please finish the task yourself"},
+        {"role": "assistant", "content": assistant_text},
+    ]
+    with transcript.open("w", encoding="utf-8") as handle:
+        for entry in entries:
+            handle.write(json.dumps(entry) + "\n")
+    return transcript
+
+
+def _run_main(transcript_path: Path) -> tuple[int, str]:
+    payload = {"transcript_path": str(transcript_path)}
+    stdin = io.StringIO(json.dumps(payload))
+    stderr = io.StringIO()
+    with patch("sys.stdin", stdin), patch("sys.stderr", stderr):
+        try:
+            code = caveat_hedge_hook.main()
+        except SystemExit as exc:
+            return int(exc.code), stderr.getvalue()
+    return int(code or 0), stderr.getvalue()
+
+
+def test_blocks_residual_issue_wording_in_tail():
+    with tempfile.TemporaryDirectory(prefix="caveat_hook_") as tmp:
+        transcript = _write_transcript(
+            Path(tmp),
+            "I fixed the launch path and verified the host startup. One residual issue remains: "
+            "the Team App session opens but the initial prompt still needs follow-up work.",
+        )
+        code, stderr = _run_main(transcript)
+    assert code == 2
+    assert "residual issue remains" in stderr.lower() or "still needs follow-up" in stderr.lower()
+
+
+def test_quoted_residual_example_does_not_block():
+    with tempfile.TemporaryDirectory(prefix="caveat_hook_") as tmp:
+        transcript = _write_transcript(
+            Path(tmp),
+            'The hook should block text like "one residual issue remains" in final answers. '
+            "I updated the matcher and added tests for that example.",
+        )
+        code, stderr = _run_main(transcript)
+    assert code == 0
+    assert stderr == ""
+
+
+def test_blocks_remaining_gap_follow_up_wording():
+    with tempfile.TemporaryDirectory(prefix="caveat_hook_") as tmp:
+        transcript = _write_transcript(
+            Path(tmp),
+            "The host default is fixed and the visual harness now captures the GUI. "
+            "The remaining automation gap still needs concrete follow-up.",
+        )
+        code, stderr = _run_main(transcript)
+    assert code == 2
+    assert "remaining automation gap" in stderr.lower() or "still needs follow-up" in stderr.lower()
+
+
+def test_blocks_next_step_trailer():
+    with tempfile.TemporaryDirectory(prefix="caveat_hook_") as tmp:
+        transcript = _write_transcript(
+            Path(tmp),
+            "The host launch path is fixed and verified. Next step is straightforward: "
+            "expand the query execution path so fewer requests fall back.",
+        )
+        code, stderr = _run_main(transcript)
+    assert code == 2
+    assert "next step is" in stderr.lower()
+
+
+def test_quoted_next_step_example_does_not_block():
+    with tempfile.TemporaryDirectory(prefix="caveat_hook_") as tmp:
+        transcript = _write_transcript(
+            Path(tmp),
+            'The matcher should also catch "Next step is straightforward" when it appears '
+            "as a final trailer, and this test documents that behavior.",
+        )
+        code, stderr = _run_main(transcript)
+    assert code == 0
+    assert stderr == ""
