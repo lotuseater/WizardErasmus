@@ -267,6 +267,11 @@ private:
 
     std::atomic<bool> poll_stop_{false};
     std::thread poll_thread_;
+
+    // Throttle for periodic stall-recovery sweeps inside the background
+    // poller so we don't hammer agent inspection every 100 ms. Tick is
+    // steady-clock ms; 0 means "hasn't run yet".
+    unsigned long long last_stall_recovery_tick_ = 0;
 };
 
 } // namespace team_app

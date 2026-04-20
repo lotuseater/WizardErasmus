@@ -1137,6 +1137,32 @@ void ConsoleShell::startBackgroundPoller() {
                 persistRestorableSessionState(false);
             }
             automation_controller_.poll(automationState(), wf_);
+
+            // Periodic stall recovery — without this the child orchestrator
+            // only runs recoverStalledAgents when the user (or automation)
+            // explicitly fires the `health_check` action, which means a
+            // hung `codex exec` subprocess stays hung until manual kill.
+            // Observed in prod 2026-04-21: Fenrus's codex had CLOSE_WAIT
+            // sockets + 0% CPU for 25+ minutes; only manual `taskkill`
+            // unstuck it. 10-second cadence matches the stall-threshold
+            // granularity (idle 120s / runtime 480s) with room for
+            // cooldowns to fire between checks.
+            const unsigned long long stall_interval_ms =
+                envUnsignedLongLongOrDefault(
+                    "WIZARD_TEAM_APP_STALL_RECOVERY_INTERVAL_MS", 10000ULL);
+            if (stall_interval_ms > 0 &&
+                (last_stall_recovery_tick_ == 0 ||
+                 now_tick - last_stall_recovery_tick_ >= stall_interval_ms)) {
+                last_stall_recovery_tick_ = now_tick;
+                try {
+                    ctrl_.recoverStalledAgents();
+                    ctrl_.runStateConsistencyAudit(StateAuditTrigger::Periodic);
+                } catch (...) {
+                    // Never let a stall-recovery exception kill the poller
+                    // thread — the run_log will still have the pre-throw
+                    // events; manual fallback remains available.
+                }
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     });
