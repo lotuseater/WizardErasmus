@@ -60,28 +60,23 @@ def test_main_execs_wrapper_with_loaded_env(monkeypatch, tmp_path):
 
     captured = {}
 
-    def fake_execvpe(executable, command, env):
-        captured["executable"] = executable
+    def fake_run(command, env, check):
         captured["command"] = command
         captured["env"] = env
-        raise SystemExit(0)
+        return type("Completed", (), {"returncode": 0})()
 
-    monkeypatch.setattr(codex_wrapper_launcher.os, "execvpe", fake_execvpe)
+    monkeypatch.setattr(codex_wrapper_launcher.subprocess, "run", fake_run)
 
-    try:
-        codex_wrapper_launcher.main([
-            "--env-json", str(env_path),
-            "--python", "python3",
-            "--",
-            "exec",
-            "Reply with exactly: alive",
-        ])
-    except SystemExit as exc:
-        assert exc.code == 0
-    else:
-        raise AssertionError("expected fake execvpe to terminate main")
+    rc = codex_wrapper_launcher.main([
+        "--env-json", str(env_path),
+        "--python", "python3",
+        "--",
+        "exec",
+        "Reply with exactly: alive",
+    ])
 
-    assert captured["executable"] == "python3"
+    assert rc == 0
+    assert captured["command"][0] == "python3"
     assert Path(captured["command"][1]) == codex_wrapper_launcher.WRAPPER_PATH
     assert captured["command"][2:] == ["exec", "Reply with exactly: alive"]
     assert captured["env"]["WIZARD_CODEX_BINARY"] == "/tmp/wizard"
@@ -112,15 +107,14 @@ def test_main_preserves_existing_env(monkeypatch, tmp_path):
 
     monkeypatch.setenv("WIZARD_TEST_EXISTING", "yes")
 
-    def fake_execvpe(executable, command, env):
+    def fake_run(command, env, check):
         assert env["WIZARD_TEST_EXISTING"] == "yes"
         assert env["NEW_VAR"] == "new"
-        raise SystemExit(0)
+        return type("Completed", (), {"returncode": 0})()
 
-    monkeypatch.setattr(codex_wrapper_launcher.os, "execvpe", fake_execvpe)
+    monkeypatch.setattr(codex_wrapper_launcher.subprocess, "run", fake_run)
 
-    with pytest.raises(SystemExit):
-        codex_wrapper_launcher.main(["--env-json", str(env_file)])
+    assert codex_wrapper_launcher.main(["--env-json", str(env_file)]) == 0
 
 
 def test_main_missing_env_json_errors():

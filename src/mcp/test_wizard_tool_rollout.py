@@ -210,6 +210,7 @@ def test_install_and_rollback_system_wrapper(monkeypatch, tmp_path):
     env_payload = json.loads((wrapper_dir / "system.codex-wrapper.env.json").read_text(encoding="utf-8"))
     assert env_payload["WIZARD_CODEX_REAL_EXE"] == str(real_codex.resolve())
     assert env_payload["WIZARD_CODEX_WRAPPER_MODE"] == "system"
+    assert env_payload["WIZARD_CODEX_DISABLE_PREFLIGHT"] == "1"
 
     rc = MODULE.main([
         "rollback-system-wrapper",

@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -51,6 +52,9 @@ def main(argv: list[str] | None = None) -> int:
     env = os.environ.copy()
     env.update(load_wrapper_env(Path(parsed.env_json)))
     command = build_exec_command(parsed.python, forwarded_args)
+    if os.name == "nt":
+        completed = subprocess.run(command, env=env, check=False)
+        return int(completed.returncode)
     os.execvpe(command[0], command, env)
     return 0
 

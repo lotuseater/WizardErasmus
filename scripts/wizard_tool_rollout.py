@@ -938,6 +938,8 @@ def install_system_wrapper(args: argparse.Namespace) -> int:
     env_payload = _load_json(candidate_env)
     env_payload["WIZARD_CODEX_REAL_EXE"] = str(real_codex)
     env_payload["WIZARD_CODEX_WRAPPER_MODE"] = "system"
+    if not getattr(args, "keep_preflight", False):
+        env_payload["WIZARD_CODEX_DISABLE_PREFLIGHT"] = "1"
     _write_json(wrapper_dir / "system.codex-wrapper.env.json", env_payload)
 
     launcher = wrapper_dir / "codex.cmd"
@@ -1683,6 +1685,7 @@ def build_parser() -> argparse.ArgumentParser:
     install_system_parser.add_argument("--wrapper-dir", default="", help="Stable global wrapper directory (default: ~/.codex/system-wrapper)")
     install_system_parser.add_argument("--settings-path", default="", help="VS Code settings path to update")
     install_system_parser.add_argument("--real-codex", default="", help="Explicit real Codex executable to chain to")
+    install_system_parser.add_argument("--keep-preflight", action="store_true", help="Leave preflight enabled in the system wrapper env")
     install_system_parser.set_defaults(func=install_system_wrapper)
 
     rollback_system_parser = sub.add_parser("rollback-system-wrapper", help="Restore PATH and VS Code settings after install-system-wrapper")

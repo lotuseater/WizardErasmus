@@ -1,6 +1,9 @@
+import io
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import codex_cli_wrapper
 
@@ -357,3 +360,44 @@ def test_handle_server_message_passes_recent_prompts_to_premature_stop(monkeypat
     assert payloads[-1]["last_user"] == "Please do not stop after only the first phase."
     assert payloads[-1]["earlier_user"] == "Implement all phases and verify them."
     assert sent_messages and sent_messages[0]["method"] == "turn/steer"
+
+
+def test_run_exec_with_stop_hooks_resumes_once(monkeypatch):
+    monkeypatch.setenv("WIZARD_CODEX_STOP_HOOKS", "caveat_hedge")
+    calls = []
+
+    def fake_run(command, input=None, capture_output=None, text=None, check=None):
+        calls.append({"command": command, "input": input})
+        if len(calls) == 1:
+            return SimpleNamespace(
+                returncode=0,
+                stdout="\n".join([
+                    json.dumps({"type": "thread.started", "thread_id": "thread-exec"}),
+                    json.dumps({"type": "turn.started"}),
+                    json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "Next step is straightforward: add more tests."}}),
+                    json.dumps({"type": "turn.completed", "usage": {"output_tokens": 10}}),
+                ]),
+                stderr="",
+            )
+        return SimpleNamespace(
+            returncode=0,
+            stdout="\n".join([
+                json.dumps({"type": "thread.started", "thread_id": "thread-exec"}),
+                json.dumps({"type": "turn.started"}),
+                json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "Implemented the tests and verified them."}}),
+                json.dumps({"type": "turn.completed", "usage": {"output_tokens": 12}}),
+            ]),
+            stderr="",
+        )
+
+    with patch("sys.stdin", io.StringIO("Reply with exactly: Next step is straightforward: add more tests.")), patch("sys.stdout", new_callable=io.StringIO) as stdout, patch.object(codex_cli_wrapper.subprocess, "run", side_effect=fake_run), patch.object(codex_cli_wrapper, "_run_stop_hooks_for_completed_turn", return_value={"phrase": "next step is", "reason": "continue"}):
+        rc = codex_cli_wrapper.run_exec_with_stop_hooks(
+            Path(r"C:\Tools\codex.exe"),
+            ["exec", "-"],
+        )
+        rendered = stdout.getvalue()
+
+    assert rc == 0
+    assert "Implemented the tests and verified them." in rendered
+    assert len(calls) == 2
+    assert "resume" in calls[1]["command"]

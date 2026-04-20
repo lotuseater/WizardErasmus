@@ -271,6 +271,13 @@ def _default_stop_hook_runner(*, hook_name: str, payload: dict[str, Any]) -> dic
     }
 
 
+def _ascii_safe(text: str) -> str:
+    try:
+        return text.encode("ascii", "ignore").decode("ascii")
+    except Exception:
+        return re.sub(r"[^\x20-\x7E]", "", text or "")
+
+
 def _extract_prompt_text(input_items: list[dict[str, Any]]) -> str:
     text_parts = []
     for item in input_items:
@@ -703,8 +710,8 @@ def _build_stop_hook_turn_steer(thread_id: str, phrase: str, reason: str, state:
                 {
                     "type": "text",
                     "text": STOP_HOOK_CONTINUATION_TEMPLATE.format(
-                        phrase=phrase,
-                        reason=reason,
+                        phrase=_ascii_safe(phrase),
+                        reason=_ascii_safe(reason),
                     ),
                 }
             ],
@@ -826,6 +833,173 @@ def _build_windows_command(real_executable: Path, args: list[str]) -> list[str]:
     return ["cmd.exe", "/d", "/c", subprocess.list2cmdline(command)]
 
 
+def _split_exec_output_option(args: list[str]) -> tuple[list[str], str]:
+    rewritten: list[str] = []
+    output_path = ""
+    skip_next = False
+    for index, arg in enumerate(args):
+        if skip_next:
+            skip_next = False
+            continue
+        if arg == "-o" and index + 1 < len(args):
+            output_path = args[index + 1]
+            skip_next = True
+            continue
+        if arg.startswith("--output-last-message="):
+            output_path = arg.split("=", 1)[1]
+            continue
+        if arg == "--output-last-message" and index + 1 < len(args):
+            output_path = args[index + 1]
+            skip_next = True
+            continue
+        rewritten.append(arg)
+    return rewritten, output_path
+
+
+def _ensure_json_arg(args: list[str]) -> list[str]:
+    if "--json" in args:
+        return list(args)
+    return [*args, "--json"]
+
+
+def _extract_exec_prompt(args: list[str], stdin_text: str) -> str:
+    if len(args) < 2 or args[0] != "exec":
+        return ""
+    prompt = ""
+    for index in range(1, len(args)):
+        arg = args[index]
+        if arg in {"resume", "review", "help"} and index == 1:
+            return ""
+    for index, arg in enumerate(args[1:], start=1):
+        if arg == "-" and index == len(args) - 1:
+            prompt = stdin_text
+        elif not arg.startswith("-"):
+            prompt = arg
+    return prompt.strip()
+
+
+def _parse_jsonl_events(stdout_text: str) -> tuple[str, str, list[str]]:
+    thread_id = ""
+    last_message = ""
+    lines: list[str] = []
+    for raw_line in stdout_text.splitlines():
+        if not raw_line.strip():
+            continue
+        lines.append(raw_line)
+        try:
+            payload = json.loads(raw_line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        if payload.get("type") == "thread.started":
+            thread_id = str(payload.get("thread_id", "") or "")
+        if payload.get("type") == "item.completed":
+            item = payload.get("item")
+            if isinstance(item, dict) and item.get("type") == "agent_message":
+                text = item.get("text")
+                if isinstance(text, str):
+                    last_message = text
+    return thread_id, last_message, lines
+
+
+def _write_output_last_message(path_text: str, text: str):
+    if not path_text:
+        return
+    path = Path(path_text).expanduser()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _resume_exec_with_stop_prompt(
+    real_executable: Path,
+    *,
+    thread_id: str,
+    prompt: str,
+) -> subprocess.CompletedProcess[str]:
+    args = ["exec", "resume", thread_id, "-", "--json"]
+    return subprocess.run(
+        _build_windows_command(real_executable, args),
+        input=prompt,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def run_exec_with_stop_hooks(real_executable: Path, args: list[str]) -> int:
+    if len(args) < 2 or args[0] != "exec" or args[1] in {"resume", "review", "help"}:
+        return forward_cli(real_executable, args)
+
+    original_args, output_path = _split_exec_output_option(args)
+    downstream_args = _ensure_json_arg(original_args)
+    stdin_text = ""
+    try:
+        if any(arg == "-" for arg in downstream_args) or not sys.stdin.isatty():
+            stdin_text = sys.stdin.read()
+    except Exception:
+        stdin_text = ""
+    prompt_text = _extract_exec_prompt(downstream_args, stdin_text)
+
+    completed = subprocess.run(
+        _build_windows_command(real_executable, downstream_args),
+        input=stdin_text if stdin_text else None,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    thread_id, last_message, lines = _parse_jsonl_events(completed.stdout or "")
+    final_message = last_message
+    final_lines = list(lines)
+    stderr_text = completed.stderr or ""
+    returncode = completed.returncode
+
+    if completed.returncode == 0 and thread_id and final_message and enabled_stop_hooks():
+        hook_block = _run_stop_hooks_for_completed_turn(
+            thread_id=thread_id,
+            turn_text=final_message,
+            cwd=os.getcwd(),
+            last_user=prompt_text,
+            earlier_user="",
+        )
+        if hook_block and stop_hook_max_auto_steers() > 0:
+            resume = _resume_exec_with_stop_prompt(
+                real_executable,
+                thread_id=thread_id,
+                prompt=STOP_HOOK_CONTINUATION_TEMPLATE.format(
+                    phrase=_ascii_safe(str(hook_block["phrase"])),
+                    reason=_ascii_safe(str(hook_block["reason"])),
+                ),
+            )
+            returncode = resume.returncode
+            if resume.stderr:
+                stderr_text += resume.stderr
+            resumed_thread_id, resumed_message, resumed_lines = _parse_jsonl_events(resume.stdout or "")
+            if resumed_thread_id:
+                thread_id = resumed_thread_id
+            if resumed_message:
+                final_message = resumed_message
+            if resumed_lines:
+                final_lines.extend(resumed_lines)
+
+    if "--json" in args:
+        for line in final_lines:
+            sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+    elif final_message:
+        sys.stdout.write(final_message)
+        if not final_message.endswith("\n"):
+            sys.stdout.write("\n")
+        sys.stdout.flush()
+
+    if stderr_text:
+        sys.stderr.write(stderr_text)
+        sys.stderr.flush()
+    _write_output_last_message(output_path, final_message)
+    return returncode
+
+
 def proxy_app_server(real_executable: Path, passthrough_args: list[str]) -> int:
     command = _build_windows_command(real_executable, passthrough_args)
     state = ProxyState()
@@ -914,6 +1088,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if argv and argv[0] == "app-server":
         return proxy_app_server(real_executable, argv)
+    if argv and argv[0] == "exec":
+        return run_exec_with_stop_hooks(real_executable, argv)
 
     return forward_cli(real_executable, argv)
 
