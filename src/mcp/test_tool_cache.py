@@ -276,6 +276,48 @@ class PutGetTests(unittest.TestCase):
         self.assertIsNone(tool_cache.get(key))
 
 
+class ProbeTests(unittest.TestCase):
+    def setUp(self):
+        c = tool_cache._conn()
+        c.execute("DELETE FROM tool_cache")
+        c.execute("DELETE FROM cache_stats_daily")
+        c.execute("DELETE FROM cache_miss_reasons")
+
+    def test_probe_existing_entry_does_not_increment_hits(self):
+        key = tool_cache.canonical_key("Read", {"file_path": "/probe/existing.txt"})
+        tool_cache.put(key, "Read", '{"file_path":"/probe/existing.txt"}', "payload")
+        hit = tool_cache.probe(key, tool_name_hint="Read")
+        self.assertIsNotNone(hit)
+        row = tool_cache._conn().execute(
+            "SELECT hit_count FROM tool_cache WHERE key = ?", (key,)
+        ).fetchone()
+        self.assertEqual(row[0], 0)
+        self.assertEqual(tool_cache.stats()["hits"], 0)
+
+    def test_probe_missing_entry_is_silent(self):
+        self.assertIsNone(tool_cache.probe("missing-probe-key", tool_name_hint="Read"))
+        self.assertEqual(tool_cache.stats()["misses"], 0)
+
+    def test_count_hit_existing_entry_increments_hits_and_bytes_saved(self):
+        key = tool_cache.canonical_key("Read", {"file_path": "/probe/count-hit.txt"})
+        tool_cache.put(key, "Read", '{"file_path":"/probe/count-hit.txt"}', "payload")
+        hit = tool_cache.count_hit(key, tool_name_hint="Read")
+        self.assertIsNotNone(hit)
+        row = tool_cache._conn().execute(
+            "SELECT hit_count, bytes_out FROM tool_cache WHERE key = ?", (key,)
+        ).fetchone()
+        self.assertEqual(row[0], 1)
+        stats = tool_cache.stats()
+        self.assertEqual(stats["hits"], 1)
+        self.assertEqual(stats["bytes_saved"], row[1])
+
+    def test_count_hit_missing_entry_is_silent(self):
+        self.assertIsNone(tool_cache.count_hit("missing-count-hit", tool_name_hint="Read"))
+        stats = tool_cache.stats()
+        self.assertEqual(stats["hits"], 0)
+        self.assertEqual(stats["misses"], 0)
+
+
 class StatsTests(unittest.TestCase):
     def setUp(self):
         c = tool_cache._conn()

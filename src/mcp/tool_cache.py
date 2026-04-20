@@ -133,6 +133,18 @@ def _conn() -> sqlite3.Connection:
             c.execute("CREATE INDEX IF NOT EXISTS tool_cache_trust ON tool_cache(source_trust)")
         except sqlite3.OperationalError:
             pass
+        # Phase C (2026-04-19): sub-category tag for cache_miss_reasons rows.
+        # Lets `size_gate`, `full_clear_blocked`, and future structural-block
+        # reasons share the parent `disabled_for_tool` reason while remaining
+        # distinguishable in telemetry (`SELECT reason, tag, COUNT(*) ...`).
+        try:
+            c.execute("ALTER TABLE cache_miss_reasons ADD COLUMN tag TEXT")
+        except sqlite3.OperationalError:
+            pass
+        try:
+            c.execute("CREATE INDEX IF NOT EXISTS cache_miss_reasons_tag ON cache_miss_reasons(tag)")
+        except sqlite3.OperationalError:
+            pass
         _LOCAL.conn = c
     return c
 
@@ -187,15 +199,22 @@ CREATE TABLE IF NOT EXISTS cache_stats_daily (
 -- no_entry) and by pretool_cache_hook (disabled_for_tool, key_not_canonical,
 -- tree_mutated). Drives Phase C decisions: which TTLs to raise, which tools
 -- to add to the Bash whitelist, which file-dep policies are too tight.
+-- ``tag`` (nullable): sub-category to distinguish structural blocks that
+-- share the same ``reason``. For instance Phase C emits
+-- (reason='disabled_for_tool', tag='size_gate') for the size-aware write
+-- gate and (reason='disabled_for_tool', tag='full_clear_blocked') for the
+-- cache_clear foot-gun guard. Old callers that pass no tag get NULL.
 CREATE TABLE IF NOT EXISTS cache_miss_reasons (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     tool_name TEXT NOT NULL,
     reason TEXT NOT NULL,
-    ts REAL NOT NULL
+    ts REAL NOT NULL,
+    tag TEXT
 );
 CREATE INDEX IF NOT EXISTS cache_miss_reasons_tool ON cache_miss_reasons(tool_name);
 CREATE INDEX IF NOT EXISTS cache_miss_reasons_reason ON cache_miss_reasons(reason);
 CREATE INDEX IF NOT EXISTS cache_miss_reasons_ts ON cache_miss_reasons(ts);
+CREATE INDEX IF NOT EXISTS cache_miss_reasons_tag ON cache_miss_reasons(tag);
 """
 
 _MISS_REASONS = frozenset({
@@ -212,7 +231,11 @@ def _today() -> str:
     return time.strftime("%Y-%m-%d")
 
 
-def record_miss_reason(tool_name: Optional[str], reason: str) -> None:
+def record_miss_reason(
+    tool_name: Optional[str],
+    reason: str,
+    tag: Optional[str] = None,
+) -> None:
     """Log why a cache lookup missed. Fail-open, bounded cost.
 
     Called from inside get() for internal reasons (no_entry, ttl_expired,
@@ -220,14 +243,24 @@ def record_miss_reason(tool_name: Optional[str], reason: str) -> None:
     (disabled_for_tool, key_not_canonical, tree_mutated). Populates the
     cache_miss_reasons table which cache_stats(breakdown='miss_reasons')
     aggregates for Phase-C tuning.
+
+    Phase C (2026-04-19): optional ``tag`` sub-categorizes structural
+    blocks that share the same ``reason``. Examples:
+      - (disabled_for_tool, size_gate)          — put() refused an
+        oversized output because hit_prob_score < HIT_PROB_FLOOR
+      - (disabled_for_tool, full_clear_blocked) — wizard_mcp_server
+        cache_clear refused an unqualified wipe
+    Legacy callers that pass no ``tag`` store NULL and behave identically
+    to before.
     """
     if not reason or reason not in _MISS_REASONS:
         return
     try:
         c = _conn()
         c.execute(
-            "INSERT INTO cache_miss_reasons(tool_name, reason, ts) VALUES(?, ?, ?)",
-            ((tool_name or "unknown"), reason, time.time()),
+            "INSERT INTO cache_miss_reasons(tool_name, reason, ts, tag) "
+            "VALUES(?, ?, ?, ?)",
+            ((tool_name or "unknown"), reason, time.time(), tag),
         )
     except Exception:
         pass
@@ -413,17 +446,21 @@ _CONTENT_HASH_BYTES_CAP = 256 * 1024
 
 # Phase C — size-aware write policy ---------------------------------------
 # Cap beyond which an output is only stored if the (tool, project) combo
-# has empirical evidence of reuse. 256 KB matches _CONTENT_HASH_BYTES_CAP
-# on purpose: above this size, we're already outside the content-hash
-# fallback lane, and a single oversized entry with a poor hit prospect
-# tends to crowd out several small high-hit-rate entries after eviction.
-_SIZE_CEILING_BYTES = 256 * 1024
+# has empirical evidence of reuse. 256 KiB (262 144 B) matches
+# _CONTENT_HASH_BYTES_CAP on purpose: above this size we're already outside
+# the content-hash fallback lane, and a single oversized entry with a poor
+# hit prospect tends to crowd out several small high-hit-rate entries after
+# eviction. Mirrored in hooks/cache_config.py SIZE_POLICY_THRESHOLD_BYTES
+# — telemetry-review changes should land there first to preserve one source
+# of truth.
+_SIZE_CEILING_BYTES = 262_144  # 256 KiB
 
 # Laplace-smoothed hit probability below which an oversized output is
 # dropped. Matches the uninformed prior (α/(α+β) = 1/4) so a brand-new
 # (tool, project) combination sits exactly on the threshold and the
 # first few large outputs can build evidence. Only when accumulated
 # data drives the posterior strictly below 0.25 does the gate fire.
+# Mirrored in hooks/cache_config.py HIT_PROB_FLOOR.
 _HIT_PROB_THRESHOLD = 0.25
 
 
@@ -516,7 +553,13 @@ def _deps_fresh(stored_deps_json: Optional[str]) -> bool:
     return True
 
 
-def get(key: str, tool_name_hint: Optional[str] = None) -> Optional[CacheHit]:
+def _load_entry(
+    key: str,
+    tool_name_hint: Optional[str] = None,
+    *,
+    bump_hit: bool,
+    record_miss: bool,
+) -> Optional[CacheHit]:
     try:
         c = _conn()
         row = c.execute(
@@ -526,39 +569,106 @@ def get(key: str, tool_name_hint: Optional[str] = None) -> Optional[CacheHit]:
             (key,),
         ).fetchone()
         if not row:
-            _bump_stats(hit=False)
-            record_miss_reason(tool_name_hint, "no_entry")
+            if record_miss:
+                _bump_stats(hit=False)
+                record_miss_reason(tool_name_hint, "no_entry")
             return None
         (tool_name, output_text, deps_json, created_at, last_hit_at,
          hit_count, bytes_out, ttl, source_agent) = row
         now = time.time()
         if ttl and now - created_at > ttl:
             c.execute("DELETE FROM tool_cache WHERE key = ?", (key,))
-            _bump_stats(hit=False)
-            record_miss_reason(tool_name, "ttl_expired")
+            if record_miss:
+                _bump_stats(hit=False)
+                record_miss_reason(tool_name, "ttl_expired")
             return None
         if not _deps_fresh(deps_json):
             c.execute("DELETE FROM tool_cache WHERE key = ?", (key,))
-            _bump_stats(hit=False)
-            record_miss_reason(tool_name, "file_dep_changed")
+            if record_miss:
+                _bump_stats(hit=False)
+                record_miss_reason(tool_name, "file_dep_changed")
             return None
-        c.execute(
-            "UPDATE tool_cache SET last_hit_at = ?, hit_count = hit_count + 1 WHERE key = ?",
-            (now, key),
-        )
-        _bump_stats(hit=True, bytes_saved=bytes_out)
+        effective_last_hit = last_hit_at
+        effective_hit_count = hit_count
+        if bump_hit:
+            c.execute(
+                "UPDATE tool_cache SET last_hit_at = ?, hit_count = hit_count + 1 WHERE key = ?",
+                (now, key),
+            )
+            _bump_stats(hit=True, bytes_saved=bytes_out)
+            effective_last_hit = now
+            effective_hit_count = hit_count + 1
         return CacheHit(
             key=key,
             tool_name=tool_name,
             output_text=output_text,
             bytes_out=bytes_out,
-            hit_count=hit_count + 1,
+            hit_count=effective_hit_count,
             created_at=created_at,
-            last_hit_at=now,
+            last_hit_at=effective_last_hit,
             source_agent=source_agent or "unknown",
         )
     except Exception:
         return None
+
+
+def get(key: str, tool_name_hint: Optional[str] = None) -> Optional[CacheHit]:
+    return _load_entry(key, tool_name_hint, bump_hit=True, record_miss=True)
+
+
+def probe(key: str, tool_name_hint: Optional[str] = None) -> Optional[CacheHit]:
+    """Freshness-check an entry without changing counters or miss telemetry.
+
+    Used by cache-warming paths that need to know whether a reusable whole-file
+    Read entry already exists. A probe still evicts stale rows, but it does not
+    count as either a cache miss or a cache hit because no tool call was
+    avoided yet.
+    """
+    return _load_entry(key, tool_name_hint, bump_hit=False, record_miss=False)
+
+
+def record_hit(hit: CacheHit) -> CacheHit:
+    """Credit a real hit against an already-found fresh cache entry.
+
+    Slice fallbacks first prove a whole-file entry is fresh via ``probe()`` and
+    only then attempt to derive the requested slice. When that derivation
+    succeeds, this helper applies the normal hit accounting to the backing row:
+    increment ``hit_count``, refresh ``last_hit_at``, and add ``bytes_saved``
+    using the backing entry's stored ``bytes_out``.
+    """
+    try:
+        now = time.time()
+        c = _conn()
+        updated = c.execute(
+            "UPDATE tool_cache SET last_hit_at = ?, hit_count = hit_count + 1 WHERE key = ?",
+            (now, hit.key),
+        ).rowcount
+        if updated:
+            _bump_stats(hit=True, bytes_saved=hit.bytes_out)
+            return CacheHit(
+                key=hit.key,
+                tool_name=hit.tool_name,
+                output_text=hit.output_text,
+                bytes_out=hit.bytes_out,
+                hit_count=hit.hit_count + 1,
+                created_at=hit.created_at,
+                last_hit_at=now,
+                source_agent=hit.source_agent,
+            )
+    except Exception:
+        pass
+    return hit
+
+
+def count_hit(key: str, tool_name_hint: Optional[str] = None) -> Optional[CacheHit]:
+    """Count a cache hit when the caller already knows a miss must stay silent.
+
+    Used by slice-fallback paths: the exact slice key already missed once, so
+    re-checking the backing whole-file key must not log a second `no_entry`.
+    When the backing entry exists, we still want normal hit accounting on that
+    row (`hit_count`, `last_hit_at`, daily `hits`, and `bytes_saved`).
+    """
+    return _load_entry(key, tool_name_hint, bump_hit=True, record_miss=False)
 
 
 _VALID_AGENTS = frozenset({"claude", "codex", "unknown"})
@@ -621,6 +731,31 @@ def put(
     source_trust: Optional[str] = None,
 ) -> None:
     try:
+        # Phase C (2026-04-19) size-aware write gate. Mirrors the check
+        # already performed by posttool_cache_hook.should_store() so
+        # bypass paths (Codex bridge, tool_cache.cached decorator,
+        # _maybe_cache_full_file recursion) also get rate-limited when
+        # a (tool, project) combo has produced a wall of zero-hit
+        # entries.
+        #
+        # A ``test`` trust write is *never* gated — the unit tests
+        # intentionally seed 20+ cold entries to force the posterior
+        # below the floor and then assert that a follow-up oversized
+        # write is dropped. Gating the trust='test' seeding would
+        # prevent the fixture itself from landing and make the gate
+        # untestable end-to-end.
+        trust_tag_for_gate = _normalize_trust(source_trust)
+        bytes_len = len(output_text.encode("utf-8"))
+        if (
+            trust_tag_for_gate == "prod"
+            and bytes_len >= _SIZE_CEILING_BYTES
+        ):
+            score = hit_prob_score(tool_name, project_dir)
+            if score < _HIT_PROB_THRESHOLD:
+                record_miss_reason(
+                    tool_name, "disabled_for_tool", tag="size_gate"
+                )
+                return
         now = time.time()
         deps_records: list[dict] = []
         if file_deps:
@@ -937,31 +1072,40 @@ def miss_reason_stats(since_days: int = 7) -> dict:
       - file_dep_changed dominates Read → narrow dep tracking
       - disabled_for_tool dominates Bash → expand _BASH_WHITELIST
       - no_entry dominates Grep → the tool isn't repeatable in practice; expected
+
+    Phase C: also reports ``by_tag`` counts so we can see how much of
+    ``disabled_for_tool`` traffic is structural (size_gate / full_clear_blocked)
+    versus legitimate whitelist misses.
     """
     try:
         c = _conn()
         cutoff = time.time() - since_days * 86400
         rows = c.execute(
             """
-            SELECT tool_name, reason, COUNT(*) AS n
+            SELECT tool_name, reason, COALESCE(tag, '') AS tag, COUNT(*) AS n
             FROM cache_miss_reasons
             WHERE ts >= ?
-            GROUP BY tool_name, reason
+            GROUP BY tool_name, reason, tag
             ORDER BY n DESC
             """,
             (cutoff,),
         ).fetchall()
         per_tool: dict = {}
         by_reason: dict = {r: 0 for r in _MISS_REASONS}
+        by_tag: dict = {}
         total = 0
-        for tool, reason, n in rows:
-            per_tool.setdefault(tool, {})[reason] = n
+        for tool, reason, tag, n in rows:
+            bucket = per_tool.setdefault(tool, {})
+            bucket[reason] = bucket.get(reason, 0) + n
             by_reason[reason] = by_reason.get(reason, 0) + n
+            if tag:
+                by_tag[tag] = by_tag.get(tag, 0) + n
             total += n
         return {
             "window_days": since_days,
             "total_misses_logged": total,
             "by_reason": by_reason,
+            "by_tag": by_tag,
             "per_tool": per_tool,
         }
     except Exception as exc:

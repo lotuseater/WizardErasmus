@@ -119,6 +119,33 @@ class ReadSliceCacheTests(unittest.TestCase):
         env = json.loads(hso["additionalContext"])
         self.assertEqual(env["file"]["content"], "line3\nline4\n")
 
+        import importlib
+        import sys as _sys
+
+        _sys.path.insert(0, str(Path(__file__).resolve().parent))
+        old_cache_dir = os.environ.get("WIZARD_TOOL_CACHE_DIR")
+        os.environ["WIZARD_TOOL_CACHE_DIR"] = str(self.cache_dir)
+        try:
+            if "tool_cache" in _sys.modules:
+                tc = importlib.reload(_sys.modules["tool_cache"])
+            else:
+                import tool_cache as tc  # type: ignore
+            full_key = tc.canonical_key("Read", {"file_path": str(self.file)})
+            row = tc._conn().execute(
+                "SELECT hit_count, bytes_out FROM tool_cache WHERE key = ?",
+                (full_key,),
+            ).fetchone()
+            stats = tc.stats(since_days=1)
+        finally:
+            if old_cache_dir is None:
+                os.environ.pop("WIZARD_TOOL_CACHE_DIR", None)
+            else:
+                os.environ["WIZARD_TOOL_CACHE_DIR"] = old_cache_dir
+        self.assertIsNotNone(row)
+        self.assertEqual(row[0], 1)
+        self.assertEqual(stats["hits"], 1)
+        self.assertEqual(stats["bytes_saved"], row[1])
+
     def test_slice_read_also_caches_full_file(self):
         """A partial Read via posttool should ALSO cache the whole file from
         disk so a subsequent partial read of a different window hits."""
@@ -130,6 +157,58 @@ class ReadSliceCacheTests(unittest.TestCase):
         self.assertIsNotNone(r["parsed"], r)
         env = json.loads(r["parsed"]["hookSpecificOutput"]["additionalContext"])
         self.assertEqual(env["file"]["content"], "line10\nline11\nline12\n")
+
+    def test_partial_posttool_full_file_probe_does_not_log_no_entry(self):
+        """The write-path existence check for the whole-file key must be a
+        silent probe, not a normal get(). Otherwise every partial Read warm
+        populates telemetry with a fake `Read/no_entry` miss."""
+        r = _run(POST_HOOK, self._posttool_read_event(offset=1, limit=5), self.env)
+        self.assertEqual(r["rc"], 0, r)
+
+        import importlib
+        import sys as _sys
+
+        _sys.path.insert(0, str(Path(__file__).resolve().parent))
+        old_cache_dir = os.environ.get("WIZARD_TOOL_CACHE_DIR")
+        os.environ["WIZARD_TOOL_CACHE_DIR"] = str(self.cache_dir)
+        try:
+            if "tool_cache" in _sys.modules:
+                tc = importlib.reload(_sys.modules["tool_cache"])
+            else:
+                import tool_cache as tc  # type: ignore
+            report = tc.miss_reason_stats(since_days=1)
+        finally:
+            if old_cache_dir is None:
+                os.environ.pop("WIZARD_TOOL_CACHE_DIR", None)
+            else:
+                os.environ["WIZARD_TOOL_CACHE_DIR"] = old_cache_dir
+        self.assertEqual(report["by_reason"]["no_entry"], 0, report)
+
+    def test_partial_pretool_full_file_fallback_probe_avoids_double_miss(self):
+        """A partial Read miss should log exactly one `no_entry` for the
+        requested slice. The whole-file fallback check must stay silent."""
+        r = _run(PRE_HOOK, self._pretool_read_event(offset=1, limit=5), self.env)
+        self.assertEqual(r["rc"], 0, r)
+        self.assertIsNone(r["parsed"], r)
+
+        import importlib
+        import sys as _sys
+
+        _sys.path.insert(0, str(Path(__file__).resolve().parent))
+        old_cache_dir = os.environ.get("WIZARD_TOOL_CACHE_DIR")
+        os.environ["WIZARD_TOOL_CACHE_DIR"] = str(self.cache_dir)
+        try:
+            if "tool_cache" in _sys.modules:
+                tc = importlib.reload(_sys.modules["tool_cache"])
+            else:
+                import tool_cache as tc  # type: ignore
+            report = tc.miss_reason_stats(since_days=1)
+        finally:
+            if old_cache_dir is None:
+                os.environ.pop("WIZARD_TOOL_CACHE_DIR", None)
+            else:
+                os.environ["WIZARD_TOOL_CACHE_DIR"] = old_cache_dir
+        self.assertEqual(report["per_tool"]["Read"]["no_entry"], 1, report)
 
     def test_mtime_change_invalidates_slice_cache(self):
         """Modifying the file between posttool and the next partial read must
@@ -169,6 +248,14 @@ class ReadSliceCacheTests(unittest.TestCase):
         # Partial read — should fall through (no parsed stdout).
         r = _run(PRE_HOOK, self._pretool_read_event(offset=1, limit=2), self.env)
         self.assertEqual(r["stdout"].strip(), "", r)
+        row = tool_cache._conn().execute(
+            "SELECT hit_count FROM tool_cache WHERE key = ?",
+            (key,),
+        ).fetchone()
+        stats = tool_cache.stats(since_days=1)
+        self.assertEqual(row[0], 0)
+        self.assertEqual(stats["hits"], 0)
+        self.assertEqual(stats["bytes_saved"], 0)
 
 
 if __name__ == "__main__":

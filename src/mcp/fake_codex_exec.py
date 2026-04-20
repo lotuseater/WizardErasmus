@@ -254,14 +254,14 @@ class FakeCodexExec:
     def _exec_shell(self, command: str) -> dict[str, Any]:
         """Handle the read-only PowerShell probes Codex uses on Windows.
 
-        Only `Get-Content` is routed through the file-read path — every other
-        shell command is stubbed with its canonical literal output so tests
-        can still exercise Bash caching without requiring a real shell on
-        the test host.
+        `Get-Content` and its `gc` alias are routed through the file-read
+        path. Every other shell command is stubbed with its canonical literal
+        output so tests can still exercise Bash caching without requiring a
+        real shell on the test host.
         """
         stripped = command.strip()
         lower = stripped.lower()
-        if lower.startswith(("get-content ", "get-content\t")):
+        if lower.startswith(("get-content ", "get-content\t", "gc ", "gc\t")):
             target = self._first_path_after_get_content(stripped)
             if target:
                 return self._read_file(target)
@@ -277,14 +277,14 @@ class FakeCodexExec:
 
     @staticmethod
     def _first_path_after_get_content(command: str) -> str:
-        """Extract the target path from `Get-Content [-Path] X [...]`."""
+        """Extract the target path from `Get-Content` / `gc` shell forms."""
         try:
             tokens = shlex.split(command, posix=False)
         except ValueError:
             tokens = command.split()
         if not tokens:
             return ""
-        # Skip leading `Get-Content`
+        # Skip leading `Get-Content` / `gc`
         idx = 1
         while idx < len(tokens):
             tok = tokens[idx]

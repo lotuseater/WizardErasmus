@@ -12,6 +12,7 @@ import sys
 import json
 import tempfile
 import pytest
+from unittest.mock import call, patch
 
 _prolog_available = False
 try:
@@ -267,6 +268,117 @@ class TestStructuredMemory:
         assert stats["by_type"]["semantic"] == 1
         assert stats["by_type"]["procedural"] == 1
         assert stats["by_category"]["build"] == 2
+
+
+class TestMemoryCacheInvalidation:
+    """Current-project memory read caches must be invalidated after writes."""
+
+    def test_memory_cache_helper_scopes_to_current_project(self):
+        class _FakeToolCache:
+            def __init__(self):
+                self.calls = []
+
+            def clear(self, **kwargs):
+                self.calls.append(kwargs)
+                return {"deleted": 1}
+
+        fake_cache = _FakeToolCache()
+        with patch.dict(os.environ, {"CODEX_PROJECT_DIR": "C:/repo/current"}, clear=False):
+            with patch.object(mcp, "_tool_cache", return_value=fake_cache):
+                result = mcp._invalidate_current_project_memory_cache()
+
+        assert result["project_dir"] == "C:/repo/current"
+        assert result["deleted"] == 4
+        assert result["tool_names"] == [
+            "mcp__wizard__recall_memories",
+            "mcp__wizard__memory_stats",
+            "mcp__wizard__enhanced_memory_stats",
+            "mcp__wizard__spaced_review",
+        ]
+        assert fake_cache.calls == [
+            {"tool_name": "mcp__wizard__recall_memories", "project_dir": "C:/repo/current"},
+            {"tool_name": "mcp__wizard__memory_stats", "project_dir": "C:/repo/current"},
+            {"tool_name": "mcp__wizard__enhanced_memory_stats", "project_dir": "C:/repo/current"},
+            {"tool_name": "mcp__wizard__spaced_review", "project_dir": "C:/repo/current"},
+        ]
+
+    def test_successful_memory_write_paths_invalidate_cache(self):
+        validate_id = db.save_memory(
+            "semantic", "Validate fixture", "validate this memory",
+            keywords="validate,fixture",
+        )
+        delete_id = db.save_memory(
+            "semantic", "Delete fixture", "delete this memory",
+            keywords="delete,fixture",
+        )
+
+        with patch.object(
+            mcp,
+            "_invalidate_current_project_memory_cache",
+            return_value={"deleted": 2, "project_dir": "C:/repo/current"},
+        ) as invalidate:
+            save_result = mcp.tool_save_memory({
+                "memory_type": "semantic",
+                "title": "Cache invalidation save path",
+                "content": "save path should invalidate memory caches",
+                "keywords": "cache,save,path",
+            })
+            revise_result = mcp.tool_memory_revise({
+                "title": "Cache invalidation revise path",
+                "content": "revise path should invalidate memory caches",
+                "memory_type": "semantic",
+            })
+            validate_result = mcp.tool_validate_memory({
+                "memory_id": validate_id,
+                "verification_result": "confirmed",
+                "verification_method": "test",
+                "evidence": "fixture confirmed",
+            })
+            delete_result = mcp.tool_delete_memory({"memory_id": delete_id})
+            wm_load_result = mcp.tool_wm_load({
+                "session_id": "cache-test-session",
+                "content": "working memory write",
+            })
+            wm_clear_result = mcp.tool_wm_clear({"session_id": "cache-test-session"})
+
+        assert invalidate.call_args_list == [
+            call(),
+            call(),
+            call(),
+            call(),
+            call(),
+            call(),
+        ]
+        for result in (
+            save_result,
+            revise_result,
+            validate_result,
+            delete_result,
+            wm_load_result,
+            wm_clear_result,
+        ):
+            assert result["cache_invalidation"]["deleted"] == 2
+
+    def test_schedule_review_invalidates_due_review_cache(self):
+        mem_id = db.save_memory(
+            "semantic", "Review fixture", "review this memory",
+            keywords="review,fixture",
+        )
+
+        with patch.object(
+            mcp,
+            "_invalidate_current_project_memory_cache",
+            return_value={"deleted": 1, "project_dir": "C:/repo/current"},
+        ) as invalidate:
+            result = mcp.tool_schedule_review({
+                "memory_id": mem_id,
+                "quality": 4,
+            })
+
+        invalidate.assert_called_once_with()
+        assert result["memory_id"] == mem_id
+        assert result["next_review_in_days"] >= 1.0
+        assert result["cache_invalidation"]["deleted"] == 1
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -616,6 +728,39 @@ class TestContextPreprocessor:
             "domain": "security"
         })
         assert result["status"] == "ok"
+
+    def test_prepare_context_compacts_long_sections(self):
+        """prepare_context should keep a bounded high-signal set and report
+        when additional context was omitted for token control."""
+        long_blob = " ".join(["context"] * 120)
+        for i in range(8):
+            mcp.tool_save_memory({
+                "memory_type": "semantic",
+                "title": f"Relevant semantic {i}",
+                "content": f"cache invalidation memory {i} {long_blob}",
+                "category": "build",
+                "keywords": "cache,invalidation,build,context",
+            })
+        for i in range(4):
+            mcp.tool_save_memory({
+                "memory_type": "episodic",
+                "title": f"Relevant episode {i}",
+                "content": f"cache invalidation episode {i} {long_blob}",
+                "category": "build",
+                "keywords": "cache,invalidation,episode",
+            })
+
+        result = mcp.tool_prepare_context({
+            "task_description": "cache invalidation build context",
+            "domain": "build",
+        })
+        briefing = result["briefing"]
+
+        assert briefing["compacted"] is True
+        assert len(briefing["relevant_memories"]) <= 4
+        assert len(briefing["past_episodes"]) <= 2
+        assert briefing["omitted_counts"]["relevant_memories"] >= 1
+        assert all(len(m["content"]) <= 183 for m in briefing["relevant_memories"])
 
 
 # ═══════════════════════════════════════════════════════════════════════

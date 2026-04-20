@@ -169,7 +169,7 @@ def _maybe_cache_full_file(tool_input: dict, project_dir: str, ttl: int, agent: 
     if size <= 0 or size > _READ_FULL_FILE_MAX_BYTES:
         return
     full_key = tool_cache.canonical_key("Read", {"file_path": path})
-    existing = tool_cache.get(full_key, tool_name_hint="Read")
+    existing = tool_cache.probe(full_key, tool_name_hint="Read")
     if existing is not None:
         return  # Already cached and deps are fresh; skip the disk read.
     try:

@@ -138,6 +138,84 @@ def _excerpt(text: str, max_chars: int = 4000) -> str:
     )
 
 
+def _read_cache_text(output_text: str) -> tuple[str | None, str]:
+    """Extract raw file content from a cached Read payload.
+
+    Claude's Read hook stores a JSON envelope; older cache rows and some tests
+    may still store the raw text directly. Return ``(file_path, content)`` when
+    possible and gracefully fall back to the raw string when the payload is not
+    an envelope.
+    """
+    try:
+        payload = json.loads(output_text)
+    except Exception:
+        return None, output_text
+    if not isinstance(payload, dict):
+        return None, output_text
+    file_obj = payload.get("file")
+    if not isinstance(file_obj, dict):
+        return None, output_text
+    content = file_obj.get("content")
+    if not isinstance(content, str):
+        return None, output_text
+    file_path = file_obj.get("filePath")
+    return (str(file_path) if isinstance(file_path, str) else None, content)
+
+
+def _wrap_read_output(tool_input: dict, output_text: str) -> str:
+    """Store Codex Read results in Claude's envelope shape.
+
+    Using one payload shape lets Claude's slice cache reuse Codex whole-file
+    reads and prevents cross-agent entries from drifting into incompatible
+    formats.
+    """
+    file_path, existing = _read_cache_text(output_text)
+    if file_path is not None:
+        return output_text
+    path = str(tool_input.get("file_path") or "")
+    envelope = {
+        "type": "text",
+        "file": {"filePath": path, "content": existing},
+    }
+    return json.dumps(envelope, ensure_ascii=False)
+
+
+def _slice_read_text(full_output: str, offset: int, limit: int | None) -> str | None:
+    """Return the requested line slice from a cached whole-file Read payload."""
+    _path, content = _read_cache_text(full_output)
+    if not isinstance(content, str):
+        return None
+    lines = content.splitlines(keepends=True)
+    start = max(0, int(offset or 1) - 1)
+    if limit is not None and int(limit) > 0:
+        end = start + int(limit)
+    else:
+        end = len(lines)
+    return "".join(lines[start:end])
+
+
+def _maybe_read_slice_hit(tool_input: dict):
+    """Mirror Claude's slice reuse for Codex Read-shaped shell commands."""
+    if tool_cache is None:
+        return None
+    path = tool_input.get("file_path")
+    if not path:
+        return None
+    offset = tool_input.get("offset")
+    limit = tool_input.get("limit")
+    if offset in (None, 0, 1) and limit in (None, 0):
+        return None
+    full_key = tool_cache.canonical_key("Read", {"file_path": path})
+    hit = tool_cache.probe(full_key, tool_name_hint="Read")
+    if hit is None:
+        return None
+    sliced = _slice_read_text(hit.output_text, offset or 1, limit)
+    if sliced is None:
+        return None
+    hit = tool_cache.record_hit(hit)
+    return {"hit": hit, "text": sliced}
+
+
 # ---------------------------------------------------------------------------
 # Public API — pretool / posttool
 # ---------------------------------------------------------------------------
@@ -175,6 +253,26 @@ def pretool_lookup(event: dict) -> Optional[dict]:
         # the miss_reason_stats breakdown matches real traffic.
         hit = tool_cache.get(key, tool_name_hint=tool_name)
         if hit is None:
+            if tool_name == "Read":
+                slice_hit = _maybe_read_slice_hit(tool_input)
+                if slice_hit is not None:
+                    hit = slice_hit["hit"]
+                    body = slice_hit["text"]
+                    age_s = max(0, int(hit.last_hit_at - hit.created_at))
+                    _log(
+                        f"[cache-hit-slice] codex Read "
+                        f"{_describe_input('Read', tool_input)} "
+                        f"age={age_s}s sliced_size={len(body.encode('utf-8'))}B "
+                        f"source={hit.source_agent}"
+                    )
+                    return {
+                        "content": [{"type": "text", "text": _excerpt(body, max_chars=4000)}],
+                        "isError": False,
+                        "_cache_hit": True,
+                        "_cache_age_s": age_s,
+                        "_cache_key": hit.key,
+                        "_cache_source_agent": hit.source_agent,
+                    }
             _log(
                 f"[cache-miss] codex {tool_name} "
                 f"{_describe_input(tool_name, tool_input)}"
@@ -187,11 +285,14 @@ def pretool_lookup(event: dict) -> Optional[dict]:
             f"age={age_s}s size={hit.bytes_out}B hits={hit.hit_count} "
             f"source={hit.source_agent}"
         )
+        body = hit.output_text
+        if tool_name == "Read":
+            _path, body = _read_cache_text(hit.output_text)
         return {
             "content": [
                 {
                     "type": "text",
-                    "text": _excerpt(hit.output_text, max_chars=4000),
+                    "text": _excerpt(body, max_chars=4000),
                 }
             ],
             "isError": False,
@@ -227,6 +328,9 @@ def posttool_store(event: dict, output: str, success: bool = True) -> None:
             return
         if len(output) < _MIN_CACHEABLE_BYTES:
             return
+        stored_output = output
+        if tool_name == "Read":
+            stored_output = _wrap_read_output(tool_input, output)
         key = tool_cache.canonical_key(tool_name, tool_input)
         canonical_input = json.dumps(tool_input, sort_keys=True, ensure_ascii=False)
         project_dir = _project_dir_from_env()
@@ -235,7 +339,7 @@ def posttool_store(event: dict, output: str, success: bool = True) -> None:
             key=key,
             tool_name=tool_name,
             canonical_input=canonical_input,
-            output_text=output,
+            output_text=stored_output,
             file_deps=_file_deps(tool_name, tool_input),
             project_dir=project_dir,
             ttl=ttl,

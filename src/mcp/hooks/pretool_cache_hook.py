@@ -146,12 +146,13 @@ def _maybe_read_slice_hit(tool_input: dict):
         # Already a whole-file read — caller handles the normal lookup path.
         return None
     full_key = tool_cache.canonical_key("Read", {"file_path": path})
-    hit = tool_cache.get(full_key, tool_name_hint="Read")
+    hit = tool_cache.probe(full_key, tool_name_hint="Read")
     if hit is None:
         return None
     sliced_text = _slice_read_output(hit.output_text, offset or 1, limit)
     if sliced_text is None:
         return None
+    hit = tool_cache.record_hit(hit)
     synth = tool_cache.CacheHit(
         key=hit.key,
         tool_name="Read",

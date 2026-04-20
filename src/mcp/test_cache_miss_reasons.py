@@ -12,6 +12,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 class MissReasonTests(unittest.TestCase):
@@ -20,10 +21,14 @@ class MissReasonTests(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="cache_miss_test_")
         os.environ["WIZARD_TOOL_CACHE_DIR"] = self.tmp
         # reset module-level connection/thread-local state
-        import importlib, sys
+        import sys
         sys.path.insert(0, str(Path(__file__).resolve().parent))
-        if "tool_cache" in sys.modules:
-            del sys.modules["tool_cache"]
+        # Save whatever tool_cache is currently loaded so we can restore it in
+        # tearDown. Without this, the reloaded module stays in sys.modules with
+        # a closed connection, and any later lazy `import tool_cache` (e.g. via
+        # fake_codex_exec -> codex_cache_bridge) binds the bridge to the broken
+        # module and every downstream cache op silently no-ops.
+        self._saved_tool_cache = sys.modules.pop("tool_cache", None)
         import tool_cache  # noqa: F401
         self.tc = tool_cache
 
@@ -33,6 +38,11 @@ class MissReasonTests(unittest.TestCase):
         except Exception:
             pass
         os.environ.pop("WIZARD_TOOL_CACHE_DIR", None)
+        import sys
+        if self._saved_tool_cache is not None:
+            sys.modules["tool_cache"] = self._saved_tool_cache
+        else:
+            sys.modules.pop("tool_cache", None)
 
     def test_no_entry_is_recorded(self):
         """get() on an unknown key logs 'no_entry' with the hinted tool name."""
@@ -115,6 +125,36 @@ class MissReasonTests(unittest.TestCase):
         self.assertGreaterEqual(named, 1)
         self.assertEqual(unknown, 0)
 
+    def test_probe_missing_does_not_record_no_entry(self):
+        """Read-slice whole-file warming probes the full-file key before
+        reading from disk. That check must stay silent on miss so telemetry
+        only reflects real lookup failures, not write-path warmups."""
+        self.assertIsNone(self.tc.probe("absent-probe", tool_name_hint="Read"))
+        report = self.tc.miss_reason_stats(since_days=1)
+        self.assertEqual(report["by_reason"]["no_entry"], 0)
+        self.assertEqual(report["per_tool"], {})
+
+    def test_mcp_cache_miss_reasons_wrapper_formats_top_rows(self):
+        """The MCP wrapper should expose miss telemetry as sorted top rows."""
+        import wizard_mcp_server as mcp  # noqa: F401
+
+        self.tc.record_miss_reason("Bash", "disabled_for_tool")
+        self.tc.record_miss_reason("Bash", "disabled_for_tool")
+        self.tc.record_miss_reason("Read", "no_entry")
+
+        with patch.object(mcp, "_tool_cache", return_value=self.tc):
+            result = mcp.tool_cache_miss_reasons({"since_days": 1, "limit": 2})
+
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["total"], 3)
+        self.assertEqual(len(result["rows"]), 2)
+        self.assertEqual(result["rows"][0]["tool_name"], "Bash")
+        self.assertEqual(result["rows"][0]["reason"], "disabled_for_tool")
+        self.assertEqual(result["rows"][0]["count"], 2)
+        self.assertEqual(result["rows"][0]["pct"], 66.7)
+        self.assertEqual(result["rows"][1]["tool_name"], "Read")
+        self.assertEqual(result["rows"][1]["reason"], "no_entry")
+
 
 class SessionScopeTests(unittest.TestCase):
 
@@ -123,8 +163,11 @@ class SessionScopeTests(unittest.TestCase):
         os.environ["WIZARD_TOOL_CACHE_DIR"] = self.tmp
         import sys
         sys.path.insert(0, str(Path(__file__).resolve().parent))
-        if "tool_cache" in sys.modules:
-            del sys.modules["tool_cache"]
+        # Save the currently loaded tool_cache so we can restore it in tearDown.
+        # Otherwise the reloaded module lingers in sys.modules with a closed
+        # connection and poisons any later lazy import of codex_cache_bridge /
+        # fake_codex_exec in downstream test files.
+        self._saved_tool_cache = sys.modules.pop("tool_cache", None)
         import tool_cache  # noqa: F401
         self.tc = tool_cache
 
@@ -135,6 +178,11 @@ class SessionScopeTests(unittest.TestCase):
             pass
         os.environ.pop("WIZARD_TOOL_CACHE_DIR", None)
         os.environ.pop("CLAUDE_SESSION_ID", None)
+        import sys
+        if self._saved_tool_cache is not None:
+            sys.modules["tool_cache"] = self._saved_tool_cache
+        else:
+            sys.modules.pop("tool_cache", None)
 
     def test_session_scope_tagged_on_put(self):
         os.environ["CLAUDE_SESSION_ID"] = "alpha-session"

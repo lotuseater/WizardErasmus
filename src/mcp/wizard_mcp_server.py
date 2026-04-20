@@ -2161,6 +2161,50 @@ def tool_memory_hubs(args):
     return {"status": "ok", "hubs": hubs, "count": len(hubs)}
 
 
+_MEMORY_READ_CACHE_TOOLS = (
+    "mcp__wizard__recall_memories",
+    "mcp__wizard__memory_stats",
+    "mcp__wizard__enhanced_memory_stats",
+    "mcp__wizard__spaced_review",
+)
+
+
+def _current_project_cache_dir() -> str:
+    """Resolve the active project_dir used by the shared tool cache."""
+    return (
+        os.environ.get("CODEX_PROJECT_DIR")
+        or os.environ.get("CLAUDE_PROJECT_DIR")
+        or os.getcwd()
+    )
+
+
+def _invalidate_current_project_memory_cache() -> dict:
+    """Clear current-project cache entries for memory-derived read tools."""
+    project_dir = _current_project_cache_dir()
+    tool_names = list(_MEMORY_READ_CACHE_TOOLS)
+
+    tc = _tool_cache()
+    if tc is None:
+        return {
+            "project_dir": project_dir,
+            "tool_names": tool_names,
+            "deleted": 0,
+            "cache_available": False,
+        }
+
+    deleted = 0
+    for tool_name in tool_names:
+        result = tc.clear(tool_name=tool_name, project_dir=project_dir)
+        deleted += int(result.get("deleted", 0) or 0)
+
+    return {
+        "project_dir": project_dir,
+        "tool_names": tool_names,
+        "deleted": deleted,
+        "cache_available": True,
+    }
+
+
 @tool("working_memory_load",
       "Load items into working memory (~7 item limit, like human WM). "
       "Working memory is session-scoped and holds the most relevant context for the current task.",
@@ -2176,7 +2220,8 @@ def tool_wm_load(args):
         content=args.get("content"),
         relevance=float(args.get("relevance", 1.0))
     )
-    return {"status": "ok", "wm_id": wm_id}
+    cache_invalidation = _invalidate_current_project_memory_cache()
+    return {"status": "ok", "wm_id": wm_id, "cache_invalidation": cache_invalidation}
 
 
 @tool("working_memory_get",
@@ -2195,7 +2240,8 @@ def tool_wm_get(args):
       ["session_id"])
 def tool_wm_clear(args):
     db().wm_clear(args["session_id"])
-    return {"status": "ok"}
+    cache_invalidation = _invalidate_current_project_memory_cache()
+    return {"status": "ok", "cache_invalidation": cache_invalidation}
 
 
 @tool("enhanced_memory_stats",
@@ -2254,8 +2300,10 @@ def tool_save_memory(args):
             confidence=args.get("confidence", 0.8),
             project_scope=args.get("project_scope")
         )
+        cache_invalidation = _invalidate_current_project_memory_cache()
         return {"status": "ok", "memory_id": mem_id,
-                "storage": f"instance:{inst_id}", "visibility": "private"}
+                "storage": f"instance:{inst_id}", "visibility": "private",
+                "cache_invalidation": cache_invalidation}
 
     # Check for duplicates before saving to shared DB
     existing = db().find_duplicate_memory(
@@ -2334,6 +2382,7 @@ def tool_save_memory(args):
             f"Consider using memory_revise for formal belief revision."
         )
         result["conflicting_titles"] = [c["title"] for c in contradictions[:3]]
+    result["cache_invalidation"] = _invalidate_current_project_memory_cache()
     return result
 
 
@@ -2447,7 +2496,8 @@ def tool_recall_memories(args):
       ["memory_id"])
 def tool_validate_memory_simple(args):
     db().validate_memory(int(args["memory_id"]))
-    return {"status": "ok"}
+    cache_invalidation = _invalidate_current_project_memory_cache()
+    return {"status": "ok", "cache_invalidation": cache_invalidation}
 
 
 @tool("link_memories",
@@ -2517,7 +2567,8 @@ def tool_decay_memories(args):
       ["memory_id"])
 def tool_delete_memory(args):
     db().delete_memory(int(args["memory_id"]))
-    return {"status": "ok"}
+    cache_invalidation = _invalidate_current_project_memory_cache()
+    return {"status": "ok", "cache_invalidation": cache_invalidation}
 
 
 @tool("prepare_context",
@@ -2531,6 +2582,16 @@ def tool_delete_memory(args):
 def tool_prepare_context(args):
     task = args["task_description"]
     domain = args.get("domain")
+    section_limits = {
+        "schemas": 3,
+        "schema_examples": 3,
+        "schema_counterexamples": 2,
+        "relevant_memories": 4,
+        "procedures": 3,
+        "past_episodes": 2,
+        "warnings": 3,
+        "past_impasse_resolutions": 2,
+    }
 
     # Global dedup set
     seen_ids = set()
@@ -2608,15 +2669,19 @@ def tool_prepare_context(args):
         pass
 
     # 7. Build briefing — include relevance scores
-    def _fmt(m, max_len=300):
+    def _compact_text(text: str, max_len: int) -> tuple[str, bool]:
+        compact = " ".join((text or "").split())
+        if len(compact) > max_len:
+            return compact[:max_len] + "...", True
+        return compact, False
+
+    def _fmt(m, max_len=180):
         entry = {"title": m["title"], "type": m["memory_type"],
                  "confidence": m["confidence"]}
-        content = m["content"]
-        if len(content) > max_len:
-            entry["content"] = content[:max_len] + "..."
+        content_preview, truncated = _compact_text(m["content"], max_len)
+        entry["content"] = content_preview
+        if truncated:
             entry["truncated"] = True
-        else:
-            entry["content"] = content
         if "_score" in m:
             entry["relevance_score"] = m["_score"]
         return entry
@@ -2640,22 +2705,79 @@ def tool_prepare_context(args):
         entry["relation_pattern"] = grounded_schema.get("relation_pattern")
         return entry
 
+    def _cap(items, limit):
+        hidden = max(0, len(items) - limit)
+        return items[:limit], hidden
+
+    formatted_schemas, hidden_schemas = _cap(
+        [_fmt_schema(m) for m in schemas], section_limits["schemas"]
+    )
+    formatted_schema_examples, hidden_schema_examples = _cap(
+        [_fmt_schema_example(m) for m in schema_examples],
+        section_limits["schema_examples"],
+    )
+    formatted_schema_counterexamples, hidden_schema_counterexamples = _cap(
+        [_fmt_schema_example(m) for m in schema_counterexamples],
+        section_limits["schema_counterexamples"],
+    )
+    formatted_memories, hidden_memories = _cap(
+        [_fmt(m) for m in memories], section_limits["relevant_memories"]
+    )
+    formatted_procedures, hidden_procedures = _cap(
+        [_fmt(m) for m in procedures], section_limits["procedures"]
+    )
+    formatted_episodes, hidden_episodes = _cap(
+        [_fmt(m) for m in episodes], section_limits["past_episodes"]
+    )
+    formatted_warnings, hidden_warnings = _cap(
+        [_fmt(m) for m in antipatterns], section_limits["warnings"]
+    )
+
     briefing = {
-        "schemas": [_fmt_schema(m) for m in schemas],
-        "schema_examples": [_fmt_schema_example(m) for m in schema_examples],
-        "schema_counterexamples": [_fmt_schema_example(m) for m in schema_counterexamples],
-        "relevant_memories": [_fmt(m) for m in memories],
-        "procedures": [_fmt(m) for m in procedures],
-        "past_episodes": [_fmt(m) for m in episodes],
-        "warnings": [_fmt(m) for m in antipatterns],
+        "schemas": formatted_schemas,
+        "schema_examples": formatted_schema_examples,
+        "schema_counterexamples": formatted_schema_counterexamples,
+        "relevant_memories": formatted_memories,
+        "procedures": formatted_procedures,
+        "past_episodes": formatted_episodes,
+        "warnings": formatted_warnings,
         "total_memories_searched": len(seen_ids),
+        "compacted": True,
     }
+    omitted_counts = {
+        "schemas": hidden_schemas,
+        "schema_examples": hidden_schema_examples,
+        "schema_counterexamples": hidden_schema_counterexamples,
+        "relevant_memories": hidden_memories,
+        "procedures": hidden_procedures,
+        "past_episodes": hidden_episodes,
+        "warnings": hidden_warnings,
+    }
+    omitted_counts = {k: v for k, v in omitted_counts.items() if v > 0}
+    if omitted_counts:
+        briefing["omitted_counts"] = omitted_counts
 
     # Add compiled procedure if found (ACT-R: shortcut the whole process)
     if compiled_procedure:
-        briefing["compiled_procedure"] = compiled_procedure
+        compact_procedure = dict(compiled_procedure)
+        steps = list(compiled_procedure.get("steps") or [])
+        if steps:
+            compact_procedure["steps"] = steps[:4]
+            if len(steps) > 4:
+                compact_procedure["remaining_steps"] = len(steps) - 4
+        briefing["compiled_procedure"] = compact_procedure
     if impasse_warnings:
-        briefing["past_impasse_resolutions"] = impasse_warnings
+        compact_impasses = []
+        for imp in impasse_warnings[:section_limits["past_impasse_resolutions"]]:
+            compact_impasses.append({
+                "past_problem": _compact_text(imp.get("past_problem", ""), 80)[0],
+                "resolution": _compact_text(imp.get("resolution", ""), 140)[0],
+                "message": imp.get("message"),
+            })
+        briefing["past_impasse_resolutions"] = compact_impasses
+        hidden_impasses = max(0, len(impasse_warnings) - section_limits["past_impasse_resolutions"])
+        if hidden_impasses > 0:
+            briefing.setdefault("omitted_counts", {})["past_impasse_resolutions"] = hidden_impasses
 
     return {"status": "ok", "briefing": briefing}
 
@@ -6157,11 +6279,13 @@ def tool_memory_revise(args):
             f"{result['contradictions_found'] - len(result['contracted_ids'])} "
             f"contradictions found but kept (higher epistemic status)"
         )
+    cache_invalidation = _invalidate_current_project_memory_cache()
 
     return {
         "status": "ok",
         **result,
-        "message": ". ".join(msg_parts)
+        "message": ". ".join(msg_parts),
+        "cache_invalidation": cache_invalidation,
     }
 
 
@@ -6213,7 +6337,13 @@ def tool_validate_memory(args):
             (memory_id, evidence[:500], f"Validation via {method}: {result}", now)
         )
 
-    return {"status": "ok", "message": msg, "new_status": result}
+    cache_invalidation = _invalidate_current_project_memory_cache()
+    return {
+        "status": "ok",
+        "message": msg,
+        "new_status": result,
+        "cache_invalidation": cache_invalidation,
+    }
 
 
 @tool("add_defeater",
@@ -7305,10 +7435,14 @@ def tool_spaced_review(args):
                    "description": "Recall quality 0-5 (0=blackout, 3=hard recall, 5=perfect)"}},
       ["memory_id", "quality"])
 def tool_schedule_review(args):
-    return db().schedule_review(
+    result = db().schedule_review(
         memory_id=args["memory_id"],
         quality=args["quality"],
     )
+    if isinstance(result, dict) and not result.get("error"):
+        result = dict(result)
+        result["cache_invalidation"] = _invalidate_current_project_memory_cache()
+    return result
 
 
 @tool("metacognitive_route",
@@ -9297,10 +9431,56 @@ def tool_cache_stats(args):
     return data
 
 
+@tool("cache_miss_reasons",
+      "Show the top cache miss-reason rows as (tool, reason, count, pct). "
+      "This is the direct telemetry view used to tune cache hit-rate levers "
+      "such as canonicalization, TTLs, and disabled-tool coverage.",
+      {
+          "since_days": {"type": "integer",
+              "description": "Stats window in days (default 7)"},
+          "limit": {"type": "integer",
+              "description": "Maximum number of rows to return (default 20)"},
+      },
+      [])
+def tool_cache_miss_reasons(args):
+    tc = _tool_cache()
+    if tc is None:
+        return {"status": "error", "error": "tool_cache module unavailable"}
+
+    since = int(args.get("since_days", 7))
+    limit = max(1, int(args.get("limit", 20)))
+    data = tc.miss_reason_stats(since_days=since)
+    total = int(data.get("total_misses_logged", 0) or 0)
+    rows = []
+    for tool_name, reasons in (data.get("per_tool") or {}).items():
+        for reason, count in reasons.items():
+            rows.append({
+                "tool_name": tool_name,
+                "reason": reason,
+                "count": int(count),
+            })
+    rows.sort(key=lambda row: (-row["count"], row["tool_name"], row["reason"]))
+    rows = rows[:limit]
+    for row in rows:
+        row["pct"] = round((row["count"] * 100.0 / total), 1) if total else 0.0
+    return {
+        "status": "ok",
+        "since_days": since,
+        "total": total,
+        "rows": rows,
+        "by_reason": data.get("by_reason", {}),
+    }
+
+
 @tool("cache_clear",
       "Prune entries from the global tool_cache. Narrow with older_than_days / tool_name "
-      "/ project_dir / agent; omit everything to wipe the cache. Stored content is "
-      "regeneratable — clearing costs only the next few Reads/Greps, not correctness. "
+      "/ project_dir / agent to filter. An unfiltered full-cache wipe now requires "
+      "``confirm_full_clear=True``: without either a filter or that flag the call is "
+      "refused with status='blocked' and logged to cache_miss_reasons (tag=full_clear_blocked) "
+      "so footguns are visible in telemetry. Stored content is regeneratable — clearing costs "
+      "only the next few Reads/Greps, not correctness, but the 2026-04-18 incident (episodic "
+      "memory 10315) showed an unqualified wipe erased the live-entry baseline during a "
+      "measurement lane. "
       "AUTO-INVOKE when: 'clear the cache', 'prune the cache', 'wipe stale entries'.",
       {
           "older_than_days": {"type": "integer",
@@ -9312,6 +9492,10 @@ def tool_cache_stats(args):
           "agent": {"type": "string",
               "description": "Limit to entries stored by a specific agent: "
                              "'codex', 'claude', or omit to clear across agents."},
+          "confirm_full_clear": {"type": "boolean",
+              "description": "Required when no filter is supplied; must be explicitly "
+                             "True to wipe the whole cache. Guards against accidental "
+                             "destruction of the live-entry baseline."},
       },
       [])
 def tool_cache_clear(args):
@@ -9321,6 +9505,41 @@ def tool_cache_clear(args):
     agent = args.get("agent")
     if agent and str(agent).lower() == "all":
         agent = None
+    # Phase C (2026-04-19) destructive-default safety gate. A cache_clear
+    # call is "filter-scoped" when the caller supplied any of the narrowing
+    # args. Anything else is a full wipe and MUST come with the explicit
+    # `confirm_full_clear=True` flag. The gate matches episodic memory
+    # 10315: the last measurement lane lost its live-entry baseline to an
+    # unqualified `cache_clear()`, which made comparing before/after hit
+    # rates impossible until telemetry repopulated.
+    has_filter = any(
+        args.get(k) not in (None, "") for k in (
+            "older_than_days", "tool_name", "project_dir",
+        )
+    ) or bool(agent)
+    confirm_full = bool(args.get("confirm_full_clear"))
+    if not has_filter and not confirm_full:
+        # Log the blocked attempt so future audits can see the attempt
+        # count even though no row was deleted. Uses the same
+        # (reason=disabled_for_tool, tag=...) shape Phase C assigns to
+        # the size-gate write refusal.
+        try:
+            tc.record_miss_reason(
+                "cache_clear",
+                "disabled_for_tool",
+                tag="full_clear_blocked",
+            )
+        except Exception:
+            pass
+        return {
+            "status": "blocked",
+            "reason": "full_clear_requires_confirmation",
+            "hint": (
+                "Pass a narrowing filter (tool_name / project_dir / "
+                "older_than_days / agent) or confirm_full_clear=True "
+                "to wipe the cache."
+            ),
+        }
     result = tc.clear(
         older_than_days=args.get("older_than_days"),
         tool_name=args.get("tool_name"),
@@ -9364,20 +9583,48 @@ def tool_cache_inspect(args):
       "Proactively page files into the OS cache so the first Read is fast. Does NOT "
       "pre-populate the tool_cache (the PostToolUse hook does that after a real Read); "
       "it just forces the kernel to load the blocks. Useful before a session expecting "
-      "to read many files from the same directory.",
+      "to read many files from the same directory. "
+      "Precondition audit (Phase C, 2026-04-19): ``paths`` must be a non-empty list; "
+      "optional ``tool_name`` filters the returned audit to a specific tool label for "
+      "symmetry with cache_clear. This is a read-only check — cache_warm never deletes "
+      "or gates writes; the audit just surfaces the request shape in the response.",
       {
           "paths": {"type": "array", "items": {"type": "string"},
               "description": "Absolute file paths to pre-load"},
           "project_dir": {"type": "string",
               "description": "Optional project_dir tag passed through to the result"},
+          "tool_name": {"type": "string",
+              "description": "Optional tool label (Read / Grep / ...) echoed into the "
+                             "audit payload for consistency with cache_clear. Not used "
+                             "to gate behavior — cache_warm is unconditionally read-only."},
       },
       ["paths"])
 def tool_cache_warm(args):
     tc = _tool_cache()
     if tc is None:
         return {"status": "error", "error": "tool_cache module unavailable"}
-    result = tc.warm(args["paths"], project_dir=args.get("project_dir"))
+    # Phase C (2026-04-19) precondition audit — read-only mirror of the
+    # cache_clear guard. cache_warm is side-effect-free at the DB layer
+    # (it only touches OS page cache) so we do NOT block on a missing
+    # filter; we just surface the precondition outcome in the response
+    # so tooling using cache_warm sees the same shape as cache_clear.
+    paths = args.get("paths") or []
+    tool_name = args.get("tool_name")
+    preconditions = {
+        "paths_nonempty": bool(paths),
+        "tool_name": tool_name or None,
+        "checked_at": int(time.time()),
+    }
+    if not paths:
+        return {
+            "status": "blocked",
+            "reason": "paths_required",
+            "preconditions": preconditions,
+            "hint": "Pass one or more absolute file paths in `paths`.",
+        }
+    result = tc.warm(paths, project_dir=args.get("project_dir"))
     result["status"] = "ok"
+    result["preconditions"] = preconditions
     return result
 
 

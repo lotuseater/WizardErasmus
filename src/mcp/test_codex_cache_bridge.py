@@ -111,11 +111,15 @@ def test_codex_hits_claude_read_entry(isolated_cache, tmp_path):
 
     # Claude writes the entry using the canonical Read shape.
     key = tool_cache.canonical_key("Read", {"file_path": str(f)})
+    claude_output = json.dumps({
+        "type": "text",
+        "file": {"filePath": str(f), "content": "CLAUDE_CACHED_READ"},
+    })
     tool_cache.put(
         key=key,
         tool_name="Read",
         canonical_input=json.dumps({"file_path": str(f)}, sort_keys=True),
-        output_text="CLAUDE_CACHED_READ",
+        output_text=claude_output,
         file_deps=[str(f)],
         project_dir=str(tmp_path),
         source_agent="claude",
@@ -128,7 +132,36 @@ def test_codex_hits_claude_read_entry(isolated_cache, tmp_path):
 
     assert hit is not None, "Codex Get-Content must collide with Claude's Read key"
     assert hit["_cache_source_agent"] == "claude"
-    assert hit["content"][0]["text"].startswith("CLAUDE_CACHED_READ")
+    assert hit["content"][0]["text"] == "CLAUDE_CACHED_READ"
+
+
+def test_gc_alias_hits_claude_read_entry(isolated_cache, tmp_path):
+    """PowerShell's `gc` alias should reuse the same Claude-seeded Read entry."""
+    tool_cache, bridge = isolated_cache
+    f = tmp_path / "shared_alias.py"
+    f.write_text("# python\n" + "y" * 300)
+
+    key = tool_cache.canonical_key("Read", {"file_path": str(f)})
+    claude_output = json.dumps({
+        "type": "text",
+        "file": {"filePath": str(f), "content": "CLAUDE_CACHED_GC_ALIAS"},
+    })
+    tool_cache.put(
+        key=key,
+        tool_name="Read",
+        canonical_input=json.dumps({"file_path": str(f)}, sort_keys=True),
+        output_text=claude_output,
+        file_deps=[str(f)],
+        project_dir=str(tmp_path),
+        source_agent="claude",
+    )
+
+    codex_event = _codex_shell_event(f"gc -Path {f}")
+    hit = bridge.pretool_lookup(codex_event)
+
+    assert hit is not None, "Codex gc alias must collide with Claude's Read key"
+    assert hit["_cache_source_agent"] == "claude"
+    assert hit["content"][0]["text"] == "CLAUDE_CACHED_GC_ALIAS"
 
 
 def test_claude_hits_codex_stored_entry(isolated_cache, tmp_path):
@@ -147,7 +180,130 @@ def test_claude_hits_codex_stored_entry(isolated_cache, tmp_path):
     hit = tool_cache.get(key)
     assert hit is not None
     assert hit.source_agent == "codex"
-    assert hit.output_text.startswith("CODEX_STORED_READ")
+    payload = json.loads(hit.output_text)
+    assert payload["file"]["filePath"] == str(f)
+    assert payload["file"]["content"].startswith("CODEX_STORED_READ")
+
+
+def test_codex_slice_hits_cached_whole_file(isolated_cache, tmp_path):
+    """A whole-file Codex Get-Content should satisfy a later bounded slice
+    read via the cached full-file envelope, without a second tool call."""
+    tool_cache, bridge = isolated_cache
+    f = tmp_path / "slice_hit.txt"
+    f.write_text(
+        "line1 " + ("a" * 32) + "\n"
+        "line2 " + ("b" * 32) + "\n"
+        "line3 " + ("c" * 32) + "\n"
+        "line4 " + ("d" * 32) + "\n",
+        encoding="utf-8",
+    )
+
+    whole_event = _codex_shell_event(f"Get-Content -Path {f}")
+    bridge.posttool_store(
+        whole_event,
+        output=f.read_text(encoding="utf-8"),
+        success=True,
+    )
+
+    slice_event = _codex_shell_event(f"Get-Content -Path {f} -TotalCount 2")
+    hit = bridge.pretool_lookup(slice_event)
+
+    assert hit is not None, "slice read should reuse the cached whole-file entry"
+    assert hit["_cache_source_agent"] == "codex"
+    assert hit["content"][0]["text"] == (
+        "line1 " + ("a" * 32) + "\n"
+        "line2 " + ("b" * 32) + "\n"
+    )
+    full_key = tool_cache.canonical_key("Read", {"file_path": str(f)})
+    row = tool_cache._conn().execute(
+        "SELECT hit_count, bytes_out FROM tool_cache WHERE key = ?",
+        (full_key,),
+    ).fetchone()
+    stats = tool_cache.stats(since_days=1)
+    assert row is not None
+    assert row[0] == 1
+    assert stats["hits"] == 1
+    assert stats["bytes_saved"] == row[1]
+
+
+def test_codex_slice_hits_claude_full_file_entry(isolated_cache, tmp_path):
+    """Cross-agent version of the above: Claude's full-file Read envelope
+    should satisfy a later Codex slice request."""
+    tool_cache, bridge = isolated_cache
+    f = tmp_path / "shared_slice.txt"
+    f.write_text("a\nb\nc\nd\n", encoding="utf-8")
+
+    key = tool_cache.canonical_key("Read", {"file_path": str(f)})
+    tool_cache.put(
+        key=key,
+        tool_name="Read",
+        canonical_input=json.dumps({"file_path": str(f)}, sort_keys=True),
+        output_text=json.dumps({
+            "type": "text",
+            "file": {"filePath": str(f), "content": f.read_text(encoding="utf-8")},
+        }),
+        file_deps=[str(f)],
+        project_dir=str(tmp_path),
+        source_agent="claude",
+    )
+
+    slice_event = _codex_shell_event(
+        f"Get-Content -Path {f} | Select-Object -Skip 1 -First 2"
+    )
+    hit = bridge.pretool_lookup(slice_event)
+
+    assert hit is not None
+    assert hit["_cache_source_agent"] == "claude"
+    assert hit["content"][0]["text"] == "b\nc\n"
+    row = tool_cache._conn().execute(
+        "SELECT hit_count, bytes_out FROM tool_cache WHERE key = ?",
+        (key,),
+    ).fetchone()
+    stats = tool_cache.stats()
+    assert row is not None
+    assert row[0] == 1
+    assert stats["hits"] == 1
+    assert stats["bytes_saved"] == row[1]
+
+
+def test_codex_failed_slice_does_not_overcredit_backing_entry(
+    isolated_cache, tmp_path, monkeypatch
+):
+    """A failed slice derivation must not increment the backing whole-file
+    row's hit_count or bytes_saved telemetry."""
+    tool_cache, bridge = isolated_cache
+    f = tmp_path / "bad_slice.txt"
+    f.write_text("line1\nline2\nline3\n", encoding="utf-8")
+
+    key = tool_cache.canonical_key("Read", {"file_path": str(f)})
+    tool_cache.put(
+        key=key,
+        tool_name="Read",
+        canonical_input=json.dumps({"file_path": str(f)}, sort_keys=True),
+        output_text=json.dumps({
+            "type": "text",
+            "file": {"filePath": str(f), "content": f.read_text(encoding="utf-8")},
+        }),
+        file_deps=[str(f)],
+        project_dir=str(tmp_path),
+        source_agent="codex",
+    )
+    monkeypatch.setattr(bridge, "_slice_read_text", lambda *_args, **_kwargs: None)
+
+    slice_hit = bridge._maybe_read_slice_hit(
+        {"file_path": str(f), "offset": 2, "limit": 1}
+    )
+
+    assert slice_hit is None
+    row = tool_cache._conn().execute(
+        "SELECT hit_count FROM tool_cache WHERE key = ?",
+        (key,),
+    ).fetchone()
+    stats = tool_cache.stats()
+    assert row is not None
+    assert row[0] == 0
+    assert stats["hits"] == 0
+    assert stats["bytes_saved"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -325,6 +481,21 @@ def test_codex_bridge_miss_attributes_to_named_tool(isolated_cache, tmp_path):
     assert report["per_tool"].get("unknown", {}).get("no_entry", 0) == 0, (
         f"Codex pretool_lookup must not leak into 'unknown' bucket: {report}"
     )
+
+
+def test_codex_slice_miss_does_not_double_log_full_file_probe(isolated_cache, tmp_path):
+    """A Codex slice miss should log one `Read/no_entry` for the requested
+    slice only. The whole-file fallback probe must stay silent on miss."""
+    tool_cache, bridge = isolated_cache
+    f = tmp_path / "slice_probe_target.py"
+    f.write_text("# probe\n" + "r" * 300)
+
+    event = _codex_shell_event(f"Get-Content -Path {f} -TotalCount 5")
+    miss = bridge.pretool_lookup(event)
+    assert miss is None
+
+    report = tool_cache.miss_reason_stats(since_days=1)
+    assert report["per_tool"]["Read"].get("no_entry", 0) == 1, report
 
 
 if __name__ == "__main__":

@@ -524,5 +524,208 @@ class FailOpenTests(unittest.TestCase):
                          "fail-open path must produce no output (Claude Code treats empty as allow)")
 
 
+class PhaseCGateAndGuardTests(unittest.TestCase):
+    """Phase C (2026-04-19) — three deliverables for Worker-1:
+
+    (a) tool_cache.put() itself rate-limits oversized writes when the
+        (tool, project) pair has posterior hit probability < 0.25.
+    (b) The same write passes when the posterior is >= 0.25 — fresh
+        combos sit exactly on the prior and the first big-one goes in.
+    (c) mcp__wizard__cache_clear refuses an unqualified wipe and emits
+        a (reason='disabled_for_tool', tag='full_clear_blocked') row
+        so future accidental wipes are visible in telemetry. Filter-
+        scoped calls (tool_name="Read") still work.
+
+    These tests target the core surface directly (tool_cache / server)
+    so they stay fast and don't require a subprocess fleet. The
+    earlier SizeGateTests exercise the hook-level should_store() path;
+    these pin the put()-level fallback that protects non-hook callers
+    (the Codex bridge, the @cached decorator, _maybe_cache_full_file).
+    """
+
+    def setUp(self):
+        # Fresh isolated DB per test: the put()-level gate is a global
+        # counter (hits + entries for this tool+project), so shared
+        # state would couple the tests.
+        self.tmp = tempfile.mkdtemp(prefix="cache_gate_put_")
+        os.environ["WIZARD_TOOL_CACHE_DIR"] = self.tmp
+        # Reset the module-level singleton — tool_cache caches a
+        # thread-local connection; we need a new one bound to the
+        # fresh WIZARD_TOOL_CACHE_DIR.
+        import importlib
+        sys.path.insert(0, str(_PKG))
+        if "tool_cache" in sys.modules:
+            del sys.modules["tool_cache"]
+        import tool_cache  # type: ignore
+        self.tc = tool_cache
+
+    def tearDown(self):
+        try:
+            self.tc._LOCAL.conn.close()
+        except Exception:
+            pass
+        os.environ.pop("WIZARD_TOOL_CACHE_DIR", None)
+        # Drop the cached module so the next setUp is clean.
+        if "tool_cache" in sys.modules:
+            del sys.modules["tool_cache"]
+
+    def test_put_size_gate_drops_big_read_on_spammy_combo(self):
+        """(a) 20 cold Read entries → posterior drops below 0.25 →
+        a 300 KB Read write is refused and logs
+        (reason='disabled_for_tool', tag='size_gate').
+        """
+        project = os.path.join(self.tmp, "proj_a")
+        os.makedirs(project, exist_ok=True)
+
+        # Pollute: 20 entries for (Read, project), zero hits. This is
+        # the pathology Phase C targets — a tool that keeps writing
+        # oversized blobs with no reuse burns eviction headroom.
+        for i in range(20):
+            k = self.tc.canonical_key("Read", {"file_path": f"{project}/cold-{i}.txt"})
+            self.tc.put(
+                key=k,
+                tool_name="Read",
+                canonical_input=f'{{"file_path":"{project}/cold-{i}.txt"}}',
+                output_text="small body\n" * 20,  # under ceiling; always stored
+                project_dir=project,
+            )
+
+        score_before = self.tc.hit_prob_score("Read", project)
+        self.assertLess(score_before, 0.25,
+                        f"fixture must force posterior below floor; got {score_before}")
+
+        big_key = self.tc.canonical_key("Read", {"file_path": f"{project}/huge.txt"})
+        big_output = "X" * (300 * 1024)  # 300 KiB, clearly above the 256 KiB ceiling
+        self.tc.put(
+            key=big_key,
+            tool_name="Read",
+            canonical_input=f'{{"file_path":"{project}/huge.txt"}}',
+            output_text=big_output,
+            project_dir=project,
+        )
+
+        # The write must have been refused. probe() is side-effect-free;
+        # it returns None when the entry is absent.
+        self.assertIsNone(
+            self.tc.probe(big_key, tool_name_hint="Read"),
+            "oversize Read on spammy combo must not land in the cache",
+        )
+
+        # And a size_gate telemetry row must be visible.
+        report = self.tc.miss_reason_stats(since_days=1)
+        self.assertGreaterEqual(
+            report.get("by_tag", {}).get("size_gate", 0), 1,
+            f"expected size_gate miss-row; got {report.get('by_tag')}",
+        )
+
+    def test_put_size_gate_allows_big_read_on_fresh_combo(self):
+        """(b) Fresh (Read, project) combo — prior = 0.25, threshold is
+        also 0.25, compare is `>=`, so the first oversized write lands.
+        This protects genuinely-reusable big-file reads from being
+        rate-limited before any evidence exists.
+        """
+        project = os.path.join(self.tmp, "proj_b")
+        os.makedirs(project, exist_ok=True)
+
+        score = self.tc.hit_prob_score("Read", project)
+        self.assertAlmostEqual(score, 0.25, places=5,
+                               msg=f"fresh combo should start at the prior; got {score}")
+
+        big_key = self.tc.canonical_key("Read", {"file_path": f"{project}/big.txt"})
+        big_output = "Y" * (300 * 1024)
+        self.tc.put(
+            key=big_key,
+            tool_name="Read",
+            canonical_input=f'{{"file_path":"{project}/big.txt"}}',
+            output_text=big_output,
+            project_dir=project,
+        )
+
+        hit = self.tc.probe(big_key, tool_name_hint="Read")
+        self.assertIsNotNone(hit, "fresh combo at prior must store the oversized output")
+        self.assertEqual(hit.bytes_out, 300 * 1024)
+
+    def test_cache_clear_blocks_unqualified_wipe_and_logs(self):
+        """(c) mcp__wizard__cache_clear refuses a call with no filter
+        and no confirm_full_clear, returns status='blocked', and writes
+        a cache_miss_reasons row of shape
+        (reason='disabled_for_tool', tag='full_clear_blocked').
+        A filter-scoped clear (tool_name='Read') still works.
+        """
+        # Seed a couple of entries so a successful clear is observable.
+        project = os.path.join(self.tmp, "proj_c")
+        os.makedirs(project, exist_ok=True)
+        read_key = self.tc.canonical_key("Read", {"file_path": f"{project}/a.txt"})
+        grep_key = self.tc.canonical_key("Grep", {"pattern": "foo", "path": project})
+        self.tc.put(
+            key=read_key, tool_name="Read",
+            canonical_input=f'{{"file_path":"{project}/a.txt"}}',
+            output_text="body" * 64, project_dir=project,
+        )
+        self.tc.put(
+            key=grep_key, tool_name="Grep",
+            canonical_input=f'{{"pattern":"foo","path":"{project}"}}',
+            output_text="match\n" * 20, project_dir=project,
+        )
+
+        # Import the MCP tool handlers. The decorator makes the
+        # undecorated function itself callable via `tool_cache_clear(args)`.
+        sys.path.insert(0, str(_PKG))
+        # Make sure the server module picks up the same isolated DB.
+        if "wizard_mcp_server" in sys.modules:
+            del sys.modules["wizard_mcp_server"]
+        from wizard_mcp_server import (  # type: ignore
+            tool_cache_clear, tool_cache_warm,
+        )
+
+        # ----- unqualified cache_clear() → blocked -----
+        blocked = tool_cache_clear({})
+        self.assertEqual(blocked.get("status"), "blocked")
+        self.assertEqual(blocked.get("reason"), "full_clear_requires_confirmation")
+
+        # Telemetry row must exist.
+        report = self.tc.miss_reason_stats(since_days=1)
+        self.assertGreaterEqual(
+            report.get("by_tag", {}).get("full_clear_blocked", 0), 1,
+            f"expected full_clear_blocked miss row; got {report.get('by_tag')}",
+        )
+
+        # Entries must still be there.
+        self.assertIsNotNone(self.tc.probe(read_key, tool_name_hint="Read"))
+        self.assertIsNotNone(self.tc.probe(grep_key, tool_name_hint="Grep"))
+
+        # ----- filter-scoped cache_clear(tool_name='Read') still works -----
+        filtered = tool_cache_clear({"tool_name": "Read"})
+        self.assertEqual(filtered.get("status"), "ok")
+        self.assertGreaterEqual(filtered.get("deleted", 0), 1)
+
+        self.assertIsNone(self.tc.probe(read_key, tool_name_hint="Read"),
+                          "tool_name='Read' filter must have cleared the Read entry")
+        self.assertIsNotNone(self.tc.probe(grep_key, tool_name_hint="Grep"),
+                             "filter-scoped clear must leave other tools' entries intact")
+
+        # ----- explicit confirmation also works -----
+        confirmed = tool_cache_clear({"confirm_full_clear": True})
+        self.assertEqual(confirmed.get("status"), "ok")
+
+        # After a full wipe, the Grep entry must also be gone.
+        self.assertIsNone(self.tc.probe(grep_key, tool_name_hint="Grep"))
+
+        # ----- cache_warm precondition audit is read-only -----
+        warm_empty = tool_cache_warm({"paths": []})
+        self.assertEqual(warm_empty.get("status"), "blocked",
+                         "cache_warm with empty paths must report blocked (read-only audit)")
+        self.assertFalse(warm_empty.get("preconditions", {}).get("paths_nonempty", True))
+
+        # A valid cache_warm still works and includes the audit payload.
+        dummy = os.path.join(self.tmp, "warm_target.txt")
+        with open(dummy, "w") as fh:
+            fh.write("warm me")
+        warm_ok = tool_cache_warm({"paths": [dummy], "tool_name": "Read"})
+        self.assertEqual(warm_ok.get("status"), "ok")
+        self.assertEqual(warm_ok.get("preconditions", {}).get("tool_name"), "Read")
+        self.assertTrue(warm_ok.get("preconditions", {}).get("paths_nonempty"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -105,6 +105,62 @@ def test_cross_agent_read_key_parity():
     assert claude_key == codex_key
 
 
+def test_gc_alias_maps_to_read_key_parity():
+    """PowerShell's `gc` alias should share the same Read key as
+    `Get-Content` so alias choice does not split the cache."""
+    codex_canon = cc._shell_to_canonical("gc -Path src/main.cpp")
+    assert codex_canon == ("Read", {"file_path": "src/main.cpp"})
+    claude_key = tc.canonical_key("Read", {"file_path": "src/main.cpp"})
+    codex_key = tc.canonical_key(*codex_canon)
+    assert claude_key == codex_key
+
+
+def test_get_content_totalcount_maps_to_read_slice():
+    """PowerShell's bounded Get-Content form must preserve slice semantics.
+
+    Collapsing `-TotalCount` onto the whole-file Read key would let a
+    truncated Codex read poison Claude's full-file cache entry.
+    """
+    codex_canon = cc._shell_to_canonical("Get-Content -Path src/main.cpp -TotalCount 20")
+    assert codex_canon == ("Read", {"file_path": "src/main.cpp", "limit": 20})
+    whole = tc.canonical_key("Read", {"file_path": "src/main.cpp"})
+    sliced = tc.canonical_key(*codex_canon)
+    assert whole != sliced
+
+
+def test_get_content_select_object_skip_first_maps_to_read_slice():
+    """`Get-Content ... | Select-Object -Skip/-First` is the common Codex
+    Windows read-slice shape and should collide with Claude's Read slice."""
+    codex_canon = cc._shell_to_canonical(
+        "Get-Content -Path src/main.cpp | Select-Object -Skip 9 -First 5"
+    )
+    assert codex_canon == (
+        "Read",
+        {"file_path": "src/main.cpp", "offset": 10, "limit": 5},
+    )
+    claude_key = tc.canonical_key(
+        "Read", {"file_path": "src/main.cpp", "offset": 10, "limit": 5}
+    )
+    codex_key = tc.canonical_key(*codex_canon)
+    assert claude_key == codex_key
+
+
+def test_gc_alias_select_object_skip_first_maps_to_read_slice():
+    """`gc` should preserve the same slice keying as full `Get-Content`."""
+    codex_canon = cc._shell_to_canonical(
+        "gc -Path src/main.cpp | Select-Object -Skip 9 -First 5"
+    )
+    assert codex_canon == (
+        "Read",
+        {"file_path": "src/main.cpp", "offset": 10, "limit": 5},
+    )
+    claude_key = tc.canonical_key(
+        "Read", {"file_path": "src/main.cpp", "offset": 10, "limit": 5}
+    )
+    codex_key = tc.canonical_key(*codex_canon)
+    assert claude_key == codex_key
+
+
 def test_cross_agent_cat_head_tail_collide():
     """cat / head / tail all collapse to Read(file_path) so they share keys
     with Claude regardless of which unix-ish alias the shell actually used."""
@@ -132,6 +188,19 @@ def test_cross_agent_grep_key_parity():
     assert args["pattern"] == "pattern"
     assert args["path"] == "src/"
     claude_key = tc.canonical_key("Grep", {"pattern": "pattern", "path": "src/"})
+    codex_key = tc.canonical_key(tool, args)
+    assert claude_key == codex_key
+
+
+def test_sls_alias_maps_to_grep_key_parity():
+    """PowerShell `sls` should share the same Grep key as `Select-String`."""
+    codex_canon = cc._shell_to_canonical("sls -Pattern TODO -Path src/")
+    assert codex_canon is not None
+    tool, args = codex_canon
+    assert tool == "Grep"
+    assert args["pattern"] == "TODO"
+    assert args["path"] == "src/"
+    claude_key = tc.canonical_key("Grep", {"pattern": "TODO", "path": "src/"})
     codex_key = tc.canonical_key(tool, args)
     assert claude_key == codex_key
 
@@ -307,6 +376,27 @@ def test_fake_codex_shell_get_content_hits_cache(tmp_path: Path):
     assert exe.stats.real_executions == 1
     assert r2.get("_cache_hit") is True
     assert "B" * 64 in r2["content"][0]["text"]
+
+
+def test_fake_codex_shell_gc_alias_hits_cache(tmp_path: Path):
+    """The fake executor should treat PowerShell `gc` the same as
+    `Get-Content` so alias choice does not bypass the shared Read path."""
+    exe = _fresh_fake_exec()
+    target = tmp_path / "shell_alias_file.txt"
+    target.write_text("G" * 256)
+
+    shell_event = {
+        "tool_name": "shell_command",
+        "arguments": {"command": f"gc -Path {target}"},
+    }
+    r1 = exe.dispatch(shell_event)
+    r2 = exe.dispatch(shell_event)
+
+    assert exe.stats.cache_hits == 1
+    assert exe.stats.real_executions == 1
+    assert r1.get("_cache_hit") is None
+    assert r2.get("_cache_hit") is True
+    assert "G" * 64 in r2["content"][0]["text"]
 
 
 def test_fake_codex_claude_seeded_cache_is_reused(tmp_path: Path):

@@ -11,6 +11,34 @@ import os
 import re
 import sys
 
+# ---------------------------------------------------------------------------
+# Phase C — size-aware cache-write policy knobs (2026-04-19)
+# ---------------------------------------------------------------------------
+# Centralized so Worker-2 audits (telemetry review) and anyone tuning the
+# gate can see the two numbers in one place rather than hunting for them
+# inside tool_cache.py. tool_cache.put() imports the same values so we never
+# drift between the hook-level pre-check (should_store) and the core gate.
+#
+# SIZE_POLICY_THRESHOLD_BYTES = 262 144 (= 256 KiB):
+#   Matches the existing _CONTENT_HASH_BYTES_CAP in tool_cache.py. Above
+#   256 KiB we're already outside the sha256 content-hash fallback lane,
+#   and telemetry (Cache_MissReason_Telemetry_2026_04_19.md) shows only
+#   Read averages >1 KiB at all (30.7 KB avg). Grep/Glob/Bash outputs are
+#   << 1 KB so the gate almost never fires on them. The ceiling therefore
+#   protects against rare one-shot oversized Read results from thrashing
+#   LRU eviction and crowding out many small high-hit-rate entries.
+#
+# HIT_PROB_FLOOR = 0.25:
+#   The Laplace-smoothed posterior hit probability (α=1, β=3) for a
+#   brand-new (tool, project) combo is exactly 0.25 — the uninformed
+#   prior. Gate compares with `>=` so fresh combos sit ON the threshold
+#   and pass; only after many entries with zero hits does the posterior
+#   drop strictly below 0.25 and the gate fires. Tied to the doc's
+#   "quarter-hit-rate" argument: we accept one-in-four reuse as the
+#   break-even for storing an oversized payload. Mirrors worker brief.
+SIZE_POLICY_THRESHOLD_BYTES = 262_144
+HIT_PROB_FLOOR = 0.25
+
 _BASH_WHITELIST = (
     "git status", "git log", "git show", "git diff", "git branch",
     "git stash list", "git worktree list", "git remote -v",
@@ -331,13 +359,13 @@ def _agent_from_env() -> str:
 import re
 import shlex
 
-# `Get-Content [-Path] FILE` (PS), `cat FILE`, `type FILE`, `head FILE`, `tail FILE`, `nl FILE`.
+# `Get-Content` / `gc` (PS), `cat FILE`, `type FILE`, `head FILE`, `tail FILE`, `nl FILE`.
 _READ_HEADS = (
-    "get-content", "type", "cat", "head", "tail", "nl", "more", "less",
+    "get-content", "gc", "type", "cat", "head", "tail", "nl", "more", "less",
 )
 
-# `rg ...` for grep, `Select-String` for PS grep.
-_GREP_HEADS = ("rg", "select-string", "grep")
+# `rg ...` for grep, `Select-String` / `sls` for PS grep.
+_GREP_HEADS = ("rg", "select-string", "sls", "grep")
 
 # `Get-ChildItem`, `gci`, `ls`, `dir` for globbing / listing.
 _GLOB_HEADS = ("get-childitem", "gci", "ls", "dir")
@@ -426,6 +454,128 @@ def _tokenize_shell_command(command: str) -> list[str]:
     return out
 
 
+def _parse_positive_int(token: str) -> int | None:
+    try:
+        value = int(str(token).strip(), 10)
+    except Exception:
+        return None
+    return value if value > 0 else None
+
+
+def _parse_select_object_slice(tokens: list[str]) -> dict | None:
+    """Parse the narrow Select-Object forms that behave like Read slices.
+
+    Supported:
+      - ``Select-Object -First N``
+      - ``Select-Object -Skip M``
+      - ``Select-Object -Skip M -First N``
+
+    Unsupported flags (for example ``-Last`` or ``-Unique``) return ``None``
+    so the caller falls back to exact-shell Bash keying instead of pretending
+    the result is a Claude Read slice when it is not.
+    """
+    if not tokens or tokens[0].lower() != "select-object":
+        return None
+    first: int | None = None
+    skip = 0
+    i = 1
+    while i < len(tokens):
+        t = tokens[i]
+        tl = t.lower()
+        if tl in ("-first", "-skip"):
+            if i + 1 >= len(tokens):
+                return None
+            n = _parse_positive_int(tokens[i + 1])
+            if n is None:
+                return None
+            if tl == "-first":
+                first = n
+            else:
+                skip = n
+            i += 2
+            continue
+        # Any other flag changes semantics beyond a simple Read slice.
+        if t.startswith("-") and t != "-":
+            return None
+        return None
+    out: dict[str, int] = {}
+    if skip > 0:
+        out["offset"] = skip + 1
+    if first is not None:
+        out["limit"] = first
+    return out
+
+
+def _parse_get_content_read(tokens: list[str]) -> tuple[str, dict] | None:
+    """Map common PowerShell Get-Content / gc forms onto Claude's Read surface.
+
+    This preserves slice semantics instead of collapsing everything to the
+    whole-file key, which would let a truncated shell read poison the full-file
+    Read cache entry.
+    """
+    pipe_idx = tokens.index("|") if "|" in tokens else -1
+    left = tokens[1:pipe_idx] if pipe_idx >= 0 else tokens[1:]
+    right = tokens[pipe_idx + 1:] if pipe_idx >= 0 else []
+
+    path: str | None = None
+    limit: int | None = None
+    i = 0
+    while i < len(left):
+        t = left[i]
+        tl = t.lower()
+        if tl in ("-path", "-literalpath"):
+            if i + 1 >= len(left):
+                return None
+            path = left[i + 1]
+            i += 2
+            continue
+        if tl in ("-totalcount", "-head"):
+            if i + 1 >= len(left):
+                return None
+            limit = _parse_positive_int(left[i + 1])
+            if limit is None:
+                return None
+            i += 2
+            continue
+        # `-Tail` is a suffix-from-end view. Claude's Read tool has no
+        # equivalent without reading the whole file first, so keep it out of
+        # the shared Read keyspace and let the caller fall back to Bash.
+        if tl == "-tail":
+            return None
+        if tl in ("-encoding", "-readcount"):
+            if i + 1 < len(left) and not left[i + 1].startswith("-"):
+                i += 2
+            else:
+                i += 1
+            continue
+        if tl in ("-raw", "-wait", "-force"):
+            i += 1
+            continue
+        if t.startswith("-") and t != "-":
+            return None
+        if path is not None:
+            return None
+        path = t
+        i += 1
+
+    if not path:
+        return None
+
+    out: dict[str, int | str] = {"file_path": path}
+    if limit is not None:
+        out["limit"] = limit
+
+    if right:
+        slice_args = _parse_select_object_slice(right)
+        if slice_args is None:
+            return None
+        if limit is not None:
+            return None
+        out.update(slice_args)
+
+    return ("Read", out)
+
+
 def _shell_to_canonical(command: str) -> tuple[str, dict] | None:
     """Translate a Codex shell_command to a Claude-equivalent (tool, args) pair.
 
@@ -440,6 +590,9 @@ def _shell_to_canonical(command: str) -> tuple[str, dict] | None:
         return None
 
     head = tokens[0].lower()
+
+    if head in ("get-content", "gc"):
+        return _parse_get_content_read(tokens)
 
     # Read-like: collapse to Read{file_path}
     if head in _READ_HEADS:

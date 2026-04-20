@@ -583,6 +583,108 @@ class TestWizardDb(unittest.TestCase):
             self.assertTrue(relaxed,
                             "Relaxed-floor call should still surface the contradiction")
 
+    def test_save_memory_with_relational_edges(self):
+        """``save_memory(relations=...)`` plumbs Gentner-style edges into memory_edges.
+
+        Backs the 2026-04-18 metaphor/relational-memory study: the three new
+        relation types (``analog_of``, ``metaphor_for``, ``contrast_with``) must
+        round-trip through the edges table, symmetric ones must create a reverse
+        edge, and ``metaphor_for`` (asymmetric source -> target) must not.
+        """
+        anchor_a = wizard_db.save_memory(
+            memory_type="semantic", title="Deadlock from self-dependency",
+            content="event loop waits on itself and freezes",
+            category="concept", keywords="deadlock,self-dependency",
+            source="manual", db_path=self.db_path,
+        )
+        anchor_b = wizard_db.save_memory(
+            memory_type="semantic", title="Governor blocks controlled process",
+            content="controller dominates and starves its controlled subsystem",
+            category="concept", keywords="controller,governor",
+            source="manual", db_path=self.db_path,
+        )
+
+        new_id = wizard_db.save_memory(
+            memory_type="semantic", title="UI freeze in team app",
+            content="the app freezes because the event loop waits on itself",
+            category="bug", keywords="ui,freeze,event-loop",
+            source="manual", db_path=self.db_path,
+            relations={
+                "analog_of": anchor_a,               # single int
+                "metaphor_for": [anchor_b],           # asymmetric list form
+                "contrast_with": [anchor_a, anchor_b],
+                "": anchor_a,                         # ignored (empty label)
+                "invalid_target": "not-an-int",       # silently skipped
+                "none_target": None,                  # None value ignored entirely
+            },
+        )
+
+        import sqlite3 as _sqlite3
+        with _sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = _sqlite3.Row
+            edges = conn.execute(
+                "SELECT source_id, target_id, relationship FROM memory_edges "
+                "WHERE source_id = ? OR target_id = ?",
+                (new_id, new_id),
+            ).fetchall()
+
+        edge_set = {(e["source_id"], e["target_id"], e["relationship"]) for e in edges}
+
+        # Forward edges present for all three recognized relations
+        self.assertIn((new_id, anchor_a, "analog_of"), edge_set)
+        self.assertIn((new_id, anchor_b, "metaphor_for"), edge_set)
+        self.assertIn((new_id, anchor_a, "contrast_with"), edge_set)
+        self.assertIn((new_id, anchor_b, "contrast_with"), edge_set)
+
+        # Symmetric relations: reverse edges exist.
+        self.assertIn((anchor_a, new_id, "analog_of"), edge_set)
+        self.assertIn((anchor_a, new_id, "contrast_with"), edge_set)
+        self.assertIn((anchor_b, new_id, "contrast_with"), edge_set)
+
+        # Asymmetric relation: reverse edge must NOT exist.
+        self.assertNotIn((anchor_b, new_id, "metaphor_for"), edge_set)
+
+        # Hygiene: empty label + non-int target + None value all ignored.
+        for edge in edge_set:
+            self.assertTrue(edge[2])                                   # no empty labels
+            self.assertNotEqual(edge[2], "invalid_target")              # no invalid-shape edges
+            self.assertNotEqual(edge[2], "none_target")                 # None skipped entirely
+            self.assertNotEqual(edge[0], edge[1])                       # no self-loops
+
+    def test_save_memory_relations_ignores_self_and_duplicate(self):
+        """Self-loop and duplicate (source,target,relationship) tuples are silently dropped."""
+        anchor = wizard_db.save_memory(
+            memory_type="semantic", title="Anchor",
+            content="anchor content", source="manual", db_path=self.db_path,
+        )
+
+        # Call once with the anchor as its own target — self-loop must be skipped.
+        wizard_db.save_memory(
+            memory_type="semantic", title="Self-loop probe",
+            content="probe", source="manual", db_path=self.db_path,
+            relations={"analog_of": anchor},
+        )
+
+        # Call again with identical relations — UNIQUE constraint must not raise.
+        wizard_db.save_memory(
+            memory_type="semantic", title="Dup probe A",
+            content="dup a", source="manual", db_path=self.db_path,
+            relations={"analog_of": anchor},
+        )
+        wizard_db.save_memory(
+            memory_type="semantic", title="Dup probe B",
+            content="dup b", source="manual", db_path=self.db_path,
+            relations={"analog_of": anchor, "metaphor_for": anchor},
+        )
+
+        # No self-loops anywhere in memory_edges for this anchor.
+        import sqlite3 as _sqlite3
+        with _sqlite3.connect(self.db_path) as conn:
+            self_loops = conn.execute(
+                "SELECT COUNT(*) FROM memory_edges WHERE source_id = target_id"
+            ).fetchone()[0]
+        self.assertEqual(self_loops, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

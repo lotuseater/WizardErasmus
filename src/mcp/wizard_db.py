@@ -1078,11 +1078,26 @@ def save_memory(memory_type: str, title: str, content: str,
                 category: str = None, keywords: str = None,
                 confidence: float = 0.8, project_scope: str = None,
                 source: str = "auto", instance_id: str = None,
-                visibility: str = "global", db_path: str = None) -> int:
+                visibility: str = "global", db_path: str = None,
+                *,
+                relations: dict = None) -> int:
     """Save a structured memory. Returns memory ID.
 
     instance_id: which instance created this memory (provenance tracking).
     visibility: 'global' (all instances), 'project' (same project), 'private' (owner only).
+    relations: optional dict mapping edge name -> target memory ID (or list of IDs).
+        Edges are inserted into ``memory_edges`` next to the new row. Recognized
+        relation names follow ``research/metaphor_relational_memory_study_2026_04_18.md``
+        (Gentner-style structure mapping):
+          - ``analog_of`` (symmetric): structurally similar case in another domain.
+          - ``metaphor_for`` (asymmetric: source -> target): source domain provides
+            vocabulary/structure for the target; reverse edge not implied.
+          - ``contrast_with`` (symmetric): negative analogy / counterexample — what
+            the new memory is NOT like, useful for gating over-transfer.
+        Pre-existing free-form relations remain accepted (``similar_to``, ``depends_on``,
+        ``causes``, ``fixed_by``, ``related_to``, ...). Any string is a valid edge
+        label — new relation types need no schema change. Self-loops and duplicate
+        ``(source, target, relationship)`` triples are silently ignored.
     """
     now = int(time.time() * 1000)
     decay_rate = _decay_rate_for_type(memory_type)
@@ -1111,6 +1126,50 @@ def save_memory(memory_type: str, title: str, content: str,
 
         # T3.4 A-MEM retroactive linking: link to semantically-similar neighbors.
         _retroactive_link(conn, rowid, emb, project_scope, now)
+
+        # Relational-memory edges (Gentner structure-mapping; metaphor study 2026-04-18).
+        # ``relations`` maps edge-label -> target memory id (or list of ids).
+        # Symmetric labels insert a reverse edge; asymmetric labels do not.
+        if relations:
+            _SYMMETRIC_RELATIONS = {
+                "analog_of", "similar_to", "contrast_with",
+                "related_to", "co_activated",
+            }
+            for rel_name, targets in relations.items():
+                if targets is None or not rel_name:
+                    continue
+                if isinstance(targets, int):
+                    targets = [targets]
+                elif not isinstance(targets, (list, tuple, set)):
+                    continue  # Ignore unsupported shapes; stay forward-compatible
+                rel_label = str(rel_name).strip()
+                if not rel_label:
+                    continue
+                for target_id in targets:
+                    try:
+                        tgt = int(target_id)
+                    except (TypeError, ValueError):
+                        continue
+                    if tgt == rowid:
+                        continue  # No self-loops
+                    try:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO memory_edges "
+                            "(source_id, target_id, relationship, weight, "
+                            " created_at, last_activated) "
+                            "VALUES (?, ?, ?, 1.0, ?, ?)",
+                            (rowid, tgt, rel_label, now, now)
+                        )
+                        if rel_label in _SYMMETRIC_RELATIONS:
+                            conn.execute(
+                                "INSERT OR IGNORE INTO memory_edges "
+                                "(source_id, target_id, relationship, weight, "
+                                " created_at, last_activated) "
+                                "VALUES (?, ?, ?, 1.0, ?, ?)",
+                                (tgt, rowid, rel_label, now, now)
+                            )
+                    except sqlite3.Error:
+                        pass  # FK missing / row gone — tolerated, caller gets id regardless
 
         # Sync FTS5 index
         if _fts5_available:

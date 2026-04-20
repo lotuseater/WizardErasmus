@@ -80,8 +80,9 @@ Equivalent MCP call (identical shape, server-side):
 mcp__wizard__cache_stats(since_days=7, include_test=false)
 ```
 
-That tool already exists. The companion `cache_miss_reasons` wrapper does
-not; it is Phase D of this lane.
+That tool already exists. The companion
+`mcp__wizard__cache_miss_reasons` wrapper is now landed as the direct
+Phase D telemetry surface.
 
 ## Ranked miss-reason table (1693 misses, last 7 days)
 
@@ -224,11 +225,38 @@ least a quarter, large writes earn their bytes.
 
 ## cache_miss_reasons MCP tool (Phase D)
 
-A thin SQL wrapper over `tool_cache.miss_reason_stats(since_days)`
-that returns the top-20 `(tool, reason, count, pct)` rows. Wiring into
-`wizard_mcp_server.py` as `mcp__wizard__cache_miss_reasons`. Used by
-Fenrus (and future Claude sessions) to watch the miss distribution
-over time without opening a SQLite shell.
+Landed as `mcp__wizard__cache_miss_reasons` in
+`src/mcp/wizard_mcp_server.py`.
+
+It wraps `tool_cache.miss_reason_stats(since_days)` and returns the top
+`(tool, reason, count, pct)` rows directly from MCP so miss distribution
+checks no longer require a SQLite shell or `cache_stats(..., breakdown=...)`
+as a proxy.
+
+Focused verification lives in `src/mcp/test_cache_miss_reasons.py`.
+
+## Current synthesis (2026-04-19)
+
+Concrete cache wins now in-tree:
+
+- Bash semicolon-form folding plus `git ls-files` coverage
+- miss attribution via `tool_name_hint` instead of leaking into `unknown`
+- Read content-hash fallback for touched-but-unchanged small files
+- Grep / Glob canonicalization improvements
+- PowerShell `Get-Content` / `gc` parity for shared Read and Read-slice keys
+- silent whole-file `probe()` checks for Claude/Codex slice fallback paths, so
+  a missing full-file row no longer adds a second fake `Read/no_entry`
+- direct `mcp__wizard__cache_miss_reasons` telemetry access
+
+Remaining follow-up risk:
+
+- Any future call site that uses `tool_cache.get()` as a presence probe
+  instead of `tool_cache.probe()` will inflate `no_entry` telemetry and
+  muddy the miss-reason signal. The current Read warmup path already uses
+  `probe()`, the Claude/Codex slice fallback paths now do too, and
+  `src/mcp/test_cache_miss_reasons.py` guards the contract. Any other
+  `get()`-for-existence cleanup should be treated as separate follow-up
+  scope, not a blocker on this landed telemetry fix.
 
 ## Definition of done for this lane
 
