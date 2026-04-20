@@ -63,14 +63,20 @@ def main():
         clear_session_state(cwd, session_id)
         sys.exit(0)
 
-    # Build a helpful message
+    # Build an actionable message with a specific test command based on what
+    # was edited. A generic "run tests" nag is useless — Claude needs a
+    # concrete command it can copy-paste and run.
     ext_list = ", ".join(sorted(edited_extensions & code_extensions))
     parts = [
         f"BLOCKED: {edits} code edits ({ext_list}) without running tests.",
-        "Call smart_test or run tests manually before finishing.",
     ]
+    suggestion = _suggest_test_command(state, edited_extensions, cwd)
+    if suggestion:
+        parts.append(f"Run NOW (don't stop, don't ask): {suggestion}")
+    else:
+        parts.append("Call smart_test or run tests manually before finishing.")
     if not built and edited_extensions & {".cpp", ".h", ".hpp", ".c", ".rs"}:
-        parts.append("Also consider smart_build to verify compilation.")
+        parts.append("C++ edits: also run `cmake --build build` to verify compilation.")
 
     # Disabled: warn instead of block.
     # Stop-hook schema only accepts decision="approve"|"block", so we surface
@@ -80,6 +86,54 @@ def main():
     print(json.dumps(output))
     clear_session_state(cwd, session_id)
     sys.exit(0)
+
+
+def _suggest_test_command(state: dict, edited_extensions: set, cwd: str) -> str:
+    """Return a specific, copy-pasteable test command for the files edited
+    this session, or "" if we can't make a confident guess.
+
+    Priorities (most specific first):
+      1. If a test file was edited, run exactly that test file.
+      2. If a hook/util with a self-test pattern was edited, suggest its
+         self-test path.
+      3. If any .py was edited under src/mcp, suggest the MCP pytest suite.
+      4. If any .py was edited under src/team_app, suggest team_app pytest.
+      5. If .cpp/.h edited, suggest ctest.
+    """
+    file_edits = state.get("file_edits", {}) or {}
+    basenames = list(file_edits.keys())
+
+    # (1) any test_*.py edited -> run that exact file
+    test_files = [b for b in basenames if b.startswith("test_") and b.endswith(".py")]
+    if test_files:
+        # Only recommend a single command (the first one seen)
+        chosen = test_files[0]
+        return f"pytest -xvs {chosen}"
+
+    # (2) hook file edited -> run its self-test block (many hooks have an
+    # inline self-test or companion test script)
+    hook_files = [b for b in basenames if b.endswith("_hook.py")]
+    if hook_files:
+        # Prefer running the MCP test suite which covers hooks
+        return "pytest src/mcp/test_cache_hooks.py -xvs"
+
+    # (3/4) Python edits — pick directory by basename heuristic
+    py_files = [b for b in basenames if b.endswith(".py")]
+    if py_files:
+        # If the edited file lives under team_app, hint that. Otherwise MCP.
+        if any(b in {"console_shell.py", "fake_agent.py", "fake_codex_exec.py",
+                     "team_app_ui_scenarios.py"} for b in py_files) \
+           or "team_app" in cwd.replace("\\", "/"):
+            return ("cd src/team_app && "
+                    "pytest test_team_app.py::TestConsoleShellInteractive "
+                    "test_team_app.py::TestGuiConsoleWrapper -v")
+        return "pytest src/mcp/ -xvs"
+
+    # (5) C++ edits
+    if edited_extensions & {".cpp", ".h", ".hpp", ".c"}:
+        return "cmake --build build && ctest --test-dir build --output-on-failure"
+
+    return ""
 
 
 def _session_end_housekeeping(state: dict):
