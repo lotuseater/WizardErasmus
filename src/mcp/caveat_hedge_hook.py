@@ -103,8 +103,14 @@ HEDGE_PATTERNS: list[tuple[str, str]] = [
      "'next step is …' trailer punts the next concrete action"),
     (r"\bnext step(s)? (now|here) (is|are)\b",
      "'next steps are …' trailer punts the next concrete action"),
+    (r"\bnext highest[- ]value step (is|would be|will be)\b",
+     "'next highest-value step is …' trailer punts the next concrete action"),
+    (r"\bthe next (thing|move|step) i would (do|take)\b",
+     "'the next step I would take …' trailer punts the next concrete action"),
     (r"\b(step|step now|step here) (is|would be|will be)\s+(straightforward|simple|clear)\b",
      "'step is straightforward' trailer punts the next concrete action"),
+    (r"\bif you want,\s+i('ll| will| can)\s+(continue|do|take|handle|implement|fix|add|wire|expand|look|proceed)\b",
+     "'if you want, I'll …' trailer punts the next concrete action"),
 ]
 
 

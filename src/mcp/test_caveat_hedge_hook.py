@@ -93,6 +93,42 @@ def test_blocks_generic_step_is_straightforward_trailer():
     assert "step is straightforward" in stderr.lower()
 
 
+def test_blocks_next_highest_value_step_trailer():
+    with tempfile.TemporaryDirectory(prefix="caveat_hook_") as tmp:
+        transcript = _write_transcript(
+            Path(tmp),
+            "DuckDB measure filters are now working. Next highest-value step is "
+            "broadening the projection semantics for imported multidimensional data.",
+        )
+        code, stderr = _run_main(transcript)
+    assert code == 2
+    assert "next highest-value step" in stderr.lower()
+
+
+def test_blocks_next_step_i_would_take_trailer():
+    with tempfile.TemporaryDirectory(prefix="caveat_hook_") as tmp:
+        transcript = _write_transcript(
+            Path(tmp),
+            "The verification is clean. The next step I would take is to "
+            "expand the query matrix and rerun the real dataset flow.",
+        )
+        code, stderr = _run_main(transcript)
+    assert code == 2
+    assert "next concrete action" in stderr.lower() or "next step i would take" in stderr.lower()
+
+
+def test_blocks_if_you_want_ill_do_x_next_trailer():
+    with tempfile.TemporaryDirectory(prefix="caveat_hook_") as tmp:
+        transcript = _write_transcript(
+            Path(tmp),
+            "The import flow is stable now. If you want, I'll expand the OLAP "
+            "projection coverage next.",
+        )
+        code, stderr = _run_main(transcript)
+    assert code == 2
+    assert "if you want, i'll" in stderr.lower() or "next concrete action" in stderr.lower()
+
+
 def test_quoted_next_step_example_does_not_block():
     with tempfile.TemporaryDirectory(prefix="caveat_hook_") as tmp:
         transcript = _write_transcript(
@@ -111,6 +147,18 @@ def test_quoted_generic_step_example_does_not_block():
             Path(tmp),
             'The matcher should also catch "Step is straightforward" when it appears '
             "as a final trailer, and this test documents that behavior.",
+        )
+        code, stderr = _run_main(transcript)
+    assert code == 0
+    assert stderr == ""
+
+
+def test_quoted_if_you_want_ill_example_does_not_block():
+    with tempfile.TemporaryDirectory(prefix="caveat_hook_") as tmp:
+        transcript = _write_transcript(
+            Path(tmp),
+            'The matcher should catch "If you want, I\'ll expand the projection next" '
+            "when it is used as a closing trailer, and this test documents that behavior.",
         )
         code, stderr = _run_main(transcript)
     assert code == 0
