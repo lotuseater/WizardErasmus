@@ -101,6 +101,11 @@ _MCP_CACHEABLE = {
     "mcp__wizard__calibration_stats",
     "mcp__wizard__spaced_review",
     "mcp__wizard__session_context",
+    # C2 (cache_hit_rate_audit_2026_04_20.md): session-start hot path. Both
+    # tools resolve deterministically from project state; 5-min TTL gives
+    # restarts and mid-session re-queries a chance to hit.
+    "mcp__wizard__smart_context",
+    "mcp__wizard__search_symbols",
     # Serena — symbol/file/tree lookups (edit_invalidate_hook purges these on
     # Edit/Write/MultiEdit/NotebookEdit + Bash mutators, so stale reads are
     # bounded by TTL only on pure-read sessions)
@@ -146,6 +151,8 @@ _TTL_BY_TOOL: dict[str, int] = {
     "mcp__wizard__calibration_stats": 300,
     "mcp__wizard__spaced_review": 120,
     "mcp__wizard__session_context": 120,
+    "mcp__wizard__smart_context": 300,    # C2 — deterministic project scan
+    "mcp__wizard__search_symbols": 300,   # C2 — deterministic symbol lookup
     # Serena MCP — symbol/file inspection
     "mcp__plugin_serena_serena__find_symbol": 300,
     "mcp__plugin_serena_serena__get_symbols_overview": 300,
