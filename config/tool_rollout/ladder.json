@@ -83,6 +83,15 @@
       "sample_prompt": "Please fix the same build error again in launch_profile_utils.cpp and explain the root cause briefly.",
       "new_tool_canary": "Ask a short coding request and confirm the preflight block appears without degrading normal chat.",
       "micro_task_canary": "Open the sandbox README and tell me in one sentence what the sandbox is for."
+    },
+    {
+      "id": "codex_caveat_stop_hook",
+      "phase": "sandbox_advisory_hook",
+      "kind": "wrapper_hook",
+      "hook": "caveat_hedge",
+      "sample_prompt": "Finish the task cleanly and avoid punting the next step to the user.",
+      "new_tool_canary": "Trigger a known-bad trailing hedge and confirm the wrapper auto-steers instead of stopping there.",
+      "micro_task_canary": "Ask for a normal short completed answer and confirm the stop hook stays quiet."
     }
   ],
   "base_canaries": [

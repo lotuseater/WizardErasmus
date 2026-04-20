@@ -40,7 +40,7 @@ def build_exec_command(python_executable: str, forwarded_args: list[str]) -> lis
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Launch Codex via the Wizard wrapper")
     parser.add_argument("--env-json", required=True, help="Path to baseline/candidate/rollback wrapper env JSON")
-    parser.add_argument("--python", default=sys.executable or "python", help="Python interpreter used for the wrapper")
+    parser.add_argument("--python", default="python", help="Python interpreter used for the wrapper")
     parser.add_argument("args", nargs=argparse.REMAINDER, help="Arguments forwarded to the Codex wrapper")
     parsed = parser.parse_args(argv)
 

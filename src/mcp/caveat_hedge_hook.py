@@ -199,20 +199,28 @@ def _find_hedge(text: str) -> tuple[str, str] | None:
     return None
 
 
-def main() -> int:
+def _load_payload() -> dict[str, object]:
     try:
         payload = json.load(sys.stdin)
     except (ValueError, json.JSONDecodeError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def main() -> int:
+    payload = _load_payload()
+    if not payload:
         return 0
 
-    transcript_path = payload.get("transcript_path", "") or ""
+    transcript_path = str(payload.get("transcript_path", "") or "")
+    assistant_text = str(payload.get("assistant_text", "") or "")
 
     # Allow explicit bypass via env — useful for controlled situations where
     # genuine uncertainty must be surfaced without blocking.
     if os.environ.get("WIZARD_HOOK_ALLOW_CAVEATS") == "1":
         return 0
 
-    text = _load_last_assistant(transcript_path)
+    text = assistant_text or _load_last_assistant(transcript_path)
     if not text:
         return 0
 

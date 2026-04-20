@@ -221,3 +221,77 @@ def test_build_windows_command_leaves_exe_direct(monkeypatch):
     )
 
     assert command == [r"C:\Tools\codex.exe", "exec", "status"]
+
+
+def test_handle_server_message_runs_stop_hook_and_auto_steers(monkeypatch):
+    monkeypatch.setenv("WIZARD_CODEX_STOP_HOOKS", "caveat_hedge")
+    monkeypatch.setenv("WIZARD_CODEX_STOP_HOOK_MAX_AUTO_STEERS", "1")
+    state = codex_cli_wrapper.ProxyState()
+    state.set_thread_cwd("thread-stop", r"c:\repo")
+    state.start_turn("thread-stop")
+    sent_messages: list[dict] = []
+
+    codex_cli_wrapper._handle_server_message(
+        {
+            "type": "item.completed",
+            "item": {"type": "agent_message", "text": "The import flow is stable now."},
+        },
+        state,
+        sent_messages.append,
+        stop_hook_runner=lambda **_: {"returncode": 0, "stderr": "", "stdout": ""},
+    )
+    assert sent_messages == []
+
+    codex_cli_wrapper._handle_server_message(
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "If you want, I'll expand the projection next."}},
+        state,
+        sent_messages.append,
+        stop_hook_runner=lambda **_: {
+            "returncode": 2,
+            "stderr": 'STOP BLOCKED: hedge/caveat language detected (matched: "if you want, i\'ll").',
+            "stdout": "",
+        },
+    )
+    codex_cli_wrapper._handle_server_message(
+        {"type": "turn.completed"},
+        state,
+        sent_messages.append,
+        stop_hook_runner=lambda **_: {
+            "returncode": 2,
+            "stderr": 'STOP BLOCKED: hedge/caveat language detected (matched: "if you want, i\'ll").',
+            "stdout": "",
+        },
+    )
+
+    assert len(sent_messages) == 1
+    assert sent_messages[0]["method"] == "turn/steer"
+    assert sent_messages[0]["params"]["threadId"] == "thread-stop"
+    assert "<codex-stop-hook>" in sent_messages[0]["params"]["input"][0]["text"]
+
+
+def test_handle_server_message_respects_stop_hook_auto_steer_limit(monkeypatch):
+    monkeypatch.setenv("WIZARD_CODEX_STOP_HOOKS", "caveat_hedge")
+    monkeypatch.setenv("WIZARD_CODEX_STOP_HOOK_MAX_AUTO_STEERS", "0")
+    state = codex_cli_wrapper.ProxyState()
+    state.set_thread_cwd("thread-stop", r"c:\repo")
+    state.start_turn("thread-stop")
+    sent_messages: list[dict] = []
+
+    codex_cli_wrapper._handle_server_message(
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "Next step is straightforward: do more work."}},
+        state,
+        sent_messages.append,
+        stop_hook_runner=lambda **_: {
+            "returncode": 2,
+            "stderr": 'STOP BLOCKED: hedge/caveat language detected (matched: "next step is").',
+            "stdout": "",
+        },
+    )
+    codex_cli_wrapper._handle_server_message(
+        {"type": "turn.completed"},
+        state,
+        sent_messages.append,
+        stop_hook_runner=lambda **_: {"returncode": 0, "stderr": "", "stdout": ""},
+    )
+
+    assert sent_messages == []

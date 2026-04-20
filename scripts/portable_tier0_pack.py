@@ -130,6 +130,12 @@ def _sanitized_tool_cache() -> str:
         '        os.environ.get("WIZARD_TOOL_CACHE_DIR")\n        or ',
         "",
     )
+    text = text.replace("wizard_mcp_server", "bridge_server")
+    text = text.replace("src/mcp/hooks", "src/portable_hooks")
+    text = text.replace("Src/MCP/Hooks", "Src/Portable/Hooks")
+    text = text.replace("MCP tool", "adapter tool")
+    text = text.replace("MCP", "adapter")
+    text = text.replace("mcp", "adapter")
     return _sanitize_generic_text(text)
 
 

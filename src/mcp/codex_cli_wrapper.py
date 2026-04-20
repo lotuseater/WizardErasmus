@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
+from itertools import count
 from pathlib import Path
 from typing import Any, Callable
 
@@ -57,6 +58,14 @@ End-of-turn completion hook fired.
 - Do not end with phrases like "next obvious slice", "next steps", "I can also", or similar handoffs when you can still execute directly.
 - Stop only when the user's requested outcome is complete, no clear repo-controlled next step remains, or a real external blocker requires user input, credentials, approval, or off-repo action.
 </codex-auto-continue>"""
+STOP_HOOK_MARKER = "<codex-stop-hook>"
+STOP_HOOK_CONTINUATION_TEMPLATE = """<codex-stop-hook>
+Stop hook blocked your previous draft because it ended with hedge/punt language instead of a concrete completed result.
+- Matched phrase: {phrase}
+- Reason: {reason}
+- Continue the same task now. Do not summarize, hand off, or ask the user to perform the next verification step if you can do it yourself.
+- Re-check the repo/runtime state, execute the next concrete implementation or verification step, and only stop when you have a real completed outcome or a real external blocker.
+</codex-stop-hook>"""
 
 
 def _repo_root() -> Path:
@@ -187,6 +196,79 @@ def _default_preflight_runner(
     )
 
 
+def _hook_script_path(name: str) -> Path:
+    normalized = name.strip().lower()
+    if normalized in {"caveat", "caveat_hedge", "caveat-hedge", "caveat_hedge_hook"}:
+        return _repo_root() / "src" / "mcp" / "caveat_hedge_hook.py"
+    raise ValueError(f"Unknown stop hook: {name}")
+
+
+def enabled_stop_hooks() -> list[str]:
+    raw = os.environ.get("WIZARD_CODEX_STOP_HOOKS", "").strip()
+    if not raw:
+        return []
+    hooks: list[str] = []
+    seen: set[str] = set()
+    for item in raw.split(","):
+        name = item.strip()
+        if not name:
+            continue
+        key = name.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        hooks.append(name)
+    return hooks
+
+
+def stop_hook_max_auto_steers() -> int:
+    raw = os.environ.get("WIZARD_CODEX_STOP_HOOK_MAX_AUTO_STEERS", "1").strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        return 1
+    return max(0, value)
+
+
+def _hook_audit_path() -> Path | None:
+    raw = os.environ.get("WIZARD_CODEX_HOOK_AUDIT", "").strip()
+    if not raw:
+        return None
+    return Path(raw).expanduser()
+
+
+def _audit_stop_hook(message: str):
+    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}\n"
+    path = _hook_audit_path()
+    if path is not None:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(line)
+        except OSError:
+            pass
+    _log(message)
+
+
+def _default_stop_hook_runner(*, hook_name: str, payload: dict[str, Any]) -> dict[str, Any]:
+    command = [
+        sys.executable or "python",
+        str(_hook_script_path(hook_name)),
+    ]
+    completed = subprocess.run(
+        command,
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return {
+        "returncode": completed.returncode,
+        "stderr": completed.stderr.strip(),
+        "stdout": completed.stdout.strip(),
+    }
+
+
 def _extract_prompt_text(input_items: list[dict[str, Any]]) -> str:
     text_parts = []
     for item in input_items:
@@ -280,6 +362,8 @@ def should_run_preflight(prompt: str) -> bool:
         return False
     if "<codex-preflight>" in stripped:
         return False
+    if STOP_HOOK_MARKER in stripped:
+        return False
     if os.environ.get("WIZARD_CODEX_DISABLE_PREFLIGHT") == "1":
         return False
     return True
@@ -293,6 +377,8 @@ def should_inject_continuation(prompt: str) -> bool:
         return False
     if "<codex-continuation>" in stripped:
         return False
+    if STOP_HOOK_MARKER in stripped:
+        return False
     if os.environ.get("WIZARD_CODEX_DISABLE_CONTINUATION_HOOK") == "1":
         return False
     return any(pattern.search(stripped) for pattern in CONTINUATION_PROMPT_PATTERNS)
@@ -305,6 +391,8 @@ def should_inject_auto_continue(prompt: str) -> bool:
     if stripped.startswith("/"):
         return False
     if "<codex-auto-continue>" in stripped:
+        return False
+    if STOP_HOOK_MARKER in stripped:
         return False
     if os.environ.get("WIZARD_CODEX_DISABLE_AUTO_CONTINUE_HOOK") == "1":
         return False
@@ -352,6 +440,10 @@ class ProxyState:
     lock: threading.Lock = field(default_factory=threading.Lock)
     thread_cwds: dict[str, str] = field(default_factory=dict)
     pending_thread_requests: dict[str, dict[str, Any]] = field(default_factory=dict)
+    active_thread_id: str = ""
+    current_turn_text: str = ""
+    stop_hook_auto_steers: dict[str, int] = field(default_factory=dict)
+    synthetic_request_counter: Any = field(default_factory=lambda: count(1))
 
     def remember_pending_thread_request(self, request_id: Any, method: str, cwd: str):
         with self.lock:
@@ -374,6 +466,43 @@ class ProxyState:
     def complete_pending_request(self, request_id: Any) -> dict[str, Any] | None:
         with self.lock:
             return self.pending_thread_requests.pop(str(request_id), None)
+
+    def start_turn(self, thread_id: str):
+        with self.lock:
+            self.active_thread_id = thread_id
+            self.current_turn_text = ""
+
+    def append_turn_text(self, text: str):
+        if not text:
+            return
+        with self.lock:
+            if self.current_turn_text:
+                self.current_turn_text += "\n"
+            self.current_turn_text += text
+
+    def complete_turn(self) -> tuple[str, str]:
+        with self.lock:
+            thread_id = self.active_thread_id
+            text = self.current_turn_text
+            self.current_turn_text = ""
+            self.active_thread_id = ""
+            return thread_id, text
+
+    def next_stop_hook_request_id(self) -> str:
+        with self.lock:
+            return f"wizard-stop-hook-{next(self.synthetic_request_counter)}"
+
+    def record_stop_hook_auto_steer(self, thread_id: str) -> int:
+        with self.lock:
+            next_count = self.stop_hook_auto_steers.get(thread_id, 0) + 1
+            self.stop_hook_auto_steers[thread_id] = next_count
+            return next_count
+
+    def reset_stop_hook_auto_steers(self, thread_id: str):
+        if not thread_id:
+            return
+        with self.lock:
+            self.stop_hook_auto_steers.pop(thread_id, None)
 
 
 def _record_thread_context(state: ProxyState, thread_id: str | None, cwd: str | None):
@@ -429,6 +558,8 @@ def maybe_rewrite_client_request(
         return message
 
     thread_id = str(params.get("threadId") or "").strip()
+    if thread_id:
+        state.start_turn(thread_id)
     requested_cwd = params.get("cwd")
     cwd = requested_cwd if isinstance(requested_cwd, str) and requested_cwd.strip() else ""
     if not cwd and thread_id:
@@ -510,6 +641,132 @@ def maybe_rewrite_client_request(
     return rewritten
 
 
+def _extract_agent_message_text(message: dict[str, Any]) -> str:
+    if message.get("type") != "item.completed":
+        return ""
+    item = message.get("item")
+    if not isinstance(item, dict) or item.get("type") != "agent_message":
+        return ""
+    text = item.get("text")
+    return text if isinstance(text, str) else ""
+
+
+def _is_turn_completed(message: dict[str, Any]) -> bool:
+    return message.get("type") == "turn.completed"
+
+
+def _parse_stop_hook_block(stderr_text: str) -> tuple[str, str]:
+    lowered = stderr_text.lower()
+    reason = stderr_text.strip() or "stop hook blocked completion"
+    phrase = "hook match"
+    matched = re.search(r'matched:\s*"([^"]+)"', stderr_text, re.IGNORECASE)
+    if matched:
+        phrase = matched.group(1)
+    elif "next highest-value step" in lowered:
+        phrase = "next highest-value step"
+    elif "next step is" in lowered:
+        phrase = "next step is"
+    elif "if you want, i'll" in lowered:
+        phrase = "if you want, I'll"
+    return phrase, reason
+
+
+def _build_stop_hook_turn_steer(thread_id: str, phrase: str, reason: str, state: ProxyState) -> dict[str, Any]:
+    return {
+        "id": state.next_stop_hook_request_id(),
+        "method": "turn/steer",
+        "params": {
+            "threadId": thread_id,
+            "input": [
+                {
+                    "type": "text",
+                    "text": STOP_HOOK_CONTINUATION_TEMPLATE.format(
+                        phrase=phrase,
+                        reason=reason,
+                    ),
+                }
+            ],
+        },
+    }
+
+
+def _run_stop_hooks_for_completed_turn(
+    *,
+    thread_id: str,
+    turn_text: str,
+    cwd: str,
+    stop_hook_runner: Callable[..., dict[str, Any]] = _default_stop_hook_runner,
+) -> dict[str, Any] | None:
+    if not thread_id or not turn_text.strip():
+        return None
+    for hook_name in enabled_stop_hooks():
+        payload = {
+            "assistant_text": turn_text,
+            "thread_id": thread_id,
+            "cwd": cwd,
+            "mode": os.environ.get("WIZARD_CODEX_WRAPPER_MODE", "development"),
+        }
+        try:
+            result = stop_hook_runner(hook_name=hook_name, payload=payload)
+        except Exception as exc:
+            _audit_stop_hook(f"hook error hook={hook_name} thread={thread_id} error={exc}")
+            continue
+        returncode = int(result.get("returncode", 0) or 0)
+        stderr_text = str(result.get("stderr", "") or "").strip()
+        if returncode == 0:
+            _audit_stop_hook(f"hook pass hook={hook_name} thread={thread_id}")
+            continue
+        phrase, reason = _parse_stop_hook_block(stderr_text)
+        _audit_stop_hook(
+            f"hook block hook={hook_name} thread={thread_id} phrase={phrase!r} reason={reason!r}"
+        )
+        return {
+            "hook_name": hook_name,
+            "phrase": phrase,
+            "reason": reason,
+        }
+    return None
+
+
+def _handle_server_message(
+    message: dict[str, Any],
+    state: ProxyState,
+    send_to_server: Callable[[dict[str, Any]], None],
+    stop_hook_runner: Callable[..., dict[str, Any]] = _default_stop_hook_runner,
+):
+    _update_state_from_server_message(message, state)
+    agent_text = _extract_agent_message_text(message)
+    if agent_text:
+        state.append_turn_text(agent_text)
+        return
+    if not _is_turn_completed(message):
+        return
+
+    thread_id, turn_text = state.complete_turn()
+    if not thread_id:
+        return
+    if not turn_text.strip():
+        state.reset_stop_hook_auto_steers(thread_id)
+        return
+    hook_block = _run_stop_hooks_for_completed_turn(
+        thread_id=thread_id,
+        turn_text=turn_text,
+        cwd=state.resolve_thread_cwd(thread_id),
+        stop_hook_runner=stop_hook_runner,
+    )
+    if not hook_block:
+        state.reset_stop_hook_auto_steers(thread_id)
+        return
+    steer_count = state.record_stop_hook_auto_steer(thread_id)
+    if steer_count > stop_hook_max_auto_steers():
+        _audit_stop_hook(
+            f"hook max-auto-steer reached thread={thread_id} count={steer_count}"
+        )
+        return
+    state.start_turn(thread_id)
+    send_to_server(_build_stop_hook_turn_steer(thread_id, hook_block["phrase"], hook_block["reason"], state))
+
+
 def _forward_stream(stream_in, stream_out, prefix: str = ""):
     for line in stream_in:
         if prefix:
@@ -545,6 +802,13 @@ def proxy_app_server(real_executable: Path, passthrough_args: list[str]) -> int:
     assert proc.stdin is not None
     assert proc.stdout is not None
     assert proc.stderr is not None
+    stdin_lock = threading.Lock()
+
+    def send_to_server(message: dict[str, Any]):
+        encoded = json.dumps(message, separators=(",", ":")) + "\n"
+        with stdin_lock:
+            proc.stdin.write(encoded)
+            proc.stdin.flush()
 
     stderr_thread = threading.Thread(
         target=_forward_stream,
@@ -567,7 +831,7 @@ def proxy_app_server(real_executable: Path, passthrough_args: list[str]) -> int:
                 sys.stdout.flush()
                 continue
             if isinstance(message, dict):
-                _update_state_from_server_message(message, state)
+                _handle_server_message(message, state, send_to_server)
             sys.stdout.write(json.dumps(message, separators=(",", ":")) + "\n")
             sys.stdout.flush()
 
@@ -584,13 +848,13 @@ def proxy_app_server(real_executable: Path, passthrough_args: list[str]) -> int:
             try:
                 message = json.loads(line)
             except json.JSONDecodeError:
-                proc.stdin.write(raw_line)
-                proc.stdin.flush()
+                with stdin_lock:
+                    proc.stdin.write(raw_line)
+                    proc.stdin.flush()
                 continue
             if isinstance(message, dict):
                 message = maybe_rewrite_client_request(message, state)
-            proc.stdin.write(json.dumps(message, separators=(",", ":")) + "\n")
-            proc.stdin.flush()
+            send_to_server(message)
     finally:
         try:
             proc.stdin.close()

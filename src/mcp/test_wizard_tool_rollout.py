@@ -67,6 +67,30 @@ def test_create_pack_generates_filtered_candidate(monkeypatch, tmp_path):
     assert json.dumps(str(MODULE.REPO_ROOT))[1:-1] in config_text
 
 
+def test_create_pack_enables_caveat_stop_hook_only_for_candidate(monkeypatch, tmp_path):
+    binary = tmp_path / "build-host" / "wizard_erasmus"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("", encoding="utf-8")
+    monkeypatch.setattr(MODULE, "resolve_wizard_binary_path", lambda: binary)
+
+    output_dir = tmp_path / "pack"
+    rc = MODULE.main([
+        "create-pack",
+        "--baseline-enabled", "kb_status,search_symbols,smart_context,recall_lessons,codex_preflight",
+        "--enable-step", "codex_caveat_stop_hook",
+        "--output-dir", str(output_dir),
+    ])
+    assert rc == 0
+
+    baseline_env = json.loads((output_dir / "baseline.codex-wrapper.env.json").read_text(encoding="utf-8"))
+    candidate_env = json.loads((output_dir / "candidate.codex-wrapper.env.json").read_text(encoding="utf-8"))
+
+    assert "WIZARD_CODEX_STOP_HOOKS" not in baseline_env
+    assert candidate_env["WIZARD_CODEX_STOP_HOOKS"] == "caveat_hedge"
+    assert candidate_env["WIZARD_CODEX_WRAPPER_MODE"] == "development"
+    assert candidate_env["WIZARD_CODEX_HOOK_AUDIT"].endswith("wizard-stop-hooks.audit.log")
+
+
 def test_apply_and_rollback_visual_pilot(monkeypatch, tmp_path):
     binary = tmp_path / "build-host" / "wizard_erasmus"
     binary.parent.mkdir(parents=True)

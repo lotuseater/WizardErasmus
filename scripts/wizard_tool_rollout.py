@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import importlib
 import importlib.util
 import json
 import os
@@ -241,6 +242,10 @@ def _preflight_enabled(enabled_steps: list[str]) -> bool:
     return "codex_preflight" in enabled_steps
 
 
+def _caveat_stop_hook_enabled(enabled_steps: list[str]) -> bool:
+    return "codex_caveat_stop_hook" in enabled_steps
+
+
 def _sanitized_base_mcp(base: dict[str, Any]) -> dict[str, Any]:
     cleaned = copy.deepcopy(base) if base else {}
     servers = cleaned.setdefault("mcpServers", {})
@@ -270,13 +275,17 @@ def _apply_rollout_server(base: dict[str, Any], tool_names: list[str], config_pa
     return config
 
 
-def _wrapper_env(preflight_enabled: bool, config_path: Path) -> dict[str, str]:
+def _wrapper_env(preflight_enabled: bool, config_path: Path, caveat_stop_hook_enabled: bool = False) -> dict[str, str]:
     env = {
         "WIZARD_CODEX_BINARY": str(resolve_wizard_binary_path()),
         "WIZARD_CODEX_CONFIG": str(config_path),
+        "WIZARD_CODEX_WRAPPER_MODE": "development",
     }
     if not preflight_enabled:
         env["WIZARD_CODEX_DISABLE_PREFLIGHT"] = "1"
+    if caveat_stop_hook_enabled:
+        env["WIZARD_CODEX_STOP_HOOKS"] = "caveat_hedge"
+        env["WIZARD_CODEX_HOOK_AUDIT"] = str(config_path.parent / "wizard-stop-hooks.audit.log")
     return env
 
 
@@ -750,9 +759,18 @@ def create_pack(args: argparse.Namespace) -> int:
     _write_json(output_dir / "candidate.mcp.json", candidate_mcp)
     _write_json(output_dir / "rollback.mcp.json", baseline_mcp)
 
-    _write_json(output_dir / "baseline.codex-wrapper.env.json", _wrapper_env(_preflight_enabled(baseline_ids), config_path))
-    _write_json(output_dir / "candidate.codex-wrapper.env.json", _wrapper_env(_preflight_enabled(candidate_ids), config_path))
-    _write_json(output_dir / "rollback.codex-wrapper.env.json", _wrapper_env(_preflight_enabled(baseline_ids), config_path))
+    _write_json(
+        output_dir / "baseline.codex-wrapper.env.json",
+        _wrapper_env(_preflight_enabled(baseline_ids), config_path, _caveat_stop_hook_enabled(baseline_ids)),
+    )
+    _write_json(
+        output_dir / "candidate.codex-wrapper.env.json",
+        _wrapper_env(_preflight_enabled(candidate_ids), config_path, _caveat_stop_hook_enabled(candidate_ids)),
+    )
+    _write_json(
+        output_dir / "rollback.codex-wrapper.env.json",
+        _wrapper_env(_preflight_enabled(baseline_ids), config_path, _caveat_stop_hook_enabled(baseline_ids)),
+    )
     _write_wrapper_launchers(output_dir)
     _write_visual_plugin_settings(output_dir)
 
@@ -1199,7 +1217,7 @@ def verify_step(args: argparse.Namespace) -> int:
                 raise RuntimeError("Disallowed tool unexpectedly succeeded")
 
         print("Bridge canary passed.")
-    else:
+    elif step.get("hook") == "codex_preflight":
         result = _codex_preflight_module().codex_preflight(
             prompt=step["sample_prompt"],
             cwd=str(project_root),
@@ -1209,6 +1227,17 @@ def verify_step(args: argparse.Namespace) -> int:
         if "<codex-preflight>" not in result.get("preflight_block", ""):
             raise RuntimeError("codex_preflight did not emit a preflight block")
         print("Preflight canary passed.")
+    elif step.get("hook") == "caveat_hedge":
+        caveat_module = importlib.import_module("caveat_hedge_hook")
+        hit = caveat_module._find_hedge("Verified build. Next step is straightforward: add one more test.")
+        if not hit:
+            raise RuntimeError("caveat_hedge stop hook did not catch the known-bad trailer")
+        clean = caveat_module._find_hedge("Verified build and added the missing test. All requested work is complete.")
+        if clean is not None:
+            raise RuntimeError("caveat_hedge stop hook falsely blocked a clean completion")
+        print("Caveat stop-hook canary passed.")
+    else:
+        raise RuntimeError(f"Unsupported wrapper hook step: {step.get('hook')}")
 
     print()
     print(_canaries_for_step(args.step))
@@ -1310,7 +1339,7 @@ def verify_visual_pilot(args: argparse.Namespace) -> int:
             fake_server_cmd = temp_dir / "fake_codex_app_server.cmd"
             _write_text(
                 fake_server_cmd,
-                f'@echo off\r\ncall "{sys.executable}" "{fake_server}" %*\r\n',
+                f'@echo off\r\n"{sys.executable}" "{fake_server}" %*\r\n',
             )
             real_executable = fake_server_cmd
 
