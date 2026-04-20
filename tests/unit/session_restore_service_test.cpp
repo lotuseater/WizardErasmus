@@ -34,6 +34,14 @@ void unsetEnvForTest(const char* name) {
 #endif
 }
 
+json readJsonFileForTest(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    EXPECT_TRUE(input.is_open()) << path.string();
+    return json::parse(
+        std::string((std::istreambuf_iterator<char>(input)),
+                    std::istreambuf_iterator<char>()));
+}
+
 LaunchPreset presetFromName(std::string value) {
     value = team_app::toLowerCopy(team_app::trimCopy(std::move(value)));
     if (value == "codex") {
@@ -804,11 +812,7 @@ TEST(SessionRestoreServiceTest, PersistRestorableSessionStateSanitizesInvalidUtf
         },
     }, false));
 
-    std::ifstream state_input(state_path, std::ios::binary);
-    ASSERT_TRUE(state_input.is_open());
-    const json persisted = json::parse(
-        std::string((std::istreambuf_iterator<char>(state_input)),
-                    std::istreambuf_iterator<char>()));
+    const json persisted = readJsonFileForTest(state_path);
     EXPECT_EQ(persisted.value("session_title", std::string{}), sanitized);
     EXPECT_EQ(persisted.value("chat_input", std::string{}), sanitized);
     ASSERT_TRUE(persisted.contains("deferred_follow_up_notes"));
@@ -898,11 +902,7 @@ TEST(SessionRestoreServiceTest, PersistRestorableSessionStateSanitizesInvalidUtf
         },
     }, false));
 
-    std::ifstream state_input(state_path, std::ios::binary);
-    ASSERT_TRUE(state_input.is_open());
-    const json persisted = json::parse(
-        std::string((std::istreambuf_iterator<char>(state_input)),
-                    std::istreambuf_iterator<char>()));
+    const json persisted = readJsonFileForTest(state_path);
 
     ASSERT_TRUE(persisted.contains("pending_agent_resumes"));
     ASSERT_TRUE(persisted["pending_agent_resumes"].contains("worker-2-session"));
@@ -913,6 +913,7 @@ TEST(SessionRestoreServiceTest, PersistRestorableSessionStateSanitizesInvalidUtf
         "This Codex turn was interrupted when Team App closed. Restore and continue this step.");
     EXPECT_TRUE(persisted["pending_agent_resumes"]["worker-2-session"]["automatic_retry"].get<bool>());
     ASSERT_TRUE(persisted.contains("processes"));
+    ASSERT_TRUE(persisted["processes"].is_array());
     ASSERT_EQ(persisted["processes"].size(), 1u);
     EXPECT_EQ(persisted["processes"][0]["current_run_task"]["prompt"].get<std::string>(), sanitized);
     EXPECT_EQ(persisted["processes"][0]["current_run_task"]["tag"].get<std::string>(), sanitized);
@@ -1076,6 +1077,79 @@ TEST(SessionRestoreServiceTest, PersistAndRestoreStructuredWorkflowState) {
               "Ship the smallest concrete fix now.");
     EXPECT_EQ(restored->wf.inspection_state.active_intervention_id, "intervention-1");
     EXPECT_EQ(restored->wf.next_workflow_object_id, 7);
+}
+
+TEST(SessionRestoreServiceTest, PersistWritesChatAndSummarySidecarsAndLoadsThemBack) {
+    const auto dir = uniqueTempDir("wizard_session_restore_sidecars");
+    const ScopedEnvVar run_root_env("WIZARD_TEAM_APP_RUN_ARTIFACT_ROOT", dir.string());
+    const auto run_dir = dir / "runs" / "session";
+    const auto state_path = run_dir / "session_restore.json";
+
+    team_app::SessionRestoreService service;
+    team_app::TeamWorkflowState wf;
+    wf.session_id = "sess-sidecars";
+    wf.current_task_utf8 = "Persist hot metadata separately from bulky payloads.";
+    wf.session_title = "Sidecar Restore";
+    wf.project_summary = "This project summary should live in a sidecar.";
+    wf.synthesis_result = "Synthesis text should also move out of the hot restore file.";
+    wf.validation_result = "Validation text should also move out of the hot restore file.";
+    wf.recent_result_summary = "Recent summary sidecar payload.";
+    wf.chat_lines.push_back(team_app::ChatLine{L"System", L"Large chat payload line", 0, false});
+
+    MutableHost host;
+    team_app::runtime::SessionSnapshot snapshot;
+    snapshot.id = "worker-1-session";
+    snapshot.role = "worker";
+    snapshot.label = L"Worker 1";
+    snapshot.status = team_app::runtime::SessionStatus::Running;
+    snapshot.output_buffer = "worker output";
+    host.add(std::move(snapshot));
+
+    std::mutex chat_mutex;
+    const std::map<std::string, LaunchProfile> agent_overrides;
+    const std::optional<LaunchPreset> fenrus_launcher_override = std::nullopt;
+    const LaunchProfile default_profile{};
+    service.persistRestorableSessionState({
+        .wf = wf,
+        .host = host,
+        .chat_mutex = chat_mutex,
+        .agent_overrides = agent_overrides,
+        .fenrus_launcher_override = fenrus_launcher_override,
+        .fenrus_launcher_follows_shared_profile = false,
+        .run_artifact_dir = run_dir,
+        .restore_state_path = state_path,
+        .default_profile = default_profile,
+        .current_tab = 0,
+        .current_session_chat_start_index = 0,
+        .selected_agent_id = "worker-1",
+        .selected_terminal_agent_id = "worker-1",
+        .terminal_show_low_signal = false,
+        .chat_input_text = {},
+        .terminal_input_text = {},
+        .current_phase_label = [] { return std::string("execution"); },
+        .launch_profile_to_json = [](const LaunchProfile&) { return json::object(); },
+        .resolve_agent_id_for_session = [](std::string_view session_id) {
+            return std::string(session_id);
+        },
+    }, false);
+
+    const json persisted = readJsonFileForTest(state_path);
+    ASSERT_TRUE(persisted.contains("payload_sidecars"));
+    EXPECT_TRUE(persisted.contains("chat_lines"));
+    EXPECT_TRUE(persisted.contains("processes"));
+    EXPECT_FALSE(persisted.contains("project_summary"));
+    EXPECT_TRUE(persisted["payload_sidecars"].contains("summary_payload"));
+    const auto summary_path = std::filesystem::u8path(
+        persisted["payload_sidecars"]["summary_payload"].value("path", std::string{}));
+    const json summary_payload = readJsonFileForTest(summary_path);
+    EXPECT_EQ(summary_payload.value("project_summary", std::string{}),
+              "This project summary should live in a sidecar.");
+    EXPECT_EQ(summary_payload.value("synthesis_result", std::string{}),
+              "Synthesis text should also move out of the hot restore file.");
+    EXPECT_EQ(summary_payload.value("validation_result", std::string{}),
+              "Validation text should also move out of the hot restore file.");
+    EXPECT_EQ(summary_payload.value("recent_result_summary", std::string{}),
+              "Recent summary sidecar payload.");
 }
 
 TEST(SessionRestoreServiceTest, SnapshotUsesBeaconInstanceIdsForSelfAndActiveInstances) {

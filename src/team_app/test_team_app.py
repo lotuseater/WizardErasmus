@@ -784,6 +784,53 @@ def read_jsonl(path: Path) -> list[dict]:
     return rows
 
 
+def restore_sidecar_path(restore_state_path: Path, name: str) -> Path:
+    return restore_state_path.with_name(f"{restore_state_path.stem}.{name}.json")
+
+
+def load_restore_payload(restore_state_path: Path) -> dict:
+    payload = json.loads(restore_state_path.read_text(encoding="utf-8"))
+    sidecars = payload.get("payload_sidecars") or {}
+    if not isinstance(sidecars, dict):
+        return payload
+    summary_sidecar = sidecars.get("summary_payload")
+    if isinstance(summary_sidecar, dict):
+        sidecar_path = Path(
+            summary_sidecar.get("path") or restore_sidecar_path(restore_state_path, "summary_payload")
+        )
+        if sidecar_path.exists():
+            payload.update(json.loads(sidecar_path.read_text(encoding="utf-8")))
+    return payload
+
+
+def write_restore_payload(restore_state_path: Path, payload: dict) -> None:
+    payload = dict(payload)
+    existing_sidecars = payload.get("payload_sidecars")
+    sidecars = dict(existing_sidecars) if isinstance(existing_sidecars, dict) else {}
+
+    def write_sidecar(name: str, value) -> None:
+        path = restore_sidecar_path(restore_state_path, name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(value, indent=2, ensure_ascii=False), encoding="utf-8")
+        sidecars[name] = {"path": str(path)}
+
+    summary_payload = {}
+    for key in ("project_summary", "synthesis_result", "validation_result", "recent_result_summary"):
+        if key in payload:
+            summary_payload[key] = payload.pop(key)
+    if summary_payload:
+        write_sidecar("summary_payload", summary_payload)
+    else:
+        sidecars.pop("summary_payload", None)
+
+    if sidecars:
+        payload["payload_sidecars"] = sidecars
+    else:
+        payload.pop("payload_sidecars", None)
+    restore_state_path.parent.mkdir(parents=True, exist_ok=True)
+    restore_state_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
 class AutomationClient:
     def __init__(self, automation_prefix: str) -> None:
         self.automation_prefix = automation_prefix
@@ -1605,11 +1652,11 @@ class TestRestoreLauncherSwitchRecovery(TimeoutTestCase):
     def test_restored_paused_claude_work_auto_switches_to_codex_without_manual_launcher_change(self):
         prefix = make_automation_prefix("restore_launcher_switch_auto")
         restore_state_path, capture_path = self._prepare_restore_fixture(prefix)
-        payload = json.loads(restore_state_path.read_text(encoding="utf-8"))
+        payload = load_restore_payload(restore_state_path)
         payload["codex_mcp_ready"] = True
         payload["mcp_status"] = "ready"
         payload["mcp_detail"] = "seeded for auto-switch automation coverage"
-        restore_state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        write_restore_payload(restore_state_path, payload)
 
         proc = launch_app(
             automation_prefix=prefix,
@@ -1656,7 +1703,7 @@ class TestRestoreLauncherSwitchRecovery(TimeoutTestCase):
     def test_restored_provider_capacity_pause_auto_retries_when_agent_already_prefers_codex(self):
         prefix = make_automation_prefix("restore_launcher_switch_existing_codex")
         restore_state_path, capture_path = self._prepare_restore_fixture(prefix)
-        payload = json.loads(restore_state_path.read_text(encoding="utf-8"))
+        payload = load_restore_payload(restore_state_path)
         payload["codex_mcp_ready"] = True
         payload["mcp_status"] = "ready"
         payload["mcp_detail"] = "seeded for existing-codex restore coverage"
@@ -1671,7 +1718,7 @@ class TestRestoreLauncherSwitchRecovery(TimeoutTestCase):
             "dangerous_mode": True,
             "interactive_backend": "pty",
         }
-        restore_state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        write_restore_payload(restore_state_path, payload)
 
         proc = launch_app(
             automation_prefix=prefix,
@@ -2235,7 +2282,7 @@ class TestStateAuditRestoreRecovery(TimeoutTestCase):
         finally:
             kill_app(proc_source)
 
-        payload = json.loads(restore_state_path.read_text(encoding="utf-8"))
+        payload = load_restore_payload(restore_state_path)
         payload["phase"] = "planning"
         payload["team_mode"] = "full"
         payload["plan_review_pending"] = True
@@ -2258,7 +2305,7 @@ class TestStateAuditRestoreRecovery(TimeoutTestCase):
                 agent["status"] = "planning"
             elif agent.get("id") == "fenrus":
                 agent["status"] = "reviewing"
-        restore_state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        write_restore_payload(restore_state_path, payload)
 
         proc_restore = launch_app(
             automation_prefix=restore_prefix,
@@ -2502,7 +2549,7 @@ class TestStateAuditStatusRepair(TimeoutTestCase):
                 restore_state_path.exists(),
                 f"restore state file missing after flush: {restore_state_path}",
             )
-            data = json.loads(restore_state_path.read_text(encoding="utf-8"))
+            data = load_restore_payload(restore_state_path)
             def _tree_has_subworkers(agents):
                 for a in agents:
                     if "subworker" in a.get("id", ""):
@@ -2523,7 +2570,7 @@ class TestStateAuditStatusRepair(TimeoutTestCase):
         restore_prefix = make_automation_prefix("audit_status_dst")
         restore_state_path, state_file = self._capture_execution_restore_state(source_prefix)
 
-        payload = json.loads(restore_state_path.read_text(encoding="utf-8"))
+        payload = load_restore_payload(restore_state_path)
         payload["processes"] = []
         payload["pending_agent_resumes"] = {}
         payload["phase"] = "execution"
@@ -2555,7 +2602,7 @@ class TestStateAuditStatusRepair(TimeoutTestCase):
                 agent["status"] = "done"
             elif agent.get("id") == "worker-1":
                 agent["status"] = "supervising"
-        restore_state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        write_restore_payload(restore_state_path, payload)
 
         proc = launch_app(
             automation_prefix=restore_prefix,
@@ -2602,7 +2649,7 @@ class TestStateAuditStatusRepair(TimeoutTestCase):
         restore_prefix = make_automation_prefix("audit_worker_dst")
         restore_state_path, state_file = self._capture_execution_restore_state(source_prefix)
 
-        payload = json.loads(restore_state_path.read_text(encoding="utf-8"))
+        payload = load_restore_payload(restore_state_path)
         payload["processes"] = []
         payload["pending_agent_resumes"] = {}
         payload["phase"] = "execution"
@@ -2622,7 +2669,7 @@ class TestStateAuditStatusRepair(TimeoutTestCase):
             if agent.get("id") == "worker-2":
                 agent["status"] = "supervising"
                 agent["children"] = []
-        restore_state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        write_restore_payload(restore_state_path, payload)
 
         proc = launch_app(
             automation_prefix=restore_prefix,
@@ -2661,7 +2708,7 @@ class TestStateAuditStatusRepair(TimeoutTestCase):
         restore_prefix = make_automation_prefix("audit_completion_limit_dst")
         restore_state_path, state_file = self._capture_execution_restore_state(source_prefix)
 
-        payload = json.loads(restore_state_path.read_text(encoding="utf-8"))
+        payload = load_restore_payload(restore_state_path)
         payload["processes"] = []
         payload["pending_agent_resumes"] = {}
         payload["phase"] = "execution"
@@ -2689,7 +2736,7 @@ class TestStateAuditStatusRepair(TimeoutTestCase):
             for child in agent.get("children", []):
                 if child.get("id") == "worker-1":
                     child["status"] = "awaiting_review"
-        restore_state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        write_restore_payload(restore_state_path, payload)
 
         proc = launch_app(
             automation_prefix=restore_prefix,
@@ -5418,7 +5465,7 @@ class TestRestoreAuditRepairsNonActionableWorkerSubplanReview(TimeoutTestCase):
         finally:
             kill_app(proc_source)
 
-        payload = json.loads(restore_state_path.read_text(encoding="utf-8"))
+        payload = load_restore_payload(restore_state_path)
         payload["processes"] = []
         payload["pending_agent_resumes"] = {}
         payload["phase"] = "execution"
@@ -5443,7 +5490,7 @@ class TestRestoreAuditRepairsNonActionableWorkerSubplanReview(TimeoutTestCase):
                 if child.get("id") == "worker-3":
                     child["status"] = "planning"
                     child["children"] = []
-        restore_state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        write_restore_payload(restore_state_path, payload)
 
         proc_restore = launch_app(
             automation_prefix=restore_prefix,

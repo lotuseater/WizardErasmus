@@ -8533,6 +8533,36 @@ std::string AppWindow::buildWrapperShellSnapshot() const {
         snapshot = nlohmann::json::object();
     }
 
+    const auto nested_string = [&](std::string_view object_key,
+                                   std::string_view field_key,
+                                   const std::string& fallback = std::string()) {
+        const auto outer_it = snapshot.find(std::string(object_key));
+        if (outer_it != snapshot.end() && outer_it->is_object()) {
+            const auto inner_it = outer_it->find(std::string(field_key));
+            if (inner_it != outer_it->end() && inner_it->is_string()) {
+                return inner_it->get<std::string>();
+            }
+        }
+        return fallback;
+    };
+
+    const auto nested_size_t = [&](std::string_view object_key,
+                                   std::string_view field_key,
+                                   std::size_t fallback = 0u) {
+        const auto outer_it = snapshot.find(std::string(object_key));
+        if (outer_it != snapshot.end() && outer_it->is_object()) {
+            const auto inner_it = outer_it->find(std::string(field_key));
+            if (inner_it != outer_it->end() && inner_it->is_number_unsigned()) {
+                return inner_it->get<std::size_t>();
+            }
+            if (inner_it != outer_it->end() && inner_it->is_number_integer()) {
+                const auto value = inner_it->get<long long>();
+                return value < 0 ? 0u : static_cast<std::size_t>(value);
+            }
+        }
+        return fallback;
+    };
+
     snapshot["status"] = "ok";
     snapshot["tab"] = current_tab_;
     snapshot["prompt"] = toUtf8(controlText(chat_input_));
@@ -8547,10 +8577,19 @@ std::string AppWindow::buildWrapperShellSnapshot() const {
     snapshot["cmd_path"] = automation_cmd_path_.u8string();
     snapshot["resp_path"] = automation_resp_path_.u8string();
     snapshot["run_artifact_dir"] = run_artifact_dir_.u8string();
+    const std::u8string run_log_u8 = run_log_path_.u8string();
+    snapshot["run_log_path"] = nested_string(
+        "restore_refs",
+        "run_log_path",
+        std::string(run_log_u8.begin(), run_log_u8.end()));
     snapshot["restore_state_path"] = restore_state_path_.u8string();
     snapshot["session_title"] = wf_.session_title;
     snapshot["phase"] = currentPhaseLabel();
     snapshot["team_mode"] = teamRunModeWireValue(wf_.run_mode);
+    snapshot["agents"] = countTreeAgents(wf_.tree_agents);
+    snapshot["pending_resumes"] =
+        nested_size_t("task_state", "pending_resumes",
+                      nested_size_t("health", "pending_resumes", 0u));
     return snapshot.dump();
 }
 

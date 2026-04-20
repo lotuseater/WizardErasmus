@@ -19,6 +19,8 @@ namespace {
 constexpr char kRestoreStateFileName[] = "session_restore.json";
 constexpr size_t kMaxRecentRestoreSessions = 20;
 
+json sanitizeJsonForDump(const json& value);
+
 std::string classifyPersistedShutdownState(std::string state,
                                            bool shutdown_snapshot,
                                            unsigned int session_pid) {
@@ -41,6 +43,54 @@ std::filesystem::path defaultRunArtifactRoot() {
 
 std::filesystem::path sharedRecentSessionIndexPath() {
     return defaultRunArtifactRoot() / "recent_sessions.json";
+}
+
+std::filesystem::path restoreSidecarPath(const std::filesystem::path& restore_state_path,
+                                         std::string_view name) {
+    const std::string stem = restore_state_path.stem().string();
+    return restore_state_path.parent_path() /
+           std::filesystem::u8path(stem + "." + std::string(name) + ".json");
+}
+
+void removeIfExists(const std::filesystem::path& path) {
+    if (path.empty()) {
+        return;
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+void writeJsonAtomic(const std::filesystem::path& path, const json& payload) {
+    if (path.empty()) {
+        return;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    auto tmp = path;
+    tmp += ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        out << sanitizeJsonForDump(payload).dump(2);
+    }
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) {
+        std::filesystem::remove(path, ec);
+        ec.clear();
+        std::filesystem::rename(tmp, path, ec);
+    }
+}
+
+std::optional<json> readJsonFile(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        return std::nullopt;
+    }
+    try {
+        return json::parse(
+            std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>()));
+    } catch (...) {
+        return std::nullopt;
+    }
 }
 
 std::vector<std::filesystem::path> recentSessionDiscoveryRoots() {
@@ -86,6 +136,17 @@ json sanitizeJsonForDump(const json& value) {
         return sanitized;
     }
     return value;
+}
+
+void attachSidecarRef(json& sidecars,
+                      std::string_view key,
+                      const std::filesystem::path& path,
+                      const json& payload) {
+    sidecars[std::string(key)] = json{
+        {"path", path.u8string()},
+        {"items", payload.is_array() ? payload.size() : 0},
+        {"bytes", sanitizeJsonForDump(payload).dump().size()},
+    };
 }
 
 json chatLineToJson(const ChatLine& line) {
@@ -964,6 +1025,29 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
             std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>()));
     } catch (...) {
         return std::nullopt;
+    }
+
+    if (payload.contains("payload_sidecars") && payload["payload_sidecars"].is_object()) {
+        const auto load_sidecar = [&](std::string_view key) {
+            auto it = payload["payload_sidecars"].find(std::string(key));
+            if (it == payload["payload_sidecars"].end() || !it->is_object()) {
+                return;
+            }
+            const std::filesystem::path sidecar_path = std::filesystem::u8path(
+                it->value("path", restoreSidecarPath(context.state_path, key).u8string()));
+            const auto sidecar = readJsonFile(sidecar_path);
+            if (!sidecar.has_value()) {
+                return;
+            }
+            if (key == "summary_payload" && sidecar->is_object()) {
+                for (auto sidecar_it = sidecar->begin(); sidecar_it != sidecar->end(); ++sidecar_it) {
+                    payload[sidecar_it.key()] = sidecar_it.value();
+                }
+            } else {
+                payload[std::string(key)] = *sidecar;
+            }
+        };
+        load_sidecar("summary_payload");
     }
 
     RestoreData data;
@@ -2063,6 +2147,7 @@ void SessionRestoreService::writeRestorableSessionState(const PersistWriteContex
     if (state.is_null() || state.empty()) {
         std::error_code ec;
         std::filesystem::remove(context.restore_state_path, ec);
+        removeIfExists(restoreSidecarPath(context.restore_state_path, "summary_payload"));
         json entries = load_recent_index();
         json kept = json::array();
         for (const auto& item : entries) {
@@ -2075,20 +2160,48 @@ void SessionRestoreService::writeRestorableSessionState(const PersistWriteContex
         return;
     }
 
+    json main_state = state;
+    json sidecars = json::object();
+
+    const auto extract_sidecar = [&](std::string_view key) -> json {
+        json payload = json();
+        auto it = main_state.find(std::string(key));
+        if (it != main_state.end()) {
+            payload = *it;
+            main_state.erase(it);
+        }
+        return payload;
+    };
+
+    json summary_payload = json::object();
+    for (const char* key : {"project_summary", "synthesis_result", "validation_result",
+                            "recent_result_summary"}) {
+        auto it = main_state.find(key);
+        if (it == main_state.end()) {
+            continue;
+        }
+        if (it->is_string() && trimCopy(it->get<std::string>()).empty()) {
+            continue;
+        }
+        summary_payload[key] = *it;
+        main_state.erase(it);
+    }
+    if (!summary_payload.empty()) {
+        const auto path = restoreSidecarPath(context.restore_state_path, "summary_payload");
+        writeJsonAtomic(path, summary_payload);
+        attachSidecarRef(sidecars, "summary_payload", path, summary_payload);
+    } else {
+        removeIfExists(restoreSidecarPath(context.restore_state_path, "summary_payload"));
+    }
+    if (!sidecars.empty()) {
+        main_state["payload_sidecars"] = std::move(sidecars);
+    } else {
+        main_state.erase("payload_sidecars");
+    }
+
     std::error_code ec;
     std::filesystem::create_directories(context.restore_state_path.parent_path(), ec);
-    auto tmp = context.restore_state_path;
-    tmp += ".tmp";
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        out << state.dump(2);
-    }
-    std::filesystem::rename(tmp, context.restore_state_path, ec);
-    if (ec) {
-        std::filesystem::remove(context.restore_state_path, ec);
-        ec.clear();
-        std::filesystem::rename(tmp, context.restore_state_path, ec);
-    }
+    writeJsonAtomic(context.restore_state_path, main_state);
 
     json entries = load_recent_index();
     json kept = json::array();
@@ -2109,10 +2222,10 @@ void SessionRestoreService::writeRestorableSessionState(const PersistWriteContex
                         {"session_title", context.wf.session_title},
                         {"task_excerpt", tailExcerpt(context.wf.current_task_utf8, 180)},
                         {"phase", context.phase_label},
-                        {"saved_at", state.value("saved_at", std::string{})},
+                        {"saved_at", main_state.value("saved_at", std::string{})},
                         {"project_path", context.wf.target_project_path},
                         {"session_pid", currentProcessIdPortable()},
-                        {"shutdown_state", state.value("shutdown_state", std::string{"running"})}});
+                        {"shutdown_state", main_state.value("shutdown_state", std::string{"running"})}});
 
     std::sort(kept.begin(), kept.end(), [](const json& lhs, const json& rhs) {
         return lhs.value("saved_at", std::string{}) > rhs.value("saved_at", std::string{});
