@@ -76,3 +76,12 @@ __pycache__/
 /build-local/
 /build_local/
 /docs/eval_results/
+
+# Local verification rigs, artifacts, tmp scratch
+/.portable_tier0_verify/
+/.portable_tier0_verify_cognos/
+/.serena/
+/artifacts/
+/tmp_*
+/bug_ui.png
+/error_*.png
