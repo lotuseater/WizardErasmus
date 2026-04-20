@@ -793,7 +793,16 @@ def load_restore_payload(restore_state_path: Path) -> dict:
     sidecars = payload.get("payload_sidecars") or {}
     if not isinstance(sidecars, dict):
         return payload
-    for name in ("summary_payload", "chat_lines", "tree_agents", "processes"):
+    for name in (
+        "summary_payload",
+        "runtime_payload",
+        "runtime_liveness_payload",
+        "ui_state_payload",
+        "pending_resumes_payload",
+        "chat_lines",
+        "tree_agents",
+        "processes",
+    ):
         sidecar = sidecars.get(name)
         if not isinstance(sidecar, dict):
             continue
@@ -801,7 +810,13 @@ def load_restore_payload(restore_state_path: Path) -> dict:
         if not sidecar_path.exists():
             continue
         sidecar_payload = json.loads(sidecar_path.read_text(encoding="utf-8"))
-        if name == "summary_payload" and isinstance(sidecar_payload, dict):
+        if name in (
+            "summary_payload",
+            "runtime_payload",
+            "runtime_liveness_payload",
+            "ui_state_payload",
+            "pending_resumes_payload",
+        ) and isinstance(sidecar_payload, dict):
             payload.update(sidecar_payload)
         else:
             payload[name] = sidecar_payload
@@ -827,6 +842,61 @@ def write_restore_payload(restore_state_path: Path, payload: dict) -> None:
         write_sidecar("summary_payload", summary_payload)
     else:
         sidecars.pop("summary_payload", None)
+
+    runtime_liveness_payload = {}
+    for key in (
+        "session_pid",
+        "saved_at",
+        "shutdown_state",
+        "shutdown_snapshot",
+        "shutdown_reason",
+        "phase",
+        "startup_tick",
+        "last_activity_tick",
+        "last_activity_event",
+        "last_activity_detail",
+        "workers_launched",
+        "active_worker_count",
+        "review_round",
+        "plan_recovery_attempts",
+        "oversight_round",
+        "workers_done",
+        "workers_errored",
+        "plan_review_pending",
+    ):
+        if key in payload:
+            runtime_liveness_payload[key] = payload.pop(key)
+    if runtime_liveness_payload:
+        write_sidecar("runtime_liveness_payload", runtime_liveness_payload)
+    else:
+        sidecars.pop("runtime_liveness_payload", None)
+
+    ui_state_payload = {}
+    for key in (
+        "chat_input",
+        "terminal_input",
+        "current_tab",
+        "current_session_chat_start_index",
+        "selected_agent_id",
+        "selected_terminal_agent_id",
+        "terminal_show_low_signal",
+    ):
+        if key in payload:
+            ui_state_payload[key] = payload.pop(key)
+    if ui_state_payload:
+        write_sidecar("ui_state_payload", ui_state_payload)
+    else:
+        sidecars.pop("ui_state_payload", None)
+
+    pending_resumes_payload = {}
+    if "pending_agent_resumes" in payload:
+        pending_resumes_payload["pending_agent_resumes"] = payload.pop("pending_agent_resumes")
+    if pending_resumes_payload:
+        write_sidecar("pending_resumes_payload", pending_resumes_payload)
+    else:
+        sidecars.pop("pending_resumes_payload", None)
+
+    sidecars.pop("runtime_payload", None)
 
     for key in ("chat_lines", "tree_agents", "processes"):
         value = payload.pop(key, None)

@@ -815,13 +815,18 @@ TEST(SessionRestoreServiceTest, PersistRestorableSessionStateSanitizesInvalidUtf
 
     const json persisted = readJsonFileForTest(state_path);
     EXPECT_EQ(persisted.value("session_title", std::string{}), sanitized);
-    EXPECT_EQ(persisted.value("chat_input", std::string{}), sanitized);
     ASSERT_TRUE(persisted.contains("deferred_follow_up_notes"));
     ASSERT_TRUE(persisted["deferred_follow_up_notes"].is_array());
     ASSERT_FALSE(persisted["deferred_follow_up_notes"].empty());
     EXPECT_EQ(persisted["deferred_follow_up_notes"].front().get<std::string>(), sanitized);
     EXPECT_EQ(persisted["last_completed_response"]["worker-3"].get<std::string>(), sanitized);
     ASSERT_TRUE(persisted.contains("payload_sidecars"));
+    ASSERT_TRUE(persisted["payload_sidecars"].contains("ui_state_payload"));
+    const auto ui_state_path = std::filesystem::u8path(
+        persisted["payload_sidecars"]["ui_state_payload"].value("path", std::string{}));
+    const json ui_state_payload = readJsonFileForTest(ui_state_path);
+    EXPECT_EQ(ui_state_payload.value("chat_input", std::string{}), sanitized);
+    EXPECT_EQ(ui_state_payload.value("terminal_input", std::string{}), sanitized);
     ASSERT_TRUE(persisted["payload_sidecars"].contains("processes"));
     const auto processes_path = std::filesystem::u8path(
         persisted["payload_sidecars"]["processes"].value("path", std::string{}));
@@ -908,16 +913,24 @@ TEST(SessionRestoreServiceTest, PersistRestorableSessionStateSanitizesInvalidUtf
     }, false));
 
     const json persisted = readJsonFileForTest(state_path);
-
-    ASSERT_TRUE(persisted.contains("pending_agent_resumes"));
-    ASSERT_TRUE(persisted["pending_agent_resumes"].contains("worker-2-session"));
-    EXPECT_EQ(persisted["pending_agent_resumes"]["worker-2-session"]["prompt"].get<std::string>(), sanitized);
-    EXPECT_EQ(persisted["pending_agent_resumes"]["worker-2-session"]["tag"].get<std::string>(), sanitized);
-    EXPECT_EQ(
-        persisted["pending_agent_resumes"]["worker-2-session"]["detail"].get<std::string>(),
-        "This Codex turn was interrupted when Team App closed. Restore and continue this step.");
-    EXPECT_TRUE(persisted["pending_agent_resumes"]["worker-2-session"]["automatic_retry"].get<bool>());
     ASSERT_TRUE(persisted.contains("payload_sidecars"));
+    ASSERT_TRUE(persisted["payload_sidecars"].contains("pending_resumes_payload"));
+    const auto pending_resumes_path = std::filesystem::u8path(
+        persisted["payload_sidecars"]["pending_resumes_payload"].value("path", std::string{}));
+    const json pending_resumes_payload = readJsonFileForTest(pending_resumes_path);
+    ASSERT_TRUE(pending_resumes_payload.contains("pending_agent_resumes"));
+    ASSERT_TRUE(pending_resumes_payload["pending_agent_resumes"].contains("worker-2-session"));
+    EXPECT_EQ(
+        pending_resumes_payload["pending_agent_resumes"]["worker-2-session"]["prompt"].get<std::string>(),
+        sanitized);
+    EXPECT_EQ(
+        pending_resumes_payload["pending_agent_resumes"]["worker-2-session"]["tag"].get<std::string>(),
+        sanitized);
+    EXPECT_EQ(
+        pending_resumes_payload["pending_agent_resumes"]["worker-2-session"]["detail"].get<std::string>(),
+        "This Codex turn was interrupted when Team App closed. Restore and continue this step.");
+    EXPECT_TRUE(
+        pending_resumes_payload["pending_agent_resumes"]["worker-2-session"]["automatic_retry"].get<bool>());
     ASSERT_TRUE(persisted["payload_sidecars"].contains("processes"));
     const auto processes_path = std::filesystem::u8path(
         persisted["payload_sidecars"]["processes"].value("path", std::string{}));
@@ -1103,6 +1116,13 @@ TEST(SessionRestoreServiceTest, PersistWritesBulkyPayloadSidecarsAndLoadsThemBac
     wf.synthesis_result = "Synthesis text should also move out of the hot restore file.";
     wf.validation_result = "Validation text should also move out of the hot restore file.";
     wf.recent_result_summary = "Recent summary sidecar payload.";
+    wf.pending_agent_resumes["worker-1"] = {
+        .prompt = "continue",
+        .tag = "follow-up",
+        .detail = "resume work",
+        .automatic_retry = true,
+        .queued_tick = 42,
+    };
     wf.chat_lines.push_back(team_app::ChatLine{L"System", L"Large chat payload line", 0, false});
     wf.tree_agents.push_back({"worker-1", L"Worker 1", "worker", "running", {}});
 
@@ -1149,10 +1169,34 @@ TEST(SessionRestoreServiceTest, PersistWritesBulkyPayloadSidecarsAndLoadsThemBac
     EXPECT_FALSE(persisted.contains("tree_agents"));
     EXPECT_FALSE(persisted.contains("processes"));
     EXPECT_FALSE(persisted.contains("project_summary"));
+    EXPECT_FALSE(persisted.contains("saved_at"));
+    EXPECT_FALSE(persisted.contains("selected_agent_id"));
+    EXPECT_FALSE(persisted.contains("pending_agent_resumes"));
     EXPECT_TRUE(persisted["payload_sidecars"].contains("summary_payload"));
+    EXPECT_TRUE(persisted["payload_sidecars"].contains("runtime_liveness_payload"));
+    EXPECT_TRUE(persisted["payload_sidecars"].contains("ui_state_payload"));
+    EXPECT_TRUE(persisted["payload_sidecars"].contains("pending_resumes_payload"));
     EXPECT_TRUE(persisted["payload_sidecars"].contains("chat_lines"));
     EXPECT_TRUE(persisted["payload_sidecars"].contains("tree_agents"));
     EXPECT_TRUE(persisted["payload_sidecars"].contains("processes"));
+
+    const auto runtime_liveness_path = std::filesystem::u8path(
+        persisted["payload_sidecars"]["runtime_liveness_payload"].value("path", std::string{}));
+    const json runtime_liveness_payload = readJsonFileForTest(runtime_liveness_path);
+    EXPECT_EQ(runtime_liveness_payload.value("phase", std::string{}), "execution");
+    EXPECT_TRUE(runtime_liveness_payload.contains("saved_at"));
+
+    const auto ui_state_path = std::filesystem::u8path(
+        persisted["payload_sidecars"]["ui_state_payload"].value("path", std::string{}));
+    const json ui_state_payload = readJsonFileForTest(ui_state_path);
+    EXPECT_EQ(ui_state_payload.value("selected_agent_id", std::string{}), "worker-1");
+    EXPECT_EQ(ui_state_payload.value("selected_terminal_agent_id", std::string{}), "worker-1");
+
+    const auto pending_resumes_path = std::filesystem::u8path(
+        persisted["payload_sidecars"]["pending_resumes_payload"].value("path", std::string{}));
+    const json pending_resumes_payload = readJsonFileForTest(pending_resumes_path);
+    ASSERT_TRUE(pending_resumes_payload.contains("pending_agent_resumes"));
+    EXPECT_TRUE(pending_resumes_payload["pending_agent_resumes"].contains("worker-1"));
 
     const auto summary_path = std::filesystem::u8path(
         persisted["payload_sidecars"]["summary_payload"].value("path", std::string{}));
@@ -1259,14 +1303,86 @@ TEST(SessionRestoreServiceTest, PersistSkipsUnchangedSidecarWrites) {
         persisted["payload_sidecars"]["summary_payload"].value("path", std::string{}));
     const auto chat_path = std::filesystem::u8path(
         persisted["payload_sidecars"]["chat_lines"].value("path", std::string{}));
+    const auto ui_state_path = std::filesystem::u8path(
+        persisted["payload_sidecars"]["ui_state_payload"].value("path", std::string{}));
     const auto summary_time_before = std::filesystem::last_write_time(summary_path);
     const auto chat_time_before = std::filesystem::last_write_time(chat_path);
+    const auto ui_time_before = std::filesystem::last_write_time(ui_state_path);
 
     std::this_thread::sleep_for(std::chrono::milliseconds(1200));
     service.persistRestorableSessionState(persist_context, false);
 
     EXPECT_EQ(std::filesystem::last_write_time(summary_path), summary_time_before);
     EXPECT_EQ(std::filesystem::last_write_time(chat_path), chat_time_before);
+    EXPECT_EQ(std::filesystem::last_write_time(ui_state_path), ui_time_before);
+}
+
+TEST(SessionRestoreServiceTest, RefreshRecentRestoreEntriesReadsSavedAtFromRuntimeLivenessSidecar) {
+    const auto dir = uniqueTempDir("wizard_session_restore_recent_runtime");
+    const ScopedEnvVar run_root_env("WIZARD_TEAM_APP_RUN_ARTIFACT_ROOT", dir.string());
+    const auto run_dir = dir / "runs" / "session";
+    const auto state_path = run_dir / "session_restore.json";
+
+    team_app::SessionRestoreService service;
+    team_app::TeamWorkflowState wf;
+    wf.session_id = "sess-recent-runtime";
+    wf.current_task_utf8 = "Keep recent restore discovery fast.";
+    wf.session_title = "Recent Runtime Sidecar";
+
+    EmptyHost host;
+    std::mutex chat_mutex;
+    const std::map<std::string, LaunchProfile> agent_overrides;
+    const std::optional<LaunchPreset> fenrus_launcher_override = std::nullopt;
+    const LaunchProfile default_profile{};
+    service.persistRestorableSessionState({
+        .wf = wf,
+        .host = host,
+        .chat_mutex = chat_mutex,
+        .agent_overrides = agent_overrides,
+        .fenrus_launcher_override = fenrus_launcher_override,
+        .fenrus_launcher_follows_shared_profile = false,
+        .run_artifact_dir = run_dir,
+        .restore_state_path = state_path,
+        .default_profile = default_profile,
+        .current_tab = 0,
+        .current_session_chat_start_index = 0,
+        .selected_agent_id = {},
+        .selected_terminal_agent_id = {},
+        .terminal_show_low_signal = false,
+        .chat_input_text = {},
+        .terminal_input_text = {},
+        .current_phase_label = [] { return std::string("idle"); },
+        .launch_profile_to_json = [](const LaunchProfile&) { return json::object(); },
+        .resolve_agent_id_for_session = [](std::string_view session_id) {
+            return std::string(session_id);
+        },
+    }, false);
+
+    json persisted = readJsonFileForTest(state_path);
+    ASSERT_TRUE(persisted.contains("payload_sidecars"));
+    ASSERT_TRUE(persisted["payload_sidecars"].contains("runtime_liveness_payload"));
+    ASSERT_FALSE(persisted.contains("saved_at"));
+
+    team_app::TeamWorkflowState refresh_wf;
+    bool fallback_scanned = false;
+    service.refreshRecentRestoreEntries({
+        .wf = refresh_wf,
+        .recent_restore_fallback_scanned = fallback_scanned,
+        .derive_session_title = [](const std::string& task, const std::string&) {
+            return task;
+        },
+    });
+
+    ASSERT_FALSE(refresh_wf.recent_restore_entries.empty());
+    const auto it = std::find_if(refresh_wf.recent_restore_entries.begin(),
+                                 refresh_wf.recent_restore_entries.end(),
+                                 [&](const team_app::RecentRestoreEntry& entry) {
+                                     return entry.session_id == "sess-recent-runtime";
+                                 });
+    ASSERT_NE(it, refresh_wf.recent_restore_entries.end());
+    EXPECT_EQ(it->phase, "idle");
+    EXPECT_FALSE(it->saved_at.empty());
+    EXPECT_EQ(it->shutdown_state, "running");
 }
 
 TEST(SessionRestoreServiceTest, SnapshotUsesBeaconInstanceIdsForSelfAndActiveInstances) {

@@ -7335,10 +7335,23 @@ void AppWindow::startConsoleInspectRequest() {
         return;
     }
 
+    const nlohmann::json inspect_request{
+        {"cmd", "inspect"},
+        {"include_chat", true},
+        {"include_summary", true},
+        {"include_terminals", true},
+        {"snapshot_rev", console_snapshot_rev_},
+        {"chat_rev", console_chat_rev_},
+        {"summary_rev", console_summary_rev_},
+        {"terminals_rev", console_terminals_rev_},
+    };
+
     console_inspect_inflight_ = true;
     auto promise = std::make_shared<std::promise<nlohmann::json>>();
     console_inspect_future_ = promise->get_future();
-    std::thread([promise, instance = std::move(instance)]() mutable {
+    std::thread([promise,
+                 instance = std::move(instance),
+                 inspect_request]() mutable {
         ConsoleRuntimeInspectResult result;
         result.target_running = instance.pid == 0 || isProcessRunningPortable(instance.pid);
         if (!result.target_running) {
@@ -7353,10 +7366,7 @@ void AppWindow::startConsoleInspectRequest() {
 
         result.ok = sendAutomationCommandToInstance(
             instance,
-            nlohmann::json{{"cmd", "inspect"},
-                           {"include_chat", true},
-                           {"include_summary", true},
-                           {"include_terminals", true}},
+            inspect_request,
             500,
             result.response,
             result.error);
@@ -7416,39 +7426,47 @@ void AppWindow::pollConsoleRuntime() {
 }
 
 void AppWindow::applyConsoleInspectPayload(const nlohmann::json& payload) {
+    if (const auto it = payload.find("snapshot_rev");
+        it != payload.end() && it->is_string()) {
+        console_snapshot_rev_ = it->get<std::string>();
+    }
     const auto snapshot_it = payload.find("snapshot");
     if (snapshot_it != payload.end() && snapshot_it->is_object()) {
         const json normalized_snapshot = normalizeConsoleSnapshotForUi(*snapshot_it);
-        const std::string serialized = normalized_snapshot.dump();
-        if (serialized != console_last_snapshot_payload_) {
-            console_last_snapshot_payload_ = serialized;
-            console_pending_snapshot_ = normalized_snapshot;
-            console_pending_snapshot_dirty_ = true;
-        }
+        console_last_snapshot_payload_ = normalized_snapshot.dump();
+        console_pending_snapshot_ = normalized_snapshot;
+        console_pending_snapshot_dirty_ = true;
     }
 
+    if (const auto it = payload.find("chat_rev");
+        it != payload.end() && it->is_string()) {
+        console_chat_rev_ = it->get<std::string>();
+    }
     const auto chat_it = payload.find("chat");
     if (chat_it != payload.end() && chat_it->is_array()) {
-        const std::string serialized = chat_it->dump();
-        if (serialized != console_last_chat_payload_) {
-            console_last_chat_payload_ = serialized;
-            console_pending_chat_ = *chat_it;
-            console_pending_chat_dirty_ = true;
-        }
+        console_last_chat_payload_ = chat_it->dump();
+        console_pending_chat_ = *chat_it;
+        console_pending_chat_dirty_ = true;
     }
 
+    if (const auto it = payload.find("terminals_rev");
+        it != payload.end() && it->is_string()) {
+        console_terminals_rev_ = it->get<std::string>();
+    }
     const auto terminals_it = payload.find("terminals_by_agent");
     if (terminals_it != payload.end() && terminals_it->is_object()) {
-        const std::string serialized = terminals_it->dump();
-        if (serialized != console_last_terminals_payload_) {
-            console_last_terminals_payload_ = serialized;
-            console_pending_terminals_ = *terminals_it;
-            console_pending_terminals_dirty_ = true;
-        }
+        console_last_terminals_payload_ = terminals_it->dump();
+        console_pending_terminals_ = *terminals_it;
+        console_pending_terminals_dirty_ = true;
     }
 
-    const std::string summary_text = payload.value("summary_text", std::string{});
-    if (summary_text != console_last_summary_text_) {
+    if (const auto it = payload.find("summary_rev");
+        it != payload.end() && it->is_string()) {
+        console_summary_rev_ = it->get<std::string>();
+    }
+    if (const auto it = payload.find("summary_text");
+        it != payload.end() && it->is_string()) {
+        const std::string summary_text = it->get<std::string>();
         console_last_summary_text_ = summary_text;
         console_pending_summary_text_ = summary_text;
         console_pending_summary_dirty_ = true;

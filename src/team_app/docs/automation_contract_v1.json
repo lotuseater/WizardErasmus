@@ -521,10 +521,15 @@
       "snapshot"
     ],
     "optional": [
+      "snapshot_rev",
+      "chat_rev",
+      "summary_rev",
+      "terminals_rev",
       "chat",
       "summary_text",
       "terminals_by_agent"
-    ]
+    ],
+    "revision_semantics": "when the caller supplies *_rev fields matching the current section revision, inspect may omit the unchanged section payload while still returning the current revision ids"
   },
   "beacon_schema": {
     "top_level_type": "array",

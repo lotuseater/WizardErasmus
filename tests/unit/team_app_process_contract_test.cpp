@@ -730,6 +730,7 @@ TEST(TeamAppProcessContractTest, ConsoleAutomationActionsMirrorRuntimeShellContr
         {{"cmd", "inspect"}, {"include_chat", false}, {"include_summary", false}, {"include_terminals", false}});
     ASSERT_EQ(inspect_attention.value("status", std::string{}), "ok");
     const json attention_snapshot = inspect_attention.value("snapshot", json::object());
+    ASSERT_TRUE(inspect_attention.contains("snapshot_rev"));
     ASSERT_TRUE(attention_snapshot.contains("agent_needs_attention_by_agent"));
     ASSERT_TRUE(attention_snapshot["agent_needs_attention_by_agent"].is_object());
     EXPECT_TRUE(attention_snapshot["agent_needs_attention_by_agent"].value("worker-1", false));
@@ -739,14 +740,30 @@ TEST(TeamAppProcessContractTest, ConsoleAutomationActionsMirrorRuntimeShellContr
         attention_snapshot["agent_attention_summary_by_agent"].value("worker-1", std::string{}).find("manual resume"),
         std::string::npos);
 
+    const std::string attention_snapshot_rev =
+        inspect_attention.value("snapshot_rev", std::string{});
+    const json inspect_attention_unchanged = sendAutomationRequest(
+        cmd_path,
+        resp_path,
+        5,
+        {{"cmd", "inspect"},
+         {"include_chat", false},
+         {"include_summary", false},
+         {"include_terminals", false},
+         {"snapshot_rev", attention_snapshot_rev}});
+    ASSERT_EQ(inspect_attention_unchanged.value("status", std::string{}), "ok");
+    EXPECT_EQ(inspect_attention_unchanged.value("snapshot_rev", std::string{}),
+              attention_snapshot_rev);
+    EXPECT_FALSE(inspect_attention_unchanged.contains("snapshot"));
+
     const json force_codex = sendAutomationRequest(
-        cmd_path, resp_path, 5, {{"cmd", "ui_invoke"}, {"action", "agent_force_codex"}});
+        cmd_path, resp_path, 6, {{"cmd", "ui_invoke"}, {"action", "agent_force_codex"}});
     EXPECT_EQ(force_codex.value("status", std::string{}), "ok");
 
     const json inspect_codex = sendAutomationRequest(
         cmd_path,
         resp_path,
-        6,
+        7,
         {{"cmd", "inspect"}, {"include_chat", false}, {"include_summary", false}, {"include_terminals", false}});
     ASSERT_EQ(inspect_codex.value("status", std::string{}), "ok");
     const json codex_snapshot = inspect_codex.value("snapshot", json::object());
@@ -760,13 +777,13 @@ TEST(TeamAppProcessContractTest, ConsoleAutomationActionsMirrorRuntimeShellContr
         codex_snapshot["desired_launch_profile_by_agent"]["worker-1"].value("use_default", true));
 
     const json use_default = sendAutomationRequest(
-        cmd_path, resp_path, 7, {{"cmd", "ui_invoke"}, {"action", "agent_use_default"}});
+        cmd_path, resp_path, 8, {{"cmd", "ui_invoke"}, {"action", "agent_use_default"}});
     EXPECT_EQ(use_default.value("status", std::string{}), "ok");
 
     const json inspect_default = sendAutomationRequest(
         cmd_path,
         resp_path,
-        8,
+        9,
         {{"cmd", "inspect"}, {"include_chat", false}, {"include_summary", false}, {"include_terminals", false}});
     ASSERT_EQ(inspect_default.value("status", std::string{}), "ok");
     const json default_snapshot = inspect_default.value("snapshot", json::object());
@@ -779,14 +796,14 @@ TEST(TeamAppProcessContractTest, ConsoleAutomationActionsMirrorRuntimeShellContr
     const json set_model = sendAutomationRequest(
         cmd_path,
         resp_path,
-        9,
+        10,
         {{"cmd", "set_agent_model_override"}, {"agent_id", "worker-1"}, {"model", "gpt-5.4"}});
     EXPECT_EQ(set_model.value("status", std::string{}), "ok");
 
     const json inspect_model = sendAutomationRequest(
         cmd_path,
         resp_path,
-        10,
+        11,
         {{"cmd", "inspect"}, {"include_chat", false}, {"include_summary", false}, {"include_terminals", false}});
     ASSERT_EQ(inspect_model.value("status", std::string{}), "ok");
     const json model_snapshot = inspect_model.value("snapshot", json::object());
@@ -803,7 +820,7 @@ TEST(TeamAppProcessContractTest, ConsoleAutomationActionsMirrorRuntimeShellContr
     const json set_startup_profile = sendAutomationRequest(
         cmd_path,
         resp_path,
-        11,
+        12,
         {{"cmd", "set_startup_profile"},
          {"team_mode", "full"},
          {"launcher_preset", "codex"},
@@ -824,7 +841,7 @@ TEST(TeamAppProcessContractTest, ConsoleAutomationActionsMirrorRuntimeShellContr
     const json inspect_startup_profile = sendAutomationRequest(
         cmd_path,
         resp_path,
-        12,
+        13,
         {{"cmd", "inspect"}, {"include_chat", false}, {"include_summary", false}, {"include_terminals", false}});
     ASSERT_EQ(inspect_startup_profile.value("status", std::string{}), "ok");
     const json startup_snapshot = inspect_startup_profile.value("snapshot", json::object());
@@ -844,23 +861,23 @@ TEST(TeamAppProcessContractTest, ConsoleAutomationActionsMirrorRuntimeShellContr
         "default");
 
     const json interrupt = sendAutomationRequest(
-        cmd_path, resp_path, 13, {{"cmd", "ui_invoke"}, {"action", "interrupt_selected_agent"}});
+        cmd_path, resp_path, 14, {{"cmd", "ui_invoke"}, {"action", "interrupt_selected_agent"}});
     EXPECT_EQ(interrupt.value("status", std::string{}), "ok");
 
     const json oversight = sendAutomationRequest(
-        cmd_path, resp_path, 14, {{"cmd", "ui_invoke"}, {"action", "force_oversight"}});
+        cmd_path, resp_path, 15, {{"cmd", "ui_invoke"}, {"action", "force_oversight"}});
     EXPECT_EQ(oversight.value("status", std::string{}), "ok");
 
     const json health = sendAutomationRequest(
-        cmd_path, resp_path, 15, {{"cmd", "ui_invoke"}, {"action", "health_check"}});
+        cmd_path, resp_path, 16, {{"cmd", "ui_invoke"}, {"action", "health_check"}});
     EXPECT_EQ(health.value("status", std::string{}), "ok");
 
     const json resume = sendAutomationRequest(
-        cmd_path, resp_path, 16, {{"cmd", "ui_invoke"}, {"action", "resume_pending_agents"}});
+        cmd_path, resp_path, 17, {{"cmd", "ui_invoke"}, {"action", "resume_pending_agents"}});
     EXPECT_EQ(resume.value("status", std::string{}), "ok");
 
     const json flush = sendAutomationRequest(
-        cmd_path, resp_path, 17, {{"cmd", "ui_invoke"}, {"action", "flush_snapshot"}});
+        cmd_path, resp_path, 18, {{"cmd", "ui_invoke"}, {"action", "flush_snapshot"}});
     EXPECT_EQ(flush.value("status", std::string{}), "ok");
 
     bool saw_recent_restore = false;
@@ -868,7 +885,7 @@ TEST(TeamAppProcessContractTest, ConsoleAutomationActionsMirrorRuntimeShellContr
         const json inspect = sendAutomationRequest(
             cmd_path,
             resp_path,
-            30 + attempt,
+            40 + attempt,
             {{"cmd", "inspect"}, {"include_chat", false}, {"include_summary", false}, {"include_terminals", false}});
         const auto restore_refs = inspect.contains("snapshot") && inspect["snapshot"].is_object()
             ? inspect["snapshot"].value("restore_refs", json::object())
@@ -882,11 +899,11 @@ TEST(TeamAppProcessContractTest, ConsoleAutomationActionsMirrorRuntimeShellContr
     EXPECT_TRUE(saw_recent_restore);
 
     const json restore_latest = sendAutomationRequest(
-        cmd_path, resp_path, 60, {{"cmd", "ui_invoke"}, {"action", "restore_latest_session"}});
+        cmd_path, resp_path, 70, {{"cmd", "ui_invoke"}, {"action", "restore_latest_session"}});
     EXPECT_EQ(restore_latest.value("status", std::string{}), "ok");
 
     const json close = sendAutomationRequest(
-        cmd_path, resp_path, 61, {{"cmd", "ui_invoke"}, {"action", "close_app"}});
+        cmd_path, resp_path, 71, {{"cmd", "ui_invoke"}, {"action", "close_app"}});
     EXPECT_EQ(close.value("status", std::string{}), "ok");
 
     const auto exit_code = runtime->waitForExit(5000);

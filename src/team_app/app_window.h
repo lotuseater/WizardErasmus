@@ -691,6 +691,10 @@ private:
     std::string console_last_chat_payload_;
     std::string console_last_terminals_payload_;
     std::string console_last_summary_text_;
+    std::string console_snapshot_rev_;
+    std::string console_chat_rev_;
+    std::string console_terminals_rev_;
+    std::string console_summary_rev_;
     std::string console_last_applied_profile_payload_;
     std::string console_last_applied_tree_payload_;
     std::string console_last_applied_selection_payload_;

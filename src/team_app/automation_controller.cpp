@@ -23,6 +23,57 @@ constexpr unsigned long long kDefaultBeaconStaleMs = 15000ULL;
 constexpr unsigned long long kDefaultBeaconWriteThrottleMs = 750ULL;
 constexpr std::size_t kSummaryExcerptMaxChars = 280U;
 
+json sanitizeJsonForDump(const json& value);
+
+std::string fnv1a64Hex(std::string_view text) {
+    std::uint64_t hash = 1469598103934665603ULL;
+    for (const unsigned char ch : text) {
+        hash ^= static_cast<std::uint64_t>(ch);
+        hash *= 1099511628211ULL;
+    }
+    char buffer[17];
+    std::snprintf(buffer, sizeof(buffer), "%016llx",
+                  static_cast<unsigned long long>(hash));
+    return std::string(buffer);
+}
+
+std::string revisionForJsonPayload(const json& payload) {
+    return fnv1a64Hex(sanitizeJsonForDump(payload).dump(-1));
+}
+
+std::string revisionForTextPayload(std::string_view text) {
+    return fnv1a64Hex(text);
+}
+
+json normalizeSnapshotForInspectRevision(json snapshot) {
+    if (!snapshot.is_object()) {
+        return snapshot;
+    }
+    if (auto it = snapshot.find("instance"); it != snapshot.end() && it->is_object()) {
+        it->erase("heartbeat_ts");
+        it->erase("last_activity_ts");
+    }
+    if (auto it = snapshot.find("health"); it != snapshot.end() && it->is_object()) {
+        it->erase("control_plane_heartbeat_ts");
+        if (auto watchdog = it->find("watchdog");
+            watchdog != it->end() && watchdog->is_object()) {
+            watchdog->erase("network_probe_failures");
+        }
+    }
+    if (auto it = snapshot.find("active_instances");
+        it != snapshot.end() && it->is_array()) {
+        for (auto& entry : *it) {
+            if (!entry.is_object()) {
+                continue;
+            }
+            entry.erase("heartbeat_ts");
+            entry.erase("last_activity_ts");
+            entry.erase("started_at");
+        }
+    }
+    return snapshot;
+}
+
 json sanitizeJsonForDump(const json& value) {
     if (value.is_string()) {
         return sanitizeUtf8(value.get_ref<const std::string&>());
@@ -777,15 +828,36 @@ void AutomationController::poll(State state, TeamWorkflowState& wf) const {
             const bool include_summary = cmd.value("include_summary", true);
             const bool include_terminals = cmd.value("include_terminals", true);
             resp["status"] = "ok";
-            resp["snapshot"] = buildV1Snapshot(state, wf);
+            const json snapshot = buildV1Snapshot(state, wf);
+            const std::string snapshot_rev =
+                revisionForJsonPayload(normalizeSnapshotForInspectRevision(snapshot));
+            resp["snapshot_rev"] = snapshot_rev;
+            if (cmd.value("snapshot_rev", std::string{}) != snapshot_rev) {
+                resp["snapshot"] = snapshot;
+            }
             if (include_chat) {
-                resp["chat"] = delegate_.buildChatSnapshot();
+                const json chat = delegate_.buildChatSnapshot();
+                const std::string chat_rev = revisionForJsonPayload(chat);
+                resp["chat_rev"] = chat_rev;
+                if (cmd.value("chat_rev", std::string{}) != chat_rev) {
+                    resp["chat"] = chat;
+                }
             }
             if (include_summary) {
-                resp["summary_text"] = delegate_.summaryTextUtf8();
+                const std::string summary_text = delegate_.summaryTextUtf8();
+                const std::string summary_rev = revisionForTextPayload(summary_text);
+                resp["summary_rev"] = summary_rev;
+                if (cmd.value("summary_rev", std::string{}) != summary_rev) {
+                    resp["summary_text"] = summary_text;
+                }
             }
             if (include_terminals) {
-                resp["terminals_by_agent"] = delegate_.buildTerminalSnapshots();
+                const json terminals = delegate_.buildTerminalSnapshots();
+                const std::string terminals_rev = revisionForJsonPayload(terminals);
+                resp["terminals_rev"] = terminals_rev;
+                if (cmd.value("terminals_rev", std::string{}) != terminals_rev) {
+                    resp["terminals_by_agent"] = terminals;
+                }
             }
         } else if (name == "launch_instance") {
             handle_delegate_action(
