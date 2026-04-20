@@ -1,11 +1,11 @@
 {
   "window_days": 7,
-  "hits": 14,
-  "misses": 50,
-  "invalidations": 34,
-  "hit_rate": 0.2188,
-  "bytes_saved": 89623,
-  "kb_saved": 87.5,
+  "hits": 37,
+  "misses": 190,
+  "invalidations": 112,
+  "hit_rate": 0.163,
+  "bytes_saved": 530613,
+  "kb_saved": 518.2,
   "db_bytes": 3772416,
   "include_test": false,
   "agent_filter": "all",
@@ -18,9 +18,9 @@
     },
     {
       "agent": "claude",
-      "entries": 17,
-      "hits": 3,
-      "bytes": 188932
+      "entries": 45,
+      "hits": 5,
+      "bytes": 243419
     },
     {
       "agent": "unknown",
@@ -32,9 +32,21 @@
   "per_tool": [
     {
       "tool": "Read",
-      "entries": 22,
-      "hits": 12,
-      "bytes": 190996
+      "entries": 33,
+      "hits": 14,
+      "bytes": 224620
+    },
+    {
+      "tool": "Grep",
+      "entries": 16,
+      "hits": 0,
+      "bytes": 19522
+    },
+    {
+      "tool": "Bash",
+      "entries": 1,
+      "hits": 0,
+      "bytes": 1341
     },
     {
       "tool": "BadTool",
@@ -48,7 +60,7 @@
       "tool": "Read",
       "hit_count": 2,
       "bytes": 425,
-      "last_hit_age_s": 989.9,
+      "last_hit_age_s": 29958.6,
       "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\AppData\\\\Local\\\\Temp\\\\pytest-of-Oleh\\\\pytest-335\\\\test_fake_codex_second_read_hi0\\\\hot_f...",
       "agent": "codex"
     },
@@ -56,7 +68,7 @@
       "tool": "Read",
       "hit_count": 2,
       "bytes": 425,
-      "last_hit_age_s": 985.6,
+      "last_hit_age_s": 29954.3,
       "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\AppData\\\\Local\\\\Temp\\\\pytest-of-Oleh\\\\pytest-337\\\\test_fake_codex_second_read_hi0\\\\hot_f...",
       "agent": "codex"
     },
@@ -64,7 +76,7 @@
       "tool": "Read",
       "hit_count": 2,
       "bytes": 425,
-      "last_hit_age_s": 509.2,
+      "last_hit_age_s": 29477.9,
       "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\AppData\\\\Local\\\\Temp\\\\pytest-of-Oleh\\\\pytest-361\\\\test_fake_codex_second_read_hi0\\\\hot_f...",
       "agent": "codex"
     },
@@ -72,31 +84,23 @@
       "tool": "Read",
       "hit_count": 2,
       "bytes": 425,
-      "last_hit_age_s": 188.7,
+      "last_hit_age_s": 29157.5,
       "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\AppData\\\\Local\\\\Temp\\\\pytest-of-Oleh\\\\pytest-365\\\\test_fake_codex_second_read_hi0\\\\hot_f...",
       "agent": "codex"
     },
     {
       "tool": "Read",
-      "hit_count": 1,
-      "bytes": 21022,
-      "last_hit_age_s": 444.7,
-      "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\Documents\\\\GitHub\\\\Wizard_Erasmus\\\\src\\\\mcp\\\\test_xproj_cache.py\"}",
-      "agent": "claude"
-    },
-    {
-      "tool": "Read",
-      "hit_count": 1,
-      "bytes": 11747,
-      "last_hit_age_s": 523.8,
-      "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\Documents\\\\GitHub\\\\Wizard_Erasmus\\\\src\\\\mcp\\\\test_read_slice_cache.py\"}",
+      "hit_count": 2,
+      "bytes": 1521,
+      "last_hit_age_s": 25437.1,
+      "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\Documents\\\\GitHub\\\\SlavaTask\\\\web\\\\src\\\\router\\\\routes.ts\"}",
       "agent": "claude"
     },
     {
       "tool": "Read",
       "hit_count": 1,
       "bytes": 364,
-      "last_hit_age_s": 408.2,
+      "last_hit_age_s": 29376.9,
       "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\AppData\\\\Local\\\\Temp\\\\hot_iea0k6ax\"}",
       "agent": "codex"
     },
@@ -104,15 +108,31 @@
       "tool": "Read",
       "hit_count": 1,
       "bytes": 278,
-      "last_hit_age_s": 188.7,
+      "last_hit_age_s": 29157.5,
       "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\AppData\\\\Local\\\\Temp\\\\pytest-of-Oleh\\\\pytest-365\\\\test_fake_codex_claude_seeded_0\\\\claud...",
+      "agent": "claude"
+    },
+    {
+      "tool": "Read",
+      "hit_count": 1,
+      "bytes": 1615,
+      "last_hit_age_s": 26016.3,
+      "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\Documents\\\\GitHub\\\\SlavaTask\\\\server\\\\php\\\\tests\\\\Contract\\\\HealthContractTest.php\"}",
+      "agent": "claude"
+    },
+    {
+      "tool": "Read",
+      "hit_count": 1,
+      "bytes": 2438,
+      "last_hit_age_s": 25674.7,
+      "input_preview": "{\"file_path\": \"C:\\\\Users\\\\Oleh\\\\Documents\\\\GitHub\\\\SlavaTask\\\\web\\\\src\\\\stores\\\\ontology.ts\"}",
       "agent": "claude"
     },
     {
       "tool": "BadTool",
       "hit_count": 0,
       "bytes": 40,
-      "last_hit_age_s": 989.9,
+      "last_hit_age_s": 29958.6,
       "input_preview": "{\"x\": 0}",
       "agent": "unknown"
     },
@@ -120,7 +140,7 @@
       "tool": "BadTool",
       "hit_count": 0,
       "bytes": 40,
-      "last_hit_age_s": 989.9,
+      "last_hit_age_s": 29958.6,
       "input_preview": "{\"x\": 1}",
       "agent": "unknown"
     },
@@ -128,7 +148,7 @@
       "tool": "BadTool",
       "hit_count": 0,
       "bytes": 40,
-      "last_hit_age_s": 989.9,
+      "last_hit_age_s": 29958.6,
       "input_preview": "{\"x\": 2}",
       "agent": "unknown"
     },
@@ -136,7 +156,7 @@
       "tool": "BadTool",
       "hit_count": 0,
       "bytes": 40,
-      "last_hit_age_s": 989.9,
+      "last_hit_age_s": 29958.6,
       "input_preview": "{\"x\": 3}",
       "agent": "unknown"
     },
@@ -144,7 +164,7 @@
       "tool": "BadTool",
       "hit_count": 0,
       "bytes": 40,
-      "last_hit_age_s": 989.9,
+      "last_hit_age_s": 29958.6,
       "input_preview": "{\"x\": 4}",
       "agent": "unknown"
     },
@@ -152,7 +172,7 @@
       "tool": "BadTool",
       "hit_count": 0,
       "bytes": 40,
-      "last_hit_age_s": 989.9,
+      "last_hit_age_s": 29958.6,
       "input_preview": "{\"x\": 5}",
       "agent": "unknown"
     },
@@ -160,7 +180,7 @@
       "tool": "BadTool",
       "hit_count": 0,
       "bytes": 40,
-      "last_hit_age_s": 989.9,
+      "last_hit_age_s": 29958.6,
       "input_preview": "{\"x\": 6}",
       "agent": "unknown"
     },
@@ -168,7 +188,7 @@
       "tool": "BadTool",
       "hit_count": 0,
       "bytes": 40,
-      "last_hit_age_s": 989.9,
+      "last_hit_age_s": 29958.6,
       "input_preview": "{\"x\": 7}",
       "agent": "unknown"
     },
@@ -176,7 +196,7 @@
       "tool": "BadTool",
       "hit_count": 0,
       "bytes": 40,
-      "last_hit_age_s": 989.9,
+      "last_hit_age_s": 29958.6,
       "input_preview": "{\"x\": 8}",
       "agent": "unknown"
     },
@@ -184,7 +204,7 @@
       "tool": "BadTool",
       "hit_count": 0,
       "bytes": 40,
-      "last_hit_age_s": 989.9,
+      "last_hit_age_s": 29958.6,
       "input_preview": "{\"x\": 9}",
       "agent": "unknown"
     },
@@ -192,18 +212,10 @@
       "tool": "BadTool",
       "hit_count": 0,
       "bytes": 40,
-      "last_hit_age_s": 989.9,
+      "last_hit_age_s": 29958.6,
       "input_preview": "{\"x\": 10}",
-      "agent": "unknown"
-    },
-    {
-      "tool": "BadTool",
-      "hit_count": 0,
-      "bytes": 40,
-      "last_hit_age_s": 989.9,
-      "input_preview": "{\"x\": 11}",
       "agent": "unknown"
     }
   ],
-  "exported_at": "2026-04-20T04:56:49+0300"
+  "exported_at": "2026-04-20T12:59:37+0300"
 }

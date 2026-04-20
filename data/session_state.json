@@ -1,11 +1,11 @@
 {
   "conversation_id": "2e3ae4e5-2dfd-4306-909c-9800afb99cb5",
   "session_id": "2e3ae4e5-2dfd-4306-909c-9800afb99cb5",
-  "estimated_tokens": 2356,
+  "estimated_tokens": 5518,
   "token_budget": 200000,
-  "utilization_pct": 1.2,
+  "utilization_pct": 2.8,
   "compaction_suggested": false,
-  "turn_count": 86,
-  "timestamp": "2026-04-20T04:55:31+0300",
-  "cwd": "C:\\Users\\Oleh\\Documents\\GitHub\\Wizard_Erasmus\\src\\mcp"
+  "turn_count": 223,
+  "timestamp": "2026-04-20T12:59:01+0300",
+  "cwd": "C:\\Users\\Oleh\\Documents\\GitHub\\Wizard_Erasmus\\src\\team_app"
 }
