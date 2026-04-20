@@ -584,6 +584,7 @@ private:
     std::string startup_initial_prompt_;
     std::string startup_follow_up_prompt_;
     std::string startup_follow_up_agent_id_;
+    std::string pending_console_runtime_task_;
 
     AgentManager agents_;
     std::unique_ptr<team_app::runtime::Host> runtime_host_;

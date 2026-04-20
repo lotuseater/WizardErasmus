@@ -5355,6 +5355,42 @@ class TestGuiConsoleWrapper(TimeoutTestCase):
             clean_auto_files(f"{prefix}_console")
             shutil.rmtree(project_dir, ignore_errors=True)
 
+    def test_gui_submit_initial_prompt_waits_for_hidden_console_runtime(self):
+        prefix = make_automation_prefix("gui_wrapper_buffered_initial_prompt")
+        child_prefix = f"{prefix}_console"
+        project_dir = ensure_clean_dir(fixture_project_dir("_gui_wrapper_buffered_initial_prompt"))
+        proc = launch_app(
+            automation_prefix=prefix,
+            extra_env={"WIZARD_TEAM_APP_GUI_WRAPPER_CHILD_DELAY_MS": "1500"},
+        )
+        client = AutomationClient(prefix)
+        try:
+            prompt = f"Please inspect {project_dir} and continue the work there."
+            self.assertFalse(
+                any(entry.get("automation_prefix") == child_prefix for entry in read_active_instances()),
+                "hidden console runtime already connected before the race window opened",
+            )
+
+            initial = client.send("submit_initial_prompt", pid=proc.pid, prompt=prompt)
+            self.assertEqual(initial.get("status"), "ok")
+
+            wait_for_active_instance(
+                lambda entry: entry.get("automation_prefix") == child_prefix,
+                PIPELINE_TIMEOUT,
+                "hidden console runtime never appeared in the beacon",
+            )
+            snap = client.wait_for(
+                lambda state: state.get("task") == prompt,
+                PIPELINE_TIMEOUT,
+                "buffered initial prompt never reached the hidden console runtime",
+            )
+            self.assertEqual(snap.get("task"), prompt)
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            clean_auto_files(child_prefix)
+            shutil.rmtree(project_dir, ignore_errors=True)
+
     def test_gui_launches_hidden_console_and_closes_it(self):
         prefix = make_automation_prefix("gui_wrapper_close")
         proc = launch_app(automation_prefix=prefix)

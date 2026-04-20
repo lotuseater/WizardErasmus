@@ -560,6 +560,22 @@ std::optional<unsigned int> jsonUIntField(const json& payload,
     return std::nullopt;
 }
 
+unsigned long envDelayMs(const char* name) {
+    if (!name) {
+        return 0;
+    }
+    const char* raw = std::getenv(name);
+    if (!raw) {
+        return 0;
+    }
+    try {
+        const unsigned long parsed = std::stoul(trimCopy(std::string(raw)));
+        return parsed;
+    } catch (...) {
+        return 0;
+    }
+}
+
 bool parseAutomationInvokeAction(const std::string& action,
                                  ParsedAutomationInvokeAction& parsed,
                                  std::string& error) {
@@ -875,6 +891,12 @@ bool launchHiddenTeamAppInstanceProcess(const std::filesystem::path& executable_
     if (executable_path.empty()) {
         error = "unable to resolve Team App executable path";
         return false;
+    }
+
+    if (const unsigned long delay_ms =
+            envDelayMs("WIZARD_TEAM_APP_GUI_WRAPPER_CHILD_DELAY_MS");
+        delay_ms > 0) {
+        Sleep(delay_ms);
     }
 
     std::vector<std::string> args;
@@ -4651,6 +4673,7 @@ void AppWindow::onTimer(UINT_PTR id) {
             if (trace_this_poll) {
                 appendRunLogEvent("wrapper_output_poll_after_launch");
             }
+            processStartupAutomationRequests();
             pollConsoleRuntime();
             if (trace_this_poll) {
                 appendRunLogEvent("wrapper_output_poll_after_console");
@@ -4731,6 +4754,7 @@ void AppWindow::onTimer(UINT_PTR id) {
             if (trace_this_poll) {
                 appendRunLogEvent("wrapper_automation_poll_after_launch");
             }
+            processStartupAutomationRequests();
             pollAutomation();
             if (trace_this_poll) {
                 appendRunLogEvent("wrapper_automation_poll_after_automation");
@@ -7237,7 +7261,7 @@ void AppWindow::pollConsoleRuntimeLaunch() {
                 kDimText);
     appendRunLogEvent("console_wrapper_launch_connected",
                       "pid=" + std::to_string(console_runtime_pid_));
-    startup_requests_completed_ = true;
+    startup_requests_completed_ = trimCopy(pending_console_runtime_task_).empty();
     console_force_ui_apply_ = true;
 }
 
@@ -7275,6 +7299,7 @@ bool AppWindow::launchOwnedConsoleRuntime(std::string& error) {
     startup_initial_prompt_.clear();
     startup_follow_up_prompt_.clear();
     startup_follow_up_agent_id_.clear();
+    startup_requests_completed_ = trimCopy(pending_console_runtime_task_).empty();
     return true;
 }
 
@@ -7902,9 +7927,18 @@ void AppWindow::processStartupAutomationRequests() {
             "agent=" + target_agent + " | prompt=" + tailExcerpt(prompt, 220));
     }
 
+    if (console_wrapper_mode_ && console_runtime_connected_ &&
+        !trimCopy(pending_console_runtime_task_).empty()) {
+        const std::string task = trimCopy(pending_console_runtime_task_);
+        pending_console_runtime_task_.clear();
+        queueTeamCreation(task);
+        appendRunLogEvent("buffered_console_task_queued", tailExcerpt(task, 220));
+    }
+
     startup_requests_completed_ =
         trimCopy(startup_initial_prompt_).empty() &&
-        trimCopy(startup_follow_up_prompt_).empty();
+        trimCopy(startup_follow_up_prompt_).empty() &&
+        trimCopy(pending_console_runtime_task_).empty();
 }
 
 void AppWindow::appendRunLogEvent(const std::string& event, const std::string& detail) {
@@ -9962,15 +9996,37 @@ nlohmann::json AppWindow::buildTerminalSnapshots() const {
 }
 
 void AppWindow::queueTeamCreation(const std::string& task) {
+    const std::string trimmed_task = trimCopy(task);
+    if (trimmed_task.empty()) {
+        return;
+    }
+
     if (console_wrapper_mode_) {
+        auto bufferForConsoleConnect = [&](const std::string& reason) {
+            pending_console_runtime_task_ = trimmed_task;
+            startup_requests_completed_ = false;
+            setStatusText(0, L"Waiting for console runtime...");
+            appendRunLogEvent("console_task_buffered",
+                              reason + " | prompt=" + tailExcerpt(trimmed_task, 220));
+        };
+
+        if (!console_runtime_connected_) {
+            bufferForConsoleConnect("console runtime not connected");
+            return;
+        }
+
         nlohmann::json response;
         std::string error;
         if (!sendCommandToConsoleRuntime(
                 nlohmann::json{{"cmd", "create_team"},
-                               {"task", task}},
+                               {"task", trimmed_task}},
                 10000,
                 response,
                 error)) {
+            if (error == "console runtime is not connected") {
+                bufferForConsoleConnect(error);
+                return;
+            }
             addChatLine(L"System",
                         L"Failed to queue a task in the console runtime.\n" +
                             toWide(error),
@@ -9980,7 +10036,7 @@ void AppWindow::queueTeamCreation(const std::string& task) {
         }
         return;
     }
-    SetWindowTextW(chat_input_, toWide(task).c_str());
+    SetWindowTextW(chat_input_, toWide(trimmed_task).c_str());
     PostMessageW(chat_send_, BM_CLICK, 0, 0);
 }
 
