@@ -1075,16 +1075,39 @@ void ConsoleShell::startBackgroundPoller() {
 
                 for (auto* session : host_->allSessions()) {
                     if (!session) continue;
+                    const std::string session_id(session->id());
                     while (auto completed = session->drainCompletedPrompt()) {
-                        std::string agent_id = ctrl_.resolveAgentIdForProcess(std::string(session->id()));
-                        if (!agent_id.empty()) {
-                            ctrl_.handleCompletedPrompt(agent_id, completed->tag, completed->response);
+                        std::string agent_id = ctrl_.resolveAgentIdForProcess(session_id);
+                        // A completion we cannot route is data loss: the turn
+                        // ran, the response exists, but the orchestrator never
+                        // sees it — phase stays stuck. Log and fall back to the
+                        // session id itself so the controller can still record
+                        // the response instead of silently dropping it.
+                        if (agent_id.empty()) {
+                            onRunLogEvent(
+                                "completed_prompt_unresolved",
+                                "session_id=" + session_id +
+                                    " tag=" + completed->tag +
+                                    " resp_chars=" + std::to_string(completed->response.size()));
+                            agent_id = session_id;
+                        } else {
+                            onRunLogEvent(
+                                "completed_prompt_drained",
+                                "agent=" + agent_id +
+                                    " session=" + session_id +
+                                    " tag=" + completed->tag +
+                                    " resp_chars=" + std::to_string(completed->response.size()));
                         }
+                        ctrl_.handleCompletedPrompt(agent_id, completed->tag, completed->response);
                     }
                     if (session->hasFinishedRun() && !session->completionHandled()) {
                         (void)session->finalizeFinishedRun();
                         session->markCompletionHandled(true);
-                        std::string agent_id = ctrl_.resolveAgentIdForProcess(std::string(session->id()));
+                        std::string agent_id = ctrl_.resolveAgentIdForProcess(session_id);
+                        onRunLogEvent(
+                            "session_finished_run",
+                            "session=" + session_id +
+                                " agent=" + (agent_id.empty() ? "<unresolved>" : agent_id));
                         if (!agent_id.empty()) {
                             auto failed = session->failureState();
                             if (failed) {
