@@ -48,6 +48,21 @@ _BASH_WHITELIST = (
     # enumeration, analogous to `ls` but Git-scoped; used in code archaeology
     # workflows. No path escape because the output is git's index view only.
     "git ls-files", "git ls-tree",
+    # C1 (cache_hit_rate_audit_2026_04_20.md): additional git read-only forms
+    # identified during the 842-miss Bash audit. All strictly read-only: no
+    # tree mutation, no network write, no ambiguity with destructive variants.
+    "git blame", "git show-ref", "git rev-list", "git cat-file",
+    "git shortlog", "git cherry", "git name-rev",
+    "git fetch --dry-run",   # --dry-run forces the safe subset
+    # GitHub CLI read-only views — heavily used for PR archaeology.
+    "gh pr view", "gh pr list", "gh pr diff", "gh pr status",
+    "gh issue view", "gh issue list", "gh repo view", "gh run view",
+    "gh run list", "gh release view", "gh release list", "gh auth status",
+    # Windows-specific read-only process/file probes.
+    "tasklist", "where ", "which ",
+    # cmd.exe / PowerShell file peek (already handled as Read in
+    # _shell_to_canonical but whitelist the raw Bash form too).
+    "type ",
     "ls ", "dir ", "pwd", "pwd\n",
     "rg ", "rg --files",
     # PowerShell read-only probes — Codex uses these heavily on Windows
