@@ -799,6 +799,9 @@ std::string SessionRestoreService::buildSnapshot(const SnapshotContext& context)
     snap["shutdown_reason"] = context.wf.shutdown_reason;
     snap["shutdown_state"] = "running";
     snap["default_provider"] = launchPresetNameLocal(context.default_profile.preset);
+    if (context.launch_profile_to_json) {
+        snap["default_profile"] = context.launch_profile_to_json(context.default_profile);
+    }
     snap["fenrus_launcher_selection"] =
         context.fenrus_launcher_override ? launchPresetNameLocal(*context.fenrus_launcher_override)
                                          : "default";

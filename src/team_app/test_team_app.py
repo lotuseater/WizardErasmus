@@ -5406,11 +5406,37 @@ class TestGuiConsoleWrapper(TimeoutTestCase):
             )
 
             configure_fake_codex_backend(client, team_mode="full")
-            time.sleep(1.0)
 
+            # The GUI wrapper continuously rewrites the child's cmd file with
+            # its own inspect requests (pollConsoleRuntime, every ~250 ms).
+            # Our single-shot snapshot() can lose the race: the GUI's next
+            # write overwrites our command before the child's 100 ms poll
+            # tick consumes it. Retry inside PIPELINE_TIMEOUT — we only need
+            # one iteration to win the race, and we must also wait until the
+            # GUI's set_startup_profile command has propagated to the child.
             child = AutomationClient(f"{prefix}_console")
-            snap = child.snapshot()
-            profile = snap.get("default_profile") or {}
+            deadline = time.time() + PIPELINE_TIMEOUT
+            last_exc: Exception | None = None
+            profile: dict = {}
+            while time.time() < deadline:
+                try:
+                    snap = child.snapshot()
+                except TimeoutError as exc:
+                    last_exc = exc
+                    time.sleep(POLL_INTERVAL)
+                    continue
+                candidate = snap.get("default_profile") or {}
+                if candidate.get("preset") == "codex" and "fake_codex_exec.py" in candidate.get("command", ""):
+                    profile = candidate
+                    break
+                time.sleep(POLL_INTERVAL)
+            if not profile:
+                if last_exc is not None and profile == {}:
+                    raise last_exc
+                raise AssertionError(
+                    f"child default_profile never reflected the GUI's codex "
+                    f"configuration within {PIPELINE_TIMEOUT}s"
+                )
             self.assertEqual(profile.get("preset"), "codex")
             self.assertFalse(profile.get("dangerous_mode", True))
             self.assertIn("fake_codex_exec.py", profile.get("command", ""))
