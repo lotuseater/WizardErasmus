@@ -109,6 +109,13 @@ def main():
     except Exception:
         sys.exit(0)
 
+    if not isinstance(event, dict):
+        sys.exit(0)
+
+    direct_assistant = str(event.get("assistant_text", "") or "")
+    direct_last_user = str(event.get("last_user", "") or "")
+    direct_earlier_user = str(event.get("earlier_user", "") or "")
+
     WIZARD_DIR = os.path.dirname(os.path.abspath(__file__))
     if WIZARD_DIR not in sys.path:
         sys.path.insert(0, WIZARD_DIR)
@@ -119,7 +126,12 @@ def main():
         cwd = os.environ.get("CLAUDE_CWD", "")
 
     # Get recent conversation context
-    last_assistant, last_user, earlier_user = _get_conversation_context(cwd)
+    if direct_assistant:
+        last_assistant = direct_assistant
+        last_user = direct_last_user
+        earlier_user = direct_earlier_user
+    else:
+        last_assistant, last_user, earlier_user = _get_conversation_context(cwd)
     if not last_assistant:
         sys.exit(0)
 

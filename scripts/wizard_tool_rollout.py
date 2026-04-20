@@ -246,6 +246,15 @@ def _caveat_stop_hook_enabled(enabled_steps: list[str]) -> bool:
     return "codex_caveat_stop_hook" in enabled_steps
 
 
+def _enabled_stop_hooks(enabled_steps: list[str]) -> list[str]:
+    hooks: list[str] = []
+    if "codex_caveat_stop_hook" in enabled_steps:
+        hooks.append("caveat_hedge")
+    if "codex_premature_stop_hook" in enabled_steps:
+        hooks.append("premature_stop")
+    return hooks
+
+
 def _sanitized_base_mcp(base: dict[str, Any]) -> dict[str, Any]:
     cleaned = copy.deepcopy(base) if base else {}
     servers = cleaned.setdefault("mcpServers", {})
@@ -275,7 +284,7 @@ def _apply_rollout_server(base: dict[str, Any], tool_names: list[str], config_pa
     return config
 
 
-def _wrapper_env(preflight_enabled: bool, config_path: Path, caveat_stop_hook_enabled: bool = False) -> dict[str, str]:
+def _wrapper_env(preflight_enabled: bool, config_path: Path, stop_hooks: list[str] | None = None) -> dict[str, str]:
     env = {
         "WIZARD_CODEX_BINARY": str(resolve_wizard_binary_path()),
         "WIZARD_CODEX_CONFIG": str(config_path),
@@ -283,8 +292,9 @@ def _wrapper_env(preflight_enabled: bool, config_path: Path, caveat_stop_hook_en
     }
     if not preflight_enabled:
         env["WIZARD_CODEX_DISABLE_PREFLIGHT"] = "1"
-    if caveat_stop_hook_enabled:
-        env["WIZARD_CODEX_STOP_HOOKS"] = "caveat_hedge"
+    normalized_hooks = [hook for hook in (stop_hooks or []) if hook]
+    if normalized_hooks:
+        env["WIZARD_CODEX_STOP_HOOKS"] = ",".join(normalized_hooks)
         env["WIZARD_CODEX_HOOK_AUDIT"] = str(config_path.parent / "wizard-stop-hooks.audit.log")
     return env
 
@@ -362,6 +372,58 @@ def _state_file_for_pack(pack_dir: Path) -> Path:
 
 def _backup_file_for_pack(pack_dir: Path, stem: str) -> Path:
     return pack_dir / f"live_visual_pilot.backup.{stem}.json"
+
+
+def _default_system_wrapper_dir() -> Path:
+    return (Path.home() / ".codex" / "system-wrapper").resolve()
+
+
+def _system_wrapper_state_path(wrapper_dir: Path) -> Path:
+    return wrapper_dir / "system_wrapper_state.json"
+
+
+def _user_path_entries() -> list[str]:
+    raw = os.environ.get("PATH", "")
+    return [entry for entry in raw.split(os.pathsep) if entry]
+
+
+def _read_user_path_from_registry() -> str:
+    try:
+        import winreg  # type: ignore
+    except ImportError:
+        return os.environ.get("PATH", "")
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Environment") as key:
+            value, _ = winreg.QueryValueEx(key, "Path")
+            return str(value or "")
+    except OSError:
+        return os.environ.get("PATH", "")
+
+
+def _write_user_path_to_registry(path_value: str):
+    try:
+        import winreg  # type: ignore
+    except ImportError as exc:
+        raise RuntimeError("winreg unavailable; cannot update user PATH") from exc
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Environment", 0, winreg.KEY_SET_VALUE) as key:
+        winreg.SetValueEx(key, "Path", 0, winreg.REG_EXPAND_SZ, path_value)
+
+
+def _prepend_user_path_entry(path_value: str, entry: Path) -> str:
+    entry_text = str(entry.resolve())
+    existing = [part for part in path_value.split(os.pathsep) if part]
+    normalized_entry = os.path.normcase(os.path.normpath(entry_text))
+    filtered = [part for part in existing if os.path.normcase(os.path.normpath(part)) != normalized_entry]
+    return os.pathsep.join([entry_text, *filtered])
+
+
+def _remove_user_path_entry(path_value: str, entry: Path) -> str:
+    normalized_entry = os.path.normcase(os.path.normpath(str(entry.resolve())))
+    filtered = [
+        part for part in path_value.split(os.pathsep)
+        if part and os.path.normcase(os.path.normpath(part)) != normalized_entry
+    ]
+    return os.pathsep.join(filtered)
 
 
 def _load_settings(path: Path) -> dict[str, Any]:
@@ -761,15 +823,15 @@ def create_pack(args: argparse.Namespace) -> int:
 
     _write_json(
         output_dir / "baseline.codex-wrapper.env.json",
-        _wrapper_env(_preflight_enabled(baseline_ids), config_path, _caveat_stop_hook_enabled(baseline_ids)),
+        _wrapper_env(_preflight_enabled(baseline_ids), config_path, _enabled_stop_hooks(baseline_ids)),
     )
     _write_json(
         output_dir / "candidate.codex-wrapper.env.json",
-        _wrapper_env(_preflight_enabled(candidate_ids), config_path, _caveat_stop_hook_enabled(candidate_ids)),
+        _wrapper_env(_preflight_enabled(candidate_ids), config_path, _enabled_stop_hooks(candidate_ids)),
     )
     _write_json(
         output_dir / "rollback.codex-wrapper.env.json",
-        _wrapper_env(_preflight_enabled(baseline_ids), config_path, _caveat_stop_hook_enabled(baseline_ids)),
+        _wrapper_env(_preflight_enabled(baseline_ids), config_path, _enabled_stop_hooks(baseline_ids)),
     )
     _write_wrapper_launchers(output_dir)
     _write_visual_plugin_settings(output_dir)
@@ -849,6 +911,115 @@ def rollback_visual_pilot(args: argparse.Namespace) -> int:
     print(f"Rolled back visual pilot from {pack_dir}")
     print(f"- repo MCP: {repo_mcp}")
     print(f"- VS Code settings: {settings_path}")
+    return 0
+
+
+def install_system_wrapper(args: argparse.Namespace) -> int:
+    pack_dir = Path(args.pack_dir).expanduser().resolve()
+    candidate_env = pack_dir / "candidate.codex-wrapper.env.json"
+    if not candidate_env.exists():
+        raise RuntimeError(f"candidate wrapper env is missing: {candidate_env}")
+
+    wrapper_dir = Path(args.wrapper_dir).expanduser().resolve() if args.wrapper_dir else _default_system_wrapper_dir()
+    wrapper_dir.mkdir(parents=True, exist_ok=True)
+    state_path = _system_wrapper_state_path(wrapper_dir)
+    if state_path.exists():
+        raise RuntimeError(f"system wrapper already appears active; rollback first: {state_path}")
+
+    settings_path = Path(args.settings_path).expanduser().resolve() if args.settings_path else _default_vscode_settings_path().resolve()
+    current_settings = _load_settings(settings_path)
+    prior_chatgpt = current_settings.get("chatgpt.cliExecutable")
+    prior_path = _read_user_path_from_registry()
+
+    real_codex = Path(args.real_codex).expanduser().resolve() if args.real_codex else Path(shutil.which("codex") or "")
+    if not real_codex.exists():
+        raise RuntimeError("real codex executable not found; pass --real-codex explicitly")
+
+    env_payload = _load_json(candidate_env)
+    env_payload["WIZARD_CODEX_REAL_EXE"] = str(real_codex)
+    env_payload["WIZARD_CODEX_WRAPPER_MODE"] = "system"
+    _write_json(wrapper_dir / "system.codex-wrapper.env.json", env_payload)
+
+    launcher = wrapper_dir / "codex.cmd"
+    _write_text(launcher, _wrapper_cmd_launcher("system.codex-wrapper.env.json"))
+
+    updated_settings = dict(current_settings)
+    updated_settings["chatgpt.cliExecutable"] = str(launcher)
+    _write_settings(settings_path, updated_settings)
+
+    updated_user_path = _prepend_user_path_entry(prior_path, wrapper_dir)
+    _write_user_path_to_registry(updated_user_path)
+
+    _write_json(state_path, {
+        "installed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "pack_dir": str(pack_dir),
+        "wrapper_dir": str(wrapper_dir),
+        "settings_path": str(settings_path),
+        "prior_chatgpt_cli_executable": prior_chatgpt,
+        "prior_user_path": prior_path,
+        "real_codex": str(real_codex),
+    })
+
+    print(f"Installed system wrapper from {pack_dir}")
+    print(f"- wrapper launcher: {launcher}")
+    print(f"- real codex: {real_codex}")
+    print(f"- VS Code settings: {settings_path}")
+    print(f"- prepend PATH entry: {wrapper_dir}")
+    return 0
+
+
+def rollback_system_wrapper(args: argparse.Namespace) -> int:
+    wrapper_dir = Path(args.wrapper_dir).expanduser().resolve() if args.wrapper_dir else _default_system_wrapper_dir()
+    state_path = _system_wrapper_state_path(wrapper_dir)
+    if not state_path.exists():
+        raise RuntimeError(f"system wrapper state not found: {state_path}")
+
+    state = _load_json(state_path)
+    settings_path = Path(str(state["settings_path"])).expanduser().resolve()
+    current_settings = _load_settings(settings_path)
+    prior_chatgpt = state.get("prior_chatgpt_cli_executable")
+    if prior_chatgpt:
+        current_settings["chatgpt.cliExecutable"] = prior_chatgpt
+    else:
+        current_settings.pop("chatgpt.cliExecutable", None)
+    _write_settings(settings_path, current_settings)
+
+    prior_path = str(state.get("prior_user_path", ""))
+    if prior_path:
+        _write_user_path_to_registry(prior_path)
+    else:
+        current_path = _read_user_path_from_registry()
+        _write_user_path_to_registry(_remove_user_path_entry(current_path, wrapper_dir))
+
+    for path in (wrapper_dir / "codex.cmd", wrapper_dir / "system.codex-wrapper.env.json", state_path):
+        if path.exists():
+            path.unlink()
+
+    print(f"Rolled back system wrapper from {wrapper_dir}")
+    print(f"- VS Code settings restored: {settings_path}")
+    print(f"- PATH restored")
+    return 0
+
+
+def inspect_system_wrapper(args: argparse.Namespace) -> int:
+    wrapper_dir = Path(args.wrapper_dir).expanduser().resolve() if args.wrapper_dir else _default_system_wrapper_dir()
+    state_path = _system_wrapper_state_path(wrapper_dir)
+    if not state_path.exists():
+        raise RuntimeError(f"system wrapper state not found: {state_path}")
+
+    state = _load_json(state_path)
+    settings_path = Path(str(state["settings_path"])).expanduser().resolve()
+    settings = _load_settings(settings_path)
+    path_value = _read_user_path_from_registry()
+    first_entry = next((entry for entry in path_value.split(os.pathsep) if entry), "")
+
+    print(f"System wrapper active: yes")
+    print(f"- wrapper dir: {wrapper_dir}")
+    print(f"- launcher exists: {'yes' if (wrapper_dir / 'codex.cmd').exists() else 'no'}")
+    print(f"- first PATH entry: {first_entry or '(none)'}")
+    print(f"- PATH points to wrapper first: {'yes' if os.path.normcase(os.path.normpath(first_entry)) == os.path.normcase(os.path.normpath(str(wrapper_dir))) else 'no'}")
+    print(f"- chatgpt.cliExecutable: {settings.get('chatgpt.cliExecutable', '(unset)')}")
+    print(f"- real codex: {state.get('real_codex', '(unknown)')}")
     return 0
 
 
@@ -1236,6 +1407,27 @@ def verify_step(args: argparse.Namespace) -> int:
         if clean is not None:
             raise RuntimeError("caveat_hedge stop hook falsely blocked a clean completion")
         print("Caveat stop-hook canary passed.")
+    elif step.get("hook") == "premature_stop":
+        hook_module = importlib.import_module("premature_stop_hook")
+        with tempfile.TemporaryDirectory(prefix="wizard_premature_stop_") as tmp:
+            probe = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "src" / "mcp" / "premature_stop_hook.py")],
+                input=json.dumps({
+                    "assistant_text": "I finished the first part. Next step is to wire the remaining phase.",
+                    "last_user": "Please do the whole task end-to-end and do not stop after the first phase.",
+                    "earlier_user": "Implement all phases and verify them.",
+                }),
+                capture_output=True,
+                text=True,
+                check=False,
+                cwd=tmp,
+            )
+        parsed = json.loads((probe.stdout or "{}").strip() or "{}")
+        if parsed.get("decision") != "block":
+            raise RuntimeError("premature_stop hook did not block a known partial completion")
+        if "continue" not in str(parsed.get("reason", "")).lower() and "stop blocked" not in str(parsed.get("reason", "")).lower():
+            raise RuntimeError("premature_stop hook returned an unexpected block reason")
+        print("Premature stop-hook canary passed.")
     else:
         raise RuntimeError(f"Unsupported wrapper hook step: {step.get('hook')}")
 
@@ -1485,6 +1677,21 @@ def build_parser() -> argparse.ArgumentParser:
     inspect_visual_parser.add_argument("--pack-dir", required=True, help="Rollout pack directory that contains the pilot state file")
     inspect_visual_parser.add_argument("--logs-root", default="", help="Optional VS Code logs root to inspect instead of the platform default")
     inspect_visual_parser.set_defaults(func=inspect_visual_pilot)
+
+    install_system_parser = sub.add_parser("install-system-wrapper", help="Promote a candidate wrapper pack to the machine-wide Codex default")
+    install_system_parser.add_argument("--pack-dir", required=True, help="Rollout pack directory containing candidate wrapper files")
+    install_system_parser.add_argument("--wrapper-dir", default="", help="Stable global wrapper directory (default: ~/.codex/system-wrapper)")
+    install_system_parser.add_argument("--settings-path", default="", help="VS Code settings path to update")
+    install_system_parser.add_argument("--real-codex", default="", help="Explicit real Codex executable to chain to")
+    install_system_parser.set_defaults(func=install_system_wrapper)
+
+    rollback_system_parser = sub.add_parser("rollback-system-wrapper", help="Restore PATH and VS Code settings after install-system-wrapper")
+    rollback_system_parser.add_argument("--wrapper-dir", default="", help="Stable global wrapper directory (default: ~/.codex/system-wrapper)")
+    rollback_system_parser.set_defaults(func=rollback_system_wrapper)
+
+    inspect_system_parser = sub.add_parser("inspect-system-wrapper", help="Inspect the machine-wide Codex wrapper installation")
+    inspect_system_parser.add_argument("--wrapper-dir", default="", help="Stable global wrapper directory (default: ~/.codex/system-wrapper)")
+    inspect_system_parser.set_defaults(func=inspect_system_wrapper)
 
     return parser
 

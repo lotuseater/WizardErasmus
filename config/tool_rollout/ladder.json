@@ -92,6 +92,15 @@
       "sample_prompt": "Finish the task cleanly and avoid punting the next step to the user.",
       "new_tool_canary": "Trigger a known-bad trailing hedge and confirm the wrapper auto-steers instead of stopping there.",
       "micro_task_canary": "Ask for a normal short completed answer and confirm the stop hook stays quiet."
+    },
+    {
+      "id": "codex_premature_stop_hook",
+      "phase": "sandbox_advisory_hook",
+      "kind": "wrapper_hook",
+      "hook": "premature_stop",
+      "sample_prompt": "Do the whole multi-step task without stopping after only the first phase.",
+      "new_tool_canary": "Trigger a partial-completion trailer and confirm the wrapper auto-steers instead of accepting it.",
+      "micro_task_canary": "Ask for a clean completed answer and confirm the hook stays quiet."
     }
   ],
   "base_canaries": [

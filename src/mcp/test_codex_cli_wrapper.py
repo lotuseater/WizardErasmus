@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 
@@ -295,3 +296,64 @@ def test_handle_server_message_respects_stop_hook_auto_steer_limit(monkeypatch):
     )
 
     assert sent_messages == []
+
+
+def test_handle_server_message_passes_recent_prompts_to_premature_stop(monkeypatch):
+    monkeypatch.setenv("WIZARD_CODEX_STOP_HOOKS", "premature_stop")
+    state = codex_cli_wrapper.ProxyState()
+    state.set_thread_cwd("thread-prompts", r"c:\repo")
+    start_message = {
+        "id": "17",
+        "method": "turn/start",
+        "params": {
+            "threadId": "thread-prompts",
+            "input": [{"type": "text", "text": "Implement all phases and verify them."}],
+        },
+    }
+    codex_cli_wrapper.maybe_rewrite_client_request(
+        start_message,
+        state,
+        preflight_runner=lambda **_: {"should_inject_preflight": False, "preflight_block": ""},
+    )
+    steer_message = {
+        "id": "18",
+        "method": "turn/steer",
+        "params": {
+            "threadId": "thread-prompts",
+            "input": [{"type": "text", "text": "Please do not stop after only the first phase."}],
+        },
+    }
+    codex_cli_wrapper.maybe_rewrite_client_request(
+        steer_message,
+        state,
+        preflight_runner=lambda **_: {"should_inject_preflight": False, "preflight_block": ""},
+    )
+    state.start_turn("thread-prompts")
+    payloads: list[dict] = []
+    sent_messages: list[dict] = []
+
+    codex_cli_wrapper._handle_server_message(
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "I finished the first part only."}},
+        state,
+        sent_messages.append,
+        stop_hook_runner=lambda **kwargs: payloads.append(kwargs["payload"]) or {
+            "returncode": 0,
+            "stdout": json.dumps({"decision": "block", "reason": "continue"}),
+            "stderr": "",
+        },
+    )
+    codex_cli_wrapper._handle_server_message(
+        {"type": "turn.completed"},
+        state,
+        sent_messages.append,
+        stop_hook_runner=lambda **kwargs: payloads.append(kwargs["payload"]) or {
+            "returncode": 0,
+            "stdout": json.dumps({"decision": "block", "reason": "continue"}),
+            "stderr": "",
+        },
+    )
+
+    assert payloads
+    assert payloads[-1]["last_user"] == "Please do not stop after only the first phase."
+    assert payloads[-1]["earlier_user"] == "Implement all phases and verify them."
+    assert sent_messages and sent_messages[0]["method"] == "turn/steer"

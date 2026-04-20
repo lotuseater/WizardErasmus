@@ -91,6 +91,25 @@ def test_create_pack_enables_caveat_stop_hook_only_for_candidate(monkeypatch, tm
     assert candidate_env["WIZARD_CODEX_HOOK_AUDIT"].endswith("wizard-stop-hooks.audit.log")
 
 
+def test_create_pack_enables_multiple_stop_hooks(monkeypatch, tmp_path):
+    binary = tmp_path / "build-host" / "wizard_erasmus"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("", encoding="utf-8")
+    monkeypatch.setattr(MODULE, "resolve_wizard_binary_path", lambda: binary)
+
+    output_dir = tmp_path / "pack"
+    rc = MODULE.main([
+        "create-pack",
+        "--baseline-enabled", "kb_status,search_symbols,smart_context,recall_lessons,codex_preflight,codex_caveat_stop_hook",
+        "--enable-step", "codex_premature_stop_hook",
+        "--output-dir", str(output_dir),
+    ])
+    assert rc == 0
+
+    candidate_env = json.loads((output_dir / "candidate.codex-wrapper.env.json").read_text(encoding="utf-8"))
+    assert candidate_env["WIZARD_CODEX_STOP_HOOKS"] == "caveat_hedge,premature_stop"
+
+
 def test_apply_and_rollback_visual_pilot(monkeypatch, tmp_path):
     binary = tmp_path / "build-host" / "wizard_erasmus"
     binary.parent.mkdir(parents=True)
@@ -148,6 +167,58 @@ def test_apply_and_rollback_visual_pilot(monkeypatch, tmp_path):
     assert "wizard" in rolled_back_mcp["mcpServers"]
     assert rolled_back_settings == {"window.zoomLevel": 1}
     assert not (output_dir / "live_visual_pilot_state.json").exists()
+
+
+def test_install_and_rollback_system_wrapper(monkeypatch, tmp_path):
+    binary = tmp_path / "build-host" / "wizard_erasmus"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("", encoding="utf-8")
+    monkeypatch.setattr(MODULE, "resolve_wizard_binary_path", lambda: binary)
+
+    output_dir = tmp_path / "pack"
+    rc = MODULE.main([
+        "create-pack",
+        "--baseline-enabled", "kb_status,search_symbols,smart_context,recall_lessons,codex_preflight",
+        "--enable-step", "codex_caveat_stop_hook",
+        "--output-dir", str(output_dir),
+    ])
+    assert rc == 0
+
+    settings_path = tmp_path / "settings.json"
+    settings_path.write_text(json.dumps({"window.zoomLevel": 1}), encoding="utf-8")
+    wrapper_dir = tmp_path / "system-wrapper"
+    real_codex = tmp_path / "codex.cmd"
+    real_codex.write_text("@echo off\r\necho real codex\r\n", encoding="utf-8")
+    user_path_state = {"value": r"C:\Windows\System32;C:\Users\Oleh\.dotnet\tools"}
+
+    monkeypatch.setattr(MODULE, "_read_user_path_from_registry", lambda: user_path_state["value"])
+    monkeypatch.setattr(MODULE, "_write_user_path_to_registry", lambda value: user_path_state.__setitem__("value", value))
+
+    rc = MODULE.main([
+        "install-system-wrapper",
+        "--pack-dir", str(output_dir),
+        "--wrapper-dir", str(wrapper_dir),
+        "--settings-path", str(settings_path),
+        "--real-codex", str(real_codex),
+    ])
+    assert rc == 0
+    assert (wrapper_dir / "codex.cmd").exists()
+    installed_settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert installed_settings["chatgpt.cliExecutable"] == str(wrapper_dir / "codex.cmd")
+    assert user_path_state["value"].split(os.pathsep)[0] == str(wrapper_dir.resolve())
+
+    env_payload = json.loads((wrapper_dir / "system.codex-wrapper.env.json").read_text(encoding="utf-8"))
+    assert env_payload["WIZARD_CODEX_REAL_EXE"] == str(real_codex.resolve())
+    assert env_payload["WIZARD_CODEX_WRAPPER_MODE"] == "system"
+
+    rc = MODULE.main([
+        "rollback-system-wrapper",
+        "--wrapper-dir", str(wrapper_dir),
+    ])
+    assert rc == 0
+    rolled_back_settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert rolled_back_settings == {"window.zoomLevel": 1}
+    assert user_path_state["value"] == r"C:\Windows\System32;C:\Users\Oleh\.dotnet\tools"
 
 
 def test_summarize_codex_log_detects_post_apply_spawn_and_errors(tmp_path):

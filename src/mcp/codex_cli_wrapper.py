@@ -200,6 +200,8 @@ def _hook_script_path(name: str) -> Path:
     normalized = name.strip().lower()
     if normalized in {"caveat", "caveat_hedge", "caveat-hedge", "caveat_hedge_hook"}:
         return _repo_root() / "src" / "mcp" / "caveat_hedge_hook.py"
+    if normalized in {"premature_stop", "premature-stop", "premature_stop_hook"}:
+        return _repo_root() / "src" / "mcp" / "premature_stop_hook.py"
     raise ValueError(f"Unknown stop hook: {name}")
 
 
@@ -444,6 +446,7 @@ class ProxyState:
     current_turn_text: str = ""
     stop_hook_auto_steers: dict[str, int] = field(default_factory=dict)
     synthetic_request_counter: Any = field(default_factory=lambda: count(1))
+    thread_recent_prompts: dict[str, list[str]] = field(default_factory=dict)
 
     def remember_pending_thread_request(self, request_id: Any, method: str, cwd: str):
         with self.lock:
@@ -462,6 +465,23 @@ class ProxyState:
             return
         with self.lock:
             self.thread_cwds[thread_id] = cwd
+
+    def remember_prompt(self, thread_id: str, prompt: str):
+        if not thread_id or not prompt.strip():
+            return
+        with self.lock:
+            recent = list(self.thread_recent_prompts.get(thread_id, []))
+            recent.append(prompt.strip())
+            self.thread_recent_prompts[thread_id] = recent[-2:]
+
+    def recent_prompts(self, thread_id: str) -> tuple[str, str]:
+        with self.lock:
+            recent = list(self.thread_recent_prompts.get(thread_id, []))
+        if not recent:
+            return "", ""
+        if len(recent) == 1:
+            return recent[-1], ""
+        return recent[-1], recent[-2]
 
     def complete_pending_request(self, request_id: Any) -> dict[str, Any] | None:
         with self.lock:
@@ -566,6 +586,8 @@ def maybe_rewrite_client_request(
         cwd = state.resolve_thread_cwd(thread_id)
 
     prompt = _extract_prompt_text(input_items)
+    if thread_id and prompt:
+        state.remember_prompt(thread_id, prompt)
     rewritten_input = input_items
     request_rewritten = False
 
@@ -695,6 +717,8 @@ def _run_stop_hooks_for_completed_turn(
     thread_id: str,
     turn_text: str,
     cwd: str,
+    last_user: str,
+    earlier_user: str,
     stop_hook_runner: Callable[..., dict[str, Any]] = _default_stop_hook_runner,
 ) -> dict[str, Any] | None:
     if not thread_id or not turn_text.strip():
@@ -704,6 +728,8 @@ def _run_stop_hooks_for_completed_turn(
             "assistant_text": turn_text,
             "thread_id": thread_id,
             "cwd": cwd,
+            "last_user": last_user,
+            "earlier_user": earlier_user,
             "mode": os.environ.get("WIZARD_CODEX_WRAPPER_MODE", "development"),
         }
         try:
@@ -713,10 +739,21 @@ def _run_stop_hooks_for_completed_turn(
             continue
         returncode = int(result.get("returncode", 0) or 0)
         stderr_text = str(result.get("stderr", "") or "").strip()
-        if returncode == 0:
+        stdout_text = str(result.get("stdout", "") or "").strip()
+        decision = ""
+        decision_reason = ""
+        if stdout_text:
+            try:
+                parsed = json.loads(stdout_text)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, dict):
+                decision = str(parsed.get("decision", "") or "").strip().lower()
+                decision_reason = str(parsed.get("reason", "") or "").strip()
+        if returncode == 0 and decision != "block":
             _audit_stop_hook(f"hook pass hook={hook_name} thread={thread_id}")
             continue
-        phrase, reason = _parse_stop_hook_block(stderr_text)
+        phrase, reason = _parse_stop_hook_block(decision_reason or stderr_text or stdout_text)
         _audit_stop_hook(
             f"hook block hook={hook_name} thread={thread_id} phrase={phrase!r} reason={reason!r}"
         )
@@ -752,6 +789,8 @@ def _handle_server_message(
         thread_id=thread_id,
         turn_text=turn_text,
         cwd=state.resolve_thread_cwd(thread_id),
+        last_user=state.recent_prompts(thread_id)[0],
+        earlier_user=state.recent_prompts(thread_id)[1],
         stop_hook_runner=stop_hook_runner,
     )
     if not hook_block:
