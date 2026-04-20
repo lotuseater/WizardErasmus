@@ -151,7 +151,7 @@ PlanStructureDiagnostics analyzePlanStructure(const std::string& plan) {
             lower_dependencies != "n/a" &&
             deps.empty()) {
             diagnostics.issues.push_back(
-                worker_id + " names dependencies, but Team App could not map them to Worker 1-3");
+                worker_id + " names dependencies, but Team App could not map them to the declared worker lanes");
         }
     }
 
@@ -240,7 +240,7 @@ std::string buildStructuralPlanRepairPrompt(const TeamWorkflowState& state,
     }
     prompt
         << "\nReturn a corrected team plan with:\n"
-        << "- exactly one line `WORKER_COUNT: <1-3>`\n"
+        << "- exactly one line `WORKER_COUNT: <1-7>`\n"
         << "- that many extractable `Worker N` sections\n"
         << "- `Dependencies: Worker-X` only when a lane truly waits on another lane\n"
         << "- no self-dependencies and no dependency cycles\n\n"
@@ -255,6 +255,19 @@ bool isNonBlockingLeaderSupervisionTag(const std::string& agent_id, const std::s
         return false;
     }
     return startsWith(tag, "oversight-") || startsWith(tag, "leader-note-");
+}
+
+void configureTopLevelExecutionShape(TeamWorkflowState& state,
+                                     WorkflowDelegate* delegate,
+                                     TeamRunMode run_mode) {
+    state.run_mode = run_mode;
+    if (TreeAgent* erasmus = findTreeAgentMutable(state.tree_agents, "erasmus")) {
+        erasmus->children.clear();
+    }
+    if (delegate) {
+        delegate->onTreeRefreshNeeded();
+        delegate->onTerminalTabsChanged();
+    }
 }
 
 }  // namespace
@@ -1887,11 +1900,17 @@ void TeamWorkflowController::launchSimpleExecution() {
     setPhase(Phase::Execution, "simple_execution_started");
     s_.oversight_round = 0;
 
-    static thread_local std::mt19937 rng(std::random_device{}());
-    std::uniform_int_distribution<int> toss(0, 1);
-    bool erasmus_executes = toss(rng) == 0;
-    s_.simple_execution_agent = erasmus_executes ? "erasmus" : "fenrus";
-    s_.simple_supervisor_agent = erasmus_executes ? "fenrus" : "erasmus";
+    const bool preset_pair =
+        (s_.simple_execution_agent == "erasmus" || s_.simple_execution_agent == "fenrus") &&
+        (s_.simple_supervisor_agent == "erasmus" || s_.simple_supervisor_agent == "fenrus") &&
+        s_.simple_execution_agent != s_.simple_supervisor_agent;
+    if (!preset_pair) {
+        static thread_local std::mt19937 rng(std::random_device{}());
+        std::uniform_int_distribution<int> toss(0, 1);
+        bool erasmus_executes = toss(rng) == 0;
+        s_.simple_execution_agent = erasmus_executes ? "erasmus" : "fenrus";
+        s_.simple_supervisor_agent = erasmus_executes ? "fenrus" : "erasmus";
+    }
     s_.synthesis_agent_id = s_.simple_execution_agent;
     s_.validation_agent_id = s_.simple_supervisor_agent;
     s_.worker_finished[s_.simple_execution_agent] = false;
@@ -1904,7 +1923,9 @@ void TeamWorkflowController::launchSimpleExecution() {
     std::string supervisor_label = s_.simple_supervisor_agent == "erasmus" ? "Erasmus" : "Fenrus";
     if (delegate_) {
         delegate_->onChatLine(ChatLineRole::Dim, "System",
-            "Simple mode coin flip: " + executor_label + " executes the task while " + supervisor_label + " supervises.");
+            (preset_pair
+                 ? executor_label + " executes the task while " + supervisor_label + " supervises."
+                 : "Simple mode coin flip: " + executor_label + " executes the task while " + supervisor_label + " supervises."));
         delegate_->onStatusBarUpdate(0, "Execution phase");
     }
 
@@ -1918,10 +1939,11 @@ void TeamWorkflowController::launchAgentExecution() {
     setPhase(Phase::Execution, "agent_execution_started");
     s_.oversight_round = 0;
     s_.simple_execution_agent = "erasmus";
-    s_.simple_supervisor_agent.clear();
+    s_.simple_supervisor_agent = "fenrus";
     s_.synthesis_agent_id = "erasmus";
-    s_.validation_agent_id = "erasmus";
+    s_.validation_agent_id = "fenrus";
     s_.worker_finished[s_.simple_execution_agent] = false;
+    s_.worker_finished["fenrus"] = false;
 
     updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
     updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
@@ -1930,7 +1952,7 @@ void TeamWorkflowController::launchAgentExecution() {
         delegate_->onChatLine(
             ChatLineRole::Dim,
             "System",
-            "Agent mode is active. Erasmus will execute the task directly with the selected launcher.");
+            "Agent mode is active. Erasmus will execute directly and Fenrus will comment on the final result.");
         delegate_->onStatusBarUpdate(0, "Execution phase");
     }
 
@@ -2173,6 +2195,30 @@ void TeamWorkflowController::handleCompletedPrompt(
         s_.erasmus_plan = response;
         s_.erasmus_history += "\n" + response;
         delegate_->onChatLine(ChatLineRole::Erasmus, "Erasmus", response, true);
+        const PlannedTeamComposition composition = parsePlannedTeamComposition(response);
+        if (s_.run_mode == TeamRunMode::Full) {
+            if (composition == PlannedTeamComposition::Solo) {
+                configureTopLevelExecutionShape(s_, delegate_, TeamRunMode::Agent);
+                if (delegate_) {
+                    delegate_->onChatLine(
+                        ChatLineRole::Dim,
+                        "System",
+                        "Erasmus chose a solo execution path. Fenrus will comment on the final result.");
+                }
+            } else if (composition == PlannedTeamComposition::Peer) {
+                configureTopLevelExecutionShape(s_, delegate_, TeamRunMode::Simple);
+                s_.simple_execution_agent = "erasmus";
+                s_.simple_supervisor_agent = "fenrus";
+                s_.synthesis_agent_id = "erasmus";
+                s_.validation_agent_id = "fenrus";
+                if (delegate_) {
+                    delegate_->onChatLine(
+                        ChatLineRole::Dim,
+                        "System",
+                        "Erasmus chose a peer-review execution path with Fenrus and no worker lanes.");
+                }
+            }
+        }
         const PlanStructureDiagnostics diagnostics = analyzePlanStructure(response);
         if (!diagnostics.issues.empty() && s_.run_mode == TeamRunMode::Full) {
             std::ostringstream detail;
@@ -2386,13 +2432,20 @@ void TeamWorkflowController::handleCompletedPrompt(
     if (startsWith(tag, "agent-execution-")) {
         delegate_->onChatLine(color_role, label, response);
         s_.synthesis_result = response;
-        s_.validation_result =
-            "VERDICT: PASS\nFOLLOW_UP: NONE\n\nAgent mode completed without a separate reviewer.";
-        s_.worker_finished[base_id] = true;
+        s_.synthesis_agent_id = base_id;
+        s_.worker_finished[base_id] = false;
         setPhase(Phase::Validation, "agent_execution_done");
+        s_.validation_agent_id = "fenrus";
         updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
         updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
-        delegate_->onValidationDone(s_.validation_result);
+        if (delegate_) {
+            delegate_->onChatLine(ChatLineRole::Dim, "System",
+                "Fenrus is reviewing Erasmus's final result.");
+            delegate_->onStatusBarUpdate(0, "Validation phase");
+        }
+        routePromptToAgent("fenrus",
+            buildFinalValidationPrompt(s_, response), false,
+            "fenrus-validation");
         return;
     }
 

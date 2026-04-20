@@ -55,6 +55,13 @@ std::string buildProjectAndEnvironmentContext(const team_app::TeamWorkflowState&
     return out.str();
 }
 
+std::string taskInterpretationGuidance() {
+    return
+        "Treat the Task block below as the complete user-visible request for this turn. "
+        "Do not infer a hidden prior task, hidden Team App session, or hidden running instance unless the provided context explicitly says so. "
+        "If the task is only a short greeting or conversational opener, keep the response minimal and do not inspect repository, session, beacon, or restore-state files first.";
+}
+
 } // anonymous namespace
 
 namespace team_app {
@@ -84,6 +91,7 @@ std::string buildInitialPlanningPrompt(const TeamWorkflowState& wf) {
             "You are the only execution agent for this run. Create a short, directly actionable plan for yourself. "
             "Do not split the work into teams, workers, or future delegation. "
             "Timebox reconnaissance aggressively: inspect only the minimum needed to name the exact edit and the exact verification. "
+            + taskInterpretationGuidance() + " "
             "This is the planning stage only: do not execute the task yet and do not claim the work is already complete.\n\n"
             "Task:\n" + wf.current_task_utf8 + buildProjectAndEnvironmentContext(wf);
     }
@@ -95,6 +103,7 @@ std::string buildInitialPlanningPrompt(const TeamWorkflowState& wf) {
             "Timebox reconnaissance aggressively: inspect only the minimum needed to produce a safe, workable plan in this response. "
             "This task is intentionally small, so stop after one or two quick reads once you can name the exact edit and the exact verification command. "
             "If the Local environment note already names the valid build or test tree, treat it as authoritative and do not spend extra turns rediscovering it. "
+            + taskInterpretationGuidance() + " "
             "Do not ask for permission; proceed directly. "
             "This is the planning stage only: do not execute the task yet and do not claim the work is already complete.\n\n"
             "Task:\n" + wf.current_task_utf8 + buildProjectAndEnvironmentContext(wf);
@@ -102,16 +111,19 @@ std::string buildInitialPlanningPrompt(const TeamWorkflowState& wf) {
 
     return
         "You are Wizard Erasmus, leading a small software team in Team App. "
-        "Create a concrete plan and choose the smallest useful worker count from 1 to 3. "
-        "Team App full mode always keeps Erasmus, Fenrus, and at least one dedicated worker lane active. "
-        "Start the plan with exactly one line `WORKER_COUNT: <1-3>`. "
-        "Then provide that many non-overlapping worker assignments using headings `Worker 1`, `Worker 2`, and `Worker 3` only as needed. "
-        "Fenrus is the sole blocking reviewer for this plan. "
+        "Create a concrete plan and choose the lightest execution shape that fits the task. "
+        "Start with exactly one of these forms:\n"
+        "- `TEAM_COMPOSITION: SOLO` when Erasmus should execute directly and Fenrus should comment only on the final result.\n"
+        "- `TEAM_COMPOSITION: PEER` when Erasmus should execute while Fenrus reviews the plan and the final result, but no worker lanes are justified.\n"
+        "- `WORKER_COUNT: <1-7>` when the task genuinely benefits from dedicated worker lanes plus Fenrus as the blocking reviewer.\n"
+        "For very small, conversational, or single-threaded tasks, prefer `TEAM_COMPOSITION: SOLO` or `TEAM_COMPOSITION: PEER` instead of inventing workers. "
+        "If you choose workers, then provide that many non-overlapping worker assignments using headings `Worker 1` through `Worker 7` only as needed. "
         "Prefer one worker for narrow or sequential tasks so Erasmus can keep the global picture while that worker stays deep in execution context. "
-        "Use two workers for partially parallel work, and three workers only when there are truly independent lanes. "
+        "Use more workers only when the decomposition is real and the extra coordination cost is justified. "
         "If one worker depends on another, name that explicitly inside the worker section with a `Dependencies: <Worker-X>` line instead of pretending the work is fully parallel. "
         "Timebox reconnaissance aggressively: inspect only the minimum needed to split the work safely, then produce the first workable plan in this response. "
-        "Do not keep exploring once you can name the workstreams; push deeper investigation into the workers. "
+        "Do not keep exploring once you can name the execution shape; push deeper investigation into the later execution step. "
+        + taskInterpretationGuidance() + " "
         "Do not ask for permission; proceed directly. "
         "This is the planning stage only: do not execute the task yet and do not claim the work is already complete.\n\n"
         "Task:\n" + wf.current_task_utf8 + buildProjectAndEnvironmentContext(wf);
@@ -131,7 +143,7 @@ std::string buildPlanRevisionPrompt(const TeamWorkflowState& wf) {
 
     return
         "Fenrus reviewed your plan and requested revisions. "
-        "Adjust the plan accordingly, keep a concrete worker split, and preserve an explicit `WORKER_COUNT: <1-3>` line. "
+        "Adjust the plan accordingly, keep a concrete worker split, and preserve an explicit `WORKER_COUNT: <1-7>` line. "
         "If the task is narrower or more sequential than your first draft assumed, reduce the worker count instead of padding the plan with weak lanes. "
         "If the Local environment note names a fixable repo or runtime blocker, fold that fix into one worker's owned execution scope and verification instead of returning another discovery-only plan.\n\n"
         "Return the revised plan in this response; do not continue broad repo exploration here.\n\n"
@@ -227,7 +239,7 @@ std::string buildPlanRecoveryPrompt(const TeamWorkflowState& wf) {
     return
         "Fenrus reviewed your plan and requested revisions. "
         "Previous revision rounds did not resolve the concerns, so rewrite the team plan from scratch instead of patching the last draft. "
-        "Keep an explicit `WORKER_COUNT: <1-3>` line, start with a short 'Highest-risk seams' section naming the boundaries or dependencies that were underdefined, "
+        "Keep an explicit `WORKER_COUNT: <1-7>` line, start with a short 'Highest-risk seams' section naming the boundaries or dependencies that were underdefined, "
         "then give a full replacement split that resolves them concretely.\n\n"
         "Return the replacement plan in this response; do not continue broad repo exploration here.\n\n"
         "Fenrus review history:\n" + wf.fenrus_history + "\n\nCurrent plan:\n" + wf.erasmus_plan +

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+import io
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+from contextlib import redirect_stdout
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -132,6 +134,49 @@ class RebuildTeamAppTest(unittest.TestCase):
                 ["cmake", "--build", "build", "--target", "wizard_team_app"],
             ],
         )
+
+    def test_summarize_build_failure_detects_disk_space_and_locked_exe(self) -> None:
+        log_path = self.build_dir / "rebuild_team_app.log"
+        log_path.write_text(
+            "LINK : fatal error LNK1168: cannot open wizard_team_app_console.exe for writing\n"
+            "wizard_core.lib : fatal error LNK1180: insufficient disk space to complete link\n",
+            encoding="utf-8",
+        )
+
+        summary = rebuild_team_app.summarize_build_failure(log_path)
+
+        self.assertIn("Probable cause: linker ran out of disk space.", summary)
+        self.assertIn("Probable cause: build output executable is still running or locked.", summary)
+
+    def test_rebuild_failure_prints_failure_summary(self) -> None:
+        state_a = self._write_restore_state(303, "20260417_121000")
+
+        def fake_run_build(_repo_root: Path, log_path: Path) -> int:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_path.write_text(
+                "LINK : fatal error LNK1180: insufficient disk space to complete link\n",
+                encoding="utf-8",
+            )
+            return 7
+
+        out = io.StringIO()
+        with redirect_stdout(out), \
+             mock.patch.object(rebuild_team_app, "run_artifact_root", return_value=self.runs_root), \
+             mock.patch.object(rebuild_team_app, "find_running_instances", return_value=[303]), \
+             mock.patch.object(rebuild_team_app, "close_process_gracefully", return_value=True), \
+             mock.patch.object(rebuild_team_app, "run_build", side_effect=fake_run_build), \
+             mock.patch.object(rebuild_team_app, "launch_instance", return_value=SimpleNamespace(pid=7001)), \
+             mock.patch.object(rebuild_team_app.time, "sleep", return_value=None):
+            exit_code = rebuild_team_app.rebuild_and_restore(
+                self.repo_root,
+                launch_delay_seconds=0.0,
+            )
+
+        self.assertEqual(exit_code, 7)
+        self.assertTrue(state_a.is_file())
+        output = out.getvalue()
+        self.assertIn("Build failed with exit code 7.", output)
+        self.assertIn("Probable cause: linker ran out of disk space.", output)
 
 
 if __name__ == "__main__":

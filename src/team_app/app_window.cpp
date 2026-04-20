@@ -7004,7 +7004,7 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     wf_.erasmus_plan.clear();
     wf_.erasmus_history.clear();
     wf_.fenrus_history.clear();
-    wf_.project_scan_status = wf_.target_project_path.empty() ? "idle" : "running";
+    wf_.project_scan_status = "idle";
     wf_.project_scan_error.clear();
     wf_.project_summary.clear();
     wf_.synthesis_result.clear();
@@ -7062,9 +7062,16 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     wf_.tree_agents.clear();
     TreeAgent erasmus{ "erasmus", L"Erasmus", "leader", "planning", {} };
     if (wf_.run_mode == TeamRunMode::Full) {
-        erasmus.children.push_back({ "worker-1", L"Worker 1", "worker", "waiting", {} });
-        erasmus.children.push_back({ "worker-2", L"Worker 2", "worker", "waiting", {} });
-        erasmus.children.push_back({ "worker-3", L"Worker 3", "worker", "waiting", {} });
+        for (const auto& worker_id : team_app::workerIdsForCount(team_app::kWorkerCount)) {
+            const std::string label_utf8 = team_app::displayNameForAgentIdUtf8(worker_id);
+            erasmus.children.push_back({
+                worker_id,
+                std::wstring(label_utf8.begin(), label_utf8.end()),
+                "worker",
+                "waiting",
+                {}
+            });
+        }
     }
     wf_.tree_agents.push_back(std::move(erasmus));
     if (wf_.run_mode != TeamRunMode::Agent) {
@@ -7086,7 +7093,6 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     }
     if (!wf_.target_project_path.empty()) {
         addChatLine(L"System", L"Target project: " + toWide(wf_.target_project_path), kDimText, true);
-        startProjectScan();
     }
     if (!trimCopy(wf_.local_environment_note).empty()) {
         addChatLine(L"System",

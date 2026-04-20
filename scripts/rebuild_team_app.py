@@ -66,6 +66,27 @@ def build_log_path(repo_root: Path) -> Path:
     return repo_root / "build" / "rebuild_team_app.log"
 
 
+def summarize_build_failure(log_path: Path) -> list[str]:
+    if not log_path.is_file():
+        return []
+    try:
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+
+    lower = text.lower()
+    summary: list[str] = []
+    if "lnk1180" in lower or "insufficient disk space" in lower:
+        summary.append("Probable cause: linker ran out of disk space.")
+        summary.append("Action: free disk space on the build drive and retry the rebuild.")
+    if "lnk1168" in lower or "cannot open" in lower and ".exe for writing" in lower:
+        summary.append("Probable cause: build output executable is still running or locked.")
+        summary.append("Action: close the running Team App or other process holding the exe, then retry.")
+    if "cmake" in lower and "error" in lower and not summary:
+        summary.append("Probable cause: cmake configure/build failed. Check the rebuild log for the first error.")
+    return summary
+
+
 def load_state_metadata(state_path: Path) -> dict:
     try:
         data = json.loads(state_path.read_text(encoding="utf-8"))
@@ -350,6 +371,8 @@ def rebuild_and_restore(repo_root: Path,
     print(f"Build failed with exit code {build_exit}.")
     if log_path.is_file():
         print(f"Build log: {log_path}")
+        for line in summarize_build_failure(log_path):
+            print(f"  {line}")
     fallback_exe = backup_path if backup_path and backup_path.is_file() else build_output_path(repo_root)
     if instances and fallback_exe.is_file():
         launched = restore_instances(

@@ -27,6 +27,7 @@ popd >nul
 
 if not "%EXIT_CODE%"=="0" (
     echo === BUILD FAILED ===
+    echo Check build\rebuild_team_app.log for details.
     pause
 )
 exit /b %EXIT_CODE%

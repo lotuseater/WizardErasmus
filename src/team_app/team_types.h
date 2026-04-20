@@ -236,7 +236,7 @@ struct RunInspectionState {
 
 // ── Constants ─────────────────────────────────────────────────────
 
-constexpr int kWorkerCount = 3;
+constexpr int kWorkerCount = 7;
 constexpr int kMaxReviewRounds = 3;
 constexpr int kMaxPlanRecoveryAttempts = 1;
 constexpr int kMaxRedirectsWithoutProgress = 2;
@@ -802,6 +802,28 @@ inline int parsePlannedWorkerCount(std::string_view plan) {
     }
     int inferred = inferIndexedSectionCount(std::string(plan), "worker", kWorkerCount);
     return inferred > 0 ? clampConfiguredWorkerCount(inferred) : 0;
+}
+
+enum class PlannedTeamComposition { Unspecified, Solo, Peer, Team };
+
+inline PlannedTeamComposition parsePlannedTeamComposition(std::string_view plan) {
+    const std::string composition =
+        toLowerCopy(trimCopy(parseTaggedDirectiveValue(plan, "team_composition")));
+    if (composition == "solo" || composition == "erasmus" || composition == "self") {
+        return PlannedTeamComposition::Solo;
+    }
+    if (composition == "peer" || composition == "simple" ||
+        composition == "peer_review" || composition == "peer-review" ||
+        composition == "erasmus+fenrus") {
+        return PlannedTeamComposition::Peer;
+    }
+    if (composition == "team" || composition == "workers" || composition == "full") {
+        return PlannedTeamComposition::Team;
+    }
+    if (parsePlannedWorkerCount(plan) > 0) {
+        return PlannedTeamComposition::Team;
+    }
+    return PlannedTeamComposition::Unspecified;
 }
 
 inline bool workerPlanExecutesDirectly(std::string_view plan) {

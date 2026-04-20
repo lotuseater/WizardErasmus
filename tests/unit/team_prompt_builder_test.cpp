@@ -25,6 +25,9 @@ TEST(TeamPromptBuilderTest, InitialPlanningPromptIncludesProjectAndEnvironmentCo
     EXPECT_NE(prompt.find("Local environment note"), std::string::npos);
     EXPECT_NE(prompt.find("build-host"), std::string::npos);
     EXPECT_NE(prompt.find("build-mac"), std::string::npos);
+    EXPECT_NE(prompt.find("Do not infer a hidden prior task"), std::string::npos);
+    EXPECT_NE(prompt.find("TEAM_COMPOSITION: SOLO"), std::string::npos);
+    EXPECT_NE(prompt.find("TEAM_COMPOSITION: PEER"), std::string::npos);
 }
 
 TEST(TeamPromptBuilderTest, SimpleExecutionAndValidationPromptsCarryEnvironmentGuidance) {
@@ -146,6 +149,18 @@ TEST(TeamPromptBuilderTest, UnbornHeadEnvironmentNoteAddsGitBootstrapGuidance) {
     EXPECT_NE(prompt.find("Bootstrap gate guidance"), std::string::npos);
     EXPECT_NE(prompt.find("rewrite the gate file to the real `HEAD` commit SHA"), std::string::npos);
     EXPECT_NE(prompt.find("Do not spend more review rounds"), std::string::npos);
+}
+
+TEST(TeamPromptBuilderTest, PlannedTeamCompositionParsesSoloPeerAndWorkerShapes) {
+    EXPECT_EQ(team_app::parsePlannedTeamComposition("TEAM_COMPOSITION: SOLO"),
+              team_app::PlannedTeamComposition::Solo);
+    EXPECT_EQ(team_app::parsePlannedTeamComposition("TEAM_COMPOSITION: PEER"),
+              team_app::PlannedTeamComposition::Peer);
+    EXPECT_EQ(team_app::parsePlannedTeamComposition(
+                  "WORKER_COUNT: 5\n\nWorker 1\n- A\n\nWorker 5\n- E"),
+              team_app::PlannedTeamComposition::Team);
+    EXPECT_EQ(team_app::parsePlannedTeamComposition("1. Reply briefly to the greeting."),
+              team_app::PlannedTeamComposition::Unspecified);
 }
 
 } // namespace

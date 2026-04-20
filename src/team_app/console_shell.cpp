@@ -639,9 +639,16 @@ void ConsoleShell::startTask(const std::string& task_text) {
 
     TreeAgent erasmus{ "erasmus", L"Erasmus", "leader", "planning", {} };
     if (wf_.run_mode == TeamRunMode::Full) {
-        erasmus.children.push_back({ "worker-1", L"Worker 1", "worker", "waiting", {} });
-        erasmus.children.push_back({ "worker-2", L"Worker 2", "worker", "waiting", {} });
-        erasmus.children.push_back({ "worker-3", L"Worker 3", "worker", "waiting", {} });
+        for (const auto& worker_id : workerIdsForCount(kWorkerCount)) {
+            const std::string label_utf8 = displayNameForAgentIdUtf8(worker_id);
+            erasmus.children.push_back({
+                worker_id,
+                std::wstring(label_utf8.begin(), label_utf8.end()),
+                "worker",
+                "waiting",
+                {}
+            });
+        }
     }
     wf_.tree_agents.push_back(std::move(erasmus));
     if (wf_.run_mode != TeamRunMode::Agent) {

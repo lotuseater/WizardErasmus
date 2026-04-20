@@ -382,6 +382,102 @@ TEST(TeamWorkflowControllerTest, InvalidCyclicPlanIsRejectedBeforeFenrusReview) 
     EXPECT_TRUE(wf.review_gates.empty());
 }
 
+TEST(TeamWorkflowControllerTest, FullPlanningCanChooseSoloExecutionShape) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Planning;
+    wf.run_mode = TeamRunMode::Full;
+    wf.current_task_utf8 = "hej";
+    wf.target_project_path = "C:/repo/team";
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "planning", {
+            makeAgent("worker-1", "Worker 1", "worker", "waiting"),
+            makeAgent("worker-2", "Worker 2", "worker", "waiting"),
+            makeAgent("worker-3", "Worker 3", "worker", "waiting"),
+        }),
+        makeAgent("fenrus", "Fenrus", "leader", "waiting"),
+    };
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.handleCompletedPrompt(
+        "erasmus",
+        "erasmus-plan-1",
+        "TEAM_COMPOSITION: SOLO\n"
+        "1. Reply briefly to the greeting.\n"
+        "2. Let Fenrus comment on the final result.");
+
+    EXPECT_EQ(wf.run_mode, TeamRunMode::Agent);
+    ASSERT_NE(team_app::findTreeAgent(wf.tree_agents, "erasmus"), nullptr);
+    EXPECT_TRUE(team_app::findTreeAgent(wf.tree_agents, "erasmus")->children.empty());
+    ASSERT_FALSE(delegate.dispatches.empty());
+    EXPECT_EQ(delegate.dispatches.back().agent_id, "erasmus");
+    EXPECT_TRUE(team_app::startsWith(delegate.dispatches.back().tag, "agent-execution-"));
+}
+
+TEST(TeamWorkflowControllerTest, FullPlanningCanChoosePeerExecutionShape) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Planning;
+    wf.run_mode = TeamRunMode::Full;
+    wf.current_task_utf8 = "Review a tiny result without worker lanes.";
+    wf.target_project_path = "C:/repo/team";
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "planning", {
+            makeAgent("worker-1", "Worker 1", "worker", "waiting"),
+            makeAgent("worker-2", "Worker 2", "worker", "waiting"),
+            makeAgent("worker-3", "Worker 3", "worker", "waiting"),
+        }),
+        makeAgent("fenrus", "Fenrus", "leader", "waiting"),
+    };
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.handleCompletedPrompt(
+        "erasmus",
+        "erasmus-plan-1",
+        "TEAM_COMPOSITION: PEER\n"
+        "1. Erasmus executes directly.\n"
+        "2. Fenrus reviews the plan and final result.");
+
+    EXPECT_EQ(wf.run_mode, TeamRunMode::Simple);
+    EXPECT_EQ(wf.simple_execution_agent, "erasmus");
+    EXPECT_EQ(wf.simple_supervisor_agent, "fenrus");
+    ASSERT_NE(team_app::findTreeAgent(wf.tree_agents, "erasmus"), nullptr);
+    EXPECT_TRUE(team_app::findTreeAgent(wf.tree_agents, "erasmus")->children.empty());
+    ASSERT_FALSE(delegate.dispatches.empty());
+    EXPECT_EQ(delegate.dispatches.back().agent_id, "fenrus");
+    EXPECT_TRUE(team_app::startsWith(delegate.dispatches.back().tag, "fenrus-review"));
+}
+
+TEST(TeamWorkflowControllerTest, AgentExecutionEndsWithFenrusValidation) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.run_mode = TeamRunMode::Agent;
+    wf.current_task_utf8 = "hej";
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "working"),
+        makeAgent("fenrus", "Fenrus", "leader", "waiting"),
+    };
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.handleCompletedPrompt(
+        "erasmus",
+        "agent-execution-erasmus",
+        "Hej. I can help when you have a concrete task.");
+
+    EXPECT_EQ(wf.phase, Phase::Validation);
+    EXPECT_EQ(wf.validation_agent_id, "fenrus");
+    ASSERT_FALSE(delegate.dispatches.empty());
+    EXPECT_EQ(delegate.dispatches.back().agent_id, "fenrus");
+    EXPECT_TRUE(team_app::startsWith(delegate.dispatches.back().tag, "fenrus-validation"));
+}
+
 TEST(TeamWorkflowControllerTest, RedirectGuardDoesNotResetOnInstructionTextAlone) {
     TeamWorkflowState wf;
     wf.phase = Phase::Execution;
