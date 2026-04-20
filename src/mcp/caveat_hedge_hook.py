@@ -56,7 +56,11 @@ HEDGE_PATTERNS: list[tuple[str, str]] = [
     (r"if it (doesn't|does not) work\b", "trailing 'if it doesn't work' hedge"),
     # "Caveat: I haven't verified" style — explicit self-labelled hedge.
     (r"\bcaveat i (want to|would like to) be honest\b", "'caveat I want to be honest' preface"),
-    (r"\bcaveat\s*[:\-—]", "'caveat:' preface pushing verification to user"),
+    # Match "caveat:" or "caveat —" (em dash) only. Don't match compound
+    # nouns like "caveat-hedge" where the hyphen is part of a word, and
+    # don't match a bare dash — "caveat - something" is too ambiguous.
+    (r"\bcaveat\s*:", "'caveat:' preface pushing verification to user"),
+    (r"\bcaveat\s+—", "'caveat —' preface pushing verification to user"),
     (r"i haven't (end[- ]to[- ]end )?verified\b", "'I haven't verified' end-of-turn hedge"),
     (r"i have not (end[- ]to[- ]end )?verified\b", "'I have not verified' end-of-turn hedge"),
     (r"haven't actually (tested|reproduced|verified|run)\b", "'haven't actually tested' hedge"),
