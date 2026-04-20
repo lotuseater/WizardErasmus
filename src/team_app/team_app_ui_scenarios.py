@@ -21,7 +21,12 @@ def _require(condition: bool, message: str) -> None:
 
 def set_team_mode(client, mode: str) -> None:
     normalized = mode.strip().lower()
-    index = 0 if normalized == "simple" else 1
+    if normalized == "agent":
+        index = 0
+    elif normalized == "simple":
+        index = 1
+    else:
+        index = 2
     _require_ok(client.ui_select_combo("team_mode", index), f"select team mode {mode}")
 
 

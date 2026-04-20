@@ -362,12 +362,18 @@ json normalizeConsoleSnapshotForUi(const json& snapshot) {
         "simple_execution_agent",
         "simple_supervisor_agent",
         "session_id",
+        "default_provider",
+        "active_provider_by_agent",
         "default_profile",
         "fenrus_launcher_selection",
         "fenrus_launcher_follows_shared_profile",
         "agent_status_reason_by_agent",
         "agent_status_by_agent",
         "recent_restore_sessions",
+        "restore_refs",
+        "task_state",
+        "health",
+        "result_summary",
         "tree_agents",
         "tree_children_by_agent",
         "desired_launch_profile_by_agent",
@@ -8323,7 +8329,30 @@ bool AppWindow::automationInvoke(const std::string& action, std::string& error) 
         return true;
     }
     else if (key == "restore_latest_session") {
-        if (!console_wrapper_mode_) {
+        if (console_wrapper_mode_) {
+            const unsigned long long started = currentTickMs();
+            nlohmann::json response;
+            std::string command_error;
+            if (!sendCommandToConsoleRuntime(
+                    nlohmann::json{{"cmd", "ui_invoke"}, {"action", "restore_latest_session"}},
+                    15000,
+                    response,
+                    command_error)) {
+                error = command_error.empty() ? "restore latest session failed" : command_error;
+                return false;
+            }
+            const unsigned long long elapsed = currentTickMs() - started;
+            appendUiTraceTiming("restore_index_refresh", elapsed, "wrapper proxy");
+            if (response.value("status", std::string{}) != "ok") {
+                error = response.value("msg", std::string("no recent sessions"));
+                return false;
+            }
+            appendUiTraceTiming("restore_load", elapsed, "wrapper latest");
+            appendUiTraceTiming("restore_apply", elapsed, "wrapper latest");
+            console_force_ui_apply_ = true;
+            return true;
+        }
+        else {
             refreshRecentRestoreEntries();
         }
         if (wf_.recent_restore_entries.empty()) {
@@ -8576,14 +8605,23 @@ std::string AppWindow::buildWrapperShellSnapshot() const {
     snapshot["artifact_dir"] = artifact_dir_.u8string();
     snapshot["cmd_path"] = automation_cmd_path_.u8string();
     snapshot["resp_path"] = automation_resp_path_.u8string();
-    snapshot["run_artifact_dir"] = run_artifact_dir_.u8string();
+    const std::u8string run_artifact_u8 = run_artifact_dir_.u8string();
+    snapshot["run_artifact_dir"] = nested_string(
+        "restore_refs",
+        "run_artifact_dir",
+        std::string(run_artifact_u8.begin(), run_artifact_u8.end()));
     const std::u8string run_log_u8 = run_log_path_.u8string();
     snapshot["run_log_path"] = nested_string(
         "restore_refs",
         "run_log_path",
         std::string(run_log_u8.begin(), run_log_u8.end()));
-    snapshot["restore_state_path"] = restore_state_path_.u8string();
+    const std::u8string restore_state_u8 = restore_state_path_.u8string();
+    snapshot["restore_state_path"] = nested_string(
+        "restore_refs",
+        "restore_state_path",
+        std::string(restore_state_u8.begin(), restore_state_u8.end()));
     snapshot["session_title"] = wf_.session_title;
+    snapshot["task"] = snapshot.value("task", wf_.current_task_utf8);
     snapshot["phase"] = currentPhaseLabel();
     snapshot["team_mode"] = teamRunModeWireValue(wf_.run_mode);
     snapshot["agents"] = countTreeAgents(wf_.tree_agents);
@@ -8885,10 +8923,13 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
                         kErrorColor);
             return false;
         }
-        appendUiTraceTiming("restore_load",
-                            currentTickMs() - started,
-                            "wrapper path=" + state_path.string());
-        return response.value("status", std::string{}) == "ok";
+        const unsigned long long elapsed = currentTickMs() - started;
+        appendUiTraceTiming("restore_load", elapsed, "wrapper path=" + state_path.string());
+        const bool ok = response.value("status", std::string{}) == "ok";
+        if (ok) {
+            appendUiTraceTiming("restore_apply", elapsed, "wrapper path=" + state_path.string());
+        }
+        return ok;
     }
     if (!session_restore_service_ || !runtime_host_ || restore_in_progress_) {
         return false;
