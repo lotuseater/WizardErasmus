@@ -1331,6 +1331,13 @@ void ConsoleShell::onChatLine(ChatLineRole, const std::string& sender_utf8,
 }
 
 void ConsoleShell::onRunLogEvent(const std::string& event, const std::string& detail) {
+    // Persist every workflow event to the run_log jsonl file so post-mortems
+    // can trace phase transitions, completions, errors etc. Previously this
+    // handler only forwarded the message to stdout — file-backed logging was
+    // wired on the GUI side but not on the console. That meant the child
+    // console's run_log never recorded anything beyond run_start/session_start,
+    // which hid the precise step that dropped completions in the "hej" repro.
+    automation_controller_.appendRunLogEvent(automationState(), wf_, event, detail);
     if (terminal_mode_active_) {
         return;
     }
