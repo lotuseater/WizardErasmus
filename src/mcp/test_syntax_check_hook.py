@@ -7,7 +7,7 @@ import sys
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from syntax_check_hook import _check_python, _check_json, _check_yaml, _check_toml
+from syntax_check_hook import _check_python, _check_json, _check_yaml, _check_toml, _extract_file_path
 
 
 class TestCheckPython:
@@ -77,3 +77,16 @@ class TestCheckToml:
         errors = _check_toml(str(f))
         if errors:  # tomllib may not be available
             assert "TOML error" in errors[0]
+
+
+class TestExtractFilePath:
+    def test_direct_file_path(self):
+        assert _extract_file_path({"file_path": "a.py"}) == "a.py"
+
+    def test_multiedit_file_path(self):
+        payload = {
+            "edits": [
+                {"old_string": "a", "new_string": "b", "file_path": "nested.py"},
+            ]
+        }
+        assert _extract_file_path(payload) == "nested.py"

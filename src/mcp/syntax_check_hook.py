@@ -16,6 +16,24 @@ import os
 import sys
 
 
+def _extract_file_path(tool_input: dict) -> str:
+    if not isinstance(tool_input, dict):
+        return ""
+    for key in ("file_path", "path"):
+        candidate = tool_input.get(key)
+        if isinstance(candidate, str) and candidate:
+            return candidate
+    edits = tool_input.get("edits")
+    if isinstance(edits, list):
+        for item in edits:
+            if not isinstance(item, dict):
+                continue
+            candidate = item.get("file_path") or item.get("path")
+            if isinstance(candidate, str) and candidate:
+                return candidate
+    return ""
+
+
 def main():
     try:
         event = json.load(sys.stdin)
@@ -25,12 +43,10 @@ def main():
     tool_name = event.get("tool_name", "")
     tool_input = event.get("tool_input", {})
 
-    if tool_name not in ("Edit", "Write"):
+    if tool_name not in ("Edit", "Write", "MultiEdit"):
         sys.exit(0)
 
-    file_path = ""
-    if isinstance(tool_input, dict):
-        file_path = tool_input.get("file_path", "")
+    file_path = _extract_file_path(tool_input)
     if not file_path:
         sys.exit(0)
 
