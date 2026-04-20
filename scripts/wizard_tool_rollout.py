@@ -400,6 +400,20 @@ def _read_user_path_from_registry() -> str:
         return os.environ.get("PATH", "")
 
 
+def _read_machine_path_from_registry() -> str:
+    try:
+        import winreg  # type: ignore
+    except ImportError:
+        current = os.environ.get("PATH", "")
+        return current
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment") as key:
+            value, _ = winreg.QueryValueEx(key, "Path")
+            return str(value or "")
+    except OSError:
+        return ""
+
+
 def _write_user_path_to_registry(path_value: str):
     try:
         import winreg  # type: ignore
@@ -424,6 +438,57 @@ def _remove_user_path_entry(path_value: str, entry: Path) -> str:
         if part and os.path.normcase(os.path.normpath(part)) != normalized_entry
     ]
     return os.pathsep.join(filtered)
+
+
+def _fresh_shell_path_value() -> str:
+    machine_path = _read_machine_path_from_registry()
+    user_path = _read_user_path_from_registry()
+    parts = [part for part in [machine_path, user_path] if part]
+    return os.pathsep.join(parts)
+
+
+def _fresh_shell_codex_probe(wrapper_dir: Path, prompt: str = "Reply with exactly: alive") -> dict[str, Any]:
+    path_value = _fresh_shell_path_value()
+    command = f'@echo off && where codex && echo --- && echo {prompt}| codex exec -'
+    env = os.environ.copy()
+    env["PATH"] = path_value
+    proc = subprocess.run(
+        ["cmd.exe", "/d", "/c", command],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    stdout_lines = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+    codex_paths: list[str] = []
+    divider_index = len(stdout_lines)
+    for index, line in enumerate(stdout_lines):
+        if line == "---":
+            divider_index = index
+            break
+        codex_paths.append(line)
+    command_output = stdout_lines[divider_index + 1 :] if divider_index < len(stdout_lines) else []
+    first_path = codex_paths[0] if codex_paths else ""
+    first_parent = ""
+    if first_path:
+        try:
+            first_parent = str(Path(first_path).expanduser().resolve().parent)
+        except OSError:
+            first_parent = str(Path(first_path).parent)
+    return {
+        "returncode": proc.returncode,
+        "wrapper_dir": str(wrapper_dir.resolve()),
+        "paths": codex_paths,
+        "first_path": first_path,
+        "first_parent": first_parent,
+        "wrapper_first": (
+            os.path.normcase(os.path.normpath(first_parent))
+            == os.path.normcase(os.path.normpath(str(wrapper_dir.resolve())))
+        ) if first_parent else False,
+        "command_output": command_output,
+        "stdout": proc.stdout,
+        "stderr": proc.stderr,
+    }
 
 
 def _load_settings(path: Path) -> dict[str, Any]:
@@ -1022,6 +1087,25 @@ def inspect_system_wrapper(args: argparse.Namespace) -> int:
     print(f"- PATH points to wrapper first: {'yes' if os.path.normcase(os.path.normpath(first_entry)) == os.path.normcase(os.path.normpath(str(wrapper_dir))) else 'no'}")
     print(f"- chatgpt.cliExecutable: {settings.get('chatgpt.cliExecutable', '(unset)')}")
     print(f"- real codex: {state.get('real_codex', '(unknown)')}")
+    return 0
+
+
+def verify_system_wrapper(args: argparse.Namespace) -> int:
+    wrapper_dir = Path(args.wrapper_dir).expanduser().resolve() if args.wrapper_dir else _default_system_wrapper_dir()
+    state_path = _system_wrapper_state_path(wrapper_dir)
+    if not state_path.exists():
+        raise RuntimeError(f"system wrapper state not found: {state_path}")
+
+    probe = _fresh_shell_codex_probe(wrapper_dir, prompt=args.prompt)
+    print(f"Fresh-shell wrapper probe: {'ok' if probe['returncode'] == 0 else 'failed'}")
+    print(f"- wrapper dir: {wrapper_dir}")
+    print(f"- wrapper first in fresh shell: {'yes' if probe['wrapper_first'] else 'no'}")
+    print(f"- where codex paths: {', '.join(probe['paths']) if probe['paths'] else '(none)'}")
+    print(f"- command output: {' | '.join(probe['command_output']) if probe['command_output'] else '(none)'}")
+    if probe["stderr"].strip():
+        print(f"- stderr: {probe['stderr'].strip()}")
+    if probe["returncode"] != 0 or not probe["wrapper_first"]:
+        raise RuntimeError("fresh-shell codex verification failed")
     return 0
 
 
@@ -1695,6 +1779,11 @@ def build_parser() -> argparse.ArgumentParser:
     inspect_system_parser = sub.add_parser("inspect-system-wrapper", help="Inspect the machine-wide Codex wrapper installation")
     inspect_system_parser.add_argument("--wrapper-dir", default="", help="Stable global wrapper directory (default: ~/.codex/system-wrapper)")
     inspect_system_parser.set_defaults(func=inspect_system_wrapper)
+
+    verify_system_parser = sub.add_parser("verify-system-wrapper", help="Verify that a fresh shell resolves codex to the system wrapper and can execute a canary prompt")
+    verify_system_parser.add_argument("--wrapper-dir", default="", help="Stable global wrapper directory (default: ~/.codex/system-wrapper)")
+    verify_system_parser.add_argument("--prompt", default="Reply with exactly: alive", help="Canary prompt to run through codex exec in the fresh-shell probe")
+    verify_system_parser.set_defaults(func=verify_system_wrapper)
 
     return parser
 

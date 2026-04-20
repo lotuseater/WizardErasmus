@@ -222,6 +222,62 @@ def test_install_and_rollback_system_wrapper(monkeypatch, tmp_path):
     assert user_path_state["value"] == r"C:\Windows\System32;C:\Users\Oleh\.dotnet\tools"
 
 
+def test_fresh_shell_codex_probe_parses_wrapper_first(monkeypatch, tmp_path):
+    wrapper_dir = tmp_path / "system-wrapper"
+    wrapper_dir.mkdir()
+
+    monkeypatch.setattr(MODULE, "_read_machine_path_from_registry", lambda: r"C:\Windows\System32")
+    monkeypatch.setattr(MODULE, "_read_user_path_from_registry", lambda: str(wrapper_dir) + os.pathsep + r"C:\Users\Oleh\.dotnet\tools")
+
+    def fake_run(argv, capture_output, text, env, check):
+        assert argv[0:3] == ["cmd.exe", "/d", "/c"]
+        assert env["PATH"].startswith(r"C:\Windows\System32" + os.pathsep + str(wrapper_dir))
+        return SimpleNamespace(
+            returncode=0,
+            stdout=(
+                f"{wrapper_dir}\\codex.cmd\n"
+                "C:\\Users\\Oleh\\.dotnet\\tools\\codex.cmd\n"
+                "---\n"
+                "alive\n"
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr(MODULE.subprocess, "run", fake_run)
+
+    probe = MODULE._fresh_shell_codex_probe(wrapper_dir)
+
+    assert probe["returncode"] == 0
+    assert probe["wrapper_first"] is True
+    assert probe["first_parent"] == str(wrapper_dir.resolve())
+    assert probe["command_output"] == ["alive"]
+
+
+def test_verify_system_wrapper_fails_when_wrapper_not_first(monkeypatch, tmp_path):
+    wrapper_dir = tmp_path / "system-wrapper"
+    wrapper_dir.mkdir()
+    state_path = wrapper_dir / "system_wrapper_state.json"
+    state_path.write_text("{}", encoding="utf-8")
+
+    monkeypatch.setattr(
+        MODULE,
+        "_fresh_shell_codex_probe",
+        lambda wrapper_dir, prompt="Reply with exactly: alive": {
+            "returncode": 0,
+            "paths": [r"C:\Users\Oleh\.dotnet\tools\codex.cmd"],
+            "wrapper_first": False,
+            "command_output": ["alive"],
+            "stderr": "",
+        },
+    )
+
+    with pytest.raises(RuntimeError, match="fresh-shell codex verification failed"):
+        MODULE.main([
+            "verify-system-wrapper",
+            "--wrapper-dir", str(wrapper_dir),
+        ])
+
+
 def test_summarize_codex_log_detects_post_apply_spawn_and_errors(tmp_path):
     log_path = tmp_path / "Codex.log"
     log_path.write_text(
