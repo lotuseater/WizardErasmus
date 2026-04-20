@@ -355,11 +355,35 @@ def _run_verifier_chain(diff: str, commit_message: str,
     fail_details = "; ".join(
         f"{n}: {results[n].get('reason','')}" for n in failed
     )
+    # Build per-critic remediation so the agent knows exactly what to do
+    # before retrying. Keeps the existing machine-readable fields intact.
+    remediations: list[str] = []
+    if "tests" in failed:
+        remediations.append(
+            "tests  -> run `mcp__wizard__smart_test` (or matching test "
+            "framework) before re-commit; or add/edit a *_test.* / "
+            "*.spec.* alongside the touched source files."
+        )
+    if "scope" in failed:
+        remediations.append(
+            "scope  -> either split into smaller commits (<= "
+            f"{SCOPE_MAX_FILES} files each) OR add a scope keyword "
+            "(refactor/sweep/bulk/migrate/rename/lint/format) to the "
+            "commit subject line."
+        )
+    if "secrets" in failed:
+        remediations.append(
+            "secrets-> remove the matched secret prefix from the staged "
+            "diff before committing; if it's an intentional fixture, "
+            "rename the file to look like a test (*_test.*, fixtures/...)."
+        )
+    remediation_text = " HOW TO FIX: " + " | ".join(remediations) if remediations else ""
     return {
         "decision": "ask",
         "reason": (
             "commit verifier quorum failed (need >=2 of 3). "
-            f"Passed: {passed}. Failed: {fail_details}"
+            f"Passed: {passed}. Failed: {fail_details}."
+            + remediation_text
         ),
         "votes": results,
     }
