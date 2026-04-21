@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import importlib
 import importlib.util
 import json
@@ -33,6 +34,16 @@ if str(MCP_DIR) not in sys.path:
     sys.path.insert(0, str(MCP_DIR))
 
 
+CODEX_HOME = (Path.home() / ".codex").resolve()
+REPO_SKILLS_DIR = REPO_ROOT / "skills"
+GLOBAL_SKILLS_DIR = CODEX_HOME / "skills"
+SKILL_PACK_STATE_DIR = CODEX_HOME / "skill-pack-state"
+SKILL_PACK_STATE_PATH = SKILL_PACK_STATE_DIR / "wizard-skill-pack.json"
+AGENT_OPENAI_REQUIRED_KEYS = (
+    "display_name",
+    "short_description",
+    "default_prompt",
+)
 WIZARD_SERVER_NAMES = {
     "wizard",
     "wizard-codex",
@@ -382,6 +393,331 @@ def _default_system_wrapper_dir() -> Path:
 
 def _system_wrapper_state_path(wrapper_dir: Path) -> Path:
     return wrapper_dir / "system_wrapper_state.json"
+
+
+def _default_global_skills_dir() -> Path:
+    return GLOBAL_SKILLS_DIR
+
+
+def _default_skill_pack_state_path() -> Path:
+    return SKILL_PACK_STATE_PATH
+
+
+def _resolve_skill_dirs(root: Path) -> list[Path]:
+    if not root.exists():
+        return []
+    skill_dirs: list[Path] = []
+    for path in sorted(root.iterdir(), key=lambda item: item.name.lower()):
+        if not path.is_dir():
+            continue
+        if path.name.startswith("."):
+            continue
+        if not (path / "SKILL.md").exists():
+            continue
+        skill_dirs.append(path)
+    return skill_dirs
+
+
+def _skill_file_paths(skill_dir: Path) -> list[Path]:
+    paths: list[Path] = []
+    for path in sorted(skill_dir.rglob("*"), key=lambda item: item.as_posix().lower()):
+        if not path.is_file():
+            continue
+        if "__pycache__" in path.parts:
+            continue
+        if path.suffix == ".pyc":
+            continue
+        paths.append(path)
+    return paths
+
+
+def _hash_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _hash_text(content: str) -> str:
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def _skill_md_hash(skill_dir: Path) -> str:
+    return _hash_file(skill_dir / "SKILL.md")
+
+
+def _skill_tree_hash(skill_dir: Path) -> str:
+    digest = hashlib.sha256()
+    for path in _skill_file_paths(skill_dir):
+        rel = path.relative_to(skill_dir).as_posix()
+        digest.update(rel.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(path.read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def _parse_frontmatter(path: Path) -> dict[str, str]:
+    text = path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        raise ValueError(f"missing YAML frontmatter start in {path}")
+    frontmatter: dict[str, str] = {}
+    for line in lines[1:]:
+        stripped = line.strip()
+        if stripped == "---":
+            return frontmatter
+        if not stripped or stripped.startswith("#"):
+            continue
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        frontmatter[key.strip()] = value.strip().strip('"').strip("'")
+    raise ValueError(f"missing YAML frontmatter end in {path}")
+
+
+def _parse_simple_yaml_fields(path: Path) -> dict[str, str]:
+    fields: dict[str, str] = {}
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if ":" not in raw_line:
+            continue
+        key, value = raw_line.split(":", 1)
+        fields[key.strip()] = value.strip().strip('"').strip("'")
+    return fields
+
+
+def _copy_tree(src: Path, dst: Path):
+    if dst.exists():
+        shutil.rmtree(dst)
+    shutil.copytree(src, dst)
+
+
+def _skill_pack_state_path_from_arg(raw: str) -> Path:
+    return Path(raw).expanduser().resolve() if raw else _default_skill_pack_state_path()
+
+
+def _global_skills_dir_from_arg(raw: str) -> Path:
+    return Path(raw).expanduser().resolve() if raw else _default_global_skills_dir()
+
+
+def _repo_skills_dir_from_arg(raw: str) -> Path:
+    return Path(raw).expanduser().resolve() if raw else REPO_SKILLS_DIR.resolve()
+
+
+def _compare_skill_pack(repo_skills_dir: Path, global_skills_dir: Path) -> dict[str, Any]:
+    repo_skill_dirs = _resolve_skill_dirs(repo_skills_dir)
+    repo_names = [path.name for path in repo_skill_dirs]
+    global_skill_dirs = _resolve_skill_dirs(global_skills_dir)
+    global_names = [path.name for path in global_skill_dirs]
+    repo_entries: list[dict[str, Any]] = []
+    for skill_dir in repo_skill_dirs:
+        repo_hash = _skill_tree_hash(skill_dir)
+        installed_dir = global_skills_dir / skill_dir.name
+        installed = installed_dir.exists() and (installed_dir / "SKILL.md").exists()
+        installed_hash = _skill_tree_hash(installed_dir) if installed else ""
+        if not installed:
+            status = "missing"
+        elif repo_hash == installed_hash:
+            status = "match"
+        else:
+            status = "drift"
+        repo_entries.append({
+            "name": skill_dir.name,
+            "repo_dir": str(skill_dir),
+            "repo_hash": repo_hash,
+            "installed": installed,
+            "installed_hash": installed_hash,
+            "status": status,
+        })
+    extra_global = [name for name in global_names if name not in repo_names]
+    return {
+        "repo_skills_dir": str(repo_skills_dir),
+        "global_skills_dir": str(global_skills_dir),
+        "repo_skill_names": repo_names,
+        "global_skill_names": global_names,
+        "entries": repo_entries,
+        "extra_global": extra_global,
+        "match_count": sum(1 for entry in repo_entries if entry["status"] == "match"),
+        "missing_count": sum(1 for entry in repo_entries if entry["status"] == "missing"),
+        "drift_count": sum(1 for entry in repo_entries if entry["status"] == "drift"),
+    }
+
+
+def _validate_skill_dir(skill_dir: Path) -> list[str]:
+    errors: list[str] = []
+    skill_md = skill_dir / "SKILL.md"
+    if not skill_md.exists():
+        return [f"{skill_dir.name}: missing SKILL.md"]
+    try:
+        frontmatter = _parse_frontmatter(skill_md)
+    except ValueError as exc:
+        return [f"{skill_dir.name}: {exc}"]
+    name = frontmatter.get("name", "")
+    description = frontmatter.get("description", "")
+    if name != skill_dir.name:
+        errors.append(
+            f"{skill_dir.name}: frontmatter name must match directory name (got {name!r})"
+        )
+    if not description:
+        errors.append(f"{skill_dir.name}: frontmatter description is required")
+
+    agents_yaml = skill_dir / "agents" / "openai.yaml"
+    if agents_yaml.exists():
+        text = agents_yaml.read_text(encoding="utf-8")
+        hash_match = re.search(r"skill_md_sha256:\s*([0-9a-fA-F]{64})", text)
+        if not hash_match:
+            errors.append(f"{skill_dir.name}: agents/openai.yaml missing skill_md_sha256 fingerprint")
+        elif hash_match.group(1).lower() != _skill_md_hash(skill_dir).lower():
+            errors.append(f"{skill_dir.name}: agents/openai.yaml fingerprint is stale")
+        fields = _parse_simple_yaml_fields(agents_yaml)
+        for key in AGENT_OPENAI_REQUIRED_KEYS:
+            if not fields.get(key):
+                errors.append(f"{skill_dir.name}: agents/openai.yaml missing {key}")
+    return errors
+
+
+def _print_skill_pack_summary(summary: dict[str, Any]):
+    print(f"Repo skills: {summary['repo_skills_dir']}")
+    print(f"Global skills: {summary['global_skills_dir']}")
+    print(
+        f"- managed repo skills: {len(summary['entries'])} | "
+        f"match: {summary['match_count']} | "
+        f"missing: {summary['missing_count']} | "
+        f"drift: {summary['drift_count']}"
+    )
+    for entry in summary["entries"]:
+        installed_hash = entry["installed_hash"][:12] if entry["installed_hash"] else "-"
+        print(
+            f"  {entry['name']}: {entry['status']} "
+            f"(repo={entry['repo_hash'][:12]} installed={installed_hash})"
+        )
+    if summary["extra_global"]:
+        print(f"- unmanaged global skills: {', '.join(summary['extra_global'])}")
+
+
+def list_skill_pack(args: argparse.Namespace) -> int:
+    repo_skills_dir = _repo_skills_dir_from_arg(getattr(args, "repo_skills_dir", ""))
+    global_skills_dir = _global_skills_dir_from_arg(getattr(args, "global_skills_dir", ""))
+    summary = _compare_skill_pack(repo_skills_dir, global_skills_dir)
+    _print_skill_pack_summary(summary)
+    return 0
+
+
+def verify_skill_pack(args: argparse.Namespace) -> int:
+    repo_skills_dir = _repo_skills_dir_from_arg(getattr(args, "repo_skills_dir", ""))
+    global_skills_dir = _global_skills_dir_from_arg(getattr(args, "global_skills_dir", ""))
+    summary = _compare_skill_pack(repo_skills_dir, global_skills_dir)
+    _print_skill_pack_summary(summary)
+    errors: list[str] = []
+    for skill_dir in _resolve_skill_dirs(repo_skills_dir):
+        errors.extend(_validate_skill_dir(skill_dir))
+    if errors:
+        for error in errors:
+            print(f"ERROR: {error}")
+        raise RuntimeError("skill pack verification failed")
+    print("Skill pack verification: ok")
+    return 0
+
+
+def install_skill_pack(args: argparse.Namespace) -> int:
+    repo_skills_dir = _repo_skills_dir_from_arg(getattr(args, "repo_skills_dir", ""))
+    global_skills_dir = _global_skills_dir_from_arg(getattr(args, "global_skills_dir", ""))
+    state_path = _skill_pack_state_path_from_arg(getattr(args, "state_path", ""))
+    if state_path.exists():
+        raise RuntimeError(f"skill pack already appears active; rollback first: {state_path}")
+
+    skill_dirs = _resolve_skill_dirs(repo_skills_dir)
+    if not skill_dirs:
+        raise RuntimeError(f"no repo-managed skills found in {repo_skills_dir}")
+
+    global_skills_dir.mkdir(parents=True, exist_ok=True)
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    backup_root = state_path.parent / f"wizard-skill-pack-backup-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    backed_up_skills: list[str] = []
+    missing_before: list[str] = []
+    for skill_dir in skill_dirs:
+        target_dir = global_skills_dir / skill_dir.name
+        if target_dir.exists():
+            _copy_tree(target_dir, backup_root / skill_dir.name)
+            backed_up_skills.append(skill_dir.name)
+        else:
+            missing_before.append(skill_dir.name)
+
+    for skill_dir in skill_dirs:
+        _copy_tree(skill_dir, global_skills_dir / skill_dir.name)
+
+    installed_hashes = {
+        skill_dir.name: _skill_tree_hash(global_skills_dir / skill_dir.name)
+        for skill_dir in skill_dirs
+    }
+    _write_json(state_path, {
+        "installed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "repo_skills_dir": str(repo_skills_dir),
+        "global_skills_dir": str(global_skills_dir),
+        "backup_root": str(backup_root),
+        "managed_skills": [skill_dir.name for skill_dir in skill_dirs],
+        "backed_up_skills": backed_up_skills,
+        "missing_before": missing_before,
+        "installed_hashes": installed_hashes,
+    })
+
+    print(f"Installed skill pack from {repo_skills_dir}")
+    print(f"- global skills dir: {global_skills_dir}")
+    print(f"- managed skills: {', '.join(skill.name for skill in skill_dirs)}")
+    print(f"- state file: {state_path}")
+    return 0
+
+
+def rollback_skill_pack(args: argparse.Namespace) -> int:
+    global_skills_dir = _global_skills_dir_from_arg(getattr(args, "global_skills_dir", ""))
+    state_path = _skill_pack_state_path_from_arg(getattr(args, "state_path", ""))
+    if not state_path.exists():
+        raise RuntimeError(f"skill pack state not found: {state_path}")
+
+    state = _load_json(state_path)
+    backup_root = Path(str(state.get("backup_root", ""))).expanduser().resolve()
+    managed_skills = [str(item) for item in state.get("managed_skills", [])]
+    backed_up_skills = set(str(item) for item in state.get("backed_up_skills", []))
+    for skill_name in managed_skills:
+        target_dir = global_skills_dir / skill_name
+        if target_dir.exists():
+            shutil.rmtree(target_dir)
+        backup_dir = backup_root / skill_name
+        if skill_name in backed_up_skills and backup_dir.exists():
+            _copy_tree(backup_dir, target_dir)
+
+    if backup_root.exists():
+        shutil.rmtree(backup_root)
+    state_path.unlink()
+
+    print(f"Rolled back skill pack in {global_skills_dir}")
+    print(f"- restored managed skills: {', '.join(managed_skills)}")
+    return 0
+
+
+def inspect_skill_pack(args: argparse.Namespace) -> int:
+    repo_skills_dir = _repo_skills_dir_from_arg(getattr(args, "repo_skills_dir", ""))
+    global_skills_dir = _global_skills_dir_from_arg(getattr(args, "global_skills_dir", ""))
+    state_path = _skill_pack_state_path_from_arg(getattr(args, "state_path", ""))
+    summary = _compare_skill_pack(repo_skills_dir, global_skills_dir)
+    if state_path.exists():
+        state = _load_json(state_path)
+        print("Skill pack active: yes")
+        print(f"- installed_at: {state.get('installed_at', '(unknown)')}")
+        print(f"- state file: {state_path}")
+        print(f"- backup root: {state.get('backup_root', '(none)')}")
+    else:
+        print("Skill pack active: no")
+        print(f"- state file: {state_path}")
+    _print_skill_pack_summary(summary)
+    return 0
 
 
 def _user_path_entries() -> list[str]:
@@ -1703,6 +2039,33 @@ def verify_visual_pilot(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Safe one-tool-at-a-time Wizard rollout helper")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    list_skill_parser = sub.add_parser("list-skill-pack", help="List repo-managed skills and compare them with ~/.codex/skills")
+    list_skill_parser.add_argument("--repo-skills-dir", default="", help="Source repo skills directory (default: repo ./skills)")
+    list_skill_parser.add_argument("--global-skills-dir", default="", help="Target global skills directory (default: ~/.codex/skills)")
+    list_skill_parser.set_defaults(func=list_skill_pack)
+
+    verify_skill_parser = sub.add_parser("verify-skill-pack", help="Validate repo-managed skills and compare them with ~/.codex/skills")
+    verify_skill_parser.add_argument("--repo-skills-dir", default="", help="Source repo skills directory (default: repo ./skills)")
+    verify_skill_parser.add_argument("--global-skills-dir", default="", help="Target global skills directory (default: ~/.codex/skills)")
+    verify_skill_parser.set_defaults(func=verify_skill_pack)
+
+    install_skill_parser = sub.add_parser("install-skill-pack", help="Install repo-managed skills into ~/.codex/skills with rollback metadata")
+    install_skill_parser.add_argument("--repo-skills-dir", default="", help="Source repo skills directory (default: repo ./skills)")
+    install_skill_parser.add_argument("--global-skills-dir", default="", help="Target global skills directory (default: ~/.codex/skills)")
+    install_skill_parser.add_argument("--state-path", default="", help="State manifest path (default: ~/.codex/skill-pack-state/wizard-skill-pack.json)")
+    install_skill_parser.set_defaults(func=install_skill_pack)
+
+    rollback_skill_parser = sub.add_parser("rollback-skill-pack", help="Rollback the repo-managed skills previously installed into ~/.codex/skills")
+    rollback_skill_parser.add_argument("--global-skills-dir", default="", help="Target global skills directory (default: ~/.codex/skills)")
+    rollback_skill_parser.add_argument("--state-path", default="", help="State manifest path (default: ~/.codex/skill-pack-state/wizard-skill-pack.json)")
+    rollback_skill_parser.set_defaults(func=rollback_skill_pack)
+
+    inspect_skill_parser = sub.add_parser("inspect-skill-pack", help="Inspect the installed repo-managed skill-pack state and drift")
+    inspect_skill_parser.add_argument("--repo-skills-dir", default="", help="Source repo skills directory (default: repo ./skills)")
+    inspect_skill_parser.add_argument("--global-skills-dir", default="", help="Target global skills directory (default: ~/.codex/skills)")
+    inspect_skill_parser.add_argument("--state-path", default="", help="State manifest path (default: ~/.codex/skill-pack-state/wizard-skill-pack.json)")
+    inspect_skill_parser.set_defaults(func=inspect_skill_pack)
 
     create_pack_parser = sub.add_parser("create-pack", help="Write baseline/candidate/rollback rollout files")
     create_pack_parser.add_argument("--enable-step", required=True, choices=_all_step_ids())

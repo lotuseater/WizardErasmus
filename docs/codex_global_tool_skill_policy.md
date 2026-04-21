@@ -57,9 +57,38 @@ Use the local Wizard skill pack for recurring workflows:
 - `visual-e2e-operator`
 - `data-import-olap`
 - `rollout-operator`
+- `conversation-forensics`
+- `resume-interrupted-work`
+- `research-to-md`
+- `live-runtime-triage`
+- `verified-delivery`
+- `windows-bootstrap-validation`
+- `launcher-integration-repair`
+- `review-to-findings`
+
+Use the newer skills only when the workflow really matches:
+- `conversation-forensics`: rereading local Codex talks, mining `history.jsonl`,
+  or summarizing repeated patterns from prior sessions
+- `resume-interrupted-work`: reboot/interruption recovery and cross-repo
+  continuation
+- `research-to-md`: research or analysis tasks whose deliverable is a repo-visible
+  Markdown note, especially when implementation is out of scope for now
+- `live-runtime-triage`: inspect a running app/session/process/log before
+  changing code
+- `verified-delivery`: end-to-end verify/fix/commit/push requests
+- `windows-bootstrap-validation`: run the real Windows installer/bootstrap/build
+  path and improve user-facing setup behavior
+- `launcher-integration-repair`: repair Codex, VS Code, Cursor, wrapper, and
+  launch-path wiring
+- `review-to-findings`: review code, commits, or another agent’s work and report
+  findings first, optionally in a repo-visible note
 
 Do not trigger a skill when one shell command or one indexed tool call would be
 cheaper.
+
+Repo-owned skills should be promoted into `~/.codex/skills` explicitly through
+`scripts/wizard_tool_rollout.py`, not by background sync or by coupling them to
+wrapper installation.
 
 ## Wrapper and hook split
 

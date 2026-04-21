@@ -1,0 +1,4 @@
+# skill_md_sha256: 79dcf4f1c79140396a660373d1a3a5e8a1c9fb30af78483f8ce71ef0bdc216cc
+display_name: Conversation Forensics
+short_description: Mine local Codex history and sessions for repeated task patterns.
+default_prompt: Review Codex conversations on this PC, identify repeated workflow patterns, and summarize the findings with evidence.

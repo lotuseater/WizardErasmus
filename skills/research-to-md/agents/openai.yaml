@@ -1,0 +1,4 @@
+# skill_md_sha256: cc079b9858b6d4a191f37b04144ae0775ea2f88a9cd88caff48dd28a2811ae23
+display_name: Research To MD
+short_description: Turn analysis and evidence into a durable repo-visible Markdown note.
+default_prompt: Research this topic, separate verified findings from recommendations, and save the result in a Markdown document.

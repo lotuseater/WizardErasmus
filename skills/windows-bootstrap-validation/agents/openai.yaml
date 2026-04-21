@@ -1,0 +1,4 @@
+# skill_md_sha256: 1dc83e10cd1cd32a284ffc48da174e23ec7b6b9cdd2cb24f0a877928c40e9f73
+display_name: Windows Bootstrap Validation
+short_description: Test and harden the exact Windows setup or installer path the user will run.
+default_prompt: Run the real Windows setup script, classify the failure from its user-facing output, fix it, and prove the standard path works.

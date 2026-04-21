@@ -1,0 +1,4 @@
+# skill_md_sha256: 6000c5f7ce6157e9f6b564f93ced38a75d8a87076d1c345a07c855925899f335
+display_name: Resume Interrupted Work
+short_description: Recover the real unfinished task from Codex history, sessions, and artifacts.
+default_prompt: Find the latest interrupted Codex work for this task, verify the current state, and continue from the real unfinished path.

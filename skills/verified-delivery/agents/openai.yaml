@@ -1,0 +1,4 @@
+# skill_md_sha256: 49460f8612fa77675080b1f831b340697c3c7b79a548c0a6c2f487ca2f1e1bb0
+display_name: Verified Delivery
+short_description: Drive a fix through verification and finish with commit and push when requested.
+default_prompt: Verify the issue, fix it end to end, rerun focused checks, and finish the requested commit and push flow with only useful changes.

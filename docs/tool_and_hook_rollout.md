@@ -207,6 +207,49 @@ python scripts/wizard_tool_rollout.py create-pack --enable-step kb_status \
 - Do not copy a fully enabled config from one machine to another and assume it
   is safe.
 
+## Skill Pack Promotion
+
+Repo-owned skills now have an explicit rollout lane separate from wrapper
+promotion. The source of truth is `Wizard_Erasmus/skills`, while the live
+machine target is `~/.codex/skills`.
+
+Use this order:
+
+1. Verify the repo pack structure and repo-vs-global drift:
+
+```bash
+python scripts/wizard_tool_rollout.py verify-skill-pack
+python scripts/wizard_tool_rollout.py list-skill-pack
+```
+
+2. Install the repo-managed skills into `~/.codex/skills` with rollback
+   metadata:
+
+```bash
+python scripts/wizard_tool_rollout.py install-skill-pack
+```
+
+3. Inspect the active skill-pack state:
+
+```bash
+python scripts/wizard_tool_rollout.py inspect-skill-pack
+```
+
+4. If the promotion is wrong or drifts badly, roll it back:
+
+```bash
+python scripts/wizard_tool_rollout.py rollback-skill-pack
+```
+
+Notes:
+
+- This path manages only repo-owned skills with a `SKILL.md` under `skills/`.
+- Built-in `~/.codex/skills/.system` skills are not touched.
+- Promotion is explicit. There is no background sync loop.
+- `agents/openai.yaml` is optional, but if present it must carry a current
+  `skill_md_sha256` fingerprint so `verify-skill-pack` can catch stale UI
+  metadata.
+
 ## CLI Versus VS Code Visual Plugin
 
 - MCP tools can work in both Codex CLI and the VS Code visual plugin, as long

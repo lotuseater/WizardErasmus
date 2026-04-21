@@ -1,0 +1,4 @@
+# skill_md_sha256: b699f14ca22d1e6d5b9a9c8248796a32b57f275def817f3b39319add84cfc632
+display_name: Live Runtime Triage
+short_description: Inspect the live app or session first and separate current failures from stale artifacts.
+default_prompt: Inspect the running app, sessions, and recent artifacts first, then explain the current live failure and the most likely fix path.
