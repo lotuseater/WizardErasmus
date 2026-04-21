@@ -6165,11 +6165,10 @@ class TestChatPromptEntryAndHistory(TimeoutTestCase):
             return []
         return sorted(self.history_dir.glob("message_history*.json"))
 
-    def _read_single_history_payload(self) -> dict:
-        files = self._history_files()
-        self.assertTrue(files, self.history_dir)
-        self.assertEqual(len(files), 1, files)
-        return json.loads(files[0].read_text(encoding="utf-8"))
+    def _read_history_payload(self, name: str) -> dict:
+        path = self.history_dir / name
+        self.assertTrue(path.exists(), path)
+        return json.loads(path.read_text(encoding="utf-8"))
 
     def test_chat_send_starts_a_run_and_shift_enter_keeps_draft_local(self):
         prefix = make_automation_prefix("chat_prompt_entry")
@@ -6196,13 +6195,14 @@ class TestChatPromptEntryAndHistory(TimeoutTestCase):
 
             chat = client.get_chat()
             self.assertTrue(
-                any(line.get("text") == "Chat bootstrapped a new team run." for line in chat),
+                any(line.get("sender") == "User" and line.get("text") == "line one\r\nx" for line in chat),
                 chat[-8:],
             )
 
-            payload = self._read_single_history_payload()
+            payload = self._read_history_payload("message_history_global.json")
             self.assertEqual(payload.get("entries"), ["line one\r\nx"])
-            self.assertEqual(payload.get("version"), 2)
+            self.assertEqual(payload.get("version"), 3)
+            self.assertEqual(payload.get("scope"), "global")
             self.assertNotIn(str(ROOT / "build"), json.dumps(payload))
         finally:
             kill_app(proc)
@@ -6240,8 +6240,9 @@ class TestChatPromptEntryAndHistory(TimeoutTestCase):
             kill_app(proc_first)
             clean_auto_files(first_prefix)
 
-        payload = self._read_single_history_payload()
+        payload = self._read_history_payload("message_history_global.json")
         self.assertEqual(payload.get("entries"), ["first task", "follow up"])
+        self.assertEqual(payload.get("scope"), "global")
 
         second_prefix = make_automation_prefix("chat_history_second")
         proc_second = launch_app(automation_prefix=second_prefix)
@@ -6259,6 +6260,61 @@ class TestChatPromptEntryAndHistory(TimeoutTestCase):
         finally:
             kill_app(proc_second)
             clean_auto_files(second_prefix)
+
+    def test_history_recall_survives_project_switches_and_bootstraps_from_project_files(self):
+        mythos_history = {
+            "version": 2,
+            "project_path": r"C:\Users\Oleh\Documents\GitHub\OpenMythos",
+            "entries": [
+                r"Please study C:\Users\Oleh\Documents\GitHub\OpenMythos and propose improvements."
+            ],
+        }
+        wizard_history = {
+            "version": 2,
+            "project_path": r"C:\Users\Oleh\Documents\GitHub\Wizard_Erasmus",
+            "entries": [
+                r"Please inspect C:\Users\Oleh\Documents\GitHub\Wizard_Erasmus and fix restore."
+            ],
+        }
+        (self.history_dir / "message_history_a.json").parent.mkdir(parents=True, exist_ok=True)
+        (self.history_dir / "message_history_a.json").write_text(
+            json.dumps(mythos_history, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        time.sleep(0.05)
+        (self.history_dir / "message_history_b.json").write_text(
+            json.dumps(wizard_history, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+        prefix = make_automation_prefix("chat_history_project_switch")
+        proc = launch_app(automation_prefix=prefix)
+        client = AutomationClient(prefix)
+        try:
+            self.assertEqual(client.control_text("chat_input"), "")
+            self.assertEqual(client.ui_send_key("chat_input", "up")["status"], "ok")
+            self.assertEqual(
+                client.control_text("chat_input"),
+                r"Please inspect C:\Users\Oleh\Documents\GitHub\Wizard_Erasmus and fix restore.",
+            )
+            self.assertEqual(client.ui_send_key("chat_input", "up")["status"], "ok")
+            self.assertEqual(
+                client.control_text("chat_input"),
+                r"Please study C:\Users\Oleh\Documents\GitHub\OpenMythos and propose improvements.",
+            )
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+
+        payload = self._read_history_payload("message_history_global.json")
+        self.assertEqual(
+            payload.get("entries"),
+            [
+                r"Please study C:\Users\Oleh\Documents\GitHub\OpenMythos and propose improvements.",
+                r"Please inspect C:\Users\Oleh\Documents\GitHub\Wizard_Erasmus and fix restore.",
+            ],
+        )
+        self.assertEqual(payload.get("scope"), "global")
 
 
 class TestProjectScanRecovery(TimeoutTestCase):

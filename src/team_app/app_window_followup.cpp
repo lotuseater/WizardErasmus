@@ -34,6 +34,10 @@ std::filesystem::path legacyUserMessageHistoryPath() {
     return historyRootPath() / "message_history.json";
 }
 
+std::filesystem::path globalUserMessageHistoryPath() {
+    return historyRootPath() / "history" / "message_history_global.json";
+}
+
 std::string historyFileNameForProject(const std::filesystem::path& project_path) {
     const std::string project_key = team_app::normalizedPathKeyPortable(project_path);
     if (project_key.empty()) {
@@ -179,6 +183,118 @@ nlohmann::json saveHistoryEntries(const std::vector<std::wstring>& entries) {
         payload.push_back(team_app::wideToUtf8Portable(entry));
     }
     return payload;
+}
+
+std::vector<std::wstring> loadHistoryEntriesFromPath(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        return {};
+    }
+
+    try {
+        nlohmann::json payload = nlohmann::json::parse(
+            std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>()));
+        if (payload.is_object()) {
+            if (payload.contains("entries")) {
+                return loadHistoryEntries(payload["entries"]);
+            }
+            return {};
+        }
+        return loadHistoryEntries(payload);
+    } catch (...) {
+        return {};
+    }
+}
+
+void appendMergedHistoryEntries(std::vector<std::wstring>& merged,
+                                const std::vector<std::wstring>& entries) {
+    for (const auto& entry : entries) {
+        const std::wstring normalized = trimCopy(entry);
+        if (normalized.empty()) {
+            continue;
+        }
+        if (auto it = std::find(merged.begin(), merged.end(), normalized); it != merged.end()) {
+            merged.erase(it);
+        }
+        merged.push_back(normalized);
+        if (merged.size() > kMaxUserMessageHistoryEntries) {
+            merged.erase(merged.begin());
+        }
+    }
+}
+
+void persistHistoryPayload(const std::filesystem::path& path,
+                           const std::vector<std::wstring>& entries,
+                           std::string_view project_path_utf8 = {},
+                           std::string_view scope = {}) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+
+    nlohmann::json payload = nlohmann::json::object();
+    payload["version"] = 3;
+    if (!scope.empty()) {
+        payload["scope"] = std::string(scope);
+    }
+    if (!project_path_utf8.empty()) {
+        payload["project_path"] = std::string(project_path_utf8);
+    }
+    payload["entries"] = saveHistoryEntries(entries);
+
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    if (!output) {
+        return;
+    }
+    output << payload.dump(2);
+}
+
+std::vector<std::filesystem::path> historyBootstrapPaths() {
+    std::vector<std::filesystem::path> paths;
+    const std::filesystem::path history_dir = historyRootPath() / "history";
+    const std::filesystem::path global_path = globalUserMessageHistoryPath();
+    const std::filesystem::path legacy_path = legacyUserMessageHistoryPath();
+
+    std::error_code ec;
+    if (std::filesystem::exists(history_dir, ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(history_dir, ec)) {
+            if (ec) {
+                break;
+            }
+            if (!entry.is_regular_file()) {
+                continue;
+            }
+            const auto name = entry.path().filename().wstring();
+            if (name.rfind(L"message_history", 0) != 0) {
+                continue;
+            }
+            if (entry.path() == global_path) {
+                continue;
+            }
+            paths.push_back(entry.path());
+        }
+    }
+
+    if (std::filesystem::exists(legacy_path, ec)) {
+        paths.push_back(legacy_path);
+    }
+
+    const auto rank = [](const std::filesystem::path& path) {
+        std::error_code local_ec;
+        auto write_time = std::filesystem::last_write_time(path, local_ec);
+        if (local_ec) {
+            return std::filesystem::file_time_type::min();
+        }
+        return write_time;
+    };
+    std::sort(paths.begin(), paths.end(),
+              [&](const std::filesystem::path& a, const std::filesystem::path& b) {
+                  const auto a_time = rank(a);
+                  const auto b_time = rank(b);
+                  if (a_time != b_time) {
+                      return a_time < b_time;
+                  }
+                  return a.generic_u8string() < b.generic_u8string();
+              });
+    return paths;
 }
 
 }  // namespace
@@ -505,47 +621,22 @@ void AppWindow::loadUserMessageHistory() {
     user_message_history_index_ = -1;
     user_message_history_draft_.clear();
 
-    std::ifstream input(userMessageHistoryPath(), std::ios::binary);
-    if (!input) {
-        input.open(legacyUserMessageHistoryPath(), std::ios::binary);
-    }
-    if (!input) {
+    user_message_history_ = loadHistoryEntriesFromPath(globalUserMessageHistoryPath());
+    if (user_message_history_.empty()) {
+        for (const auto& path : historyBootstrapPaths()) {
+            appendMergedHistoryEntries(user_message_history_, loadHistoryEntriesFromPath(path));
+        }
+        if (!user_message_history_.empty()) {
+            persistHistoryPayload(globalUserMessageHistoryPath(), user_message_history_, {}, "global");
+        }
         return;
     }
 
-    try {
-        nlohmann::json payload = nlohmann::json::parse(
-            std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>()));
-        if (payload.is_object()) {
-            if (payload.contains("entries")) {
-                user_message_history_ = loadHistoryEntries(payload["entries"]);
-            }
-            return;
-        }
-        user_message_history_ = loadHistoryEntries(payload);
-    } catch (...) {
-    }
+    appendMergedHistoryEntries(user_message_history_, loadHistoryEntriesFromPath(userMessageHistoryPath()));
 }
 
 void AppWindow::persistUserMessageHistory() const {
-    std::error_code ec;
-    const std::filesystem::path project_path =
-        userMessageHistoryProjectPath(user_message_history_.empty() ? std::wstring_view{}
-                                                                   : std::wstring_view(user_message_history_.back()));
-    const std::filesystem::path path =
-        historyRootPath() / "history" / historyFileNameForProject(project_path);
-    std::filesystem::create_directories(path.parent_path(), ec);
-
-    nlohmann::json payload = nlohmann::json::object();
-    payload["version"] = 2;
-    payload["project_path"] = project_path.u8string();
-    payload["entries"] = saveHistoryEntries(user_message_history_);
-
-    std::ofstream output(path, std::ios::binary | std::ios::trunc);
-    if (!output) {
-        return;
-    }
-    output << payload.dump(2);
+    persistHistoryPayload(globalUserMessageHistoryPath(), user_message_history_, {}, "global");
 }
 
 void AppWindow::recordUserMessageHistory(const std::wstring& text) {
@@ -561,6 +652,21 @@ void AppWindow::recordUserMessageHistory(const std::wstring& text) {
         user_message_history_.erase(user_message_history_.begin());
     }
     persistUserMessageHistory();
+
+    const std::filesystem::path project_path = userMessageHistoryProjectPath(normalized);
+    const std::filesystem::path project_history_path =
+        historyRootPath() / "history" / historyFileNameForProject(project_path);
+    auto project_entries = loadHistoryEntriesFromPath(project_history_path);
+    if (project_entries.empty() || project_entries.back() != normalized) {
+        project_entries.push_back(normalized);
+        if (project_entries.size() > kMaxUserMessageHistoryEntries) {
+            project_entries.erase(project_entries.begin());
+        }
+        persistHistoryPayload(project_history_path,
+                              project_entries,
+                              team_app::wideToUtf8Portable(project_path.wstring()),
+                              "project");
+    }
 }
 
 bool AppWindow::canUseHistoryNavigation(HWND hwnd, bool older) const {
