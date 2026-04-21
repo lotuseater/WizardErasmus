@@ -1,5 +1,6 @@
 #include "app_window.h"
 #include "app_window_followup_internal.h"
+#include "console_snapshot_merge.h"
 #include "launch_profile_utils.h"
 #include "local_environment_note.h"
 #include "platform_utils.h"
@@ -7347,6 +7348,22 @@ void AppWindow::initializeConsoleWrapperMode() {
     console_runtime_launch_failed_ = false;
     console_runtime_launch_inflight_ = true;
     startup_requests_completed_ = false;
+    console_last_snapshot_state_ = nlohmann::json::object();
+    console_last_snapshot_payload_.clear();
+    console_last_chat_payload_.clear();
+    console_last_terminals_payload_.clear();
+    console_last_summary_text_.clear();
+    console_last_applied_profile_payload_.clear();
+    console_last_applied_tree_payload_.clear();
+    console_last_applied_selection_payload_.clear();
+    console_pending_snapshot_ = nlohmann::json::object();
+    console_pending_chat_ = nlohmann::json::array();
+    console_pending_terminals_ = nlohmann::json::object();
+    console_pending_summary_text_.clear();
+    console_pending_snapshot_dirty_ = false;
+    console_pending_chat_dirty_ = false;
+    console_pending_terminals_dirty_ = false;
+    console_pending_summary_dirty_ = false;
     console_wrapper_instance_id_ =
         automation_prefix_ + "_" + std::to_string(currentProcessIdPortable()) + "_" +
         std::to_string(static_cast<unsigned long long>(GetTickCount64()));
@@ -7710,9 +7727,12 @@ void AppWindow::applyConsoleInspectPayload(const nlohmann::json& payload) {
     }
     const auto snapshot_it = payload.find("snapshot");
     if (snapshot_it != payload.end() && snapshot_it->is_object()) {
-        const json normalized_snapshot = normalizeConsoleSnapshotForUi(*snapshot_it);
+        const json normalized_snapshot = mergeConsoleSnapshotForUi(
+            normalizeConsoleSnapshotForUi(*snapshot_it),
+            console_last_snapshot_state_);
         const std::string snapshot_payload = normalized_snapshot.dump();
         if (snapshot_payload != console_last_snapshot_payload_) {
+            console_last_snapshot_state_ = normalized_snapshot;
             console_last_snapshot_payload_ = snapshot_payload;
             console_pending_snapshot_ = normalized_snapshot;
             console_pending_snapshot_dirty_ = true;

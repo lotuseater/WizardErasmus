@@ -14,6 +14,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 endif()
 
 set(team_app_shared_sources
+    console_snapshot_merge.cpp
     launch_profile_utils.cpp
     local_environment_note.cpp
     platform_utils.cpp

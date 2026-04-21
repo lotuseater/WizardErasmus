@@ -712,6 +712,7 @@ private:
     std::string console_last_applied_profile_payload_;
     std::string console_last_applied_tree_payload_;
     std::string console_last_applied_selection_payload_;
+    nlohmann::json console_last_snapshot_state_;
     nlohmann::json console_pending_snapshot_;
     nlohmann::json console_pending_chat_;
     nlohmann::json console_pending_terminals_;

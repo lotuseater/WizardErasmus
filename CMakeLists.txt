@@ -127,6 +127,7 @@ if(BUILD_TESTS AND NOT WIZARD_BUILD_TEAM_APP_ONLY)
         target_sources(wizard_tests PRIVATE
             src/team_app/automation_controller.cpp
             src/team_app/console_shell.cpp
+            src/team_app/console_snapshot_merge.cpp
             src/team_app/launch_profile_utils.cpp
             src/team_app/environment_service.cpp
             src/team_app/local_environment_note.cpp
@@ -141,6 +142,7 @@ if(BUILD_TESTS AND NOT WIZARD_BUILD_TEAM_APP_ONLY)
             src/team_app/validation_helpers.cpp
             tests/unit/team_app_automation_controller_test.cpp
             tests/unit/console_shell_test.cpp
+            tests/unit/console_snapshot_merge_test.cpp
             tests/unit/team_app_process_contract_test.cpp
             tests/unit/environment_service_test.cpp
             tests/unit/launch_profile_utils_test.cpp
