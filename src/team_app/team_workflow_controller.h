@@ -75,6 +75,7 @@ public:
     void launchAgentExecution();
     void launchSimpleExecution();
     void onSimpleExecutionDone(const std::string& executor_id, const std::string& result);
+    void requestValidationRework(const std::string& reviewer_id, const std::string& review_text);
     void startCompletionReview(const std::string& subject_id);
 
     // ── Review automation (Step 5d) ──────────────────────────────

@@ -2,6 +2,7 @@
 
 #include "local_environment_note.h"
 #include "task_project_path.h"
+#include "team_prompt_builder.h"
 
 #include <algorithm>
 #include <fstream>
@@ -18,9 +19,20 @@ namespace {
 
 constexpr char kRestoreStateFileName[] = "session_restore.json";
 constexpr size_t kMaxRecentRestoreSessions = 20;
+constexpr std::string_view kRepairableSidecarKeys[] = {
+    "summary_payload",
+    "runtime_liveness_payload",
+    "ui_state_payload",
+    "pending_resumes_payload",
+    "chat_lines",
+    "tree_agents",
+    "processes",
+};
 
 json sanitizeJsonForDump(const json& value);
 std::optional<json> readJsonFile(const std::filesystem::path& path);
+bool isNonIdlePhaseLabel(std::string_view value);
+void mergeRuntimeLivenessPayload(json& payload, const json& runtime_liveness_payload);
 
 std::string classifyPersistedShutdownState(std::string state,
                                            bool shutdown_snapshot,
@@ -226,6 +238,70 @@ void attachSidecarRef(json& sidecars,
         {"items", payload.is_array() ? payload.size() : 0},
         {"bytes", sanitizeJsonForDump(payload).dump().size()},
     };
+}
+
+bool repairMissingRestoreMainFile(const std::filesystem::path& state_path,
+                                  const RecentRestoreEntry* fallback_entry) {
+    if (state_path.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    if (std::filesystem::exists(state_path, ec)) {
+        return true;
+    }
+
+    json repaired = json::object();
+    json payload_sidecars = json::object();
+    bool found_sidecar = false;
+    for (const auto& key : kRepairableSidecarKeys) {
+        const auto sidecar_path = restoreSidecarPath(state_path, key);
+        if (!std::filesystem::exists(sidecar_path, ec)) {
+            continue;
+        }
+        found_sidecar = true;
+        if (auto payload = readJsonFile(sidecar_path)) {
+            attachSidecarRef(payload_sidecars, key, sidecar_path, *payload);
+            if ((key == "summary_payload" ||
+                 key == "ui_state_payload" ||
+                 key == "pending_resumes_payload") &&
+                payload->is_object()) {
+                for (auto it = payload->begin(); it != payload->end(); ++it) {
+                    repaired[it.key()] = it.value();
+                }
+            } else if (key == "runtime_liveness_payload") {
+                mergeRuntimeLivenessPayload(repaired, *payload);
+            }
+        } else {
+            payload_sidecars[std::string(key)] = json{
+                {"path", sidecar_path.u8string()},
+                {"items", 0},
+                {"bytes", 0},
+            };
+        }
+    }
+    if (!found_sidecar) {
+        return false;
+    }
+
+    repaired["session_id"] = fallback_entry ? fallback_entry->session_id : std::string{};
+    repaired["session_title"] = fallback_entry ? fallback_entry->session_title : std::string{};
+    repaired["current_task"] = fallback_entry ? fallback_entry->task_excerpt : std::string{};
+    repaired["target_project_path"] = fallback_entry ? fallback_entry->project_path : std::string{};
+    repaired["phase"] = fallback_entry ? fallback_entry->phase : std::string{};
+    repaired["saved_at"] = fallback_entry ? fallback_entry->saved_at : std::string{};
+    repaired["session_pid"] =
+        fallback_entry ? fallback_entry->session_pid : static_cast<unsigned int>(0);
+    repaired["shutdown_state"] =
+        fallback_entry ? fallback_entry->shutdown_state : std::string{};
+    repaired["run_artifact_dir"] = fallback_entry && !fallback_entry->run_dir.empty()
+        ? fallback_entry->run_dir.u8string()
+        : state_path.parent_path().u8string();
+    if (fallback_entry && !fallback_entry->phase.empty() &&
+        !isNonIdlePhaseLabel(repaired.value("phase", std::string{}))) {
+        repaired["phase"] = fallback_entry->phase;
+    }
+    repaired["payload_sidecars"] = std::move(payload_sidecars);
+    return writeJsonAtomic(state_path, repaired, 2);
 }
 
 json chatLineToJson(const ChatLine& line) {
@@ -701,6 +777,29 @@ Phase phaseFromLabel(std::string value) {
     return Phase::Idle;
 }
 
+bool isNonIdlePhaseLabel(std::string_view value) {
+    return phaseFromLabel(std::string(value)) != Phase::Idle;
+}
+
+void mergeRuntimeLivenessPayload(json& payload, const json& runtime_liveness_payload) {
+    if (!runtime_liveness_payload.is_object()) {
+        return;
+    }
+
+    const std::string persisted_phase = payload.value("phase", std::string{});
+    const bool preserve_persisted_phase =
+        isNonIdlePhaseLabel(persisted_phase) &&
+        !isNonIdlePhaseLabel(runtime_liveness_payload.value("phase", std::string{}));
+
+    for (auto it = runtime_liveness_payload.begin(); it != runtime_liveness_payload.end(); ++it) {
+        payload[it.key()] = it.value();
+    }
+
+    if (preserve_persisted_phase) {
+        payload["phase"] = persisted_phase;
+    }
+}
+
 LaunchProfile launchProfileFromJson(
     const json& payload,
     const std::function<LaunchProfile(const json&)>& parser) {
@@ -1098,6 +1197,13 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
         return std::nullopt;
     }
 
+    if (!repairMissingRestoreMainFile(context.state_path, nullptr)) {
+        std::error_code missing_ec;
+        if (!std::filesystem::exists(context.state_path, missing_ec)) {
+            return std::nullopt;
+        }
+    }
+
     stage = "open";
     std::ifstream input(context.state_path, std::ios::binary);
     if (!input) {
@@ -1121,10 +1227,15 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
             if (!sidecar.has_value()) {
                 return;
             }
-            if (key == "summary_payload" && sidecar->is_object()) {
+            if ((key == "summary_payload" ||
+                 key == "ui_state_payload" ||
+                 key == "pending_resumes_payload") &&
+                sidecar->is_object()) {
                 for (auto sidecar_it = sidecar->begin(); sidecar_it != sidecar->end(); ++sidecar_it) {
                     payload[sidecar_it.key()] = sidecar_it.value();
                 }
+            } else if (key == "runtime_liveness_payload") {
+                mergeRuntimeLivenessPayload(payload, *sidecar);
             } else {
                 payload[std::string(key)] = *sidecar;
             }
@@ -1615,6 +1726,68 @@ SessionRestoreService::ReplayRestoreResult SessionRestoreService::replayRestoreS
         }
     }
 
+    auto reopen_failed_validation = [&]() {
+        if (wf.validation_result.empty() ||
+            !responseRequestsRevision(wf.validation_result, "verdict: pass", "verdict: fail")) {
+            return false;
+        }
+
+        std::string rework_agent;
+        if (wf.run_mode == TeamRunMode::Full) {
+            rework_agent = trimCopy(wf.synthesis_agent_id);
+            if (rework_agent.empty()) {
+                rework_agent = "erasmus";
+            }
+            wf.phase = Phase::Synthesis;
+        } else {
+            rework_agent = trimCopy(wf.simple_execution_agent);
+            if (rework_agent.empty()) {
+                rework_agent = trimCopy(wf.synthesis_agent_id);
+            }
+            if (rework_agent.empty()) {
+                rework_agent = "erasmus";
+            }
+            wf.phase = Phase::Execution;
+            wf.worker_finished[rework_agent] = false;
+        }
+
+        const std::string validation_feedback = wf.validation_result;
+        const std::string previous_result =
+            (wf.run_mode == TeamRunMode::Full || trimCopy(wf.synthesis_result).empty())
+                ? wf.synthesis_result
+                : (wf.last_completed_response.contains(rework_agent)
+                       ? wf.last_completed_response.at(rework_agent)
+                       : wf.synthesis_result);
+        wf.validation_result.clear();
+        wf.oversight_round = 0;
+        wf.pending_agent_resumes.erase(rework_agent);
+
+        PendingResume resume;
+        resume.prompt = buildValidationReworkPrompt(wf, rework_agent, previous_result, validation_feedback);
+        resume.tag = "validation-rework-" + rework_agent;
+        resume.detail = "Fenrus requested revisions before the run can finish.";
+        resume.automatic_retry = true;
+        resume.queued_tick = context.current_tick_ms;
+        resume.next_retry_tick = 0;
+        wf.pending_agent_resumes[rework_agent] = std::move(resume);
+
+        if (TreeAgent* agent = findTreeAgentMutable(wf.tree_agents, rework_agent)) {
+            agent->status = "paused";
+        }
+        const std::string peer_id = rework_agent == "erasmus" ? "fenrus" : "erasmus";
+        if (TreeAgent* peer = findTreeAgentMutable(wf.tree_agents, peer_id)) {
+            peer->status = wf.run_mode == TeamRunMode::Full || wf.run_mode == TeamRunMode::Simple
+                ? "supervising"
+                : "waiting";
+        }
+        result.normalized_phase_on_restore = true;
+        return true;
+    };
+
+    if (reopen_failed_validation()) {
+        return result;
+    }
+
     if (wf.run_mode == TeamRunMode::Full &&
         wf.workers_launched &&
         (wf.phase == Phase::Synthesis || wf.phase == Phase::Validation)) {
@@ -1642,6 +1815,23 @@ SessionRestoreService::ReplayRestoreResult SessionRestoreService::replayRestoreS
             wf.oversight_round = 0;
             result.normalized_phase_on_restore = true;
         }
+    }
+
+    if (wf.phase == Phase::Validation &&
+        !wf.validation_result.empty() &&
+        wf.pending_agent_resumes.empty()) {
+        wf.phase = Phase::Complete;
+        wf.oversight_round = 0;
+        for (TreeAgent& agent : wf.tree_agents) {
+            if (agent.role != "leader") {
+                continue;
+            }
+            if (agent.status == "done" || agent.status == "complete") {
+                continue;
+            }
+            agent.status = "complete";
+        }
+        result.normalized_phase_on_restore = true;
     }
 
     if (wf.phase == Phase::Complete &&
@@ -1746,6 +1936,7 @@ void SessionRestoreService::refreshRecentRestoreEntries(RefreshContext context) 
 
     const auto entry_from_state_file = [&](const std::filesystem::path& state_path)
         -> std::optional<RecentRestoreEntry> {
+        repairMissingRestoreMainFile(state_path, nullptr);
         std::ifstream input(state_path, std::ios::binary);
         if (!input) {
             return std::nullopt;
@@ -1764,9 +1955,7 @@ void SessionRestoreService::refreshRecentRestoreEntries(RefreshContext context) 
                     loadNamedRestoreSidecar(state_path, payload_sidecars, "runtime_payload");
             }
             if (runtime_payload.has_value() && runtime_payload->is_object()) {
-                for (auto it = runtime_payload->begin(); it != runtime_payload->end(); ++it) {
-                    state[it.key()] = it.value();
-                }
+                mergeRuntimeLivenessPayload(state, *runtime_payload);
             }
             RecentRestoreEntry entry;
             entry.state_path = state_path;
@@ -1812,6 +2001,7 @@ void SessionRestoreService::refreshRecentRestoreEntries(RefreshContext context) 
         if (entry.state_path.empty()) {
             return std::nullopt;
         }
+        repairMissingRestoreMainFile(entry.state_path, &entry);
         if (entry.session_title.empty() || entry.saved_at.empty() ||
             entry.phase.empty() || entry.project_path.empty() || entry.run_dir.empty()) {
             if (auto refreshed = entry_from_state_file(entry.state_path)) {
@@ -1958,7 +2148,7 @@ json SessionRestoreService::buildRestorableSessionState(const PersistContext& co
                {"shutdown_state", shutdown_snapshot ? "clean" : "running"},
                {"shutdown_snapshot", shutdown_snapshot},
                {"shutdown_reason", context.wf.shutdown_reason},
-               {"phase", context.current_phase_label ? context.current_phase_label() : std::string{}},
+               {"phase", workflowPhaseLabel(context.wf.phase)},
                {"team_mode", teamRunModeWireValue(context.wf.run_mode)},
                {"current_task", context.wf.current_task_utf8},
                {"session_title", context.wf.session_title},
@@ -2358,7 +2548,6 @@ void SessionRestoreService::writeRestorableSessionState(const PersistWriteContex
                                 "shutdown_state",
                                 "shutdown_snapshot",
                                 "shutdown_reason",
-                                "phase",
                                 "startup_tick",
                                 "last_activity_tick",
                                 "last_activity_event",
@@ -2378,6 +2567,9 @@ void SessionRestoreService::writeRestorableSessionState(const PersistWriteContex
             runtime_liveness_payload[key] = *it;
             main_state.erase(it);
         }
+        const std::string persisted_phase = workflowPhaseLabel(context.wf.phase);
+        main_state["phase"] = persisted_phase;
+        runtime_liveness_payload["phase"] = persisted_phase;
         if (!runtime_liveness_payload.empty()) {
             const auto path = restoreSidecarPath(target_state_path, "runtime_liveness_payload");
             writeJsonAtomic(path, runtime_liveness_payload, -1);
@@ -2467,7 +2659,9 @@ void SessionRestoreService::writeRestorableSessionState(const PersistWriteContex
                         {"run_dir", archived_run_dir.u8string()},
                         {"session_title", context.wf.session_title},
                         {"task_excerpt", tailExcerpt(context.wf.current_task_utf8, 180)},
-                        {"phase", context.phase_label},
+                        {"phase",
+                         runtime_liveness_payload.value("phase",
+                                                        workflowPhaseLabel(context.wf.phase))},
                         {"saved_at", runtime_liveness_payload.value("saved_at", std::string{})},
                         {"project_path", context.wf.target_project_path},
                         {"session_pid", currentProcessIdPortable()},

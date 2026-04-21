@@ -478,6 +478,107 @@ TEST(TeamWorkflowControllerTest, AgentExecutionEndsWithFenrusValidation) {
     EXPECT_TRUE(team_app::startsWith(delegate.dispatches.back().tag, "fenrus-validation"));
 }
 
+TEST(TeamWorkflowControllerTest, SimpleExecutionEndsWithFenrusValidationStatus) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.run_mode = TeamRunMode::Simple;
+    wf.current_task_utf8 = "Review the restore result.";
+    wf.simple_execution_agent = "erasmus";
+    wf.simple_supervisor_agent = "fenrus";
+    wf.validation_agent_id = "fenrus";
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "working"),
+        makeAgent("fenrus", "Fenrus", "leader", "supervising"),
+    };
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.handleCompletedPrompt(
+        "erasmus",
+        "simple-execution-erasmus",
+        "Restore path repaired and verified.");
+
+    EXPECT_EQ(wf.phase, Phase::Validation);
+    EXPECT_EQ(wf.validation_agent_id, "fenrus");
+    ASSERT_FALSE(delegate.dispatches.empty());
+    EXPECT_EQ(delegate.dispatches.back().agent_id, "fenrus");
+    EXPECT_TRUE(team_app::startsWith(delegate.dispatches.back().tag, "fenrus-validation"));
+    ASSERT_NE(team_app::findTreeAgent(wf.tree_agents, "erasmus"), nullptr);
+    ASSERT_NE(team_app::findTreeAgent(wf.tree_agents, "fenrus"), nullptr);
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "erasmus")->status, "awaiting_review");
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "fenrus")->status, "reviewing");
+}
+
+TEST(TeamWorkflowControllerTest, AgentValidationFailReopensExecutionForErasmus) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Validation;
+    wf.run_mode = TeamRunMode::Agent;
+    wf.current_task_utf8 = "Finalize the restored summary.";
+    wf.synthesis_result = "Initial final result.";
+    wf.synthesis_agent_id = "erasmus";
+    wf.validation_agent_id = "fenrus";
+    wf.last_completed_response["erasmus"] = "Initial final result.";
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "reviewing"),
+        makeAgent("fenrus", "Fenrus", "leader", "reviewing"),
+    };
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.handleCompletedPrompt(
+        "fenrus",
+        "fenrus-validation",
+        "I checked the repo output and the summary is missing the test result.\nVERDICT: FAIL\nFOLLOW_UP: NONE");
+
+    EXPECT_EQ(wf.phase, Phase::Execution);
+    ASSERT_FALSE(delegate.dispatches.empty());
+    EXPECT_EQ(delegate.dispatches.back().agent_id, "erasmus");
+    EXPECT_TRUE(team_app::startsWith(delegate.dispatches.back().tag, "validation-rework-erasmus"));
+    ASSERT_NE(team_app::findTreeAgent(wf.tree_agents, "erasmus"), nullptr);
+    ASSERT_NE(team_app::findTreeAgent(wf.tree_agents, "fenrus"), nullptr);
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "erasmus")->status, "working");
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "fenrus")->status, "waiting");
+}
+
+TEST(TeamWorkflowControllerTest, FullValidationFailReopensSynthesisForErasmus) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Validation;
+    wf.run_mode = TeamRunMode::Full;
+    wf.current_task_utf8 = "Finalize the team result.";
+    wf.synthesis_result = "Initial synthesis.";
+    wf.synthesis_agent_id = "erasmus";
+    wf.validation_agent_id = "fenrus";
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "supervising"),
+        makeAgent("fenrus", "Fenrus", "leader", "reviewing"),
+        makeAgent("worker-1", "Worker 1", "worker", "done"),
+    };
+    wf.worker_finished["worker-1"] = true;
+    wf.last_completed_response["worker-1"] = "Worker output";
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.handleCompletedPrompt(
+        "fenrus",
+        "fenrus-validation",
+        "The final synthesis ignored the worker evidence.\nVERDICT: FAIL\nFOLLOW_UP: NONE");
+
+    EXPECT_EQ(wf.phase, Phase::Synthesis);
+    ASSERT_FALSE(delegate.dispatches.empty());
+    EXPECT_EQ(delegate.dispatches.back().agent_id, "erasmus");
+    EXPECT_TRUE(team_app::startsWith(delegate.dispatches.back().tag, "validation-rework-erasmus"));
+    ASSERT_NE(team_app::findTreeAgent(wf.tree_agents, "erasmus"), nullptr);
+    ASSERT_NE(team_app::findTreeAgent(wf.tree_agents, "fenrus"), nullptr);
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "erasmus")->status, "synthesizing");
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "fenrus")->status, "supervising");
+}
+
 TEST(TeamWorkflowControllerTest, RedirectGuardDoesNotResetOnInstructionTextAlone) {
     TeamWorkflowState wf;
     wf.phase = Phase::Execution;

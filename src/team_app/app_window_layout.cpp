@@ -9,6 +9,7 @@
 namespace {
 
 using team_app::flattenTreeAgents;
+using team_app::trimCopy;
 
 std::wstring controlText(HWND hwnd) {
     int len = GetWindowTextLengthW(hwnd);
@@ -78,6 +79,33 @@ HTREEITEM findTreeItemById(HWND tree, HTREEITEM item, const std::string& id) {
         item = TreeView_GetNextSibling(tree, item);
     }
     return nullptr;
+}
+
+std::wstring utf8ToWideLayout(const std::string& text) {
+    if (text.empty()) {
+        return {};
+    }
+    int len = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0);
+    if (len <= 0) {
+        return {};
+    }
+    std::wstring buffer(static_cast<size_t>(len), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, buffer.data(), len);
+    buffer.resize(static_cast<size_t>(std::max(len - 1, 0)));
+    return buffer;
+}
+
+std::wstring shortStatusBadge(const std::string& status) {
+    const std::string normalized = trimCopy(status);
+    if (normalized == "planning") return L"[Plan]";
+    if (normalized == "working" || normalized == "execution") return L"[Work]";
+    if (normalized == "reviewing" || normalized == "awaiting_review") return L"[Review]";
+    if (normalized == "supervising") return L"[Lead]";
+    if (normalized == "waiting") return L"[Wait]";
+    if (normalized == "complete") return L"[Done]";
+    if (normalized == "error") return L"[Err]";
+    if (normalized == "paused") return L"[Pause]";
+    return normalized.empty() ? L"[Idle]" : L"[Run]";
 }
 
 }  // namespace
@@ -276,13 +304,15 @@ void AppWindow::onSize(int w, int h) {
     SendMessageW(tab_ctrl_, TCM_SETITEMSIZE, 0, MAKELPARAM(144, 32));
     SendMessageW(agent_tab_ctrl_, TCM_SETITEMSIZE, 0, MAKELPARAM(132, 30));
     refreshContentZOrder();
-    updateTerminalSelection();
+    if (current_tab_ == 1) {
+        queueTerminalSelectionRefresh(true);
+    }
 
     // Re-enable drawing and repaint only the controls that are actually
     // visible. A full parent + all-children redraw fixes stale regions but
     // also makes edit controls flicker.
     SendMessageW(hwnd_, WM_SETREDRAW, TRUE, 0);
-    RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME);
+    InvalidateRect(hwnd_, nullptr, FALSE);
     invalidateVisibleControl(app_icon_badge_);
     invalidateVisibleControl(session_title_label_);
     invalidateVisibleControl(restore_button_);
@@ -352,7 +382,7 @@ void AppWindow::showTab(int index) {
 
     if (terminals) {
         syncTerminalTabs();
-        updateTerminalSelection();
+        updateTerminalSelection(true);
     }
 
     SendMessageW(tab_ctrl_, WM_SETREDRAW, TRUE, 0);
@@ -361,7 +391,7 @@ void AppWindow::showTab(int index) {
     }
     SendMessageW(hwnd_, WM_SETREDRAW, TRUE, 0);
 
-    RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME);
+    InvalidateRect(hwnd_, nullptr, FALSE);
     invalidateVisibleControl(status_bar_);
     invalidateCurrentTabControls();
     refreshContentZOrder();
@@ -411,19 +441,28 @@ void AppWindow::syncTerminalTabs() {
         for (size_t i = 0; i < flat.size(); ++i) {
             const auto& agent = *flat[i];
             terminal_tab_order_.push_back(agent.id);
+            std::wstring caption = agent.label + L" " + shortStatusBadge(derivedVisibleStatus(agent.id));
             TCITEMW item{};
             item.mask = TCIF_TEXT;
-            item.pszText = const_cast<wchar_t*>(agent.label.c_str());
+            item.pszText = caption.data();
             TabCtrl_InsertItem(agent_tab_ctrl_, static_cast<int>(i), &item);
         }
         SendMessageW(agent_tab_ctrl_, WM_SETREDRAW, TRUE, 0);
         InvalidateRect(agent_tab_ctrl_, nullptr, FALSE);
     }
 
+    for (size_t i = 0; i < flat.size() && i < terminal_tab_order_.size(); ++i) {
+        const auto& agent = *flat[i];
+        std::wstring caption = agent.label + L" " + shortStatusBadge(derivedVisibleStatus(agent.id));
+        TCITEMW item{};
+        item.mask = TCIF_TEXT;
+        item.pszText = caption.data();
+        TabCtrl_SetItem(agent_tab_ctrl_, static_cast<int>(i), &item);
+    }
+
     if (selected_terminal_agent_id_.empty() && !terminal_tab_order_.empty()) {
         selected_terminal_agent_id_ = terminal_tab_order_.front();
     }
-    updateTerminalSelection();
 }
 
 void AppWindow::selectAgent(const std::string& agent_id, bool switch_to_terminal) {
@@ -449,7 +488,7 @@ void AppWindow::selectAgent(const std::string& agent_id, bool switch_to_terminal
         showTab(1);
     } else {
         syncTerminalTabs();
-        updateTerminalSelection();
+        updateTerminalSelection(true);
     }
 
     if (console_wrapper_mode_ && console_runtime_connected_ && !suppress_console_selection_sync_) {
@@ -466,7 +505,7 @@ void AppWindow::selectAgent(const std::string& agent_id, bool switch_to_terminal
     }
 }
 
-void AppWindow::updateTerminalSelection() {
+void AppWindow::updateTerminalSelection(bool defer_expensive_refresh) {
     if (!agent_tab_ctrl_) {
         return;
     }
@@ -489,7 +528,22 @@ void AppWindow::updateTerminalSelection() {
     terminal_view_.setBuffer(proc ? &proc->terminal : nullptr);
     terminal_view_.invalidate();
     setWindowTextIfChanged(terminal_meta_label_, buildTerminalMetaText(selected_terminal_agent_id_));
-    renderSelectedTerminalReadable();
+    if (defer_expensive_refresh && current_tab_ == 1) {
+        std::wstring label = utf8ToWideLayout(selected_terminal_agent_id_);
+        if (const TreeAgent* agent = findTreeAgent(wf_.tree_agents, selected_terminal_agent_id_)) {
+            label = agent->label;
+        }
+        terminal_placeholder_document_.clear();
+        terminal_placeholder_document_.appendLine(L"READABLE TERMINAL VIEW", kAccent, true);
+        terminal_placeholder_document_.appendLine(
+            L"Loading " + label + L" terminal timeline...",
+            kDimText,
+            false);
+        readable_terminal_view_.setModel(&terminal_placeholder_document_);
+        queueTerminalSelectionRefresh(true);
+    } else if (current_tab_ == 1) {
+        renderSelectedTerminalReadable();
+    }
     refreshTerminalPresentationVisibility();
     EnableWindow(terminal_mode_combo_, !selected_terminal_agent_id_.empty());
     EnableWindow(terminal_trace_check_, !selected_terminal_agent_id_.empty());
@@ -528,9 +582,18 @@ void AppWindow::updateTerminalSelection() {
     }
 
     if (proc && proc->isInteractive() && terminal_view_.hwnd()) {
-        short cols = static_cast<short>(std::max(40, terminal_view_.visibleCols()));
-        short rows = static_cast<short>(std::max(10, terminal_view_.visibleRows()));
-        resizeRuntimeSession(selected_terminal_agent_id_, cols, rows);
+        if (defer_expensive_refresh || current_tab_ != 1) {
+            queueTerminalSelectionRefresh(true);
+        } else {
+            short cols = static_cast<short>(std::max(40, terminal_view_.visibleCols()));
+            short rows = static_cast<short>(std::max(10, terminal_view_.visibleRows()));
+            const auto requested = std::make_pair(cols, rows);
+            auto it = terminal_last_requested_size_by_agent_.find(selected_terminal_agent_id_);
+            if (it == terminal_last_requested_size_by_agent_.end() || it->second != requested) {
+                terminal_last_requested_size_by_agent_[selected_terminal_agent_id_] = requested;
+                resizeRuntimeSession(selected_terminal_agent_id_, cols, rows);
+            }
+        }
     }
 }
 

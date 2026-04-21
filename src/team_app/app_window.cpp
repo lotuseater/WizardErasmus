@@ -82,6 +82,7 @@ constexpr wchar_t kClassName[] = L"WizardTeamApp";
 constexpr size_t kMeaningfulSupervisorProgressBytes = 200;
 constexpr UINT WM_DEFERRED_STARTUP = WM_APP + 0x31;
 constexpr UINT WM_DEFERRED_CONSOLE_UI_APPLY = WM_APP + 0x32;
+constexpr UINT WM_DEFERRED_TERMINAL_REFRESH = WM_APP + 0x33;
 // kEranaId — now in team_types.h
 constexpr unsigned long long kSidebarArtFrameMs = 1400ULL;
 
@@ -1579,9 +1580,9 @@ void drawOwnerTab(const DRAWITEMSTRUCT* dis) {
     TabCtrl_GetItem(dis->hwndItem, dis->itemID, &item);
 
     const bool selected = (dis->itemState & ODS_SELECTED) != 0;
-    COLORREF fill = selected ? RGB(28, 36, 52) : RGB(16, 20, 30);
-    COLORREF border = selected ? RGB(76, 120, 180) : RGB(50, 58, 74);
-    COLORREF text = selected ? RGB(242, 246, 252) : RGB(140, 154, 176);
+    COLORREF fill = selected ? RGB(42, 56, 82) : RGB(16, 20, 30);
+    COLORREF border = selected ? RGB(255, 196, 88) : RGB(50, 58, 74);
+    COLORREF text = selected ? RGB(255, 250, 228) : RGB(156, 170, 194);
     if ((dis->itemState & ODS_DISABLED) != 0) {
         text = RGB(100, 100, 100);
     }
@@ -1590,10 +1591,15 @@ void drawOwnerTab(const DRAWITEMSTRUCT* dis) {
     drawFrame(dis->hDC, rc, fill, border);
     if (selected) {
         RECT glow = rc;
-        glow.bottom = glow.top + 3;
+        glow.bottom = glow.top + 4;
         HBRUSH glow_br = CreateSolidBrush(RGB(255, 196, 88));
         FillRect(dis->hDC, &glow, glow_br);
         DeleteObject(glow_br);
+        RECT accent = rc;
+        accent.right = accent.left + 5;
+        HBRUSH accent_br = CreateSolidBrush(RGB(86, 168, 255));
+        FillRect(dis->hDC, &accent, accent_br);
+        DeleteObject(accent_br);
     }
     SetBkMode(dis->hDC, TRANSPARENT);
     SetTextColor(dis->hDC, text);
@@ -1605,7 +1611,8 @@ void drawOwnerTab(const DRAWITEMSTRUCT* dis) {
     if (control_font) {
         old_font = static_cast<HFONT>(SelectObject(dis->hDC, control_font));
     }
-    DrawTextW(dis->hDC, caption, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    InflateRect(&rc, -8, 0);
+    DrawTextW(dis->hDC, caption, -1, &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     if (old_font) {
         SelectObject(dis->hDC, old_font);
     }
@@ -2921,6 +2928,10 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         console_ui_apply_deferred_for_move_size_ = false;
         flushPendingConsoleUiState(true);
         flushDeferredUiRefreshes(current_tab_ == 2);
+        return 0;
+    case WM_DEFERRED_TERMINAL_REFRESH:
+        terminal_refresh_posted_ = false;
+        flushDeferredTerminalSelectionRefresh();
         return 0;
     case WM_INITIAL_REPAINT:
         RedrawWindow(hwnd_, nullptr, nullptr,
@@ -4684,7 +4695,7 @@ LRESULT AppWindow::onNotify(NMHDR* nmhdr) {
         if (index >= 0 && index < static_cast<int>(terminal_tab_order_.size())) {
             selected_terminal_agent_id_ = terminal_tab_order_[static_cast<size_t>(index)];
             selected_agent_id_ = selected_terminal_agent_id_;
-            updateTerminalSelection();
+            updateTerminalSelection(true);
             if (HTREEITEM item = findTreeItemById(tree_view_, TreeView_GetRoot(tree_view_), selected_agent_id_)) {
                 suppress_tree_selection_ = true;
                 TreeView_SelectItem(tree_view_, item);
@@ -5051,6 +5062,10 @@ void AppWindow::flushDeferredUiWorkAfterMoveSize() {
         !console_ui_apply_deferred_for_move_size_) {
         console_ui_apply_deferred_for_move_size_ = true;
         PostMessageW(hwnd_, WM_DEFERRED_CONSOLE_UI_APPLY, 0, 0);
+    }
+    if (terminal_selection_dirty_ && !terminal_refresh_posted_) {
+        terminal_refresh_posted_ = true;
+        PostMessageW(hwnd_, WM_DEFERRED_TERMINAL_REFRESH, 0, 0);
     }
     if (deferred_resume_poll_) {
         deferred_resume_poll_ = false;
@@ -6700,7 +6715,7 @@ void AppWindow::onTerminalAgentRouted(const std::string& agent_id) {
         selected_terminal_agent_id_ = agent_id;
     }
     syncTerminalTabs();
-    updateTerminalSelection();
+    updateTerminalSelection(current_tab_ == 1);
 }
 void AppWindow::spawnWorkers(const std::string& erasmusPlan) {
     ctrl_.spawnWorkers(erasmusPlan);
@@ -7193,6 +7208,7 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     selected_terminal_agent_id_.clear();
     terminal_tab_order_.clear();
     terminal_readable_cache_.clear();
+    terminal_last_requested_size_by_agent_.clear();
     wf_.last_restore_state_persist_tick = 0;
     setSummaryPlaceholderText(L"Waiting for the current team run to finish.");
     renderSelectedTerminalReadable();
@@ -7264,7 +7280,7 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     selected_terminal_agent_id_ = "erasmus";
     refreshTree();
     syncTerminalTabs();
-    updateTerminalSelection();
+    updateTerminalSelection(false);
 
     addChatLine(L"System", L"Creating team for: " + task, kDimText, true);
     if (wf_.erana_enabled) {
@@ -7974,10 +7990,13 @@ void AppWindow::applyConsoleSnapshot(const nlohmann::json& snapshot) {
         console_last_applied_tree_payload_ = tree_payload;
         refreshTree();
         syncTerminalTabs();
+        if (current_tab_ == 1) {
+            updateTerminalSelection(true);
+        }
     }
     if (selection_payload != console_last_applied_selection_payload_) {
         console_last_applied_selection_payload_ = selection_payload;
-        updateTerminalSelection();
+        updateTerminalSelection(current_tab_ == 1);
     }
     suppress_console_selection_sync_ = false;
     syncSingleAgentTerminalMirror();
@@ -8012,7 +8031,7 @@ void AppWindow::applyConsoleTerminalSnapshots(const nlohmann::json& terminals) {
     }
     syncSingleAgentTerminalMirror();
     if (current_tab_ == 1) {
-        renderSelectedTerminalReadable();
+        queueTerminalSelectionRefresh(false);
     }
 }
 
@@ -9381,6 +9400,16 @@ void AppWindow::queueTerminalTabsRefresh() {
     terminal_tabs_dirty_ = true;
 }
 
+void AppWindow::queueTerminalSelectionRefresh(bool include_runtime_resize) {
+    terminal_selection_dirty_ = true;
+    terminal_runtime_resize_dirty_ = terminal_runtime_resize_dirty_ || include_runtime_resize;
+    if (in_move_size_loop_ || terminal_refresh_posted_) {
+        return;
+    }
+    terminal_refresh_posted_ = true;
+    PostMessageW(hwnd_, WM_DEFERRED_TERMINAL_REFRESH, 0, 0);
+}
+
 void AppWindow::markSummaryDirty() {
     summary_dirty_ = true;
 }
@@ -9394,10 +9423,50 @@ void AppWindow::flushDeferredUiRefreshes(bool force_summary) {
         syncTerminalTabs();
         terminal_tabs_dirty_ = false;
     }
+    if (terminal_selection_dirty_) {
+        flushDeferredTerminalSelectionRefresh();
+    }
     if (force_summary || summary_dirty_) {
         ensureSummaryVisibleContent();
         summary_dirty_ = false;
     }
+}
+
+void AppWindow::flushDeferredTerminalSelectionRefresh() {
+    if (!terminal_selection_dirty_) {
+        return;
+    }
+    if (current_tab_ != 1 && !terminal_runtime_resize_dirty_) {
+        return;
+    }
+
+    const std::string target_agent = selected_terminal_agent_id_;
+    const bool should_resize = terminal_runtime_resize_dirty_;
+    terminal_selection_dirty_ = false;
+    terminal_runtime_resize_dirty_ = false;
+
+    if (current_tab_ == 1) {
+        renderSelectedTerminalReadable();
+    }
+
+    if (!should_resize || target_agent.empty()) {
+        return;
+    }
+
+    AgentProcess* proc = latestProcessForAgent(target_agent);
+    if (!proc || !proc->isInteractive() || !terminal_view_.hwnd()) {
+        return;
+    }
+
+    const short cols = static_cast<short>(std::max(40, terminal_view_.visibleCols()));
+    const short rows = static_cast<short>(std::max(10, terminal_view_.visibleRows()));
+    const auto requested = std::make_pair(cols, rows);
+    auto it = terminal_last_requested_size_by_agent_.find(target_agent);
+    if (it != terminal_last_requested_size_by_agent_.end() && it->second == requested) {
+        return;
+    }
+    terminal_last_requested_size_by_agent_[target_agent] = requested;
+    resizeRuntimeSession(target_agent, cols, rows);
 }
 
 bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_path, bool interactive_request) {
@@ -9722,12 +9791,11 @@ bool AppWindow::applyLoadedRestoreState(team_app::SessionRestoreService::Restore
 
     refreshTree();
     syncTerminalTabs();
-    updateTerminalSelection();
+    updateTerminalSelection(current_tab_ == 1);
     if (current_tab_ < 0 || current_tab_ > 2) {
         current_tab_ = 0;
     }
     showTab(current_tab_);
-    renderSelectedTerminalReadable();
     if (wf_.phase == Phase::Complete) {
         renderSummaryView();
     } else {

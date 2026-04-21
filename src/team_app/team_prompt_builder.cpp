@@ -416,6 +416,40 @@ std::string buildFinalValidationPrompt(const TeamWorkflowState& wf, const std::s
         erana_advisory;
 }
 
+std::string buildValidationReworkPrompt(const TeamWorkflowState& wf,
+                                        const std::string& agent_id,
+                                        const std::string& latest_result,
+                                        const std::string& validation_feedback) {
+    const bool full_mode = wf.run_mode == TeamRunMode::Full;
+    const std::string agent_identity = promptIdentityForAgent(agent_id);
+    const std::vector<std::string> advisory_scopes =
+        full_mode ? std::vector<std::string>{ "task", "synthesis", agent_id }
+                  : std::vector<std::string>{ "task", agent_id };
+    const std::string advisory = buildOptionalEranaAdvisory(wf, advisory_scopes);
+
+    if (full_mode) {
+        return
+            "You are " + agent_identity + " inside Wizard Team App. "
+            "Fenrus rejected the current final synthesis, so the run is reopening for correction. "
+            "Revise the synthesis using the validation feedback below. "
+            "If the feedback exposes missing or weak worker output, issue the minimum necessary corrective work through the normal team workflow before returning a revised synthesis. "
+            "Do not ignore the validation findings or simply restate the previous answer.\n\n"
+            + buildOriginalTaskBlock(wf) + "\n\n"
+            "Previous synthesis:\n" + latest_result + "\n\n"
+            "Worker outputs:\n" + buildWorkerResultsSummary(wf) + "\n\n"
+            "Fenrus validation feedback:\n" + validation_feedback + advisory;
+    }
+
+    return
+        "You are " + agent_identity + " inside Wizard Team App. "
+        "Fenrus rejected the current final result, so you need to improve the work before the run can finish. "
+        "Use the validation feedback below to correct the result directly, re-check the relevant files or outputs, and return one revised final result. "
+        "Do not only describe what you would change; actually produce the corrected result.\n\n"
+        + buildOriginalTaskBlock(wf) + "\n\n"
+        "Previous result:\n" + latest_result + "\n\n"
+        "Fenrus validation feedback:\n" + validation_feedback + advisory;
+}
+
 std::string buildOptionalEranaAdvisory(const TeamWorkflowState& wf,
                                        const std::vector<std::string>& scopes) {
     if (!wf.erana_enabled) return {};

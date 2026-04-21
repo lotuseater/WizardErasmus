@@ -1111,6 +1111,7 @@ TEST(SessionRestoreServiceTest, PersistWritesBulkyPayloadSidecarsAndLoadsThemBac
     team_app::SessionRestoreService service;
     team_app::TeamWorkflowState wf;
     wf.session_id = "sess-sidecars";
+    wf.phase = team_app::Phase::Execution;
     wf.current_task_utf8 = "Persist hot metadata separately from bulky payloads.";
     wf.session_title = "Sidecar Restore";
     wf.project_summary = "This project summary should live in a sidecar.";
@@ -1386,6 +1387,231 @@ TEST(SessionRestoreServiceTest, RefreshRecentRestoreEntriesReadsSavedAtFromRunti
     EXPECT_EQ(it->shutdown_state, "running");
 }
 
+TEST(SessionRestoreServiceTest,
+     LoadRestoreStatePrefersArchivedNonIdlePhaseOverIdleRuntimeLivenessSidecar) {
+    const auto dir = uniqueTempDir("wizard_session_restore_phase_merge_load");
+    const ScopedEnvVar run_root_env("WIZARD_TEAM_APP_RUN_ARTIFACT_ROOT", dir.string());
+    const auto run_dir = dir / "runs" / "session";
+    const auto state_path = run_dir / "session_restore.json";
+
+    team_app::SessionRestoreService service;
+    team_app::TeamWorkflowState wf;
+    wf.session_id = "sess-phase-merge-load";
+    wf.phase = team_app::Phase::Validation;
+    wf.current_task_utf8 = "Preserve archived restore phase when runtime liveness is stale.";
+    wf.session_title = "Phase Merge Load";
+    wf.validation_result = "Validation already ran.";
+
+    EmptyHost host;
+    std::mutex chat_mutex;
+    const std::map<std::string, LaunchProfile> agent_overrides;
+    const std::optional<LaunchPreset> fenrus_launcher_override = std::nullopt;
+    const LaunchProfile default_profile{};
+    service.persistRestorableSessionState({
+        .wf = wf,
+        .host = host,
+        .chat_mutex = chat_mutex,
+        .agent_overrides = agent_overrides,
+        .fenrus_launcher_override = fenrus_launcher_override,
+        .fenrus_launcher_follows_shared_profile = false,
+        .run_artifact_dir = run_dir,
+        .restore_state_path = state_path,
+        .default_profile = default_profile,
+        .current_tab = 0,
+        .current_session_chat_start_index = 0,
+        .selected_agent_id = "erasmus",
+        .selected_terminal_agent_id = "erasmus",
+        .terminal_show_low_signal = false,
+        .chat_input_text = {},
+        .terminal_input_text = {},
+        .current_phase_label = [] { return std::string("idle"); },
+        .launch_profile_to_json = [](const LaunchProfile&) { return json::object(); },
+        .resolve_agent_id_for_session = [](std::string_view session_id) {
+            return std::string(session_id);
+        },
+    }, false);
+
+    const json persisted = readJsonFileForTest(state_path);
+    const auto runtime_liveness_path = std::filesystem::u8path(
+        persisted["payload_sidecars"]["runtime_liveness_payload"].value("path", std::string{}));
+    json runtime_liveness_payload = readJsonFileForTest(runtime_liveness_path);
+    runtime_liveness_payload["phase"] = "idle";
+    std::ofstream runtime_liveness_output(runtime_liveness_path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(runtime_liveness_output.is_open());
+    runtime_liveness_output << runtime_liveness_payload.dump(2);
+    runtime_liveness_output.close();
+
+    const auto restored = service.loadRestoreState({
+        .state_path = state_path,
+        .fallback_session_id = "fallback-phase-load",
+        .current_tick_ms = 12345,
+        .erana_enabled = false,
+        .derive_session_title = {},
+        .launch_profile_from_json = [](const json&) { return LaunchProfile{}; },
+        .is_recoverable_failed_turn = [](std::string_view) { return false; },
+    });
+    ASSERT_TRUE(restored.has_value());
+    EXPECT_EQ(restored->wf.phase, team_app::Phase::Validation);
+}
+
+TEST(SessionRestoreServiceTest,
+     RefreshRecentRestoreEntriesPrefersArchivedNonIdlePhaseOverIdleRuntimeLivenessSidecar) {
+    const auto dir = uniqueTempDir("wizard_session_restore_phase_merge_recent");
+    const ScopedEnvVar run_root_env("WIZARD_TEAM_APP_RUN_ARTIFACT_ROOT", dir.string());
+    const auto run_dir = dir / "runs" / "session";
+    const auto state_path = run_dir / "session_restore.json";
+
+    team_app::SessionRestoreService service;
+    team_app::TeamWorkflowState wf;
+    wf.session_id = "sess-phase-merge-recent";
+    wf.phase = team_app::Phase::Validation;
+    wf.current_task_utf8 = "Keep archived phase in recent sessions when runtime liveness is stale.";
+    wf.session_title = "Phase Merge Recent";
+    wf.target_project_path = "C:/repo/team";
+    wf.validation_result = "Validation already ran.";
+
+    EmptyHost host;
+    std::mutex chat_mutex;
+    const std::map<std::string, LaunchProfile> agent_overrides;
+    const std::optional<LaunchPreset> fenrus_launcher_override = std::nullopt;
+    const LaunchProfile default_profile{};
+    service.persistRestorableSessionState({
+        .wf = wf,
+        .host = host,
+        .chat_mutex = chat_mutex,
+        .agent_overrides = agent_overrides,
+        .fenrus_launcher_override = fenrus_launcher_override,
+        .fenrus_launcher_follows_shared_profile = false,
+        .run_artifact_dir = run_dir,
+        .restore_state_path = state_path,
+        .default_profile = default_profile,
+        .current_tab = 0,
+        .current_session_chat_start_index = 0,
+        .selected_agent_id = "erasmus",
+        .selected_terminal_agent_id = "erasmus",
+        .terminal_show_low_signal = false,
+        .chat_input_text = {},
+        .terminal_input_text = {},
+        .current_phase_label = [] { return std::string("idle"); },
+        .launch_profile_to_json = [](const LaunchProfile&) { return json::object(); },
+        .resolve_agent_id_for_session = [](std::string_view session_id) {
+            return std::string(session_id);
+        },
+    }, false);
+
+    const json persisted = readJsonFileForTest(state_path);
+    const auto runtime_liveness_path = std::filesystem::u8path(
+        persisted["payload_sidecars"]["runtime_liveness_payload"].value("path", std::string{}));
+    json runtime_liveness_payload = readJsonFileForTest(runtime_liveness_path);
+    runtime_liveness_payload["phase"] = "idle";
+    std::ofstream runtime_liveness_output(runtime_liveness_path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(runtime_liveness_output.is_open());
+    runtime_liveness_output << runtime_liveness_payload.dump(2);
+    runtime_liveness_output.close();
+
+    team_app::TeamWorkflowState refresh_wf;
+    bool fallback_scanned = false;
+    service.refreshRecentRestoreEntries({
+        .wf = refresh_wf,
+        .recent_restore_fallback_scanned = fallback_scanned,
+        .derive_session_title = [](const std::string& task, const std::string&) {
+            return task;
+        },
+    });
+
+    const auto it = std::find_if(refresh_wf.recent_restore_entries.begin(),
+                                 refresh_wf.recent_restore_entries.end(),
+                                 [&](const team_app::RecentRestoreEntry& entry) {
+                                     return entry.session_id == "sess-phase-merge-recent";
+                                 });
+    ASSERT_NE(it, refresh_wf.recent_restore_entries.end());
+    EXPECT_EQ(it->phase, "validation");
+}
+
+TEST(SessionRestoreServiceTest,
+     ReplayRestoreSessionsNormalizesFinishedValidationWithoutPendingResumesToComplete) {
+    team_app::SessionRestoreService service;
+    team_app::SessionRestoreService::RestoreData data;
+    data.wf.run_mode = team_app::TeamRunMode::Simple;
+    data.wf.phase = team_app::Phase::Validation;
+    data.wf.validation_result = "Fenrus approved the restored result.";
+    data.wf.tree_agents = {
+        {"erasmus", L"Erasmus", "leader", "done", {}},
+        {"fenrus", L"Fenrus", "leader", "waiting", {}},
+    };
+
+    int parse_calls = 0;
+    int ensure_calls = 0;
+    const auto result = service.replayRestoreSessions({
+        .data = data,
+        .current_tick_ms = 0,
+        .restore_runtime_session = nullptr,
+        .resolve_agent_id_for_session = nullptr,
+        .is_recoverable_failed_turn = nullptr,
+        .parse_validation_follow_up_task =
+            [&parse_calls](std::string_view validation) {
+                ++parse_calls;
+                EXPECT_EQ(validation, "Fenrus approved the restored result.");
+                return std::string{};
+            },
+        .ensure_validation_follow_up_indicator =
+            [&ensure_calls](std::string validation, std::string_view follow_up) {
+                ++ensure_calls;
+                EXPECT_TRUE(follow_up.empty());
+                return validation + "\nFOLLOW_UP: NONE";
+            },
+    });
+
+    EXPECT_TRUE(result.normalized_phase_on_restore);
+    EXPECT_EQ(data.wf.phase, team_app::Phase::Complete);
+    ASSERT_NE(team_app::findTreeAgent(data.wf.tree_agents, "erasmus"), nullptr);
+    ASSERT_NE(team_app::findTreeAgent(data.wf.tree_agents, "fenrus"), nullptr);
+    EXPECT_EQ(team_app::findTreeAgent(data.wf.tree_agents, "erasmus")->status, "done");
+    EXPECT_EQ(team_app::findTreeAgent(data.wf.tree_agents, "fenrus")->status, "complete");
+    EXPECT_EQ(parse_calls, 1);
+    EXPECT_EQ(ensure_calls, 1);
+    EXPECT_EQ(data.wf.validation_result,
+              "Fenrus approved the restored result.\nFOLLOW_UP: NONE");
+}
+
+TEST(SessionRestoreServiceTest,
+     ReplayRestoreSessionsReopensFailedSimpleValidationIntoPendingRework) {
+    team_app::SessionRestoreService service;
+    team_app::SessionRestoreService::RestoreData data;
+    data.wf.run_mode = team_app::TeamRunMode::Simple;
+    data.wf.phase = team_app::Phase::Complete;
+    data.wf.simple_execution_agent = "erasmus";
+    data.wf.simple_supervisor_agent = "fenrus";
+    data.wf.synthesis_agent_id = "erasmus";
+    data.wf.synthesis_result = "Initial result";
+    data.wf.validation_result = "Missing artifact.\nVERDICT: FAIL\nFOLLOW_UP: NONE";
+    data.wf.tree_agents = {
+        {"erasmus", L"Erasmus", "leader", "complete", {}},
+        {"fenrus", L"Fenrus", "leader", "complete", {}},
+    };
+
+    const auto result = service.replayRestoreSessions({
+        .data = data,
+        .current_tick_ms = 4242,
+        .restore_runtime_session = nullptr,
+        .resolve_agent_id_for_session = nullptr,
+        .is_recoverable_failed_turn = nullptr,
+        .parse_validation_follow_up_task = parseValidationFollowUpTask,
+        .ensure_validation_follow_up_indicator = ensureValidationFollowUpIndicator,
+    });
+
+    EXPECT_TRUE(result.normalized_phase_on_restore);
+    EXPECT_EQ(data.wf.phase, team_app::Phase::Execution);
+    EXPECT_TRUE(data.wf.validation_result.empty());
+    ASSERT_TRUE(data.wf.pending_agent_resumes.contains("erasmus"));
+    EXPECT_EQ(data.wf.pending_agent_resumes.at("erasmus").tag, "validation-rework-erasmus");
+    EXPECT_EQ(data.wf.pending_agent_resumes.at("erasmus").queued_tick, 4242u);
+    ASSERT_NE(team_app::findTreeAgent(data.wf.tree_agents, "erasmus"), nullptr);
+    ASSERT_NE(team_app::findTreeAgent(data.wf.tree_agents, "fenrus"), nullptr);
+    EXPECT_EQ(team_app::findTreeAgent(data.wf.tree_agents, "erasmus")->status, "paused");
+    EXPECT_EQ(team_app::findTreeAgent(data.wf.tree_agents, "fenrus")->status, "supervising");
+}
+
 TEST(SessionRestoreServiceTest, RefreshRecentRestoreEntriesKeepsDistinctSessionsWhenLivePathIsReused) {
     const auto dir = uniqueTempDir("wizard_session_restore_recent_archived");
     const ScopedEnvVar run_root_env("WIZARD_TEAM_APP_RUN_ARTIFACT_ROOT", dir.string());
@@ -1486,6 +1712,106 @@ TEST(SessionRestoreServiceTest, RefreshRecentRestoreEntriesKeepsDistinctSessions
     EXPECT_TRUE(session_ids.contains(mythos_wf.session_id));
     EXPECT_NE(refresh_wf.recent_restore_entries[0].state_path,
               refresh_wf.recent_restore_entries[1].state_path);
+}
+
+TEST(SessionRestoreServiceTest, RefreshRecentRestoreEntriesRepairsMissingArchivedMainStateFromSidecars) {
+    const auto dir = uniqueTempDir("wizard_session_restore_recent_repair");
+    const ScopedEnvVar run_root_env("WIZARD_TEAM_APP_RUN_ARTIFACT_ROOT", dir.string());
+    const auto live_run_dir = dir / "_auto_console" / "runs";
+    const auto live_state_path = live_run_dir / "session_restore.json";
+
+    team_app::SessionRestoreService service;
+    EmptyHost host;
+    std::mutex chat_mutex;
+    const std::map<std::string, LaunchProfile> agent_overrides;
+    const std::optional<LaunchPreset> fenrus_launcher_override = std::nullopt;
+    const LaunchProfile default_profile{};
+
+    team_app::TeamWorkflowState wf;
+    wf.session_id = "_auto_console_16960_20260421_160445";
+    wf.phase = team_app::Phase::Execution;
+    wf.current_task_utf8 = "Please study C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos";
+    wf.session_title = "OpenMythos";
+    wf.target_project_path = "C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos";
+    wf.pending_agent_resumes["erasmus"] = team_app::PendingResume{
+        .prompt = "resume prompt",
+        .tag = "validation-rework-erasmus",
+        .detail = "resume detail",
+        .automatic_retry = true,
+        .queued_tick = 1,
+    };
+    wf.chat_lines.push_back({L"Erasmus", L"Chat survives in sidecars", 0u, false});
+    wf.tree_agents = {
+        {"erasmus", L"Erasmus", "leader", "working", {}},
+        {"fenrus", L"Fenrus", "leader", "supervising", {}},
+    };
+
+    service.persistRestorableSessionState({
+        .wf = wf,
+        .host = host,
+        .chat_mutex = chat_mutex,
+        .agent_overrides = agent_overrides,
+        .fenrus_launcher_override = fenrus_launcher_override,
+        .fenrus_launcher_follows_shared_profile = false,
+        .run_artifact_dir = live_run_dir,
+        .restore_state_path = live_state_path,
+        .default_profile = default_profile,
+        .current_tab = 0,
+        .current_session_chat_start_index = 0,
+        .selected_agent_id = "erasmus",
+        .selected_terminal_agent_id = "erasmus",
+        .terminal_show_low_signal = false,
+        .chat_input_text = {},
+        .terminal_input_text = {},
+        .current_phase_label = [] { return std::string("execution"); },
+        .launch_profile_to_json = [](const LaunchProfile&) { return json::object(); },
+        .resolve_agent_id_for_session = [](std::string_view session_id) {
+            return std::string(session_id);
+        },
+    }, false);
+
+    const json recent_before = readJsonFileForTest(dir / "recent_sessions.json");
+    ASSERT_TRUE(recent_before.is_array());
+    ASSERT_EQ(recent_before.size(), 1u);
+    const auto archived_state_path = std::filesystem::u8path(
+        recent_before[0].value("state_path", std::string{}));
+    ASSERT_FALSE(archived_state_path.empty());
+    ASSERT_TRUE(std::filesystem::exists(archived_state_path));
+
+    std::filesystem::remove(archived_state_path);
+    ASSERT_FALSE(std::filesystem::exists(archived_state_path));
+    ASSERT_TRUE(std::filesystem::exists(
+        archived_state_path.parent_path() / "session_restore.pending_resumes_payload.json"));
+
+    team_app::TeamWorkflowState refresh_wf;
+    bool fallback_scanned = false;
+    service.refreshRecentRestoreEntries({
+        .wf = refresh_wf,
+        .recent_restore_fallback_scanned = fallback_scanned,
+        .derive_session_title = [](const std::string& task, const std::string&) {
+            return task;
+        },
+    });
+
+    ASSERT_TRUE(std::filesystem::exists(archived_state_path));
+    ASSERT_EQ(refresh_wf.recent_restore_entries.size(), 1u);
+    EXPECT_EQ(refresh_wf.recent_restore_entries[0].phase, "execution");
+    EXPECT_EQ(refresh_wf.recent_restore_entries[0].project_path,
+              "C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos");
+
+    const auto restored = service.loadRestoreState({
+        .state_path = archived_state_path,
+        .fallback_session_id = "fallback-repair",
+        .current_tick_ms = 12345,
+        .erana_enabled = false,
+        .derive_session_title = {},
+        .launch_profile_from_json = [](const json&) { return LaunchProfile{}; },
+        .is_recoverable_failed_turn = [](std::string_view) { return false; },
+    });
+    ASSERT_TRUE(restored.has_value());
+    EXPECT_EQ(restored->wf.phase, team_app::Phase::Execution);
+    ASSERT_TRUE(restored->wf.pending_agent_resumes.contains("erasmus"));
+    EXPECT_EQ(restored->wf.pending_agent_resumes.at("erasmus").tag, "validation-rework-erasmus");
 }
 
 TEST(SessionRestoreServiceTest, SnapshotUsesBeaconInstanceIdsForSelfAndActiveInstances) {
@@ -1704,7 +2030,7 @@ TEST(SessionRestoreServiceTest, ReplayRestoreSessionsNormalizesCompletedRestoreW
               "Validation approved the delivery.\nFOLLOW_UP: NONE");
 }
 
-TEST(SessionRestoreServiceTest, ReplayRestoreSessionsSkipsCompletedFollowUpParsingOutsideCompletePhase) {
+TEST(SessionRestoreServiceTest, ReplayRestoreSessionsNormalizesFinishedValidationThenParsesFollowUp) {
     team_app::SessionRestoreService service;
     team_app::SessionRestoreService::RestoreData data;
     data.wf.phase = team_app::Phase::Validation;
@@ -1730,10 +2056,13 @@ TEST(SessionRestoreServiceTest, ReplayRestoreSessionsSkipsCompletedFollowUpParsi
             },
     });
 
-    EXPECT_EQ(parse_calls, 0);
-    EXPECT_EQ(ensure_calls, 0);
-    EXPECT_TRUE(result.restored_follow_up_task.empty());
-    EXPECT_EQ(data.wf.validation_result, "Validation approved the delivery.");
+    EXPECT_TRUE(result.normalized_phase_on_restore);
+    EXPECT_EQ(data.wf.phase, team_app::Phase::Complete);
+    EXPECT_EQ(parse_calls, 1);
+    EXPECT_EQ(ensure_calls, 1);
+    EXPECT_EQ(result.restored_follow_up_task, "status after restore");
+    EXPECT_EQ(data.wf.validation_result,
+              "Validation approved the delivery.\nFOLLOW_UP: status after restore");
 }
 
 TEST(SessionRestoreServiceTest, ReplayRestoreSessionsRecoversConcreteFollowUpTaskFromValidationSummary) {
