@@ -960,7 +960,15 @@ bool ConsoleShell::restoreSessionFromPath(const std::filesystem::path& path,
         const auto replay = restore_service_.replayRestoreSessions({
             .data = *data,
             .current_tick_ms = steadyTickMs(),
-            .restore_runtime_session = {},
+            .restore_runtime_session = [this](const nlohmann::json& state) {
+                if (!host_) {
+                    return std::string{};
+                }
+                auto restored = host_->restoreSession(state);
+                return restored.ok() && restored.session
+                    ? std::string(restored.session->id())
+                    : std::string{};
+            },
             .resolve_agent_id_for_session = resolve_restored_agent_id,
             .is_recoverable_failed_turn = [](std::string_view) { return false; },
             .parse_validation_follow_up_task = [](std::string_view response) {
@@ -987,6 +995,12 @@ bool ConsoleShell::restoreSessionFromPath(const std::filesystem::path& path,
         refreshRecentRestoreEntries();
         const bool has_live_runtime_sessions = host_ && !host_->allSessions().empty();
         const bool has_substantive_restore_state = hasSubstantiveRestoredWorkflowState(wf_);
+        const bool should_repair_restored_workflow =
+            has_substantive_restore_state &&
+            (wf_.phase == Phase::Planning ||
+             wf_.phase == Phase::Execution ||
+             wf_.phase == Phase::Synthesis ||
+             wf_.phase == Phase::Validation);
         const bool needs_task_restart =
             !has_live_runtime_sessions &&
             !has_substantive_restore_state &&
@@ -1000,10 +1014,7 @@ bool ConsoleShell::restoreSessionFromPath(const std::filesystem::path& path,
             startTask(task);
             return true;
         }
-        if (!has_live_runtime_sessions &&
-            wf_.pending_agent_resumes.empty() &&
-            has_substantive_restore_state &&
-            (wf_.phase == Phase::Planning || wf_.phase == Phase::Execution)) {
+        if (should_repair_restored_workflow) {
             stage = "repair";
             ctrl_.ensureCriticalReviewTurnsActive();
             ctrl_.ensurePhaseCriticalTurnActive();
@@ -1685,6 +1696,9 @@ std::string ConsoleShell::buildSnapshotJson() {
         .open_incident_count = ctrl_.countOpenStateAuditIssues(),
         .sidebar_art_enabled = false,
         .sidebar_art_frame = 0,
+        .status_for_agent = [this](const std::string& agent_id, const std::string&) {
+            return agentDerivedVisibleStatus(agent_id);
+        },
         .profile_for_agent = [this](const std::string& agent_id) {
             return resolvedProfileForAgent(agent_id);
         },
@@ -2414,6 +2428,22 @@ void ConsoleShell::markAgentTerminationHandled(const std::string& agent_id) {
 }
 
 std::string ConsoleShell::agentDerivedVisibleStatus(const std::string& agent_id) const {
+    if (agent_id.empty()) {
+        return "waiting";
+    }
+    if (wf_.pending_agent_resumes.contains(agent_id)) {
+        return "paused";
+    }
+    if (isLeaderId(agent_id)) {
+        if (!host_) {
+            return ctrl_.leaderBaselineStatus(agent_id);
+        }
+        runtime::Session* session = host_->findLatestSessionByPrefix(agent_id);
+        if (session && session->awaitingResponse()) {
+            return "working";
+        }
+        return ctrl_.leaderBaselineStatus(agent_id);
+    }
     if (!host_) return "unknown";
     runtime::Session* session = host_->findLatestSessionByPrefix(agent_id);
     if (!session) return "waiting";
@@ -2423,6 +2453,38 @@ std::string ConsoleShell::agentDerivedVisibleStatus(const std::string& agent_id)
 }
 
 std::string ConsoleShell::agentVisibleStatusReason(const std::string& agent_id) const {
+    if (agent_id.empty()) {
+        return {};
+    }
+    if (wf_.pending_agent_resumes.contains(agent_id)) {
+        return "paused turn is queued for resume";
+    }
+    if (isLeaderId(agent_id)) {
+        runtime::Session* session = host_ ? host_->findLatestSessionByPrefix(agent_id) : nullptr;
+        if (session && session->awaitingResponse()) {
+            return "awaiting response";
+        }
+        const std::string baseline = ctrl_.leaderBaselineStatus(agent_id);
+        if (baseline == "planning") {
+            return "preparing the team plan";
+        }
+        if (baseline == "reviewing") {
+            return "blocking review is in progress";
+        }
+        if (baseline == "synthesizing") {
+            return "synthesizing worker results";
+        }
+        if (baseline == "supervising") {
+            return "overseeing active worker lanes";
+        }
+        if (baseline == "awaiting_review") {
+            return "waiting for blocking review";
+        }
+        if (baseline == "complete") {
+            return "workflow is complete";
+        }
+        return "no active turn";
+    }
     if (!host_) return {};
     runtime::Session* session = host_->findLatestSessionByPrefix(agent_id);
     if (!session) return "no session";
@@ -2443,11 +2505,15 @@ void ConsoleShell::refreshRecentRestoreEntries() {
 }
 
 void ConsoleShell::requestResumePendingAgentPrompts(const std::string&, bool) {
-    for (auto& [agent_id, pending] : wf_.pending_agent_resumes) {
-        dispatchPromptToRuntime(agent_id, pending.prompt, pending.tag,
-                                "worker", wf_.target_project_path, false, false);
+    std::map<std::string, PendingResume> remaining;
+    for (const auto& [agent_id, pending] : wf_.pending_agent_resumes) {
+        if (!dispatchPromptToRuntime(agent_id, pending.prompt, pending.tag,
+                                     "worker", wf_.target_project_path, false, false)) {
+            remaining.emplace(agent_id, pending);
+        }
     }
-    wf_.pending_agent_resumes.clear();
+    wf_.pending_agent_resumes = std::move(remaining);
+    persistVisibleStateSoon(true);
 }
 
 bool ConsoleShell::agentNeedsRecoveryAttention(const std::string& agent_id) const {

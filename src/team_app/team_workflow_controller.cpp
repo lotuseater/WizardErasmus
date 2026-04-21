@@ -257,6 +257,101 @@ bool isNonBlockingLeaderSupervisionTag(const std::string& agent_id, const std::s
     return startsWith(tag, "oversight-") || startsWith(tag, "leader-note-");
 }
 
+std::string normalizedLifecycleStatus(std::string value) {
+    return toLowerCopy(trimCopy(std::move(value)));
+}
+
+bool isPreExecutionLifecycleStatus(const std::string& value) {
+    const std::string normalized = normalizedLifecycleStatus(value);
+    return normalized == "ready" ||
+           normalized == "planning" ||
+           normalized == "blocked" ||
+           normalized == "pending" ||
+           normalized == "pending_review";
+}
+
+std::string workstreamLifecycleStatusForAgent(const TeamWorkflowState& state,
+                                              const std::string& agent_id) {
+    for (const auto& [workstream_id, workstream] : state.workstreams) {
+        (void)workstream_id;
+        if (workstream.agent_id == agent_id) {
+            return workstream.meta.status;
+        }
+    }
+    return {};
+}
+
+std::string taskLifecycleStatusForAgent(const TeamWorkflowState& state,
+                                        const std::string& agent_id) {
+    for (const auto& [task_id, task] : state.task_nodes) {
+        (void)task_id;
+        if (task.agent_id == agent_id) {
+            return task.meta.status;
+        }
+    }
+    return {};
+}
+
+bool completedResultIsReviewable(const TeamWorkflowState& state,
+                                 const std::string& subject_id) {
+    if (!state.last_completed_response.contains(subject_id)) {
+        return false;
+    }
+    if (!isPrimaryWorkerId(subject_id) && !isSubworkerId(subject_id)) {
+        return false;
+    }
+
+    const std::string workstream_status = workstreamLifecycleStatusForAgent(state, subject_id);
+    const std::string task_status = taskLifecycleStatusForAgent(state, subject_id);
+
+    if (isPrimaryWorkerId(subject_id)) {
+        const bool has_lifecycle_status = !workstream_status.empty() || !task_status.empty();
+        auto subplan_it = state.worker_subplan_states.find(subject_id);
+        if (subplan_it != state.worker_subplan_states.end() &&
+            has_lifecycle_status &&
+            !subplan_it->second.execute_directly &&
+            !subplan_it->second.subworkers_launched) {
+            return false;
+        }
+        if (!workstream_status.empty() && isPreExecutionLifecycleStatus(workstream_status)) {
+            return false;
+        }
+        if (!task_status.empty() && isPreExecutionLifecycleStatus(task_status)) {
+            return false;
+        }
+        return true;
+    }
+
+    if (!task_status.empty() && isPreExecutionLifecycleStatus(task_status)) {
+        return false;
+    }
+    return true;
+}
+
+bool completionReviewStateContradictsExecutionStage(const TeamWorkflowState& state,
+                                                    const std::string& subject_id) {
+    if (state.worker_finished.contains(subject_id) && state.worker_finished.at(subject_id)) {
+        return true;
+    }
+    const std::string workstream_status = workstreamLifecycleStatusForAgent(state, subject_id);
+    const std::string task_status = taskLifecycleStatusForAgent(state, subject_id);
+    if (isPrimaryWorkerId(subject_id)) {
+        return (!workstream_status.empty() && isPreExecutionLifecycleStatus(workstream_status)) ||
+               (!task_status.empty() && isPreExecutionLifecycleStatus(task_status));
+    }
+    if (isSubworkerId(subject_id)) {
+        return !task_status.empty() && isPreExecutionLifecycleStatus(task_status);
+    }
+    return false;
+}
+
+void clearCompletionReviewTracking(TeamWorkflowState& state,
+                                  const std::string& subject_id) {
+    state.completion_review_states.erase(subject_id);
+    state.review_recovery_next_tick.erase(subject_id);
+    state.review_recovery_attempts.erase(subject_id);
+}
+
 void configureTopLevelExecutionShape(TeamWorkflowState& state,
                                      WorkflowDelegate* delegate,
                                      TeamRunMode run_mode) {
@@ -2075,8 +2170,7 @@ void TeamWorkflowController::startCompletionReview(const std::string& subject_id
     if (subject_id.empty()) {
         return;
     }
-    auto result_it = s_.last_completed_response.find(subject_id);
-    if (result_it == s_.last_completed_response.end()) {
+    if (!completedResultIsReviewable(s_, subject_id)) {
         return;
     }
 
@@ -2116,6 +2210,25 @@ void TeamWorkflowController::startCompletionReview(const std::string& subject_id
 
     upsertCompletionReviewGate(subject_id, true, "pending",
                                "waiting for the blocking completion reviewer");
+
+    if (const auto workstream_id = workstreamIdForAgent(subject_id); !workstream_id.empty()) {
+        auto ws_it = s_.workstreams.find(workstream_id);
+        if (ws_it != s_.workstreams.end()) {
+            ws_it->second.accepted = false;
+            ws_it->second.meta.status = "reviewing";
+            ws_it->second.meta.updated_tick =
+                delegate_ ? delegate_->currentTickMs() : ws_it->second.meta.updated_tick;
+            ws_it->second.meta.latest_rationale = "waiting for blocking completion review";
+        }
+    }
+    if (const auto task_id = taskNodeIdForAgent(subject_id); !task_id.empty()) {
+        auto task_it = s_.task_nodes.find(task_id);
+        if (task_it != s_.task_nodes.end()) {
+            task_it->second.meta.status = "reviewing";
+            task_it->second.meta.updated_tick =
+                delegate_ ? delegate_->currentTickMs() : task_it->second.meta.updated_tick;
+        }
+    }
 
     std::string prompt = buildCompletionReviewPrompt(s_, subject_id, state.primary_reviewer, &state);
     routePromptToAgent(
@@ -2877,13 +2990,15 @@ bool TeamWorkflowController::ensureCompletionReviewActive(const std::string& sub
         return false;
     }
     if (s_.worker_finished[subject_id]) {
-        s_.completion_review_states.erase(subject_id);
-        s_.review_recovery_next_tick.erase(subject_id);
-        s_.review_recovery_attempts.erase(subject_id);
+        clearCompletionReviewTracking(s_, subject_id);
         return true;
     }
     if (!s_.last_completed_response.contains(subject_id)) {
         return false;
+    }
+    if (completionReviewStateContradictsExecutionStage(s_, subject_id)) {
+        clearCompletionReviewTracking(s_, subject_id);
+        return true;
     }
 
     // Exponential cooldown to avoid burning tokens on repeated recovery dispatches.
@@ -3172,6 +3287,7 @@ bool TeamWorkflowController::ensureCriticalReviewTurnsActive() {
     }
 
     std::vector<std::string> stale_reviews;
+    std::vector<std::string> impossible_reviews;
     std::vector<std::string> missing_reviews;
     std::vector<std::string> review_subjects;
     review_subjects.reserve(s_.completion_review_states.size());
@@ -3179,12 +3295,22 @@ bool TeamWorkflowController::ensureCriticalReviewTurnsActive() {
         review_subjects.push_back(subject_id);
         if (s_.worker_finished[subject_id]) {
             stale_reviews.push_back(subject_id);
+            continue;
+        }
+        if (completionReviewStateContradictsExecutionStage(s_, subject_id)) {
+            impossible_reviews.push_back(subject_id);
         }
     }
     for (const auto& subject_id : stale_reviews) {
-        s_.completion_review_states.erase(subject_id);
-        s_.review_recovery_next_tick.erase(subject_id);
-        s_.review_recovery_attempts.erase(subject_id);
+        clearCompletionReviewTracking(s_, subject_id);
+        changed = true;
+    }
+    for (const auto& subject_id : impossible_reviews) {
+        clearCompletionReviewTracking(s_, subject_id);
+        delegate_->onStateAuditIssue(
+            "Recovered Impossible Completion Review State",
+            "Cleared the stale completion-review state for `" + subject_id +
+                "` because the restored/live workflow had no reviewable completed execution for that subject.");
         changed = true;
     }
 
@@ -3216,13 +3342,8 @@ bool TeamWorkflowController::ensureCriticalReviewTurnsActive() {
             delegate_->agentHasActiveOrPendingTurn(subject_id)) {
             continue;
         }
-        // Skip workers that are still in the subplan review flow — their
-        // last_completed_response holds the subplan text, not a final result.
-        if (isPrimaryWorkerId(subject_id)) {
-            auto sp_it = s_.worker_subplan_states.find(subject_id);
-            if (sp_it != s_.worker_subplan_states.end() && !sp_it->second.subworkers_launched) {
-                continue;
-            }
+        if (!completedResultIsReviewable(s_, subject_id)) {
+            continue;
         }
         missing_reviews.push_back(subject_id);
     }
@@ -3240,6 +3361,12 @@ bool TeamWorkflowController::ensureCriticalReviewTurnsActive() {
     }
     for (const auto& subject_id : review_subjects) {
         changed = ensureCompletionReviewActive(subject_id) || changed;
+    }
+
+    if (!impossible_reviews.empty() &&
+        s_.run_mode == TeamRunMode::Full &&
+        s_.phase == Phase::Execution) {
+        scheduleExecutionWork("state_audit_review_repair");
     }
 
     return changed;
@@ -3787,6 +3914,7 @@ bool TeamWorkflowController::repairInconsistentAgentStates(StateAuditTrigger) {
 
         s_.worker_finished[worker_id] = false;
         s_.last_completed_response.erase(worker_id);
+        clearCompletionReviewTracking(s_, worker_id);
         if (const auto workstream_id = workstreamIdForAgent(worker_id); !workstream_id.empty()) {
             auto ws_it = s_.workstreams.find(workstream_id);
             if (ws_it != s_.workstreams.end()) {

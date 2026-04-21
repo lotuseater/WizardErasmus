@@ -2750,6 +2750,13 @@ bool AgentProcess::restoreState(const nlohmann::json& state) {
                 });
             }
         }
+        if (state.contains("current_run_task") && state["current_run_task"].is_object()) {
+            queuedTasks_.push_front(QueuedTask{
+                state["current_run_task"].value("prompt", std::string{}),
+                state["current_run_task"].value("tag", std::string{}),
+                state["current_run_task"].value("resume_context", true),
+            });
+        }
 
         failedRun_.reset();
         if (state.contains("failed_run") && state["failed_run"].is_object()) {

@@ -18,6 +18,29 @@ TEST(TeamAppAgentProcessTest, FinalizeFinishedExecRunWithoutQueuedWorkMarksDone)
     EXPECT_FALSE(process.hasFinishedRun());
 }
 
+TEST(TeamAppAgentProcessTest, RestoreStateRequeuesCurrentRunTaskForResume) {
+    AgentProcess process;
+    process.codexExecTransport_ = true;
+
+    nlohmann::json state = {
+        {"id", "worker-2"},
+        {"role", "worker"},
+        {"status", "running"},
+        {"current_run_task",
+         {
+             {"prompt", "continue this task"},
+             {"tag", "worker-2-task-5"},
+             {"resume_context", true},
+         }},
+    };
+
+    ASSERT_TRUE(process.restoreState(state));
+    ASSERT_FALSE(process.currentRunTask_.has_value());
+    ASSERT_EQ(process.queuedTasks_.size(), 1u);
+    EXPECT_EQ(process.queuedTasks_.front().tag, "worker-2-task-5");
+    EXPECT_EQ(process.queuedTasks_.front().prompt, "continue this task");
+}
+
 #else
 
 TEST(TeamAppAgentProcessTest, SkippedOnNonWindows) {

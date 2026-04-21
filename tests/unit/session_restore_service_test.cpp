@@ -204,6 +204,16 @@ public:
             {"output_buffer", snapshot_.output_buffer},
             {"raw_output_buffer", snapshot_.raw_output_buffer},
         };
+        if (!snapshot_.queued_turns.empty()) {
+            json queued = json::array();
+            for (const auto& turn : snapshot_.queued_turns) {
+                queued.push_back({
+                    {"prompt", turn.prompt},
+                    {"tag", turn.tag},
+                });
+            }
+            state["queued_tasks"] = std::move(queued);
+        }
         if (snapshot_.current_run_turn.has_value()) {
             state["current_run_task"] = {
                 {"prompt", snapshot_.current_run_turn->prompt},
@@ -782,6 +792,10 @@ TEST(SessionRestoreServiceTest, PersistRestorableSessionStateSanitizesInvalidUtf
     snapshot.status = team_app::runtime::SessionStatus::Running;
     snapshot.output_buffer = invalid_utf8;
     snapshot.raw_output_buffer = invalid_utf8;
+    snapshot.current_run_turn = team_app::runtime::QueuedTurn{
+        .prompt = invalid_utf8,
+        .tag = invalid_utf8,
+    };
 
     MutableHost host;
     host.add(std::move(snapshot));
@@ -1135,6 +1149,10 @@ TEST(SessionRestoreServiceTest, PersistWritesBulkyPayloadSidecarsAndLoadsThemBac
     snapshot.label = L"Worker 1";
     snapshot.status = team_app::runtime::SessionStatus::Running;
     snapshot.output_buffer = "worker output";
+    snapshot.current_run_turn = team_app::runtime::QueuedTurn{
+        .prompt = "continue",
+        .tag = "follow-up",
+    };
     host.add(std::move(snapshot));
 
     std::mutex chat_mutex;
@@ -1245,6 +1263,74 @@ TEST(SessionRestoreServiceTest, PersistWritesBulkyPayloadSidecarsAndLoadsThemBac
     EXPECT_EQ(restored->wf.chat_lines.front().text, L"Large chat payload line");
     ASSERT_EQ(restored->session_states.size(), 1u);
     EXPECT_EQ(restored->wf.project_summary, "This project summary should live in a sidecar.");
+}
+
+TEST(SessionRestoreServiceTest, PersistRestorableSessionStateSkipsInertRuntimeSessions) {
+    const auto dir = uniqueTempDir("wizard_session_restore_skip_inert_processes");
+    const ScopedEnvVar run_root_env("WIZARD_TEAM_APP_RUN_ARTIFACT_ROOT", dir.string());
+    const auto run_dir = dir / "runs" / "session";
+    const auto state_path = run_dir / "session_restore.json";
+
+    team_app::SessionRestoreService service;
+    team_app::TeamWorkflowState wf;
+    wf.session_id = "sess-skip-inert-processes";
+    wf.phase = team_app::Phase::Execution;
+    wf.current_task_utf8 = "Persist only actionable runtime sessions.";
+    wf.session_title = "Skip Inert Runtime Sessions";
+
+    MutableHost host;
+    team_app::runtime::SessionSnapshot inert_fenrus;
+    inert_fenrus.id = "fenrus";
+    inert_fenrus.role = "leader";
+    inert_fenrus.label = L"Fenrus";
+    inert_fenrus.status = team_app::runtime::SessionStatus::Running;
+    inert_fenrus.output_buffer = "old review shell";
+    host.add(std::move(inert_fenrus));
+
+    team_app::runtime::SessionSnapshot actionable_worker;
+    actionable_worker.id = "worker-1-session";
+    actionable_worker.role = "worker";
+    actionable_worker.label = L"Worker 1";
+    actionable_worker.status = team_app::runtime::SessionStatus::Running;
+    actionable_worker.current_run_turn = team_app::runtime::QueuedTurn{
+        .prompt = "Finish worker 1 task",
+        .tag = "worker-1-task-1",
+        .resume_context = true,
+    };
+    host.add(std::move(actionable_worker));
+
+    std::mutex chat_mutex;
+    service.persistRestorableSessionState({
+        .wf = wf,
+        .host = host,
+        .chat_mutex = chat_mutex,
+        .agent_overrides = {},
+        .fenrus_launcher_override = std::nullopt,
+        .fenrus_launcher_follows_shared_profile = true,
+        .run_artifact_dir = run_dir,
+        .restore_state_path = state_path,
+        .default_profile = LaunchProfile{},
+        .current_tab = 0,
+        .current_session_chat_start_index = 0,
+        .selected_agent_id = "worker-1",
+        .selected_terminal_agent_id = "worker-1",
+        .terminal_show_low_signal = false,
+        .chat_input_text = {},
+        .terminal_input_text = {},
+        .current_phase_label = [] { return std::string("execution"); },
+        .launch_profile_to_json = [](const LaunchProfile&) { return json::object(); },
+        .resolve_agent_id_for_session = [](std::string_view process_id) {
+            return process_id == "worker-1-session" ? std::string("worker-1") : std::string(process_id);
+        },
+    }, false);
+
+    const json persisted = readJsonFileForTest(state_path);
+    const auto process_path = std::filesystem::u8path(
+        persisted["payload_sidecars"]["processes"].value("path", std::string{}));
+    const json process_payload = readJsonFileForTest(process_path);
+    ASSERT_TRUE(process_payload.is_array());
+    ASSERT_EQ(process_payload.size(), 1u);
+    EXPECT_EQ(process_payload.front().value("id", std::string{}), "worker-1-session");
 }
 
 TEST(SessionRestoreServiceTest, PersistSkipsUnchangedSidecarWrites) {
@@ -2100,6 +2186,68 @@ TEST(SessionRestoreServiceTest, SnapshotUsesBeaconInstanceIdsForSelfAndActiveIns
     std::filesystem::remove_all(temp_root, ec);
 }
 
+TEST(SessionRestoreServiceTest, BuildSnapshotUsesStatusOverrideForLeaderExecutionView) {
+    team_app::SessionRestoreService service;
+    team_app::TeamWorkflowState wf;
+    wf.run_mode = team_app::TeamRunMode::Full;
+    wf.phase = team_app::Phase::Execution;
+    wf.workers_launched = true;
+    wf.active_worker_count = 2;
+    wf.session_id = "sess-override";
+    wf.current_task_utf8 = "Inspect live state";
+    wf.tree_agents = {
+        {"erasmus", L"Erasmus", "leader", "waiting", {
+            {"worker-1", L"Worker 1", "worker", "working", {}},
+            {"worker-2", L"Worker 2", "worker", "working", {}},
+        }},
+        {"fenrus", L"Fenrus", "leader", "waiting", {}},
+    };
+
+    EmptyHost host;
+    const json actual = json::parse(service.buildSnapshot({
+        .wf = wf,
+        .host = host,
+        .hwnd_value = 44,
+        .current_tab = 0,
+        .phase_label = "execution",
+        .prompt_text = "Prompt",
+        .window_title = "Wizard Team App",
+        .automation_prefix = "wizard_team_app_status_override",
+        .artifact_dir = std::filesystem::path("/tmp/status-override-artifacts"),
+        .automation_cmd_path = std::filesystem::path("/tmp/status-override-cmd.json"),
+        .automation_resp_path = std::filesystem::path("/tmp/status-override-resp.jsonl"),
+        .run_artifact_dir = std::filesystem::path("/tmp/status-override-run"),
+        .run_log_path = std::filesystem::path("/tmp/status-override-run/log.jsonl"),
+        .restore_state_path = std::filesystem::path("/tmp/status-override-run/session_restore.json"),
+        .default_profile = LaunchProfile{.preset = LaunchPreset::Codex},
+        .status_for_agent = [](const std::string& agent_id, const std::string& fallback) {
+            if (agent_id == "erasmus" || agent_id == "fenrus") {
+                return std::string("supervising");
+            }
+            return fallback;
+        },
+        .profile_for_agent = [](const std::string&) { return LaunchProfile{}; },
+        .provider_for_agent = [](const std::string&, const LaunchProfile&) { return std::string("unused"); },
+        .status_reason_for_agent = [](const std::string& agent_id) {
+            if (agent_id == "erasmus" || agent_id == "fenrus") {
+                return std::string("overseeing active worker lanes");
+            }
+            return std::string("unused");
+        },
+        .approval_state_for_agent = [](const std::string&) { return std::string("unused"); },
+        .launch_profile_to_json = [](const LaunchProfile&) { return json::object(); },
+    }));
+
+    const auto& statuses = actual.at("agent_status_by_agent");
+    const auto& reasons = actual.at("agent_status_reason_by_agent");
+    EXPECT_EQ(statuses.at("erasmus"), "supervising");
+    EXPECT_EQ(statuses.at("fenrus"), "supervising");
+    EXPECT_EQ(statuses.at("worker-1"), "working");
+    EXPECT_EQ(statuses.at("worker-2"), "working");
+    EXPECT_EQ(reasons.at("erasmus"), "overseeing active worker lanes");
+    EXPECT_EQ(reasons.at("fenrus"), "overseeing active worker lanes");
+}
+
 TEST(SessionRestoreServiceTest, ReplayRestoreSessionsSynthesizesPendingResumesAndNormalizesPhase) {
     team_app::SessionRestoreService service;
     team_app::SessionRestoreService::RestoreData data;
@@ -2582,6 +2730,52 @@ TEST(SessionRestoreServiceTest,
     EXPECT_EQ(data.wf.pending_agent_resumes.at("worker-3").queued_tick, 4321u);
     ASSERT_NE(team_app::findTreeAgent(data.wf.tree_agents, "worker-3"), nullptr);
     EXPECT_EQ(team_app::findTreeAgent(data.wf.tree_agents, "worker-3")->status, "done");
+}
+
+TEST(SessionRestoreServiceTest, ReplayRestoreSessionsSkipsInertRuntimeSessionStates) {
+    team_app::SessionRestoreService service;
+    team_app::SessionRestoreService::RestoreData data;
+    data.session_states = {
+        json{
+            {"id", "fenrus"},
+            {"role", "leader"},
+            {"output_buffer", "stale reviewer shell"},
+        },
+        json{
+            {"id", "worker-2-session"},
+            {"role", "worker"},
+            {"current_run_task",
+             {
+                 {"prompt", "Resume worker 2"},
+                 {"tag", "worker-2-task-1"},
+             }},
+        },
+    };
+
+    std::vector<std::string> restored_ids;
+    service.replayRestoreSessions({
+        .data = data,
+        .current_tick_ms = 777,
+        .restore_runtime_session =
+            [&restored_ids](const json& state) {
+                restored_ids.push_back(state.value("id", std::string{}));
+                return state.value("id", std::string{});
+            },
+        .resolve_agent_id_for_session =
+            [](std::string_view process_id) {
+                return process_id == "worker-2-session"
+                    ? std::string("worker-2")
+                    : std::string(process_id);
+            },
+        .is_recoverable_failed_turn = nullptr,
+        .parse_validation_follow_up_task = parseValidationFollowUpTask,
+        .ensure_validation_follow_up_indicator = ensureValidationFollowUpIndicator,
+    });
+
+    ASSERT_EQ(restored_ids.size(), 1u);
+    EXPECT_EQ(restored_ids.front(), "worker-2-session");
+    ASSERT_TRUE(data.wf.pending_agent_resumes.contains("worker-2"));
+    EXPECT_EQ(data.wf.pending_agent_resumes.at("worker-2").tag, "worker-2-task-1");
 }
 
 TEST(SessionRestoreServiceTest, RepairRestoredRuntimeStateRecoversPlanAndNormalizesZombieSessions) {

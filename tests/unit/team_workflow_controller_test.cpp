@@ -1147,6 +1147,46 @@ TEST(TeamWorkflowControllerTest, RepairInconsistentAgentStatesRollsBackSuspiciou
     EXPECT_TRUE(saw_rule);
 }
 
+TEST(TeamWorkflowControllerTest, RepairInconsistentAgentStatesClearsCompletionReviewWhenRollingBackSuspiciousCompletion) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.workers_launched = true;
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "supervising"),
+        makeAgent("worker-1", "Worker 1", "worker", "awaiting_review"),
+        makeAgent("fenrus", "Fenrus", "leader", "reviewing"),
+    };
+    wf.worker_finished["worker-1"] = true;
+    wf.last_completed_response["worker-1"] =
+        "Starting Worker 1 assignment. First, I need to understand the existing codebase structure.";
+    wf.completion_review_states["worker-1"] = CompletionReviewState{
+        .primary_reviewer = "fenrus",
+        .active_review_round = 1,
+    };
+    Workstream ws;
+    ws.id = "workstream-2";
+    ws.agent_id = "worker-1";
+    ws.accepted = true;
+    ws.meta.status = "approved";
+    wf.workstreams[ws.id] = ws;
+
+    MockWorkflowDelegate delegate;
+    delegate.derived_status_by_agent["erasmus"] = "supervising";
+    delegate.derived_status_by_agent["worker-1"] = "paused";
+    delegate.derived_status_by_agent["fenrus"] = "reviewing";
+
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    const bool recovered = controller.repairInconsistentAgentStates(team_app::StateAuditTrigger::Transition);
+
+    EXPECT_TRUE(recovered);
+    EXPECT_FALSE(wf.worker_finished["worker-1"]);
+    EXPECT_FALSE(wf.last_completed_response.contains("worker-1"));
+    EXPECT_FALSE(wf.completion_review_states.contains("worker-1"));
+    EXPECT_EQ(wf.workstreams["workstream-2"].meta.status, "ready");
+}
+
 TEST(TeamWorkflowControllerTest, RepairInconsistentAgentStatesLeavesLegitimateCompletionAlone) {
     TeamWorkflowState wf;
     wf.phase = Phase::Execution;
@@ -1355,6 +1395,70 @@ TEST(TeamWorkflowControllerTest,
     EXPECT_NE(
         delegate.state_audit_reports.front().first.find("Recovered Worker-Done-But-Subworker-In-Review"),
         std::string::npos);
+}
+
+TEST(TeamWorkflowControllerTest,
+     EnsureCriticalReviewTurnsActiveClearsImpossibleRestoredWorkerReviewAndReschedulesExecution) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.run_mode = TeamRunMode::Full;
+    wf.workers_launched = true;
+    wf.active_worker_count = 1;
+    wf.current_task_utf8 = "Restore the worker and keep the workflow moving.";
+    wf.target_project_path = "C:/repo/team";
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "supervising", {
+            makeAgent("worker-1", "Worker 1", "worker", "waiting"),
+        }),
+        makeAgent("fenrus", "Fenrus", "leader", "supervising"),
+    };
+
+    Workstream ws;
+    ws.id = "workstream-2";
+    ws.agent_id = "worker-1";
+    ws.assignment = "Worker 1: own the bounded fix.";
+    ws.execution_contract = "EXECUTION_MODE: DIRECT\n1. Apply the fix.\n2. Verify it.";
+    ws.ready_to_schedule = true;
+    ws.meta.status = "ready";
+    wf.workstreams[ws.id] = ws;
+
+    team_app::TaskNode task;
+    task.id = "task-3";
+    task.agent_id = "worker-1";
+    task.parent_workstream_id = ws.id;
+    task.instruction = ws.execution_contract;
+    task.execution_mode = "direct";
+    task.meta.status = "ready";
+    wf.task_nodes[task.id] = task;
+
+    team_app::WorkerSubplanState state;
+    state.assignment = ws.assignment;
+    state.plan = ws.execution_contract;
+    state.execute_directly = true;
+    state.subworkers_launched = false;
+    wf.worker_subplan_states["worker-1"] = state;
+
+    wf.last_completed_response["worker-1"] = "Old stale partial worker output.";
+    wf.completion_review_states["worker-1"] = CompletionReviewState{
+        .primary_reviewer = "fenrus",
+        .active_review_round = 1,
+    };
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    const bool changed = controller.ensureCriticalReviewTurnsActive();
+
+    EXPECT_TRUE(changed);
+    EXPECT_FALSE(wf.completion_review_states.contains("worker-1"));
+    ASSERT_FALSE(delegate.dispatches.empty());
+    EXPECT_EQ(delegate.dispatches.back().agent_id, "worker-1");
+    EXPECT_TRUE(team_app::startsWith(delegate.dispatches.back().tag, "worker-1-task-"));
+    EXPECT_EQ(wf.workstreams.at("workstream-2").meta.status, "working");
+    EXPECT_EQ(wf.task_nodes.at("task-3").meta.status, "working");
+    ASSERT_NE(team_app::findTreeAgent(wf.tree_agents, "worker-1"), nullptr);
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "worker-1")->status, "working");
 }
 
 TEST(TeamWorkflowControllerTest, RestoreMissingPendingResumeStateRecoversExecAndLegacyTurns) {

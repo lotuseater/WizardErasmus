@@ -49,6 +49,7 @@ public:
         int open_incident_count = 0;
         bool sidebar_art_enabled = false;
         unsigned long long sidebar_art_frame = 0;
+        std::function<std::string(const std::string&, const std::string&)> status_for_agent;
         std::function<LaunchProfile(const std::string&)> profile_for_agent;
         std::function<std::string(const std::string&, const LaunchProfile&)> provider_for_agent;
         std::function<std::string(const std::string&)> status_reason_for_agent;

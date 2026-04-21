@@ -37,6 +37,20 @@ std::optional<json> readJsonFile(const std::filesystem::path& path);
 bool isNonIdlePhaseLabel(std::string_view value);
 void mergeRuntimeLivenessPayload(json& payload, const json& runtime_liveness_payload);
 
+bool hasRestorableQueuedTasks(const json& session_state) {
+    return session_state.contains("queued_tasks") &&
+           session_state["queued_tasks"].is_array() &&
+           !session_state["queued_tasks"].empty();
+}
+
+bool isRestorableRuntimeSessionState(const json& session_state) {
+    return (session_state.contains("current_run_task") &&
+            session_state["current_run_task"].is_object()) ||
+           (session_state.contains("failed_run") &&
+            session_state["failed_run"].is_object()) ||
+           hasRestorableQueuedTasks(session_state);
+}
+
 std::string restoredWorkerStatusFor(const TeamWorkflowState& wf, const std::string& worker_id) {
     if (wf.pending_agent_resumes.contains(worker_id)) {
         return "paused";
@@ -1168,7 +1182,9 @@ std::string SessionRestoreService::buildSnapshot(const SnapshotContext& context)
         for (const auto& agent : agents) {
             const LaunchProfile desired_profile = context.profile_for_agent(agent.id);
             desired_profiles[agent.id] = context.launch_profile_to_json(desired_profile);
-            statuses[agent.id] = agent.status;
+            statuses[agent.id] = context.status_for_agent
+                ? context.status_for_agent(agent.id, agent.status)
+                : agent.status;
             status_reasons[agent.id] = context.status_reason_for_agent(agent.id);
             const bool attention_needed = context.recovery_attention_for_agent
                 ? context.recovery_attention_for_agent(agent.id)
@@ -1878,6 +1894,9 @@ SessionRestoreService::ReplayRestoreResult SessionRestoreService::replayRestoreS
     TeamWorkflowState& wf = context.data.wf;
 
     for (const auto& item : context.data.session_states) {
+        if (!isRestorableRuntimeSessionState(item)) {
+            continue;
+        }
         const std::string serialized_process_id = item.value("id", std::string{});
         std::string process_id = serialized_process_id;
         if (context.restore_runtime_session) {
@@ -2758,6 +2777,9 @@ json SessionRestoreService::buildRestorableSessionState(const PersistContext& co
             continue;
         }
         json session_state = session->snapshotState();
+        if (!isRestorableRuntimeSessionState(session_state)) {
+            continue;
+        }
         const std::string base_id =
             context.resolve_agent_id_for_session
                 ? context.resolve_agent_id_for_session(session->id())

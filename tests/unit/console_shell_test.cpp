@@ -10,6 +10,7 @@
 #include <fstream>
 #include <cstdlib>
 #include <optional>
+#include <set>
 
 namespace {
 
@@ -81,6 +82,174 @@ public:
     void killAll() override {}
     void clearAll() override {}
 };
+
+class RecordingRestoreSession final : public team_app::runtime::Session {
+public:
+    explicit RecordingRestoreSession(nlohmann::json state)
+        : state_(std::move(state)) {
+        snapshot_.id = state_.value("id", std::string{});
+        snapshot_.role = state_.value("role", std::string{});
+        snapshot_.working_directory = state_.value("working_directory", std::string{});
+        snapshot_.status = team_app::runtime::SessionStatus::Running;
+        snapshot_.has_live_process = true;
+        snapshot_.awaiting_response = state_.contains("current_run_task");
+    }
+
+    [[nodiscard]] std::string_view id() const override { return snapshot_.id; }
+    [[nodiscard]] std::string_view role() const override { return snapshot_.role; }
+    [[nodiscard]] const std::wstring& label() const override { return label_; }
+    [[nodiscard]] const team_app::runtime::LaunchProfile& launchProfile() const override {
+        return snapshot_.launch_profile;
+    }
+    [[nodiscard]] team_app::runtime::SessionTransport transport() const override {
+        return team_app::runtime::SessionTransport::StreamJson;
+    }
+    [[nodiscard]] team_app::runtime::SessionStatus status() const override { return snapshot_.status; }
+    [[nodiscard]] std::uint32_t exitCode() const override { return snapshot_.exit_code; }
+    [[nodiscard]] bool isDone() const override {
+        return snapshot_.status == team_app::runtime::SessionStatus::Done;
+    }
+    [[nodiscard]] bool awaitingResponse() const override { return snapshot_.awaiting_response; }
+    [[nodiscard]] bool hasFinishedRun() const override { return snapshot_.has_finished_run; }
+    [[nodiscard]] bool completionHandled() const override { return snapshot_.completion_handled; }
+    [[nodiscard]] bool hasLiveProcess() const override { return snapshot_.has_live_process; }
+    [[nodiscard]] bool serverTurnStarted() const override { return snapshot_.server_turn_started; }
+    [[nodiscard]] std::string providerName() const override { return "codex"; }
+    [[nodiscard]] std::uint64_t runDurationMs() const override { return 0; }
+    [[nodiscard]] std::uint64_t idleDurationMs() const override { return 0; }
+    [[nodiscard]] std::uint64_t serverWaitDurationMs() const override { return 0; }
+    [[nodiscard]] double sampleCpuUsagePercent() const override { return 0.0; }
+    [[nodiscard]] std::string activeTaskTag() const override {
+        if (auto it = state_.find("current_run_task"); it != state_.end() && it->is_object()) {
+            return it->value("tag", std::string{});
+        }
+        return {};
+    }
+
+    [[nodiscard]] team_app::TerminalBuffer* terminalBuffer() override { return nullptr; }
+    [[nodiscard]] const team_app::TerminalBuffer* terminalBuffer() const override { return nullptr; }
+
+    [[nodiscard]] team_app::runtime::OperationResult queuePrompt(
+        const team_app::runtime::PromptRequest& request) override {
+        state_["queued_tasks"] = nlohmann::json::array({
+            {
+                {"prompt", request.prompt},
+                {"tag", request.tag},
+                {"resume_context", request.resume_context},
+            }
+        });
+        snapshot_.queued_turns = {
+            team_app::runtime::QueuedTurn{
+                .prompt = request.prompt,
+                .tag = request.tag,
+                .resume_context = request.resume_context,
+            }
+        };
+        snapshot_.awaiting_response = true;
+        return team_app::runtime::OperationResult::success();
+    }
+    [[nodiscard]] team_app::runtime::OperationResult sendInput(std::string_view, bool) override {
+        return team_app::runtime::OperationResult::success();
+    }
+    [[nodiscard]] team_app::runtime::OperationResult resizeTerminal(int, int) override {
+        return team_app::runtime::OperationResult::success();
+    }
+    [[nodiscard]] team_app::runtime::OperationResult interruptActiveRun(std::string_view, bool) override {
+        return team_app::runtime::OperationResult::success();
+    }
+    [[nodiscard]] team_app::runtime::OperationResult abortStalledRun(std::string_view) override {
+        return team_app::runtime::OperationResult::success();
+    }
+    [[nodiscard]] team_app::runtime::OperationResult applyLaunchProfile(
+        const team_app::runtime::LaunchProfile&) override {
+        return team_app::runtime::OperationResult::success();
+    }
+
+    [[nodiscard]] std::string drainOutput() override { return {}; }
+    [[nodiscard]] std::optional<team_app::runtime::CompletedPrompt> drainCompletedPrompt() override {
+        return std::nullopt;
+    }
+    [[nodiscard]] std::optional<team_app::runtime::FailedTurn> failureState() const override {
+        return std::nullopt;
+    }
+    void clearFailureState() override {}
+    [[nodiscard]] bool finalizeFinishedRun() override { return true; }
+    [[nodiscard]] bool resumeRestoredQueue() override { return true; }
+    void markCompletionHandled(bool handled) override { snapshot_.completion_handled = handled; }
+    void markStatus(team_app::runtime::SessionStatus status) override { snapshot_.status = status; }
+
+    [[nodiscard]] team_app::runtime::SessionSnapshot snapshot() const override { return snapshot_; }
+    [[nodiscard]] nlohmann::json snapshotState() const override { return state_; }
+
+private:
+    nlohmann::json state_;
+    team_app::runtime::SessionSnapshot snapshot_{};
+    std::wstring label_;
+};
+
+class RecordingRestoreHost final : public team_app::runtime::Host {
+public:
+    [[nodiscard]] team_app::runtime::SessionOpenResult createSession(
+        const team_app::runtime::SessionCreateRequest& request) override {
+        nlohmann::json state = {
+            {"id", request.id},
+            {"role", request.role},
+            {"working_directory", request.working_directory},
+        };
+        created_states.push_back(state);
+        if (failing_create_ids.contains(request.id)) {
+            return {nullptr, team_app::runtime::OperationResult::failure("forced create failure")};
+        }
+        sessions_.push_back(std::make_unique<RecordingRestoreSession>(state));
+        return {sessions_.back().get(), team_app::runtime::OperationResult::success()};
+    }
+
+    [[nodiscard]] team_app::runtime::SessionOpenResult restoreSession(
+        const nlohmann::json& state) override {
+        restored_states.push_back(state);
+        sessions_.push_back(std::make_unique<RecordingRestoreSession>(state));
+        return {sessions_.back().get(), team_app::runtime::OperationResult::success()};
+    }
+
+    [[nodiscard]] team_app::runtime::Session* findSession(std::string_view id) override {
+        for (auto& session : sessions_) {
+            if (session->id() == id) {
+                return session.get();
+            }
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] team_app::runtime::Session* findLatestSessionByPrefix(std::string_view prefix) override {
+        for (auto it = sessions_.rbegin(); it != sessions_.rend(); ++it) {
+            if (team_app::startsWith(std::string((*it)->id()), std::string(prefix))) {
+                return it->get();
+            }
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] std::vector<team_app::runtime::Session*> allSessions() override {
+        std::vector<team_app::runtime::Session*> result;
+        result.reserve(sessions_.size());
+        for (auto& session : sessions_) {
+            result.push_back(session.get());
+        }
+        return result;
+    }
+
+    void pollOutput(const team_app::runtime::OutputCallback&) override {}
+    void killAll() override {}
+    void clearAll() override { sessions_.clear(); }
+
+    std::vector<nlohmann::json> restored_states;
+    std::vector<nlohmann::json> created_states;
+    std::set<std::string> failing_create_ids;
+
+private:
+    std::vector<std::unique_ptr<RecordingRestoreSession>> sessions_;
+};
+
 
 TEST(ConsoleShellTest, ResetStateForFreshTaskClearsStaleWorkflowArtifacts) {
     team_app::ConsoleShell shell(std::make_unique<NullRuntimeHost>());
@@ -285,6 +454,197 @@ TEST(ConsoleShellTest, RestoreSessionFromPathKeepsSubstantiveArchivedWorkflowIns
 
     std::filesystem::remove_all(temp_root, ec);
 }
+
+TEST(ConsoleShellTest, RestoreSessionFromPathReplaysSavedRuntimeSessions) {
+    auto host = std::make_unique<RecordingRestoreHost>();
+    RecordingRestoreHost* host_ptr = host.get();
+    team_app::ConsoleShell shell(std::move(host));
+
+    std::filesystem::path temp_root =
+        std::filesystem::temp_directory_path() / "wizard_team_app_console_restore_runtime_test";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_root, ec);
+    std::filesystem::create_directories(temp_root, ec);
+    ASSERT_FALSE(ec);
+
+    const std::filesystem::path state_path = temp_root / "session_restore.json";
+    const nlohmann::json state = {
+        {"session_id", "archived-runtime-session"},
+        {"session_title", "Archived runtime session"},
+        {"current_task", "Review OpenMythos in two worker lanes."},
+        {"target_project_path", "C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos"},
+        {"phase", "execution"},
+        {"team_mode", "full"},
+        {"workers_launched", true},
+        {"active_worker_count", 2},
+        {"tree_agents", nlohmann::json::array({
+            {
+                {"id", "erasmus"},
+                {"label", "Erasmus"},
+                {"role", "leader"},
+                {"status", "supervising"},
+                {"children", nlohmann::json::array({
+                    {
+                        {"id", "worker-1"},
+                        {"label", "Worker 1"},
+                        {"role", "worker"},
+                        {"status", "working"},
+                        {"children", nlohmann::json::array()},
+                    },
+                    {
+                        {"id", "worker-2"},
+                        {"label", "Worker 2"},
+                        {"role", "worker"},
+                        {"status", "working"},
+                        {"children", nlohmann::json::array()},
+                    }
+                })}
+            },
+            {
+                {"id", "fenrus"},
+                {"label", "Fenrus"},
+                {"role", "leader"},
+                {"status", "supervising"},
+                {"children", nlohmann::json::array()},
+            }
+        })},
+        {"processes", nlohmann::json::array({
+            {
+                {"id", "worker-1-session"},
+                {"role", "worker"},
+                {"label", "Worker 1"},
+                {"working_directory", "C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos"},
+                {"current_run_task", {
+                    {"prompt", "Do worker 1 work"},
+                    {"tag", "worker-1-task-1"}
+                }}
+            },
+            {
+                {"id", "worker-2-session"},
+                {"role", "worker"},
+                {"label", "Worker 2"},
+                {"working_directory", "C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos"},
+                {"current_run_task", {
+                    {"prompt", "Do worker 2 work"},
+                    {"tag", "worker-2-task-1"}
+                }}
+            }
+        })}
+    };
+    std::ofstream out(state_path);
+    out << state.dump(2);
+    out.close();
+
+    shell.processCommand("restore " + state_path.string());
+    ASSERT_EQ(host_ptr->restored_states.size(), 2u);
+    EXPECT_EQ(host_ptr->restored_states[0].value("id", std::string{}), "worker-1-session");
+    EXPECT_EQ(host_ptr->restored_states[1].value("id", std::string{}), "worker-2-session");
+
+    std::filesystem::remove_all(temp_root, ec);
+}
+
+TEST(ConsoleShellTest, RestoreSessionFromPathRepairsWorkflowEvenWithInertRestoredRuntimeSessions) {
+    auto host = std::make_unique<RecordingRestoreHost>();
+    RecordingRestoreHost* host_ptr = host.get();
+    team_app::ConsoleShell shell(std::move(host));
+
+    std::filesystem::path temp_root =
+        std::filesystem::temp_directory_path() / "wizard_team_app_console_restore_repair_test";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_root, ec);
+    std::filesystem::create_directories(temp_root, ec);
+    ASSERT_FALSE(ec);
+
+    const std::filesystem::path state_path = temp_root / "session_restore.json";
+    const nlohmann::json state = {
+        {"session_id", "archived-review-session"},
+        {"session_title", "Archived review session"},
+        {"current_task", "Review worker output after restore."},
+        {"target_project_path", "C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos"},
+        {"phase", "execution"},
+        {"team_mode", "full"},
+        {"workers_launched", true},
+        {"active_worker_count", 1},
+        {"tree_agents", nlohmann::json::array({
+            {
+                {"id", "erasmus"},
+                {"label", "Erasmus"},
+                {"role", "leader"},
+                {"status", "supervising"},
+                {"children", nlohmann::json::array({
+                    {
+                        {"id", "worker-1"},
+                        {"label", "Worker 1"},
+                        {"role", "worker"},
+                        {"status", "reviewing"},
+                        {"children", nlohmann::json::array()},
+                    }
+                })}
+            },
+            {
+                {"id", "fenrus"},
+                {"label", "Fenrus"},
+                {"role", "leader"},
+                {"status", "supervising"},
+                {"children", nlohmann::json::array()},
+            }
+        })},
+        {"last_completed_response", {
+            {"worker-1", "Completed worker output"}
+        }},
+        {"completion_review_states", {
+            {"worker-1", {
+                {"active_review_round", 1},
+                {"primary_review", ""},
+                {"primary_review_complete", false},
+                {"primary_reviewer", "fenrus"},
+                {"primary_wants_revision", false},
+                {"review_round", 0},
+                {"secondary_review", ""},
+                {"secondary_review_complete", false},
+                {"secondary_reviewer", ""},
+                {"secondary_wants_revision", false}
+            }}
+        }},
+        {"review_gates", {
+            {"review-gate-1", {
+                {"id", "review-gate-1"},
+                {"scope_id", "task-1"},
+                {"stage", "completion"},
+                {"blocking_reviewer", "fenrus"},
+                {"decision", "pending"},
+                {"decision_complete", false},
+                {"active", true}
+            }}
+        }},
+        {"processes", nlohmann::json::array({
+            {
+                {"id", "fenrus"},
+                {"role", "leader"},
+                {"label", "Fenrus"},
+                {"working_directory", "C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos"}
+            }
+        })}
+    };
+    std::ofstream out(state_path);
+    out << state.dump(2);
+    out.close();
+
+    shell.processCommand("restore " + state_path.string());
+
+    ASSERT_EQ(host_ptr->restored_states.size(), 0u);
+    auto* fenrus = host_ptr->findLatestSessionByPrefix("fenrus");
+    ASSERT_NE(fenrus, nullptr);
+    const auto fenrus_state = fenrus->snapshotState();
+    ASSERT_TRUE(fenrus_state.contains("queued_tasks"));
+    ASSERT_TRUE(fenrus_state["queued_tasks"].is_array());
+    ASSERT_EQ(fenrus_state["queued_tasks"].size(), 1u);
+    EXPECT_EQ(shell.wf_.phase, team_app::Phase::Execution);
+    EXPECT_TRUE(shell.wf_.completion_review_states.contains("worker-1"));
+
+    std::filesystem::remove_all(temp_root, ec);
+}
+
 
 TEST(ConsoleShellTest, RestoreCommandAcceptsSessionIdOutsideRecentList) {
     team_app::ConsoleShell shell(std::make_unique<NullRuntimeHost>());
