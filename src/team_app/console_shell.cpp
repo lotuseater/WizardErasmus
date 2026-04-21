@@ -284,6 +284,8 @@ int ConsoleShell::run(int argc, char** argv) {
         }
     }
 
+    refreshRecentRestoreEntries();
+
     startBackgroundPoller();
 
     if (!trimCopy(startup_task).empty()) {

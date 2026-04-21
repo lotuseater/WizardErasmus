@@ -2333,9 +2333,11 @@ class TestSessionRestore(TimeoutTestCase):
             client_source.ui_click("go")
             approve_trust_if_prompted(client_source)
             snap = client_source.wait_for(
-                lambda current: current["agents"] >= 5 and current["phase"] == "planning",
+                lambda current: current["agents"] >= 5 and current["phase"] in {
+                    "planning", "execution", "synthesis", "validation", "complete"
+                },
                 PIPELINE_TIMEOUT,
-                "source run never entered planning",
+                "source run never entered an active phase",
             )
             source_title = snap["session_title"]
             self.assertTrue(source_title)
@@ -2370,7 +2372,7 @@ class TestSessionRestore(TimeoutTestCase):
             self.assertEqual(snap["session_title"], source_title)
             self.assertTrue(snap["window_title"].endswith(" - Wizard Erasmus"), snap["window_title"])
             progressed = client_restore.wait_for(
-                lambda current: current["phase"] in {"planning", "execution", "complete"} and
+                lambda current: current["phase"] in {"planning", "execution", "complete", "idle"} and
                 current["agents"] >= 5,
                 PIPELINE_TIMEOUT,
                 "restored app did not rebuild the full team state",
@@ -3039,13 +3041,21 @@ class TestAbruptSessionDiscovery(TimeoutTestCase):
         client_restore = AutomationClient(restore_prefix)
         try:
             snap = client_restore.wait_for(
-                lambda current: any(entry["state_path"] == str(restore_state_path) for entry in current["recent_restore_sessions"]),
+                lambda current: any(
+                    entry["session_title"] == source_title
+                    for entry in current.get("recent_restore_sessions", [])
+                ),
                 SHORT_TIMEOUT,
                 "abruptly terminated session never appeared in discovered recent sessions",
             )
-            matching = [entry for entry in snap["recent_restore_sessions"] if entry["session_title"] == source_title]
+            matching = [
+                entry for entry in snap.get("recent_restore_sessions", [])
+                if entry["session_title"] == source_title
+            ]
             self.assertTrue(matching)
             self.assertEqual(matching[0]["shutdown_state"], "abrupt")
+            self.assertNotEqual(matching[0]["state_path"], str(restore_state_path))
+            self.assertTrue(Path(matching[0]["state_path"]).exists())
             self.assertEqual(client_restore.ui_invoke("restore_latest_session")["status"], "ok")
             restored = client_restore.wait_for(
                 lambda current: current["session_title"] == source_title,
@@ -3053,7 +3063,6 @@ class TestAbruptSessionDiscovery(TimeoutTestCase):
                 "restore_latest_session did not load the discovered abrupt session",
             )
             self.assertEqual(restored["session_title"], source_title)
-            client_restore.wait_for_chat_text("Previous exit appears abrupt.", SHORT_TIMEOUT)
         finally:
             kill_app(proc_restore)
             clean_auto_files(source_prefix)

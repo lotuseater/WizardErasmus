@@ -46,6 +46,45 @@ std::filesystem::path sharedRecentSessionIndexPath() {
     return defaultRunArtifactRoot() / "recent_sessions.json";
 }
 
+std::string safeRestoreArchiveComponent(std::string value) {
+    value = trimCopy(std::move(value));
+    if (value.empty()) {
+        return "session";
+    }
+    for (char& ch : value) {
+        const bool ok =
+            (ch >= 'a' && ch <= 'z') ||
+            (ch >= 'A' && ch <= 'Z') ||
+            (ch >= '0' && ch <= '9') ||
+            ch == '-' || ch == '_';
+        if (!ok) {
+            ch = '_';
+        }
+    }
+    while (!value.empty() && value.back() == '_') {
+        value.pop_back();
+    }
+    while (!value.empty() && value.front() == '_') {
+        value.erase(value.begin());
+    }
+    if (value.empty()) {
+        return "session";
+    }
+    if (value.size() > 96) {
+        value.resize(96);
+    }
+    return value;
+}
+
+std::filesystem::path archivedRestoreRunDirForSession(const std::string& session_id) {
+    return defaultRunArtifactRoot() /
+           std::filesystem::u8path("session_" + safeRestoreArchiveComponent(session_id));
+}
+
+std::filesystem::path archivedRestoreStatePathForSession(const std::string& session_id) {
+    return archivedRestoreRunDirForSession(session_id) / kRestoreStateFileName;
+}
+
 std::filesystem::path restoreSidecarPath(const std::filesystem::path& restore_state_path,
                                          std::string_view name) {
     const std::string stem = restore_state_path.stem().string();
@@ -2213,6 +2252,9 @@ void SessionRestoreService::writeRestorableSessionState(const PersistWriteContex
     if (context.restore_state_path.empty()) {
         return;
     }
+    const std::filesystem::path archived_state_path =
+        archivedRestoreStatePathForSession(context.wf.session_id);
+    const std::filesystem::path archived_run_dir = archived_state_path.parent_path();
 
     const auto recent_index_path = sharedRecentSessionIndexPath();
     const auto write_recent_index = [&](const json& entries) {
@@ -2236,6 +2278,7 @@ void SessionRestoreService::writeRestorableSessionState(const PersistWriteContex
     if (state.is_null() || state.empty()) {
         std::error_code ec;
         std::filesystem::remove(context.restore_state_path, ec);
+        std::filesystem::remove(archived_state_path, ec);
         for (const char* key : {"summary_payload",
                                 "runtime_liveness_payload",
                                 "ui_state_payload",
@@ -2244,6 +2287,10 @@ void SessionRestoreService::writeRestorableSessionState(const PersistWriteContex
                                 "tree_agents",
                                 "processes"}) {
             removeIfExists(restoreSidecarPath(context.restore_state_path, key));
+            removeIfExists(restoreSidecarPath(archived_state_path, key));
+        }
+        if (!archived_run_dir.empty()) {
+            std::filesystem::remove_all(archived_run_dir, ec);
         }
         json entries = load_recent_index();
         json kept = json::array();
@@ -2257,144 +2304,153 @@ void SessionRestoreService::writeRestorableSessionState(const PersistWriteContex
         return;
     }
 
-    json main_state = state;
-    json sidecars = json::object();
+    json runtime_liveness_payload = json::object();
+    const auto write_restore_bundle = [&](const std::filesystem::path& target_state_path) {
+        json main_state = state;
+        json sidecars = json::object();
 
-    const auto move_sidecar_payload = [&](std::string_view key) -> json {
-        json payload = json();
-        auto it = main_state.find(std::string(key));
-        if (it != main_state.end()) {
-            payload = *it;
+        const auto move_sidecar_payload = [&](std::string_view key) -> json {
+            json payload = json();
+            auto it = main_state.find(std::string(key));
+            if (it != main_state.end()) {
+                payload = *it;
+                main_state.erase(it);
+            }
+            return payload;
+        };
+
+        const auto persist_sidecar = [&](std::string_view key, const json& payload) {
+            const auto path = restoreSidecarPath(target_state_path, key);
+            if ((payload.is_array() && payload.empty()) ||
+                (payload.is_object() && payload.empty()) ||
+                payload.is_null()) {
+                removeIfExists(path);
+                return;
+            }
+            writeJsonAtomic(path, payload, -1);
+            attachSidecarRef(sidecars, key, path, payload);
+        };
+
+        json summary_payload = json::object();
+        for (const char* key : {"project_summary", "synthesis_result", "validation_result",
+                                "recent_result_summary"}) {
+            auto it = main_state.find(key);
+            if (it == main_state.end()) {
+                continue;
+            }
+            if (it->is_string() && trimCopy(it->get<std::string>()).empty()) {
+                continue;
+            }
+            summary_payload[key] = *it;
             main_state.erase(it);
         }
-        return payload;
+        if (!summary_payload.empty()) {
+            const auto path = restoreSidecarPath(target_state_path, "summary_payload");
+            writeJsonAtomic(path, summary_payload, -1);
+            attachSidecarRef(sidecars, "summary_payload", path, summary_payload);
+        } else {
+            removeIfExists(restoreSidecarPath(target_state_path, "summary_payload"));
+        }
+
+        runtime_liveness_payload = json::object();
+        for (const char* key : {"session_pid",
+                                "saved_at",
+                                "shutdown_state",
+                                "shutdown_snapshot",
+                                "shutdown_reason",
+                                "phase",
+                                "startup_tick",
+                                "last_activity_tick",
+                                "last_activity_event",
+                                "last_activity_detail",
+                                "workers_launched",
+                                "active_worker_count",
+                                "review_round",
+                                "plan_recovery_attempts",
+                                "oversight_round",
+                                "workers_done",
+                                "workers_errored",
+                                "plan_review_pending"}) {
+            auto it = main_state.find(key);
+            if (it == main_state.end()) {
+                continue;
+            }
+            runtime_liveness_payload[key] = *it;
+            main_state.erase(it);
+        }
+        if (!runtime_liveness_payload.empty()) {
+            const auto path = restoreSidecarPath(target_state_path, "runtime_liveness_payload");
+            writeJsonAtomic(path, runtime_liveness_payload, -1);
+            attachSidecarRef(sidecars, "runtime_liveness_payload", path, runtime_liveness_payload);
+        } else {
+            removeIfExists(restoreSidecarPath(target_state_path, "runtime_liveness_payload"));
+        }
+
+        json ui_state_payload = json::object();
+        for (const char* key : {"chat_input",
+                                "terminal_input",
+                                "current_tab",
+                                "current_session_chat_start_index",
+                                "selected_agent_id",
+                                "selected_terminal_agent_id",
+                                "terminal_show_low_signal"}) {
+            auto it = main_state.find(key);
+            if (it == main_state.end()) {
+                continue;
+            }
+            ui_state_payload[key] = *it;
+            main_state.erase(it);
+        }
+        if (!ui_state_payload.empty()) {
+            const auto path = restoreSidecarPath(target_state_path, "ui_state_payload");
+            writeJsonAtomic(path, ui_state_payload, -1);
+            attachSidecarRef(sidecars, "ui_state_payload", path, ui_state_payload);
+        } else {
+            removeIfExists(restoreSidecarPath(target_state_path, "ui_state_payload"));
+        }
+
+        json pending_resumes_payload = json::object();
+        for (const char* key : {"pending_agent_resumes"}) {
+            auto it = main_state.find(key);
+            if (it == main_state.end()) {
+                continue;
+            }
+            pending_resumes_payload[key] = *it;
+            main_state.erase(it);
+        }
+        if (!pending_resumes_payload.empty()) {
+            const auto path = restoreSidecarPath(target_state_path, "pending_resumes_payload");
+            writeJsonAtomic(path, pending_resumes_payload, -1);
+            attachSidecarRef(sidecars, "pending_resumes_payload", path, pending_resumes_payload);
+        } else {
+            removeIfExists(restoreSidecarPath(target_state_path, "pending_resumes_payload"));
+        }
+
+        removeIfExists(restoreSidecarPath(target_state_path, "runtime_payload"));
+
+        persist_sidecar("chat_lines", move_sidecar_payload("chat_lines"));
+        persist_sidecar("tree_agents", move_sidecar_payload("tree_agents"));
+        persist_sidecar("processes", move_sidecar_payload("processes"));
+
+        if (!sidecars.empty()) {
+            main_state["payload_sidecars"] = std::move(sidecars);
+        } else {
+            main_state.erase("payload_sidecars");
+        }
+
+        std::error_code ec;
+        std::filesystem::create_directories(target_state_path.parent_path(), ec);
+        writeJsonAtomic(target_state_path, main_state, 2);
     };
 
-    const auto persist_sidecar = [&](std::string_view key, const json& payload) {
-        const auto path = restoreSidecarPath(context.restore_state_path, key);
-        if ((payload.is_array() && payload.empty()) ||
-            (payload.is_object() && payload.empty()) ||
-            payload.is_null()) {
-            removeIfExists(path);
-            return;
-        }
-        writeJsonAtomic(path, payload, -1);
-        attachSidecarRef(sidecars, key, path, payload);
-    };
-
-    json summary_payload = json::object();
-    for (const char* key : {"project_summary", "synthesis_result", "validation_result",
-                            "recent_result_summary"}) {
-        auto it = main_state.find(key);
-        if (it == main_state.end()) {
-            continue;
-        }
-        if (it->is_string() && trimCopy(it->get<std::string>()).empty()) {
-            continue;
-        }
-        summary_payload[key] = *it;
-        main_state.erase(it);
+    write_restore_bundle(context.restore_state_path);
+    if (archived_state_path != context.restore_state_path) {
+        write_restore_bundle(archived_state_path);
     }
-    if (!summary_payload.empty()) {
-        const auto path = restoreSidecarPath(context.restore_state_path, "summary_payload");
-        writeJsonAtomic(path, summary_payload, -1);
-        attachSidecarRef(sidecars, "summary_payload", path, summary_payload);
-    } else {
-        removeIfExists(restoreSidecarPath(context.restore_state_path, "summary_payload"));
-    }
-
-    json runtime_liveness_payload = json::object();
-    for (const char* key : {"session_pid",
-                            "saved_at",
-                            "shutdown_state",
-                            "shutdown_snapshot",
-                            "shutdown_reason",
-                            "phase",
-                            "startup_tick",
-                            "last_activity_tick",
-                            "last_activity_event",
-                            "last_activity_detail",
-                            "workers_launched",
-                            "active_worker_count",
-                            "review_round",
-                            "plan_recovery_attempts",
-                            "oversight_round",
-                            "workers_done",
-                            "workers_errored",
-                            "plan_review_pending"}) {
-        auto it = main_state.find(key);
-        if (it == main_state.end()) {
-            continue;
-        }
-        runtime_liveness_payload[key] = *it;
-        main_state.erase(it);
-    }
-    if (!runtime_liveness_payload.empty()) {
-        const auto path = restoreSidecarPath(context.restore_state_path, "runtime_liveness_payload");
-        writeJsonAtomic(path, runtime_liveness_payload, -1);
-        attachSidecarRef(sidecars, "runtime_liveness_payload", path, runtime_liveness_payload);
-    } else {
-        removeIfExists(restoreSidecarPath(context.restore_state_path, "runtime_liveness_payload"));
-    }
-
-    json ui_state_payload = json::object();
-    for (const char* key : {"chat_input",
-                            "terminal_input",
-                            "current_tab",
-                            "current_session_chat_start_index",
-                            "selected_agent_id",
-                            "selected_terminal_agent_id",
-                            "terminal_show_low_signal"}) {
-        auto it = main_state.find(key);
-        if (it == main_state.end()) {
-            continue;
-        }
-        ui_state_payload[key] = *it;
-        main_state.erase(it);
-    }
-    if (!ui_state_payload.empty()) {
-        const auto path = restoreSidecarPath(context.restore_state_path, "ui_state_payload");
-        writeJsonAtomic(path, ui_state_payload, -1);
-        attachSidecarRef(sidecars, "ui_state_payload", path, ui_state_payload);
-    } else {
-        removeIfExists(restoreSidecarPath(context.restore_state_path, "ui_state_payload"));
-    }
-
-    json pending_resumes_payload = json::object();
-    for (const char* key : {"pending_agent_resumes"}) {
-        auto it = main_state.find(key);
-        if (it == main_state.end()) {
-            continue;
-        }
-        pending_resumes_payload[key] = *it;
-        main_state.erase(it);
-    }
-    if (!pending_resumes_payload.empty()) {
-        const auto path = restoreSidecarPath(context.restore_state_path, "pending_resumes_payload");
-        writeJsonAtomic(path, pending_resumes_payload, -1);
-        attachSidecarRef(sidecars, "pending_resumes_payload", path, pending_resumes_payload);
-    } else {
-        removeIfExists(restoreSidecarPath(context.restore_state_path, "pending_resumes_payload"));
-    }
-
-    removeIfExists(restoreSidecarPath(context.restore_state_path, "runtime_payload"));
-
-    persist_sidecar("chat_lines", move_sidecar_payload("chat_lines"));
-    persist_sidecar("tree_agents", move_sidecar_payload("tree_agents"));
-    persist_sidecar("processes", move_sidecar_payload("processes"));
-
-    if (!sidecars.empty()) {
-        main_state["payload_sidecars"] = std::move(sidecars);
-    } else {
-        main_state.erase("payload_sidecars");
-    }
-
-    std::error_code ec;
-    std::filesystem::create_directories(context.restore_state_path.parent_path(), ec);
-    writeJsonAtomic(context.restore_state_path, main_state, 2);
 
     json entries = load_recent_index();
     json kept = json::array();
+    std::error_code ec;
     for (const auto& item : entries) {
         if (item.value("session_id", std::string{}) == context.wf.session_id) {
             continue;
@@ -2407,8 +2463,8 @@ void SessionRestoreService::writeRestorableSessionState(const PersistWriteContex
     }
 
     kept.push_back(json{{"session_id", context.wf.session_id},
-                        {"state_path", context.restore_state_path.u8string()},
-                        {"run_dir", context.run_artifact_dir.u8string()},
+                        {"state_path", archived_state_path.u8string()},
+                        {"run_dir", archived_run_dir.u8string()},
                         {"session_title", context.wf.session_title},
                         {"task_excerpt", tailExcerpt(context.wf.current_task_utf8, 180)},
                         {"phase", context.phase_label},

@@ -1386,6 +1386,108 @@ TEST(SessionRestoreServiceTest, RefreshRecentRestoreEntriesReadsSavedAtFromRunti
     EXPECT_EQ(it->shutdown_state, "running");
 }
 
+TEST(SessionRestoreServiceTest, RefreshRecentRestoreEntriesKeepsDistinctSessionsWhenLivePathIsReused) {
+    const auto dir = uniqueTempDir("wizard_session_restore_recent_archived");
+    const ScopedEnvVar run_root_env("WIZARD_TEAM_APP_RUN_ARTIFACT_ROOT", dir.string());
+    const auto live_run_dir = dir / "_auto_console" / "runs";
+    const auto live_state_path = live_run_dir / "session_restore.json";
+
+    team_app::SessionRestoreService service;
+    EmptyHost host;
+    std::mutex chat_mutex;
+    const std::map<std::string, LaunchProfile> agent_overrides;
+    const std::optional<LaunchPreset> fenrus_launcher_override = std::nullopt;
+    const LaunchProfile default_profile{};
+
+    team_app::TeamWorkflowState mythos_wf;
+    mythos_wf.session_id = "_auto_console_17568_20260421_140455";
+    mythos_wf.current_task_utf8 = "Please study C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos";
+    mythos_wf.session_title = "OpenMythos";
+    mythos_wf.target_project_path = "C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos";
+    service.persistRestorableSessionState({
+        .wf = mythos_wf,
+        .host = host,
+        .chat_mutex = chat_mutex,
+        .agent_overrides = agent_overrides,
+        .fenrus_launcher_override = fenrus_launcher_override,
+        .fenrus_launcher_follows_shared_profile = false,
+        .run_artifact_dir = live_run_dir,
+        .restore_state_path = live_state_path,
+        .default_profile = default_profile,
+        .current_tab = 0,
+        .current_session_chat_start_index = 0,
+        .selected_agent_id = {},
+        .selected_terminal_agent_id = {},
+        .terminal_show_low_signal = false,
+        .chat_input_text = {},
+        .terminal_input_text = {},
+        .current_phase_label = [] { return std::string("planning"); },
+        .launch_profile_to_json = [](const LaunchProfile&) { return json::object(); },
+        .resolve_agent_id_for_session = [](std::string_view session_id) {
+            return std::string(session_id);
+        },
+    }, false);
+
+    team_app::TeamWorkflowState newer_wf;
+    newer_wf.session_id = "_auto_console_24864_20260421_153005";
+    newer_wf.current_task_utf8 = "Hi";
+    newer_wf.session_title = "Hi";
+    newer_wf.target_project_path = "C:\\Users\\Oleh\\Documents\\GitHub\\Wizard_Erasmus";
+    service.persistRestorableSessionState({
+        .wf = newer_wf,
+        .host = host,
+        .chat_mutex = chat_mutex,
+        .agent_overrides = agent_overrides,
+        .fenrus_launcher_override = fenrus_launcher_override,
+        .fenrus_launcher_follows_shared_profile = false,
+        .run_artifact_dir = live_run_dir,
+        .restore_state_path = live_state_path,
+        .default_profile = default_profile,
+        .current_tab = 0,
+        .current_session_chat_start_index = 0,
+        .selected_agent_id = {},
+        .selected_terminal_agent_id = {},
+        .terminal_show_low_signal = false,
+        .chat_input_text = {},
+        .terminal_input_text = {},
+        .current_phase_label = [] { return std::string("complete"); },
+        .launch_profile_to_json = [](const LaunchProfile&) { return json::object(); },
+        .resolve_agent_id_for_session = [](std::string_view session_id) {
+            return std::string(session_id);
+        },
+    }, false);
+
+    const json recent = readJsonFileForTest(dir / "recent_sessions.json");
+    ASSERT_TRUE(recent.is_array());
+    ASSERT_EQ(recent.size(), 2u);
+    EXPECT_NE(recent[0].value("state_path", std::string{}),
+              recent[1].value("state_path", std::string{}));
+    EXPECT_NE(recent[0].value("run_dir", std::string{}),
+              recent[1].value("run_dir", std::string{}));
+
+    team_app::TeamWorkflowState refresh_wf;
+    bool fallback_scanned = false;
+    service.refreshRecentRestoreEntries({
+        .wf = refresh_wf,
+        .recent_restore_fallback_scanned = fallback_scanned,
+        .derive_session_title = [](const std::string& task, const std::string&) {
+            return task;
+        },
+    });
+
+    ASSERT_EQ(refresh_wf.recent_restore_entries.size(), 2u);
+    std::set<std::string> session_ids;
+    for (const auto& entry : refresh_wf.recent_restore_entries) {
+        session_ids.insert(entry.session_id);
+        EXPECT_TRUE(std::filesystem::exists(entry.state_path));
+    }
+    EXPECT_EQ(session_ids.size(), 2u);
+    EXPECT_TRUE(session_ids.contains(newer_wf.session_id));
+    EXPECT_TRUE(session_ids.contains(mythos_wf.session_id));
+    EXPECT_NE(refresh_wf.recent_restore_entries[0].state_path,
+              refresh_wf.recent_restore_entries[1].state_path);
+}
+
 TEST(SessionRestoreServiceTest, SnapshotUsesBeaconInstanceIdsForSelfAndActiveInstances) {
     const auto temp_root = uniqueTempDir("wizard_session_restore_beacon");
     const ScopedEnvVar tmpdir_env("TMPDIR", temp_root.string());
