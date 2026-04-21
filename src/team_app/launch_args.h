@@ -33,6 +33,19 @@ constexpr std::wstring_view restoreRunFlag<wchar_t>() {
 }
 
 template <typename CharT>
+constexpr std::basic_string_view<CharT> restoreSessionIdFlag();
+
+template <>
+constexpr std::string_view restoreSessionIdFlag<char>() {
+    return "--restore-session-id";
+}
+
+template <>
+constexpr std::wstring_view restoreSessionIdFlag<wchar_t>() {
+    return L"--restore-session-id";
+}
+
+template <typename CharT>
 constexpr std::basic_string_view<CharT> buildFailedFlag();
 
 template <>
@@ -104,6 +117,7 @@ LaunchArguments parseTeamAppLaunchArguments(const std::vector<StringView>& args)
     using CharT = typename StringView::value_type;
     const auto is_flag = [](StringView value) {
         return value == detail::restoreRunFlag<CharT>() ||
+               value == detail::restoreSessionIdFlag<CharT>() ||
                value == detail::buildFailedFlag<CharT>() ||
                value.starts_with(detail::teamModeFlagPrefix<CharT>());
     };
@@ -111,7 +125,8 @@ LaunchArguments parseTeamAppLaunchArguments(const std::vector<StringView>& args)
     LaunchArguments parsed;
     for (std::size_t index = 0; index < args.size(); ++index) {
         const auto current = args[index];
-        if (current == detail::restoreRunFlag<CharT>()) {
+        if (current == detail::restoreRunFlag<CharT>() ||
+            current == detail::restoreSessionIdFlag<CharT>()) {
             if (index + 1 < args.size() && !is_flag(args[index + 1])) {
                 parsed.restore_run_path = std::filesystem::path(
                     std::basic_string<CharT>(args[++index]));

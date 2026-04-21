@@ -18,6 +18,9 @@ namespace team_app {
 namespace {
 
 constexpr char kRestoreStateFileName[] = "session_restore.json";
+// The recent menu is intentionally bounded, but archived restore snapshots are
+// durable and should remain addressable by session id even after they fall out
+// of the recent index.
 constexpr size_t kMaxRecentRestoreSessions = 20;
 constexpr std::string_view kRepairableSidecarKeys[] = {
     "summary_payload",
@@ -33,6 +36,202 @@ json sanitizeJsonForDump(const json& value);
 std::optional<json> readJsonFile(const std::filesystem::path& path);
 bool isNonIdlePhaseLabel(std::string_view value);
 void mergeRuntimeLivenessPayload(json& payload, const json& runtime_liveness_payload);
+
+std::string restoredWorkerStatusFor(const TeamWorkflowState& wf, const std::string& worker_id) {
+    if (wf.pending_agent_resumes.contains(worker_id)) {
+        return "paused";
+    }
+    if (wf.worker_finished.contains(worker_id) && wf.worker_finished.at(worker_id)) {
+        return "done";
+    }
+    if (const TreeAgent* existing = findTreeAgent(wf.tree_agents, worker_id)) {
+        if (!trimCopy(existing->status).empty()) {
+            return existing->status;
+        }
+    }
+    for (const auto& [workstream_id, workstream] : wf.workstreams) {
+        (void)workstream_id;
+        if (workstream.agent_id != worker_id) {
+            continue;
+        }
+        const std::string meta_status = toLowerCopy(trimCopy(workstream.meta.status));
+        if (workstream.accepted || meta_status == "approved" || meta_status == "done") {
+            return "done";
+        }
+        if (meta_status == "working" || meta_status == "running" || meta_status == "in_progress") {
+            return "working";
+        }
+    }
+    for (const auto& [task_id, task] : wf.task_nodes) {
+        (void)task_id;
+        if (task.agent_id != worker_id) {
+            continue;
+        }
+        const std::string meta_status = toLowerCopy(trimCopy(task.meta.status));
+        if (meta_status == "approved" || meta_status == "done" || meta_status == "complete") {
+            return "done";
+        }
+        if (meta_status == "working" || meta_status == "running" || meta_status == "in_progress") {
+            return "working";
+        }
+    }
+    return "waiting";
+}
+
+std::vector<std::string> restoredPlannedWorkerIds(const TeamWorkflowState& wf) {
+    std::vector<std::string> worker_ids;
+    std::set<std::string> seen;
+    auto append = [&](const std::string& worker_id) {
+        if (!isPrimaryWorkerId(worker_id)) {
+            return;
+        }
+        if (seen.insert(worker_id).second) {
+            worker_ids.push_back(worker_id);
+        }
+    };
+
+    if (wf.active_plan_draft.has_value()) {
+        for (const auto& workstream_id : wf.active_plan_draft->workstream_ids) {
+            auto it = wf.workstreams.find(workstream_id);
+            if (it != wf.workstreams.end()) {
+                append(it->second.agent_id);
+            }
+        }
+    }
+    for (const auto& [workstream_id, workstream] : wf.workstreams) {
+        (void)workstream_id;
+        append(workstream.agent_id);
+    }
+    for (const auto& [task_id, task] : wf.task_nodes) {
+        (void)task_id;
+        append(task.agent_id);
+    }
+
+    if (worker_ids.empty() && wf.active_plan_draft.has_value() &&
+        wf.active_plan_draft->worker_count > 0) {
+        worker_ids = workerIdsForCount(wf.active_plan_draft->worker_count);
+    }
+    return worker_ids;
+}
+
+void repairRestoredPlannedWorkersInTree(TeamWorkflowState& wf) {
+    if (wf.run_mode != TeamRunMode::Full) {
+        return;
+    }
+
+    const std::vector<std::string> worker_ids = restoredPlannedWorkerIds(wf);
+    if (worker_ids.empty()) {
+        return;
+    }
+
+    TreeAgent* erasmus = findTreeAgentMutable(wf.tree_agents, "erasmus");
+    if (erasmus == nullptr) {
+        TreeAgent leader;
+        leader.id = "erasmus";
+        leader.label = L"Erasmus";
+        leader.role = "leader";
+        leader.status = "waiting";
+        wf.tree_agents.push_back(std::move(leader));
+        erasmus = findTreeAgentMutable(wf.tree_agents, "erasmus");
+    }
+    if (erasmus == nullptr) {
+        return;
+    }
+
+    std::vector<TreeAgent> synced_children;
+    synced_children.reserve(worker_ids.size());
+    for (const auto& worker_id : worker_ids) {
+        TreeAgent worker;
+        worker.id = worker_id;
+        const std::string label_utf8 = displayNameForAgentIdUtf8(worker_id);
+        worker.label.assign(label_utf8.begin(), label_utf8.end());
+        worker.role = "worker";
+        worker.status = restoredWorkerStatusFor(wf, worker_id);
+        synced_children.push_back(std::move(worker));
+    }
+    erasmus->children = std::move(synced_children);
+
+    wf.tree_agents.erase(
+        std::remove_if(
+            wf.tree_agents.begin(),
+            wf.tree_agents.end(),
+            [](const TreeAgent& agent) { return isPrimaryWorkerId(agent.id); }),
+        wf.tree_agents.end());
+}
+
+enum class RestoredPlanGateTurn {
+    None,
+    ErasmusPlanning,
+    FenrusReview,
+};
+
+RestoredPlanGateTurn restoredPlanGateTurn(const TeamWorkflowState& wf) {
+    if (wf.run_mode != TeamRunMode::Full) {
+        return RestoredPlanGateTurn::None;
+    }
+    if (auto it = wf.pending_agent_resumes.find("erasmus");
+        it != wf.pending_agent_resumes.end()) {
+        const std::string tag = toLowerCopy(trimCopy(it->second.tag));
+        if (startsWith(tag, "erasmus-plan") ||
+            startsWith(tag, "plan-repair") ||
+            startsWith(tag, "erasmus-adjust")) {
+            return RestoredPlanGateTurn::ErasmusPlanning;
+        }
+    }
+    if (auto it = wf.pending_agent_resumes.find("fenrus");
+        it != wf.pending_agent_resumes.end()) {
+        const std::string tag = toLowerCopy(trimCopy(it->second.tag));
+        if (startsWith(tag, "fenrus-review")) {
+            return RestoredPlanGateTurn::FenrusReview;
+        }
+    }
+    return RestoredPlanGateTurn::None;
+}
+
+void normalizeRestoredPlanningGateState(TeamWorkflowState& wf) {
+    if (wf.run_mode != TeamRunMode::Full) {
+        return;
+    }
+    const bool pending_plan_review =
+        wf.plan_review_pending ||
+        (wf.active_plan_draft.has_value() &&
+         toLowerCopy(trimCopy(wf.active_plan_draft->meta.status)) == "pending_review");
+    if (!pending_plan_review || wf.workers_launched) {
+        return;
+    }
+
+    const RestoredPlanGateTurn gate_turn = restoredPlanGateTurn(wf);
+    const bool has_pending_leader_resume =
+        wf.pending_agent_resumes.contains("erasmus") ||
+        wf.pending_agent_resumes.contains("fenrus");
+    if (gate_turn == RestoredPlanGateTurn::None &&
+        !has_pending_leader_resume &&
+        wf.phase != Phase::Planning &&
+        wf.phase != Phase::Execution) {
+        return;
+    }
+
+    wf.phase = Phase::Planning;
+    wf.oversight_round = 0;
+    wf.workers_done = 0;
+    wf.workers_errored = 0;
+    wf.synthesis_result.clear();
+    wf.validation_result.clear();
+
+    if (TreeAgent* erasmus = findTreeAgentMutable(wf.tree_agents, "erasmus")) {
+        if (gate_turn == RestoredPlanGateTurn::ErasmusPlanning) {
+            erasmus->status = "paused";
+        } else if (gate_turn == RestoredPlanGateTurn::FenrusReview) {
+            erasmus->status = "awaiting_review";
+        } else {
+            erasmus->status = "planning";
+        }
+    }
+    if (TreeAgent* fenrus = findTreeAgentMutable(wf.tree_agents, "fenrus")) {
+        fenrus->status =
+            gate_turn == RestoredPlanGateTurn::FenrusReview ? "reviewing" : "waiting";
+    }
+}
 
 std::string classifyPersistedShutdownState(std::string state,
                                            bool shutdown_snapshot,
@@ -1665,6 +1864,8 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
     data.chat_input_text = payload.value("chat_input",
         payload.value("prompt_edit", std::string{}));
     data.terminal_input_text = payload.value("terminal_input", std::string{});
+    repairRestoredPlannedWorkersInTree(wf);
+    normalizeRestoredPlanningGateState(wf);
     return data;
     } catch (const std::exception& ex) {
         throw std::runtime_error("loadRestoreState(" + stage + "): " + ex.what());
@@ -1846,6 +2047,8 @@ SessionRestoreService::ReplayRestoreResult SessionRestoreService::replayRestoreS
             result.restored_follow_up_task);
     }
 
+    repairRestoredPlannedWorkersInTree(wf);
+    normalizeRestoredPlanningGateState(wf);
     return result;
 }
 
@@ -2140,6 +2343,175 @@ void SessionRestoreService::refreshRecentRestoreEntries(RefreshContext context) 
     if (context.wf.recent_restore_entries.size() > kMaxRecentRestoreSessions) {
         context.wf.recent_restore_entries.resize(kMaxRecentRestoreSessions);
     }
+}
+
+std::optional<RecentRestoreEntry> SessionRestoreService::findRestoreEntry(
+    std::string_view selector) const {
+    const std::string trimmed = trimCopy(std::string(selector));
+    if (trimmed.empty()) {
+        return std::nullopt;
+    }
+
+    const auto entry_from_state_file =
+        [&](const std::filesystem::path& state_path) -> std::optional<RecentRestoreEntry> {
+        if (state_path.empty()) {
+            return std::nullopt;
+        }
+        repairMissingRestoreMainFile(state_path, nullptr);
+        std::ifstream input(state_path, std::ios::binary);
+        if (!input) {
+            return std::nullopt;
+        }
+        try {
+            json state = json::parse(
+                std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>()));
+            const json* payload_sidecars =
+                state.contains("payload_sidecars") && state["payload_sidecars"].is_object()
+                    ? &state["payload_sidecars"]
+                    : nullptr;
+            auto runtime_payload =
+                loadNamedRestoreSidecar(state_path, payload_sidecars, "runtime_liveness_payload");
+            if (!runtime_payload.has_value()) {
+                runtime_payload =
+                    loadNamedRestoreSidecar(state_path, payload_sidecars, "runtime_payload");
+            }
+            if (runtime_payload.has_value() && runtime_payload->is_object()) {
+                mergeRuntimeLivenessPayload(state, *runtime_payload);
+            }
+            RecentRestoreEntry entry;
+            entry.state_path = state_path;
+            const std::string default_run_dir =
+                wideToUtf8Portable(state_path.parent_path().wstring());
+            entry.run_dir =
+                std::filesystem::u8path(state.value("run_artifact_dir", default_run_dir));
+            entry.session_id = state.value("session_id", std::string{});
+            entry.session_title = state.value("session_title", std::string{});
+            entry.task_excerpt = tailExcerpt(state.value("current_task", std::string{}), 180);
+            entry.phase = state.value("phase", std::string{});
+            entry.saved_at = state.value("saved_at", std::string{});
+            entry.project_path = state.value("target_project_path", std::string{});
+            entry.session_pid = state.value("session_pid", static_cast<unsigned int>(0));
+            entry.shutdown_state = classifyPersistedShutdownState(
+                state.value("shutdown_state", std::string{}),
+                state.value("shutdown_snapshot", false),
+                entry.session_pid);
+            return entry;
+        } catch (...) {
+            return std::nullopt;
+        }
+    };
+
+    const auto append_candidate =
+        [&](std::optional<RecentRestoreEntry> candidate,
+            std::optional<RecentRestoreEntry>& best_match) {
+            if (!candidate.has_value()) {
+                return;
+            }
+            if (candidate->session_id != trimmed) {
+                return;
+            }
+            if (!best_match.has_value() || candidate->saved_at > best_match->saved_at) {
+                best_match = std::move(candidate);
+            }
+        };
+
+    std::optional<RecentRestoreEntry> best_match;
+    const auto exact_archived_path = archivedRestoreStatePathForSession(trimmed);
+    std::error_code ec;
+    if (std::filesystem::exists(exact_archived_path, ec)) {
+        append_candidate(entry_from_state_file(exact_archived_path), best_match);
+        if (best_match.has_value()) {
+            return best_match;
+        }
+    }
+
+    {
+        std::ifstream input(sharedRecentSessionIndexPath(), std::ios::binary);
+        if (input) {
+            try {
+                const json entries = json::parse(
+                    std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>()));
+                if (entries.is_array()) {
+                    for (const auto& item : entries) {
+                        if (!item.is_object()) {
+                            continue;
+                        }
+                        if (item.value("session_id", std::string{}) != trimmed) {
+                            continue;
+                        }
+                        std::filesystem::path state_path =
+                            std::filesystem::u8path(item.value("state_path", std::string{}));
+                        if (state_path.empty()) {
+                            continue;
+                        }
+                        const auto archived_path =
+                            archivedRestoreStatePathForSession(item.value("session_id", std::string{}));
+                        std::error_code archived_ec;
+                        if (std::filesystem::exists(archived_path, archived_ec)) {
+                            state_path = archived_path;
+                        }
+                        append_candidate(entry_from_state_file(state_path), best_match);
+                    }
+                }
+            } catch (...) {
+            }
+        }
+    }
+
+    for (const auto& root : recentSessionDiscoveryRoots()) {
+        std::error_code root_ec;
+        if (root.empty() || !std::filesystem::exists(root, root_ec)) {
+            continue;
+        }
+        for (std::filesystem::directory_iterator it(
+                 root,
+                 std::filesystem::directory_options::skip_permission_denied,
+                 root_ec), end;
+             it != end;
+             it.increment(root_ec)) {
+            if (root_ec) {
+                root_ec.clear();
+                continue;
+            }
+            if (!it->is_directory(root_ec)) {
+                if (root_ec) {
+                    root_ec.clear();
+                }
+                continue;
+            }
+            for (const auto& candidate_path :
+                 {it->path() / kRestoreStateFileName, it->path() / "runs" / kRestoreStateFileName}) {
+                std::error_code candidate_ec;
+                if (!std::filesystem::exists(candidate_path, candidate_ec)) {
+                    continue;
+                }
+                append_candidate(entry_from_state_file(candidate_path), best_match);
+            }
+        }
+    }
+
+    return best_match;
+}
+
+std::filesystem::path SessionRestoreService::resolveRestoreStatePath(
+    std::string_view selector) const {
+    const std::string normalized_selector = trimCopy(std::string(selector));
+    std::filesystem::path path = std::filesystem::u8path(normalized_selector);
+    if (path.empty()) {
+        return {};
+    }
+    std::error_code ec;
+    path = path.lexically_normal();
+    if (std::filesystem::is_directory(path, ec)) {
+        return path / kRestoreStateFileName;
+    }
+    if (std::filesystem::exists(path, ec)) {
+        return path;
+    }
+    if (auto entry = findRestoreEntry(normalized_selector)) {
+        return entry->state_path;
+    }
+    return {};
 }
 
 json SessionRestoreService::buildRestorableSessionState(const PersistContext& context,
@@ -2682,31 +3054,7 @@ void SessionRestoreService::writeRestorableSessionState(const PersistWriteContex
     });
 
     while (kept.size() > kMaxRecentRestoreSessions) {
-        const json removed = kept.back();
         kept.erase(kept.end() - 1);
-        const std::filesystem::path old_run_dir =
-            std::filesystem::u8path(removed.value("run_dir", std::string{}));
-        std::error_code remove_ec;
-        const std::filesystem::path old_state =
-            std::filesystem::u8path(removed.value("state_path", std::string{}));
-        bool safe_to_delete = false;
-        if (!old_state.empty() && std::filesystem::exists(old_state, remove_ec)) {
-            try {
-                std::ifstream old_input(old_state, std::ios::binary);
-                const json old_payload = json::parse(
-                    std::string((std::istreambuf_iterator<char>(old_input)),
-                                std::istreambuf_iterator<char>()));
-                safe_to_delete = old_payload.value("shutdown_snapshot", false);
-            } catch (...) {
-                safe_to_delete = false;
-            }
-        } else {
-            safe_to_delete = true;
-        }
-        if (shutdown_snapshot && safe_to_delete && !old_run_dir.empty() &&
-            old_run_dir != context.run_artifact_dir) {
-            std::filesystem::remove_all(old_run_dir, remove_ec);
-        }
     }
 
     write_recent_index(kept);

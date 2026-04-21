@@ -182,6 +182,21 @@ bool parseRunModeField(const nlohmann::json& payload,
     return false;
 }
 
+bool hasSubstantiveRestoredWorkflowState(const TeamWorkflowState& wf) {
+    return wf.active_plan_draft.has_value() ||
+        !wf.review_gates.empty() ||
+        !wf.workstreams.empty() ||
+        !wf.task_nodes.empty() ||
+        !wf.completion_review_states.empty() ||
+        !wf.pending_agent_resumes.empty() ||
+        !wf.last_completed_response.empty() ||
+        !trimCopy(wf.erasmus_plan).empty() ||
+        !trimCopy(wf.erasmus_history).empty() ||
+        !trimCopy(wf.fenrus_history).empty() ||
+        !trimCopy(wf.synthesis_result).empty() ||
+        !trimCopy(wf.validation_result).empty();
+}
+
 } // namespace
 
 ConsoleShell::ConsoleShell(std::unique_ptr<runtime::Host> host)
@@ -251,7 +266,7 @@ int ConsoleShell::run(int argc, char** argv) {
         std::string arg = argv[i];
         if (arg == "--cmd" && i + 1 < argc) {
             scripted_commands.emplace_back(argv[++i]);
-        } else if (arg == "--restore-run" && i + 1 < argc) {
+        } else if ((arg == "--restore-run" || arg == "--restore-session-id") && i + 1 < argc) {
             restore_path = argv[++i];
         } else if (arg == "--startup-task" && i + 1 < argc) {
             startup_task = argv[++i];
@@ -378,7 +393,7 @@ void ConsoleShell::cmdHelp() {
         "  set command <cmd>      Set custom command override\n"
         "  prompt [text]          Start a new task (multiline if no text given)\n"
         "  followup [text]        Send follow-up to running/completed session\n"
-        "  restore <path|latest|index> Restore a session\n"
+        "  restore <path|latest|index|session-id> Restore a session\n"
         "  sessions               List recent restorable sessions\n"
         "  status                 Show phase, options, and agent summary\n"
         "  agents | tree          List agent tree with statuses\n"
@@ -503,7 +518,7 @@ void ConsoleShell::cmdFollowUp(const std::string& args) {
 void ConsoleShell::cmdRestore(const std::string& args) {
     std::string path_str = trimCopy(args);
     if (path_str.empty()) {
-        std::cout << "Usage: restore <path> | restore latest | restore <session-index>\n";
+        std::cout << "Usage: restore <path> | restore latest | restore <session-index> | restore <session-id>\n";
         return;
     }
 
@@ -555,6 +570,7 @@ void ConsoleShell::cmdSessions() {
         const auto& entry = wf_.recent_restore_entries[i];
         std::cout << "  " << (i + 1) << ". " << entry.session_title
                   << " [" << entry.phase << "]"
+                  << (entry.session_id.empty() ? "" : " [" + entry.session_id + "]")
                   << " — " << entry.saved_at << "\n"
                   << "     " << entry.state_path.string() << "\n";
     }
@@ -894,8 +910,14 @@ bool ConsoleShell::restoreSessionFromPath(const std::filesystem::path& path,
                                           bool /*interactive_request*/) {
     std::string stage = "load";
     try {
+        stage = "resolve";
+        const std::filesystem::path resolved_path =
+            restore_service_.resolveRestoreStatePath(wideToUtf8Portable(path.wstring()));
+        if (resolved_path.empty()) {
+            return false;
+        }
         auto data = restore_service_.loadRestoreState({
-            .state_path = path,
+            .state_path = resolved_path,
             .fallback_session_id = wf_.session_id,
             .current_tick_ms = steadyTickMs(),
             .derive_session_title = [](const std::string& id, const std::string& task) {
@@ -964,8 +986,10 @@ bool ConsoleShell::restoreSessionFromPath(const std::filesystem::path& path,
         stage = "recent";
         refreshRecentRestoreEntries();
         const bool has_live_runtime_sessions = host_ && !host_->allSessions().empty();
+        const bool has_substantive_restore_state = hasSubstantiveRestoredWorkflowState(wf_);
         const bool needs_task_restart =
             !has_live_runtime_sessions &&
+            !has_substantive_restore_state &&
             wf_.pending_agent_resumes.empty() &&
             !trimCopy(wf_.current_task_utf8).empty() &&
             (wf_.phase == Phase::Planning || wf_.phase == Phase::Execution) &&
@@ -975,6 +999,14 @@ bool ConsoleShell::restoreSessionFromPath(const std::filesystem::path& path,
             const std::string task = wf_.current_task_utf8;
             startTask(task);
             return true;
+        }
+        if (!has_live_runtime_sessions &&
+            wf_.pending_agent_resumes.empty() &&
+            has_substantive_restore_state &&
+            (wf_.phase == Phase::Planning || wf_.phase == Phase::Execution)) {
+            stage = "repair";
+            ctrl_.ensureCriticalReviewTurnsActive();
+            ctrl_.ensurePhaseCriticalTurnActive();
         }
         if (!replay.restored_follow_up_task.empty()) {
             stage = "follow_up";

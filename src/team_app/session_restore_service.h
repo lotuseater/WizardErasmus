@@ -155,6 +155,10 @@ public:
         const ReplayRestoreContext& context) const;
     [[nodiscard]] RestoreRepairResult repairRestoredRuntimeState(
         const RestoreRepairContext& context) const;
+    [[nodiscard]] std::optional<RecentRestoreEntry> findRestoreEntry(
+        std::string_view selector) const;
+    [[nodiscard]] std::filesystem::path resolveRestoreStatePath(
+        std::string_view selector) const;
     void refreshRecentRestoreEntries(RefreshContext context) const;
     [[nodiscard]] nlohmann::json buildRestorableSessionState(
         const PersistContext& context,

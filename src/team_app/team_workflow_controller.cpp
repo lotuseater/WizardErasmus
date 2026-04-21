@@ -2490,14 +2490,12 @@ void TeamWorkflowController::handleCompletedPrompt(
                 delegate_->onChatLine(ChatLineRole::Error, "System",
                     "Fenrus still requested revisions after " +
                     std::to_string(maxPlanReviewRounds()) +
-                    " plan review rounds. Team App is proceeding with the current plan so supervisors can redirect execution later.");
-                if (s_.run_mode == TeamRunMode::Simple) {
-                    launchSimpleExecution();
-                } else {
-                    spawnWorkers(s_.erasmus_plan);
-                }
-                return;
+                    " plan review rounds. Team App is keeping the run in planning and queuing another Erasmus revision instead of forcing execution.");
+                delegate_->onStateAuditIssue(
+                    "Plan Review Limit Rejected",
+                    "Fenrus still requested revisions after the configured plan review limit. Team App kept the run in planning and queued another Erasmus revision instead of forcing execution.");
             }
+            setPhase(Phase::Planning, "plan_rejected");
             ++s_.review_round;
             routePromptToAgent("erasmus", buildPlanRevisionPrompt(s_), false, "erasmus-adjust");
             updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
@@ -3125,6 +3123,27 @@ bool TeamWorkflowController::ensureCriticalReviewTurnsActive() {
     }
     bool changed = false;
 
+    if (s_.phase == Phase::Execution &&
+        !s_.workers_launched &&
+        s_.plan_review_pending) {
+        const bool has_pending_plan =
+            !trimCopy(s_.erasmus_plan).empty() ||
+            (s_.active_plan_draft.has_value() &&
+             !trimCopy(s_.active_plan_draft->plan_text).empty());
+        const bool has_plan_gate_resume =
+            delegate_->agentHasActiveOrPendingTurn("erasmus") ||
+            delegate_->agentHasActiveOrPendingTurn("fenrus");
+        if (has_pending_plan || has_plan_gate_resume) {
+            setPhase(Phase::Planning, "phase_recovered_to_planning");
+            updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
+            updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
+            delegate_->onStateAuditIssue(
+                "Recovered Premature Execution Phase",
+                "Returned the run from `execution` to `planning` because the blocking plan gate was still open.");
+            return true;
+        }
+    }
+
     if (s_.run_mode == TeamRunMode::Full && s_.phase == Phase::Execution) {
         for (const auto& worker_id : activeWorkerIds(s_)) {
             changed = ensureSubplanReviewActive(worker_id) || changed;
@@ -3309,26 +3328,18 @@ bool TeamWorkflowController::ensurePhaseCriticalTurnActive() {
         if (!s_.workers_launched) {
             int decision = latest_plan_review_decision();
             if (decision < 0) {
-                if (s_.review_round >= maxPlanReviewRounds()) {
-                    delegate_->onChatLine(
-                        ChatLineRole::Error, "System",
-                        "Fenrus still requested revisions after " +
-                            std::to_string(maxPlanReviewRounds()) +
-                            " plan review rounds. Team App is proceeding with the current plan so supervisors can redirect execution later.",
-                        true);
-                    if (s_.run_mode == TeamRunMode::Simple) {
-                        launchSimpleExecution();
-                    } else {
-                        spawnWorkers(s_.erasmus_plan);
-                    }
-                    delegate_->onStateAuditIssue(
-                        "Passed Through Plan Review Limit",
-                        "Advanced planning into execution after Fenrus still requested revisions at the plan review limit.");
-                    updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
-                    updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
-                    return true;
-                }
                 if (!delegate_->agentHasActiveOrPendingTurn("erasmus")) {
+                    if (s_.review_round >= maxPlanReviewRounds()) {
+                        delegate_->onChatLine(
+                            ChatLineRole::Error, "System",
+                            "Fenrus still requested revisions after " +
+                                std::to_string(maxPlanReviewRounds()) +
+                                " plan review rounds. Team App is keeping the run in planning and queuing another Erasmus revision instead of forcing execution later.",
+                            true);
+                        delegate_->onStateAuditIssue(
+                            "Recovered Plan Revision Beyond Review Limit",
+                            "Fenrus had already rejected the plan again after the configured review limit. Team App kept the run in planning and reconstructed another Erasmus revision turn.");
+                    }
                     routePromptToAgent("erasmus", buildPlanRevisionPrompt(s_), false, "erasmus-adjust");
                     delegate_->onStateAuditIssue(
                         "Recovered Missing Plan Revision Turn",
@@ -3351,6 +3362,42 @@ bool TeamWorkflowController::ensurePhaseCriticalTurnActive() {
         }
         return false;
     case Phase::Execution:
+        if (!s_.workers_launched) {
+            int decision = latest_plan_review_decision();
+            if (decision < 0) {
+                setPhase(Phase::Planning, "phase_recovered_to_planning");
+                updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
+                updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
+                delegate_->onStateAuditIssue(
+                    "Recovered Rejected Plan From Execution",
+                    "Returned the run from `execution` to `planning` because Fenrus had already rejected the plan and no worker launch had started.");
+                if (!delegate_->agentHasActiveOrPendingTurn("erasmus")) {
+                    routePromptToAgent("erasmus", buildPlanRevisionPrompt(s_), false, "erasmus-adjust");
+                    delegate_->onStateAuditIssue(
+                        "Recovered Missing Plan Revision Turn",
+                        "Queued Erasmus's plan-revision turn after recovering an `execution` phase that had no launched workers but already had a rejected plan review.");
+                }
+                return true;
+            }
+        }
+        if (!s_.workers_launched && s_.plan_review_pending) {
+            const bool has_plan_gate_resume =
+                delegate_->agentHasActiveOrPendingTurn("erasmus") ||
+                delegate_->agentHasActiveOrPendingTurn("fenrus");
+            const bool has_pending_plan =
+                !trimCopy(s_.erasmus_plan).empty() ||
+                (s_.active_plan_draft.has_value() &&
+                 !trimCopy(s_.active_plan_draft->plan_text).empty());
+            if (has_pending_plan || has_plan_gate_resume) {
+                setPhase(Phase::Planning, "phase_recovered_to_planning");
+                updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
+                updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
+                delegate_->onStateAuditIssue(
+                    "Recovered Premature Execution Phase",
+                    "Returned the run from `execution` to `planning` because the blocking plan gate was still open.");
+                return true;
+            }
+        }
         if (s_.run_mode == TeamRunMode::Simple) {
             if (!s_.simple_execution_agent.empty() &&
                 !s_.worker_finished[s_.simple_execution_agent] &&

@@ -1909,6 +1909,117 @@ TEST(SessionRestoreServiceTest, RefreshRecentRestoreEntriesRepairsMissingArchive
     EXPECT_EQ(restored->wf.pending_agent_resumes.at("erasmus").tag, "validation-rework-erasmus");
 }
 
+TEST(SessionRestoreServiceTest, PersistRestorableSessionStateKeepsArchivedSessionsBeyondRecentIndexCap) {
+    const auto dir = uniqueTempDir("wizard_session_restore_archive_cap");
+    const ScopedEnvVar run_root_env("WIZARD_TEAM_APP_RUN_ARTIFACT_ROOT", dir.string());
+    const auto live_run_dir = dir / "_auto_console" / "runs";
+    const auto live_state_path = live_run_dir / "session_restore.json";
+
+    team_app::SessionRestoreService service;
+    EmptyHost host;
+    std::mutex chat_mutex;
+    const std::map<std::string, LaunchProfile> agent_overrides;
+    const std::optional<LaunchPreset> fenrus_launcher_override = std::nullopt;
+    const LaunchProfile default_profile{};
+
+    const auto persist_session = [&](int index) {
+        team_app::TeamWorkflowState wf;
+        wf.session_id = "session-" + std::to_string(index);
+        wf.phase = team_app::Phase::Planning;
+        wf.current_task_utf8 = "Task " + std::to_string(index);
+        wf.session_title = "Session " + std::to_string(index);
+        wf.target_project_path = "C:\\repo\\project-" + std::to_string(index);
+        service.persistRestorableSessionState({
+            .wf = wf,
+            .host = host,
+            .chat_mutex = chat_mutex,
+            .agent_overrides = agent_overrides,
+            .fenrus_launcher_override = fenrus_launcher_override,
+            .fenrus_launcher_follows_shared_profile = false,
+            .run_artifact_dir = live_run_dir,
+            .restore_state_path = live_state_path,
+            .default_profile = default_profile,
+            .current_tab = 0,
+            .current_session_chat_start_index = 0,
+            .selected_agent_id = {},
+            .selected_terminal_agent_id = {},
+            .terminal_show_low_signal = false,
+            .chat_input_text = {},
+            .terminal_input_text = {},
+            .current_phase_label = [] { return std::string("planning"); },
+            .launch_profile_to_json = [](const LaunchProfile&) { return json::object(); },
+            .resolve_agent_id_for_session = [](std::string_view session_id) {
+                return std::string(session_id);
+            },
+        }, false);
+        const auto archived_state_path =
+            dir / ("session_session-" + std::to_string(index)) / "session_restore.json";
+        EXPECT_TRUE(std::filesystem::exists(archived_state_path)) << archived_state_path.string();
+    };
+
+    for (int index = 1; index <= 22; ++index) {
+        persist_session(index);
+    }
+
+    const auto archived_state_path = dir / "session_session-1" / "session_restore.json";
+    EXPECT_TRUE(std::filesystem::exists(archived_state_path));
+
+    json recent = readJsonFileForTest(dir / "recent_sessions.json");
+    ASSERT_TRUE(recent.is_array());
+    json trimmed = json::array();
+    for (const auto& item : recent) {
+        if (item.value("session_id", std::string{}) == "session-1") {
+            continue;
+        }
+        trimmed.push_back(item);
+        if (trimmed.size() >= 5) {
+            break;
+        }
+    }
+    {
+        std::ofstream output(dir / "recent_sessions.json", std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(output.is_open());
+        output << trimmed.dump(2);
+    }
+
+    const json trimmed_recent = readJsonFileForTest(dir / "recent_sessions.json");
+    EXPECT_FALSE(std::any_of(trimmed_recent.begin(),
+                             trimmed_recent.end(),
+                             [](const json& item) {
+                                 return item.value("session_id", std::string{}) == "session-1";
+                             }));
+    EXPECT_EQ(service.resolveRestoreStatePath("session-1"), archived_state_path);
+}
+
+TEST(SessionRestoreServiceTest, FindRestoreEntryFindsArchivedSessionOutsideRecentList) {
+    const auto dir = uniqueTempDir("wizard_session_restore_find_archived");
+    const ScopedEnvVar run_root_env("WIZARD_TEAM_APP_RUN_ARTIFACT_ROOT", dir.string());
+    const auto archived_run_dir = dir / "session__auto_console_42_20260421_200000";
+    std::filesystem::create_directories(archived_run_dir);
+    const auto archived_state_path = archived_run_dir / "session_restore.json";
+
+    const json archived_state = {
+        {"session_id", "_auto_console_42_20260421_200000"},
+        {"session_title", "Lost but archived"},
+        {"current_task", "Recover the archived session by id."},
+        {"target_project_path", "C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos"},
+        {"phase", "planning"},
+        {"saved_at", "20260421_200000"},
+    };
+    std::ofstream output(archived_state_path, std::ios::binary);
+    ASSERT_TRUE(output.is_open());
+    output << archived_state.dump(2);
+    output.close();
+
+    team_app::SessionRestoreService service;
+    const auto found = service.findRestoreEntry("_auto_console_42_20260421_200000");
+    ASSERT_TRUE(found.has_value());
+    EXPECT_EQ(found->session_id, "_auto_console_42_20260421_200000");
+    EXPECT_EQ(found->session_title, "Lost but archived");
+    EXPECT_EQ(found->state_path, archived_state_path);
+    EXPECT_EQ(service.resolveRestoreStatePath("_auto_console_42_20260421_200000"), archived_state_path);
+}
+
 TEST(SessionRestoreServiceTest, SnapshotUsesBeaconInstanceIdsForSelfAndActiveInstances) {
     const auto temp_root = uniqueTempDir("wizard_session_restore_beacon");
     const ScopedEnvVar tmpdir_env("TMPDIR", temp_root.string());
@@ -2051,6 +2162,198 @@ TEST(SessionRestoreServiceTest, ReplayRestoreSessionsSynthesizesPendingResumesAn
     EXPECT_EQ(data.wf.pending_agent_resumes.at("worker-2").queued_tick, 777u);
     ASSERT_NE(team_app::findTreeAgent(data.wf.tree_agents, "worker-2"), nullptr);
     EXPECT_EQ(team_app::findTreeAgent(data.wf.tree_agents, "worker-2")->status, "paused");
+}
+
+TEST(SessionRestoreServiceTest, ReplayRestoreSessionsRepairsMissingPlannedWorkersFromWorkflowGraph) {
+    team_app::SessionRestoreService service;
+    team_app::SessionRestoreService::RestoreData data;
+    data.wf.run_mode = team_app::TeamRunMode::Full;
+    data.wf.phase = team_app::Phase::Execution;
+    data.wf.plan_review_pending = true;
+    data.wf.active_plan_draft = team_app::PlanDraft{
+        .id = "plan-1",
+        .worker_count = 2,
+        .workstream_ids = {"workstream-1", "workstream-2"},
+        .plan_text = "WORKER_COUNT: 2",
+    };
+    data.wf.tree_agents = {
+        {"erasmus", L"Erasmus", "leader", "working", {}},
+        {"fenrus", L"Fenrus", "leader", "waiting", {}},
+    };
+
+    team_app::Workstream worker_one;
+    worker_one.id = "workstream-1";
+    worker_one.agent_id = "worker-1";
+    worker_one.meta.status = "working";
+    data.wf.workstreams[worker_one.id] = worker_one;
+
+    team_app::Workstream worker_two;
+    worker_two.id = "workstream-2";
+    worker_two.agent_id = "worker-2";
+    worker_two.meta.status = "pending_schedule";
+    data.wf.workstreams[worker_two.id] = worker_two;
+
+    team_app::TaskNode worker_two_task;
+    worker_two_task.id = "task-2";
+    worker_two_task.agent_id = "worker-2";
+    worker_two_task.meta.status = "pending_schedule";
+    data.wf.task_nodes[worker_two_task.id] = worker_two_task;
+
+    const auto result = service.replayRestoreSessions({
+        .data = data,
+        .current_tick_ms = 0,
+        .restore_runtime_session = nullptr,
+        .resolve_agent_id_for_session = nullptr,
+        .is_recoverable_failed_turn = nullptr,
+        .parse_validation_follow_up_task = nullptr,
+        .ensure_validation_follow_up_indicator = nullptr,
+    });
+
+    EXPECT_FALSE(result.normalized_phase_on_restore);
+    const team_app::TreeAgent* erasmus = team_app::findTreeAgent(data.wf.tree_agents, "erasmus");
+    ASSERT_NE(erasmus, nullptr);
+    ASSERT_EQ(erasmus->children.size(), 2u);
+    ASSERT_NE(team_app::findTreeAgent(data.wf.tree_agents, "worker-1"), nullptr);
+    ASSERT_NE(team_app::findTreeAgent(data.wf.tree_agents, "worker-2"), nullptr);
+    EXPECT_EQ(team_app::findTreeAgent(data.wf.tree_agents, "worker-1")->status, "working");
+    EXPECT_EQ(team_app::findTreeAgent(data.wf.tree_agents, "worker-2")->status, "waiting");
+}
+
+TEST(SessionRestoreServiceTest, ReplayRestoreSessionsNormalizesInterruptedFullPlanBackToPlanning) {
+    team_app::SessionRestoreService service;
+    team_app::SessionRestoreService::RestoreData data;
+    data.wf.run_mode = team_app::TeamRunMode::Full;
+    data.wf.phase = team_app::Phase::Execution;
+    data.wf.plan_review_pending = true;
+    data.wf.workers_launched = false;
+    data.wf.pending_agent_resumes["erasmus"] = {
+        .prompt = "finish the plan",
+        .tag = "erasmus-plan-1",
+        .detail = "restore and continue",
+        .automatic_retry = true,
+        .queued_tick = 123,
+    };
+    data.wf.active_plan_draft = team_app::PlanDraft{
+        .id = "plan-1",
+        .meta = {.status = "pending_review"},
+        .worker_count = 2,
+        .workstream_ids = {"workstream-1", "workstream-2"},
+        .plan_text = "WORKER_COUNT: 2",
+    };
+    data.wf.tree_agents = {
+        {"erasmus", L"Erasmus", "leader", "working", {
+            {"worker-1", L"Worker 1", "worker", "waiting", {}},
+            {"worker-2", L"Worker 2", "worker", "waiting", {}},
+        }},
+        {"fenrus", L"Fenrus", "leader", "supervising", {}},
+    };
+
+    const auto result = service.replayRestoreSessions({
+        .data = data,
+        .current_tick_ms = 0,
+        .restore_runtime_session = nullptr,
+        .resolve_agent_id_for_session = nullptr,
+        .is_recoverable_failed_turn = nullptr,
+        .parse_validation_follow_up_task = nullptr,
+        .ensure_validation_follow_up_indicator = nullptr,
+    });
+
+    EXPECT_FALSE(result.normalized_phase_on_restore);
+    EXPECT_EQ(data.wf.phase, team_app::Phase::Planning);
+    ASSERT_NE(team_app::findTreeAgent(data.wf.tree_agents, "erasmus"), nullptr);
+    ASSERT_NE(team_app::findTreeAgent(data.wf.tree_agents, "fenrus"), nullptr);
+    EXPECT_EQ(team_app::findTreeAgent(data.wf.tree_agents, "erasmus")->status, "paused");
+    EXPECT_EQ(team_app::findTreeAgent(data.wf.tree_agents, "fenrus")->status, "waiting");
+    ASSERT_NE(team_app::findTreeAgent(data.wf.tree_agents, "worker-1"), nullptr);
+    ASSERT_NE(team_app::findTreeAgent(data.wf.tree_agents, "worker-2"), nullptr);
+}
+
+TEST(SessionRestoreServiceTest, ReplayRestoreSessionsNormalizesInterruptedFenrusPlanReviewBackToPlanning) {
+    team_app::SessionRestoreService service;
+    team_app::SessionRestoreService::RestoreData data;
+    data.wf.run_mode = team_app::TeamRunMode::Full;
+    data.wf.phase = team_app::Phase::Execution;
+    data.wf.plan_review_pending = true;
+    data.wf.workers_launched = false;
+    data.wf.pending_agent_resumes["fenrus"] = {
+        .prompt = "review the plan",
+        .tag = "fenrus-review-1",
+        .detail = "restore and continue",
+        .automatic_retry = true,
+        .queued_tick = 123,
+    };
+    data.wf.active_plan_draft = team_app::PlanDraft{
+        .id = "plan-1",
+        .meta = {.status = "pending_review"},
+        .worker_count = 0,
+        .workstream_ids = {},
+        .plan_text = "TEAM_COMPOSITION: PEER",
+    };
+    data.wf.tree_agents = {
+        {"erasmus", L"Erasmus", "leader", "done", {}},
+        {"fenrus", L"Fenrus", "leader", "supervising", {}},
+    };
+
+    const auto result = service.replayRestoreSessions({
+        .data = data,
+        .current_tick_ms = 0,
+        .restore_runtime_session = nullptr,
+        .resolve_agent_id_for_session = nullptr,
+        .is_recoverable_failed_turn = nullptr,
+        .parse_validation_follow_up_task = nullptr,
+        .ensure_validation_follow_up_indicator = nullptr,
+    });
+
+    EXPECT_FALSE(result.normalized_phase_on_restore);
+    EXPECT_EQ(data.wf.phase, team_app::Phase::Planning);
+    ASSERT_NE(team_app::findTreeAgent(data.wf.tree_agents, "erasmus"), nullptr);
+    ASSERT_NE(team_app::findTreeAgent(data.wf.tree_agents, "fenrus"), nullptr);
+    EXPECT_EQ(team_app::findTreeAgent(data.wf.tree_agents, "erasmus")->status, "awaiting_review");
+    EXPECT_EQ(team_app::findTreeAgent(data.wf.tree_agents, "fenrus")->status, "reviewing");
+}
+
+TEST(SessionRestoreServiceTest, ReplayRestoreSessionsNormalizesFenrusRequestedPlanAdjustBackToPlanning) {
+    team_app::SessionRestoreService service;
+    team_app::SessionRestoreService::RestoreData data;
+    data.wf.run_mode = team_app::TeamRunMode::Full;
+    data.wf.phase = team_app::Phase::Execution;
+    data.wf.plan_review_pending = true;
+    data.wf.workers_launched = false;
+    data.wf.pending_agent_resumes["erasmus"] = {
+        .prompt = "revise the plan",
+        .tag = "erasmus-adjust-1",
+        .detail = "restore and continue",
+        .automatic_retry = true,
+        .queued_tick = 123,
+    };
+    data.wf.active_plan_draft = team_app::PlanDraft{
+        .id = "plan-1",
+        .meta = {.status = "pending_review"},
+        .worker_count = 0,
+        .workstream_ids = {},
+        .plan_text = "TEAM_COMPOSITION: PEER",
+    };
+    data.wf.tree_agents = {
+        {"erasmus", L"Erasmus", "leader", "working", {}},
+        {"fenrus", L"Fenrus", "leader", "done", {}},
+    };
+
+    const auto result = service.replayRestoreSessions({
+        .data = data,
+        .current_tick_ms = 0,
+        .restore_runtime_session = nullptr,
+        .resolve_agent_id_for_session = nullptr,
+        .is_recoverable_failed_turn = nullptr,
+        .parse_validation_follow_up_task = nullptr,
+        .ensure_validation_follow_up_indicator = nullptr,
+    });
+
+    EXPECT_FALSE(result.normalized_phase_on_restore);
+    EXPECT_EQ(data.wf.phase, team_app::Phase::Planning);
+    ASSERT_NE(team_app::findTreeAgent(data.wf.tree_agents, "erasmus"), nullptr);
+    ASSERT_NE(team_app::findTreeAgent(data.wf.tree_agents, "fenrus"), nullptr);
+    EXPECT_EQ(team_app::findTreeAgent(data.wf.tree_agents, "erasmus")->status, "paused");
+    EXPECT_EQ(team_app::findTreeAgent(data.wf.tree_agents, "fenrus")->status, "waiting");
 }
 
 TEST(SessionRestoreServiceTest, ReplayRestoreSessionsExtractsCompletedRestoreFollowUpTask) {

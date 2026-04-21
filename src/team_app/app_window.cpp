@@ -9272,6 +9272,9 @@ void AppWindow::showRecentRestoreMenu() {
                 std::filesystem::path project = std::filesystem::u8path(entry.project_path);
                 line += L"[" + project.filename().wstring() + L"] ";
             }
+            if (!entry.session_id.empty()) {
+                line += L"[" + utf8ToWideLocal(entry.session_id) + L"] ";
+            }
             if (!entry.session_title.empty()) {
                 line += ellipsizeWide(utf8ToWideLocal(entry.session_title), 72);
             } else if (!entry.task_excerpt.empty()) {
@@ -9482,17 +9485,22 @@ void AppWindow::flushDeferredTerminalSelectionRefresh() {
 }
 
 bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_path, bool interactive_request) {
+    if (!session_restore_service_) {
+        return false;
+    }
+    const std::filesystem::path resolved_state_path =
+        session_restore_service_->resolveRestoreStatePath(
+            wideToUtf8Portable(requested_path.wstring()));
+    if (resolved_state_path.empty()) {
+        return false;
+    }
     if (console_wrapper_mode_) {
-        std::filesystem::path state_path = normalizedRestoreStatePath(requested_path);
-        if (state_path.empty()) {
-            return false;
-        }
         const unsigned long long started = currentTickMs();
         nlohmann::json response;
         std::string error;
         if (!sendCommandToConsoleRuntime(
                 nlohmann::json{{"cmd", "restore_session"},
-                               {"path", state_path.u8string()},
+                               {"path", resolved_state_path.u8string()},
                                {"interactive_request", interactive_request}},
                 15000,
                 response,
@@ -9503,24 +9511,19 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
             return false;
         }
         const unsigned long long elapsed = currentTickMs() - started;
-        appendUiTraceTiming("restore_load", elapsed, "wrapper path=" + state_path.string());
+        appendUiTraceTiming("restore_load", elapsed, "wrapper path=" + resolved_state_path.string());
         const bool ok = response.value("status", std::string{}) == "ok";
         if (ok) {
-            appendUiTraceTiming("restore_apply", elapsed, "wrapper path=" + state_path.string());
+            appendUiTraceTiming("restore_apply", elapsed, "wrapper path=" + resolved_state_path.string());
         }
         return ok;
     }
-    if (!session_restore_service_ || !runtime_host_ || restore_in_progress_) {
-        return false;
-    }
-
-    std::filesystem::path state_path = normalizedRestoreStatePath(requested_path);
-    if (state_path.empty()) {
+    if (!runtime_host_ || restore_in_progress_) {
         return false;
     }
 
     std::error_code ec;
-    if (!std::filesystem::exists(state_path, ec)) {
+    if (!std::filesystem::exists(resolved_state_path, ec)) {
         return false;
     }
 
@@ -9547,11 +9550,11 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
     restore_in_progress_ = true;
     EnableWindow(restore_button_, FALSE);
     setStatusText(0, L"Loading restore...");
-    appendRunLogEvent("restore_requested", state_path.string());
+    appendRunLogEvent("restore_requested", resolved_state_path.string());
 
     std::thread([notify,
                  request_id,
-                 state_path,
+                 state_path = resolved_state_path,
                  fallback_session_id,
                  erana_enabled,
                  cli_preset_label,
@@ -11245,10 +11248,10 @@ bool AppWindow::restoreSessionForAutomation(const nlohmann::json& request,
     error_message.clear();
 
     const std::string restore_utf8 =
-        jsonStringField(request, {"path", "restore_path", "value"});
+        jsonStringField(request, {"path", "restore_path", "value", "restore_session_id"});
     if (trimCopy(restore_utf8).empty()) {
         error_code = "invalid_request";
-        error_message = "missing path";
+        error_message = "missing path or restore_session_id";
         return false;
     }
     const std::filesystem::path restore_path = std::filesystem::u8path(restore_utf8);

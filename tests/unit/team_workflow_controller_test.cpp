@@ -1239,6 +1239,35 @@ TEST(TeamWorkflowControllerTest, EnsureCriticalReviewTurnsActiveStartsMissingWor
 }
 
 TEST(TeamWorkflowControllerTest,
+     EnsureCriticalReviewTurnsActiveDemotesPrematureExecutionBackToPlanning) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.run_mode = TeamRunMode::Full;
+    wf.plan_review_pending = true;
+    wf.workers_launched = false;
+    wf.erasmus_plan = "TEAM_COMPOSITION: PEER";
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "working"),
+        makeAgent("fenrus", "Fenrus", "leader", "waiting"),
+    };
+    wf.pending_agent_resumes["fenrus"] = {
+        .prompt = "review plan",
+        .tag = "fenrus-review-1",
+    };
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    EXPECT_TRUE(controller.ensureCriticalReviewTurnsActive());
+    EXPECT_EQ(wf.phase, Phase::Planning);
+    ASSERT_NE(team_app::findTreeAgent(wf.tree_agents, "erasmus"), nullptr);
+    ASSERT_NE(team_app::findTreeAgent(wf.tree_agents, "fenrus"), nullptr);
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "erasmus")->status, "planning");
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "fenrus")->status, "reviewing");
+}
+
+TEST(TeamWorkflowControllerTest,
      EnsureCriticalReviewTurnsActiveRepairsRestoredWorkerStuckSupervisingAfterSubworkersFinish) {
     TeamWorkflowState wf;
     wf.phase = Phase::Execution;
@@ -1689,7 +1718,7 @@ TEST(TeamWorkflowControllerTest, ManualFollowUpDefersNoteDuringActiveSession) {
 }
 
 // Verifies simple mode advances after one revision round instead of looping reviews.
-TEST(TeamWorkflowControllerTest, SimplePlanReviewProceedsAfterSingleRevisionRound) {
+TEST(TeamWorkflowControllerTest, SimplePlanReviewKeepsRevisingWhenFenrusStillRejects) {
     TeamWorkflowState wf;
     wf.phase = Phase::Planning;
     wf.run_mode = team_app::TeamRunMode::Simple;
@@ -1739,13 +1768,42 @@ TEST(TeamWorkflowControllerTest, SimplePlanReviewProceedsAfterSingleRevisionRoun
         "fenrus-review-4",
         "One last optional nit about wording.\nDECISION: REVISE");
 
-    EXPECT_TRUE(wf.workers_launched);
-    EXPECT_EQ(wf.phase, Phase::Execution);
+    EXPECT_FALSE(wf.workers_launched);
+    EXPECT_EQ(wf.phase, Phase::Planning);
     ASSERT_FALSE(delegate.dispatches.empty());
-    EXPECT_EQ(delegate.dispatches.back().agent_id == "erasmus" ||
-                  delegate.dispatches.back().agent_id == "fenrus",
-              true);
-    EXPECT_TRUE(team_app::startsWith(delegate.dispatches.back().tag, "simple-execution-"));
+    EXPECT_EQ(delegate.dispatches.back().agent_id, "erasmus");
+    EXPECT_TRUE(team_app::startsWith(delegate.dispatches.back().tag, "erasmus-adjust-"));
+    EXPECT_EQ(wf.review_round, 2);
+}
+
+TEST(TeamWorkflowControllerTest,
+     EnsurePhaseCriticalTurnActiveRecoversRejectedPlanFromPrematureExecution) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Execution;
+    wf.run_mode = TeamRunMode::Simple;
+    wf.current_task_utf8 = "Continue the task.";
+    wf.workers_launched = false;
+    wf.erasmus_plan = "1. Tighten scope.\n2. Verify behavior.";
+    wf.fenrus_history = "\nThe plan is still too broad.\nDECISION: REVISE";
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "working"),
+        makeAgent("fenrus", "Fenrus", "leader", "waiting"),
+    };
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    EXPECT_TRUE(controller.ensurePhaseCriticalTurnActive());
+    EXPECT_EQ(wf.phase, Phase::Planning);
+    EXPECT_FALSE(wf.workers_launched);
+    ASSERT_FALSE(delegate.dispatches.empty());
+    EXPECT_EQ(delegate.dispatches.back().agent_id, "erasmus");
+    EXPECT_TRUE(team_app::startsWith(delegate.dispatches.back().tag, "erasmus-adjust-"));
+    ASSERT_NE(team_app::findTreeAgent(wf.tree_agents, "erasmus"), nullptr);
+    ASSERT_NE(team_app::findTreeAgent(wf.tree_agents, "fenrus"), nullptr);
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "erasmus")->status, "planning");
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "fenrus")->status, "waiting");
 }
 
 } // namespace

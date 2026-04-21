@@ -7,7 +7,51 @@
 #include "team_app/console_shell.h"
 #undef private
 
+#include <fstream>
+#include <cstdlib>
+#include <optional>
+
 namespace {
+
+void setEnvForConsoleTest(const char* name, const std::string& value) {
+#ifdef _WIN32
+    _putenv_s(name, value.c_str());
+#else
+    ::setenv(name, value.c_str(), 1);
+#endif
+}
+
+void unsetEnvForConsoleTest(const char* name) {
+#ifdef _WIN32
+    _putenv_s(name, "");
+#else
+    ::unsetenv(name);
+#endif
+}
+
+class ScopedEnvVar {
+public:
+    ScopedEnvVar(const char* name, std::string value)
+        : name_(name) {
+        if (const char* existing = std::getenv(name_)) {
+            original_ = existing;
+        }
+        setEnvForConsoleTest(name_, value);
+    }
+
+    ~ScopedEnvVar() {
+        if (original_.has_value()) {
+            setEnvForConsoleTest(name_, *original_);
+        } else {
+            unsetEnvForConsoleTest(name_);
+        }
+    }
+
+private:
+    const char* name_;
+    std::optional<std::string> original_;
+};
+ 
 
 class NullRuntimeHost final : public team_app::runtime::Host {
 public:
@@ -165,6 +209,126 @@ TEST(ConsoleShellTest, ResetStateForFreshTaskClearsStaleWorkflowArtifacts) {
     EXPECT_TRUE(shell.selected_agent_id_.empty());
     EXPECT_TRUE(shell.selected_terminal_agent_id_.empty());
     EXPECT_FALSE(shell.terminal_mode_active_);
+}
+
+TEST(ConsoleShellTest, RestoreSessionFromPathKeepsSubstantiveArchivedWorkflowInsteadOfRestartingTask) {
+    team_app::ConsoleShell shell(std::make_unique<NullRuntimeHost>());
+
+    std::filesystem::path temp_root =
+        std::filesystem::temp_directory_path() / "wizard_team_app_console_restore_test";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_root, ec);
+    std::filesystem::create_directories(temp_root, ec);
+    ASSERT_FALSE(ec);
+
+    const std::filesystem::path state_path = temp_root / "session_restore.json";
+    const nlohmann::json state = {
+        {"session_id", "archived-session"},
+        {"session_title", "Archived session"},
+        {"current_task", "Improve Team App task processing."},
+        {"target_project_path", "C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos"},
+        {"phase", "execution"},
+        {"team_mode", "simple"},
+        {"erasmus_plan", "1. Tighten scope.\n2. Verify the exact path."},
+        {"fenrus_history", "The plan is still too broad.\nDECISION: REVISE"},
+        {"simple_execution_agent", "erasmus"},
+        {"simple_supervisor_agent", "fenrus"},
+        {"tree_agents", nlohmann::json::array({
+            {
+                {"id", "erasmus"},
+                {"label", "Erasmus"},
+                {"role", "leader"},
+                {"status", "working"},
+                {"children", nlohmann::json::array()},
+            },
+            {
+                {"id", "fenrus"},
+                {"label", "Fenrus"},
+                {"role", "leader"},
+                {"status", "waiting"},
+                {"children", nlohmann::json::array()},
+            },
+        })},
+        {"active_plan_draft", {
+            {"id", "plan-1"},
+            {"plan_text", "1. Tighten scope.\n2. Verify the exact path."},
+            {"worker_count", 0},
+            {"workstream_ids", nlohmann::json::array()},
+            {"meta", {
+                {"status", "needs_rework"},
+            }},
+        }},
+        {"review_gates", {
+            {"review-gate-1", {
+                {"id", "review-gate-1"},
+                {"scope_id", "plan-1"},
+                {"stage", "plan"},
+                {"blocking_reviewer", "fenrus"},
+                {"decision", "needs_rework"},
+                {"decision_complete", true},
+                {"active", false},
+            }},
+        }},
+    };
+    std::ofstream out(state_path);
+    out << state.dump(2);
+    out.close();
+
+    shell.processCommand("restore " + state_path.string());
+    EXPECT_EQ(shell.wf_.current_task_utf8, "Improve Team App task processing.");
+    EXPECT_EQ(shell.wf_.target_project_path, "C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos");
+    EXPECT_TRUE(shell.wf_.active_plan_draft.has_value());
+    EXPECT_FALSE(shell.wf_.review_gates.empty());
+    EXPECT_EQ(shell.wf_.phase, team_app::Phase::Planning);
+    ASSERT_NE(team_app::findTreeAgent(shell.wf_.tree_agents, "erasmus"), nullptr);
+    EXPECT_EQ(team_app::findTreeAgent(shell.wf_.tree_agents, "erasmus")->status, "paused");
+
+    std::filesystem::remove_all(temp_root, ec);
+}
+
+TEST(ConsoleShellTest, RestoreCommandAcceptsSessionIdOutsideRecentList) {
+    team_app::ConsoleShell shell(std::make_unique<NullRuntimeHost>());
+
+    std::filesystem::path temp_root =
+        std::filesystem::temp_directory_path() / "wizard_team_app_console_restore_by_id_test";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_root, ec);
+    std::filesystem::create_directories(temp_root, ec);
+    ASSERT_FALSE(ec);
+    const ScopedEnvVar run_root_env("WIZARD_TEAM_APP_RUN_ARTIFACT_ROOT", temp_root.string());
+
+    const std::filesystem::path archived_dir = temp_root / "session_session-42";
+    std::filesystem::create_directories(archived_dir, ec);
+    ASSERT_FALSE(ec);
+    const std::filesystem::path state_path = archived_dir / "session_restore.json";
+    const nlohmann::json state = {
+        {"session_id", "session-42"},
+        {"session_title", "Archived session"},
+        {"current_task", "Recover the session by id."},
+        {"target_project_path", "C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos"},
+        {"phase", "complete"},
+        {"team_mode", "simple"},
+        {"validation_result", "Validation approved the archived session.\nFOLLOW_UP: NONE"},
+        {"tree_agents", nlohmann::json::array({
+            {
+                {"id", "erasmus"},
+                {"label", "Erasmus"},
+                {"role", "leader"},
+                {"status", "done"},
+                {"children", nlohmann::json::array()},
+            },
+        })},
+    };
+    std::ofstream out(state_path);
+    out << state.dump(2);
+    out.close();
+
+    shell.processCommand("restore session-42");
+    EXPECT_EQ(shell.wf_.session_title, "Archived session");
+    EXPECT_EQ(shell.wf_.current_task_utf8, "Recover the session by id.");
+    EXPECT_EQ(shell.wf_.target_project_path, "C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos");
+
+    std::filesystem::remove_all(temp_root, ec);
 }
 
 } // namespace
