@@ -452,6 +452,40 @@ TEST(TeamWorkflowControllerTest, FullPlanningCanChoosePeerExecutionShape) {
     EXPECT_TRUE(team_app::startsWith(delegate.dispatches.back().tag, "fenrus-review"));
 }
 
+TEST(TeamWorkflowControllerTest, FullPlanningShrinksVisibleWorkerTreeToPlannedCountDuringReview) {
+    TeamWorkflowState wf;
+    wf.run_mode = TeamRunMode::Full;
+    wf.current_task_utf8 = "Plan a bounded Team App change.";
+    TreeAgent erasmus = makeAgent("erasmus", "Erasmus", "leader", "planning");
+    for (const auto& worker_id : team_app::workerIdsForCount(team_app::kWorkerCount)) {
+        erasmus.children.push_back(makeAgent(worker_id, team_app::displayNameForAgentIdUtf8(worker_id),
+                                             "worker", "waiting"));
+    }
+    wf.tree_agents.push_back(std::move(erasmus));
+    wf.tree_agents.push_back(makeAgent("fenrus", "Fenrus", "leader", "waiting"));
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    controller.handleCompletedPrompt(
+        "erasmus",
+        "erasmus-plan-1",
+        "WORKER_COUNT: 1\n\n"
+        "Worker 1\n"
+        "Goal: own the bounded change.\n"
+        "Plan:\n"
+        "1. Inspect the mode boundary.\n"
+        "2. Propose the smallest fix.\n");
+
+    const TreeAgent* refreshed = team_app::findTreeAgent(wf.tree_agents, "erasmus");
+    ASSERT_NE(refreshed, nullptr);
+    ASSERT_EQ(refreshed->children.size(), 1u);
+    EXPECT_EQ(refreshed->children.front().id, "worker-1");
+    EXPECT_TRUE(wf.plan_review_pending);
+    EXPECT_EQ(delegate.tree_refresh_count, 1);
+    EXPECT_EQ(delegate.terminal_tabs_change_count, 1);
+}
+
 TEST(TeamWorkflowControllerTest, AgentExecutionEndsWithFenrusValidation) {
     TeamWorkflowState wf;
     wf.phase = Phase::Execution;

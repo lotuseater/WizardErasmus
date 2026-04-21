@@ -27,6 +27,7 @@ public:
 
     int run(int argc, char** argv);
     void processCommand(const std::string& line);
+    void resetStateForFreshTask();
 
 private:
     // ── Command handlers ─────────────────────────────────────────

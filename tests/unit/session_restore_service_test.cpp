@@ -420,7 +420,7 @@ TEST(SessionRestoreServiceTest, LoadRestoreStateParsesPayloadAndPreservesRestore
 
     ASSERT_TRUE(restored.has_value());
     EXPECT_EQ(restored->restored_shutdown_state, "clean");
-    EXPECT_EQ(restored->wf.session_id, "sess-restore");
+    EXPECT_EQ(restored->wf.session_id, "fallback-session");
     EXPECT_EQ(restored->wf.session_title, "Saved Session");
     EXPECT_EQ(restored->wf.phase, team_app::Phase::Planning);
     EXPECT_EQ(restored->current_tab, 2);
@@ -1712,6 +1712,101 @@ TEST(SessionRestoreServiceTest, RefreshRecentRestoreEntriesKeepsDistinctSessions
     EXPECT_TRUE(session_ids.contains(mythos_wf.session_id));
     EXPECT_NE(refresh_wf.recent_restore_entries[0].state_path,
               refresh_wf.recent_restore_entries[1].state_path);
+}
+
+TEST(SessionRestoreServiceTest, RefreshRecentRestoreEntriesRepairsSharedLiveStatePathsToArchivedSnapshots) {
+    const auto dir = uniqueTempDir("wizard_session_restore_recent_shared_path");
+    const ScopedEnvVar run_root_env("WIZARD_TEAM_APP_RUN_ARTIFACT_ROOT", dir.string());
+    const auto live_run_dir = dir / "_auto_console" / "runs";
+    const auto live_state_path = live_run_dir / "session_restore.json";
+
+    team_app::SessionRestoreService service;
+    EmptyHost host;
+    std::mutex chat_mutex;
+    const std::map<std::string, LaunchProfile> agent_overrides;
+    const std::optional<LaunchPreset> fenrus_launcher_override = std::nullopt;
+    const LaunchProfile default_profile{};
+
+    const auto persist_session = [&](const std::string& session_id,
+                                     const std::string& task,
+                                     const std::string& title,
+                                     const std::string& project_path,
+                                     team_app::Phase phase) {
+        team_app::TeamWorkflowState wf;
+        wf.session_id = session_id;
+        wf.phase = phase;
+        wf.current_task_utf8 = task;
+        wf.session_title = title;
+        wf.target_project_path = project_path;
+        service.persistRestorableSessionState({
+            .wf = wf,
+            .host = host,
+            .chat_mutex = chat_mutex,
+            .agent_overrides = agent_overrides,
+            .fenrus_launcher_override = fenrus_launcher_override,
+            .fenrus_launcher_follows_shared_profile = false,
+            .run_artifact_dir = live_run_dir,
+            .restore_state_path = live_state_path,
+            .default_profile = default_profile,
+            .current_tab = 0,
+            .current_session_chat_start_index = 0,
+            .selected_agent_id = {},
+            .selected_terminal_agent_id = {},
+            .terminal_show_low_signal = false,
+            .chat_input_text = {},
+            .terminal_input_text = {},
+            .current_phase_label = [phase] {
+                return phase == team_app::Phase::Execution ? std::string("execution")
+                                                           : std::string("planning");
+            },
+            .launch_profile_to_json = [](const LaunchProfile&) { return json::object(); },
+            .resolve_agent_id_for_session = [](std::string_view session_id) {
+                return std::string(session_id);
+            },
+        }, false);
+    };
+
+    persist_session("_auto_console_7580_20260421_174514",
+                    "Please study C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos",
+                    "OpenMythos",
+                    "C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos",
+                    team_app::Phase::Planning);
+    persist_session("_auto_console_16960_20260421_160445",
+                    "Please study C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos",
+                    "OpenMythos",
+                    "C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos",
+                    team_app::Phase::Execution);
+
+    json recent = readJsonFileForTest(dir / "recent_sessions.json");
+    ASSERT_TRUE(recent.is_array());
+    ASSERT_EQ(recent.size(), 2u);
+    for (auto& item : recent) {
+        item["state_path"] = live_state_path.string();
+        item["run_dir"] = live_run_dir.string();
+    }
+    {
+        std::ofstream output(dir / "recent_sessions.json", std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(output.is_open());
+        output << recent.dump(2);
+    }
+
+    team_app::TeamWorkflowState refresh_wf;
+    bool fallback_scanned = false;
+    service.refreshRecentRestoreEntries({
+        .wf = refresh_wf,
+        .recent_restore_fallback_scanned = fallback_scanned,
+        .derive_session_title = [](const std::string& task, const std::string&) {
+            return task;
+        },
+    });
+
+    ASSERT_EQ(refresh_wf.recent_restore_entries.size(), 2u);
+    for (const auto& entry : refresh_wf.recent_restore_entries) {
+        EXPECT_NE(entry.state_path, live_state_path);
+        EXPECT_NE(entry.run_dir, live_run_dir);
+        EXPECT_NE(entry.state_path.string().find(entry.session_id), std::string::npos);
+        EXPECT_TRUE(std::filesystem::exists(entry.state_path));
+    }
 }
 
 TEST(SessionRestoreServiceTest, RefreshRecentRestoreEntriesRepairsMissingArchivedMainStateFromSidecars) {

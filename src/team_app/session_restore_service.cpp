@@ -1266,8 +1266,9 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
     wf.last_activity_detail.clear();
     wf.recent_result_summary.clear();
 
-    std::string restored_session_id = payload.value("session_id", wf.session_id);
-    if (!trimCopy(restored_session_id).empty()) {
+    const bool preserve_fallback_session_id = !trimCopy(context.fallback_session_id).empty();
+    std::string restored_session_id = payload.value("session_id", std::string{});
+    if (!preserve_fallback_session_id && !trimCopy(restored_session_id).empty()) {
         wf.session_id = restored_session_id;
     }
     wf.current_task_utf8 = payload.value("current_task", std::string{});
@@ -1998,6 +1999,14 @@ void SessionRestoreService::refreshRecentRestoreEntries(RefreshContext context) 
             item.value("shutdown_state", std::string{}),
             item.value("shutdown_snapshot", false),
             entry.session_pid);
+        if (!entry.session_id.empty()) {
+            const auto archived_state_path = archivedRestoreStatePathForSession(entry.session_id);
+            std::error_code archived_ec;
+            if (std::filesystem::exists(archived_state_path, archived_ec)) {
+                entry.state_path = archived_state_path;
+                entry.run_dir = archived_state_path.parent_path();
+            }
+        }
         if (entry.state_path.empty()) {
             return std::nullopt;
         }

@@ -636,7 +636,91 @@ void ConsoleShell::cmdTerminal(const std::string& args) {
 
 // ── Internal helpers ─────────────────────────────────────────────
 
+void ConsoleShell::resetStateForFreshTask() {
+    wf_.phase = Phase::Idle;
+    wf_.tree_agents.clear();
+    wf_.chat_lines.clear();
+    wf_.synthesis_result.clear();
+    wf_.validation_result.clear();
+    wf_.recent_result_summary.clear();
+    wf_.last_restore_state_persist_tick = 0;
+    wf_.last_team_plan_refresh_tick = 0;
+    wf_.erasmus_plan.clear();
+    wf_.erasmus_history.clear();
+    wf_.fenrus_history.clear();
+    wf_.project_scan_status = "idle";
+    wf_.project_scan_error.clear();
+    wf_.project_summary.clear();
+    wf_.project_scan_retry_count = 0;
+    wf_.retry_project_scan_after_trust_approval = false;
+    wf_.plan_review_pending = false;
+    wf_.workers_launched = false;
+    wf_.active_worker_count = kWorkerCount;
+    wf_.review_round = 0;
+    wf_.plan_recovery_attempts = 0;
+    wf_.workers_done = 0;
+    wf_.workers_errored = 0;
+    wf_.oversight_round = 0;
+    wf_.task_counter = 0;
+    wf_.simple_execution_agent.clear();
+    wf_.simple_supervisor_agent.clear();
+    wf_.synthesis_agent_id = "erasmus";
+    wf_.validation_agent_id = "fenrus";
+    wf_.worker_subplan_states.clear();
+    wf_.completion_review_states.clear();
+    wf_.worker_redirects_without_progress.clear();
+    wf_.worker_transcript_size_at_redirect.clear();
+    wf_.worker_progress_marker_at_redirect.clear();
+    wf_.worker_last_redirect_instruction.clear();
+    wf_.leader_transcript_size_at_note.clear();
+    wf_.leader_last_peer_note.clear();
+    wf_.subworker_escalation_count.clear();
+    wf_.subworker_assigned_complexity.clear();
+    wf_.deferred_follow_up_notes.clear();
+    wf_.follow_up_items.clear();
+    wf_.interventions.clear();
+    wf_.active_plan_draft.reset();
+    wf_.workstreams.clear();
+    wf_.task_nodes.clear();
+    wf_.review_gates.clear();
+    wf_.inspection_state = {};
+    wf_.next_workflow_object_id = 0;
+    wf_.supervisor_dirty_since_tick.clear();
+    wf_.erana_advice_by_scope.clear();
+    wf_.last_erana_periodic_comment_tick = 0;
+    wf_.initial_erana_warmup_deadline_tick = 0;
+    wf_.initial_erasmus_plan_pending = false;
+    wf_.pending_initial_erasmus_plan_prompt.clear();
+    wf_.token_metrics = {};
+    wf_.worker_finished.clear();
+    wf_.last_completed_response.clear();
+    wf_.legacy_prompt_tags.clear();
+    wf_.legacy_prompt_agents.clear();
+    wf_.legacy_prompt_bodies.clear();
+    wf_.pending_agent_resumes.clear();
+    wf_.agent_last_stall_recovery_tick.clear();
+    wf_.agent_stall_output_size.clear();
+    wf_.agent_stall_recovery_count.clear();
+    wf_.agent_stall_recovery_scope.clear();
+    wf_.agent_stall_progress_marker.clear();
+    wf_.agent_last_state_audit_recovery_tick.clear();
+    wf_.agent_state_audit_output_size.clear();
+    wf_.review_recovery_next_tick.clear();
+    wf_.review_recovery_attempts.clear();
+    wf_.state_audit_running = false;
+    wf_.had_agent_errors = false;
+    selected_agent_id_.clear();
+    selected_terminal_agent_id_.clear();
+    terminal_mode_active_ = false;
+    preview_dirty_ = true;
+}
+
 void ConsoleShell::startTask(const std::string& task_text) {
+    if (host_) {
+        host_->clearAll();
+    }
+    resetStateForFreshTask();
+
     wf_.current_task_utf8 = task_text;
     if (isTinyConversationalTask(task_text)) {
         wf_.run_mode = TeamRunMode::Agent;
@@ -646,25 +730,7 @@ void ConsoleShell::startTask(const std::string& task_text) {
         ? std::string{}
         : detectLocalEnvironmentNote(std::filesystem::path(wf_.target_project_path));
     wf_.session_title = normalizeWhitespace(task_text).substr(0, 80);
-    wf_.phase = Phase::Idle;
-    wf_.tree_agents.clear();
-    wf_.chat_lines.clear();
-    wf_.synthesis_result.clear();
-    wf_.validation_result.clear();
-    wf_.recent_result_summary.clear();
-    wf_.last_restore_state_persist_tick = 0;
-    wf_.erasmus_plan.clear();
-    wf_.plan_review_pending = false;
-    wf_.workers_launched = false;
-    wf_.active_worker_count = kWorkerCount;
-    wf_.workers_done = 0;
-    wf_.workers_errored = 0;
-    wf_.simple_execution_agent.clear();
-    wf_.simple_supervisor_agent.clear();
-    wf_.synthesis_agent_id = "erasmus";
-    wf_.validation_agent_id = "fenrus";
     wf_.cli_preset_label = launchPresetNamePortable(default_profile_.preset);
-    preview_dirty_ = true;
 
     TreeAgent erasmus{ "erasmus", L"Erasmus", "leader", "planning", {} };
     if (wf_.run_mode == TeamRunMode::Full) {
@@ -830,6 +896,7 @@ bool ConsoleShell::restoreSessionFromPath(const std::filesystem::path& path,
     try {
         auto data = restore_service_.loadRestoreState({
             .state_path = path,
+            .fallback_session_id = wf_.session_id,
             .current_tick_ms = steadyTickMs(),
             .derive_session_title = [](const std::string& id, const std::string& task) {
                 return task.empty() ? id : normalizeWhitespace(task).substr(0, 80);

@@ -619,8 +619,43 @@ void TeamWorkflowController::rebuildPlanWorkflowGraph(const std::string& erasmus
     }
 
     s_.active_plan_draft = std::move(plan);
+    syncPlannedWorkersInTree(worker_count);
     upsertReviewGateForPlan(s_.plan_review_pending);
     rebuildInspectionState();
+}
+
+void TeamWorkflowController::syncPlannedWorkersInTree(int worker_count) {
+    if (s_.run_mode != TeamRunMode::Full) {
+        return;
+    }
+    TreeAgent* erasmus = findTreeAgentMutable(s_.tree_agents, "erasmus");
+    if (erasmus == nullptr) {
+        return;
+    }
+
+    const std::vector<std::string> planned_workers = workerIdsForCount(std::max(1, worker_count));
+    std::vector<TreeAgent> synced_children;
+    synced_children.reserve(planned_workers.size());
+    for (const auto& worker_id : planned_workers) {
+        std::string status = "waiting";
+        if (const TreeAgent* existing = findTreeAgent(erasmus->children, worker_id)) {
+            status = existing->status;
+        }
+
+        TreeAgent worker;
+        worker.id = worker_id;
+        const std::string label_utf8 = displayNameForAgentIdUtf8(worker_id);
+        worker.label.assign(label_utf8.begin(), label_utf8.end());
+        worker.role = "worker";
+        worker.status = std::move(status);
+        synced_children.push_back(std::move(worker));
+    }
+    erasmus->children = std::move(synced_children);
+
+    if (delegate_) {
+        delegate_->onTreeRefreshNeeded();
+        delegate_->onTerminalTabsChanged();
+    }
 }
 
 void TeamWorkflowController::rebuildInspectionState() {

@@ -2714,6 +2714,13 @@ std::wstring defaultWindowCaption() {
     return L"Wizard Erasmus - Team Orchestrator";
 }
 
+std::wstring sessionIdTitlePrefix(const std::string& session_id) {
+    if (trimCopy(session_id).empty()) {
+        return L"";
+    }
+    return L"[" + utf8ToWideLocal(session_id) + L"] ";
+}
+
 std::string deriveSessionTitle(const std::string& task, const std::string& project_path) {
     std::string normalized = stripLeadingPoliteness(normalizeWhitespace(task));
     if (normalized.empty()) {
@@ -4139,14 +4146,19 @@ void AppWindow::setStatusText(int part, const std::wstring& text) {
 }
 
 void AppWindow::refreshSessionTitleUi() {
+    const std::wstring id_prefix = sessionIdTitlePrefix(wf_.session_id);
     std::wstring session_title = wf_.session_title.empty()
         ? defaultSessionTitleLabel()
         : ellipsizeWide(utf8ToWideLocal(wf_.session_title), 96);
+    session_title = id_prefix + session_title;
     setWindowTextIfChanged(session_title_label_, session_title);
 
     std::wstring caption = defaultWindowCaption();
     if (!wf_.session_title.empty()) {
-        caption = ellipsizeWide(utf8ToWideLocal(wf_.session_title), 72) + L" - Wizard Erasmus";
+        caption = id_prefix + ellipsizeWide(utf8ToWideLocal(wf_.session_title), 72) +
+            L" - Wizard Erasmus";
+    } else if (!id_prefix.empty()) {
+        caption = id_prefix + defaultWindowCaption();
     }
     setWindowTextIfChanged(hwnd_, caption);
 }

@@ -2447,7 +2447,7 @@ bool AgentProcess::finalizeFinishedRun() {
         return false;
     }
     if (!next) {
-        status = AgentStatus::Running;
+        status = AgentStatus::Done;
         return false;
     }
     return streamJsonTransport_ ? startStreamJsonRun(*next) : startCodexExecRun(*next);

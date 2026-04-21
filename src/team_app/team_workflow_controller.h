@@ -151,6 +151,7 @@ private:
     void syncWorkstreamStatus(const std::string& worker_id,
                               const std::string& status,
                               const std::string& rationale = {});
+    void syncPlannedWorkersInTree(int worker_count);
     void rebuildPlanWorkflowGraph(const std::string& erasmus_plan);
     void rebuildInspectionState();
     void scheduleExecutionWork(const std::string& reason);
