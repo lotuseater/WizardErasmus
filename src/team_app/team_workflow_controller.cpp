@@ -758,8 +758,14 @@ std::string TeamWorkflowController::synthesisAgentId() const {
 }
 
 std::string TeamWorkflowController::validationAgentId() const {
-    if (s_.run_mode == TeamRunMode::Simple && !s_.simple_execution_agent.empty()) {
-        return s_.simple_execution_agent;
+    if (s_.run_mode == TeamRunMode::Simple) {
+        if (!s_.simple_supervisor_agent.empty()) {
+            return s_.simple_supervisor_agent;
+        }
+        if (!s_.validation_agent_id.empty()) {
+            return s_.validation_agent_id;
+        }
+        return std::string("fenrus");
     }
     return s_.validation_agent_id.empty() ? std::string("fenrus") : s_.validation_agent_id;
 }
@@ -1960,7 +1966,7 @@ void TeamWorkflowController::launchAgentExecution() {
 }
 
 void TeamWorkflowController::onSimpleExecutionDone(const std::string& executor_id,
-                                                    const std::string& result) {
+                                                   const std::string& result) {
     s_.synthesis_result = result;
     s_.synthesis_agent_id = executor_id;
     s_.worker_finished[executor_id] = false;
@@ -1981,6 +1987,53 @@ void TeamWorkflowController::onSimpleExecutionDone(const std::string& executor_i
     routePromptToAgent(s_.simple_supervisor_agent,
         buildSimpleValidationPrompt(s_, executor_id, result), false,
         s_.simple_supervisor_agent + "-validation");
+}
+
+void TeamWorkflowController::requestValidationRework(const std::string& reviewer_id,
+                                                     const std::string& review_text) {
+    const std::string rework_agent = synthesisAgentId();
+    if (rework_agent.empty()) {
+        if (delegate_) {
+            delegate_->onChatLine(ChatLineRole::Error, "System",
+                displayNameForAgentIdUtf8(reviewer_id) +
+                    " rejected the final result, but Team App could not identify who should rework it.");
+        }
+        return;
+    }
+
+    const std::string previous_result =
+        s_.run_mode == TeamRunMode::Full
+            ? s_.synthesis_result
+            : (s_.last_completed_response.contains(rework_agent)
+                   ? s_.last_completed_response[rework_agent]
+                   : s_.synthesis_result);
+
+    s_.validation_result.clear();
+    s_.oversight_round = 0;
+    if (s_.run_mode == TeamRunMode::Full) {
+        setPhase(Phase::Synthesis, "validation_rework_requested");
+        s_.synthesis_agent_id = rework_agent;
+    } else {
+        setPhase(Phase::Execution, "validation_rework_requested");
+        s_.synthesis_agent_id = rework_agent;
+        s_.worker_finished[rework_agent] = false;
+    }
+
+    updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
+    updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
+    if (delegate_) {
+        delegate_->onChatLine(ChatLineRole::Error, "System",
+            displayNameForAgentIdUtf8(reviewer_id) +
+                " requested revisions before the run can finish. Reopening work for " +
+                displayNameForAgentIdUtf8(rework_agent) + ".");
+        delegate_->onStatusBarUpdate(0,
+            s_.run_mode == TeamRunMode::Full ? "Synthesis phase" : "Execution phase");
+    }
+
+    routePromptToAgent(rework_agent,
+        buildValidationReworkPrompt(s_, rework_agent, previous_result, review_text),
+        false,
+        "validation-rework-" + rework_agent);
 }
 
 void TeamWorkflowController::startCompletionReview(const std::string& subject_id) {
@@ -2511,9 +2564,41 @@ void TeamWorkflowController::handleCompletedPrompt(
         return;
     }
 
+    if (startsWith(tag, "validation-rework-")) {
+        delegate_->onChatLine(color_role, label, response);
+        if (s_.run_mode == TeamRunMode::Full) {
+            onSynthesisDone(response);
+            return;
+        }
+        if (s_.run_mode == TeamRunMode::Simple) {
+            onSimpleExecutionDone(base_id, response);
+            return;
+        }
+        s_.synthesis_result = response;
+        s_.synthesis_agent_id = base_id;
+        s_.worker_finished[base_id] = false;
+        setPhase(Phase::Validation, "agent_validation_rework_done");
+        s_.validation_agent_id = "fenrus";
+        updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
+        updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
+        if (delegate_) {
+            delegate_->onChatLine(ChatLineRole::Dim, "System",
+                "Fenrus is re-validating Erasmus's revised final result.");
+            delegate_->onStatusBarUpdate(0, "Validation phase");
+        }
+        routePromptToAgent("fenrus",
+            buildFinalValidationPrompt(s_, response), false,
+            "fenrus-validation");
+        return;
+    }
+
     if (startsWith(tag, "fenrus-validation") || startsWith(tag, "erasmus-validation")) {
         delegate_->onChatLine(color_role, label, response);
         s_.validation_agent_id = base_id;
+        if (responseRequestsRevision(response, "verdict: pass", "verdict: fail")) {
+            requestValidationRework(base_id, response);
+            return;
+        }
         delegate_->onValidationDone(response);
         return;
     }

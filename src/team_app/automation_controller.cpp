@@ -398,24 +398,28 @@ json AutomationController::buildV1Snapshot(State state, const TeamWorkflowState&
 
     const std::string phase_label = snapshot.value("phase", delegate_.currentPhaseLabel());
     const std::string team_mode = teamRunModeWireValue(wf.run_mode);
+    const auto pid_value = currentProcessIdPortable();
+    const auto hwnd_snapshot_value = static_cast<unsigned long long>(hwnd_value_);
 
     snapshot["contract_version"] = contractVersion();
     snapshot["contract_schema"] = kContractSchemaName;
     snapshot["instance_id"] = instance_id_;
+    snapshot["pid"] = pid_value;
+    snapshot["hwnd"] = hwnd_snapshot_value;
     snapshot["instance"] = json{
         {"instance_id", instance_id_},
         {"session_id", wf.session_id},
         {"automation_prefix", state.automation_prefix},
         {"runtime_mode", delegate_.runtimeModeLabel()},
-        {"pid", currentProcessIdPortable()},
-        {"hwnd", static_cast<unsigned long long>(hwnd_value_)},
+        {"pid", pid_value},
+        {"hwnd", hwnd_snapshot_value},
         {"started_at", started_at_ms_},
         {"heartbeat_ts", last_beacon_write_ms_},
         {"last_activity_ts", last_activity_ms_},
     };
     snapshot["window_process"] = json{
-        {"pid", currentProcessIdPortable()},
-        {"hwnd", static_cast<unsigned long long>(hwnd_value_)},
+        {"pid", pid_value},
+        {"hwnd", hwnd_snapshot_value},
     };
     snapshot["task_state"] = json{
         {"phase", phase_label},

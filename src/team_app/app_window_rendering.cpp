@@ -149,6 +149,27 @@ std::wstring normalizeReadableTerminalLine(std::wstring line) {
     replaceAllWide(line, L"erasmus", L"Erasmus");
     replaceAllWide(line, L"fenrus", L"Fenrus");
     replaceAllWide(line, L"erana", L"Erana");
+    const auto collapse_first_quoted_path = [&](std::wstring& value) {
+        const size_t first_quote = value.find(L'"');
+        if (first_quote == std::wstring::npos) {
+            return;
+        }
+        const size_t second_quote = value.find(L'"', first_quote + 1);
+        if (second_quote == std::wstring::npos || second_quote <= first_quote + 1) {
+            return;
+        }
+        const std::wstring quoted = value.substr(first_quote + 1, second_quote - first_quote - 1);
+        if (quoted.find(L'\\') == std::wstring::npos && quoted.find(L'/') == std::wstring::npos) {
+            return;
+        }
+        size_t slash = quoted.find_last_of(L"\\/");
+        const std::wstring file_name = slash == std::wstring::npos ? quoted : quoted.substr(slash + 1);
+        value.replace(first_quote + 1, second_quote - first_quote - 1, file_name);
+    };
+    if (startsWithWide(line, L"[Codex] command_execution:") ||
+        startsWithWide(line, L"[Team App] command:")) {
+        collapse_first_quoted_path(line);
+    }
     return line;
 }
 
@@ -1044,10 +1065,6 @@ std::wstring AppWindow::buildTerminalMetaText(const std::string& agent_id) const
     std::string status_reason = buildAgentStatusReason(agent_id);
     if (!trimCopy(status_reason).empty() && status_reason != "none") {
         meta += L"  |  reason: " + utf8ToWideLocal(ellipsizeUtf8(status_reason, 120));
-    }
-    std::string command_preview = resolvedLaunchCommandPreview(active_profile);
-    if (terminal_show_low_signal_ && !command_preview.empty()) {
-        meta += L"  |  command: " + utf8ToWideLocal(ellipsizeUtf8(command_preview, 84));
     }
     return meta;
 }

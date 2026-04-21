@@ -33,6 +33,10 @@ std::string buildCompletionReviewPrompt(const TeamWorkflowState& wf,
 std::string buildWorkerResultsSummary(const TeamWorkflowState& wf);
 std::string buildFinalSynthesisPrompt(const TeamWorkflowState& wf);
 std::string buildFinalValidationPrompt(const TeamWorkflowState& wf, const std::string& synthesis);
+std::string buildValidationReworkPrompt(const TeamWorkflowState& wf,
+                                        const std::string& agent_id,
+                                        const std::string& latest_result,
+                                        const std::string& validation_feedback);
 std::string buildOptionalEranaAdvisory(const TeamWorkflowState& wf,
                                        const std::vector<std::string>& scopes);
 

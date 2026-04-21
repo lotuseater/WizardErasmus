@@ -261,7 +261,9 @@ private:
     void refreshTree();
     void syncTerminalTabs();
     void selectAgent(const std::string& agent_id, bool switch_to_terminal = false);
-    void updateTerminalSelection();
+    void updateTerminalSelection(bool defer_expensive_refresh = false);
+    void queueTerminalSelectionRefresh(bool include_runtime_resize = true);
+    void flushDeferredTerminalSelectionRefresh();
     void refreshDefaultLauncherUi();
     void refreshFenrusLauncherUi();
     LaunchProfile buildProfileFromToolbar(bool use_default) const;
@@ -642,6 +644,9 @@ private:
     bool terminal_input_target_enabled_ = false;
     bool tree_refresh_dirty_ = false;
     bool terminal_tabs_dirty_ = false;
+    bool terminal_selection_dirty_ = false;
+    bool terminal_runtime_resize_dirty_ = false;
+    bool terminal_refresh_posted_ = false;
     bool summary_dirty_ = true;
     bool workflow_state_follow_up_pending_ = false;
     unsigned long long persist_generation_ = 0;
@@ -681,6 +686,7 @@ private:
         int filtered_hidden_lines = 0;
     };
     std::map<std::string, TerminalReadableCache> terminal_readable_cache_;
+    std::map<std::string, std::pair<short, short>> terminal_last_requested_size_by_agent_;
     std::map<std::string, std::string> runtime_dispatch_failure_details_;
     std::map<std::string, std::string> remote_terminal_snapshots_;
     std::map<std::string, std::string> remote_status_reason_by_agent_;
