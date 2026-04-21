@@ -566,6 +566,7 @@ private:
     size_t current_session_chat_start_index_ = 0;
     std::string selected_agent_id_;
     std::string selected_terminal_agent_id_;
+    std::string restored_terminal_selection_lock_;
 
     // ── Workflow state (platform-neutral) ────────────────────────
     team_app::TeamWorkflowState wf_;

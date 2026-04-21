@@ -253,6 +253,41 @@ bool hasSubstantiveRestoredWorkflowState(const TeamWorkflowState& wf) {
         !trimCopy(wf.validation_result).empty();
 }
 
+std::string persistedTranscriptForAgent(const TeamWorkflowState& wf, const std::string& agent_id) {
+    if (agent_id.empty()) {
+        return {};
+    }
+
+    if (auto it = wf.last_completed_response.find(agent_id);
+        it != wf.last_completed_response.end() && !trimCopy(it->second).empty()) {
+        return it->second;
+    }
+
+    if (agent_id == "erasmus" && !trimCopy(wf.erasmus_history).empty()) {
+        return wf.erasmus_history;
+    }
+    if (agent_id == "fenrus" && !trimCopy(wf.fenrus_history).empty()) {
+        return wf.fenrus_history;
+    }
+
+    return {};
+}
+
+bool transcriptHasMeaningfulAgentOutput(const std::string& transcript) {
+    std::istringstream lines(transcript);
+    for (std::string line; std::getline(lines, line);) {
+        line = trimCopy(line);
+        if (line.empty()) {
+            continue;
+        }
+        if (startsWith(line, "[Team App]") || startsWith(line, "[Codex]")) {
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
+
 } // namespace
 
 ConsoleShell::ConsoleShell(std::unique_ptr<runtime::Host> host)
@@ -662,6 +697,7 @@ void ConsoleShell::cmdSelect(const std::string& args) {
     }
     selected_agent_id_ = id;
     selected_terminal_agent_id_ = id;
+    restored_terminal_selection_lock_.clear();
     std::cout << "Selected: " << id << "\n";
 }
 
@@ -783,6 +819,7 @@ void ConsoleShell::resetStateForFreshTask() {
     wf_.had_agent_errors = false;
     selected_agent_id_.clear();
     selected_terminal_agent_id_.clear();
+    restored_terminal_selection_lock_.clear();
     terminal_mode_active_ = false;
     preview_dirty_ = true;
 }
@@ -826,6 +863,7 @@ void ConsoleShell::startTask(const std::string& task_text) {
     }
     selected_agent_id_ = "erasmus";
     selected_terminal_agent_id_ = "erasmus";
+    restored_terminal_selection_lock_.clear();
 
     {
         std::lock_guard lock(chat_mutex_);
@@ -1043,6 +1081,11 @@ bool ConsoleShell::restoreSessionFromPath(const std::filesystem::path& path,
         fenrus_launcher_override_ = data->fenrus_launcher_override;
         selected_agent_id_ = data->selected_agent_id;
         selected_terminal_agent_id_ = data->selected_terminal_agent_id;
+        restored_terminal_selection_lock_.clear();
+        if (!selected_terminal_agent_id_.empty() &&
+            findTreeAgent(wf_.tree_agents, selected_terminal_agent_id_)) {
+            restored_terminal_selection_lock_ = selected_terminal_agent_id_;
+        }
         terminal_show_low_signal_ = data->terminal_show_low_signal;
         wf_.last_restore_state_persist_tick = 0;
         preview_dirty_ = true;
@@ -1624,32 +1667,39 @@ std::string ConsoleShell::buildAgentAttentionSummary(const std::string& agent_id
 }
 
 std::string ConsoleShell::rawAgentTranscript(const std::string& agent_id) const {
-    if (!host_) {
-        return {};
-    }
-    runtime::Session* session = host_->findLatestSessionByPrefix(agent_id);
-    if (!session) {
-        return {};
-    }
-    const auto* buf = session->terminalBuffer();
-    if (!buf) {
-        return {};
-    }
-    auto snap = buf->snapshot();
+    const std::string persisted = persistedTranscriptForAgent(wf_, agent_id);
     std::string result;
-    for (const auto& line : snap.lines) {
-        for (const auto& cell : line) {
-            result.push_back(cell.ch < 128 ? static_cast<char>(cell.ch) : '?');
+    runtime::Session* session = nullptr;
+    if (host_) {
+        session = host_->findLatestSessionByPrefix(agent_id);
+        if (session) {
+            const auto* buf = session->terminalBuffer();
+            if (buf) {
+                auto snap = buf->snapshot();
+                for (const auto& line : snap.lines) {
+                    for (const auto& cell : line) {
+                        result.push_back(cell.ch < 128 ? static_cast<char>(cell.ch) : '?');
+                    }
+                    while (!result.empty() && result.back() == ' ') {
+                        result.pop_back();
+                    }
+                    result.push_back('\n');
+                }
+                while (!result.empty() && result.back() == '\n') {
+                    result.pop_back();
+                }
+            }
         }
-        while (!result.empty() && result.back() == ' ') {
-            result.pop_back();
+    }
+    if (!trimCopy(result).empty()) {
+        if (!trimCopy(persisted).empty() &&
+            session && !session->awaitingResponse() &&
+            !transcriptHasMeaningfulAgentOutput(result)) {
+            return persisted;
         }
-        result.push_back('\n');
+        return result;
     }
-    while (!result.empty() && result.back() == '\n') {
-        result.pop_back();
-    }
-    return result;
+    return persisted;
 }
 
 std::string ConsoleShell::readableAgentTranscript(const std::string& agent_id,
@@ -2432,7 +2482,12 @@ bool ConsoleShell::dispatchPromptToRuntime(const std::string& agent_id,
 }
 
 void ConsoleShell::onTerminalAgentRouted(const std::string& agent_id) {
-    selected_terminal_agent_id_ = agent_id;
+    if (!restored_terminal_selection_lock_.empty() &&
+        findTreeAgent(wf_.tree_agents, restored_terminal_selection_lock_)) {
+        selected_terminal_agent_id_ = restored_terminal_selection_lock_;
+    } else {
+        selected_terminal_agent_id_ = agent_id;
+    }
     if (terminal_mode_active_) {
         selected_agent_id_ = agent_id;
     }

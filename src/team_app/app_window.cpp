@@ -125,6 +125,41 @@ std::vector<std::string> staleFailoverCandidateAgentIds(const TeamWorkflowState&
     return candidates;
 }
 
+std::string persistedTranscriptForAgent(const TeamWorkflowState& wf, const std::string& agent_id) {
+    if (agent_id.empty()) {
+        return {};
+    }
+
+    if (auto it = wf.last_completed_response.find(agent_id);
+        it != wf.last_completed_response.end() && !trimCopy(it->second).empty()) {
+        return it->second;
+    }
+
+    if (agent_id == "erasmus" && !trimCopy(wf.erasmus_history).empty()) {
+        return wf.erasmus_history;
+    }
+    if (agent_id == "fenrus" && !trimCopy(wf.fenrus_history).empty()) {
+        return wf.fenrus_history;
+    }
+
+    return {};
+}
+
+bool transcriptHasMeaningfulAgentOutput(const std::string& transcript) {
+    std::istringstream lines(transcript);
+    for (std::string line; std::getline(lines, line);) {
+        line = trimCopy(line);
+        if (line.empty()) {
+            continue;
+        }
+        if (startsWith(line, "[Team App]") || startsWith(line, "[Codex]")) {
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
+
 std::string stateAuditRuleCode(StateAuditRuleId id) {
     switch (id) {
     case StateAuditRuleId::VisibleStatusMismatch:
@@ -4720,6 +4755,7 @@ LRESULT AppWindow::onNotify(NMHDR* nmhdr) {
     if (nmhdr->idFrom == IDC_AGENT_TAB_CTRL && nmhdr->code == TCN_SELCHANGE && !suppress_terminal_tab_selection_) {
         int index = TabCtrl_GetCurSel(agent_tab_ctrl_);
         if (index >= 0 && index < static_cast<int>(terminal_tab_order_.size())) {
+            restored_terminal_selection_lock_.clear();
             selected_terminal_agent_id_ = terminal_tab_order_[static_cast<size_t>(index)];
             selected_agent_id_ = selected_terminal_agent_id_;
             updateTerminalSelection(true);
@@ -6742,7 +6778,10 @@ bool AppWindow::dispatchPromptToRuntime(const std::string& agent_id,
 }
 
 void AppWindow::onTerminalAgentRouted(const std::string& agent_id) {
-    if (selected_terminal_agent_id_.empty()) {
+    if (!restored_terminal_selection_lock_.empty() &&
+        findTreeAgent(wf_.tree_agents, restored_terminal_selection_lock_)) {
+        selected_terminal_agent_id_ = restored_terminal_selection_lock_;
+    } else if (selected_terminal_agent_id_.empty()) {
         selected_terminal_agent_id_ = agent_id;
     }
     syncTerminalTabs();
@@ -7263,6 +7302,7 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     wf_.last_completed_response.clear();
     selected_agent_id_.clear();
     selected_terminal_agent_id_.clear();
+    restored_terminal_selection_lock_.clear();
     terminal_tab_order_.clear();
     terminal_readable_cache_.clear();
     terminal_last_requested_size_by_agent_.clear();
@@ -7335,6 +7375,7 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
 
     selected_agent_id_ = "erasmus";
     selected_terminal_agent_id_ = "erasmus";
+    restored_terminal_selection_lock_.clear();
     refreshTree();
     syncTerminalTabs();
     updateTerminalSelection(false);
@@ -9093,11 +9134,17 @@ std::string AppWindow::buildAgentTranscript(const std::string& agent_id) const {
     if (agent_id.empty()) {
         return {};
     }
+    const std::string persisted = persistedTranscriptForAgent(wf_, agent_id);
     if (console_wrapper_mode_) {
         auto remote_it = remote_terminal_snapshots_.find(agent_id);
-        if (remote_it != remote_terminal_snapshots_.end()) {
+        if (remote_it != remote_terminal_snapshots_.end() && !trimCopy(remote_it->second).empty()) {
+            if (!trimCopy(persisted).empty() &&
+                !transcriptHasMeaningfulAgentOutput(remote_it->second)) {
+                return persisted;
+            }
             return remote_it->second;
         }
+        return persisted;
     }
     // Concatenate output from ALL processes for this agent (not just the latest).
     // Legacy pipe creates a separate process per prompt, and oversight prompts can
@@ -9117,7 +9164,14 @@ std::string AppWindow::buildAgentTranscript(const std::string& agent_id) const {
         }
         combined += proc->outputBuffer;
     }
-    return combined;
+    if (!trimCopy(combined).empty()) {
+        if (!trimCopy(persisted).empty() &&
+            !transcriptHasMeaningfulAgentOutput(combined)) {
+            return persisted;
+        }
+        return combined;
+    }
+    return persisted;
 }
 
 void AppWindow::pollAutomation() {
@@ -9679,6 +9733,8 @@ bool AppWindow::applyLoadedRestoreState(team_app::SessionRestoreService::Restore
                                         unsigned long long last_team_plan_refresh_tick) {
     unsigned long long start_tick = GetTickCount64();
     const std::string restored_shutdown_state = restored.restored_shutdown_state;
+    const std::string saved_selected_agent_id = restored.selected_agent_id;
+    const std::string saved_selected_terminal_agent_id = restored.selected_terminal_agent_id;
 
     abandonProjectScanThread();
     clearRuntimeSessions();
@@ -9692,6 +9748,7 @@ bool AppWindow::applyLoadedRestoreState(team_app::SessionRestoreService::Restore
     current_tab_ = restored.current_tab;
     selected_agent_id_ = restored.selected_agent_id;
     selected_terminal_agent_id_ = restored.selected_terminal_agent_id;
+    restored_terminal_selection_lock_.clear();
     terminal_show_low_signal_ = restored.terminal_show_low_signal;
     Button_SetCheck(terminal_trace_check_, terminal_show_low_signal_ ? BST_CHECKED : BST_UNCHECKED);
 
@@ -9875,8 +9932,22 @@ bool AppWindow::applyLoadedRestoreState(team_app::SessionRestoreService::Restore
     SetWindowTextW(terminal_input_, toWide(restored.terminal_input_text).c_str());
     refreshSessionTitleUi();
 
+    const auto restore_saved_selection = [&]() {
+        if (!saved_selected_agent_id.empty() &&
+            findTreeAgent(wf_.tree_agents, saved_selected_agent_id)) {
+            selected_agent_id_ = saved_selected_agent_id;
+        }
+        if (!saved_selected_terminal_agent_id.empty() &&
+            findTreeAgent(wf_.tree_agents, saved_selected_terminal_agent_id)) {
+            selected_terminal_agent_id_ = saved_selected_terminal_agent_id;
+            restored_terminal_selection_lock_ = saved_selected_terminal_agent_id;
+        }
+    };
+
+    restore_saved_selection();
     refreshTree();
     syncTerminalTabs();
+    restore_saved_selection();
     updateTerminalSelection(current_tab_ == 1);
     if (current_tab_ < 0 || current_tab_ > 2) {
         current_tab_ = 0;

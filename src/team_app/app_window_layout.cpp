@@ -470,6 +470,7 @@ void AppWindow::selectAgent(const std::string& agent_id, bool switch_to_terminal
         return;
     }
 
+    restored_terminal_selection_lock_.clear();
     selected_agent_id_ = agent_id;
     selected_terminal_agent_id_ = agent_id;
     terminal_last_rendered_size_ = 0;

@@ -618,6 +618,85 @@ TEST(ConsoleShellTest, RestoreSessionFromPathResumesPendingAgentsWithTreeRoles) 
     std::filesystem::remove_all(temp_root, ec);
 }
 
+TEST(ConsoleShellTest, RestoreSessionFromPathKeepsSavedTerminalSelectionDuringAutoResume) {
+    auto host = std::make_unique<RecordingRestoreHost>();
+    team_app::ConsoleShell shell(std::move(host));
+
+    std::filesystem::path temp_root =
+        std::filesystem::temp_directory_path() / "wizard_team_app_console_restore_terminal_selection_test";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_root, ec);
+    std::filesystem::create_directories(temp_root, ec);
+    ASSERT_FALSE(ec);
+
+    const std::filesystem::path state_path = temp_root / "session_restore.json";
+    const nlohmann::json state = {
+        {"session_id", "archived-terminal-selection"},
+        {"session_title", "Archived terminal selection"},
+        {"current_task", "Restore execution focus without stealing the selected terminal."},
+        {"target_project_path", "C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos"},
+        {"phase", "execution"},
+        {"team_mode", "full"},
+        {"workers_launched", true},
+        {"active_worker_count", 2},
+        {"selected_agent_id", "fenrus"},
+        {"selected_terminal_agent_id", "fenrus"},
+        {"tree_agents", nlohmann::json::array({
+            {
+                {"id", "erasmus"},
+                {"label", "Erasmus"},
+                {"role", "leader"},
+                {"status", "supervising"},
+                {"children", nlohmann::json::array({
+                    {
+                        {"id", "worker-1"},
+                        {"label", "Worker 1"},
+                        {"role", "worker"},
+                        {"status", "waiting"},
+                        {"children", nlohmann::json::array()},
+                    },
+                    {
+                        {"id", "worker-2"},
+                        {"label", "Worker 2"},
+                        {"role", "worker"},
+                        {"status", "reviewing"},
+                        {"children", nlohmann::json::array()},
+                    }
+                })},
+            },
+            {
+                {"id", "fenrus"},
+                {"label", "Fenrus"},
+                {"role", "leader"},
+                {"status", "supervising"},
+                {"children", nlohmann::json::array()},
+            }
+        })},
+        {"pending_agent_resumes", {
+            {"worker-1", {
+                {"prompt", "Resume worker 1 task"},
+                {"tag", "worker-1-task-1"},
+                {"automatic_retry", true},
+            }},
+            {"worker-2", {
+                {"prompt", "Resume worker 2 review"},
+                {"tag", "worker-2-task-1"},
+                {"automatic_retry", true},
+            }},
+        }},
+    };
+    std::ofstream out(state_path);
+    out << state.dump(2);
+    out.close();
+
+    shell.processCommand("restore " + state_path.string());
+
+    EXPECT_EQ(shell.selected_agent_id_, "fenrus");
+    EXPECT_EQ(shell.selected_terminal_agent_id_, "fenrus");
+
+    std::filesystem::remove_all(temp_root, ec);
+}
+
 TEST(ConsoleShellTest, AutomaticResumeSkipsManualPendingResumes) {
     auto host = std::make_unique<RecordingRestoreHost>();
     RecordingRestoreHost* host_ptr = host.get();

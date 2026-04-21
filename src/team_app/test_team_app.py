@@ -3037,6 +3037,339 @@ class TestStateAuditStatusRepair(TimeoutTestCase):
             if state_file.exists():
                 state_file.unlink()
 
+    def test_restore_preserves_saved_terminal_focus_for_execution_session(self):
+        prefix = make_automation_prefix("restore_terminal_focus")
+        project_root = artifact_root() / f"{prefix}_project"
+        project_dir = ensure_clean_dir(project_root / "output")
+        restore_state_path = scratch_file_for(prefix + "_seed", "session_restore.json")
+        restore_state_path.parent.mkdir(parents=True, exist_ok=True)
+        if restore_state_path.exists():
+            restore_state_path.unlink()
+
+        payload = {
+            "version": 1,
+            "session_id": "restore_terminal_focus_seed",
+            "current_task": f"Inspect {project_dir} and preserve the restored terminal focus.",
+            "session_title": "restore terminal focus fixture",
+            "target_project_path": str(project_dir),
+            "chat_input": "",
+            "terminal_input": "",
+            "current_tab": 0,
+            "current_session_chat_start_index": 0,
+            "selected_agent_id": "fenrus",
+            "selected_terminal_agent_id": "fenrus",
+            "terminal_show_low_signal": False,
+            "phase": "execution",
+            "team_mode": "full",
+            "workers_launched": True,
+            "active_worker_count": 2,
+            "review_round": 0,
+            "plan_recovery_attempts": 0,
+            "oversight_round": 0,
+            "workers_done": 0,
+            "workers_errored": 0,
+            "plan_review_pending": False,
+            "project_scan_status": "ok",
+            "project_scan_error": "",
+            "project_summary": "restore terminal focus fixture",
+            "erasmus_plan": "### Worker 1\n- Continue implementation.\n### Worker 2\n- Review and verify.",
+            "erasmus_history": "",
+            "fenrus_history": "",
+            "deferred_follow_up_notes": [],
+            "simple_execution_agent": "",
+            "simple_supervisor_agent": "",
+            "synthesis_result": "",
+            "validation_result": "",
+            "synthesis_agent_id": "",
+            "validation_agent_id": "",
+            "mcp_status": "not_checked",
+            "mcp_detail": "",
+            "trust_status": "not_checked",
+            "pending_trust_project": "",
+            "codex_mcp_ready": False,
+            "network_available": True,
+            "network_probe_failures": 0,
+            "default_profile": {
+                "preset": "custom-legacy",
+                "use_default": False,
+                "follow_default_launcher": False,
+                "command": "python",
+                "args": str(ROOT / "src/team_app/fake_agent.py"),
+                "model": "",
+                "cwd": "",
+                "dangerous_mode": False,
+                "interactive_backend": "legacy",
+            },
+            "agent_overrides": {},
+            "tree_agents": [
+                {
+                    "id": "erasmus",
+                    "label": "Erasmus",
+                    "role": "leader",
+                    "status": "supervising",
+                    "children": [
+                        {
+                            "id": "worker-1",
+                            "label": "Worker 1",
+                            "role": "worker",
+                            "status": "waiting",
+                            "children": [],
+                        },
+                        {
+                            "id": "worker-2",
+                            "label": "Worker 2",
+                            "role": "worker",
+                            "status": "reviewing",
+                            "children": [],
+                        },
+                    ],
+                },
+                {
+                    "id": "fenrus",
+                    "label": "Fenrus",
+                    "role": "leader",
+                    "status": "supervising",
+                    "children": [],
+                },
+            ],
+            "chat_lines": [
+                {
+                    "sender": "System",
+                    "text": "Restored execution fixture.",
+                    "color": rgb_color(180, 180, 180),
+                    "plan_related": False,
+                }
+            ],
+            "worker_finished": {"worker-1": False, "worker-2": False},
+            "last_completed_response": {},
+            "worker_subplan_states": {},
+            "completion_review_states": {},
+            "worker_redirects_without_progress": {},
+            "worker_progress_marker_at_redirect": {},
+            "worker_transcript_size_at_redirect": {},
+            "worker_last_redirect_instruction": {},
+            "leader_transcript_size_at_note": {},
+            "leader_last_peer_note": {},
+            "erana_advice_by_scope": {},
+            "pending_agent_resumes": {},
+            "processes": [],
+            "run_artifact_dir": str(run_artifact_dir_for(prefix)),
+            "restore_state_path": str(restore_state_path),
+            "token_metrics": {
+                "total_agent_calls": 0,
+                "preprocessed_calls": 0,
+                "local_llm_calls": 0,
+                "fallback_count": 0,
+                "estimated_tokens_saved": 0,
+                "interactive_sessions": 0,
+                "subworker_light_model_launches": 0,
+                "subworker_strong_model_launches": 0,
+                "subworker_escalations": 0,
+            },
+        }
+        write_restore_payload(restore_state_path, payload)
+
+        proc = launch_app(
+            automation_prefix=prefix,
+            args=["--restore-run", str(restore_state_path)],
+        )
+        client = AutomationClient(prefix)
+        try:
+            snap = client.wait_for(
+                lambda current: current["phase"] == "execution"
+                and current["selected_agent"] == "fenrus",
+                PIPELINE_TIMEOUT,
+                "execution restore fixture never reached the restored state",
+            )
+            self.assertEqual(snap["selected_terminal_id"], "fenrus")
+            time.sleep(1.0)
+            settled = client.snapshot()
+            self.assertEqual(settled["selected_agent"], "fenrus")
+            self.assertEqual(settled["selected_terminal_id"], "fenrus")
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            shutil.rmtree(project_root, ignore_errors=True)
+            if restore_state_path.exists():
+                restore_state_path.unlink()
+
+    def test_restore_keeps_review_terminal_content_when_reviewer_session_is_inert(self):
+        prefix = make_automation_prefix("restore_review_terminal")
+        project_root = artifact_root() / f"{prefix}_project"
+        project_dir = ensure_clean_dir(project_root / "output")
+        restore_state_path = scratch_file_for(prefix + "_seed", "session_restore.json")
+        restore_state_path.parent.mkdir(parents=True, exist_ok=True)
+        if restore_state_path.exists():
+            restore_state_path.unlink()
+
+        review_text = (
+            "Using `team-orchestration-critic` for a narrow plan review.\n"
+            "DECISION: REVISE\n"
+            "Read the target repos before recommending changes."
+        )
+        payload = {
+            "version": 1,
+            "session_id": "restore_review_terminal_seed",
+            "current_task": f"Review {project_dir} and keep Fenrus's saved review visible.",
+            "session_title": "restore review terminal fixture",
+            "target_project_path": str(project_dir),
+            "chat_input": "",
+            "terminal_input": "",
+            "current_tab": 1,
+            "current_session_chat_start_index": 0,
+            "selected_agent_id": "fenrus",
+            "selected_terminal_agent_id": "fenrus",
+            "terminal_show_low_signal": False,
+            "phase": "planning",
+            "team_mode": "simple",
+            "workers_launched": False,
+            "active_worker_count": 0,
+            "review_round": 1,
+            "plan_recovery_attempts": 0,
+            "oversight_round": 0,
+            "workers_done": 0,
+            "workers_errored": 0,
+            "plan_review_pending": True,
+            "project_scan_status": "ok",
+            "project_scan_error": "",
+            "project_summary": "restore review terminal fixture",
+            "erasmus_plan": "1. Inspect OpenMythos.\n2. Map useful ideas to Wizard_Erasmus and Cognos.",
+            "erasmus_history": "Earlier Erasmus draft.",
+            "fenrus_history": review_text,
+            "deferred_follow_up_notes": [],
+            "simple_execution_agent": "erasmus",
+            "simple_supervisor_agent": "fenrus",
+            "synthesis_result": "",
+            "validation_result": "",
+            "synthesis_agent_id": "erasmus",
+            "validation_agent_id": "fenrus",
+            "mcp_status": "not_checked",
+            "mcp_detail": "",
+            "trust_status": "not_checked",
+            "pending_trust_project": "",
+            "codex_mcp_ready": False,
+            "network_available": True,
+            "network_probe_failures": 0,
+            "default_profile": {
+                "preset": "custom-legacy",
+                "use_default": False,
+                "follow_default_launcher": False,
+                "command": "python",
+                "args": str(ROOT / "src/team_app/fake_agent.py"),
+                "model": "",
+                "cwd": "",
+                "dangerous_mode": False,
+                "interactive_backend": "legacy",
+            },
+            "agent_overrides": {},
+            "tree_agents": [
+                {
+                    "id": "erasmus",
+                    "label": "Erasmus",
+                    "role": "leader",
+                    "status": "planning",
+                    "children": [],
+                },
+                {
+                    "id": "fenrus",
+                    "label": "Fenrus",
+                    "role": "leader",
+                    "status": "reviewing",
+                    "children": [],
+                },
+            ],
+            "active_plan_draft": {
+                "id": "plan-1",
+                "plan_text": "1. Inspect OpenMythos.\n2. Map useful ideas.",
+                "worker_count": 0,
+                "workstream_ids": [],
+                "meta": {
+                    "status": "pending_review",
+                    "latest_rationale": "waiting for Fenrus's blocking plan review",
+                },
+            },
+            "review_gates": {
+                "review-gate-1": {
+                    "id": "review-gate-1",
+                    "scope_id": "plan-1",
+                    "stage": "plan",
+                    "blocking_reviewer": "fenrus",
+                    "decision": "pending",
+                    "decision_complete": False,
+                    "active": True,
+                }
+            },
+            "chat_lines": [],
+            "worker_finished": {},
+            "last_completed_response": {"fenrus": review_text},
+            "worker_subplan_states": {},
+            "completion_review_states": {},
+            "worker_redirects_without_progress": {},
+            "worker_progress_marker_at_redirect": {},
+            "worker_transcript_size_at_redirect": {},
+            "worker_last_redirect_instruction": {},
+            "leader_transcript_size_at_note": {},
+            "leader_last_peer_note": {},
+            "erana_advice_by_scope": {},
+            "pending_agent_resumes": {},
+            "processes": [],
+            "run_artifact_dir": str(run_artifact_dir_for(prefix)),
+            "restore_state_path": str(restore_state_path),
+            "token_metrics": {
+                "total_agent_calls": 0,
+                "preprocessed_calls": 0,
+                "local_llm_calls": 0,
+                "fallback_count": 0,
+                "estimated_tokens_saved": 0,
+                "interactive_sessions": 0,
+                "subworker_light_model_launches": 0,
+                "subworker_strong_model_launches": 0,
+                "subworker_escalations": 0,
+            },
+        }
+        write_restore_payload(restore_state_path, payload)
+
+        proc = launch_app(
+            automation_prefix=prefix,
+            args=["--restore-run", str(restore_state_path)],
+        )
+        client = AutomationClient(prefix)
+        try:
+            wait_for_active_instance(
+                lambda entry: str(entry.get("automation_prefix", "")).startswith(f"{prefix}_console"),
+                PIPELINE_TIMEOUT,
+                "hidden console runtime never appeared for the review-terminal restore fixture",
+            )
+            snap = client.wait_for(
+                lambda current: current["phase"] == "planning"
+                and current["selected_terminal_id"] == "fenrus"
+                and current["agent_status_by_agent"].get("fenrus") == "reviewing",
+                PIPELINE_TIMEOUT,
+                "review-terminal restore fixture never reached the expected Fenrus review state",
+            )
+            self.assertEqual(snap["selected_agent"], "fenrus")
+            self.assertEqual(client.ui_select_tab("tab", 1)["status"], "ok")
+
+            deadline = time.time() + PIPELINE_TIMEOUT
+            terminal_text = ""
+            while time.time() < deadline:
+                terminal_text = client.control_text("terminal_rich")
+                if "DECISION: REVISE" in terminal_text:
+                    break
+                time.sleep(POLL_INTERVAL)
+            else:
+                self.fail(f"Fenrus terminal never showed the persisted review text. Last text: {terminal_text!r}")
+
+            self.assertIn("Read the target repos before recommending changes.", terminal_text)
+            self.assertNotEqual(terminal_text.strip(), "")
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            clean_auto_files(f"{prefix}_console")
+            shutil.rmtree(project_root, ignore_errors=True)
+            if restore_state_path.exists():
+                restore_state_path.unlink()
+
     def test_restore_audit_clears_impossible_worker_review_gate_from_persisted_state(self):
         source_prefix = make_automation_prefix("audit_review_gate_src")
         restore_prefix = make_automation_prefix("audit_review_gate_dst")

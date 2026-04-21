@@ -253,6 +253,7 @@ private:
     std::optional<LaunchPreset> fenrus_launcher_override_;
     std::string selected_agent_id_;
     std::string selected_terminal_agent_id_;
+    std::string restored_terminal_selection_lock_;
     bool terminal_show_low_signal_ = false;
     std::string automation_prefix_ = "_console";
     std::filesystem::path automation_cmd_path_;
