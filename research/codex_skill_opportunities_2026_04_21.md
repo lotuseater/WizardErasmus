@@ -200,3 +200,18 @@ out from the same local history:
 - `review-to-findings`
   - for repeated review asks that need findings first and often also need a
     repo-visible Markdown review note
+
+## Additional Third-Wave Skills
+
+The next useful layer from the same local history is:
+
+- `docs-example-hardening`
+  - for repeated cases where the real README or docs example was run, failed,
+    and then needed both code and doc corrections
+- `recent-commit-audit`
+  - for requests to inspect recent commits or the latest working changes and
+    turn them into concrete findings or an improvement plan
+- `team-orchestration-critic`
+  - for repeated Erasmus/Fenrus/team-composition prompts where critique,
+    worker-count choice, and final-review visibility must materially improve the
+    workflow rather than remain ceremonial

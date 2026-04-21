@@ -1,0 +1,4 @@
+# skill_md_sha256: aa0d0bfaeca94bf7cc2a286ff747b1767697a4a275ae6050ea3797d36ffe0ec9
+display_name: Recent Commit Audit
+short_description: Audit the latest commits or working changes and surface concrete problems first.
+default_prompt: Review the recent commits, list the concrete findings first, and then outline the highest-value fixes or improvements.

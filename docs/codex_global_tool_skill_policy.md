@@ -65,6 +65,9 @@ Use the local Wizard skill pack for recurring workflows:
 - `windows-bootstrap-validation`
 - `launcher-integration-repair`
 - `review-to-findings`
+- `docs-example-hardening`
+- `recent-commit-audit`
+- `team-orchestration-critic`
 
 Use the newer skills only when the workflow really matches:
 - `conversation-forensics`: rereading local Codex talks, mining `history.jsonl`,
@@ -82,6 +85,12 @@ Use the newer skills only when the workflow really matches:
   launch-path wiring
 - `review-to-findings`: review code, commits, or another agent’s work and report
   findings first, optionally in a repo-visible note
+- `docs-example-hardening`: run real README/docs examples, then fix and update
+  the docs so the documented path matches reality
+- `recent-commit-audit`: review the latest commit range or working changes and
+  surface concrete findings or an improvement plan
+- `team-orchestration-critic`: tighten team composition, critique loops, and
+  final-review behavior in Erasmus/Fenrus/worker workflows
 
 Do not trigger a skill when one shell command or one indexed tool call would be
 cheaper.

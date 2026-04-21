@@ -1,0 +1,4 @@
+# skill_md_sha256: 045b0915e67374b857adb431b0ed544b99bdf0cb5a17e602e8caf5bf21f347cb
+display_name: Team Orchestration Critic
+short_description: Tighten multi-agent plans, team composition, and critique loops.
+default_prompt: Review the proposed team workflow, justify the composition, and strengthen the critique and final-review behavior where it is weak.
