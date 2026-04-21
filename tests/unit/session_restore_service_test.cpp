@@ -2778,6 +2778,59 @@ TEST(SessionRestoreServiceTest, ReplayRestoreSessionsSkipsInertRuntimeSessionSta
     EXPECT_EQ(data.wf.pending_agent_resumes.at("worker-2").tag, "worker-2-task-1");
 }
 
+TEST(SessionRestoreServiceTest, ReplayRestoreSessionsSkipsRuntimeReplayWhenPendingResumeAlreadyExists) {
+    team_app::SessionRestoreService service;
+    team_app::SessionRestoreService::RestoreData data;
+    data.wf.tree_agents = {
+        {"erasmus", L"Erasmus", "leader", "paused", {}},
+    };
+    data.wf.pending_agent_resumes["erasmus"] = {
+        .prompt = "resume archived turn",
+        .tag = "manual-followup-erasmus-restored",
+        .detail = "You've hit your limit · switch launchers to continue.",
+        .automatic_retry = false,
+        .queued_tick = 55,
+    };
+    data.session_states = {
+        json{
+            {"id", "erasmus-restored-claude"},
+            {"role", "leader"},
+            {"failed_run",
+             {
+                 {"prompt", "stale restored process prompt"},
+                 {"tag", "manual-followup-erasmus-restored"},
+                 {"detail", "You've hit your limit · switch launchers to continue."},
+                 {"likely_transient", false},
+             }},
+        },
+    };
+
+    std::vector<std::string> restored_ids;
+    service.replayRestoreSessions({
+        .data = data,
+        .current_tick_ms = 777,
+        .restore_runtime_session =
+            [&restored_ids](const json& state) {
+                restored_ids.push_back(state.value("id", std::string{}));
+                return state.value("id", std::string{});
+            },
+        .resolve_agent_id_for_session =
+            [](std::string_view process_id) {
+                return process_id == "erasmus-restored-claude"
+                    ? std::string("erasmus")
+                    : std::string(process_id);
+            },
+        .is_recoverable_failed_turn = nullptr,
+        .parse_validation_follow_up_task = nullptr,
+        .ensure_validation_follow_up_indicator = nullptr,
+    });
+
+    EXPECT_TRUE(restored_ids.empty());
+    ASSERT_TRUE(data.wf.pending_agent_resumes.contains("erasmus"));
+    EXPECT_EQ(data.wf.pending_agent_resumes.at("erasmus").prompt, "resume archived turn");
+    EXPECT_FALSE(data.wf.pending_agent_resumes.at("erasmus").automatic_retry);
+}
+
 TEST(SessionRestoreServiceTest, RepairRestoredRuntimeStateRecoversPlanAndNormalizesZombieSessions) {
     team_app::SessionRestoreService service;
     team_app::TeamWorkflowState wf;

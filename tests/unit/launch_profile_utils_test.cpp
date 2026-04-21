@@ -284,7 +284,8 @@ TEST(LaunchProfileUtilsTest, ClearStaleFailoverErasesStickyCodexOverrideOnClaude
     overrides["worker-1"] = codex_override;
 
     const auto reset_ids =
-        team_app::clearStaleFailoverOverridesPortable(overrides, makeClaudeDefault());
+        team_app::clearStaleFailoverOverridesPortable(
+            overrides, makeClaudeDefault(), std::vector<std::string>{"worker-1"});
 
     ASSERT_EQ(reset_ids.size(), 1u);
     EXPECT_EQ(reset_ids.front(), "worker-1");
@@ -300,7 +301,8 @@ TEST(LaunchProfileUtilsTest, ClearStaleFailoverPreservesUserExplicitOverrides) {
     overrides["worker-1"] = codex_override;
 
     const auto reset_ids =
-        team_app::clearStaleFailoverOverridesPortable(overrides, makeClaudeDefault());
+        team_app::clearStaleFailoverOverridesPortable(
+            overrides, makeClaudeDefault(), std::vector<std::string>{"worker-1"});
 
     EXPECT_TRUE(reset_ids.empty());
     EXPECT_EQ(overrides.count("worker-1"), 1u);
@@ -316,7 +318,8 @@ TEST(LaunchProfileUtilsTest, ClearStaleFailoverPreservesMatchingIdentity) {
     overrides["worker-1"] = codex_override;
 
     const auto reset_ids =
-        team_app::clearStaleFailoverOverridesPortable(overrides, makeCodexDefault());
+        team_app::clearStaleFailoverOverridesPortable(
+            overrides, makeCodexDefault(), std::vector<std::string>{"worker-1"});
 
     EXPECT_TRUE(reset_ids.empty());
     EXPECT_EQ(overrides.count("worker-1"), 1u);
@@ -332,7 +335,8 @@ TEST(LaunchProfileUtilsTest, ClearStaleFailoverPreservesUseDefaultOverrides) {
     overrides["worker-1"] = follower;
 
     const auto reset_ids =
-        team_app::clearStaleFailoverOverridesPortable(overrides, makeClaudeDefault());
+        team_app::clearStaleFailoverOverridesPortable(
+            overrides, makeClaudeDefault(), std::vector<std::string>{"worker-1"});
 
     EXPECT_TRUE(reset_ids.empty());
     EXPECT_EQ(overrides.count("worker-1"), 1u);
@@ -349,7 +353,10 @@ TEST(LaunchProfileUtilsTest, ClearStaleFailoverIgnoresUnmanagedAgentIds) {
     overrides["custom-instance"] = codex_override;
 
     const auto reset_ids =
-        team_app::clearStaleFailoverOverridesPortable(overrides, makeClaudeDefault());
+        team_app::clearStaleFailoverOverridesPortable(
+            overrides,
+            makeClaudeDefault(),
+            std::vector<std::string>{"agent-1", "custom-instance"});
 
     EXPECT_TRUE(reset_ids.empty());
     EXPECT_EQ(overrides.count("agent-1"), 1u);
@@ -370,12 +377,32 @@ TEST(LaunchProfileUtilsTest, ClearStaleFailoverErasesAlreadyFlippedStaleOverride
     overrides["erasmus"] = already_flipped;
 
     const auto reset_ids =
-        team_app::clearStaleFailoverOverridesPortable(overrides, makeClaudeDefault());
+        team_app::clearStaleFailoverOverridesPortable(
+            overrides,
+            makeClaudeDefault(),
+            std::vector<std::string>{"worker-1", "worker-2-subworker-1", "erasmus"});
 
     EXPECT_EQ(reset_ids.size(), 3u);
     EXPECT_EQ(overrides.count("worker-1"), 0u);
     EXPECT_EQ(overrides.count("worker-2-subworker-1"), 0u);
     EXPECT_EQ(overrides.count("erasmus"), 0u);
+}
+
+TEST(LaunchProfileUtilsTest, ClearStaleFailoverPreservesNonCandidateCodexOverride) {
+    std::map<std::string, LaunchProfile> overrides;
+    LaunchProfile codex_override = makeCodexDefault();
+    codex_override.use_default = false;
+    codex_override.follow_default_launcher = false;
+    codex_override.user_explicit = false;
+    overrides["erasmus"] = codex_override;
+
+    const auto reset_ids =
+        team_app::clearStaleFailoverOverridesPortable(
+            overrides, makeClaudeDefault(), std::vector<std::string>{"worker-1"});
+
+    EXPECT_TRUE(reset_ids.empty());
+    EXPECT_EQ(overrides.count("erasmus"), 1u);
+    EXPECT_EQ(overrides.at("erasmus").preset, LaunchPreset::Codex);
 }
 
 TEST(LaunchProfileUtilsTest, BuildsPortableCommandPreviewWithoutPlatformSpecificRenames) {

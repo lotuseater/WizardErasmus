@@ -345,8 +345,33 @@ bool completionReviewStateContradictsExecutionStage(const TeamWorkflowState& sta
     return false;
 }
 
+std::string completionReviewScopeIdForSubject(const TeamWorkflowState& state,
+                                              const std::string& subject_id) {
+    for (const auto& [task_id, task] : state.task_nodes) {
+        (void)task_id;
+        if (task.agent_id == subject_id) {
+            return task.id;
+        }
+    }
+    for (const auto& [workstream_id, workstream] : state.workstreams) {
+        (void)workstream_id;
+        if (workstream.agent_id == subject_id) {
+            return workstream.id;
+        }
+    }
+    return subject_id;
+}
+
 void clearCompletionReviewTracking(TeamWorkflowState& state,
                                   const std::string& subject_id) {
+    const std::string scope_id = completionReviewScopeIdForSubject(state, subject_id);
+    for (auto it = state.review_gates.begin(); it != state.review_gates.end();) {
+        if (it->second.stage == "completion" && it->second.scope_id == scope_id) {
+            it = state.review_gates.erase(it);
+            continue;
+        }
+        ++it;
+    }
     state.completion_review_states.erase(subject_id);
     state.review_recovery_next_tick.erase(subject_id);
     state.review_recovery_attempts.erase(subject_id);

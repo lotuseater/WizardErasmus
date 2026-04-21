@@ -1898,6 +1898,14 @@ SessionRestoreService::ReplayRestoreResult SessionRestoreService::replayRestoreS
             continue;
         }
         const std::string serialized_process_id = item.value("id", std::string{});
+        const std::string serialized_base_id =
+            context.resolve_agent_id_for_session
+                ? context.resolve_agent_id_for_session(serialized_process_id)
+                : serialized_process_id;
+        if (!serialized_base_id.empty() && wf.pending_agent_resumes.contains(serialized_base_id)) {
+            continue;
+        }
+
         std::string process_id = serialized_process_id;
         if (context.restore_runtime_session) {
             if (const std::string restored_process_id = context.restore_runtime_session(item);

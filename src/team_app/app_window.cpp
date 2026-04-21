@@ -115,6 +115,16 @@ struct RestoreLoadCompletion {
     std::optional<team_app::SessionRestoreService::RestoreData> restored;
 };
 
+std::vector<std::string> staleFailoverCandidateAgentIds(const TeamWorkflowState& wf) {
+    std::vector<std::string> candidates;
+    for (const auto& [agent_id, pending] : wf.pending_agent_resumes) {
+        if (pending.detail.find("automatically switched this agent to Codex") != std::string::npos) {
+            candidates.push_back(agent_id);
+        }
+    }
+    return candidates;
+}
+
 std::string stateAuditRuleCode(StateAuditRuleId id) {
     switch (id) {
     case StateAuditRuleId::VisibleStatusMismatch:
@@ -381,8 +391,10 @@ json normalizeConsoleSnapshotForUi(const json& snapshot) {
         "default_profile",
         "fenrus_launcher_selection",
         "fenrus_launcher_follows_shared_profile",
+        "open_incident_count",
         "agent_status_reason_by_agent",
         "agent_status_by_agent",
+        "agent_approval_state_by_agent",
         "recent_restore_sessions",
         "restore_refs",
         "task_state",
@@ -391,6 +403,7 @@ json normalizeConsoleSnapshotForUi(const json& snapshot) {
         "tree_agents",
         "tree_children_by_agent",
         "desired_launch_profile_by_agent",
+        "session_launch_profile_by_agent",
         "selected_agent",
         "selected_terminal_id",
         "terminal_show_low_signal",
@@ -6079,13 +6092,14 @@ int AppWindow::resumePendingAgentPrompts(const std::wstring& trigger_source, boo
         return 0;
     }
 
-    // Resume is the natural retry point for paused agents.  Drop any stale
-    // failover overrides so the next launch picks the user's currently-selected
-    // default launcher instead of looping on a broken failover preset (e.g.
-    // a Codex Python wrapper crash repeatedly retrying Codex).
-    {
+    // Manual resume is the natural point to drop stale failover overrides so
+    // the next launch picks the user's current default launcher instead of
+    // looping on an old failover preset. Automatic retries must keep the
+    // fresh restore-time failover override intact.
+    if (!automatic_only) {
+        const auto stale_failover_candidates = staleFailoverCandidateAgentIds(wf_);
         const auto reset_ids = team_app::clearStaleFailoverOverridesPortable(
-            agent_overrides_, default_profile_);
+            agent_overrides_, default_profile_, stale_failover_candidates);
         for (const auto& agent_id : reset_ids) {
             addChatLine(L"System",
                 displayNameForAgentId(agent_id) +
@@ -6093,6 +6107,9 @@ int AppWindow::resumePendingAgentPrompts(const std::wstring& trigger_source, boo
                     toWide(launchPresetName(default_profile_.preset)) +
                     L" launcher before retrying.",
                 kDimText);
+        }
+        if (!reset_ids.empty()) {
+            syncTerminalTabs();
         }
     }
 
@@ -6960,8 +6977,34 @@ void AppWindow::handleAgentTermination(const std::string& process_id) {
 
     if (proc->backend == SessionBackend::ConPty && proc->status == AgentStatus::Error) {
         std::wstring label = proc->label.empty() ? displayNameForAgentId(base_id) : proc->label;
-        addChatLine(L"System", label + L" terminal session exited unexpectedly.", kErrorColor);
-        updateAgentStatus(base_id, "error");
+        if (std::optional<FailedRun> failed = proc->failedRun();
+            failed && !failed->prompt.empty() && !failed->tag.empty()) {
+            if (isNonBlockingLeaderSupervisionTag(base_id, failed->tag)) {
+                proc->clearFailedRun();
+                updateAgentStatus(base_id, leaderBaselineStatus(base_id));
+                if (startsWith(failed->tag, "leader-note-")) {
+                    markSupervisorDirty("erasmus");
+                    markSupervisorDirty("fenrus");
+                } else {
+                    markSupervisorDirty(base_id);
+                }
+                addChatLine(
+                    L"System",
+                    label +
+                        L" supervision turn was interrupted, but it was non-blocking. Team App will rerun leader supervision automatically if it is still needed.",
+                    kDimText);
+                return;
+            }
+            if (!failed->detail.empty()) {
+                runtime_dispatch_failure_details_[base_id] = failed->detail;
+            }
+            preserveCodexPromptForRetry(base_id, label, failed->prompt, failed->tag);
+            proc->clearFailedRun();
+            markRelevantSupervisorsDirty(base_id);
+        } else {
+            addChatLine(L"System", label + L" terminal session exited unexpectedly.", kErrorColor);
+            updateAgentStatus(base_id, "error");
+        }
     }
 }
 
@@ -9221,6 +9264,9 @@ std::string AppWindow::buildSnapshot() {
         .open_incident_count = ctrl_.countOpenStateAuditIssues(),
         .sidebar_art_enabled = sidebar_art_ != nullptr,
         .sidebar_art_frame = sidebar_art_frame_,
+        .status_for_agent = [this](const std::string& agent_id, const std::string&) {
+            return derivedVisibleStatus(agent_id);
+        },
         .profile_for_agent = [this](const std::string& agent_id) { return profileForAgent(agent_id); },
         .provider_for_agent = [](const std::string& agent_id, const LaunchProfile& profile) {
             return providerNameForAgent(agent_id, profile);
@@ -9666,8 +9712,9 @@ bool AppWindow::applyLoadedRestoreState(team_app::SessionRestoreService::Restore
     // agents in the post-restore autoFailoverPendingResumeToCodex loop below.
     std::vector<std::string> stale_failover_reset_ids;
     {
+        const auto stale_failover_candidates = staleFailoverCandidateAgentIds(restored.wf);
         stale_failover_reset_ids = team_app::clearStaleFailoverOverridesPortable(
-            agent_overrides_, default_profile_);
+            agent_overrides_, default_profile_, stale_failover_candidates);
         for (const auto& agent_id : stale_failover_reset_ids) {
             addChatLine(L"System",
                 displayNameForAgentId(agent_id) +
@@ -10012,6 +10059,9 @@ bool AppWindow::ensureProjectTrust(const std::string& cwd) {
         wf_.target_project_path);
     if (outcome.restart_project_scan_now) {
         startProjectScan("trust approved");
+    }
+    if (outcome.ok && !wf_.pending_agent_resumes.empty()) {
+        resumePendingAgentPrompts(L"Trust", true);
     }
     return outcome.ok;
 }

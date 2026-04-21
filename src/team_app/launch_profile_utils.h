@@ -3,6 +3,7 @@
 #include "launch_profile.h"
 
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -57,6 +58,7 @@ namespace team_app {
 // Returns the agent IDs that were reset (caller can log them).
 [[nodiscard]] std::vector<std::string> clearStaleFailoverOverridesPortable(
     std::map<std::string, LaunchProfile>& overrides,
-    const LaunchProfile& restored_default);
+    const LaunchProfile& restored_default,
+    const std::optional<std::vector<std::string>>& stale_failover_candidates = std::nullopt);
 
 } // namespace team_app

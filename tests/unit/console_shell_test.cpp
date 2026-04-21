@@ -543,6 +543,161 @@ TEST(ConsoleShellTest, RestoreSessionFromPathReplaysSavedRuntimeSessions) {
     std::filesystem::remove_all(temp_root, ec);
 }
 
+TEST(ConsoleShellTest, RestoreSessionFromPathResumesPendingAgentsWithTreeRoles) {
+    auto host = std::make_unique<RecordingRestoreHost>();
+    RecordingRestoreHost* host_ptr = host.get();
+    team_app::ConsoleShell shell(std::move(host));
+
+    std::filesystem::path temp_root =
+        std::filesystem::temp_directory_path() / "wizard_team_app_console_restore_resume_roles_test";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_root, ec);
+    std::filesystem::create_directories(temp_root, ec);
+    ASSERT_FALSE(ec);
+
+    const std::filesystem::path state_path = temp_root / "session_restore.json";
+    const nlohmann::json state = {
+        {"session_id", "archived-resume-roles"},
+        {"session_title", "Archived resume roles"},
+        {"current_task", "Resume leader and worker turns."},
+        {"target_project_path", "C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos"},
+        {"phase", "execution"},
+        {"team_mode", "full"},
+        {"workers_launched", true},
+        {"active_worker_count", 1},
+        {"tree_agents", nlohmann::json::array({
+            {
+                {"id", "erasmus"},
+                {"label", "Erasmus"},
+                {"role", "leader"},
+                {"status", "supervising"},
+                {"children", nlohmann::json::array({
+                    {
+                        {"id", "worker-1"},
+                        {"label", "Worker 1"},
+                        {"role", "worker"},
+                        {"status", "paused"},
+                        {"children", nlohmann::json::array()},
+                    }
+                })},
+            },
+            {
+                {"id", "fenrus"},
+                {"label", "Fenrus"},
+                {"role", "leader"},
+                {"status", "supervising"},
+                {"children", nlohmann::json::array()},
+            }
+        })},
+        {"pending_agent_resumes", {
+            {"erasmus", {
+                {"prompt", "Resume Erasmus review"},
+                {"tag", "oversight-1"},
+                {"automatic_retry", true},
+            }},
+            {"worker-1", {
+                {"prompt", "Resume worker task"},
+                {"tag", "worker-1-task-1"},
+                {"automatic_retry", true},
+            }},
+        }},
+    };
+    std::ofstream out(state_path);
+    out << state.dump(2);
+    out.close();
+
+    shell.processCommand("restore " + state_path.string());
+
+    ASSERT_EQ(host_ptr->created_states.size(), 2u);
+    EXPECT_EQ(host_ptr->created_states[0].value("id", std::string{}), "erasmus");
+    EXPECT_EQ(host_ptr->created_states[0].value("role", std::string{}), "leader");
+    EXPECT_EQ(host_ptr->created_states[1].value("id", std::string{}), "worker-1");
+    EXPECT_EQ(host_ptr->created_states[1].value("role", std::string{}), "worker");
+    EXPECT_TRUE(shell.wf_.pending_agent_resumes.empty());
+
+    std::filesystem::remove_all(temp_root, ec);
+}
+
+TEST(ConsoleShellTest, AutomaticResumeSkipsManualPendingResumes) {
+    auto host = std::make_unique<RecordingRestoreHost>();
+    RecordingRestoreHost* host_ptr = host.get();
+    team_app::ConsoleShell shell(std::move(host));
+
+    shell.wf_.target_project_path = "C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos";
+    shell.wf_.network_available = true;
+    shell.wf_.tree_agents = {
+        {
+            "erasmus",
+            L"Erasmus",
+            "leader",
+            "paused",
+            {
+                {
+                    "worker-1",
+                    L"Worker 1",
+                    "worker",
+                    "paused",
+                    {},
+                },
+            },
+        },
+    };
+    shell.wf_.pending_agent_resumes["erasmus"] = team_app::PendingResume{
+        .prompt = "Resume leader manual retry",
+        .tag = "erasmus-task-1",
+        .detail = "Waiting for manual resume after restore",
+        .automatic_retry = false,
+    };
+    shell.wf_.pending_agent_resumes["worker-1"] = team_app::PendingResume{
+        .prompt = "Resume worker automatic retry",
+        .tag = "worker-1-task-1",
+        .detail = "Retry worker task automatically",
+        .automatic_retry = true,
+    };
+
+    team_app::WorkflowDelegate& delegate = shell;
+    delegate.requestResumePendingAgentPrompts("System", true);
+
+    ASSERT_EQ(host_ptr->created_states.size(), 1u);
+    EXPECT_EQ(host_ptr->created_states.front().value("id", std::string{}), "worker-1");
+    EXPECT_EQ(host_ptr->created_states.front().value("role", std::string{}), "worker");
+    ASSERT_TRUE(shell.wf_.pending_agent_resumes.contains("erasmus"));
+    EXPECT_FALSE(shell.wf_.pending_agent_resumes.at("erasmus").automatic_retry);
+    EXPECT_FALSE(shell.wf_.pending_agent_resumes.contains("worker-1"));
+}
+
+TEST(ConsoleShellTest, ManualResumeDispatchUsesLeaderRoleFromWorkflowTree) {
+    auto host = std::make_unique<RecordingRestoreHost>();
+    RecordingRestoreHost* host_ptr = host.get();
+    team_app::ConsoleShell shell(std::move(host));
+
+    shell.wf_.target_project_path = "C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos";
+    shell.wf_.network_available = true;
+    shell.wf_.tree_agents = {
+        {
+            "erasmus",
+            L"Erasmus",
+            "leader",
+            "paused",
+            {},
+        },
+    };
+    shell.wf_.pending_agent_resumes["erasmus"] = team_app::PendingResume{
+        .prompt = "Resume leader manual retry",
+        .tag = "erasmus-task-1",
+        .detail = "Waiting for manual resume after restore",
+        .automatic_retry = false,
+    };
+
+    team_app::WorkflowDelegate& delegate = shell;
+    delegate.requestResumePendingAgentPrompts("User", false);
+
+    ASSERT_EQ(host_ptr->created_states.size(), 1u);
+    EXPECT_EQ(host_ptr->created_states.front().value("id", std::string{}), "erasmus");
+    EXPECT_EQ(host_ptr->created_states.front().value("role", std::string{}), "leader");
+    EXPECT_TRUE(shell.wf_.pending_agent_resumes.empty());
+}
+
 TEST(ConsoleShellTest, RestoreSessionFromPathRepairsWorkflowEvenWithInertRestoredRuntimeSessions) {
     auto host = std::make_unique<RecordingRestoreHost>();
     RecordingRestoreHost* host_ptr = host.get();

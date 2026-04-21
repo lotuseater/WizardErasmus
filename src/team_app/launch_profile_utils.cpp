@@ -482,14 +482,24 @@ bool shouldFollowDefaultLauncherHeuristicPortable(
 
 std::vector<std::string> clearStaleFailoverOverridesPortable(
     std::map<std::string, LaunchProfile>& overrides,
-    const LaunchProfile& restored_default) {
+    const LaunchProfile& restored_default,
+    const std::optional<std::vector<std::string>>& stale_failover_candidates) {
     std::vector<std::string> reset_ids;
+    auto candidate_matches = [&](const std::string& agent_id) {
+        if (!stale_failover_candidates.has_value()) {
+            return true;
+        }
+        return std::find(stale_failover_candidates->begin(),
+                         stale_failover_candidates->end(),
+                         agent_id) != stale_failover_candidates->end();
+    };
     for (auto it = overrides.begin(); it != overrides.end(); ) {
         const std::string& agent_id = it->first;
         const LaunchProfile& profile = it->second;
         const bool keep =
             profile.user_explicit ||
             profile.use_default ||
+            !candidate_matches(agent_id) ||
             launchProfileSharesLauncherIdentityPortable(profile, restored_default) ||
             !(isPrimaryWorkerId(agent_id) || isSubworkerId(agent_id) ||
               isLeaderId(agent_id));

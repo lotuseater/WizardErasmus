@@ -63,6 +63,10 @@ private:
     std::string readableAgentTranscript(const std::string& agent_id,
                                         bool show_low_signal) const;
     LaunchProfile resolvedProfileForAgent(const std::string& agent_id) const;
+    bool switchAgentToCodexOverride(const std::string& agent_id);
+    bool autoFailoverPendingResumeToCodex(const std::string& agent_id,
+                                          PendingResume& pending,
+                                          unsigned long long now_tick);
     void clearSelectedAgentOverride();
     void setSelectedAgentLauncherPreset(LaunchPreset preset);
     void syncPrint(const std::string& text);

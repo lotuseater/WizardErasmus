@@ -12,6 +12,9 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <ctime>
+#include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <thread>
@@ -114,6 +117,59 @@ bool parsePresetField(const std::string& value,
 std::string providerNameForAgent(const std::string& agent_id, const LaunchProfile& profile) {
     (void)agent_id;
     return launchPresetNamePortable(profile.preset);
+}
+
+std::string markdownTimestampNow() {
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t tt = std::chrono::system_clock::to_time_t(now);
+    std::tm local_tm{};
+#ifdef _WIN32
+    localtime_s(&local_tm, &tt);
+#else
+    localtime_r(&tt, &local_tm);
+#endif
+    std::ostringstream out;
+    out << std::put_time(&local_tm, "%Y-%m-%d %H:%M:%S");
+    return out.str();
+}
+
+std::vector<std::string> staleFailoverCandidateAgentIds(const TeamWorkflowState& wf) {
+    std::vector<std::string> candidates;
+    for (const auto& [agent_id, pending] : wf.pending_agent_resumes) {
+        if (pending.detail.find("automatically switched this agent to Codex") != std::string::npos) {
+            candidates.push_back(agent_id);
+        }
+    }
+    return candidates;
+}
+
+bool isNonBlockingLeaderSupervisionTag(const std::string& agent_id, const std::string& tag) {
+    if (!isLeaderId(agent_id)) {
+        return false;
+    }
+    return startsWith(tag, "oversight-") || startsWith(tag, "leader-note-");
+}
+
+void appendStateAuditIssueMarkdown(const std::filesystem::path& run_dir,
+                                   const std::string& title,
+                                   const std::string& detail) {
+    if (run_dir.empty() || title.empty() || detail.empty()) {
+        return;
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(run_dir, ec);
+    const std::filesystem::path path = run_dir / "state_audit_issues.md";
+    const bool new_file = !std::filesystem::exists(path, ec);
+    std::ofstream out(path, std::ios::binary | std::ios::app);
+    if (!out) {
+        return;
+    }
+    if (new_file) {
+        out << "# Team App State Audit Issues\n\n";
+    }
+    out << "## " << markdownTimestampNow() << " - " << title << "\n\n";
+    out << detail << "\n\n";
 }
 
 std::uint32_t colorForChatRole(ChatLineRole role) {
@@ -991,6 +1047,38 @@ bool ConsoleShell::restoreSessionFromPath(const std::filesystem::path& path,
         wf_.last_restore_state_persist_tick = 0;
         preview_dirty_ = true;
 
+        const unsigned long long now_tick = steadyTickMs();
+        const std::vector<std::string> stale_failover_reset_ids =
+            team_app::clearStaleFailoverOverridesPortable(agent_overrides_,
+                                                          default_profile_,
+                                                          staleFailoverCandidateAgentIds(wf_));
+        if (std::find(stale_failover_reset_ids.begin(), stale_failover_reset_ids.end(), "fenrus") !=
+            stale_failover_reset_ids.end()) {
+            fenrus_launcher_override_.reset();
+        }
+        for (const auto& agent_id : stale_failover_reset_ids) {
+            appendChatLine(ChatLineRole::System,
+                           "System",
+                           displayNameForAgentIdUtf8(agent_id) +
+                               " was on a stale failover preset and was reset to " +
+                               launchPresetNamePortable(default_profile_.preset) + ".",
+                           false);
+        }
+        for (auto& [agent_id, pending] : wf_.pending_agent_resumes) {
+            if (std::find(stale_failover_reset_ids.begin(),
+                          stale_failover_reset_ids.end(),
+                          agent_id) != stale_failover_reset_ids.end()) {
+                pending.resume_attempts = 0;
+                pending.next_retry_tick = 0;
+                pending.wait_for_network = !wf_.network_available;
+                if (!looksLikeProviderCapacityFailure(pending.detail)) {
+                    pending.automatic_retry = true;
+                }
+                continue;
+            }
+            autoFailoverPendingResumeToCodex(agent_id, pending, now_tick);
+        }
+
         stage = "recent";
         refreshRecentRestoreEntries();
         const bool has_live_runtime_sessions = host_ && !host_->allSessions().empty();
@@ -1024,7 +1112,7 @@ bool ConsoleShell::restoreSessionFromPath(const std::filesystem::path& path,
             startTask(replay.restored_follow_up_task);
         } else if (!wf_.pending_agent_resumes.empty()) {
             stage = "resume";
-            requestResumePendingAgentPrompts("System", false);
+            requestResumePendingAgentPrompts("System", true);
         }
         return true;
     } catch (const std::exception& ex) {
@@ -1282,12 +1370,47 @@ void ConsoleShell::startBackgroundPoller() {
                         std::string agent_id = ctrl_.resolveAgentIdForProcess(session_id);
                         onRunLogEvent(
                             "session_finished_run",
-                            "session=" + session_id +
-                                " agent=" + (agent_id.empty() ? "<unresolved>" : agent_id));
+                                "session=" + session_id +
+                                    " agent=" + (agent_id.empty() ? "<unresolved>" : agent_id));
                         if (!agent_id.empty()) {
                             auto failed = session->failureState();
                             if (failed) {
-                                syncPrint("[error] " + agent_id + " failed: " + failed->detail);
+                                const unsigned long long now_tick = steadyTickMs();
+                                if (!failed->prompt.empty() && !failed->tag.empty()) {
+                                    if (isNonBlockingLeaderSupervisionTag(agent_id, failed->tag)) {
+                                        ctrl_.updateAgentStatus(agent_id, ctrl_.leaderBaselineStatus(agent_id));
+                                        syncPrint("[resume] " + agent_id +
+                                                  " supervision turn was interrupted but non-blocking; it can be rerun if still needed.");
+                                    } else {
+                                        const bool provider_capacity =
+                                            looksLikeProviderCapacityFailure(failed->detail);
+                                        bool automatic_retry =
+                                            !provider_capacity &&
+                                            (!trimCopy(failed->detail).empty() ||
+                                             failed->likely_transient ||
+                                             !wf_.network_available);
+                                        PendingResume pending{
+                                            .prompt = failed->prompt,
+                                            .tag = failed->tag,
+                                            .detail = failed->detail,
+                                            .wait_for_network = !wf_.network_available,
+                                            .automatic_retry = automatic_retry,
+                                            .resume_attempts = 0,
+                                            .queued_tick = now_tick,
+                                            .next_retry_tick =
+                                                (automatic_retry && wf_.network_available)
+                                                    ? (now_tick + automaticResumeRetryDelayMs(0))
+                                                    : 0,
+                                        };
+                                        autoFailoverPendingResumeToCodex(agent_id, pending, now_tick);
+                                        wf_.pending_agent_resumes[agent_id] = pending;
+                                        ctrl_.updateAgentStatus(agent_id, "paused");
+                                        syncPrint("[error] " + agent_id + " failed: " + failed->detail);
+                                    }
+                                } else {
+                                    syncPrint("[error] " + agent_id + " failed: " + failed->detail);
+                                    ctrl_.updateAgentStatus(agent_id, "error");
+                                }
                                 session->clearFailureState();
                             }
                         }
@@ -1306,6 +1429,9 @@ void ConsoleShell::startBackgroundPoller() {
                 persistRestorableSessionState(false);
             }
             automation_controller_.poll(automationState(), wf_);
+            if (wf_.network_available && !wf_.pending_agent_resumes.empty()) {
+                requestResumePendingAgentPrompts("System", true);
+            }
             if (wrapper_parent_pid_ != 0 &&
                 !isProcessRunningPortable(wrapper_parent_pid_)) {
                 onRunLogEvent(
@@ -1367,6 +1493,69 @@ LaunchProfile ConsoleShell::resolvedProfileForAgent(const std::string& agent_id)
         return normalizeLaunchProfileDefaultsPortable(profile);
     }
     return normalizeLaunchProfileDefaultsPortable(default_profile_);
+}
+
+bool ConsoleShell::switchAgentToCodexOverride(const std::string& agent_id) {
+    if (agent_id.empty() || !codexCliAvailablePortable()) {
+        return false;
+    }
+
+    if (auto it = agent_overrides_.find(agent_id);
+        it != agent_overrides_.end() && it->second.user_explicit &&
+        it->second.preset != LaunchPreset::Codex) {
+        return false;
+    }
+
+    const LaunchProfile current = resolvedProfileForAgent(agent_id);
+    if (current.preset == LaunchPreset::Codex) {
+        return true;
+    }
+
+    LaunchProfile fallback = current;
+    fallback.use_default = false;
+    fallback.follow_default_launcher = default_profile_.preset == LaunchPreset::Codex;
+    fallback.preset = LaunchPreset::Codex;
+    fallback.interactive_backend = defaultSessionBackendForPresetPortable(LaunchPreset::Codex);
+    fallback.command.clear();
+    fallback.args.clear();
+    fallback.model.clear();
+    fallback.reasoning_effort.clear();
+    agent_overrides_[agent_id] = normalizeLaunchProfileDefaultsPortable(std::move(fallback));
+
+    if (agent_id == "fenrus") {
+        fenrus_launcher_override_ = LaunchPreset::Codex;
+    }
+    return true;
+}
+
+bool ConsoleShell::autoFailoverPendingResumeToCodex(const std::string& agent_id,
+                                                    PendingResume& pending,
+                                                    unsigned long long now_tick) {
+    if (!looksLikeProviderCapacityFailure(pending.detail) ||
+        !switchAgentToCodexOverride(agent_id)) {
+        return false;
+    }
+
+    pending.wait_for_network = !wf_.network_available;
+    pending.automatic_retry = true;
+    pending.resume_attempts = 0;
+    pending.next_retry_tick =
+        wf_.network_available ? (now_tick + automaticResumeRetryDelayMs(0)) : 0;
+    if (pending.detail.find("Team App automatically switched this agent to Codex.") ==
+        std::string::npos) {
+        pending.detail = trimCopy(
+            pending.detail + " Team App automatically switched this agent to Codex.");
+    }
+
+    if (TreeAgent* agent = findTreeAgentMutable(wf_.tree_agents, agent_id)) {
+        agent->status = "paused";
+    }
+    appendChatLine(ChatLineRole::System,
+                   "System",
+                   displayNameForAgentIdUtf8(agent_id) +
+                       " automatically switched to Codex after the previous launcher reported a capacity limit.",
+                   false);
+    return true;
 }
 
 std::string ConsoleShell::buildAgentAttentionSummary(const std::string& agent_id) const {
@@ -2162,8 +2351,13 @@ bool ConsoleShell::setStartupProfileForAutomation(const nlohmann::json& request,
         default_profile_ = normalizeLaunchProfileDefaultsPortable(default_profile_);
         wf_.cli_preset_label = launchPresetNamePortable(default_profile_.preset);
         if (previous_default.preset != default_profile_.preset ||
+            previous_default.command != default_profile_.command ||
+            previous_default.args != default_profile_.args ||
             previous_default.model != default_profile_.model ||
-            previous_default.reasoning_effort != default_profile_.reasoning_effort) {
+            previous_default.reasoning_effort != default_profile_.reasoning_effort ||
+            previous_default.interactive_backend != default_profile_.interactive_backend ||
+            previous_default.cwd != default_profile_.cwd ||
+            previous_default.wizard_bridge_mode != default_profile_.wizard_bridge_mode) {
             requestResumePendingAgentPrompts("System", false);
         }
     }
@@ -2348,6 +2542,7 @@ bool ConsoleShell::agentHasTagActiveOrQueued(const std::string& agent_id,
 }
 
 void ConsoleShell::onStateAuditIssue(const std::string& title, const std::string& detail) {
+    appendStateAuditIssueMarkdown(run_artifact_dir_, title, detail);
     syncPrint("[audit] " + title + ": " + detail);
 }
 
@@ -2434,6 +2629,7 @@ std::string ConsoleShell::agentDerivedVisibleStatus(const std::string& agent_id)
     if (wf_.pending_agent_resumes.contains(agent_id)) {
         return "paused";
     }
+    const TreeAgent* tree_agent = findTreeAgent(wf_.tree_agents, agent_id);
     if (isLeaderId(agent_id)) {
         if (!host_) {
             return ctrl_.leaderBaselineStatus(agent_id);
@@ -2444,9 +2640,13 @@ std::string ConsoleShell::agentDerivedVisibleStatus(const std::string& agent_id)
         }
         return ctrl_.leaderBaselineStatus(agent_id);
     }
-    if (!host_) return "unknown";
+    if (!host_) {
+        return tree_agent && !tree_agent->status.empty() ? tree_agent->status : "unknown";
+    }
     runtime::Session* session = host_->findLatestSessionByPrefix(agent_id);
-    if (!session) return "waiting";
+    if (!session) {
+        return tree_agent && !tree_agent->status.empty() ? tree_agent->status : "waiting";
+    }
     if (session->isDone()) return "done";
     if (session->awaitingResponse()) return "working";
     return "idle";
@@ -2459,6 +2659,7 @@ std::string ConsoleShell::agentVisibleStatusReason(const std::string& agent_id) 
     if (wf_.pending_agent_resumes.contains(agent_id)) {
         return "paused turn is queued for resume";
     }
+    const TreeAgent* tree_agent = findTreeAgent(wf_.tree_agents, agent_id);
     if (isLeaderId(agent_id)) {
         runtime::Session* session = host_ ? host_->findLatestSessionByPrefix(agent_id) : nullptr;
         if (session && session->awaitingResponse()) {
@@ -2485,9 +2686,54 @@ std::string ConsoleShell::agentVisibleStatusReason(const std::string& agent_id) 
         }
         return "no active turn";
     }
-    if (!host_) return {};
-    runtime::Session* session = host_->findLatestSessionByPrefix(agent_id);
-    if (!session) return "no session";
+    runtime::Session* session = host_ ? host_->findLatestSessionByPrefix(agent_id) : nullptr;
+    if (!session) {
+        const std::string approval_state = ctrl_.buildApprovalState(agent_id);
+        if (approval_state == "awaiting_primary_review") {
+            if (auto review_it = wf_.completion_review_states.find(agent_id);
+                review_it != wf_.completion_review_states.end()) {
+                return "waiting for " + review_it->second.primary_reviewer +
+                    " to approve the completed result";
+            }
+            return "waiting for blocking review";
+        }
+        if (approval_state == "awaiting_secondary_review") {
+            if (auto review_it = wf_.completion_review_states.find(agent_id);
+                review_it != wf_.completion_review_states.end()) {
+                return "waiting for " + review_it->second.secondary_reviewer +
+                    " to approve the completed result";
+            }
+            return "waiting for blocking review";
+        }
+        if (approval_state == "revision_requested") {
+            return "review requested more concrete work before acceptance";
+        }
+        if (approval_state == "approved" &&
+            wf_.worker_finished.contains(agent_id) &&
+            wf_.worker_finished.at(agent_id)) {
+            return "completed work was reviewed and approved";
+        }
+        const std::string fallback = tree_agent ? tree_agent->status : std::string{};
+        if (fallback == "planning") {
+            return "drafting or revising the worker's three-way sub-plan";
+        }
+        if (fallback == "supervising") {
+            return "overseeing active subworkers";
+        }
+        if (fallback == "synthesizing") {
+            return "synthesizing subworker results";
+        }
+        if (fallback == "awaiting_review" || fallback == "reviewing") {
+            return "waiting for blocking review";
+        }
+        if (fallback == "done" || fallback == "complete") {
+            return "completed work was reviewed and approved";
+        }
+        if (fallback == "working") {
+            return "ready to resume saved execution";
+        }
+        return "no session";
+    }
     if (session->isDone()) return "process exited";
     if (session->awaitingResponse()) return "awaiting response";
     return "idle";
@@ -2504,11 +2750,32 @@ void ConsoleShell::refreshRecentRestoreEntries() {
     });
 }
 
-void ConsoleShell::requestResumePendingAgentPrompts(const std::string&, bool) {
+void ConsoleShell::requestResumePendingAgentPrompts(const std::string&, bool automatic_only) {
+    if (automatic_only && !wf_.network_available) {
+        return;
+    }
+
+    const unsigned long long now_tick = steadyTickMs();
     std::map<std::string, PendingResume> remaining;
     for (const auto& [agent_id, pending] : wf_.pending_agent_resumes) {
+        if (automatic_only) {
+            if (!pending.automatic_retry) {
+                remaining.emplace(agent_id, pending);
+                continue;
+            }
+            if (pending.wait_for_network && !wf_.network_available) {
+                remaining.emplace(agent_id, pending);
+                continue;
+            }
+            if (pending.next_retry_tick != 0 && pending.next_retry_tick > now_tick) {
+                remaining.emplace(agent_id, pending);
+                continue;
+            }
+        }
+        const TreeAgent* agent = findTreeAgent(wf_.tree_agents, agent_id);
+        const std::string role = agent ? agent->role : "worker";
         if (!dispatchPromptToRuntime(agent_id, pending.prompt, pending.tag,
-                                     "worker", wf_.target_project_path, false, false)) {
+                                     role, wf_.target_project_path, false, false)) {
             remaining.emplace(agent_id, pending);
         }
     }
