@@ -78,6 +78,14 @@ def output_dir_for(prefix: str) -> Path:
     return artifact_root() / prefix / "output"
 
 
+def checkpoint_root_for(prefix: str) -> Path:
+    return artifact_root() / prefix / "checkpoints"
+
+
+def retained_checkpoint_root() -> Path:
+    return artifact_root() / "_retained_checkpoints"
+
+
 def artifact_file_for(prefix: str, name: str = "ui_e2e_result.txt") -> Path:
     output_dir = output_dir_for(prefix)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -136,6 +144,92 @@ def write_json(path: Path, payload: object) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     return path
+
+
+def keep_checkpoint_artifacts() -> bool:
+    return os.environ.get("WIZARD_TEAM_APP_KEEP_SCREENSHOTS", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+class GuiCheckpointRecorder:
+    def __init__(self, client: "AutomationClient", prefix: str, test_name: str) -> None:
+        self.client = client
+        self.prefix = prefix
+        self.test_name = test_name
+        self.root = ensure_clean_dir(checkpoint_root_for(prefix) / test_name)
+        self._index = 0
+        self._retained = False
+
+    def capture(self, label: str, *, controls: list[str] | None = None, note: str = "") -> Path:
+        self._index += 1
+        slug = "".join(ch if ch.isalnum() or ch in ("-", "_") else "-" for ch in label.lower()).strip("-") or "checkpoint"
+        stem = f"{self._index:02d}_{slug}"
+        image_path = self.root / f"{stem}.bmp"
+        json_path = self.root / f"{stem}.json"
+
+        snapshot: dict[str, object]
+        snapshot_error = ""
+        try:
+            snapshot = self.client.snapshot()
+        except Exception as exc:
+            snapshot = {"status": "error"}
+            snapshot_error = str(exc)
+        capture: dict[str, object]
+        capture_error = ""
+        for attempt in range(3):
+            try:
+                capture = self.client.send("capture_window", timeout=20.0, path=str(image_path))
+                break
+            except Exception as exc:
+                capture = {"status": "error"}
+                capture_error = str(exc)
+                if attempt == 2:
+                    break
+                time.sleep(0.2 * (attempt + 1))
+        control_dump: dict[str, dict] = {}
+        for control in controls or []:
+            text = ""
+            metrics: dict = {}
+            try:
+                text = self.client.control_text(control)
+            except Exception as exc:
+                text = f"<error: {exc}>"
+            try:
+                metrics = self.client.view_metrics(control)
+            except Exception:
+                metrics = {}
+            control_dump[control] = {"text": text, "metrics": metrics}
+
+        write_json(
+            json_path,
+            {
+                "label": label,
+                "note": note,
+                "image_path": str(image_path),
+                "capture_response": capture,
+                "capture_error": capture_error,
+                "snapshot": snapshot,
+                "snapshot_error": snapshot_error,
+                "controls": control_dump,
+            },
+        )
+        return image_path
+
+    def finalize(self, *, success: bool) -> None:
+        if success and not keep_checkpoint_artifacts():
+            shutil.rmtree(self.root, ignore_errors=True)
+            return
+
+        if self.root.exists():
+            retained = retained_checkpoint_root() / self.prefix / self.test_name
+            retained.parent.mkdir(parents=True, exist_ok=True)
+            if retained.exists():
+                shutil.rmtree(retained, ignore_errors=True)
+            shutil.move(str(self.root), str(retained))
+            self._retained = True
+
+    @property
+    def retained(self) -> bool:
+        return self._retained
 
 
 def find_macos_window(*, pid: int | None = None,
@@ -274,6 +368,7 @@ class AutomationClient:
         payload = {"seq": self.seq, "cmd": cmd, **kwargs}
 
         tmp = self.cmd_file.with_suffix(".json.tmp")
+        tmp.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_text(json.dumps(payload), encoding="utf-8")
         for _ in range(20):
             try:

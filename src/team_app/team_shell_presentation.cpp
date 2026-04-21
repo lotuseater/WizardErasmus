@@ -28,7 +28,11 @@ bool isLowSignalReadableLine(std::string_view line) {
            startsWith(line, "[Team App] turn started") ||
            startsWith(line, "[Team App] turn completed") ||
            startsWith(line, "[Team App] thread:") ||
-           startsWith(line, "[Team App] prompt:");
+           startsWith(line, "[Team App] prompt:") ||
+           startsWith(line, "[Team App] cwd:") ||
+           startsWith(line, "[Team App] command:") ||
+           startsWith(line, "[Codex] command_execution:") ||
+           startsWith(line, "[Codex] mcp_tool_call");
 }
 
 std::string normalizeReadableTerminalLine(std::string line) {

@@ -1825,7 +1825,11 @@ bool isLowSignalReadableLine(std::wstring_view line) {
         startsWithWide(line, L"[Team App] turn started") ||
         startsWithWide(line, L"[Team App] turn completed") ||
         startsWithWide(line, L"[Team App] thread:") ||
-        startsWithWide(line, L"[Team App] prompt:");
+        startsWithWide(line, L"[Team App] prompt:") ||
+        startsWithWide(line, L"[Team App] cwd:") ||
+        startsWithWide(line, L"[Team App] command:") ||
+        startsWithWide(line, L"[Codex] command_execution:") ||
+        startsWithWide(line, L"[Codex] mcp_tool_call");
 }
 
 size_t countTranscriptLines(std::string_view transcript) {
@@ -7679,9 +7683,12 @@ void AppWindow::applyConsoleInspectPayload(const nlohmann::json& payload) {
     const auto snapshot_it = payload.find("snapshot");
     if (snapshot_it != payload.end() && snapshot_it->is_object()) {
         const json normalized_snapshot = normalizeConsoleSnapshotForUi(*snapshot_it);
-        console_last_snapshot_payload_ = normalized_snapshot.dump();
-        console_pending_snapshot_ = normalized_snapshot;
-        console_pending_snapshot_dirty_ = true;
+        const std::string snapshot_payload = normalized_snapshot.dump();
+        if (snapshot_payload != console_last_snapshot_payload_) {
+            console_last_snapshot_payload_ = snapshot_payload;
+            console_pending_snapshot_ = normalized_snapshot;
+            console_pending_snapshot_dirty_ = true;
+        }
     }
 
     if (const auto it = payload.find("chat_rev");
@@ -7690,9 +7697,12 @@ void AppWindow::applyConsoleInspectPayload(const nlohmann::json& payload) {
     }
     const auto chat_it = payload.find("chat");
     if (chat_it != payload.end() && chat_it->is_array()) {
-        console_last_chat_payload_ = chat_it->dump();
-        console_pending_chat_ = *chat_it;
-        console_pending_chat_dirty_ = true;
+        const std::string chat_payload = chat_it->dump();
+        if (chat_payload != console_last_chat_payload_) {
+            console_last_chat_payload_ = chat_payload;
+            console_pending_chat_ = *chat_it;
+            console_pending_chat_dirty_ = true;
+        }
     }
 
     if (const auto it = payload.find("terminals_rev");
@@ -7701,9 +7711,12 @@ void AppWindow::applyConsoleInspectPayload(const nlohmann::json& payload) {
     }
     const auto terminals_it = payload.find("terminals_by_agent");
     if (terminals_it != payload.end() && terminals_it->is_object()) {
-        console_last_terminals_payload_ = terminals_it->dump();
-        console_pending_terminals_ = *terminals_it;
-        console_pending_terminals_dirty_ = true;
+        const std::string terminals_payload = terminals_it->dump();
+        if (terminals_payload != console_last_terminals_payload_) {
+            console_last_terminals_payload_ = terminals_payload;
+            console_pending_terminals_ = *terminals_it;
+            console_pending_terminals_dirty_ = true;
+        }
     }
 
     if (const auto it = payload.find("summary_rev");
@@ -7713,9 +7726,11 @@ void AppWindow::applyConsoleInspectPayload(const nlohmann::json& payload) {
     if (const auto it = payload.find("summary_text");
         it != payload.end() && it->is_string()) {
         const std::string summary_text = it->get<std::string>();
-        console_last_summary_text_ = summary_text;
-        console_pending_summary_text_ = summary_text;
-        console_pending_summary_dirty_ = true;
+        if (summary_text != console_last_summary_text_) {
+            console_last_summary_text_ = summary_text;
+            console_pending_summary_text_ = summary_text;
+            console_pending_summary_dirty_ = true;
+        }
     }
 }
 

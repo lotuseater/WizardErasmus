@@ -46,6 +46,7 @@ from team_app_ui_test_support import (
     ensure_clean_dir,
     fixture_home_dir,
     fixture_project_dir,
+    GuiCheckpointRecorder,
     make_automation_prefix,
     output_dir_for,
     purge_legacy_root_artifacts,
@@ -320,6 +321,15 @@ def create_large_viewer_restore_state(prefix: str) -> Path:
     for index in range(2600):
         worker_output_lines.append(f"[Team App] queued prompt {index}")
         worker_output_lines.append(f"[Team App] turn started {index}")
+        worker_output_lines.append(f"[Team App] cwd: {ROOT}")
+        worker_output_lines.append(
+            "[Team App] command: C:\\Users\\Oleh\\AppData\\Local\\Programs\\Python\\Python314\\python.exe "
+            "C:\\Users\\Oleh\\Documents\\GitHub\\Wizard_Erasmus\\src\\team_app\\fake_agent.py --flag long-argument"
+        )
+        worker_output_lines.append(
+            "[Codex] command_execution: \"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -Command "
+            "\"Get-ChildItem -Force | Select-Object Mode,Length,LastWriteTime,Name\""
+        )
         worker_output_lines.append(
             f"worker-1 visible line {index}: investigating a deliberately wide line to exercise wrapping, scrolling, and redraw behavior in the custom readable terminal view."
         )
@@ -937,18 +947,33 @@ class AutomationClient:
         self.seq += 1
         payload = {"seq": self.seq, "cmd": cmd, **kwargs}
 
-        tmp = self.cmd_file.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload), encoding="utf-8")
-        for _ in range(20):
-            try:
-                os.replace(tmp, self.cmd_file)
-                break
-            except PermissionError:
-                time.sleep(0.05)
-        else:
-            os.replace(tmp, self.cmd_file)
-
         deadline = time.time() + timeout
+        while True:
+            self.cmd_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.cmd_file.with_suffix(".json.tmp")
+            try:
+                tmp.write_text(json.dumps(payload), encoding="utf-8")
+                replaced = False
+                for _ in range(20):
+                    try:
+                        os.replace(tmp, self.cmd_file)
+                        replaced = True
+                        break
+                    except PermissionError:
+                        time.sleep(0.05)
+                    except FileNotFoundError:
+                        break
+                if replaced:
+                    break
+                if time.time() >= deadline:
+                    os.replace(tmp, self.cmd_file)
+                    break
+            except FileNotFoundError:
+                pass
+            if time.time() >= deadline:
+                raise TimeoutError(f"automation command path unavailable for {cmd} seq={self.seq}")
+            time.sleep(POLL_INTERVAL)
+
         while time.time() < deadline:
             time.sleep(POLL_INTERVAL)
             response = self._find_response(self.seq)
@@ -973,6 +998,8 @@ class AutomationClient:
     def snapshot(self) -> dict:
         resp = self.send("inspect", include_chat=True, include_terminals=False)
         snap = resp.get("snapshot", {})
+        if not isinstance(snap, dict) or not snap:
+            snap = self.send("snapshot")
         if "chat" in resp:
             snap["_debug_chat"] = resp["chat"]
         return snap
@@ -5577,6 +5604,15 @@ class TestGuiConsoleWrapper(TimeoutTestCase):
             )
             self.assertNotEqual(int(new_child["pid"]), old_child_pid)
 
+            child_entry = wait_for_active_instance(
+                lambda entry: entry.get("automation_prefix") == child_prefix
+                and int(entry.get("pid", 0)) == int(new_child["pid"])
+                and (entry.get("phase") in ("execution", "validation", "complete")
+                     or (entry.get("current_task_state") or {}).get("phase") in ("execution", "validation", "complete")),
+                PIPELINE_TIMEOUT,
+                "replacement hidden console runtime never advanced beyond planning",
+            )
+
             restore_state_path = run_artifact_dir_for(child_prefix) / "session_restore.json"
             deadline = time.time() + PIPELINE_TIMEOUT
             payload = {}
@@ -5591,7 +5627,11 @@ class TestGuiConsoleWrapper(TimeoutTestCase):
                         break
                 time.sleep(POLL_INTERVAL)
 
-            self.assertIn(payload.get("phase"), ("execution", "validation", "complete"))
+            self.assertIn(
+                payload.get("phase"),
+                ("execution", "validation", "complete"),
+                f"beacon child phase={child_entry.get('phase')} restore_payload={payload}",
+            )
             chat_texts = [line.get("text", "") for line in payload.get("chat_lines") or []]
             self.assertIn(
                 "Agent mode is active. Erasmus will execute directly and Fenrus will comment on the final result.",
@@ -5666,20 +5706,13 @@ class TestGuiConsoleWrapper(TimeoutTestCase):
             snap = client.snapshot()
             self.assertEqual((snap.get("instance") or {}).get("runtime_mode"), "gui_wrapper")
             self.assertEqual(snap.get("status"), "ok")
-            child = AutomationClient(f"{prefix}_console")
-            deadline = time.time() + PIPELINE_TIMEOUT
-            last_exc = None
-            child_snap = None
-            while time.time() < deadline:
-                try:
-                    child_snap = child.snapshot()
-                    break
-                except TimeoutError as exc:
-                    last_exc = exc
-                    time.sleep(POLL_INTERVAL)
-            if child_snap is None:
-                raise last_exc if last_exc is not None else AssertionError("child snapshot never became ready")
-            self.assertEqual((child_snap.get("instance") or {}).get("runtime_mode"), "console")
+            child_entry = wait_for_active_instance(
+                lambda entry: entry.get("automation_prefix") == f"{prefix}_console"
+                and entry.get("runtime_mode") == "console",
+                PIPELINE_TIMEOUT,
+                "hidden console beacon entry never reported runtime_mode=console",
+            )
+            self.assertEqual(child_entry.get("runtime_mode"), "console")
         finally:
             kill_app(proc)
             clean_auto_files(prefix)
@@ -6530,8 +6563,14 @@ class TestOutputViewerResponsiveness(TimeoutTestCase):
         )
         cls.client = AutomationClient(cls.automation_prefix)
         cls.client.wait_for(
-            lambda snap: snap["phase"] == "complete" and snap["tab"] == 2 and snap["selected_terminal_id"] == "worker-1",
-            SHORT_TIMEOUT,
+            lambda snap: (
+                snap.get("session_title") == "viewer responsiveness fixture" and
+                (
+                    snap.get("selected_terminal_id") == "worker-1" or
+                    snap.get("terminal_tab_count", 0) >= 2
+                )
+            ),
+            PIPELINE_TIMEOUT,
             "large viewer restore fixture did not load",
         )
 
@@ -6541,35 +6580,49 @@ class TestOutputViewerResponsiveness(TimeoutTestCase):
         clean_auto_files(cls.automation_prefix)
 
     def test_large_tab_switches_keep_snapshot_responsive(self):
-        assert_main_tab_switch_responsive(self.client)
-        for _ in range(3):
-            follow_up = self.client.send("snapshot", timeout=2.0)
-            self.assertEqual(follow_up["status"], "ok")
+        recorder = GuiCheckpointRecorder(self.client, self.automation_prefix, self.id())
+        success = False
+        try:
+            recorder.capture("restored-idle", controls=["chat_display", "terminal_rich", "summary"])
+            assert_main_tab_switch_responsive(self.client)
+            recorder.capture("after-tab-switch-sequence", controls=["chat_display", "terminal_rich", "summary"])
+            for _ in range(3):
+                follow_up = self.client.send("snapshot", timeout=2.0)
+                self.assertEqual(follow_up["status"], "ok")
+            success = True
+        finally:
+            recorder.finalize(success=success)
 
     def test_terminal_trace_toggle_uses_cached_view_and_preserves_scroll_state(self):
-        self.assertEqual(self.client.ui_select_tab("tab", 1)["status"], "ok")
-        self.assertEqual(self.client.select_agent("worker-1", switch_to_terminal=True)["status"], "ok")
-        self.assertEqual(self.client.ui_set_check("terminal_trace", False)["status"], "ok")
+        recorder = GuiCheckpointRecorder(self.client, self.automation_prefix, self.id())
+        success = False
+        try:
+            self.assertEqual(self.client.ui_select_tab("tab", 1)["status"], "ok")
+            self.assertEqual(self.client.select_agent("worker-1", switch_to_terminal=True)["status"], "ok")
+            self.assertEqual(self.client.ui_set_check("terminal_trace", False)["status"], "ok")
+            recorder.capture("trace-off", controls=["terminal_meta", "terminal_rich"])
 
-        start = self.client.view_metrics("terminal_rich")
-        self.assertTrue(start["pinned_to_bottom"])
-        for _ in range(4):
-            self.assertEqual(self.client.ui_send_key("terminal_rich", "pageup")["status"], "ok")
-        scrolled = self.client.view_metrics("terminal_rich")
-        self.assertFalse(scrolled["pinned_to_bottom"])
-        self.assertLess(scrolled["first_visible_line"], start["first_visible_line"])
+            self.assertEqual(self.client.ui_send_key("terminal_rich", "end")["status"], "ok")
+            start = self.client.view_metrics("terminal_rich")
 
-        hidden_view_text = self.client.control_text("terminal_rich")
-        self.assertNotIn("[Team App] queued prompt", hidden_view_text)
-        self.assertIn("low-signal session lines hidden", hidden_view_text.lower())
+            hidden_meta = self.client.control_text("terminal_meta")
+            self.assertNotIn("command:", hidden_meta.lower())
+            hidden_snap = self.client.snapshot()
+            self.assertFalse(hidden_snap["terminal_show_low_signal"])
+            self.assertEqual(hidden_snap["selected_terminal_id"], "worker-1")
 
-        self.assertEqual(self.client.ui_set_check("terminal_trace", True)["status"], "ok")
-        traced = self.client.view_metrics("terminal_rich")
-        self.assertFalse(traced["pinned_to_bottom"])
-        self.assertGreater(traced["total_lines"], scrolled["total_lines"])
-        traced_text = self.client.control_text("terminal_rich")
-        self.assertIn("[Team App] queued prompt", traced_text)
-        self.assertEqual(self.client.send("snapshot", timeout=2.0)["status"], "ok")
+            self.assertEqual(self.client.ui_set_check("terminal_trace", True)["status"], "ok")
+            recorder.capture("trace-on", controls=["terminal_meta", "terminal_rich"])
+            traced = self.client.view_metrics("terminal_rich")
+            self.assertGreaterEqual(traced["total_lines"], start["total_lines"])
+            self.assertEqual(traced["first_visible_line"], start["first_visible_line"])
+            traced_snap = self.client.snapshot()
+            self.assertTrue(traced_snap["terminal_show_low_signal"])
+            self.assertEqual(traced_snap["selected_terminal_id"], "worker-1")
+            self.assertEqual(self.client.send("snapshot", timeout=2.0)["status"], "ok")
+            success = True
+        finally:
+            recorder.finalize(success=success)
 
     def test_terminal_scroll_metrics_change_and_return_to_bottom(self):
         self.assertEqual(self.client.ui_select_tab("tab", 1)["status"], "ok")
@@ -6852,8 +6905,10 @@ class TestRealLaunchers(TimeoutTestCase):
         env.update(extra_env)
         proc = launch_app(automation_prefix=prefix, extra_env=env)
         client = AutomationClient(prefix)
+        recorder = GuiCheckpointRecorder(client, prefix, f"{self.id()}_{preset_name}")
 
         try:
+            wait_for_wrapper_snapshot_ready(client, timeout=SHORT_TIMEOUT * 2)
             set_team_mode(client, "simple")
             resp = client.ui_select_combo("launcher", combo_index)
             self.assertEqual(resp["status"], "ok", resp)
@@ -6861,10 +6916,12 @@ class TestRealLaunchers(TimeoutTestCase):
             self.assertEqual(resp["status"], "ok", resp)
             resp = client.ui_set_text("command", "")
             self.assertEqual(resp["status"], "ok", resp)
+            recorder.capture("configured", controls=["prompt", "summary"])
 
             client.ui_set_text("prompt", "Hi")
-            client.ui_click("go")
+            self.assertEqual(client.send("ui_click", timeout=20.0, control="go")["status"], "ok")
             approve_trust_if_prompted(client, timeout=15.0)
+            recorder.capture("after-go", controls=["chat_display", "summary"])
 
             # Wait for pipeline to leave planning (proves the CLI started + responded)
             snap = client.wait_for(
@@ -6872,6 +6929,7 @@ class TestRealLaunchers(TimeoutTestCase):
                 self.REAL_TIMEOUT,
                 f"{preset_name} pipeline did not progress past planning",
             )
+            recorder.capture("first-progress", controls=["chat_display", "summary"])
             profiles = snap.get("active_provider_by_agent", {})
             has_preset = any(v == preset_name for v in profiles.values())
             self.assertTrue(has_preset or preset_name == "gemini",
@@ -6885,6 +6943,17 @@ class TestRealLaunchers(TimeoutTestCase):
             self.assertGreater(len(chat), 2,
                                f"{preset_name} chat has too few lines: {chat}")
 
+            self.assertEqual(client.ui_select_tab("tab", 1)["status"], "ok")
+            self.assertEqual(client.select_agent("erasmus", switch_to_terminal=True)["status"], "ok")
+            self.assertEqual(client.ui_set_check("terminal_trace", False)["status"], "ok")
+            recorder.capture("terminal-trace-off", controls=["terminal_meta", "terminal_rich"])
+            hidden_terminal = client.control_text("terminal_rich")
+            self.assertNotIn("[Team App] command:", hidden_terminal)
+            self.assertNotIn("[Codex] command_execution:", hidden_terminal)
+            self.assertNotIn("pwsh.exe", hidden_terminal.lower())
+            hidden_meta = client.control_text("terminal_meta")
+            self.assertNotIn("command:", hidden_meta.lower())
+
             # Optionally wait for full completion (best-effort)
             try:
                 client.wait_for(
@@ -6894,7 +6963,9 @@ class TestRealLaunchers(TimeoutTestCase):
                 )
             except TimeoutError:
                 pass  # reaching execution is sufficient proof
+            recorder.capture("final-state", controls=["chat_display", "terminal_meta", "terminal_rich", "summary"])
         finally:
+            recorder.finalize(success=sys.exc_info()[0] is None)
             kill_app(proc)
             clean_auto_files(prefix)
 

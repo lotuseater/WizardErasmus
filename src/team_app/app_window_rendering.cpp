@@ -157,7 +157,11 @@ bool isLowSignalReadableLine(std::wstring_view line) {
         startsWithWide(line, L"[Team App] turn started") ||
         startsWithWide(line, L"[Team App] turn completed") ||
         startsWithWide(line, L"[Team App] thread:") ||
-        startsWithWide(line, L"[Team App] prompt:");
+        startsWithWide(line, L"[Team App] prompt:") ||
+        startsWithWide(line, L"[Team App] cwd:") ||
+        startsWithWide(line, L"[Team App] command:") ||
+        startsWithWide(line, L"[Codex] command_execution:") ||
+        startsWithWide(line, L"[Codex] mcp_tool_call");
 }
 
 size_t countTranscriptLines(std::string_view transcript) {
@@ -1042,7 +1046,7 @@ std::wstring AppWindow::buildTerminalMetaText(const std::string& agent_id) const
         meta += L"  |  reason: " + utf8ToWideLocal(ellipsizeUtf8(status_reason, 120));
     }
     std::string command_preview = resolvedLaunchCommandPreview(active_profile);
-    if (!command_preview.empty()) {
+    if (terminal_show_low_signal_ && !command_preview.empty()) {
         meta += L"  |  command: " + utf8ToWideLocal(ellipsizeUtf8(command_preview, 84));
     }
     return meta;

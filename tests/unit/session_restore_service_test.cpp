@@ -669,6 +669,7 @@ TEST(SessionRestoreServiceTest, BuildSnapshotProducesStableJsonForMinimalState) 
         {"codex_cli_available", true},
         {"codex_cli_path", "C:/bin/codex.exe"},
         {"completion_review_states", json::object()},
+        {"default_profile", json::object()},
         {"default_provider", "codex"},
         {"desired_launch_profile_by_agent", json::object()},
         {"fenrus_launcher_follows_shared_profile", false},
