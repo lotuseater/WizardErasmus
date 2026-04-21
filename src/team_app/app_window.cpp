@@ -1,5 +1,6 @@
 #include "app_window.h"
 #include "app_window_followup_internal.h"
+#include "console_wrapper_cleanup.h"
 #include "console_snapshot_merge.h"
 #include "launch_profile_utils.h"
 #include "local_environment_note.h"
@@ -7367,17 +7368,20 @@ void AppWindow::initializeConsoleWrapperMode() {
     console_wrapper_instance_id_ =
         automation_prefix_ + "_" + std::to_string(currentProcessIdPortable()) + "_" +
         std::to_string(static_cast<unsigned long long>(GetTickCount64()));
-    console_runtime_child_prefix_ = trimCopy(automation_prefix_).empty()
-        ? std::string("_auto_gui_wrapper_console")
-        : trimCopy(automation_prefix_) + "_console";
+    console_runtime_child_prefix_ = team_app::buildWrapperConsoleAutomationPrefix(
+        automation_prefix_, currentProcessIdPortable());
     setStatusText(0, L"Starting hidden console runtime...");
     appendRunLogEvent("console_wrapper_launch_started");
 
     for (const auto& instance : readActiveTeamAppInstances()) {
-        if (instance.pid == currentProcessIdPortable()) {
-            continue;
-        }
-        if (trimCopy(instance.automation_prefix) != console_runtime_child_prefix_) {
+        if (!team_app::shouldTerminateWrapperConsoleChild(
+                currentProcessIdPortable(),
+                console_runtime_child_prefix_,
+                instance.pid,
+                instance.automation_prefix,
+                instance.wrapper_parent_pid,
+                instance.wrapper_parent_pid != 0 &&
+                    isProcessRunningPortable(instance.wrapper_parent_pid))) {
             continue;
         }
         appendRunLogEvent("console_wrapper_stale_child_cleanup",
@@ -7390,7 +7394,7 @@ void AppWindow::initializeConsoleWrapperMode() {
     const std::string startup_task = startup_initial_prompt_;
     const std::string startup_follow_up = startup_follow_up_prompt_;
     const std::string startup_follow_up_agent = startup_follow_up_agent_id_;
-    const std::string automation_prefix = automation_prefix_;
+    const std::string automation_prefix = console_runtime_child_prefix_;
     const std::string wrapper_instance_id = console_wrapper_instance_id_;
     const unsigned int wrapper_parent_pid = currentProcessIdPortable();
     const std::filesystem::path artifact_dir = artifact_dir_;
@@ -7526,7 +7530,7 @@ bool AppWindow::launchOwnedConsoleRuntime(std::string& error) {
                                             startup_initial_prompt_,
                                             startup_follow_up_prompt_,
                                             startup_follow_up_agent_id_,
-                                            automation_prefix_,
+                                            console_runtime_child_prefix_,
                                             console_wrapper_instance_id_,
                                             currentProcessIdPortable(),
                                             artifact_dir_,
