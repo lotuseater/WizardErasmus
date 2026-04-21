@@ -587,6 +587,48 @@ unsigned long envDelayMs(const char* name) {
     }
 }
 
+std::string envString(const char* name) {
+    if (!name) {
+        return {};
+    }
+    const char* raw = std::getenv(name);
+    if (!raw) {
+        return {};
+    }
+    return trimCopy(std::string(raw));
+}
+
+bool envFlagEnabled(const char* name, bool default_value = true) {
+    const std::string value = toLowerCopy(envString(name));
+    if (value.empty()) {
+        return default_value;
+    }
+    if (value == "0" || value == "false" || value == "off" || value == "no") {
+        return false;
+    }
+    if (value == "1" || value == "true" || value == "on" || value == "yes") {
+        return true;
+    }
+    return default_value;
+}
+
+std::filesystem::path envPath(const char* name) {
+    const std::string value = envString(name);
+    if (value.empty()) {
+        return {};
+    }
+    return std::filesystem::u8path(value);
+}
+
+std::wstring quoteForPowerShellSingleQuoted(std::wstring value) {
+    size_t pos = 0;
+    while ((pos = value.find(L'\'', pos)) != std::wstring::npos) {
+        value.insert(pos, 1, L'\'');
+        pos += 2;
+    }
+    return value;
+}
+
 bool terminateProcessByPid(unsigned int pid, DWORD timeout_ms) {
     if (pid == 0) {
         return true;
@@ -7074,14 +7116,25 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
             return;
         }
         SetWindowTextW(chat_input_, L"");
+        const std::string task_utf8 = toUtf8(task);
         nlohmann::json response;
         std::string error;
         if (!sendCommandToConsoleRuntime(
                 nlohmann::json{{"cmd", "create_team"},
-                               {"task", toUtf8(task)}},
+                               {"task", task_utf8}},
                 10000,
                 response,
                 error)) {
+            if (error == "console runtime is not connected") {
+                pending_console_runtime_task_ = task_utf8;
+                startup_requests_completed_ = false;
+                setStatusText(0, L"Waiting for console runtime...");
+                appendRunLogEvent("console_task_buffered",
+                                  "go_click_disconnected | prompt=" +
+                                      tailExcerpt(task_utf8, 220));
+                reconnectConsoleRuntime("go_click_create_team_disconnected");
+                return;
+            }
             addChatLine(L"System",
                         L"Failed to create the team in the console runtime.\n" +
                             toWide(error),
@@ -7404,6 +7457,16 @@ void AppWindow::pollConsoleRuntimeLaunch() {
     console_force_ui_apply_ = true;
 }
 
+void AppWindow::reconnectConsoleRuntime(const std::string& reason) {
+    if (!console_wrapper_mode_ || console_runtime_launch_inflight_) {
+        return;
+    }
+    appendRunLogEvent("console_wrapper_reconnect_requested", reason);
+    closeOwnedConsoleRuntime();
+    console_runtime_launch_failed_ = false;
+    initializeConsoleWrapperMode();
+}
+
 bool AppWindow::launchOwnedConsoleRuntime(std::string& error) {
     error.clear();
     const std::filesystem::path console_path = teamAppConsoleBinaryPathPortable();
@@ -7480,6 +7543,10 @@ bool AppWindow::sendCommandToConsoleRuntime(const nlohmann::json& command_withou
         error = "console runtime is not connected";
         return false;
     }
+    if (console_runtime_pid_ != 0 && !isProcessRunningPortable(console_runtime_pid_)) {
+        error = "console runtime is not connected";
+        return false;
+    }
 
     ActiveTeamAppInstance instance;
     instance.pid = console_runtime_pid_;
@@ -7488,7 +7555,14 @@ bool AppWindow::sendCommandToConsoleRuntime(const nlohmann::json& command_withou
     instance.cmd_path = console_runtime_cmd_path_;
     instance.resp_path = console_runtime_resp_path_;
     instance.events_path = console_runtime_events_path_;
-    return sendAutomationCommandToInstance(instance, command_without_seq, timeout_ms, response, error);
+    if (!sendAutomationCommandToInstance(
+            instance, command_without_seq, timeout_ms, response, error)) {
+        if (console_runtime_pid_ != 0 && !isProcessRunningPortable(console_runtime_pid_)) {
+            error = "console runtime is not connected";
+        }
+        return false;
+    }
+    return true;
 }
 
 void AppWindow::startConsoleInspectRequest() {
@@ -7891,6 +7965,7 @@ void AppWindow::applyConsoleSnapshot(const nlohmann::json& snapshot) {
         updateTerminalSelection();
     }
     suppress_console_selection_sync_ = false;
+    syncSingleAgentTerminalMirror();
 
     const std::wstring phase_label = toWide(snapshot.value("phase", std::string("idle")));
     setStatusText(0, phase_label.empty() ? L"Console runtime connected" : phase_label);
@@ -7920,9 +7995,203 @@ void AppWindow::applyConsoleTerminalSnapshots(const nlohmann::json& terminals) {
             remote_terminal_snapshots_[it.key()] = it.value().get<std::string>();
         }
     }
+    syncSingleAgentTerminalMirror();
     if (current_tab_ == 1) {
         renderSelectedTerminalReadable();
     }
+}
+
+void AppWindow::syncSingleAgentTerminalMirror() {
+    if (!console_wrapper_mode_ ||
+        wf_.run_mode != TeamRunMode::Agent ||
+        !envFlagEnabled("WIZARD_TEAM_APP_AGENT_MIRROR_ENABLED", true)) {
+        stopSingleAgentTerminalMirror();
+        return;
+    }
+
+    std::string agent_id;
+    std::string transcript;
+    const auto try_agent = [&](const std::string& candidate) -> bool {
+        if (trimCopy(candidate).empty()) {
+            return false;
+        }
+        auto it = remote_terminal_snapshots_.find(candidate);
+        if (it == remote_terminal_snapshots_.end()) {
+            return false;
+        }
+        if (trimCopy(it->second).empty()) {
+            return false;
+        }
+        agent_id = candidate;
+        transcript = it->second;
+        return true;
+    };
+
+    if (!try_agent(selected_terminal_agent_id_) &&
+        !try_agent(selected_agent_id_) &&
+        !try_agent("erasmus")) {
+        for (const auto& [candidate_id, candidate_text] : remote_terminal_snapshots_) {
+            if (!trimCopy(candidate_text).empty()) {
+                agent_id = candidate_id;
+                transcript = candidate_text;
+                break;
+            }
+        }
+    }
+
+    if (trimCopy(agent_id).empty() || transcript.empty()) {
+        return;
+    }
+
+    if (single_agent_terminal_mirror_log_path_.empty()) {
+        const std::filesystem::path base_dir =
+            !run_artifact_dir_.empty() ? run_artifact_dir_ : artifact_dir_;
+        single_agent_terminal_mirror_log_path_ = base_dir / "single_agent_terminal.log";
+    }
+    if (single_agent_terminal_mirror_capture_path_.empty()) {
+        single_agent_terminal_mirror_capture_path_ =
+            envPath("WIZARD_TEAM_APP_AGENT_MIRROR_CAPTURE_PATH");
+    }
+
+    const std::string title_suffix = trimCopy(
+        wf_.session_title.empty() ? wf_.current_task_utf8 : wf_.session_title);
+    const std::string title =
+        title_suffix.empty() ? "Team App Single Agent" : "Team App Single Agent - " + title_suffix;
+
+    const auto write_full_log = [&](const std::string& text) {
+        try {
+            std::filesystem::create_directories(single_agent_terminal_mirror_log_path_.parent_path());
+            std::ofstream output(single_agent_terminal_mirror_log_path_, std::ios::binary | std::ios::trunc);
+            if (!output) {
+                return false;
+            }
+            output << "[Team App] visible single-agent terminal mirror\n"
+                   << "[Team App] title: " << title << "\n"
+                   << "[Team App] agent: " << agent_id << "\n\n"
+                   << text;
+            return true;
+        } catch (...) {
+            return false;
+        }
+    };
+
+    const auto append_log_delta = [&](std::string_view delta) {
+        try {
+            std::ofstream output(single_agent_terminal_mirror_log_path_, std::ios::binary | std::ios::app);
+            if (!output) {
+                return false;
+            }
+            output.write(delta.data(), static_cast<std::streamsize>(delta.size()));
+            return true;
+        } catch (...) {
+            return false;
+        }
+    };
+
+    const bool needs_full_refresh =
+        single_agent_terminal_mirror_title_ != title ||
+        single_agent_terminal_mirror_agent_id_ != agent_id ||
+        !startsWith(transcript, single_agent_terminal_mirror_last_text_);
+    if (needs_full_refresh) {
+        if (!write_full_log(transcript)) {
+            return;
+        }
+    } else if (transcript.size() > single_agent_terminal_mirror_last_text_.size()) {
+        const std::string_view delta =
+            std::string_view(transcript).substr(single_agent_terminal_mirror_last_text_.size());
+        if (!append_log_delta(delta)) {
+            return;
+        }
+    }
+
+    if (single_agent_terminal_mirror_capture_path_ != std::filesystem::path{} &&
+        (needs_full_refresh || !single_agent_terminal_mirror_capture_only_)) {
+        try {
+            std::filesystem::create_directories(single_agent_terminal_mirror_capture_path_.parent_path());
+            std::ofstream capture(single_agent_terminal_mirror_capture_path_, std::ios::binary | std::ios::trunc);
+            if (capture) {
+                capture << nlohmann::json{
+                    {"title", title},
+                    {"agent_id", agent_id},
+                    {"log_path", single_agent_terminal_mirror_log_path_.u8string()},
+                    {"mode", "capture"},
+                }.dump(2);
+            }
+            single_agent_terminal_mirror_capture_only_ = true;
+        } catch (...) {
+        }
+    }
+
+    if (!single_agent_terminal_mirror_capture_only_ &&
+        (single_agent_terminal_mirror_process_ == nullptr || single_agent_terminal_mirror_title_ != title)) {
+        stopSingleAgentTerminalMirror();
+        write_full_log(transcript);
+
+        const std::wstring powershell = []() {
+            if (const char* system_root = std::getenv("SystemRoot")) {
+                std::filesystem::path candidate = std::filesystem::u8path(system_root) /
+                    "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe";
+                if (std::filesystem::exists(candidate)) {
+                    return candidate.wstring();
+                }
+            }
+            return std::wstring(L"powershell.exe");
+        }();
+        const std::wstring escaped_title = quoteForPowerShellSingleQuoted(toWide(title));
+        const std::wstring escaped_path =
+            quoteForPowerShellSingleQuoted(single_agent_terminal_mirror_log_path_.wstring());
+        const std::wstring script =
+            L"$Host.UI.RawUI.WindowTitle = '" + escaped_title +
+            L"'; $path = '" + escaped_path +
+            L"'; if (!(Test-Path -LiteralPath $path)) { New-Item -ItemType File -Path $path -Force | Out-Null }; "
+            L"Get-Content -LiteralPath $path -Wait -Encoding UTF8";
+        std::wstring command_line =
+            L"\"" + powershell + L"\" -NoLogo -NoExit -ExecutionPolicy Bypass -Command \"" +
+            script + L"\"";
+        STARTUPINFOW startup_info{};
+        startup_info.cb = sizeof(startup_info);
+        PROCESS_INFORMATION process_info{};
+        if (CreateProcessW(nullptr,
+                           command_line.data(),
+                           nullptr,
+                           nullptr,
+                           FALSE,
+                           CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP,
+                           nullptr,
+                           nullptr,
+                           &startup_info,
+                           &process_info)) {
+            single_agent_terminal_mirror_process_ = process_info.hProcess;
+            single_agent_terminal_mirror_pid_ = process_info.dwProcessId;
+            CloseHandle(process_info.hThread);
+            appendRunLogEvent("single_agent_terminal_visible",
+                              "pid=" + std::to_string(single_agent_terminal_mirror_pid_) +
+                                  " | title=" + title);
+        } else {
+            appendRunLogEvent("single_agent_terminal_visible_failed",
+                              "title=" + title + " | error=" + std::to_string(GetLastError()));
+        }
+    }
+
+    single_agent_terminal_mirror_title_ = title;
+    single_agent_terminal_mirror_agent_id_ = agent_id;
+    single_agent_terminal_mirror_last_text_ = std::move(transcript);
+}
+
+void AppWindow::stopSingleAgentTerminalMirror() {
+    if (single_agent_terminal_mirror_process_) {
+        TerminateProcess(single_agent_terminal_mirror_process_, 0);
+        WaitForSingleObject(single_agent_terminal_mirror_process_, 1000);
+        CloseHandle(single_agent_terminal_mirror_process_);
+        single_agent_terminal_mirror_process_ = nullptr;
+    } else if (single_agent_terminal_mirror_pid_ != 0) {
+        terminateProcessByPid(single_agent_terminal_mirror_pid_, 1000);
+    }
+    single_agent_terminal_mirror_pid_ = 0;
+    single_agent_terminal_mirror_title_.clear();
+    single_agent_terminal_mirror_agent_id_.clear();
+    single_agent_terminal_mirror_last_text_.clear();
+    single_agent_terminal_mirror_capture_only_ = false;
 }
 
 void AppWindow::applyConsoleSummaryText(const std::string& summary_text) {
@@ -7977,6 +8246,7 @@ void AppWindow::syncConsoleStartupProfileFromUi() {
 }
 
 void AppWindow::closeOwnedConsoleRuntime() {
+    stopSingleAgentTerminalMirror();
     if (!owns_console_runtime_ || console_runtime_pid_ == 0) {
         HiddenConsoleLaunchHandles handles{
             console_runtime_process_handle_,
@@ -10167,6 +10437,7 @@ void AppWindow::queueTeamCreation(const std::string& task) {
 
         if (!console_runtime_connected_) {
             bufferForConsoleConnect("console runtime not connected");
+            reconnectConsoleRuntime("queue_team_creation_disconnected");
             return;
         }
 
@@ -10180,6 +10451,12 @@ void AppWindow::queueTeamCreation(const std::string& task) {
                 error)) {
             if (error == "console runtime is not connected") {
                 bufferForConsoleConnect(error);
+                reconnectConsoleRuntime("queue_team_creation_send_failed");
+                return;
+            }
+            if (console_runtime_pid_ != 0 && !isProcessRunningPortable(console_runtime_pid_)) {
+                bufferForConsoleConnect("console runtime process exited");
+                reconnectConsoleRuntime("queue_team_creation_process_exited");
                 return;
             }
             addChatLine(L"System",

@@ -1155,6 +1155,10 @@ def launch_app(*, automation_prefix: str, headless_prompts: bool = True,
     env["WIZARD_TEAM_APP_TEMP_DIR"] = str(artifact_dir)
     env["WIZARD_TEAM_APP_RUN_ARTIFACT_DIR"] = str(run_dir)
     env["WIZARD_TEAM_APP_RUN_ARTIFACT_ROOT"] = str(shared_run_root)
+    env.setdefault(
+        "WIZARD_TEAM_APP_AGENT_MIRROR_CAPTURE_PATH",
+        str(run_dir / "single_agent_terminal_capture.json"),
+    )
     env.setdefault("WIZARD_FAKE_AGENT_CAPTURE_PATH", str(run_dir / "fake_agent_capture.jsonl"))
     env.setdefault("WIZARD_TEAM_APP_GEMINI_COMMAND", f"python \"{ROOT / 'src/team_app/gemini_headless.py'}\"")
     env.setdefault("WIZARD_FAKE_GEMINI_CAPTURE_PATH", str(run_dir / "fake_gemini_capture.jsonl"))
@@ -1213,6 +1217,28 @@ def launch_app(*, automation_prefix: str, headless_prompts: bool = True,
 
     kill_app(proc)
     raise TimeoutError(f"app did not become automation-ready for prefix {automation_prefix}: {last_error}")
+
+
+def wait_for_wrapper_snapshot_ready(
+    client: AutomationClient,
+    timeout: float = PIPELINE_TIMEOUT,
+    message: str = "GUI wrapper never became automation-responsive",
+) -> dict:
+    deadline = time.time() + timeout
+    last_error: Exception | None = None
+    while time.time() < deadline:
+        try:
+            snap = client.snapshot()
+        except Exception as exc:
+            last_error = exc
+            time.sleep(POLL_INTERVAL)
+            continue
+        if isinstance(snap, dict):
+            return snap
+        time.sleep(POLL_INTERVAL)
+    if last_error is not None:
+        raise last_error
+    raise TimeoutError(message)
 
 
 def kill_app(proc: subprocess.Popen, *, cooldown: float = 0.5) -> None:
@@ -5518,6 +5544,64 @@ class TestGuiConsoleWrapper(TimeoutTestCase):
             clean_auto_files(prefix)
             clean_auto_files(child_prefix)
 
+    def test_gui_restarts_hidden_console_after_child_exit_before_submit(self):
+        prefix = make_automation_prefix("gui_wrapper_child_restart")
+        proc = launch_app(automation_prefix=prefix, keep_artifacts=True)
+        client = AutomationClient(prefix)
+        child_prefix = f"{prefix}_console"
+        try:
+            wait_for_wrapper_snapshot_ready(client)
+            configure_fake_codex_backend(client)
+            child_entry = wait_for_active_instance(
+                lambda entry: entry.get("automation_prefix") == child_prefix,
+                PIPELINE_TIMEOUT,
+                "hidden console runtime never appeared in the beacon",
+            )
+            old_child_pid = int(child_entry["pid"])
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(old_child_pid)],
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+            time.sleep(POLL_INTERVAL * 2)
+
+            self.assertEqual(client.ui_set_text("prompt", "hej")["status"], "ok")
+            self.assertEqual(client.ui_click("go")["status"], "ok")
+
+            new_child = wait_for_active_instance(
+                lambda entry: entry.get("automation_prefix") == child_prefix
+                and int(entry.get("pid", 0)) != old_child_pid,
+                PIPELINE_TIMEOUT,
+                "replacement hidden console runtime never appeared",
+            )
+            self.assertNotEqual(int(new_child["pid"]), old_child_pid)
+
+            restore_state_path = run_artifact_dir_for(child_prefix) / "session_restore.json"
+            deadline = time.time() + PIPELINE_TIMEOUT
+            payload = {}
+            while time.time() < deadline:
+                if restore_state_path.exists():
+                    try:
+                        payload = load_restore_payload(restore_state_path)
+                    except PermissionError:
+                        time.sleep(POLL_INTERVAL)
+                        continue
+                    if payload.get("phase") in ("execution", "validation", "complete"):
+                        break
+                time.sleep(POLL_INTERVAL)
+
+            self.assertIn(payload.get("phase"), ("execution", "validation", "complete"))
+            chat_texts = [line.get("text", "") for line in payload.get("chat_lines") or []]
+            self.assertIn(
+                "Agent mode is active. Erasmus will execute directly and Fenrus will comment on the final result.",
+                chat_texts,
+            )
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            clean_auto_files(child_prefix)
+
     def test_gui_syncs_startup_profile_to_hidden_console_runtime(self):
         prefix = make_automation_prefix("gui_wrapper_profile_sync")
         proc = launch_app(automation_prefix=prefix)
@@ -5624,27 +5708,66 @@ class TestGuiConsoleWrapper(TimeoutTestCase):
             self.assertEqual(client.ui_set_text("prompt", "hej")["status"], "ok")
             self.assertEqual(client.ui_click("go")["status"], "ok")
 
-            child = AutomationClient(f"{prefix}_console")
-            deadline = time.time() + PIPELINE_TIMEOUT
-            advanced = False
-            stuck_states = []
-            while time.time() < deadline:
-                try:
-                    snap = child.snapshot()
-                except TimeoutError:
-                    time.sleep(POLL_INTERVAL)
-                    continue
-                phase = snap.get("phase")
-                if phase in ("execution", "synthesis", "validation", "complete"):
-                    advanced = True
-                    break
-                stuck_states.append(phase)
-                time.sleep(POLL_INTERVAL)
-            self.assertTrue(
-                advanced,
-                f"phase never advanced past planning (observed: {stuck_states[-5:]}) — "
-                f"the 'erasmus-bootstrap' tag regression may have returned",
+            advanced_entry = wait_for_active_instance(
+                lambda entry: entry.get("automation_prefix") == f"{prefix}_console"
+                and entry.get("phase") in ("execution", "synthesis", "validation", "complete"),
+                PIPELINE_TIMEOUT,
+                "hidden console runtime never advanced past planning in the beacon",
             )
+            self.assertIn(
+                advanced_entry.get("phase"),
+                ("execution", "synthesis", "validation", "complete"),
+            )
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            clean_auto_files(f"{prefix}_console")
+
+    def test_gui_agent_mode_exports_visible_terminal_mirror_metadata(self):
+        prefix = make_automation_prefix("gui_wrapper_visible_agent_terminal")
+        proc = launch_app(automation_prefix=prefix, keep_artifacts=True)
+        client = AutomationClient(prefix)
+        capture_path = run_artifact_dir_for(prefix) / "single_agent_terminal_capture.json"
+        try:
+            wait_for_active_instance(
+                lambda entry: entry.get("automation_prefix") == f"{prefix}_console",
+                PIPELINE_TIMEOUT,
+                "hidden console runtime never appeared in the beacon",
+            )
+            wait_for_wrapper_snapshot_ready(client)
+            configure_fake_codex_backend(client, team_mode="agent")
+            self.assertEqual(client.ui_set_text("prompt", "hej")["status"], "ok")
+            self.assertEqual(client.ui_click("go")["status"], "ok")
+
+            client.wait_for(
+                lambda state: state.get("phase") in ("execution", "validation", "complete"),
+                PIPELINE_TIMEOUT,
+                "agent-mode wrapper never advanced far enough to publish terminal output",
+            )
+
+            deadline = time.time() + PIPELINE_TIMEOUT
+            payload = {}
+            log_path = None
+            while time.time() < deadline:
+                if capture_path.exists():
+                    payload = json.loads(capture_path.read_text(encoding="utf-8"))
+                    candidate = payload.get("log_path", "")
+                    if candidate:
+                        log_path = Path(candidate)
+                        if log_path.exists():
+                            content = log_path.read_text(encoding="utf-8", errors="replace")
+                            if "[Team App] visible single-agent terminal mirror" in content and len(content.splitlines()) > 4:
+                                break
+                time.sleep(POLL_INTERVAL)
+
+            self.assertEqual(payload.get("mode"), "capture")
+            self.assertTrue(payload.get("title", "").startswith("Team App Single Agent"))
+            self.assertEqual(payload.get("agent_id"), "erasmus")
+            self.assertIsNotNone(log_path)
+            self.assertTrue(log_path.exists(), log_path)
+            content = log_path.read_text(encoding="utf-8", errors="replace")
+            self.assertIn("[Team App] visible single-agent terminal mirror", content)
+            self.assertGreater(len(content.splitlines()), 4, content)
         finally:
             kill_app(proc)
             clean_auto_files(prefix)

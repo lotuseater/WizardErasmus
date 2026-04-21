@@ -413,6 +413,7 @@ private:
     void pollConsoleRuntimeLaunch();
     void finishDeferredStartup();
     void startConsoleInspectRequest();
+    void reconnectConsoleRuntime(const std::string& reason);
     bool launchOwnedConsoleRuntime(std::string& error);
     bool attachConsoleRuntimeByPid(unsigned int pid,
                                    unsigned long timeout_ms,
@@ -428,6 +429,8 @@ private:
     void applyConsoleChatSnapshot(const nlohmann::json& chat);
     void applyConsoleTerminalSnapshots(const nlohmann::json& terminals);
     void applyConsoleSummaryText(const std::string& summary_text);
+    void syncSingleAgentTerminalMirror();
+    void stopSingleAgentTerminalMirror();
     [[nodiscard]] std::string buildWrapperShellSnapshot() const;
     void syncConsoleStartupProfileFromUi();
     void closeOwnedConsoleRuntime();
@@ -708,6 +711,14 @@ private:
     nlohmann::json console_pending_terminals_;
     std::string console_pending_summary_text_;
     unsigned long long console_last_ui_apply_tick_ = 0;
+    HANDLE single_agent_terminal_mirror_process_ = nullptr;
+    unsigned int single_agent_terminal_mirror_pid_ = 0;
+    std::filesystem::path single_agent_terminal_mirror_log_path_;
+    std::filesystem::path single_agent_terminal_mirror_capture_path_;
+    std::string single_agent_terminal_mirror_title_;
+    std::string single_agent_terminal_mirror_agent_id_;
+    std::string single_agent_terminal_mirror_last_text_;
+    bool single_agent_terminal_mirror_capture_only_ = false;
 
     WNDPROC orig_chat_proc_ = nullptr;
     WNDPROC orig_terminal_proc_ = nullptr;

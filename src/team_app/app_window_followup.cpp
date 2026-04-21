@@ -286,9 +286,10 @@ void AppWindow::sendChatToErasmus() {
             !wf_.tree_agents.empty() ||
             wf_.phase != Phase::Idle;
         if (!has_active_or_restored_session) {
+            const std::string text_utf8 = AppWindow::toUtf8(text);
             if (!sendCommandToConsoleRuntime(
                     nlohmann::json{{"cmd", "create_team"},
-                                   {"task", AppWindow::toUtf8(text)}},
+                                   {"task", text_utf8}},
                     10000,
                     response,
                     error) ||
@@ -299,6 +300,16 @@ void AppWindow::sendChatToErasmus() {
                           response.value("error", nlohmann::json::object())
                               .value("message", std::string("create_team failed")))
                     : error;
+                if (detail == "console runtime is not connected") {
+                    pending_console_runtime_task_ = text_utf8;
+                    startup_requests_completed_ = false;
+                    setStatusText(0, L"Waiting for console runtime...");
+                    appendRunLogEvent("console_task_buffered",
+                                      "chat_send_disconnected | prompt=" +
+                                          tailExcerpt(text_utf8, 220));
+                    reconnectConsoleRuntime("chat_send_create_team_disconnected");
+                    return;
+                }
                 addChatLine(L"System",
                             L"Failed to start the task in the console runtime.\n" +
                                 AppWindow::toWide(detail),
