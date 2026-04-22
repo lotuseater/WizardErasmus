@@ -1224,6 +1224,14 @@ void ConsoleShell::pollUntilIdle() {
         }
         if (session->hasFinishedRun() && !session->completionHandled()) {
             (void)session->finalizeFinishedRun();
+            bool drained_after_finalize = false;
+            while (auto completed = session->drainCompletedPrompt()) {
+                std::string agent_id = ctrl_.resolveAgentIdForProcess(std::string(session->id()));
+                if (!agent_id.empty()) {
+                    ctrl_.handleCompletedPrompt(agent_id, completed->tag, completed->response);
+                    drained_after_finalize = true;
+                }
+            }
             session->markCompletionHandled(true);
             std::string agent_id = ctrl_.resolveAgentIdForProcess(std::string(session->id()));
             if (!agent_id.empty()) {
@@ -1231,6 +1239,8 @@ void ConsoleShell::pollUntilIdle() {
                 if (failed) {
                     syncPrint("[error] " + agent_id + " failed: " + failed->detail);
                     session->clearFailureState();
+                } else if (drained_after_finalize) {
+                    continue;
                 }
             }
         }
@@ -1419,12 +1429,36 @@ void ConsoleShell::startBackgroundPoller() {
                     }
                     if (session->hasFinishedRun() && !session->completionHandled()) {
                         (void)session->finalizeFinishedRun();
+                        bool drained_after_finalize = false;
+                        while (auto completed = session->drainCompletedPrompt()) {
+                            std::string agent_id = ctrl_.resolveAgentIdForProcess(session_id);
+                            if (agent_id.empty()) {
+                                onRunLogEvent(
+                                    "completed_prompt_unresolved",
+                                    "session_id=" + session_id +
+                                        " tag=" + completed->tag +
+                                        " resp_chars=" + std::to_string(completed->response.size()));
+                                agent_id = session_id;
+                            } else {
+                                onRunLogEvent(
+                                    "completed_prompt_drained",
+                                    "agent=" + agent_id +
+                                        " session=" + session_id +
+                                        " tag=" + completed->tag +
+                                        " resp_chars=" + std::to_string(completed->response.size()));
+                            }
+                            ctrl_.handleCompletedPrompt(agent_id, completed->tag, completed->response);
+                            drained_after_finalize = true;
+                        }
                         session->markCompletionHandled(true);
                         std::string agent_id = ctrl_.resolveAgentIdForProcess(session_id);
                         onRunLogEvent(
                             "session_finished_run",
                                 "session=" + session_id +
                                     " agent=" + (agent_id.empty() ? "<unresolved>" : agent_id));
+                        if (drained_after_finalize) {
+                            continue;
+                        }
                         if (!agent_id.empty()) {
                             auto failed = session->failureState();
                             if (failed) {
@@ -2467,6 +2501,9 @@ bool ConsoleShell::dispatchPromptToRuntime(const std::string& agent_id,
                                             bool prioritize) {
     runtime::Session* session = host_ ? host_->findLatestSessionByPrefix(agent_id) : nullptr;
     if (session && !fresh_context) {
+        if (!session->hasLiveProcess() && !session->awaitingResponse() && session->resumeRestoredQueue()) {
+            return true;
+        }
         auto result = session->queuePrompt({prompt, tag, true, prioritize});
         return result.ok();
     }

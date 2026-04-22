@@ -9,6 +9,7 @@
 
 #include <fstream>
 #include <cstdlib>
+#include <deque>
 #include <optional>
 #include <set>
 
@@ -134,6 +135,9 @@ public:
 
     [[nodiscard]] team_app::runtime::OperationResult queuePrompt(
         const team_app::runtime::PromptRequest& request) override {
+        if (!queue_prompt_result_) {
+            return team_app::runtime::OperationResult::failure("forced queue failure");
+        }
         state_["queued_tasks"] = nlohmann::json::array({
             {
                 {"prompt", request.prompt},
@@ -170,19 +174,45 @@ public:
 
     [[nodiscard]] std::string drainOutput() override { return {}; }
     [[nodiscard]] std::optional<team_app::runtime::CompletedPrompt> drainCompletedPrompt() override {
-        return std::nullopt;
+        if (completed_prompts_.empty()) {
+            return std::nullopt;
+        }
+        auto prompt = completed_prompts_.front();
+        completed_prompts_.pop_front();
+        return prompt;
     }
     [[nodiscard]] std::optional<team_app::runtime::FailedTurn> failureState() const override {
         return std::nullopt;
     }
     void clearFailureState() override {}
-    [[nodiscard]] bool finalizeFinishedRun() override { return true; }
-    [[nodiscard]] bool resumeRestoredQueue() override { return true; }
+    [[nodiscard]] bool finalizeFinishedRun() override {
+        while (!completed_prompts_after_finalize_.empty()) {
+            completed_prompts_.push_back(completed_prompts_after_finalize_.front());
+            completed_prompts_after_finalize_.pop_front();
+        }
+        return true;
+    }
+    [[nodiscard]] bool resumeRestoredQueue() override {
+        if (resume_restored_queue_result_) {
+            snapshot_.has_live_process = true;
+            snapshot_.awaiting_response = true;
+        }
+        return resume_restored_queue_result_;
+    }
     void markCompletionHandled(bool handled) override { snapshot_.completion_handled = handled; }
     void markStatus(team_app::runtime::SessionStatus status) override { snapshot_.status = status; }
     void setAwaitingResponse(bool awaiting) { snapshot_.awaiting_response = awaiting; }
     void setHasFinishedRun(bool finished) { snapshot_.has_finished_run = finished; }
     void setServerTurnStarted(bool started) { snapshot_.server_turn_started = started; }
+    void setHasLiveProcess(bool has_live_process) { snapshot_.has_live_process = has_live_process; }
+    void setQueuePromptResult(bool ok) { queue_prompt_result_ = ok; }
+    void setResumeRestoredQueueResult(bool ok) { resume_restored_queue_result_ = ok; }
+    void pushCompletedPrompt(team_app::runtime::CompletedPrompt prompt) {
+        completed_prompts_.push_back(std::move(prompt));
+    }
+    void pushCompletedPromptAfterFinalize(team_app::runtime::CompletedPrompt prompt) {
+        completed_prompts_after_finalize_.push_back(std::move(prompt));
+    }
 
     [[nodiscard]] team_app::runtime::SessionSnapshot snapshot() const override { return snapshot_; }
     [[nodiscard]] nlohmann::json snapshotState() const override { return state_; }
@@ -191,6 +221,10 @@ private:
     nlohmann::json state_;
     team_app::runtime::SessionSnapshot snapshot_{};
     std::wstring label_;
+    std::deque<team_app::runtime::CompletedPrompt> completed_prompts_;
+    std::deque<team_app::runtime::CompletedPrompt> completed_prompts_after_finalize_;
+    bool queue_prompt_result_ = true;
+    bool resume_restored_queue_result_ = true;
 };
 
 class RecordingRestoreHost final : public team_app::runtime::Host {
@@ -921,6 +955,44 @@ TEST(ConsoleShellTest, ManualResumeDispatchUsesLeaderRoleFromWorkflowTree) {
     EXPECT_EQ(host_ptr->created_states.front().value("id", std::string{}), "erasmus");
     EXPECT_EQ(host_ptr->created_states.front().value("role", std::string{}), "leader");
     EXPECT_TRUE(shell.wf_.pending_agent_resumes.empty());
+}
+
+TEST(ConsoleShellTest, AutomaticResumeUsesRestoredQueueForInertSessionBeforeQueueingPrompt) {
+    auto host = std::make_unique<RecordingRestoreHost>();
+    RecordingRestoreHost* host_ptr = host.get();
+    team_app::ConsoleShell shell(std::move(host));
+
+    shell.wf_.target_project_path = "C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos";
+    shell.wf_.network_available = true;
+    shell.wf_.tree_agents = {
+        {"fenrus", L"Fenrus", "leader", "paused", {}},
+    };
+    shell.wf_.pending_agent_resumes["fenrus"] = team_app::PendingResume{
+        .prompt = "Resume restored review",
+        .tag = "fenrus-review-1",
+        .detail = "Restore and continue this step.",
+        .automatic_retry = true,
+    };
+
+    team_app::runtime::SessionCreateRequest request;
+    request.id = "fenrus";
+    request.role = "leader";
+    request.working_directory = shell.wf_.target_project_path;
+    auto opened = host_ptr->createSession(request);
+    ASSERT_NE(opened.session, nullptr);
+    auto* session = host_ptr->findRecordingSessionByPrefix("fenrus");
+    ASSERT_NE(session, nullptr);
+    session->setHasLiveProcess(false);
+    session->setAwaitingResponse(false);
+    session->setQueuePromptResult(false);
+    session->setResumeRestoredQueueResult(true);
+
+    team_app::WorkflowDelegate& delegate = shell;
+    delegate.requestResumePendingAgentPrompts("System", true);
+
+    EXPECT_TRUE(shell.wf_.pending_agent_resumes.empty());
+    EXPECT_TRUE(session->hasLiveProcess());
+    EXPECT_TRUE(session->awaitingResponse());
 }
 
 TEST(ConsoleShellTest, RestoreSessionFromPathRepairsWorkflowEvenWithInertRestoredRuntimeSessions) {
