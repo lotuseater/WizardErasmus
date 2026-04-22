@@ -415,6 +415,10 @@ private:
     void pollConsoleRuntimeLaunch();
     void finishDeferredStartup();
     void startConsoleInspectRequest();
+    void requestConsoleSelectionSync(const std::string& agent_id,
+                                     bool switch_to_terminal);
+    void startConsoleSelectionSyncRequest();
+    void pollConsoleSelectionSync();
     void reconnectConsoleRuntime(const std::string& reason);
     bool launchOwnedConsoleRuntime(std::string& error);
     bool attachConsoleRuntimeByPid(unsigned int pid,
@@ -631,6 +635,7 @@ private:
     bool console_runtime_launch_failed_ = false;
     bool owns_console_runtime_ = false;
     bool suppress_console_selection_sync_ = false;
+    bool console_selection_sync_dirty_ = false;
     bool console_pending_snapshot_dirty_ = false;
     bool console_pending_chat_dirty_ = false;
     bool console_pending_terminals_dirty_ = false;
@@ -638,6 +643,7 @@ private:
     bool console_force_ui_apply_ = false;
     bool console_runtime_launch_inflight_ = false;
     bool console_inspect_inflight_ = false;
+    bool console_selection_sync_inflight_ = false;
     bool console_ui_apply_deferred_for_move_size_ = false;
     bool deferred_startup_complete_ = false;
     std::optional<bool> automation_trust_decision_;
@@ -675,7 +681,12 @@ private:
     std::optional<PendingPersistWrite> queued_persist_write_;
     std::optional<PendingTeamPlanWrite> queued_team_plan_write_;
     std::future<nlohmann::json> console_runtime_launch_future_;
+    std::future<nlohmann::json> console_selection_sync_future_;
     std::future<nlohmann::json> console_inspect_future_;
+    std::string console_selection_sync_agent_id_;
+    std::string console_last_selected_agent_id_;
+    bool console_selection_sync_switch_to_terminal_ = true;
+    bool console_last_selected_switch_to_terminal_ = true;
 
     struct TerminalReadableCache {
         std::string transcript;
@@ -690,6 +701,7 @@ private:
     std::map<std::string, std::pair<short, short>> terminal_last_requested_size_by_agent_;
     std::map<std::string, std::string> runtime_dispatch_failure_details_;
     std::map<std::string, std::string> remote_terminal_snapshots_;
+    std::map<std::string, std::string> remote_status_by_agent_;
     std::map<std::string, std::string> remote_status_reason_by_agent_;
     unsigned int console_runtime_pid_ = 0;
     std::string console_runtime_instance_id_;
@@ -719,6 +731,8 @@ private:
     nlohmann::json console_pending_terminals_;
     std::string console_pending_summary_text_;
     unsigned long long console_last_ui_apply_tick_ = 0;
+    unsigned long long console_last_successful_sync_tick_ = 0;
+    bool console_snapshot_stale_ = true;
     HANDLE single_agent_terminal_mirror_process_ = nullptr;
     unsigned int single_agent_terminal_mirror_pid_ = 0;
     std::filesystem::path single_agent_terminal_mirror_log_path_;

@@ -421,20 +421,23 @@ json AutomationController::buildV1Snapshot(State state, const TeamWorkflowState&
         {"pid", pid_value},
         {"hwnd", hwnd_snapshot_value},
     };
-    snapshot["task_state"] = json{
-        {"phase", phase_label},
-        {"run_mode", team_mode},
-        {"task", wf.current_task_utf8},
-        {"active_worker_count", wf.active_worker_count},
-        {"workers_done", wf.workers_done},
-        {"workers_errored", wf.workers_errored},
-        {"pending_resumes", wf.pending_agent_resumes.size()},
-        {"review_round", wf.review_round},
-        {"oversight_round", wf.oversight_round},
-        {"ready_workstreams", wf.inspection_state.ready_workstream_ids.size()},
-        {"waiting_workstreams", wf.inspection_state.waiting_workstream_ids.size()},
-        {"blocked_workstreams", wf.inspection_state.blocked_workstream_ids.size()},
-    };
+    json task_state = snapshot.value("task_state", json::object());
+    if (!task_state.is_object()) {
+        task_state = json::object();
+    }
+    task_state["phase"] = phase_label;
+    task_state["run_mode"] = team_mode;
+    task_state["task"] = wf.current_task_utf8;
+    task_state["active_worker_count"] = wf.active_worker_count;
+    task_state["workers_done"] = wf.workers_done;
+    task_state["workers_errored"] = wf.workers_errored;
+    task_state["pending_resumes"] = wf.pending_agent_resumes.size();
+    task_state["review_round"] = wf.review_round;
+    task_state["oversight_round"] = wf.oversight_round;
+    task_state["ready_workstreams"] = wf.inspection_state.ready_workstream_ids.size();
+    task_state["waiting_workstreams"] = wf.inspection_state.waiting_workstream_ids.size();
+    task_state["blocked_workstreams"] = wf.inspection_state.blocked_workstream_ids.size();
+    snapshot["task_state"] = std::move(task_state);
     snapshot["restore_refs"] = json{
         {"restore_state_path", state.restore_state_path.u8string()},
         {"run_artifact_dir", state.run_artifact_dir.u8string()},
@@ -447,19 +450,23 @@ json AutomationController::buildV1Snapshot(State state, const TeamWorkflowState&
         {"source", summary_source},
         {"truncated", summary_truncated},
     };
-    snapshot["health"] = json{
-        {"network_available", wf.network_available},
+    json health = snapshot.value("health", json::object());
+    if (!health.is_object()) {
+        health = json::object();
+    }
+    health["network_available"] = wf.network_available;
+    health["network_probe_failures"] = wf.network_probe_failures;
+    health["had_agent_errors"] = wf.had_agent_errors;
+    health["pending_resumes"] = wf.pending_agent_resumes.size();
+    health["control_plane_heartbeat_ts"] =
+        wf.inspection_state.last_control_plane_heartbeat_tick;
+    health["control_plane_wait_reason"] = wf.inspection_state.last_wait_reason;
+    health["watchdog"] = json{
+        {"state", wf.network_available ? "healthy" : "degraded"},
+        {"pending_resume_count", wf.pending_agent_resumes.size()},
         {"network_probe_failures", wf.network_probe_failures},
-        {"had_agent_errors", wf.had_agent_errors},
-        {"pending_resumes", wf.pending_agent_resumes.size()},
-        {"control_plane_heartbeat_ts", wf.inspection_state.last_control_plane_heartbeat_tick},
-        {"control_plane_wait_reason", wf.inspection_state.last_wait_reason},
-        {"watchdog", json{
-             {"state", wf.network_available ? "healthy" : "degraded"},
-             {"pending_resume_count", wf.pending_agent_resumes.size()},
-             {"network_probe_failures", wf.network_probe_failures},
-         }},
     };
+    snapshot["health"] = std::move(health);
     snapshot["beacon"] = json{
         {"path", beaconPath().u8string()},
         {"schema_version", beaconSchemaVersion()},

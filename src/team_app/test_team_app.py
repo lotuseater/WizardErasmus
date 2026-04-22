@@ -6162,7 +6162,7 @@ class TestGuiConsoleWrapper(TimeoutTestCase):
         child_prefix = f"{prefix}_console"
         try:
             child_entry = wait_for_active_instance(
-                lambda entry: entry.get("automation_prefix") == child_prefix,
+                lambda entry: str(entry.get("automation_prefix", "")).startswith(child_prefix),
                 PIPELINE_TIMEOUT,
                 "hidden console runtime never appeared in the beacon",
             )
@@ -6178,6 +6178,50 @@ class TestGuiConsoleWrapper(TimeoutTestCase):
                 PIPELINE_TIMEOUT,
                 "hidden console runtime survived force-killing the GUI wrapper",
             )
+        finally:
+            if proc.poll() is None:
+                kill_app(proc)
+            clean_auto_files(prefix)
+            clean_auto_files(child_prefix)
+
+    def test_gui_marks_snapshot_stale_when_hidden_console_disconnects(self):
+        prefix = make_automation_prefix("gui_wrapper_snapshot_stale")
+        proc = launch_app(automation_prefix=prefix)
+        client = AutomationClient(prefix)
+        child_prefix = f"{prefix}_console"
+        try:
+            child_entry = wait_for_active_instance(
+                lambda entry: str(entry.get("automation_prefix", "")).startswith(child_prefix),
+                PIPELINE_TIMEOUT,
+                "hidden console runtime never appeared in the beacon",
+            )
+            ready = client.wait_for(
+                lambda state: (state.get("inspection_state") or {}).get("snapshot_stale") is False
+                and int((state.get("inspection_state") or {}).get("last_snapshot_tick") or 0) > 0,
+                PIPELINE_TIMEOUT,
+                "GUI wrapper never reached a fresh console-backed snapshot before disconnect test",
+            )
+
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(child_entry["pid"])],
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+            wait_for_process_exit(
+                int(child_entry["pid"]),
+                PIPELINE_TIMEOUT,
+                "hidden console runtime did not exit after taskkill",
+            )
+
+            stale = client.wait_for(
+                lambda state: (state.get("inspection_state") or {}).get("snapshot_stale") is True
+                and (state.get("health") or {}).get("console_snapshot_stale") is True
+                and (state.get("health") or {}).get("console_runtime_connected") is False,
+                PIPELINE_TIMEOUT,
+                "GUI wrapper never marked console-backed state as stale after child exit",
+            )
+            self.assertEqual(stale.get("status"), "ok")
         finally:
             if proc.poll() is None:
                 kill_app(proc)

@@ -1287,6 +1287,29 @@ TreeAgent treeAgentFromAutomationJson(const json& payload) {
     return agent;
 }
 
+json treeAgentToAutomationJson(const TreeAgent& agent) {
+    json payload = {
+        {"id", agent.id},
+        {"label", wideToUtf8Local(agent.label)},
+        {"role", agent.role},
+        {"status", agent.status},
+        {"children", json::array()},
+    };
+    for (const auto& child : agent.children) {
+        payload["children"].push_back(treeAgentToAutomationJson(child));
+    }
+    return payload;
+}
+
+void appendTreeChildrenByAgent(const TreeAgent& agent, json& children_by_agent) {
+    json child_ids = json::array();
+    for (const auto& child : agent.children) {
+        child_ids.push_back(child.id);
+        appendTreeChildrenByAgent(child, children_by_agent);
+    }
+    children_by_agent[agent.id] = std::move(child_ids);
+}
+
 std::string roleForAgentId(std::string_view agent_id) {
     if (agent_id == "erasmus" || agent_id == "fenrus") {
         return "leader";
@@ -5450,6 +5473,13 @@ std::string AppWindow::derivedVisibleStatus(const std::string& agent_id) const {
     if (agent_id.empty()) {
         return "waiting";
     }
+    if (console_wrapper_mode_) {
+        auto remote_it = remote_status_by_agent_.find(agent_id);
+        if (remote_it != remote_status_by_agent_.end() &&
+            !trimCopy(remote_it->second).empty()) {
+            return remote_it->second;
+        }
+    }
     if (hasPendingResume(agent_id)) {
         return "paused";
     }
@@ -7441,6 +7471,8 @@ void AppWindow::initializeConsoleWrapperMode() {
     console_last_applied_profile_payload_.clear();
     console_last_applied_tree_payload_.clear();
     console_last_applied_selection_payload_.clear();
+    console_last_successful_sync_tick_ = 0;
+    console_snapshot_stale_ = true;
     console_pending_snapshot_ = nlohmann::json::object();
     console_pending_chat_ = nlohmann::json::array();
     console_pending_terminals_ = nlohmann::json::object();
@@ -7702,6 +7734,112 @@ bool AppWindow::sendCommandToConsoleRuntime(const nlohmann::json& command_withou
     return true;
 }
 
+void AppWindow::requestConsoleSelectionSync(const std::string& agent_id,
+                                            bool switch_to_terminal) {
+    const std::string resolved_agent = trimCopy(agent_id);
+    if (!console_wrapper_mode_ || !console_runtime_connected_ ||
+        suppress_console_selection_sync_ || resolved_agent.empty()) {
+        return;
+    }
+
+    if (!console_selection_sync_dirty_ && !console_selection_sync_inflight_ &&
+        console_last_selected_agent_id_ == resolved_agent &&
+        console_last_selected_switch_to_terminal_ == switch_to_terminal) {
+        return;
+    }
+
+    console_selection_sync_agent_id_ = resolved_agent;
+    console_selection_sync_switch_to_terminal_ = switch_to_terminal;
+    console_selection_sync_dirty_ = true;
+    if (!terminal_refresh_posted_) {
+        terminal_refresh_posted_ = true;
+        PostMessageW(hwnd_, WM_DEFERRED_TERMINAL_REFRESH, 0, 0);
+    }
+}
+
+void AppWindow::startConsoleSelectionSyncRequest() {
+    if (!console_wrapper_mode_ || !console_runtime_connected_ ||
+        console_selection_sync_inflight_ || !console_selection_sync_dirty_) {
+        return;
+    }
+
+    ActiveTeamAppInstance instance;
+    instance.pid = console_runtime_pid_;
+    instance.instance_id = console_runtime_instance_id_;
+    instance.session_id = console_runtime_session_id_;
+    instance.cmd_path = console_runtime_cmd_path_;
+    instance.resp_path = console_runtime_resp_path_;
+    instance.events_path = console_runtime_events_path_;
+    if (instance.cmd_path.empty() || instance.resp_path.empty()) {
+        return;
+    }
+
+    const std::string agent_id = console_selection_sync_agent_id_;
+    const bool switch_to_terminal = console_selection_sync_switch_to_terminal_;
+    console_selection_sync_dirty_ = false;
+    console_selection_sync_inflight_ = true;
+
+    auto promise = std::make_shared<std::promise<nlohmann::json>>();
+    console_selection_sync_future_ = promise->get_future();
+    std::thread([promise,
+                 instance = std::move(instance),
+                 agent_id,
+                 switch_to_terminal]() mutable {
+        nlohmann::json response;
+        std::string error;
+        const bool ok = sendAutomationCommandToInstance(
+            instance,
+            nlohmann::json{{"cmd", "select_agent"},
+                           {"agent_id", agent_id},
+                           {"switch_to_terminal", switch_to_terminal}},
+            1000,
+            response,
+            error);
+        promise->set_value(nlohmann::json{
+            {"ok", ok},
+            {"target_running", instance.pid == 0 || isProcessRunningPortable(instance.pid)},
+            {"agent_id", agent_id},
+            {"switch_to_terminal", switch_to_terminal},
+            {"response", response},
+            {"error", error},
+        });
+    }).detach();
+}
+
+void AppWindow::pollConsoleSelectionSync() {
+    if (console_selection_sync_inflight_) {
+        if (!console_selection_sync_future_.valid() ||
+            console_selection_sync_future_.wait_for(std::chrono::milliseconds(0)) !=
+                std::future_status::ready) {
+            return;
+        }
+
+        console_selection_sync_inflight_ = false;
+        const nlohmann::json result = console_selection_sync_future_.get();
+        const std::string agent_id = result.value("agent_id", std::string{});
+        const bool switch_to_terminal = result.value("switch_to_terminal", true);
+        if (result.value("ok", false) &&
+            result.value("response", nlohmann::json::object()).value("status", std::string{}) == "ok") {
+            console_last_selected_agent_id_ = agent_id;
+            console_last_selected_switch_to_terminal_ = switch_to_terminal;
+            console_force_ui_apply_ = true;
+        } else if (!result.value("target_running", true) ||
+                   (console_runtime_pid_ != 0 && !isProcessRunningPortable(console_runtime_pid_))) {
+            console_runtime_connected_ = false;
+        }
+    }
+
+    if (console_selection_sync_dirty_ && !console_selection_sync_inflight_) {
+        if (console_last_selected_agent_id_ == console_selection_sync_agent_id_ &&
+            console_last_selected_switch_to_terminal_ ==
+                console_selection_sync_switch_to_terminal_) {
+            console_selection_sync_dirty_ = false;
+            return;
+        }
+        startConsoleSelectionSyncRequest();
+    }
+}
+
 void AppWindow::startConsoleInspectRequest() {
     if (!console_wrapper_mode_ || !console_runtime_connected_ || console_inspect_inflight_) {
         return;
@@ -7767,6 +7905,8 @@ void AppWindow::pollConsoleRuntime() {
         return;
     }
 
+    pollConsoleSelectionSync();
+
     if (console_inspect_inflight_) {
         if (!console_inspect_future_.valid() ||
             console_inspect_future_.wait_for(std::chrono::milliseconds(0)) !=
@@ -7784,6 +7924,7 @@ void AppWindow::pollConsoleRuntime() {
             } else {
                 setStatusText(0, L"Console runtime syncing...");
             }
+            console_snapshot_stale_ = true;
             return;
         }
 
@@ -7791,6 +7932,7 @@ void AppWindow::pollConsoleRuntime() {
             result.value("response", nlohmann::json::object());
         if (response.value("status", std::string{}) != "ok") {
             setStatusText(0, L"Console runtime error");
+            console_snapshot_stale_ = true;
             return;
         }
         applyConsoleInspectPayload(response);
@@ -7802,6 +7944,7 @@ void AppWindow::pollConsoleRuntime() {
         !isProcessRunningPortable(console_runtime_pid_)) {
         setStatusText(0, L"Console runtime disconnected");
         console_runtime_connected_ = false;
+        console_snapshot_stale_ = true;
     } else if (!console_inspect_inflight_) {
         // Keep the next fetch in flight without blocking the UI thread.
         startConsoleInspectRequest();
@@ -7809,6 +7952,10 @@ void AppWindow::pollConsoleRuntime() {
 }
 
 void AppWindow::applyConsoleInspectPayload(const nlohmann::json& payload) {
+    console_runtime_connected_ = true;
+    console_snapshot_stale_ = false;
+    console_last_successful_sync_tick_ =
+        static_cast<unsigned long long>(GetTickCount64());
     if (const auto it = payload.find("snapshot_rev");
         it != payload.end() && it->is_string()) {
         console_snapshot_rev_ = it->get<std::string>();
@@ -7966,7 +8113,7 @@ void AppWindow::applyConsoleSnapshot(const nlohmann::json& snapshot) {
         snapshot.value("fenrus_launcher_follows_shared_profile", false);
 
     remote_status_reason_by_agent_.clear();
-    std::map<std::string, std::string> remote_status_by_agent;
+    remote_status_by_agent_.clear();
     if (const auto it = snapshot.find("agent_status_reason_by_agent");
         it != snapshot.end() && it->is_object()) {
         for (auto iter = it->begin(); iter != it->end(); ++iter) {
@@ -7979,7 +8126,7 @@ void AppWindow::applyConsoleSnapshot(const nlohmann::json& snapshot) {
         it != snapshot.end() && it->is_object()) {
         for (auto iter = it->begin(); iter != it->end(); ++iter) {
             if (iter.value().is_string()) {
-                remote_status_by_agent[iter.key()] = iter.value().get<std::string>();
+                remote_status_by_agent_[iter.key()] = iter.value().get<std::string>();
             }
         }
     }
@@ -8023,7 +8170,7 @@ void AppWindow::applyConsoleSnapshot(const nlohmann::json& snapshot) {
                 roots.push_back(agent_id);
             }
         }
-        for (const auto& [agent_id, _] : remote_status_by_agent) {
+        for (const auto& [agent_id, _] : remote_status_by_agent_) {
             if (!children_by_agent.contains(agent_id) && !child_ids.contains(agent_id)) {
                 roots.push_back(agent_id);
             }
@@ -8050,7 +8197,7 @@ void AppWindow::applyConsoleSnapshot(const nlohmann::json& snapshot) {
         }
         for (const auto& root_id : roots) {
             wf_.tree_agents.push_back(
-                buildTreeAgentFromSnapshotMaps(root_id, children_by_agent, remote_status_by_agent));
+                buildTreeAgentFromSnapshotMaps(root_id, children_by_agent, remote_status_by_agent_));
         }
     }
 
@@ -9225,22 +9372,46 @@ std::string AppWindow::buildWrapperShellSnapshot() const {
         return fallback;
     };
 
-    const auto nested_size_t = [&](std::string_view object_key,
-                                   std::string_view field_key,
-                                   std::size_t fallback = 0u) {
-        const auto outer_it = snapshot.find(std::string(object_key));
-        if (outer_it != snapshot.end() && outer_it->is_object()) {
-            const auto inner_it = outer_it->find(std::string(field_key));
-            if (inner_it != outer_it->end() && inner_it->is_number_unsigned()) {
-                return inner_it->get<std::size_t>();
-            }
-            if (inner_it != outer_it->end() && inner_it->is_number_integer()) {
-                const auto value = inner_it->get<long long>();
-                return value < 0 ? 0u : static_cast<std::size_t>(value);
-            }
+    nlohmann::json statuses = nlohmann::json::object();
+    nlohmann::json reasons = nlohmann::json::object();
+    nlohmann::json approvals = nlohmann::json::object();
+    nlohmann::json desired_profiles = nlohmann::json::object();
+    nlohmann::json tree_agents = nlohmann::json::array();
+    nlohmann::json tree_children_by_agent = nlohmann::json::object();
+    std::vector<const TreeAgent*> flat_agents;
+    flattenTreeAgents(wf_.tree_agents, flat_agents);
+    for (const TreeAgent* agent : flat_agents) {
+        if (!agent) {
+            continue;
         }
-        return fallback;
+        statuses[agent->id] = derivedVisibleStatus(agent->id);
+        reasons[agent->id] = buildAgentStatusReason(agent->id);
+        approvals[agent->id] = buildApprovalState(agent->id);
+        desired_profiles[agent->id] = launchProfileToJson(profileForAgent(agent->id));
+    }
+    std::function<json(const TreeAgent&)> snapshot_tree_json =
+        [&](const TreeAgent& agent) -> json {
+        const auto remote_it = remote_status_by_agent_.find(agent.id);
+        json payload = {
+            {"id", agent.id},
+            {"label", wideToUtf8Local(agent.label)},
+            {"role", agent.role},
+            {"status",
+             remote_it != remote_status_by_agent_.end() &&
+                     !trimCopy(remote_it->second).empty()
+                 ? remote_it->second
+                 : agent.status},
+            {"children", json::array()},
+        };
+        for (const auto& child : agent.children) {
+            payload["children"].push_back(snapshot_tree_json(child));
+        }
+        return payload;
     };
+    for (const auto& root : wf_.tree_agents) {
+        tree_agents.push_back(snapshot_tree_json(root));
+        appendTreeChildrenByAgent(root, tree_children_by_agent);
+    }
 
     snapshot["status"] = "ok";
     snapshot["tab"] = current_tab_;
@@ -9271,13 +9442,49 @@ std::string AppWindow::buildWrapperShellSnapshot() const {
         "restore_state_path",
         std::string(restore_state_u8.begin(), restore_state_u8.end()));
     snapshot["session_title"] = wf_.session_title;
-    snapshot["task"] = snapshot.value("task", wf_.current_task_utf8);
+    snapshot["task"] = wf_.current_task_utf8;
     snapshot["phase"] = currentPhaseLabel();
     snapshot["team_mode"] = teamRunModeWireValue(wf_.run_mode);
     snapshot["agents"] = countTreeAgents(wf_.tree_agents);
-    snapshot["pending_resumes"] =
-        nested_size_t("task_state", "pending_resumes",
-                      nested_size_t("health", "pending_resumes", 0u));
+    snapshot["pending_resume_agents"] = nlohmann::json::array();
+    snapshot["agent_status_by_agent"] = std::move(statuses);
+    snapshot["agent_status_reason_by_agent"] = std::move(reasons);
+    snapshot["agent_approval_state_by_agent"] = std::move(approvals);
+    snapshot["desired_launch_profile_by_agent"] = std::move(desired_profiles);
+    snapshot["tree_agents"] = std::move(tree_agents);
+    snapshot["tree_children_by_agent"] = std::move(tree_children_by_agent);
+
+    nlohmann::json inspection_state =
+        snapshot.value("inspection_state", nlohmann::json::object());
+    if (!inspection_state.is_object()) {
+        inspection_state = nlohmann::json::object();
+    }
+    inspection_state["snapshot_stale"] =
+        console_snapshot_stale_ || !console_runtime_connected_;
+    inspection_state["last_snapshot_tick"] = console_last_successful_sync_tick_;
+    snapshot["inspection_state"] = inspection_state;
+
+    nlohmann::json health = snapshot.value("health", nlohmann::json::object());
+    if (!health.is_object()) {
+        health = nlohmann::json::object();
+    }
+    const std::size_t pending_resumes = wf_.pending_agent_resumes.size();
+    for (const auto& [agent_id, _] : wf_.pending_agent_resumes) {
+        snapshot["pending_resume_agents"].push_back(agent_id);
+    }
+    health["pending_resumes"] = pending_resumes;
+    health["console_runtime_connected"] = console_runtime_connected_;
+    health["console_snapshot_stale"] =
+        console_snapshot_stale_ || !console_runtime_connected_;
+    snapshot["health"] = health;
+
+    nlohmann::json task_state = snapshot.value("task_state", nlohmann::json::object());
+    if (!task_state.is_object()) {
+        task_state = nlohmann::json::object();
+    }
+    task_state["pending_resumes"] = pending_resumes;
+    snapshot["task_state"] = task_state;
+    snapshot["pending_resumes"] = pending_resumes;
     return snapshot.dump();
 }
 
@@ -9554,6 +9761,9 @@ void AppWindow::markSummaryDirty() {
 }
 
 void AppWindow::flushDeferredUiRefreshes(bool force_summary) {
+    if (console_wrapper_mode_ && console_runtime_connected_) {
+        pollConsoleSelectionSync();
+    }
     if (tree_refresh_dirty_) {
         refreshTree();
         tree_refresh_dirty_ = false;

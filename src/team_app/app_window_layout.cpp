@@ -492,18 +492,7 @@ void AppWindow::selectAgent(const std::string& agent_id, bool switch_to_terminal
         updateTerminalSelection(true);
     }
 
-    if (console_wrapper_mode_ && console_runtime_connected_ && !suppress_console_selection_sync_) {
-        nlohmann::json response;
-        std::string error;
-        (void)sendCommandToConsoleRuntime(
-            nlohmann::json{{"cmd", "select_agent"},
-                           {"agent_id", agent_id},
-                           {"switch_to_terminal", true}},
-            3000,
-            response,
-            error);
-        console_force_ui_apply_ = true;
-    }
+    requestConsoleSelectionSync(agent_id, true);
 }
 
 void AppWindow::updateTerminalSelection(bool defer_expensive_refresh) {
@@ -568,19 +557,7 @@ void AppWindow::updateTerminalSelection(bool defer_expensive_refresh) {
     }
     EnableWindow(terminal_send_, !selected_terminal_agent_id_.empty());
 
-    if (console_wrapper_mode_ && console_runtime_connected_ &&
-        !suppress_console_selection_sync_ && !selected_terminal_agent_id_.empty()) {
-        nlohmann::json response;
-        std::string error;
-        (void)sendCommandToConsoleRuntime(
-            nlohmann::json{{"cmd", "select_agent"},
-                           {"agent_id", selected_terminal_agent_id_},
-                           {"switch_to_terminal", true}},
-            3000,
-            response,
-            error);
-        console_force_ui_apply_ = true;
-    }
+    requestConsoleSelectionSync(selected_terminal_agent_id_, true);
 
     if (proc && proc->isInteractive() && terminal_view_.hwnd()) {
         if (defer_expensive_refresh || current_tab_ != 1) {
