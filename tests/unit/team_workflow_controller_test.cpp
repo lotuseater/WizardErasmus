@@ -382,7 +382,7 @@ TEST(TeamWorkflowControllerTest, InvalidCyclicPlanIsRejectedBeforeFenrusReview) 
     EXPECT_TRUE(wf.review_gates.empty());
 }
 
-TEST(TeamWorkflowControllerTest, FullPlanningCanChooseSoloExecutionShape) {
+TEST(TeamWorkflowControllerTest, FullPlanningRejectsSoloFallbackAndQueuesStructuralRepair) {
     TeamWorkflowState wf;
     wf.phase = Phase::Planning;
     wf.run_mode = TeamRunMode::Full;
@@ -408,15 +408,19 @@ TEST(TeamWorkflowControllerTest, FullPlanningCanChooseSoloExecutionShape) {
         "1. Reply briefly to the greeting.\n"
         "2. Let Fenrus comment on the final result.");
 
-    EXPECT_EQ(wf.run_mode, TeamRunMode::Agent);
+    EXPECT_EQ(wf.run_mode, TeamRunMode::Full);
+    EXPECT_FALSE(wf.plan_review_pending);
+    EXPECT_EQ(wf.phase, Phase::Planning);
     ASSERT_NE(team_app::findTreeAgent(wf.tree_agents, "erasmus"), nullptr);
-    EXPECT_TRUE(team_app::findTreeAgent(wf.tree_agents, "erasmus")->children.empty());
-    ASSERT_FALSE(delegate.dispatches.empty());
-    EXPECT_EQ(delegate.dispatches.back().agent_id, "erasmus");
-    EXPECT_TRUE(team_app::startsWith(delegate.dispatches.back().tag, "agent-execution-"));
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "erasmus")->children.size(), 3u);
+    ASSERT_EQ(delegate.dispatches.size(), 1u);
+    EXPECT_EQ(delegate.dispatches[0].agent_id, "erasmus");
+    EXPECT_TRUE(team_app::startsWith(delegate.dispatches[0].tag, "erasmus-adjust-structure-"));
+    EXPECT_NE(delegate.dispatches[0].prompt.find("missing a launchable `WORKER_COUNT` line"), std::string::npos);
+    EXPECT_TRUE(wf.review_gates.empty());
 }
 
-TEST(TeamWorkflowControllerTest, FullPlanningCanChoosePeerExecutionShape) {
+TEST(TeamWorkflowControllerTest, FullPlanningRejectsPeerFallbackAndQueuesStructuralRepair) {
     TeamWorkflowState wf;
     wf.phase = Phase::Planning;
     wf.run_mode = TeamRunMode::Full;
@@ -442,14 +446,16 @@ TEST(TeamWorkflowControllerTest, FullPlanningCanChoosePeerExecutionShape) {
         "1. Erasmus executes directly.\n"
         "2. Fenrus reviews the plan and final result.");
 
-    EXPECT_EQ(wf.run_mode, TeamRunMode::Simple);
-    EXPECT_EQ(wf.simple_execution_agent, "erasmus");
-    EXPECT_EQ(wf.simple_supervisor_agent, "fenrus");
+    EXPECT_EQ(wf.run_mode, TeamRunMode::Full);
+    EXPECT_FALSE(wf.plan_review_pending);
+    EXPECT_EQ(wf.phase, Phase::Planning);
     ASSERT_NE(team_app::findTreeAgent(wf.tree_agents, "erasmus"), nullptr);
-    EXPECT_TRUE(team_app::findTreeAgent(wf.tree_agents, "erasmus")->children.empty());
-    ASSERT_FALSE(delegate.dispatches.empty());
-    EXPECT_EQ(delegate.dispatches.back().agent_id, "fenrus");
-    EXPECT_TRUE(team_app::startsWith(delegate.dispatches.back().tag, "fenrus-review"));
+    EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "erasmus")->children.size(), 3u);
+    ASSERT_EQ(delegate.dispatches.size(), 1u);
+    EXPECT_EQ(delegate.dispatches[0].agent_id, "erasmus");
+    EXPECT_TRUE(team_app::startsWith(delegate.dispatches[0].tag, "erasmus-adjust-structure-"));
+    EXPECT_NE(delegate.dispatches[0].prompt.find("missing a launchable `WORKER_COUNT` line"), std::string::npos);
+    EXPECT_TRUE(wf.review_gates.empty());
 }
 
 TEST(TeamWorkflowControllerTest, FullPlanningShrinksVisibleWorkerTreeToPlannedCountDuringReview) {

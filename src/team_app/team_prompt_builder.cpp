@@ -31,6 +31,73 @@ bool localEnvironmentIndicatesGateBootstrap(const team_app::TeamWorkflowState& w
            lower.find("_contract_sha") != std::string::npos;
 }
 
+const team_app::WorkerSubplanState::LaneStateSnapshot* findLaneState(
+    const team_app::TeamWorkflowState& wf,
+    const std::string& worker_id) {
+    if (auto it = wf.worker_subplan_states.find(worker_id); it != wf.worker_subplan_states.end()) {
+        return &it->second.lane_state;
+    }
+    for (const auto& [_, workstream] : wf.workstreams) {
+        if (workstream.agent_id == worker_id) {
+            return &workstream.lane_state;
+        }
+    }
+    return nullptr;
+}
+
+std::string laneStateBlock(const team_app::WorkerSubplanState::LaneStateSnapshot* lane_state) {
+    if (lane_state == nullptr) {
+        return {};
+    }
+
+    const auto joined_dependencies = [&]() {
+        if (lane_state->dependencies.empty()) {
+            return std::string{"none"};
+        }
+        std::ostringstream deps;
+        for (std::size_t index = 0; index < lane_state->dependencies.size(); ++index) {
+            if (index > 0) {
+                deps << ", ";
+            }
+            deps << lane_state->dependencies[index];
+        }
+        return deps.str();
+    };
+
+    std::ostringstream out;
+    out << "\n\nPersistent lane state:\n"
+        << "- Goal: "
+        << (team_app::trimCopy(lane_state->goal).empty() ? "Deliver the owned lane cleanly." : lane_state->goal) << "\n"
+        << "- Owned scope: "
+        << (team_app::trimCopy(lane_state->owned_scope).empty() ? "Own the assigned workstream scope." : lane_state->owned_scope) << "\n"
+        << "- Dependencies: " << joined_dependencies() << "\n"
+        << "- Verification target: "
+        << (team_app::trimCopy(lane_state->verification_target).empty()
+                ? "Return a concrete artifact plus focused verification."
+                : lane_state->verification_target)
+        << "\n"
+        << "- Strongest evidence: "
+        << (team_app::trimCopy(lane_state->strongest_evidence).empty()
+                ? "The approved team plan and the latest reviewer feedback."
+                : lane_state->strongest_evidence)
+        << "\n"
+        << "- Open blocker: "
+        << (team_app::trimCopy(lane_state->open_blocker).empty() ? "none" : lane_state->open_blocker) << "\n"
+        << "- Current round: " << std::max(1, lane_state->current_round) << "\n"
+        << "- Round objective: "
+        << (team_app::trimCopy(lane_state->round_objective).empty()
+                ? "Finish the next bounded iteration without reopening broad discovery."
+                : lane_state->round_objective)
+        << "\n"
+        << "- Convergence status: "
+        << (team_app::trimCopy(lane_state->convergence_status).empty()
+                ? "needs_rework"
+                : lane_state->convergence_status)
+        << "\n"
+        << "Re-use this lane state in your next step instead of rediscovering scope from scratch.";
+    return out.str();
+}
+
 std::string buildProjectAndEnvironmentContext(const team_app::TeamWorkflowState& wf) {
     std::ostringstream out;
     if (!team_app::trimCopy(wf.target_project_path).empty()) {
@@ -111,14 +178,11 @@ std::string buildInitialPlanningPrompt(const TeamWorkflowState& wf) {
 
     return
         "You are Wizard Erasmus, leading a small software team in Team App. "
-        "Create a concrete plan and choose the lightest execution shape that fits the task. "
-        "Start with exactly one of these forms:\n"
-        "- `TEAM_COMPOSITION: SOLO` when Erasmus should execute directly and Fenrus should comment only on the final result.\n"
-        "- `TEAM_COMPOSITION: PEER` when Erasmus should execute while Fenrus reviews the plan and the final result, but no worker lanes are justified.\n"
-        "- `WORKER_COUNT: <1-7>` when the task genuinely benefits from dedicated worker lanes plus Fenrus as the blocking reviewer.\n"
-        "For very small, conversational, or single-threaded tasks, prefer `TEAM_COMPOSITION: SOLO` or `TEAM_COMPOSITION: PEER` instead of inventing workers. "
-        "If you choose workers, then provide that many non-overlapping worker assignments using headings `Worker 1` through `Worker 7` only as needed. "
-        "Prefer one worker for narrow or sequential tasks so Erasmus can keep the global picture while that worker stays deep in execution context. "
+        "Create a concrete team plan for Full mode. "
+        "Start with `WORKER_COUNT: <1-7>`. Full mode always requires at least one worker lane, beginning with `Worker 1`, while Fenrus remains the blocking reviewer. "
+        "Do not switch to solo or peer composition in Full mode. "
+        "Provide exactly that many non-overlapping worker assignments using headings `Worker 1` through `Worker 7` only as needed. "
+        "Prefer one worker for narrow or sequential tasks so Erasmus can keep the global picture while Worker 1 stays deep in execution context. "
         "Use more workers only when the decomposition is real and the extra coordination cost is justified. "
         "If one worker depends on another, name that explicitly inside the worker section with a `Dependencies: <Worker-X>` line instead of pretending the work is fully parallel. "
         "Timebox reconnaissance aggressively: inspect only the minimum needed to split the work safely, then produce the first workable plan in this response. "
@@ -247,6 +311,10 @@ std::string buildPlanRecoveryPrompt(const TeamWorkflowState& wf) {
         erana_advisory;
 }
 
+std::string buildLaneStateBlockForWorker(const TeamWorkflowState& wf, const std::string& worker_id) {
+    return laneStateBlock(findLaneState(wf, worker_id));
+}
+
 std::string buildWorkerSubplanReviewPrompt(const TeamWorkflowState& wf,
                                            const std::string& worker_id,
                                            const std::string& reviewer_id) {
@@ -255,6 +323,7 @@ std::string buildWorkerSubplanReviewPrompt(const TeamWorkflowState& wf,
         return {};
     }
     std::string erana_advisory = buildOptionalEranaAdvisory(wf, { "task", worker_id });
+    const std::string lane_state = buildLaneStateBlockForWorker(wf, worker_id);
 
     if (reviewer_id == "erasmus") {
         return
@@ -268,6 +337,7 @@ std::string buildWorkerSubplanReviewPrompt(const TeamWorkflowState& wf,
             "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
             + buildOriginalTaskBlock(wf) + "\n\n"
             "Worker assignment:\n" + it->second.assignment + "\n\n"
+            + lane_state + "\n\n"
             "Worker sub-plan:\n" + it->second.plan +
             erana_advisory;
     }
@@ -284,6 +354,7 @@ std::string buildWorkerSubplanReviewPrompt(const TeamWorkflowState& wf,
             "End with exactly one line: DECISION: APPROVE or DECISION: REVISE.\n\n"
             + buildOriginalTaskBlock(wf) + "\n\n"
             "Worker assignment:\n" + it->second.assignment + "\n\n"
+            + lane_state + "\n\n"
             "Worker execution contract:\n" + it->second.plan +
             erana_advisory;
     }
@@ -318,6 +389,7 @@ std::string buildCompletionReviewPrompt(const TeamWorkflowState& wf,
             : extractSubworkerSection(plan_it->second.plan, subworker_index);
         std::string erana_advisory =
             buildOptionalEranaAdvisory(wf, { "task", primary_reviewer, subject_id });
+        const std::string lane_state = buildLaneStateBlockForWorker(wf, primary_reviewer);
 
         return
             "You are " + promptIdentityForAgent(primary_reviewer) + " inside Wizard Team App. "
@@ -330,6 +402,7 @@ std::string buildCompletionReviewPrompt(const TeamWorkflowState& wf,
             + buildOriginalTaskBlock(wf) + "\n\n"
             "Your assignment from Erasmus:\n" + assignment + "\n\n"
             "Approved worker sub-plan:\n" + plan + "\n\n"
+            + lane_state + "\n\n"
             "Subworker section:\n" + section + "\n\n"
             "Completed result from " + subject_id + ":\n" + result_it->second +
             erana_advisory;
@@ -343,6 +416,7 @@ std::string buildCompletionReviewPrompt(const TeamWorkflowState& wf,
     std::string assignment = plan_it == wf.worker_subplan_states.end() ? std::string{} : plan_it->second.assignment;
     std::string plan = plan_it == wf.worker_subplan_states.end() ? std::string{} : plan_it->second.plan;
     std::string erana_advisory = buildOptionalEranaAdvisory(wf, { "task", subject_id });
+    const std::string lane_state = buildLaneStateBlockForWorker(wf, subject_id);
 
     if (reviewer_id == "erasmus") {
         return
@@ -356,6 +430,7 @@ std::string buildCompletionReviewPrompt(const TeamWorkflowState& wf,
             + buildOriginalTaskBlock(wf) + "\n\n"
             "Worker assignment:\n" + assignment + "\n\n"
             "Approved worker execution contract:\n" + plan + "\n\n"
+            + lane_state + "\n\n"
             "Completed worker result:\n" + result_it->second +
             erana_advisory;
     }
@@ -372,6 +447,7 @@ std::string buildCompletionReviewPrompt(const TeamWorkflowState& wf,
             + buildOriginalTaskBlock(wf) + "\n\n"
             "Worker assignment:\n" + assignment + "\n\n"
             "Approved worker execution contract:\n" + plan + "\n\n"
+            + lane_state + "\n\n"
             "Completed worker result:\n" + result_it->second +
             erana_advisory;
     }
@@ -426,6 +502,9 @@ std::string buildValidationReworkPrompt(const TeamWorkflowState& wf,
         full_mode ? std::vector<std::string>{ "task", "synthesis", agent_id }
                   : std::vector<std::string>{ "task", agent_id };
     const std::string advisory = buildOptionalEranaAdvisory(wf, advisory_scopes);
+    const std::string lane_state = isPrimaryWorkerId(agent_id)
+        ? buildLaneStateBlockForWorker(wf, agent_id) + "\n\n"
+        : std::string{};
 
     if (full_mode) {
         return
@@ -446,6 +525,7 @@ std::string buildValidationReworkPrompt(const TeamWorkflowState& wf,
         "Use the validation feedback below to correct the result directly, re-check the relevant files or outputs, and return one revised final result. "
         "Do not only describe what you would change; actually produce the corrected result.\n\n"
         + buildOriginalTaskBlock(wf) + "\n\n"
+        + lane_state +
         "Previous result:\n" + latest_result + "\n\n"
         "Fenrus validation feedback:\n" + validation_feedback + advisory;
 }

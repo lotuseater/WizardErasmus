@@ -26,8 +26,11 @@ TEST(TeamPromptBuilderTest, InitialPlanningPromptIncludesProjectAndEnvironmentCo
     EXPECT_NE(prompt.find("build-host"), std::string::npos);
     EXPECT_NE(prompt.find("build-mac"), std::string::npos);
     EXPECT_NE(prompt.find("Do not infer a hidden prior task"), std::string::npos);
-    EXPECT_NE(prompt.find("TEAM_COMPOSITION: SOLO"), std::string::npos);
-    EXPECT_NE(prompt.find("TEAM_COMPOSITION: PEER"), std::string::npos);
+    EXPECT_NE(prompt.find("Full mode always requires at least one worker lane"), std::string::npos);
+    EXPECT_NE(prompt.find("Worker 1"), std::string::npos);
+    EXPECT_NE(prompt.find("Fenrus remains the blocking reviewer"), std::string::npos);
+    EXPECT_EQ(prompt.find("TEAM_COMPOSITION: SOLO"), std::string::npos);
+    EXPECT_EQ(prompt.find("TEAM_COMPOSITION: PEER"), std::string::npos);
 }
 
 TEST(TeamPromptBuilderTest, SimpleExecutionAndValidationPromptsCarryEnvironmentGuidance) {
@@ -84,6 +87,13 @@ TEST(TeamPromptBuilderTest, WorkerSubplanReviewPromptCarriesEnvironmentAndExecut
         "Subworker 1: fix the runtime client split.\n"
         "Subworker 2: add verification.\n"
         "Subworker 3: repair the repo gate bootstrap.";
+    wf.worker_subplan_states["worker-2"].lane_state.goal = "Repair the runtime and bootstrap gate lane.";
+    wf.worker_subplan_states["worker-2"].lane_state.owned_scope = "Runtime split plus initial gate repair.";
+    wf.worker_subplan_states["worker-2"].lane_state.dependencies = {"worker-1"};
+    wf.worker_subplan_states["worker-2"].lane_state.verification_target = "Run the runtime split test and verify the gate repin.";
+    wf.worker_subplan_states["worker-2"].lane_state.current_round = 2;
+    wf.worker_subplan_states["worker-2"].lane_state.round_objective = "Close the highest-risk review gap.";
+    wf.worker_subplan_states["worker-2"].lane_state.convergence_status = "needs_rework";
     wf.worker_subplan_states["worker-2"].erasmus_review =
         "Need clearer ownership for the repo gate repair.";
 
@@ -93,6 +103,9 @@ TEST(TeamPromptBuilderTest, WorkerSubplanReviewPromptCarriesEnvironmentAndExecut
         team_app::buildWorkerSubplanReviewPrompt(wf, "worker-2", "fenrus");
 
     EXPECT_NE(erasmus_prompt.find("Local environment note"), std::string::npos);
+    EXPECT_NE(erasmus_prompt.find("Persistent lane state"), std::string::npos);
+    EXPECT_NE(erasmus_prompt.find("Current round: 2"), std::string::npos);
+    EXPECT_NE(erasmus_prompt.find("Dependencies: worker-1"), std::string::npos);
     EXPECT_NE(erasmus_prompt.find("advisory review only"), std::string::npos);
     EXPECT_NE(erasmus_prompt.find("EXECUTION_MODE: DIRECT"), std::string::npos);
     EXPECT_NE(erasmus_prompt.find("repo or runtime defect"), std::string::npos);
@@ -108,6 +121,12 @@ TEST(TeamPromptBuilderTest, CompletionReviewAndValidationPromptsAllowTargetedVer
     wf.target_project_path = "/repo";
     wf.worker_subplan_states["worker-1"].assignment = "Own the restore fix.";
     wf.worker_subplan_states["worker-1"].plan = "EXECUTION_MODE: DIRECT\n- Fix the restore path.\n- Run the focused test.";
+    wf.worker_subplan_states["worker-1"].lane_state.goal = "Repair the restore lane.";
+    wf.worker_subplan_states["worker-1"].lane_state.owned_scope = "Restore handling and focused verification.";
+    wf.worker_subplan_states["worker-1"].lane_state.verification_target = "Run the focused restore test before handoff.";
+    wf.worker_subplan_states["worker-1"].lane_state.current_round = 3;
+    wf.worker_subplan_states["worker-1"].lane_state.round_objective = "Verify, converge, and stop reopening broad discovery.";
+    wf.worker_subplan_states["worker-1"].lane_state.convergence_status = "needs_rework";
     wf.last_completed_response["worker-1"] = "Patched the restore path and ran the focused test.";
     wf.last_completed_response["worker-1-subworker-1"] = "Fixed the failing helper and verified the output.";
     wf.synthesis_result = "Restore handling repaired.";
@@ -121,6 +140,8 @@ TEST(TeamPromptBuilderTest, CompletionReviewAndValidationPromptsAllowTargetedVer
         team_app::buildFinalValidationPrompt(wf, wf.synthesis_result);
 
     EXPECT_NE(completion_prompt.find("execution-capable review turn"), std::string::npos);
+    EXPECT_NE(completion_prompt.find("Persistent lane state"), std::string::npos);
+    EXPECT_NE(completion_prompt.find("Current round: 3"), std::string::npos);
     EXPECT_NE(completion_prompt.find("sole blocking reviewer"), std::string::npos);
     EXPECT_NE(completion_prompt.find("build, test, and verification commands"), std::string::npos);
     EXPECT_NE(validation_prompt.find("execution-capable review turn"), std::string::npos);

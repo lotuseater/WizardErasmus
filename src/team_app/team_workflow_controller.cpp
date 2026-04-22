@@ -102,6 +102,48 @@ std::vector<std::string> activeWorkerIds(const TeamWorkflowState& state) {
     return workerIdsForCount(state.active_worker_count);
 }
 
+WorkerSubplanState::LaneStateSnapshot makeLaneStateSnapshot(const std::string& worker_id,
+                                                            const std::string& section,
+                                                            const std::vector<std::string>& dependencies) {
+    WorkerSubplanState::LaneStateSnapshot snapshot;
+    snapshot.goal = "Deliver " + worker_id + "'s assigned lane without broad re-discovery.";
+    snapshot.owned_scope = trimCopy(section);
+    snapshot.dependencies = dependencies;
+    snapshot.verification_target =
+        "Produce one concrete artifact for this lane and run the focused verification named in the contract.";
+    snapshot.strongest_evidence = "Erasmus assigned this scope in the approved team plan.";
+    snapshot.open_blocker = dependencies.empty() ? std::string{} : "Wait for dependencies only if they block the owned lane.";
+    snapshot.current_round = 1;
+    snapshot.round_objective = "Bind scope and produce the first concrete artifact.";
+    snapshot.convergence_status = "needs_rework";
+    return snapshot;
+}
+
+void updateWorkerLaneState(TeamWorkflowState& state,
+                           const std::string& worker_id,
+                           const std::function<void(WorkerSubplanState::LaneStateSnapshot&)>& mutate) {
+    if (auto state_it = state.worker_subplan_states.find(worker_id);
+        state_it != state.worker_subplan_states.end()) {
+        mutate(state_it->second.lane_state);
+    }
+    for (auto& [_, workstream] : state.workstreams) {
+        if (workstream.agent_id == worker_id) {
+            mutate(workstream.lane_state);
+            break;
+        }
+    }
+}
+
+std::string laneRoundObjectiveFor(int round) {
+    if (round <= 1) {
+        return "Bind scope and produce the first concrete artifact.";
+    }
+    if (round == 2) {
+        return "Close the highest-risk review or execution gap.";
+    }
+    return "Verify, converge, and stop reopening broad discovery.";
+}
+
 struct PlanStructureDiagnostics {
     int declared_worker_count = 0;
     int materialized_worker_count = 0;
@@ -704,6 +746,7 @@ void TeamWorkflowController::rebuildPlanWorkflowGraph(const std::string& erasmus
         workstream.agent_id = worker_id;
         workstream.assignment = section;
         workstream.execution_contract = section;
+        workstream.lane_state = makeLaneStateSnapshot(worker_id, section, workstream.meta.dependencies);
         workstream.meta.owner = worker_id;
         workstream.meta.status = "planned";
         workstream.meta.dependencies = parseDependencyTargets(section, allowed_workers);
@@ -1331,7 +1374,7 @@ void TeamWorkflowController::spawnWorkers(const std::string& erasmus_plan) {
         return;
     }
 
-    int desired_worker_count = parsePlannedWorkerCount(erasmus_plan);
+    int desired_worker_count = std::max(1, parsePlannedWorkerCount(erasmus_plan));
     if (!s_.active_plan_draft.has_value() || s_.active_plan_draft->plan_text != erasmus_plan ||
         s_.active_plan_draft->worker_count != desired_worker_count) {
         rebuildPlanWorkflowGraph(erasmus_plan);
@@ -1406,6 +1449,11 @@ void TeamWorkflowController::spawnWorkers(const std::string& erasmus_plan) {
         subplan_state = WorkerSubplanState{};
         subplan_state.assignment = section;
         subplan_state.plan = section; // In new model, assignment IS the plan
+        if (const auto workstream_id = workstreamIdForAgent(worker_id); !workstream_id.empty()) {
+            if (auto ws_it = s_.workstreams.find(workstream_id); ws_it != s_.workstreams.end()) {
+                subplan_state.lane_state = ws_it->second.lane_state;
+            }
+        }
         subplan_state.execute_directly = true; // Workers start by executing Erasmus's plan directly
         s_.worker_finished[worker_id] = false;
     }
@@ -1420,6 +1468,14 @@ void TeamWorkflowController::launchWorkerPlanning(const std::string& worker_id) 
     }
 
     std::string erana_advisory = buildOptionalEranaAdvisory(s_, { "task", worker_id });
+    updateWorkerLaneState(s_, worker_id, [&](WorkerSubplanState::LaneStateSnapshot& lane_state) {
+        lane_state.current_round = std::max(1, it->second.review_round + 1);
+        lane_state.round_objective = it->second.review_round == 0
+            ? "Bind scope and produce the first executable contract."
+            : laneRoundObjectiveFor(std::max(2, lane_state.current_round));
+        lane_state.convergence_status = "needs_rework";
+        lane_state.strongest_evidence = "Current workstream assignment plus the approved team plan.";
+    });
     std::string prompt =
         "You are " + promptIdentityForAgent(worker_id) + " inside Wizard Team App. "
         "Convert your assigned workstream into a bounded execution contract before implementation. "
@@ -1433,6 +1489,7 @@ void TeamWorkflowController::launchWorkerPlanning(const std::string& worker_id) 
         "Do not execute the task yet.\n\n"
         + buildOriginalTaskBlock(s_) + "\n\n"
         "Your assignment from Erasmus:\n" + it->second.assignment +
+        buildLaneStateBlockForWorker(s_, worker_id) +
         erana_advisory;
     routePromptToAgent(worker_id, prompt, false, worker_id + "-plan");
     updateAgentStatus(worker_id, "planning");
@@ -1489,6 +1546,7 @@ void TeamWorkflowController::finishWorkerSubplanReview(const std::string& worker
                 "Return only the revised execution contract.\n\n"
                 + buildOriginalTaskBlock(s_) + "\n\n"
                 "Your assignment from Erasmus:\n" + it->second.assignment + "\n\n"
+                + buildLaneStateBlockForWorker(s_, worker_id) + "\n\n"
                 "Fenrus review:\n" + it->second.fenrus_review + "\n\n"
                 "Current sub-plan:\n" + it->second.plan +
                 buildOptionalEranaAdvisory(s_, { "task", worker_id });
@@ -1514,6 +1572,13 @@ void TeamWorkflowController::finishWorkerSubplanReview(const std::string& worker
 
     it->second.execute_directly = workerPlanExecutesDirectly(it->second.plan);
     it->second.planned_subworker_count = parsePlannedSubworkerCount(it->second.plan);
+    updateWorkerLaneState(s_, worker_id, [&](WorkerSubplanState::LaneStateSnapshot& lane_state) {
+        lane_state.current_round = std::max(1, it->second.review_round + 1);
+        lane_state.round_objective = laneRoundObjectiveFor(lane_state.current_round);
+        lane_state.verification_target =
+            "Deliver the owned lane and run the focused verification promised in the approved execution structure.";
+        lane_state.convergence_status = "needs_rework";
+    });
     if (!subplanHasLaunchableStructure(it->second)) {
         routePromptToAgent(
             worker_id,
@@ -1575,8 +1640,15 @@ void TeamWorkflowController::launchWorkerExecution(const std::string& worker_id)
         + buildOriginalTaskBlock(s_) + "\n\n"
         "Your assignment from Erasmus:\n" + it->second.assignment + "\n\n"
         "Approved execution structure:\n" + it->second.plan +
+        buildLaneStateBlockForWorker(s_, worker_id) +
         buildOptionalEranaAdvisory(s_, { "task", worker_id });
     routePromptToAgent(worker_id, prompt, false, worker_id + "-task");
+    updateWorkerLaneState(s_, worker_id, [&](WorkerSubplanState::LaneStateSnapshot& lane_state) {
+        lane_state.current_round =
+            std::max(1, 1 + s_.worker_redirects_without_progress[worker_id]);
+        lane_state.round_objective = laneRoundObjectiveFor(lane_state.current_round);
+        lane_state.convergence_status = "needs_rework";
+    });
     updateAgentStatus(worker_id, "working");
     syncWorkstreamStatus(worker_id, "working", "worker is executing directly");
     if (const auto task_id = taskNodeIdForAgent(worker_id); !task_id.empty()) {
@@ -2424,24 +2496,20 @@ void TeamWorkflowController::handleCompletedPrompt(
         const PlannedTeamComposition composition = parsePlannedTeamComposition(response);
         if (s_.run_mode == TeamRunMode::Full) {
             if (composition == PlannedTeamComposition::Solo) {
-                configureTopLevelExecutionShape(s_, delegate_, TeamRunMode::Agent);
                 if (delegate_) {
                     delegate_->onChatLine(
-                        ChatLineRole::Dim,
+                        ChatLineRole::Error,
                         "System",
-                        "Erasmus chose a solo execution path. Fenrus will comment on the final result.");
+                        "Full mode rejected a `TEAM_COMPOSITION: SOLO` fallback. Rewrite the plan as a team plan with `WORKER_COUNT: 1` or higher, beginning with `Worker 1`, while Fenrus remains the blocking reviewer.",
+                        true);
                 }
             } else if (composition == PlannedTeamComposition::Peer) {
-                configureTopLevelExecutionShape(s_, delegate_, TeamRunMode::Simple);
-                s_.simple_execution_agent = "erasmus";
-                s_.simple_supervisor_agent = "fenrus";
-                s_.synthesis_agent_id = "erasmus";
-                s_.validation_agent_id = "fenrus";
                 if (delegate_) {
                     delegate_->onChatLine(
-                        ChatLineRole::Dim,
+                        ChatLineRole::Error,
                         "System",
-                        "Erasmus chose a peer-review execution path with Fenrus and no worker lanes.");
+                        "Full mode rejected a `TEAM_COMPOSITION: PEER` fallback. Rewrite the plan as a worker plan with `WORKER_COUNT: 1` or higher so Worker 1 executes and Fenrus remains the blocking reviewer.",
+                        true);
                 }
             }
         }
@@ -3072,6 +3140,7 @@ bool TeamWorkflowController::ensureCompletionReviewActive(const std::string& sub
                 + buildOriginalTaskBlock(s_) + "\n\n"
                 "Your parent worker assignment:\n" + assignment + "\n\n"
                 "Approved worker sub-plan:\n" + plan + "\n\n"
+                + buildLaneStateBlockForWorker(s_, parent_worker) + "\n\n"
                 "Your subworker section:\n" + section + "\n\n"
                 "Previous result:\n" + s_.last_completed_response[subject_id] + "\n\n"
                 "Review feedback:\n" + review_text;
@@ -3088,6 +3157,7 @@ bool TeamWorkflowController::ensureCompletionReviewActive(const std::string& sub
                 + buildOriginalTaskBlock(s_) + "\n\n"
                 "Your assignment from Erasmus:\n" + assignment + "\n\n"
                 "Approved worker sub-plan:\n" + plan + "\n\n"
+                + buildLaneStateBlockForWorker(s_, subject_id) + "\n\n"
                 "Previous result:\n" + s_.last_completed_response[subject_id] + "\n\n"
                 "Review feedback:\n" + review_text;
         } else {
@@ -3119,6 +3189,12 @@ bool TeamWorkflowController::ensureCompletionReviewActive(const std::string& sub
                 ws_it->second.meta.updated_tick = delegate_ ? delegate_->currentTickMs() : ws_it->second.meta.updated_tick;
             }
         }
+        updateWorkerLaneState(s_, subject_id, [&](WorkerSubplanState::LaneStateSnapshot& lane_state) {
+            lane_state.current_round = std::max(1, lane_state.current_round);
+            lane_state.round_objective = "Verification completed for the owned lane.";
+            lane_state.convergence_status = "converged";
+            lane_state.open_blocker.clear();
+        });
         if (isSubworkerId(subject_id)) {
             std::string parent_worker = parentWorkerIdForSubworker(subject_id);
             if (!parent_worker.empty() && areAllSubworkersDone(parent_worker)) {
@@ -4440,6 +4516,13 @@ int TeamWorkflowController::applySupervisorDirectives(const std::string& supervi
             s_.worker_redirects_without_progress[directive.worker_id] = 0;
         }
         if (s_.worker_redirects_without_progress[directive.worker_id] >= kMaxRedirectsWithoutProgress) {
+            updateWorkerLaneState(s_, directive.worker_id, [&](WorkerSubplanState::LaneStateSnapshot& lane_state) {
+                lane_state.current_round = std::max(1, 1 + s_.worker_redirects_without_progress[directive.worker_id]);
+                lane_state.round_objective = laneRoundObjectiveFor(lane_state.current_round);
+                lane_state.convergence_status = "halted";
+                lane_state.open_blocker =
+                    "Repeated supervisor redirects without meaningful transcript or state progress.";
+            });
             delegate_->onChatLine(ChatLineRole::Error, "System",
                 displayNameForAgentIdUtf8(supervisor_id) + " wanted to redirect " + label +
                 " again, but it has not shown meaningful new output or changed state since the last "
@@ -4490,9 +4573,16 @@ int TeamWorkflowController::applySupervisorDirectives(const std::string& supervi
                 + buildOriginalTaskBlock(s_) + "\n\n"
                 "Your assignment from Erasmus:\n" + state.assignment + "\n\n"
                 "Current sub-plan:\n" + state.plan +
+                buildLaneStateBlockForWorker(s_, directive.worker_id) +
                 "\n\nReturn only the revised execution structure in this response. Do not execute the task yet.";
             routePromptToAgent(directive.worker_id, revise_prompt, true,
                                directive.worker_id + "-plan-revise-supervisor");
+            updateWorkerLaneState(s_, directive.worker_id, [&](WorkerSubplanState::LaneStateSnapshot& lane_state) {
+                lane_state.current_round = std::min(3, std::max(2, lane_state.current_round + 1));
+                lane_state.round_objective = laneRoundObjectiveFor(lane_state.current_round);
+                lane_state.convergence_status = "needs_rework";
+                lane_state.open_blocker = instruction;
+            });
             updateAgentStatus(directive.worker_id, "planning");
             syncWorkstreamStatus(directive.worker_id, "needs_rework",
                                  "supervisor redirected the worker execution contract");
@@ -4502,10 +4592,17 @@ int TeamWorkflowController::applySupervisorDirectives(const std::string& supervi
                 "Your previous run was interrupted because the team lead wants a more direct course.\n"
                 "Follow this replacement instruction exactly:\n" + instruction + "\n\n"
                 + buildOriginalTaskBlock(s_) +
+                buildLaneStateBlockForWorker(s_, directive.worker_id) +
                 "\n\nReport only the concrete result you directly completed and verified after following this corrected direction.";
 
             routePromptToAgent(directive.worker_id, corrective_prompt, true,
                                directive.worker_id + "-redirect");
+            updateWorkerLaneState(s_, directive.worker_id, [&](WorkerSubplanState::LaneStateSnapshot& lane_state) {
+                lane_state.current_round = std::min(3, std::max(2, lane_state.current_round + 1));
+                lane_state.round_objective = laneRoundObjectiveFor(lane_state.current_round);
+                lane_state.convergence_status = "needs_rework";
+                lane_state.open_blocker = instruction;
+            });
             if (isPrimaryWorkerId(directive.worker_id)) {
                 updateAgentStatus(directive.worker_id, "supervising");
                 syncWorkstreamStatus(directive.worker_id, "working",
