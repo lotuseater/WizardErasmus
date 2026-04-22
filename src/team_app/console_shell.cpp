@@ -27,6 +27,8 @@ namespace {
 // Console runtime owns the durable Team App state. Runtime checkpoints can be
 // less frequent because shutdown still forces a final snapshot.
 constexpr unsigned long long kConsoleRestoreStatePersistIntervalMs = 60000ULL;
+constexpr std::string_view kActiveAwaitingResponseReason =
+    "executing current turn; waiting on agent response";
 
 unsigned long long steadyTickMs() {
     return static_cast<unsigned long long>(
@@ -714,7 +716,7 @@ void ConsoleShell::cmdSelect(const std::string& args) {
     }
     selected_agent_id_ = id;
     selected_terminal_agent_id_ = id;
-    restored_terminal_selection_lock_.clear();
+    markTerminalSelectionManual();
     std::cout << "Selected: " << id << "\n";
 }
 
@@ -836,7 +838,7 @@ void ConsoleShell::resetStateForFreshTask() {
     wf_.had_agent_errors = false;
     selected_agent_id_.clear();
     selected_terminal_agent_id_.clear();
-    restored_terminal_selection_lock_.clear();
+    resetTerminalSelectionTracking();
     terminal_mode_active_ = false;
     preview_dirty_ = true;
 }
@@ -880,7 +882,7 @@ void ConsoleShell::startTask(const std::string& task_text) {
     }
     selected_agent_id_ = "erasmus";
     selected_terminal_agent_id_ = "erasmus";
-    restored_terminal_selection_lock_.clear();
+    resetTerminalSelectionTracking();
 
     {
         std::lock_guard lock(chat_mutex_);
@@ -1103,10 +1105,10 @@ bool ConsoleShell::restoreSessionFromPath(const std::filesystem::path& path,
         fenrus_launcher_override_ = data->fenrus_launcher_override;
         selected_agent_id_ = data->selected_agent_id;
         selected_terminal_agent_id_ = data->selected_terminal_agent_id;
-        restored_terminal_selection_lock_.clear();
+        resetTerminalSelectionTracking();
         if (!selected_terminal_agent_id_.empty() &&
             findTreeAgent(wf_.tree_agents, selected_terminal_agent_id_)) {
-            restored_terminal_selection_lock_ = selected_terminal_agent_id_;
+            markTerminalSelectionRestored(selected_terminal_agent_id_);
         }
         terminal_show_low_signal_ = data->terminal_show_low_signal;
         wf_.last_restore_state_persist_tick = 0;
@@ -2102,6 +2104,7 @@ void ConsoleShell::selectAgentForAutomation(const std::string& agent_id,
     }
     selected_agent_id_ = agent_id;
     if (switch_to_terminal) {
+        markTerminalSelectionManual();
         selected_terminal_agent_id_ = agent_id;
     }
     preview_dirty_ = true;
@@ -2537,10 +2540,10 @@ std::wstring ConsoleShell::toWideText(const std::string& text) const {
 }
 
 bool ConsoleShell::dispatchPromptToRuntime(const std::string& agent_id,
-                                            const std::string& prompt,
-                                            const std::string& tag,
-                                            const std::string& role,
-                                            const std::string& cwd,
+                                           const std::string& prompt,
+                                           const std::string& tag,
+                                           const std::string& role,
+                                           const std::string& cwd,
                                             bool fresh_context,
                                             bool prioritize) {
     runtime::Session* session = host_ ? host_->findLatestSessionByPrefix(agent_id) : nullptr;
@@ -2572,15 +2575,74 @@ bool ConsoleShell::dispatchPromptToRuntime(const std::string& agent_id,
     return result.ok();
 }
 
+void ConsoleShell::resetTerminalSelectionTracking() {
+    terminal_selection_source_ = TerminalSelectionSource::Auto;
+    terminal_execution_autofocus_done_ = false;
+}
+
+void ConsoleShell::markTerminalSelectionManual() {
+    restored_terminal_selection_lock_.clear();
+    terminal_selection_source_ = TerminalSelectionSource::Manual;
+    terminal_execution_autofocus_done_ = true;
+}
+
+void ConsoleShell::markTerminalSelectionRestored(const std::string& agent_id) {
+    const std::string trimmed = trimCopy(agent_id);
+    restored_terminal_selection_lock_ = trimmed;
+    terminal_selection_source_ = trimmed.empty()
+        ? TerminalSelectionSource::Auto
+        : TerminalSelectionSource::Restored;
+    terminal_execution_autofocus_done_ = !trimmed.empty();
+}
+
+bool ConsoleShell::shouldAutoFocusTerminalRoute(const std::string& agent_id) const {
+    const std::string routed = trimCopy(agent_id);
+    if (routed.empty()) {
+        return false;
+    }
+    if (terminal_selection_source_ != TerminalSelectionSource::Auto ||
+        terminal_execution_autofocus_done_) {
+        return false;
+    }
+    if (selected_terminal_agent_id_.empty() || selected_terminal_agent_id_ == routed) {
+        return true;
+    }
+    if (!findTreeAgent(wf_.tree_agents, selected_terminal_agent_id_)) {
+        return true;
+    }
+    return !isLeaderId(routed) && isLeaderId(selected_terminal_agent_id_);
+}
+
 void ConsoleShell::onTerminalAgentRouted(const std::string& agent_id) {
+    if (!restored_terminal_selection_lock_.empty() &&
+        !findTreeAgent(wf_.tree_agents, restored_terminal_selection_lock_)) {
+        restored_terminal_selection_lock_.clear();
+        if (terminal_selection_source_ == TerminalSelectionSource::Restored) {
+            resetTerminalSelectionTracking();
+        }
+    }
+
+    bool focused_execution_lane = false;
     if (!restored_terminal_selection_lock_.empty() &&
         findTreeAgent(wf_.tree_agents, restored_terminal_selection_lock_)) {
         selected_terminal_agent_id_ = restored_terminal_selection_lock_;
-    } else {
+    } else if (shouldAutoFocusTerminalRoute(agent_id)) {
         selected_terminal_agent_id_ = agent_id;
-    }
-    if (terminal_mode_active_) {
         selected_agent_id_ = agent_id;
+        terminal_execution_autofocus_done_ = true;
+        focused_execution_lane = true;
+    } else if (selected_terminal_agent_id_.empty()) {
+        selected_terminal_agent_id_ = agent_id;
+        selected_agent_id_ = agent_id;
+        terminal_execution_autofocus_done_ = !isLeaderId(agent_id);
+        focused_execution_lane = true;
+    }
+    if (focused_execution_lane) {
+        preview_dirty_ = true;
+    } else if (terminal_mode_active_) {
+        selected_agent_id_ = selected_terminal_agent_id_.empty()
+            ? agent_id
+            : selected_terminal_agent_id_;
     }
 }
 
@@ -2821,7 +2883,7 @@ std::string ConsoleShell::agentVisibleStatusReason(const std::string& agent_id) 
     if (isLeaderId(agent_id)) {
         runtime::Session* session = host_ ? host_->findLatestSessionByPrefix(agent_id) : nullptr;
         if (session && session->awaitingResponse()) {
-            return "awaiting response";
+            return std::string(kActiveAwaitingResponseReason);
         }
         const std::string baseline = ctrl_.leaderBaselineStatus(agent_id);
         if (baseline == "planning") {
@@ -2893,7 +2955,7 @@ std::string ConsoleShell::agentVisibleStatusReason(const std::string& agent_id) 
         return "no session";
     }
     if (session->isDone()) return "process exited";
-    if (session->awaitingResponse()) return "awaiting response";
+    if (session->awaitingResponse()) return std::string(kActiveAwaitingResponseReason);
     return "idle";
 }
 

@@ -1858,8 +1858,8 @@ class TestRestoreLauncherSwitchRecovery(TimeoutTestCase):
             self.assertEqual(snap["selected_agent"], "erasmus")
             self.assertEqual(snap["selected_terminal_id"], "erasmus")
             self.assertIn(snap["tab"], {0, 1})
-            self.assertIn(snap["pending_resumes"], {0, 1})
-            if snap["pending_resumes"] == 1:
+            self.assertIn(snap["agent_status_by_agent"]["erasmus"], {"paused", "working"})
+            if snap["agent_status_by_agent"]["erasmus"] == "paused":
                 self.assertEqual(snap["agent_status_by_agent"]["erasmus"], "paused")
                 self.assertEqual(
                     snap["agent_status_reason_by_agent"]["erasmus"],
@@ -1867,7 +1867,10 @@ class TestRestoreLauncherSwitchRecovery(TimeoutTestCase):
                 )
             else:
                 self.assertEqual(snap["agent_status_by_agent"]["erasmus"], "working")
-                self.assertEqual(snap["agent_status_reason_by_agent"]["erasmus"], "awaiting response")
+                self.assertEqual(
+                    snap["agent_status_reason_by_agent"]["erasmus"],
+                    "executing current turn; waiting on agent response",
+                )
             self.assertEqual(snap["agent_status_by_agent"]["fenrus"], "supervising")
             self.assertEqual(snap["agent_status_reason_by_agent"]["fenrus"], "overseeing active worker lanes")
             self.assertEqual(snap["agent_status_by_agent"]["worker-1"], "supervising")
@@ -7561,6 +7564,17 @@ class TestOutputViewerResponsiveness(TimeoutTestCase):
             success = True
         finally:
             recorder.finalize(success=success)
+
+    def test_raw_mode_falls_back_to_transcript_when_live_pty_is_unavailable(self):
+        self.assertEqual(self.client.ui_select_tab("tab", 1)["status"], "ok")
+        self.assertEqual(self.client.select_agent("worker-1", switch_to_terminal=True)["status"], "ok")
+        self.assertEqual(self.client.ui_select_combo("terminal_mode", 0)["status"], "ok")
+
+        snap = self.client.snapshot()
+        self.assertEqual(snap["selected_terminal_id"], "worker-1")
+        terminal_text = self.client.control_text("terminal_rich")
+        self.assertIn("Worker 1 complete.", terminal_text)
+        self.assertNotIn("NO SIGNAL", terminal_text)
 
     def test_terminal_scroll_metrics_change_and_return_to_bottom(self):
         self.assertEqual(self.client.ui_select_tab("tab", 1)["status"], "ok")

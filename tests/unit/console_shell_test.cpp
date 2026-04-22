@@ -429,6 +429,52 @@ TEST(ConsoleShellTest, ResetStateForFreshTaskClearsStaleWorkflowArtifacts) {
     EXPECT_FALSE(shell.terminal_mode_active_);
 }
 
+TEST(ConsoleShellTest, TerminalRoutingAutoFocusesFirstWorkerFromLeaderSelection) {
+    team_app::ConsoleShell shell(std::make_unique<NullRuntimeHost>());
+
+    shell.wf_.tree_agents = {
+        {"erasmus", L"Erasmus", "leader", "reviewing", {
+            {"worker-1", L"Worker 1", "worker", "working", {}},
+            {"worker-2", L"Worker 2", "worker", "waiting", {}},
+        }},
+        {"fenrus", L"Fenrus", "leader", "reviewing", {}},
+    };
+    shell.selected_agent_id_ = "fenrus";
+    shell.selected_terminal_agent_id_ = "fenrus";
+    shell.terminal_selection_source_ = team_app::ConsoleShell::TerminalSelectionSource::Auto;
+    shell.terminal_execution_autofocus_done_ = false;
+
+    team_app::WorkflowDelegate& delegate = shell;
+    delegate.onTerminalAgentRouted("worker-1");
+
+    EXPECT_EQ(shell.selected_agent_id_, "worker-1");
+    EXPECT_EQ(shell.selected_terminal_agent_id_, "worker-1");
+    EXPECT_TRUE(shell.terminal_execution_autofocus_done_);
+}
+
+TEST(ConsoleShellTest, TerminalRoutingPreservesManualSelectionAfterUserOverride) {
+    team_app::ConsoleShell shell(std::make_unique<NullRuntimeHost>());
+
+    shell.wf_.tree_agents = {
+        {"erasmus", L"Erasmus", "leader", "reviewing", {
+            {"worker-1", L"Worker 1", "worker", "working", {}},
+            {"worker-2", L"Worker 2", "worker", "waiting", {}},
+        }},
+        {"fenrus", L"Fenrus", "leader", "reviewing", {}},
+    };
+    shell.selected_agent_id_ = "worker-2";
+    shell.selected_terminal_agent_id_ = "worker-2";
+    shell.processCommand("select worker-2");
+
+    team_app::WorkflowDelegate& delegate = shell;
+    delegate.onTerminalAgentRouted("worker-1");
+
+    EXPECT_EQ(shell.selected_agent_id_, "worker-2");
+    EXPECT_EQ(shell.selected_terminal_agent_id_, "worker-2");
+    EXPECT_EQ(shell.terminal_selection_source_,
+              team_app::ConsoleShell::TerminalSelectionSource::Manual);
+}
+
 TEST(ConsoleShellTest, RestoreSessionFromPathKeepsSubstantiveArchivedWorkflowInsteadOfRestartingTask) {
     team_app::ConsoleShell shell(std::make_unique<NullRuntimeHost>());
 

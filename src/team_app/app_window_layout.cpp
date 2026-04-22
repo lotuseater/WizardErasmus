@@ -444,14 +444,28 @@ void AppWindow::showTab(int index) {
 
 void AppWindow::refreshTerminalPresentationVisibility() {
     bool terminals = (current_tab_ == 1);
+    bool raw_terminal_available = false;
+    bool transcript_fallback_available = false;
+    if (terminals && !selected_terminal_agent_id_.empty()) {
+        if (AgentProcess* proc = latestProcessForAgent(selected_terminal_agent_id_)) {
+            raw_terminal_available = proc->isInteractive();
+        }
+        transcript_fallback_available = !trimCopy(buildAgentTranscript(selected_terminal_agent_id_)).empty();
+    }
+    const bool raw_mode_uses_transcript_fallback =
+        terminal_mode_ == TerminalPresentationMode::Raw &&
+        !raw_terminal_available &&
+        transcript_fallback_available;
+
     showWindowIfNeeded(terminal_meta_label_, terminals);
     showWindowIfNeeded(terminal_mode_combo_, terminals);
     showWindowIfNeeded(terminal_trace_check_, terminals &&
-        terminal_mode_ != TerminalPresentationMode::Raw);
+        (terminal_mode_ != TerminalPresentationMode::Raw || raw_mode_uses_transcript_fallback));
     showWindowIfNeeded(terminal_view_.hwnd(), terminals &&
-        terminal_mode_ != TerminalPresentationMode::Readable);
+        terminal_mode_ != TerminalPresentationMode::Readable &&
+        !raw_mode_uses_transcript_fallback);
     showWindowIfNeeded(terminal_rich_, terminals &&
-        terminal_mode_ != TerminalPresentationMode::Raw);
+        (terminal_mode_ != TerminalPresentationMode::Raw || raw_mode_uses_transcript_fallback));
 }
 
 void AppWindow::setTerminalPresentationMode(TerminalPresentationMode mode) {
@@ -524,7 +538,7 @@ void AppWindow::applyAgentSelection(const std::string& agent_id,
         return;
     }
 
-    restored_terminal_selection_lock_.clear();
+    markTerminalSelectionManual();
     selected_agent_id_ = agent_id;
     selected_terminal_agent_id_ = agent_id;
     terminal_last_rendered_size_ = 0;

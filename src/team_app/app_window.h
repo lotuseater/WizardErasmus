@@ -446,6 +446,11 @@ private:
     void stopSingleAgentTerminalMirror();
     [[nodiscard]] std::string buildWrapperShellSnapshot() const;
     [[nodiscard]] SessionPreview buildSharedSessionPreview() const;
+    enum class TerminalSelectionSource { Auto, Manual, Restored };
+    void resetTerminalSelectionTracking();
+    void markTerminalSelectionManual();
+    void markTerminalSelectionRestored(const std::string& agent_id);
+    [[nodiscard]] bool shouldAutoFocusTerminalRoute(const std::string& agent_id) const;
     void syncConsoleStartupProfileFromUi();
     void closeOwnedConsoleRuntime();
 
@@ -580,6 +585,8 @@ private:
     std::string selected_agent_id_;
     std::string selected_terminal_agent_id_;
     std::string restored_terminal_selection_lock_;
+    TerminalSelectionSource terminal_selection_source_ = TerminalSelectionSource::Auto;
+    bool terminal_execution_autofocus_done_ = false;
 
     // ── Workflow state (platform-neutral) ────────────────────────
     team_app::TeamWorkflowState wf_;

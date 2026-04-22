@@ -242,6 +242,11 @@ private:
                                         std::string& error_message) override;
     [[nodiscard]] nlohmann::json startupProfileSnapshotForAutomation() const override;
     std::wstring toWideText(const std::string& text) const override;
+    enum class TerminalSelectionSource { Auto, Manual, Restored };
+    void resetTerminalSelectionTracking();
+    void markTerminalSelectionManual();
+    void markTerminalSelectionRestored(const std::string& agent_id);
+    [[nodiscard]] bool shouldAutoFocusTerminalRoute(const std::string& agent_id) const;
 
     // ── State ────────────────────────────────────────────────────
     TeamWorkflowState wf_;
@@ -256,6 +261,8 @@ private:
     std::string selected_agent_id_;
     std::string selected_terminal_agent_id_;
     std::string restored_terminal_selection_lock_;
+    TerminalSelectionSource terminal_selection_source_ = TerminalSelectionSource::Auto;
+    bool terminal_execution_autofocus_done_ = false;
     bool terminal_show_low_signal_ = false;
     std::string automation_prefix_ = "_console";
     std::filesystem::path automation_cmd_path_;

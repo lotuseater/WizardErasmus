@@ -90,6 +90,8 @@ constexpr UINT WM_DEFERRED_CONSOLE_UI_APPLY = WM_APP + 0x32;
 constexpr UINT WM_DEFERRED_TERMINAL_REFRESH = WM_APP + 0x33;
 // kEranaId — now in team_types.h
 constexpr unsigned long long kSidebarArtFrameMs = 1400ULL;
+constexpr std::string_view kActiveAwaitingResponseReason =
+    "executing current turn; waiting on agent response";
 
 enum class StateAuditRuleId {
     VisibleStatusMismatch,
@@ -4960,7 +4962,7 @@ LRESULT AppWindow::onNotify(NMHDR* nmhdr) {
     if (nmhdr->idFrom == IDC_AGENT_TAB_CTRL && nmhdr->code == TCN_SELCHANGE && !suppress_terminal_tab_selection_) {
         int index = TabCtrl_GetCurSel(agent_tab_ctrl_);
         if (index >= 0 && index < static_cast<int>(terminal_tab_order_.size())) {
-            restored_terminal_selection_lock_.clear();
+            markTerminalSelectionManual();
             selected_terminal_agent_id_ = terminal_tab_order_[static_cast<size_t>(index)];
             selected_agent_id_ = selected_terminal_agent_id_;
             updateTerminalSelection(true);
@@ -6989,14 +6991,76 @@ bool AppWindow::dispatchPromptToRuntime(const std::string& agent_id,
     return true;
 }
 
+void AppWindow::resetTerminalSelectionTracking() {
+    terminal_selection_source_ = TerminalSelectionSource::Auto;
+    terminal_execution_autofocus_done_ = false;
+}
+
+void AppWindow::markTerminalSelectionManual() {
+    restored_terminal_selection_lock_.clear();
+    terminal_selection_source_ = TerminalSelectionSource::Manual;
+    terminal_execution_autofocus_done_ = true;
+}
+
+void AppWindow::markTerminalSelectionRestored(const std::string& agent_id) {
+    const std::string trimmed = trimCopy(agent_id);
+    restored_terminal_selection_lock_ = trimmed;
+    terminal_selection_source_ = trimmed.empty()
+        ? TerminalSelectionSource::Auto
+        : TerminalSelectionSource::Restored;
+    terminal_execution_autofocus_done_ = !trimmed.empty();
+}
+
+bool AppWindow::shouldAutoFocusTerminalRoute(const std::string& agent_id) const {
+    const std::string routed = trimCopy(agent_id);
+    if (routed.empty()) {
+        return false;
+    }
+    if (terminal_selection_source_ != TerminalSelectionSource::Auto ||
+        terminal_execution_autofocus_done_) {
+        return false;
+    }
+    if (selected_terminal_agent_id_.empty() || selected_terminal_agent_id_ == routed) {
+        return true;
+    }
+    if (!findTreeAgent(wf_.tree_agents, selected_terminal_agent_id_)) {
+        return true;
+    }
+    return !isLeaderId(routed) && isLeaderId(selected_terminal_agent_id_);
+}
+
 void AppWindow::onTerminalAgentRouted(const std::string& agent_id) {
+    if (!restored_terminal_selection_lock_.empty() &&
+        !findTreeAgent(wf_.tree_agents, restored_terminal_selection_lock_)) {
+        restored_terminal_selection_lock_.clear();
+        if (terminal_selection_source_ == TerminalSelectionSource::Restored) {
+            resetTerminalSelectionTracking();
+        }
+    }
+
+    bool sync_tree_selection = false;
     if (!restored_terminal_selection_lock_.empty() &&
         findTreeAgent(wf_.tree_agents, restored_terminal_selection_lock_)) {
         selected_terminal_agent_id_ = restored_terminal_selection_lock_;
+    } else if (shouldAutoFocusTerminalRoute(agent_id)) {
+        selected_terminal_agent_id_ = agent_id;
+        selected_agent_id_ = agent_id;
+        terminal_execution_autofocus_done_ = true;
+        sync_tree_selection = true;
     } else if (selected_terminal_agent_id_.empty()) {
         selected_terminal_agent_id_ = agent_id;
+        selected_agent_id_ = agent_id;
+        terminal_execution_autofocus_done_ = !isLeaderId(agent_id);
+        sync_tree_selection = true;
     }
     syncTerminalTabs();
+    if (sync_tree_selection) {
+        if (HTREEITEM item = findTreeItemById(tree_view_, TreeView_GetRoot(tree_view_), agent_id)) {
+            suppress_tree_selection_ = true;
+            TreeView_SelectItem(tree_view_, item);
+            suppress_tree_selection_ = false;
+        }
+    }
     updateTerminalSelection(current_tab_ == 1);
 }
 void AppWindow::spawnWorkers(const std::string& erasmusPlan) {
@@ -7514,6 +7578,7 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     wf_.last_completed_response.clear();
     selected_agent_id_.clear();
     selected_terminal_agent_id_.clear();
+    resetTerminalSelectionTracking();
     restored_terminal_selection_lock_.clear();
     terminal_tab_order_.clear();
     terminal_readable_cache_.clear();
@@ -7587,7 +7652,7 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
 
     selected_agent_id_ = "erasmus";
     selected_terminal_agent_id_ = "erasmus";
-    restored_terminal_selection_lock_.clear();
+    resetTerminalSelectionTracking();
     refreshTree();
     syncTerminalTabs();
     updateTerminalSelection(false);
@@ -10193,7 +10258,11 @@ bool AppWindow::applyLoadedRestoreState(team_app::SessionRestoreService::Restore
     current_tab_ = restored.current_tab;
     selected_agent_id_ = restored.selected_agent_id;
     selected_terminal_agent_id_ = restored.selected_terminal_agent_id;
-    restored_terminal_selection_lock_.clear();
+    resetTerminalSelectionTracking();
+    if (!selected_terminal_agent_id_.empty() &&
+        findTreeAgent(wf_.tree_agents, selected_terminal_agent_id_)) {
+        markTerminalSelectionRestored(selected_terminal_agent_id_);
+    }
     terminal_show_low_signal_ = restored.terminal_show_low_signal;
     Button_SetCheck(terminal_trace_check_, terminal_show_low_signal_ ? BST_CHECKED : BST_UNCHECKED);
 
@@ -10385,7 +10454,7 @@ bool AppWindow::applyLoadedRestoreState(team_app::SessionRestoreService::Restore
         if (!saved_selected_terminal_agent_id.empty() &&
             findTreeAgent(wf_.tree_agents, saved_selected_terminal_agent_id)) {
             selected_terminal_agent_id_ = saved_selected_terminal_agent_id;
-            restored_terminal_selection_lock_ = saved_selected_terminal_agent_id;
+            markTerminalSelectionRestored(saved_selected_terminal_agent_id);
         }
     };
 
@@ -11213,7 +11282,9 @@ void AppWindow::sendTerminalForAutomation(const std::string& agent_id,
         console_force_ui_apply_ = true;
         return;
     }
+    markTerminalSelectionManual();
     selected_terminal_agent_id_ = agent_id;
+    selected_agent_id_ = agent_id;
     SetWindowTextW(terminal_input_, toWide(text).c_str());
     PostMessageW(terminal_send_, BM_CLICK, 0, 0);
 }
