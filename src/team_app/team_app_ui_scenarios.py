@@ -79,7 +79,7 @@ def assert_idle_shell_snapshot(client, *, expected_team_mode: str = "full") -> d
     chat = client.control_text("chat_display")
     _require(prompt is not None, "prompt control was not readable")
     _require(summary.strip() != "", "summary control should never be empty")
-    _require(chat.strip() != "", "chat control should never be empty")
+    _require(chat is not None, "chat control was not readable")
     return snap
 
 

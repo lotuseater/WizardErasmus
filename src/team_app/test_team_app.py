@@ -1312,8 +1312,8 @@ class TestUiAutomation(TimeoutTestCase):
     def test_01_startup_snapshot(self):
         snap = assert_idle_shell_snapshot(self.client, expected_team_mode="full")
         self.assertEqual(snap["agents"], 0)
-        self.assertIn("codex_cli_available", snap)
-        self.assertIn("codex_cli_path", snap)
+        self.assertIn("default_profile", snap)
+        self.assertEqual((snap.get("instance") or {}).get("runtime_mode"), "gui_wrapper")
         self.assertEqual(snap["automation_prefix"], self.automation_prefix)
         self.assertTrue(snap["background_launch_mode"])
         if snap["hwnd"]:
@@ -6470,8 +6470,11 @@ class TestGuiConsoleWrapper(TimeoutTestCase):
         proc = launch_app(automation_prefix=prefix)
         client = AutomationClient(prefix)
         try:
+            wait_for_wrapper_snapshot_ready(client)
             wait_for_active_instance(
-                lambda entry: entry.get("automation_prefix") == f"{prefix}_console",
+                lambda entry: entry.get("runtime_mode") == "console"
+                and entry.get("wrapper_parent_pid") == proc.pid
+                and str(entry.get("automation_prefix", "")).startswith(f"{prefix}_console"),
                 PIPELINE_TIMEOUT,
                 "hidden console runtime never appeared in the beacon",
             )
@@ -6481,7 +6484,9 @@ class TestGuiConsoleWrapper(TimeoutTestCase):
             self.assertEqual(client.ui_click("go")["status"], "ok")
 
             advanced_entry = wait_for_active_instance(
-                lambda entry: entry.get("automation_prefix") == f"{prefix}_console"
+                lambda entry: entry.get("runtime_mode") == "console"
+                and entry.get("wrapper_parent_pid") == proc.pid
+                and str(entry.get("automation_prefix", "")).startswith(f"{prefix}_console")
                 and entry.get("phase") in ("execution", "synthesis", "validation", "complete"),
                 PIPELINE_TIMEOUT,
                 "hidden console runtime never advanced past planning in the beacon",
@@ -7688,7 +7693,9 @@ class TestRealLaunchers(TimeoutTestCase):
     ]
 
     def _run_launcher(self, combo_index: int, preset_name: str, cli_names: list[str],
-                      extra_env: dict[str, str]):
+                      extra_env: dict[str, str], *,
+                      prompt: str = "Hi",
+                      post_check=None):
         """Shared logic: launch app, configure launcher, send 'Hi', verify progress."""
         if not any(shutil.which(n) for n in cli_names):
             self.skipTest(f"{preset_name} CLI not found in PATH")
@@ -7713,7 +7720,7 @@ class TestRealLaunchers(TimeoutTestCase):
             self.assertEqual(resp["status"], "ok", resp)
             recorder.capture("configured", controls=["prompt", "summary"])
 
-            client.ui_set_text("prompt", "Hi")
+            client.ui_set_text("prompt", prompt)
             self.assertEqual(client.send("ui_click", timeout=20.0, control="go")["status"], "ok")
             approve_trust_if_prompted(client, timeout=15.0)
             recorder.capture("after-go", controls=["chat_display", "summary"])
@@ -7758,6 +7765,8 @@ class TestRealLaunchers(TimeoutTestCase):
                 )
             except TimeoutError:
                 pass  # reaching execution is sufficient proof
+            if post_check is not None:
+                post_check(client)
             recorder.capture("final-state", controls=["chat_display", "terminal_meta", "terminal_rich", "summary"])
         finally:
             recorder.finalize(success=sys.exc_info()[0] is None)
@@ -7771,6 +7780,39 @@ class TestRealLaunchers(TimeoutTestCase):
     def test_real_codex_hi(self):
         """Real Codex CLI with prompt 'Hi'."""
         self._run_launcher(1, "codex", ["codex", "codex.cmd"], {})
+
+    def test_real_codex_simple_file_task(self):
+        """Real Codex CLI with a concrete write task against a temp project."""
+        project_dir = ensure_clean_dir(fixture_project_dir("_real_codex_simple_task"))
+        target = project_dir / "codex_visual_smoke.txt"
+
+        def _post_check(client):
+            deadline = time.time() + 45.0
+            while time.time() < deadline:
+                if target.exists():
+                    break
+                time.sleep(POLL_INTERVAL)
+            self.assertTrue(target.exists(), f"real Codex did not create {target}")
+            content = target.read_text(encoding="utf-8", errors="replace").strip()
+            self.assertEqual(content, "visual smoke ok")
+
+            summary = client.control_text("summary")
+            self.assertIn(str(target), summary)
+
+        try:
+            self._run_launcher(
+                1,
+                "codex",
+                ["codex", "codex.cmd"],
+                {"WIZARD_TEAM_APP_PROJECT_PATH": str(project_dir)},
+                prompt=(
+                    f"Create the file {target} . "
+                    "Its full contents must be exactly: visual smoke ok"
+                ),
+                post_check=_post_check,
+            )
+        finally:
+            shutil.rmtree(project_dir, ignore_errors=True)
 
     def test_real_gemini_hi(self):
         """Real Gemini CLI with prompt 'Hi'."""
