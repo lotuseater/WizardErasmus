@@ -1620,7 +1620,7 @@ TEST(SessionRestoreServiceTest,
     team_app::SessionRestoreService::RestoreData data;
     data.wf.run_mode = team_app::TeamRunMode::Simple;
     data.wf.phase = team_app::Phase::Validation;
-    data.wf.validation_result = "Fenrus approved the restored result.";
+    data.wf.validation_result = "VERDICT: PASS";
     data.wf.tree_agents = {
         {"erasmus", L"Erasmus", "leader", "done", {}},
         {"fenrus", L"Fenrus", "leader", "waiting", {}},
@@ -1637,7 +1637,7 @@ TEST(SessionRestoreServiceTest,
         .parse_validation_follow_up_task =
             [&parse_calls](std::string_view validation) {
                 ++parse_calls;
-                EXPECT_EQ(validation, "Fenrus approved the restored result.");
+                EXPECT_EQ(validation, "VERDICT: PASS");
                 return std::string{};
             },
         .ensure_validation_follow_up_indicator =
@@ -1657,7 +1657,7 @@ TEST(SessionRestoreServiceTest,
     EXPECT_EQ(parse_calls, 1);
     EXPECT_EQ(ensure_calls, 1);
     EXPECT_EQ(data.wf.validation_result,
-              "Fenrus approved the restored result.\nFOLLOW_UP: NONE");
+              "VERDICT: PASS\nFOLLOW_UP: NONE");
 }
 
 TEST(SessionRestoreServiceTest,
@@ -2508,7 +2508,7 @@ TEST(SessionRestoreServiceTest, ReplayRestoreSessionsExtractsCompletedRestoreFol
     team_app::SessionRestoreService service;
     team_app::SessionRestoreService::RestoreData data;
     data.wf.phase = team_app::Phase::Complete;
-    data.wf.validation_result = "Validation approved the delivery.";
+    data.wf.validation_result = "VERDICT: PASS";
 
     int parse_calls = 0;
     int ensure_calls = 0;
@@ -2521,13 +2521,13 @@ TEST(SessionRestoreServiceTest, ReplayRestoreSessionsExtractsCompletedRestoreFol
         .parse_validation_follow_up_task =
             [&parse_calls](std::string_view validation) {
                 ++parse_calls;
-                EXPECT_EQ(validation, "Validation approved the delivery.");
+                EXPECT_EQ(validation, "VERDICT: PASS");
                 return std::string("status after restore");
             },
         .ensure_validation_follow_up_indicator =
             [&ensure_calls](std::string validation, std::string_view follow_up) {
                 ++ensure_calls;
-                EXPECT_EQ(validation, "Validation approved the delivery.");
+                EXPECT_EQ(validation, "VERDICT: PASS");
                 EXPECT_EQ(follow_up, "status after restore");
                 return validation + "\nFOLLOW_UP: " + std::string(follow_up);
             },
@@ -2537,14 +2537,14 @@ TEST(SessionRestoreServiceTest, ReplayRestoreSessionsExtractsCompletedRestoreFol
     EXPECT_EQ(ensure_calls, 1);
     EXPECT_EQ(result.restored_follow_up_task, "status after restore");
     EXPECT_EQ(data.wf.validation_result,
-              "Validation approved the delivery.\nFOLLOW_UP: status after restore");
+              "VERDICT: PASS\nFOLLOW_UP: status after restore");
 }
 
 TEST(SessionRestoreServiceTest, ReplayRestoreSessionsNormalizesCompletedRestoreWithoutFollowUpTask) {
     team_app::SessionRestoreService service;
     team_app::SessionRestoreService::RestoreData data;
     data.wf.phase = team_app::Phase::Complete;
-    data.wf.validation_result = "Validation approved the delivery.";
+    data.wf.validation_result = "VERDICT: PASS";
 
     int parse_calls = 0;
     int ensure_calls = 0;
@@ -2557,13 +2557,13 @@ TEST(SessionRestoreServiceTest, ReplayRestoreSessionsNormalizesCompletedRestoreW
         .parse_validation_follow_up_task =
             [&parse_calls](std::string_view validation) {
                 ++parse_calls;
-                EXPECT_EQ(validation, "Validation approved the delivery.");
+                EXPECT_EQ(validation, "VERDICT: PASS");
                 return std::string{};
             },
         .ensure_validation_follow_up_indicator =
             [&ensure_calls](std::string validation, std::string_view follow_up) {
                 ++ensure_calls;
-                EXPECT_EQ(validation, "Validation approved the delivery.");
+                EXPECT_EQ(validation, "VERDICT: PASS");
                 EXPECT_TRUE(follow_up.empty());
                 return validation + "\nFOLLOW_UP: NONE";
             },
@@ -2573,14 +2573,14 @@ TEST(SessionRestoreServiceTest, ReplayRestoreSessionsNormalizesCompletedRestoreW
     EXPECT_EQ(ensure_calls, 1);
     EXPECT_TRUE(result.restored_follow_up_task.empty());
     EXPECT_EQ(data.wf.validation_result,
-              "Validation approved the delivery.\nFOLLOW_UP: NONE");
+              "VERDICT: PASS\nFOLLOW_UP: NONE");
 }
 
 TEST(SessionRestoreServiceTest, ReplayRestoreSessionsNormalizesFinishedValidationThenParsesFollowUp) {
     team_app::SessionRestoreService service;
     team_app::SessionRestoreService::RestoreData data;
     data.wf.phase = team_app::Phase::Validation;
-    data.wf.validation_result = "Validation approved the delivery.";
+    data.wf.validation_result = "VERDICT: PASS";
 
     int parse_calls = 0;
     int ensure_calls = 0;
@@ -2608,7 +2608,7 @@ TEST(SessionRestoreServiceTest, ReplayRestoreSessionsNormalizesFinishedValidatio
     EXPECT_EQ(ensure_calls, 1);
     EXPECT_EQ(result.restored_follow_up_task, "status after restore");
     EXPECT_EQ(data.wf.validation_result,
-              "Validation approved the delivery.\nFOLLOW_UP: status after restore");
+              "VERDICT: PASS\nFOLLOW_UP: status after restore");
 }
 
 TEST(SessionRestoreServiceTest, ReplayRestoreSessionsRecoversConcreteFollowUpTaskFromValidationSummary) {
@@ -2616,7 +2616,7 @@ TEST(SessionRestoreServiceTest, ReplayRestoreSessionsRecoversConcreteFollowUpTas
     team_app::SessionRestoreService::RestoreData data;
     data.wf.phase = team_app::Phase::Complete;
     data.wf.validation_result =
-        "Validation approved the delivery.\n"
+        "VERDICT: PASS\n"
         "FOLLOW_UP: status after restore";
 
     const auto result = service.replayRestoreSessions({
@@ -2631,7 +2631,7 @@ TEST(SessionRestoreServiceTest, ReplayRestoreSessionsRecoversConcreteFollowUpTas
 
     EXPECT_EQ(result.restored_follow_up_task, "status after restore");
     EXPECT_EQ(data.wf.validation_result,
-              "Validation approved the delivery.\n"
+              "VERDICT: PASS\n"
               "FOLLOW_UP: status after restore");
 }
 
@@ -2641,7 +2641,7 @@ TEST(SessionRestoreServiceTest,
     team_app::SessionRestoreService::RestoreData data;
     data.wf.phase = team_app::Phase::Complete;
     data.wf.validation_result =
-        "Validation approved the delivery.\n"
+        "VERDICT: PASS\n"
         "FOLLOW_UP | status after restore";
 
     const auto result = service.replayRestoreSessions({
@@ -2656,7 +2656,7 @@ TEST(SessionRestoreServiceTest,
 
     EXPECT_EQ(result.restored_follow_up_task, "status after restore");
     EXPECT_EQ(data.wf.validation_result,
-              "Validation approved the delivery.\n"
+              "VERDICT: PASS\n"
               "FOLLOW_UP | status after restore");
 }
 
@@ -2664,7 +2664,7 @@ TEST(SessionRestoreServiceTest, ReplayRestoreSessionsNormalizesCompletedValidati
     team_app::SessionRestoreService service;
     team_app::SessionRestoreService::RestoreData data;
     data.wf.phase = team_app::Phase::Complete;
-    data.wf.validation_result = "Validation approved the delivery.";
+    data.wf.validation_result = "VERDICT: PASS";
 
     const auto result = service.replayRestoreSessions({
         .data = data,
@@ -2678,8 +2678,83 @@ TEST(SessionRestoreServiceTest, ReplayRestoreSessionsNormalizesCompletedValidati
 
     EXPECT_TRUE(result.restored_follow_up_task.empty());
     EXPECT_EQ(data.wf.validation_result,
-              "Validation approved the delivery.\n"
+              "VERDICT: PASS\n"
               "FOLLOW_UP: NONE");
+}
+
+TEST(SessionRestoreServiceTest,
+     ReplayRestoreSessionsReopensCompletedRunWhenArchivedValidationHasNoExplicitPassVerdict) {
+    team_app::SessionRestoreService service;
+    team_app::SessionRestoreService::RestoreData data;
+    data.wf.phase = team_app::Phase::Complete;
+    data.wf.run_mode = team_app::TeamRunMode::Simple;
+    data.wf.simple_execution_agent = "erasmus";
+    data.wf.simple_supervisor_agent = "fenrus";
+    data.wf.synthesis_agent_id = "erasmus";
+    data.wf.validation_agent_id = "fenrus";
+    data.wf.synthesis_result = "Partial note.";
+    data.wf.last_completed_response["erasmus"] = "Partial note.";
+    data.wf.last_completed_response["fenrus"] =
+        "I reviewed the result and it is still incomplete.\n"
+        "FOLLOW_UP: NONE";
+    data.wf.tree_agents = {
+        {"erasmus", L"Erasmus", "leader", "complete", {}},
+        {"fenrus", L"Fenrus", "leader", "complete", {}},
+    };
+
+    const auto result = service.replayRestoreSessions({
+        .data = data,
+        .current_tick_ms = 12345,
+        .restore_runtime_session = nullptr,
+        .resolve_agent_id_for_session = nullptr,
+        .is_recoverable_failed_turn = nullptr,
+        .parse_validation_follow_up_task = parseValidationFollowUpTask,
+        .ensure_validation_follow_up_indicator = ensureValidationFollowUpIndicator,
+    });
+
+    EXPECT_TRUE(result.normalized_phase_on_restore);
+    EXPECT_EQ(data.wf.phase, team_app::Phase::Execution);
+    ASSERT_TRUE(data.wf.pending_agent_resumes.contains("erasmus"));
+    EXPECT_EQ(data.wf.pending_agent_resumes["erasmus"].tag, "validation-rework-erasmus");
+    EXPECT_TRUE(data.wf.validation_result.empty());
+}
+
+TEST(SessionRestoreServiceTest,
+     ReplayRestoreSessionsReopensCompletedRunWhenValidationResultHasNoExplicitPassVerdict) {
+    team_app::SessionRestoreService service;
+    team_app::SessionRestoreService::RestoreData data;
+    data.wf.phase = team_app::Phase::Complete;
+    data.wf.run_mode = team_app::TeamRunMode::Simple;
+    data.wf.simple_execution_agent = "erasmus";
+    data.wf.simple_supervisor_agent = "fenrus";
+    data.wf.synthesis_agent_id = "erasmus";
+    data.wf.validation_agent_id = "fenrus";
+    data.wf.synthesis_result = "Executor draft that still needs revision.";
+    data.wf.validation_result =
+        "Using `review-to-findings` for this turn because the task is to validate a repo-grounded assessment.\n"
+        "The produced artifacts are still incomplete and need a rework pass before the run can finish.\n"
+        "FOLLOW_UP: NONE";
+    data.wf.last_completed_response["erasmus"] = data.wf.synthesis_result;
+    data.wf.tree_agents = {
+        {"erasmus", L"Erasmus", "leader", "complete", {}},
+        {"fenrus", L"Fenrus", "leader", "complete", {}},
+    };
+
+    const auto result = service.replayRestoreSessions({
+        .data = data,
+        .current_tick_ms = 12345,
+        .restore_runtime_session = nullptr,
+        .resolve_agent_id_for_session = nullptr,
+        .is_recoverable_failed_turn = nullptr,
+        .parse_validation_follow_up_task = parseValidationFollowUpTask,
+        .ensure_validation_follow_up_indicator = ensureValidationFollowUpIndicator,
+    });
+
+    EXPECT_TRUE(result.normalized_phase_on_restore);
+    EXPECT_EQ(data.wf.phase, team_app::Phase::Execution);
+    ASSERT_TRUE(data.wf.pending_agent_resumes.contains("erasmus"));
+    EXPECT_EQ(data.wf.pending_agent_resumes["erasmus"].tag, "validation-rework-erasmus");
+    EXPECT_TRUE(data.wf.validation_result.empty());
 }
 
 TEST(SessionRestoreServiceTest,

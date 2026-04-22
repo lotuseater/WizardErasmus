@@ -4,6 +4,14 @@
 
 namespace team_app {
 
+std::string buildDefaultGuiAutomationPrefix(unsigned int wrapper_pid) {
+    return "_auto_gui_" + std::to_string(wrapper_pid);
+}
+
+std::string buildDefaultConsoleAutomationPrefix(unsigned int console_pid) {
+    return "_console_" + std::to_string(console_pid);
+}
+
 std::string buildWrapperConsoleAutomationPrefix(const std::string& wrapper_automation_prefix,
                                                 unsigned int wrapper_pid) {
     const std::string trimmed = trimCopy(wrapper_automation_prefix);

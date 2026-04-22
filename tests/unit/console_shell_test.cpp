@@ -697,6 +697,137 @@ TEST(ConsoleShellTest, RestoreSessionFromPathKeepsSavedTerminalSelectionDuringAu
     std::filesystem::remove_all(temp_root, ec);
 }
 
+TEST(ConsoleShellTest, RestoreSessionFromPathReopensAmbiguousCompletedValidationIntoRework) {
+    auto host = std::make_unique<RecordingRestoreHost>();
+    RecordingRestoreHost* host_ptr = host.get();
+    team_app::ConsoleShell shell(std::move(host));
+
+    std::filesystem::path temp_root =
+        std::filesystem::temp_directory_path() / "wizard_team_app_console_restore_reopen_validation_test";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_root, ec);
+    std::filesystem::create_directories(temp_root, ec);
+    ASSERT_FALSE(ec);
+
+    const std::filesystem::path state_path = temp_root / "session_restore.json";
+    const nlohmann::json state = {
+        {"session_id", "archived-ambiguous-complete"},
+        {"session_title", "Archived ambiguous complete"},
+        {"current_task", "Reopen the archived run when validation never returned a pass verdict."},
+        {"target_project_path", "C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos"},
+        {"phase", "complete"},
+        {"team_mode", "simple"},
+        {"simple_execution_agent", "erasmus"},
+        {"simple_supervisor_agent", "fenrus"},
+        {"synthesis_agent_id", "erasmus"},
+        {"validation_agent_id", "fenrus"},
+        {"last_completed_response", {
+            {"erasmus", "Executor draft that still needs revision."},
+            {"fenrus",
+             "Using `review-to-findings` for this turn because the task is to validate a repo-grounded assessment.\n"
+             "The produced artifacts are still incomplete and need a rework pass before the run can finish."},
+        }},
+        {"tree_agents", nlohmann::json::array({
+            {
+                {"id", "erasmus"},
+                {"label", "Erasmus"},
+                {"role", "leader"},
+                {"status", "complete"},
+                {"children", nlohmann::json::array()},
+            },
+            {
+                {"id", "fenrus"},
+                {"label", "Fenrus"},
+                {"role", "leader"},
+                {"status", "complete"},
+                {"children", nlohmann::json::array()},
+            },
+        })},
+    };
+    std::ofstream out(state_path);
+    out << state.dump(2);
+    out.close();
+
+    shell.processCommand("restore " + state_path.string());
+
+    ASSERT_EQ(host_ptr->created_states.size(), 1u);
+    EXPECT_EQ(host_ptr->created_states[0].value("id", std::string{}), "erasmus");
+    EXPECT_EQ(host_ptr->created_states[0].value("role", std::string{}), "leader");
+    EXPECT_EQ(shell.wf_.phase, team_app::Phase::Execution);
+    EXPECT_TRUE(team_app::trimCopy(shell.wf_.validation_result).empty());
+    ASSERT_TRUE(shell.wf_.pending_agent_resumes.empty());
+
+    std::filesystem::remove_all(temp_root, ec);
+}
+
+TEST(ConsoleShellTest, RestoreSessionFromPathReopensCompletedValidationResultWithoutExplicitPassVerdict) {
+    auto host = std::make_unique<RecordingRestoreHost>();
+    RecordingRestoreHost* host_ptr = host.get();
+    team_app::ConsoleShell shell(std::move(host));
+
+    std::filesystem::path temp_root =
+        std::filesystem::temp_directory_path() / "wizard_team_app_console_restore_validation_result_reopen_test";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_root, ec);
+    std::filesystem::create_directories(temp_root, ec);
+    ASSERT_FALSE(ec);
+
+    const std::filesystem::path state_path = temp_root / "session_restore.json";
+    const nlohmann::json state = {
+        {"session_id", "archived-complete-validation-result"},
+        {"session_title", "Archived complete validation result"},
+        {"current_task", "Reopen the archived run when stored validation text never returned an explicit pass verdict."},
+        {"target_project_path", "C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos"},
+        {"phase", "complete"},
+        {"team_mode", "simple"},
+        {"simple_execution_agent", "erasmus"},
+        {"simple_supervisor_agent", "fenrus"},
+        {"synthesis_agent_id", "erasmus"},
+        {"validation_agent_id", "fenrus"},
+        {"synthesis_result", "Executor draft that still needs revision."},
+        {"validation_result",
+         "Using `review-to-findings` for this turn because the task is to validate a repo-grounded assessment.\n"
+         "The produced artifacts are still incomplete and need a rework pass before the run can finish.\n"
+         "FOLLOW_UP: NONE"},
+        {"last_completed_response", {
+            {"erasmus", "Executor draft that still needs revision."},
+            {"fenrus",
+             "Using `review-to-findings` for this turn because the task is to validate a repo-grounded assessment.\n"
+             "The produced artifacts are still incomplete and need a rework pass before the run can finish."},
+        }},
+        {"tree_agents", nlohmann::json::array({
+            {
+                {"id", "erasmus"},
+                {"label", "Erasmus"},
+                {"role", "leader"},
+                {"status", "complete"},
+                {"children", nlohmann::json::array()},
+            },
+            {
+                {"id", "fenrus"},
+                {"label", "Fenrus"},
+                {"role", "leader"},
+                {"status", "complete"},
+                {"children", nlohmann::json::array()},
+            },
+        })},
+    };
+    std::ofstream out(state_path);
+    out << state.dump(2);
+    out.close();
+
+    shell.processCommand("restore " + state_path.string());
+
+    ASSERT_EQ(host_ptr->created_states.size(), 1u);
+    EXPECT_EQ(host_ptr->created_states[0].value("id", std::string{}), "erasmus");
+    EXPECT_EQ(host_ptr->created_states[0].value("role", std::string{}), "leader");
+    EXPECT_EQ(shell.wf_.phase, team_app::Phase::Execution);
+    EXPECT_TRUE(team_app::trimCopy(shell.wf_.validation_result).empty());
+    EXPECT_TRUE(shell.wf_.pending_agent_resumes.empty());
+
+    std::filesystem::remove_all(temp_root, ec);
+}
+
 TEST(ConsoleShellTest, AutomaticResumeSkipsManualPendingResumes) {
     auto host = std::make_unique<RecordingRestoreHost>();
     RecordingRestoreHost* host_ptr = host.get();

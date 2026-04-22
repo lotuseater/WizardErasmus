@@ -1,6 +1,7 @@
 #include "console_shell.h"
 
 #include "app_window_followup_internal.h"
+#include "console_wrapper_cleanup.h"
 #include "launch_profile_utils.h"
 #include "local_environment_note.h"
 #include "platform_utils.h"
@@ -322,6 +323,15 @@ int ConsoleShell::run(int argc, char** argv) {
     running_ = true;
     if (const char* env = std::getenv("WIZARD_TEAM_APP_HEADLESS_PROMPTS")) {
         headless_prompts_ = std::string_view(env) == "1";
+    }
+    if (const char* env = std::getenv("WIZARD_TEAM_APP_AUTOMATION_PREFIX")) {
+        const std::string configured = trimCopy(std::string(env));
+        if (!configured.empty()) {
+            automation_prefix_ = configured;
+        }
+    } else if (trimCopy(automation_prefix_).empty() || trimCopy(automation_prefix_) == "_console") {
+        automation_prefix_ = team_app::buildDefaultConsoleAutomationPrefix(
+            currentProcessIdPortable());
     }
 
     // Capture the automation-mode signal from the inherited environment BEFORE
@@ -2503,6 +2513,7 @@ void ConsoleShell::onValidationDone(const std::string& response) {
     if (verdict == ValidationVerdict::Fail || verdict == ValidationVerdict::Unknown) {
         wf_.validation_result = response;
         syncPrint("[validation] Failed — requesting revisions.");
+        ctrl_.requestValidationRework(ctrl_.validationAgentId(), response);
         return;
     }
 

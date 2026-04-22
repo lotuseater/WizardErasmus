@@ -1066,6 +1066,14 @@ std::wstring AppWindow::buildTerminalMetaText(const std::string& agent_id) const
     if (!trimCopy(status_reason).empty() && status_reason != "none") {
         meta += L"  |  reason: " + utf8ToWideLocal(ellipsizeUtf8(status_reason, 120));
     }
+    const auto completed_it = wf_.last_completed_response.find(agent_id);
+    if (!latestProcessForAgent(agent_id) &&
+        derivedVisibleStatus(agent_id) == "supervising" &&
+        completed_it != wf_.last_completed_response.end() &&
+        !trimCopy(completed_it->second).empty()) {
+        meta +=
+            L"\nShowing the last completed leader transcript while active worker lanes continue.";
+    }
     return meta;
 }
 

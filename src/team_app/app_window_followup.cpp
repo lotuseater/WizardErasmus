@@ -300,34 +300,40 @@ std::vector<std::filesystem::path> historyBootstrapPaths() {
 }  // namespace
 
 ValidationVerdict parseValidationVerdict(std::string text) {
-    text = toLowerCopy(std::move(text));
-    if (text.find("verdict: pass with notes") != std::string::npos) {
-        return ValidationVerdict::PassWithNotes;
-    }
-    if (text.find("verdict: fail") != std::string::npos) {
-        return ValidationVerdict::Fail;
-    }
-    if (text.find("verdict: pass") != std::string::npos) {
-        return ValidationVerdict::Pass;
-    }
-    auto has_word = [&](const std::string& word) {
-        size_t pos = 0;
-        while ((pos = text.find(word, pos)) != std::string::npos) {
-            bool left_ok = (pos == 0) || !std::isalnum(static_cast<unsigned char>(text[pos - 1]));
-            size_t end = pos + word.size();
-            bool right_ok = (end >= text.size()) || !std::isalnum(static_cast<unsigned char>(text[end]));
-            if (left_ok && right_ok) {
-                return true;
-            }
-            pos = end;
+    std::istringstream in{ std::move(text) };
+    std::string line;
+    while (std::getline(in, line)) {
+        const std::string trimmed = trimCopy(line);
+        if (trimmed.empty()) {
+            continue;
         }
-        return false;
-    };
-    if (has_word("passed") || has_word("pass") || has_word("approved") || has_word("validated")) {
-        return ValidationVerdict::Pass;
-    }
-    if (has_word("fail") || has_word("failed") || has_word("rejected")) {
-        return ValidationVerdict::Fail;
+
+        std::string key;
+        std::string detail;
+        size_t split = trimmed.find(':');
+        if (split == std::string::npos) {
+            split = trimmed.find('|');
+        }
+        if (split != std::string::npos) {
+            key = toLowerCopy(trimCopy(trimmed.substr(0, split)));
+            detail = toLowerCopy(trimCopy(trimmed.substr(split + 1)));
+        } else {
+            detail = toLowerCopy(trimCopy(trimmed));
+        }
+
+        if (!key.empty() && key != "verdict") {
+            continue;
+        }
+
+        if (detail == "pass with notes") {
+            return ValidationVerdict::PassWithNotes;
+        }
+        if (detail == "fail") {
+            return ValidationVerdict::Fail;
+        }
+        if (detail == "pass") {
+            return ValidationVerdict::Pass;
+        }
     }
     return ValidationVerdict::Unknown;
 }

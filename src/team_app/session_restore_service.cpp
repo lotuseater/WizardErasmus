@@ -1,5 +1,6 @@
 #include "session_restore_service.h"
 
+#include "app_window_followup_internal.h"
 #include "local_environment_note.h"
 #include "task_project_path.h"
 #include "team_prompt_builder.h"
@@ -1955,9 +1956,16 @@ SessionRestoreService::ReplayRestoreResult SessionRestoreService::replayRestoreS
         }
     }
 
-    auto reopen_failed_validation = [&]() {
-        if (wf.validation_result.empty() ||
-            !responseRequestsRevision(wf.validation_result, "verdict: pass", "verdict: fail")) {
+    auto reopen_non_passing_validation = [&](std::string validation_feedback,
+                                             std::string detail) {
+        const std::string trimmed_feedback = trimCopy(validation_feedback);
+        if (trimmed_feedback.empty()) {
+            return false;
+        }
+
+        const ValidationVerdict verdict = parseValidationVerdict(trimmed_feedback);
+        if (verdict == ValidationVerdict::Pass ||
+            verdict == ValidationVerdict::PassWithNotes) {
             return false;
         }
 
@@ -1980,7 +1988,6 @@ SessionRestoreService::ReplayRestoreResult SessionRestoreService::replayRestoreS
             wf.worker_finished[rework_agent] = false;
         }
 
-        const std::string validation_feedback = wf.validation_result;
         const std::string previous_result =
             (wf.run_mode == TeamRunMode::Full || trimCopy(wf.synthesis_result).empty())
                 ? wf.synthesis_result
@@ -1992,9 +1999,9 @@ SessionRestoreService::ReplayRestoreResult SessionRestoreService::replayRestoreS
         wf.pending_agent_resumes.erase(rework_agent);
 
         PendingResume resume;
-        resume.prompt = buildValidationReworkPrompt(wf, rework_agent, previous_result, validation_feedback);
+        resume.prompt = buildValidationReworkPrompt(wf, rework_agent, previous_result, trimmed_feedback);
         resume.tag = "validation-rework-" + rework_agent;
-        resume.detail = "Fenrus requested revisions before the run can finish.";
+        resume.detail = std::move(detail);
         resume.automatic_retry = true;
         resume.queued_tick = context.current_tick_ms;
         resume.next_retry_tick = 0;
@@ -2013,7 +2020,37 @@ SessionRestoreService::ReplayRestoreResult SessionRestoreService::replayRestoreS
         return true;
     };
 
-    if (reopen_failed_validation()) {
+    if (reopen_non_passing_validation(
+            wf.validation_result,
+            "Restored validation did not contain an explicit passing verdict.")) {
+        return result;
+    }
+
+    auto reopen_ambiguous_completed_validation = [&]() {
+        if (wf.phase != Phase::Complete || !trimCopy(wf.validation_result).empty()) {
+            return false;
+        }
+
+        std::string reviewer_id = trimCopy(wf.validation_agent_id);
+        if (reviewer_id.empty()) {
+            reviewer_id = "fenrus";
+        }
+        auto review_it = wf.last_completed_response.find(reviewer_id);
+        if (review_it == wf.last_completed_response.end()) {
+            return false;
+        }
+
+        const std::string review_text = trimCopy(review_it->second);
+        if (review_text.empty()) {
+            return false;
+        }
+
+        return reopen_non_passing_validation(
+            review_text,
+            "Restored completion lacked an explicit passing validation verdict.");
+    };
+
+    if (reopen_ambiguous_completed_validation()) {
         return result;
     }
 
@@ -2048,7 +2085,9 @@ SessionRestoreService::ReplayRestoreResult SessionRestoreService::replayRestoreS
 
     if (wf.phase == Phase::Validation &&
         !wf.validation_result.empty() &&
-        wf.pending_agent_resumes.empty()) {
+        wf.pending_agent_resumes.empty() &&
+        parseValidationVerdict(wf.validation_result) != ValidationVerdict::Unknown &&
+        parseValidationVerdict(wf.validation_result) != ValidationVerdict::Fail) {
         wf.phase = Phase::Complete;
         wf.oversight_round = 0;
         for (TreeAgent& agent : wf.tree_agents) {

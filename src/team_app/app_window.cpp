@@ -3396,6 +3396,15 @@ void AppWindow::paintChrome(HDC hdc, const RECT& rc) const {
 
 void AppWindow::onCreate(HWND hwnd) {
     hwnd_ = hwnd;
+    if (const char* env = std::getenv("WIZARD_TEAM_APP_AUTOMATION_PREFIX")) {
+        const std::string configured = trimCopy(std::string(env));
+        if (!configured.empty()) {
+            automation_prefix_ = configured;
+        }
+    } else if (trimCopy(automation_prefix_).empty() || trimCopy(automation_prefix_) == "_auto") {
+        automation_prefix_ = team_app::buildDefaultGuiAutomationPrefix(
+            currentProcessIdPortable());
+    }
     AllowDarkModeForWindow(hwnd);
     app_icon_small_ = static_cast<HICON>(LoadImageW(
         reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(hwnd, GWLP_HINSTANCE)),

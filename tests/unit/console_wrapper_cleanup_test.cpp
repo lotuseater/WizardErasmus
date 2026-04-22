@@ -2,6 +2,14 @@
 
 #include "team_app/console_wrapper_cleanup.h"
 
+TEST(ConsoleWrapperCleanupTest, BuildsUniqueGuiDefaultPrefix) {
+    EXPECT_EQ(team_app::buildDefaultGuiAutomationPrefix(26572), "_auto_gui_26572");
+}
+
+TEST(ConsoleWrapperCleanupTest, BuildsUniqueConsoleDefaultPrefix) {
+    EXPECT_EQ(team_app::buildDefaultConsoleAutomationPrefix(26572), "_console_26572");
+}
+
 TEST(ConsoleWrapperCleanupTest, BuildsUniquePerWrapperConsolePrefix) {
     EXPECT_EQ(team_app::buildWrapperConsoleAutomationPrefix("_auto", 26572),
               "_auto_console_26572");
