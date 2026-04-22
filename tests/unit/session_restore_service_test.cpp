@@ -565,6 +565,98 @@ TEST(SessionRestoreServiceTest, LoadRestoreStateResetsExhaustedRetryStateOnResta
     EXPECT_EQ(resume.next_retry_tick, 0u);
 }
 
+TEST(SessionRestoreServiceTest, LoadRestoreStateDropsCrossProjectPendingResumesAndRuntimeSessions) {
+    const auto dir = uniqueTempDir("wizard_restore_cross_project_sanitize");
+    const auto state_path = dir / "session_restore.json";
+
+    const json payload = {
+        {"session_id", "restore-cross-project"},
+        {"current_task", "see C:\\Users\\Oleh\\Documents\\GitHub\\Serial_to_Google_Doc_topdown"},
+        {"target_project_path", "C:\\Users\\Oleh\\Documents\\GitHub\\Serial_to_Google_Doc_topdown"},
+        {"phase", "execution"},
+        {"team_mode", "full"},
+        {"tree_agents", json::array({
+            {{"id", "erasmus"},
+             {"label", "Erasmus"},
+             {"role", "leader"},
+             {"status", "supervising"},
+             {"children", json::array({
+                 {{"id", "worker-1"},
+                  {"label", "Worker 1"},
+                  {"role", "worker"},
+                  {"status", "working"},
+                  {"children", json::array()}}
+             })}},
+            {{"id", "fenrus"},
+             {"label", "Fenrus"},
+             {"role", "leader"},
+             {"status", "supervising"},
+             {"children", json::array()}}
+        })},
+        {"pending_agent_resumes", {
+            {"worker-1", {
+                {"prompt",
+                 "Project path: C:\\Users\\Oleh\\Documents\\GitHub\\Serial_to_Google_Doc_topdown\nDo Serial work"},
+                {"tag", "worker-1-task-1"}
+            }},
+            {"worker-2", {
+                {"prompt",
+                 "Project path: C:\\Users\\Oleh\\Documents\\GitHub\\SlavaTask\nDo Slava work"},
+                {"tag", "worker-2-task-1"}
+            }}
+        }},
+        {"processes", json::array({
+            {
+                {"id", "worker-1-session"},
+                {"role", "worker"},
+                {"label", "Worker 1"},
+                {"working_directory", "C:\\Users\\Oleh\\Documents\\GitHub\\Serial_to_Google_Doc_topdown"},
+                {"current_run_task", {
+                    {"prompt",
+                     "Project path: C:\\Users\\Oleh\\Documents\\GitHub\\Serial_to_Google_Doc_topdown\nDo Serial worker work"},
+                    {"tag", "worker-1-task-2"}
+                }}
+            },
+            {
+                {"id", "worker-2-session"},
+                {"role", "worker"},
+                {"label", "Worker 2"},
+                {"working_directory", "C:\\Users\\Oleh\\Documents\\GitHub\\SlavaTask"},
+                {"current_run_task", {
+                    {"prompt",
+                     "Project path: C:\\Users\\Oleh\\Documents\\GitHub\\SlavaTask\nDo Slava worker work"},
+                    {"tag", "worker-2-task-2"}
+                }}
+            }
+        })}
+    };
+
+    std::ofstream output(state_path, std::ios::binary);
+    output << payload.dump();
+    output.close();
+
+    team_app::SessionRestoreService service;
+    const auto restored = service.loadRestoreState({
+        .state_path = state_path,
+        .fallback_session_id = "fallback-session",
+        .current_tick_ms = 1234,
+        .derive_session_title =
+            [](const std::string& task, const std::string&) {
+                return task;
+            },
+        .launch_profile_from_json = launchProfileFromJsonForTest,
+    });
+
+    ASSERT_TRUE(restored.has_value());
+    EXPECT_TRUE(restored->wf.pending_agent_resumes.contains("worker-1"));
+    EXPECT_FALSE(restored->wf.pending_agent_resumes.contains("worker-2"));
+    ASSERT_EQ(restored->session_states.size(), 1u);
+    EXPECT_EQ(restored->session_states.front().value("working_directory", std::string{}),
+              "C:\\Users\\Oleh\\Documents\\GitHub\\Serial_to_Google_Doc_topdown");
+
+    std::filesystem::remove_all(dir);
+}
+
 TEST(SessionRestoreServiceTest, LoadRestoreStateReclassifiesStaleRunningSnapshotAsAbrupt) {
     const auto dir = uniqueTempDir("wizard_session_restore_running");
     const auto state_path = dir / "session_restore.json";

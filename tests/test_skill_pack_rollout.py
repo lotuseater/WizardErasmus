@@ -120,6 +120,36 @@ class SkillPackRolloutTests(unittest.TestCase):
         self.assertEqual(statuses["resume-interrupted-work"], "missing")
         self.assertIn("extra-skill", summary["extra_global"])
 
+    def test_repo_skill_pack_validates_real_repo_skills(self):
+        repo_skill_dirs = wizard_tool_rollout._resolve_skill_dirs(ROOT / "skills")
+        self.assertTrue(repo_skill_dirs)
+        self.assertIn("visual-app-inspector", {skill_dir.name for skill_dir in repo_skill_dirs})
+
+        errors: list[str] = []
+        for skill_dir in repo_skill_dirs:
+            errors.extend(wizard_tool_rollout._validate_skill_dir(skill_dir))
+
+        self.assertEqual(errors, [])
+
+    def test_install_real_repo_skill_pack_into_temp_global_dir(self):
+        repo_skill_dirs = wizard_tool_rollout._resolve_skill_dirs(ROOT / "skills")
+        self.assertTrue(repo_skill_dirs)
+
+        result = wizard_tool_rollout.install_skill_pack(
+            argparse.Namespace(
+                repo_skills_dir=str(ROOT / "skills"),
+                global_skills_dir=str(self.global_skills),
+                state_path=str(self.state_path),
+            )
+        )
+
+        self.assertEqual(result, 0)
+        self.assertTrue((self.global_skills / "visual-app-inspector" / "SKILL.md").exists())
+
+        summary = wizard_tool_rollout._compare_skill_pack(ROOT / "skills", self.global_skills)
+        self.assertEqual(summary["missing_count"], 0)
+        self.assertEqual(summary["drift_count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

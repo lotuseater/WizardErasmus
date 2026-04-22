@@ -48,8 +48,77 @@ bool isRestorableRuntimeSessionState(const json& session_state) {
     return (session_state.contains("current_run_task") &&
             session_state["current_run_task"].is_object()) ||
            (session_state.contains("failed_run") &&
-            session_state["failed_run"].is_object()) ||
+           session_state["failed_run"].is_object()) ||
            hasRestorableQueuedTasks(session_state);
+}
+
+std::string projectPathKey(std::string_view raw_path) {
+    const std::string trimmed = trimCopy(std::string(raw_path));
+    if (trimmed.empty()) {
+        return {};
+    }
+    return normalizedPathKeyPortable(std::filesystem::path(trimmed));
+}
+
+bool matchesRestoreProject(std::string_view restore_project_key,
+                           std::string_view candidate_path) {
+    const std::string candidate_key = projectPathKey(candidate_path);
+    return candidate_key.empty() || candidate_key == restore_project_key;
+}
+
+std::string inferProjectPathFromPrompt(const json& prompt_holder) {
+    if (!prompt_holder.is_object()) {
+        return {};
+    }
+    return inferTaskProjectPath(prompt_holder.value("prompt", std::string{}));
+}
+
+bool pendingResumeBelongsToRestoreProject(const json& resume_state,
+                                          std::string_view restore_project_key) {
+    if (restore_project_key.empty()) {
+        return true;
+    }
+    const std::string inferred = inferTaskProjectPath(
+        resume_state.value("prompt", std::string{}));
+    return inferred.empty() || projectPathKey(inferred) == restore_project_key;
+}
+
+bool runtimeSessionBelongsToRestoreProject(const json& session_state,
+                                           std::string_view restore_project_key) {
+    if (restore_project_key.empty()) {
+        return true;
+    }
+    if (session_state.is_object()) {
+        if (!matchesRestoreProject(
+                restore_project_key,
+                session_state.value("working_directory", std::string{}))) {
+            return false;
+        }
+        if (session_state.contains("launch_profile") && session_state["launch_profile"].is_object()) {
+            if (!matchesRestoreProject(
+                    restore_project_key,
+                    session_state["launch_profile"].value("cwd", std::string{}))) {
+                return false;
+            }
+        }
+        for (const char* key : {"current_run_task", "failed_run"}) {
+            if (session_state.contains(key) && session_state[key].is_object()) {
+                const std::string inferred = inferProjectPathFromPrompt(session_state[key]);
+                if (!inferred.empty() && projectPathKey(inferred) != restore_project_key) {
+                    return false;
+                }
+            }
+        }
+        if (session_state.contains("queued_tasks") && session_state["queued_tasks"].is_array()) {
+            for (const auto& queued : session_state["queued_tasks"]) {
+                const std::string inferred = inferProjectPathFromPrompt(queued);
+                if (!inferred.empty() && projectPathKey(inferred) != restore_project_key) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
 }
 
 std::string restoredWorkerStatusFor(const TeamWorkflowState& wf, const std::string& worker_id) {
@@ -1491,6 +1560,7 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
     wf.target_project_path = inferTaskProjectPath(
         wf.current_task_utf8,
         payload.value("target_project_path", std::string{}));
+    const std::string restore_project_key = projectPathKey(wf.target_project_path);
     wf.local_environment_note = payload.value("local_environment_note", std::string{});
     if (!wf.target_project_path.empty()) {
         const std::string detected_note =
@@ -1838,6 +1908,9 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
         for (auto it = payload["pending_agent_resumes"].begin();
              it != payload["pending_agent_resumes"].end();
              ++it) {
+            if (!pendingResumeBelongsToRestoreProject(it.value(), restore_project_key)) {
+                continue;
+            }
             PendingResume resume;
             resume.prompt = it.value().value("prompt", std::string{});
             resume.tag = it.value().value("tag", std::string{});
@@ -1874,6 +1947,9 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
     if (payload.contains("processes") && payload["processes"].is_array()) {
         data.session_states.reserve(payload["processes"].size());
         for (const auto& item : payload["processes"]) {
+            if (!runtimeSessionBelongsToRestoreProject(item, restore_project_key)) {
+                continue;
+            }
             data.session_states.push_back(item);
         }
     }

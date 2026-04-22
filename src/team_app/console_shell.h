@@ -28,6 +28,7 @@ public:
     int run(int argc, char** argv);
     void processCommand(const std::string& line);
     void resetStateForFreshTask();
+    void runPeriodicOversightIfDue(unsigned long long now_tick);
 
 private:
     // ── Command handlers ─────────────────────────────────────────
@@ -286,6 +287,7 @@ private:
     // poller so we don't hammer agent inspection every 100 ms. Tick is
     // steady-clock ms; 0 means "hasn't run yet".
     unsigned long long last_stall_recovery_tick_ = 0;
+    unsigned long long last_oversight_tick_ = 0;
 };
 
 } // namespace team_app

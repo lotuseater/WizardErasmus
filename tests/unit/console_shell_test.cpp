@@ -592,6 +592,91 @@ TEST(ConsoleShellTest, RestoreSessionFromPathReplaysSavedRuntimeSessions) {
     std::filesystem::remove_all(temp_root, ec);
 }
 
+TEST(ConsoleShellTest, RestoreSessionFromPathClearsPreviouslyLiveRuntimeSessionsBeforeReplay) {
+    auto host = std::make_unique<RecordingRestoreHost>();
+    RecordingRestoreHost* host_ptr = host.get();
+    team_app::ConsoleShell shell(std::move(host));
+
+    team_app::runtime::SessionCreateRequest stale_request;
+    stale_request.id = "worker-2";
+    stale_request.role = "worker";
+    stale_request.working_directory = "C:\\Users\\Oleh\\Documents\\GitHub\\SlavaTask";
+    auto stale_opened = host_ptr->createSession(stale_request);
+    ASSERT_NE(stale_opened.session, nullptr);
+    ASSERT_NE(host_ptr->findLatestSessionByPrefix("worker-2"), nullptr);
+
+    std::filesystem::path temp_root =
+        std::filesystem::temp_directory_path() / "wizard_team_app_console_restore_clears_stale_sessions_test";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_root, ec);
+    std::filesystem::create_directories(temp_root, ec);
+    ASSERT_FALSE(ec);
+
+    const std::filesystem::path state_path = temp_root / "session_restore.json";
+    const nlohmann::json state = {
+        {"session_id", "serial-runtime-session"},
+        {"session_title", "Serial runtime session"},
+        {"current_task", "Review Serial GUI behavior."},
+        {"target_project_path", "C:\\Users\\Oleh\\Documents\\GitHub\\Serial_to_Google_Doc_topdown"},
+        {"phase", "execution"},
+        {"team_mode", "full"},
+        {"workers_launched", true},
+        {"active_worker_count", 1},
+        {"tree_agents", nlohmann::json::array({
+            {
+                {"id", "erasmus"},
+                {"label", "Erasmus"},
+                {"role", "leader"},
+                {"status", "supervising"},
+                {"children", nlohmann::json::array({
+                    {
+                        {"id", "worker-1"},
+                        {"label", "Worker 1"},
+                        {"role", "worker"},
+                        {"status", "working"},
+                        {"children", nlohmann::json::array()},
+                    }
+                })}
+            },
+            {
+                {"id", "fenrus"},
+                {"label", "Fenrus"},
+                {"role", "leader"},
+                {"status", "supervising"},
+                {"children", nlohmann::json::array()},
+            }
+        })},
+        {"processes", nlohmann::json::array({
+            {
+                {"id", "worker-1-session"},
+                {"role", "worker"},
+                {"label", "Worker 1"},
+                {"working_directory", "C:\\Users\\Oleh\\Documents\\GitHub\\Serial_to_Google_Doc_topdown"},
+                {"current_run_task", {
+                    {"prompt", "Do Serial worker work"},
+                    {"tag", "worker-1-task-1"}
+                }}
+            }
+        })}
+    };
+    std::ofstream out(state_path);
+    out << state.dump(2);
+    out.close();
+
+    shell.processCommand("restore " + state_path.string());
+
+    ASSERT_EQ(host_ptr->restored_states.size(), 1u);
+    EXPECT_EQ(host_ptr->restored_states[0].value("id", std::string{}), "worker-1-session");
+    EXPECT_EQ(host_ptr->allSessions().size(), 1u);
+    EXPECT_EQ(host_ptr->findLatestSessionByPrefix("worker-2"), nullptr);
+    auto* serial_session = host_ptr->findLatestSessionByPrefix("worker-1");
+    ASSERT_NE(serial_session, nullptr);
+    EXPECT_EQ(serial_session->snapshot().working_directory,
+              "C:\\Users\\Oleh\\Documents\\GitHub\\Serial_to_Google_Doc_topdown");
+
+    std::filesystem::remove_all(temp_root, ec);
+}
+
 TEST(ConsoleShellTest, RestoreSessionFromPathResumesPendingAgentsWithTreeRoles) {
     auto host = std::make_unique<RecordingRestoreHost>();
     RecordingRestoreHost* host_ptr = host.get();
@@ -665,6 +750,77 @@ TEST(ConsoleShellTest, RestoreSessionFromPathResumesPendingAgentsWithTreeRoles) 
     EXPECT_TRUE(shell.wf_.pending_agent_resumes.empty());
 
     std::filesystem::remove_all(temp_root, ec);
+}
+
+TEST(ConsoleShellTest, RunOversightDispatchesNonEmptyLeaderPromptInExecution) {
+    auto host = std::make_unique<RecordingRestoreHost>();
+    RecordingRestoreHost* host_ptr = host.get();
+    team_app::ConsoleShell shell(std::move(host));
+
+    shell.wf_.phase = team_app::Phase::Execution;
+    shell.wf_.run_mode = team_app::TeamRunMode::Full;
+    shell.wf_.current_task_utf8 = "Inspect worker execution and redirect drift quickly.";
+    shell.wf_.target_project_path = "C:\\repo\\team";
+    shell.wf_.tree_agents = {
+        {
+            .id = "erasmus",
+            .label = L"Erasmus",
+            .role = "leader",
+            .status = "supervising",
+            .children = {
+                {
+                    .id = "worker-1",
+                    .label = L"Worker 1",
+                    .role = "worker",
+                    .status = "working",
+                },
+                {
+                    .id = "worker-2",
+                    .label = L"Worker 2",
+                    .role = "worker",
+                    .status = "planning",
+                },
+            },
+        },
+        {
+            .id = "fenrus",
+            .label = L"Fenrus",
+            .role = "leader",
+            .status = "supervising",
+        },
+    };
+    shell.wf_.worker_subplan_states["worker-1"].plan = "Implement the runtime checkpoint writer.";
+    shell.wf_.worker_subplan_states["worker-1"].subworkers_launched = false;
+    shell.wf_.worker_subplan_states["worker-1"].review_round = 2;
+    shell.wf_.last_completed_response["worker-1"] = "Worker progress transcript";
+    shell.wf_.fenrus_history = "Fenrus peer review notes";
+    shell.ctrl_.markRelevantSupervisorsDirty("worker-1");
+
+    EXPECT_TRUE(shell.ctrl_.runOversight(true));
+
+    ASSERT_FALSE(host_ptr->created_states.empty());
+    const std::string supervisor_id = host_ptr->created_states.front().value("id", std::string{});
+    EXPECT_TRUE(supervisor_id == "erasmus" || supervisor_id == "fenrus");
+    auto sessions = host_ptr->allSessions();
+    ASSERT_FALSE(sessions.empty());
+    auto* session = dynamic_cast<RecordingRestoreSession*>(sessions.front());
+    ASSERT_NE(session, nullptr);
+    const nlohmann::json state = session->snapshotState();
+    ASSERT_TRUE(state.contains("queued_tasks"));
+    ASSERT_TRUE(state["queued_tasks"].is_array());
+    ASSERT_FALSE(state["queued_tasks"].empty());
+    const std::string prompt = state["queued_tasks"][0].value("prompt", std::string{});
+    const std::string tag = state["queued_tasks"][0].value("tag", std::string{});
+
+    EXPECT_FALSE(prompt.empty());
+    EXPECT_TRUE(team_app::startsWith(tag, "oversight-erasmus"));
+    EXPECT_NE(prompt.find("You are Erasmus supervising a live Wizard Team App run."), std::string::npos);
+    EXPECT_NE(prompt.find("worker-1: CONTINUE"), std::string::npos);
+    EXPECT_NE(prompt.find("worker-2: REDIRECT | <replacement instruction>"), std::string::npos);
+    EXPECT_NE(prompt.find("LEADER_NOTE | <short corrective note for Fenrus>"), std::string::npos);
+    EXPECT_NE(prompt.find("Current supervisee state:"), std::string::npos);
+    EXPECT_NE(prompt.find("recent_transcript:\nWorker progress transcript"), std::string::npos);
+    EXPECT_NE(prompt.find("Fenrus peer review notes"), std::string::npos);
 }
 
 TEST(ConsoleShellTest, RestoreSessionFromPathKeepsSavedTerminalSelectionDuringAutoResume) {

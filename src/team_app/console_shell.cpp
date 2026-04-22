@@ -120,6 +120,13 @@ std::string providerNameForAgent(const std::string& agent_id, const LaunchProfil
     return launchPresetNamePortable(profile.preset);
 }
 
+std::string strictSupervisionRulesLocal() {
+    return
+        "This is a supervision-only turn. Do not do the work yourself. Do not edit files, do not run builds/tests, "
+        "and do not write code in this turn. Use only the transcripts and the smallest necessary read-only checks. "
+        "Return only the requested directive lines. No headings, bullets, code fences, or extra narrative.";
+}
+
 std::string markdownTimestampNow() {
     const auto now = std::chrono::system_clock::now();
     const std::time_t tt = std::chrono::system_clock::to_time_t(now);
@@ -1060,6 +1067,11 @@ bool ConsoleShell::restoreSessionFromPath(const std::filesystem::path& path,
             return best;
         };
 
+        stage = "clear_sessions";
+        if (host_) {
+            host_->clearAll();
+        }
+
         stage = "replay";
         const auto replay = restore_service_.replayRestoreSessions({
             .data = *data,
@@ -1304,6 +1316,21 @@ void ConsoleShell::persistVisibleStateSoon(bool force) {
     }
     persistRestorableSessionState(false);
     last_visible_state_persist_tick_ = wf_.last_restore_state_persist_tick;
+}
+
+void ConsoleShell::runPeriodicOversightIfDue(unsigned long long now_tick) {
+    const unsigned long long oversight_interval_ms =
+        envUnsignedLongLongOrDefault("WIZARD_TEAM_APP_OVERSIGHT_INTERVAL_MS", 1000ULL);
+    if (oversight_interval_ms == 0) {
+        return;
+    }
+    if (last_oversight_tick_ != 0 &&
+        now_tick > last_oversight_tick_ &&
+        now_tick - last_oversight_tick_ < oversight_interval_ms) {
+        return;
+    }
+    last_oversight_tick_ = now_tick;
+    ctrl_.runOversight(false);
 }
 
 void ConsoleShell::enterTerminalMode(const std::string& agent_id) {
@@ -1557,6 +1584,7 @@ void ConsoleShell::startBackgroundPoller() {
                     // events; manual fallback remains available.
                 }
             }
+            runPeriodicOversightIfDue(now_tick);
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     });
@@ -2930,8 +2958,144 @@ bool ConsoleShell::agentNeedsRecoveryAttention(const std::string& agent_id) cons
     return snap.idle_ms > 120000 || (snap.has_finished_run && !snap.completion_handled);
 }
 
-std::string ConsoleShell::buildOversightPromptFor(const std::string&) const {
-    return {};
+std::string ConsoleShell::buildOversightPromptFor(const std::string& supervisor_id) const {
+    std::vector<std::string> children = ctrl_.superviseeIds(supervisor_id);
+    std::ostringstream prompt;
+    prompt
+        << "You are " << promptIdentityForAgent(supervisor_id) << " supervising a live Wizard Team App run.\n"
+        << "Current phase: " << currentPhaseLabel() << ".\n"
+        << strictSupervisionRulesLocal() << "\n";
+
+    if (wf_.phase == Phase::Execution) {
+        if (isLeaderId(supervisor_id)) {
+            if (wf_.run_mode == TeamRunMode::Simple) {
+                prompt
+                    << "Simple mode is active. Review the executor progress below and decide whether they should keep going, be redirected, or be stopped and restarted with a better instruction.\n\n";
+                if (!children.empty()) {
+                    prompt
+                        << "Return exactly one line in one of these formats:\n"
+                        << children.front() << ": CONTINUE\n"
+                        << children.front() << ": REDIRECT | <replacement instruction>\n"
+                        << children.front() << ": STOP | <replacement instruction>\n\n";
+                }
+                prompt
+                    << "Use REDIRECT or STOP when the executor is drifting, blocked, over-researching, or taking too long without producing the concrete requested artifact. "
+                    << "Treat paused CLI failures as blocked. The app will retry transient CLI failures automatically when possible, so only redirect or stop when the work itself should change. "
+                    << "Return only the executor directive line. No extra prose.\n\n";
+            } else {
+                std::string peer_id = peerLeaderId(supervisor_id);
+                const TreeAgent* peer_agent = findTreeAgent(wf_.tree_agents, peer_id);
+                const AgentProcessSnapshot peer_snap =
+                    peer_id.empty() ? AgentProcessSnapshot{} : agentProcessSnapshot(peer_id);
+                std::string peer_transcript = tailExcerpt(rawAgentTranscript(peer_id), 2000);
+                std::string peer_status = peer_agent ? peer_agent->status : "unknown";
+                std::string peer_attention = buildAgentAttentionSummary(peer_id);
+                if (peer_snap.awaiting_response) {
+                    peer_status += " (active)";
+                }
+
+                prompt
+                    << "Review the worker progress below and decide whether each worker should keep going, be redirected, or be stopped and restarted with a better instruction.\n\n"
+                    << "For each worker output exactly one line in one of these formats:\n"
+                    << "worker-1: CONTINUE\n"
+                    << "worker-2: REDIRECT | <replacement instruction>\n"
+                    << "worker-3: STOP | <replacement instruction>\n\n"
+                    << "After the worker lines you may optionally add one line in this format:\n"
+                    << "LEADER_NOTE | <short corrective note for " << promptIdentityForAgent(peer_id) << ">\n\n"
+                    << "Use REDIRECT or STOP when a worker is drifting, over-researching, blocked, or taking too long without producing the concrete requested artifact. "
+                    << "Treat paused CLI failures and workers stuck in sub-planning without launching subworkers as blocked. "
+                    << "The app will retry transient CLI failures automatically when possible, so only redirect or stop when the work itself should change. "
+                    << "Use LEADER_NOTE when the other leader is missing a concrete risk, overcomplicating the work, or should change emphasis. "
+                    << "Do not tell the other leader to stop. "
+                    << "Return only the worker lines and an optional LEADER_NOTE line. No extra prose.\n\n";
+
+                prompt << "Peer leader state:\n";
+                prompt << "=== " << promptIdentityForAgent(peer_id) << " ===\n";
+                prompt << "status: " << peer_status << "\n";
+                prompt << "status_reason: " << agentVisibleStatusReason(peer_id) << "\n";
+                prompt << "attention: " << peer_attention << "\n";
+                prompt << "recent_transcript:\n";
+                prompt << (peer_transcript.empty() ? "<no transcript yet>" : peer_transcript) << "\n\n";
+            }
+        } else {
+            prompt
+                << "Review the subworker progress below and decide whether each subworker should keep going, be redirected, or be stopped and restarted with a better instruction.\n\n"
+                << "Use the exact child ids shown below when you answer, for example:\n";
+            for (const auto& child_id : children) {
+                prompt << child_id << ": CONTINUE\n";
+            }
+            prompt << "\nUse REDIRECT or STOP when a subworker is drifting, blocked, or taking too long without producing the requested artifact. "
+                   << "Treat paused CLI failures as blocked. The app retries transient CLI failures automatically when possible, so only redirect or stop when the work itself should change. "
+                   << "Return only the subworker directive lines. No extra prose.\n\n";
+            if (auto it = wf_.worker_subplan_states.find(supervisor_id); it != wf_.worker_subplan_states.end()) {
+                prompt << "Your assignment from Erasmus:\n" << it->second.assignment << "\n\n";
+                prompt << "Your approved sub-plan:\n" << it->second.plan << "\n\n";
+            }
+        }
+
+        prompt << buildOriginalTaskBlock(wf_) << "\n\n";
+        prompt << "Current supervisee state:\n";
+        for (const auto& child_id : children) {
+            const AgentProcessSnapshot snap = agentProcessSnapshot(child_id);
+            bool done = wf_.worker_finished.contains(child_id) && wf_.worker_finished.at(child_id);
+            const TreeAgent* child = findTreeAgent(wf_.tree_agents, child_id);
+            std::string transcript = tailExcerpt(rawAgentTranscript(child_id), 2000);
+
+            prompt << "=== " << child_id << " ===\n";
+            prompt << "status: "
+                   << (done ? "done" : (child ? child->status : (snap.awaiting_response ? "running" : "idle")))
+                   << "\n";
+            prompt << "status_reason: " << agentVisibleStatusReason(child_id) << "\n";
+            if (snap.run_ms > 0) {
+                prompt << "run_seconds: " << (snap.run_ms / 1000ULL) << "\n";
+            }
+            if (snap.idle_ms > 0) {
+                prompt << "idle_seconds: " << (snap.idle_ms / 1000ULL) << "\n";
+            }
+            auto retry_it = wf_.worker_redirects_without_progress.find(child_id);
+            int retries = retry_it == wf_.worker_redirects_without_progress.end() ? 0 : retry_it->second;
+            prompt << "redirects_without_progress: " << retries << "\n";
+            prompt << "attention: " << buildAgentAttentionSummary(child_id) << "\n";
+            if (isPrimaryWorkerId(child_id)) {
+                if (auto state_it = wf_.worker_subplan_states.find(child_id); state_it != wf_.worker_subplan_states.end()) {
+                    prompt << "subplan_present: " << (!state_it->second.plan.empty() ? "yes" : "no") << "\n";
+                    prompt << "subworkers_launched: " << (state_it->second.subworkers_launched ? "yes" : "no") << "\n";
+                    prompt << "worker_review_round: " << state_it->second.review_round << "\n";
+                }
+            }
+            prompt << "recent_transcript:\n";
+            prompt << (transcript.empty() ? "<no transcript yet>" : transcript) << "\n\n";
+        }
+        return prompt.str();
+    }
+
+    std::string peer_id = peerLeaderId(supervisor_id);
+    const TreeAgent* peer_agent = findTreeAgent(wf_.tree_agents, peer_id);
+    const AgentProcessSnapshot peer_snap =
+        peer_id.empty() ? AgentProcessSnapshot{} : agentProcessSnapshot(peer_id);
+    std::string peer_transcript = tailExcerpt(rawAgentTranscript(peer_id), 2000);
+    std::string peer_status = peer_agent ? peer_agent->status : "unknown";
+    std::string peer_attention = buildAgentAttentionSummary(peer_id);
+    if (peer_snap.awaiting_response) {
+        peer_status += " (active)";
+    }
+
+    prompt
+        << "Review the latest result below and decide whether it is acceptable as-is or needs concrete rework.\n"
+        << strictSupervisionRulesLocal() << "\n"
+        << "Return exactly one line in one of these formats:\n"
+        << "LEADER_NOTE | <short corrective note for " << promptIdentityForAgent(peer_id) << ">\n"
+        << "or CONTINUE\n"
+        << "Return only the requested line. No extra prose.\n\n"
+        << buildOriginalTaskBlock(wf_) << "\n\n"
+        << "Peer leader state:\n"
+        << "=== " << promptIdentityForAgent(peer_id) << " ===\n"
+        << "status: " << peer_status << "\n"
+        << "status_reason: " << agentVisibleStatusReason(peer_id) << "\n"
+        << "attention: " << peer_attention << "\n"
+        << "recent_transcript:\n"
+        << (peer_transcript.empty() ? "<no transcript yet>" : peer_transcript) << "\n";
+    return prompt.str();
 }
 
 std::size_t ConsoleShell::agentTranscriptSize(const std::string& agent_id) const {

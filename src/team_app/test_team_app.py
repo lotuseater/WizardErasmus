@@ -3825,6 +3825,30 @@ class TestDeterministicPipeline(TimeoutTestCase):
         subworker_transcript = self.client.wait_for_terminal("worker-1-subworker-1", "worker-1-subworker-1 complete")
         self.assertIn("worker-1-subworker-1 complete", subworker_transcript)
 
+    def test_02b_worker_tree_selection_stays_stable_and_keeps_agent_transcripts_separate(self):
+        self.assertEqual(self.client.ui_select_tab("tab", 1)["status"], "ok")
+
+        for agent_id, expected_text in (
+            ("worker-1", "worker-1 synthesis complete"),
+            ("worker-2", "worker-2 synthesis complete"),
+            ("worker-1-subworker-1", "worker-1-subworker-1 complete"),
+            ("worker-1", "worker-1 synthesis complete"),
+        ):
+            response = self.client.ui_invoke(f'tree_select_agent:{{"agent_id":"{agent_id}"}}')
+            self.assertEqual(response["status"], "ok")
+            snap = self.client.wait_for(
+                lambda current, target=agent_id: current["selected_terminal_id"] == target,
+                SHORT_TIMEOUT,
+                f"tree selection never settled on {agent_id}",
+            )
+            self.assertEqual(snap["selected_terminal_id"], agent_id)
+            transcript = self.client.wait_for_terminal(agent_id, expected_text)
+            self.assertIn(expected_text, transcript)
+            if agent_id == "worker-1":
+                self.assertNotIn("worker-2 synthesis complete", transcript)
+            if agent_id == "worker-2":
+                self.assertNotIn("worker-1 synthesis complete", transcript)
+
     def test_03_terminal_composer_routes_messages(self):
         response = self.client.select_agent("worker-2", switch_to_terminal=True)
         self.assertEqual(response["status"], "ok")

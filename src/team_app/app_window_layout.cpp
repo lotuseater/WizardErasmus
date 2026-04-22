@@ -466,6 +466,12 @@ void AppWindow::syncTerminalTabs() {
 }
 
 void AppWindow::selectAgent(const std::string& agent_id, bool switch_to_terminal) {
+    applyAgentSelection(agent_id, switch_to_terminal, true);
+}
+
+void AppWindow::applyAgentSelection(const std::string& agent_id,
+                                    bool switch_to_terminal,
+                                    bool sync_tree_selection) {
     if (agent_id.empty()) {
         return;
     }
@@ -479,10 +485,14 @@ void AppWindow::selectAgent(const std::string& agent_id, bool switch_to_terminal
     terminal_last_rendered_meta_text_.clear();
     terminal_last_rendered_truncated_ = false;
 
-    if (HTREEITEM item = findTreeItemById(tree_view_, TreeView_GetRoot(tree_view_), agent_id)) {
-        suppress_tree_selection_ = true;
-        TreeView_SelectItem(tree_view_, item);
-        suppress_tree_selection_ = false;
+    if (sync_tree_selection) {
+        if (HTREEITEM item = findTreeItemById(tree_view_, TreeView_GetRoot(tree_view_), agent_id)) {
+            if (TreeView_GetSelection(tree_view_) != item) {
+                suppress_tree_selection_ = true;
+                TreeView_SelectItem(tree_view_, item);
+                suppress_tree_selection_ = false;
+            }
+        }
     }
 
     if (switch_to_terminal) {
@@ -605,15 +615,17 @@ void AppWindow::refreshFenrusLauncherUi() {
 void AppWindow::refreshTree() {
     SendMessageW(tree_view_, WM_SETREDRAW, FALSE, 0);
     TreeView_DeleteAllItems(tree_view_);
+    tree_item_agent_ids_.clear();
 
     std::function<void(HTREEITEM, const TreeAgent&)> insert_node = [&](HTREEITEM parent, const TreeAgent& agent) {
         std::wstring text = agent.label + L" [" + toWide(agent.status) + L"]";
+        tree_item_agent_ids_.push_back(agent.id);
         TVINSERTSTRUCTW tvis{};
         tvis.hParent = parent;
         tvis.hInsertAfter = TVI_LAST;
         tvis.item.mask = TVIF_TEXT | TVIF_PARAM;
         tvis.item.pszText = const_cast<wchar_t*>(text.c_str());
-        tvis.item.lParam = reinterpret_cast<LPARAM>(agent.id.c_str());
+        tvis.item.lParam = reinterpret_cast<LPARAM>(tree_item_agent_ids_.back().c_str());
         HTREEITEM item = TreeView_InsertItem(tree_view_, &tvis);
         for (const auto& child : agent.children) {
             insert_node(item, child);

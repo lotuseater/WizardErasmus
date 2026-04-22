@@ -1038,6 +1038,7 @@ bool launchHiddenTeamAppInstanceProcess(const std::filesystem::path& executable_
                                         HiddenConsoleLaunchHandles* launch_handles,
                                         unsigned int* launched_pid,
                                         std::string& error) {
+    static std::mutex launch_env_mutex;
     if (executable_path.empty()) {
         error = "unable to resolve Team App executable path";
         return false;
@@ -1098,37 +1099,41 @@ bool launchHiddenTeamAppInstanceProcess(const std::filesystem::path& executable_
                           std::to_wstring(wrapper_parent_pid));
     env_overrides.emplace(L"WIZARD_TEAM_APP_GUI_WRAPPER_INSTANCE_ID",
                           utf8ToWideLocal(wrapper_instance_id));
-    std::map<std::wstring, std::optional<std::wstring>> previous_env_values;
-    for (const auto& [key, value] : env_overrides) {
-        DWORD len = GetEnvironmentVariableW(key.c_str(), nullptr, 0);
-        if (len > 0) {
-            std::wstring existing(static_cast<size_t>(len), L'\0');
-            GetEnvironmentVariableW(key.c_str(), existing.data(), len);
-            existing.resize(existing.find(L'\0'));
-            previous_env_values.emplace(key, existing);
-        } else {
-            previous_env_values.emplace(key, std::nullopt);
-        }
-        SetEnvironmentVariableW(key.c_str(), value.c_str());
-    }
-
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION pi{};
-    const BOOL created = CreateProcessW(nullptr,
-                                        mutable_cmd.data(),
-                                        nullptr,
-                                        nullptr,
-                                        FALSE,
-                                        CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW,
-                                        nullptr,
-                                        nullptr,
-                                        &si,
-                                        &pi);
-    for (const auto& [key, value] : previous_env_values) {
-        SetEnvironmentVariableW(key.c_str(), value ? value->c_str() : nullptr);
+    BOOL created = FALSE;
+    {
+        std::lock_guard<std::mutex> lock(launch_env_mutex);
+        std::map<std::wstring, std::optional<std::wstring>> previous_env_values;
+        for (const auto& [key, value] : env_overrides) {
+            DWORD len = GetEnvironmentVariableW(key.c_str(), nullptr, 0);
+            if (len > 0) {
+                std::wstring existing(static_cast<size_t>(len), L'\0');
+                GetEnvironmentVariableW(key.c_str(), existing.data(), len);
+                existing.resize(existing.find(L'\0'));
+                previous_env_values.emplace(key, existing);
+            } else {
+                previous_env_values.emplace(key, std::nullopt);
+            }
+            SetEnvironmentVariableW(key.c_str(), value.c_str());
+        }
+
+        created = CreateProcessW(nullptr,
+                                 mutable_cmd.data(),
+                                 nullptr,
+                                 nullptr,
+                                 FALSE,
+                                 CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW,
+                                 nullptr,
+                                 nullptr,
+                                 &si,
+                                 &pi);
+        for (const auto& [key, value] : previous_env_values) {
+            SetEnvironmentVariableW(key.c_str(), value ? value->c_str() : nullptr);
+        }
     }
     if (!created) {
         error = "failed to launch hidden Team App console process, win32=" +
@@ -4803,7 +4808,7 @@ LRESULT AppWindow::onNotify(NMHDR* nmhdr) {
         auto* view = reinterpret_cast<NMTREEVIEWW*>(nmhdr);
         auto* current = reinterpret_cast<const char*>(view->itemNew.lParam);
         if (current) {
-            selectAgent(current, true);
+            applyAgentSelection(std::string(current), true, false);
         }
     }
 
@@ -4816,7 +4821,7 @@ LRESULT AppWindow::onNotify(NMHDR* nmhdr) {
             if (TreeView_GetItem(tree_view_, &tv)) {
                 auto* current = reinterpret_cast<const char*>(tv.lParam);
                 if (current) {
-                    selected_agent_id_ = current;
+                    selected_agent_id_ = std::string(current);
                 }
             }
         }
@@ -8951,6 +8956,25 @@ bool AppWindow::automationSelectTab(const std::string& control, int index, std::
     return true;
 }
 
+bool AppWindow::automationSelectTreeAgent(const std::string& agent_id, std::string& error) {
+    const std::string trimmed_id = trimCopy(agent_id);
+    if (trimmed_id.empty()) {
+        error = "missing agent_id";
+        return false;
+    }
+    if (!tree_view_) {
+        error = "tree view unavailable";
+        return false;
+    }
+    HTREEITEM item = findTreeItemById(tree_view_, TreeView_GetRoot(tree_view_), trimmed_id);
+    if (!item) {
+        error = "agent not found in tree";
+        return false;
+    }
+    TreeView_SelectItem(tree_view_, item);
+    return true;
+}
+
 bool AppWindow::automationInvoke(const std::string& action, std::string& error) {
     ParsedAutomationInvokeAction parsed;
     if (!parseAutomationInvokeAction(action, parsed, error)) {
@@ -9055,6 +9079,10 @@ bool AppWindow::automationInvoke(const std::string& action, std::string& error) 
             return false;
         }
         return true;
+    }
+    else if (key == "tree_select_agent" || key == "select_tree_agent") {
+        std::string agent_id = jsonStringField(payload, {"agent_id", "id", "value"});
+        return automationSelectTreeAgent(agent_id, error);
     }
     else if (key == "restore_session_targeted" || key == "restore_instance" ||
              key == "restore_session_to_instance") {

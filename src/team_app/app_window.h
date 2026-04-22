@@ -4,6 +4,7 @@
 #include <commctrl.h>
 
 #include <atomic>
+#include <deque>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -261,6 +262,9 @@ private:
     void refreshTree();
     void syncTerminalTabs();
     void selectAgent(const std::string& agent_id, bool switch_to_terminal = false);
+    void applyAgentSelection(const std::string& agent_id,
+                             bool switch_to_terminal,
+                             bool sync_tree_selection);
     void updateTerminalSelection(bool defer_expensive_refresh = false);
     void queueTerminalSelectionRefresh(bool include_runtime_resize = true);
     void flushDeferredTerminalSelectionRefresh();
@@ -458,6 +462,7 @@ private:
     bool automationSelectCombo(const std::string& control, int index, std::string& error);
     bool automationSetCheck(const std::string& control, bool checked, std::string& error);
     bool automationSelectTab(const std::string& control, int index, std::string& error);
+    bool automationSelectTreeAgent(const std::string& agent_id, std::string& error);
     bool automationInvoke(const std::string& action, std::string& error);
     std::string automationControlText(const std::string& control, std::string& error);
     nlohmann::json automationViewMetrics(const std::string& control, std::string& error);
@@ -699,6 +704,7 @@ private:
     };
     std::map<std::string, TerminalReadableCache> terminal_readable_cache_;
     std::map<std::string, std::pair<short, short>> terminal_last_requested_size_by_agent_;
+    std::deque<std::string> tree_item_agent_ids_;
     std::map<std::string, std::string> runtime_dispatch_failure_details_;
     std::map<std::string, std::string> remote_terminal_snapshots_;
     std::map<std::string, std::string> remote_status_by_agent_;
