@@ -64,6 +64,17 @@ struct WorkerSubplanState {
     std::string plan;
     std::string erasmus_review;
     std::string fenrus_review;
+    struct LaneStateSnapshot {
+        std::string goal;
+        std::string owned_scope;
+        std::vector<std::string> dependencies;
+        std::string verification_target;
+        std::string strongest_evidence;
+        std::string open_blocker;
+        int current_round = 1;
+        std::string round_objective;
+        std::string convergence_status = "needs_rework";
+    } lane_state;
     int review_round = 0;
     int active_review_round = 0;
     int planned_subworker_count = 3;
@@ -156,6 +167,7 @@ struct Workstream {
     std::string agent_id;
     std::string assignment;
     std::string execution_contract;
+    WorkerSubplanState::LaneStateSnapshot lane_state;
     std::vector<std::string> task_node_ids;
     std::string review_gate_id;
     bool ready_to_schedule = false;

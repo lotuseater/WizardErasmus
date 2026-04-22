@@ -23,6 +23,7 @@ std::string buildSimpleValidationPrompt(const TeamWorkflowState& wf,
 
 std::string buildFenrusPlanReviewPrompt(const TeamWorkflowState& wf);
 std::string buildPlanRecoveryPrompt(const TeamWorkflowState& wf);
+std::string buildLaneStateBlockForWorker(const TeamWorkflowState& wf, const std::string& worker_id);
 std::string buildWorkerSubplanReviewPrompt(const TeamWorkflowState& wf,
                                            const std::string& worker_id,
                                            const std::string& reviewer_id);
