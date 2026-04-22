@@ -93,6 +93,9 @@ public:
         snapshot_.status = team_app::runtime::SessionStatus::Running;
         snapshot_.has_live_process = true;
         snapshot_.awaiting_response = state_.contains("current_run_task");
+        snapshot_.has_finished_run = state_.value("has_finished_run", false);
+        snapshot_.completion_handled = state_.value("completion_handled", false);
+        snapshot_.server_turn_started = state_.value("server_turn_started", false);
     }
 
     [[nodiscard]] std::string_view id() const override { return snapshot_.id; }
@@ -177,6 +180,9 @@ public:
     [[nodiscard]] bool resumeRestoredQueue() override { return true; }
     void markCompletionHandled(bool handled) override { snapshot_.completion_handled = handled; }
     void markStatus(team_app::runtime::SessionStatus status) override { snapshot_.status = status; }
+    void setAwaitingResponse(bool awaiting) { snapshot_.awaiting_response = awaiting; }
+    void setHasFinishedRun(bool finished) { snapshot_.has_finished_run = finished; }
+    void setServerTurnStarted(bool started) { snapshot_.server_turn_started = started; }
 
     [[nodiscard]] team_app::runtime::SessionSnapshot snapshot() const override { return snapshot_; }
     [[nodiscard]] nlohmann::json snapshotState() const override { return state_; }
@@ -241,6 +247,15 @@ public:
     void pollOutput(const team_app::runtime::OutputCallback&) override {}
     void killAll() override {}
     void clearAll() override { sessions_.clear(); }
+
+    RecordingRestoreSession* findRecordingSessionByPrefix(std::string_view prefix) {
+        for (auto it = sessions_.rbegin(); it != sessions_.rend(); ++it) {
+            if (team_app::startsWith(std::string((*it)->id()), std::string(prefix))) {
+                return it->get();
+            }
+        }
+        return nullptr;
+    }
 
     std::vector<nlohmann::json> restored_states;
     std::vector<nlohmann::json> created_states;

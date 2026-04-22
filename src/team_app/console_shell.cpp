@@ -2596,7 +2596,18 @@ void ConsoleShell::restoreAgentVisibleStatus(const std::string& agent_id) {
 bool ConsoleShell::agentHasActiveOrPendingTurn(const std::string& agent_id) const {
     if (!host_) return false;
     runtime::Session* session = host_->findLatestSessionByPrefix(agent_id);
-    return session && !session->isDone() && (session->awaitingResponse() || session->serverTurnStarted());
+    if (!session) {
+        return false;
+    }
+    if (wf_.pending_agent_resumes.contains(agent_id)) {
+        return true;
+    }
+    if (session->usesExecTransport()) {
+        return session->awaitingResponse() ||
+               (session->hasFinishedRun() && !session->completionHandled());
+    }
+    return !session->isDone() ||
+           (session->hasFinishedRun() && !session->completionHandled());
 }
 
 bool ConsoleShell::agentHasTagActiveOrQueued(const std::string& agent_id,

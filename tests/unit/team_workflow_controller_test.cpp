@@ -1961,4 +1961,34 @@ TEST(TeamWorkflowControllerTest,
     EXPECT_EQ(team_app::findTreeAgent(wf.tree_agents, "fenrus")->status, "waiting");
 }
 
+TEST(TeamWorkflowControllerTest,
+     EnsurePhaseCriticalTurnActiveDoesNotRedispatchValidationWhenReviewerStillHasUnprocessedTurn) {
+    TeamWorkflowState wf;
+    wf.phase = Phase::Validation;
+    wf.run_mode = TeamRunMode::Simple;
+    wf.current_task_utf8 = "Finish the review pass.";
+    wf.simple_execution_agent = "erasmus";
+    wf.simple_supervisor_agent = "fenrus";
+    wf.synthesis_agent_id = "erasmus";
+    wf.validation_agent_id = "fenrus";
+    wf.synthesis_result = "Executor result awaiting validation.";
+    wf.tree_agents = {
+        makeAgent("erasmus", "Erasmus", "leader", "awaiting_review"),
+        makeAgent("fenrus", "Fenrus", "leader", "reviewing"),
+    };
+
+    MockWorkflowDelegate delegate;
+    TeamWorkflowController controller(wf);
+    controller.setDelegate(&delegate);
+
+    EXPECT_TRUE(controller.ensurePhaseCriticalTurnActive());
+    ASSERT_EQ(delegate.dispatches.size(), 1u);
+    EXPECT_EQ(delegate.dispatches.back().agent_id, "fenrus");
+    EXPECT_TRUE(team_app::startsWith(delegate.dispatches.back().tag, "fenrus-validation"));
+
+    delegate.active_turn_by_agent["fenrus"] = true;
+    EXPECT_FALSE(controller.ensurePhaseCriticalTurnActive());
+    EXPECT_EQ(delegate.dispatches.size(), 1u);
+}
+
 } // namespace

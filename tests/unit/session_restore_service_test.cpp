@@ -2254,10 +2254,11 @@ TEST(SessionRestoreServiceTest, ReplayRestoreSessionsSynthesizesPendingResumesAn
     data.wf.run_mode = team_app::TeamRunMode::Full;
     data.wf.phase = team_app::Phase::Validation;
     data.wf.workers_launched = true;
+    data.wf.active_worker_count = 2;
     data.wf.workers_done = 0;
     data.wf.oversight_round = 4;
     data.wf.synthesis_result = "old synthesis";
-    data.wf.validation_result = "old validation";
+    data.wf.validation_result.clear();
     data.wf.worker_finished["worker-1"] = true;
     data.wf.worker_finished["worker-2"] = false;
     data.wf.tree_agents = {
