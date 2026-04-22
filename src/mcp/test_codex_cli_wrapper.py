@@ -8,7 +8,12 @@ from unittest.mock import patch
 import codex_cli_wrapper
 
 
-def test_turn_start_injects_preflight_block_and_preserves_cwd():
+def _first_text(message: dict) -> str:
+    return message["params"]["input"][0]["text"]
+
+
+def test_turn_start_injects_preflight_block_and_preserves_cwd(monkeypatch):
+    monkeypatch.delenv("WIZARD_CODEX_DISABLE_PREFLIGHT", raising=False)
     state = codex_cli_wrapper.ProxyState()
     state.set_thread_cwd("thread-1", r"c:\repo")
 
@@ -43,11 +48,14 @@ def test_turn_start_injects_preflight_block_and_preserves_cwd():
 
     text_item = rewritten["params"]["input"][0]
     assert text_item["text"].startswith("<codex-preflight>")
+    assert "<codex-auto-continue>" in text_item["text"]
+    assert text_item["text"].index("<codex-preflight>") < text_item["text"].index("<codex-auto-continue>")
     assert text_item["text"].endswith("fix the build")
     assert text_item["text_elements"][0]["byteRange"]["start"] > 0
 
 
-def test_turn_start_skips_quiet_preflight_block_but_keeps_auto_continue():
+def test_turn_start_skips_quiet_preflight_block_but_keeps_auto_continue(monkeypatch):
+    monkeypatch.delenv("WIZARD_CODEX_DISABLE_PREFLIGHT", raising=False)
     state = codex_cli_wrapper.ProxyState()
     state.set_thread_cwd("thread-quiet", "/repo")
 
@@ -118,6 +126,7 @@ def test_turn_request_injects_continuation_block_for_go_on_prompt():
 
     text_item = rewritten["params"]["input"][0]
     assert "<codex-continuation>" in text_item["text"]
+    assert "<codex-auto-continue>" not in text_item["text"]
     assert text_item["text"].endswith("go on, sorry")
 
 
@@ -144,6 +153,58 @@ def test_turn_request_injects_auto_continue_for_normal_prompt():
     text_item = rewritten["params"]["input"][0]
     assert "<codex-auto-continue>" in text_item["text"]
     assert text_item["text"].endswith("please add tests for the parser")
+
+
+def test_turn_request_orders_preflight_before_continuation(monkeypatch):
+    monkeypatch.delenv("WIZARD_CODEX_DISABLE_PREFLIGHT", raising=False)
+    state = codex_cli_wrapper.ProxyState()
+    state.set_thread_cwd("thread-order", r"c:\repo")
+    message = {
+        "id": "4d",
+        "method": "turn/steer",
+        "params": {
+            "threadId": "thread-order",
+            "input": [{"type": "text", "text": "continue with the refactor"}],
+        },
+    }
+
+    rewritten = codex_cli_wrapper.maybe_rewrite_client_request(
+        message,
+        state,
+        preflight_runner=lambda **_: {
+            "preflight_block": "<codex-preflight>\nctx\n</codex-preflight>",
+        },
+    )
+
+    text = _first_text(rewritten)
+    assert text.index("<codex-preflight>") < text.index("<codex-continuation>")
+    assert text.endswith("continue with the refactor")
+
+
+def test_turn_request_orders_preflight_before_auto_continue(monkeypatch):
+    monkeypatch.delenv("WIZARD_CODEX_DISABLE_PREFLIGHT", raising=False)
+    state = codex_cli_wrapper.ProxyState()
+    state.set_thread_cwd("thread-order-auto", r"c:\repo")
+    message = {
+        "id": "4e",
+        "method": "turn/steer",
+        "params": {
+            "threadId": "thread-order-auto",
+            "input": [{"type": "text", "text": "implement parser coverage"}],
+        },
+    }
+
+    rewritten = codex_cli_wrapper.maybe_rewrite_client_request(
+        message,
+        state,
+        preflight_runner=lambda **_: {
+            "preflight_block": "<codex-preflight>\nctx\n</codex-preflight>",
+        },
+    )
+
+    text = _first_text(rewritten)
+    assert text.index("<codex-preflight>") < text.index("<codex-auto-continue>")
+    assert text.endswith("implement parser coverage")
 
 
 def test_server_response_updates_thread_context():
@@ -194,6 +255,7 @@ def test_resolve_real_codex_executable_finds_latest_extension_binary(monkeypatch
     newer_time = 1_000_100
     os.utime(older, (older_time, older_time))
     os.utime(newer, (newer_time, newer_time))
+    monkeypatch.delenv("WIZARD_CODEX_REAL_EXE", raising=False)
     monkeypatch.setattr(codex_cli_wrapper.Path, "home", lambda: home)
     monkeypatch.setattr(codex_cli_wrapper.shutil, "which", lambda name: None)
     monkeypatch.setattr(codex_cli_wrapper.os, "name", "posix")
@@ -201,6 +263,17 @@ def test_resolve_real_codex_executable_finds_latest_extension_binary(monkeypatch
     resolved = codex_cli_wrapper.resolve_real_codex_executable()
 
     assert resolved == newer
+
+
+def test_resolve_real_codex_executable_prefers_env_override(monkeypatch, tmp_path):
+    override = tmp_path / "codex-real"
+    override.write_text("", encoding="utf-8")
+    monkeypatch.setenv("WIZARD_CODEX_REAL_EXE", str(override))
+    monkeypatch.setattr(codex_cli_wrapper.shutil, "which", lambda name: "/tmp/ignored")
+
+    resolved = codex_cli_wrapper.resolve_real_codex_executable()
+
+    assert resolved == override
 
 
 def test_build_windows_command_wraps_cmd_shim(monkeypatch):

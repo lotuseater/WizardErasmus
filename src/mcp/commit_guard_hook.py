@@ -51,6 +51,13 @@ _SECRET_PATTERNS: list[tuple[re.Pattern, str]] = [
 ]
 
 WRAPPER_PREFIXES = ("echo ", "python", "py ", "printf", "cat ", "type ")
+BLOCKED_RUNTIME_ARTIFACT_PATHS = (
+    "data/session_state.json",
+    "data/cache_stats.json",
+)
+BLOCKED_RUNTIME_ARTIFACT_PREFIXES = (
+    "data/runtime/",
+)
 
 
 def _command_segments(command: str) -> list[str]:
@@ -149,6 +156,18 @@ def _changed_files(diff: str) -> list[str]:
     for m in re.finditer(r"^diff --git a/(\S+) b/(\S+)", diff, re.MULTILINE):
         files.append(m.group(2))
     return files
+
+
+def _blocked_runtime_artifact_paths(diff: str) -> list[str]:
+    hits: list[str] = []
+    for path in _changed_files(diff):
+        normalized = path.replace("\\", "/").lower()
+        if normalized in BLOCKED_RUNTIME_ARTIFACT_PATHS:
+            hits.append(path)
+            continue
+        if any(normalized.startswith(prefix) for prefix in BLOCKED_RUNTIME_ARTIFACT_PREFIXES):
+            hits.append(path)
+    return hits
 
 
 def _is_test_file(path: str) -> bool:
@@ -333,6 +352,15 @@ def _run_verifier_chain(diff: str, commit_message: str,
       - otherwise                        -> decision=ask
     """
     results = {
+        "runtime_artifacts": {
+            "passed": not bool(_blocked_runtime_artifact_paths(diff)),
+            "blocking": True,
+            "reason": (
+                "live runtime artifacts staged: "
+                + ", ".join(_blocked_runtime_artifact_paths(diff)[:3])
+                + ". Use fixtures or archived examples instead of current live outputs."
+            ) if _blocked_runtime_artifact_paths(diff) else "no live runtime artifacts staged",
+        },
         "secrets": _verify_secrets_scan(diff),
         "tests": _verify_test_coverage(diff, state, now),
         "scope": _verify_scope_bounded(diff, commit_message),
@@ -344,8 +372,9 @@ def _run_verifier_chain(diff: str, commit_message: str,
                 "reason": f"commit blocked by {name} verifier: {r.get('reason','')}",
                 "votes": results,
             }
-    passed = [n for n, r in results.items() if r.get("passed")]
-    failed = [n for n, r in results.items() if not r.get("passed")]
+    quorum_keys = ("secrets", "tests", "scope")
+    passed = [n for n in quorum_keys if results[n].get("passed")]
+    failed = [n for n in quorum_keys if not results[n].get("passed")]
     if len(passed) >= 2:
         return {
             "decision": "allow",

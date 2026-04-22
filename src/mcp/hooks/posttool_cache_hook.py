@@ -5,7 +5,7 @@ After a cacheable tool runs, record (canonical_input, output_text, file_deps)
 in the global tool_cache so the next identical call hits. Supports MCP tools
 (project_detect, symbol resolution) in addition to built-in Claude Code tools.
 
-Periodically exports cache statistics to data/cache_stats.json.
+Periodically exports cache statistics to the runtime artifact directory.
 
 Fail-open: any exception is swallowed and the hook exits silently.
 """
@@ -25,6 +25,13 @@ try:
     import tool_cache  # type: ignore
 except Exception:
     tool_cache = None
+
+try:
+    from hook_utils import runtime_artifact_path  # type: ignore
+except Exception:
+    def runtime_artifact_path(filename: str) -> str:
+        data_dir = _HERE.parent.parent.parent / "data" / "runtime"
+        return str(data_dir / Path(filename).name)
 
 from cache_config import (  # type: ignore
     _MCP_CACHEABLE, _agent_from_env, _classify_bash, _describe_input,
@@ -112,9 +119,9 @@ def _maybe_export_stats() -> None:
     try:
         stats = tool_cache.stats(since_days=7)
         stats["exported_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-        data_dir = _HERE.parent.parent.parent / "data"
+        stats_path = Path(runtime_artifact_path("cache_stats.json"))
+        data_dir = stats_path.parent
         data_dir.mkdir(parents=True, exist_ok=True)
-        stats_path = data_dir / "cache_stats.json"
         import tempfile
         fd, tmp = tempfile.mkstemp(dir=str(data_dir), suffix=".tmp")
         try:

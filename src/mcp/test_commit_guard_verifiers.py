@@ -246,6 +246,15 @@ class CommitGuardVerifierTests(unittest.TestCase):
         r = self.g._run_verifier_chain(diff, "fix: harmless", {}, time.time())
         self.assertEqual(r["decision"], "deny")
 
+    def test_runtime_artifact_paths_are_blocking(self):
+        diff = _fake_diff({
+            "data/runtime/cache_stats.json": ['{"hits": 1}'],
+            "src/mcp/test_tool_cache.py": ["def test_ok(): assert True"],
+        })
+        r = self.g._run_verifier_chain(diff, "fix: harmless", {}, time.time())
+        self.assertEqual(r["decision"], "deny")
+        self.assertIn("live runtime artifacts staged", r["reason"])
+
     # ---- Helper round-trips ----
 
     def test_extract_commit_message_m_flag(self):

@@ -595,69 +595,38 @@ def maybe_rewrite_client_request(
     prompt = _extract_prompt_text(input_items)
     if thread_id and prompt:
         state.remember_prompt(thread_id, prompt)
-    rewritten_input = input_items
-    request_rewritten = False
-
-    if should_inject_auto_continue(prompt):
-        rewritten_input = inject_instruction_block(
-            rewritten_input,
-            block=AUTO_CONTINUE_BLOCK,
-            marker="<codex-auto-continue>",
-        )
-        request_rewritten = request_rewritten or rewritten_input != input_items
+    blocks_to_inject: list[tuple[str, str]] = []
+    run_preflight = should_run_preflight(prompt)
+    if run_preflight:
+        try:
+            result = preflight_runner(
+                prompt=prompt,
+                cwd=cwd,
+                session_id=thread_id,
+                file_hints=_extract_file_hints(input_items, cwd),
+            )
+        except Exception as exc:
+            _log(f"preflight failed for {method}: {exc}")
+        else:
+            if should_inject_preflight_result(result):
+                block = result.get("preflight_block", "")
+                if isinstance(block, str) and block.strip():
+                    blocks_to_inject.append(("<codex-preflight>", block))
 
     if should_inject_continuation(prompt):
+        blocks_to_inject.append(("<codex-continuation>", CONTINUATION_BLOCK))
+    elif should_inject_auto_continue(prompt):
+        blocks_to_inject.append(("<codex-auto-continue>", AUTO_CONTINUE_BLOCK))
+
+    rewritten_input = input_items
+    for marker, block in reversed(blocks_to_inject):
         rewritten_input = inject_instruction_block(
             rewritten_input,
-            block=CONTINUATION_BLOCK,
-            marker="<codex-continuation>",
+            block=block,
+            marker=marker,
         )
-        request_rewritten = request_rewritten or rewritten_input != input_items
 
-    if not should_run_preflight(prompt):
-        if request_rewritten:
-            rewritten = copy.deepcopy(message)
-            rewritten["params"]["input"] = rewritten_input
-            if thread_id and cwd:
-                state.set_thread_cwd(thread_id, cwd)
-            return rewritten
-        if thread_id and cwd:
-            state.set_thread_cwd(thread_id, cwd)
-        return message
-
-    try:
-        result = preflight_runner(
-            prompt=prompt,
-            cwd=cwd,
-            session_id=thread_id,
-            file_hints=_extract_file_hints(input_items, cwd),
-        )
-    except Exception as exc:
-        _log(f"preflight failed for {method}: {exc}")
-        if request_rewritten:
-            rewritten = copy.deepcopy(message)
-            rewritten["params"]["input"] = rewritten_input
-            if thread_id and cwd:
-                state.set_thread_cwd(thread_id, cwd)
-            return rewritten
-        if thread_id and cwd:
-            state.set_thread_cwd(thread_id, cwd)
-        return message
-
-    if not should_inject_preflight_result(result):
-        if request_rewritten:
-            rewritten = copy.deepcopy(message)
-            rewritten["params"]["input"] = rewritten_input
-            if thread_id and cwd:
-                state.set_thread_cwd(thread_id, cwd)
-            return rewritten
-        if thread_id and cwd:
-            state.set_thread_cwd(thread_id, cwd)
-        return message
-
-    block = result.get("preflight_block", "")
-    rewritten_input = inject_preflight_block(rewritten_input, block)
-    request_rewritten = request_rewritten or rewritten_input != input_items
+    request_rewritten = rewritten_input != input_items
     if not request_rewritten:
         if thread_id and cwd:
             state.set_thread_cwd(thread_id, cwd)

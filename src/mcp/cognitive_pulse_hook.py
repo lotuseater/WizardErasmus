@@ -536,10 +536,10 @@ def _check_context_compaction(result: dict, cwd: str, session_id: str) -> None:
     }
 
     try:
-        data_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
-            os.path.abspath(__file__)))), "data")
+        from hook_utils import runtime_artifact_path
+        state_path = runtime_artifact_path("session_state.json")
+        data_dir = os.path.dirname(state_path)
         os.makedirs(data_dir, exist_ok=True)
-        state_path = os.path.join(data_dir, "session_state.json")
         import tempfile
         fd, tmp = tempfile.mkstemp(dir=data_dir, suffix=".tmp")
         try:

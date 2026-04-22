@@ -7,7 +7,12 @@ import time
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from commit_guard_hook import _is_commit_command, _has_recent_review, _command_segments
+from commit_guard_hook import (
+    _is_commit_command,
+    _has_recent_review,
+    _command_segments,
+    _blocked_runtime_artifact_paths,
+)
 
 
 class TestCommandSegments:
@@ -82,3 +87,19 @@ class TestHasRecentReview:
         now = time.time()
         state = {"analyze_git_diff": now - 3600, "git_review": now - 30}
         assert _has_recent_review(state, now) is True
+
+
+class TestBlockedRuntimeArtifactPaths:
+    def test_detects_tracked_runtime_state_files(self):
+        diff = (
+            "diff --git a/data/session_state.json b/data/session_state.json\n"
+            "diff --git a/data/cache_stats.json b/data/cache_stats.json\n"
+        )
+        hits = _blocked_runtime_artifact_paths(diff)
+        assert "data/session_state.json" in hits
+        assert "data/cache_stats.json" in hits
+
+    def test_detects_runtime_artifact_directory(self):
+        diff = "diff --git a/data/runtime/cache_stats.json b/data/runtime/cache_stats.json\n"
+        hits = _blocked_runtime_artifact_paths(diff)
+        assert hits == ["data/runtime/cache_stats.json"]

@@ -318,8 +318,8 @@ class MCPCacheTests(unittest.TestCase):
 
 class StatsExportTests(unittest.TestCase):
     def test_stats_export_creates_file(self):
-        data_dir = _HOOKS.parent.parent.parent / "data"
-        stats_file = data_dir / "cache_stats.json"
+        from hook_utils import runtime_artifact_path
+        stats_file = Path(runtime_artifact_path("cache_stats.json"))
         existed_before = stats_file.exists()
 
         env = os.environ.copy()

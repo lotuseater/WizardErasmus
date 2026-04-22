@@ -48,6 +48,9 @@ screenshots/
 # Trace data (local analysis, not tracked)
 data/tool_traces/
 data/promotion_candidates/
+data/runtime/
+data/session_state.json
+data/cache_stats.json
 
 # Python cache
 __pycache__/

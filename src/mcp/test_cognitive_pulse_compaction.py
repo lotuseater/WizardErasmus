@@ -15,6 +15,7 @@ _HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE))
 
 import cognitive_pulse_hook as hook
+from hook_utils import runtime_artifact_path
 
 
 class EstimateTokensTests(unittest.TestCase):
@@ -46,12 +47,12 @@ class EstimateTokensTests(unittest.TestCase):
 class CompactionCheckTests(unittest.TestCase):
     def setUp(self):
         hook._last_compaction_check = 0.0
-        self.data_dir = tempfile.mkdtemp(prefix="compaction_test_")
+        self.runtime_dir = Path(runtime_artifact_path("session_state.json")).parent
+        self.runtime_dir.mkdir(parents=True, exist_ok=True)
 
     def tearDown(self):
-        state_file = os.path.join(self.data_dir, "session_state.json")
-        if os.path.exists(state_file):
-            os.unlink(state_file)
+        state_file = Path(runtime_artifact_path("session_state.json"))
+        state_file.unlink(missing_ok=True)
 
     @patch("hook_utils.get_recent_turns")
     def test_below_threshold_no_signal(self, mock_turns):
@@ -91,8 +92,7 @@ class CompactionCheckTests(unittest.TestCase):
         hook._last_compaction_check = 0.0
         result = {"signals": [], "actions": []}
 
-        data_dir = Path(__file__).resolve().parent.parent.parent / "data"
-        state_path = data_dir / "session_state.json"
+        state_path = Path(runtime_artifact_path("session_state.json"))
         existed_before = state_path.exists()
 
         hook._check_context_compaction(result, str(_HERE), "sess-write-test")

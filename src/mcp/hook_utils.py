@@ -28,6 +28,8 @@ WIZARD_DIR = os.path.dirname(os.path.abspath(__file__))
 # Shared file paths
 OCR_CACHE_FILE = os.path.join(TEMP, "wizard_ocr_cache.json")
 LEGACY_SESSION_STATE_FILE = os.path.join(TEMP, "claude_cognitive_session.json")
+REPO_DATA_DIR = os.path.join(WIZARD_DIR, "..", "..", "data")
+RUNTIME_ARTIFACTS_DIR = os.path.join(REPO_DATA_DIR, "runtime")
 
 # Session reset threshold (2 hours)
 SESSION_MAX_AGE = 7200
@@ -95,6 +97,17 @@ def session_state_path(cwd: str = "", session_id: str = "") -> str:
         return LEGACY_SESSION_STATE_FILE
     safe_key = "".join(ch if ch.isalnum() else "_" for ch in key)[:80]
     return os.path.join(TEMP, f"claude_cognitive_session_{safe_key}.json")
+
+
+def runtime_artifacts_dir() -> str:
+    """Return the repo-local directory for mutable runtime artifacts."""
+    return os.path.abspath(RUNTIME_ARTIFACTS_DIR)
+
+
+def runtime_artifact_path(filename: str) -> str:
+    """Return the full path for a mutable runtime artifact file."""
+    safe_name = os.path.basename(filename)
+    return os.path.join(runtime_artifacts_dir(), safe_name)
 
 
 def load_session_state(cwd: str = "", session_id: str = "") -> dict:
