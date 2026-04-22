@@ -815,6 +815,7 @@ TEST(SessionRestoreServiceTest, BuildSnapshotProducesStableJsonForMinimalState) 
         {"selected_terminal_id", "worker-1"},
         {"session_backend_by_agent", json::object()},
         {"session_id", "sess-42"},
+        {"session_id_display", "sess-42"},
         {"session_launch_profile_by_agent", json::object()},
         {"session_title", "Port Session"},
         {"shutdown_reason", "timer"},
@@ -854,7 +855,42 @@ TEST(SessionRestoreServiceTest, BuildSnapshotProducesStableJsonForMinimalState) 
         {"reviewer_decisions", json::object()},
     };
 
-    EXPECT_EQ(actual, expected.dump());
+EXPECT_EQ(actual, expected.dump());
+}
+
+TEST(SessionRestoreServiceTest, BuildSnapshotAddsCompactSessionIdDisplayFields) {
+    team_app::SessionRestoreService service;
+    team_app::TeamWorkflowState wf;
+    wf.session_id = "_auto_gui_6372_console_6372_console_18888_20260422_165237";
+    wf.recent_restore_entries.push_back(team_app::RecentRestoreEntry{
+        .state_path = std::filesystem::path("C:/tmp/restore/session_restore.json"),
+        .run_dir = std::filesystem::path("C:/tmp/restore"),
+        .session_id = "verify_slava_restore2_console_1980_console_23116_20260422_150332",
+        .session_title = "Restore me",
+        .task_excerpt = "Task excerpt",
+        .phase = "complete",
+        .saved_at = "20260422_151153",
+        .project_path = "C:/repo/SlavaTask",
+        .session_pid = 23116,
+        .shutdown_state = "clean",
+    });
+
+    EmptyHost host;
+    const json actual = json::parse(service.buildSnapshot({
+        .wf = wf,
+        .host = host,
+        .window_title = "[#18888] Restore me - Wizard Erasmus",
+        .profile_for_agent = [](const std::string&) { return LaunchProfile{}; },
+        .provider_for_agent = [](const std::string&, const LaunchProfile&) { return std::string("unused"); },
+        .status_reason_for_agent = [](const std::string&) { return std::string("unused"); },
+        .approval_state_for_agent = [](const std::string&) { return std::string("unused"); },
+        .launch_profile_to_json = [](const LaunchProfile&) { return json::object(); },
+    }));
+
+    EXPECT_EQ(actual.value("session_id_display", std::string{}), "18888");
+    ASSERT_TRUE(actual.contains("recent_restore_sessions"));
+    ASSERT_EQ(actual["recent_restore_sessions"].size(), 1);
+    EXPECT_EQ(actual["recent_restore_sessions"][0].value("session_id_display", std::string{}), "23116");
 }
 
 TEST(SessionRestoreServiceTest, PersistRestorableSessionStateSanitizesInvalidUtf8BeforeDump) {

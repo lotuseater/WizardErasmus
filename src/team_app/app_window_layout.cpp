@@ -62,12 +62,28 @@ void moveDropDownListCombo(HWND hwnd, int x, int y, int width, int closed_height
     if (!hwnd) {
         return;
     }
-    RECT rc{};
-    int total_height = closed_height;
-    if (GetWindowRect(hwnd, &rc)) {
-        total_height = std::max(total_height, static_cast<int>(rc.bottom - rc.top));
+    const int item_count = std::max(ComboBox_GetCount(hwnd), 1);
+    const int field_height = std::max<int>(
+        closed_height,
+        static_cast<int>(SendMessageW(hwnd, CB_GETITEMHEIGHT, static_cast<WPARAM>(-1), 0)));
+    const int item_height = std::max<int>(
+        20,
+        static_cast<int>(SendMessageW(hwnd, CB_GETITEMHEIGHT, 0, 0)));
+    const int popup_border = std::max(2, GetSystemMetrics(SM_CYEDGE) * 2 + 2);
+    const int total_height = field_height + item_height * item_count + popup_border;
+    MoveWindow(hwnd, x, y, width, total_height, TRUE);
+}
+
+void invalidateParentRect(HWND hwnd, const RECT& child_rect) {
+    if (!hwnd || IsRectEmpty(&child_rect)) {
+        return;
     }
-    MoveWindow(hwnd, x, y, width, total_height, FALSE);
+    if (HWND parent = GetParent(hwnd)) {
+        RECT parent_rect = child_rect;
+        MapWindowPoints(nullptr, parent, reinterpret_cast<POINT*>(&parent_rect), 2);
+        RedrawWindow(parent, &parent_rect, nullptr,
+            RDW_INVALIDATE | RDW_ERASE | RDW_FRAME);
+    }
 }
 
 // flattenTreeAgents — now in team_types.h
@@ -250,15 +266,18 @@ void AppWindow::onSize(int w, int h) {
     MoveWindow(danger_check_, danger_x, control_y + 4, danger_w, 24, FALSE);
     MoveWindow(command_edit_, command_x, control_y, command_w, control_h, FALSE);
 
+    RECT old_sidebar_rect{};
+    bool had_sidebar_rect = sidebar_art_ && GetWindowRect(sidebar_art_, &old_sidebar_rect);
     int tree_h = content_h;
     if (sidebar_art_) {
         int art_h = std::min(kSidebarArtHeight, std::max(112, content_h / 3));
         tree_h = std::max(96, content_h - art_h);
-        MoveWindow(sidebar_art_, left_x, content_top + tree_h, left_w, art_h, FALSE);
+        MoveWindow(sidebar_art_, left_x, content_top + tree_h, left_w, art_h, TRUE);
     }
 
     MoveWindow(tree_view_, left_x, content_top, left_w, tree_h, FALSE);
     MoveWindow(tab_ctrl_, right_x, content_top, right_w, content_h, FALSE);
+    SendMessageW(tab_ctrl_, TCM_SETITEMSIZE, 0, MAKELPARAM(144, 32));
 
     RECT tab_rc{};
     GetClientRect(tab_ctrl_, &tab_rc);
@@ -278,6 +297,7 @@ void AppWindow::onSize(int w, int h) {
     MoveWindow(chat_send_, cx + cw - send_w, cy + ch - input_h, send_w, input_h, FALSE);
 
     MoveWindow(agent_tab_ctrl_, cx, cy, cw, ch, FALSE);
+    SendMessageW(agent_tab_ctrl_, TCM_SETITEMSIZE, 0, MAKELPARAM(132, 30));
     RECT agent_rc{};
     GetClientRect(agent_tab_ctrl_, &agent_rc);
     TabCtrl_AdjustRect(agent_tab_ctrl_, FALSE, &agent_rc);
@@ -316,9 +336,10 @@ void AppWindow::onSize(int w, int h) {
     MoveWindow(status_agents_, divider1_x + 12, status_y + 6, agents_w - 8, kStatusHeight - 12, FALSE);
     MoveWindow(status_meta_, divider2_x + 12, status_y + 6,
         std::max(140, status_x + status_w - (divider2_x + 20)), kStatusHeight - 12, FALSE);
-    SendMessageW(tab_ctrl_, TCM_SETITEMSIZE, 0, MAKELPARAM(144, 32));
-    SendMessageW(agent_tab_ctrl_, TCM_SETITEMSIZE, 0, MAKELPARAM(132, 30));
     refreshContentZOrder();
+    if (had_sidebar_rect) {
+        invalidateParentRect(sidebar_art_, old_sidebar_rect);
+    }
     if (current_tab_ == 1) {
         queueTerminalSelectionRefresh(true);
     }
@@ -347,6 +368,8 @@ void AppWindow::onSize(int w, int h) {
     invalidateVisibleControl(status_agents_);
     invalidateVisibleControl(status_meta_);
     invalidateCurrentTabControls();
+    invalidateVisibleControl(agent_tab_ctrl_, true);
+    invalidateVisibleControl(sidebar_art_, true);
 }
 
 void AppWindow::showTab(int index) {
@@ -401,6 +424,8 @@ void AppWindow::showTab(int index) {
     if (terminals) {
         syncTerminalTabs();
         updateTerminalSelection(true);
+        RedrawWindow(agent_tab_ctrl_, nullptr, nullptr,
+            RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_UPDATENOW);
     }
 
     SendMessageW(tab_ctrl_, WM_SETREDRAW, TRUE, 0);

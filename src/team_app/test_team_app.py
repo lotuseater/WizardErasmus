@@ -193,6 +193,34 @@ def get_foreground_hwnd() -> int:
     return int(ctypes.windll.user32.GetForegroundWindow())
 
 
+def find_window_for_pid(pid: int, timeout: float = SHORT_TIMEOUT) -> int:
+    deadline = time.time() + timeout
+    enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+
+    while time.time() < deadline:
+        found_hwnd = ctypes.c_void_p(0)
+
+        @enum_proc
+        def callback(hwnd, lparam):
+            window_pid = wintypes.DWORD()
+            ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(window_pid))
+            if window_pid.value != pid:
+                return True
+            if not ctypes.windll.user32.IsWindowVisible(hwnd):
+                return True
+            if ctypes.windll.user32.GetWindow(hwnd, 4):  # GW_OWNER
+                return True
+            found_hwnd.value = hwnd
+            return False
+
+        ctypes.windll.user32.EnumWindows(callback, 0)
+        if found_hwnd.value:
+            return int(found_hwnd.value)
+        time.sleep(POLL_INTERVAL)
+
+    raise TimeoutError(f"no top-level window found for pid={pid}")
+
+
 def move_window(hwnd: int, dx: int = 40, dy: int = 30, dw: int = 40, dh: int = 20) -> None:
     rect = wintypes.RECT()
     if not ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
@@ -1394,6 +1422,17 @@ class TestUiAutomation(TimeoutTestCase):
         self.assertEqual(self.client.ui_select_combo("terminal_mode", 2)["status"], "ok")
         self.assertEqual(self.client.control_text("terminal_mode"), "Readable")
         self.assertTrue(self.client.view_metrics("terminal_rich").get("visible"))
+
+    def test_01g_launcher_combo_click_opens_dropdown(self):
+        move_window(find_window_for_pid(self.proc.pid), dx=24, dy=18, dw=80, dh=36)
+        before = self.client.view_metrics("launcher")
+        self.assertFalse(before.get("dropped"), before)
+        self.assertEqual(self.client.ui_click("launcher")["status"], "ok")
+        after = self.client.view_metrics("launcher")
+        self.assertTrue(after.get("dropped"), after)
+        self.assertIn("list_rect", after, after)
+        self.assertGreater(after["list_rect"]["height"], 40, after)
+        self.assertEqual(self.client.ui_select_combo("launcher", 1)["status"], "ok")
 
     def test_02_controls_can_be_driven_in_background(self):
         self.assertEqual(self.client.ui_set_text("prompt", "background-safe task")["status"], "ok")
@@ -3667,6 +3706,7 @@ class TestRecentRestoreSessions(TimeoutTestCase):
             matching_initial = [entry for entry in initial["recent_restore_sessions"] if entry["session_title"] == source_title]
             self.assertEqual(len(matching_initial), 1, initial["recent_restore_sessions"])
             original_session_id = matching_initial[0]["session_id"]
+            self.assertEqual(matching_initial[0]["session_id_display"], original_session_id.split("_")[-3])
             self.assertEqual(matching_initial[0]["shutdown_state"], "clean")
 
             self.assertEqual(client_restore.ui_invoke("restore_latest_session")["status"], "ok")
@@ -3675,9 +3715,12 @@ class TestRecentRestoreSessions(TimeoutTestCase):
                 SHORT_TIMEOUT,
                 "restored run did not complete",
             )
+            self.assertEqual(restored["session_id_display"], restored["session_id"].split("_")[-3])
+            self.assertIn(f"#{restored['session_id_display']}", restored["window_title"])
             matching_restored = [entry for entry in restored["recent_restore_sessions"] if entry["session_id"] == original_session_id]
             self.assertEqual(len(matching_restored), 1, restored["recent_restore_sessions"])
             self.assertEqual(matching_restored[0]["session_title"], source_title)
+            self.assertEqual(matching_restored[0]["session_id_display"], original_session_id.split("_")[-3])
             self.assertEqual(matching_restored[0]["shutdown_state"], "running")
         finally:
             kill_app(proc_restore)

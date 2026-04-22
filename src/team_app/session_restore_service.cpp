@@ -121,6 +121,58 @@ bool runtimeSessionBelongsToRestoreProject(const json& session_state,
     return true;
 }
 
+std::string compactSessionIdDisplay(const std::string& session_id) {
+    const std::string trimmed = trimCopy(session_id);
+    if (trimmed.empty()) {
+        return {};
+    }
+
+    std::vector<std::string> tokens;
+    std::string current;
+    for (char ch : trimmed) {
+        if (ch == '_') {
+            if (!current.empty()) {
+                tokens.push_back(current);
+                current.clear();
+            }
+            continue;
+        }
+        current.push_back(ch);
+    }
+    if (!current.empty()) {
+        tokens.push_back(current);
+    }
+    if (tokens.empty()) {
+        return trimmed;
+    }
+
+    auto is_digits = [](std::string_view value) {
+        return !value.empty() &&
+            std::all_of(value.begin(), value.end(),
+                [](char ch) { return ch >= '0' && ch <= '9'; });
+    };
+
+    const bool has_trailing_date_time =
+        tokens.size() >= 2 &&
+        tokens.back().size() == 6 &&
+        tokens[tokens.size() - 2].size() == 8 &&
+        is_digits(tokens.back()) &&
+        is_digits(tokens[tokens.size() - 2]);
+
+    size_t search_end = has_trailing_date_time ? tokens.size() - 2 : tokens.size();
+    for (size_t i = search_end; i > 0; --i) {
+        const std::string& token = tokens[i - 1];
+        if (is_digits(token)) {
+            return token;
+        }
+    }
+
+    if (has_trailing_date_time) {
+        return tokens[tokens.size() - 2] + "_" + tokens.back();
+    }
+    return tokens.back();
+}
+
 std::string restoredWorkerStatusFor(const TeamWorkflowState& wf, const std::string& worker_id) {
     if (wf.pending_agent_resumes.contains(worker_id)) {
         return "paused";
@@ -1172,6 +1224,7 @@ std::string SessionRestoreService::buildSnapshot(const SnapshotContext& context)
     snap["project_scan_error"] = context.wf.project_scan_error;
     snap["project_summary"] = context.wf.project_summary;
     snap["local_environment_note"] = context.wf.local_environment_note;
+    snap["session_id"] = context.wf.session_id;
     snap["session_title"] = context.wf.session_title;
     snap["window_title"] = context.window_title;
     snap["team_plan_path"] = context.team_plan_path.u8string();
@@ -1217,6 +1270,7 @@ std::string SessionRestoreService::buildSnapshot(const SnapshotContext& context)
     snap["run_log_path"] = context.run_log_path.u8string();
     snap["restore_state_path"] = context.restore_state_path.u8string();
     snap["session_id"] = context.wf.session_id;
+    snap["session_id_display"] = compactSessionIdDisplay(context.wf.session_id);
     snap["shutdown_reason"] = context.wf.shutdown_reason;
     snap["shutdown_state"] = "running";
     snap["default_provider"] = launchPresetNameLocal(context.default_profile.preset);
@@ -1326,6 +1380,7 @@ std::string SessionRestoreService::buildSnapshot(const SnapshotContext& context)
             {"state_path", entry.state_path.u8string()},
             {"run_dir", entry.run_dir.u8string()},
             {"session_id", entry.session_id},
+            {"session_id_display", compactSessionIdDisplay(entry.session_id)},
             {"session_title", entry.session_title},
             {"task_excerpt", entry.task_excerpt},
             {"phase", entry.phase},

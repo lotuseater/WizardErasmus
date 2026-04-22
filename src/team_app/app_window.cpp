@@ -1522,11 +1522,15 @@ void moveDropDownListCombo(HWND hwnd, int x, int y, int width, int closed_height
     if (!hwnd) {
         return;
     }
-    RECT rc{};
-    int total_height = closed_height;
-    if (GetWindowRect(hwnd, &rc)) {
-        total_height = std::max(total_height, static_cast<int>(rc.bottom - rc.top));
-    }
+    const int item_count = std::max(ComboBox_GetCount(hwnd), 1);
+    const int field_height = std::max<int>(
+        closed_height,
+        static_cast<int>(SendMessageW(hwnd, CB_GETITEMHEIGHT, static_cast<WPARAM>(-1), 0)));
+    const int item_height = std::max<int>(
+        20,
+        static_cast<int>(SendMessageW(hwnd, CB_GETITEMHEIGHT, 0, 0)));
+    const int popup_border = std::max(2, GetSystemMetrics(SM_CYEDGE) * 2 + 2);
+    const int total_height = field_height + item_height * item_count + popup_border;
     MoveWindow(hwnd, x, y, width, total_height, TRUE);
 }
 
@@ -2795,11 +2799,67 @@ std::wstring defaultWindowCaption() {
     return L"Wizard Erasmus - Team Orchestrator";
 }
 
+std::string compactSessionIdDisplayUtf8(const std::string& session_id) {
+    const std::string trimmed = trimCopy(session_id);
+    if (trimmed.empty()) {
+        return {};
+    }
+
+    std::vector<std::string> tokens;
+    std::string current;
+    for (char ch : trimmed) {
+        if (ch == '_') {
+            if (!current.empty()) {
+                tokens.push_back(current);
+                current.clear();
+            }
+            continue;
+        }
+        current.push_back(ch);
+    }
+    if (!current.empty()) {
+        tokens.push_back(current);
+    }
+    if (tokens.empty()) {
+        return trimmed;
+    }
+
+    auto is_digits = [](std::string_view value) {
+        return !value.empty() &&
+            std::all_of(value.begin(), value.end(),
+                [](char ch) { return ch >= '0' && ch <= '9'; });
+    };
+
+    const bool has_trailing_date_time =
+        tokens.size() >= 2 &&
+        tokens.back().size() == 6 &&
+        tokens[tokens.size() - 2].size() == 8 &&
+        is_digits(tokens.back()) &&
+        is_digits(tokens[tokens.size() - 2]);
+
+    size_t search_end = has_trailing_date_time ? tokens.size() - 2 : tokens.size();
+    for (size_t i = search_end; i > 0; --i) {
+        const std::string& token = tokens[i - 1];
+        if (is_digits(token)) {
+            return token;
+        }
+    }
+
+    if (has_trailing_date_time) {
+        return tokens[tokens.size() - 2] + "_" + tokens.back();
+    }
+    return tokens.back();
+}
+
+std::wstring compactSessionIdDisplayWide(const std::string& session_id) {
+    return utf8ToWideLocal(compactSessionIdDisplayUtf8(session_id));
+}
+
 std::wstring sessionIdTitlePrefix(const std::string& session_id) {
     if (trimCopy(session_id).empty()) {
         return L"";
     }
-    return L"[" + utf8ToWideLocal(session_id) + L"] ";
+    return L"[#" + compactSessionIdDisplayWide(session_id) + L"] ";
 }
 
 std::string deriveSessionTitle(const std::string& task, const std::string& project_path) {
@@ -3024,6 +3084,18 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_INITIAL_REPAINT:
         RedrawWindow(hwnd_, nullptr, nullptr,
             RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        if (sidebar_art_) {
+            RedrawWindow(sidebar_art_, nullptr, nullptr,
+                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_UPDATENOW);
+        }
+        if (agent_tab_ctrl_) {
+            syncTerminalTabs();
+            if (current_tab_ == 1) {
+                updateTerminalSelection(true);
+            }
+            RedrawWindow(agent_tab_ctrl_, nullptr, nullptr,
+                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_UPDATENOW);
+        }
         return 0;
     case WM_PAINT: {
         static int paint_trace_count = 0;
@@ -8899,6 +8971,12 @@ bool AppWindow::automationClick(const std::string& control, std::string& error) 
     }
     wchar_t class_name[32] = {};
     GetClassNameW(hwnd, class_name, 32);
+    if (_wcsicmp(class_name, WC_COMBOBOXW) == 0 || _wcsicmp(class_name, L"ComboBox") == 0) {
+        SetFocus(hwnd);
+        SendMessageW(hwnd, CB_SHOWDROPDOWN,
+            ComboBox_GetDroppedState(hwnd) ? FALSE : TRUE, 0);
+        return true;
+    }
     if (_wcsicmp(class_name, L"Button") == 0) {
         PostMessageW(hwnd, BM_CLICK, 0, 0);
         return true;
@@ -9338,6 +9416,28 @@ nlohmann::json AppWindow::automationViewMetrics(const std::string& control, std:
         }
     }
 
+    wchar_t class_name[32] = {};
+    GetClassNameW(hwnd, class_name, 32);
+    if (_wcsicmp(class_name, WC_COMBOBOXW) == 0 || _wcsicmp(class_name, L"ComboBox") == 0) {
+        metrics["dropped"] = ComboBox_GetDroppedState(hwnd) != FALSE;
+        COMBOBOXINFO info{};
+        info.cbSize = sizeof(info);
+        if (GetComboBoxInfo(hwnd, &info) && hwnd_ && info.hwndList) {
+            RECT window_rect{};
+            RECT list_rect{};
+            if (GetWindowRect(hwnd_, &window_rect) && GetWindowRect(info.hwndList, &list_rect)) {
+                metrics["list_rect"] = {
+                    {"left", list_rect.left - window_rect.left},
+                    {"top", list_rect.top - window_rect.top},
+                    {"right", list_rect.right - window_rect.left},
+                    {"bottom", list_rect.bottom - window_rect.top},
+                    {"width", list_rect.right - list_rect.left},
+                    {"height", list_rect.bottom - list_rect.top},
+                };
+            }
+        }
+    }
+
     if (hwnd == chat_display_) {
         auto view_metrics = chat_view_.metrics();
         metrics["first_visible_line"] = view_metrics.first_visible_line;
@@ -9739,7 +9839,7 @@ void AppWindow::showRecentRestoreMenu() {
                 line += L"[" + project.filename().wstring() + L"] ";
             }
             if (!entry.session_id.empty()) {
-                line += L"[" + utf8ToWideLocal(entry.session_id) + L"] ";
+                line += L"[#" + compactSessionIdDisplayWide(entry.session_id) + L"] ";
             }
             if (!entry.session_title.empty()) {
                 line += ellipsizeWide(utf8ToWideLocal(entry.session_title), 72);
