@@ -72,6 +72,9 @@ using team_app::baseAgentIdFromProcess;
 using team_app::extractWorkerSection;
 using team_app::extractSubworkerSection;
 using team_app::promptIdentityForAgent;
+using team_app::SessionPreview;
+using team_app::buildSessionPreview;
+using team_app::sessionPreviewToJson;
 
 #ifndef CB_SETMINVISIBLE
 #define CB_SETMINVISIBLE 0x1701
@@ -3784,7 +3787,7 @@ void AppWindow::createTabPanel(HWND parent, HINSTANCE hInst) {
     ComboBox_AddString(terminal_mode_combo_, L"Raw");
     ComboBox_AddString(terminal_mode_combo_, L"Mixed");
     ComboBox_AddString(terminal_mode_combo_, L"Readable");
-    ComboBox_SetCurSel(terminal_mode_combo_, 2);
+    ComboBox_SetCurSel(terminal_mode_combo_, 0);
     configureDropDownListCombo(terminal_mode_combo_);
 
     terminal_trace_check_ = CreateWindowExW(0, L"BUTTON", L"Show Trace",
@@ -3899,39 +3902,111 @@ void AppWindow::paintSidebarArt(HDC hdc, const RECT& rc) const {
             color);
     };
 
-    fill_rect(0, 0, width, height, RGB(8, 8, 14));
-    for (int y = 0; y < height; y += 4) {
-        int tint = 10 + (y * 18 / std::max(1, height));
-        fill_rect(0, y, width, std::min(height, y + 4), RGB(12, tint, 24));
-    }
-    for (int star = 0; star < 14; ++star) {
-        int sx = 8 + ((star * 17) % std::max(12, width - 10));
-        int sy = 12 + ((star * 29) % std::max(18, height - 18));
-        COLORREF color = (star % 2 == 0) ? RGB(255, 232, 138) : RGB(135, 244, 255);
-        fill_rect(sx, sy, std::min(width, sx + 2), std::min(height, sy + 2), color);
+    fill_rect(0, 0, width, height, RGB(8, 7, 16));
+    for (int y = 0; y < height; y += 3) {
+        int mix = 12 + (y * 20 / std::max(1, height));
+        fill_rect(0, y, width, std::min(height, y + 3), RGB(16 + mix / 5, 10 + mix / 6, 28 + mix / 2));
     }
 
     std::string erasmus_status = derivedVisibleStatus("erasmus");
     std::string fenrus_status = derivedVisibleStatus("fenrus");
-    int frame = static_cast<int>((sidebar_art_frame_ / 18ULL) % 3ULL);
+    const int frame3 = static_cast<int>(sidebar_art_frame_ % 3ULL);
+    const int frame4 = static_cast<int>(sidebar_art_frame_ % 4ULL);
+    const int frame6 = static_cast<int>(sidebar_art_frame_ % 6ULL);
+    const int frame8 = static_cast<int>(sidebar_art_frame_ % 8ULL);
     RECT stage{ 8, 8, std::max(24, width - 8), std::max(24, height - 8) };
-    fill_rect(stage.left, stage.top, stage.right, stage.bottom, RGB(12, 12, 18));
-    fill_rect(stage.left, stage.top, stage.right, stage.top + 2, RGB(54, 54, 72));
-    fill_rect(stage.left, stage.bottom - 2, stage.right, stage.bottom, RGB(44, 44, 58));
-    fill_rect(stage.left, stage.top, stage.left + 2, stage.bottom, RGB(38, 38, 52));
-    fill_rect(stage.right - 2, stage.top, stage.right, stage.bottom, RGB(38, 38, 52));
+
+    fill_rect(stage.left, stage.top, stage.right, stage.bottom, RGB(26, 18, 42));
+    fill_rect(stage.left, stage.top, stage.right, stage.top + 2, RGB(92, 72, 126));
+    fill_rect(stage.left, stage.bottom - 2, stage.right, stage.bottom, RGB(44, 30, 56));
+    fill_rect(stage.left, stage.top, stage.left + 2, stage.bottom, RGB(60, 40, 86));
+    fill_rect(stage.right - 2, stage.top, stage.right, stage.bottom, RGB(60, 40, 86));
+
+    const int arch_top = stage.top + 8;
+    const int arch_bottom = stage.bottom - 30;
+    const int arch_left = stage.left + 5;
+    const int arch_right = stage.right - 5;
+    for (int y = arch_top; y < arch_bottom; y += 4) {
+        int tone = 56 + ((y - arch_top) * 32 / std::max(1, arch_bottom - arch_top));
+        fill_rect(arch_left, y, arch_right, std::min(arch_bottom, y + 4), RGB(tone, 34 + tone / 5, 92 + tone / 4));
+    }
+    for (int column = 0; column < 3; ++column) {
+        int cx = stage.left + 10 + column * 34;
+        fill_rect(cx, arch_top + 6, cx + 5, arch_bottom + 4, RGB(78, 52, 112));
+        fill_rect(cx + 5, arch_top + 6, cx + 9, arch_bottom + 4, RGB(112, 82, 150));
+    }
+
+    RECT window_rc{
+        stage.left + width / 2 - 14,
+        stage.top + 12,
+        std::min(stage.right - 14, stage.left + width / 2 + 32),
+        stage.top + 56
+    };
+    fill_rect(window_rc.left - 3, window_rc.top - 3, window_rc.right + 3, window_rc.bottom + 3, RGB(74, 56, 106));
+    fill_rect(window_rc.left, window_rc.top, window_rc.right, window_rc.bottom, RGB(98, 188, 236));
+    const int window_height = static_cast<int>(window_rc.bottom - window_rc.top);
+    for (int y = window_rc.top; y < window_rc.bottom; y += 3) {
+        int sky = 184 + ((y - window_rc.top) * 36 / std::max(1, window_height));
+        fill_rect(window_rc.left, y, window_rc.right, std::min<int>(static_cast<int>(window_rc.bottom), y + 3), RGB(84, sky, 242));
+    }
+    fill_rect(window_rc.left, window_rc.bottom - 10, window_rc.right, window_rc.bottom, RGB(84, 152, 108));
+    fill_rect(window_rc.left + 4, window_rc.bottom - 16, window_rc.left + 16, window_rc.bottom - 10, RGB(88, 134, 94));
+    fill_rect(window_rc.left + 18, window_rc.bottom - 18, window_rc.left + 30, window_rc.bottom - 10, RGB(76, 120, 84));
+    fill_rect(window_rc.left + 30, window_rc.bottom - 15, window_rc.right - 4, window_rc.bottom - 10, RGB(92, 146, 102));
+
+    int curtain_shift = (frame4 == 1) ? 1 : (frame4 == 3 ? -1 : 0);
+    fill_rect(window_rc.left - 9 + curtain_shift, window_rc.top - 2, window_rc.left - 1 + curtain_shift, window_rc.bottom + 6, RGB(108, 40, 120));
+    fill_rect(window_rc.left - 6 + curtain_shift, window_rc.top - 2, window_rc.left - 3 + curtain_shift, window_rc.bottom + 6, RGB(154, 82, 166));
+    fill_rect(window_rc.right + 1 - curtain_shift, window_rc.top - 2, window_rc.right + 9 - curtain_shift, window_rc.bottom + 6, RGB(108, 40, 120));
+    fill_rect(window_rc.right + 3 - curtain_shift, window_rc.top - 2, window_rc.right + 6 - curtain_shift, window_rc.bottom + 6, RGB(154, 82, 166));
+
+    for (int step = 0; step < 5; ++step) {
+        int stair_left = stage.left + 10 + step * 7;
+        int stair_top = stage.bottom - 46 - step * 5;
+        fill_rect(stair_left, stair_top, stair_left + 30, stair_top + 4, RGB(82, 66, 102));
+        fill_rect(stair_left, stair_top + 4, stair_left + 30, stair_top + 7, RGB(56, 42, 72));
+    }
+
+    fill_rect(stage.left + 18, stage.top + 24, stage.left + 31, stage.top + 44, RGB(62, 38, 84));
+    fill_rect(stage.left + 20, stage.top + 26, stage.left + 29, stage.top + 42, RGB(178, 82, 164));
+    fill_rect(stage.left + 22, stage.top + 28, stage.left + 27, stage.top + 40, RGB(232, 176, 120));
+
+    int orb_bright = (frame6 == 2 || frame6 == 3) ? 255 : 220;
+    fill_rect(stage.right - 28, stage.top + 31, stage.right - 14, stage.top + 45, RGB(54, 34, 72));
+    fill_rect(stage.right - 25, stage.top + 18, stage.right - 17, stage.top + 26, RGB(180, 130, 255));
+    fill_rect(stage.right - 23, stage.top + 20, stage.right - 19, stage.top + 24, RGB(orb_bright, 232, 255));
+    fill_rect(stage.right - 21, stage.top + 26, stage.right - 20, stage.top + 30, RGB(228, 186, 120));
 
     int floor_y = stage.bottom - 24;
-    fill_rect(stage.left + 6, floor_y, stage.right - 6, floor_y + 8, RGB(48, 34, 22));
-    fill_rect(stage.left + 6, floor_y + 8, stage.right - 6, stage.bottom - 6, RGB(24, 20, 16));
+    fill_rect(stage.left + 6, floor_y - 4, stage.right - 6, floor_y + 6, RGB(94, 66, 44));
+    fill_rect(stage.left + 6, floor_y + 6, stage.right - 6, stage.bottom - 6, RGB(38, 26, 24));
+    for (int x = stage.left + 10; x < stage.right - 8; x += 20) {
+        fill_rect(x, floor_y + 7, x + 8, stage.bottom - 7, RGB(52, 38, 34));
+    }
+    for (int x = stage.left + 14; x < stage.right - 18; x += 22) {
+        fill_rect(x, floor_y + 10, x + 6, floor_y + 16, RGB(88, 66, 58));
+        fill_rect(x + 2, floor_y + 12, x + 4, floor_y + 14, RGB(124, 98, 84));
+    }
+
+    const int mote_y = stage.top + 22 + frame8;
+    for (int mote = 0; mote < 4; ++mote) {
+        int mx = stage.left + 16 + ((mote * 23 + frame6 * 3) % std::max(24, width - 30));
+        int my = mote_y + (mote * 17 % 22);
+        COLORREF color = (mote % 2 == 0) ? RGB(255, 220, 110) : RGB(144, 238, 255);
+        fill_rect(mx, my,
+            std::min<int>(static_cast<int>(stage.right - 6), mx + 2),
+            std::min<int>(static_cast<int>(stage.bottom - 12), my + 2),
+            color);
+    }
 
     RECT erasmus_box{ stage.left + 8, stage.top + 18, stage.left + width / 2 + 12, stage.bottom - 12 };
     RECT fenrus_box{ std::max(stage.left + width / 2 - 18, erasmus_box.right - 12), stage.top + 18, stage.right - 8, stage.bottom - 12 };
 
     auto draw_erasmus = [&](const RECT& box) {
         int cell = 3;
-        int cx = box.left + 58;
-        int base_y = floor_y - 3;
+        int cx = box.left + 56;
+        int bob = (frame3 == 1) ? 1 : (frame3 == 2 ? -1 : 0);
+        int base_y = floor_y - 2 + bob;
         auto put = [&](int px, int py, COLORREF color) {
             int sx = cx + px * cell;
             int sy = base_y - (py + 1) * cell;
@@ -3943,100 +4018,107 @@ void AppWindow::paintSidebarArt(HDC hdc, const RECT& rc) const {
             }
         };
 
-        COLORREF bk = RGB(6, 6, 10);
-        COLORREF chair_dark = RGB(78, 34, 18);
-        COLORREF chair = RGB(112, 58, 28);
-        COLORREF chair_light = RGB(160, 98, 52);
-        COLORREF robe_dark = RGB(48, 26, 74);
-        COLORREF robe = RGB(98, 56, 128);
-        COLORREF robe_light = RGB(176, 130, 210);
-        COLORREF hat_dark = robe_dark;
-        COLORREF hat = robe;
-        COLORREF hat_light = robe_light;
-        COLORREF band = RGB(246, 210, 86);
-        COLORREF skin = RGB(246, 212, 172);
-        COLORREF eyebrow = RGB(214, 214, 220);
-        COLORREF beard_dark = RGB(170, 176, 194);
-        COLORREF beard = RGB(236, 240, 246);
+        const bool review_pose = (erasmus_status == "awaiting_review");
+        const bool casting_pose = (erasmus_status == "planning" || erasmus_status == "reviewing");
+        const bool tea_pose = !review_pose && !casting_pose;
+        const int beard_shift = (frame4 == 1) ? 1 : 0;
+
+        COLORREF bk = RGB(8, 8, 12);
+        COLORREF throne_dark = RGB(94, 42, 28);
+        COLORREF throne = RGB(136, 74, 42);
+        COLORREF throne_light = RGB(184, 120, 70);
+        COLORREF robe_dark = RGB(54, 22, 86);
+        COLORREF robe = RGB(112, 62, 152);
+        COLORREF robe_light = RGB(198, 144, 226);
+        COLORREF hat_dark = RGB(46, 20, 74);
+        COLORREF hat = RGB(102, 56, 138);
+        COLORREF hat_light = RGB(182, 132, 214);
+        COLORREF band = RGB(248, 212, 98);
+        COLORREF gem = (frame6 >= 3) ? RGB(255, 246, 184) : RGB(255, 192, 118);
+        COLORREF skin = RGB(248, 214, 176);
+        COLORREF eyebrow = RGB(224, 228, 238);
+        COLORREF beard_dark = RGB(156, 170, 194);
+        COLORREF beard = RGB(228, 236, 248);
         COLORREF beard_light = RGB(252, 252, 255);
         COLORREF tea = RGB(255, 224, 110);
-        COLORREF steam = RGB(210, 248, 255);
-        COLORREF bubble = RGB(176, 236, 255);
-        COLORREF spark = RGB(255, 132, 228);
+        COLORREF steam = RGB(214, 244, 255);
+        COLORREF note = RGB(180, 236, 255);
+        COLORREF spark = RGB(255, 118, 228);
+        COLORREF tome = RGB(98, 54, 24);
+        COLORREF page = RGB(242, 232, 198);
 
-        put_r(-9, 9, 0, chair_dark);
-        put_r(-8, 8, 1, chair);
-        put_r(-7, 7, 2, chair_light);
-        for (int py = 3; py <= 9; ++py) {
-            put_r(-10, -8, py, chair_dark);
-            put_r(8, 10, py, chair_dark);
+        put_r(-10, 10, 0, throne_dark);
+        put_r(-9, 9, 1, throne);
+        put_r(-8, 8, 2, throne_light);
+        for (int py = 3; py <= 10; ++py) {
+            put_r(-11, -9, py, throne_dark);
+            put_r(9, 11, py, throne_dark);
         }
-        put_r(-7, -5, 8, chair);
-        put_r(5, 7, 8, chair);
-        put_r(-6, 6, 9, chair_light);
-        put_r(-5, 5, 10, chair_light);
+        put_r(-8, -6, 9, throne);
+        put_r(6, 8, 9, throne);
+        put_r(-7, 7, 10, throne_light);
+        put_r(-5, 5, 11, throne_light);
 
-        put(2, 22, bk);
-        put(1, 21, bk); put(2, 21, hat_dark); put(3, 21, bk);
-        put_r(0, 4, 20, bk); put(1, 20, hat_dark); put(2, 20, hat); put(3, 20, hat_dark);
-        put_r(-1, 5, 19, bk); put_r(0, 4, 19, hat_dark); put(2, 19, hat_light);
-        put_r(-2, 6, 18, bk); put_r(-1, 5, 18, hat); put(2, 18, hat_light);
-        put_r(-3, 7, 17, bk); put_r(-2, 6, 17, hat); put(1, 17, hat_light); put(2, 17, hat_light);
-        put_r(-4, 8, 16, bk); put_r(-3, 7, 16, hat); put(1, 16, hat_light); put(2, 16, hat_light);
-        put_r(-5, 9, 15, bk); put(-5, 15, hat_dark); put_r(-4, 8, 15, hat); put_r(1, 2, 15, hat_light); put(9, 15, hat_dark);
-        put_r(-6, 8, 14, bk); put(-6, 14, hat_dark); put_r(-5, 7, 14, hat); put_r(0, 2, 14, hat_light); put(8, 14, hat_dark);
-        put_r(-7, 8, 13, bk); put_r(-5, 6, 13, band);
-        put_r(-6, 7, 12, bk); put(-5, 12, beard_dark); put(-4, 12, beard); put(4, 12, beard); put(5, 12, beard_dark);
+        put_r(1, 3, 23, bk);
+        put(2, 24, bk);
+        put(1, 23, hat_dark); put(2, 23, hat); put(3, 23, hat_dark);
+        put_r(0, 4, 22, bk); put(1, 22, hat_dark); put(2, 22, hat); put(3, 22, hat_dark);
+        put_r(-1, 5, 21, bk); put_r(0, 4, 21, hat_dark); put(2, 21, hat_light);
+        put_r(-2, 6, 20, bk); put_r(-1, 5, 20, hat); put(2, 20, hat_light);
+        put_r(-3, 7, 19, bk); put_r(-2, 6, 19, hat); put(1, 19, hat_light); put(2, 19, hat_light);
+        put_r(-4, 8, 18, bk); put_r(-3, 7, 18, hat); put(1, 18, hat_light); put(2, 18, hat_light);
+        put_r(-5, 9, 17, bk); put(-5, 17, hat_dark); put_r(-4, 8, 17, hat); put_r(1, 2, 17, hat_light); put(9, 17, hat_dark);
+        put_r(-6, 8, 16, bk); put(-6, 16, hat_dark); put_r(-5, 7, 16, hat); put_r(0, 2, 16, hat_light); put(8, 16, hat_dark);
+        put_r(-7, 8, 15, bk); put_r(-5, 6, 15, band);
+        put_r(-6, 7, 14, bk); put_r(-1, 0, 14, band); put(1, 14, gem);
+        put_r(-6, 7, 13, bk); put(-5, 13, beard_dark); put(-4, 13, beard); put(4, 13, beard); put(5, 13, beard_dark);
 
-        put_r(-4, 5, 11, bk); put_r(-3, 4, 11, skin);
-        put(0, 11, eyebrow); put(1, 11, bk); put(3, 11, eyebrow); put(4, 11, bk);
-        put_r(-4, 5, 10, bk); put_r(-3, 4, 10, skin); put(2, 10, bk); put(5, 10, skin);
+        put_r(-4, 5, 12, bk); put_r(-3, 4, 12, skin);
+        put(0, 12, eyebrow); put(1, 12, bk); put(3, 12, eyebrow); put(4, 12, bk);
+        put_r(-4, 5, 11, bk); put_r(-3, 4, 11, skin); put(2, 11, bk); put(5, 11, skin);
+        put_r(-5, 6, 10, bk); put(-4, 10, beard_dark); put(-3, 10, beard); put(-2, 10, beard);
+        put(-1, 10, beard_light); put(0, 10, beard_light); put(1, 10, skin); put(2, 10, skin);
+        put(3, 10, beard_light); put(4, 10, beard); put(5, 10, beard_dark); put(6, 10, skin);
         put_r(-5, 6, 9, bk); put(-4, 9, beard_dark); put(-3, 9, beard); put(-2, 9, beard);
-        put(-1, 9, beard_light); put(0, 9, beard_light); put(1, 9, skin); put(2, 9, skin);
-        put(3, 9, beard_light); put(4, 9, beard); put(5, 9, beard_dark); put(6, 9, skin);
-        put_r(-5, 6, 8, bk); put(-4, 8, beard_dark); put(-3, 8, beard); put(-2, 8, beard);
-        put_r(-1, 2, 8, beard_light); put(3, 8, beard); put(4, 8, beard); put(5, 8, beard_dark);
-        put_r(-5, 5, 7, bk); put(-4, 7, beard_dark); put_r(-3, 2, 7, beard); put(-1, 7, beard_light); put(0, 7, beard_light); put(1, 7, beard_light); put(3, 7, beard_dark);
-        put_r(-4, 4, 6, bk); put(-3, 6, beard_dark); put_r(-2, 1, 6, beard); put(0, 6, beard_light); put(2, 6, beard_dark);
-        put_r(-3, 3, 5, bk); put(-1, 5, beard); put(0, 5, beard_light); put(1, 5, beard_dark);
-        put_r(-5, 5, 4, robe_dark); put_r(-4, 4, 4, robe); put_r(0, 1, 4, robe_light);
-        put_r(-6, 5, 3, robe_dark); put_r(-5, 4, 3, robe); put_r(0, 1, 3, robe_light);
+        put_r(-1, 2, 9, beard_light); put(3, 9, beard); put(4, 9, beard); put(5, 9, beard_dark);
+        put_r(-5, 5, 8, bk); put(-4, 8, beard_dark); put_r(-3, 2, 8, beard); put(-1, 8, beard_light);
+        put(0, 8 + beard_shift, beard_light); put(1, 8 + beard_shift, beard_light); put(3, 8, beard_dark);
+        put_r(-4, 4, 7, bk); put(-3, 7, beard_dark); put_r(-2, 1, 7, beard); put(0, 7 + beard_shift, beard_light); put(2, 7, beard_dark);
+        put_r(-3, 3, 6, bk); put(-1, 6, beard); put(0, 6 + beard_shift, beard_light); put(1, 6, beard_dark);
+        put_r(-5, 5, 5, robe_dark); put_r(-4, 4, 5, robe); put_r(0, 1, 5, robe_light);
+        put_r(-6, 5, 4, robe_dark); put_r(-5, 4, 4, robe); put_r(0, 1, 4, robe_light);
+        put_r(-7, 6, 3, robe_dark); put_r(-6, 5, 3, robe); put_r(0, 1, 3, robe_light);
         put_r(-7, 6, 2, robe_dark); put_r(-6, 5, 2, robe); put_r(0, 1, 2, robe_light);
-        put_r(-7, 6, 1, robe_dark); put_r(-6, 5, 1, robe); put_r(0, 1, 1, robe_light);
-        put_r(-8, 7, 0, bk); put_r(-7, 6, 0, robe_dark);
-        put(-3, -1, bk); put(-2, -1, bk); put(3, -1, bk); put(4, -1, bk);
+        put_r(-8, 7, 1, bk); put_r(-7, 6, 1, robe_dark);
+        put(-3, 0, bk); put(-2, 0, bk); put(3, 0, bk); put(4, 0, bk);
 
-        put(-8, 5, skin); put(-7, 5, skin);
-        put(7, 5, skin); put(8, 5, skin);
-        bool tea_pose = true;
-        bool bubble_pose = (erasmus_status == "awaiting_review");
-        bool spark_pose = (erasmus_status == "planning" || erasmus_status == "reviewing");
-        if (spark_pose) {
-            tea_pose = false;
-        }
-        if (bubble_pose) {
-            tea_pose = false;
-            spark_pose = false;
-        }
+        put(-8, 6, skin); put(-7, 6, skin);
+        put(7, 6, skin); put(8, 6, skin);
+        put_r(-4, 1, 2, RGB(126, 76, 166));
+        put_r(-4, 1, 1, RGB(98, 56, 132));
 
         if (tea_pose) {
-            put(9, 5, tea); put(10, 5, tea); put(11, 5, RGB(240, 236, 228));
-            put(10, 6, tea); put(11, 6, RGB(255, 246, 190));
-            put(10, 8, steam); put(11, 9, steam);
-        } else if (bubble_pose) {
-            put(9, 10, bubble); put(10, 11, bubble); put(11, 12, bubble);
-            put(12, 13, bubble); put(10, 9, bubble); put(12, 11, steam);
+            put(9, 6, tea); put(10, 6, tea); put(11, 6, RGB(244, 240, 228));
+            put(10, 7, tea); put(11, 7, RGB(255, 248, 196));
+            put(10, 9, steam); put(11, 10, steam); put(9, 10 + (frame4 == 2 ? 1 : 0), steam);
+        } else if (review_pose) {
+            put(9, 9, note); put(10, 10, note); put(11, 11, note);
+            put(12, 12, note); put(10, 8, note); put(12, 10, steam);
+            put(9, 6, tome); put(10, 6, tome); put(11, 6, tome);
+            put(9, 5, page); put(10, 5, page); put(11, 5, RGB(208, 184, 92));
         } else {
-            put(9, 5, spark); put(10, 6, RGB(255, 244, 120));
-            put(11, 7, spark); put(12, 6, RGB(255, 244, 120));
-            put(11, 5, spark); put(10, 4, spark);
+            put(9, 6, spark); put(10, 7, RGB(255, 244, 120));
+            put(11, 8, spark); put(12, 7, RGB(255, 244, 120));
+            put(11, 6, spark); put(10, 5, spark);
+            put(9, 10, RGB(192, 146, 255)); put(10, 11, RGB(255, 250, 180)); put(11, 10, RGB(192, 146, 255));
         }
     };
 
     auto draw_fenrus = [&](const RECT& box) {
         int cell = 2;
-        int cx = box.left + 32;
-        int base_y = floor_y - 3;
+        int cx = box.left + 34;
+        int bob = (frame4 == 1) ? 1 : (frame4 == 3 ? -1 : 0);
+        int base_y = floor_y - 2 + bob;
         auto put = [&](int px, int py, COLORREF color) {
             int sx = cx + px * cell;
             int sy = base_y - (py + 1) * cell;
@@ -4051,31 +4133,33 @@ void AppWindow::paintSidebarArt(HDC hdc, const RECT& rc) const {
         bool holding_book = (fenrus_status == "reviewing" || fenrus_status == "planning");
         bool holding_cheese = (!holding_book && fenrus_status == "supervising");
         bool casting = !holding_book && !holding_cheese;
+        int tail_y = (frame4 == 0) ? 4 : (frame4 == 1 ? 5 : (frame4 == 2 ? 6 : 5));
+        int paw_y = casting ? (13 + (frame3 == 1 ? 1 : 0)) : 9;
 
         COLORREF bk = RGB(0, 0, 0);
-        COLORREF db = RGB(25, 35, 90);
-        COLORREF bl = RGB(50, 65, 150);
-        COLORREF lb = RGB(80, 105, 195);
-        COLORREF ys = RGB(255, 255, 80);
-        COLORREF gr = RGB(145, 135, 125);
-        COLORREF gl = RGB(185, 175, 165);
-        COLORREF gw = RGB(210, 200, 190);
-        COLORREF gd = RGB(90, 80, 75);
-        COLORREF pk = RGB(225, 150, 150);
-        COLORREF pd = RGB(190, 120, 120);
-        COLORREF ey = RGB(15, 15, 15);
+        COLORREF db = RGB(20, 28, 78);
+        COLORREF bl = RGB(48, 66, 144);
+        COLORREF lb = RGB(96, 122, 210);
+        COLORREF ys = RGB(255, 246, 96);
+        COLORREF gr = RGB(138, 126, 118);
+        COLORREF gl = RGB(184, 172, 164);
+        COLORREF gw = RGB(214, 204, 194);
+        COLORREF gd = RGB(90, 80, 72);
+        COLORREF pk = RGB(228, 152, 150);
+        COLORREF pd = RGB(188, 120, 118);
+        COLORREF ey = RGB(12, 12, 12);
         COLORREF es = RGB(255, 255, 255);
-        COLORREF wh = RGB(160, 150, 145);
-        COLORREF tl = RGB(175, 155, 145);
-        COLORREF gb = RGB(200, 170, 40);
-        COLORREF page = RGB(238, 232, 198);
+        COLORREF wh = RGB(170, 158, 150);
+        COLORREF tl = RGB(178, 160, 150);
+        COLORREF gb = RGB(208, 176, 58);
+        COLORREF page = RGB(240, 232, 200);
         COLORREF book = RGB(88, 48, 18);
-        COLORREF book_clasp = RGB(212, 176, 72);
-        COLORREF cheese_dark = RGB(185, 145, 20);
-        COLORREF cheese = RGB(250, 205, 40);
-        COLORREF cheese_light = RGB(255, 230, 90);
-        COLORREF cheese_hole = RGB(210, 165, 15);
-        COLORREF magic = RGB(160, 96, 220);
+        COLORREF book_clasp = RGB(216, 182, 78);
+        COLORREF cheese_dark = RGB(190, 148, 18);
+        COLORREF cheese = RGB(252, 208, 42);
+        COLORREF cheese_light = RGB(255, 234, 96);
+        COLORREF cheese_hole = RGB(214, 166, 18);
+        COLORREF magic = RGB(168, 102, 224);
 
         put(0, 25, bk);
         put(-1, 24, bk); put(0, 24, db); put(1, 24, bk);
@@ -4129,7 +4213,7 @@ void AppWindow::paintSidebarArt(HDC hdc, const RECT& rc) const {
             put(6, 10, bk); put(7, 10, bl); put(8, 10, bk);
             put(7, 11, bk); put(8, 11, bl); put(9, 11, bk);
             put(7, 12, bk); put(8, 12, bl); put(9, 12, bk);
-            put(7, 13, bk); put(8, 13, gl); put(9, 13, gr);
+            put(7, paw_y, bk); put(8, paw_y, gl); put(9, paw_y, gr);
         } else {
             put(6, 10, bk); put(7, 10, bl); put(8, 10, bk);
             put(7, 9, db); put(8, 9, bl); put(9, 9, bk);
@@ -4151,11 +4235,11 @@ void AppWindow::paintSidebarArt(HDC hdc, const RECT& rc) const {
             put(11, 12, ys); put(10, 12, magic); put(12, 12, magic);
         }
 
-        put(-9, 3, bk); put(-8, 3, tl);
-        put(-10, 4, bk); put(-9, 4, tl);
-        put(-11, 5, bk); put(-10, 5, tl);
-        put(-11, 6, tl); put(-10, 6, bk);
-        put(-11, 7, bk); put(-10, 7, tl);
+        put(-9, tail_y, bk); put(-8, tail_y, tl);
+        put(-10, tail_y + 1, bk); put(-9, tail_y + 1, tl);
+        put(-11, tail_y + 2, bk); put(-10, tail_y + 2, tl);
+        put(-11, tail_y + 3, tl); put(-10, tail_y + 3, bk);
+        put(-11, tail_y + 4, bk); put(-10, tail_y + 4, tl);
     };
 
     draw_erasmus(erasmus_box);
@@ -4638,7 +4722,19 @@ void AppWindow::onCommand(WORD id, WORD code) {
         break;
     case IDC_TERMINAL_MODE:
         if (code == CBN_SELCHANGE) {
-            setTerminalPresentationMode(TerminalPresentationMode::Readable);
+            TerminalPresentationMode mode = TerminalPresentationMode::Raw;
+            switch (ComboBox_GetCurSel(terminal_mode_combo_)) {
+            case 1:
+                mode = TerminalPresentationMode::Mixed;
+                break;
+            case 2:
+                mode = TerminalPresentationMode::Readable;
+                break;
+            default:
+                mode = TerminalPresentationMode::Raw;
+                break;
+            }
+            setTerminalPresentationMode(mode);
         }
         break;
     case IDC_TERMINAL_TRACE:
@@ -8051,7 +8147,7 @@ void AppWindow::flushPendingConsoleUiState(bool force) {
 
     const unsigned long long now = static_cast<unsigned long long>(GetTickCount64());
     const unsigned long long min_interval_ms =
-        envUnsignedLongLongOrDefault("WIZARD_TEAM_APP_CONSOLE_UI_APPLY_MS", 500);
+        envUnsignedLongLongOrDefault("WIZARD_TEAM_APP_CONSOLE_UI_APPLY_MS", 125);
     const bool allow_apply =
         force ||
         console_force_ui_apply_ ||
@@ -9483,6 +9579,8 @@ std::string AppWindow::buildWrapperShellSnapshot() const {
     snapshot["phase"] = currentPhaseLabel();
     snapshot["team_mode"] = teamRunModeWireValue(wf_.run_mode);
     snapshot["agents"] = countTreeAgents(wf_.tree_agents);
+    snapshot["sidebar_art_enabled"] = sidebar_art_ != nullptr;
+    snapshot["sidebar_art_frame"] = sidebar_art_frame_;
     snapshot["pending_resume_agents"] = nlohmann::json::array();
     snapshot["agent_status_by_agent"] = std::move(statuses);
     snapshot["agent_status_reason_by_agent"] = std::move(reasons);
@@ -10883,11 +10981,41 @@ nlohmann::json AppWindow::buildChatSnapshot() const {
     return chat;
 }
 
+SessionPreview AppWindow::buildSharedSessionPreview() const {
+    const std::string summary_text =
+        console_wrapper_mode_
+            ? console_summary_text_
+            : (trimCopy(wf_.recent_result_summary).empty() ? std::string{} : wf_.recent_result_summary);
+    return buildSessionPreview({
+        .wf = wf_,
+        .prompt_text = wf_.current_task_utf8,
+        .backend_label = console_wrapper_mode_ ? std::string("gui-wrapper") : std::string("gui"),
+        .summary_text = summary_text,
+        .selected_agent_id = selected_agent_id_,
+        .selected_terminal_agent_id = selected_terminal_agent_id_,
+        .terminal_show_low_signal = terminal_show_low_signal_,
+        .transcript_for_agent = [this](const std::string& agent_id) -> std::string {
+            if (console_wrapper_mode_) {
+                if (const auto it = remote_terminal_snapshots_.find(agent_id);
+                    it != remote_terminal_snapshots_.end()) {
+                    return it->second;
+                }
+                return {};
+            }
+            return buildAgentTranscript(agent_id);
+        },
+        .provider_label_for_agent = [this](const std::string& agent_id) -> std::string {
+            return providerNameForAgent(agent_id, profileForAgent(agent_id));
+        },
+    });
+}
+
 std::string AppWindow::summaryTextUtf8() const {
-    if (console_wrapper_mode_) {
-        return console_summary_text_;
-    }
-    return toUtf8(summary_document_.plainText());
+    return buildSharedSessionPreview().summary;
+}
+
+nlohmann::json AppWindow::buildSessionPreviewSnapshot() const {
+    return sessionPreviewToJson(buildSharedSessionPreview());
 }
 
 nlohmann::json AppWindow::buildTerminalSnapshots() const {

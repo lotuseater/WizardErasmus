@@ -1382,6 +1382,19 @@ class TestUiAutomation(TimeoutTestCase):
         self.assertEqual(self.client.capture_window(terminal_capture)["status"], "ok")
         assert_dark_control_surface(self, terminal_capture, terminal_metrics["rect"], "terminal input")
 
+    def test_01f_terminal_mode_defaults_to_raw_and_switches_views(self):
+        self.assertEqual(self.client.ui_select_tab("tab", 1)["status"], "ok")
+        self.assertEqual(self.client.control_text("terminal_mode"), "Raw")
+        self.assertFalse(self.client.view_metrics("terminal_rich").get("visible"))
+
+        self.assertEqual(self.client.ui_select_combo("terminal_mode", 1)["status"], "ok")
+        self.assertEqual(self.client.control_text("terminal_mode"), "Mixed")
+        self.assertTrue(self.client.view_metrics("terminal_rich").get("visible"))
+
+        self.assertEqual(self.client.ui_select_combo("terminal_mode", 2)["status"], "ok")
+        self.assertEqual(self.client.control_text("terminal_mode"), "Readable")
+        self.assertTrue(self.client.view_metrics("terminal_rich").get("visible"))
+
     def test_02_controls_can_be_driven_in_background(self):
         self.assertEqual(self.client.ui_set_text("prompt", "background-safe task")["status"], "ok")
         self.assertEqual(self.client.control_text("prompt"), "background-safe task")
@@ -6432,25 +6445,107 @@ class TestGuiConsoleWrapper(TimeoutTestCase):
             clean_auto_files(prefix)
             clean_auto_files(f"{prefix}_console")
 
+    def test_gui_and_hidden_console_publish_matching_session_preview(self):
+        prefix = make_automation_prefix("gui_wrapper_session_preview")
+        child_prefix = f"{prefix}_console"
+        proc = launch_app(automation_prefix=prefix)
+        try:
+            client = AutomationClient(prefix)
+            wait_for_wrapper_snapshot_ready(client)
+            child_entry = wait_for_active_instance(
+                lambda entry: entry.get("runtime_mode") == "console"
+                and entry.get("wrapper_parent_pid") == proc.pid
+                and str(entry.get("automation_prefix", "")).startswith(f"{prefix}_console"),
+                PIPELINE_TIMEOUT,
+                "hidden console runtime never appeared in the beacon",
+            )
+            child_prefix = str(child_entry["automation_prefix"])
+            configure_fake_codex_backend(client, team_mode="agent")
+            self.assertEqual(client.ui_set_text("prompt", "hej")["status"], "ok")
+            self.assertEqual(client.ui_click("go")["status"], "ok")
+            client.wait_for(
+                lambda state: state.get("phase") in ("execution", "validation", "complete"),
+                PIPELINE_TIMEOUT,
+                "GUI wrapper never advanced far enough to publish a shared session preview",
+            )
+            self.assertEqual(
+                client.send("select_agent", agent_id="erasmus", switch_to_terminal=True)["status"],
+                "ok",
+            )
+            client.wait_for(
+                lambda state: state.get("selected_agent") == "erasmus"
+                and state.get("selected_terminal_id") == "erasmus",
+                PIPELINE_TIMEOUT,
+                "GUI wrapper never synchronized Erasmus as the selected terminal",
+            )
+
+            gui_inspect = client.send(
+                "inspect",
+                include_chat=True,
+                include_summary=True,
+                include_session_preview=True,
+                include_terminals=True,
+            )
+            gui_preview = gui_inspect.get("session_preview") or {}
+            self.assertTrue(gui_preview, gui_inspect)
+            self.assertTrue(gui_inspect.get("session_preview_rev"))
+
+            child = AutomationClient(child_prefix)
+            deadline = time.time() + PIPELINE_TIMEOUT
+            child_preview = {}
+            last_exc: Exception | None = None
+            while time.time() < deadline:
+                try:
+                    child_inspect = child.send(
+                        "inspect",
+                        timeout=1.5,
+                        include_chat=True,
+                        include_summary=True,
+                        include_session_preview=True,
+                        include_terminals=True,
+                    )
+                except TimeoutError as exc:
+                    last_exc = exc
+                    time.sleep(POLL_INTERVAL)
+                    continue
+                child_preview = child_inspect.get("session_preview") or {}
+                if child_preview:
+                    break
+                time.sleep(POLL_INTERVAL)
+            if not child_preview:
+                if last_exc is not None:
+                    raise last_exc
+                raise AssertionError("hidden console never returned session_preview")
+
+            self.assertEqual(gui_preview.get("selected_agent_id"), child_preview.get("selected_agent_id"))
+            self.assertEqual(
+                gui_preview.get("selected_terminal_agent_id"),
+                child_preview.get("selected_terminal_agent_id"),
+            )
+            self.assertEqual(gui_preview.get("chat_transcript"), child_preview.get("chat_transcript"))
+            self.assertEqual(gui_preview.get("summary"), child_preview.get("summary"))
+            self.assertEqual(gui_preview.get("terminal_body"), child_preview.get("terminal_body"))
+            self.assertEqual(gui_preview.get("terminal_title"), child_preview.get("terminal_title"))
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+            clean_auto_files(child_prefix)
+
     def test_gui_wrapper_snapshot_reports_wrapper_runtime_mode(self):
         prefix = make_automation_prefix("gui_wrapper_snapshot_mode")
         proc = launch_app(automation_prefix=prefix)
         try:
             client = AutomationClient(prefix)
-            wait_for_active_instance(
-                lambda entry: entry.get("automation_prefix") == f"{prefix}_console",
+            child_entry = wait_for_active_instance(
+                lambda entry: entry.get("runtime_mode") == "console"
+                and entry.get("wrapper_parent_pid") == proc.pid
+                and str(entry.get("automation_prefix", "")).startswith(f"{prefix}_console"),
                 PIPELINE_TIMEOUT,
                 "hidden console runtime never appeared in the beacon",
             )
             snap = client.snapshot()
             self.assertEqual((snap.get("instance") or {}).get("runtime_mode"), "gui_wrapper")
             self.assertEqual(snap.get("status"), "ok")
-            child_entry = wait_for_active_instance(
-                lambda entry: entry.get("automation_prefix") == f"{prefix}_console"
-                and entry.get("runtime_mode") == "console",
-                PIPELINE_TIMEOUT,
-                "hidden console beacon entry never reported runtime_mode=console",
-            )
             self.assertEqual(child_entry.get("runtime_mode"), "console")
         finally:
             kill_app(proc)

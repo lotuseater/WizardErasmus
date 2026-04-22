@@ -25,6 +25,7 @@
 #include "document_model.h"
 #include "document_view.h"
 #include "terminal_control.h"
+#include "team_shell_preview.h"
 #include "team_types.h"
 #include "team_workflow_controller.h"
 #include "team_workflow_delegate.h"
@@ -38,6 +39,7 @@ using team_app::WorkerSubplanState;
 using team_app::CompletionReviewState;
 using team_app::PendingResume;
 using team_app::RecentRestoreEntry;
+using team_app::SessionPreview;
 using team_app::TokenMetrics;
 
 class AppWindow : public team_app::WorkflowDelegate,
@@ -98,6 +100,7 @@ public:
     std::string buildSnapshotJson() override;
     nlohmann::json buildChatSnapshot() const override;
     std::string summaryTextUtf8() const override;
+    nlohmann::json buildSessionPreviewSnapshot() const override;
     nlohmann::json buildTerminalSnapshots() const override;
     [[nodiscard]] std::string runtimeModeLabel() const override;
     void queueTeamCreation(const std::string& task) override;
@@ -442,6 +445,7 @@ private:
     void syncSingleAgentTerminalMirror();
     void stopSingleAgentTerminalMirror();
     [[nodiscard]] std::string buildWrapperShellSnapshot() const;
+    [[nodiscard]] SessionPreview buildSharedSessionPreview() const;
     void syncConsoleStartupProfileFromUi();
     void closeOwnedConsoleRuntime();
 
@@ -557,7 +561,7 @@ private:
     HBRUSH status_divider_brush_ = nullptr;
 
     int current_tab_ = 0;
-    TerminalPresentationMode terminal_mode_ = TerminalPresentationMode::Readable;
+    TerminalPresentationMode terminal_mode_ = TerminalPresentationMode::Raw;
     size_t terminal_last_rendered_size_ = 0;  // output buffer size at last render
     std::string terminal_last_rendered_agent_id_;
     std::string terminal_last_rendered_transcript_;

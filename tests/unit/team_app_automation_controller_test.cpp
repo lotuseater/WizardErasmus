@@ -184,6 +184,7 @@ public:
     [[nodiscard]] std::string buildSnapshotJson() override { return snapshot_json.dump(); }
     [[nodiscard]] json buildChatSnapshot() const override { return chat_snapshot; }
     [[nodiscard]] std::string summaryTextUtf8() const override { return summary_text; }
+    [[nodiscard]] json buildSessionPreviewSnapshot() const override { return session_preview_snapshot; }
     [[nodiscard]] json buildTerminalSnapshots() const override { return terminal_snapshots; }
 
     void queueTeamCreation(const std::string& task) override {
@@ -322,6 +323,7 @@ public:
     json snapshot_json = json{{"status", "ok"}, {"snapshot", "value"}};
     json chat_snapshot = json::array();
     std::string summary_text = "summary";
+    json session_preview_snapshot = json::object();
     json terminal_snapshots = json::object();
     std::vector<std::string> queued_tasks;
     std::vector<std::filesystem::path> restored_paths;

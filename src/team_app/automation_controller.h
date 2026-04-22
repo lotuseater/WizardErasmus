@@ -48,6 +48,7 @@ public:
         [[nodiscard]] virtual std::string buildSnapshotJson() = 0;
         [[nodiscard]] virtual nlohmann::json buildChatSnapshot() const = 0;
         [[nodiscard]] virtual std::string summaryTextUtf8() const = 0;
+        [[nodiscard]] virtual nlohmann::json buildSessionPreviewSnapshot() const = 0;
         [[nodiscard]] virtual nlohmann::json buildTerminalSnapshots() const = 0;
         virtual void queueTeamCreation(const std::string& task) = 0;
         virtual void selectAgentForAutomation(const std::string& agent_id,

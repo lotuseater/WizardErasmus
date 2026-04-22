@@ -764,108 +764,18 @@ void AppWindow::refreshTeamPlanFile() {
 
 void AppWindow::renderSummaryView() {
     unsigned long long start_tick = GetTickCount64();
+    const SessionPreview preview = buildSharedSessionPreview();
     summary_document_.clear();
     summary_document_.appendLine(L"SUMMARY", kAccent, true);
-    if (wf_.run_mode != TeamRunMode::Full) {
-        summary_document_.appendLine(L"Outcome, executor result, validation, and run metrics.", kDimText, false);
+    if (!trimCopy(preview.summary_detail).empty()) {
+        summary_document_.appendLine(toWide(preview.summary_detail), kDimText, false);
+        summary_document_.appendBlankLine();
+    }
+    if (trimCopy(preview.summary).empty()) {
+        summary_document_.appendLine(L"Waiting for the current team run to finish.", kDimText, false);
     } else {
-        summary_document_.appendLine(L"Outcome, worker results, validation, and run metrics.", kDimText, false);
+        appendStructuredDocument(summary_document_, toWide(preview.summary), kTextColor, false, true);
     }
-    summary_document_.appendBlankLine();
-
-    summary_document_.appendLine(L"## Task", kAccent, true);
-    appendStructuredDocument(summary_document_, toWide(wf_.current_task_utf8), kTextColor, false, true);
-    if (!wf_.target_project_path.empty()) {
-        summary_document_.appendBlankLine();
-        summary_document_.appendLine(L"## Target Project", kAccent, true);
-        appendStructuredDocument(summary_document_, toWide(wf_.target_project_path), kDimText, false, true);
-        std::filesystem::path planning_path = teamPlanPath();
-        appendStructuredDocument(summary_document_, L"Planning transcript: " + planning_path.wstring(), kDimText, false, true);
-        std::filesystem::path plan_path = std::filesystem::u8path(wf_.target_project_path) / "FINAL_TEAM_PLAN.md";
-        appendStructuredDocument(summary_document_, L"Plan path: " + plan_path.wstring(), kDimText, false, true);
-    }
-    if (!wf_.project_summary.empty()) {
-        summary_document_.appendBlankLine();
-        summary_document_.appendLine(L"## Project Snapshot", RGB(255, 110, 220), true);
-        appendStructuredDocument(summary_document_, toWide(wf_.project_summary), kTextColor, false, true);
-    }
-
-    summary_document_.appendBlankLine();
-    summary_document_.appendLine(L"## Providers", kAccent, true);
-    std::vector<const TreeAgent*> flat_agents;
-    flattenTreeAgents(wf_.tree_agents, flat_agents);
-    for (const TreeAgent* agent : flat_agents) {
-        if (!agent) {
-            continue;
-        }
-        std::wstring line = toWide(agent->id) + L": " + toWide(launchPresetName(profileForAgent(agent->id).preset));
-        if (!agent->status.empty()) {
-            line += L"  [" + toWide(agent->status) + L"]";
-        }
-        summary_document_.appendLine(line, kTextColor, false);
-    }
-
-    if (wf_.run_mode != TeamRunMode::Full) {
-        std::string executor_id = synthesisAgentId();
-        summary_document_.appendBlankLine();
-        summary_document_.appendLine(L"## Executor Result", kAccent, true);
-        summary_document_.appendLine(L"### " + toWide(executor_id), RGB(255, 110, 220), true);
-        std::wstring executor_text = toWide(wf_.last_completed_response[executor_id]);
-        if (trimCopy(executor_text).empty()) {
-            executor_text = L"No executor completion summary was captured.";
-        }
-        appendStructuredDocument(summary_document_, executor_text, kTextColor, false, true);
-    } else {
-        summary_document_.appendBlankLine();
-        summary_document_.appendLine(L"## Worker Results", kAccent, true);
-        for (const auto& worker : team_app::workerIdsForCount(wf_.active_worker_count)) {
-            summary_document_.appendLine(L"### " + toWide(worker), RGB(255, 110, 220), true);
-            std::wstring worker_text = toWide(wf_.last_completed_response[worker]);
-            if (trimCopy(worker_text).empty()) {
-                worker_text = L"No worker completion summary was captured for this lane.";
-            }
-            appendStructuredDocument(summary_document_, worker_text, kTextColor, false, true);
-            summary_document_.appendBlankLine();
-        }
-    }
-
-    summary_document_.appendLine(L"## " + toWide(synthesisAgentId()) +
-        (wf_.run_mode == TeamRunMode::Full ? L" Synthesis" : L" Execution Summary"), kAccent, true);
-    std::wstring synthesis_text = toWide(wf_.synthesis_result);
-    if (trimCopy(synthesis_text).empty()) {
-        synthesis_text = L"No synthesis summary was captured. The app reconstructed this summary from the available agent outputs.";
-    }
-    appendStructuredDocument(summary_document_, synthesis_text,
-        synthesisAgentId() == "fenrus" ? kFenrusColor : kErasmusColor,
-        false,
-        true);
-
-    summary_document_.appendBlankLine();
-    summary_document_.appendLine(L"## " + toWide(validationAgentId()) + L" Validation", kAccent, true);
-    std::wstring validation_text = toWide(wf_.validation_result);
-    if (trimCopy(validation_text).empty()) {
-        validation_text = L"No validation summary was captured. The app reconstructed this summary from the available agent outputs.";
-    }
-    appendStructuredDocument(summary_document_, validation_text,
-        validationAgentId() == "erasmus" ? kErasmusColor : kFenrusColor,
-        false,
-        true);
-
-    summary_document_.appendBlankLine();
-    summary_document_.appendLine(L"## Metrics", kAccent, true);
-    std::wostringstream metrics;
-    metrics << L"- agent launches: " << wf_.token_metrics.total_agent_calls << L"\n"
-            << L"- interactive sessions: " << wf_.token_metrics.interactive_sessions << L"\n"
-            << L"- local preprocessing: " << wf_.token_metrics.local_llm_calls << L"\n"
-            << L"- fallbacks: " << wf_.token_metrics.fallback_count << L"\n";
-    if (wf_.token_metrics.subworker_light_model_launches + wf_.token_metrics.subworker_strong_model_launches > 0) {
-        metrics << L"- subworker light model: " << wf_.token_metrics.subworker_light_model_launches << L"\n"
-                << L"- subworker strong model: " << wf_.token_metrics.subworker_strong_model_launches << L"\n";
-        if (wf_.token_metrics.subworker_escalations > 0) {
-            metrics << L"- model escalations: " << wf_.token_metrics.subworker_escalations << L"\n";
-        }
-    }
-    appendStructuredDocument(summary_document_, metrics.str(), kTextColor, false, true);
 
     summary_view_.setModel(&summary_document_);
     summary_view_.scrollToTop();
@@ -900,20 +810,8 @@ void AppWindow::ensureSummaryVisibleContent() {
     if (!summary_text_) {
         return;
     }
-    if (console_wrapper_mode_) {
-        summary_document_.clear();
-        summary_document_.appendLine(L"SUMMARY", kAccent, true);
-        summary_document_.appendBlankLine();
-        if (trimCopy(console_summary_text_).empty()) {
-            summary_document_.appendLine(L"Waiting for the console runtime summary.", kDimText, false);
-        } else {
-            appendStructuredDocument(summary_document_,
-                                     toWide(console_summary_text_),
-                                     kTextColor,
-                                     false,
-                                     true);
-        }
-        summary_view_.setModel(&summary_document_);
+    if (console_wrapper_mode_ && trimCopy(console_summary_text_).empty()) {
+        setSummaryPlaceholderText(L"Waiting for the console runtime summary.");
         return;
     }
 

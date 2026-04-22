@@ -145,6 +145,20 @@ std::string buildTerminalBody(const SessionPreviewContext& context,
     return out.str();
 }
 
+nlohmann::json agentPreviewToJson(const AgentPreview& agent) {
+    nlohmann::json payload = {
+        {"id", agent.id},
+        {"title", agent.title},
+        {"role", agent.role},
+        {"status", agent.status},
+        {"children", nlohmann::json::array()},
+    };
+    for (const auto& child : agent.children) {
+        payload["children"].push_back(agentPreviewToJson(child));
+    }
+    return payload;
+}
+
 } // namespace
 
 SessionPreview buildSessionPreview(const SessionPreviewContext& context) {
@@ -210,6 +224,29 @@ SessionPreview buildSessionPreview(const SessionPreviewContext& context) {
         preview.selected_terminal_agent_id,
         preview.terminal_title.empty() ? std::string("Terminal") : preview.terminal_title);
     return preview;
+}
+
+nlohmann::json sessionPreviewToJson(const SessionPreview& preview) {
+    nlohmann::json agents = nlohmann::json::array();
+    for (const auto& agent : preview.agents) {
+        agents.push_back(agentPreviewToJson(agent));
+    }
+    return nlohmann::json{
+        {"session_title", preview.session_title},
+        {"prompt_text", preview.prompt_text},
+        {"backend", preview.backend},
+        {"primary_status", preview.primary_status},
+        {"secondary_status", preview.secondary_status},
+        {"agents", std::move(agents)},
+        {"chat_transcript", preview.chat_transcript},
+        {"summary", preview.summary},
+        {"summary_detail", preview.summary_detail},
+        {"terminal_title", preview.terminal_title},
+        {"terminal_meta", preview.terminal_meta},
+        {"terminal_body", preview.terminal_body},
+        {"selected_agent_id", preview.selected_agent_id},
+        {"selected_terminal_agent_id", preview.selected_terminal_agent_id},
+    };
 }
 
 } // namespace team_app

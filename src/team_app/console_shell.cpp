@@ -2063,6 +2063,22 @@ std::string ConsoleShell::summaryTextUtf8() const {
     return preview.summary;
 }
 
+nlohmann::json ConsoleShell::buildSessionPreviewSnapshot() const {
+    SessionPreview preview = buildSessionPreview({
+        .wf = wf_,
+        .prompt_text = wf_.current_task_utf8,
+        .backend_label = "console",
+        .summary_text = trimCopy(wf_.recent_result_summary).empty() ? std::string{} : wf_.recent_result_summary,
+        .selected_agent_id = selected_agent_id_,
+        .selected_terminal_agent_id = selected_terminal_agent_id_,
+        .terminal_show_low_signal = terminal_show_low_signal_,
+        .transcript_for_agent = [this](const std::string& agent_id) -> std::string {
+            return rawAgentTranscript(agent_id);
+        },
+    });
+    return sessionPreviewToJson(preview);
+}
+
 nlohmann::json ConsoleShell::buildTerminalSnapshots() const {
     nlohmann::json terminals = nlohmann::json::object();
     std::function<void(const std::vector<TreeAgent>&)> append = [&](const std::vector<TreeAgent>& agents) {

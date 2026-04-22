@@ -46,6 +46,18 @@ bool showWindowIfNeeded(HWND hwnd, bool visible) {
     return true;
 }
 
+int terminalModeComboIndex(team_app::TerminalPresentationMode mode) {
+    switch (mode) {
+    case team_app::TerminalPresentationMode::Mixed:
+        return 1;
+    case team_app::TerminalPresentationMode::Readable:
+        return 2;
+    case team_app::TerminalPresentationMode::Raw:
+    default:
+        return 0;
+    }
+}
+
 void moveDropDownListCombo(HWND hwnd, int x, int y, int width, int closed_height) {
     if (!hwnd) {
         return;
@@ -273,9 +285,12 @@ void AppWindow::onSize(int w, int h) {
     int tcy = cy + agent_rc.top;
     int tcw = agent_rc.right - agent_rc.left;
     int tch = agent_rc.bottom - agent_rc.top;
-    MoveWindow(terminal_meta_label_, tcx, tcy + 2, std::max(120, tcw - 128), terminal_header_h, FALSE);
-    MoveWindow(terminal_mode_combo_, tcx, tcy, 0, 0, FALSE);
-    MoveWindow(terminal_trace_check_, tcx + std::max(120, tcw - 120), tcy + 4, 116, 22, FALSE);
+    constexpr int terminal_mode_w = 110;
+    constexpr int terminal_trace_w = 116;
+    const int terminal_meta_w = std::max(120, tcw - terminal_mode_w - terminal_trace_w - 16);
+    MoveWindow(terminal_meta_label_, tcx, tcy + 2, terminal_meta_w, terminal_header_h, FALSE);
+    moveDropDownListCombo(terminal_mode_combo_, tcx + terminal_meta_w + 8, tcy, terminal_mode_w, 28);
+    MoveWindow(terminal_trace_check_, tcx + tcw - terminal_trace_w, tcy + 4, terminal_trace_w, 22, FALSE);
 
     int terminal_body_y = tcy + terminal_header_h + 6;
     int terminal_body_h = std::max(50, tch - input_h - hint_h - terminal_header_h - 16);
@@ -366,10 +381,13 @@ void AppWindow::showTab(int index) {
 
     show(agent_tab_ctrl_, terminals);
     show(terminal_meta_label_, terminals);
-    show(terminal_mode_combo_, false);
-    show(terminal_trace_check_, terminals);
-    show(terminal_view_.hwnd(), false);
-    show(terminal_rich_, terminals);
+    show(terminal_mode_combo_, terminals);
+    show(terminal_trace_check_, terminals &&
+        terminal_mode_ != TerminalPresentationMode::Raw);
+    show(terminal_view_.hwnd(), terminals &&
+        terminal_mode_ != TerminalPresentationMode::Readable);
+    show(terminal_rich_, terminals &&
+        terminal_mode_ != TerminalPresentationMode::Raw);
     show(terminal_hint_label_, terminals);
     show(terminal_input_, terminals);
     show(terminal_send_, terminals);
@@ -402,24 +420,29 @@ void AppWindow::showTab(int index) {
 void AppWindow::refreshTerminalPresentationVisibility() {
     bool terminals = (current_tab_ == 1);
     showWindowIfNeeded(terminal_meta_label_, terminals);
-    showWindowIfNeeded(terminal_mode_combo_, false);
-    showWindowIfNeeded(terminal_trace_check_, terminals);
-    showWindowIfNeeded(terminal_view_.hwnd(), false);
-    showWindowIfNeeded(terminal_rich_, terminals);
+    showWindowIfNeeded(terminal_mode_combo_, terminals);
+    showWindowIfNeeded(terminal_trace_check_, terminals &&
+        terminal_mode_ != TerminalPresentationMode::Raw);
+    showWindowIfNeeded(terminal_view_.hwnd(), terminals &&
+        terminal_mode_ != TerminalPresentationMode::Readable);
+    showWindowIfNeeded(terminal_rich_, terminals &&
+        terminal_mode_ != TerminalPresentationMode::Raw);
 }
 
 void AppWindow::setTerminalPresentationMode(TerminalPresentationMode mode) {
-    (void)mode;
-    terminal_mode_ = TerminalPresentationMode::Readable;
+    terminal_mode_ = mode;
     if (terminal_mode_combo_) {
-        if (ComboBox_GetCurSel(terminal_mode_combo_) != 2) {
-            ComboBox_SetCurSel(terminal_mode_combo_, 2);
+        const int desired_index = terminalModeComboIndex(terminal_mode_);
+        if (ComboBox_GetCurSel(terminal_mode_combo_) != desired_index) {
+            ComboBox_SetCurSel(terminal_mode_combo_, desired_index);
         }
     }
     RECT rc{};
     GetClientRect(hwnd_, &rc);
     onSize(rc.right - rc.left, rc.bottom - rc.top);
-    renderSelectedTerminalReadable();
+    if (terminal_mode_ != TerminalPresentationMode::Raw) {
+        renderSelectedTerminalReadable();
+    }
     refreshTerminalPresentationVisibility();
 }
 

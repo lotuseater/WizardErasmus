@@ -2,6 +2,8 @@
 
 #include "team_workflow_state.h"
 
+#include <nlohmann/json.hpp>
+
 #include <functional>
 #include <string>
 #include <vector>
@@ -46,5 +48,6 @@ struct SessionPreviewContext {
 };
 
 [[nodiscard]] SessionPreview buildSessionPreview(const SessionPreviewContext& context);
+[[nodiscard]] nlohmann::json sessionPreviewToJson(const SessionPreview& preview);
 
 } // namespace team_app

@@ -851,6 +851,7 @@ void AutomationController::poll(State state, TeamWorkflowState& wf) const {
         } else if (name == "inspect") {
             const bool include_chat = cmd.value("include_chat", true);
             const bool include_summary = cmd.value("include_summary", true);
+            const bool include_session_preview = cmd.value("include_session_preview", true);
             const bool include_terminals = cmd.value("include_terminals", true);
             resp["status"] = "ok";
             const json snapshot = buildV1Snapshot(state, wf);
@@ -874,6 +875,14 @@ void AutomationController::poll(State state, TeamWorkflowState& wf) const {
                 resp["summary_rev"] = summary_rev;
                 if (cmd.value("summary_rev", std::string{}) != summary_rev) {
                     resp["summary_text"] = summary_text;
+                }
+            }
+            if (include_session_preview) {
+                const json session_preview = delegate_.buildSessionPreviewSnapshot();
+                const std::string session_preview_rev = revisionForJsonPayload(session_preview);
+                resp["session_preview_rev"] = session_preview_rev;
+                if (cmd.value("session_preview_rev", std::string{}) != session_preview_rev) {
+                    resp["session_preview"] = session_preview;
                 }
             }
             if (include_terminals) {

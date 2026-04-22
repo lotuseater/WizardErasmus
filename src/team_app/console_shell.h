@@ -178,6 +178,7 @@ private:
     [[nodiscard]] std::string buildSnapshotJson() override;
     [[nodiscard]] nlohmann::json buildChatSnapshot() const override;
     [[nodiscard]] std::string summaryTextUtf8() const override;
+    [[nodiscard]] nlohmann::json buildSessionPreviewSnapshot() const override;
     [[nodiscard]] nlohmann::json buildTerminalSnapshots() const override;
     void queueTeamCreation(const std::string& task) override;
     void selectAgentForAutomation(const std::string& agent_id,
