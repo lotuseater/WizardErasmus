@@ -18,11 +18,23 @@ param(
     [string]$AttachPrefix = "",
     [string]$AgentTerminal = "",
     [string]$TranscriptRoot = "",
-    [switch]$SelfTest
+    [switch]$SelfTest,
+    [string[]]$SelfTestCommand = @()
 )
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = "Stop"
+
+$script:FallbackSettings = @{
+    Mode = $Mode
+    Launcher = $Launcher
+    Fenrus = $Fenrus
+    Dangerous = [bool]$Dangerous
+    Command = $Command
+    Model = $Model
+    ReasoningEffort = $ReasoningEffort
+    ProjectPath = $ProjectPath
+}
 
 function Get-RepoRoot {
     return (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -40,6 +52,18 @@ function Get-TeamArtifactRoot {
         return $TranscriptRoot
     }
     return (Join-Path ([System.IO.Path]::GetTempPath()) "wizard_team_app_tests")
+}
+
+function Get-TeamWorkingDirectory {
+    $requested = [string]$script:FallbackSettings.ProjectPath
+    if ($requested) {
+        $resolved = Resolve-Path -LiteralPath $requested -ErrorAction SilentlyContinue
+        if ($resolved) {
+            return $resolved.Path
+        }
+        return $requested
+    }
+    return Get-RepoRoot
 }
 
 function Get-TeamAutomationPaths {
@@ -119,14 +143,14 @@ function Send-TeamCommand {
 
 function New-StartupProfilePayload {
     $payload = @{
-        mode = $Mode
-        launcher = $Launcher
-        dangerous_mode = [bool]$Dangerous
+        mode = $script:FallbackSettings.Mode
+        launcher = $script:FallbackSettings.Launcher
+        dangerous_mode = [bool]$script:FallbackSettings.Dangerous
     }
-    if ($Fenrus) { $payload["fenrus"] = $Fenrus }
-    if ($Command) { $payload["command"] = $Command }
-    if ($Model) { $payload["model"] = $Model }
-    if ($ReasoningEffort) { $payload["reasoning_effort"] = $ReasoningEffort }
+    if ($script:FallbackSettings.Fenrus) { $payload["fenrus"] = $script:FallbackSettings.Fenrus }
+    if ($script:FallbackSettings.Command) { $payload["command"] = $script:FallbackSettings.Command }
+    if ($script:FallbackSettings.Model) { $payload["model"] = $script:FallbackSettings.Model }
+    if ($script:FallbackSettings.ReasoningEffort) { $payload["reasoning_effort"] = $script:FallbackSettings.ReasoningEffort }
     return $payload
 }
 
@@ -149,7 +173,7 @@ function Start-TeamConsoleRuntime {
 
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $exe
-    $psi.WorkingDirectory = Get-RepoRoot
+    $psi.WorkingDirectory = Get-TeamWorkingDirectory
     $psi.UseShellExecute = $false
     $psi.Environment["WIZARD_TEAM_APP_AUTOMATION_PREFIX"] = $Paths.Prefix
     $psi.Environment["WIZARD_TEAM_APP_ARTIFACT_DIR"] = $Paths.ArtifactDir
@@ -157,6 +181,207 @@ function Start-TeamConsoleRuntime {
     $process = [System.Diagnostics.Process]::Start($psi)
     Start-Sleep -Milliseconds 800
     return $process
+}
+
+function Format-StartupProfileText {
+    $profile = New-StartupProfilePayload
+    $fenrus = if ($profile.ContainsKey("fenrus") -and $profile.fenrus) { $profile.fenrus } else { "default" }
+    $command = if ($profile.ContainsKey("command") -and $profile.command) { $profile.command } else { "(default)" }
+    $model = if ($profile.ContainsKey("model") -and $profile.model) { $profile.model } else { "(default)" }
+    $reasoning = if ($profile.ContainsKey("reasoning_effort") -and $profile.reasoning_effort) { $profile.reasoning_effort } else { "(default)" }
+    $project = if ($script:FallbackSettings.ProjectPath) { Get-TeamWorkingDirectory } else { "(repo root)" }
+    return @(
+        "Mode:      $($profile.mode)"
+        "Launcher:  $($profile.launcher)"
+        "Fenrus:    $fenrus"
+        "Dangerous: $(if ($profile.dangerous_mode) { 'on' } else { 'off' })"
+        "Command:   $command"
+        "Model:     $model"
+        "Reasoning: $reasoning"
+        "Project:   $project"
+    ) -join [Environment]::NewLine
+}
+
+function Update-TeamFallbackSetting {
+    param(
+        [Parameter(Mandatory)][string]$Key,
+        [Parameter(Mandatory)][string]$Value
+    )
+    $lower = $Key.ToLowerInvariant()
+    $trimmed = $Value.Trim()
+    switch ($lower) {
+        "mode" {
+            if ($trimmed -notin @("agent", "simple", "full")) {
+                throw "Usage: set mode agent|simple|full"
+            }
+            $script:FallbackSettings.Mode = $trimmed
+            return "Mode set to $trimmed."
+        }
+        "launcher" {
+            if ($trimmed -notin @("codex", "claude-code", "claude-legacy", "gemini", "custom-legacy")) {
+                throw "Usage: set launcher codex|claude-code|claude-legacy|gemini|custom-legacy"
+            }
+            $script:FallbackSettings.Launcher = $trimmed
+            return "Launcher set to $trimmed."
+        }
+        "fenrus" {
+            if ($trimmed.ToLowerInvariant() -in @("default", "shared", "inherit")) {
+                $script:FallbackSettings.Fenrus = ""
+                return "Fenrus launcher reset to default."
+            }
+            if ($trimmed -notin @("codex", "claude-code", "claude-legacy", "gemini", "custom-legacy")) {
+                throw "Usage: set fenrus codex|claude-code|claude-legacy|gemini|custom-legacy|default"
+            }
+            $script:FallbackSettings.Fenrus = $trimmed
+            return "Fenrus launcher set to $trimmed."
+        }
+        "dangerous" {
+            $lowerValue = $trimmed.ToLowerInvariant()
+            if ($lowerValue -in @("on", "true", "yes", "1")) {
+                $script:FallbackSettings.Dangerous = $true
+            } elseif ($lowerValue -in @("off", "false", "no", "0")) {
+                $script:FallbackSettings.Dangerous = $false
+            } else {
+                throw "Usage: set dangerous on|off"
+            }
+            return "Dangerous mode $(if ($script:FallbackSettings.Dangerous) { 'on' } else { 'off' })."
+        }
+        "command" {
+            $script:FallbackSettings.Command = $trimmed
+            return "Command override set to: $(if ($trimmed) { $trimmed } else { '(cleared)' })"
+        }
+        "model" {
+            $script:FallbackSettings.Model = $trimmed
+            return "Model set to: $(if ($trimmed) { $trimmed } else { '(default)' })"
+        }
+        "reasoning" {
+            $script:FallbackSettings.ReasoningEffort = $trimmed
+            return "Reasoning effort set to: $(if ($trimmed) { $trimmed } else { '(default)' })"
+        }
+        "project" {
+            $script:FallbackSettings.ProjectPath = $trimmed
+            return "Project path set to: $(if ($trimmed) { (Get-TeamWorkingDirectory) } else { '(repo root)' })"
+        }
+        default {
+            throw "Unknown setting: $Key. Try: mode, launcher, fenrus, dangerous, command, model, reasoning, project"
+        }
+    }
+}
+
+function Invoke-TeamConfigCommand {
+    param(
+        [string]$Verb,
+        [string]$Rest,
+        [pscustomobject]$Paths
+    )
+    $key = $Verb
+    $value = $Rest
+    if ($Verb -eq "set") {
+        $parts = $Rest -split "\s+", 2
+        if ($parts.Count -lt 1 -or [string]::IsNullOrWhiteSpace($parts[0])) {
+            throw "Usage: set <mode|launcher|fenrus|dangerous|command|model|reasoning|project> <value>"
+        }
+        $key = $parts[0]
+        $value = if ($parts.Count -gt 1) { $parts[1] } else { "" }
+    }
+    $message = Update-TeamFallbackSetting -Key $key -Value $value
+    $payload = New-StartupProfilePayload
+    if ($Paths) {
+        $response = Send-TeamCommand $Paths "set_startup_profile" $payload 10
+        return [pscustomobject]@{
+            message = $message
+            startup_profile = $payload
+            response = $response
+        }
+    }
+    return [pscustomobject]@{
+        message = $message
+        startup_profile = $payload
+    }
+}
+
+function Build-SessionsSnapshot {
+    param([Parameter(Mandatory)]$Snapshot)
+    return [pscustomobject]@{
+        project_path = $Snapshot.project_path
+        session_title = $Snapshot.session_title
+        session_id = $Snapshot.session_id
+        recent_restore_sessions = @($Snapshot.recent_restore_sessions)
+    }
+}
+
+function Render-AgentTerminal {
+    param(
+        [Parameter(Mandatory)][string]$AgentId,
+        [Parameter(Mandatory)][string]$Prefix,
+        [string]$Transcript,
+        [string]$InputBuffer,
+        [string]$StatusLine
+    )
+    Clear-Host
+    Write-Host "Team App agent terminal: $AgentId"
+    Write-Host "Automation prefix: $Prefix"
+    Write-Host "Commands: /exit, /help, /trace on|off, /switch <agent_id>"
+    Write-Host ""
+    if ($Transcript) {
+        Write-Host $Transcript
+    } else {
+        Write-Host "No terminal output available for $AgentId yet."
+    }
+    if ($StatusLine) {
+        Write-Host ""
+        Write-Host "[status] $StatusLine"
+    }
+    Write-Host ""
+    Write-Host -NoNewline "input> $InputBuffer"
+}
+
+function Invoke-AgentTerminalLine {
+    param(
+        [Parameter(Mandatory)][pscustomobject]$Paths,
+        [ref]$AgentId,
+        [Parameter(Mandatory)][string]$Line
+    )
+    $trimmed = $Line.Trim()
+    if (!$trimmed) {
+        return [pscustomobject]@{ continue = $true; message = "" }
+    }
+    $parts = $trimmed -split "\s+", 2
+    $command = $parts[0].ToLowerInvariant()
+    $rest = if ($parts.Count -gt 1) { $parts[1] } else { "" }
+    switch ($command) {
+        "/exit" {
+            return [pscustomobject]@{ continue = $false; message = "Exited terminal mode." }
+        }
+        "/help" {
+            return [pscustomobject]@{ continue = $true; message = "Terminal mode commands: /exit, /help, /trace on|off, /switch <agent_id>" }
+        }
+        "/trace" {
+            $enabled = switch ($rest.Trim().ToLowerInvariant()) {
+                "on" { $true }
+                "off" { $false }
+                default { $null }
+            }
+            if ($null -eq $enabled) {
+                return [pscustomobject]@{ continue = $true; message = "Usage: /trace on|off" }
+            }
+            Send-TeamCommand $Paths "set_terminal_low_signal" @{ enabled = $enabled } 10 | Out-Null
+            return [pscustomobject]@{ continue = $true; message = "Terminal trace $(if ($enabled) { 'enabled' } else { 'disabled' })." }
+        }
+        "/switch" {
+            $nextAgent = $rest.Trim()
+            if (!$nextAgent) {
+                return [pscustomobject]@{ continue = $true; message = "Usage: /switch <agent_id>" }
+            }
+            Send-TeamCommand $Paths "select_agent" @{ agent_id = $nextAgent; switch_to_terminal = $true } 10 | Out-Null
+            $AgentId.Value = $nextAgent
+            return [pscustomobject]@{ continue = $true; message = "Switched terminal to $nextAgent." }
+        }
+        default {
+            Send-TeamCommand $Paths "send_terminal" @{ agent_id = $AgentId.Value; text = $trimmed } 10 | Out-Null
+            return [pscustomobject]@{ continue = $true; message = "Sent input to $($AgentId.Value)." }
+        }
+    }
 }
 
 function New-AgentTabCommand {
@@ -256,12 +481,18 @@ function Invoke-TeamShellCommand {
         "summary" { return Send-TeamCommand $Paths "inspect" @{ include_chat = $false; include_summary = $true; include_terminals = $false } 10 }
         "terminal" { return Send-TeamCommand $Paths "get_terminal_text" @{ agent_id = $rest } 10 }
         "select" { return Send-TeamCommand $Paths "select_agent" @{ agent_id = $rest; switch_to_terminal = $true } 10 }
+        "set" { return Invoke-TeamConfigCommand -Verb "set" -Rest $rest -Paths $Paths }
+        "launcher" { return Invoke-TeamConfigCommand -Verb "launcher" -Rest $rest -Paths $Paths }
+        "fenrus" { return Invoke-TeamConfigCommand -Verb "fenrus" -Rest $rest -Paths $Paths }
         "restore" {
             if ($rest -eq "latest") { return Send-TeamCommand $Paths "ui_invoke" @{ action = "restore_latest_session" } 20 }
             return Send-TeamCommand $Paths "restore_session" @{ path = $rest } 30
         }
-        "sessions" { return Send-TeamCommand $Paths "snapshot" @{} 10 }
-        "options" { return Send-TeamCommand $Paths "snapshot_light" @{} 10 }
+        "sessions" {
+            $inspect = Send-TeamCommand $Paths "inspect" @{ include_chat = $false; include_summary = $false; include_terminals = $false } 10
+            return Build-SessionsSnapshot -Snapshot $inspect.snapshot
+        }
+        "options" { return [pscustomobject]@{ startup_profile = New-StartupProfilePayload; display = Format-StartupProfileText } }
         "exit" { return Send-TeamCommand $Paths "close_instance" @{} 10 }
         default { throw "Unknown team_app_ps command '$verb'. Type help for supported commands." }
     }
@@ -270,9 +501,13 @@ function Invoke-TeamShellCommand {
 function Show-TeamHelp {
     @"
 Team App PowerShell fallback commands:
+  launcher <preset>   Shortcut for `set launcher <preset>`.
+  fenrus <preset>     Shortcut for `set fenrus <preset|default>`.
+  set <k> <value>     Update mode, launcher, fenrus, dangerous, command, model, reasoning, or project.
   prompt <text>       Start a new Team App task.
   followup <text>     Send a follow-up to the active task.
   restore latest|PATH Restore a previous Team App session.
+  sessions            Print recent restorable sessions from the runtime snapshot.
   status              Print lightweight runtime state.
   tree|agents         Print agent tree state.
   select <agent_id>   Select an agent terminal.
@@ -288,22 +523,59 @@ function Run-AgentTerminal {
     param([Parameter(Mandatory)][string]$Prefix, [Parameter(Mandatory)][string]$AgentId)
     $paths = Get-TeamAutomationPaths -Prefix $Prefix
     $last = ""
+    $buffer = ""
+    $statusLine = ""
+    $lastRenderKey = ""
+    $lastRefresh = [DateTime]::MinValue
     while ($true) {
         try {
-            $resp = Send-TeamCommand $paths "get_terminal_text" @{ agent_id = $AgentId } 10
-            $text = [string]$resp.text
-            if ($text -ne $last) {
-                Clear-Host
-                Write-Host "Team App agent terminal: $AgentId"
-                Write-Host "Automation prefix: $Prefix"
-                Write-Host ""
-                Write-Host $text
-                $last = $text
+            if ([DateTime]::UtcNow -ge $lastRefresh.AddMilliseconds(500)) {
+                $resp = Send-TeamCommand $paths "get_terminal_text" @{ agent_id = $AgentId } 10
+                $text = [string]$resp.text
+                $lastRefresh = [DateTime]::UtcNow
+            } else {
+                $text = $last
+            }
+            $renderKey = "$AgentId`n$statusLine`n$buffer`n$text"
+            if ($renderKey -ne $lastRenderKey) {
+                Render-AgentTerminal -AgentId $AgentId -Prefix $Prefix -Transcript $text -InputBuffer $buffer -StatusLine $statusLine
+                $lastRenderKey = $renderKey
+            }
+            $last = $text
+            while ([Console]::KeyAvailable) {
+                $key = [Console]::ReadKey($true)
+                if ($key.Key -eq [ConsoleKey]::Enter) {
+                    $result = Invoke-AgentTerminalLine -Paths $paths -AgentId ([ref]$AgentId) -Line $buffer
+                    $buffer = ""
+                    $statusLine = $result.message
+                    if (!$result.continue) {
+                        Write-Host ""
+                        Write-Host $statusLine
+                        return
+                    }
+                    $last = ""
+                    $lastRenderKey = ""
+                    break
+                }
+                if ($key.Key -eq [ConsoleKey]::Backspace) {
+                    if ($buffer.Length -gt 0) {
+                        $buffer = $buffer.Substring(0, $buffer.Length - 1)
+                    }
+                    continue
+                }
+                if ($key.Key -eq [ConsoleKey]::Escape) {
+                    $buffer = ""
+                    continue
+                }
+                if (![char]::IsControl($key.KeyChar)) {
+                    $buffer += $key.KeyChar
+                }
             }
         } catch {
-            Write-Host "[agent-terminal] $($_.Exception.Message)"
+            $statusLine = $_.Exception.Message
+            $lastRenderKey = ""
         }
-        Start-Sleep -Seconds 1
+        Start-Sleep -Milliseconds 100
     }
 }
 
@@ -312,15 +584,39 @@ if ($SelfTest -or $DryRun) {
     $paths = Get-TeamAutomationPaths -Prefix $prefix
     $runtime = Start-TeamConsoleRuntime -Paths $paths
     $sampleTab = Open-AgentTab -Prefix $prefix -AgentId "erasmus"
+    $commandResults = @()
+    foreach ($batch in $SelfTestCommand) {
+        foreach ($line in ($batch -split "(`r`n|`n|`r)")) {
+            if ([string]::IsNullOrWhiteSpace($line)) {
+                continue
+            }
+            $parts = $line.Trim() -split "\s+", 2
+            $verb = if ($parts.Count -gt 0) { $parts[0].ToLowerInvariant() } else { "" }
+            $rest = if ($parts.Count -gt 1) { $parts[1] } else { "" }
+            $result = if ($verb -in @("set", "launcher", "fenrus")) {
+                Invoke-TeamConfigCommand -Verb $verb -Rest $rest -Paths $null
+            } elseif ($verb -eq "options") {
+                [pscustomobject]@{ startup_profile = New-StartupProfilePayload; display = Format-StartupProfileText }
+            } else {
+                [pscustomobject]@{ message = "unsupported self-test command"; command = $line }
+            }
+            $commandResults += [pscustomobject]@{
+                command = $line
+                result = $result
+            }
+        }
+    }
     [pscustomobject]@{
         status = "ok"
         dry_run = [bool]$DryRun
         prefix = $prefix
         paths = $paths
         startup_profile = New-StartupProfilePayload
+        working_directory = Get-TeamWorkingDirectory
         runtime = $runtime
         sample_tab = $sampleTab
-        commands = @("help", "options", "prompt", "followup", "restore", "sessions", "status", "tree", "agents", "select", "chat", "summary", "terminal", "exit")
+        commands = @("help", "options", "launcher", "fenrus", "set", "prompt", "followup", "restore", "sessions", "status", "tree", "agents", "select", "chat", "summary", "terminal", "exit")
+        command_results = $commandResults
     } | ConvertTo-Json -Depth 32
     exit 0
 }
@@ -336,7 +632,8 @@ $paths = Get-TeamAutomationPaths -Prefix $prefix
 $runtime = if ($AttachPrefix) { $null } else { Start-TeamConsoleRuntime -Paths $paths }
 Write-Host "Team App PowerShell fallback"
 Write-Host "prefix: $prefix"
-Write-Host "mode=$Mode launcher=$Launcher fenrus=$Fenrus dangerous=$([bool]$Dangerous)"
+Write-Host "mode=$($script:FallbackSettings.Mode) launcher=$($script:FallbackSettings.Launcher) fenrus=$($script:FallbackSettings.Fenrus) dangerous=$([bool]$script:FallbackSettings.Dangerous)"
+Write-Host "project=$(Get-TeamWorkingDirectory)"
 
 Send-TeamCommand $paths "set_startup_profile" (New-StartupProfilePayload) 10 | Out-Null
 if ($Restore) {

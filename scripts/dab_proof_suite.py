@@ -506,7 +506,47 @@ def _run_vscode_helper(*args: str, timeout: int = 120) -> dict[str, Any]:
 def _launch_process(command: list[str]) -> subprocess.Popen[str] | None:
     if not command:
         return None
+    command = _resolve_launch_command(command)
     return subprocess.Popen(command, cwd=str(REPO_ROOT))
+
+
+def _resolve_launch_binary(binary: str) -> str:
+    if not binary:
+        return binary
+    if Path(binary).is_file():
+        return binary
+    resolved = shutil.which(binary)
+    if resolved:
+        return resolved
+    lower = binary.lower()
+    fallback_candidates: list[Path] = []
+    if lower in {"wt", "wt.exe"}:
+        fallback_candidates.extend(
+            [
+                Path.home() / "AppData" / "Local" / "Microsoft" / "WindowsApps" / "wt.exe",
+                Path(r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_8wekyb3d8bbwe\wt.exe"),
+            ]
+        )
+    elif lower in {"powershell", "powershell.exe"}:
+        system_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+        fallback_candidates.append(system_root / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
+    elif lower in {"pwsh", "pwsh.exe"}:
+        program_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+        fallback_candidates.append(program_files / "PowerShell" / "7" / "pwsh.exe")
+    for candidate in fallback_candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return binary
+
+
+def _resolve_launch_command(command: list[str]) -> list[str]:
+    resolved = list(command)
+    if not resolved:
+        return resolved
+    resolved[0] = _resolve_launch_binary(resolved[0])
+    if Path(resolved[0]).name.lower() == "wt.exe" and len(resolved) >= 4 and resolved[1] == "--title":
+        resolved[3] = _resolve_launch_binary(resolved[3])
+    return resolved
 
 
 def _run_dab_python_command(*args: str, timeout: int = 60) -> dict[str, Any]:

@@ -648,6 +648,27 @@ def test_team_app_powershell_scenario_uses_script_and_powershell_shortcut():
     assert "WindowsTerminal" in scenario["process_names"]
 
 
+def test_launch_command_resolution_falls_back_to_explicit_windows_paths(monkeypatch):
+    monkeypatch.setattr(MODULE.shutil, "which", lambda name: None)
+    original_is_file = MODULE.Path.is_file
+    fallback_wt = str(MODULE.Path.home() / "AppData" / "Local" / "Microsoft" / "WindowsApps" / "wt.exe")
+    fallback_ps = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+
+    def fake_is_file(path_obj):
+        if str(path_obj) in {fallback_wt, fallback_ps}:
+            return True
+        return original_is_file(path_obj)
+
+    monkeypatch.setattr(MODULE.Path, "is_file", fake_is_file)
+
+    resolved = MODULE._resolve_launch_command(
+        ["wt.exe", "--title", "Proof", "powershell", "-NoExit", "-Command", "Write-Host ok"]
+    )
+
+    assert resolved[0].lower() == fallback_wt.lower()
+    assert resolved[3].lower() == fallback_ps.lower()
+
+
 def test_gmail_scenario_uses_default_profile_and_mail_domain():
     gmail = MODULE.SCENARIOS["gmail"]
     assert gmail["suite"] == "social"

@@ -60,6 +60,9 @@ def test_team_app_ps_selftest_exposes_console_runtime_contract():
     assert "restore" in payload["commands"]
     assert "tree" in payload["commands"]
     assert "terminal" in payload["commands"]
+    assert "set" in payload["commands"]
+    assert "launcher" in payload["commands"]
+    assert "fenrus" in payload["commands"]
 
 
 def test_team_app_ps_dry_run_generates_visible_agent_terminal_command():
@@ -101,3 +104,37 @@ def test_team_app_ps_supports_launcher_fenrus_model_and_custom_command():
     assert profile["command"] == "codex --model test"
     assert profile["model"] == "gpt-test"
     assert profile["reasoning_effort"] == "high"
+
+
+def test_team_app_ps_selftest_can_apply_console_style_setting_commands():
+    payload = _selftest(
+        "-SelfTestCommand",
+        "\n".join(
+            [
+                "launcher gemini",
+                "fenrus default",
+                "set dangerous on",
+                "set model gpt-5.4",
+                "set reasoning high",
+            ]
+        ),
+    )
+
+    assert payload["startup_profile"]["launcher"] == "gemini"
+    assert "fenrus" not in payload["startup_profile"]
+    assert payload["startup_profile"]["dangerous_mode"] is True
+    assert payload["startup_profile"]["model"] == "gpt-5.4"
+    assert payload["startup_profile"]["reasoning_effort"] == "high"
+    assert [row["command"] for row in payload["command_results"]] == [
+        "launcher gemini",
+        "fenrus default",
+        "set dangerous on",
+        "set model gpt-5.4",
+        "set reasoning high",
+    ]
+
+
+def test_team_app_ps_selftest_exposes_requested_project_working_directory(tmp_path):
+    payload = _selftest("-ProjectPath", str(tmp_path))
+
+    assert Path(payload["working_directory"]).resolve() == tmp_path.resolve()
