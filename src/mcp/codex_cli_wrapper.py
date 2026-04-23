@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -44,6 +45,31 @@ CONTINUATION_PROMPT_PATTERNS = (
     re.compile(r"^(?:please\s+)?fix\s+it\b", re.IGNORECASE),
     re.compile(r"^(?:please\s+)?do\s+it\b", re.IGNORECASE),
 )
+COMMIT_PROMPT_PATTERNS = (
+    re.compile(r"\bcommit\b", re.IGNORECASE),
+    re.compile(r"\bpush\b", re.IGNORECASE),
+)
+VERIFICATION_PROMPT_PATTERNS = (
+    re.compile(r"\btest\b", re.IGNORECASE),
+    re.compile(r"\bverify\b", re.IGNORECASE),
+    re.compile(r"\bcheck\b", re.IGNORECASE),
+    re.compile(r"\bctest\b", re.IGNORECASE),
+    re.compile(r"\bpytest\b", re.IGNORECASE),
+    re.compile(r"\bbuild\b", re.IGNORECASE),
+)
+LIVE_RUNTIME_PROMPT_PATTERNS = (
+    re.compile(r"\blive app\b", re.IGNORECASE),
+    re.compile(r"\blive runtime\b", re.IGNORECASE),
+    re.compile(r"\bruntime\b", re.IGNORECASE),
+    re.compile(r"\bsession\b", re.IGNORECASE),
+    re.compile(r"\bscreenshot\b", re.IGNORECASE),
+    re.compile(r"\bvisual\b", re.IGNORECASE),
+    re.compile(r"\bwindow\b", re.IGNORECASE),
+    re.compile(r"\bgui\b", re.IGNORECASE),
+    re.compile(r"\bcrash\b", re.IGNORECASE),
+    re.compile(r"\bstuck\b", re.IGNORECASE),
+    re.compile(r"\berror\b", re.IGNORECASE),
+)
 CONTINUATION_BLOCK = """<codex-continuation>
 Continuation hook fired: the user's prompt is a continuation cue.
 - Continue the most relevant unfinished work from the immediately preceding turn and current repo state.
@@ -58,6 +84,42 @@ End-of-turn completion hook fired.
 - Do not end with phrases like "next obvious slice", "next steps", "I can also", or similar handoffs when you can still execute directly.
 - Stop only when the user's requested outcome is complete, no clear repo-controlled next step remains, or a real external blocker requires user input, credentials, approval, or off-repo action.
 </codex-auto-continue>"""
+CONTINUATION_SUMMARY_TEMPLATE = """<codex-continuation-summary>
+Recent continuation summary for this repo/thread:
+{body}
+</codex-continuation-summary>"""
+VERIFICATION_SUMMARY_TEMPLATE = """<codex-verification-summary>
+Recent verification summary for this repo/thread:
+{body}
+</codex-verification-summary>"""
+LIVE_RUNTIME_SUMMARY_TEMPLATE = """<codex-live-runtime-summary>
+Recent live-runtime summary for this repo/thread:
+{body}
+</codex-live-runtime-summary>"""
+OUTPUT_DISTILLATION_TEMPLATE = """<codex-output-distillation>
+Recent large-output summary for this repo/thread:
+{body}
+</codex-output-distillation>"""
+RESUME_SUMMARY_TEMPLATE = """<codex-resume-summary>
+Compact resume summary for this repo/thread:
+{body}
+</codex-resume-summary>"""
+VISUAL_GUIDANCE_BLOCK_TEMPLATE = """<codex-visual-guidance>
+Visual escalation guidance fired for this prompt.
+- The request appears to require live visual state, GUI interaction, or proving what is visible on screen.
+- Prefer the most specific harness first: project-local or app-native automation, Wizard runtime channels second, generic DAB last.
+- For prompts about a visible live window or “what is on screen now”, do the first live inspection before broad repo scans.
+- If generic DAB is needed, inspect before control:
+  1. `dab_find_window`
+  2. `dab_window_check`
+  3. `dab_screenshot` or `dab_visual_scan` or `dab_ocr`
+  4. `dab_element_map` before click-by-label flows
+- If the prompt names a visible app or window title, start by resolving that live target.
+- Do not spend the first investigation step reading repo files when the answer depends on current pixels or current window state.
+- Use direct control only when the target window and visible control are verified.
+- Requested visual mode: {mode}
+- Trigger reasons: {reasons}
+</codex-visual-guidance>"""
 STOP_HOOK_MARKER = "<codex-stop-hook>"
 STOP_HOOK_CONTINUATION_TEMPLATE = """<codex-stop-hook>
 Stop hook blocked your previous draft because it ended with hedge/punt language instead of a concrete completed result.
@@ -66,10 +128,115 @@ Stop hook blocked your previous draft because it ended with hedge/punt language 
 - Continue the same task now. Do not summarize, hand off, or ask the user to perform the next verification step if you can do it yourself.
 - Re-check the repo/runtime state, execute the next concrete implementation or verification step, and only stop when you have a real completed outcome or a real external blocker.
 </codex-stop-hook>"""
+PROFILE_NAMES = {"full", "compact", "minimal", "long-session"}
+ROUTING_CLASS_ORDER = ("safe-cheap", "cheap-candidate", "standard", "deep")
+CODEX_TOP_LEVEL_COMMANDS = {
+    "exec",
+    "review",
+    "login",
+    "logout",
+    "mcp",
+    "marketplace",
+    "mcp-server",
+    "app-server",
+    "completion",
+    "sandbox",
+    "debug",
+    "apply",
+    "resume",
+    "fork",
+    "cloud",
+    "exec-server",
+    "features",
+    "help",
+    "sessions",
+    "diag",
+}
+SAFE_CHEAP_PROMPT_PATTERNS = (
+    re.compile(r"^\s*(?:please\s+)?go\s+on\b", re.IGNORECASE),
+    re.compile(r"^\s*(?:please\s+)?continue\b", re.IGNORECASE),
+    re.compile(r"\bcommit(?:\s+message)?\b", re.IGNORECASE),
+    re.compile(r"\bcommit,\s*push\b", re.IGNORECASE),
+    re.compile(r"\b(?:summari[sz]e|condense|classify|extract|rank|rewrite|draft)\b", re.IGNORECASE),
+    re.compile(r"\b(?:diff|status|test output|build output|failure output)\b", re.IGNORECASE),
+)
+CHEAP_CANDIDATE_PROMPT_PATTERNS = (
+    re.compile(r"^\s*implement the plan\.?\s*$", re.IGNORECASE),
+    re.compile(r"\bverify\b", re.IGNORECASE),
+    re.compile(r"\bcheck\b", re.IGNORECASE),
+    re.compile(r"\blist\b", re.IGNORECASE),
+    re.compile(r"\bshow\b", re.IGNORECASE),
+)
+DEEP_PROMPT_PATTERNS = (
+    re.compile(r"\barchitecture\b", re.IGNORECASE),
+    re.compile(r"\broot cause\b", re.IGNORECASE),
+    re.compile(r"\bambiguous\b", re.IGNORECASE),
+    re.compile(r"\bdebug\b", re.IGNORECASE),
+    re.compile(r"\brefactor\b", re.IGNORECASE),
+    re.compile(r"\bdesign\b", re.IGNORECASE),
+)
 
 
 def _repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
+
+
+def _codex_home() -> Path:
+    explicit = os.environ.get("CODEX_HOME")
+    if explicit:
+        return Path(explicit).expanduser()
+    return Path.home() / ".codex"
+
+
+def _sidecar_root() -> Path:
+    root = _codex_home() / "wizard_sidecars"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _current_profile() -> str:
+    raw = (os.environ.get("WIZARD_CODEX_PROFILE") or "full").strip().lower()
+    if raw in PROFILE_NAMES:
+        return raw
+    return "full"
+
+
+def _profile_prefers_compact_resume() -> bool:
+    return _current_profile() in {"compact", "minimal", "long-session"}
+
+
+def _profile_allows_optional_context() -> bool:
+    return _current_profile() != "minimal"
+
+
+def _profile_name_for_payload() -> str:
+    return _current_profile()
+
+
+def _default_codex_reasoning_effort(route_class: str) -> str:
+    if route_class == "safe-cheap":
+        return "low"
+    if route_class == "cheap-candidate":
+        return "medium"
+    return ""
+
+
+def _default_codex_safe_model() -> str:
+    return (os.environ.get("WIZARD_CODEX_SAFE_MODEL") or "").strip()
+
+
+def _gemini_helper_enabled() -> bool:
+    return (os.environ.get("WIZARD_ENABLE_GEMINI_HELPER") or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _encode_project_cwd(cwd: str) -> str:
+    normalized = (cwd or "").replace("\\", "/").rstrip("/")
+    if len(normalized) >= 2 and normalized[1] == ":":
+        drive = normalized[0].lower()
+        rest = normalized[2:].lstrip("/")
+        encoded_rest = rest.replace("/", "-").replace("_", "-")
+        return f"{drive}--{encoded_rest}" if encoded_rest else f"{drive}--"
+    return normalized.lstrip("/").replace("/", "-").replace("_", "-")
 
 
 def _extension_roots() -> list[Path]:
@@ -278,6 +445,493 @@ def _ascii_safe(text: str) -> str:
         return re.sub(r"[^\x20-\x7E]", "", text or "")
 
 
+def _collapse_line(text: str, limit: int = 240) -> str:
+    collapsed = re.sub(r"\s+", " ", (text or "").strip())
+    return collapsed[:limit]
+
+
+def _summary_paths(kind: str, *, thread_id: str, cwd: str = "") -> dict[str, Path]:
+    root = _sidecar_root() / kind
+    paths = {"thread": root / "sessions" / f"{thread_id}.json"}
+    if cwd:
+        project_key = _encode_project_cwd(cwd) or "unknown-project"
+        paths["project"] = root / "projects" / project_key / "latest.json"
+    return paths
+
+
+def _state_db_path() -> Path:
+    return _codex_home() / "state_5.sqlite"
+
+
+def _session_index_path() -> Path:
+    return _codex_home() / "session_index.jsonl"
+
+
+def _normalize_cwd_for_display(cwd: str) -> str:
+    normalized = str(cwd or "").strip()
+    if normalized.startswith("\\\\?\\"):
+        return normalized[4:]
+    return normalized
+
+
+def _load_state_threads(limit: int | None = None) -> list[dict[str, Any]]:
+    db_path = _state_db_path()
+    if not db_path.is_file():
+        return []
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        query = (
+            "select id, rollout_path, created_at, updated_at, source, model_provider, cwd, title, "
+            "approval_mode, tokens_used, archived, archived_at, git_sha, git_branch, git_origin_url, "
+            "cli_version, first_user_message, memory_mode, model, reasoning_effort, created_at_ms, updated_at_ms "
+            "from threads order by updated_at desc"
+        )
+        if isinstance(limit, int) and limit > 0:
+            query += f" limit {int(limit)}"
+        rows = conn.execute(query).fetchall()
+    except sqlite3.DatabaseError:
+        return []
+    finally:
+        conn.close()
+    return [dict(row) for row in rows]
+
+
+def _load_session_index(limit: int | None = None) -> dict[str, dict[str, Any]]:
+    path = _session_index_path()
+    if not path.is_file():
+        return {}
+    rows: dict[str, dict[str, Any]] = {}
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            for count_seen, line in enumerate(handle, start=1):
+                if isinstance(limit, int) and limit > 0 and count_seen > limit:
+                    break
+                raw = line.strip()
+                if not raw:
+                    continue
+                try:
+                    payload = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                session_id = str(payload.get("id") or "").strip()
+                if session_id:
+                    rows[session_id] = payload
+    except OSError:
+        return {}
+    return rows
+
+
+def _load_session_record(thread_id: str) -> dict[str, Any] | None:
+    if not thread_id:
+        return None
+    threads = _load_state_threads()
+    for row in threads:
+        if str(row.get("id") or "") == thread_id:
+            return row
+    index_row = _load_session_index().get(thread_id)
+    if not index_row:
+        return None
+    return {
+        "id": thread_id,
+        "title": index_row.get("thread_name") or "",
+        "updated_at": index_row.get("updated_at") or "",
+        "cwd": "",
+    }
+
+
+def _count_saved_summaries(kind: str) -> int:
+    root = _sidecar_root() / kind / "sessions"
+    if not root.is_dir():
+        return 0
+    try:
+        return sum(1 for _ in root.glob("*.json"))
+    except OSError:
+        return 0
+
+
+def _write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(path.suffix + ".tmp")
+    with temp.open("w", encoding="utf-8") as handle:
+        json.dump(payload, handle, indent=2, ensure_ascii=False)
+        handle.write("\n")
+    os.replace(temp, path)
+
+
+def _save_summary(kind: str, payload: dict[str, Any], *, thread_id: str, cwd: str = "") -> dict[str, str]:
+    written: dict[str, str] = {}
+    for label, path in _summary_paths(kind, thread_id=thread_id, cwd=cwd).items():
+        _write_json(path, payload)
+        written[label] = str(path)
+    return written
+
+
+def _load_latest_summary(kind: str, *, thread_id: str = "", cwd: str = "") -> dict[str, Any] | None:
+    candidates: list[Path] = []
+    if thread_id:
+        candidates.append(_summary_paths(kind, thread_id=thread_id).get("thread"))
+    if cwd:
+        project_key = _encode_project_cwd(cwd)
+        if project_key:
+            candidates.append(_sidecar_root() / kind / "projects" / project_key / "latest.json")
+    for path in candidates:
+        if path is None or not path.is_file():
+            continue
+        try:
+            with path.open("r", encoding="utf-8") as handle:
+                return json.load(handle)
+        except Exception:
+            continue
+    return None
+
+
+def _latest_summaries(kind: str, *, limit: int = 10) -> list[dict[str, Any]]:
+    root = _sidecar_root() / kind / "projects"
+    if not root.is_dir():
+        return []
+    candidates = sorted(
+        root.rglob("latest.json"),
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )[:limit]
+    rows: list[dict[str, Any]] = []
+    for path in candidates:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        rows.append(
+            {
+                "path": str(path),
+                "thread_id": payload.get("thread_id"),
+                "saved_at": payload.get("saved_at"),
+                "last_user_prompt": payload.get("last_user_prompt"),
+                "assistant_excerpt": payload.get("assistant_excerpt"),
+                "token_usage": payload.get("token_usage"),
+            }
+        )
+    return rows
+
+
+def _summary_context_lines(summary: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
+    prompt = _collapse_line(str(summary.get("last_user_prompt") or ""))
+    if prompt:
+        lines.append(f"- last user goal: {prompt}")
+    earlier = _collapse_line(str(summary.get("earlier_user_prompt") or ""))
+    if earlier:
+        lines.append(f"- previous user cue: {earlier}")
+    assistant = _collapse_line(str(summary.get("assistant_excerpt") or ""), limit=320)
+    if assistant:
+        lines.append(f"- latest assistant result: {assistant}")
+    token_usage = summary.get("token_usage")
+    if isinstance(token_usage, dict):
+        bits: list[str] = []
+        for key in ("inputTokens", "cachedInputTokens", "outputTokens"):
+            value = token_usage.get(key)
+            if isinstance(value, int):
+                bits.append(f"{key}={value}")
+        if bits:
+            lines.append("- token snapshot: " + ", ".join(bits))
+    distilled_output = summary.get("distilled_output")
+    if isinstance(distilled_output, dict):
+        stats: list[str] = []
+        line_count = distilled_output.get("line_count")
+        char_count = distilled_output.get("char_count")
+        if isinstance(line_count, int):
+            stats.append(f"{line_count} lines")
+        if isinstance(char_count, int):
+            stats.append(f"{char_count} chars")
+        if stats:
+            lines.append("- large output distilled: " + ", ".join(stats))
+        signals = distilled_output.get("signals")
+        if isinstance(signals, list) and signals:
+            lines.append("- output signals: " + "; ".join(_collapse_line(str(item), 120) for item in signals[:3]))
+    return lines[:4]
+
+
+def _resume_context_lines(summary: dict[str, Any], *, session: dict[str, Any] | None = None) -> list[str]:
+    lines = _summary_context_lines(summary)
+    if isinstance(session, dict):
+        title = _collapse_line(str(session.get("title") or session.get("thread_name") or ""), 160)
+        if title:
+            lines.insert(0, f"- session title: {title}")
+        cwd = _collapse_line(_normalize_cwd_for_display(str(session.get("cwd") or "")), 180)
+        if cwd:
+            lines.append(f"- session cwd: {cwd}")
+        tokens_used = session.get("tokens_used")
+        if isinstance(tokens_used, int):
+            lines.append(f"- accumulated session tokens_used: {tokens_used}")
+    return lines[:5]
+
+
+def _summary_block(summary: dict[str, Any], *, template: str) -> str:
+    lines = _summary_context_lines(summary)
+    if not lines:
+        return ""
+    return template.format(body="\n".join(lines))
+
+
+def _resume_summary_block(summary: dict[str, Any], *, session: dict[str, Any] | None = None) -> str:
+    lines = _resume_context_lines(summary, session=session)
+    if not lines:
+        return ""
+    return RESUME_SUMMARY_TEMPLATE.format(body="\n".join(lines))
+
+
+def _output_distillation_block(summary: dict[str, Any]) -> str:
+    distilled_output = summary.get("distilled_output")
+    if not isinstance(distilled_output, dict):
+        return ""
+    lines: list[str] = []
+    stats: list[str] = []
+    line_count = distilled_output.get("line_count")
+    char_count = distilled_output.get("char_count")
+    if isinstance(line_count, int):
+        stats.append(f"{line_count} lines")
+    if isinstance(char_count, int):
+        stats.append(f"{char_count} chars")
+    if stats:
+        lines.append("- large output distilled: " + ", ".join(stats))
+    signals = distilled_output.get("signals")
+    if isinstance(signals, list) and signals:
+        lines.append("- output signals: " + "; ".join(_collapse_line(str(item), 120) for item in signals[:3]))
+    head = _collapse_line(str(distilled_output.get("head") or ""), 180)
+    if head:
+        lines.append(f"- output head: {head}")
+    tail = _collapse_line(str(distilled_output.get("tail") or ""), 180)
+    if tail and tail != head:
+        lines.append(f"- output tail: {tail}")
+    if not lines:
+        return ""
+    return OUTPUT_DISTILLATION_TEMPLATE.format(body="\n".join(lines[:4]))
+
+
+def classify_task_route(prompt: str, *, has_summary_context: bool = False) -> dict[str, Any]:
+    stripped = (prompt or "").strip()
+    if not stripped:
+        return {
+            "class": "standard",
+            "reasons": ["no explicit prompt"],
+            "has_summary_context": has_summary_context,
+        }
+    if any(pattern.search(stripped) for pattern in DEEP_PROMPT_PATTERNS):
+        return {
+            "class": "deep",
+            "reasons": ["deep-keyword"],
+            "has_summary_context": has_summary_context,
+        }
+    if any(pattern.search(stripped) for pattern in SAFE_CHEAP_PROMPT_PATTERNS):
+        reasons = ["safe-cheap-pattern"]
+        if has_summary_context:
+            reasons.append("summary-context")
+        return {
+            "class": "safe-cheap",
+            "reasons": reasons,
+            "has_summary_context": has_summary_context,
+        }
+    if any(pattern.search(stripped) for pattern in CHEAP_CANDIDATE_PROMPT_PATTERNS):
+        return {
+            "class": "cheap-candidate",
+            "reasons": ["cheap-candidate-pattern"],
+            "has_summary_context": has_summary_context,
+        }
+    return {
+        "class": "standard",
+        "reasons": ["default-standard"],
+        "has_summary_context": has_summary_context,
+    }
+
+
+def _routing_sidecar_payload(
+    *,
+    prompt: str,
+    route: dict[str, Any],
+    model: str,
+    reasoning_effort: str,
+    gemini: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "prompt": _collapse_line(prompt, 500),
+        "class": route.get("class"),
+        "reasons": route.get("reasons", []),
+        "model": model,
+        "reasoning_effort": reasoning_effort,
+        "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "profile": _profile_name_for_payload(),
+    }
+    if gemini:
+        payload["gemini"] = gemini
+    return payload
+
+
+def _gemini_cli_health() -> dict[str, Any]:
+    exe = shutil.which("gemini")
+    home = Path.home() / ".gemini"
+    account_path = home / "google_accounts.json"
+    state_path = home / "state.json"
+    circuit_path = home / "wizard_circuit_breaker.json"
+    result: dict[str, Any] = {
+        "executable": exe or "",
+        "account_file": str(account_path),
+        "state_file": str(state_path),
+        "available": bool(exe),
+        "authenticated": account_path.is_file(),
+        "enabled": _gemini_helper_enabled(),
+        "circuit_open": False,
+    }
+    if circuit_path.is_file():
+        try:
+            payload = json.loads(circuit_path.read_text(encoding="utf-8"))
+        except Exception:
+            payload = {}
+        if isinstance(payload, dict) and payload.get("open"):
+            result["circuit_open"] = True
+            result["circuit_reason"] = str(payload.get("reason") or "")
+    return result
+
+
+def _choose_codex_route_settings(prompt: str, *, has_summary_context: bool = False) -> dict[str, Any]:
+    route = classify_task_route(prompt, has_summary_context=has_summary_context)
+    route_class = str(route.get("class") or "standard")
+    model = ""
+    reasoning_effort = ""
+    if route_class in {"safe-cheap", "cheap-candidate"}:
+        reasoning_effort = _default_codex_reasoning_effort(route_class)
+    if route_class == "safe-cheap":
+        model = _default_codex_safe_model()
+    return {
+        "route": route,
+        "model": model,
+        "reasoning_effort": reasoning_effort,
+        "gemini": _gemini_cli_health(),
+    }
+
+
+def _looks_like_commit_prompt(prompt: str) -> bool:
+    stripped = (prompt or "").strip()
+    if not stripped or stripped.startswith("/"):
+        return False
+    return any(pattern.search(stripped) for pattern in COMMIT_PROMPT_PATTERNS)
+
+
+def _looks_like_verification_prompt(prompt: str) -> bool:
+    stripped = (prompt or "").strip()
+    if not stripped or stripped.startswith("/"):
+        return False
+    return any(pattern.search(stripped) for pattern in VERIFICATION_PROMPT_PATTERNS)
+
+
+def _should_capture_verification_summary(prompt: str, assistant_text: str) -> bool:
+    if _looks_like_verification_prompt(prompt):
+        return True
+    lowered = assistant_text.lower()
+    return any(token in lowered for token in ("test", "passed", "failed", "build", "ctest", "pytest"))
+
+
+def _looks_like_live_runtime_prompt(prompt: str) -> bool:
+    stripped = (prompt or "").strip()
+    if not stripped or stripped.startswith("/"):
+        return False
+    return any(pattern.search(stripped) for pattern in LIVE_RUNTIME_PROMPT_PATTERNS)
+
+
+def _should_capture_live_runtime_summary(prompt: str, assistant_text: str) -> bool:
+    if _looks_like_live_runtime_prompt(prompt):
+        return True
+    lowered = assistant_text.lower()
+    return any(
+        token in lowered
+        for token in ("runtime", "session", "window", "gui", "screenshot", "visual", "crash", "stuck", "error")
+    )
+
+
+def _distill_output_text(text: str) -> dict[str, Any] | None:
+    stripped = (text or "").strip()
+    if not stripped:
+        return None
+    lines = [line.rstrip() for line in stripped.splitlines() if line.strip()]
+    if len(stripped) < 800 and len(lines) < 12:
+        return None
+    signal_lines: list[str] = []
+    for line in lines:
+        lowered = line.lower()
+        if any(token in lowered for token in ("fail", "error", "exception", "warning", "passed", "build", "test")):
+            summary = _collapse_line(line, 180)
+            if summary and summary not in signal_lines:
+                signal_lines.append(summary)
+        if len(signal_lines) >= 4:
+            break
+    head = _collapse_line(lines[0], 180) if lines else ""
+    tail = _collapse_line(lines[-1], 180) if lines else ""
+    return {
+        "char_count": len(stripped),
+        "line_count": len(lines),
+        "head": head,
+        "tail": tail,
+        "signals": signal_lines,
+    }
+
+
+def _build_turn_summary_payload(
+    *,
+    thread_id: str,
+    cwd: str,
+    last_user: str,
+    earlier_user: str,
+    assistant_text: str,
+    token_usage: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "thread_id": thread_id,
+        "cwd": cwd,
+        "profile": _profile_name_for_payload(),
+        "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "last_user_prompt": _collapse_line(last_user, 800),
+        "earlier_user_prompt": _collapse_line(earlier_user, 800),
+        "assistant_excerpt": _collapse_line(assistant_text, 1200),
+    }
+    distilled = _distill_output_text(assistant_text)
+    if distilled:
+        payload["distilled_output"] = distilled
+    if token_usage:
+        payload["token_usage"] = token_usage
+    return payload
+
+
+def _persist_turn_sidecars(
+    *,
+    thread_id: str,
+    cwd: str,
+    last_user: str,
+    earlier_user: str,
+    assistant_text: str,
+    token_usage: dict[str, Any] | None = None,
+) -> dict[str, dict[str, str]]:
+    if not thread_id or not assistant_text.strip():
+        return {}
+    payload = _build_turn_summary_payload(
+        thread_id=thread_id,
+        cwd=cwd,
+        last_user=last_user,
+        earlier_user=earlier_user,
+        assistant_text=assistant_text,
+        token_usage=token_usage,
+    )
+    written = {
+        "continuation": _save_summary("continuation", payload, thread_id=thread_id, cwd=cwd),
+        "resume_summary": _save_summary("resume_summary", payload, thread_id=thread_id, cwd=cwd),
+    }
+    if _should_capture_verification_summary(last_user, assistant_text):
+        written["verification"] = _save_summary("verification", payload, thread_id=thread_id, cwd=cwd)
+    if _should_capture_live_runtime_summary(last_user, assistant_text):
+        written["live_runtime"] = _save_summary("live_runtime", payload, thread_id=thread_id, cwd=cwd)
+    if payload.get("distilled_output"):
+        written["output_distillation"] = _save_summary("output_distillation", payload, thread_id=thread_id, cwd=cwd)
+    return written
+
+
 def _extract_prompt_text(input_items: list[dict[str, Any]]) -> str:
     text_parts = []
     for item in input_items:
@@ -363,6 +1017,57 @@ def inject_instruction_block(input_items: list[dict[str, Any]], *, block: str, m
     return input_items
 
 
+def _rewrite_prompt_with_local_summaries(
+    prompt: str,
+    *,
+    thread_id: str = "",
+    cwd: str = "",
+    inject_resume_summary: bool = False,
+) -> str:
+    if not prompt.strip():
+        return prompt
+    input_items = [{"type": "text", "text": prompt}]
+    blocks_to_inject: list[tuple[str, str]] = []
+    if inject_resume_summary and _profile_prefers_compact_resume():
+        summary = _load_latest_summary("resume_summary", thread_id=thread_id, cwd=cwd)
+        if summary:
+            block = _resume_summary_block(summary, session=_load_session_record(thread_id))
+            if block.strip():
+                blocks_to_inject.append(("<codex-resume-summary>", block))
+    if should_inject_continuation(prompt):
+        summary = _load_latest_summary("continuation", thread_id=thread_id, cwd=cwd)
+        if summary:
+            block = _summary_block(summary, template=CONTINUATION_SUMMARY_TEMPLATE)
+            if block.strip():
+                blocks_to_inject.append(("<codex-continuation-summary>", block))
+        if _profile_allows_optional_context():
+            output_summary = _load_latest_summary("output_distillation", thread_id=thread_id, cwd=cwd)
+            if output_summary:
+                block = _output_distillation_block(output_summary)
+                if block.strip():
+                    blocks_to_inject.append(("<codex-output-distillation>", block))
+        blocks_to_inject.append(("<codex-continuation>", CONTINUATION_BLOCK))
+    else:
+        if _profile_allows_optional_context() and _looks_like_commit_prompt(prompt):
+            summary = _load_latest_summary("verification", thread_id=thread_id, cwd=cwd)
+            if summary:
+                block = _summary_block(summary, template=VERIFICATION_SUMMARY_TEMPLATE)
+                if block.strip():
+                    blocks_to_inject.append(("<codex-verification-summary>", block))
+        if _profile_allows_optional_context() and _looks_like_live_runtime_prompt(prompt):
+            runtime_summary = _load_latest_summary("live_runtime", thread_id=thread_id, cwd=cwd)
+            if runtime_summary:
+                block = _summary_block(runtime_summary, template=LIVE_RUNTIME_SUMMARY_TEMPLATE)
+                if block.strip():
+                    blocks_to_inject.append(("<codex-live-runtime-summary>", block))
+        if should_inject_auto_continue(prompt):
+            blocks_to_inject.append(("<codex-auto-continue>", AUTO_CONTINUE_BLOCK))
+    rewritten = input_items
+    for marker, block in reversed(blocks_to_inject):
+        rewritten = inject_instruction_block(rewritten, block=block, marker=marker)
+    return str(rewritten[0]["text"])
+
+
 def should_run_preflight(prompt: str) -> bool:
     stripped = (prompt or "").strip()
     if not stripped:
@@ -376,6 +1081,90 @@ def should_run_preflight(prompt: str) -> bool:
     if os.environ.get("WIZARD_CODEX_DISABLE_PREFLIGHT") == "1":
         return False
     return True
+
+
+def classify_visual_prompt(prompt: str) -> dict[str, Any] | None:
+    stripped = (prompt or "").strip()
+    if not stripped or stripped.startswith("/"):
+        return None
+
+    lowered = stripped.lower()
+    app_hits: list[str] = []
+    inspect_hits: list[str] = []
+    interact_hits: list[str] = []
+
+    app_keywords = {
+        "notepad": "notepad",
+        "calculator": "calculator",
+        "edge": "browser",
+        "chrome": "browser",
+        "browser": "browser",
+        "terminal": "terminal",
+        "window": "window",
+        "screen": "screen",
+        "explorer": "explorer",
+        "file explorer": "explorer",
+    }
+    inspect_keywords = (
+        "visible",
+        "on screen",
+        "screenshot",
+        "ocr",
+        "describe",
+        "inspect",
+        "what is on screen",
+        "what changed",
+    )
+    interact_keywords = (
+        "click",
+        "button",
+        "type",
+        "enter text",
+        "send keys",
+        "open ",
+        "launch ",
+    )
+
+    for pattern, label in app_keywords.items():
+        if pattern in lowered and label not in app_hits:
+            app_hits.append(label)
+    for pattern in inspect_keywords:
+        if pattern in lowered:
+            inspect_hits.append(pattern)
+    for pattern in interact_keywords:
+        if pattern in lowered:
+            interact_hits.append(pattern)
+
+    if not app_hits and not inspect_hits and not interact_hits:
+        return None
+    if not app_hits and not any(token in lowered for token in ("window", "screen", "visible")):
+        return None
+
+    mode = "inspect"
+    if interact_hits:
+        mode = "interact"
+    return {
+        "mode": mode,
+        "apps": app_hits,
+        "reasons": [*app_hits, *inspect_hits, *interact_hits][:6],
+    }
+
+
+def should_inject_visual_guidance(prompt: str) -> bool:
+    if os.environ.get("WIZARD_CODEX_DISABLE_VISUAL_GUIDANCE") == "1":
+        return False
+    return classify_visual_prompt(prompt) is not None
+
+
+def visual_guidance_block(prompt: str) -> str:
+    classification = classify_visual_prompt(prompt)
+    if classification is None:
+        return ""
+    reasons = ", ".join(classification["reasons"]) or "live visual request"
+    return VISUAL_GUIDANCE_BLOCK_TEMPLATE.format(
+        mode=_ascii_safe(str(classification["mode"])),
+        reasons=_ascii_safe(reasons),
+    )
 
 
 def should_inject_continuation(prompt: str) -> bool:
@@ -448,12 +1237,14 @@ def should_inject_preflight_result(result: dict[str, Any]) -> bool:
 class ProxyState:
     lock: threading.Lock = field(default_factory=threading.Lock)
     thread_cwds: dict[str, str] = field(default_factory=dict)
+    thread_token_usage: dict[str, dict[str, Any]] = field(default_factory=dict)
     pending_thread_requests: dict[str, dict[str, Any]] = field(default_factory=dict)
     active_thread_id: str = ""
     current_turn_text: str = ""
     stop_hook_auto_steers: dict[str, int] = field(default_factory=dict)
     synthetic_request_counter: Any = field(default_factory=lambda: count(1))
     thread_recent_prompts: dict[str, list[str]] = field(default_factory=dict)
+    resume_summary_pending: set[str] = field(default_factory=set)
 
     def remember_pending_thread_request(self, request_id: Any, method: str, cwd: str):
         with self.lock:
@@ -472,6 +1263,17 @@ class ProxyState:
             return
         with self.lock:
             self.thread_cwds[thread_id] = cwd
+
+    def set_thread_token_usage(self, thread_id: str, usage: dict[str, Any]):
+        if not thread_id or not isinstance(usage, dict):
+            return
+        with self.lock:
+            self.thread_token_usage[thread_id] = dict(usage)
+
+    def resolve_thread_token_usage(self, thread_id: str) -> dict[str, Any] | None:
+        with self.lock:
+            usage = self.thread_token_usage.get(thread_id)
+            return dict(usage) if usage else None
 
     def remember_prompt(self, thread_id: str, prompt: str):
         if not thread_id or not prompt.strip():
@@ -531,6 +1333,21 @@ class ProxyState:
         with self.lock:
             self.stop_hook_auto_steers.pop(thread_id, None)
 
+    def mark_resume_summary_pending(self, thread_id: str):
+        if not thread_id:
+            return
+        with self.lock:
+            self.resume_summary_pending.add(thread_id)
+
+    def consume_resume_summary_pending(self, thread_id: str) -> bool:
+        if not thread_id:
+            return False
+        with self.lock:
+            if thread_id not in self.resume_summary_pending:
+                return False
+            self.resume_summary_pending.discard(thread_id)
+            return True
+
 
 def _record_thread_context(state: ProxyState, thread_id: str | None, cwd: str | None):
     if thread_id and cwd:
@@ -548,6 +1365,15 @@ def _update_state_from_server_message(message: dict[str, Any], state: ProxyState
             if not cwd and pending:
                 cwd = pending.get("cwd", "")
             _record_thread_context(state, thread_id, cwd)
+            if pending and pending.get("method") in {"thread/resume", "thread/fork"}:
+                state.mark_resume_summary_pending(str(thread_id or ""))
+        usage = result.get("tokenUsage")
+        if isinstance(usage, dict):
+            thread_id = ""
+            if isinstance(thread, dict):
+                thread_id = str(thread.get("id") or "")
+            if thread_id:
+                state.set_thread_token_usage(thread_id, usage)
         return
 
     method = message.get("method")
@@ -556,6 +1382,17 @@ def _update_state_from_server_message(message: dict[str, Any], state: ProxyState
         if isinstance(params, dict) and isinstance(params.get("thread"), dict):
             thread = params["thread"]
             _record_thread_context(state, thread.get("id"), thread.get("cwd"))
+        return
+    if method == "thread/tokenUsage/updated":
+        params = message.get("params", {})
+        if not isinstance(params, dict):
+            return
+        thread_id = str(params.get("threadId") or "").strip()
+        if not thread_id and isinstance(params.get("thread"), dict):
+            thread_id = str(params["thread"].get("id") or "").strip()
+        usage = params.get("tokenUsage")
+        if isinstance(usage, dict) and thread_id:
+            state.set_thread_token_usage(thread_id, usage)
 
 
 def maybe_rewrite_client_request(
@@ -595,6 +1432,7 @@ def maybe_rewrite_client_request(
     prompt = _extract_prompt_text(input_items)
     if thread_id and prompt:
         state.remember_prompt(thread_id, prompt)
+    inject_resume_summary = state.consume_resume_summary_pending(thread_id) if thread_id else False
     blocks_to_inject: list[tuple[str, str]] = []
     run_preflight = should_run_preflight(prompt)
     if run_preflight:
@@ -612,6 +1450,43 @@ def maybe_rewrite_client_request(
                 block = result.get("preflight_block", "")
                 if isinstance(block, str) and block.strip():
                     blocks_to_inject.append(("<codex-preflight>", block))
+
+    if inject_resume_summary and _profile_prefers_compact_resume():
+        summary = _load_latest_summary("resume_summary", thread_id=thread_id, cwd=cwd)
+        if summary:
+            block = _resume_summary_block(summary, session=_load_session_record(thread_id))
+            if block.strip():
+                blocks_to_inject.append(("<codex-resume-summary>", block))
+
+    if should_inject_continuation(prompt):
+        summary = _load_latest_summary("continuation", thread_id=thread_id, cwd=cwd)
+        if summary:
+            block = _summary_block(summary, template=CONTINUATION_SUMMARY_TEMPLATE)
+            if block.strip():
+                blocks_to_inject.append(("<codex-continuation-summary>", block))
+        output_summary = _load_latest_summary("output_distillation", thread_id=thread_id, cwd=cwd)
+        if output_summary:
+            block = _output_distillation_block(output_summary)
+            if block.strip():
+                blocks_to_inject.append(("<codex-output-distillation>", block))
+    elif _looks_like_commit_prompt(prompt):
+        summary = _load_latest_summary("verification", thread_id=thread_id, cwd=cwd)
+        if summary:
+            block = _summary_block(summary, template=VERIFICATION_SUMMARY_TEMPLATE)
+            if block.strip():
+                blocks_to_inject.append(("<codex-verification-summary>", block))
+
+    if _looks_like_live_runtime_prompt(prompt):
+        runtime_summary = _load_latest_summary("live_runtime", thread_id=thread_id, cwd=cwd)
+        if runtime_summary:
+            block = _summary_block(runtime_summary, template=LIVE_RUNTIME_SUMMARY_TEMPLATE)
+            if block.strip():
+                blocks_to_inject.append(("<codex-live-runtime-summary>", block))
+
+    if should_inject_visual_guidance(prompt):
+        block = visual_guidance_block(prompt)
+        if block.strip():
+            blocks_to_inject.append(("<codex-visual-guidance>", block))
 
     if should_inject_continuation(prompt):
         blocks_to_inject.append(("<codex-continuation>", CONTINUATION_BLOCK))
@@ -761,15 +1636,24 @@ def _handle_server_message(
     if not turn_text.strip():
         state.reset_stop_hook_auto_steers(thread_id)
         return
+    last_user, earlier_user = state.recent_prompts(thread_id)
     hook_block = _run_stop_hooks_for_completed_turn(
         thread_id=thread_id,
         turn_text=turn_text,
         cwd=state.resolve_thread_cwd(thread_id),
-        last_user=state.recent_prompts(thread_id)[0],
-        earlier_user=state.recent_prompts(thread_id)[1],
+        last_user=last_user,
+        earlier_user=earlier_user,
         stop_hook_runner=stop_hook_runner,
     )
     if not hook_block:
+        _persist_turn_sidecars(
+            thread_id=thread_id,
+            cwd=state.resolve_thread_cwd(thread_id),
+            last_user=last_user,
+            earlier_user=earlier_user,
+            assistant_text=turn_text,
+            token_usage=state.resolve_thread_token_usage(thread_id),
+        )
         state.reset_stop_hook_auto_steers(thread_id)
         return
     steer_count = state.record_stop_hook_auto_steer(thread_id)
@@ -800,6 +1684,32 @@ def _build_windows_command(real_executable: Path, args: list[str]) -> list[str]:
     if os.name != "nt" or not _needs_cmd_wrapper(real_executable):
         return command
     return ["cmd.exe", "/d", "/c", subprocess.list2cmdline(command)]
+
+
+def _parse_wrapper_args(argv: list[str]) -> tuple[str | None, list[str]]:
+    profile: str | None = None
+    forwarded: list[str] = []
+    index = 0
+    while index < len(argv):
+        arg = argv[index]
+        if arg == "--wizard-profile" and index + 1 < len(argv):
+            profile = argv[index + 1].strip().lower()
+            index += 2
+            continue
+        if arg.startswith("--wizard-profile="):
+            profile = arg.split("=", 1)[1].strip().lower()
+            index += 1
+            continue
+        forwarded.append(arg)
+        index += 1
+    return profile, forwarded
+
+
+def _apply_wrapper_profile(profile: str | None) -> dict[str, str]:
+    normalized = (profile or _current_profile()).strip().lower()
+    if normalized not in PROFILE_NAMES:
+        normalized = "full"
+    return {"WIZARD_CODEX_PROFILE": normalized}
 
 
 def _split_exec_output_option(args: list[str]) -> tuple[list[str], str]:
@@ -847,10 +1757,69 @@ def _extract_exec_prompt(args: list[str], stdin_text: str) -> str:
     return prompt.strip()
 
 
-def _parse_jsonl_events(stdout_text: str) -> tuple[str, str, list[str]]:
+def _top_level_prompt(args: list[str]) -> str:
+    if not args:
+        return ""
+    first = args[0]
+    if first in CODEX_TOP_LEVEL_COMMANDS:
+        return ""
+    for index, arg in enumerate(args):
+        if index == 0 and arg.startswith("-"):
+            continue
+        if arg.startswith("-"):
+            continue
+        return arg.strip()
+    return ""
+
+
+def _has_cli_option(args: list[str], option_names: set[str]) -> bool:
+    for arg in args:
+        if arg in option_names:
+            return True
+        if any(arg.startswith(name + "=") for name in option_names if name.startswith("--")):
+            return True
+    return False
+
+
+def _inject_codex_route_args(args: list[str], prompt: str, *, has_summary_context: bool) -> tuple[list[str], dict[str, Any]]:
+    settings = _choose_codex_route_settings(prompt, has_summary_context=has_summary_context)
+    rewritten = list(args)
+    model = str(settings.get("model") or "")
+    reasoning_effort = str(settings.get("reasoning_effort") or "")
+    if model and not _has_cli_option(rewritten, {"-m", "--model"}):
+        rewritten = ["-m", model, *rewritten]
+    if reasoning_effort and not any("reasoning_effort" in arg for arg in rewritten if arg.startswith("-c")):
+        rewritten = ["-c", f'reasoning_effort="{reasoning_effort}"', *rewritten]
+    return rewritten, settings
+
+
+def _rewrite_exec_prompt_args(args: list[str], stdin_text: str) -> tuple[list[str], str, str]:
+    prompt_text = _extract_exec_prompt(args, stdin_text)
+    if not prompt_text:
+        return list(args), stdin_text, prompt_text
+    rewritten_prompt = _rewrite_prompt_with_local_summaries(
+        prompt_text,
+        cwd=os.getcwd(),
+    )
+    if rewritten_prompt == prompt_text:
+        return list(args), stdin_text, prompt_text
+    rewritten_args = list(args)
+    if any(arg == "-" for arg in rewritten_args):
+        return rewritten_args, rewritten_prompt, prompt_text
+    for index in range(len(rewritten_args) - 1, 0, -1):
+        arg = rewritten_args[index]
+        if arg.startswith("-"):
+            continue
+        rewritten_args[index] = rewritten_prompt
+        break
+    return rewritten_args, stdin_text, prompt_text
+
+
+def _parse_jsonl_events(stdout_text: str) -> tuple[str, str, list[str], dict[str, Any] | None]:
     thread_id = ""
     last_message = ""
     lines: list[str] = []
+    token_usage: dict[str, Any] | None = None
     for raw_line in stdout_text.splitlines():
         if not raw_line.strip():
             continue
@@ -869,7 +1838,11 @@ def _parse_jsonl_events(stdout_text: str) -> tuple[str, str, list[str]]:
                 text = item.get("text")
                 if isinstance(text, str):
                     last_message = text
-    return thread_id, last_message, lines
+        if payload.get("type") == "turn.completed":
+            usage = payload.get("usage")
+            if isinstance(usage, dict):
+                token_usage = usage
+    return thread_id, last_message, lines, token_usage
 
 
 def _write_output_last_message(path_text: str, text: str):
@@ -908,7 +1881,14 @@ def run_exec_with_stop_hooks(real_executable: Path, args: list[str]) -> int:
             stdin_text = sys.stdin.read()
     except Exception:
         stdin_text = ""
-    prompt_text = _extract_exec_prompt(downstream_args, stdin_text)
+    downstream_args, stdin_text, prompt_text = _rewrite_exec_prompt_args(downstream_args, stdin_text)
+    routing_settings: dict[str, Any] | None = None
+    if prompt_text:
+        downstream_args, routing_settings = _inject_codex_route_args(
+            downstream_args,
+            prompt_text,
+            has_summary_context=_profile_allows_optional_context(),
+        )
 
     completed = subprocess.run(
         _build_windows_command(real_executable, downstream_args),
@@ -918,7 +1898,7 @@ def run_exec_with_stop_hooks(real_executable: Path, args: list[str]) -> int:
         check=False,
     )
 
-    thread_id, last_message, lines = _parse_jsonl_events(completed.stdout or "")
+    thread_id, last_message, lines, token_usage = _parse_jsonl_events(completed.stdout or "")
     final_message = last_message
     final_lines = list(lines)
     stderr_text = completed.stderr or ""
@@ -944,13 +1924,15 @@ def run_exec_with_stop_hooks(real_executable: Path, args: list[str]) -> int:
             returncode = resume.returncode
             if resume.stderr:
                 stderr_text += resume.stderr
-            resumed_thread_id, resumed_message, resumed_lines = _parse_jsonl_events(resume.stdout or "")
+            resumed_thread_id, resumed_message, resumed_lines, resumed_usage = _parse_jsonl_events(resume.stdout or "")
             if resumed_thread_id:
                 thread_id = resumed_thread_id
             if resumed_message:
                 final_message = resumed_message
             if resumed_lines:
                 final_lines.extend(resumed_lines)
+            if isinstance(resumed_usage, dict):
+                token_usage = resumed_usage
 
     if "--json" in args:
         for line in final_lines:
@@ -965,6 +1947,27 @@ def run_exec_with_stop_hooks(real_executable: Path, args: list[str]) -> int:
     if stderr_text:
         sys.stderr.write(stderr_text)
         sys.stderr.flush()
+    if prompt_text and isinstance(routing_settings, dict):
+        _save_summary(
+            "routing_decision",
+            _routing_sidecar_payload(
+                prompt=prompt_text,
+                route=routing_settings["route"],
+                model=str(routing_settings.get("model") or ""),
+                reasoning_effort=str(routing_settings.get("reasoning_effort") or ""),
+                gemini=routing_settings.get("gemini") if isinstance(routing_settings.get("gemini"), dict) else None,
+            ),
+            thread_id=thread_id or "exec",
+            cwd=os.getcwd(),
+        )
+    _persist_turn_sidecars(
+        thread_id=thread_id,
+        cwd=os.getcwd(),
+        last_user=prompt_text,
+        earlier_user="",
+        assistant_text=final_message,
+        token_usage=token_usage if isinstance(token_usage, dict) else None,
+    )
     _write_output_last_message(output_path, final_message)
     return returncode
 
@@ -1046,21 +2049,193 @@ def proxy_app_server(real_executable: Path, passthrough_args: list[str]) -> int:
     return proc.wait()
 
 
-def forward_cli(real_executable: Path, args: list[str]) -> int:
-    completed = subprocess.run(_build_windows_command(real_executable, args), check=False)
+def diagnose_cache() -> dict[str, Any]:
+    import codex_workflow_audit
+
+    return codex_workflow_audit.cache_hotspots(since_days=7, agent="codex")
+
+
+def diagnose_tokens() -> dict[str, Any]:
+    return {
+        "continuation": _latest_summaries("continuation"),
+        "verification": _latest_summaries("verification"),
+        "live_runtime": _latest_summaries("live_runtime"),
+        "output_distillation": _latest_summaries("output_distillation"),
+        "resume_summary": _latest_summaries("resume_summary"),
+    }
+
+
+def diagnose_continuation() -> dict[str, Any]:
+    return {"summaries": _latest_summaries("continuation")}
+
+
+def diagnose_runtime() -> dict[str, Any]:
+    return {"summaries": _latest_summaries("live_runtime")}
+
+
+def diagnose_history() -> dict[str, Any]:
+    import codex_workflow_audit
+
+    return codex_workflow_audit.codex_history_report()
+
+
+def diagnose_resume(thread_id: str = "") -> dict[str, Any]:
+    state_path = _state_db_path()
+    index_path = _session_index_path()
+    latest_summary = _load_latest_summary("resume_summary", thread_id=thread_id) if thread_id else None
+    return {
+        "state_db": {"path": str(state_path), "exists": state_path.is_file()},
+        "session_index": {"path": str(index_path), "exists": index_path.is_file()},
+        "resume_summary_count": _count_saved_summaries("resume_summary"),
+        "latest_resume_summary": latest_summary,
+        "session_record": _load_session_record(thread_id) if thread_id else None,
+        "profile": _current_profile(),
+        "prefers_compact_resume": _profile_prefers_compact_resume(),
+    }
+
+
+def diagnose_compact(thread_id: str = "") -> dict[str, Any]:
+    summary = _load_latest_summary("resume_summary", thread_id=thread_id) if thread_id else None
+    if not summary:
+        summaries = _latest_summaries("resume_summary", limit=1)
+        summary = summaries[0] if summaries else None
+    return {
+        "profile": _current_profile(),
+        "prefers_compact_resume": _profile_prefers_compact_resume(),
+        "allows_optional_context": _profile_allows_optional_context(),
+        "latest_resume_summary": summary,
+    }
+
+
+def diagnose_routing(prompt: str) -> dict[str, Any]:
+    settings = _choose_codex_route_settings(prompt, has_summary_context=bool(_profile_allows_optional_context()))
+    return _routing_sidecar_payload(
+        prompt=prompt,
+        route=settings["route"],
+        model=str(settings.get("model") or ""),
+        reasoning_effort=str(settings.get("reasoning_effort") or ""),
+        gemini=settings.get("gemini") if isinstance(settings.get("gemini"), dict) else None,
+    )
+
+
+def list_sessions(limit: int = 25) -> dict[str, Any]:
+    threads = _load_state_threads(limit=limit)
+    index_rows = _load_session_index()
+    rows: list[dict[str, Any]] = []
+    for row in threads:
+        thread_id = str(row.get("id") or "")
+        latest_resume = _load_latest_summary("resume_summary", thread_id=thread_id)
+        index_payload = index_rows.get(thread_id, {})
+        rows.append(
+            {
+                "thread_id": thread_id,
+                "title": row.get("title") or index_payload.get("thread_name") or "",
+                "cwd": _normalize_cwd_for_display(str(row.get("cwd") or "")),
+                "updated_at": row.get("updated_at") or index_payload.get("updated_at") or "",
+                "model": row.get("model") or "",
+                "reasoning_effort": row.get("reasoning_effort") or "",
+                "archived": bool(row.get("archived")),
+                "resume_summary": bool(latest_resume),
+            }
+        )
+    return {"sessions": rows}
+
+
+def _handle_diag(args: list[str]) -> int:
+    if len(args) < 2 or args[0] != "diag":
+        return -1
+    topic = args[1]
+    if topic == "cache":
+        print(json.dumps(diagnose_cache(), indent=2, ensure_ascii=False))
+        return 0
+    if topic == "tokens":
+        print(json.dumps(diagnose_tokens(), indent=2, ensure_ascii=False))
+        return 0
+    if topic == "continuation":
+        print(json.dumps(diagnose_continuation(), indent=2, ensure_ascii=False))
+        return 0
+    if topic == "runtime":
+        print(json.dumps(diagnose_runtime(), indent=2, ensure_ascii=False))
+        return 0
+    if topic == "history":
+        print(json.dumps(diagnose_history(), indent=2, ensure_ascii=False))
+        return 0
+    if topic == "resume":
+        prompt = " ".join(args[2:]).strip()
+        print(json.dumps(diagnose_resume(prompt), indent=2, ensure_ascii=False))
+        return 0
+    if topic == "compact":
+        prompt = " ".join(args[2:]).strip()
+        print(json.dumps(diagnose_compact(prompt), indent=2, ensure_ascii=False))
+        return 0
+    if topic == "routing":
+        prompt = " ".join(args[2:]).strip()
+        print(json.dumps(diagnose_routing(prompt), indent=2, ensure_ascii=False))
+        return 0
+    raise SystemExit(f"unknown diagnostic topic: {topic}")
+
+
+def _handle_sessions(args: list[str]) -> int:
+    if not args or args[0] != "sessions":
+        return -1
+    limit = 25
+    forwarded = list(args[1:])
+    if forwarded and forwarded[0].isdigit():
+        limit = max(1, int(forwarded[0]))
+    print(json.dumps(list_sessions(limit=limit), indent=2, ensure_ascii=False))
+    return 0
+
+
+def forward_cli(real_executable: Path, args: list[str], *, env_updates: dict[str, str] | None = None) -> int:
+    env = os.environ.copy()
+    if env_updates:
+        env.update(env_updates)
+    completed = subprocess.run(_build_windows_command(real_executable, args), check=False, env=env)
     return completed.returncode
 
 
 def main(argv: list[str] | None = None) -> int:
-    argv = list(argv if argv is not None else sys.argv[1:])
+    raw_argv = list(argv if argv is not None else sys.argv[1:])
+    wrapper_profile, argv = _parse_wrapper_args(raw_argv)
+    env_updates = _apply_wrapper_profile(wrapper_profile)
+
+    diag_status = _handle_diag(argv)
+    if diag_status >= 0:
+        return diag_status
+    session_status = _handle_sessions(argv)
+    if session_status >= 0:
+        return session_status
+
     real_executable = resolve_real_codex_executable()
 
     if argv and argv[0] == "app-server":
+        os.environ.update(env_updates)
         return proxy_app_server(real_executable, argv)
     if argv and argv[0] == "exec":
+        os.environ.update(env_updates)
         return run_exec_with_stop_hooks(real_executable, argv)
 
-    return forward_cli(real_executable, argv)
+    forwarded = list(argv)
+    prompt = _top_level_prompt(forwarded)
+    if prompt:
+        forwarded, settings = _inject_codex_route_args(
+            forwarded,
+            prompt,
+            has_summary_context=_profile_allows_optional_context(),
+        )
+        _save_summary(
+            "routing_decision",
+            _routing_sidecar_payload(
+                prompt=prompt,
+                route=settings["route"],
+                model=str(settings.get("model") or ""),
+                reasoning_effort=str(settings.get("reasoning_effort") or ""),
+                gemini=settings.get("gemini") if isinstance(settings.get("gemini"), dict) else None,
+            ),
+            thread_id="top-level",
+            cwd=os.getcwd(),
+        )
+    return forward_cli(real_executable, forwarded, env_updates=env_updates)
 
 
 if __name__ == "__main__":

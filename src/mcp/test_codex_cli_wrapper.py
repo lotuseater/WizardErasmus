@@ -181,6 +181,39 @@ def test_turn_request_orders_preflight_before_continuation(monkeypatch):
     assert text.endswith("continue with the refactor")
 
 
+def test_turn_request_injects_saved_continuation_summary(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+    codex_cli_wrapper._persist_turn_sidecars(
+        thread_id="thread-summary",
+        cwd=r"c:\repo",
+        last_user="Implement the parser changes and run tests.",
+        earlier_user="Please continue.",
+        assistant_text="Updated parser coverage and fixed the failing branch.",
+        token_usage={"inputTokens": 1200, "cachedInputTokens": 800, "outputTokens": 240},
+    )
+    state = codex_cli_wrapper.ProxyState()
+    state.set_thread_cwd("thread-summary", r"c:\repo")
+    message = {
+        "id": "4d2",
+        "method": "turn/steer",
+        "params": {
+            "threadId": "thread-summary",
+            "input": [{"type": "text", "text": "continue with the refactor"}],
+        },
+    }
+
+    rewritten = codex_cli_wrapper.maybe_rewrite_client_request(
+        message,
+        state,
+        preflight_runner=lambda **_: {"should_inject_preflight": False, "preflight_block": ""},
+    )
+
+    text = _first_text(rewritten)
+    assert "<codex-continuation-summary>" in text
+    assert "latest assistant result: Updated parser coverage and fixed the failing branch." in text
+    assert text.index("<codex-continuation-summary>") < text.index("<codex-continuation>")
+
+
 def test_turn_request_orders_preflight_before_auto_continue(monkeypatch):
     monkeypatch.delenv("WIZARD_CODEX_DISABLE_PREFLIGHT", raising=False)
     state = codex_cli_wrapper.ProxyState()
@@ -205,6 +238,215 @@ def test_turn_request_orders_preflight_before_auto_continue(monkeypatch):
     text = _first_text(rewritten)
     assert text.index("<codex-preflight>") < text.index("<codex-auto-continue>")
     assert text.endswith("implement parser coverage")
+
+
+def test_turn_request_injects_verification_summary_for_commit_prompt(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+    codex_cli_wrapper._persist_turn_sidecars(
+        thread_id="thread-verify",
+        cwd=r"c:\repo",
+        last_user="Run tests and verify the fix.",
+        earlier_user="Please continue.",
+        assistant_text="ctest passed and the rebuild is clean.",
+        token_usage={"inputTokens": 900, "cachedInputTokens": 300, "outputTokens": 120},
+    )
+    state = codex_cli_wrapper.ProxyState()
+    state.set_thread_cwd("thread-verify", r"c:\repo")
+    message = {
+        "id": "4e2",
+        "method": "turn/steer",
+        "params": {
+            "threadId": "thread-verify",
+            "input": [{"type": "text", "text": "commit, push"}],
+        },
+    }
+
+    rewritten = codex_cli_wrapper.maybe_rewrite_client_request(
+        message,
+        state,
+        preflight_runner=lambda **_: {"should_inject_preflight": False, "preflight_block": ""},
+    )
+
+    text = _first_text(rewritten)
+    assert "<codex-verification-summary>" in text
+    assert "ctest passed and the rebuild is clean." in text
+    assert "<codex-auto-continue>" in text
+
+
+def test_turn_request_injects_live_runtime_summary(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+    codex_cli_wrapper._persist_turn_sidecars(
+        thread_id="thread-runtime",
+        cwd=r"c:\repo",
+        last_user="Inspect the live runtime session and see why the window is stuck.",
+        earlier_user="Please continue.",
+        assistant_text="The live runtime session is stuck in planning and the window never repaints.",
+        token_usage={"inputTokens": 700, "cachedInputTokens": 120, "outputTokens": 90},
+    )
+    state = codex_cli_wrapper.ProxyState()
+    state.set_thread_cwd("thread-runtime", r"c:\repo")
+    message = {
+        "id": "4e3",
+        "method": "turn/steer",
+        "params": {
+            "threadId": "thread-runtime",
+            "input": [{"type": "text", "text": "inspect the live runtime window again"}],
+        },
+    }
+
+    rewritten = codex_cli_wrapper.maybe_rewrite_client_request(
+        message,
+        state,
+        preflight_runner=lambda **_: {"should_inject_preflight": False, "preflight_block": ""},
+    )
+
+    text = _first_text(rewritten)
+    assert "<codex-live-runtime-summary>" in text
+    assert "latest assistant result: The live runtime session is stuck in planning and the window never repaints." in text
+
+
+def test_turn_request_injects_output_distillation_summary(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+    long_output = "\n".join(
+        [
+            "Running ctest --test-dir build --output-on-failure",
+            "Test #14 failed: parser regression",
+            "error: expected token mismatch in parser_state.cpp",
+            "warning: stale fixture reused",
+            "12 tests passed, 1 tests failed out of 13",
+            "Build finished with failures",
+        ]
+        + [f"trace line {i}" for i in range(40)]
+    )
+    codex_cli_wrapper._persist_turn_sidecars(
+        thread_id="thread-distill",
+        cwd=r"c:\repo",
+        last_user="Run tests and inspect the failing output.",
+        earlier_user="Please continue.",
+        assistant_text=long_output,
+        token_usage={"inputTokens": 1400, "cachedInputTokens": 200, "outputTokens": 400},
+    )
+    state = codex_cli_wrapper.ProxyState()
+    state.set_thread_cwd("thread-distill", r"c:\repo")
+    message = {
+        "id": "4e4",
+        "method": "turn/steer",
+        "params": {
+            "threadId": "thread-distill",
+            "input": [{"type": "text", "text": "go on"}],
+        },
+    }
+
+    rewritten = codex_cli_wrapper.maybe_rewrite_client_request(
+        message,
+        state,
+        preflight_runner=lambda **_: {"should_inject_preflight": False, "preflight_block": ""},
+    )
+
+    text = _first_text(rewritten)
+    assert "<codex-output-distillation>" in text
+    assert "large output distilled:" in text
+    assert "output signals:" in text
+    assert "<codex-continuation>" in text
+
+
+def test_turn_request_injects_resume_summary_once_after_resume(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+    monkeypatch.setenv("WIZARD_CODEX_PROFILE", "compact")
+    codex_cli_wrapper._persist_turn_sidecars(
+        thread_id="thread-resume",
+        cwd=r"c:\repo",
+        last_user="Please continue.",
+        earlier_user="Implement the plan.",
+        assistant_text="Completed the parser branch and left only verification.",
+    )
+    state = codex_cli_wrapper.ProxyState()
+    state.set_thread_cwd("thread-resume", r"c:\repo")
+    state.mark_resume_summary_pending("thread-resume")
+    message = {
+        "id": "4e5",
+        "method": "turn/start",
+        "params": {
+            "threadId": "thread-resume",
+            "input": [{"type": "text", "text": "go on"}],
+        },
+    }
+
+    rewritten = codex_cli_wrapper.maybe_rewrite_client_request(
+        message,
+        state,
+        preflight_runner=lambda **_: {"should_inject_preflight": False, "preflight_block": ""},
+    )
+    text = _first_text(rewritten)
+    assert "<codex-resume-summary>" in text
+    assert "Completed the parser branch and left only verification." in text
+
+    rewritten_again = codex_cli_wrapper.maybe_rewrite_client_request(
+        message,
+        state,
+        preflight_runner=lambda **_: {"should_inject_preflight": False, "preflight_block": ""},
+    )
+    assert _first_text(rewritten_again).count("<codex-resume-summary>") == 0
+
+
+def test_turn_request_injects_visual_guidance_for_live_visual_prompt():
+    state = codex_cli_wrapper.ProxyState()
+    message = {
+        "id": "4f",
+        "method": "turn/steer",
+        "params": {
+            "threadId": "thread-visual",
+            "input": [{"type": "text", "text": "Open Notepad, click the visible button, and tell me what changed on screen."}],
+        },
+    }
+
+    rewritten = codex_cli_wrapper.maybe_rewrite_client_request(
+        message,
+        state,
+        preflight_runner=lambda **_: {
+            "should_inject_preflight": False,
+            "preflight_block": "",
+        },
+    )
+
+    text = _first_text(rewritten)
+    assert "<codex-visual-guidance>" in text
+    assert "Requested visual mode: interact" in text
+    assert text.endswith("Open Notepad, click the visible button, and tell me what changed on screen.")
+
+
+def test_turn_request_skips_visual_guidance_for_plain_repo_prompt():
+    state = codex_cli_wrapper.ProxyState()
+    message = {
+        "id": "4g",
+        "method": "turn/steer",
+        "params": {
+            "threadId": "thread-plain",
+            "input": [{"type": "text", "text": "Summarize README.md in one sentence."}],
+        },
+    }
+
+    rewritten = codex_cli_wrapper.maybe_rewrite_client_request(
+        message,
+        state,
+        preflight_runner=lambda **_: {
+            "should_inject_preflight": False,
+            "preflight_block": "",
+        },
+    )
+
+    text = _first_text(rewritten)
+    assert "<codex-visual-guidance>" not in text
+
+
+def test_classify_visual_prompt_detects_browser_visual_action():
+    classification = codex_cli_wrapper.classify_visual_prompt(
+        "Open the browser page, click the visible Primary Action button, and describe what changed on screen."
+    )
+
+    assert classification is not None
+    assert classification["mode"] == "interact"
+    assert "browser" in classification["apps"]
 
 
 def test_server_response_updates_thread_context():
@@ -346,6 +588,183 @@ def test_handle_server_message_runs_stop_hook_and_auto_steers(monkeypatch):
     assert "<codex-stop-hook>" in sent_messages[0]["params"]["input"][0]["text"]
 
 
+def test_handle_server_message_persists_continuation_summary(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+    state = codex_cli_wrapper.ProxyState()
+    state.set_thread_cwd("thread-save", r"c:\repo")
+    state.set_thread_token_usage("thread-save", {"inputTokens": 50, "cachedInputTokens": 25, "outputTokens": 10})
+    state.remember_prompt("thread-save", "Please continue with the parser work.")
+    state.remember_prompt("thread-save", "Implement the remaining parser tests.")
+    state.start_turn("thread-save")
+
+    codex_cli_wrapper._handle_server_message(
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "Implemented the remaining parser tests and verified them."}},
+        state,
+        lambda _: None,
+        stop_hook_runner=lambda **_: {"returncode": 0, "stderr": "", "stdout": ""},
+    )
+    codex_cli_wrapper._handle_server_message(
+        {"type": "turn.completed"},
+        state,
+        lambda _: None,
+        stop_hook_runner=lambda **_: {"returncode": 0, "stderr": "", "stdout": ""},
+    )
+
+    summary = codex_cli_wrapper._load_latest_summary("continuation", thread_id="thread-save", cwd=r"c:\repo")
+    assert summary is not None
+    assert summary["assistant_excerpt"] == "Implemented the remaining parser tests and verified them."
+    assert summary["token_usage"]["cachedInputTokens"] == 25
+
+
+def test_handle_server_message_persists_runtime_and_output_sidecars(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+    state = codex_cli_wrapper.ProxyState()
+    state.set_thread_cwd("thread-runtime-save", r"c:\repo")
+    state.set_thread_token_usage("thread-runtime-save", {"inputTokens": 80, "cachedInputTokens": 40, "outputTokens": 20})
+    state.remember_prompt("thread-runtime-save", "inspect the live runtime session and screenshot")
+    state.start_turn("thread-runtime-save")
+    assistant_text = "\n".join(
+        [
+            "Runtime inspection started",
+            "error: hidden window never repainted",
+            "warning: reconnect loop still active",
+        ]
+        + [f"detail line {i}" for i in range(30)]
+    )
+
+    codex_cli_wrapper._handle_server_message(
+        {"type": "item.completed", "item": {"type": "agent_message", "text": assistant_text}},
+        state,
+        lambda _: None,
+        stop_hook_runner=lambda **_: {"returncode": 0, "stderr": "", "stdout": ""},
+    )
+    codex_cli_wrapper._handle_server_message(
+        {"type": "turn.completed"},
+        state,
+        lambda _: None,
+        stop_hook_runner=lambda **_: {"returncode": 0, "stderr": "", "stdout": ""},
+    )
+
+    runtime_summary = codex_cli_wrapper._load_latest_summary("live_runtime", thread_id="thread-runtime-save", cwd=r"c:\repo")
+    output_summary = codex_cli_wrapper._load_latest_summary("output_distillation", thread_id="thread-runtime-save", cwd=r"c:\repo")
+    assert runtime_summary is not None
+    assert output_summary is not None
+    assert output_summary["distilled_output"]["line_count"] >= 30
+    assert runtime_summary["token_usage"]["cachedInputTokens"] == 40
+
+
+def test_rewrite_exec_prompt_args_injects_verification_summary(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+    codex_cli_wrapper._persist_turn_sidecars(
+        thread_id="thread-exec-summary",
+        cwd=os.getcwd(),
+        last_user="Run tests and verify the fix.",
+        earlier_user="Please continue.",
+        assistant_text="ctest passed and the rebuild is clean.",
+    )
+
+    rewritten_args, rewritten_stdin, original_prompt = codex_cli_wrapper._rewrite_exec_prompt_args(
+        ["exec", "commit, push", "--json"],
+        "",
+    )
+
+    assert original_prompt == "commit, push"
+    assert rewritten_stdin == ""
+    assert "<codex-verification-summary>" in rewritten_args[1]
+    assert "<codex-auto-continue>" in rewritten_args[1]
+
+
+def test_rewrite_exec_prompt_args_injects_runtime_summary(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+    codex_cli_wrapper._persist_turn_sidecars(
+        thread_id="thread-exec-runtime",
+        cwd=os.getcwd(),
+        last_user="inspect the live runtime session and screenshot",
+        earlier_user="Please continue.",
+        assistant_text="The runtime window is stuck and the screenshot confirms the stale spinner.",
+    )
+
+    rewritten_args, rewritten_stdin, original_prompt = codex_cli_wrapper._rewrite_exec_prompt_args(
+        ["exec", "inspect the live runtime session again", "--json"],
+        "",
+    )
+
+    assert original_prompt == "inspect the live runtime session again"
+    assert rewritten_stdin == ""
+    assert "<codex-live-runtime-summary>" in rewritten_args[1]
+
+
+def test_inject_codex_route_args_lowers_effort_for_safe_cheap_prompt(monkeypatch):
+    monkeypatch.delenv("WIZARD_CODEX_SAFE_MODEL", raising=False)
+    rewritten, settings = codex_cli_wrapper._inject_codex_route_args(
+        ["exec", "commit, push", "--json"],
+        "commit, push",
+        has_summary_context=True,
+    )
+
+    assert settings["route"]["class"] == "safe-cheap"
+    assert any('reasoning_effort="low"' in arg for arg in rewritten)
+
+
+def test_handle_sessions_reads_state_db(monkeypatch, tmp_path):
+    codex_home = tmp_path / ".codex"
+    codex_home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    conn = codex_cli_wrapper.sqlite3.connect(codex_home / "state_5.sqlite")
+    try:
+        conn.execute(
+            "create table threads (id text, rollout_path text, created_at text, updated_at text, source text, "
+            "model_provider text, cwd text, title text, approval_mode text, tokens_used integer, archived integer, "
+            "archived_at text, git_sha text, git_branch text, git_origin_url text, cli_version text, "
+            "first_user_message text, memory_mode text, model text, reasoning_effort text, created_at_ms integer, updated_at_ms integer)"
+        )
+        conn.execute(
+            "insert into threads values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "thread-a", "", "2026-04-23T00:00:00", "2026-04-23T01:00:00", "local", "openai",
+                r"c:\repo", "Repo work", "on-request", 100, 0, "", "", "", "", "", "", "", "gpt-5.2", "high", 0, 0,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+        rc = codex_cli_wrapper._handle_sessions(["sessions"])
+    payload = json.loads(stdout.getvalue())
+    assert rc == 0
+    assert payload["sessions"][0]["thread_id"] == "thread-a"
+
+
+def test_handle_diag_resume_and_compact_print_json(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+    codex_cli_wrapper._persist_turn_sidecars(
+        thread_id="thread-resume-diag",
+        cwd=r"c:\repo",
+        last_user="Please continue.",
+        earlier_user="Implement the plan.",
+        assistant_text="Completed the audit and the next step is verification.",
+    )
+    with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+        rc_resume = codex_cli_wrapper._handle_diag(["diag", "resume", "thread-resume-diag"])
+    resume_payload = json.loads(stdout.getvalue())
+    assert rc_resume == 0
+    assert resume_payload["resume_summary_count"] >= 1
+    with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+        rc_compact = codex_cli_wrapper._handle_diag(["diag", "compact", "thread-resume-diag"])
+    compact_payload = json.loads(stdout.getvalue())
+    assert rc_compact == 0
+    assert compact_payload["latest_resume_summary"]["thread_id"] == "thread-resume-diag"
+
+
+def test_handle_diag_routing_prints_json():
+    with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+        rc = codex_cli_wrapper._handle_diag(["diag", "routing", "commit, push"])
+    payload = json.loads(stdout.getvalue())
+    assert rc == 0
+    assert payload["class"] == "safe-cheap"
+
+
 def test_handle_server_message_respects_stop_hook_auto_steer_limit(monkeypatch):
     monkeypatch.setenv("WIZARD_CODEX_STOP_HOOKS", "caveat_hedge")
     monkeypatch.setenv("WIZARD_CODEX_STOP_HOOK_MAX_AUTO_STEERS", "0")
@@ -435,8 +854,9 @@ def test_handle_server_message_passes_recent_prompts_to_premature_stop(monkeypat
     assert sent_messages and sent_messages[0]["method"] == "turn/steer"
 
 
-def test_run_exec_with_stop_hooks_resumes_once(monkeypatch):
+def test_run_exec_with_stop_hooks_resumes_once(monkeypatch, tmp_path):
     monkeypatch.setenv("WIZARD_CODEX_STOP_HOOKS", "caveat_hedge")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
     calls = []
 
     def fake_run(command, input=None, capture_output=None, text=None, check=None):
@@ -474,3 +894,35 @@ def test_run_exec_with_stop_hooks_resumes_once(monkeypatch):
     assert "Implemented the tests and verified them." in rendered
     assert len(calls) == 2
     assert "resume" in calls[1]["command"]
+
+
+def test_handle_diag_continuation_prints_json(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+    codex_cli_wrapper._persist_turn_sidecars(
+        thread_id="thread-diag",
+        cwd=r"c:\repo",
+        last_user="Please continue.",
+        earlier_user="Implement the plan.",
+        assistant_text="Completed the repo audit and saved the summary.",
+    )
+    with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+        rc = codex_cli_wrapper._handle_diag(["diag", "continuation"])
+    payload = json.loads(stdout.getvalue())
+    assert rc == 0
+    assert payload["summaries"][0]["thread_id"] == "thread-diag"
+
+
+def test_handle_diag_runtime_prints_json(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+    codex_cli_wrapper._persist_turn_sidecars(
+        thread_id="thread-runtime-diag",
+        cwd=r"c:\repo",
+        last_user="inspect the live runtime session",
+        earlier_user="Please continue.",
+        assistant_text="The runtime stayed stuck on the reconnect spinner.",
+    )
+    with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+        rc = codex_cli_wrapper._handle_diag(["diag", "runtime"])
+    payload = json.loads(stdout.getvalue())
+    assert rc == 0
+    assert payload["summaries"][0]["thread_id"] == "thread-runtime-diag"
