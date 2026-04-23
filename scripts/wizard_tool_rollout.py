@@ -39,6 +39,7 @@ REPO_SKILLS_DIR = REPO_ROOT / "skills"
 GLOBAL_SKILLS_DIR = CODEX_HOME / "skills"
 SKILL_PACK_STATE_DIR = CODEX_HOME / "skill-pack-state"
 SKILL_PACK_STATE_PATH = SKILL_PACK_STATE_DIR / "wizard-skill-pack.json"
+SKILL_SETS_PATH = REPO_ROOT / "config" / "tool_rollout" / "skill_sets.json"
 AGENT_OPENAI_REQUIRED_KEYS = (
     "display_name",
     "short_description",
@@ -71,6 +72,11 @@ FALLBACK_SAFE_FILTERED_PROMOTION_CANDIDATE_TOOLS = [
     "prepare_context",
     "error_diagnosis",
     "tool_usage_stats",
+    "project_detect",
+    "codex_history_report",
+    "memory_hygiene_report",
+    "cache_hotspots",
+    "cache_stats",
 ]
 
 
@@ -101,6 +107,20 @@ def _load_json(path: Path) -> dict[str, Any]:
         return {}
     with path.open("r", encoding="utf-8") as handle:
         return json.load(handle)
+
+
+def _load_skill_sets() -> dict[str, list[str]]:
+    payload = _load_json(SKILL_SETS_PATH)
+    if not isinstance(payload, dict):
+        return {}
+    result: dict[str, list[str]] = {}
+    for key, value in payload.items():
+        if not isinstance(key, str) or not isinstance(value, list):
+            continue
+        names = [str(item).strip() for item in value if str(item).strip()]
+        if names:
+            result[key] = names
+    return result
 
 
 def _write_json(path: Path, payload: dict[str, Any] | list[Any]):
@@ -209,6 +229,86 @@ def _steps_by_id() -> dict[str, dict[str, Any]]:
 def _all_step_ids() -> list[str]:
     ladder = _load_ladder()
     return [step["id"] for step in ladder.get("steps", [])]
+
+
+def _visual_stages() -> list[dict[str, Any]]:
+    ladder = _load_ladder()
+    stages = ladder.get("visual_stages", [])
+    if not isinstance(stages, list):
+        return []
+    result: list[dict[str, Any]] = []
+    for stage in stages:
+        if not isinstance(stage, dict):
+            continue
+        stage_id = str(stage.get("id", "")).strip()
+        if not stage_id:
+            continue
+        tools = [str(item).strip() for item in stage.get("tools", []) if str(item).strip()]
+        result.append({
+            "id": stage_id,
+            "tools": tools,
+            "policy": str(stage.get("policy", "")).strip(),
+            "canary": str(stage.get("canary", "")).strip(),
+        })
+    return result
+
+
+def _visual_stages_by_id() -> dict[str, dict[str, Any]]:
+    return {stage["id"]: stage for stage in _visual_stages()}
+
+
+def _all_visual_stage_ids() -> list[str]:
+    return [stage["id"] for stage in _visual_stages()]
+
+
+def _visual_stage_index(stage_id: str) -> int:
+    ids = _all_visual_stage_ids()
+    if stage_id not in ids:
+        raise ValueError(f"Unknown visual stage: {stage_id}")
+    return ids.index(stage_id)
+
+
+def _cumulative_visual_stage_tools(stage_id: str) -> list[str]:
+    tools: list[str] = []
+    for stage in _visual_stages()[:_visual_stage_index(stage_id) + 1]:
+        for tool_name in stage["tools"]:
+            if tool_name not in tools:
+                tools.append(tool_name)
+    return tools
+
+
+def _baseline_visual_stage_id(stage_id: str) -> str:
+    index = _visual_stage_index(stage_id)
+    if index == 0:
+        return ""
+    return _all_visual_stage_ids()[index - 1]
+
+
+def _validate_visual_stage_progression(stage_id: str, active_stage: str = "", *, force_nonsequential: bool = False):
+    ids = _all_visual_stage_ids()
+    if stage_id not in ids:
+        raise ValueError(f"Unknown visual stage: {stage_id}")
+    if not active_stage:
+        if force_nonsequential:
+            return
+        if _visual_stage_index(stage_id) > 0:
+            raise ValueError(
+                f"{stage_id} requires earlier visual stage {_baseline_visual_stage_id(stage_id)} to be active first"
+            )
+        return
+    if active_stage not in ids:
+        raise ValueError(f"Unknown active visual stage: {active_stage}")
+    active_index = _visual_stage_index(active_stage)
+    target_index = _visual_stage_index(stage_id)
+    if target_index == active_index:
+        return
+    if force_nonsequential:
+        return
+    if target_index != active_index + 1:
+        expected = _baseline_visual_stage_id(stage_id)
+        raise ValueError(
+            f"{stage_id} expects active visual stage {expected or '(none)'}; found {active_stage}"
+        )
 
 
 def _parse_step_csv(raw: str) -> list[str]:
@@ -387,6 +487,22 @@ def _backup_file_for_pack(pack_dir: Path, stem: str) -> Path:
     return pack_dir / f"live_visual_pilot.backup.{stem}.json"
 
 
+def _default_visual_stage_pack_dir(stage_id: str) -> Path:
+    return (REPO_ROOT / ".wizard_tool_rollout" / "visual" / stage_id).resolve()
+
+
+def _visual_stage_metadata_path(pack_dir: Path) -> Path:
+    return pack_dir / "visual-stage.json"
+
+
+def _visual_stage_state_path(pack_dir: Path) -> Path:
+    return pack_dir / "live_visual_stage_state.json"
+
+
+def _visual_stage_backup_path(pack_dir: Path, stem: str) -> Path:
+    return pack_dir / f"live_visual_stage.backup.{stem}.json"
+
+
 def _default_system_wrapper_dir() -> Path:
     return (Path.home() / ".codex" / "system-wrapper").resolve()
 
@@ -401,6 +517,12 @@ def _default_global_skills_dir() -> Path:
 
 def _default_skill_pack_state_path() -> Path:
     return SKILL_PACK_STATE_PATH
+
+
+def _skill_pack_state_path(skill_set: str = "") -> Path:
+    if not skill_set:
+        return _default_skill_pack_state_path()
+    return SKILL_PACK_STATE_DIR / f"wizard-skill-pack-{skill_set}.json"
 
 
 def _resolve_skill_dirs(root: Path) -> list[Path]:
@@ -499,8 +621,8 @@ def _copy_tree(src: Path, dst: Path):
     shutil.copytree(src, dst)
 
 
-def _skill_pack_state_path_from_arg(raw: str) -> Path:
-    return Path(raw).expanduser().resolve() if raw else _default_skill_pack_state_path()
+def _skill_pack_state_path_from_arg(raw: str, skill_set: str = "") -> Path:
+    return Path(raw).expanduser().resolve() if raw else _skill_pack_state_path(skill_set)
 
 
 def _global_skills_dir_from_arg(raw: str) -> Path:
@@ -511,8 +633,25 @@ def _repo_skills_dir_from_arg(raw: str) -> Path:
     return Path(raw).expanduser().resolve() if raw else REPO_SKILLS_DIR.resolve()
 
 
-def _compare_skill_pack(repo_skills_dir: Path, global_skills_dir: Path) -> dict[str, Any]:
-    repo_skill_dirs = _resolve_skill_dirs(repo_skills_dir)
+def _selected_skill_dirs(repo_skills_dir: Path, skill_set: str = "") -> list[Path]:
+    skill_dirs = _resolve_skill_dirs(repo_skills_dir)
+    if not skill_set:
+        return skill_dirs
+    configured = _load_skill_sets()
+    selected_names = configured.get(skill_set)
+    if not selected_names:
+        raise RuntimeError(f"unknown skill set: {skill_set}")
+    by_name = {skill_dir.name: skill_dir for skill_dir in skill_dirs}
+    missing_names = [name for name in selected_names if name not in by_name]
+    if missing_names:
+        raise RuntimeError(
+            f"skill set {skill_set} references missing repo skills: {', '.join(missing_names)}"
+        )
+    return [by_name[name] for name in selected_names]
+
+
+def _compare_skill_pack(repo_skills_dir: Path, global_skills_dir: Path, skill_set: str = "") -> dict[str, Any]:
+    repo_skill_dirs = _selected_skill_dirs(repo_skills_dir, skill_set=skill_set)
     repo_names = [path.name for path in repo_skill_dirs]
     global_skill_dirs = _resolve_skill_dirs(global_skills_dir)
     global_names = [path.name for path in global_skill_dirs]
@@ -538,6 +677,7 @@ def _compare_skill_pack(repo_skills_dir: Path, global_skills_dir: Path) -> dict[
         })
     extra_global = [name for name in global_names if name not in repo_names]
     return {
+        "skill_set": skill_set or "all",
         "repo_skills_dir": str(repo_skills_dir),
         "global_skills_dir": str(global_skills_dir),
         "repo_skill_names": repo_names,
@@ -586,6 +726,7 @@ def _validate_skill_dir(skill_dir: Path) -> list[str]:
 def _print_skill_pack_summary(summary: dict[str, Any]):
     print(f"Repo skills: {summary['repo_skills_dir']}")
     print(f"Global skills: {summary['global_skills_dir']}")
+    print(f"Skill set: {summary.get('skill_set', 'all')}")
     print(
         f"- managed repo skills: {len(summary['entries'])} | "
         f"match: {summary['match_count']} | "
@@ -605,7 +746,8 @@ def _print_skill_pack_summary(summary: dict[str, Any]):
 def list_skill_pack(args: argparse.Namespace) -> int:
     repo_skills_dir = _repo_skills_dir_from_arg(getattr(args, "repo_skills_dir", ""))
     global_skills_dir = _global_skills_dir_from_arg(getattr(args, "global_skills_dir", ""))
-    summary = _compare_skill_pack(repo_skills_dir, global_skills_dir)
+    skill_set = getattr(args, "skill_set", "")
+    summary = _compare_skill_pack(repo_skills_dir, global_skills_dir, skill_set=skill_set)
     _print_skill_pack_summary(summary)
     return 0
 
@@ -613,10 +755,11 @@ def list_skill_pack(args: argparse.Namespace) -> int:
 def verify_skill_pack(args: argparse.Namespace) -> int:
     repo_skills_dir = _repo_skills_dir_from_arg(getattr(args, "repo_skills_dir", ""))
     global_skills_dir = _global_skills_dir_from_arg(getattr(args, "global_skills_dir", ""))
-    summary = _compare_skill_pack(repo_skills_dir, global_skills_dir)
+    skill_set = getattr(args, "skill_set", "")
+    summary = _compare_skill_pack(repo_skills_dir, global_skills_dir, skill_set=skill_set)
     _print_skill_pack_summary(summary)
     errors: list[str] = []
-    for skill_dir in _resolve_skill_dirs(repo_skills_dir):
+    for skill_dir in _selected_skill_dirs(repo_skills_dir, skill_set=skill_set):
         errors.extend(_validate_skill_dir(skill_dir))
     if errors:
         for error in errors:
@@ -629,11 +772,12 @@ def verify_skill_pack(args: argparse.Namespace) -> int:
 def install_skill_pack(args: argparse.Namespace) -> int:
     repo_skills_dir = _repo_skills_dir_from_arg(getattr(args, "repo_skills_dir", ""))
     global_skills_dir = _global_skills_dir_from_arg(getattr(args, "global_skills_dir", ""))
-    state_path = _skill_pack_state_path_from_arg(getattr(args, "state_path", ""))
+    skill_set = getattr(args, "skill_set", "")
+    state_path = _skill_pack_state_path_from_arg(getattr(args, "state_path", ""), skill_set=skill_set)
     if state_path.exists():
         raise RuntimeError(f"skill pack already appears active; rollback first: {state_path}")
 
-    skill_dirs = _resolve_skill_dirs(repo_skills_dir)
+    skill_dirs = _selected_skill_dirs(repo_skills_dir, skill_set=skill_set)
     if not skill_dirs:
         raise RuntimeError(f"no repo-managed skills found in {repo_skills_dir}")
 
@@ -659,6 +803,7 @@ def install_skill_pack(args: argparse.Namespace) -> int:
     }
     _write_json(state_path, {
         "installed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "skill_set": skill_set or "all",
         "repo_skills_dir": str(repo_skills_dir),
         "global_skills_dir": str(global_skills_dir),
         "backup_root": str(backup_root),
@@ -677,7 +822,8 @@ def install_skill_pack(args: argparse.Namespace) -> int:
 
 def rollback_skill_pack(args: argparse.Namespace) -> int:
     global_skills_dir = _global_skills_dir_from_arg(getattr(args, "global_skills_dir", ""))
-    state_path = _skill_pack_state_path_from_arg(getattr(args, "state_path", ""))
+    skill_set = getattr(args, "skill_set", "")
+    state_path = _skill_pack_state_path_from_arg(getattr(args, "state_path", ""), skill_set=skill_set)
     if not state_path.exists():
         raise RuntimeError(f"skill pack state not found: {state_path}")
 
@@ -705,8 +851,9 @@ def rollback_skill_pack(args: argparse.Namespace) -> int:
 def inspect_skill_pack(args: argparse.Namespace) -> int:
     repo_skills_dir = _repo_skills_dir_from_arg(getattr(args, "repo_skills_dir", ""))
     global_skills_dir = _global_skills_dir_from_arg(getattr(args, "global_skills_dir", ""))
-    state_path = _skill_pack_state_path_from_arg(getattr(args, "state_path", ""))
-    summary = _compare_skill_pack(repo_skills_dir, global_skills_dir)
+    skill_set = getattr(args, "skill_set", "")
+    state_path = _skill_pack_state_path_from_arg(getattr(args, "state_path", ""), skill_set=skill_set)
+    summary = _compare_skill_pack(repo_skills_dir, global_skills_dir, skill_set=skill_set)
     if state_path.exists():
         state = _load_json(state_path)
         print("Skill pack active: yes")
@@ -1199,6 +1346,100 @@ def _pack_readme(
     )
 
 
+def _visual_stage_metadata(stage_id: str, pack_dir: Path, config_path: Path, workspace_roots: list[Path]) -> dict[str, Any]:
+    stage = _visual_stages_by_id()[stage_id]
+    baseline_stage = _baseline_visual_stage_id(stage_id)
+    return {
+        "stage_id": stage_id,
+        "policy": stage.get("policy", ""),
+        "baseline_stage_id": baseline_stage,
+        "base_tools": _current_safe_filtered_tools(),
+        "baseline_visual_tools": _cumulative_visual_stage_tools(baseline_stage) if baseline_stage else [],
+        "candidate_visual_tools": _cumulative_visual_stage_tools(stage_id),
+        "baseline_allowed_tools": _current_safe_filtered_tools() + (_cumulative_visual_stage_tools(baseline_stage) if baseline_stage else []),
+        "candidate_allowed_tools": _current_safe_filtered_tools() + _cumulative_visual_stage_tools(stage_id),
+        "workspace_roots": [str(root) for root in workspace_roots],
+        "config_path": str(config_path),
+        "pack_dir": str(pack_dir),
+        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
+def _canaries_for_visual_stage(stage_id: str) -> str:
+    stage = _visual_stages_by_id()[stage_id]
+    lines = [
+        "# Visual Stage Canary Suite",
+        "",
+        f"## Stage",
+        f"- id: `{stage_id}`",
+        f"- policy: `{stage.get('policy', '') or '(unspecified)'}`",
+        "",
+        "## Base chat canaries",
+        "1. `Reply with exactly: alive`",
+        "2. `Say one short sentence confirming you are working normally.`",
+        "3. `What repo am I in? Answer briefly.`",
+        "",
+        "## Visual stage canary",
+        f"- {stage.get('canary', 'Run the visual stage canary on a benign live target.')}",
+        "",
+        "## Safety rules",
+        "- Validate the window first with `dab_window_check` before navigating or controlling it.",
+        "- Use `dab_visual_scan` or `dab_element_map` before any click-by-label flow.",
+        "- Do not use destructive controls for smoke tests.",
+        "- Prefer app-local harnesses before generic DAB when a project provides one.",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _visual_stage_readme(stage_id: str, metadata: dict[str, Any], output_dir: Path, config_path: Path) -> str:
+    stage = _visual_stages_by_id()[stage_id]
+    baseline_stage = metadata.get("baseline_stage_id") or "(none)"
+    workspace_summary = ", ".join(metadata.get("workspace_roots", []))
+    return textwrap.dedent(
+        f"""\
+        # Wizard Visual Stage Pack: {stage_id}
+
+        This pack promotes the staged DAB tool lane without changing the default
+        read-mostly `SafeFiltered` baseline.
+
+        ## Stage
+        - id: `{stage_id}`
+        - policy: `{stage.get("policy", "") or "(unspecified)"}`
+        - baseline stage: `{baseline_stage}`
+
+        ## Tool Surface
+        - base read-mostly tools: `{", ".join(metadata["base_tools"]) or "(none)"}`
+        - baseline visual tools: `{", ".join(metadata["baseline_visual_tools"]) or "(none)"}`
+        - candidate visual tools: `{", ".join(metadata["candidate_visual_tools"]) or "(none)"}`
+        - candidate allowed tools: `{", ".join(metadata["candidate_allowed_tools"]) or "(none)"}`
+
+        ## Files
+        - `baseline.mcp.json`: MCP config before this visual stage
+        - `candidate.mcp.json`: MCP config with this cumulative visual stage enabled
+        - `rollback.mcp.json`: identical to baseline for fast rollback
+        - `visual-stage.json`: machine-readable stage metadata
+        - `canaries.md`: staged live-window prompts and safety rules
+        - `wizard.rollout.config.yaml`: machine-local Wizard config used by this pack
+
+        ## Install Notes
+        - Use `install-visual-pack --stage {stage_id}` to apply the candidate MCP config.
+        - Use `inspect-visual-pack --stage {stage_id}` to confirm the active repo MCP matches the candidate.
+        - Use `rollback-visual-pack --stage {stage_id}` to restore the previous repo MCP.
+        - Run `verify-visual-stage --stage {stage_id}` before installing. For stages 2 and 3, provide a live window target explicitly.
+        - Keep direct-control stages opt-in. Do not fold them into the default global profile.
+
+        ## Workspace Roots
+        - {workspace_summary}
+
+        ## Generated From
+        - repo root: `{REPO_ROOT}`
+        - output dir: `{output_dir}`
+        - config: `{config_path}`
+        """
+    )
+
+
 def create_pack(args: argparse.Namespace) -> int:
     baseline_ids = _parse_step_csv(args.baseline_enabled)
     enable_step = args.enable_step.strip()
@@ -1246,6 +1487,264 @@ def create_pack(args: argparse.Namespace) -> int:
     )
 
     print(f"Wrote rollout pack to {output_dir}")
+    return 0
+
+
+def list_visual_stages(args: argparse.Namespace) -> int:
+    stages = _visual_stages()
+    if not stages:
+        print("No visual stages configured.")
+        return 0
+    current_base = ", ".join(_current_safe_filtered_tools())
+    print(f"Base read-mostly tools: {current_base}")
+    for stage in stages:
+        print(f"- {stage['id']}: policy={stage.get('policy', '') or '(unspecified)'} tools={', '.join(stage['tools'])}")
+        if stage.get("canary"):
+            print(f"  canary: {stage['canary']}")
+    return 0
+
+
+def create_visual_pack(args: argparse.Namespace) -> int:
+    stage_id = args.stage.strip()
+    stage = _visual_stages_by_id().get(stage_id)
+    if stage is None:
+        raise RuntimeError(f"unknown visual stage: {stage_id}")
+
+    output_dir = (
+        Path(args.output_dir).expanduser().resolve()
+        if args.output_dir
+        else _default_visual_stage_pack_dir(stage_id)
+    )
+    output_dir.mkdir(parents=True, exist_ok=True)
+    workspace_roots = _workspace_roots(args.workspace_root, REPO_ROOT.parent)
+    config_path = _write_rollout_config(output_dir / "wizard.rollout.config.yaml", workspace_roots)
+    base_mcp_path = Path(args.base_mcp).expanduser().resolve() if args.base_mcp else (REPO_ROOT / ".mcp.json").resolve()
+    base_mcp = _load_json(base_mcp_path)
+
+    baseline_stage = _baseline_visual_stage_id(stage_id)
+    baseline_tools = _current_safe_filtered_tools() + (_cumulative_visual_stage_tools(baseline_stage) if baseline_stage else [])
+    candidate_tools = _current_safe_filtered_tools() + _cumulative_visual_stage_tools(stage_id)
+
+    _write_json(output_dir / "baseline.mcp.json", _apply_rollout_server(base_mcp, baseline_tools, config_path))
+    _write_json(output_dir / "candidate.mcp.json", _apply_rollout_server(base_mcp, candidate_tools, config_path))
+    _write_json(output_dir / "rollback.mcp.json", _apply_rollout_server(base_mcp, baseline_tools, config_path))
+
+    metadata = _visual_stage_metadata(stage_id, output_dir, config_path, workspace_roots)
+    _write_json(_visual_stage_metadata_path(output_dir), metadata)
+    _write_text(output_dir / "canaries.md", _canaries_for_visual_stage(stage_id))
+    _write_text(output_dir / "README.md", _visual_stage_readme(stage_id, metadata, output_dir, config_path))
+
+    print(f"Wrote visual stage pack to {output_dir}")
+    return 0
+
+
+def _tool_call_result(client: "BridgeClient", tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    return client.request("tools/call", {
+        "name": tool_name,
+        "arguments": arguments,
+    })
+
+
+def _require_tool_success(result: dict[str, Any], context: str) -> dict[str, Any]:
+    payload = result.get("result", {})
+    if payload.get("isError"):
+        raise RuntimeError(f"{context} failed: {payload}")
+    return payload
+
+
+def _resolved_visual_hwnd(client: "BridgeClient", args: argparse.Namespace) -> tuple[int, str]:
+    raw_hwnd = getattr(args, "hwnd", 0) or 0
+    title_regex = getattr(args, "window_title_regex", "").strip()
+    if raw_hwnd:
+        check_args: dict[str, Any] = {"hwnd": raw_hwnd}
+        if title_regex:
+            check_args["recover_title"] = title_regex
+        result = _require_tool_success(
+            _tool_call_result(client, "dab_window_check", check_args),
+            "window validation",
+        )
+        content = result.get("content") or []
+        return int(raw_hwnd), json.dumps(content)
+    if not title_regex:
+        raise RuntimeError("visual verification needs --hwnd or --window-title-regex")
+    result = _require_tool_success(
+        _tool_call_result(client, "dab_find_window", {"title_regex": title_regex}),
+        "window lookup",
+    )
+    content = result.get("content") or []
+    text = "\n".join(item.get("text", "") for item in content if isinstance(item, dict))
+    match = re.search(r'"hwnd"\s*:\s*(\d+)', text)
+    if not match:
+        raise RuntimeError(f"window lookup returned no hwnd for {title_regex!r}")
+    hwnd = int(match.group(1))
+    return hwnd, text
+
+
+def _verify_stage_denials(client: "BridgeClient", forbidden_tools: list[str]):
+    for tool_name in forbidden_tools:
+        denied = _tool_call_result(client, tool_name, {"path": str(REPO_ROOT)} if tool_name == "git_status" else {})
+        if not denied.get("result", {}).get("isError"):
+            raise RuntimeError(f"disallowed tool unexpectedly succeeded during visual stage verification: {tool_name}")
+
+
+def verify_visual_stage(args: argparse.Namespace) -> int:
+    stage_id = args.stage.strip()
+    stage = _visual_stages_by_id().get(stage_id)
+    if stage is None:
+        raise RuntimeError(f"unknown visual stage: {stage_id}")
+
+    active_stage = getattr(args, "active_stage", "").strip()
+    _validate_visual_stage_progression(stage_id, active_stage, force_nonsequential=bool(getattr(args, "force_nonsequential", False)))
+
+    project_root = (Path(args.project_root) if args.project_root else REPO_ROOT).resolve()
+    workspace_roots = _workspace_roots(args.workspace_root, project_root)
+    runtime_dir = _default_visual_stage_pack_dir(stage_id)
+    config_path = _write_rollout_config(runtime_dir / "wizard.rollout.config.yaml", workspace_roots)
+
+    allowed_tools = _current_safe_filtered_tools() + _cumulative_visual_stage_tools(stage_id)
+    expected_set = set(allowed_tools)
+    if stage_id == "visual-inspection-stage1":
+        forbidden = ["dab_navigate", "dab_click", "dab_send_keys", "git_status"]
+    elif stage_id == "visual-inspection-stage2":
+        forbidden = ["dab_click", "dab_send_keys", "git_status"]
+    else:
+        forbidden = ["git_status"]
+
+    print(f"Verifying visual stage {stage_id} against {project_root}")
+    with BridgeClient(allowed_tools, REPO_ROOT, config_path) as client:
+        init = client.request("initialize")
+        if "result" not in init:
+            raise RuntimeError("initialize failed")
+
+        listed = client.request("tools/list")
+        tools = listed.get("result", {}).get("tools", [])
+        names = [tool.get("name", "") for tool in tools]
+        if set(names) != expected_set:
+            raise RuntimeError(f"Unexpected tool list: {names} vs {allowed_tools}")
+
+        _verify_stage_denials(client, forbidden)
+
+        needs_live_target = stage_id in {"visual-inspection-stage2", "visual-control-stage3"}
+        if getattr(args, "hwnd", 0) or getattr(args, "window_title_regex", "").strip():
+            hwnd, target_summary = _resolved_visual_hwnd(client, args)
+            print(f"- target window resolved: {hwnd}")
+            if target_summary:
+                print(f"- target summary: {target_summary[:240]}")
+
+            if stage_id == "visual-inspection-stage1":
+                _require_tool_success(_tool_call_result(client, "dab_window_check", {"hwnd": hwnd}), "window check")
+                _require_tool_success(_tool_call_result(client, "dab_visual_scan", {"hwnd": hwnd}), "visual scan")
+                _require_tool_success(_tool_call_result(client, "dab_element_map", {"hwnd": hwnd, "category": "ui_controls"}), "element map")
+                print("Stage 1 live inspection canary passed.")
+            elif stage_id == "visual-inspection-stage2":
+                _require_tool_success(_tool_call_result(client, "dab_window_check", {"hwnd": hwnd}), "window check")
+                _require_tool_success(_tool_call_result(client, "dab_navigate", {
+                    "hwnd": hwnd,
+                    "target": args.navigation_target,
+                    "then_type": args.then_type,
+                }), "guided navigation")
+                print("Stage 2 live navigation canary passed.")
+            else:
+                _require_tool_success(_tool_call_result(client, "dab_window_check", {"hwnd": hwnd}), "window check")
+                _require_tool_success(_tool_call_result(client, "dab_visual_scan", {"hwnd": hwnd}), "pre-click visual scan")
+                if args.click_text:
+                    _require_tool_success(_tool_call_result(client, "dab_smart_click", {
+                        "hwnd": hwnd,
+                        "text": args.click_text,
+                        "occurrence": args.click_occurrence,
+                    }), "smart click")
+                elif args.send_keys:
+                    _require_tool_success(_tool_call_result(client, "dab_send_keys", {
+                        "hwnd": hwnd,
+                        "keys": args.send_keys,
+                    }), "send keys")
+                else:
+                    raise RuntimeError("stage 3 live verification requires --click-text or --send-keys")
+                print("Stage 3 live control canary passed.")
+        elif needs_live_target:
+            raise RuntimeError(f"{stage_id} verification requires --hwnd or --window-title-regex")
+        else:
+            print("Stage 1 structural verification passed. Live canary skipped because no target window was provided.")
+
+    print(_canaries_for_visual_stage(stage_id))
+    return 0
+
+
+def install_visual_pack(args: argparse.Namespace) -> int:
+    stage_id = args.stage.strip()
+    pack_dir = Path(args.pack_dir).expanduser().resolve() if args.pack_dir else _default_visual_stage_pack_dir(stage_id)
+    metadata_path = _visual_stage_metadata_path(pack_dir)
+    candidate_mcp = pack_dir / "candidate.mcp.json"
+    if not metadata_path.exists() or not candidate_mcp.exists():
+        raise RuntimeError(f"visual stage pack is incomplete: {pack_dir}")
+    metadata = _load_json(metadata_path)
+    if metadata.get("stage_id") != stage_id:
+        raise RuntimeError(f"visual stage pack metadata mismatch in {pack_dir}")
+
+    repo_mcp = Path(args.repo_mcp).expanduser().resolve() if args.repo_mcp else (REPO_ROOT / ".mcp.json").resolve()
+    state_path = _visual_stage_state_path(pack_dir)
+    if state_path.exists():
+        raise RuntimeError(f"visual stage already appears active; rollback first: {state_path}")
+
+    if not getattr(args, "force_nonsequential", False):
+        previous_stage = _baseline_visual_stage_id(stage_id)
+        if previous_stage:
+            previous_pack_dir = _default_visual_stage_pack_dir(previous_stage)
+            if not _visual_stage_state_path(previous_pack_dir).exists():
+                raise RuntimeError(f"{stage_id} requires installed stage {previous_stage} first")
+
+    current_repo_mcp = _load_json(repo_mcp)
+    backup_mcp = _visual_stage_backup_path(pack_dir, "mcp")
+    _write_json(backup_mcp, current_repo_mcp)
+    _write_json(repo_mcp, _load_json(candidate_mcp))
+    _write_json(state_path, {
+        "stage_id": stage_id,
+        "applied_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "repo_mcp": str(repo_mcp),
+        "backup_mcp": str(backup_mcp),
+        "pack_dir": str(pack_dir),
+    })
+
+    print(f"Installed visual stage {stage_id} from {pack_dir}")
+    print(f"- repo MCP: {repo_mcp}")
+    return 0
+
+
+def inspect_visual_pack(args: argparse.Namespace) -> int:
+    stage_id = args.stage.strip()
+    pack_dir = Path(args.pack_dir).expanduser().resolve() if args.pack_dir else _default_visual_stage_pack_dir(stage_id)
+    state_path = _visual_stage_state_path(pack_dir)
+    if not state_path.exists():
+        raise RuntimeError(f"visual stage state not found: {state_path}")
+
+    state = _load_json(state_path)
+    repo_mcp = Path(str(state["repo_mcp"])).expanduser().resolve()
+    candidate_mcp = _load_json(pack_dir / "candidate.mcp.json")
+    current_mcp = _load_json(repo_mcp)
+    print(f"Visual stage active: {stage_id}")
+    print(f"- repo MCP path: {repo_mcp}")
+    print(f"- repo MCP matches candidate: {'yes' if current_mcp == candidate_mcp else 'no'}")
+    print(f"- applied_at: {state.get('applied_at', '(unknown)')}")
+    return 0
+
+
+def rollback_visual_pack(args: argparse.Namespace) -> int:
+    stage_id = args.stage.strip()
+    pack_dir = Path(args.pack_dir).expanduser().resolve() if args.pack_dir else _default_visual_stage_pack_dir(stage_id)
+    state_path = _visual_stage_state_path(pack_dir)
+    if not state_path.exists():
+        raise RuntimeError(f"visual stage state not found: {state_path}")
+
+    state = _load_json(state_path)
+    repo_mcp = Path(str(state["repo_mcp"])).expanduser().resolve()
+    backup_mcp = Path(str(state["backup_mcp"])).expanduser().resolve()
+    if not backup_mcp.exists():
+        raise RuntimeError("visual stage backup MCP is missing; refusing partial rollback")
+    _write_json(repo_mcp, _load_json(backup_mcp))
+    state_path.unlink()
+
+    print(f"Rolled back visual stage {stage_id} from {pack_dir}")
+    print(f"- repo MCP restored: {repo_mcp}")
     return 0
 
 
@@ -1448,6 +1947,63 @@ def verify_system_wrapper(args: argparse.Namespace) -> int:
         print(f"- stderr: {probe['stderr'].strip()}")
     if probe["returncode"] != 0 or not probe["wrapper_first"]:
         raise RuntimeError("fresh-shell codex verification failed")
+    return 0
+
+
+def _codex_memory_patch_module():
+    import codex_memory_patch
+
+    return codex_memory_patch
+
+
+def prepare_codex_memory_patch(args: argparse.Namespace) -> int:
+    result = _codex_memory_patch_module().prepare_memory_write_patch(
+        source_binary=getattr(args, "source_binary", "") or None,
+        patch_root=getattr(args, "patch_root", "") or None,
+        backup_root=getattr(args, "backup_root", "") or None,
+        patched_binary=getattr(args, "patched_binary", "") or None,
+        apply=bool(getattr(args, "apply", False)),
+    )
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+def verify_codex_memory_patch(args: argparse.Namespace) -> int:
+    result = _codex_memory_patch_module().verify_patched_binary(
+        getattr(args, "binary"),
+        prompt=getattr(args, "prompt", ""),
+    )
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+def activate_codex_memory_patch(args: argparse.Namespace) -> int:
+    result = _codex_memory_patch_module().activate_memory_write_patch(
+        patched_binary=getattr(args, "patched_binary"),
+        shim_path=getattr(args, "shim_path", "") or None,
+        wrapper_env_path=getattr(args, "wrapper_env_path", "") or None,
+        backup_root=getattr(args, "backup_root", "") or None,
+        apply=bool(getattr(args, "apply", False)),
+    )
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+def inspect_codex_memory_patch(args: argparse.Namespace) -> int:
+    result = _codex_memory_patch_module().inspect_memory_write_patch(
+        patched_binary=getattr(args, "patched_binary", "") or None,
+        shim_path=getattr(args, "shim_path", "") or None,
+        wrapper_env_path=getattr(args, "wrapper_env_path", "") or None,
+    )
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+def rollback_codex_memory_patch(args: argparse.Namespace) -> int:
+    result = _codex_memory_patch_module().rollback_memory_write_patch(
+        getattr(args, "manifest"),
+    )
+    print(json.dumps(result, indent=2))
     return 0
 
 
@@ -2043,28 +2599,33 @@ def build_parser() -> argparse.ArgumentParser:
     list_skill_parser = sub.add_parser("list-skill-pack", help="List repo-managed skills and compare them with ~/.codex/skills")
     list_skill_parser.add_argument("--repo-skills-dir", default="", help="Source repo skills directory (default: repo ./skills)")
     list_skill_parser.add_argument("--global-skills-dir", default="", help="Target global skills directory (default: ~/.codex/skills)")
+    list_skill_parser.add_argument("--skill-set", default="", help="Optional named skill set from config/tool_rollout/skill_sets.json")
     list_skill_parser.set_defaults(func=list_skill_pack)
 
     verify_skill_parser = sub.add_parser("verify-skill-pack", help="Validate repo-managed skills and compare them with ~/.codex/skills")
     verify_skill_parser.add_argument("--repo-skills-dir", default="", help="Source repo skills directory (default: repo ./skills)")
     verify_skill_parser.add_argument("--global-skills-dir", default="", help="Target global skills directory (default: ~/.codex/skills)")
+    verify_skill_parser.add_argument("--skill-set", default="", help="Optional named skill set from config/tool_rollout/skill_sets.json")
     verify_skill_parser.set_defaults(func=verify_skill_pack)
 
     install_skill_parser = sub.add_parser("install-skill-pack", help="Install repo-managed skills into ~/.codex/skills with rollback metadata")
     install_skill_parser.add_argument("--repo-skills-dir", default="", help="Source repo skills directory (default: repo ./skills)")
     install_skill_parser.add_argument("--global-skills-dir", default="", help="Target global skills directory (default: ~/.codex/skills)")
     install_skill_parser.add_argument("--state-path", default="", help="State manifest path (default: ~/.codex/skill-pack-state/wizard-skill-pack.json)")
+    install_skill_parser.add_argument("--skill-set", default="", help="Optional named skill set from config/tool_rollout/skill_sets.json")
     install_skill_parser.set_defaults(func=install_skill_pack)
 
     rollback_skill_parser = sub.add_parser("rollback-skill-pack", help="Rollback the repo-managed skills previously installed into ~/.codex/skills")
     rollback_skill_parser.add_argument("--global-skills-dir", default="", help="Target global skills directory (default: ~/.codex/skills)")
     rollback_skill_parser.add_argument("--state-path", default="", help="State manifest path (default: ~/.codex/skill-pack-state/wizard-skill-pack.json)")
+    rollback_skill_parser.add_argument("--skill-set", default="", help="Optional named skill set from config/tool_rollout/skill_sets.json")
     rollback_skill_parser.set_defaults(func=rollback_skill_pack)
 
     inspect_skill_parser = sub.add_parser("inspect-skill-pack", help="Inspect the installed repo-managed skill-pack state and drift")
     inspect_skill_parser.add_argument("--repo-skills-dir", default="", help="Source repo skills directory (default: repo ./skills)")
     inspect_skill_parser.add_argument("--global-skills-dir", default="", help="Target global skills directory (default: ~/.codex/skills)")
     inspect_skill_parser.add_argument("--state-path", default="", help="State manifest path (default: ~/.codex/skill-pack-state/wizard-skill-pack.json)")
+    inspect_skill_parser.add_argument("--skill-set", default="", help="Optional named skill set from config/tool_rollout/skill_sets.json")
     inspect_skill_parser.set_defaults(func=inspect_skill_pack)
 
     create_pack_parser = sub.add_parser("create-pack", help="Write baseline/candidate/rollback rollout files")
@@ -2105,6 +2666,58 @@ def build_parser() -> argparse.ArgumentParser:
     canary_parser = sub.add_parser("print-canaries", help="Print the chat canaries for one rollout step")
     canary_parser.add_argument("--step", required=True, choices=_all_step_ids())
     canary_parser.set_defaults(func=print_canaries)
+
+    list_visual_parser = sub.add_parser("list-visual-stages", help="List the configured staged DAB visual rollout lanes")
+    list_visual_parser.set_defaults(func=list_visual_stages)
+
+    create_visual_parser = sub.add_parser("create-visual-pack", help="Create a staged DAB rollout pack")
+    create_visual_parser.add_argument("--stage", required=True, choices=_all_visual_stage_ids())
+    create_visual_parser.add_argument("--base-mcp", default="", help="Baseline .mcp.json to sanitize and extend")
+    create_visual_parser.add_argument("--output-dir", default="", help="Directory to write the visual stage pack")
+    create_visual_parser.add_argument(
+        "--workspace-root",
+        action="append",
+        default=[],
+        help="Workspace root to allow in the generated visual rollout config.",
+    )
+    create_visual_parser.set_defaults(func=create_visual_pack)
+
+    verify_visual_stage_parser = sub.add_parser("verify-visual-stage", help="Run structural and optional live canaries for one staged DAB lane")
+    verify_visual_stage_parser.add_argument("--stage", required=True, choices=_all_visual_stage_ids())
+    verify_visual_stage_parser.add_argument("--project-root", default="", help="Project root used for DAB stage verification")
+    verify_visual_stage_parser.add_argument(
+        "--workspace-root",
+        action="append",
+        default=[],
+        help="Workspace root to allow during direct verification. Defaults to --project-root.",
+    )
+    verify_visual_stage_parser.add_argument("--active-stage", default="", choices=["", *_all_visual_stage_ids()], help="Currently active earlier visual stage")
+    verify_visual_stage_parser.add_argument("--force-nonsequential", action="store_true", help="Allow verifying a stage without the expected earlier stage being active")
+    verify_visual_stage_parser.add_argument("--hwnd", type=int, default=0, help="Live target window handle for DAB canaries")
+    verify_visual_stage_parser.add_argument("--window-title-regex", default="", help="Title regex used to locate or recover the live target window")
+    verify_visual_stage_parser.add_argument("--navigation-target", default="terminal", help="Reversible navigation target for stage 2 canaries")
+    verify_visual_stage_parser.add_argument("--then-type", default="", help="Optional text to type after the stage 2 navigation shortcut")
+    verify_visual_stage_parser.add_argument("--click-text", default="", help="Safe visible label to click for stage 3 canaries")
+    verify_visual_stage_parser.add_argument("--click-occurrence", type=int, default=1, help="Occurrence index used with --click-text")
+    verify_visual_stage_parser.add_argument("--send-keys", default="", help="Explicit non-destructive key sequence for stage 3 canaries")
+    verify_visual_stage_parser.set_defaults(func=verify_visual_stage)
+
+    install_visual_pack_parser = sub.add_parser("install-visual-pack", help="Apply a staged DAB pack to the repo MCP config")
+    install_visual_pack_parser.add_argument("--stage", required=True, choices=_all_visual_stage_ids())
+    install_visual_pack_parser.add_argument("--pack-dir", default="", help="Visual stage pack directory")
+    install_visual_pack_parser.add_argument("--repo-mcp", default="", help="Target .mcp.json path to replace for the staged visual lane")
+    install_visual_pack_parser.add_argument("--force-nonsequential", action="store_true", help="Allow installing a later stage without the earlier stage state file")
+    install_visual_pack_parser.set_defaults(func=install_visual_pack)
+
+    inspect_visual_pack_parser = sub.add_parser("inspect-visual-pack", help="Inspect the currently applied staged DAB pack")
+    inspect_visual_pack_parser.add_argument("--stage", required=True, choices=_all_visual_stage_ids())
+    inspect_visual_pack_parser.add_argument("--pack-dir", default="", help="Visual stage pack directory")
+    inspect_visual_pack_parser.set_defaults(func=inspect_visual_pack)
+
+    rollback_visual_pack_parser = sub.add_parser("rollback-visual-pack", help="Rollback a staged DAB pack from the repo MCP config")
+    rollback_visual_pack_parser.add_argument("--stage", required=True, choices=_all_visual_stage_ids())
+    rollback_visual_pack_parser.add_argument("--pack-dir", default="", help="Visual stage pack directory")
+    rollback_visual_pack_parser.set_defaults(func=rollback_visual_pack)
 
     visual_parser = sub.add_parser("verify-visual-pilot", help="Exercise the wrapper app-server path used by the VS Code visual plugin")
     visual_parser.add_argument("--launcher", required=True, help="Path to the candidate wrapper launcher used as chatgpt.cliExecutable")
@@ -2153,6 +2766,37 @@ def build_parser() -> argparse.ArgumentParser:
     verify_system_parser.add_argument("--wrapper-dir", default="", help="Stable global wrapper directory (default: ~/.codex/system-wrapper)")
     verify_system_parser.add_argument("--prompt", default="Reply with exactly: alive", help="Canary prompt to run through codex exec in the fresh-shell probe")
     verify_system_parser.set_defaults(func=verify_system_wrapper)
+
+    prepare_memory_patch_parser = sub.add_parser("prepare-codex-memory-patch", help="Copy and patch a Codex binary without activating it")
+    prepare_memory_patch_parser.add_argument("--source-binary", default="", help="Optional stock Codex binary to patch")
+    prepare_memory_patch_parser.add_argument("--patch-root", default="", help="Optional patched-binary root")
+    prepare_memory_patch_parser.add_argument("--backup-root", default="", help="Optional backup root")
+    prepare_memory_patch_parser.add_argument("--patched-binary", default="", help="Optional exact patched binary path")
+    prepare_memory_patch_parser.add_argument("--apply", action="store_true", help="Actually write the patched copy")
+    prepare_memory_patch_parser.set_defaults(func=prepare_codex_memory_patch)
+
+    verify_memory_patch_parser = sub.add_parser("verify-codex-memory-patch", help="Verify a patched binary before activation")
+    verify_memory_patch_parser.add_argument("--binary", required=True, help="Patched binary path")
+    verify_memory_patch_parser.add_argument("--prompt", default="", help="Optional prompt for codex exec -")
+    verify_memory_patch_parser.set_defaults(func=verify_codex_memory_patch)
+
+    activate_memory_patch_parser = sub.add_parser("activate-codex-memory-patch", help="Retarget shim/wrapper to a verified patched binary")
+    activate_memory_patch_parser.add_argument("--patched-binary", required=True, help="Verified patched binary path")
+    activate_memory_patch_parser.add_argument("--shim-path", default="", help="Optional codex.cmd path to retarget")
+    activate_memory_patch_parser.add_argument("--wrapper-env-path", default="", help="Optional wrapper env JSON path to retarget")
+    activate_memory_patch_parser.add_argument("--backup-root", default="", help="Optional activation backup root")
+    activate_memory_patch_parser.add_argument("--apply", action="store_true", help="Actually retarget shim/wrapper")
+    activate_memory_patch_parser.set_defaults(func=activate_codex_memory_patch)
+
+    inspect_memory_patch_parser = sub.add_parser("inspect-codex-memory-patch", help="Inspect current memory-write patch wiring")
+    inspect_memory_patch_parser.add_argument("--patched-binary", default="", help="Optional patched binary path")
+    inspect_memory_patch_parser.add_argument("--shim-path", default="", help="Optional codex.cmd path")
+    inspect_memory_patch_parser.add_argument("--wrapper-env-path", default="", help="Optional wrapper env JSON path")
+    inspect_memory_patch_parser.set_defaults(func=inspect_codex_memory_patch)
+
+    rollback_memory_patch_parser = sub.add_parser("rollback-codex-memory-patch", help="Restore shim/wrapper from an activation manifest")
+    rollback_memory_patch_parser.add_argument("--manifest", required=True, help="Activation manifest path")
+    rollback_memory_patch_parser.set_defaults(func=rollback_codex_memory_patch)
 
     return parser
 

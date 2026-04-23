@@ -350,6 +350,48 @@ def test_turn_request_injects_output_distillation_summary(monkeypatch, tmp_path)
     assert "<codex-continuation>" in text
 
 
+def test_turn_request_injects_chain_packets_for_commit_prompt(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+    assistant_text = "\n".join(
+        [
+            "git diff --stat shows parser_state.cpp and tests/parser_state_test.py changed.",
+            "Test #14 failed: parser regression",
+            "error: expected token mismatch in parser_state.cpp",
+            "Modified files: src/parser_state.cpp, tests/parser_state_test.py",
+        ]
+    )
+    codex_cli_wrapper._persist_turn_sidecars(
+        thread_id="thread-chain",
+        cwd=r"c:\repo",
+        last_user="Review the diff, run tests, then commit and push.",
+        earlier_user="Please continue.",
+        assistant_text=assistant_text,
+        token_usage={"inputTokens": 900, "cachedInputTokens": 200, "outputTokens": 180},
+    )
+    state = codex_cli_wrapper.ProxyState()
+    state.set_thread_cwd("thread-chain", r"c:\repo")
+    message = {
+        "id": "4e4-chain",
+        "method": "turn/steer",
+        "params": {
+            "threadId": "thread-chain",
+            "input": [{"type": "text", "text": "commit, push"}],
+        },
+    }
+
+    rewritten = codex_cli_wrapper.maybe_rewrite_client_request(
+        message,
+        state,
+        preflight_runner=lambda **_: {"should_inject_preflight": False, "preflight_block": ""},
+    )
+
+    text = _first_text(rewritten)
+    assert "<codex-chain-packets>" in text
+    assert "Recent test/build chain result" in text
+    assert "Recent diff/status chain result" in text
+    assert "parser_state.cpp" in text
+
+
 def test_turn_request_injects_resume_summary_once_after_resume(monkeypatch, tmp_path):
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
     monkeypatch.setenv("WIZARD_CODEX_PROFILE", "compact")
@@ -647,10 +689,13 @@ def test_handle_server_message_persists_runtime_and_output_sidecars(monkeypatch,
 
     runtime_summary = codex_cli_wrapper._load_latest_summary("live_runtime", thread_id="thread-runtime-save", cwd=r"c:\repo")
     output_summary = codex_cli_wrapper._load_latest_summary("output_distillation", thread_id="thread-runtime-save", cwd=r"c:\repo")
+    chain_summary = codex_cli_wrapper._load_latest_summary("chain_packets", thread_id="thread-runtime-save", cwd=r"c:\repo")
     assert runtime_summary is not None
     assert output_summary is not None
+    assert chain_summary is not None
     assert output_summary["distilled_output"]["line_count"] >= 30
     assert runtime_summary["token_usage"]["cachedInputTokens"] == 40
+    assert "test_failure_packet" in chain_summary["chain_packets"]
 
 
 def test_rewrite_exec_prompt_args_injects_verification_summary(monkeypatch, tmp_path):
@@ -945,3 +990,56 @@ def test_handle_diag_runtime_prints_json(monkeypatch, tmp_path):
     payload = json.loads(stdout.getvalue())
     assert rc == 0
     assert payload["summaries"][0]["thread_id"] == "thread-runtime-diag"
+
+
+def test_handle_diag_chains_prints_json(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+    codex_cli_wrapper._persist_turn_sidecars(
+        thread_id="thread-chain-diag",
+        cwd=r"c:\repo",
+        last_user="Review the diff, run tests, then commit and push.",
+        earlier_user="Please continue.",
+        assistant_text="git diff --stat shows src/parser.py changed.\nTest #2 failed: parser regression\nerror: token mismatch in src/parser.py",
+    )
+    with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+        rc = codex_cli_wrapper._handle_diag(["diag", "chains"])
+    payload = json.loads(stdout.getvalue())
+    assert rc == 0
+    assert payload["summaries"][0]["thread_id"] == "thread-chain-diag"
+
+
+def test_handle_diag_skills_prints_json(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+    with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+        rc = codex_cli_wrapper._handle_diag(["diag", "skills", "inspect", "cache", "misses"])
+    payload = json.loads(stdout.getvalue())
+    assert rc == 0
+    assert payload["hint"]["skill_candidate"] == "cache-telemetry-audit"
+    assert payload["used_generated_hint"] is True
+    assert payload["generated_for_prompt"]["skill_candidate"] == "cache-telemetry-audit"
+
+
+def test_handle_diag_skills_replaces_stale_hint_with_generated(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+    import skill_route_hints
+
+    skill_route_hints.save_skill_hint(
+        "codex",
+        {
+            "source": "test",
+            "skill_candidate": "repo-triage",
+            "suggested_class": "standard",
+            "confidence": 0.9,
+            "prompt_hash": "not-current",
+        },
+        cwd=os.getcwd(),
+    )
+
+    with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+        rc = codex_cli_wrapper._handle_diag(["diag", "skills", "inspect", "cache", "misses"])
+    payload = json.loads(stdout.getvalue())
+
+    assert rc == 0
+    assert payload["reason"] == "generated"
+    assert payload["used_generated_hint"] is True
+    assert payload["hint"]["skill_candidate"] == "cache-telemetry-audit"

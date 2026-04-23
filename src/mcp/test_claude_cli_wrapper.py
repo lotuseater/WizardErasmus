@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import json
 import os
+import time
 from pathlib import Path
 
 import claude_cli_wrapper as wrapper
+import claude_route_hints as route_hints
 
 
 def test_apply_profile_compact_adds_prompt_cache_flag():
@@ -91,7 +94,6 @@ def test_classify_route_uses_family_store_for_tools_inventory():
 
 def test_handle_diag_task_families_prints_json():
     import io
-    import json
     from unittest.mock import patch
 
     with patch("sys.stdout", new_callable=io.StringIO) as stdout:
@@ -99,3 +101,102 @@ def test_handle_diag_task_families_prints_json():
     payload = json.loads(stdout.getvalue())
     assert rc == 0
     assert payload["families"]
+
+
+def test_apply_routing_uses_valid_hook_hint(monkeypatch, tmp_path):
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
+    route_hints.save_route_hint(
+        {
+            "suggested_class": "safe-cheap",
+            "suggested_family": "commit_push",
+            "confidence": 0.95,
+            "reason_codes": ["exact"],
+            "match_kind": "exact",
+            "promotion_source": "codex-proxy-validated",
+            "prompt_hash": route_hints.prompt_hash("please commit and push"),
+        }
+    )
+    args, payload = wrapper.apply_routing(["--print", "please commit and push"])
+    assert payload is not None
+    assert payload["decision_source"] == "hook-hint"
+    assert payload["hint_used"] is True
+    assert "haiku" in args
+
+
+def test_apply_routing_ignores_expired_hook_hint(monkeypatch, tmp_path):
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
+    route_hints.save_route_hint(
+        {
+            "suggested_class": "safe-cheap",
+            "suggested_family": "commit_push",
+            "confidence": 0.95,
+            "expires_at": time.time() - 5,
+            "prompt_hash": route_hints.prompt_hash("please commit and push"),
+        }
+    )
+    _, payload = wrapper.apply_routing(["--print", "please commit and push"])
+    assert payload is not None
+    assert payload["decision_source"] != "hook-hint"
+    assert payload["hint_status"] == "expired"
+
+
+def test_apply_routing_respects_explicit_model_over_hint(monkeypatch, tmp_path):
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
+    route_hints.save_route_hint(
+        {
+            "suggested_class": "safe-cheap",
+            "suggested_family": "commit_push",
+            "confidence": 0.95,
+            "prompt_hash": route_hints.prompt_hash("please commit and push"),
+        }
+    )
+    args, payload = wrapper.apply_routing(["--model", "opus", "--print", "please commit and push"])
+    assert payload is not None
+    assert payload["decision_source"] == "explicit-cli"
+    assert args.count("--model") == 1
+    assert "haiku" not in args
+
+
+def test_handle_diag_hints_prints_json(monkeypatch, tmp_path):
+    import io
+    from unittest.mock import patch
+
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
+    route_hints.save_route_hint(
+        {
+            "suggested_class": "safe-cheap",
+            "suggested_family": "commit_push",
+            "confidence": 0.95,
+        }
+    )
+    with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+        rc = wrapper._handle_diag(["diag", "hints"])
+    payload = json.loads(stdout.getvalue())
+    assert rc == 0
+    assert payload["valid"] is True
+
+
+def test_handle_diag_skills_prints_json(monkeypatch, tmp_path):
+    import io
+    from unittest.mock import patch
+
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
+    with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+        rc = wrapper._handle_diag(["diag", "skills", "inspect", "cache", "misses"])
+    payload = json.loads(stdout.getvalue())
+    assert rc == 0
+    assert payload["generated_for_prompt"]["skill_candidate"] == "cache-telemetry-audit"
+
+
+def test_handle_diag_chains_prints_json(monkeypatch, tmp_path):
+    import io
+    from unittest.mock import patch
+    from claude_chain_packets import save_chain_packet
+
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
+    save_chain_packet({"kind": "diff_summary_packet", "summary": "git diff --stat"}, cwd=os.getcwd())
+    with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+        rc = wrapper._handle_diag(["diag", "chains"])
+    payload = json.loads(stdout.getvalue())
+    assert rc == 0
+    assert payload["latest"]["kind"] == "diff_summary_packet"

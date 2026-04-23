@@ -1,0 +1,4 @@
+# skill_md_sha256: 0667bfa13ed5080c9fa82bfa1a73fb5d7228b1da649b1bd1160d011f33cb708c
+display_name: Persistent Memory Sync
+short_description: Turn repo findings into durable Codex memory and AGENTS rules
+default_prompt: Use this skill to convert verified findings into durable memory or AGENTS guidance and keep the target surface explicit

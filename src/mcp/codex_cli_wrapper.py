@@ -25,6 +25,8 @@ from itertools import count
 from pathlib import Path
 from typing import Any, Callable
 
+from skill_route_hints import build_skill_hint, load_latest_skill_hint, save_skill_hint, skill_hint_valid
+
 
 THREAD_CONTEXT_METHODS = {
     "thread/start",
@@ -105,6 +107,10 @@ RESUME_SUMMARY_TEMPLATE = """<codex-resume-summary>
 Compact resume summary for this repo/thread:
 {body}
 </codex-resume-summary>"""
+CHAIN_PACKET_TEMPLATE = """<codex-chain-packets>
+Recent compact chain packets for this repo/thread:
+{body}
+</codex-chain-packets>"""
 VISUAL_GUIDANCE_BLOCK_TEMPLATE = """<codex-visual-guidance>
 Visual escalation guidance fired for this prompt.
 - The request appears to require live visual state, GUI interaction, or proving what is visible on screen.
@@ -709,6 +715,122 @@ def _output_distillation_block(summary: dict[str, Any]) -> str:
     return OUTPUT_DISTILLATION_TEMPLATE.format(body="\n".join(lines[:4]))
 
 
+def _collect_keyword_lines(text: str, keywords: tuple[str, ...], *, limit: int = 4) -> list[str]:
+    stripped = (text or "").strip()
+    if not stripped:
+        return []
+    lines: list[str] = []
+    for raw_line in stripped.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        lowered = line.lower()
+        if not any(keyword in lowered for keyword in keywords):
+            continue
+        collapsed = _collapse_line(line, 180)
+        if not collapsed or collapsed in lines:
+            continue
+        lines.append(collapsed)
+        if len(lines) >= limit:
+            break
+    return lines
+
+
+def _extract_file_mentions(text: str, *, limit: int = 4) -> list[str]:
+    stripped = (text or "").strip()
+    if not stripped:
+        return []
+    candidates = re.findall(
+        r"\b[\w./\\-]+\.(?:py|ts|tsx|js|jsx|json|md|txt|toml|yaml|yml|cpp|c|h|hpp|cs|rs|java|kt|swift)\b",
+        stripped,
+        flags=re.IGNORECASE,
+    )
+    seen: list[str] = []
+    for candidate in candidates:
+        collapsed = _collapse_line(candidate, 120)
+        if collapsed and collapsed not in seen:
+            seen.append(collapsed)
+        if len(seen) >= limit:
+            break
+    return seen
+
+
+def _build_chain_packets(
+    *,
+    last_user: str,
+    assistant_text: str,
+    distilled_output: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    packets: dict[str, Any] = {}
+    combined_lower = f"{last_user}\n{assistant_text}".lower()
+    distilled_signals: list[str] = []
+    if isinstance(distilled_output, dict):
+        raw_signals = distilled_output.get("signals")
+        if isinstance(raw_signals, list):
+            distilled_signals = [_collapse_line(str(item), 180) for item in raw_signals if str(item).strip()]
+
+    test_lines = _collect_keyword_lines(
+        assistant_text,
+        ("failed", "error", "exception", "warning", "pytest", "ctest", "build", "test #"),
+    )
+    if (
+        _looks_like_verification_prompt(last_user)
+        or any(token in combined_lower for token in ("failed", "error", "pytest", "ctest", "build", "test"))
+    ) and (test_lines or distilled_signals):
+        packets["test_failure_packet"] = {
+            "summary": "Recent test/build chain result",
+            "signals": (test_lines or distilled_signals)[:4],
+            "head": _collapse_line(str((distilled_output or {}).get("head") or ""), 180),
+        }
+
+    diff_lines = _collect_keyword_lines(
+        assistant_text,
+        ("git diff", "git status", "modified", "changed", "renamed", "deleted", "added", "staged", "unstaged"),
+    )
+    file_mentions = _extract_file_mentions(assistant_text)
+    if (
+        _looks_like_commit_prompt(last_user)
+        or any(token in combined_lower for token in ("git diff", "git status", "modified", "changed", "staged", "unstaged", "commit"))
+    ) and (diff_lines or file_mentions):
+        packets["diff_status_packet"] = {
+            "summary": "Recent diff/status chain result",
+            "signals": diff_lines[:4],
+            "files": file_mentions[:4],
+        }
+    return packets
+
+
+def _chain_packets_block(summary: dict[str, Any]) -> str:
+    packets = summary.get("chain_packets")
+    if not isinstance(packets, dict):
+        return ""
+    order = ("test_failure_packet", "diff_status_packet")
+    lines: list[str] = []
+    for packet_id in order:
+        packet = packets.get(packet_id)
+        if not isinstance(packet, dict):
+            continue
+        label = _collapse_line(str(packet.get("summary") or packet_id.replace("_", " ")), 180)
+        if label:
+            lines.append(f"- {label}")
+        signals = packet.get("signals")
+        if isinstance(signals, list) and signals:
+            signal_text = "; ".join(_collapse_line(str(item), 120) for item in signals[:3] if str(item).strip())
+            if signal_text:
+                lines.append(f"- signals: {signal_text}")
+        files = packet.get("files")
+        if isinstance(files, list) and files:
+            file_text = ", ".join(_collapse_line(str(item), 100) for item in files[:4] if str(item).strip())
+            if file_text:
+                lines.append(f"- touched files: {file_text}")
+        head = _collapse_line(str(packet.get("head") or ""), 180)
+        if head:
+            lines.append(f"- leading signal: {head}")
+    if not lines:
+        return ""
+    return CHAIN_PACKET_TEMPLATE.format(body="\n".join(lines[:6]))
+
+
 def classify_task_route(prompt: str, *, has_summary_context: bool = False) -> dict[str, Any]:
     family_match = task_family_store.classify_prompt(prompt, provider="codex")
     if family_match.get("family_id"):
@@ -918,6 +1040,13 @@ def _build_turn_summary_payload(
     distilled = _distill_output_text(assistant_text)
     if distilled:
         payload["distilled_output"] = distilled
+    chain_packets = _build_chain_packets(
+        last_user=last_user,
+        assistant_text=assistant_text,
+        distilled_output=distilled,
+    )
+    if chain_packets:
+        payload["chain_packets"] = chain_packets
     if token_usage:
         payload["token_usage"] = token_usage
     return payload
@@ -952,6 +1081,8 @@ def _persist_turn_sidecars(
         written["live_runtime"] = _save_summary("live_runtime", payload, thread_id=thread_id, cwd=cwd)
     if payload.get("distilled_output"):
         written["output_distillation"] = _save_summary("output_distillation", payload, thread_id=thread_id, cwd=cwd)
+    if payload.get("chain_packets"):
+        written["chain_packets"] = _save_summary("chain_packets", payload, thread_id=thread_id, cwd=cwd)
     return written
 
 
@@ -1069,6 +1200,11 @@ def _rewrite_prompt_with_local_summaries(
                 block = _output_distillation_block(output_summary)
                 if block.strip():
                     blocks_to_inject.append(("<codex-output-distillation>", block))
+            chain_summary = _load_latest_summary("chain_packets", thread_id=thread_id, cwd=cwd)
+            if chain_summary:
+                block = _chain_packets_block(chain_summary)
+                if block.strip():
+                    blocks_to_inject.append(("<codex-chain-packets>", block))
         blocks_to_inject.append(("<codex-continuation>", CONTINUATION_BLOCK))
     else:
         if _profile_allows_optional_context() and _looks_like_commit_prompt(prompt):
@@ -1077,6 +1213,17 @@ def _rewrite_prompt_with_local_summaries(
                 block = _summary_block(summary, template=VERIFICATION_SUMMARY_TEMPLATE)
                 if block.strip():
                     blocks_to_inject.append(("<codex-verification-summary>", block))
+            chain_summary = _load_latest_summary("chain_packets", thread_id=thread_id, cwd=cwd)
+            if chain_summary:
+                block = _chain_packets_block(chain_summary)
+                if block.strip():
+                    blocks_to_inject.append(("<codex-chain-packets>", block))
+        if _profile_allows_optional_context() and _looks_like_verification_prompt(prompt):
+            chain_summary = _load_latest_summary("chain_packets", thread_id=thread_id, cwd=cwd)
+            if chain_summary:
+                block = _chain_packets_block(chain_summary)
+                if block.strip():
+                    blocks_to_inject.append(("<codex-chain-packets>", block))
         if _profile_allows_optional_context() and _looks_like_live_runtime_prompt(prompt):
             runtime_summary = _load_latest_summary("live_runtime", thread_id=thread_id, cwd=cwd)
             if runtime_summary:
@@ -1492,12 +1639,28 @@ def maybe_rewrite_client_request(
             block = _output_distillation_block(output_summary)
             if block.strip():
                 blocks_to_inject.append(("<codex-output-distillation>", block))
+        chain_summary = _load_latest_summary("chain_packets", thread_id=thread_id, cwd=cwd)
+        if chain_summary:
+            block = _chain_packets_block(chain_summary)
+            if block.strip():
+                blocks_to_inject.append(("<codex-chain-packets>", block))
     elif _looks_like_commit_prompt(prompt):
         summary = _load_latest_summary("verification", thread_id=thread_id, cwd=cwd)
         if summary:
             block = _summary_block(summary, template=VERIFICATION_SUMMARY_TEMPLATE)
             if block.strip():
                 blocks_to_inject.append(("<codex-verification-summary>", block))
+        chain_summary = _load_latest_summary("chain_packets", thread_id=thread_id, cwd=cwd)
+        if chain_summary:
+            block = _chain_packets_block(chain_summary)
+            if block.strip():
+                blocks_to_inject.append(("<codex-chain-packets>", block))
+    elif _looks_like_verification_prompt(prompt):
+        chain_summary = _load_latest_summary("chain_packets", thread_id=thread_id, cwd=cwd)
+        if chain_summary:
+            block = _chain_packets_block(chain_summary)
+            if block.strip():
+                blocks_to_inject.append(("<codex-chain-packets>", block))
 
     if _looks_like_live_runtime_prompt(prompt):
         runtime_summary = _load_latest_summary("live_runtime", thread_id=thread_id, cwd=cwd)
@@ -2084,6 +2247,7 @@ def diagnose_tokens() -> dict[str, Any]:
         "verification": _latest_summaries("verification"),
         "live_runtime": _latest_summaries("live_runtime"),
         "output_distillation": _latest_summaries("output_distillation"),
+        "chain_packets": _latest_summaries("chain_packets"),
         "resume_summary": _latest_summaries("resume_summary"),
     }
 
@@ -2094,6 +2258,10 @@ def diagnose_continuation() -> dict[str, Any]:
 
 def diagnose_runtime() -> dict[str, Any]:
     return {"summaries": _latest_summaries("live_runtime")}
+
+
+def diagnose_chains() -> dict[str, Any]:
+    return {"summaries": _latest_summaries("chain_packets")}
 
 
 def diagnose_history() -> dict[str, Any]:
@@ -2148,6 +2316,27 @@ def diagnose_task_families() -> dict[str, Any]:
     }
 
 
+def diagnose_skills(prompt: str = "") -> dict[str, Any]:
+    cwd = os.getcwd()
+    hint = load_latest_skill_hint("codex", cwd=cwd)
+    valid, reason = skill_hint_valid(hint, cwd=cwd, prompt=prompt)
+    generated = build_skill_hint("codex", prompt, cwd=cwd, source="diagnostic") if prompt else None
+    used_generated_hint = False
+    if generated:
+        save_skill_hint("codex", generated, cwd=cwd)
+        hint = generated
+        valid = True
+        reason = "generated"
+        used_generated_hint = True
+    return {
+        "hint": hint or {},
+        "valid": valid,
+        "reason": reason,
+        "used_generated_hint": used_generated_hint,
+        "generated_for_prompt": generated or {},
+    }
+
+
 def list_sessions(limit: int = 25) -> dict[str, Any]:
     threads = _load_state_threads(limit=limit)
     index_rows = _load_session_index()
@@ -2187,6 +2376,9 @@ def _handle_diag(args: list[str]) -> int:
     if topic == "runtime":
         print(json.dumps(diagnose_runtime(), indent=2, ensure_ascii=False))
         return 0
+    if topic == "chains":
+        print(json.dumps(diagnose_chains(), indent=2, ensure_ascii=False))
+        return 0
     if topic == "history":
         print(json.dumps(diagnose_history(), indent=2, ensure_ascii=False))
         return 0
@@ -2204,6 +2396,10 @@ def _handle_diag(args: list[str]) -> int:
         return 0
     if topic == "task-families":
         print(json.dumps(diagnose_task_families(), indent=2, ensure_ascii=False))
+        return 0
+    if topic == "skills":
+        prompt = " ".join(args[2:]).strip()
+        print(json.dumps(diagnose_skills(prompt), indent=2, ensure_ascii=False))
         return 0
     raise SystemExit(f"unknown diagnostic topic: {topic}")
 

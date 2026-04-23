@@ -1,0 +1,15 @@
+{
+  "memory-cache-stage1": [
+    "memory-hygiene-audit",
+    "cache-telemetry-audit"
+  ],
+  "memory-cache-stage2": [
+    "persistent-memory-sync"
+  ],
+  "wizard-capabilities-stage1": [
+    "conversation-forensics",
+    "live-runtime-triage",
+    "rollout-operator",
+    "visual-app-inspector"
+  ]
+}

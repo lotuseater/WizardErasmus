@@ -37,6 +37,9 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
+from claude_session_summary import load_latest_project_summary  # noqa: E402
+from hook_utils import get_event_cwd  # noqa: E402
+
 
 def _safe_dump(obj, max_chars: int = 1200) -> str:
     try:
@@ -48,7 +51,7 @@ def _safe_dump(obj, max_chars: int = 1200) -> str:
     return text
 
 
-def _build_context(results: dict, elapsed_ms: int) -> str:
+def _build_context(results: dict, elapsed_ms: int, recent_compact_context: str = "") -> str:
     lines = [
         "Session start hook fired — the following was executed automatically,",
         "you don't need to call `run_cognitive_workflow(session_start)` again:",
@@ -95,6 +98,10 @@ def _build_context(results: dict, elapsed_ms: int) -> str:
             title = m.get("title") or "(untitled)"
             lines.append(f"    - {title[:80]}")
 
+    if recent_compact_context:
+        lines.append("")
+        lines.extend(recent_compact_context.splitlines())
+
     lines.append("")
     lines.append(f"(hook took {elapsed_ms}ms — structural, not advisory)")
     return "\n".join(lines)
@@ -117,9 +124,14 @@ def _run() -> dict:
 
 def main() -> None:
     try:
-        _ = sys.stdin.read()  # drain but don't use — SessionStart event payload unused
+        raw = sys.stdin.read()
     except Exception:
-        pass
+        raw = ""
+
+    try:
+        event = json.loads(raw) if raw.strip() else {}
+    except Exception:
+        event = {}
 
     started = time.time()
     try:
@@ -131,7 +143,16 @@ def main() -> None:
     if results.get("error"):
         sys.exit(0)
 
-    context = _build_context(results, elapsed_ms)
+    cwd = get_event_cwd(event)
+    compact_context = ""
+    try:
+        recent_summary = load_latest_project_summary(cwd)
+        if recent_summary:
+            compact_context = str(recent_summary.get("compact_context") or "").strip()
+    except Exception:
+        compact_context = ""
+
+    context = _build_context(results, elapsed_ms, compact_context)
     payload = {
         "hookSpecificOutput": {
             "hookEventName": "SessionStart",

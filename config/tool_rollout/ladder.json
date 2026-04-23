@@ -9,7 +9,12 @@
     "cognitive_pulse",
     "prepare_context",
     "error_diagnosis",
-    "tool_usage_stats"
+    "tool_usage_stats",
+    "project_detect",
+    "codex_history_report",
+    "memory_hygiene_report",
+    "cache_hotspots",
+    "cache_stats"
   ],
   "safe_filtered_promotion_candidate_tools": [
     "kb_status",
@@ -21,7 +26,27 @@
     "cognitive_pulse",
     "prepare_context",
     "error_diagnosis",
-    "tool_usage_stats"
+    "tool_usage_stats",
+    "project_detect",
+    "codex_history_report",
+    "memory_hygiene_report",
+    "cache_hotspots",
+    "cache_stats"
+  ],
+  "safe_filtered_visual_inspection_tools": [
+    "dab_find_window",
+    "dab_window_check",
+    "dab_screenshot",
+    "dab_ocr",
+    "dab_visual_scan",
+    "dab_element_map"
+  ],
+  "safe_filtered_visual_control_tools": [
+    "dab_navigate",
+    "dab_smart_click",
+    "dab_click",
+    "dab_bg_click",
+    "dab_send_keys"
   ],
   "steps": [
     {
@@ -76,6 +101,130 @@
       "micro_task_canary": "Use recall_lessons for \"launch profile defaults\" and say briefly whether anything matched."
     },
     {
+      "id": "get_project_notes",
+      "phase": "sandbox_mcp_tools",
+      "kind": "mcp_tool",
+      "tool": "get_project_notes",
+      "tool_args": {
+        "project": "Wizard_Erasmus"
+      },
+      "new_tool_canary": "Use get_project_notes for Wizard_Erasmus and summarize the top hit briefly.",
+      "micro_task_canary": "Use get_project_notes for Wizard_Erasmus and say whether it returns durable repo guidance."
+    },
+    {
+      "id": "recall_procedure",
+      "phase": "sandbox_mcp_tools",
+      "kind": "mcp_tool",
+      "tool": "recall_procedure",
+      "tool_args": {
+        "query": "build"
+      },
+      "new_tool_canary": "Use recall_procedure for \"build\" and summarize whether a reusable procedure exists.",
+      "micro_task_canary": "Use recall_procedure for \"launch profile defaults\" and report whether anything matched."
+    },
+    {
+      "id": "cognitive_pulse",
+      "phase": "sandbox_mcp_tools",
+      "kind": "mcp_tool",
+      "tool": "cognitive_pulse",
+      "tool_args": {
+        "user_input": "Please inspect the repo and fix the build failure.",
+        "action_type": "debug",
+        "cwd": "."
+      },
+      "new_tool_canary": "Use cognitive_pulse on a short debug task and summarize the guidance in one sentence.",
+      "micro_task_canary": "Use cognitive_pulse on the sandbox README summary request and say whether richer context is needed."
+    },
+    {
+      "id": "prepare_context",
+      "phase": "sandbox_mcp_tools",
+      "kind": "mcp_tool",
+      "tool": "prepare_context",
+      "tool_args": {
+        "task_description": "fix launch profile defaults",
+        "domain": "debugging"
+      },
+      "new_tool_canary": "Use prepare_context for a launch-profile bug and summarize the most relevant guidance.",
+      "micro_task_canary": "Use prepare_context for the sandbox launch-profile symbol and list the highest-signal context."
+    },
+    {
+      "id": "error_diagnosis",
+      "phase": "sandbox_mcp_tools",
+      "kind": "mcp_tool",
+      "tool": "error_diagnosis",
+      "tool_args": {
+        "error_text": "cmake build failed with LNK1168 because wizard_team_app_console.exe is locked",
+        "domain": "build"
+      },
+      "new_tool_canary": "Use error_diagnosis on a locked-exe build failure and summarize the top recommendation.",
+      "micro_task_canary": "Use error_diagnosis on a small sandbox build failure and report the most likely cause."
+    },
+    {
+      "id": "tool_usage_stats",
+      "phase": "sandbox_mcp_tools",
+      "kind": "mcp_tool",
+      "tool": "tool_usage_stats",
+      "tool_args": {},
+      "new_tool_canary": "Use tool_usage_stats and summarize the result in one line.",
+      "micro_task_canary": "Use tool_usage_stats and say whether tool transitions are being tracked."
+    },
+    {
+      "id": "project_detect",
+      "phase": "sandbox_mcp_tools",
+      "kind": "mcp_tool",
+      "tool": "project_detect",
+      "tool_args": {
+        "project_path": "."
+      },
+      "new_tool_canary": "Use project_detect on the sandbox and summarize the detected build and test commands.",
+      "micro_task_canary": "Use project_detect and say what kind of project the sandbox is."
+    },
+    {
+      "id": "codex_history_report",
+      "phase": "sandbox_mcp_tools",
+      "kind": "mcp_tool",
+      "tool": "codex_history_report",
+      "tool_args": {
+        "session_sample_limit": 5,
+        "top_n": 5
+      },
+      "new_tool_canary": "Use codex_history_report and summarize one repeated workflow family briefly.",
+      "micro_task_canary": "Use codex_history_report and say whether repeated prompts are visible."
+    },
+    {
+      "id": "memory_hygiene_report",
+      "phase": "sandbox_mcp_tools",
+      "kind": "mcp_tool",
+      "tool": "memory_hygiene_report",
+      "tool_args": {
+        "sample_size": 5
+      },
+      "new_tool_canary": "Use memory_hygiene_report and summarize one hygiene signal briefly.",
+      "micro_task_canary": "Use memory_hygiene_report and say whether memory index drift is visible."
+    },
+    {
+      "id": "cache_hotspots",
+      "phase": "sandbox_mcp_tools",
+      "kind": "mcp_tool",
+      "tool": "cache_hotspots",
+      "tool_args": {
+        "since_days": 7
+      },
+      "new_tool_canary": "Use cache_hotspots and summarize one dominant cache miss family briefly.",
+      "micro_task_canary": "Use cache_hotspots and say whether the cache has any clear hotspots."
+    },
+    {
+      "id": "cache_stats",
+      "phase": "sandbox_mcp_tools",
+      "kind": "mcp_tool",
+      "tool": "cache_stats",
+      "tool_args": {
+        "since_days": 7
+      },
+      "new_tool_canary": "Use cache_stats and summarize the hit or miss picture in one line.",
+      "micro_task_canary": "Use cache_stats and say whether the cache is active."
+    },
+    {
       "id": "codex_preflight",
       "phase": "sandbox_advisory_hook",
       "kind": "wrapper_hook",
@@ -101,6 +250,40 @@
       "sample_prompt": "Do the whole multi-step task without stopping after only the first phase.",
       "new_tool_canary": "Trigger a partial-completion trailer and confirm the wrapper auto-steers instead of accepting it.",
       "micro_task_canary": "Ask for a clean completed answer and confirm the hook stays quiet."
+    }
+  ],
+  "visual_stages": [
+    {
+      "id": "visual-inspection-stage1",
+      "tools": [
+        "dab_find_window",
+        "dab_window_check",
+        "dab_screenshot",
+        "dab_ocr",
+        "dab_visual_scan",
+        "dab_element_map"
+      ],
+      "policy": "inspection_only",
+      "canary": "Validate on one live window that inspection works without sending clicks or keys."
+    },
+    {
+      "id": "visual-inspection-stage2",
+      "tools": [
+        "dab_navigate"
+      ],
+      "policy": "guided_navigation",
+      "canary": "Validate one reversible keyboard navigation action on a live window."
+    },
+    {
+      "id": "visual-control-stage3",
+      "tools": [
+        "dab_smart_click",
+        "dab_click",
+        "dab_bg_click",
+        "dab_send_keys"
+      ],
+      "policy": "direct_control",
+      "canary": "Validate one explicit click or key action only after stage 1 and stage 2 are stable."
     }
   ],
   "base_canaries": [

@@ -8,6 +8,8 @@ The primary implementation lives in:
 
 - `src/mcp/codex_cli_wrapper.py`
 - `src/mcp/claude_cli_wrapper.py`
+- `src/mcp/claude_settings_sync.py`
+- `src/mcp/hooks/bash_bloat_guard_hook.py`
 - `src/mcp/task_family_store.py`
 - `src/mcp/task_family_history_audit.py`
 - `scripts/analyze_ai_task_families.py`
@@ -51,6 +53,28 @@ This pass completed the remaining compact-resume path:
 - On the first post-resume turn, compact profiles inject a `codex-resume-summary` block ahead of normal continuation guidance.
 
 This keeps older threads from paying for broad replay when a compact local summary is already available.
+
+### Chain-level compact packets
+
+Prompt routing only saved a modest share of total tokens. The next implemented lane was subaction and short-chain reuse.
+
+Codex sidecars now also persist `chain_packets` whenever the assistant output clearly contains reusable chain results such as:
+
+- test/build failure packets
+- diff/status packets
+
+These packets are extracted from the same assistant output that already feeds `output_distillation`, but they are narrower and chain-specific:
+
+- `test_failure_packet` captures compact failing-test or build-error signals
+- `diff_status_packet` captures changed-file and diff-status signals
+
+The wrapper now injects these packets on:
+
+- continuation prompts
+- commit/push prompts
+- verification-style prompts
+
+This reduces repeated replay of intermediate diff/test chains on follow-up turns and keeps those chains in a compact reusable form under `~/.codex/wizard_sidecars/chain_packets`.
 
 ### New Codex diagnostics and session tooling
 
@@ -120,6 +144,24 @@ These profiles continue to add cache-friendly flags such as:
 
 - `--exclude-dynamic-system-prompt-sections`
 - `--bare` in the minimal lane
+
+### Claude chain and bloat protections
+
+The repo already had hook-based chain reuse for Claude:
+
+- `bash_chain_hook.py`
+- `grep_prefetch_hook.py`
+
+This rollout added one important missing live integration step: `claude_settings_sync.py` now installs the existing `hooks/bash_bloat_guard_hook.py` into the synced `PreToolUse` hook pack.
+
+That matters because PostToolUse hooks can only add context; they cannot shrink a huge Bash result that was already sent to the model. The bloat guard blocks known high-volume recursive Bash shapes before they run and points Claude to narrower alternatives instead.
+
+Live rollout result on this PC:
+
+- `C:\Users\Oleh\.claude\settings.json` was re-synced
+- backup saved at `C:\Users\Oleh\.claude\backups\settings.wizard-backup-20260423-053230.json`
+
+This is a more meaningful token-saving lever than broader prompt-family routing by itself, because it prevents large subaction outputs from entering prompt-visible history in the first place.
 
 ### Automatic Claude routing
 
@@ -207,14 +249,12 @@ These are engineering estimates based on observed prompt families and the implem
 Verified locally with focused test lanes:
 
 ```text
-py -3.14 -m pytest --basetemp=build\pytest-tmp src\mcp\test_codex_cli_wrapper.py -q
-py -3.14 -m pytest --basetemp=build\pytest-tmp src\mcp\test_claude_cli_wrapper.py -q
+py -3.14 -m pytest --basetemp=build\pytest-chain-tmp src\mcp\test_codex_cli_wrapper.py src\mcp\test_claude_settings_sync.py src\mcp\test_bash_chain_hook.py src\mcp\test_grep_prefetch_hook.py -q
 ```
 
 Observed results during this rollout:
 
-- Codex wrapper tests: `35 passed`
-- Claude wrapper tests: `10 passed`
+- focused chain/sync lane: `55 passed`
 
 The test additions cover:
 

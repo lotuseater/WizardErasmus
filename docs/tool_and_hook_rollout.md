@@ -74,17 +74,69 @@ one to mirror there as well.
 2. `search_symbols`
 3. `smart_context`
 4. `recall_lessons`
+5. `get_project_notes`
+6. `recall_procedure`
+7. `cognitive_pulse`
+8. `prepare_context`
+9. `error_diagnosis`
+10. `tool_usage_stats`
+11. `project_detect`
+12. `codex_history_report`
+13. `memory_hygiene_report`
+14. `cache_hotspots`
+15. `cache_stats`
 
 ### Phase 2: one advisory wrapper/hook
-5. `codex_preflight`
+16. `codex_preflight`
 
 ### Phase 3: first real-project pilot
 - Repeat the same order in `Cognos` only after the sandbox passes.
 
 ### Phase 4: broader availability
-- The filtered `wizard-codex` bridge now defaults to the verified 10-tool
-  read-mostly tier for Team App and Wizard rollout packs.
+- The filtered `wizard-codex` bridge now defaults to the verified 15-tool
+  read-mostly plus project-aware tier for Team App and Wizard rollout packs.
 - Keep hooks project-local and opt-in until they pass their own pilots.
+
+### Phase 5: staged visual capability
+- Keep visual tools out of the default portable profile.
+- Promote visual tooling in separate stages:
+  1. inspection only:
+     `dab_find_window`, `dab_window_check`, `dab_screenshot`, `dab_ocr`,
+     `dab_visual_scan`, `dab_element_map`
+  2. guided navigation:
+     `dab_navigate`
+  3. direct control:
+     `dab_smart_click`, `dab_click`, `dab_bg_click`, `dab_send_keys`
+- For each stage, verify one live-window canary and one clean no-op pass case
+  before broader use.
+
+Generate or inspect the staged packs with:
+
+```bash
+python scripts/wizard_tool_rollout.py list-visual-stages
+python scripts/wizard_tool_rollout.py create-visual-pack --stage visual-inspection-stage1
+python scripts/wizard_tool_rollout.py verify-visual-stage --stage visual-inspection-stage1 --window-title-regex "Visual Studio Code"
+python scripts/wizard_tool_rollout.py install-visual-pack --stage visual-inspection-stage1
+python scripts/wizard_tool_rollout.py inspect-visual-pack --stage visual-inspection-stage1
+python scripts/wizard_tool_rollout.py rollback-visual-pack --stage visual-inspection-stage1
+```
+
+For later stages, require an explicit live target and keep the sequence strict:
+
+```bash
+python scripts/wizard_tool_rollout.py verify-visual-stage --stage visual-inspection-stage2 \
+  --active-stage visual-inspection-stage1 \
+  --window-title-regex "Visual Studio Code" \
+  --navigation-target terminal
+
+python scripts/wizard_tool_rollout.py verify-visual-stage --stage visual-control-stage3 \
+  --active-stage visual-inspection-stage2 \
+  --window-title-regex "Visual Studio Code" \
+  --click-text "Terminal"
+```
+
+Do not skip directly to stage 2 or stage 3 unless you are deliberately forcing a
+non-sequential experiment and understand the risk.
 
 ## What Is Safe, Useful, Or Deferred
 
@@ -95,7 +147,7 @@ one to mirror there as well.
 - `recall_lessons`: safe first-tier lesson lookup, even though it increments lesson usage metadata.
 
 ### Safe read-mostly Wizard adapter
-- `kb_status`, `search_symbols`, `smart_context`, `recall_lessons`, `get_project_notes`, `recall_procedure`, `cognitive_pulse`, `prepare_context`, `error_diagnosis`, `tool_usage_stats`
+- `kb_status`, `search_symbols`, `smart_context`, `recall_lessons`, `get_project_notes`, `recall_procedure`, `cognitive_pulse`, `prepare_context`, `error_diagnosis`, `tool_usage_stats`, `project_detect`, `codex_history_report`, `memory_hygiene_report`, `cache_hotspots`, `cache_stats`
 - This tier is intentionally read-mostly, not strictly read-only.
 - `recall_lessons`, `cognitive_pulse`, and `prepare_context` may refresh access or tool-usage metadata.
 - This is the default `SafeFiltered` tier for Team App and generated rollout packs in this repo.
@@ -110,7 +162,7 @@ one to mirror there as well.
 
 ### Keep off by default on another PC
 - Full `wizard` MCP server with broad tool surface.
-- DAB/UI automation tools.
+- DAB/UI automation tools unless they are in the explicitly staged visual lane.
 - Process-execution tools.
 - Multi-hook bundles.
 - Post-edit hooks such as `visual_verify_hook.py` and `edit_quality_hook.py`.
@@ -249,6 +301,63 @@ Notes:
 - `agents/openai.yaml` is optional, but if present it must carry a current
   `skill_md_sha256` fingerprint so `verify-skill-pack` can catch stale UI
   metadata.
+- Named waves are tracked in `config/tool_rollout/skill_sets.json`.
+  Current staged memory/cache waves:
+  - `memory-cache-stage1`
+  - `memory-cache-stage2`
+  Current staged capability wave:
+  - `wizard-capabilities-stage1`
+  Use `--skill-set <name>` with `list-skill-pack`, `verify-skill-pack`,
+  `install-skill-pack`, `inspect-skill-pack`, and `rollback-skill-pack`.
+
+Recommended order:
+
+1. `memory-cache-stage1`
+2. `memory-cache-stage2`
+3. `wizard-capabilities-stage1`
+
+The capability wave is mostly about making proven workflow skills durable
+system-wide. It does not bypass the staged visual-tool policy above.
+
+## Managed Codex Memory-Write Patch
+
+The Codex memory-write binary patch is now a managed, reversible operation.
+Do not patch the stock binary in place first.
+
+Use this order:
+
+1. Prepare a copied patched binary:
+
+```bash
+python scripts/patch_codex_memory_write.py prepare --apply
+```
+
+2. Verify the copied patched binary directly:
+
+```bash
+python scripts/patch_codex_memory_write.py verify --binary <patched_binary> --prompt "State in one short sentence whether you can update the external Codex memory store in this session."
+```
+
+3. Activate shim/wrapper only after verification passes:
+
+```bash
+python scripts/patch_codex_memory_write.py activate --patched-binary <patched_binary> --apply
+```
+
+4. Inspect current wiring:
+
+```bash
+python scripts/patch_codex_memory_write.py inspect --patched-binary <patched_binary>
+```
+
+5. Roll back from the activation manifest if needed:
+
+```bash
+python scripts/patch_codex_memory_write.py rollback --manifest <activation_manifest>
+```
+
+Equivalent rollout-script commands exist under `scripts/wizard_tool_rollout.py`
+for the same prepare/verify/activate/inspect/rollback stages.
 
 ## CLI Versus VS Code Visual Plugin
 

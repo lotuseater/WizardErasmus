@@ -27,10 +27,19 @@ import re
 import sys
 from pathlib import Path
 
+_HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(_HERE))
+sys.path.insert(0, str(_HERE / "hooks"))
+try:
+    import tool_cache  # type: ignore
+except Exception:
+    tool_cache = None
+
 
 MAX_FILES = 3
 MAX_LINES_PER_FILE = 200
 MAX_BYTES_PER_FILE = 200_000
+CACHE_TOOL_NAME = "wizard__grep_prefetch_snippet"
 BINARY_EXT = {
     ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".ico", ".pdf", ".zip", ".gz",
     ".tar", ".rar", ".7z", ".exe", ".dll", ".so", ".dylib", ".o", ".obj",
@@ -85,6 +94,19 @@ def _normalize_tool_output(tool_response) -> str:
     return str(tool_response)[:16000]
 
 
+def _snippet_cache_key(path: str, pattern: str | None) -> tuple[str, str]:
+    payload = {
+        "file_path": path,
+        "pattern": pattern or "",
+        "max_lines": MAX_LINES_PER_FILE,
+        "max_bytes": MAX_BYTES_PER_FILE,
+    }
+    canonical_input = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    if tool_cache is None:
+        return "", canonical_input
+    return tool_cache.canonical_key(CACHE_TOOL_NAME, payload), canonical_input
+
+
 def _read_snippet(path: str, pattern: str | None) -> str | None:
     try:
         if os.path.getsize(path) > MAX_BYTES_PER_FILE:
@@ -119,6 +141,37 @@ def _read_snippet(path: str, pattern: str | None) -> str | None:
     if len(lines) > MAX_LINES_PER_FILE:
         head += f"\n[... {len(lines) - MAX_LINES_PER_FILE} more lines ...]"
     return head
+
+
+def _cached_or_read_snippet(path: str, pattern: str | None, cwd: str | None) -> tuple[str | None, bool]:
+    key, canonical_input = _snippet_cache_key(path, pattern)
+    if tool_cache is not None and key:
+        try:
+            hit = tool_cache.get(key, tool_name_hint=CACHE_TOOL_NAME)
+        except Exception:
+            hit = None
+        if hit is not None:
+            return hit.output_text, True
+
+    snippet = _read_snippet(path, pattern)
+    if snippet is None:
+        return None, False
+
+    if tool_cache is not None and key:
+        try:
+            tool_cache.put(
+                key=key,
+                tool_name=CACHE_TOOL_NAME,
+                canonical_input=canonical_input,
+                output_text=snippet,
+                file_deps=[path],
+                project_dir=cwd or os.getcwd(),
+                ttl=0,
+                source_agent="claude",
+            )
+        except Exception:
+            pass
+    return snippet, False
 
 
 def main() -> None:
@@ -157,10 +210,15 @@ def main() -> None:
         sys.exit(0)
 
     blocks: list[str] = []
+    cache_hits = 0
     for path in paths[:MAX_FILES]:
-        snippet = _read_snippet(path, pattern if isinstance(pattern, str) else None)
+        snippet, from_cache = _cached_or_read_snippet(
+            path, pattern if isinstance(pattern, str) else None, cwd
+        )
         if not snippet:
             continue
+        if from_cache:
+            cache_hits += 1
         rel = path
         try:
             rel = os.path.relpath(path, cwd) if cwd else path
@@ -173,8 +231,9 @@ def main() -> None:
 
     header = (
         f"Auto-prefetched {len(blocks)} of {len(paths)} matching file(s) "
-        f"(local, no round trip). If you need the full content, call Read; "
-        f"otherwise use the excerpts below."
+        f"(local, no round trip"
+        f"{'; reused cached unchanged snippets' if cache_hits else ''}). "
+        f"If you need the full content, call Read; otherwise use the excerpts below."
     )
     context = header + "\n\n" + "\n\n".join(blocks)
     try:

@@ -15,6 +15,10 @@ import task_family_store
 from pathlib import Path
 from typing import Any
 
+from claude_route_hints import hint_is_valid, load_latest_route_hint
+from claude_chain_packets import load_latest_chain_packet
+from skill_route_hints import build_skill_hint, load_latest_skill_hint, save_skill_hint, skill_hint_valid
+
 
 SAFE_CHEAP_PATTERNS = (
     re.compile(r"\bcommit(?:\s+message)?\b", re.IGNORECASE),
@@ -172,8 +176,7 @@ def classify_route(prompt: str) -> dict[str, Any]:
     return {"class": "standard", "reasons": ["default-standard"]}
 
 
-def choose_route_settings(prompt: str) -> dict[str, Any]:
-    route = classify_route(prompt)
+def _settings_from_route(route: dict[str, Any], *, source: str, hint: dict[str, Any] | None = None, hint_status: str = "") -> dict[str, Any]:
     route_class = str(route.get("class") or "standard")
     model = ""
     effort = ""
@@ -189,10 +192,30 @@ def choose_route_settings(prompt: str) -> dict[str, Any]:
         "effort": effort,
         "bare": bare,
         "gemini": _gemini_health(),
+        "decision_source": source,
+        "hint": hint or {},
+        "hint_status": hint_status,
+    }
+
+
+def choose_route_settings(prompt: str) -> dict[str, Any]:
+    route = classify_route(prompt)
+    return _settings_from_route(route, source="prompt-family")
+
+
+def _route_from_hint(payload: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "class": str(payload.get("suggested_class") or "standard"),
+        "reasons": list(payload.get("reason_codes") or []),
+        "family_id": str(payload.get("suggested_family") or ""),
+        "confidence": float(payload.get("confidence") or 0.0),
+        "match_kind": str(payload.get("match_kind") or "hook-hint"),
+        "promotion_source": str(payload.get("promotion_source") or ""),
     }
 
 
 def _routing_payload(prompt: str, settings: dict[str, Any]) -> dict[str, Any]:
+    skill_hint = settings.get("skill_hint") or {}
     return {
         "prompt": prompt.strip(),
         "class": settings["route"].get("class"),
@@ -206,6 +229,13 @@ def _routing_payload(prompt: str, settings: dict[str, Any]) -> dict[str, Any]:
         "bare": bool(settings.get("bare")),
         "profile": os.environ.get("WIZARD_CLAUDE_PROFILE", ""),
         "gemini": settings.get("gemini"),
+        "decision_source": settings.get("decision_source") or "",
+        "hint_status": settings.get("hint_status") or "",
+        "hint_used": bool(settings.get("hint")) and settings.get("decision_source") == "hook-hint",
+        "hint": settings.get("hint") or {},
+        "skill_candidate": skill_hint.get("skill_candidate", ""),
+        "skill_hint_status": settings.get("skill_hint_status") or "",
+        "skill_hint": skill_hint,
         "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
 
@@ -225,12 +255,36 @@ def apply_profile(profile: str | None, args: list[str]) -> tuple[list[str], dict
     return updated, env_updates
 
 
-def apply_routing(args: list[str]) -> tuple[list[str], dict[str, Any] | None]:
+def apply_routing(args: list[str], *, active_profile: str | None = None) -> tuple[list[str], dict[str, Any] | None]:
     prompt = _extract_prompt(args)
     if not prompt:
         return list(args), None
-    settings = choose_route_settings(prompt)
     rewritten = list(args)
+    explicit_model_or_effort = _has_option(rewritten, {"--model", "--effort"})
+    current_cwd = os.getcwd()
+    current_session_id = os.environ.get("CLAUDE_SESSION_ID") or os.environ.get("SESSION_ID") or ""
+    hint = load_latest_route_hint(cwd=current_cwd, session_id=current_session_id)
+    hint_valid, hint_status = hint_is_valid(hint, cwd=current_cwd, session_id=current_session_id, prompt=prompt)
+    skill_hint = load_latest_skill_hint("claude", cwd=current_cwd, session_id=current_session_id)
+    skill_valid, skill_status = skill_hint_valid(skill_hint, cwd=current_cwd, prompt=prompt)
+    if not skill_valid:
+        generated = build_skill_hint("claude", prompt, cwd=current_cwd, session_id=current_session_id, source="wrapper")
+        if generated:
+            save_skill_hint("claude", generated, cwd=current_cwd, session_id=current_session_id)
+            skill_hint = generated
+            skill_valid, skill_status = True, "generated"
+    if hint_valid and not explicit_model_or_effort and not active_profile and not os.environ.get("WIZARD_CLAUDE_PROFILE"):
+        settings = _settings_from_route(_route_from_hint(hint or {}), source="hook-hint", hint=hint, hint_status=hint_status)
+    else:
+        settings = choose_route_settings(prompt)
+        settings["hint"] = hint or {}
+        settings["hint_status"] = hint_status
+        if active_profile:
+            settings["decision_source"] = "explicit-profile"
+        if explicit_model_or_effort:
+            settings["decision_source"] = "explicit-cli"
+    settings["skill_hint"] = skill_hint or {}
+    settings["skill_hint_status"] = skill_status
     model = str(settings.get("model") or "")
     effort = str(settings.get("effort") or "")
     if model and not _has_option(rewritten, {"--model"}):
@@ -335,7 +389,47 @@ def diagnose_sessions() -> dict[str, Any]:
 
 
 def diagnose_routing(prompt: str) -> dict[str, Any]:
-    return _routing_payload(prompt, choose_route_settings(prompt))
+    current_cwd = os.getcwd()
+    current_session_id = os.environ.get("CLAUDE_SESSION_ID") or os.environ.get("SESSION_ID") or ""
+    hint = load_latest_route_hint(cwd=current_cwd, session_id=current_session_id)
+    hint_valid, hint_status = hint_is_valid(hint, cwd=current_cwd, session_id=current_session_id, prompt=prompt)
+    if hint_valid:
+        settings = _settings_from_route(_route_from_hint(hint or {}), source="hook-hint", hint=hint, hint_status=hint_status)
+    else:
+        settings = choose_route_settings(prompt)
+        settings["hint"] = hint or {}
+        settings["hint_status"] = hint_status
+    return _routing_payload(prompt, settings)
+
+
+def diagnose_hints() -> dict[str, Any]:
+    current_cwd = os.getcwd()
+    current_session_id = os.environ.get("CLAUDE_SESSION_ID") or os.environ.get("SESSION_ID") or ""
+    hint = load_latest_route_hint(cwd=current_cwd, session_id=current_session_id)
+    valid, reason = hint_is_valid(hint, cwd=current_cwd, session_id=current_session_id)
+    return {"hint": hint or {}, "valid": valid, "reason": reason}
+
+
+def diagnose_skills(prompt: str = "") -> dict[str, Any]:
+    current_cwd = os.getcwd()
+    current_session_id = os.environ.get("CLAUDE_SESSION_ID") or os.environ.get("SESSION_ID") or ""
+    hint = load_latest_skill_hint("claude", cwd=current_cwd, session_id=current_session_id)
+    valid, reason = skill_hint_valid(hint, cwd=current_cwd, prompt=prompt)
+    generated = build_skill_hint("claude", prompt, cwd=current_cwd, session_id=current_session_id, source="diagnostic") if prompt else None
+    if generated:
+        save_skill_hint("claude", generated, cwd=current_cwd, session_id=current_session_id)
+    return {
+        "hint": hint or {},
+        "valid": valid,
+        "reason": reason,
+        "generated_for_prompt": generated or {},
+    }
+
+
+def diagnose_chains() -> dict[str, Any]:
+    current_cwd = os.getcwd()
+    current_session_id = os.environ.get("CLAUDE_SESSION_ID") or os.environ.get("SESSION_ID") or ""
+    return {"latest": load_latest_chain_packet(cwd=current_cwd, session_id=current_session_id) or {}}
 
 
 def diagnose_task_families() -> dict[str, Any]:
@@ -362,6 +456,16 @@ def _handle_diag(args: list[str]) -> int:
         prompt = " ".join(args[2:]).strip()
         print(json.dumps(diagnose_routing(prompt), indent=2, ensure_ascii=False))
         return 0
+    if topic == "hints":
+        print(json.dumps(diagnose_hints(), indent=2, ensure_ascii=False))
+        return 0
+    if topic == "skills":
+        prompt = " ".join(args[2:]).strip()
+        print(json.dumps(diagnose_skills(prompt), indent=2, ensure_ascii=False))
+        return 0
+    if topic == "chains":
+        print(json.dumps(diagnose_chains(), indent=2, ensure_ascii=False))
+        return 0
     if topic == "task-families":
         print(json.dumps(diagnose_task_families(), indent=2, ensure_ascii=False))
         return 0
@@ -377,7 +481,7 @@ def main(argv: list[str] | None = None) -> int:
 
     real_exe = resolve_real_claude_executable()
     final_args, env_updates = apply_profile(profile, forwarded)
-    final_args, routing_payload = apply_routing(final_args)
+    final_args, routing_payload = apply_routing(final_args, active_profile=profile)
     env = os.environ.copy()
     env.update(env_updates)
     if routing_payload is not None:

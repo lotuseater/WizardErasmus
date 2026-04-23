@@ -31,6 +31,9 @@ current layer is insufficient.
 - Repo grounding or continuation after interruption:
   shell first, then `search_symbols` or `smart_context` if the search surface is
   broad.
+- New repo or unclear build/test shape:
+  use `project_detect` early, then move to indexed tools if the repo is worth
+  caching.
 - Debugging: reproduce first, then logs/tests, then `error_diagnosis` if the
   failure is still unclear.
 - Larger edits or refactors: `cognitive_pulse` first if the task spans several
@@ -39,6 +42,9 @@ current layer is insufficient.
   review; use the visual skill rather than re-explaining the same process.
 - Rollout or machine-level Codex changes: use the rollout workflow skill and
   existing helper scripts, not ad hoc global edits.
+- Memory/cache improvement or repeated-workflow mining:
+  prefer `codex_history_report`, `memory_hygiene_report`, `cache_hotspots`, and
+  `cache_stats` over ad hoc shell-only auditing.
 
 ## Skill policy
 
@@ -68,6 +74,9 @@ Use the local Wizard skill pack for recurring workflows:
 - `docs-example-hardening`
 - `recent-commit-audit`
 - `team-orchestration-critic`
+- `memory-hygiene-audit`
+- `cache-telemetry-audit`
+- `persistent-memory-sync`
 
 Use the newer skills only when the workflow really matches:
 - `conversation-forensics`: rereading local Codex talks, mining `history.jsonl`,
@@ -91,6 +100,12 @@ Use the newer skills only when the workflow really matches:
   surface concrete findings or an improvement plan
 - `team-orchestration-critic`: tighten team composition, critique loops, and
   final-review behavior in Erasmus/Fenrus/worker workflows
+- `memory-hygiene-audit`: inspect memory drift, duplicates, orphan notes, and
+  episodic imbalance before proposing memory changes
+- `cache-telemetry-audit`: read cache hit/miss telemetry and choose the next
+  safe cache change from evidence
+- `persistent-memory-sync`: turn repo-visible findings into durable memory or
+  AGENTS rules with an explicit target surface
 
 Do not trigger a skill when one shell command or one indexed tool call would be
 cheaper.
@@ -98,6 +113,37 @@ cheaper.
 Repo-owned skills should be promoted into `~/.codex/skills` explicitly through
 `scripts/wizard_tool_rollout.py`, not by background sync or by coupling them to
 wrapper installation.
+
+## Memory and cache audit defaults
+
+- Prefer the shared Codex-first report surfaces over ad hoc one-off analysis:
+  - `scripts/analyze_codex_history.py`
+  - `scripts/audit_memory_cache_stack.py`
+  - MCP tools `codex_history_report`, `memory_hygiene_report`, `cache_hotspots`
+- Keep memory recommendations tied to repeated workflow evidence or repo audits,
+  not intuition.
+- Treat binary-level Codex memory-write changes as managed rollout work:
+  prepare a copied binary, verify it, then retarget wrapper/shim only after the
+  copied binary passes canaries.
+
+## Visual and Project-DB Defaults
+
+- Use the cheapest reliable live surface first:
+  app-local harness, then Wizard wrapper/runtime channels, then generic DAB,
+  then screenshots-only fallback.
+- Treat indexed/project-memory tools as the project database layer:
+  `search_symbols`, `smart_context`, `get_project_notes`, `recall_procedure`,
+  `tool_usage_stats`, `project_detect`, and the memory/cache reports.
+- Use visual inspection tools only for live-state questions:
+  visible regressions, restore/session mismatches, wrong-window confusion,
+  cross-session contamination, or proving what is on screen now.
+- Keep visual tooling staged:
+  inspection tools first, guided navigation second, direct click/key control
+  last.
+- Do not default to generic DAB when a repo already exposes its own harness.
+  Use the project-local contract first in repos such as
+  `Serial_to_Google_Doc_topdown`, `SlavaTask`, or other apps with stable inner
+  automation.
 
 ## Wrapper and hook split
 

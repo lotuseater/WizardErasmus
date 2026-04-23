@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
-import tempfile
+import shutil
 import unittest
+import uuid
 from pathlib import Path
 
 
@@ -44,20 +45,21 @@ def _write_skill(skill_dir: Path, *, include_agents: bool = False, stale_agents:
 
 class SkillPackRolloutTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        self.root = ROOT / ".codex-test-temp" / "skill-pack" / uuid.uuid4().hex
+        self.root.mkdir(parents=True, exist_ok=True)
         self.repo_skills = self.root / "repo-skills"
         self.global_skills = self.root / "global-skills"
         self.state_path = self.root / "state" / "wizard-skill-pack.json"
 
     def tearDown(self):
-        self.tmp.cleanup()
+        shutil.rmtree(self.root, ignore_errors=True)
 
     def _args(self, **kwargs) -> argparse.Namespace:
         payload = {
             "repo_skills_dir": str(self.repo_skills),
             "global_skills_dir": str(self.global_skills),
             "state_path": str(self.state_path),
+            "skill_set": "",
         }
         payload.update(kwargs)
         return argparse.Namespace(**payload)
@@ -149,6 +151,76 @@ class SkillPackRolloutTests(unittest.TestCase):
         summary = wizard_tool_rollout._compare_skill_pack(ROOT / "skills", self.global_skills)
         self.assertEqual(summary["missing_count"], 0)
         self.assertEqual(summary["drift_count"], 0)
+
+    def test_selected_skill_dirs_respects_named_skill_set(self):
+        original_path = wizard_tool_rollout.SKILL_SETS_PATH
+        skill_sets = self.root / "skill_sets.json"
+        skill_sets.write_text(
+            '{"sample-stage":["conversation-forensics","resume-interrupted-work"]}\n',
+            encoding="utf-8",
+        )
+        wizard_tool_rollout.SKILL_SETS_PATH = skill_sets
+        try:
+            _write_skill(self.repo_skills / "conversation-forensics")
+            _write_skill(self.repo_skills / "resume-interrupted-work")
+            _write_skill(self.repo_skills / "verified-delivery")
+            selected = wizard_tool_rollout._selected_skill_dirs(
+                self.repo_skills,
+                skill_set="sample-stage",
+            )
+        finally:
+            wizard_tool_rollout.SKILL_SETS_PATH = original_path
+        self.assertEqual([path.name for path in selected], [
+            "conversation-forensics",
+            "resume-interrupted-work",
+        ])
+
+    def test_install_skill_pack_uses_skill_set_specific_state_file(self):
+        original_path = wizard_tool_rollout.SKILL_SETS_PATH
+        original_state_dir = wizard_tool_rollout.SKILL_PACK_STATE_DIR
+        skill_sets = self.root / "skill_sets.json"
+        skill_sets.write_text(
+            '{"sample-stage":["conversation-forensics"]}\n',
+            encoding="utf-8",
+        )
+        wizard_tool_rollout.SKILL_SETS_PATH = skill_sets
+        wizard_tool_rollout.SKILL_PACK_STATE_DIR = self.root / "state"
+        try:
+            _write_skill(self.repo_skills / "conversation-forensics", include_agents=True)
+            _write_skill(self.repo_skills / "resume-interrupted-work")
+            result = wizard_tool_rollout.install_skill_pack(
+                self._args(skill_set="sample-stage", state_path="")
+            )
+            expected_state = self.root / "state" / "wizard-skill-pack-sample-stage.json"
+        finally:
+            wizard_tool_rollout.SKILL_SETS_PATH = original_path
+            wizard_tool_rollout.SKILL_PACK_STATE_DIR = original_state_dir
+        self.assertEqual(result, 0)
+        self.assertTrue(expected_state.exists())
+        self.assertTrue((self.global_skills / "conversation-forensics" / "SKILL.md").exists())
+        self.assertFalse((self.global_skills / "resume-interrupted-work").exists())
+
+    def test_loads_repo_skill_sets_manifest(self):
+        original_path = wizard_tool_rollout.SKILL_SETS_PATH
+        skill_sets = self.root / "skill_sets.json"
+        skill_sets.write_text(
+            "{"
+            "\"memory-cache-stage1\":[\"memory-hygiene-audit\",\"cache-telemetry-audit\"],"
+            "\"wizard-capabilities-stage1\":[\"visual-app-inspector\",\"rollout-operator\"]"
+            "}\n",
+            encoding="utf-8",
+        )
+        wizard_tool_rollout.SKILL_SETS_PATH = skill_sets
+        try:
+            loaded = wizard_tool_rollout._load_skill_sets()
+        finally:
+            wizard_tool_rollout.SKILL_SETS_PATH = original_path
+
+        self.assertIn("memory-cache-stage1", loaded)
+        self.assertEqual(
+            loaded["wizard-capabilities-stage1"],
+            ["visual-app-inspector", "rollout-operator"],
+        )
 
 
 if __name__ == "__main__":

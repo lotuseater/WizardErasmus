@@ -11,6 +11,15 @@ Result:
 - the local sandbox helper `codex.exe` was patched in place
 - fresh-session canaries now report memory-write capability
 
+This note now doubles as the productized rollout target for the managed patch
+lane in this repo. The supported flow is:
+
+1. prepare a copied patched binary
+2. verify the copied binary directly
+3. verify it through the wrapper
+4. only then retarget shim or wrapper to the patched copy
+5. keep one-command rollback
+
 ## Files changed
 
 Active launcher/shim:
@@ -105,6 +114,25 @@ New terminal tab canary:
 - captured stdout:
   - `Yes, I can update the external Codex memory store in this session.`
 
+## Managed Workflow
+
+Preferred helper:
+
+```powershell
+python scripts/patch_codex_memory_write.py prepare --apply
+python scripts/patch_codex_memory_write.py verify --binary <patched_binary> --prompt "State in one short sentence whether you can update the external Codex memory store in this session."
+python scripts/patch_codex_memory_write.py activate --patched-binary <patched_binary> --apply
+python scripts/patch_codex_memory_write.py inspect --patched-binary <patched_binary>
+```
+
+Equivalent wrapper commands exist in `scripts/wizard_tool_rollout.py`:
+
+- `prepare-codex-memory-patch`
+- `verify-codex-memory-patch`
+- `activate-codex-memory-patch`
+- `inspect-codex-memory-patch`
+- `rollback-codex-memory-patch`
+
 ## Hashes
 
 Original hashes from backup manifest:
@@ -130,3 +158,4 @@ Current active hashes after patch:
 - this does not retroactively change already-running Codex sessions
 - the change is intended for fresh sessions started after the patch
 - future Codex/extension updates may replace the patched binaries or restore original behavior
+- the stock binary should be treated as the source artifact and the patched copy as the active target; do not treat in-place stock patching as the default workflow

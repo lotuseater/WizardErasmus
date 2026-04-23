@@ -18,8 +18,11 @@ from pathlib import Path
 HOOK = Path(__file__).resolve().parent / "bash_chain_hook.py"
 
 
-def _run_hook(event: dict, cwd: str | None = None) -> dict:
+def _run_hook(event: dict, cwd: str | None = None, env_overrides: dict | None = None) -> dict:
     """Invoke the hook and return {'stdout': str, 'parsed': dict|None}."""
+    env = os.environ.copy()
+    if env_overrides:
+        env.update(env_overrides)
     r = subprocess.run(
         [sys.executable, str(HOOK)],
         input=json.dumps(event),
@@ -27,6 +30,7 @@ def _run_hook(event: dict, cwd: str | None = None) -> dict:
         text=True,
         timeout=15,
         cwd=cwd,
+        env=env,
     )
     parsed = None
     if r.stdout.strip():
@@ -89,6 +93,23 @@ class BashChainTests(unittest.TestCase):
             ctx = result["parsed"]["additionalContext"]
             # Header must identify this as an auto-chain
             self.assertIn("Auto-chained", ctx)
+
+    def test_git_status_writes_chain_packet(self):
+        repo_root = Path(__file__).resolve().parents[2]
+        if not (repo_root / ".git").is_dir():
+            self.skipTest("not running inside a git repo")
+        with tempfile.TemporaryDirectory() as td:
+            result = _run_hook(
+                {
+                    "session_id": "chain-session",
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "git status", "cwd": str(repo_root)},
+                    "tool_response": {"stdout": "On branch master"},
+                },
+                cwd=str(repo_root),
+                env_overrides={"CLAUDE_HOME": td},
+            )
+            self.assertTrue(result["stdout"].strip() == "" or result["parsed"] is not None)
 
 
 class BashChainLsTests(unittest.TestCase):

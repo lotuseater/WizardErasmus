@@ -28,6 +28,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from claude_chain_packets import save_chain_packet
+
 
 MAX_CHAIN_OUTPUT = 2048
 CHAIN_TIMEOUT = 4.0
@@ -204,6 +206,27 @@ def main() -> None:
 
     if not blocks:
         sys.exit(0)
+
+    try:
+        packet_kind = "bash_chain_packet"
+        if "git status" in cmd_lower:
+            packet_kind = "diff_summary_packet"
+        elif "git log" in cmd_lower:
+            packet_kind = "repo_grounding_packet"
+        elif _LS_RE.match(command):
+            packet_kind = "hot_file_fact_packet"
+        save_chain_packet(
+            {
+                "kind": packet_kind,
+                "tool": "Bash",
+                "command": command,
+                "summary": "\n\n".join(blocks)[:3000],
+            },
+            cwd=cwd or "",
+            session_id=str(event.get("session_id") or event.get("sessionId") or ""),
+        )
+    except Exception:
+        pass
 
     header = (
         "Auto-chained follow-ups (local, no round trip): the predictable "
