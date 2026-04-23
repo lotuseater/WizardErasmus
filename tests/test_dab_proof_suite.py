@@ -151,7 +151,43 @@ def test_browser_dev_checks_include_cdp_discovery(monkeypatch):
 
 def test_calculator_scenario_exercises_advanced_shortcuts():
     calculator = MODULE.SCENARIOS["calculator"]
-    assert calculator["advanced_shortcuts"] == ["calculator_scientific", "calculator_standard"]
+    assert calculator["advanced_shortcuts"] == [
+        "calculator_scientific",
+        "calculator_programmer",
+        "calculator_date",
+        "calculator_standard",
+    ]
+
+
+def test_calculator_advanced_checks_follow_scenario_shortcut_list(monkeypatch):
+    result = MODULE.ScenarioResult(scenario_id="calculator", title="Calculator", mode="direct-tools")
+    report_dir = _scratch_dir("calculator-advanced") / "report"
+    calls = []
+
+    def fake_record_step(result_obj, report_dir_obj, name, tool, arguments, **kwargs):
+        calls.append((name, tool, arguments))
+        result_obj.steps.append(
+            MODULE.StepResult(
+                name=name,
+                tool=tool,
+                arguments=arguments,
+                ok=True,
+                summary="status=ok",
+                structured={"text": name},
+            )
+        )
+        return {"success": True, "structured_data": {"text": name}}
+
+    monkeypatch.setattr(MODULE, "_record_step", fake_record_step)
+
+    MODULE._run_calculator_advanced_checks(result, report_dir, 123)
+
+    shortcuts = [
+        arguments["shortcut"]
+        for _name, tool, arguments in calls
+        if tool == "dab_shortcut"
+    ]
+    assert shortcuts == MODULE.SCENARIOS["calculator"]["advanced_shortcuts"]
 
 
 def test_wrapper_prompts_cover_notepadpp_paint_and_vscode():
@@ -166,6 +202,60 @@ def test_wrapper_prompts_cover_notepadpp_paint_and_vscode():
     assert "Paint" in paint_prompt
     assert "draw a simple robot" in paint_prompt
     assert "VS Code" in vscode_prompt
+
+
+def test_vscode_live_proof_uses_disposable_workspace_and_deep_helper_sequence(monkeypatch):
+    result = MODULE.ScenarioResult(scenario_id="vscode", title="VS Code", mode="direct-tools")
+    report_dir = _scratch_dir("vscode-live") / "report"
+    helper_calls = []
+
+    def fake_vscode_helper(command, *args, timeout=120):
+        helper_calls.append((command, args))
+        if command == "find_vscode":
+            return {"returncode": 0, "json": {"matches": []}}
+        if command == "open_project":
+            return {"returncode": 0, "json": {"status": "ok", "hwnd": 456, "title": "workspace - Visual Studio Code"}}
+        if command == "ocr_terminal":
+            return {"returncode": 0, "json": {"status": "ok", "text": "WIZARD_VSCODE_DAB_PROOF"}}
+        return {"returncode": 0, "json": {"status": "ok"}}
+
+    def fake_record_step(result_obj, report_dir_obj, name, tool, arguments, **kwargs):
+        result_obj.steps.append(
+            MODULE.StepResult(
+                name=name,
+                tool=tool,
+                arguments=arguments,
+                ok=True,
+                summary="status=ok",
+            )
+        )
+        return {"success": True, "structured_data": {"status": "ok"}}
+
+    monkeypatch.setattr(MODULE, "_run_vscode_helper", fake_vscode_helper)
+    monkeypatch.setattr(MODULE, "_record_step", fake_record_step)
+    monkeypatch.setattr(MODULE, "_capture_screenshot", lambda *args, **kwargs: "vscode/screenshot.png")
+    monkeypatch.setattr(MODULE, "_standardize_window", lambda *args, **kwargs: None)
+    monkeypatch.setattr(MODULE, "_ensure_closed_note", lambda result_obj, hwnd, **kwargs: result_obj.notes.append("window_closed=yes"))
+    monkeypatch.setattr(MODULE.time, "sleep", lambda *_: None)
+
+    completed = MODULE._run_vscode_live(result, report_dir)
+
+    command_names = [command for command, _args in helper_calls]
+    assert completed.status == "passed"
+    assert completed.target_hwnd == 456
+    assert "open_project" in command_names
+    assert "quick_open" in command_names
+    assert "find_text" in command_names
+    assert "command_palette" in command_names
+    assert "terminal_run" in command_names
+    assert "ocr_terminal" in command_names
+    assert "toggle_sidebar" in command_names
+    assert "split_editor" in command_names
+    assert "next_tab" in command_names
+    assert "prev_tab" in command_names
+    assert "close_tab" in command_names
+    assert "close_window" in command_names
+    assert (report_dir / "vscode" / "workspace" / "wizard_vscode_proof.txt").exists()
 
 
 def test_wrapper_prompt_for_gmail_changes_when_self_email_is_set(monkeypatch):
@@ -364,6 +454,92 @@ def test_suite_argument_runs_inner_harness_set(monkeypatch):
     assert rc == 0
     summary = json.loads((report_dir / "summary.json").read_text(encoding="utf-8"))
     assert {row["scenario_id"] for row in summary} == {"serial_to_google_doc", "slavatask", "apple_hedgehog"}
+
+
+def test_slavatask_harness_uses_stable_mock_visual_grep():
+    command = MODULE.SCENARIOS["slavatask"]["command"]
+    assert "--grep" in command
+    assert "captures the mobile workspace shell" in command
+    assert "1 passed" in MODULE.SCENARIOS["slavatask"]["success_markers"]
+
+
+def test_apple_hedgehog_setup_uses_available_vcvars_path():
+    command = MODULE.SCENARIOS["apple_hedgehog"]["setup_command"]
+    assert str(MODULE.DEFAULT_VCVARS64) in command
+    assert "cmake --preset default" in command
+    assert MODULE.SCENARIOS["apple_hedgehog"]["required_path"] == "build/apple-hedgehog.exe"
+
+
+def test_harness_success_markers_are_accepted_from_stderr(monkeypatch):
+    report_dir = _scratch_dir("harness-stderr") / "report"
+
+    class Completed:
+        returncode = 0
+        stdout = ""
+        stderr = "test_03_set_text (__main__.GUIAutomationTest.test_03_set_text) ... ok\nOK\n"
+
+    monkeypatch.setitem(
+        MODULE.SCENARIOS,
+        "stderr_harness",
+        {
+            "title": "stderr harness",
+            "suite": "inner-harness",
+            "kind": "harness",
+            "repo_root": str(Path(__file__).resolve().parents[1]),
+            "command": [sys.executable, "-c", "pass"],
+            "success_markers": ["OK", "test_03_set_text"],
+        },
+    )
+    monkeypatch.setattr(MODULE.subprocess, "run", lambda *args, **kwargs: Completed())
+
+    result = MODULE._run_harness_scenario("stderr_harness", report_dir)
+
+    assert result.status == "passed"
+    assert result.steps[0].ok is True
+
+
+def test_harness_runs_setup_when_required_binary_is_missing(monkeypatch):
+    report_dir = _scratch_dir("harness-setup") / "report"
+    repo_root = report_dir / "repo"
+    repo_root.mkdir(parents=True)
+    calls = []
+
+    class Completed:
+        def __init__(self, stdout, stderr="", returncode=0):
+            self.stdout = stdout
+            self.stderr = stderr
+            self.returncode = returncode
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        if command[0] == "setup":
+            target = repo_root / "build" / "app.exe"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("exe", encoding="utf-8")
+            return Completed("setup ok")
+        return Completed("RUN OK\n")
+
+    monkeypatch.setitem(
+        MODULE.SCENARIOS,
+        "setup_harness",
+        {
+            "title": "setup harness",
+            "suite": "inner-harness",
+            "kind": "harness",
+            "repo_root": str(repo_root),
+            "required_path": "build/app.exe",
+            "setup_command": ["setup"],
+            "command": ["run"],
+            "success_markers": ["RUN OK"],
+        },
+    )
+    monkeypatch.setattr(MODULE.subprocess, "run", fake_run)
+
+    result = MODULE._run_harness_scenario("setup_harness", report_dir)
+
+    assert result.status == "passed"
+    assert [step.name for step in result.steps] == ["inner_harness_setup", "inner_harness_run"]
+    assert calls == [["setup"], ["run"]]
 
 
 def test_suite_argument_runs_social_set(monkeypatch):

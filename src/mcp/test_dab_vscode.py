@@ -31,6 +31,18 @@ def test_looks_like_command_palette_with_blank_palette_command_list():
     assert dab_vscode._looks_like_command_palette(text)
 
 
+def test_looks_like_command_palette_with_recently_used_command_list():
+    text = "\n".join([
+        "File Edit Selection Explorer",
+        "Developer: Reload Window",
+        "View: Toggle Terminal",
+        "Terminal: Create New Terminal",
+        "View: Toggle Maximized Panel",
+        "recently used",
+    ])
+    assert dab_vscode._looks_like_command_palette(text)
+
+
 def test_looks_like_command_palette_rejects_plain_editor_text():
     text = "\n".join([
         "src/gui_main.cpp",

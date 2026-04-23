@@ -158,6 +158,10 @@ def _looks_like_command_palette(text):
         "add function breakpoint",
         "browser: clear storage",
         "browser: open integrated browser",
+        "developer: reload window",
+        "terminal: create new terminal",
+        "view: toggle terminal",
+        "view: toggle maximized panel",
     )
     marker_hits = sum(1 for marker in list_markers if marker in haystack)
     if marker_hits >= 2:
@@ -168,6 +172,8 @@ def _looks_like_command_palette(text):
         for line in haystack.splitlines()
         if ":" in line and len(line.strip()) >= 12
     ]
+    if "recently used" in haystack and len(command_like_lines) >= 2:
+        return True
     return len(command_like_lines) >= 3 and marker_hits >= 1
 
 

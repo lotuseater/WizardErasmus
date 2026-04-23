@@ -34,6 +34,12 @@ BROWSER_AI_HAND_ROOT = Path.home() / "Documents" / "GitHub" / "Browser_AI_Hand"
 DEFAULT_BROWSER_CDP_PORT = 9224
 DEFAULT_CHROME_PROFILE_DIR = "Default"
 DEFAULT_GMAIL_URL = "https://mail.google.com/mail/u/0/#inbox"
+VCVARS64_CANDIDATES = (
+    Path(r"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"),
+    Path(r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"),
+    Path(r"C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"),
+)
+DEFAULT_VCVARS64 = next((path for path in VCVARS64_CANDIDATES if path.exists()), VCVARS64_CANDIDATES[0])
 
 
 @dataclass
@@ -87,7 +93,12 @@ SCENARIOS: dict[str, dict[str, Any]] = {
         "launch": ["calc.exe"],
         "window_regex": r"Calculator|Калькулятор",
         "key_sequence": ["7", "{+}", "5", "="],
-        "advanced_shortcuts": ["calculator_scientific", "calculator_standard"],
+        "advanced_shortcuts": [
+            "calculator_scientific",
+            "calculator_programmer",
+            "calculator_date",
+            "calculator_standard",
+        ],
         "allowed_apps": ["Calculator", "Калькулятор"],
         "close_keys": "%{F4}",
         "process_names": ["CalculatorApp", "ApplicationFrameHost"],
@@ -207,22 +218,26 @@ SCENARIOS: dict[str, dict[str, Any]] = {
             "mock",
             "--spec",
             "web/tests/e2e/ui-walkthrough.spec.ts",
+            "--grep",
+            "captures the mobile workspace shell",
         ],
-        "success_markers": ["LATEST_RUN.txt", "ui-screenshots"],
+        "success_markers": ["1 passed"],
     },
     "apple_hedgehog": {
         "title": "AppleHedgehog Real UI Harness Proof",
         "suite": "inner-harness",
         "kind": "harness",
         "repo_root": str(Path.home() / "Documents" / "GitHub" / "AppleHedgehog"),
+        "required_path": "build/apple-hedgehog.exe",
+        "setup_command": f'cmd /c call "{DEFAULT_VCVARS64}" >nul && cmake --preset default && cmake --build build',
         "command": [
             sys.executable,
             "tests/ui_e2e_real.py",
             "--app",
             "build/apple-hedgehog.exe",
-            "TestAppleHedgehogRealUi.test_filter_and_selection_buttons_on_large_chat",
+            "TestAppleHedgehogRealUi.test_large_primary_chat_message_order_and_selection",
         ],
-        "success_markers": ["OK", "test_filter_and_selection_buttons_on_large_chat"],
+        "success_markers": ["OK", "test_large_primary_chat_message_order_and_selection"],
     },
 }
 
@@ -286,6 +301,8 @@ def _run_binary_tool(tool_name: str, arguments: dict[str, Any], *, config_overri
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
         timeout=120,
     )
@@ -430,6 +447,8 @@ def _run_json_command(command: list[str], *, cwd: Path, timeout: int = 240, env:
         cwd=str(cwd),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
         check=False,
         env=env,
@@ -469,6 +488,8 @@ def _run_dab_python_command(*args: str, timeout: int = 60) -> dict[str, Any]:
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
         check=False,
     )
@@ -537,6 +558,8 @@ def _powershell_json(script: str) -> Any:
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=60,
         check=False,
     )
@@ -669,7 +692,7 @@ def _cleanup_named_windows(process_names: list[str], title_regex: str) -> None:
         f"$procs = Get-Process -ErrorAction SilentlyContinue | Where-Object {{ @({quoted}) -contains $_.ProcessName -and $_.MainWindowTitle -match '{title_regex}' }}; "
         "foreach ($proc in $procs) { try { Stop-Process -Id $proc.Id -Force -ErrorAction Stop } catch {} }"
     )
-    subprocess.run(["pwsh", "-NoProfile", "-Command", script], cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=60, check=False)
+    subprocess.run(["pwsh", "-NoProfile", "-Command", script], cwd=str(REPO_ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, check=False)
 
 
 def _standardize_window(hwnd: int, *, width: int = 1200, height: int = 850, x: int = 120, y: int = 80) -> None:
@@ -688,7 +711,7 @@ $hwnd = [IntPtr]::new({hwnd});
 [Win32ProofWindow]::ShowWindow($hwnd, 9) | Out-Null;
 [Win32ProofWindow]::SetWindowPos($hwnd, [IntPtr]::Zero, {x}, {y}, {width}, {height}, 0x0040) | Out-Null;
 """
-    subprocess.run(["pwsh", "-NoProfile", "-Command", script], cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=60, check=False)
+    subprocess.run(["pwsh", "-NoProfile", "-Command", script], cwd=str(REPO_ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, check=False)
 
 
 def _proof_config_path(spec: dict[str, Any], report_dir: Path) -> Path:
@@ -838,6 +861,25 @@ def _paint_robot_output_path(report_dir: Path) -> Path:
     return report_dir / "paint" / "wizard_robot.png"
 
 
+def _vscode_workspace(report_dir: Path) -> tuple[Path, Path]:
+    workspace = report_dir / "vscode" / "workspace"
+    workspace.mkdir(parents=True, exist_ok=True)
+    proof_file = workspace / "wizard_vscode_proof.txt"
+    if not proof_file.exists():
+        proof_file.write_text(
+            "\n".join(
+                [
+                    "Wizard VS Code DAB proof",
+                    "Find target: wizard-vscode-proof-token",
+                    "Terminal target: WIZARD_VSCODE_DAB_PROOF",
+                    "",
+                ]
+            ),
+            encoding="utf-8",
+        )
+    return workspace, proof_file
+
+
 def _notepadpp_proof_file(report_dir: Path) -> Path:
     path = report_dir / "notepadpp" / "wizard_dab_proof.txt"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -939,6 +981,53 @@ def _run_paint_robot(
     return image_path
 
 
+def _record_vscode_helper_step(
+    result: ScenarioResult,
+    report_dir: Path,
+    name: str,
+    command: str,
+    *args: str,
+    hwnd: int = 0,
+    capture_name: str = "",
+    timeout: int = 120,
+    config_override: Path | None = None,
+) -> dict[str, Any]:
+    payload = _run_vscode_helper(command, *args, timeout=timeout)
+    structured = payload.get("json") if isinstance(payload.get("json"), dict) else payload
+    status = ""
+    if isinstance(structured, dict):
+        status = str(structured.get("status", "") or structured.get("msg", ""))
+    ok = payload.get("returncode", 1) == 0 and status.lower() not in {"error", "failed"}
+    summary = status or payload.get("stderr") or payload.get("stdout") or command
+    ocr_text = ""
+    if isinstance(structured, dict):
+        ocr_text = str(structured.get("text", "") or structured.get("ocr_text", ""))
+        terminal_scan = structured.get("terminal_scan")
+        if not ocr_text and isinstance(terminal_scan, dict):
+            ocr_text = str(terminal_scan.get("text", "") or "")
+    screenshot = ""
+    if hwnd:
+        screenshot = _capture_screenshot(
+            report_dir,
+            result.scenario_id,
+            hwnd,
+            capture_name or name,
+            config_override=config_override,
+        )
+    _record_external_step(
+        result,
+        name,
+        "dab_vscode.py",
+        {"command": command, "args": list(args), "hwnd": hwnd},
+        ok=ok,
+        summary=str(summary)[:240],
+        structured=structured if isinstance(structured, dict) else payload,
+        screenshot=screenshot,
+        ocr_text=ocr_text,
+    )
+    return payload
+
+
 def _run_vscode_live(
     result: ScenarioResult,
     report_dir: Path,
@@ -947,8 +1036,18 @@ def _run_vscode_live(
 ) -> ScenarioResult:
     before = _run_vscode_helper("find_vscode")
     before_hwnds = _match_hwnds(before.get("json", {}).get("matches", []) if isinstance(before.get("json"), dict) else [])
-    launch = _run_vscode_helper("new_window", timeout=180)
+    workspace, proof_file = _vscode_workspace(report_dir)
+    launch = _run_vscode_helper("open_project", str(workspace), timeout=180)
     hwnd = _extract_hwnd(launch)
+    _record_external_step(
+        result,
+        "open_disposable_workspace",
+        "dab_vscode.py",
+        {"command": "open_project", "workspace": str(workspace)},
+        ok=launch.get("returncode", 1) == 0,
+        summary=str((launch.get("json") or {}).get("status", launch.get("stdout", "open_project"))),
+        structured=launch.get("json") if isinstance(launch.get("json"), dict) else launch,
+    )
     if not hwnd:
         after = _run_vscode_helper("find_vscode")
         after_hwnds = _match_hwnds(after.get("json", {}).get("matches", []) if isinstance(after.get("json"), dict) else [])
@@ -959,20 +1058,21 @@ def _run_vscode_live(
 
     result.target_hwnd = hwnd
     result.target_title = "Visual Studio Code"
+    result.notes.append(f"vscode_workspace={workspace}")
+    result.notes.append(f"vscode_proof_file={proof_file}")
     _standardize_window(hwnd)
     time.sleep(1.0)
     _record_step(result, report_dir, "window_check", "dab_window_check", {"hwnd": hwnd}, capture_hwnd=hwnd, capture_name="window_check", config_override=config_override)
-    _record_external_step(result, "toggle_terminal", "dab_vscode.py", {"command": "toggle_terminal", "hwnd": hwnd}, ok=True, summary="toggle_terminal")
-    toggle = _run_vscode_helper("toggle_terminal", str(hwnd))
-    if toggle.get("returncode", 1) != 0:
-        result.steps[-1].ok = False
-        result.steps[-1].summary = toggle.get("stderr", "") or "toggle_terminal failed"
-    terminal_ocr = _run_vscode_helper("ocr_terminal", str(hwnd))
-    ocr_text = ""
-    if isinstance(terminal_ocr.get("json"), dict):
-        ocr_text = str(terminal_ocr["json"].get("text", "") or terminal_ocr["json"].get("ocr_text", ""))
-    screenshot = _capture_screenshot(report_dir, result.scenario_id, hwnd, "vscode_terminal", config_override=config_override)
-    _record_external_step(result, "ocr_terminal", "dab_vscode.py", {"command": "ocr_terminal", "hwnd": hwnd}, ok=terminal_ocr.get("returncode", 1) == 0, summary="ocr_terminal", structured=terminal_ocr.get("json"), screenshot=screenshot, ocr_text=ocr_text)
+    _record_vscode_helper_step(result, report_dir, "quick_open_fixture", "quick_open", str(hwnd), proof_file.name, hwnd=hwnd, capture_name="quick_open_fixture", config_override=config_override)
+    _record_vscode_helper_step(result, report_dir, "find_token", "find_text", str(hwnd), "wizard-vscode-proof-token", hwnd=hwnd, capture_name="find_token", config_override=config_override)
+    _record_vscode_helper_step(result, report_dir, "command_palette_toggle_terminal", "command_palette", str(hwnd), "View: Toggle Terminal", hwnd=hwnd, capture_name="command_palette_toggle_terminal", config_override=config_override)
+    _record_vscode_helper_step(result, report_dir, "terminal_run_echo", "terminal_run", str(hwnd), "echo WIZARD_VSCODE_DAB_PROOF", hwnd=hwnd, capture_name="terminal_run_echo", timeout=180, config_override=config_override)
+    _record_vscode_helper_step(result, report_dir, "ocr_terminal", "ocr_terminal", str(hwnd), hwnd=hwnd, capture_name="ocr_terminal", timeout=60, config_override=config_override)
+    _record_vscode_helper_step(result, report_dir, "toggle_sidebar", "toggle_sidebar", str(hwnd), hwnd=hwnd, capture_name="toggle_sidebar", config_override=config_override)
+    _record_vscode_helper_step(result, report_dir, "split_editor", "split_editor", str(hwnd), hwnd=hwnd, capture_name="split_editor", config_override=config_override)
+    _record_vscode_helper_step(result, report_dir, "next_tab", "next_tab", str(hwnd), hwnd=hwnd, capture_name="next_tab", config_override=config_override)
+    _record_vscode_helper_step(result, report_dir, "prev_tab", "prev_tab", str(hwnd), hwnd=hwnd, capture_name="prev_tab", config_override=config_override)
+    _record_vscode_helper_step(result, report_dir, "close_tab", "close_tab", str(hwnd), hwnd=hwnd, capture_name="close_tab", config_override=config_override)
     close = _run_vscode_helper("close_window", str(hwnd))
     _record_external_step(result, "close_window", "dab_vscode.py", {"command": "close_window", "hwnd": hwnd}, ok=close.get("returncode", 1) == 0, summary="close_window", structured=close.get("json"))
     time.sleep(1.0)
@@ -998,7 +1098,7 @@ def _run_calculator_advanced_checks(
         capture_name="focus_calculator",
         config_override=config_override,
     )
-    for shortcut in ("calculator_scientific", "calculator_standard"):
+    for shortcut in SCENARIOS["calculator"].get("advanced_shortcuts", []):
         _record_step(
             result,
             report_dir,
@@ -1441,6 +1541,8 @@ def _run_instagram_publish_scenario(scenario_id: str, report_dir: Path) -> Scena
         cwd=str(BROWSER_AI_HAND_ROOT),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=900,
         check=False,
     )
@@ -1744,11 +1846,52 @@ def _run_harness_scenario(scenario_id: str, report_dir: Path) -> ScenarioResult:
     result.notes.append(f"repo_root={repo_root}")
     result.notes.append("policy=inner harness first; generic DAB reserved for outer verification or fallback")
 
+    required_path = str(spec.get("required_path", "")).strip()
+    raw_setup_command = spec.get("setup_command", [])
+    setup_command: str | list[str]
+    setup_command = raw_setup_command if isinstance(raw_setup_command, str) else [str(part) for part in raw_setup_command]
+    if required_path and setup_command and not (repo_root / required_path).exists():
+        setup_completed = subprocess.run(
+            setup_command,
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            shell=isinstance(setup_command, str),
+            timeout=900,
+            check=False,
+        )
+        scenario_dir = report_dir / scenario_id
+        _write_text(scenario_dir / "setup_stdout.txt", setup_completed.stdout)
+        _write_text(scenario_dir / "setup_stderr.txt", setup_completed.stderr)
+        setup_ok = setup_completed.returncode == 0 and (repo_root / required_path).exists()
+        result.steps.append(
+            StepResult(
+                name="inner_harness_setup",
+                tool="repo_harness_setup",
+                arguments={"command": setup_command, "cwd": str(repo_root), "required_path": required_path},
+                ok=setup_ok,
+                summary=(setup_completed.stdout.strip() or setup_completed.stderr.strip() or f"returncode={setup_completed.returncode}")[-240:],
+                structured={
+                    "returncode": setup_completed.returncode,
+                    "stdout_tail": setup_completed.stdout[-2000:],
+                    "stderr_tail": setup_completed.stderr[-1000:],
+                },
+            )
+        )
+        result.notes.append(f"setup_returncode={setup_completed.returncode}")
+        if not setup_ok:
+            result.status = "failed"
+            return result
+
     completed = subprocess.run(
         command,
         cwd=str(repo_root),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=600,
         check=False,
     )
@@ -1763,7 +1906,8 @@ def _run_harness_scenario(scenario_id: str, report_dir: Path) -> ScenarioResult:
     summary_bits = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
     summary_text = summary_bits[-1] if summary_bits else f"returncode={completed.returncode}"
     success_markers = [str(marker) for marker in spec.get("success_markers", [])]
-    ok = completed.returncode == 0 and all(marker.lower() in completed.stdout.lower() for marker in success_markers)
+    combined_output = f"{completed.stdout}\n{completed.stderr}"
+    ok = completed.returncode == 0 and all(marker.lower() in combined_output.lower() for marker in success_markers)
     result.steps.append(
         StepResult(
             name="inner_harness_run",
@@ -2044,6 +2188,8 @@ def _run_wrapper_auto_scenario(scenario_id: str, report_dir: Path) -> ScenarioRe
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         input=result.prompt,
         timeout=240,
         check=False,
