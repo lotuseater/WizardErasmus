@@ -99,6 +99,11 @@ LIVE_RUNTIME_SUMMARY_TEMPLATE = """<codex-live-runtime-summary>
 Recent live-runtime summary for this repo/thread:
 {body}
 </codex-live-runtime-summary>"""
+NOT_GREEN_SUMMARY_TEMPLATE = """<codex-not-green>
+Recent failing verification for this repo/thread:
+{body}
+- Required behavior: inspect the failure, fix the repo-controlled cause, rerun the smallest relevant verification, and do not commit/finalize until green or externally blocked.
+</codex-not-green>"""
 OUTPUT_DISTILLATION_TEMPLATE = """<codex-output-distillation>
 Recent large-output summary for this repo/thread:
 {body}
@@ -376,6 +381,8 @@ def _hook_script_path(name: str) -> Path:
         return _repo_root() / "src" / "mcp" / "caveat_hedge_hook.py"
     if normalized in {"premature_stop", "premature-stop", "premature_stop_hook"}:
         return _repo_root() / "src" / "mcp" / "premature_stop_hook.py"
+    if normalized in {"not_green", "not-green", "not_green_stop_hook"}:
+        return _repo_root() / "src" / "mcp" / "not_green_stop_hook.py"
     raise ValueError(f"Unknown stop hook: {name}")
 
 
@@ -572,6 +579,23 @@ def _save_summary(kind: str, payload: dict[str, Any], *, thread_id: str, cwd: st
         _write_json(path, payload)
         written[label] = str(path)
     return written
+
+
+def _clear_summary(kind: str, *, thread_id: str = "", cwd: str = "") -> dict[str, str]:
+    removed: dict[str, str] = {}
+    paths: dict[str, Path] = {}
+    if thread_id:
+        paths.update(_summary_paths(kind, thread_id=thread_id))
+    if cwd:
+        paths.update(_summary_paths(kind, thread_id=thread_id or "latest", cwd=cwd))
+    for label, path in paths.items():
+        try:
+            if path.is_file():
+                path.unlink()
+                removed[label] = str(path)
+        except OSError:
+            continue
+    return removed
 
 
 def _load_latest_summary(kind: str, *, thread_id: str = "", cwd: str = "") -> dict[str, Any] | None:
@@ -974,11 +998,60 @@ def _looks_like_verification_prompt(prompt: str) -> bool:
     return any(pattern.search(stripped) for pattern in VERIFICATION_PROMPT_PATTERNS)
 
 
+def _not_green_signals(text: str) -> list[str]:
+    stripped = (text or "").strip()
+    if not stripped:
+        return []
+    lines = [line.strip() for line in stripped.splitlines() if line.strip()]
+    joined = "\n".join(lines)
+    lowered = joined.lower()
+    signal_patterns = (
+        r"\bnot\s+green\b",
+        r"\bstill\s+not\s+(?:green|passing|fixed)\b",
+        r"\b(?:test|tests|pytest|ctest|build|verification|check|checks)\b[^\n]{0,120}\b(?:failed|failing|failure|error|not passing)\b",
+        r"\b(?:failed|failing|failure|error)\b[^\n]{0,120}\b(?:test|tests|pytest|ctest|build|verification|check|checks)\b",
+        r"\b\d+\s+failed\b",
+        r"\bfailed:\s+\d+\b",
+        r"\b(?:pytest|ctest|test|build)[^\n]{0,120}\btraceback \(most recent call last\):",
+        r"\bassertionerror\b[^\n]{0,120}\b(?:pytest|ctest|test|build)\b",
+    )
+    if re.search(r"\b0\s+failed\b", lowered) and not re.search(r"\b[1-9]\d*\s+failed\b", lowered):
+        lowered_without_zero_failed = re.sub(r"\b0\s+failed\b", "", lowered)
+    else:
+        lowered_without_zero_failed = lowered
+    if not any(re.search(pattern, lowered_without_zero_failed) for pattern in signal_patterns):
+        return []
+    signals = _collect_keyword_lines(
+        joined,
+        ("not green", "failed", "failing", "failure", "error", "traceback", "pytest", "ctest", "build", "assertion"),
+        limit=4,
+    )
+    return signals or ["verification is not green"]
+
+
+def _looks_green_verification(text: str) -> bool:
+    lowered = (text or "").lower()
+    if not lowered:
+        return False
+    if _not_green_signals(text):
+        return False
+    return bool(re.search(
+        r"\b(?:all tests passed|tests passed|ctest passed|pytest passed|build passed|checks passed|verification (?:passed|clean|green)|0 failed)\b",
+        lowered,
+    ))
+
+
 def _should_capture_verification_summary(prompt: str, assistant_text: str) -> bool:
     if _looks_like_verification_prompt(prompt):
         return True
     lowered = assistant_text.lower()
     return any(token in lowered for token in ("test", "passed", "failed", "build", "ctest", "pytest"))
+
+
+def _should_capture_not_green_summary(prompt: str, assistant_text: str) -> bool:
+    if not _should_capture_verification_summary(prompt, assistant_text):
+        return False
+    return bool(_not_green_signals(assistant_text))
 
 
 def _looks_like_live_runtime_prompt(prompt: str) -> bool:
@@ -1053,6 +1126,9 @@ def _build_turn_summary_payload(
     )
     if chain_packets:
         payload["chain_packets"] = chain_packets
+    not_green_signals = _not_green_signals(assistant_text)
+    if not_green_signals:
+        payload["not_green_signals"] = not_green_signals
     if token_usage:
         payload["token_usage"] = token_usage
     return payload
@@ -1083,6 +1159,12 @@ def _persist_turn_sidecars(
     }
     if _should_capture_verification_summary(last_user, assistant_text):
         written["verification"] = _save_summary("verification", payload, thread_id=thread_id, cwd=cwd)
+    if _should_capture_not_green_summary(last_user, assistant_text):
+        written["not_green"] = _save_summary("not_green", payload, thread_id=thread_id, cwd=cwd)
+    elif _should_capture_verification_summary(last_user, assistant_text) and _looks_green_verification(assistant_text):
+        cleared = _clear_summary("not_green", thread_id=thread_id, cwd=cwd)
+        if cleared:
+            written["not_green_cleared"] = cleared
     if _should_capture_live_runtime_summary(last_user, assistant_text):
         written["live_runtime"] = _save_summary("live_runtime", payload, thread_id=thread_id, cwd=cwd)
     if payload.get("distilled_output"):
@@ -1195,6 +1277,11 @@ def _rewrite_prompt_with_local_summaries(
             if block.strip():
                 blocks_to_inject.append(("<codex-resume-summary>", block))
     if should_inject_continuation(prompt):
+        not_green_summary = _load_latest_summary("not_green", thread_id=thread_id, cwd=cwd)
+        if not_green_summary:
+            block = _summary_block(not_green_summary, template=NOT_GREEN_SUMMARY_TEMPLATE)
+            if block.strip():
+                blocks_to_inject.append(("<codex-not-green>", block))
         summary = _load_latest_summary("continuation", thread_id=thread_id, cwd=cwd)
         if summary:
             block = _summary_block(summary, template=CONTINUATION_SUMMARY_TEMPLATE)
@@ -1213,6 +1300,14 @@ def _rewrite_prompt_with_local_summaries(
                     blocks_to_inject.append(("<codex-chain-packets>", block))
         blocks_to_inject.append(("<codex-continuation>", CONTINUATION_BLOCK))
     else:
+        if _profile_allows_optional_context() and (
+            _looks_like_commit_prompt(prompt) or _looks_like_verification_prompt(prompt)
+        ):
+            not_green_summary = _load_latest_summary("not_green", thread_id=thread_id, cwd=cwd)
+            if not_green_summary:
+                block = _summary_block(not_green_summary, template=NOT_GREEN_SUMMARY_TEMPLATE)
+                if block.strip():
+                    blocks_to_inject.append(("<codex-not-green>", block))
         if _profile_allows_optional_context() and _looks_like_commit_prompt(prompt):
             summary = _load_latest_summary("verification", thread_id=thread_id, cwd=cwd)
             if summary:
@@ -1635,6 +1730,11 @@ def maybe_rewrite_client_request(
                 blocks_to_inject.append(("<codex-resume-summary>", block))
 
     if should_inject_continuation(prompt):
+        not_green_summary = _load_latest_summary("not_green", thread_id=thread_id, cwd=cwd)
+        if not_green_summary:
+            block = _summary_block(not_green_summary, template=NOT_GREEN_SUMMARY_TEMPLATE)
+            if block.strip():
+                blocks_to_inject.append(("<codex-not-green>", block))
         summary = _load_latest_summary("continuation", thread_id=thread_id, cwd=cwd)
         if summary:
             block = _summary_block(summary, template=CONTINUATION_SUMMARY_TEMPLATE)
@@ -1651,6 +1751,11 @@ def maybe_rewrite_client_request(
             if block.strip():
                 blocks_to_inject.append(("<codex-chain-packets>", block))
     elif _looks_like_commit_prompt(prompt):
+        not_green_summary = _load_latest_summary("not_green", thread_id=thread_id, cwd=cwd)
+        if not_green_summary:
+            block = _summary_block(not_green_summary, template=NOT_GREEN_SUMMARY_TEMPLATE)
+            if block.strip():
+                blocks_to_inject.append(("<codex-not-green>", block))
         summary = _load_latest_summary("verification", thread_id=thread_id, cwd=cwd)
         if summary:
             block = _summary_block(summary, template=VERIFICATION_SUMMARY_TEMPLATE)
@@ -1662,6 +1767,11 @@ def maybe_rewrite_client_request(
             if block.strip():
                 blocks_to_inject.append(("<codex-chain-packets>", block))
     elif _looks_like_verification_prompt(prompt):
+        not_green_summary = _load_latest_summary("not_green", thread_id=thread_id, cwd=cwd)
+        if not_green_summary:
+            block = _summary_block(not_green_summary, template=NOT_GREEN_SUMMARY_TEMPLATE)
+            if block.strip():
+                blocks_to_inject.append(("<codex-not-green>", block))
         chain_summary = _load_latest_summary("chain_packets", thread_id=thread_id, cwd=cwd)
         if chain_summary:
             block = _chain_packets_block(chain_summary)
@@ -2251,6 +2361,7 @@ def diagnose_tokens() -> dict[str, Any]:
     return {
         "continuation": _latest_summaries("continuation"),
         "verification": _latest_summaries("verification"),
+        "not_green": _latest_summaries("not_green"),
         "live_runtime": _latest_summaries("live_runtime"),
         "output_distillation": _latest_summaries("output_distillation"),
         "chain_packets": _latest_summaries("chain_packets"),

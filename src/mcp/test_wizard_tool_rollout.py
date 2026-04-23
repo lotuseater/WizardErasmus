@@ -15,6 +15,13 @@ MODULE = importlib.util.module_from_spec(SPEC)
 sys.modules.setdefault("wizard_tool_rollout", MODULE)
 SPEC.loader.exec_module(MODULE)
 
+READ_MOSTLY_BASELINE = (
+    "kb_status,search_symbols,smart_context,recall_lessons,"
+    "get_project_notes,recall_procedure,cognitive_pulse,prepare_context,"
+    "error_diagnosis,tool_usage_stats,project_detect,codex_history_report,"
+    "memory_hygiene_report,cache_hotspots,cache_stats"
+)
+
 
 def test_create_pack_generates_filtered_candidate(monkeypatch, tmp_path):
     binary = tmp_path / "build-host" / "wizard_erasmus"
@@ -76,7 +83,7 @@ def test_create_pack_enables_caveat_stop_hook_only_for_candidate(monkeypatch, tm
     output_dir = tmp_path / "pack"
     rc = MODULE.main([
         "create-pack",
-        "--baseline-enabled", "kb_status,search_symbols,smart_context,recall_lessons,codex_preflight",
+        "--baseline-enabled", f"{READ_MOSTLY_BASELINE},codex_preflight",
         "--enable-step", "codex_caveat_stop_hook",
         "--output-dir", str(output_dir),
     ])
@@ -100,7 +107,7 @@ def test_create_pack_enables_multiple_stop_hooks(monkeypatch, tmp_path):
     output_dir = tmp_path / "pack"
     rc = MODULE.main([
         "create-pack",
-        "--baseline-enabled", "kb_status,search_symbols,smart_context,recall_lessons,codex_preflight,codex_caveat_stop_hook",
+        "--baseline-enabled", f"{READ_MOSTLY_BASELINE},codex_preflight,codex_caveat_stop_hook",
         "--enable-step", "codex_premature_stop_hook",
         "--output-dir", str(output_dir),
     ])
@@ -108,6 +115,25 @@ def test_create_pack_enables_multiple_stop_hooks(monkeypatch, tmp_path):
 
     candidate_env = json.loads((output_dir / "candidate.codex-wrapper.env.json").read_text(encoding="utf-8"))
     assert candidate_env["WIZARD_CODEX_STOP_HOOKS"] == "caveat_hedge,premature_stop"
+
+
+def test_create_pack_enables_not_green_stop_hook(monkeypatch, tmp_path):
+    binary = tmp_path / "build-host" / "wizard_erasmus"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("", encoding="utf-8")
+    monkeypatch.setattr(MODULE, "resolve_wizard_binary_path", lambda: binary)
+
+    output_dir = tmp_path / "pack"
+    rc = MODULE.main([
+        "create-pack",
+        "--baseline-enabled", f"{READ_MOSTLY_BASELINE},codex_preflight,codex_caveat_stop_hook,codex_premature_stop_hook",
+        "--enable-step", "codex_not_green_stop_hook",
+        "--output-dir", str(output_dir),
+    ])
+    assert rc == 0
+
+    candidate_env = json.loads((output_dir / "candidate.codex-wrapper.env.json").read_text(encoding="utf-8"))
+    assert candidate_env["WIZARD_CODEX_STOP_HOOKS"] == "caveat_hedge,premature_stop,not_green"
 
 
 def test_apply_and_rollback_visual_pilot(monkeypatch, tmp_path):
@@ -130,7 +156,7 @@ def test_apply_and_rollback_visual_pilot(monkeypatch, tmp_path):
 
     rc = MODULE.main([
         "create-pack",
-        "--baseline-enabled", "kb_status,search_symbols,smart_context,recall_lessons",
+        "--baseline-enabled", READ_MOSTLY_BASELINE,
         "--enable-step", "codex_preflight",
         "--base-mcp", str(repo_mcp),
         "--output-dir", str(output_dir),
@@ -178,7 +204,7 @@ def test_install_and_rollback_system_wrapper(monkeypatch, tmp_path):
     output_dir = tmp_path / "pack"
     rc = MODULE.main([
         "create-pack",
-        "--baseline-enabled", "kb_status,search_symbols,smart_context,recall_lessons,codex_preflight",
+        "--baseline-enabled", f"{READ_MOSTLY_BASELINE},codex_preflight",
         "--enable-step", "codex_caveat_stop_hook",
         "--output-dir", str(output_dir),
     ])
@@ -435,7 +461,7 @@ def test_create_pack_enables_preflight_only_for_hook_step(monkeypatch, tmp_path)
     output_dir = tmp_path / "hook-pack"
     rc = MODULE.main([
         "create-pack",
-        "--baseline-enabled", "kb_status,search_symbols,smart_context,recall_lessons",
+        "--baseline-enabled", READ_MOSTLY_BASELINE,
         "--enable-step", "codex_preflight",
         "--output-dir", str(output_dir),
     ])
@@ -448,6 +474,167 @@ def test_create_pack_enables_preflight_only_for_hook_step(monkeypatch, tmp_path)
     assert baseline_env["WIZARD_CODEX_DISABLE_PREFLIGHT"] == "1"
     assert "WIZARD_CODEX_DISABLE_PREFLIGHT" not in candidate_env
     assert "WIZARD_CODEX_CONFIG" in candidate_env
+
+
+def test_create_visual_pack_generates_cumulative_candidate(monkeypatch, tmp_path):
+    binary = tmp_path / "build-host" / "wizard_erasmus"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("", encoding="utf-8")
+    monkeypatch.setattr(MODULE, "resolve_wizard_binary_path", lambda: binary)
+
+    base_mcp = tmp_path / "base.mcp.json"
+    base_mcp.write_text(json.dumps({
+        "mcpServers": {
+            "wizard": {"command": "python", "args": ["src/mcp/wizard_mcp_server.py"]},
+        }
+    }), encoding="utf-8")
+
+    output_dir = tmp_path / "visual-pack"
+    rc = MODULE.main([
+        "create-visual-pack",
+        "--stage", "visual-inspection-stage2",
+        "--base-mcp", str(base_mcp),
+        "--output-dir", str(output_dir),
+    ])
+
+    assert rc == 0
+    metadata = json.loads((output_dir / "visual-stage.json").read_text(encoding="utf-8"))
+    candidate = json.loads((output_dir / "candidate.mcp.json").read_text(encoding="utf-8"))
+    baseline = json.loads((output_dir / "baseline.mcp.json").read_text(encoding="utf-8"))
+
+    candidate_tools = candidate["mcpServers"]["wizard-codex-rollout"]["env"]["WIZARD_CODEX_ALLOWED_TOOLS"].split(",")
+    baseline_tools = baseline["mcpServers"]["wizard-codex-rollout"]["env"]["WIZARD_CODEX_ALLOWED_TOOLS"].split(",")
+
+    assert metadata["baseline_stage_id"] == "visual-inspection-stage1"
+    assert "dab_find_window" in baseline_tools
+    assert "dab_navigate" not in baseline_tools
+    assert "dab_navigate" in candidate_tools
+    assert "dab_click" not in candidate_tools
+    assert "dab_send_keys" not in candidate_tools
+    assert "visual stage pack" in (output_dir / "README.md").read_text(encoding="utf-8").lower()
+
+
+def test_install_and_rollback_visual_pack(monkeypatch, tmp_path):
+    binary = tmp_path / "build-host" / "wizard_erasmus"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("", encoding="utf-8")
+    monkeypatch.setattr(MODULE, "resolve_wizard_binary_path", lambda: binary)
+
+    repo_mcp = tmp_path / "repo.mcp.json"
+    repo_mcp.write_text(json.dumps({
+        "mcpServers": {
+            "wizard": {"command": "python", "args": ["src/mcp/wizard_mcp_server.py"]},
+        }
+    }), encoding="utf-8")
+
+    pack_dir = tmp_path / "visual-stage1"
+    rc = MODULE.main([
+        "create-visual-pack",
+        "--stage", "visual-inspection-stage1",
+        "--base-mcp", str(repo_mcp),
+        "--output-dir", str(pack_dir),
+    ])
+    assert rc == 0
+
+    rc = MODULE.main([
+        "install-visual-pack",
+        "--stage", "visual-inspection-stage1",
+        "--pack-dir", str(pack_dir),
+        "--repo-mcp", str(repo_mcp),
+    ])
+    assert rc == 0
+
+    applied = json.loads(repo_mcp.read_text(encoding="utf-8"))
+    assert "wizard-codex-rollout" in applied["mcpServers"]
+    assert (pack_dir / "live_visual_stage_state.json").exists()
+
+    rc = MODULE.main([
+        "inspect-visual-pack",
+        "--stage", "visual-inspection-stage1",
+        "--pack-dir", str(pack_dir),
+    ])
+    assert rc == 0
+
+    rc = MODULE.main([
+        "rollback-visual-pack",
+        "--stage", "visual-inspection-stage1",
+        "--pack-dir", str(pack_dir),
+    ])
+    assert rc == 0
+
+    rolled_back = json.loads(repo_mcp.read_text(encoding="utf-8"))
+    assert "wizard" in rolled_back["mcpServers"]
+    assert not (pack_dir / "live_visual_stage_state.json").exists()
+
+
+def test_install_visual_pack_requires_previous_stage(monkeypatch, tmp_path):
+    binary = tmp_path / "build-host" / "wizard_erasmus"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("", encoding="utf-8")
+    monkeypatch.setattr(MODULE, "resolve_wizard_binary_path", lambda: binary)
+    monkeypatch.setattr(
+        MODULE,
+        "_default_visual_stage_pack_dir",
+        lambda stage_id: tmp_path / "visual-root" / stage_id,
+    )
+
+    repo_mcp = tmp_path / "repo.mcp.json"
+    repo_mcp.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
+    pack_dir = tmp_path / "visual-stage2"
+    rc = MODULE.main([
+        "create-visual-pack",
+        "--stage", "visual-inspection-stage2",
+        "--base-mcp", str(repo_mcp),
+        "--output-dir", str(pack_dir),
+    ])
+    assert rc == 0
+
+    with pytest.raises(RuntimeError, match="requires installed stage visual-inspection-stage1 first"):
+        MODULE.main([
+            "install-visual-pack",
+            "--stage", "visual-inspection-stage2",
+            "--pack-dir", str(pack_dir),
+            "--repo-mcp", str(repo_mcp),
+        ])
+
+
+def test_verify_visual_stage_requires_target_for_stage2(monkeypatch, tmp_path):
+    binary = tmp_path / "build-host" / "wizard_erasmus"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("", encoding="utf-8")
+    monkeypatch.setattr(MODULE, "resolve_wizard_binary_path", lambda: binary)
+
+    class DummyBridgeClient:
+        def __init__(self, allowed_tools, repo_root, config_path):
+            self.allowed_tools = allowed_tools
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return None
+
+        def request(self, method, params=None):
+            if method == "initialize":
+                return {"result": {"protocolVersion": "test"}}
+            if method == "tools/list":
+                return {"result": {"tools": [{"name": name} for name in self.allowed_tools]}}
+            if method == "tools/call":
+                name = (params or {}).get("name")
+                if name in {"dab_click", "dab_send_keys", "git_status"}:
+                    return {"result": {"isError": True}}
+                return {"result": {"isError": False, "content": []}}
+            raise AssertionError(f"unexpected method: {method}")
+
+    monkeypatch.setattr(MODULE, "BridgeClient", DummyBridgeClient)
+
+    with pytest.raises(RuntimeError, match="visual-inspection-stage2 verification requires --hwnd or --window-title-regex"):
+        MODULE.main([
+            "verify-visual-stage",
+            "--stage", "visual-inspection-stage2",
+            "--active-stage", "visual-inspection-stage1",
+            "--project-root", str(tmp_path),
+        ])
 
 
 def test_create_sandbox_writes_expected_files(tmp_path):

@@ -363,6 +363,8 @@ def _enabled_stop_hooks(enabled_steps: list[str]) -> list[str]:
         hooks.append("caveat_hedge")
     if "codex_premature_stop_hook" in enabled_steps:
         hooks.append("premature_stop")
+    if "codex_not_green_stop_hook" in enabled_steps:
+        hooks.append("not_green")
     return hooks
 
 
@@ -2412,6 +2414,32 @@ def verify_step(args: argparse.Namespace) -> int:
         if "continue" not in str(parsed.get("reason", "")).lower() and "stop blocked" not in str(parsed.get("reason", "")).lower():
             raise RuntimeError("premature_stop hook returned an unexpected block reason")
         print("Premature stop-hook canary passed.")
+    elif step.get("hook") == "not_green":
+        with tempfile.TemporaryDirectory(prefix="wizard_not_green_") as tmp:
+            probe = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "src" / "mcp" / "not_green_stop_hook.py")],
+                input=json.dumps({
+                    "assistant_text": "The long visual test is still not green: worker-1 terminal stayed empty.",
+                    "last_user": "Run tests and keep fixing until green.",
+                }),
+                capture_output=True,
+                text=True,
+                check=False,
+                cwd=tmp,
+            )
+        parsed = json.loads((probe.stdout or "{}").strip() or "{}")
+        if parsed.get("decision") != "block":
+            raise RuntimeError("not_green hook did not block a known failing verification")
+        clean = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "src" / "mcp" / "not_green_stop_hook.py")],
+            input=json.dumps({"assistant_text": "Ran pytest and ctest. All tests passed; verification is green."}),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if clean.stdout.strip():
+            raise RuntimeError("not_green hook falsely blocked a clean verification")
+        print("Not-green stop-hook canary passed.")
     else:
         raise RuntimeError(f"Unsupported wrapper hook step: {step.get('hook')}")
 

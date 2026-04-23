@@ -392,6 +392,60 @@ def test_turn_request_injects_chain_packets_for_commit_prompt(monkeypatch, tmp_p
     assert "parser_state.cpp" in text
 
 
+def test_turn_request_injects_not_green_summary_for_continuation(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+    codex_cli_wrapper._persist_turn_sidecars(
+        thread_id="thread-not-green",
+        cwd=r"c:\repo",
+        last_user="Run tests and keep fixing until green.",
+        earlier_user="Implement the plan.",
+        assistant_text="The long visual test is still not green: worker-1 terminal stayed empty.",
+    )
+    state = codex_cli_wrapper.ProxyState()
+    state.set_thread_cwd("thread-not-green", r"c:\repo")
+    message = {
+        "id": "4e4-not-green",
+        "method": "turn/steer",
+        "params": {
+            "threadId": "thread-not-green",
+            "input": [{"type": "text", "text": "go on"}],
+        },
+    }
+
+    rewritten = codex_cli_wrapper.maybe_rewrite_client_request(
+        message,
+        state,
+        preflight_runner=lambda **_: {"should_inject_preflight": False, "preflight_block": ""},
+    )
+
+    text = _first_text(rewritten)
+    assert "<codex-not-green>" in text
+    assert "worker-1 terminal stayed empty" in text
+    assert text.index("<codex-not-green>") < text.index("<codex-continuation>")
+
+
+def test_green_verification_clears_not_green_summary(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+    codex_cli_wrapper._persist_turn_sidecars(
+        thread_id="thread-clear-not-green",
+        cwd=r"c:\repo",
+        last_user="Run tests and keep fixing until green.",
+        earlier_user="Implement the plan.",
+        assistant_text="pytest failed: 1 failed, 12 passed.",
+    )
+    assert codex_cli_wrapper._load_latest_summary("not_green", thread_id="thread-clear-not-green", cwd=r"c:\repo")
+
+    codex_cli_wrapper._persist_turn_sidecars(
+        thread_id="thread-clear-not-green",
+        cwd=r"c:\repo",
+        last_user="Rerun pytest.",
+        earlier_user="Run tests and keep fixing until green.",
+        assistant_text="pytest passed. All tests passed; verification is green.",
+    )
+
+    assert codex_cli_wrapper._load_latest_summary("not_green", thread_id="thread-clear-not-green", cwd=r"c:\repo") is None
+
+
 def test_turn_request_injects_resume_summary_once_after_resume(monkeypatch, tmp_path):
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
     monkeypatch.setenv("WIZARD_CODEX_PROFILE", "compact")
@@ -1024,6 +1078,22 @@ def test_handle_diag_chains_prints_json(monkeypatch, tmp_path):
     payload = json.loads(stdout.getvalue())
     assert rc == 0
     assert payload["summaries"][0]["thread_id"] == "thread-chain-diag"
+
+
+def test_handle_diag_tokens_includes_not_green(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+    codex_cli_wrapper._persist_turn_sidecars(
+        thread_id="thread-not-green-diag",
+        cwd=r"c:\repo",
+        last_user="Run tests and keep fixing until green.",
+        earlier_user="Implement the plan.",
+        assistant_text="ctest failed: 2 failed, 20 passed.",
+    )
+    with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+        rc = codex_cli_wrapper._handle_diag(["diag", "tokens"])
+    payload = json.loads(stdout.getvalue())
+    assert rc == 0
+    assert payload["not_green"][0]["thread_id"] == "thread-not-green-diag"
 
 
 def test_handle_diag_skills_prints_json(monkeypatch, tmp_path):

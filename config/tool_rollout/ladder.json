@@ -250,6 +250,15 @@
       "sample_prompt": "Do the whole multi-step task without stopping after only the first phase.",
       "new_tool_canary": "Trigger a partial-completion trailer and confirm the wrapper auto-steers instead of accepting it.",
       "micro_task_canary": "Ask for a clean completed answer and confirm the hook stays quiet."
+    },
+    {
+      "id": "codex_not_green_stop_hook",
+      "phase": "sandbox_advisory_hook",
+      "kind": "wrapper_hook",
+      "hook": "not_green",
+      "sample_prompt": "Run the tests and keep fixing until verification is green.",
+      "new_tool_canary": "Trigger a failing-test final answer and confirm the wrapper auto-steers instead of accepting a not-green stop.",
+      "micro_task_canary": "Ask for a clean green verification summary and confirm the hook stays quiet."
     }
   ],
   "visual_stages": [
