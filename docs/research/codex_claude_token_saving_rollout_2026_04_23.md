@@ -8,6 +8,9 @@ The primary implementation lives in:
 
 - `src/mcp/codex_cli_wrapper.py`
 - `src/mcp/claude_cli_wrapper.py`
+- `src/mcp/task_family_store.py`
+- `src/mcp/task_family_history_audit.py`
+- `scripts/analyze_ai_task_families.py`
 - `src/mcp/test_codex_cli_wrapper.py`
 - `src/mcp/test_claude_cli_wrapper.py`
 
@@ -19,6 +22,16 @@ The rollout had four goals:
 2. Reuse local knowledge before forcing the model to rediscover the same context.
 3. Keep full local history intact and optimize only the model-visible path.
 4. Route only clearly mechanical tasks to cheaper / lower-effort lanes by default.
+
+## Task-Family Expansion
+
+The original routing implementation was too phrase-heavy. This was extended into a repo-owned task-family layer:
+
+- `config/task_routing/families.json` stores curated task families, examples, aliases, provider policies, and promotion-source metadata.
+- `src/mcp/task_family_store.py` now handles prompt normalization, synonym-aware lexical matching, optional embedding similarity, family diagnostics, and evaluation-result storage.
+- `src/mcp/task_family_history_audit.py` and `scripts/analyze_ai_task_families.py` mine `~/.codex/history.jsonl` and `~/.claude/history.jsonl`, rank repeated task families by frequency and prompt-token estimate, and join that ranking with cheap-vs-strong evaluation results.
+
+This keeps routing decisions broader than literal fixed phrases while still conservative: low-confidence matches still fall back to the stronger lane.
 
 ## Implemented Codex Savings
 
@@ -75,6 +88,11 @@ Important guardrail:
 - Model downgrades are not forced by default.
 - The wrapper only auto-injects a cheaper Codex model if `WIZARD_CODEX_SAFE_MODEL` is explicitly set.
 - This keeps quality risk low while still saving tokens on mechanical tasks by lowering reasoning effort.
+
+Additional quality gate:
+
+- A dedicated repeated-task audit now tracks which families are frequent, which are expensive, and which have passed real Codex cheap-vs-strong comparisons before broader rollout.
+- The current audit note is `docs/research/codex_claude_repeated_task_audit_2026_04_23.md`.
 
 ### Codex task families treated as safe-cheap
 

@@ -81,3 +81,21 @@ def test_handle_diag_routing_prints_json():
     payload = json.loads(stdout.getvalue())
     assert rc == 0
     assert payload["class"] == "safe-cheap"
+
+
+def test_classify_route_uses_family_store_for_tools_inventory():
+    payload = wrapper.classify_route("What MCP tools do you have with memory in the name?")
+    assert payload["family_id"] == "tools_inventory"
+    assert payload["class"] == "safe-cheap"
+
+
+def test_handle_diag_task_families_prints_json():
+    import io
+    import json
+    from unittest.mock import patch
+
+    with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+        rc = wrapper._handle_diag(["diag", "task-families"])
+    payload = json.loads(stdout.getvalue())
+    assert rc == 0
+    assert payload["families"]

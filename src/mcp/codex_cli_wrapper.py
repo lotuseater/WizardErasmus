@@ -19,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+import task_family_store
 from dataclasses import dataclass, field
 from itertools import count
 from pathlib import Path
@@ -222,7 +223,7 @@ def _default_codex_reasoning_effort(route_class: str) -> str:
 
 
 def _default_codex_safe_model() -> str:
-    return (os.environ.get("WIZARD_CODEX_SAFE_MODEL") or "").strip()
+    return (os.environ.get("WIZARD_CODEX_SAFE_MODEL") or "gpt-5.4-mini").strip()
 
 
 def _gemini_helper_enabled() -> bool:
@@ -709,6 +710,24 @@ def _output_distillation_block(summary: dict[str, Any]) -> str:
 
 
 def classify_task_route(prompt: str, *, has_summary_context: bool = False) -> dict[str, Any]:
+    family_match = task_family_store.classify_prompt(prompt, provider="codex")
+    if family_match.get("family_id"):
+        route_class = str(family_match.get("class") or "standard")
+        if family_match.get("family_id") == "continue_general" and has_summary_context and route_class == "cheap-candidate":
+            route_class = "safe-cheap"
+            reasons = list(family_match.get("reasons") or [])
+            reasons.append("summary-context")
+        else:
+            reasons = list(family_match.get("reasons") or [])
+        return {
+            "class": route_class,
+            "reasons": reasons,
+            "has_summary_context": has_summary_context,
+            "family_id": family_match.get("family_id") or "",
+            "confidence": float(family_match.get("confidence") or 0.0),
+            "match_kind": family_match.get("match_kind") or "family-db",
+            "promotion_source": family_match.get("promotion_source") or "",
+        }
     stripped = (prompt or "").strip()
     if not stripped:
         return {
@@ -756,6 +775,10 @@ def _routing_sidecar_payload(
         "prompt": _collapse_line(prompt, 500),
         "class": route.get("class"),
         "reasons": route.get("reasons", []),
+        "family_id": route.get("family_id", ""),
+        "confidence": route.get("confidence", 0.0),
+        "match_kind": route.get("match_kind", ""),
+        "promotion_source": route.get("promotion_source", ""),
         "model": model,
         "reasoning_effort": reasoning_effort,
         "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -2118,6 +2141,13 @@ def diagnose_routing(prompt: str) -> dict[str, Any]:
     )
 
 
+def diagnose_task_families() -> dict[str, Any]:
+    return {
+        "families": task_family_store.list_families(provider="codex"),
+        "eval_stats": task_family_store.family_eval_stats("codex"),
+    }
+
+
 def list_sessions(limit: int = 25) -> dict[str, Any]:
     threads = _load_state_threads(limit=limit)
     index_rows = _load_session_index()
@@ -2171,6 +2201,9 @@ def _handle_diag(args: list[str]) -> int:
     if topic == "routing":
         prompt = " ".join(args[2:]).strip()
         print(json.dumps(diagnose_routing(prompt), indent=2, ensure_ascii=False))
+        return 0
+    if topic == "task-families":
+        print(json.dumps(diagnose_task_families(), indent=2, ensure_ascii=False))
         return 0
     raise SystemExit(f"unknown diagnostic topic: {topic}")
 

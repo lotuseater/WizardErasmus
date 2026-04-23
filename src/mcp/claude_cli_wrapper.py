@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import task_family_store
 from pathlib import Path
 from typing import Any
 
@@ -149,6 +150,16 @@ def _gemini_health() -> dict[str, Any]:
 
 
 def classify_route(prompt: str) -> dict[str, Any]:
+    family_match = task_family_store.classify_prompt(prompt, provider="claude")
+    if family_match.get("family_id"):
+        return {
+            "class": family_match.get("class") or "standard",
+            "reasons": list(family_match.get("reasons") or []),
+            "family_id": family_match.get("family_id") or "",
+            "confidence": float(family_match.get("confidence") or 0.0),
+            "match_kind": family_match.get("match_kind") or "family-db",
+            "promotion_source": family_match.get("promotion_source") or "",
+        }
     stripped = (prompt or "").strip()
     if not stripped:
         return {"class": "standard", "reasons": ["no explicit prompt"]}
@@ -186,6 +197,10 @@ def _routing_payload(prompt: str, settings: dict[str, Any]) -> dict[str, Any]:
         "prompt": prompt.strip(),
         "class": settings["route"].get("class"),
         "reasons": settings["route"].get("reasons", []),
+        "family_id": settings["route"].get("family_id", ""),
+        "confidence": settings["route"].get("confidence", 0.0),
+        "match_kind": settings["route"].get("match_kind", ""),
+        "promotion_source": settings["route"].get("promotion_source", ""),
         "model": settings.get("model") or "",
         "effort": settings.get("effort") or "",
         "bare": bool(settings.get("bare")),
@@ -323,6 +338,13 @@ def diagnose_routing(prompt: str) -> dict[str, Any]:
     return _routing_payload(prompt, choose_route_settings(prompt))
 
 
+def diagnose_task_families() -> dict[str, Any]:
+    return {
+        "families": task_family_store.list_families(provider="claude"),
+        "eval_stats": task_family_store.family_eval_stats("claude"),
+    }
+
+
 def _handle_diag(args: list[str]) -> int:
     if len(args) < 2 or args[0] != "diag":
         return -1
@@ -339,6 +361,9 @@ def _handle_diag(args: list[str]) -> int:
     if topic == "routing":
         prompt = " ".join(args[2:]).strip()
         print(json.dumps(diagnose_routing(prompt), indent=2, ensure_ascii=False))
+        return 0
+    if topic == "task-families":
+        print(json.dumps(diagnose_task_families(), indent=2, ensure_ascii=False))
         return 0
     raise SystemExit(f"unknown diagnostic topic: {topic}")
 

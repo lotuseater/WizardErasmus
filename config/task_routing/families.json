@@ -1,0 +1,277 @@
+{
+  "families": [
+    {
+      "id": "continue_general",
+      "description": "Continuation and interrupted-work prompts that usually rely on existing sidecars or recent state.",
+      "aliases": [
+        "go on",
+        "please go on",
+        "please continue",
+        "continue where interrupted",
+        "conversation was interrupted",
+        "just internet disconnect"
+      ],
+      "examples": [
+        "go on",
+        "please continue our last conversation here",
+        "please continue - conversation was interrupted",
+        "please go on - just internet disconnect",
+        "go on with the previous task"
+      ],
+      "provider_policy": {
+        "codex": "cheap-candidate",
+        "claude": "cheap-candidate"
+      },
+      "promotion_source": "history-backed"
+    },
+    {
+      "id": "commit_push",
+      "description": "Commit, push, or commit-message drafting tasks.",
+      "aliases": [
+        "commit push",
+        "commit useful changes",
+        "commit all valuable work",
+        "draft a commit message"
+      ],
+      "examples": [
+        "commit, push",
+        "please commit and push",
+        "please stop, commit done work and push",
+        "draft a commit message from this diff summary"
+      ],
+      "provider_policy": {
+        "codex": "safe-cheap",
+        "claude": "safe-cheap"
+      },
+      "promotion_source": "codex-proxy-validated"
+    },
+    {
+      "id": "summarize_extract",
+      "description": "Bounded summarization, extraction, ranking, and rewriting of already-known text.",
+      "aliases": [
+        "summarize",
+        "condense",
+        "extract",
+        "classify",
+        "rank",
+        "rewrite",
+        "draft"
+      ],
+      "examples": [
+        "summarize this test output",
+        "extract the key failures from this log",
+        "classify this task as one of safe-cheap, cheap-candidate, standard, deep",
+        "rank the most likely files from this list",
+        "rewrite this note in one sentence"
+      ],
+      "provider_policy": {
+        "codex": "safe-cheap",
+        "claude": "safe-cheap"
+      },
+      "promotion_source": "codex-proxy-validated"
+    },
+    {
+      "id": "diff_status_summary",
+      "description": "Short summaries or drafting from git diff or status style inputs.",
+      "aliases": [
+        "diff summary",
+        "status summary",
+        "summarize this diff",
+        "summarize git status"
+      ],
+      "examples": [
+        "summarize this diff in one sentence",
+        "draft a commit message from this diff summary",
+        "summarize the git status briefly"
+      ],
+      "provider_policy": {
+        "codex": "safe-cheap",
+        "claude": "safe-cheap"
+      },
+      "promotion_source": "codex-proxy-validated"
+    },
+    {
+      "id": "test_output_summary",
+      "description": "Condense test or build output into a short summary or failure packet.",
+      "aliases": [
+        "test output summary",
+        "build output summary",
+        "summarize failing tests"
+      ],
+      "examples": [
+        "summarize this test output in one sentence",
+        "extract the failing target from this build output",
+        "condense this pytest failure"
+      ],
+      "provider_policy": {
+        "codex": "safe-cheap",
+        "claude": "safe-cheap"
+      },
+      "promotion_source": "codex-proxy-validated"
+    },
+    {
+      "id": "tools_inventory",
+      "description": "Simple listing or capability questions about available tools, MCP servers, memory tools, or plugins.",
+      "aliases": [
+        "what mcp tools do you have",
+        "list tools",
+        "memory tools",
+        "plugin list"
+      ],
+      "examples": [
+        "What MCP tools do you have available?",
+        "What MCP tools do you have with 'memory' in the name?",
+        "what tools are available right now"
+      ],
+      "provider_policy": {
+        "codex": "safe-cheap",
+        "claude": "safe-cheap"
+      },
+      "promotion_source": "history-backed"
+    },
+    {
+      "id": "repo_grounding_lite",
+      "description": "Simple file or symbol narrowing tasks that can often be helped by retrieval but are not always cheap-safe.",
+      "aliases": [
+        "which file",
+        "where is",
+        "find the likely file",
+        "list likely symbols"
+      ],
+      "examples": [
+        "which file likely owns this behavior",
+        "find the likely symbol for this error",
+        "show the top files to inspect"
+      ],
+      "provider_policy": {
+        "codex": "cheap-candidate",
+        "claude": "cheap-candidate"
+      },
+      "promotion_source": "manual-only"
+    },
+    {
+      "id": "implement_plan",
+      "description": "Short implementation follow-through prompts that depend on already-established local context and sidecars.",
+      "aliases": [
+        "implement the plan",
+        "do it",
+        "go ahead",
+        "please implement"
+      ],
+      "examples": [
+        "implement the plan.",
+        "please implement the plan",
+        "go ahead and implement it",
+        "do it"
+      ],
+      "provider_policy": {
+        "codex": "cheap-candidate",
+        "claude": "cheap-candidate"
+      },
+      "promotion_source": "history-backed"
+    },
+    {
+      "id": "verify_check",
+      "description": "Verification, checks, and focused test/build requests that may still need stronger routing depending on ambiguity.",
+      "aliases": [
+        "verify",
+        "check",
+        "run tests",
+        "build check",
+        "test it"
+      ],
+      "examples": [
+        "verify the fix",
+        "check whether it still fails",
+        "run the focused tests",
+        "test it yourself"
+      ],
+      "provider_policy": {
+        "codex": "cheap-candidate",
+        "claude": "cheap-candidate"
+      },
+      "promotion_source": "manual-only"
+    },
+    {
+      "id": "research_documentation",
+      "description": "Study, analyze, compare, or document requests that usually need stronger synthesis even when repeated.",
+      "aliases": [
+        "study this",
+        "document this",
+        "write a markdown note",
+        "analyze this"
+      ],
+      "examples": [
+        "study this and save the result in a markdown doc",
+        "document the findings",
+        "analyze these notes and compare them"
+      ],
+      "provider_policy": {
+        "codex": "standard",
+        "claude": "standard"
+      },
+      "promotion_source": "never-cheap-by-default"
+    },
+    {
+      "id": "history_recovery",
+      "description": "Conversation recovery, resume-after-interruption, and prior-talk mining prompts.",
+      "aliases": [
+        "resume where interrupted",
+        "continue our last conversation",
+        "older talks",
+        "recent talks"
+      ],
+      "examples": [
+        "please continue our last conversation here",
+        "look through older talks on this PC",
+        "resume where interrupted after reboot"
+      ],
+      "provider_policy": {
+        "codex": "standard",
+        "claude": "standard"
+      },
+      "promotion_source": "history-backed"
+    },
+    {
+      "id": "live_runtime_investigation",
+      "description": "Live runtime, GUI, session, screenshot, and current-state investigation prompts.",
+      "aliases": [
+        "inspect the live app",
+        "check the current session",
+        "look at the screenshot",
+        "inspect the gui"
+      ],
+      "examples": [
+        "inspect the live app session",
+        "look at the current screenshot and tell me what is wrong",
+        "check the GUI state now"
+      ],
+      "provider_policy": {
+        "codex": "standard",
+        "claude": "standard"
+      },
+      "promotion_source": "history-backed"
+    },
+    {
+      "id": "deep_analysis",
+      "description": "Architecture, root-cause, ambiguous debugging, refactors, and other higher-risk work.",
+      "aliases": [
+        "architecture",
+        "root cause",
+        "deep debug",
+        "design review",
+        "refactor plan"
+      ],
+      "examples": [
+        "debug the architecture-level root cause across modules",
+        "design the refactor plan",
+        "analyze the ambiguous runtime failure"
+      ],
+      "provider_policy": {
+        "codex": "deep",
+        "claude": "deep"
+      },
+      "promotion_source": "never-cheap-by-default"
+    }
+  ]
+}

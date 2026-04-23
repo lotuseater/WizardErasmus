@@ -704,6 +704,24 @@ def test_inject_codex_route_args_lowers_effort_for_safe_cheap_prompt(monkeypatch
 
     assert settings["route"]["class"] == "safe-cheap"
     assert any('reasoning_effort="low"' in arg for arg in rewritten)
+    assert "gpt-5.4-mini" in rewritten
+
+
+def test_classify_task_route_uses_family_store_for_interrupted_continue():
+    route = codex_cli_wrapper.classify_task_route(
+        "please continue - conversation was interrupted",
+        has_summary_context=False,
+    )
+    assert route["family_id"] == "continue_general"
+    assert route["class"] == "cheap-candidate"
+
+
+def test_handle_diag_task_families_prints_json():
+    with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+        rc = codex_cli_wrapper._handle_diag(["diag", "task-families"])
+    payload = json.loads(stdout.getvalue())
+    assert rc == 0
+    assert payload["families"]
 
 
 def test_handle_sessions_reads_state_db(monkeypatch, tmp_path):
@@ -765,9 +783,10 @@ def test_handle_diag_routing_prints_json():
     assert payload["class"] == "safe-cheap"
 
 
-def test_handle_server_message_respects_stop_hook_auto_steer_limit(monkeypatch):
+def test_handle_server_message_respects_stop_hook_auto_steer_limit(monkeypatch, tmp_path):
     monkeypatch.setenv("WIZARD_CODEX_STOP_HOOKS", "caveat_hedge")
     monkeypatch.setenv("WIZARD_CODEX_STOP_HOOK_MAX_AUTO_STEERS", "0")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
     state = codex_cli_wrapper.ProxyState()
     state.set_thread_cwd("thread-stop", r"c:\repo")
     state.start_turn("thread-stop")
