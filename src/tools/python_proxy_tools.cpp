@@ -21,7 +21,7 @@ using ai::json;
 
 namespace {
 
-constexpr std::array<std::string_view, 8> kAllowedProxyTools{{
+constexpr std::array<std::string_view, 13> kAllowedProxyTools{{
     "cognitive_pulse",
     "prepare_context",
     "save_memory",
@@ -29,6 +29,11 @@ constexpr std::array<std::string_view, 8> kAllowedProxyTools{{
     "error_diagnosis",
     "run_cognitive_workflow",
     "tool_usage_stats",
+    "project_detect",
+    "codex_history_report",
+    "memory_hygiene_report",
+    "cache_hotspots",
+    "cache_stats",
     "codex_preflight",
 }};
 
@@ -223,6 +228,62 @@ json schemaToolUsageStats() {
     };
 }
 
+json schemaProjectDetect() {
+    return {
+        {"type", "object"},
+        {"properties", {
+            {"project_path", {{"type", "string"}}}
+        }}
+    };
+}
+
+json schemaCodexHistoryReport() {
+    return {
+        {"type", "object"},
+        {"properties", {
+            {"history_path", {{"type", "string"}}},
+            {"sessions_dir", {{"type", "string"}}},
+            {"session_sample_limit", {{"type", "integer"}}},
+            {"top_n", {{"type", "integer"}}}
+        }}
+    };
+}
+
+json schemaMemoryHygieneReport() {
+    return {
+        {"type", "object"},
+        {"properties", {
+            {"db_path", {{"type", "string"}}},
+            {"index_path", {{"type", "string"}}},
+            {"sample_size", {{"type", "integer"}}}
+        }}
+    };
+}
+
+json schemaCacheHotspots() {
+    return {
+        {"type", "object"},
+        {"properties", {
+            {"since_days", {{"type", "integer"}}},
+            {"agent", {{"type", "string"}}},
+            {"include_test", {{"type", "boolean"}}}
+        }}
+    };
+}
+
+json schemaCacheStats() {
+    return {
+        {"type", "object"},
+        {"properties", {
+            {"since_days", {{"type", "integer"}}},
+            {"agent", {{"type", "string"}}},
+            {"breakdown", {{"type", "string"}}},
+            {"group_by", {{"type", "string"}}},
+            {"include_test", {{"type", "boolean"}}}
+        }}
+    };
+}
+
 json schemaCodexPreflight() {
     return {
         {"type", "object"},
@@ -294,6 +355,26 @@ void registerPythonProxyTools(
         "tool_usage_stats",
         "Inspect tool usage patterns and transition statistics learned from prior sessions.",
         schemaToolUsageStats());
+    register_proxy(
+        "project_detect",
+        "Detect project type, build system, and test framework for a directory.",
+        schemaProjectDetect());
+    register_proxy(
+        "codex_history_report",
+        "Report repeated Codex workflow families from local Codex artifacts.",
+        schemaCodexHistoryReport());
+    register_proxy(
+        "memory_hygiene_report",
+        "Combine memory audit, MEMORY index sync, and memory balance into one read-mostly health report.",
+        schemaMemoryHygieneReport());
+    register_proxy(
+        "cache_hotspots",
+        "Return cache hit and miss hotspots plus dominant miss reasons.",
+        schemaCacheHotspots());
+    register_proxy(
+        "cache_stats",
+        "Show cross-project tool-cache statistics and miss breakdowns.",
+        schemaCacheStats());
     register_proxy(
         "codex_preflight",
         "Internal preflight wrapper entrypoint used by Codex middleware to build compact pre-task context.",

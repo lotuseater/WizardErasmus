@@ -133,6 +133,9 @@ def _init_dab():
                 "cdp_eval":         (_dab.cmd_cdp_eval, 2),
                 "cdp_click":        (_dab.cmd_cdp_click, 2),
                 "cdp_text":         (_dab.cmd_cdp_text, 2),
+                "cdp_elements":     (_dab.cmd_cdp_elements, [1, 2]),
+                "cdp_page_text":    (_dab.cmd_cdp_page_text, [1, 2]),
+                "cdp_html":         (_dab.cmd_cdp_html, [1, 2]),
                 # Menu & process
                 "menu":             (_dab.cmd_menu, 2),
                 "run":              (_dab.cmd_run, 1),

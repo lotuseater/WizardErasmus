@@ -83,6 +83,9 @@ CDP (Chrome DevTools Protocol — for Electron/Chromium):
     cdp_eval <port> <expr>          — Evaluate JavaScript in browser tab
     cdp_click <port> <selector>     — Click DOM element by CSS selector
     cdp_text <port> <selector>      — Get text of DOM element
+    cdp_elements <port> [selector]  — Discover page elements with text and geometry
+    cdp_page_text <port> [selector] — Read visible page text or a subtree's text
+    cdp_html <port> [selector]      — Get page HTML or a subtree's HTML/code
 
 Window Inspection:
     window_at <x> <y>              — Identify window at screen coords (debug clicks)
@@ -2882,6 +2885,68 @@ def _cdp_send(ws_url, method, params=None, timeout=5):
     return None
 
 
+def _cdp_pick_ws_url(port):
+    targets = _cdp_get_targets(int(port))
+    if not targets:
+        return None, None, {"status": "error", "msg": f"No CDP targets at localhost:{port}"}
+    def _score_target(target):
+        if not isinstance(target, dict):
+            return -100
+        if target.get("type") != "page" or not target.get("webSocketDebuggerUrl"):
+            return -100
+        url = str(target.get("url", "") or "").lower()
+        title = str(target.get("title", "") or "").lower()
+        score = 0
+        if url.startswith("file://") or url.startswith("http://") or url.startswith("https://"):
+            score += 100
+        if url.startswith("devtools://") or url.startswith("edge://") or url.startswith("chrome://"):
+            score -= 100
+        if url.startswith("chrome-extension://"):
+            score -= 80
+        if title.startswith("devtools"):
+            score -= 60
+        return score
+
+    ranked_targets = sorted(targets, key=_score_target, reverse=True)
+    for target in ranked_targets:
+        if target.get("type") == "page" and target.get("webSocketDebuggerUrl"):
+            return target["webSocketDebuggerUrl"], target, None
+    first = targets[0] if targets else {}
+    ws_url = first.get("webSocketDebuggerUrl")
+    if not ws_url:
+        return None, first, {"status": "error", "msg": "No WebSocket URL found in targets"}
+    return ws_url, first, None
+
+
+def _cdp_target_meta(target):
+    return {
+        "target_title": target.get("title", "") if isinstance(target, dict) else "",
+        "target_url": target.get("url", "") if isinstance(target, dict) else "",
+        "target_type": target.get("type", "") if isinstance(target, dict) else "",
+        "target_id": target.get("id", "") if isinstance(target, dict) else "",
+    }
+
+
+def _cdp_runtime_value(result):
+    if not result or "result" not in result:
+        return None
+    return result["result"].get("result", {})
+
+
+def _cdp_runtime_error(result, fallback):
+    if result and "error" in result:
+        message = result["error"].get("message") or fallback
+        return {"status": "error", "msg": message, "raw": result}
+    return {"status": "error", "msg": fallback, "raw": result}
+
+
+def _cdp_eval_value(ws_url, expression, *, by_value=True):
+    return _cdp_send(ws_url, "Runtime.evaluate", {
+        "expression": expression,
+        "returnByValue": by_value,
+    })
+
+
 def cmd_cdp_list(port="9222"):
     """List Chrome DevTools Protocol debug targets.
     Requires the app to be launched with --remote-debugging-port=<port>.
@@ -2907,32 +2972,22 @@ def cmd_cdp_eval(port, expr):
     Returns the result value.
     """
     try:
-        targets = _cdp_get_targets(int(port))
-        if not targets:
-            j({"status": "error", "msg": f"No CDP targets at localhost:{port}"})
-            return
-        # Find first page target
-        ws_url = None
-        for t in targets:
-            if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
-                ws_url = t["webSocketDebuggerUrl"]
-                break
-        if not ws_url:
-            ws_url = targets[0].get("webSocketDebuggerUrl")
-        if not ws_url:
-            j({"status": "error", "msg": "No WebSocket URL found in targets"})
+        ws_url, target, error = _cdp_pick_ws_url(port)
+        if error:
+            j(error)
             return
 
-        result = _cdp_send(ws_url, "Runtime.evaluate", {
-            "expression": expr,
-            "returnByValue": True,
-        })
+        result = _cdp_eval_value(ws_url, expr)
         if result and "result" in result:
-            val = result["result"].get("result", {})
-            j({"status": "ok", "value": val.get("value"),
-               "type": val.get("type"), "description": val.get("description")})
+            val = _cdp_runtime_value(result) or {}
+            payload = {"status": "ok", "value": val.get("value"),
+                       "type": val.get("type"), "description": val.get("description")}
+            payload.update(_cdp_target_meta(target))
+            j(payload)
         else:
-            j({"status": "error", "msg": "No result from CDP", "raw": result})
+            payload = _cdp_runtime_error(result, "No result from CDP")
+            payload.update(_cdp_target_meta(target))
+            j(payload)
     except Exception as e:
         j({"status": "error", "msg": str(e)})
 
@@ -2942,17 +2997,9 @@ def cmd_cdp_click(port, selector):
     Finds the element's bounding box and dispatches mouse events.
     """
     try:
-        targets = _cdp_get_targets(int(port))
-        if not targets:
-            j({"status": "error", "msg": f"No CDP targets at localhost:{port}"})
-            return
-        ws_url = None
-        for t in targets:
-            if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
-                ws_url = t["webSocketDebuggerUrl"]
-                break
-        if not ws_url:
-            j({"status": "error", "msg": "No WebSocket URL"})
+        ws_url, target, error = _cdp_pick_ws_url(port)
+        if error:
+            j(error)
             return
 
         # Get element box model
@@ -2964,16 +3011,18 @@ def cmd_cdp_click(port, selector):
             return {{x: r.x + r.width/2, y: r.y + r.height/2, w: r.width, h: r.height}};
         }})()
         """
-        result = _cdp_send(ws_url, "Runtime.evaluate", {
-            "expression": js, "returnByValue": True,
-        })
+        result = _cdp_eval_value(ws_url, js)
         if not result or "result" not in result:
-            j({"status": "error", "msg": "CDP eval failed"})
+            payload = _cdp_runtime_error(result, "CDP eval failed")
+            payload.update(_cdp_target_meta(target))
+            j(payload)
             return
 
         val = result["result"].get("result", {}).get("value")
         if not val:
-            j({"status": "error", "msg": f"Element '{selector}' not found in DOM"})
+            payload = {"status": "error", "msg": f"Element '{selector}' not found in DOM"}
+            payload.update(_cdp_target_meta(target))
+            j(payload)
             return
 
         cx, cy = val["x"], val["y"]
@@ -2987,8 +3036,10 @@ def cmd_cdp_click(port, selector):
             })
             time.sleep(0.02)
 
-        j({"status": "ok", "selector": selector,
-           "coords": [round(cx), round(cy)]})
+        payload = {"status": "ok", "selector": selector,
+                   "coords": [round(cx), round(cy)]}
+        payload.update(_cdp_target_meta(target))
+        j(payload)
     except Exception as e:
         j({"status": "error", "msg": str(e)})
 
@@ -2996,28 +3047,149 @@ def cmd_cdp_click(port, selector):
 def cmd_cdp_text(port, selector):
     """Get text content of a DOM element via CDP."""
     try:
-        targets = _cdp_get_targets(int(port))
-        if not targets:
-            j({"status": "error", "msg": f"No CDP targets at localhost:{port}"})
-            return
-        ws_url = None
-        for t in targets:
-            if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
-                ws_url = t["webSocketDebuggerUrl"]
-                break
-        if not ws_url:
-            j({"status": "error", "msg": "No WebSocket URL"})
+        ws_url, target, error = _cdp_pick_ws_url(port)
+        if error:
+            j(error)
             return
 
         js = f"document.querySelector({json.dumps(selector)})?.innerText || ''"
-        result = _cdp_send(ws_url, "Runtime.evaluate", {
-            "expression": js, "returnByValue": True,
-        })
+        result = _cdp_eval_value(ws_url, js)
         if result and "result" in result:
             text = result["result"].get("result", {}).get("value", "")
-            j({"status": "ok", "selector": selector, "text": text})
+            payload = {"status": "ok", "selector": selector, "text": text}
+            payload.update(_cdp_target_meta(target))
+            j(payload)
         else:
-            j({"status": "error", "msg": "CDP eval failed"})
+            payload = _cdp_runtime_error(result, "CDP eval failed")
+            payload.update(_cdp_target_meta(target))
+            j(payload)
+    except Exception as e:
+        j({"status": "error", "msg": str(e)})
+
+
+def cmd_cdp_elements(port, selector="button, a, input, textarea, select, [role], [data-testid], h1, h2, h3"):
+    """Discover DOM elements with text, attributes, and viewport geometry."""
+    try:
+        ws_url, target, error = _cdp_pick_ws_url(port)
+        if error:
+            j(error)
+            return
+
+        js = f"""
+        (() => {{
+            const selector = {json.dumps(selector)};
+            const nodes = Array.from(document.querySelectorAll(selector)).slice(0, 80);
+            return nodes.map((el, index) => {{
+                const rect = el.getBoundingClientRect();
+                const text = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                const role = el.getAttribute('role') || '';
+                const id = el.id || '';
+                const href = el.getAttribute('href') || '';
+                const name = el.getAttribute('name') || '';
+                const type = el.getAttribute('type') || '';
+                const aria = el.getAttribute('aria-label') || '';
+                return {{
+                    index,
+                    tag: (el.tagName || '').toLowerCase(),
+                    id,
+                    classes: Array.from(el.classList || []).slice(0, 8),
+                    role,
+                    name,
+                    type,
+                    href,
+                    aria_label: aria,
+                    text,
+                    visible: !!(rect.width > 0 && rect.height > 0),
+                    rect: {{
+                        x: Math.round(rect.x),
+                        y: Math.round(rect.y),
+                        width: Math.round(rect.width),
+                        height: Math.round(rect.height)
+                    }}
+                }};
+            }});
+        }})()
+        """
+        result = _cdp_eval_value(ws_url, js)
+        if result and "result" in result:
+            elements = result["result"].get("result", {}).get("value", []) or []
+            payload = {"status": "ok", "selector": selector, "elements": elements, "count": len(elements)}
+            payload.update(_cdp_target_meta(target))
+            j(payload)
+        else:
+            payload = _cdp_runtime_error(result, "CDP elements discovery failed")
+            payload.update(_cdp_target_meta(target))
+            j(payload)
+    except Exception as e:
+        j({"status": "error", "msg": str(e)})
+
+
+def cmd_cdp_page_text(port, selector="body"):
+    """Read visible text from the page or from a subtree selected by CSS."""
+    try:
+        ws_url, target, error = _cdp_pick_ws_url(port)
+        if error:
+            j(error)
+            return
+
+        js = f"""
+        (() => {{
+            const el = document.querySelector({json.dumps(selector)});
+            if (!el) return null;
+            return (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+        }})()
+        """
+        result = _cdp_eval_value(ws_url, js)
+        if result and "result" in result:
+            text = result["result"].get("result", {}).get("value")
+            if text is None:
+                payload = {"status": "error", "selector": selector, "msg": f"Element '{selector}' not found in DOM"}
+            else:
+                payload = {"status": "ok", "selector": selector, "text": text, "length": len(text)}
+            payload.update(_cdp_target_meta(target))
+            j(payload)
+        else:
+            payload = _cdp_runtime_error(result, "CDP page text read failed")
+            payload.update(_cdp_target_meta(target))
+            j(payload)
+    except Exception as e:
+        j({"status": "error", "msg": str(e)})
+
+
+def cmd_cdp_html(port, selector="html"):
+    """Get outerHTML from the page or a selected subtree."""
+    try:
+        ws_url, target, error = _cdp_pick_ws_url(port)
+        if error:
+            j(error)
+            return
+
+        js = f"""
+        (() => {{
+            const el = document.querySelector({json.dumps(selector)});
+            if (!el) return null;
+            return el.outerHTML || '';
+        }})()
+        """
+        result = _cdp_eval_value(ws_url, js)
+        if result and "result" in result:
+            html = result["result"].get("result", {}).get("value")
+            if html is None:
+                payload = {"status": "error", "selector": selector, "msg": f"Element '{selector}' not found in DOM"}
+            else:
+                payload = {
+                    "status": "ok",
+                    "selector": selector,
+                    "html": html,
+                    "length": len(html),
+                    "snippet": html[:400],
+                }
+            payload.update(_cdp_target_meta(target))
+            j(payload)
+        else:
+            payload = _cdp_runtime_error(result, "CDP HTML read failed")
+            payload.update(_cdp_target_meta(target))
+            j(payload)
     except Exception as e:
         j({"status": "error", "msg": str(e)})
 
@@ -3115,6 +3287,9 @@ def main():
         "cdp_eval":        (cmd_cdp_eval, 2),
         "cdp_click":       (cmd_cdp_click, 2),
         "cdp_text":        (cmd_cdp_text, 2),
+        "cdp_elements":    (cmd_cdp_elements, [1, 2]),
+        "cdp_page_text":   (cmd_cdp_page_text, [1, 2]),
+        "cdp_html":        (cmd_cdp_html, [1, 2]),
         # Menu & process
         "menu":            (cmd_menu, 2),
         "run":             (cmd_run, 1),

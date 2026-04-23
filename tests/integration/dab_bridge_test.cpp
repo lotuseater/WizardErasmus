@@ -62,6 +62,31 @@ elif cmd == "list_windows":
     print(json.dumps({"status": "ok", "windows": [{"hwnd": 321, "title": "fake"}]}))
 elif cmd == "screenshot":
     print(json.dumps({"status": "ok", "hwnd": int(sys.argv[2]), "path": sys.argv[3]}))
+elif cmd == "click":
+    print(json.dumps({"status": "ok", "clicked": [int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])]}))
+elif cmd == "bg_click":
+    print(json.dumps({"status": "ok", "clicked": [int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])], "background": True}))
+elif cmd == "type_text":
+    print(json.dumps({"status": "ok", "text": sys.argv[3]}))
+elif cmd == "send_keys":
+    print(json.dumps({"status": "ok", "keys": sys.argv[3]}))
+elif cmd == "tree":
+    print(json.dumps({"status": "ok", "tree": {"role": "Window", "children": [{"role": "Button", "name": "Primary"}]}}))
+elif cmd == "ocr":
+    print(json.dumps({"status": "ok", "text": "STATE: PRIMARY CLICKED", "lines": ["STATE: PRIMARY CLICKED"]}))
+elif cmd == "screen_map":
+    print(json.dumps({
+        "status": "ok",
+        "ocr": {
+            "text": "Primary Action\\nSecondary Action",
+            "hotspots": [
+                {"text": "Primary Action", "click": [120, 44]},
+                {"text": "Secondary Action", "click": [240, 44]}
+            ]
+        }
+    }))
+elif cmd == "get_window_rect":
+    print(json.dumps({"status": "ok", "left": 1, "top": 2, "right": 300, "bottom": 200}))
 elif cmd == "missing_status":
     print(json.dumps({"hwnd": 777}))
 elif cmd == "bad_status":
@@ -166,6 +191,50 @@ TEST_F(FakeDabBridgeTest, NonZeroExitIsRejected) {
     auto result = bridge_->runCommand("fail_exit", {});
     ASSERT_FALSE(result.has_value());
     EXPECT_NE(result.error().find("exited with code"), std::string::npos);
+}
+
+TEST_F(FakeDabBridgeTest, TypeTextDelegatesToDabCommand) {
+    auto result = bridge_->typeText("", 111, "Wizard DAB smoke");
+    ASSERT_TRUE(result.has_value());
+    EXPECT_TRUE(*result);
+
+    auto commands = loggedCommands();
+    ASSERT_EQ(commands.size(), 1u);
+    EXPECT_NE(commands[0].find("\"type_text\""), std::string::npos);
+    EXPECT_NE(commands[0].find("\"Wizard DAB smoke\""), std::string::npos);
+}
+
+TEST_F(FakeDabBridgeTest, SendKeysDelegatesToDabCommand) {
+    auto result = bridge_->sendKeys("", 111, "{ESC}");
+    ASSERT_TRUE(result.has_value());
+    EXPECT_TRUE(*result);
+
+    auto commands = loggedCommands();
+    ASSERT_EQ(commands.size(), 1u);
+    EXPECT_NE(commands[0].find("\"send_keys\""), std::string::npos);
+    EXPECT_NE(commands[0].find("\"{ESC}\""), std::string::npos);
+}
+
+TEST_F(FakeDabBridgeTest, OcrWindowReturnsStructuredText) {
+    auto result = bridge_->ocrWindow(111, 0, 0, 0, 0);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result->value("text", ""), "STATE: PRIMARY CLICKED");
+    ASSERT_TRUE(result->contains("lines"));
+}
+
+TEST_F(FakeDabBridgeTest, GetUiTreeReturnsStructuredPayload) {
+    auto result = bridge_->getUiTree("", 111, 3);
+    ASSERT_TRUE(result.has_value());
+    ASSERT_TRUE(result->contains("tree"));
+    EXPECT_EQ((*result)["tree"].value("role", ""), "Window");
+}
+
+TEST_F(FakeDabBridgeTest, ScreenMapCommandReturnsHotspots) {
+    auto result = bridge_->runCommand("screen_map", {"111"});
+    ASSERT_TRUE(result.has_value());
+    ASSERT_TRUE(result->contains("ocr"));
+    ASSERT_TRUE((*result)["ocr"].contains("hotspots"));
+    EXPECT_EQ((*result)["ocr"]["hotspots"].size(), 2u);
 }
 
 // Test that the governor blocks screenshots of blocked windows

@@ -55,6 +55,34 @@ void registerScreenshotTools(
             }
         }
     ));
+
+    registry.registerTool(makeGovernedTool(
+        "dab_screenshot",
+        "Governed DAB alias for taking a screenshot of a specific window handle.",
+        json{
+            {"type", "object"},
+            {"properties", {
+                {"hwnd", {{"type", "integer"}, {"description", "Window handle"}}},
+                {"path", {{"type", "string"}, {"description", "Path to save screenshot"}}}
+            }},
+            {"required", json::array({"hwnd", "path"})}
+        },
+        governor,
+        [bridge_ptr](const json& input) -> ToolResult {
+            const int hwnd = input.value("hwnd", 0);
+            const auto output = input.value("path", "");
+            if (hwnd == 0 || output.empty()) {
+                return {false, "hwnd and path are required", {}};
+            }
+
+            auto result = bridge_ptr->screenshot("", hwnd, output);
+            if (!result) {
+                return {false, result.error(), {}};
+            }
+            json payload{{"status", "ok"}, {"path", output}};
+            return {true, payload.dump(), payload};
+        }
+    ));
 }
 
 } // namespace wizard::tools

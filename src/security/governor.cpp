@@ -4,6 +4,7 @@
 #include <spdlog/spdlog.h>
 
 #include <set>
+#include <cctype>
 #include <vector>
 
 namespace wizard::security {
@@ -54,6 +55,13 @@ std::string firstNonEmpty(std::initializer_list<std::string> values) {
         if (!value.empty()) return value;
     }
     return {};
+}
+
+bool isNumericHandleTarget(std::string_view value) {
+    if (value.empty()) return false;
+    return std::all_of(value.begin(), value.end(), [](unsigned char ch) {
+        return std::isdigit(ch) != 0;
+    });
 }
 
 } // anonymous namespace
@@ -197,9 +205,15 @@ VerdictResult Governor::checkFilesystem(const ToolCall& call) const {
 
 VerdictResult Governor::checkWindow(const ToolCall& call) const {
     auto input = parseInput(call);
-    auto window_title = firstNonEmpty({getString(input, "window_title"), call.target});
-    auto output_path = getString(input, "output_path");
     int hwnd = getInt(input, "hwnd");
+    auto target_fallback = isNumericHandleTarget(call.target) ? std::string{} : call.target;
+    auto window_title = firstNonEmpty({
+        getString(input, "window_title"),
+        getString(input, "title_regex"),
+        getString(input, "recover_title"),
+        target_fallback
+    });
+    auto output_path = firstNonEmpty({getString(input, "output_path"), getString(input, "path")});
 
     if (!output_path.empty()) {
         auto block = hard_blocks_.checkPath(output_path);
@@ -349,7 +363,13 @@ std::string Governor::categorize(const std::string& tool_name) const {
     // Window/UI tools
     if (tool_name == "find_window" || tool_name == "take_screenshot" ||
         tool_name == "click_ui_element" || tool_name == "type_text" ||
-        tool_name == "get_ui_tree") {
+        tool_name == "get_ui_tree" ||
+        tool_name == "dab_find_window" || tool_name == "dab_window_check" ||
+        tool_name == "dab_screenshot" || tool_name == "dab_ocr" ||
+        tool_name == "dab_visual_scan" || tool_name == "dab_element_map" ||
+        tool_name == "dab_navigate" || tool_name == "dab_smart_click" ||
+        tool_name == "dab_click" || tool_name == "dab_drag" || tool_name == "dab_bg_click" ||
+        tool_name == "dab_send_keys" || tool_name == "dab_shortcut") {
         return "window";
     }
 

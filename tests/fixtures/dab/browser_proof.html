@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Wizard DAB Browser Proof</title>
+  <style>
+    body {
+      font-family: "Segoe UI", Arial, sans-serif;
+      margin: 32px;
+      background: #f7f4ea;
+      color: #1f2937;
+    }
+    .card {
+      max-width: 920px;
+      padding: 24px;
+      border-radius: 16px;
+      background: #ffffff;
+      box-shadow: 0 12px 30px rgba(15, 23, 42, 0.12);
+    }
+    h1 {
+      margin-top: 0;
+      font-size: 36px;
+      letter-spacing: 0.02em;
+    }
+    .state {
+      margin: 20px 0;
+      font-size: 28px;
+      font-weight: 700;
+      color: #8a3b12;
+    }
+    .route,
+    .script {
+      margin: 10px 0;
+      font-size: 22px;
+      font-weight: 700;
+    }
+    .route {
+      color: #0f766e;
+    }
+    .script {
+      color: #7c2d12;
+    }
+    .controls {
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin: 20px 0;
+    }
+    button {
+      border: 0;
+      border-radius: 999px;
+      padding: 14px 22px;
+      font-size: 18px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    #primary-action {
+      background: #0f766e;
+      color: white;
+    }
+    #secondary-action {
+      background: #d97706;
+      color: white;
+    }
+    label {
+      display: block;
+      margin-top: 18px;
+      font-size: 18px;
+      font-weight: 600;
+    }
+    input {
+      margin-top: 8px;
+      width: 100%;
+      max-width: 440px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      border: 2px solid #cbd5e1;
+      font-size: 18px;
+    }
+    .echo {
+      margin-top: 18px;
+      font-size: 24px;
+      font-weight: 700;
+      color: #1d4ed8;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>Wizard DAB Browser Proof</h1>
+    <p>This local page is designed for OCR and visible click verification.</p>
+    <div id="state-text" class="state">STATE: READY</div>
+    <div id="route-text" class="route">ROUTE: HOME</div>
+    <div id="script-text" class="script">SCRIPT: NONE</div>
+    <div class="controls">
+      <button id="primary-action" type="button">Primary Action</button>
+      <button id="secondary-action" type="button">Secondary Action</button>
+    </div>
+    <label for="proof-input">Proof Input</label>
+    <input id="proof-input" type="text" placeholder="Type text here">
+    <div id="echo-text" class="echo">ECHO: EMPTY</div>
+  </main>
+  <script>
+    const stateText = document.getElementById("state-text");
+    const routeText = document.getElementById("route-text");
+    const scriptText = document.getElementById("script-text");
+    const echoText = document.getElementById("echo-text");
+    const proofInput = document.getElementById("proof-input");
+
+    function applyRouteState() {
+      const route = window.location.hash === "#page-two" ? "PAGE TWO" : "HOME";
+      routeText.textContent = "ROUTE: " + route;
+    }
+
+    document.getElementById("primary-action").addEventListener("click", () => {
+      stateText.textContent = "STATE: PRIMARY CLICKED";
+    });
+
+    document.getElementById("secondary-action").addEventListener("click", () => {
+      stateText.textContent = "STATE: SECONDARY CLICKED";
+    });
+
+    proofInput.addEventListener("input", () => {
+      echoText.textContent = "ECHO: " + (proofInput.value || "EMPTY");
+    });
+
+    window.addEventListener("hashchange", applyRouteState);
+    window.wizardProof = {
+      markScript(label) {
+        scriptText.textContent = "SCRIPT: " + label;
+      }
+    };
+    applyRouteState();
+  </script>
+</body>
+</html>

@@ -113,6 +113,45 @@ TEST_F(GovernorTest, AllowsIdeWindow) {
     EXPECT_EQ(result.verdict, ActionVerdict::AllowLogged);
 }
 
+TEST_F(GovernorTest, AllowsWindowToolsByHwndWithoutTreatingHandleAsTitle) {
+    ToolCall call{
+        .tool_name = "dab_window_check",
+        .target = "4197476",
+        .raw_json = R"({"hwnd":4197476})"
+    };
+    auto result = governor_->check(call);
+    EXPECT_EQ(result.verdict, ActionVerdict::AllowLogged);
+}
+
+TEST_F(GovernorTest, AllowsDragWindowToolsByHwndWithoutTreatingHandleAsTitle) {
+    ToolCall call{
+        .tool_name = "dab_drag",
+        .target = "4197476",
+        .raw_json = R"({"hwnd":4197476,"x1":100,"y1":100,"x2":180,"y2":180})"
+    };
+    auto result = governor_->check(call);
+    EXPECT_EQ(result.verdict, ActionVerdict::AllowLogged);
+}
+
+TEST_F(GovernorTest, AllowsShortcutWindowToolsByHwndWithoutTreatingHandleAsTitle) {
+    ToolCall call{
+        .tool_name = "dab_shortcut",
+        .target = "4197476",
+        .raw_json = R"({"hwnd":4197476,"shortcut":"select_all"})"
+    };
+    auto result = governor_->check(call);
+    EXPECT_EQ(result.verdict, ActionVerdict::AllowLogged);
+}
+
+TEST_F(GovernorTest, AllowsBrowserRegexWithoutExplicitAppAllowlistEntry) {
+    ToolCall call{
+        .tool_name = "dab_find_window",
+        .raw_json = R"json({"title_regex":"(Wizard DAB Browser Proof.*(Chrome|Edge))|((Chrome|Edge).*(Wizard DAB Browser Proof))"})json"
+    };
+    auto result = governor_->check(call);
+    EXPECT_EQ(result.verdict, ActionVerdict::AllowLogged);
+}
+
 TEST_F(GovernorTest, DeniesWhatsAppWindow) {
     ToolCall call{
         .tool_name = "take_screenshot",
