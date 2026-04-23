@@ -3161,6 +3161,12 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             RedrawWindow(agent_tab_ctrl_, nullptr, nullptr,
                 RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_UPDATENOW);
         }
+        if (startup_automation_after_paint_pending_) {
+            startup_automation_after_paint_pending_ = false;
+            appendStartupTraceLine(run_log_path_, "before_startup_automation_after_paint");
+            processStartupAutomationRequests();
+            appendStartupTraceLine(run_log_path_, "after_startup_automation_after_paint");
+        }
         return 0;
     case WM_PAINT: {
         static int paint_trace_count = 0;
@@ -3261,7 +3267,7 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_AGENT_OUTPUT:
     case WM_AGENT_DONE:
-        onTimer(IDT_OUTPUT_POLL);
+        pumpRuntimeSessions(true);
         return 0;
     case WM_TEAM_CREATED:
         if (lp) {
@@ -3695,7 +3701,7 @@ void AppWindow::finishDeferredStartup() {
         addChatLine(L"Fenrus", L"Fenrus online. I am the sole blocking authority for this workflow. I will review the plan, redirect as needed, and validate the final result.", kFenrusColor);
     }
     if (!console_wrapper_mode_) {
-        processStartupAutomationRequests();
+        startup_automation_after_paint_pending_ = true;
     }
 
     appendStartupTraceLine(run_log_path_, "before_handle_build_failed");
@@ -5173,58 +5179,10 @@ void AppWindow::onTimer(UINT_PTR id) {
             }
             break;
         }
-        // Re-entrancy guard: handleCompletedPrompt and pollAutomation can
-        // post messages that recurse back into this poll case while we still
-        // hold raw pointers from runtimeSessions().
-        if (output_poll_in_progress_) break;
-        output_poll_in_progress_ = true;
-        struct PollGuard { bool& flag; ~PollGuard() { flag = false; } } guard{ output_poll_in_progress_ };
-
         pollAutomation();
-        bool state_transition = false;
-        bool has_more_work = false;
-        pollRuntimeOutput();
-
-        int transition_budget = 8;
-        for (auto* proc : runtimeSessions()) {
-            while (transition_budget > 0) {
-                auto completed = proc->drainCompletedPrompt();
-                if (!completed) {
-                    break;
-                }
-                handleCompletedPrompt(proc->id, *completed);
-                state_transition = true;
-                --transition_budget;
-            }
-            if (transition_budget == 0) {
-                has_more_work = true;
-                break;
-            }
-            if (proc->hasFinishedRun() && !proc->completionHandled) {
-                handleAgentTermination(proc->id);
-                markRuntimeSessionCompletionHandled(proc->id);
-                state_transition = true;
-                --transition_budget;
-                if (transition_budget == 0) {
-                    has_more_work = true;
-                    break;
-                }
-            }
-        }
-        if (state_transition) {
-            ctrl_.runStateConsistencyAudit(StateAuditTrigger::Transition);
-            ctrl_.runOversight(false);
-            maybeRunEranaAdvisoryPass();
-            markSummaryDirty();
-        }
+        pumpRuntimeSessions(false);
         dispatchInitialErasmusPlanIfReady(false);
         processStartupAutomationRequests();
-        if (state_transition || has_more_work) {
-            flushDeferredUiRefreshes(false);
-        }
-        if (has_more_work) {
-            PostMessage(hwnd_, WM_TIMER, IDT_OUTPUT_POLL, 0);
-        }
         break;
     }
     case IDT_AUTOMATION:
@@ -5644,15 +5602,20 @@ void AppWindow::resizeRuntimeSession(const std::string& agent_id, short cols, sh
     }
 }
 
-void AppWindow::pollRuntimeOutput() {
+bool AppWindow::pollRuntimeOutput() {
     if (!runtime_host_) {
-        return;
+        return false;
     }
     unsigned long long start_tick = GetTickCount64();
-    runtime_host_->pollOutput([this](team_app::runtime::Session& session, const std::string&) {
+    bool saw_output = false;
+    runtime_host_->pollOutput([this, &saw_output](team_app::runtime::Session& session,
+                                                  const std::string& output) {
         const std::string agent_id = resolveAgentIdForProcess(std::string(session.id()));
         if (agent_id.empty()) {
             return;
+        }
+        if (!output.empty()) {
+            saw_output = true;
         }
         // Keep output polling cheap on the UI thread. Hidden terminals refresh on demand
         // when the user selects them; eagerly rebuilding every cached terminal causes
@@ -5665,6 +5628,65 @@ void AppWindow::pollRuntimeOutput() {
         }
     });
     appendUiTraceTiming("output_poll", GetTickCount64() - start_tick);
+    return saw_output;
+}
+
+bool AppWindow::pumpRuntimeSessions(bool flush_ui_on_output) {
+    if (console_wrapper_mode_) {
+        return false;
+    }
+    // Re-entrancy guard: handleCompletedPrompt and pollAutomation can post
+    // messages that recurse back into this pump while we still hold raw
+    // pointers from runtimeSessions().
+    if (output_poll_in_progress_) {
+        return false;
+    }
+    output_poll_in_progress_ = true;
+    struct PollGuard { bool& flag; ~PollGuard() { flag = false; } } guard{ output_poll_in_progress_ };
+
+    const bool saw_output = pollRuntimeOutput();
+    bool state_transition = false;
+    bool has_more_work = false;
+
+    int transition_budget = 8;
+    for (auto* proc : runtimeSessions()) {
+        while (transition_budget > 0) {
+            auto completed = proc->drainCompletedPrompt();
+            if (!completed) {
+                break;
+            }
+            handleCompletedPrompt(proc->id, *completed);
+            state_transition = true;
+            --transition_budget;
+        }
+        if (transition_budget == 0) {
+            has_more_work = true;
+            break;
+        }
+        if (proc->hasFinishedRun() && !proc->completionHandled) {
+            handleAgentTermination(proc->id);
+            markRuntimeSessionCompletionHandled(proc->id);
+            state_transition = true;
+            --transition_budget;
+            if (transition_budget == 0) {
+                has_more_work = true;
+                break;
+            }
+        }
+    }
+    if (state_transition) {
+        ctrl_.runStateConsistencyAudit(StateAuditTrigger::Transition);
+        ctrl_.runOversight(false);
+        maybeRunEranaAdvisoryPass();
+        markSummaryDirty();
+    }
+    if (state_transition || has_more_work || (flush_ui_on_output && saw_output)) {
+        flushDeferredUiRefreshes(false);
+    }
+    if (has_more_work) {
+        PostMessage(hwnd_, WM_TIMER, IDT_OUTPUT_POLL, 0);
+    }
+    return saw_output || state_transition || has_more_work;
 }
 
 std::optional<nlohmann::json> AppWindow::snapshotRuntimeSession(const std::string& process_id) const {

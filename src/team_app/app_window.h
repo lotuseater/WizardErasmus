@@ -349,7 +349,8 @@ private:
     bool sendRuntimeInput(const std::string& agent_id, const std::string& text,
                           bool append_newline = true);
     void resizeRuntimeSession(const std::string& agent_id, short cols, short rows);
-    void pollRuntimeOutput();
+    bool pollRuntimeOutput();
+    bool pumpRuntimeSessions(bool flush_ui_on_output);
     std::optional<nlohmann::json> snapshotRuntimeSession(const std::string& process_id) const;
     bool resumeRuntimeSession(const std::string& process_id);
     bool interruptRuntimeSession(const std::string& agent_id, const std::string& reason,
@@ -646,6 +647,7 @@ private:
     bool keep_automation_artifacts_ = false;
     bool deferred_restore_repair_pending_ = false;
     bool startup_requests_completed_ = true;
+    bool startup_automation_after_paint_pending_ = false;
     bool console_wrapper_mode_ = true;
     bool console_runtime_connected_ = false;
     bool console_runtime_launch_failed_ = false;

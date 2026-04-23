@@ -113,7 +113,7 @@ private:
     bool spawnConPty(const std::string& initialPrompt, const std::string& cwd);
     bool spawnStreamJson(const std::string& initialPrompt, const std::string& cwd);
     void startReader();
-    void appendChunk(const char* data, size_t size);
+    bool appendChunk(const char* data, size_t size);
     void scanCompletedTasksLocked();
     std::optional<std::string> dispatchNextQueuedTaskLocked();
     std::string composeWrappedPrompt(const std::string& prompt, const std::string& tag) const;

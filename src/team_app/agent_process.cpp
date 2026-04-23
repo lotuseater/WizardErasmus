@@ -1962,8 +1962,8 @@ void AgentProcess::startReader() {
         char buf[4096];
         DWORD bytesRead = 0;
         while (hOutputRead && ReadFile(hOutputRead, buf, sizeof(buf), &bytesRead, nullptr) && bytesRead > 0) {
-            appendChunk(buf, bytesRead);
-            if (notifyHwnd) {
+            const bool should_notify = appendChunk(buf, bytesRead);
+            if (should_notify && notifyHwnd) {
                 PostMessage(notifyHwnd, WM_APP + 1, 0, 0);
             }
         }
@@ -2153,16 +2153,23 @@ void AgentProcess::startReader() {
     });
 }
 
-void AgentProcess::appendChunk(const char* data, size_t size) {
+bool AgentProcess::appendChunk(const char* data, size_t size) {
     std::lock_guard lock(outputMutex);
+    const bool had_pending_output = hasNewOutput || !pendingOutput.empty();
     lastOutputTick_ = static_cast<unsigned long long>(GetTickCount64());
     if (codexExecTransport_) {
         appendCodexExecChunkLocked(data, size);
-        return;
+        if (!had_pending_output && hasNewOutput) {
+            return true;
+        }
+        return false;
     }
     if (streamJsonTransport_) {
         appendStreamJsonChunkLocked(data, size);
-        return;
+        if (!had_pending_output && hasNewOutput) {
+            return true;
+        }
+        return false;
     }
 
     rawOutputBuffer.append(data, size);
@@ -2204,6 +2211,10 @@ void AgentProcess::appendChunk(const char* data, size_t size) {
     if (auto next = dispatchNextQueuedTaskLocked()) {
         sendInput(*next, true);
     }
+    if (!had_pending_output && hasNewOutput) {
+        return true;
+    }
+    return false;
 }
 
 std::string AgentProcess::composeWrappedPrompt(const std::string& prompt, const std::string& tag) const {
