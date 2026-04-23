@@ -33,6 +33,16 @@ def test_safe_cheap_prompt_writes_hint(tmp_path):
         {"prompt": "draft a commit message from this diff summary", "cwd": r"C:\Repo", "session_id": "sess-1"},
         {"CLAUDE_HOME": str(tmp_path)},
     )
+    assert result["stdout"].strip() == ""
+    hint_path = tmp_path / "wizard_sidecars" / "route_hints" / "latest.json"
+    assert hint_path.is_file()
+
+
+def test_debug_stdout_can_be_enabled(tmp_path):
+    result = _run_hook(
+        {"prompt": "draft a commit message from this diff summary", "cwd": r"C:\Repo", "session_id": "sess-1"},
+        {"CLAUDE_HOME": str(tmp_path), "WIZARD_HOOK_DEBUG_STDOUT": "1"},
+    )
     assert result["parsed"] is not None
     assert result["parsed"]["hint_written"] is True
 

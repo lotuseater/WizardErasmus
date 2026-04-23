@@ -95,6 +95,35 @@ def _copy_file(source: Path, target: Path) -> None:
     shutil.copy2(source, target)
 
 
+def _write_patch_diff(
+    *,
+    path: Path,
+    source: Path,
+    patched: Path,
+    old_offset: int,
+    source_hash: str,
+    patched_hash: str,
+) -> None:
+    body = "\n".join(
+        [
+            "# Codex memory-write binary patch",
+            f"source_binary: {source}",
+            f"patched_binary: {patched}",
+            f"source_sha256: {source_hash}",
+            f"patched_sha256: {patched_hash}",
+            f"offset_decimal: {old_offset}",
+            f"offset_hex: 0x{old_offset:x}",
+            "",
+            "--- old",
+            PATCH_OLD_TEXT.decode("ascii"),
+            "+++ new",
+            PATCH_NEW_TEXT.decode("ascii"),
+            "",
+        ]
+    )
+    path.write_text(body, encoding="utf-8")
+
+
 def prepare_memory_write_patch(
     source_binary: str | None = None,
     patch_root: str | None = None,
@@ -129,14 +158,31 @@ def prepare_memory_write_patch(
         )
 
     backup_root_path.mkdir(parents=True, exist_ok=True)
+    source_backup = backup_root_path / source.name
+    _copy_file(source, source_backup)
     _copy_file(source, patched_path)
+    old_offset = blob.find(PATCH_OLD_TEXT)
     patched_blob = patched_path.read_bytes().replace(PATCH_OLD_TEXT, PATCH_NEW_TEXT, 1)
     patched_path.write_bytes(patched_blob)
+    patched_hash = _hash_file(patched_path)
+    diff_path = backup_root_path / "patch.diff.txt"
+    _write_patch_diff(
+        path=diff_path,
+        source=source,
+        patched=patched_path,
+        old_offset=old_offset,
+        source_hash=result["source_hash"],
+        patched_hash=patched_hash,
+    )
 
     manifest_path = backup_root_path / "patch_manifest.json"
     manifest = {
         **result,
-        "patched_hash": _hash_file(patched_path),
+        "patched_hash": patched_hash,
+        "source_backup": str(source_backup),
+        "patch_diff": str(diff_path),
+        "patch_offset_decimal": old_offset,
+        "patch_offset_hex": f"0x{old_offset:x}",
         "applied_at": datetime.now().isoformat(),
         "patch_old_text": PATCH_OLD_TEXT.decode("ascii"),
         "patch_new_text": PATCH_NEW_TEXT.decode("ascii"),

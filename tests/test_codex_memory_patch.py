@@ -54,6 +54,14 @@ class CodexMemoryPatchTests(unittest.TestCase):
         self.assertEqual(blob.count(codex_memory_patch.PATCH_OLD_TEXT), 0)
         manifest = self.backup_root / "patch_manifest.json"
         self.assertTrue(manifest.exists())
+        payload = json.loads(manifest.read_text(encoding="utf-8"))
+        diff = Path(payload["patch_diff"])
+        self.assertTrue(diff.exists())
+        self.assertTrue(Path(payload["source_backup"]).exists())
+        diff_text = diff.read_text(encoding="utf-8")
+        self.assertIn(codex_memory_patch.PATCH_OLD_TEXT.decode("ascii"), diff_text)
+        self.assertIn(codex_memory_patch.PATCH_NEW_TEXT.decode("ascii"), diff_text)
+        self.assertIn("offset_hex", diff_text)
 
     def test_activate_updates_shim_and_wrapper_env(self):
         patched = self.patch_root / "codex.exe"

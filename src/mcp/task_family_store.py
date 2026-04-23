@@ -31,6 +31,23 @@ SYNONYM_GROUPS = (
     ("tools", "tool", "mcp", "plugin", "plugins"),
 )
 
+DEEP_INTENT_TERMS = (
+    "architecture",
+    "broader",
+    "careful",
+    "carefully",
+    "debug",
+    "deep",
+    "deeper",
+    "deeply",
+    "disassemble",
+    "go broader",
+    "go deeper",
+    "root cause",
+    "review",
+    "reverse engineering",
+)
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS routing_eval_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -85,6 +102,21 @@ def normalize_prompt(text: str) -> str:
     collapsed = re.sub(r"[^\w\s'-]+", " ", collapsed)
     collapsed = re.sub(r"\s+", " ", collapsed).strip()
     return collapsed
+
+
+def has_deep_intent(prompt: str) -> bool:
+    normalized = normalize_prompt(prompt)
+    if not normalized:
+        return False
+    for term in DEEP_INTENT_TERMS:
+        normalized_term = normalize_prompt(term)
+        if " " in normalized_term:
+            if normalized_term in normalized:
+                return True
+            continue
+        if re.search(rf"(?<!\w){re.escape(normalized_term)}(?!\w)", normalized):
+            return True
+    return False
 
 
 def tokenize(text: str) -> list[str]:

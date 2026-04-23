@@ -157,6 +157,12 @@ def test_apply_routing_respects_explicit_model_over_hint(monkeypatch, tmp_path):
     assert "haiku" not in args
 
 
+def test_classify_route_deep_intent_overrides_safe_cheap_family():
+    payload = wrapper.classify_route("debug the root cause and commit push the fix")
+    assert payload["class"] == "deep"
+    assert payload["reasons"] == ["deep-intent-guard"]
+
+
 def test_handle_diag_hints_prints_json(monkeypatch, tmp_path):
     import io
     from unittest.mock import patch
@@ -185,7 +191,39 @@ def test_handle_diag_skills_prints_json(monkeypatch, tmp_path):
         rc = wrapper._handle_diag(["diag", "skills", "inspect", "cache", "misses"])
     payload = json.loads(stdout.getvalue())
     assert rc == 0
+    assert payload["hint"]["skill_candidate"] == "cache-telemetry-audit"
+    assert payload["valid"] is True
+    assert payload["reason"] == "generated"
+    assert payload["used_generated_hint"] is True
     assert payload["generated_for_prompt"]["skill_candidate"] == "cache-telemetry-audit"
+
+
+def test_handle_diag_skills_replaces_stale_hint_with_generated(monkeypatch, tmp_path):
+    import io
+    from unittest.mock import patch
+    import skill_route_hints
+
+    monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
+    skill_route_hints.save_skill_hint(
+        "claude",
+        {
+            "source": "test",
+            "skill_candidate": "repo-triage",
+            "suggested_class": "standard",
+            "confidence": 0.9,
+            "prompt_hash": "not-current",
+        },
+        cwd=os.getcwd(),
+    )
+
+    with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+        rc = wrapper._handle_diag(["diag", "skills", "inspect", "cache", "misses"])
+    payload = json.loads(stdout.getvalue())
+
+    assert rc == 0
+    assert payload["reason"] == "generated"
+    assert payload["used_generated_hint"] is True
+    assert payload["hint"]["skill_candidate"] == "cache-telemetry-audit"
 
 
 def test_handle_diag_chains_prints_json(monkeypatch, tmp_path):

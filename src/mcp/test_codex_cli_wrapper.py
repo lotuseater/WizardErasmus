@@ -752,6 +752,24 @@ def test_inject_codex_route_args_lowers_effort_for_safe_cheap_prompt(monkeypatch
     assert "gpt-5.4-mini" in rewritten
 
 
+def test_classify_task_route_deep_intent_overrides_safe_cheap_family():
+    route = codex_cli_wrapper.classify_task_route(
+        "debug the root cause and commit push the fix",
+        has_summary_context=True,
+    )
+    assert route["class"] == "deep"
+    assert route["reasons"] == ["deep-intent-guard"]
+
+
+def test_classify_task_route_deep_intent_overrides_implement_plan_family():
+    route = codex_cli_wrapper.classify_task_route(
+        "please implement the plan deeply across hooks and wrappers",
+        has_summary_context=True,
+    )
+    assert route["class"] == "deep"
+    assert route["reasons"] == ["deep-intent-guard"]
+
+
 def test_classify_task_route_uses_family_store_for_interrupted_continue():
     route = codex_cli_wrapper.classify_task_route(
         "please continue - conversation was interrupted",

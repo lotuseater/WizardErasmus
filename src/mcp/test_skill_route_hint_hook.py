@@ -31,6 +31,16 @@ def test_skill_route_hint_hook_writes_hint(tmp_path):
         {"prompt": "please inspect cache misses and token savings", "cwd": r"C:\Repo", "session_id": "s1"},
         {"CLAUDE_HOME": str(tmp_path)},
     )
+    assert result["stdout"].strip() == ""
+    hint_path = tmp_path / "wizard_sidecars" / "skill_hints" / "latest.json"
+    assert hint_path.is_file()
+
+
+def test_skill_route_hint_hook_debug_stdout_can_be_enabled(tmp_path):
+    result = _run_hook(
+        {"prompt": "please inspect cache misses and token savings", "cwd": r"C:\Repo", "session_id": "s1"},
+        {"CLAUDE_HOME": str(tmp_path), "WIZARD_HOOK_DEBUG_STDOUT": "1"},
+    )
     assert result["parsed"] is not None
     assert result["parsed"]["skill_hint_written"] is True
 

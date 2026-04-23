@@ -60,7 +60,7 @@ def main() -> int:
         "expires_at": now + 180,
     }
     written = save_route_hint(payload, cwd=cwd, session_id=session_id)
-    if written:
+    if written and os.environ.get("WIZARD_HOOK_DEBUG_STDOUT") == "1":
         print(json.dumps({"hint_written": True, "paths": written}, ensure_ascii=False))
     return 0
 

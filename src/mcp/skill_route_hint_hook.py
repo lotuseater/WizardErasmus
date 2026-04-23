@@ -32,7 +32,7 @@ def main() -> int:
     if not hint:
         return 0
     written = save_skill_hint("claude", hint, cwd=cwd, session_id=session_id)
-    if written:
+    if written and os.environ.get("WIZARD_HOOK_DEBUG_STDOUT") == "1":
         print(json.dumps({"skill_hint_written": True, "paths": written}, ensure_ascii=False))
     return 0
 

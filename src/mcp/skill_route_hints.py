@@ -29,6 +29,16 @@ SKILL_FAMILIES: tuple[dict[str, Any], ...] = (
         "aliases": ("verify", "test", "fix till works", "commit", "push", "end-to-end"),
     },
     {
+        "skill": "recent-commit-audit",
+        "class": "deep",
+        "aliases": ("recent commits", "previous commits", "review commits", "commit audit", "recent changes"),
+    },
+    {
+        "skill": "review-to-findings",
+        "class": "deep",
+        "aliases": ("review", "code review", "review changes", "review findings", "findings"),
+    },
+    {
         "skill": "cache-telemetry-audit",
         "class": "standard",
         "aliases": ("cache", "token saving", "tokens", "hit rate", "misses", "cache telemetry"),
@@ -79,6 +89,14 @@ def _prompt_hash(prompt: str) -> str:
     return hashlib.sha1((prompt or "").strip().encode("utf-8", errors="ignore")).hexdigest()
 
 
+def _phrase_in_prompt(alias: str, prompt_lower: str) -> bool:
+    alias_text = str(alias or "").strip().lower()
+    if not alias_text:
+        return False
+    pattern = rf"(?<!\w){re.escape(alias_text)}(?!\w)"
+    return re.search(pattern, prompt_lower) is not None
+
+
 def classify_skill_prompt(prompt: str) -> dict[str, Any]:
     prompt_tokens = _tokenize(prompt)
     prompt_lower = (prompt or "").lower()
@@ -96,7 +114,7 @@ def classify_skill_prompt(prompt: str) -> dict[str, Any]:
         for alias in family["aliases"]:
             alias_text = str(alias).lower()
             alias_tokens.update(_tokenize(alias_text))
-            if alias_text and alias_text in prompt_lower:
+            if _phrase_in_prompt(alias_text, prompt_lower):
                 phrase_score = max(phrase_score, 0.9 if " " in alias_text else 0.72)
                 phrase = alias_text
         lexical = 0.0

@@ -11,6 +11,23 @@ def test_classify_skill_prompt_detects_cache_audit():
     assert payload["confidence"] >= 0.55
 
 
+def test_classify_skill_prompt_detects_review_findings():
+    payload = hints.classify_skill_prompt("review all skills hooks wrappers changes again")
+    assert payload["skill"] == "review-to-findings"
+    assert payload["confidence"] >= 0.55
+
+
+def test_classify_skill_prompt_detects_recent_commit_audit():
+    payload = hints.classify_skill_prompt("review previous commits on these topics")
+    assert payload["skill"] == "recent-commit-audit"
+    assert payload["confidence"] >= 0.55
+
+
+def test_classify_skill_prompt_does_not_match_commit_inside_commits():
+    payload = hints.classify_skill_prompt("summarize previous commits briefly")
+    assert payload["skill"] != "verified-delivery"
+
+
 def test_save_and_load_skill_hint(monkeypatch, tmp_path):
     monkeypatch.setenv("CLAUDE_HOME", str(tmp_path))
     hint = hints.build_skill_hint("claude", "sync the Claude hook pack", cwd=r"C:\Repo", session_id="s1", source="test")

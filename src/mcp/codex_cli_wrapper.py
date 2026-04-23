@@ -832,6 +832,12 @@ def _chain_packets_block(summary: dict[str, Any]) -> str:
 
 
 def classify_task_route(prompt: str, *, has_summary_context: bool = False) -> dict[str, Any]:
+    if task_family_store.has_deep_intent(prompt):
+        return {
+            "class": "deep",
+            "reasons": ["deep-intent-guard"],
+            "has_summary_context": has_summary_context,
+        }
     family_match = task_family_store.classify_prompt(prompt, provider="codex")
     if family_match.get("family_id"):
         route_class = str(family_match.get("class") or "standard")

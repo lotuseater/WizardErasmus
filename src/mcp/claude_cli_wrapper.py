@@ -154,6 +154,8 @@ def _gemini_health() -> dict[str, Any]:
 
 
 def classify_route(prompt: str) -> dict[str, Any]:
+    if task_family_store.has_deep_intent(prompt):
+        return {"class": "deep", "reasons": ["deep-intent-guard"]}
     family_match = task_family_store.classify_prompt(prompt, provider="claude")
     if family_match.get("family_id"):
         return {
@@ -416,12 +418,18 @@ def diagnose_skills(prompt: str = "") -> dict[str, Any]:
     hint = load_latest_skill_hint("claude", cwd=current_cwd, session_id=current_session_id)
     valid, reason = skill_hint_valid(hint, cwd=current_cwd, prompt=prompt)
     generated = build_skill_hint("claude", prompt, cwd=current_cwd, session_id=current_session_id, source="diagnostic") if prompt else None
+    used_generated_hint = False
     if generated:
         save_skill_hint("claude", generated, cwd=current_cwd, session_id=current_session_id)
+        hint = generated
+        valid = True
+        reason = "generated"
+        used_generated_hint = True
     return {
         "hint": hint or {},
         "valid": valid,
         "reason": reason,
+        "used_generated_hint": used_generated_hint,
         "generated_for_prompt": generated or {},
     }
 
