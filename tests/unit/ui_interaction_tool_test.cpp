@@ -20,6 +20,8 @@
 namespace wizard::tools {
 namespace {
 
+using json = automation::json;
+
 class FakeAutomationBridge final : public automation::AutomationBridge {
 public:
     std::expected<json, std::string> findWindow(const std::string&) override {
@@ -133,6 +135,31 @@ TEST_F(UiInteractionToolShortcutTest, BrowserAndEditorShortcutsResolveToExpected
         {"calculator_clear", "{ESC}"},
         {"terminal_copy", "^+c"},
         {"terminal_prev_tab", "^+{TAB}"},
+        {"terminal_split_pane", "%+d"},
+        {"terminal_command_palette", "^+p"},
+        {"terminal_interrupt", "^c"},
+        {"terminal_enter", "{ENTER}"},
+        {"terminal_clear", "^l"},
+        {"terminal_select_all", "^a"},
+        {"terminal_history_prev", "{UP}"},
+        {"terminal_history_next", "{DOWN}"},
+        {"terminal_tab_complete", "{TAB}"},
+        {"powershell_copy", "^+c"},
+        {"powershell_paste", "^+v"},
+        {"powershell_find", "^+f"},
+        {"powershell_new_tab", "^+t"},
+        {"powershell_close_tab", "^+w"},
+        {"powershell_prev_tab", "^+{TAB}"},
+        {"powershell_next_tab", "^{TAB}"},
+        {"powershell_split_pane", "%+d"},
+        {"powershell_command_palette", "^+p"},
+        {"powershell_interrupt", "^c"},
+        {"powershell_enter", "{ENTER}"},
+        {"powershell_clear", "^l"},
+        {"powershell_select_all", "^a"},
+        {"powershell_history_prev", "{UP}"},
+        {"powershell_history_next", "{DOWN}"},
+        {"powershell_tab_complete", "{TAB}"},
         {"explorer_address_bar", "%d"},
         {"explorer_new_folder", "^+n"},
         {"explorer_new_window", "^n"},

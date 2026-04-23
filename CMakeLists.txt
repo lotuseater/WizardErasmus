@@ -118,6 +118,7 @@ if(BUILD_TESTS AND NOT WIZARD_BUILD_TEAM_APP_ONLY)
         tests/unit/session_test.cpp
         tests/unit/python_proxy_tools_test.cpp
         tests/unit/tool_dispatch_temp_test.cpp
+        tests/unit/ui_interaction_tool_test.cpp
         tests/unit/cognitive_engine_test.cpp
         tests/unit/htn_planner_test.cpp
         tests/unit/team_app_launch_args_test.cpp

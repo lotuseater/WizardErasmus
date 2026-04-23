@@ -32,6 +32,7 @@ def test_scenarios_include_browser_and_windows_apps():
     assert "calculator" in MODULE.SCENARIOS
     assert "paint" in MODULE.SCENARIOS
     assert "terminal" in MODULE.SCENARIOS
+    assert "team_app_powershell" in MODULE.SCENARIOS
     assert "explorer" in MODULE.SCENARIOS
     assert "vscode" in MODULE.SCENARIOS
     assert "instagram_publish" in MODULE.SCENARIOS
@@ -195,6 +196,7 @@ def test_wrapper_prompts_cover_notepadpp_paint_and_vscode():
     calculator_prompt = MODULE._wrapper_prompt_for_scenario("calculator")
     paint_prompt = MODULE._wrapper_prompt_for_scenario("paint")
     vscode_prompt = MODULE._wrapper_prompt_for_scenario("vscode")
+    team_app_ps_prompt = MODULE._wrapper_prompt_for_scenario("team_app_powershell")
 
     assert "Notepad++" in notepadpp_prompt
     assert "replacement smoke" in notepadpp_prompt
@@ -202,6 +204,7 @@ def test_wrapper_prompts_cover_notepadpp_paint_and_vscode():
     assert "Paint" in paint_prompt
     assert "draw a simple robot" in paint_prompt
     assert "VS Code" in vscode_prompt
+    assert "Team App PowerShell fallback" in team_app_ps_prompt
 
 
 def test_vscode_live_proof_uses_disposable_workspace_and_deep_helper_sequence(monkeypatch):
@@ -630,7 +633,19 @@ def test_generic_suite_contains_notepadpp_paint_and_vscode():
     assert "notepadpp" in MODULE.SUITES["generic"]
     assert "paint" in MODULE.SUITES["generic"]
     assert "vscode" in MODULE.SUITES["generic"]
+    assert "team_app_powershell" in MODULE.SUITES["generic"]
     assert "notepad" not in MODULE.SUITES["generic"]
+
+
+def test_team_app_powershell_scenario_uses_script_and_powershell_shortcut():
+    scenario = MODULE.SCENARIOS["team_app_powershell"]
+    launch_text = " ".join(scenario["launch"])
+
+    assert "team_app_ps.ps1" in launch_text
+    assert "-DryRun" in scenario["launch"]
+    assert "-SelfTest" in scenario["launch"]
+    assert scenario["send_shortcut"] == "powershell_clear"
+    assert "WindowsTerminal" in scenario["process_names"]
 
 
 def test_gmail_scenario_uses_default_profile_and_mail_domain():

@@ -134,6 +134,33 @@ SCENARIOS: dict[str, dict[str, Any]] = {
         "close_keys": "%{F4}",
         "process_names": ["WindowsTerminal", "wt", "powershell"],
     },
+    "team_app_powershell": {
+        "title": "Team App PowerShell Fallback Proof",
+        "suite": "generic",
+        "kind": "live",
+        "launch": [
+            "wt.exe",
+            "--title",
+            "Wizard Team App PowerShell Proof",
+            "powershell",
+            "-NoExit",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(REPO_ROOT / "scripts" / "team_app_ps.ps1"),
+            "-DryRun",
+            "-SelfTest",
+            "-Prompt",
+            "DAB visual proof task",
+        ],
+        "window_regex": r"Wizard Team App PowerShell Proof|Team App PowerShell|Windows Terminal",
+        "prefer_static_regex": True,
+        "navigation_target": "command_palette",
+        "send_shortcut": "powershell_clear",
+        "allowed_apps": ["Windows Terminal", "WindowsTerminal", "powershell"],
+        "close_keys": "%{F4}",
+        "process_names": ["WindowsTerminal", "wt", "powershell"],
+    },
     "explorer": {
         "title": "File Explorer Live Proof",
         "suite": "generic",
@@ -734,10 +761,16 @@ def _wait_for_window(title_regex: str, timeout_s: float = 15.0, *, config_overri
     deadline = time.time() + timeout_s
     last_error = ""
     while time.time() < deadline:
-        payload = _run_binary_tool("dab_find_window", {"title_regex": title_regex}, config_override=config_override)
+        try:
+            payload = _run_binary_tool("dab_find_window", {"title_regex": title_regex}, config_override=config_override)
+        except RuntimeError as exc:
+            last_error = str(exc)
+            time.sleep(0.5)
+            continue
         matches = payload.get("structured_data", {}).get("matches", [])
         if matches:
             return matches[0]
+        last_error = str(payload.get("error") or payload.get("content") or "")
         time.sleep(0.5)
     raise RuntimeError(f"Window not found for regex {title_regex!r}. Last error: {last_error}")
 
@@ -1592,8 +1625,9 @@ def _run_live_scenario(scenario_id: str, report_dir: Path) -> ScenarioResult:
     try:
         if scenario_id == "vscode":
             return _run_vscode_live(result, report_dir, config_override=config_override)
-        if scenario_id == "terminal":
+        if scenario_id in {"terminal", "team_app_powershell"}:
             _cleanup_named_windows(["WindowsTerminal", "powershell"], "Wizard DAB Proof")
+            _cleanup_named_windows(["WindowsTerminal", "powershell"], "Wizard Team App PowerShell Proof")
         if scenario_id == "browser":
             browser_cdp_port = _pick_free_tcp_port()
             result.notes.append(f"browser_cdp_port={browser_cdp_port}")
@@ -2140,6 +2174,12 @@ def _wrapper_prompt_for_scenario(scenario_id: str) -> str:
         )
     if scenario_id == "terminal":
         return "Inspect the visible terminal window titled Wizard DAB Proof and describe what is on screen now."
+    if scenario_id == "team_app_powershell":
+        return (
+            "Inspect the visible Team App PowerShell fallback terminal, verify it shows the dry-run "
+            "automation prefix and commands, use PowerShell/terminal shortcuts if useful, and describe "
+            "the visible fallback state."
+        )
     if scenario_id == "explorer":
         return "Inspect the visible File Explorer window opened to the docs folder, perform one benign navigation action, and tell me what changed on screen."
     if scenario_id == "vscode":
