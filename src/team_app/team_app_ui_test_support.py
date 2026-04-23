@@ -158,6 +158,7 @@ class GuiCheckpointRecorder:
         self.root = ensure_clean_dir(checkpoint_root_for(prefix) / test_name)
         self._index = 0
         self._retained = False
+        self._records: list[dict[str, Path | str]] = []
 
     def capture(self, label: str, *, controls: list[str] | None = None, note: str = "") -> Path:
         self._index += 1
@@ -212,7 +213,25 @@ class GuiCheckpointRecorder:
                 "controls": control_dump,
             },
         )
+        self._records.append(
+            {
+                "label": label,
+                "image_path": image_path,
+                "json_path": json_path,
+            }
+        )
         return image_path
+
+    @property
+    def records(self) -> list[dict[str, Path | str]]:
+        return list(self._records)
+
+    def load_records(self) -> list[dict]:
+        payloads: list[dict] = []
+        for record in self._records:
+            json_path = Path(str(record["json_path"]))
+            payloads.append(json.loads(json_path.read_text(encoding="utf-8")))
+        return payloads
 
     def finalize(self, *, success: bool) -> None:
         if success and not keep_checkpoint_artifacts():

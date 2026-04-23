@@ -5,11 +5,33 @@
 #include "launch_args.h"
 #include "platform_utils.h"
 
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <exception>
 #include <vector>
 
 #pragma comment(lib, "dbghelp.lib")
+
+namespace {
+
+void writeFatalLog(const std::string& message) {
+    const char* run_dir = std::getenv("WIZARD_TEAM_APP_RUN_ARTIFACT_DIR");
+    if (!run_dir || !*run_dir) {
+        return;
+    }
+    std::error_code ec;
+    const std::filesystem::path root = std::filesystem::u8path(run_dir);
+    std::filesystem::create_directories(root, ec);
+    std::ofstream out(root / "fatal_error.txt", std::ios::out | std::ios::trunc);
+    if (!out) {
+        return;
+    }
+    out << message << "\n";
+}
+
+} // namespace
 
 // Write a minidump so post-mortem debugging is possible.
 static LONG WINAPI unhandledExceptionFilter(EXCEPTION_POINTERS* ep) {
@@ -42,6 +64,7 @@ static LONG WINAPI unhandledExceptionFilter(EXCEPTION_POINTERS* ep) {
     msg += dump_path;
     msg += L"\n\nPlease report this.";
 
+    writeFatalLog("Unhandled exception filter triggered");
     MessageBoxW(nullptr, msg.c_str(), L"Wizard Team App - Crash", MB_OK | MB_ICONERROR);
     return EXCEPTION_EXECUTE_HANDLER;
 }
@@ -66,6 +89,7 @@ static void terminateHandler() {
     msg += std::wstring(what.begin(), what.end());
     msg += L"\n\nThis is the abort() crash. Please report this with the message above.";
 
+    writeFatalLog(std::string("std::terminate: ") + what);
     MessageBoxW(nullptr, msg.c_str(), L"Wizard Team App - terminate()", MB_OK | MB_ICONERROR);
 
     // Fall through to the OS default (will generate the crash dump via SEH filter above).
@@ -138,6 +162,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
         }
         return app.run(hInstance, nCmdShow);
     } catch (const std::exception& e) {
+        writeFatalLog(std::string("Unhandled exception: ") + e.what());
         std::wstring msg = L"Wizard Team App caught unhandled exception:\n\n";
         std::string what = e.what();
         msg += std::wstring(what.begin(), what.end());
@@ -145,6 +170,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
                      MB_OK | MB_ICONERROR);
         return 1;
     } catch (...) {
+        writeFatalLog("Unhandled unknown exception");
         MessageBoxW(nullptr, L"Wizard Team App caught unknown exception.",
                      L"Wizard Team App - Fatal Error", MB_OK | MB_ICONERROR);
         return 1;

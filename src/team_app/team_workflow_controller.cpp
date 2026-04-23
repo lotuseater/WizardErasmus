@@ -98,6 +98,56 @@ inline bool looksLikeRecoverableCodexExecArgvBug(std::string_view detail) {
     return shouldAutoRetryRecoverableCliExecFailure(detail);
 }
 
+bool looksLikeTrivialOpeningResponse(const std::string& response) {
+    const std::string lower = toLowerCopy(normalizeWhitespace(response));
+    static const std::vector<std::string> kOpeningMarkers = {
+        "starting ",
+        "first, i need to",
+        "first i need to",
+        "i need to understand",
+        "i will inspect",
+        "i'll inspect",
+        "i'm going to inspect",
+        "understand the existing codebase",
+        "understand the codebase structure",
+        "before i make changes",
+        "let me inspect",
+    };
+    for (const auto& marker : kOpeningMarkers) {
+        if (lower.find(marker) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool looksLikeConcreteOperationalCompletion(const std::string& response) {
+    const std::string lower = toLowerCopy(normalizeWhitespace(response));
+    static const std::vector<std::string> kCompletionMarkers = {
+        "completed",
+        "finished",
+        "verified",
+        "confirmed",
+        "sha256",
+        "hash",
+        "line count",
+        "last line",
+        "output",
+        "file",
+        "exists",
+        "created",
+        "wrote",
+        "pass",
+    };
+    int marker_hits = 0;
+    for (const auto& marker : kCompletionMarkers) {
+        if (lower.find(marker) != std::string::npos) {
+            ++marker_hits;
+        }
+    }
+    return marker_hits >= 2;
+}
+
 std::vector<std::string> activeWorkerIds(const TeamWorkflowState& state) {
     return workerIdsForCount(state.active_worker_count);
 }
@@ -1480,6 +1530,7 @@ void TeamWorkflowController::launchWorkerPlanning(const std::string& worker_id) 
         "You are " + promptIdentityForAgent(worker_id) + " inside Wizard Team App. "
         "Convert your assigned workstream into a bounded execution contract before implementation. "
         "This is not a separate approval ceremony: Team App will schedule the contract directly once it is structurally sound. "
+        "If Erasmus already gave you an exact command, output path, or numbered operational checklist, preserve that contract exactly and prefer direct execution over helper-task fan-out. "
         "If the work is narrow or mostly sequential, start with `EXECUTION_MODE: DIRECT` and include `Goal:`, `Dependencies:`, `Steps:`, and `Verification:` lines. "
         "If the work has real internal parallelism, start with `SUBWORKER_COUNT: <1-3>` and then provide that many concrete helper-task sections with headings `Subworker 1`, `Subworker 2`, and `Subworker 3` only as needed. "
         "Use helper tasks only when the work is independently parallelizable; otherwise keep ownership and execute directly. "
@@ -1636,6 +1687,7 @@ void TeamWorkflowController::launchWorkerExecution(const std::string& worker_id)
         "You are " + promptIdentityForAgent(worker_id) + " inside Wizard Team App. "
         "Execute your assignment directly in the target project instead of spawning subworkers. "
         "Finish the work end-to-end yourself, run the targeted verification needed to defend the result, and report only concrete completed outcomes. "
+        "When Erasmus already gave you exact commands, output paths, or expected file contents, follow that contract directly instead of broadening the task into exploratory repo work. "
         "If your plan names dependencies, complete the independent work first and clearly call out any remaining blocked step.\n\n"
         + buildOriginalTaskBlock(s_) + "\n\n"
         "Your assignment from Erasmus:\n" + it->second.assignment + "\n\n"
@@ -3066,6 +3118,24 @@ bool TeamWorkflowController::ensureSubplanReviewActive(const std::string& worker
         return false;
     }
 
+    const std::string workstream_status = workstreamLifecycleStatusForAgent(s_, worker_id);
+    const std::string task_status = taskLifecycleStatusForAgent(s_, worker_id);
+    const bool waiting_for_first_launch =
+        !delegate_->agentHasActiveOrPendingTurn(worker_id) &&
+        !hasPendingResume(worker_id) &&
+        !s_.completion_review_states.contains(worker_id) &&
+        !s_.last_completed_response.contains(worker_id) &&
+        (workstream_status.empty() ||
+         workstream_status == "ready" ||
+         workstream_status == "planning" ||
+         workstream_status == "needs_rework" ||
+         task_status == "ready" ||
+         task_status == "planning" ||
+         task_status == "needs_rework");
+    if (!waiting_for_first_launch) {
+        return false;
+    }
+
     scheduleExecutionWork("state_audit_scheduler_recovery");
     delegate_->onStateAuditIssue(
         "Recovered Worker Scheduling Transition",
@@ -3827,7 +3897,7 @@ bool TeamWorkflowController::clearNonBlockingLeaderPendingResumes() {
     return true;
 }
 
-bool TeamWorkflowController::repairInconsistentAgentStates(StateAuditTrigger) {
+bool TeamWorkflowController::repairInconsistentAgentStates(StateAuditTrigger trigger) {
     if (!delegate_) {
         return false;
     }
@@ -3960,10 +4030,10 @@ bool TeamWorkflowController::repairInconsistentAgentStates(StateAuditTrigger) {
         recovered = true;
     }
 
-    // Suspicious completion rollback: a worker flagged "finished" whose recorded
-    // final response is shorter than a trivial opening sentence almost certainly
-    // reflects a CLI crash mid-turn that the old agent_process path treated as
-    // success. Roll the worker back so leaders can redirect or re-run it.
+    // Suspicious completion rollback: only fire this repair on transition-time
+    // audits when the accepted response still looks like a truncated opening.
+    // Periodic live audits must not reopen genuinely completed operational work
+    // just because the worker summary is concise.
     //
     // Why: Worker 1 in the 2026-04-15 v1-module-plan run crashed (SIGABRT, exit
     // 134) after emitting only "Starting Worker 1 assignment. First, I need to
@@ -3978,73 +4048,79 @@ bool TeamWorkflowController::repairInconsistentAgentStates(StateAuditTrigger) {
     // follow-up turn extends them. We gate on: worker_finished=true AND a recorded
     // last_completed_response below the trivial-opening threshold AND the backing
     // workstream is accepted (confirming we've already propagated the fake win).
-    constexpr std::size_t kSuspiciousCompletionLengthThreshold = 300;
-    std::vector<std::string> suspicious_workers;
-    for (const auto& [worker_id, finished] : s_.worker_finished) {
-        if (!finished) continue;
-        auto lcr_it = s_.last_completed_response.find(worker_id);
-        if (lcr_it == s_.last_completed_response.end()) continue;
-        const std::string& response = lcr_it->second;
-        if (response.empty() || response.size() >= kSuspiciousCompletionLengthThreshold) {
-            continue;
+    if (trigger == StateAuditTrigger::Transition) {
+        constexpr std::size_t kSuspiciousCompletionLengthThreshold = 300;
+        std::vector<std::string> suspicious_workers;
+        for (const auto& [worker_id, finished] : s_.worker_finished) {
+            if (!finished) continue;
+            auto lcr_it = s_.last_completed_response.find(worker_id);
+            if (lcr_it == s_.last_completed_response.end()) continue;
+            const std::string& response = lcr_it->second;
+            if (response.empty() || response.size() >= kSuspiciousCompletionLengthThreshold) {
+                continue;
+            }
+            if (!looksLikeTrivialOpeningResponse(response) ||
+                looksLikeConcreteOperationalCompletion(response)) {
+                continue;
+            }
+            const std::string workstream_id = workstreamIdForAgent(worker_id);
+            auto ws_it = workstream_id.empty() ? s_.workstreams.end()
+                                               : s_.workstreams.find(workstream_id);
+            if (ws_it == s_.workstreams.end() || !ws_it->second.accepted) {
+                continue;
+            }
+            suspicious_workers.push_back(worker_id);
         }
-        const std::string workstream_id = workstreamIdForAgent(worker_id);
-        auto ws_it = workstream_id.empty() ? s_.workstreams.end()
-                                           : s_.workstreams.find(workstream_id);
-        if (ws_it == s_.workstreams.end() || !ws_it->second.accepted) {
-            continue;
-        }
-        suspicious_workers.push_back(worker_id);
-    }
-    for (const auto& worker_id : suspicious_workers) {
-        std::ostringstream detail;
-        const std::string& response = s_.last_completed_response[worker_id];
-        detail << "Rule: `" << stateAuditRuleCode(StateAuditRuleId::SuspiciousWorkerCompletion) << "`\n\n"
-               << "- Worker: `" << worker_id << "`\n"
-               << "- Recorded final response length: " << response.size() << " chars (threshold "
-               << kSuspiciousCompletionLengthThreshold << ")\n"
-               << "- Response excerpt: `" << tailExcerpt(normalizeWhitespace(response), 200) << "`\n"
-               << "- Reason: result is shorter than a trivial opening sentence; likely a mid-turn CLI crash surfaced as success.\n"
-               << "- Action: rolling back worker_finished and workstream acceptance so leaders can redirect.\n";
-        issues.push_back({
-            StateAuditRuleId::SuspiciousWorkerCompletion,
-            worker_id,
-            "Rolled back suspicious worker completion",
-            detail.str(),
-        });
+        for (const auto& worker_id : suspicious_workers) {
+            std::ostringstream detail;
+            const std::string& response = s_.last_completed_response[worker_id];
+            detail << "Rule: `" << stateAuditRuleCode(StateAuditRuleId::SuspiciousWorkerCompletion) << "`\n\n"
+                   << "- Worker: `" << worker_id << "`\n"
+                   << "- Recorded final response length: " << response.size() << " chars (threshold "
+                   << kSuspiciousCompletionLengthThreshold << ")\n"
+                   << "- Response excerpt: `" << tailExcerpt(normalizeWhitespace(response), 200) << "`\n"
+                   << "- Reason: accepted result still reads like a truncated opening instead of a real completion.\n"
+                   << "- Action: rolling back worker_finished and workstream acceptance so leaders can redirect.\n";
+            issues.push_back({
+                StateAuditRuleId::SuspiciousWorkerCompletion,
+                worker_id,
+                "Rolled back suspicious worker completion",
+                detail.str(),
+            });
 
-        s_.worker_finished[worker_id] = false;
-        s_.last_completed_response.erase(worker_id);
-        clearCompletionReviewTracking(s_, worker_id);
-        if (const auto workstream_id = workstreamIdForAgent(worker_id); !workstream_id.empty()) {
-            auto ws_it = s_.workstreams.find(workstream_id);
-            if (ws_it != s_.workstreams.end()) {
-                ws_it->second.accepted = false;
-                ws_it->second.ready_to_schedule = true;
-                ws_it->second.meta.status = "ready";
-                ws_it->second.meta.latest_rationale =
-                    "rolled back by SA-COMPLETION-001: previous result was partial (mid-turn crash)";
-                ws_it->second.meta.latest_reviewer_note.clear();
-                ws_it->second.meta.updated_tick = delegate_->currentTickMs();
+            s_.worker_finished[worker_id] = false;
+            s_.last_completed_response.erase(worker_id);
+            clearCompletionReviewTracking(s_, worker_id);
+            if (const auto workstream_id = workstreamIdForAgent(worker_id); !workstream_id.empty()) {
+                auto ws_it = s_.workstreams.find(workstream_id);
+                if (ws_it != s_.workstreams.end()) {
+                    ws_it->second.accepted = false;
+                    ws_it->second.ready_to_schedule = true;
+                    ws_it->second.meta.status = "ready";
+                    ws_it->second.meta.latest_rationale =
+                        "rolled back by SA-COMPLETION-001: accepted result still looked truncated";
+                    ws_it->second.meta.latest_reviewer_note.clear();
+                    ws_it->second.meta.updated_tick = delegate_->currentTickMs();
+                }
             }
-        }
-        auto subplan_it = s_.worker_subplan_states.find(worker_id);
-        if (subplan_it != s_.worker_subplan_states.end()) {
-            subplan_it->second.subworkers_launched = false;
-            subplan_it->second.synthesis_started = false;
-            subplan_it->second.active_review_round = 0;
-        }
-        if (const auto task_id = taskNodeIdForAgent(worker_id); !task_id.empty()) {
-            auto task_it = s_.task_nodes.find(task_id);
-            if (task_it != s_.task_nodes.end()) {
-                task_it->second.meta.status = "ready";
-                task_it->second.result.clear();
-                task_it->second.meta.updated_tick = delegate_->currentTickMs();
+            auto subplan_it = s_.worker_subplan_states.find(worker_id);
+            if (subplan_it != s_.worker_subplan_states.end()) {
+                subplan_it->second.subworkers_launched = false;
+                subplan_it->second.synthesis_started = false;
+                subplan_it->second.active_review_round = 0;
             }
+            if (const auto task_id = taskNodeIdForAgent(worker_id); !task_id.empty()) {
+                auto task_it = s_.task_nodes.find(task_id);
+                if (task_it != s_.task_nodes.end()) {
+                    task_it->second.meta.status = "ready";
+                    task_it->second.result.clear();
+                    task_it->second.meta.updated_tick = delegate_->currentTickMs();
+                }
+            }
+            updateAgentStatus(worker_id, "paused");
+            markRelevantSupervisorsDirty(worker_id);
+            recovered = true;
         }
-        updateAgentStatus(worker_id, "paused");
-        markRelevantSupervisorsDirty(worker_id);
-        recovered = true;
     }
 
     for (const auto& issue : issues) {

@@ -428,6 +428,7 @@ json normalizeConsoleSnapshotForUi(const json& snapshot) {
         "session_id",
         "default_provider",
         "active_provider_by_agent",
+        "last_completed_response_by_agent",
         "default_profile",
         "fenrus_launcher_selection",
         "fenrus_launcher_follows_shared_profile",
@@ -523,6 +524,68 @@ std::string jsonStringField(const json& payload,
         }
     }
     return {};
+}
+
+std::string jsonStringValueOr(const json& payload,
+                              std::string_view key,
+                              const std::string& fallback = std::string()) {
+    const auto it = payload.find(std::string(key));
+    if (it == payload.end()) {
+        return fallback;
+    }
+    if (it->is_string()) {
+        return trimCopy(it->get<std::string>());
+    }
+    if (it->is_boolean()) {
+        return it->get<bool>() ? "true" : "false";
+    }
+    if (it->is_number()) {
+        return it->dump();
+    }
+    return fallback;
+}
+
+bool jsonBoolValueOr(const json& payload,
+                     std::string_view key,
+                     bool fallback = false) {
+    const auto it = payload.find(std::string(key));
+    if (it == payload.end()) {
+        return fallback;
+    }
+    if (it->is_boolean()) {
+        return it->get<bool>();
+    }
+    if (it->is_number_integer() || it->is_number_unsigned()) {
+        return it->get<long long>() != 0;
+    }
+    if (it->is_string()) {
+        const std::string lowered = toLowerCopy(trimCopy(it->get<std::string>()));
+        if (lowered == "1" || lowered == "true" || lowered == "yes" || lowered == "on") {
+            return true;
+        }
+        if (lowered == "0" || lowered == "false" || lowered == "no" || lowered == "off") {
+            return false;
+        }
+    }
+    return fallback;
+}
+
+nlohmann::json jsonObjectValueOr(const json& payload,
+                                 std::string_view key) {
+    const auto it = payload.find(std::string(key));
+    if (it != payload.end() && it->is_object()) {
+        return *it;
+    }
+    return nlohmann::json::object();
+}
+
+nlohmann::json jsonArrayValueOr(const json& payload,
+                                std::string_view key) {
+    const auto it = payload.find(std::string(key));
+    if (it != payload.end() && it->is_array()) {
+        return *it;
+    }
+    return nlohmann::json::array();
 }
 
 std::optional<std::string> optionalJsonStringField(const json& payload,
@@ -3804,7 +3867,7 @@ void AppWindow::createTreeView(HWND parent, HINSTANCE hInst) {
 
 void AppWindow::createTabPanel(HWND parent, HINSTANCE hInst) {
     tab_ctrl_ = CreateWindowExW(0, WC_TABCONTROLW, L"",
-        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | TCS_OWNERDRAWFIXED,
         0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_TAB_CTRL), hInst, nullptr);
     enableDarkChrome(tab_ctrl_, L"");
     SendMessageW(tab_ctrl_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
@@ -3843,7 +3906,7 @@ void AppWindow::createTabPanel(HWND parent, HINSTANCE hInst) {
     SendMessageW(chat_send_, WM_SETFONT, reinterpret_cast<WPARAM>(font_bold_), TRUE);
 
     agent_tab_ctrl_ = CreateWindowExW(0, WC_TABCONTROLW, L"",
-        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_TABSTOP,
+        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_TABSTOP | TCS_OWNERDRAWFIXED,
         0, 0, 0, 0, parent, reinterpret_cast<HMENU>(IDC_AGENT_TAB_CTRL), hInst, nullptr);
     enableDarkChrome(agent_tab_ctrl_, L"");
     SendMessageW(agent_tab_ctrl_, WM_SETFONT, reinterpret_cast<WPARAM>(font_ui_), TRUE);
@@ -5591,7 +5654,10 @@ void AppWindow::pollRuntimeOutput() {
         if (agent_id.empty()) {
             return;
         }
-        if (selected_terminal_agent_id_ == agent_id || terminal_readable_cache_.contains(agent_id)) {
+        // Keep output polling cheap on the UI thread. Hidden terminals refresh on demand
+        // when the user selects them; eagerly rebuilding every cached terminal causes
+        // visible tab-switch lag during multi-worker runs.
+        if (selected_terminal_agent_id_ == agent_id) {
             updateReadableTerminalCache(agent_id);
         }
         if (selected_terminal_agent_id_ == agent_id && current_tab_ == 1) {
@@ -8069,7 +8135,6 @@ void AppWindow::pollConsoleSelectionSync() {
             result.value("response", nlohmann::json::object()).value("status", std::string{}) == "ok") {
             console_last_selected_agent_id_ = agent_id;
             console_last_selected_switch_to_terminal_ = switch_to_terminal;
-            console_force_ui_apply_ = true;
         } else if (!result.value("target_running", true) ||
                    (console_runtime_pid_ != 0 && !isProcessRunningPortable(console_runtime_pid_))) {
             console_runtime_connected_ = false;
@@ -8103,16 +8168,26 @@ void AppWindow::startConsoleInspectRequest() {
         return;
     }
 
-    const nlohmann::json inspect_request{
+    const bool include_chat = current_tab_ == 0 || console_last_chat_payload_.empty();
+    const bool include_summary =
+        current_tab_ == 2 || trimCopy(console_last_summary_text_).empty();
+    const bool include_terminals =
+        current_tab_ == 1 || remote_terminal_snapshots_.empty();
+
+    nlohmann::json inspect_request{
         {"cmd", "inspect"},
-        {"include_chat", true},
-        {"include_summary", true},
-        {"include_terminals", true},
+        {"include_chat", include_chat},
+        {"include_summary", include_summary},
+        {"include_session_preview", false},
+        {"include_terminals", include_terminals},
         {"snapshot_rev", console_snapshot_rev_},
         {"chat_rev", console_chat_rev_},
         {"summary_rev", console_summary_rev_},
         {"terminals_rev", console_terminals_rev_},
     };
+    if (include_terminals && !trimCopy(selected_terminal_agent_id_).empty()) {
+        inspect_request["terminal_agent_id"] = selected_terminal_agent_id_;
+    }
 
     console_inspect_inflight_ = true;
     auto promise = std::make_shared<std::promise<nlohmann::json>>();
@@ -8135,7 +8210,10 @@ void AppWindow::startConsoleInspectRequest() {
         result.ok = sendAutomationCommandToInstance(
             instance,
             inspect_request,
-            500,
+            static_cast<unsigned long>(
+                envUnsignedLongLongOrDefault(
+                    "WIZARD_TEAM_APP_CONSOLE_INSPECT_TIMEOUT_MS",
+                    1500ULL)),
             result.response,
             result.error);
         promise->set_value(nlohmann::json{
@@ -8318,9 +8396,10 @@ void AppWindow::flushPendingConsoleUiState(bool force) {
 }
 
 void AppWindow::applyConsoleSnapshot(const nlohmann::json& snapshot) {
-    wf_.phase = phaseFromLabel(snapshot.value("phase", std::string{}));
+    wf_.phase = phaseFromLabel(jsonStringValueOr(snapshot, "phase"));
     wf_.run_mode = teamRunModeFromComboIndex(comboIndexForTeamRunMode(wf_.run_mode));
-    const std::string remote_team_mode = toLowerCopy(snapshot.value("team_mode", std::string{}));
+    const std::string remote_team_mode =
+        toLowerCopy(jsonStringValueOr(snapshot, "team_mode"));
     if (remote_team_mode == "agent") {
         wf_.run_mode = TeamRunMode::Agent;
     } else if (remote_team_mode == "simple") {
@@ -8328,21 +8407,23 @@ void AppWindow::applyConsoleSnapshot(const nlohmann::json& snapshot) {
     } else if (remote_team_mode == "full") {
         wf_.run_mode = TeamRunMode::Full;
     }
-    wf_.current_task_utf8 = snapshot.value("task", std::string{});
-    wf_.project_scan_status = snapshot.value("project_scan_status", std::string{});
-    wf_.project_scan_error = snapshot.value("project_scan_error", std::string{});
-    wf_.project_summary = snapshot.value("project_summary", std::string{});
-    wf_.local_environment_note = snapshot.value("local_environment_note", std::string{});
-    wf_.session_title = snapshot.value("session_title", std::string{});
-    wf_.target_project_path = snapshot.value("project_path", wf_.target_project_path);
-    wf_.mcp_status = snapshot.value("mcp_status", std::string{});
-    wf_.mcp_detail = snapshot.value("mcp_detail", std::string{});
-    wf_.trust_status = snapshot.value("trust_status", std::string{});
-    wf_.pending_trust_project = snapshot.value("pending_trust_project", std::string{});
-    wf_.network_available = snapshot.value("network_available", wf_.network_available);
-    wf_.simple_execution_agent = snapshot.value("simple_execution_agent", std::string{});
-    wf_.simple_supervisor_agent = snapshot.value("simple_supervisor_agent", std::string{});
-    wf_.session_id = snapshot.value("session_id", wf_.session_id);
+    wf_.current_task_utf8 = jsonStringValueOr(snapshot, "task");
+    wf_.project_scan_status = jsonStringValueOr(snapshot, "project_scan_status");
+    wf_.project_scan_error = jsonStringValueOr(snapshot, "project_scan_error");
+    wf_.project_summary = jsonStringValueOr(snapshot, "project_summary");
+    wf_.local_environment_note = jsonStringValueOr(snapshot, "local_environment_note");
+    wf_.session_title = jsonStringValueOr(snapshot, "session_title");
+    wf_.target_project_path =
+        jsonStringValueOr(snapshot, "project_path", wf_.target_project_path);
+    wf_.mcp_status = jsonStringValueOr(snapshot, "mcp_status");
+    wf_.mcp_detail = jsonStringValueOr(snapshot, "mcp_detail");
+    wf_.trust_status = jsonStringValueOr(snapshot, "trust_status");
+    wf_.pending_trust_project = jsonStringValueOr(snapshot, "pending_trust_project");
+    wf_.network_available =
+        jsonBoolValueOr(snapshot, "network_available", wf_.network_available);
+    wf_.simple_execution_agent = jsonStringValueOr(snapshot, "simple_execution_agent");
+    wf_.simple_supervisor_agent = jsonStringValueOr(snapshot, "simple_supervisor_agent");
+    wf_.session_id = jsonStringValueOr(snapshot, "session_id", wf_.session_id);
     console_runtime_session_id_ = wf_.session_id;
 
     if (const auto it = snapshot.find("default_profile");
@@ -8350,14 +8431,14 @@ void AppWindow::applyConsoleSnapshot(const nlohmann::json& snapshot) {
         default_profile_ = launchProfileFromJson(*it);
     }
     const std::string fenrus_value =
-        toLowerCopy(snapshot.value("fenrus_launcher_selection", std::string("default")));
+        toLowerCopy(jsonStringValueOr(snapshot, "fenrus_launcher_selection", "default"));
     if (fenrus_value.empty() || fenrus_value == "default") {
         fenrus_launcher_override_.reset();
     } else {
         fenrus_launcher_override_ = launchPresetFromName(fenrus_value);
     }
     fenrus_launcher_sync_with_shared_profile_ =
-        snapshot.value("fenrus_launcher_follows_shared_profile", false);
+        jsonBoolValueOr(snapshot, "fenrus_launcher_follows_shared_profile", false);
 
     remote_status_reason_by_agent_.clear();
     remote_status_by_agent_.clear();
@@ -8374,6 +8455,15 @@ void AppWindow::applyConsoleSnapshot(const nlohmann::json& snapshot) {
         for (auto iter = it->begin(); iter != it->end(); ++iter) {
             if (iter.value().is_string()) {
                 remote_status_by_agent_[iter.key()] = iter.value().get<std::string>();
+            }
+        }
+    }
+    wf_.last_completed_response.clear();
+    if (const auto it = snapshot.find("last_completed_response_by_agent");
+        it != snapshot.end() && it->is_object()) {
+        for (auto iter = it->begin(); iter != it->end(); ++iter) {
+            if (iter.value().is_string()) {
+                wf_.last_completed_response[iter.key()] = iter.value().get<std::string>();
             }
         }
     }
@@ -8463,12 +8553,12 @@ void AppWindow::applyConsoleSnapshot(const nlohmann::json& snapshot) {
     }
 
     nlohmann::json profile_state = {
-        {"team_mode", snapshot.value("team_mode", std::string{})},
-        {"default_profile", snapshot.value("default_profile", nlohmann::json::object())},
+        {"team_mode", jsonStringValueOr(snapshot, "team_mode")},
+        {"default_profile", jsonObjectValueOr(snapshot, "default_profile")},
         {"fenrus_launcher_selection",
-         snapshot.value("fenrus_launcher_selection", std::string("default"))},
+         jsonStringValueOr(snapshot, "fenrus_launcher_selection", "default")},
         {"fenrus_launcher_follows_shared_profile",
-         snapshot.value("fenrus_launcher_follows_shared_profile", false)},
+         jsonBoolValueOr(snapshot, "fenrus_launcher_follows_shared_profile", false)},
     };
     const std::string profile_payload = profile_state.dump();
     if (profile_payload != console_last_applied_profile_payload_) {
@@ -8478,22 +8568,63 @@ void AppWindow::applyConsoleSnapshot(const nlohmann::json& snapshot) {
     refreshSessionTitleUi();
 
     suppress_console_selection_sync_ = true;
-    const std::string next_selected_agent =
-        snapshot.value("selected_agent", selected_agent_id_);
-    const std::string next_selected_terminal =
-        snapshot.value("selected_terminal_id", selected_terminal_agent_id_);
-    const bool next_show_low_signal =
-        snapshot.value("terminal_show_low_signal", terminal_show_low_signal_);
+    std::string next_selected_agent =
+        jsonStringValueOr(snapshot, "selected_agent", selected_agent_id_);
+    std::string next_selected_terminal =
+        jsonStringValueOr(snapshot, "selected_terminal_id", selected_terminal_agent_id_);
+    bool next_show_low_signal = terminal_show_low_signal_;
+    if (!console_wrapper_mode_) {
+        next_show_low_signal =
+            jsonBoolValueOr(snapshot,
+                            "terminal_show_low_signal",
+                            terminal_show_low_signal_);
+    }
+    const std::string desired_remote_selection =
+        console_selection_sync_dirty_ || console_selection_sync_inflight_
+            ? console_selection_sync_agent_id_
+            : console_last_selected_agent_id_;
+    const bool remote_matches_desired_selection =
+        !desired_remote_selection.empty() &&
+        trimCopy(next_selected_agent) == desired_remote_selection &&
+        trimCopy(next_selected_terminal) == desired_remote_selection;
+    const bool allow_remote_selection_apply =
+        trimCopy(selected_agent_id_).empty() ||
+        (console_force_ui_apply_ &&
+         (desired_remote_selection.empty() || remote_matches_desired_selection));
+    if (!allow_remote_selection_apply) {
+        next_selected_agent = selected_agent_id_;
+        next_selected_terminal = selected_terminal_agent_id_;
+    }
+    const bool selection_sync_pending =
+        console_selection_sync_dirty_ || console_selection_sync_inflight_;
+    const bool remote_matches_pending_selection =
+        !console_selection_sync_agent_id_.empty() &&
+        trimCopy(next_selected_agent) == console_selection_sync_agent_id_ &&
+        (!console_selection_sync_switch_to_terminal_ ||
+         trimCopy(next_selected_terminal) == console_selection_sync_agent_id_);
+    if (selection_sync_pending && !remote_matches_pending_selection) {
+        if (!trimCopy(selected_agent_id_).empty()) {
+            next_selected_agent = selected_agent_id_;
+        } else if (!console_selection_sync_agent_id_.empty()) {
+            next_selected_agent = console_selection_sync_agent_id_;
+        }
+        if (console_selection_sync_switch_to_terminal_ &&
+            !console_selection_sync_agent_id_.empty()) {
+            next_selected_terminal = console_selection_sync_agent_id_;
+        } else if (!trimCopy(selected_terminal_agent_id_).empty()) {
+            next_selected_terminal = selected_terminal_agent_id_;
+        }
+    }
     const std::string selection_payload = nlohmann::json{
         {"selected_agent", next_selected_agent},
         {"selected_terminal_id", next_selected_terminal},
         {"terminal_show_low_signal", next_show_low_signal},
     }.dump();
     const std::string tree_payload = nlohmann::json{
-        {"tree_agents", snapshot.value("tree_agents", nlohmann::json::array())},
-        {"agent_status_by_agent", snapshot.value("agent_status_by_agent", nlohmann::json::object())},
+        {"tree_agents", jsonArrayValueOr(snapshot, "tree_agents")},
+        {"agent_status_by_agent", jsonObjectValueOr(snapshot, "agent_status_by_agent")},
         {"agent_status_reason_by_agent",
-         snapshot.value("agent_status_reason_by_agent", nlohmann::json::object())},
+         jsonObjectValueOr(snapshot, "agent_status_reason_by_agent")},
     }.dump();
 
     selected_agent_id_ = next_selected_agent;
@@ -8505,7 +8636,9 @@ void AppWindow::applyConsoleSnapshot(const nlohmann::json& snapshot) {
         refreshTree();
         syncTerminalTabs();
         if (current_tab_ == 1) {
-            updateTerminalSelection(true);
+            // Tree/status updates arrive frequently while workers are active. Refresh the
+            // selected terminal in place instead of dropping back to a loading placeholder.
+            updateTerminalSelection(false);
         }
     }
     if (selection_payload != console_last_applied_selection_payload_) {
@@ -8515,7 +8648,7 @@ void AppWindow::applyConsoleSnapshot(const nlohmann::json& snapshot) {
     suppress_console_selection_sync_ = false;
     syncSingleAgentTerminalMirror();
 
-    const std::wstring phase_label = toWide(snapshot.value("phase", std::string("idle")));
+    const std::wstring phase_label = toWide(jsonStringValueOr(snapshot, "phase", "idle"));
     setStatusText(0, phase_label.empty() ? L"Console runtime connected" : phase_label);
 }
 
@@ -9754,20 +9887,13 @@ std::string AppWindow::buildWrapperShellSnapshot() const {
     snapshot["tree_agents"] = std::move(tree_agents);
     snapshot["tree_children_by_agent"] = std::move(tree_children_by_agent);
 
-    nlohmann::json inspection_state =
-        snapshot.value("inspection_state", nlohmann::json::object());
-    if (!inspection_state.is_object()) {
-        inspection_state = nlohmann::json::object();
-    }
+    nlohmann::json inspection_state = jsonObjectValueOr(snapshot, "inspection_state");
     inspection_state["snapshot_stale"] =
         console_snapshot_stale_ || !console_runtime_connected_;
     inspection_state["last_snapshot_tick"] = console_last_successful_sync_tick_;
     snapshot["inspection_state"] = inspection_state;
 
-    nlohmann::json health = snapshot.value("health", nlohmann::json::object());
-    if (!health.is_object()) {
-        health = nlohmann::json::object();
-    }
+    nlohmann::json health = jsonObjectValueOr(snapshot, "health");
     const std::size_t pending_resumes = wf_.pending_agent_resumes.size();
     for (const auto& [agent_id, _] : wf_.pending_agent_resumes) {
         snapshot["pending_resume_agents"].push_back(agent_id);
@@ -9778,10 +9904,7 @@ std::string AppWindow::buildWrapperShellSnapshot() const {
         console_snapshot_stale_ || !console_runtime_connected_;
     snapshot["health"] = health;
 
-    nlohmann::json task_state = snapshot.value("task_state", nlohmann::json::object());
-    if (!task_state.is_object()) {
-        task_state = nlohmann::json::object();
-    }
+    nlohmann::json task_state = jsonObjectValueOr(snapshot, "task_state");
     task_state["pending_resumes"] = pending_resumes;
     snapshot["task_state"] = task_state;
     snapshot["pending_resumes"] = pending_resumes;
@@ -11151,26 +11274,53 @@ nlohmann::json AppWindow::buildChatSnapshot() const {
 }
 
 SessionPreview AppWindow::buildSharedSessionPreview() const {
-    const std::string summary_text =
-        console_wrapper_mode_
-            ? console_summary_text_
-            : (trimCopy(wf_.recent_result_summary).empty() ? std::string{} : wf_.recent_result_summary);
-    return buildSessionPreview({
-        .wf = wf_,
-        .prompt_text = wf_.current_task_utf8,
-        .backend_label = console_wrapper_mode_ ? std::string("gui-wrapper") : std::string("gui"),
-        .summary_text = summary_text,
-        .selected_agent_id = selected_agent_id_,
-        .selected_terminal_agent_id = selected_terminal_agent_id_,
-        .terminal_show_low_signal = terminal_show_low_signal_,
-        .transcript_for_agent = [this](const std::string& agent_id) -> std::string {
-            if (console_wrapper_mode_) {
+    if (console_wrapper_mode_) {
+        const std::string cache_key = nlohmann::json{
+            {"snapshot", console_last_snapshot_payload_},
+            {"chat", console_last_chat_payload_},
+            {"terminals", console_last_terminals_payload_},
+            {"summary", console_summary_text_},
+            {"selected_agent_id", selected_agent_id_},
+            {"selected_terminal_agent_id", selected_terminal_agent_id_},
+            {"terminal_show_low_signal", terminal_show_low_signal_},
+        }.dump();
+        if (cache_key == shared_session_preview_cache_key_) {
+            return shared_session_preview_cache_;
+        }
+        shared_session_preview_cache_key_ = cache_key;
+        shared_session_preview_cache_ = buildSessionPreview({
+            .wf = wf_,
+            .prompt_text = wf_.current_task_utf8,
+            .backend_label = std::string("gui-wrapper"),
+            .summary_text = console_summary_text_,
+            .selected_agent_id = selected_agent_id_,
+            .selected_terminal_agent_id = selected_terminal_agent_id_,
+            .terminal_show_low_signal = terminal_show_low_signal_,
+            .transcript_for_agent = [this](const std::string& agent_id) -> std::string {
                 if (const auto it = remote_terminal_snapshots_.find(agent_id);
                     it != remote_terminal_snapshots_.end()) {
                     return it->second;
                 }
                 return {};
-            }
+            },
+            .provider_label_for_agent = [this](const std::string& agent_id) -> std::string {
+                return providerNameForAgent(agent_id, profileForAgent(agent_id));
+            },
+        });
+        shared_session_preview_json_cache_ = sessionPreviewToJson(shared_session_preview_cache_);
+        return shared_session_preview_cache_;
+    }
+    const std::string summary_text =
+        trimCopy(wf_.recent_result_summary).empty() ? std::string{} : wf_.recent_result_summary;
+    return buildSessionPreview({
+        .wf = wf_,
+        .prompt_text = wf_.current_task_utf8,
+        .backend_label = std::string("gui"),
+        .summary_text = summary_text,
+        .selected_agent_id = selected_agent_id_,
+        .selected_terminal_agent_id = selected_terminal_agent_id_,
+        .terminal_show_low_signal = terminal_show_low_signal_,
+        .transcript_for_agent = [this](const std::string& agent_id) -> std::string {
             return buildAgentTranscript(agent_id);
         },
         .provider_label_for_agent = [this](const std::string& agent_id) -> std::string {
@@ -11184,6 +11334,10 @@ std::string AppWindow::summaryTextUtf8() const {
 }
 
 nlohmann::json AppWindow::buildSessionPreviewSnapshot() const {
+    if (console_wrapper_mode_) {
+        (void)buildSharedSessionPreview();
+        return shared_session_preview_json_cache_;
+    }
     return sessionPreviewToJson(buildSharedSessionPreview());
 }
 

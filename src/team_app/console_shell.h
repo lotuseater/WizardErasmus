@@ -282,6 +282,10 @@ private:
 
     bool running_ = false;
     bool preview_dirty_ = true;
+    mutable bool chat_snapshot_dirty_ = true;
+    mutable nlohmann::json cached_chat_snapshot_ = nlohmann::json::array();
+    mutable SessionPreview cached_preview_;
+    mutable nlohmann::json cached_preview_json_ = nlohmann::json::object();
     unsigned long long last_visible_state_persist_tick_ = 0;
     bool recent_restore_fallback_scanned_ = false;
     bool terminal_mode_active_ = false;

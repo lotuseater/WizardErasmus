@@ -742,6 +742,9 @@ private:
     std::string console_last_applied_profile_payload_;
     std::string console_last_applied_tree_payload_;
     std::string console_last_applied_selection_payload_;
+    mutable std::string shared_session_preview_cache_key_;
+    mutable SessionPreview shared_session_preview_cache_;
+    mutable nlohmann::json shared_session_preview_json_cache_ = nlohmann::json::object();
     nlohmann::json console_last_snapshot_state_;
     nlohmann::json console_pending_snapshot_;
     nlohmann::json console_pending_chat_;

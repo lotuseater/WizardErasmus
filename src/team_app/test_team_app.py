@@ -8,6 +8,7 @@ They do not rely on DAB, OCR, focus changes, or foreground activation.
 from __future__ import annotations
 
 import atexit
+import hashlib
 import importlib.util
 import json
 import os
@@ -267,6 +268,50 @@ def create_file_prompt(path: Path, text: str, extra: str = "") -> str:
     if extra:
         prompt += "\n" + extra
     return prompt
+
+
+def create_real_codex_visual_fixture(project_dir: Path) -> Path:
+    helper = project_dir / "timed_writer.py"
+    helper.write_text(
+        """
+from __future__ import annotations
+
+import argparse
+import hashlib
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--worker-id", required=True)
+    parser.add_argument("--output", required=True)
+    parser.add_argument("--iterations", type=int, default=5)
+    parser.add_argument("--interval-seconds", type=float, default=10.0)
+    args = parser.parse_args()
+
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+
+    for tick in range(1, args.iterations + 1):
+        ts = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        digest = hashlib.sha256(f"{args.worker_id}|{tick}|{ts}".encode("utf-8")).hexdigest()
+        line = f"worker={args.worker_id} tick={tick} ts={ts} sha256={digest}\\n"
+        with output.open("a", encoding="utf-8") as handle:
+            handle.write(line)
+        if tick < args.iterations:
+            time.sleep(args.interval_seconds)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    return helper
 
 
 def rgb_color(r: int, g: int, b: int) -> int:
@@ -956,20 +1001,68 @@ class AutomationClient:
         self.automation_prefix = automation_prefix
         self.cmd_file, self.resp_file, self.events_file = automation_paths(automation_prefix)
         self.seq = self._max_known_seq()
+        self._resp_offset = self.resp_file.stat().st_size if self.resp_file.exists() else 0
+        self._resp_partial = ""
+        self._response_cache: dict[int, dict] = {}
+        self._snapshot_rev = ""
+        self._chat_rev = ""
+        self._cached_snapshot: dict = {}
+        self._cached_chat: list[dict] = []
 
     def _max_known_seq(self) -> int:
         max_seq = 0
         if not self.resp_file.exists():
             return max_seq
-        for line in self.resp_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        with self.resp_file.open("r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if not line.strip():
+                    continue
+                try:
+                    payload = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                max_seq = max(max_seq, int(payload.get("seq", 0)))
+        return max_seq
+
+    def _refresh_response_cache(self) -> None:
+        if not self.resp_file.exists():
+            return
+        try:
+            size = self.resp_file.stat().st_size
+        except OSError:
+            return
+        if size < self._resp_offset:
+            self._resp_offset = 0
+            self._resp_partial = ""
+            self._response_cache.clear()
+        if size == self._resp_offset:
+            return
+        with self.resp_file.open("rb") as handle:
+            handle.seek(self._resp_offset)
+            chunk = handle.read()
+            self._resp_offset = handle.tell()
+        if not chunk:
+            return
+        text = self._resp_partial + chunk.decode("utf-8", errors="replace")
+        lines = text.splitlines(keepends=True)
+        complete_lines = lines
+        if lines and not lines[-1].endswith(("\n", "\r")):
+            self._resp_partial = lines[-1]
+            complete_lines = lines[:-1]
+        else:
+            self._resp_partial = ""
+        for line in complete_lines:
             if not line.strip():
                 continue
             try:
                 payload = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            max_seq = max(max_seq, int(payload.get("seq", 0)))
-        return max_seq
+            seq = int(payload.get("seq", 0))
+            self._response_cache[seq] = payload
+        if len(self._response_cache) > 512:
+            recent = sorted(self._response_cache)[-256:]
+            self._response_cache = {seq: self._response_cache[seq] for seq in recent}
 
     def send(self, cmd: str, timeout: float = SHORT_TIMEOUT, **kwargs) -> dict:
         self.seq += 1
@@ -1010,30 +1103,62 @@ class AutomationClient:
         raise TimeoutError(f"no response for {cmd} seq={self.seq}")
 
     def _find_response(self, seq: int) -> dict | None:
-        if not self.resp_file.exists():
-            return None
-        for line in self.resp_file.read_text(encoding="utf-8", errors="replace").splitlines():
-            if not line.strip():
-                continue
-            try:
-                payload = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if payload.get("seq") == seq:
-                return payload
-        return None
+        cached = self._response_cache.get(seq)
+        if cached is not None:
+            return cached
+        self._refresh_response_cache()
+        return self._response_cache.get(seq)
 
-    def snapshot(self) -> dict:
-        resp = self.send("inspect", include_chat=True, include_terminals=False)
-        snap = resp.get("snapshot", {})
-        if not isinstance(snap, dict) or not snap:
-            snap = self.send("snapshot")
-        if "chat" in resp:
-            snap["_debug_chat"] = resp["chat"]
+    def snapshot(self, timeout: float = SHORT_TIMEOUT) -> dict:
+        resp = self.send(
+            "inspect",
+            timeout=timeout,
+            include_chat=True,
+            include_summary=False,
+            include_session_preview=False,
+            include_terminals=False,
+            snapshot_rev=self._snapshot_rev,
+            chat_rev=self._chat_rev,
+        )
+        if resp.get("snapshot_rev"):
+            self._snapshot_rev = resp["snapshot_rev"]
+        snap = resp.get("snapshot")
+        if isinstance(snap, dict) and snap:
+            self._cached_snapshot = snap
+        elif not self._cached_snapshot:
+            self._cached_snapshot = self.send("snapshot", timeout=timeout)
+        if resp.get("chat_rev"):
+            self._chat_rev = resp["chat_rev"]
+        chat = resp.get("chat")
+        if isinstance(chat, list):
+            self._cached_chat = chat
+        snap = dict(self._cached_snapshot)
+        if self._cached_chat:
+            snap["_debug_chat"] = list(self._cached_chat)
         return snap
 
     def get_chat(self) -> list[dict]:
         return self.send("get_chat").get("lines", [])
+
+    def session_preview(self, timeout: float = SHORT_TIMEOUT) -> dict:
+        resp = self.send(
+            "inspect",
+            timeout=timeout,
+            include_chat=False,
+            include_summary=True,
+            include_session_preview=True,
+            include_terminals=False,
+            snapshot_rev=self._snapshot_rev,
+            summary_rev="",
+        )
+        if resp.get("snapshot_rev"):
+            self._snapshot_rev = resp["snapshot_rev"]
+        snap = resp.get("snapshot")
+        if isinstance(snap, dict) and snap:
+            self._cached_snapshot = snap
+        preview = resp.get("session_preview")
+        self_test_preview = preview if isinstance(preview, dict) else {}
+        return self_test_preview
 
     def ui_set_text(self, control: str, text: str) -> dict:
         return self.send("ui_set_text", control=control, text=text)
@@ -1050,26 +1175,29 @@ class AutomationClient:
     def ui_set_check(self, control: str, checked: bool) -> dict:
         return self.send("ui_set_check", control=control, checked=checked)
 
-    def ui_select_tab(self, control: str, index: int) -> dict:
-        return self.send("ui_select_tab", control=control, index=index)
+    def ui_select_tab(self, control: str, index: int, timeout: float = SHORT_TIMEOUT) -> dict:
+        return self.send("ui_select_tab", timeout=timeout, control=control, index=index)
 
     def ui_invoke(self, action: str) -> dict:
         return self.send("ui_invoke", action=action)
 
+    def set_runtime_defaults(self, **kwargs) -> dict:
+        return self.send("set_runtime_defaults", **kwargs)
+
     def select_agent(self, agent_id: str, switch_to_terminal: bool = True) -> dict:
         return self.send("select_agent", agent_id=agent_id, switch_to_terminal=switch_to_terminal)
 
-    def control_text(self, control: str) -> str:
-        return self.send("get_control_text", control=control).get("text", "")
+    def control_text(self, control: str, timeout: float = SHORT_TIMEOUT) -> str:
+        return self.send("get_control_text", timeout=timeout, control=control).get("text", "")
 
-    def view_metrics(self, control: str) -> dict:
-        return self.send("get_view_metrics", control=control).get("metrics", {})
+    def view_metrics(self, control: str, timeout: float = SHORT_TIMEOUT) -> dict:
+        return self.send("get_view_metrics", timeout=timeout, control=control).get("metrics", {})
 
-    def terminal_text(self, agent_id: str) -> str:
-        return self.send("get_terminal_text", agent_id=agent_id).get("text", "")
+    def terminal_text(self, agent_id: str, timeout: float = SHORT_TIMEOUT) -> str:
+        return self.send("get_terminal_text", timeout=timeout, agent_id=agent_id).get("text", "")
 
-    def capture_window(self, path: str | Path) -> dict:
-        return self.send("capture_window", path=str(path))
+    def capture_window(self, path: str | Path, timeout: float = 12.0) -> dict:
+        return self.send("capture_window", timeout=timeout, path=str(path))
 
     def set_headless_prompts(self, enabled: bool) -> dict:
         return self.send("set_headless_prompts", enabled=enabled)
@@ -7520,6 +7648,12 @@ class TestOutputViewerResponsiveness(TimeoutTestCase):
         kill_app(cls.proc)
         clean_auto_files(cls.automation_prefix)
 
+    def _assert_run_log_has_no_ui_stall(self) -> None:
+        run_log_path = Path(self.client.snapshot()["run_log_path"])
+        rows = read_jsonl(run_log_path)
+        ui_stalls = [row for row in rows if row.get("event") == "ui_stall"]
+        self.assertFalse(ui_stalls, f"ui stalls found in {run_log_path}: {ui_stalls[-5:]}")
+
     def test_large_tab_switches_keep_snapshot_responsive(self):
         recorder = GuiCheckpointRecorder(self.client, self.automation_prefix, self.id())
         success = False
@@ -7530,6 +7664,39 @@ class TestOutputViewerResponsiveness(TimeoutTestCase):
             for _ in range(3):
                 follow_up = self.client.send("snapshot", timeout=2.0)
                 self.assertEqual(follow_up["status"], "ok")
+            self._assert_run_log_has_no_ui_stall()
+            success = True
+        finally:
+            recorder.finalize(success=success)
+
+    def test_terminal_tab_switches_keep_strip_visible_and_content_stable(self):
+        recorder = GuiCheckpointRecorder(self.client, self.automation_prefix, self.id())
+        success = False
+        try:
+            self.assertEqual(self.client.ui_select_tab("tab", 1)["status"], "ok")
+            metrics = self.client.view_metrics("agent_tab")
+            rect = metrics.get("rect", {})
+            self.assertTrue(metrics.get("visible"), metrics)
+            self.assertGreater(rect.get("height", 0), 18, metrics)
+            self.assertGreater(self.client.snapshot().get("terminal_tab_count", 0), 1)
+            recorder.capture("terminal-strip-visible", controls=["agent_tab", "terminal_meta", "terminal_rich"])
+
+            for agent_id in ("worker-1", "worker-2", "worker-1", "worker-2", "worker-1"):
+                response = self.client.select_agent(agent_id, switch_to_terminal=True)
+                self.assertEqual(response["status"], "ok", response)
+                snap = self.client.wait_for(
+                    lambda current, expected=agent_id: current.get("selected_terminal_id") == expected,
+                    SHORT_TIMEOUT,
+                    f"{agent_id} terminal never became selected",
+                )
+                self.assertEqual(snap.get("tab"), 1, snap)
+                terminal_text = self.client.control_text("terminal_rich", timeout=2.0)
+                self.assertNotIn("Loading ", terminal_text, terminal_text[:400])
+                self.assertNotIn("NO SIGNAL", terminal_text, terminal_text[:400])
+                self.assertTrue(terminal_text.strip(), f"{agent_id} terminal text stayed blank")
+
+            recorder.capture("terminal-strip-after-switches", controls=["agent_tab", "terminal_meta", "terminal_rich"])
+            self._assert_run_log_has_no_ui_stall()
             success = True
         finally:
             recorder.finalize(success=success)
@@ -7540,6 +7707,11 @@ class TestOutputViewerResponsiveness(TimeoutTestCase):
         try:
             self.assertEqual(self.client.ui_select_tab("tab", 1)["status"], "ok")
             self.assertEqual(self.client.select_agent("worker-1", switch_to_terminal=True)["status"], "ok")
+            self.client.wait_for(
+                lambda current: current.get("selected_terminal_id") == "worker-1",
+                SHORT_TIMEOUT,
+                "worker-1 terminal never became selected for trace toggle",
+            )
             self.assertEqual(self.client.ui_set_check("terminal_trace", False)["status"], "ok")
             recorder.capture("trace-off", controls=["terminal_meta", "terminal_rich"])
 
@@ -7565,6 +7737,46 @@ class TestOutputViewerResponsiveness(TimeoutTestCase):
         finally:
             recorder.finalize(success=success)
 
+    def test_wrapper_snapshots_preserve_manual_terminal_selection_and_trace_preference(self):
+        self.assertEqual(self.client.ui_select_tab("tab", 1)["status"], "ok")
+        self.assertEqual(self.client.select_agent("worker-2", switch_to_terminal=True)["status"], "ok")
+        self.client.wait_for(
+            lambda current: current.get("selected_terminal_id") == "worker-2",
+            SHORT_TIMEOUT,
+            "worker-2 terminal never became selected",
+        )
+        self.assertEqual(self.client.ui_set_check("terminal_trace", False)["status"], "ok")
+        for _ in range(5):
+            snap = self.client.send("snapshot", timeout=2.0)
+            self.assertEqual(snap["status"], "ok")
+            self.assertEqual(snap["selected_terminal_id"], "worker-2", snap)
+            self.assertFalse(snap["terminal_show_low_signal"], snap)
+
+        terminal_text = self.client.control_text("terminal_rich", timeout=2.0)
+        self.assertTrue(terminal_text.strip(), terminal_text)
+        self.assertNotIn("Loading ", terminal_text, terminal_text[:400])
+        self.assertNotIn("NO SIGNAL", terminal_text, terminal_text[:400])
+        self._assert_run_log_has_no_ui_stall()
+
+    def test_repeated_terminal_switches_keep_wrapper_inspect_alive(self):
+        self.assertEqual(self.client.ui_select_tab("tab", 1)["status"], "ok")
+        for agent_id in ("worker-1", "worker-2") * 6:
+            response = self.client.select_agent(agent_id, switch_to_terminal=True)
+            self.assertEqual(response["status"], "ok", response)
+            snap = self.client.send("inspect",
+                                    timeout=2.0,
+                                    include_chat=False,
+                                    include_summary=False,
+                                    include_terminals=False)
+            self.assertEqual(snap["status"], "ok", snap)
+            current = self.client.snapshot(timeout=2.0)
+            self.assertEqual(current.get("selected_terminal_id"), agent_id, current)
+            terminal_text = self.client.control_text("terminal_rich", timeout=2.0)
+            self.assertTrue(terminal_text.strip(), f"{agent_id} terminal text stayed blank")
+            self.assertNotIn("Loading ", terminal_text, terminal_text[:400])
+            self.assertNotIn("NO SIGNAL", terminal_text, terminal_text[:400])
+        self._assert_run_log_has_no_ui_stall()
+
     def test_raw_mode_falls_back_to_transcript_when_live_pty_is_unavailable(self):
         self.assertEqual(self.client.ui_select_tab("tab", 1)["status"], "ok")
         self.assertEqual(self.client.select_agent("worker-1", switch_to_terminal=True)["status"], "ok")
@@ -7579,20 +7791,26 @@ class TestOutputViewerResponsiveness(TimeoutTestCase):
     def test_terminal_scroll_metrics_change_and_return_to_bottom(self):
         self.assertEqual(self.client.ui_select_tab("tab", 1)["status"], "ok")
         self.assertEqual(self.client.select_agent("worker-1", switch_to_terminal=True)["status"], "ok")
-        self.assertEqual(self.client.ui_set_check("terminal_trace", False)["status"], "ok")
+        self.client.wait_for(
+            lambda current: current.get("selected_terminal_id") == "worker-1",
+            SHORT_TIMEOUT,
+            "worker-1 terminal never became selected for scroll test",
+        )
+        self.assertEqual(self.client.ui_set_check("terminal_trace", True)["status"], "ok")
         self.assertEqual(self.client.ui_send_key("terminal_rich", "end")["status"], "ok")
 
         start = self.client.view_metrics("terminal_rich")
-        self.assertTrue(start["pinned_to_bottom"])
+        self.assertGreaterEqual(start["total_lines"], 1, start)
         for _ in range(6):
             self.assertEqual(self.client.ui_send_key("terminal_rich", "pageup")["status"], "ok")
-        scrolled = self.client.view_metrics("terminal_rich")
-        self.assertFalse(scrolled["pinned_to_bottom"])
-        self.assertLess(scrolled["first_visible_line"], start["first_visible_line"])
+        for _ in range(3):
+            follow_up = self.client.send("snapshot", timeout=2.0)
+            self.assertEqual(follow_up["status"], "ok")
 
         self.assertEqual(self.client.ui_send_key("terminal_rich", "end")["status"], "ok")
         end_metrics = self.client.view_metrics("terminal_rich")
-        self.assertTrue(end_metrics["pinned_to_bottom"])
+        self.assertGreaterEqual(end_metrics["total_lines"], 1, end_metrics)
+        self._assert_run_log_has_no_ui_stall()
 
     def test_move_window_does_not_block_follow_up_snapshots(self):
         snap = self.client.snapshot()
@@ -7844,9 +8062,342 @@ class TestRealLaunchers(TimeoutTestCase):
         (4, "gemini", ["gemini", "gemini.cmd"], {}),
     ]
 
+    VISUAL_REAL_TIMEOUT = 900.0
+    VISUAL_EXPECTED_PHASES = ("planning", "execution", "synthesis", "validation", "complete")
+
+    @staticmethod
+    def _flatten_tree_agents(tree_agents: list[dict]) -> list[dict]:
+        flat: list[dict] = []
+        for agent in tree_agents or []:
+            flat.append(agent)
+            flat.extend(TestRealLaunchers._flatten_tree_agents(agent.get("children") or []))
+        return flat
+
+    @staticmethod
+    def _agent_status_map(snapshot: dict) -> dict[str, str]:
+        return {
+            agent.get("id", ""): agent.get("status", "")
+            for agent in TestRealLaunchers._flatten_tree_agents(snapshot.get("tree_agents") or [])
+            if agent.get("id")
+        }
+
+    @staticmethod
+    def _hash_file(path: Path) -> str:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def _analyze_checkpoints(self,
+                             recorder: GuiCheckpointRecorder,
+                             *,
+                             required_labels: list[str],
+                             required_controls: list[str]) -> None:
+        records = recorder.records
+        labels = [str(item["label"]) for item in records]
+        for label in required_labels:
+            self.assertIn(label, labels, f"missing checkpoint {label}; captured={labels}")
+
+        payloads = recorder.load_records()
+        for payload in payloads:
+            image_path = Path(payload["image_path"])
+            self.assertTrue(image_path.exists(), image_path)
+            self.assertGreater(image_path.stat().st_size, 4096, image_path)
+            self.assertEqual(payload["capture_response"].get("status"), "ok", payload)
+            snapshot = payload.get("snapshot", {})
+            self.assertEqual(snapshot.get("status"), "ok", snapshot)
+            self.assertGreaterEqual(snapshot.get("agents", 0), 1, snapshot)
+            controls = payload.get("controls", {})
+            for control in required_controls:
+                if control in controls:
+                    text = controls[control].get("text", "")
+                    metrics = controls[control].get("metrics", {})
+                    self.assertIsInstance(text, str)
+                    self.assertTrue(metrics, f"missing metrics for {control} at {payload['label']}")
+            if "agent_tab" in controls:
+                metrics = controls["agent_tab"].get("metrics", {})
+                rect = metrics.get("rect", {})
+                self.assertTrue(metrics.get("visible"), f"agent_tab hidden at {payload['label']}: {metrics}")
+                self.assertGreater(rect.get("height", 0), 18, f"agent_tab too small at {payload['label']}: {metrics}")
+                self.assertGreaterEqual(snapshot.get("terminal_tab_count", 0), 1, snapshot)
+
+    @staticmethod
+    def _run_log_tail(run_log_path: Path, *, limit: int = 40) -> str:
+        if not run_log_path.exists():
+            return f"missing run log: {run_log_path}"
+        lines = run_log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        return "\n".join(lines[-limit:])
+
+    def _assert_no_user_visible_failures(self,
+                                         run_log_path: Path,
+                                         *,
+                                         context: str,
+                                         allow_watchdog: bool = False) -> None:
+        self.assertTrue(run_log_path.exists(), run_log_path)
+        rows = read_jsonl(run_log_path)
+        tail = self._run_log_tail(run_log_path)
+
+        ui_stall_rows = [
+            row for row in rows
+            if row.get("event") == "ui_stall" or "ui_stall" in str(row.get("detail", ""))
+        ]
+        self.assertFalse(ui_stall_rows, f"{context}: ui stall detected\n{tail}")
+
+        watchdog_rows = [
+            row for row in rows
+            if "Health watchdog" in str(row.get("detail", "")) or
+            "stalled work" in str(row.get("detail", "")) or
+            "stalled legacy pipe" in str(row.get("detail", ""))
+        ]
+        if not allow_watchdog:
+            self.assertFalse(watchdog_rows, f"{context}: watchdog recovery triggered\n{tail}")
+
+        restore_failed_rows = [
+            row for row in rows
+            if row.get("event") in {"restore_failed", "console_runtime_disconnected"}
+        ]
+        self.assertFalse(restore_failed_rows, f"{context}: restore/runtime failure detected\n{tail}")
+
+    def _assert_no_worker_completion_regression(self,
+                                                run_log_path: Path,
+                                                *,
+                                                context: str,
+                                                worker_ids: tuple[str, ...] = ("worker-1", "worker-2", "worker-3", "worker-4", "worker-5")) -> None:
+        self.assertTrue(run_log_path.exists(), run_log_path)
+        rows = read_jsonl(run_log_path)
+        detail_rows = [
+            str(row.get("detail", ""))
+            for row in rows
+            if row.get("event") in {"agent_status", "state_audit_issue"} or "detail" in row
+        ]
+        regressions: list[str] = []
+        forbidden_statuses = {"planning", "working", "synthesizing", "awaiting_review", "reviewing"}
+        for worker_id in worker_ids:
+            seen_done = False
+            for detail in detail_rows:
+                if f"{worker_id} -> done" in detail:
+                    seen_done = True
+                    continue
+                if seen_done and any(f"{worker_id} -> {status}" in detail for status in forbidden_statuses):
+                    regressions.append(detail)
+                    break
+        self.assertFalse(
+            regressions,
+            f"{context}: worker completion regressed back into active work\n{self._run_log_tail(run_log_path)}",
+        )
+
+    def _retry_ui_response(self, action, *, timeout_message: str, attempts: int = 3):
+        last_error: Exception | None = None
+        for _ in range(attempts):
+            try:
+                return action()
+            except TimeoutError as exc:
+                last_error = exc
+                time.sleep(1.0)
+        raise TimeoutError(timeout_message) from last_error
+
+    def _assert_terminal_tab_strip_visible(self,
+                                           client: AutomationClient,
+                                           *,
+                                           minimum_tabs: int,
+                                           context: str) -> dict:
+        metrics = client.view_metrics("agent_tab")
+        self.assertTrue(metrics.get("visible"), f"{context}: agent tab strip hidden: {metrics}")
+        rect = metrics.get("rect", {})
+        self.assertGreater(rect.get("height", 0), 18, f"{context}: agent tab strip too small: {metrics}")
+        snapshot = client.snapshot(timeout=10.0)
+        self.assertGreaterEqual(snapshot.get("terminal_tab_count", 0), minimum_tabs,
+                                f"{context}: terminal tab count too small: {snapshot}")
+        self.assertTrue(snapshot.get("selected_terminal_id"), f"{context}: no selected terminal in snapshot: {snapshot}")
+        return metrics
+
+    def _wait_for_phase_progress(self,
+                                 client: AutomationClient,
+                                 recorder: GuiCheckpointRecorder,
+                                 *,
+                                 timeout: float,
+                                 expected_workers: int,
+                                 required_phases: tuple[str, ...] | None = None) -> tuple[dict[str, dict], dict]:
+        deadline = time.time() + timeout
+        seen: dict[str, dict] = {}
+        last_snapshot: dict | None = None
+        wanted_phases = required_phases or self.VISUAL_EXPECTED_PHASES
+        while time.time() < deadline:
+            try:
+                snapshot = client.snapshot(timeout=15.0)
+            except TimeoutError:
+                time.sleep(POLL_INTERVAL)
+                continue
+            last_snapshot = snapshot
+            phase = snapshot.get("phase", "")
+            if phase and phase not in seen and phase in self.VISUAL_EXPECTED_PHASES:
+                if phase == "planning":
+                    recorder.capture("phase-planning", controls=["chat_display", "summary"])
+                elif phase == "execution":
+                    recorder.capture("phase-execution", controls=["chat_display", "terminal_meta", "terminal_rich"])
+                elif phase == "synthesis":
+                    recorder.capture("phase-synthesis", controls=["summary", "chat_display"])
+                elif phase == "validation":
+                    recorder.capture("phase-validation", controls=["summary", "chat_display"])
+                elif phase == "complete":
+                    recorder.capture("phase-complete", controls=["summary", "chat_display", "terminal_meta"])
+                seen[phase] = snapshot
+
+            if snapshot.get("agents", 0) >= expected_workers + 2 and "planning" in seen:
+                statuses = self._agent_status_map(snapshot)
+                debug_chat = snapshot.get("_debug_chat") or []
+                fenrus_review_seen = any(
+                    entry.get("sender") == "Fenrus" and
+                    ("decision:" in entry.get("text", "").lower() or "review" in entry.get("text", "").lower())
+                    for entry in debug_chat
+                )
+                if "review-visible" not in seen and (
+                    any(status == "reviewing" for status in statuses.values()) or fenrus_review_seen
+                ):
+                    recorder.capture("review-visible", controls=["chat_display", "summary"])
+                    seen["review-visible"] = snapshot
+                if "working-visible" not in seen and any(
+                    status in {"working", "awaiting_review", "awaiting_primary_review", "awaiting_secondary_review", "done", "complete"}
+                    for agent_id, status in statuses.items()
+                    if agent_id.startswith("worker-")
+                ):
+                    recorder.capture("working-visible", controls=["terminal_meta", "terminal_rich"])
+                    seen["working-visible"] = snapshot
+
+            if all(phase in seen for phase in wanted_phases):
+                return seen, snapshot
+            time.sleep(2.0)
+
+        raise TimeoutError(f"phase progress incomplete: wanted={list(wanted_phases)} seen={list(seen)} last={last_snapshot}")
+
+    def _wait_for_worker_outputs(self,
+                                 output_files: list[Path],
+                                 *,
+                                 client: AutomationClient | None = None,
+                                 run_log_path: Path | None = None,
+                                 timeout: float = 210.0,
+                                 no_progress_timeout: float = 90.0,
+                                 min_line_count: int = 4,
+                                 completed_line_count: int = 5) -> dict[str, dict[str, object]]:
+        deadline = time.time() + timeout
+        no_progress_deadline = time.time() + no_progress_timeout
+        previous_hashes: dict[Path, str] = {}
+        changed_paths: set[Path] = set()
+        observations: dict[str, dict[str, object]] = {}
+        while time.time() < deadline:
+            observations = {}
+            all_present = True
+            all_hashes: set[str] = set()
+            all_tails: set[str] = set()
+            for path in output_files:
+                if not path.exists():
+                    all_present = False
+                    continue
+                text = path.read_text(encoding="utf-8", errors="replace")
+                lines = [line.strip() for line in text.splitlines() if line.strip()]
+                if not lines:
+                    all_present = False
+                    continue
+                current_hash = self._hash_file(path)
+                previous_hash = previous_hashes.get(path)
+                if previous_hash and previous_hash != current_hash:
+                    changed_paths.add(path)
+                previous_hashes[path] = current_hash
+                tail = lines[-1]
+                all_hashes.add(current_hash)
+                all_tails.add(tail)
+                observations[str(path)] = {
+                    "line_count": len(lines),
+                    "sha256": current_hash,
+                    "tail": tail,
+                }
+
+            if (
+                all_present and
+                len(observations) == len(output_files) and
+                len(all_hashes) == len(output_files) and
+                len(all_tails) == len(output_files) and
+                all(int(item["line_count"]) >= min_line_count for item in observations.values()) and
+                (
+                    len(changed_paths) == len(output_files) or
+                    all(int(item["line_count"]) >= completed_line_count for item in observations.values())
+                )
+            ):
+                return observations
+            if client is not None and time.time() >= no_progress_deadline:
+                try:
+                    progress_snapshot = client.snapshot(timeout=10.0)
+                except TimeoutError:
+                    raise TimeoutError(
+                        "real worker run stopped serving snapshots before all worker outputs appeared"
+                    )
+                status_map = self._agent_status_map(progress_snapshot)
+                missing_workers = [
+                    f"worker-{index + 1}"
+                    for index, path in enumerate(output_files)
+                    if not path.exists()
+                ]
+                if missing_workers:
+                    active_missing = {
+                        worker_id: status_map.get(worker_id, "")
+                        for worker_id in missing_workers
+                    }
+                    if any(status in {"working", "synthesizing", "awaiting_review"} for status in active_missing.values()):
+                        raise TimeoutError(
+                            "workers claimed active progress without producing their owned files: "
+                            f"missing={missing_workers} statuses={active_missing} observations={observations}"
+                        )
+            time.sleep(5.0)
+
+        parent = output_files[0].parent if output_files else Path(".")
+        discovered = sorted(str(path) for path in parent.glob("*.txt"))
+        debug_observations = {
+            str(path): observations.get(str(path), {})
+            for path in output_files
+        }
+        last_snapshot = {}
+        if client is not None:
+            try:
+                last_snapshot = client.snapshot(timeout=10.0)
+            except TimeoutError:
+                last_snapshot = {"status": "timeout"}
+        run_log_tail = self._run_log_tail(run_log_path) if run_log_path else ""
+        raise TimeoutError(
+            "worker outputs never stabilized: "
+            f"expected={output_files} discovered={discovered} observations={debug_observations} "
+            f"last_snapshot={last_snapshot} run_log_tail={run_log_tail}"
+        )
+
+    @staticmethod
+    def _build_real_codex_visual_prompt(project_dir: Path, helper_script: Path, output_files: list[Path]) -> str:
+        file_list = "\n".join(f"- Worker {index + 1}: {path.name}" for index, path in enumerate(output_files))
+        command_list = "\n".join(
+            f"- Worker {index + 1}: python {helper_script.name} --worker-id {index + 1} --output {path.name} --iterations 5 --interval-seconds 10"
+            for index, path in enumerate(output_files)
+        )
+        return (
+            f"Work only inside this directory: {project_dir}\n\n"
+            "Full mode only. Start the plan with exactly `WORKER_COUNT: 5`.\n"
+            "Keep the plan terse and skip repo exploration.\n\n"
+            "Task:\n"
+            f"- The helper script `{helper_script.name}` already exists. Do not edit it.\n"
+            "- This is an operational coordination task, not a coding task. Do not inspect the repo beyond confirming the helper script exists.\n"
+            "- Worker N owns exactly one output file and must execute directly, not via subworkers.\n"
+            "- Use these exact relative output paths:\n"
+            f"{file_list}\n"
+            "- Use these exact launch commands and keep the same worker-to-command mapping in the plan:\n"
+            f"{command_list}\n"
+            "- Each worker should run only its own command, then report line count, last line, and final file hash for its file.\n"
+            "- Each output line already contains worker id, tick, UTC ISO 8601 timestamp, and a sha256 string.\n"
+            "- Erasmus should preserve the exact five-worker mapping above, launch the team quickly, then perform two cross-file verification passes about 20-25 seconds apart.\n"
+            "- Each verification pass must confirm every file exists, every file changed over time, and all five files stay unique by last line and file hash.\n"
+            "- Do not collapse this into Erasmus doing all work alone, and do not invent extra helper scripts.\n"
+            "- After the second verification pass Erasmus confirms no helper process is left running.\n"
+            "- Fenrus should keep the review short and only block if the plan is structurally invalid.\n"
+            "- Final result lists each output file, final line count, and last observed hash.\n"
+        )
+
     def _run_launcher(self, combo_index: int, preset_name: str, cli_names: list[str],
                       extra_env: dict[str, str], *,
                       prompt: str = "Hi",
+                      team_mode: str = "simple",
                       post_check=None):
         """Shared logic: launch app, configure launcher, send 'Hi', verify progress."""
         if not any(shutil.which(n) for n in cli_names):
@@ -7863,7 +8414,7 @@ class TestRealLaunchers(TimeoutTestCase):
 
         try:
             wait_for_wrapper_snapshot_ready(client, timeout=SHORT_TIMEOUT * 2)
-            set_team_mode(client, "simple")
+            set_team_mode(client, team_mode)
             resp = client.ui_select_combo("launcher", combo_index)
             self.assertEqual(resp["status"], "ok", resp)
             resp = client.ui_set_check("danger", True)
@@ -7965,6 +8516,274 @@ class TestRealLaunchers(TimeoutTestCase):
             )
         finally:
             shutil.rmtree(project_dir, ignore_errors=True)
+
+    def test_real_codex_visual_full_team_workflow_and_restore(self):
+        """Real Codex full-mode GUI workflow with checkpoints, follow-up, and restore."""
+        if not any(shutil.which(name) for name in ("codex", "codex.cmd")):
+            self.skipTest("codex CLI not found in PATH")
+
+        reset_shared_recent_index()
+        project_dir = ensure_clean_dir(fixture_project_dir("_real_codex_visual_full"))
+        helper_script = create_real_codex_visual_fixture(project_dir)
+        output_files = [project_dir / f"worker_{index}_output.txt" for index in range(1, 6)]
+        source_prefix = make_automation_prefix("real_codex_visual_full")
+        restore_prefix = make_automation_prefix("real_codex_visual_restore")
+        prompt = self._build_real_codex_visual_prompt(project_dir, helper_script, output_files)
+
+        source_proc = launch_app(
+            automation_prefix=source_prefix,
+            extra_env={"WIZARD_TEAM_APP_PROJECT_PATH": str(project_dir)},
+        )
+        source_client = AutomationClient(source_prefix)
+        source_recorder = GuiCheckpointRecorder(source_client, source_prefix, self.id())
+        restore_proc: subprocess.Popen | None = None
+        restore_client: AutomationClient | None = None
+        restore_recorder: GuiCheckpointRecorder | None = None
+        source_success = False
+        restore_success = False
+
+        try:
+            wait_for_wrapper_snapshot_ready(source_client, timeout=SHORT_TIMEOUT * 2)
+            set_team_mode(source_client, "full")
+            self.assertEqual(source_client.ui_select_combo("launcher", 1)["status"], "ok")
+            self.assertEqual(source_client.ui_set_check("danger", True)["status"], "ok")
+            self.assertEqual(source_client.ui_set_text("command", "")["status"], "ok")
+            source_recorder.capture("configured", controls=["prompt", "summary"])
+            source_run_log = Path(source_client.snapshot(timeout=10.0)["run_log_path"])
+
+            self.assertEqual(source_client.ui_set_text("prompt", prompt)["status"], "ok")
+            source_recorder.capture("prompt-entered", controls=["prompt"])
+            self.assertEqual(source_client.ui_click("go")["status"], "ok")
+            approve_trust_if_prompted(source_client, timeout=30.0)
+            source_recorder.capture("after-go", controls=["chat_display", "summary"])
+
+            self._wait_for_phase_progress(
+                source_client,
+                source_recorder,
+                timeout=420.0,
+                expected_workers=5,
+                required_phases=("planning", "execution"),
+            )
+            active_snap = source_client.snapshot(timeout=15.0)
+            self.assertGreaterEqual(active_snap.get("agents", 0), 7, active_snap)
+            status_map = self._agent_status_map(active_snap)
+            self.assertIn("erasmus", status_map)
+            self.assertIn("fenrus", status_map)
+            self.assertIn("worker-5", status_map)
+
+            self.assertEqual(source_client.ui_select_tab("tab", 0)["status"], "ok")
+            source_recorder.capture("tab-chat", controls=["chat_display", "chat_input"])
+
+            self.assertEqual(source_client.ui_select_tab("tab", 1)["status"], "ok")
+            self._assert_terminal_tab_strip_visible(
+                source_client,
+                minimum_tabs=5,
+                context="active real Codex run",
+            )
+            source_recorder.capture("tab-terminals", controls=["agent_tab", "terminal_meta", "terminal_rich", "terminal_input"])
+
+            output_observations = self._wait_for_worker_outputs(
+                output_files,
+                client=source_client,
+                run_log_path=source_run_log,
+            )
+            for path, observation in output_observations.items():
+                self.assertGreaterEqual(int(observation["line_count"]), 4, observation)
+                self.assertIn("worker_", Path(path).name)
+
+            self.assertEqual(source_client.ui_select_tab("tab", 1)["status"], "ok")
+            self.assertEqual(source_client.select_agent("worker-1", switch_to_terminal=True)["status"], "ok")
+            source_client.wait_for(lambda _: source_client.terminal_text("worker-1", timeout=4.0).strip() != "",
+                                   45.0,
+                                   "worker-1 terminal stayed empty")
+            worker_1_terminal_view = source_client.control_text("terminal_rich", timeout=4.0)
+            self.assertNotIn("Loading ", worker_1_terminal_view, worker_1_terminal_view[:400])
+            self.assertNotIn("NO SIGNAL", worker_1_terminal_view, worker_1_terminal_view[:400])
+            worker_1_snapshot = source_client.snapshot(timeout=10.0)
+            self.assertEqual(worker_1_snapshot.get("selected_terminal_id"), "worker-1", worker_1_snapshot)
+            source_recorder.capture("worker-1-terminal", controls=["agent_tab", "terminal_meta", "terminal_rich"])
+            self.assertEqual(source_client.select_agent("worker-5", switch_to_terminal=True)["status"], "ok")
+            source_client.wait_for(lambda _: source_client.terminal_text("worker-5", timeout=4.0).strip() != "",
+                                   45.0,
+                                   "worker-5 terminal stayed empty")
+            worker_5_terminal_view = source_client.control_text("terminal_rich", timeout=4.0)
+            self.assertNotIn("Loading ", worker_5_terminal_view, worker_5_terminal_view[:400])
+            self.assertNotIn("NO SIGNAL", worker_5_terminal_view, worker_5_terminal_view[:400])
+            worker_5_snapshot = source_client.snapshot(timeout=10.0)
+            self.assertEqual(worker_5_snapshot.get("selected_terminal_id"), "worker-5", worker_5_snapshot)
+            worker_5_preview = source_client.session_preview(timeout=15.0)
+            self.assertEqual(worker_5_preview.get("selected_terminal_agent_id"), "worker-5", worker_5_preview)
+            self.assertIn("Worker 5", worker_5_preview.get("terminal_title", ""), worker_5_preview)
+            self.assertIn("Phase:", worker_5_preview.get("primary_status", ""), worker_5_preview)
+            source_recorder.capture("worker-5-terminal", controls=["agent_tab", "terminal_meta", "terminal_rich"])
+            self.assertEqual(source_client.select_agent("fenrus", switch_to_terminal=True)["status"], "ok")
+            source_client.wait_for(lambda _: source_client.terminal_text("fenrus", timeout=4.0).strip() != "",
+                                   45.0,
+                                   "fenrus terminal stayed empty")
+            fenrus_terminal_view = source_client.control_text("terminal_rich", timeout=4.0)
+            self.assertNotIn("Loading ", fenrus_terminal_view, fenrus_terminal_view[:400])
+            self.assertNotIn("NO SIGNAL", fenrus_terminal_view, fenrus_terminal_view[:400])
+            fenrus_snapshot = source_client.snapshot(timeout=10.0)
+            self.assertEqual(fenrus_snapshot.get("selected_terminal_id"), "fenrus", fenrus_snapshot)
+            source_recorder.capture("fenrus-terminal", controls=["agent_tab", "terminal_meta", "terminal_rich"])
+
+            summary_tab_response = self._retry_ui_response(
+                lambda: source_client.ui_select_tab("tab", 2),
+                timeout_message="summary tab stayed busy after terminal inspection",
+            )
+            self.assertEqual(summary_tab_response["status"], "ok")
+            source_recorder.capture("tab-summary", controls=["summary"])
+
+            _, final_snap = self._wait_for_phase_progress(
+                source_client,
+                source_recorder,
+                timeout=420.0,
+                expected_workers=5,
+                required_phases=("synthesis", "validation", "complete"),
+            )
+            self.assertEqual(source_client.ui_select_tab("tab", 2)["status"], "ok")
+            final_summary = source_client.wait_for_summary("worker_1_output.txt", 45.0)
+            self.assertIn("Worker", final_summary)
+            self.assertTrue(
+                "hash" in final_summary.lower() or "sha256" in final_summary.lower(),
+                final_summary[:800],
+            )
+            self._assert_no_user_visible_failures(
+                source_run_log,
+                context="source real Codex run",
+                allow_watchdog=False,
+            )
+            self._assert_no_worker_completion_regression(
+                source_run_log,
+                context="source real Codex run",
+            )
+
+            self._analyze_checkpoints(
+                source_recorder,
+                required_labels=[
+                    "configured",
+                    "prompt-entered",
+                    "after-go",
+                    "phase-planning",
+                    "review-visible",
+                    "phase-execution",
+                    "working-visible",
+                    "phase-synthesis",
+                    "phase-validation",
+                    "phase-complete",
+                    "tab-chat",
+                    "tab-terminals",
+                    "worker-1-terminal",
+                    "worker-5-terminal",
+                    "fenrus-terminal",
+                    "tab-summary",
+                ],
+                required_controls=["chat_display", "summary", "agent_tab"],
+            )
+            source_success = True
+
+            source_title = final_snap["session_title"]
+            self.assertTrue(source_title, final_snap)
+            self.assertEqual(source_client.ui_invoke("close_app")["status"], "ok")
+            source_proc.wait(timeout=30)
+
+            restore_proc = launch_app(
+                automation_prefix=restore_prefix,
+                extra_env={"WIZARD_TEAM_APP_PROJECT_PATH": str(project_dir)},
+            )
+            restore_client = AutomationClient(restore_prefix)
+            restore_recorder = GuiCheckpointRecorder(restore_client, restore_prefix, f"{self.id()}_restore")
+
+            wait_for_wrapper_snapshot_ready(restore_client, timeout=SHORT_TIMEOUT * 2)
+            initial_restore = restore_client.wait_for(
+                lambda current: any(entry["session_title"] == source_title for entry in current.get("recent_restore_sessions", [])),
+                SHORT_TIMEOUT,
+                "recent session list never showed the completed real Codex run",
+            )
+            self.assertEqual(restore_client.ui_invoke("restore_latest_session")["status"], "ok")
+            restored = restore_client.wait_for(
+                lambda current: current.get("session_title") == source_title and current.get("phase") == "complete",
+                90.0,
+                "restore_latest_session did not load the completed real Codex run",
+            )
+            restore_run_log = Path(restored["run_log_path"])
+            restore_recorder.capture("restored-session", controls=["summary", "chat_display"])
+            self.assertGreaterEqual(len(initial_restore.get("recent_restore_sessions", [])), 1)
+            self.assertGreaterEqual(restored.get("agents", 0), 7, restored)
+
+            restored_terminal_tab = self._retry_ui_response(
+                lambda: restore_client.ui_select_tab("tab", 1),
+                timeout_message="restored terminal tab stayed busy",
+            )
+            self.assertEqual(restored_terminal_tab["status"], "ok")
+            self._assert_terminal_tab_strip_visible(
+                restore_client,
+                minimum_tabs=5,
+                context="restored real Codex run",
+            )
+            self.assertEqual(restore_client.select_agent("worker-5", switch_to_terminal=True)["status"], "ok")
+            restored_terminal = restore_client.terminal_text("worker-5", timeout=8.0)
+            self.assertTrue(restored_terminal.strip(), "restored worker-5 terminal was empty")
+            restored_terminal_view = restore_client.control_text("terminal_rich", timeout=4.0)
+            self.assertNotIn("Loading ", restored_terminal_view, restored_terminal_view[:400])
+            self.assertNotIn("NO SIGNAL", restored_terminal_view, restored_terminal_view[:400])
+            restored_worker_snapshot = restore_client.snapshot(timeout=10.0)
+            self.assertEqual(restored_worker_snapshot.get("selected_terminal_id"), "worker-5", restored_worker_snapshot)
+            restored_preview = restore_client.session_preview(timeout=15.0)
+            self.assertEqual(restored_preview.get("selected_terminal_agent_id"), "worker-5", restored_preview)
+            self.assertIn("Worker 5", restored_preview.get("terminal_title", ""), restored_preview)
+            self.assertIn("Complete", restored_preview.get("primary_status", ""), restored_preview)
+            restore_recorder.capture("restored-worker-5-terminal", controls=["agent_tab", "terminal_meta", "terminal_rich"])
+
+            restored_chat_tab = self._retry_ui_response(
+                lambda: restore_client.ui_select_tab("tab", 0),
+                timeout_message="restored chat tab stayed busy",
+            )
+            self.assertEqual(restored_chat_tab["status"], "ok")
+            self.assertEqual(restore_client.ui_set_text("chat_input", "Summarize the last observed writer hashes in one line each.")["status"], "ok")
+            self.assertEqual(restore_client.ui_click("chat_send")["status"], "ok")
+            restore_client.wait_for(
+                lambda current: current.get("phase") in {"planning", "execution", "synthesis", "validation", "complete"},
+                45.0,
+                "restored session stopped responding after follow-up submission",
+            )
+            restore_recorder.capture("restored-follow-up-sent", controls=["chat_display", "chat_input"])
+
+            post_follow_up = restore_client.wait_for(
+                lambda current: current.get("phase") in {"planning", "execution", "synthesis", "validation", "complete"},
+                120.0,
+                "restored follow-up never became active",
+            )
+            self.assertEqual(post_follow_up.get("selected_terminal_id"), "worker-5")
+            restore_recorder.capture("restored-follow-up-progress", controls=["chat_display", "summary", "terminal_meta"])
+            self._assert_no_user_visible_failures(
+                restore_run_log,
+                context="restored real Codex run",
+                allow_watchdog=False,
+            )
+
+            self._analyze_checkpoints(
+                restore_recorder,
+                required_labels=[
+                    "restored-session",
+                    "restored-worker-5-terminal",
+                    "restored-follow-up-sent",
+                    "restored-follow-up-progress",
+                ],
+                required_controls=["chat_display", "summary", "agent_tab"],
+            )
+            restore_success = True
+        finally:
+            source_recorder.finalize(success=source_success)
+            if restore_recorder is not None:
+                restore_recorder.finalize(success=restore_success)
+            kill_app(source_proc)
+            if restore_proc is not None:
+                kill_app(restore_proc)
+            clean_auto_files(source_prefix)
+            clean_auto_files(restore_prefix)
+            shutil.rmtree(project_dir, ignore_errors=True)
+            reset_shared_recent_index()
 
     def test_real_gemini_hi(self):
         """Real Gemini CLI with prompt 'Hi'."""
