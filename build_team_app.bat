@@ -21,13 +21,21 @@ if "%PYTHON_BIN%"=="" (
 )
 
 echo === Rebuilding Wizard Team App and restoring closed sessions ===
+echo The rebuild helper will auto-clean and retry once if it detects a broken build tree.
 call %PYTHON_BIN% scripts\rebuild_team_app.py %*
 set "EXIT_CODE=%ERRORLEVEL%"
+
+if "%EXIT_CODE%"=="0" (
+    echo === Building Wizard bridge binary: wizard_erasmus.exe ===
+    cmake --build build --target wizard_erasmus
+    set "EXIT_CODE=%ERRORLEVEL%"
+)
+
 popd >nul
 
 if not "%EXIT_CODE%"=="0" (
     echo === BUILD FAILED ===
-    echo Check build\rebuild_team_app.log for details.
+    echo Check build\rebuild_team_app.log for Team App rebuild details.
     pause
 )
 exit /b %EXIT_CODE%
