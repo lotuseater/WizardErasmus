@@ -201,3 +201,52 @@ Relevant controls:
 - `WIZARD_TEAM_APP_SOFT_NUDGE_RUNTIME_MS`
 - `WIZARD_TEAM_APP_SOFT_NUDGE_COOLDOWN_MS`
 - `WIZARD_TEAM_APP_MAX_SOFT_NUDGES_WITHOUT_PROGRESS`
+
+## Claude V2 routing canary (2026-04-24)
+
+`ai_wrappers/claude_cli_wrapper_v2.py` is a byte-identical copy of the
+production Claude wrapper with three gated routing changes on top. Behavior
+under `WIZARD_CLAUDE_ROUTE_V2=1`:
+
+- Team-App orchestrator prompts (`^You are Wizard Erasmus…`, `WORKER_COUNT:`,
+  `Peer supervision note…`) route to Sonnet by default. Override with
+  `WIZARD_CLAUDE_ORCH_MODEL=haiku` (or any other model name the CLI accepts).
+- `cheap-candidate` prompts (`please continue`, `go on`) additionally get
+  `--model haiku` in addition to the existing `--effort low`. Production
+  currently sets effort only. Override with `WIZARD_CLAUDE_CHEAP_CANDIDATE_MODEL`.
+- `safe-cheap` (commit_message / summarize / diff) is unchanged from
+  production — the pattern is already correct, it just needs to actually
+  fire, which requires the wrapper to be on the invocation path.
+
+With the gate OFF (default), v2 is parity-tested against production across
+the prompt corpus in `ai_wrappers/test_claude_cli_wrapper_v2.py`.
+
+### Activating v2 in a Team App session
+
+The Team App resolves the Claude CLI via `discoverClaudeCliPathImpl` in
+`src/team_app/agent_process.cpp`. That function honors the `WIZARD_CLAUDE_CLI`
+env var as its first fallback, so activation is env-only, no C++ change:
+
+```powershell
+$env:WIZARD_CLAUDE_CLI = 'C:\Users\Oleh\Documents\GitHub\Wizard_Erasmus\ai_wrappers\shortcuts\claude_v2.cmd'
+$env:WIZARD_CLAUDE_ROUTE_V2 = '1'
+# launch the Team App from this shell so it inherits the env
+```
+
+The `.cmd` shim at `ai_wrappers/shortcuts/claude_v2.cmd` forwards to the v2
+wrapper via `py -3.14`. The wrapper itself resolves the real Claude binary
+through its existing `resolve_real_claude_executable()` chain
+(`WIZARD_CLAUDE_REAL_EXE` → PATH → `~/.local/bin/claude.exe`).
+
+Kill-switch: set `WIZARD_CLAUDE_ROUTE_V2=0` to keep the wrapper on the path
+but disable all V2 routing (falls back to production behavior). The gate is
+off by default so any shell that doesn't export the variable gets the
+unchanged production wrapper.
+
+### System-wide rollout (Phase E2 Stage 2 — NOT yet)
+
+Phase E2 Stage 2 in the plan doc copies this shim to `C:\Users\Oleh\bin\`
+as `claude.cmd` so it shadows the real `claude.exe` on PATH for every
+terminal invocation. Do not ship this until Phase D burn-in (≥3 Team App
+sessions with the env-gate on) is clean and Phase E2 Stage 1 (PowerShell
+`$PROFILE` function) has soaked for ≥2 work days.
