@@ -3,6 +3,7 @@
 
 #include "team_workflow_controller.h"
 #include "team_workflow_delegate.h"
+#include "managed_terminal_semantics.h"
 #include "team_types.h"
 
 #include "team_prompt_builder.h"
@@ -108,17 +109,6 @@ std::optional<int> parseLeadingInteger(std::string_view text) {
     } catch (...) {
         return std::nullopt;
     }
-}
-
-bool isManagedPromptBlockedState(std::string_view state) {
-    return state == "trust_prompt" ||
-           state == "sandbox_setup" ||
-           state == "permissions_prompt" ||
-           state == "generic_question";
-}
-
-bool isManagedPlanModeState(std::string_view state) {
-    return state == "plan_mode";
 }
 
 std::string stripCommandTokenDecorationsLocal(std::string value) {
@@ -6424,10 +6414,8 @@ void TeamWorkflowController::recoverStalledAgents() {
         };
         auto snap = delegate_->agentProcessSnapshot(agent_id);
         const auto managed = delegate_->agentManagedTerminalSnapshot(agent_id);
-        const bool managed_prompt_blocked =
-            managed.present && isManagedPromptBlockedState(managed.semantic_state);
-        const bool managed_plan_mode =
-            managed.present && isManagedPlanModeState(managed.semantic_state);
+        const bool managed_prompt_blocked = managedTerminalIsPromptBlocked(managed);
+        const bool managed_plan_mode = managedTerminalIsPlanMode(managed);
         if (!snap.exists || snap.is_done) {
             s_.agent_last_stall_recovery_tick.erase(agent_id);
             s_.agent_stall_output_size.erase(agent_id);

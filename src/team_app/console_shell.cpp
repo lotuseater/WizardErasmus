@@ -5,6 +5,7 @@
 #include "launch_profile_utils.h"
 #include "local_environment_note.h"
 #include "managed_terminal_registry.h"
+#include "managed_terminal_semantics.h"
 #include "platform_utils.h"
 #include "task_project_path.h"
 #include "team_prompt_builder.h"
@@ -35,53 +36,6 @@ namespace {
 constexpr unsigned long long kConsoleRestoreStatePersistIntervalMs = 60000ULL;
 constexpr std::string_view kActiveAwaitingResponseReason =
     "executing current turn; waiting on agent response";
-
-WorkflowDelegate::ManagedTerminalSnapshot managedTerminalSnapshotForAgent(
-    const nlohmann::json& managed,
-    const std::string& agent_id) {
-    WorkflowDelegate::ManagedTerminalSnapshot snapshot;
-    if (agent_id.empty() || !managed.is_array()) {
-        return snapshot;
-    }
-    for (const auto& entry : managed) {
-        if (!entry.is_object() || entry.value("agent_id", std::string{}) != agent_id) {
-            continue;
-        }
-        snapshot.present = true;
-        snapshot.managed_session_id = entry.value("managed_session_id", std::string{});
-        snapshot.provider = entry.value("provider", std::string{});
-        snapshot.semantic_state = entry.value("semantic_state", std::string{});
-        snapshot.state = entry.value("state", std::string{});
-        snapshot.last_text_source = entry.value("last_text_source", std::string{});
-        snapshot.last_delivery_mode = entry.value("last_delivery_mode", std::string{});
-        snapshot.last_no_focus_failure = entry.value("last_no_focus_failure", std::string{});
-        break;
-    }
-    return snapshot;
-}
-
-std::string managedTerminalReasonText(
-    const WorkflowDelegate::ManagedTerminalSnapshot& snapshot) {
-    const std::string provider = snapshot.provider.empty() ? "agent" : snapshot.provider;
-    const std::string provider_label =
-        provider == "codex" ? "Codex" : (provider == "claude" ? "Claude" : provider);
-    if (snapshot.semantic_state == "trust_prompt") {
-        return "waiting at " + provider_label + " trust prompt";
-    }
-    if (snapshot.semantic_state == "sandbox_setup") {
-        return "waiting at " + provider_label + " sandbox setup prompt";
-    }
-    if (snapshot.semantic_state == "permissions_prompt") {
-        return "waiting at " + provider_label + " permissions prompt";
-    }
-    if (snapshot.semantic_state == "generic_question") {
-        return "awaiting " + provider_label + " terminal question/approval";
-    }
-    if (snapshot.semantic_state == "plan_mode") {
-        return "stuck in " + provider_label + " plan mode";
-    }
-    return {};
-}
 
 std::string utf8PathString(const std::filesystem::path& path) {
     const std::u8string value = path.u8string();
@@ -3724,6 +3678,10 @@ bool ConsoleShell::agentNeedsRecoveryAttention(const std::string& agent_id) cons
         return false;
     }
     if (wf_.pending_agent_resumes.contains(agent_id)) {
+        return true;
+    }
+    const ManagedTerminalSnapshot managed = agentManagedTerminalSnapshot(agent_id);
+    if (managedTerminalNeedsRecoveryAttention(managed)) {
         return true;
     }
 
