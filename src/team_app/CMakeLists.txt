@@ -31,6 +31,7 @@ set(team_app_windows_sources
     main.cpp
     team_app.rc
     app_window.cpp
+    app_window_restore.cpp
     app_window_layout.cpp
     app_window_rendering.cpp
     app_window_followup.cpp
