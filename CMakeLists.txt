@@ -141,6 +141,7 @@ if(BUILD_TESTS AND NOT WIZARD_BUILD_TEAM_APP_ONLY)
             src/team_app/team_shell_preview.cpp
             src/team_app/team_prompt_builder.cpp
             src/team_app/team_workflow_controller.cpp
+            src/team_app/team_workflow_resume.cpp
             src/team_app/terminal_buffer.cpp
             src/team_app/validation_helpers.cpp
             tests/unit/team_app_automation_controller_test.cpp
@@ -161,6 +162,7 @@ if(BUILD_TESTS AND NOT WIZARD_BUILD_TEAM_APP_ONLY)
             tests/unit/team_shell_preview_test.cpp
             tests/unit/task_project_path_test.cpp
             tests/unit/team_workflow_controller_test.cpp
+            tests/unit/team_workflow_resume_test.cpp
             tests/unit/terminal_buffer_test.cpp
             tests/unit/validation_helpers_test.cpp
             tests/unit/team_app_launch_team_mode_test.cpp
