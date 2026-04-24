@@ -10910,10 +10910,13 @@ std::string AppWindow::buildWrapperShellSnapshot() const {
 
     std::vector<const TreeAgent*> flat_agents;
     flattenTreeAgents(wf_.tree_agents, flat_agents);
+    std::vector<std::string> agent_ids;
+    agent_ids.reserve(flat_agents.size());
     for (const TreeAgent* agent : flat_agents) {
         if (!agent) {
             continue;
         }
+        agent_ids.push_back(agent->id);
         if (!prefer_remote_runtime_state || !statuses.contains(agent->id)) {
             statuses[agent->id] = derivedVisibleStatus(agent->id);
         }
@@ -11015,6 +11018,8 @@ std::string AppWindow::buildWrapperShellSnapshot() const {
     snapshot["pending_resume_agents"] = nlohmann::json::array();
     snapshot["agent_status_by_agent"] = std::move(statuses);
     snapshot["agent_status_reason_by_agent"] = std::move(reasons);
+    snapshot["managed_terminal_by_agent"] =
+        buildManagedTerminalByAgent(buildManagedTerminalSnapshot(), agent_ids);
     snapshot["agent_approval_state_by_agent"] = std::move(approvals);
     snapshot["desired_launch_profile_by_agent"] = std::move(desired_profiles);
     snapshot["tree_agents"] = std::move(tree_agents);
@@ -11128,6 +11133,21 @@ std::string AppWindow::buildSnapshot() {
             return launchProfileToJson(profile);
         },
     });
+    nlohmann::json parsed = nlohmann::json::parse(snapshot, nullptr, false);
+    if (parsed.is_object()) {
+        std::vector<const TreeAgent*> flat_agents;
+        flattenTreeAgents(wf_.tree_agents, flat_agents);
+        std::vector<std::string> agent_ids;
+        agent_ids.reserve(flat_agents.size());
+        for (const TreeAgent* agent : flat_agents) {
+            if (agent) {
+                agent_ids.push_back(agent->id);
+            }
+        }
+        parsed["managed_terminal_by_agent"] =
+            buildManagedTerminalByAgent(buildManagedTerminalSnapshot(), agent_ids);
+        snapshot = parsed.dump();
+    }
     appendUiTraceTiming("snapshot_build", GetTickCount64() - start_tick);
     return snapshot;
 }
@@ -12514,6 +12534,7 @@ std::string AppWindow::buildSnapshotJson() {
 
 std::string AppWindow::buildLightweightSnapshotJson() {
     nlohmann::json snapshot = nlohmann::json::object();
+    std::vector<std::string> agent_ids;
 
     if (console_wrapper_mode_) {
         const auto nested_string = [&](std::string_view object_key,
@@ -12600,6 +12621,14 @@ std::string AppWindow::buildLightweightSnapshotJson() {
             snapshot = nlohmann::json::object();
         }
         snapshot = normalizeConsoleSnapshotForUi(snapshot);
+        std::function<void(const std::vector<TreeAgent>&)> append_agent_ids =
+            [&](const std::vector<TreeAgent>& agents) {
+                for (const auto& agent : agents) {
+                    agent_ids.push_back(agent.id);
+                    append_agent_ids(agent.children);
+                }
+            };
+        append_agent_ids(wf_.tree_agents);
         const nlohmann::json remote_statuses =
             jsonObjectValueOr(snapshot, "agent_status_by_agent");
         const auto visible_primary_worker_count = [&](const nlohmann::json& status_map,
@@ -12740,6 +12769,8 @@ std::string AppWindow::buildLightweightSnapshotJson() {
         task_state["pending_resumes"] = wf_.pending_agent_resumes.size();
         snapshot["task_state"] = std::move(task_state);
         snapshot["pending_resumes"] = wf_.pending_agent_resumes.size();
+        snapshot["managed_terminal_by_agent"] =
+            buildManagedTerminalByAgent(buildManagedTerminalSnapshot(), agent_ids);
         return snapshot.dump();
     }
 
@@ -12755,11 +12786,12 @@ std::string AppWindow::buildLightweightSnapshotJson() {
         if (!agent) {
             continue;
         }
+        agent_ids.push_back(agent->id);
         statuses[agent->id] = derivedVisibleStatus(agent->id);
         reasons[agent->id] = buildAgentStatusReason(agent->id);
     }
-    std::function<json(const TreeAgent&)> snapshot_tree_json =
-        [&](const TreeAgent& agent) -> json {
+        std::function<json(const TreeAgent&)> snapshot_tree_json =
+            [&](const TreeAgent& agent) -> json {
         json payload = {
             {"id", agent.id},
             {"label", wideToUtf8Local(agent.label)},
@@ -12772,10 +12804,10 @@ std::string AppWindow::buildLightweightSnapshotJson() {
         }
         return payload;
     };
-    for (const auto& root : wf_.tree_agents) {
-        tree_agents.push_back(snapshot_tree_json(root));
-        appendTreeChildrenByAgent(root, tree_children_by_agent);
-    }
+        for (const auto& root : wf_.tree_agents) {
+            tree_agents.push_back(snapshot_tree_json(root));
+            appendTreeChildrenByAgent(root, tree_children_by_agent);
+        }
     for (const auto& [agent_id, _] : wf_.pending_agent_resumes) {
         pending_resume_agents.push_back(agent_id);
     }
@@ -12810,6 +12842,8 @@ std::string AppWindow::buildLightweightSnapshotJson() {
     snapshot["pending_resume_agents"] = std::move(pending_resume_agents);
     snapshot["agent_status_by_agent"] = std::move(statuses);
     snapshot["agent_status_reason_by_agent"] = std::move(reasons);
+    snapshot["managed_terminal_by_agent"] =
+        buildManagedTerminalByAgent(buildManagedTerminalSnapshot(), agent_ids);
     snapshot["tree_agents"] = std::move(tree_agents);
     snapshot["tree_children_by_agent"] = std::move(tree_children_by_agent);
     snapshot["pending_resumes"] = wf_.pending_agent_resumes.size();

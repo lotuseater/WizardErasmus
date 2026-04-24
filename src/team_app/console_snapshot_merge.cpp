@@ -9,9 +9,10 @@ namespace team_app {
 namespace {
 
 bool usesReplaceSemantics(std::string_view key) {
-    static constexpr std::array<std::string_view, 18> kReplaceKeys = {
+    static constexpr std::array<std::string_view, 19> kReplaceKeys = {
         "agent_status_by_agent",
         "agent_status_reason_by_agent",
+        "managed_terminal_by_agent",
         "agent_approval_state_by_agent",
         "active_provider_by_agent",
         "recent_restore_sessions",

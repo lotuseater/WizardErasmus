@@ -5,6 +5,7 @@
 #include <nlohmann/json.hpp>
 
 #include <string>
+#include <vector>
 
 namespace team_app {
 
@@ -74,6 +75,36 @@ inline std::string managedTerminalReasonText(
         return "stuck in " + provider_label + " plan mode";
     }
     return {};
+}
+
+inline nlohmann::json managedTerminalJson(
+    const WorkflowDelegate::ManagedTerminalSnapshot& snapshot) {
+    return nlohmann::json{
+        {"present", snapshot.present},
+        {"managed_session_id", snapshot.managed_session_id},
+        {"provider", snapshot.provider},
+        {"semantic_state", snapshot.semantic_state},
+        {"state", snapshot.state},
+        {"last_text_source", snapshot.last_text_source},
+        {"last_delivery_mode", snapshot.last_delivery_mode},
+        {"last_no_focus_failure", snapshot.last_no_focus_failure},
+        {"needs_recovery_attention", managedTerminalNeedsRecoveryAttention(snapshot)},
+        {"reason", managedTerminalReasonText(snapshot)},
+    };
+}
+
+inline nlohmann::json buildManagedTerminalByAgent(
+    const nlohmann::json& managed,
+    const std::vector<std::string>& agent_ids) {
+    nlohmann::json normalized = nlohmann::json::object();
+    for (const auto& agent_id : agent_ids) {
+        if (agent_id.empty() || normalized.contains(agent_id)) {
+            continue;
+        }
+        normalized[agent_id] = managedTerminalJson(
+            managedTerminalSnapshotForAgent(managed, agent_id));
+    }
+    return normalized;
 }
 
 } // namespace team_app

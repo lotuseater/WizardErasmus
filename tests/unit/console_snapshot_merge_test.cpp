@@ -48,6 +48,9 @@ TEST(ConsoleSnapshotMergeTest, ReplacesKnownStateObjectsInsteadOfKeepingStaleKey
         {"agent_status_reason_by_agent",
          {{"erasmus", "awaiting response"},
           {"fenrus", "blocking review is in progress"}}},
+        {"managed_terminal_by_agent",
+         {{"erasmus", {{"present", true}, {"semantic_state", "plan_mode"}}},
+          {"fenrus", {{"present", true}, {"semantic_state", "generic_question"}}}}},
         {"tree_children_by_agent", {{"erasmus", json::array({"fenrus", "worker-1"})}}},
         {"desired_launch_profile_by_agent",
          {{"fenrus", {{"preset", "codex"}}}, {"erasmus", {{"preset", "claude-code"}}}}},
@@ -57,6 +60,8 @@ TEST(ConsoleSnapshotMergeTest, ReplacesKnownStateObjectsInsteadOfKeepingStaleKey
         {"agent_status_by_agent", {{"erasmus", "awaiting_review"}}},
         {"agent_status_reason_by_agent",
          {{"erasmus", "waiting for blocking review"}}},
+        {"managed_terminal_by_agent",
+         {{"erasmus", {{"present", true}, {"semantic_state", "trust_prompt"}}}}},
         {"tree_children_by_agent", {{"erasmus", json::array({"worker-1"})}}},
         {"desired_launch_profile_by_agent", {{"erasmus", {{"preset", "claude-code"}}}}},
     };
@@ -68,6 +73,11 @@ TEST(ConsoleSnapshotMergeTest, ReplacesKnownStateObjectsInsteadOfKeepingStaleKey
     EXPECT_EQ(merged["agent_status_by_agent"].value("erasmus", std::string{}),
               "awaiting_review");
     EXPECT_FALSE(merged["agent_status_by_agent"].contains("fenrus"));
+    ASSERT_TRUE(merged["managed_terminal_by_agent"].is_object());
+    EXPECT_EQ(merged["managed_terminal_by_agent"].size(), 1u);
+    EXPECT_EQ(merged["managed_terminal_by_agent"]["erasmus"].value("semantic_state", std::string{}),
+              "trust_prompt");
+    EXPECT_FALSE(merged["managed_terminal_by_agent"].contains("fenrus"));
     ASSERT_TRUE(merged["tree_children_by_agent"].is_object());
     EXPECT_EQ(merged["tree_children_by_agent"].size(), 1u);
     EXPECT_EQ(merged["tree_children_by_agent"]["erasmus"], json::array({"worker-1"}));

@@ -147,6 +147,7 @@ if(BUILD_TESTS AND NOT WIZARD_BUILD_TEAM_APP_ONLY)
             tests/unit/console_shell_test.cpp
             tests/unit/console_wrapper_cleanup_test.cpp
             tests/unit/console_snapshot_merge_test.cpp
+            tests/unit/managed_terminal_semantics_test.cpp
             tests/unit/team_app_process_contract_test.cpp
             tests/unit/team_app_managed_terminal_registry_test.cpp
             tests/unit/environment_service_test.cpp

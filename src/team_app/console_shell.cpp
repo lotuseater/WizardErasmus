@@ -2202,10 +2202,13 @@ std::string ConsoleShell::buildSnapshotJson() {
 
     std::vector<const TreeAgent*> flat_agents;
     flattenTreeAgents(wf_.tree_agents, flat_agents);
+    std::vector<std::string> agent_ids;
+    agent_ids.reserve(flat_agents.size());
     for (const TreeAgent* agent : flat_agents) {
         if (!agent) {
             continue;
         }
+        agent_ids.push_back(agent->id);
         const LaunchProfile profile = resolvedProfileForAgent(agent->id);
         statuses[agent->id] = agentDerivedVisibleStatus(agent->id);
         reasons[agent->id] = agentVisibleStatusReason(agent->id);
@@ -2214,6 +2217,8 @@ std::string ConsoleShell::buildSnapshotJson() {
         session_profiles[agent->id] = serializeLaunchProfile(profile);
         active_providers[agent->id] = providerNameForAgent(agent->id, profile);
     }
+    const nlohmann::json managed_terminal_by_agent =
+        buildManagedTerminalByAgent(buildManagedTerminalSnapshot(), agent_ids);
 
     std::function<void(const TreeAgent&)> append_tree_children =
         [&](const TreeAgent& agent) {
@@ -2328,6 +2333,7 @@ std::string ConsoleShell::buildSnapshotJson() {
     snapshot["last_completed_response_by_agent"] = wf_.last_completed_response;
     snapshot["agent_status_by_agent"] = std::move(statuses);
     snapshot["agent_status_reason_by_agent"] = std::move(reasons);
+    snapshot["managed_terminal_by_agent"] = managed_terminal_by_agent;
     snapshot["agent_approval_state_by_agent"] = std::move(approvals);
     snapshot["desired_launch_profile_by_agent"] = std::move(desired_profiles);
     snapshot["session_launch_profile_by_agent"] = std::move(session_profiles);
@@ -2395,13 +2401,18 @@ std::string ConsoleShell::buildLightweightSnapshotJson() {
 
     std::vector<const TreeAgent*> flat_agents;
     flattenTreeAgents(wf_.tree_agents, flat_agents);
+    std::vector<std::string> agent_ids;
+    agent_ids.reserve(flat_agents.size());
     for (const TreeAgent* agent : flat_agents) {
         if (!agent) {
             continue;
         }
+        agent_ids.push_back(agent->id);
         statuses[agent->id] = agentDerivedVisibleStatus(agent->id);
         reasons[agent->id] = agentVisibleStatusReason(agent->id);
     }
+    const nlohmann::json managed_terminal_by_agent =
+        buildManagedTerminalByAgent(buildManagedTerminalSnapshot(), agent_ids);
     std::function<void(const TreeAgent&)> append_tree_children =
         [&](const TreeAgent& agent) {
         nlohmann::json child_ids = nlohmann::json::array();
@@ -2462,6 +2473,7 @@ std::string ConsoleShell::buildLightweightSnapshotJson() {
     snapshot["pending_resume_agents"] = std::move(pending_resume_agents);
     snapshot["agent_status_by_agent"] = std::move(statuses);
     snapshot["agent_status_reason_by_agent"] = std::move(reasons);
+    snapshot["managed_terminal_by_agent"] = managed_terminal_by_agent;
     snapshot["tree_agents"] = std::move(tree_agents);
     snapshot["tree_children_by_agent"] = std::move(tree_children_by_agent);
     snapshot["pending_resumes"] = wf_.pending_agent_resumes.size();
