@@ -46,6 +46,9 @@ class AppWindow : public team_app::WorkflowDelegate,
                   public team_app::EnvironmentService::Delegate,
                   public team_app::AutomationController::Delegate {
 public:
+    static constexpr UINT kDeferredAutomationSelectMessage = WM_APP + 0x34;
+    static constexpr UINT kDeferredAutomationTabSelectMessage = WM_APP + 0x35;
+
     void setRestoreRequestPath(const std::filesystem::path& path) { requested_restore_path_ = path; }
     void setBuildFailedLogPath(const std::filesystem::path& path) { build_failed_log_path_ = path; }
     void setStartupTask(std::string task_utf8) {
@@ -205,6 +208,10 @@ public:
     void clearAgentFailedRun(const std::string& agent_id) override;
     bool abortStalledAgent(const std::string& agent_id,
                            const std::string& reason) override;
+    bool nudgeStalledAgent(const std::string& agent_id,
+                           const std::string& prompt,
+                           const std::string& tag,
+                           const std::string& reason) override;
     void markAgentTerminationHandled(const std::string& agent_id) override;
     std::string agentDerivedVisibleStatus(const std::string& agent_id) const override;
     std::string agentVisibleStatusReason(const std::string& agent_id) const override;
@@ -226,6 +233,8 @@ public:
     std::string agentCurrentModel(const std::string& agent_id) const override;
     void setAgentModelOverride(const std::string& agent_id,
                                const std::string& model) override;
+    void setAgentReasoningEffortOverride(const std::string& agent_id,
+                                         const std::string& effort) override;
     std::string lastRuntimeDispatchFailureDetail(const std::string& agent_id) const override;
 
 private:
@@ -269,6 +278,8 @@ private:
     void applyAgentSelection(const std::string& agent_id,
                              bool switch_to_terminal,
                              bool sync_tree_selection);
+    void applyAutomationAgentSelection(const std::string& agent_id,
+                                       bool switch_to_terminal);
     void updateTerminalSelection(bool defer_expensive_refresh = false);
     void queueTerminalSelectionRefresh(bool include_runtime_resize = true);
     void flushDeferredTerminalSelectionRefresh();
@@ -686,6 +697,7 @@ private:
     bool terminal_selection_dirty_ = false;
     bool terminal_runtime_resize_dirty_ = false;
     bool terminal_refresh_posted_ = false;
+    unsigned long long automation_terminal_render_cooldown_until_tick_ = 0;
     bool summary_dirty_ = true;
     bool workflow_state_follow_up_pending_ = false;
     unsigned long long persist_generation_ = 0;

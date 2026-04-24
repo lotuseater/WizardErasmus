@@ -10,6 +10,7 @@
 #include "team_shell_presentation.h"
 #include "team_types.h"
 #include "terminal_buffer.h"
+#include "win_cmdline.h"
 
 #include <chrono>
 #include <cstdlib>
@@ -19,6 +20,10 @@
 #include <iostream>
 #include <sstream>
 #include <thread>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace team_app {
 
@@ -162,6 +167,36 @@ bool parsePresetField(const std::string& value,
     }
     error_message = "launcher preset must be one of claude-code, codex, claude-legacy, custom-legacy, or gemini";
     return false;
+}
+
+bool consoleNeedsCmdWrapper(const std::string& command) {
+    std::filesystem::path path(command);
+    std::string ext = path.extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+    });
+    return ext == ".cmd" || ext == ".bat";
+}
+
+std::string readConsoleCommandFile(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        return {};
+    }
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+std::filesystem::path consoleCommandTempPath(const char* suffix) {
+    const auto root = std::filesystem::temp_directory_path() / "wizard_team_app_console_cmd";
+    std::error_code ec;
+    std::filesystem::create_directories(root, ec);
+    std::ostringstream name;
+    name << "cmd_"
+         << static_cast<unsigned int>(currentProcessIdPortable()) << "_"
+         << steadyTickMs() << "_"
+         << std::hash<std::thread::id>{}(std::this_thread::get_id()) << "_"
+         << suffix;
+    return root / name.str();
 }
 
 std::string providerNameForAgent(const std::string& agent_id, const LaunchProfile& profile) {
@@ -348,7 +383,8 @@ bool transcriptHasMeaningfulAgentOutput(const std::string& transcript) {
 } // namespace
 
 ConsoleShell::ConsoleShell(std::unique_ptr<runtime::Host> host)
-    : host_(std::move(host)) {
+    : host_(std::move(host)),
+      environment_service_(std::make_unique<EnvironmentService>(*this)) {
     ctrl_.setDelegate(this);
     default_profile_.preset = LaunchPreset::Codex;
     default_profile_.interactive_backend =
@@ -2026,6 +2062,10 @@ std::string ConsoleShell::requestAgentSession(const std::string& id,
     req.initial_prompt = prompt;
     req.working_directory = cwd;
 
+    if (!ensureProjectTrust(lp.cwd)) {
+        return {};
+    }
+
     auto result = host_->createSession(req);
     if (!result.ok()) {
         syncPrint("[error] Failed to create session for " + id);
@@ -2847,13 +2887,157 @@ nlohmann::json ConsoleShell::startupProfileSnapshotForAutomation() const {
 }
 
 bool ConsoleShell::ensureProjectTrust(const std::string& cwd) {
-    if (automation_trust_decision_.has_value()) {
-        return automation_trust_decision_.value();
+    if (!environment_service_) {
+        if (automation_trust_decision_.has_value()) {
+            return automation_trust_decision_.value();
+        }
+        if (headless_prompts_) {
+            return true;
+        }
+        return requestProjectTrust(cwd);
     }
-    if (headless_prompts_) {
-        return true;
+    const auto outcome = environment_service_->ensureProjectTrust(
+        wf_,
+        cwd,
+        wf_.cli_preset_label.empty() ? launchPresetNamePortable(default_profile_.preset)
+                                     : wf_.cli_preset_label,
+        headless_prompts_ || automation_trust_decision_.has_value(),
+        automation_trust_decision_,
+        wf_.target_project_path);
+    return outcome.ok;
+}
+
+CommandResult ConsoleShell::runCommand(const std::vector<std::string>& command_args,
+                                       const std::string& cwd,
+                                       int timeout_ms) {
+    CommandResult result;
+    if (command_args.empty()) {
+        return result;
     }
-    return requestProjectTrust(cwd);
+
+    std::vector<std::string> actual_args = command_args;
+    if (!actual_args.empty() && consoleNeedsCmdWrapper(actual_args.front())) {
+        actual_args = {"cmd.exe", "/d", "/c", team_app::joinWindowsCommandArgsForCreateProcess(command_args)};
+    }
+    result.command_preview = team_app::joinWindowsCommandArgsForCreateProcess(actual_args);
+
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    const auto stdout_path = consoleCommandTempPath("stdout.txt");
+    const auto stderr_path = consoleCommandTempPath("stderr.txt");
+
+    HANDLE stdout_handle = CreateFileW(stdout_path.wstring().c_str(),
+                                       GENERIC_WRITE,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                       &sa,
+                                       CREATE_ALWAYS,
+                                       FILE_ATTRIBUTE_TEMPORARY,
+                                       nullptr);
+    HANDLE stderr_handle = CreateFileW(stderr_path.wstring().c_str(),
+                                       GENERIC_WRITE,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                       &sa,
+                                       CREATE_ALWAYS,
+                                       FILE_ATTRIBUTE_TEMPORARY,
+                                       nullptr);
+    if (stdout_handle == INVALID_HANDLE_VALUE || stderr_handle == INVALID_HANDLE_VALUE) {
+        if (stdout_handle != INVALID_HANDLE_VALUE) {
+            CloseHandle(stdout_handle);
+        }
+        if (stderr_handle != INVALID_HANDLE_VALUE) {
+            CloseHandle(stderr_handle);
+        }
+        return result;
+    }
+
+    const auto stdin_path = consoleCommandTempPath("stdin.txt");
+    {
+        std::ofstream empty(stdin_path, std::ios::binary | std::ios::trunc);
+    }
+    HANDLE stdin_handle = CreateFileW(stdin_path.wstring().c_str(),
+                                      GENERIC_READ,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                      &sa,
+                                      OPEN_EXISTING,
+                                      FILE_ATTRIBUTE_NORMAL,
+                                      nullptr);
+    if (stdin_handle == INVALID_HANDLE_VALUE) {
+        CloseHandle(stdout_handle);
+        CloseHandle(stderr_handle);
+        std::error_code ec;
+        std::filesystem::remove(stdin_path, ec);
+        return result;
+    }
+
+    STARTUPINFOW si{sizeof(si)};
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.hStdOutput = stdout_handle;
+    si.hStdError = stderr_handle;
+    si.hStdInput = stdin_handle;
+    si.wShowWindow = SW_HIDE;
+
+    PROCESS_INFORMATION pi{};
+    std::wstring full_command = utf8ToWidePortable(result.command_preview);
+    std::wstring cwd_wide = utf8ToWidePortable(cwd);
+    const BOOL created = CreateProcessW(nullptr,
+                                        full_command.empty() ? nullptr : full_command.data(),
+                                        nullptr,
+                                        nullptr,
+                                        TRUE,
+                                        CREATE_NO_WINDOW,
+                                        nullptr,
+                                        cwd.empty() ? nullptr : cwd_wide.c_str(),
+                                        &si,
+                                        &pi);
+
+    CloseHandle(stdout_handle);
+    CloseHandle(stderr_handle);
+    CloseHandle(stdin_handle);
+    if (!created) {
+        std::error_code ec;
+        std::filesystem::remove(stdout_path, ec);
+        std::filesystem::remove(stderr_path, ec);
+        std::filesystem::remove(stdin_path, ec);
+        return result;
+    }
+
+    const DWORD wait_result = WaitForSingleObject(
+        pi.hProcess,
+        timeout_ms > 0 ? static_cast<DWORD>(timeout_ms) : INFINITE);
+    if (wait_result == WAIT_TIMEOUT) {
+        result.timed_out = true;
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 1000);
+    }
+
+    DWORD exit_code = 1;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    result.exit_code = static_cast<int>(exit_code);
+    result.stdout_output = readConsoleCommandFile(stdout_path);
+    result.stderr_output = readConsoleCommandFile(stderr_path);
+    result.output = result.stdout_output;
+    if (!result.stderr_output.empty()) {
+        if (!result.output.empty() && result.output.back() != '\n') {
+            result.output.push_back('\n');
+        }
+        result.output += result.stderr_output;
+    }
+    result.success = !result.timed_out && exit_code == 0;
+
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    std::error_code ec;
+    std::filesystem::remove(stdout_path, ec);
+    std::filesystem::remove(stderr_path, ec);
+    std::filesystem::remove(stdin_path, ec);
+    return result;
+}
+
+bool ConsoleShell::confirmProjectTrust(const std::wstring& message,
+                                       const std::wstring& title) {
+    syncPrint(wideToUtf8Portable(title));
+    syncPrint(wideToUtf8Portable(message));
+    return requestProjectTrust(wf_.pending_trust_project.empty() ? wf_.target_project_path
+                                                                 : wf_.pending_trust_project);
 }
 
 std::wstring ConsoleShell::toWideText(const std::string& text) const {
@@ -3077,7 +3261,11 @@ bool ConsoleShell::agentHasTagActiveOrQueued(const std::string& agent_id,
     if (!host_) return false;
     runtime::Session* session = host_->findLatestSessionByPrefix(agent_id);
     if (!session) return false;
-    return session->activeTaskTag().find(tag) != std::string::npos;
+    if (session->hasFinishedRun() && !session->completionHandled()) {
+        return session->activeTaskTag().find(tag) != std::string::npos;
+    }
+    return session->hasActiveOrQueuedTurn() &&
+           session->activeTaskTag().find(tag) != std::string::npos;
 }
 
 void ConsoleShell::onStateAuditIssue(const std::string& title, const std::string& detail) {
@@ -3151,6 +3339,26 @@ bool ConsoleShell::abortStalledAgent(const std::string& agent_id, const std::str
     runtime::Session* session = host_->findLatestSessionByPrefix(agent_id);
     if (!session) return false;
     return session->abortStalledRun(reason).ok();
+}
+
+bool ConsoleShell::nudgeStalledAgent(const std::string& agent_id,
+                                     const std::string& prompt,
+                                     const std::string& tag,
+                                     const std::string& reason) {
+    if (!host_ || trimCopy(prompt).empty() || tag.empty()) {
+        return false;
+    }
+    runtime::Session* session = host_->findLatestSessionByPrefix(agent_id);
+    if (!session) {
+        return false;
+    }
+    if (session->usesExecTransport()) {
+        if (!session->interruptActiveRun(reason, true).ok()) {
+            return false;
+        }
+        return session->queuePrompt({prompt, tag, true, true}).ok();
+    }
+    return session->sendInput(prompt, true).ok();
 }
 
 void ConsoleShell::markAgentTerminationHandled(const std::string& agent_id) {
@@ -3581,6 +3789,14 @@ void ConsoleShell::setAgentModelOverride(const std::string& agent_id, const std:
         profile.args.clear();
         profile.reasoning_effort = defaultReasoningEffortForPresetPortable(target_preset);
     }
+    agent_overrides_[agent_id] = normalizeLaunchProfileDefaultsPortable(std::move(profile));
+}
+
+void ConsoleShell::setAgentReasoningEffortOverride(const std::string& agent_id,
+                                                   const std::string& effort) {
+    LaunchProfile profile = resolvedProfileForAgent(agent_id);
+    profile.use_default = false;
+    profile.reasoning_effort = effort;
     agent_overrides_[agent_id] = normalizeLaunchProfileDefaultsPortable(std::move(profile));
 }
 

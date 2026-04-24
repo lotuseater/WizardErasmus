@@ -23,6 +23,14 @@ using namespace team_app;
 
 namespace {
 
+bool isExplicitSerialSharedFileContributionTask(const TeamWorkflowState& state);
+
+struct SharedFileProgressSnapshot {
+    std::filesystem::path file_path;
+    int non_empty_line_count = 0;
+    std::string last_non_empty_line;
+};
+
 // State audit constants (Step 5e — moved from app_window.cpp).
 constexpr unsigned long long kStateAuditIdleMs = 60000;
 constexpr unsigned long long kStateAuditRuntimeMs = 180000;
@@ -35,11 +43,14 @@ constexpr std::size_t kMeaningfulSupervisorProgressBytes = 200;
 // Stall recovery constants (Step 5g — moved from app_window.cpp).
 constexpr unsigned long long kStalledRunRecoveryIdleMs = 120000;
 constexpr unsigned long long kStalledRunRecoveryRuntimeMs = 480000;
+constexpr unsigned long long kSoftNudgeIdleMs = 60000;
+constexpr unsigned long long kSoftNudgeRuntimeMs = 60000;
 constexpr unsigned long long kServerWaitRecoveryMs = 1800000;
 constexpr unsigned long long kLeaderServerWaitRecoveryMs = 600000;
 constexpr unsigned long long kStalledRunRecoveryCooldownMs = 30000;
 constexpr unsigned long long kArtifactRecoveryServerWaitMs = 60000;
 constexpr int kMaxStallRecoveriesWithoutProgress = 1;
+constexpr int kMaxSoftNudgesWithoutProgress = 1;
 constexpr int kMaxSimplePlanReviewRounds = 1;
 
 enum class StateAuditRuleId {
@@ -143,6 +154,91 @@ std::optional<std::filesystem::path> extractWorkOnlyInPathLocal(const std::strin
     return std::filesystem::u8path(value);
 }
 
+std::string extractCreatedBacktickFilenameLocal(const std::string& task) {
+    constexpr std::string_view marker = "Create `";
+    const std::size_t pos = task.find(marker);
+    if (pos == std::string::npos) {
+        return {};
+    }
+    const std::size_t begin = pos + marker.size();
+    const std::size_t end = task.find('`', begin);
+    if (end == std::string::npos || end <= begin) {
+        return {};
+    }
+    return task.substr(begin, end - begin);
+}
+
+std::optional<int> expectedSerialSharedFileLineCountForWorker(const std::string& worker_id) {
+    const std::size_t dash = worker_id.find_last_of('-');
+    if (dash == std::string::npos || dash + 1 >= worker_id.size()) {
+        return std::nullopt;
+    }
+    try {
+        const int expected_lines = std::stoi(worker_id.substr(dash + 1));
+        return expected_lines > 0 ? std::optional<int>(expected_lines) : std::nullopt;
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+std::optional<SharedFileProgressSnapshot> readSerialSharedFileProgressSnapshot(
+    const TeamWorkflowState& state) {
+    const std::string file_name = extractCreatedBacktickFilenameLocal(state.current_task_utf8);
+    if (file_name.empty()) {
+        return std::nullopt;
+    }
+
+    std::vector<std::filesystem::path> candidate_dirs;
+    if (auto work_only_in = extractWorkOnlyInPathLocal(state.current_task_utf8)) {
+        candidate_dirs.push_back(*work_only_in);
+    }
+    if (!trimCopy(state.target_project_path).empty()) {
+        candidate_dirs.push_back(std::filesystem::u8path(state.target_project_path));
+    }
+    std::error_code cwd_ec;
+    candidate_dirs.push_back(std::filesystem::current_path(cwd_ec));
+
+    std::filesystem::path file_path = std::filesystem::u8path(file_name);
+    if (file_path.is_relative()) {
+        std::filesystem::path resolved;
+        for (const auto& dir : candidate_dirs) {
+            if (dir.empty()) {
+                continue;
+            }
+            std::error_code exists_ec;
+            const std::filesystem::path candidate = dir / file_path;
+            if (std::filesystem::exists(candidate, exists_ec) && !exists_ec) {
+                resolved = candidate;
+                break;
+            }
+        }
+        if (resolved.empty()) {
+            return std::nullopt;
+        }
+        file_path = resolved;
+    }
+
+    std::ifstream input(file_path, std::ios::binary);
+    if (!input) {
+        return std::nullopt;
+    }
+
+    SharedFileProgressSnapshot snapshot;
+    snapshot.file_path = file_path;
+    std::string line;
+    while (std::getline(input, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (trimCopy(line).empty()) {
+            continue;
+        }
+        snapshot.last_non_empty_line = line;
+        ++snapshot.non_empty_line_count;
+    }
+    return snapshot;
+}
+
 std::optional<std::string> buildRecoveredWorkerResultFromArtifact(
     const TeamWorkflowState& state,
     const std::string& worker_id,
@@ -224,6 +320,68 @@ std::optional<std::string> buildRecoveredWorkerResultFromArtifact(
     }
     summary << "\nThe assigned command had already produced the required output file, so Team App used the artifact evidence instead of leaving the lane stuck in `working`.";
     return summary.str();
+}
+
+std::optional<std::string> buildRecoveredSharedFileContributionResultFromArtifact(
+    const TeamWorkflowState& state,
+    const std::string& worker_id) {
+    if (!isExplicitSerialSharedFileContributionTask(state)) {
+        return std::nullopt;
+    }
+    const auto expected_lines = expectedSerialSharedFileLineCountForWorker(worker_id);
+    if (!expected_lines) {
+        return std::nullopt;
+    }
+    auto snapshot = readSerialSharedFileProgressSnapshot(state);
+    if (!snapshot || snapshot->non_empty_line_count != *expected_lines ||
+        trimCopy(snapshot->last_non_empty_line).empty()) {
+        return std::nullopt;
+    }
+
+    std::ostringstream summary;
+    summary << "Recovered completed serial shared-file contribution from the owned artifact.\n\n"
+            << "`" << pathToUtf8(snapshot->file_path.filename()) << "`\n"
+            << "- Worker: " << worker_id << "\n"
+            << "- Non-empty line count: " << snapshot->non_empty_line_count << "\n"
+            << "- Expected line count after this lane: " << *expected_lines << "\n"
+            << "- Last line: `" << snapshot->last_non_empty_line << "`\n\n"
+            << "The shared file reflects the exact progress this lane owns, so Team App accepted the contribution without adding another blocking per-line review turn.";
+    return summary.str();
+}
+
+std::string buildSerialSharedFileNoProgressRetryPrompt(
+    const TeamWorkflowState& state,
+    const std::string& worker_id,
+    const std::string& response) {
+    const auto expected_lines = expectedSerialSharedFileLineCountForWorker(worker_id);
+    const auto snapshot = readSerialSharedFileProgressSnapshot(state);
+    const std::string file_name = extractCreatedBacktickFilenameLocal(state.current_task_utf8);
+
+    std::ostringstream prompt;
+    prompt << "Your previous reply did not complete your owned shared-file step yet.\n";
+    if (expected_lines) {
+        prompt << "This lane must leave `" << file_name << "` at exactly " << *expected_lines
+               << " non-empty line";
+        if (*expected_lines != 1) {
+            prompt << "s";
+        }
+        prompt << " before you answer.\n";
+    }
+    if (snapshot) {
+        prompt << "Current observed file state:\n"
+               << "- File: `" << pathToUtf8(snapshot->file_path.filename()) << "`\n"
+               << "- Non-empty line count: " << snapshot->non_empty_line_count << "\n";
+        if (!trimCopy(snapshot->last_non_empty_line).empty()) {
+            prompt << "- Last line now: `" << snapshot->last_non_empty_line << "`\n";
+        }
+    } else {
+        prompt << "Current observed file state: the shared file does not exist yet.\n";
+    }
+    prompt << "\nDo the append/create step now, then verify the file state yourself.\n"
+           << "Return only concrete completion evidence: the exact line you added, the current non-empty line count, and the shared file name.\n"
+           << "Do not describe an intention, do not summarize the team plan, and do not hand work back for review before the file advances.\n\n"
+           << "Previous incomplete reply:\n" << response;
+    return prompt.str();
 }
 
 inline std::string stateAuditRuleCode(StateAuditRuleId id) {
@@ -328,6 +486,27 @@ bool isExactCommandOperationalTask(const TeamWorkflowState& state) {
            lower.find("exact launch commands") != std::string::npos ||
            lower.find("worker-to-command mapping") != std::string::npos ||
            lower.find("helper script") != std::string::npos;
+}
+
+bool isExplicitSerialSharedFileContributionTask(const TeamWorkflowState& state) {
+    const std::string lower = toLowerCopy(state.current_task_utf8);
+    int marker_hits = 0;
+    static const std::vector<std::string> kSerialContributionMarkers = {
+        "contributes exactly one line in turn",
+        "appends line 2",
+        "appends line 3",
+        "appends line 4",
+        "appends line 5",
+        "exactly five non-empty lines total",
+        "turn-taking structure",
+        "resolves the dialog cleanly",
+    };
+    for (const auto& marker : kSerialContributionMarkers) {
+        if (lower.find(marker) != std::string::npos) {
+            ++marker_hits;
+        }
+    }
+    return marker_hits >= 2;
 }
 
 bool hasHexRun(const std::string& text, std::size_t min_run) {
@@ -658,7 +837,7 @@ std::string buildStructuralPlanRepairPrompt(const TeamWorkflowState& state,
         << "\nReturn a corrected team plan with:\n"
         << "- exactly one line `WORKER_COUNT: <1-7>`\n"
         << "- that many extractable `Worker N` sections\n"
-        << "- `Dependencies: Worker-X` only when a lane truly waits on another lane\n"
+        << "- `Dependencies:` only when a lane truly waits on another lane; reference the upstream lane as `Worker-1` or `Worker 1`\n"
         << "- no self-dependencies and no dependency cycles\n\n"
         << "Do not continue broad repo exploration here. Rewrite the structure so Team App can launch it directly.\n\n"
         << buildOriginalTaskBlock(state)
@@ -1370,6 +1549,22 @@ std::string TeamWorkflowController::leaderBaselineStatus(const std::string& lead
                 return "supervising";
             }
         }
+        for (const auto& [subject_id, state] : s_.completion_review_states) {
+            auto finished_it = s_.worker_finished.find(subject_id);
+            const bool finished = finished_it != s_.worker_finished.end() && finished_it->second;
+            if (finished) {
+                continue;
+            }
+            if (!state.primary_review_complete && state.primary_reviewer == leader_id) {
+                return "reviewing";
+            }
+            if (state.primary_review_complete &&
+                !state.primary_wants_revision &&
+                !state.secondary_review_complete &&
+                state.secondary_reviewer == leader_id) {
+                return "reviewing";
+            }
+        }
         return "supervising";
     case Phase::Synthesis:
         return leader_id == synthesisAgentId() ? "synthesizing" : "supervising";
@@ -1486,6 +1681,43 @@ bool hasActiveWorkerTurn(const TeamWorkflowState& state,
         }
     }
     return false;
+}
+
+bool hasTaggedLeaderTurn(const WorkflowDelegate* delegate,
+                         const std::string& agent_id,
+                         std::initializer_list<std::string> tag_prefixes) {
+    if (!delegate || trimCopy(agent_id).empty()) {
+        return false;
+    }
+    for (const std::string& prefix : tag_prefixes) {
+        if (!prefix.empty() &&
+            delegate->agentHasTagActiveOrQueued(agent_id, prefix)) {
+            return true;
+        }
+    }
+    if (!delegate->agentHasActiveOrPendingTurn(agent_id)) {
+        return false;
+    }
+
+    const auto snap = delegate->agentProcessSnapshot(agent_id);
+    if (!snap.exists) {
+        return true;
+    }
+    if (!trimCopy(snap.active_task_tag).empty()) {
+        for (const std::string& prefix : tag_prefixes) {
+            if (!prefix.empty() && startsWith(snap.active_task_tag, prefix)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (snap.awaiting_response || snap.waiting_for_server_reply) {
+        return true;
+    }
+    if (snap.has_finished_run && !snap.completion_handled) {
+        return false;
+    }
+    return true;
 }
 
 std::vector<std::string> TeamWorkflowController::teamChatDirectiveTargetIds() const {
@@ -2020,25 +2252,57 @@ void TeamWorkflowController::launchWorkerExecution(const std::string& worker_id)
         delegate_->onTerminalTabsChanged();
     }
 
+    const bool serial_shared_file_lane = isExplicitSerialSharedFileContributionTask(s_);
+    if (serial_shared_file_lane && delegate_) {
+        delegate_->setAgentReasoningEffortOverride(worker_id, "low");
+    }
     const std::string operational_guidance = isExactCommandOperationalTask(s_)
         ? "This is an exact-command operational lane. Run the assigned command yourself before you answer. "
           "Do not restate the numbered plan, do not return `WORKER_COUNT`, and do not tell Erasmus or Fenrus what they should do next. "
           "Your reply must contain only observed execution facts from your lane, including the owned output file name plus concrete values such as line count, last line, timestamp, and final hash. "
           "If execution fails or the file is missing, say that plainly with the exact command outcome instead of pretending the plan executed. "
         : std::string{};
+    const std::string serial_shared_file_guidance = serial_shared_file_lane
+        ? "This is an explicit serial shared-file contribution lane. Only perform your own assigned contribution. "
+          "Do not coordinate the remaining workers, do not summarize the whole staged task, do not return `WORKER_COUNT`, "
+          "and do not report a global blocker just because later workers depend on your output. "
+          "If you completed your assigned line or append step, report only that concrete contribution plus the updated shared-file state needed to verify it, "
+          "such as the file name, current line count, and the exact line you added. "
+        : std::string{};
+    const std::string dependency_guidance = serial_shared_file_lane
+        ? "Treat later workers as normal downstream consumers of your output, not as a blocker for your own completion.\n\n"
+        : "If your plan names dependencies, complete the independent work first and clearly call out any remaining blocked step.\n\n";
 
-    std::string prompt =
-        "You are " + promptIdentityForAgent(worker_id) + " inside Wizard Team App. "
-        "Execute your assignment directly in the target project instead of spawning subworkers. "
-        "Finish the work end-to-end yourself, run the targeted verification needed to defend the result, and report only concrete completed outcomes. "
-        "When Erasmus already gave you exact commands, output paths, or expected file contents, follow that contract directly instead of broadening the task into exploratory repo work. "
-        "If your plan names dependencies, complete the independent work first and clearly call out any remaining blocked step.\n\n"
-        + operational_guidance + "\n\n"
-        + buildOriginalTaskBlock(s_) + "\n\n"
-        "Your assignment from Erasmus:\n" + it->second.assignment + "\n\n"
-        "Approved execution structure:\n" + it->second.plan +
-        buildLaneStateBlockForWorker(s_, worker_id) +
-        buildOptionalEranaAdvisory(s_, { "task", worker_id });
+    std::string prompt;
+    if (serial_shared_file_lane) {
+        const std::string project_path = !trimCopy(s_.target_project_path).empty()
+            ? s_.target_project_path
+            : pathToUtf8(extractWorkOnlyInPathLocal(s_.current_task_utf8).value_or(std::filesystem::path{}));
+        prompt =
+            "You are " + promptIdentityForAgent(worker_id) + " inside Wizard Team App.\n"
+            "Work only in: " + project_path + "\n\n"
+            "This is a serial shared-file micro-lane. Do only your assigned create/append step now.\n"
+            "Do not plan, do not summarize the team task, do not coordinate other workers, and do not return `WORKER_COUNT`.\n"
+            "The assigned line text is authoritative. Write exactly that line, then verify the shared file state.\n"
+            "Return only concrete completion evidence: shared file name, current non-empty line count, and the exact line you added.\n\n"
+            "Assignment:\n" + it->second.assignment + "\n\n"
+            "Approved execution structure:\n" + it->second.plan +
+            buildOptionalEranaAdvisory(s_, { "task", worker_id });
+    } else {
+        prompt =
+            "You are " + promptIdentityForAgent(worker_id) + " inside Wizard Team App. "
+            "Execute your assignment directly in the target project instead of spawning subworkers. "
+            "Finish the work end-to-end yourself, run the targeted verification needed to defend the result, and report only concrete completed outcomes. "
+            "When Erasmus already gave you exact commands, output paths, or expected file contents, follow that contract directly instead of broadening the task into exploratory repo work. "
+            + dependency_guidance
+            + operational_guidance
+            + serial_shared_file_guidance + "\n\n"
+            + buildOriginalTaskBlock(s_) + "\n\n"
+            "Your assignment from Erasmus:\n" + it->second.assignment + "\n\n"
+            "Approved execution structure:\n" + it->second.plan +
+            buildLaneStateBlockForWorker(s_, worker_id) +
+            buildOptionalEranaAdvisory(s_, { "task", worker_id });
+    }
     routePromptToAgent(worker_id, prompt, false, worker_id + "-task");
     updateWorkerLaneState(s_, worker_id, [&](WorkerSubplanState::LaneStateSnapshot& lane_state) {
         lane_state.current_round =
@@ -2433,6 +2697,10 @@ void TeamWorkflowController::acceptCompletedResultWithoutReview(
     const std::string& reason,
     const std::string& schedule_reason) {
     s_.worker_finished[subject_id] = true;
+    s_.worker_redirects_without_progress[subject_id] = 0;
+    s_.worker_transcript_size_at_redirect.erase(subject_id);
+    s_.worker_progress_marker_at_redirect.erase(subject_id);
+    s_.worker_last_redirect_instruction.erase(subject_id);
     upsertCompletionReviewGate(subject_id, false, "approved", reason);
     s_.completion_review_states.erase(subject_id);
     s_.review_recovery_next_tick.erase(subject_id);
@@ -2493,6 +2761,10 @@ void TeamWorkflowController::acceptCompletedResultWithoutReview(
         scheduleExecutionWork(schedule_reason);
     } else {
         rebuildInspectionState();
+        if ((s_.phase == Phase::Synthesis || s_.phase == Phase::Validation) &&
+            !hasActiveWorkerTurn(s_, delegate_)) {
+            (void)ensurePhaseCriticalTurnActive();
+        }
     }
 }
 
@@ -2844,12 +3116,14 @@ void TeamWorkflowController::startCompletionReview(const std::string& subject_id
         }
     }
 
-    std::string prompt = buildCompletionReviewPrompt(s_, subject_id, state.primary_reviewer, &state);
-    routePromptToAgent(
-        state.primary_reviewer,
-        prompt,
-        false,
-        withReviewRoundTag(subject_id + "-review-by-" + state.primary_reviewer, state.active_review_round));
+    if (!delegate_->agentHasActiveOrPendingTurn(state.primary_reviewer)) {
+        std::string prompt = buildCompletionReviewPrompt(s_, subject_id, state.primary_reviewer, &state);
+        routePromptToAgent(
+            state.primary_reviewer,
+            prompt,
+            false,
+            withReviewRoundTag(subject_id + "-review-by-" + state.primary_reviewer, state.active_review_round));
+    }
     updateAgentStatus(subject_id, "awaiting_review");
     if (isSubworkerId(subject_id)) {
         updateAgentStatus(state.primary_reviewer, "reviewing_subworkers");
@@ -3022,6 +3296,19 @@ void TeamWorkflowController::handleCompletedPrompt(
                 "System",
                 displayNameForAgentIdUtf8(base_id) +
                     " returned a late partial reply after its artifact had already been verified. Team App kept the verified artifact result.");
+        }
+        rebuildInspectionState();
+        if ((s_.phase == Phase::Execution || s_.phase == Phase::Synthesis ||
+             s_.phase == Phase::Validation) &&
+            !hasActiveWorkerTurn(s_, delegate_)) {
+            if (s_.phase == Phase::Execution &&
+                s_.workers_done >= s_.active_worker_count &&
+                s_.completion_review_states.empty() &&
+                s_.synthesis_result.empty()) {
+                onWorkersDone();
+            } else {
+                (void)ensurePhaseCriticalTurnActive();
+            }
         }
         return;
     }
@@ -3333,7 +3620,8 @@ void TeamWorkflowController::handleCompletedPrompt(
 
     if (isPrimaryWorkerId(base_id) &&
         (startsWith(tag, base_id + "-task") || startsWith(tag, base_id + "-synthesis") || startsWith(tag, base_id + "-rework") ||
-         startsWith(tag, base_id + "-redirect") || startsWith(tag, base_id + "-permission-retry"))) {
+         startsWith(tag, base_id + "-redirect") || startsWith(tag, base_id + "-permission-retry") ||
+         startsWith(tag, base_id + "-serial-shared-file-retry"))) {
         delegate_->onChatLine(color_role, label, response);
         // Auto-nudge: same permission self-censoring correction for primary workers.
         if (looksLikePermissionSelfCensoring(response) &&
@@ -3417,6 +3705,56 @@ void TeamWorkflowController::handleCompletedPrompt(
                 "Team App verified the exact-command output artifact and accepted the lane without a redundant review turn",
                 "artifact_recovery_accepted");
             return;
+        }
+        if (auto recovered = buildRecoveredSharedFileContributionResultFromArtifact(s_, base_id)) {
+            s_.last_completed_response[base_id] = *recovered;
+            delegate_->onChatLine(
+                ChatLineRole::Dim,
+                "System",
+                displayNameForAgentIdUtf8(base_id) +
+                    " shared-file artifact matches the exact progress for this serial lane, so Team App accepted it without a redundant per-line review turn.");
+            delegate_->requestEranaCommentary(
+                base_id + "-artifact-accepted",
+                promptIdentityForAgent(base_id) + " artifact result accepted",
+                *recovered,
+                "This serial shared-file worker result was verified from the owned artifact. Offer only optional risk notes.");
+            acceptCompletedResultWithoutReview(
+                base_id,
+                "Team App verified the shared-file artifact progress for this serial lane and accepted it without a redundant per-line review turn",
+                "serial_shared_file_accepted");
+            return;
+        }
+        if (isExplicitSerialSharedFileContributionTask(s_)) {
+            const int retry_count = s_.worker_redirects_without_progress[base_id];
+            if (retry_count < kMaxRedirectsWithoutProgress) {
+                delegate_->onChatLine(
+                    ChatLineRole::Error,
+                    "System",
+                    displayNameForAgentIdUtf8(base_id) +
+                        " returned before the shared file showed the owned line-count progress. Re-running that lane before review.");
+                routePromptToAgent(
+                    base_id,
+                    buildSerialSharedFileNoProgressRetryPrompt(s_, base_id, response),
+                    false,
+                    base_id + "-serial-shared-file-retry-" + std::to_string(retry_count + 1));
+                ++s_.worker_redirects_without_progress[base_id];
+                updateWorkerLaneState(s_, base_id, [&](WorkerSubplanState::LaneStateSnapshot& lane_state) {
+                    lane_state.current_round = std::min(3, std::max(2, lane_state.current_round + 1));
+                    lane_state.round_objective = laneRoundObjectiveFor(lane_state.current_round);
+                    lane_state.convergence_status = "needs_rework";
+                    lane_state.open_blocker =
+                        "Previous reply did not advance the owned shared-file line count.";
+                });
+                if (hasPendingResume(base_id)) {
+                    updateAgentStatus(base_id, "paused");
+                    syncWorkstreamStatus(base_id, "paused", "shared-file retry paused before the runtime could start");
+                } else {
+                    updateAgentStatus(base_id, "working");
+                    syncWorkstreamStatus(base_id, "working", "worker is re-running because the shared file did not advance");
+                }
+                rebuildInspectionState();
+                return;
+            }
         }
         delegate_->requestEranaCommentary(
             base_id + "-review",
@@ -3601,6 +3939,7 @@ void TeamWorkflowController::handleCompletedPrompt(
         delegate_->onChatLine(color_role, label, response, plan_related);
         if (is_oversight_turn) {
             int interventions = 0;
+            bool recovered_completion_review = false;
             if (s_.phase == Phase::Execution) {
                 interventions = delegate_->applySupervisorDirectivesFromResponse(base_id, response);
             }
@@ -3619,6 +3958,34 @@ void TeamWorkflowController::handleCompletedPrompt(
             } else if (oversight_directives.empty() && !peer_note_sent) {
                 delegate_->onChatLine(ChatLineRole::Error, "System",
                     displayNameForAgentIdUtf8(base_id) + " supervision response was not actionable.");
+            }
+            if (isLeaderId(base_id) && s_.phase == Phase::Execution) {
+                std::vector<std::string> pending_subjects;
+                for (const auto& [subject_id, state] : s_.completion_review_states) {
+                    auto finished_it = s_.worker_finished.find(subject_id);
+                    const bool finished = finished_it != s_.worker_finished.end() && finished_it->second;
+                    if (finished) {
+                        continue;
+                    }
+                    if (!state.primary_review_complete && state.primary_reviewer == base_id) {
+                        pending_subjects.push_back(subject_id);
+                        continue;
+                    }
+                    if (state.primary_review_complete &&
+                        !state.primary_wants_revision &&
+                        !state.secondary_review_complete &&
+                        state.secondary_reviewer == base_id) {
+                        pending_subjects.push_back(subject_id);
+                    }
+                }
+                for (const auto& subject_id : pending_subjects) {
+                    recovered_completion_review =
+                        ensureCompletionReviewActive(subject_id) || recovered_completion_review;
+                }
+            }
+            if (recovered_completion_review) {
+                rebuildInspectionState();
+                return;
             }
             if (isLeaderId(base_id)) {
                 updateAgentStatus(base_id, leaderBaselineStatus(base_id));
@@ -4343,10 +4710,15 @@ bool TeamWorkflowController::ensurePhaseCriticalTurnActive() {
         }
         return false;
     case Phase::Synthesis:
+        {
+        const bool synthesis_turn_active = hasTaggedLeaderTurn(
+            delegate_,
+            synthesisAgentId(),
+            { "erasmus-synthesis" });
         if (s_.run_mode == TeamRunMode::Full &&
             s_.synthesis_result.empty() &&
             s_.workers_done >= s_.active_worker_count &&
-            !delegate_->agentHasActiveOrPendingTurn(synthesisAgentId()) &&
+            !synthesis_turn_active &&
             !hasActiveWorkerTurn(s_, delegate_)) {
             routePromptToAgent(
                 synthesisAgentId(),
@@ -4359,21 +4731,29 @@ bool TeamWorkflowController::ensurePhaseCriticalTurnActive() {
             return true;
         }
         return false;
+        }
     case Phase::Validation:
+        {
+        const std::string validation_agent = validationAgentId();
+        const bool validation_turn_active = hasTaggedLeaderTurn(
+            delegate_,
+            validation_agent,
+            { validation_agent + "-validation" });
         if (!s_.synthesis_result.empty() &&
             s_.validation_result.empty() &&
-            !delegate_->agentHasActiveOrPendingTurn(validationAgentId())) {
+            !validation_turn_active) {
             routePromptToAgent(
-                validationAgentId(),
+                validation_agent,
                 buildFinalValidationPrompt(s_, s_.synthesis_result),
                 false,
-                validationAgentId() + "-validation");
+                validation_agent + "-validation");
             delegate_->onStateAuditIssue(
                 "Recovered Missing Validation Turn",
                 "Reconstructed the final validation turn because validation phase existed without an active validation prompt.");
             return true;
         }
         return false;
+        }
     case Phase::Idle:
     case Phase::Complete:
     default:
@@ -5038,8 +5418,28 @@ bool TeamWorkflowController::runOversight(bool forced) {
         auto it = s_.supervisor_dirty_since_tick.find(candidate_id);
         return it == s_.supervisor_dirty_since_tick.end() ? 0ULL : it->second;
     };
+    auto has_blocking_completion_review = [&]() {
+        for (const auto& [subject_id, state] : s_.completion_review_states) {
+            auto finished_it = s_.worker_finished.find(subject_id);
+            const bool finished = finished_it != s_.worker_finished.end() && finished_it->second;
+            if (finished) {
+                continue;
+            }
+            if (!state.primary_review_complete ||
+                (state.primary_review_complete &&
+                 !state.primary_wants_revision &&
+                 !state.secondary_reviewer.empty() &&
+                 !state.secondary_review_complete)) {
+                return true;
+            }
+        }
+        return false;
+    };
 
     if (s_.phase == Phase::Execution) {
+        if (has_blocking_completion_review()) {
+            return false;
+        }
         if (!forced && s_.workers_done >= s_.active_worker_count) {
             return false;
         }
@@ -5481,6 +5881,12 @@ void TeamWorkflowController::recoverStalledAgents() {
         "WIZARD_TEAM_APP_STALLED_IDLE_MS", kStalledRunRecoveryIdleMs);
     const unsigned long long runtime_threshold_ms = envUnsignedLongLongOrDefault(
         "WIZARD_TEAM_APP_STALLED_RUNTIME_MS", kStalledRunRecoveryRuntimeMs);
+    const unsigned long long soft_nudge_idle_ms = envUnsignedLongLongOrDefault(
+        "WIZARD_TEAM_APP_SOFT_NUDGE_IDLE_MS",
+        std::min(kSoftNudgeIdleMs, kStalledRunRecoveryIdleMs));
+    const unsigned long long soft_nudge_runtime_ms = envUnsignedLongLongOrDefault(
+        "WIZARD_TEAM_APP_SOFT_NUDGE_RUNTIME_MS",
+        std::min(kSoftNudgeRuntimeMs, kStalledRunRecoveryIdleMs));
     const unsigned long long server_wait_threshold_ms = envUnsignedLongLongOrDefault(
         "WIZARD_TEAM_APP_SERVER_WAIT_RECOVERY_MS", kServerWaitRecoveryMs);
     const unsigned long long leader_server_wait_threshold_ms = envUnsignedLongLongOrDefault(
@@ -5489,12 +5895,18 @@ void TeamWorkflowController::recoverStalledAgents() {
         "WIZARD_TEAM_APP_ARTIFACT_RECOVERY_SERVER_WAIT_MS", kArtifactRecoveryServerWaitMs);
     const unsigned long long cooldown_ms = envUnsignedLongLongOrDefault(
         "WIZARD_TEAM_APP_STALLED_COOLDOWN_MS", kStalledRunRecoveryCooldownMs);
+    const unsigned long long soft_nudge_cooldown_ms = envUnsignedLongLongOrDefault(
+        "WIZARD_TEAM_APP_SOFT_NUDGE_COOLDOWN_MS", kStalledRunRecoveryCooldownMs);
     const double max_cpu_percent =
         envDoubleOrDefault("WIZARD_TEAM_APP_STALLED_CPU_MAX_PERCENT", 1.0);
     const int max_recoveries_without_progress = std::max(
         0, static_cast<int>(envUnsignedLongLongOrDefault(
             "WIZARD_TEAM_APP_MAX_STALL_RECOVERIES_WITHOUT_PROGRESS",
             static_cast<unsigned long long>(kMaxStallRecoveriesWithoutProgress))));
+    const int max_soft_nudges_without_progress = std::max(
+        0, static_cast<int>(envUnsignedLongLongOrDefault(
+            "WIZARD_TEAM_APP_MAX_SOFT_NUDGES_WITHOUT_PROGRESS",
+            static_cast<unsigned long long>(kMaxSoftNudgesWithoutProgress))));
 
     const unsigned long long now_tick = delegate_->currentTickMs();
     bool recovered_any = false;
@@ -5507,6 +5919,13 @@ void TeamWorkflowController::recoverStalledAgents() {
         }
 
         const std::string& agent_id = agent->id;
+        const auto clear_soft_nudge_state = [&]() {
+            s_.agent_last_soft_nudge_tick.erase(agent_id);
+            s_.agent_soft_nudge_output_size.erase(agent_id);
+            s_.agent_soft_nudge_count.erase(agent_id);
+            s_.agent_soft_nudge_scope.erase(agent_id);
+            s_.agent_soft_nudge_progress_marker.erase(agent_id);
+        };
         auto snap = delegate_->agentProcessSnapshot(agent_id);
         if (!snap.exists || snap.is_done) {
             s_.agent_last_stall_recovery_tick.erase(agent_id);
@@ -5514,6 +5933,7 @@ void TeamWorkflowController::recoverStalledAgents() {
             s_.agent_stall_recovery_count.erase(agent_id);
             s_.agent_stall_recovery_scope.erase(agent_id);
             s_.agent_stall_progress_marker.erase(agent_id);
+            clear_soft_nudge_state();
             continue;
         }
 
@@ -5559,10 +5979,12 @@ void TeamWorkflowController::recoverStalledAgents() {
             s_.agent_stall_recovery_count.erase(agent_id);
             s_.agent_stall_recovery_scope.erase(agent_id);
             s_.agent_stall_progress_marker.erase(agent_id);
+            clear_soft_nudge_state();
             continue;
         }
 
         if (hasPendingResume(agent_id)) {
+            clear_soft_nudge_state();
             continue;
         }
 
@@ -5583,10 +6005,24 @@ void TeamWorkflowController::recoverStalledAgents() {
                 recovered_progress = marker_it->second != current_marker;
             }
         }
+        const bool tracked_soft_nudge_leader_scope =
+            s_.agent_soft_nudge_scope.find(agent_id) != s_.agent_soft_nudge_scope.end() &&
+            s_.agent_soft_nudge_scope[agent_id] == "leader-oversight";
+        bool recovered_soft_nudge_progress = false;
+        if (tracked_soft_nudge_leader_scope) {
+            auto marker_it = s_.agent_soft_nudge_progress_marker.find(agent_id);
+            if (marker_it != s_.agent_soft_nudge_progress_marker.end()) {
+                std::string current_marker = progress_marker.empty()
+                    ? buildLeaderSupervisionProgressMarker(agent_id)
+                    : progress_marker;
+                recovered_soft_nudge_progress = marker_it->second != current_marker;
+            }
+        }
 
         if (!snap.awaiting_response) {
             const std::size_t output_size = snap.meaningful_output_size;
             auto size_it = s_.agent_stall_output_size.find(agent_id);
+            auto soft_nudge_size_it = s_.agent_soft_nudge_output_size.find(agent_id);
             if (recovered_progress ||
                 (size_it != s_.agent_stall_output_size.end() && output_size > size_it->second &&
                  !tracked_leader_scope)) {
@@ -5596,6 +6032,12 @@ void TeamWorkflowController::recoverStalledAgents() {
                 s_.agent_stall_recovery_count.erase(agent_id);
                 s_.agent_stall_recovery_scope.erase(agent_id);
                 s_.agent_stall_progress_marker.erase(agent_id);
+            }
+            if (recovered_soft_nudge_progress ||
+                (soft_nudge_size_it != s_.agent_soft_nudge_output_size.end() &&
+                 output_size > soft_nudge_size_it->second &&
+                 !tracked_soft_nudge_leader_scope)) {
+                clear_soft_nudge_state();
             }
             s_.agent_last_stall_recovery_tick.erase(agent_id);
             continue;
@@ -5620,6 +6062,10 @@ void TeamWorkflowController::recoverStalledAgents() {
                 run_ms >= runtime_threshold_ms &&
                 cpu_percent <= max_cpu_percent;
         }
+        const bool soft_nudge_due = !server_waiting &&
+            idle_ms >= soft_nudge_idle_ms &&
+            run_ms >= soft_nudge_runtime_ms &&
+            cpu_percent <= max_cpu_percent;
         if (server_waiting &&
             server_wait_ms >= artifact_recovery_server_wait_ms &&
             isPrimaryWorkerId(agent_id) &&
@@ -5646,8 +6092,52 @@ void TeamWorkflowController::recoverStalledAgents() {
                 }
             }
         }
+        const std::size_t output_size = snap.meaningful_output_size;
+        auto soft_nudge_size_it = s_.agent_soft_nudge_output_size.find(agent_id);
+        if (soft_nudge_size_it != s_.agent_soft_nudge_output_size.end() &&
+            output_size > soft_nudge_size_it->second &&
+            !tracked_soft_nudge_leader_scope) {
+            soft_nudge_size_it->second = output_size;
+            s_.agent_soft_nudge_count[agent_id] = 0;
+        }
+
+        if (soft_nudge_due) {
+            int soft_nudge_count = s_.agent_soft_nudge_count[agent_id];
+            auto nudge_tick_it = s_.agent_last_soft_nudge_tick.find(agent_id);
+            const bool soft_nudge_cooldown_active =
+                nudge_tick_it != s_.agent_last_soft_nudge_tick.end() &&
+                now_tick > nudge_tick_it->second &&
+                now_tick - nudge_tick_it->second < soft_nudge_cooldown_ms;
+            if (soft_nudge_count < max_soft_nudges_without_progress &&
+                !soft_nudge_cooldown_active) {
+                std::ostringstream nudge_reason;
+                nudge_reason << "soft nudger after " << (idle_ms / 1000ULL)
+                             << "s without meaningful output";
+                if (delegate_->nudgeStalledAgent(
+                        agent_id,
+                        "go on",
+                        nextTag(agent_id + "-soft-nudge"),
+                        nudge_reason.str())) {
+                    s_.agent_last_soft_nudge_tick[agent_id] = now_tick;
+                    s_.agent_soft_nudge_output_size[agent_id] = output_size;
+                    s_.agent_soft_nudge_count[agent_id] = soft_nudge_count + 1;
+                    s_.agent_soft_nudge_scope[agent_id] =
+                        leader_oversight_scope ? "leader-oversight" : "";
+                    if (leader_oversight_scope) {
+                        s_.agent_soft_nudge_progress_marker[agent_id] = progress_marker;
+                    } else {
+                        s_.agent_soft_nudge_progress_marker.erase(agent_id);
+                    }
+                    std::string label = agent->label.empty()
+                        ? displayNameForAgentIdUtf8(agent_id) : toUtf8(agent->label);
+                    delegate_->onChatLine(
+                        ChatLineRole::Dim, "System",
+                        "Soft nudger pinged stalled work for " + label + ".");
+                    continue;
+                }
+            }
+        }
         if (!stalled) {
-            const std::size_t output_size = snap.meaningful_output_size;
             auto size_it = s_.agent_stall_output_size.find(agent_id);
             if (recovered_progress ||
                 (size_it != s_.agent_stall_output_size.end() && output_size > size_it->second &&
@@ -5659,11 +6149,16 @@ void TeamWorkflowController::recoverStalledAgents() {
                 s_.agent_stall_recovery_scope.erase(agent_id);
                 s_.agent_stall_progress_marker.erase(agent_id);
             }
+            if (recovered_soft_nudge_progress ||
+                (soft_nudge_size_it != s_.agent_soft_nudge_output_size.end() &&
+                 output_size > soft_nudge_size_it->second &&
+                 !tracked_soft_nudge_leader_scope)) {
+                clear_soft_nudge_state();
+            }
             s_.agent_last_stall_recovery_tick.erase(agent_id);
             continue;
         }
 
-        const std::size_t output_size = snap.meaningful_output_size;
         auto size_it = s_.agent_stall_output_size.find(agent_id);
         if (size_it != s_.agent_stall_output_size.end() && output_size > size_it->second &&
             !tracked_leader_scope) {

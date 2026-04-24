@@ -1,6 +1,7 @@
 #pragma once
 
 #include "automation_controller.h"
+#include "environment_service.h"
 #include "launch_profile.h"
 #include "runtime_api.h"
 #include "session_restore_service.h"
@@ -21,6 +22,7 @@
 namespace team_app {
 
 class ConsoleShell final : public WorkflowDelegate,
+                           public EnvironmentService::Delegate,
                            public AutomationController::Delegate {
 public:
     explicit ConsoleShell(std::unique_ptr<runtime::Host> host);
@@ -157,6 +159,10 @@ private:
     void clearAgentFailedRun(const std::string& agent_id) override;
     bool abortStalledAgent(const std::string& agent_id,
                            const std::string& reason) override;
+    bool nudgeStalledAgent(const std::string& agent_id,
+                           const std::string& prompt,
+                           const std::string& tag,
+                           const std::string& reason) override;
     void markAgentTerminationHandled(const std::string& agent_id) override;
     std::string agentDerivedVisibleStatus(const std::string& agent_id) const override;
     std::string agentVisibleStatusReason(const std::string& agent_id) const override;
@@ -173,6 +179,8 @@ private:
     std::string agentCurrentModel(const std::string& agent_id) const override;
     void setAgentModelOverride(const std::string& agent_id,
                                const std::string& model) override;
+    void setAgentReasoningEffortOverride(const std::string& agent_id,
+                                         const std::string& effort) override;
     [[nodiscard]] std::string currentPhaseLabel() const override;
     [[nodiscard]] std::string runtimeModeLabel() const override;
     [[nodiscard]] std::string buildSnapshotJson() override;
@@ -181,6 +189,11 @@ private:
     [[nodiscard]] std::string summaryTextUtf8() const override;
     [[nodiscard]] nlohmann::json buildSessionPreviewSnapshot() const override;
     [[nodiscard]] nlohmann::json buildTerminalSnapshots() const override;
+    [[nodiscard]] CommandResult runCommand(const std::vector<std::string>& command_args,
+                                           const std::string& cwd,
+                                           int timeout_ms) override;
+    [[nodiscard]] bool confirmProjectTrust(const std::wstring& message,
+                                           const std::wstring& title) override;
     void queueTeamCreation(const std::string& task) override;
     void selectAgentForAutomation(const std::string& agent_id,
                                   bool switch_to_terminal) override;
@@ -253,6 +266,7 @@ private:
     TeamWorkflowState wf_;
     TeamWorkflowController ctrl_{wf_};
     std::unique_ptr<runtime::Host> host_;
+    std::unique_ptr<EnvironmentService> environment_service_;
     SessionRestoreService restore_service_;
     AutomationController automation_controller_{*this};
 

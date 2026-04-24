@@ -180,6 +180,14 @@ public:
     virtual bool abortStalledAgent(const std::string& agent_id,
                                    const std::string& reason) = 0;
 
+    // Insert a high-priority nudger turn ahead of the active run while
+    // preserving that active run for resumption afterward. Used as a softer
+    // recovery step before the hard stall watchdog aborts work.
+    virtual bool nudgeStalledAgent(const std::string& agent_id,
+                                   const std::string& prompt,
+                                   const std::string& tag,
+                                   const std::string& reason) = 0;
+
     // Mark agent termination as handled (wraps handleAgentTermination +
     // markRuntimeSessionCompletionHandled). Used after force-recovering a
     // blocked-but-finished critical turn.
@@ -234,6 +242,10 @@ public:
     // platform-specific side effects (UI refresh, applying to live process).
     virtual void setAgentModelOverride(const std::string& agent_id,
                                        const std::string& model) = 0;
+
+    // Override the reasoning effort for an agent's launch profile.
+    virtual void setAgentReasoningEffortOverride(const std::string& agent_id,
+                                                 const std::string& effort) = 0;
 };
 
 } // namespace team_app

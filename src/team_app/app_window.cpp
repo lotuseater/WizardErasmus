@@ -88,10 +88,9 @@ constexpr size_t kMeaningfulSupervisorProgressBytes = 200;
 constexpr UINT WM_DEFERRED_STARTUP = WM_APP + 0x31;
 constexpr UINT WM_DEFERRED_CONSOLE_UI_APPLY = WM_APP + 0x32;
 constexpr UINT WM_DEFERRED_TERMINAL_REFRESH = WM_APP + 0x33;
-constexpr UINT WM_DEFERRED_AUTOMATION_SELECT = WM_APP + 0x34;
-constexpr UINT WM_DEFERRED_AUTOMATION_TAB_SELECT = WM_APP + 0x35;
 // kEranaId — now in team_types.h
 constexpr unsigned long long kSidebarArtFrameMs = 1400ULL;
+constexpr unsigned long long kDefaultConsoleInspectTimeoutMs = 5000ULL;
 constexpr std::string_view kActiveAwaitingResponseReason =
     "executing current turn; waiting on agent response";
 
@@ -343,6 +342,15 @@ struct ParsedAutomationInvokeAction {
     json params = json::object();
 };
 
+std::string jsonStringValueOr(const json& payload,
+                              std::string_view key,
+                              const std::string& fallback = std::string());
+bool jsonBoolValueOr(const json& payload,
+                     std::string_view key,
+                     bool fallback = false);
+nlohmann::json jsonObjectValueOr(const json& payload,
+                                 std::string_view key);
+
 std::optional<ActiveTeamAppInstance> parseActiveInstance(const json& entry) {
     if (!entry.is_object()) {
         return std::nullopt;
@@ -351,16 +359,16 @@ std::optional<ActiveTeamAppInstance> parseActiveInstance(const json& entry) {
     out.pid = entry.value("pid", 0u);
     out.hwnd = entry.value("hwnd", 0ULL);
     out.started_at = entry.value("started_at", 0ULL);
-    out.instance_id = entry.value("instance_id", std::string{});
-    out.session_id = entry.value("session_id", std::string{});
-    out.automation_prefix = entry.value("automation_prefix", std::string{});
+    out.instance_id = jsonStringValueOr(entry, "instance_id");
+    out.session_id = jsonStringValueOr(entry, "session_id");
+    out.automation_prefix = jsonStringValueOr(entry, "automation_prefix");
     out.wrapper_parent_pid = entry.value("wrapper_parent_pid", 0u);
-    out.wrapper_instance_id = entry.value("wrapper_instance_id", std::string{});
-    out.cmd_path = std::filesystem::u8path(entry.value("cmd_path", std::string{}));
-    out.resp_path = std::filesystem::u8path(entry.value("resp_path", std::string{}));
-    out.events_path = std::filesystem::u8path(entry.value("events_path", std::string{}));
-    out.artifact_dir = std::filesystem::u8path(entry.value("artifact_dir", std::string{}));
-    out.run_artifact_dir = std::filesystem::u8path(entry.value("run_artifact_dir", std::string{}));
+    out.wrapper_instance_id = jsonStringValueOr(entry, "wrapper_instance_id");
+    out.cmd_path = std::filesystem::u8path(jsonStringValueOr(entry, "cmd_path"));
+    out.resp_path = std::filesystem::u8path(jsonStringValueOr(entry, "resp_path"));
+    out.events_path = std::filesystem::u8path(jsonStringValueOr(entry, "events_path"));
+    out.artifact_dir = std::filesystem::u8path(jsonStringValueOr(entry, "artifact_dir"));
+    out.run_artifact_dir = std::filesystem::u8path(jsonStringValueOr(entry, "run_artifact_dir"));
     if (out.pid == 0 || out.cmd_path.empty() || out.resp_path.empty()) {
         return std::nullopt;
     }
@@ -535,7 +543,7 @@ std::string jsonStringField(const json& payload,
 
 std::string jsonStringValueOr(const json& payload,
                               std::string_view key,
-                              const std::string& fallback = std::string()) {
+                              const std::string& fallback) {
     const auto it = payload.find(std::string(key));
     if (it == payload.end()) {
         return fallback;
@@ -554,7 +562,7 @@ std::string jsonStringValueOr(const json& payload,
 
 bool jsonBoolValueOr(const json& payload,
                      std::string_view key,
-                     bool fallback = false) {
+                     bool fallback) {
     const auto it = payload.find(std::string(key));
     if (it == payload.end()) {
         return fallback;
@@ -1468,11 +1476,11 @@ Phase phaseFromLabel(std::string value) {
 
 ChatLine chatLineFromAutomationJson(const json& payload) {
     ChatLine line;
-    const std::string sender = payload.value("sender", std::string{});
-    const std::string text = payload.value("text", std::string{});
+    const std::string sender = jsonStringValueOr(payload, "sender");
+    const std::string text = jsonStringValueOr(payload, "text");
     line.sender = utf8ToWideLocal(sender);
     line.text = utf8ToWideLocal(text);
-    line.plan_related = payload.value("plan_related", false);
+    line.plan_related = jsonBoolValueOr(payload, "plan_related", false);
 
     const std::string lower = toLowerCopy(trimCopy(sender));
     if (lower == "erasmus") {
@@ -1495,10 +1503,10 @@ ChatLine chatLineFromAutomationJson(const json& payload) {
 
 TreeAgent treeAgentFromAutomationJson(const json& payload) {
     TreeAgent agent;
-    agent.id = payload.value("id", std::string{});
-    agent.label = utf8ToWideLocal(payload.value("label", std::string{}));
-    agent.role = payload.value("role", std::string{});
-    agent.status = payload.value("status", std::string{});
+    agent.id = jsonStringValueOr(payload, "id");
+    agent.label = utf8ToWideLocal(jsonStringValueOr(payload, "label"));
+    agent.role = jsonStringValueOr(payload, "role");
+    agent.status = jsonStringValueOr(payload, "status");
     if (const auto it = payload.find("children");
         it != payload.end() && it->is_array()) {
         for (const auto& child : *it) {
@@ -1569,16 +1577,16 @@ TreeAgent buildTreeAgentFromSnapshotMaps(
 
 RecentRestoreEntry recentRestoreEntryFromAutomationJson(const json& payload) {
     RecentRestoreEntry entry;
-    entry.state_path = std::filesystem::u8path(payload.value("state_path", std::string{}));
-    entry.run_dir = std::filesystem::u8path(payload.value("run_dir", std::string{}));
-    entry.session_id = payload.value("session_id", std::string{});
-    entry.session_title = payload.value("session_title", std::string{});
-    entry.task_excerpt = payload.value("task_excerpt", std::string{});
-    entry.phase = payload.value("phase", std::string{});
-    entry.saved_at = payload.value("saved_at", std::string{});
-    entry.project_path = payload.value("project_path", std::string{});
+    entry.state_path = std::filesystem::u8path(jsonStringValueOr(payload, "state_path"));
+    entry.run_dir = std::filesystem::u8path(jsonStringValueOr(payload, "run_dir"));
+    entry.session_id = jsonStringValueOr(payload, "session_id");
+    entry.session_title = jsonStringValueOr(payload, "session_title");
+    entry.task_excerpt = jsonStringValueOr(payload, "task_excerpt");
+    entry.phase = jsonStringValueOr(payload, "phase");
+    entry.saved_at = jsonStringValueOr(payload, "saved_at");
+    entry.project_path = jsonStringValueOr(payload, "project_path");
     entry.session_pid = payload.value("session_pid", 0u);
-    entry.shutdown_state = payload.value("shutdown_state", std::string{});
+    entry.shutdown_state = jsonStringValueOr(payload, "shutdown_state");
     return entry;
 }
 
@@ -3294,17 +3302,17 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         terminal_refresh_posted_ = false;
         flushDeferredTerminalSelectionRefresh();
         return 0;
-    case WM_DEFERRED_AUTOMATION_SELECT: {
+    case AppWindow::kDeferredAutomationSelectMessage: {
         deferred_automation_select_posted_ = false;
         const std::string agent_id = deferred_automation_select_agent_id_;
         const bool switch_to_terminal = deferred_automation_select_switch_to_terminal_;
         deferred_automation_select_agent_id_.clear();
         if (!agent_id.empty()) {
-            applyAgentSelection(agent_id, switch_to_terminal, true);
+            applyAutomationAgentSelection(agent_id, switch_to_terminal);
         }
         return 0;
     }
-    case WM_DEFERRED_AUTOMATION_TAB_SELECT: {
+    case AppWindow::kDeferredAutomationTabSelectMessage: {
         deferred_automation_tab_select_posted_ = false;
         showTab(deferred_automation_tab_index_);
         return 0;
@@ -8298,6 +8306,11 @@ void AppWindow::onGoClicked(const std::wstring& taskOverride) {
     wf_.agent_stall_recovery_count.clear();
     wf_.agent_stall_recovery_scope.clear();
     wf_.agent_stall_progress_marker.clear();
+    wf_.agent_last_soft_nudge_tick.clear();
+    wf_.agent_soft_nudge_output_size.clear();
+    wf_.agent_soft_nudge_count.clear();
+    wf_.agent_soft_nudge_scope.clear();
+    wf_.agent_soft_nudge_progress_marker.clear();
     wf_.worker_progress_marker_at_redirect.clear();
     wf_.supervisor_dirty_since_tick.clear();
     wf_.erana_advice_by_scope.clear();
@@ -8776,15 +8789,19 @@ void AppWindow::pollConsoleSelectionSync() {
 
         console_selection_sync_inflight_ = false;
         const nlohmann::json result = console_selection_sync_future_.get();
-        const std::string agent_id = result.value("agent_id", std::string{});
+        const std::string agent_id = jsonStringValueOr(result, "agent_id");
         const bool switch_to_terminal = result.value("switch_to_terminal", true);
+        const nlohmann::json response = jsonObjectValueOr(result, "response");
         if (result.value("ok", false) &&
-            result.value("response", nlohmann::json::object()).value("status", std::string{}) == "ok") {
+            jsonStringValueOr(response, "status") == "ok") {
             console_last_selected_agent_id_ = agent_id;
             console_last_selected_switch_to_terminal_ = switch_to_terminal;
         } else if (!result.value("target_running", true) ||
                    (console_runtime_pid_ != 0 && !isProcessRunningPortable(console_runtime_pid_))) {
             console_runtime_connected_ = false;
+        } else if (jsonStringValueOr(result, "error") ==
+                   "timed out waiting for target instance response") {
+            console_selection_sync_dirty_ = true;
         }
     }
 
@@ -8887,7 +8904,7 @@ void AppWindow::startConsoleInspectRequest() {
             static_cast<unsigned long>(
                 envUnsignedLongLongOrDefault(
                     "WIZARD_TEAM_APP_CONSOLE_INSPECT_TIMEOUT_MS",
-                    1500ULL)),
+                    kDefaultConsoleInspectTimeoutMs)),
             result.response,
             result.error);
         promise->set_value(nlohmann::json{
@@ -8945,14 +8962,16 @@ void AppWindow::pollConsoleRuntime() {
             static_cast<unsigned long long>(GetTickCount64());
         if (!result.value("ok", false)) {
             console_last_inspect_status_ = "transport_error";
-            console_last_inspect_error_ = result.value("error", std::string{});
+            console_last_inspect_error_ = jsonStringValueOr(result, "error");
+            const bool timed_out =
+                console_last_inspect_error_ == "timed out waiting for target instance response";
             if (!result.value("target_running", true) ||
                 (console_runtime_pid_ != 0 && !isProcessRunningPortable(console_runtime_pid_))) {
                 setStatusText(0, L"Console runtime disconnected");
                 console_runtime_connected_ = false;
             } else {
                 setStatusText(0, L"Console runtime syncing...");
-                console_runtime_connected_ = false;
+                console_runtime_connected_ = timed_out ? true : false;
             }
             console_snapshot_stale_ = true;
             return;
@@ -8960,10 +8979,10 @@ void AppWindow::pollConsoleRuntime() {
 
         const nlohmann::json response =
             result.value("response", nlohmann::json::object());
-        if (response.value("status", std::string{}) != "ok") {
-            console_last_inspect_status_ = response.value("status", std::string{});
-            console_last_inspect_error_ =
-                response.value("msg", std::string{});
+        const std::string response_status = jsonStringValueOr(response, "status");
+        if (response_status != "ok") {
+            console_last_inspect_status_ = response_status;
+            console_last_inspect_error_ = jsonStringValueOr(response, "msg");
             setStatusText(0, L"Console runtime error");
             console_runtime_connected_ = false;
             console_snapshot_stale_ = true;
@@ -9392,6 +9411,15 @@ void AppWindow::applyConsoleSnapshot(const nlohmann::json& snapshot) {
             !console_selection_sync_agent_id_.empty()) {
             next_selected_terminal = console_selection_sync_agent_id_;
         } else if (!trimCopy(selected_terminal_agent_id_).empty()) {
+            next_selected_terminal = selected_terminal_agent_id_;
+        }
+    }
+    if (console_wrapper_mode_ &&
+        terminal_selection_source_ == TerminalSelectionSource::Manual) {
+        if (!trimCopy(selected_agent_id_).empty()) {
+            next_selected_agent = selected_agent_id_;
+        }
+        if (!trimCopy(selected_terminal_agent_id_).empty()) {
             next_selected_terminal = selected_terminal_agent_id_;
         }
     }
@@ -10137,6 +10165,8 @@ bool AppWindow::automationSelectTab(const std::string& control, int index, std::
         return false;
     }
     TabCtrl_SetCurSel(hwnd, index);
+    automation_terminal_render_cooldown_until_tick_ =
+        static_cast<unsigned long long>(GetTickCount64()) + 1500ULL;
     NMHDR hdr{};
     hdr.hwndFrom = hwnd;
     hdr.idFrom = static_cast<UINT_PTR>(GetDlgCtrlID(hwnd));
@@ -10524,10 +10554,23 @@ bool AppWindow::captureWindowForAutomation(const std::filesystem::path& path,
     HGDIOBJ old_bitmap = mem && bitmap ? SelectObject(mem, bitmap) : nullptr;
     bool ok = false;
     if (mem && bitmap) {
-        constexpr UINT kPrintWindowRenderFullContent = 0x00000002;
-        ok = PrintWindow(hwnd_, mem, kPrintWindowRenderFullContent) != FALSE;
+        // Prefer a screen blit for the visible automation window so screenshot
+        // capture does not stall the UI thread on PrintWindow while workers are active.
+        ok = BitBlt(mem,
+                    0,
+                    0,
+                    width,
+                    height,
+                    screen,
+                    rc.left,
+                    rc.top,
+                    SRCCOPY | CAPTUREBLT) != FALSE;
         if (!ok) {
-            ok = PrintWindow(hwnd_, mem, 0) != FALSE;
+            constexpr UINT kPrintWindowRenderFullContent = 0x00000002;
+            ok = PrintWindow(hwnd_, mem, kPrintWindowRenderFullContent) != FALSE;
+            if (!ok) {
+                ok = PrintWindow(hwnd_, mem, 0) != FALSE;
+            }
         }
         if (ok) {
             ok = saveBitmapToFile(path, bitmap);
@@ -10683,12 +10726,16 @@ bool AppWindow::automationCommandPending() const {
 
 std::string AppWindow::buildWrapperShellSnapshot() const {
     nlohmann::json snapshot = nlohmann::json::object();
-    try {
-        if (!trimCopy(console_last_snapshot_payload_).empty()) {
-            snapshot = nlohmann::json::parse(console_last_snapshot_payload_);
+    if (console_pending_snapshot_dirty_ && console_pending_snapshot_.is_object()) {
+        snapshot = console_pending_snapshot_;
+    } else {
+        try {
+            if (!trimCopy(console_last_snapshot_payload_).empty()) {
+                snapshot = nlohmann::json::parse(console_last_snapshot_payload_);
+            }
+        } catch (...) {
+            snapshot = nlohmann::json::object();
         }
-    } catch (...) {
-        snapshot = nlohmann::json::object();
     }
     if (!snapshot.is_object()) {
         snapshot = nlohmann::json::object();
@@ -11315,7 +11362,12 @@ void AppWindow::flushDeferredTerminalSelectionRefresh() {
     terminal_runtime_resize_dirty_ = false;
 
     if (current_tab_ == 1) {
-        renderSelectedTerminalReadable();
+        const bool defer_wrapper_render_for_automation =
+            console_wrapper_mode_ &&
+            now < automation_terminal_render_cooldown_until_tick_;
+        if (!defer_wrapper_render_for_automation) {
+            renderSelectedTerminalReadable();
+        }
         terminal_last_refresh_tick_ = now;
     }
 
@@ -11853,6 +11905,34 @@ bool AppWindow::ensureCodexMcpServer() {
 }
 
 bool AppWindow::ensureProjectTrust(const std::string& cwd) {
+    if (console_wrapper_mode_ && console_runtime_connected_) {
+        nlohmann::json response;
+        std::string error;
+        nlohmann::json command = {
+            {"cmd", "request_project_trust"},
+            {"cwd", cwd},
+        };
+        if (automation_trust_decision_.has_value()) {
+            command = {
+                {"cmd", "answer_trust_prompt"},
+                {"approved", automation_trust_decision_.value()},
+            };
+        }
+        if (sendCommandToConsoleRuntime(
+                command,
+                5000,
+                response,
+                error) &&
+            response.value("status", std::string{}) == "ok") {
+            automation_trust_decision_.reset();
+            wf_.trust_status = jsonStringValueOr(response, "trust_status");
+            wf_.pending_trust_project = jsonStringValueOr(response, "pending_trust_project");
+            if (!wf_.pending_agent_resumes.empty()) {
+                resumePendingAgentPrompts(L"Trust", true);
+            }
+            return true;
+        }
+    }
     if (!environment_service_) {
         return false;
     }
@@ -11860,7 +11940,7 @@ bool AppWindow::ensureProjectTrust(const std::string& cwd) {
         wf_,
         cwd,
         cliPresetLabel(),
-        headless_prompts_,
+        headless_prompts_ || automation_trust_decision_.has_value(),
         automation_trust_decision_,
         wf_.target_project_path);
     if (outcome.restart_project_scan_now) {
@@ -12198,6 +12278,24 @@ bool AppWindow::abortStalledAgent(const std::string& agent_id,
     return proc && proc->abortStalledRun(reason);
 }
 
+bool AppWindow::nudgeStalledAgent(const std::string& agent_id,
+                                  const std::string& prompt,
+                                  const std::string& tag,
+                                  const std::string& reason) {
+    AgentProcess* proc = latestProcessForAgent(agent_id);
+    if (!proc || proc->isDone() || trimCopy(prompt).empty() || tag.empty()) {
+        return false;
+    }
+    if (proc->usesExecTransport()) {
+        if (!proc->interruptActiveRun(reason, true)) {
+            return false;
+        }
+        return queueRuntimePrompt(proc->id, prompt, tag, true, true);
+    }
+    proc->sendInput(prompt, true);
+    return true;
+}
+
 void AppWindow::markAgentTerminationHandled(const std::string& agent_id) {
     if (AgentProcess* proc = latestProcessForAgent(agent_id)) {
         handleAgentTermination(proc->id);
@@ -12270,6 +12368,13 @@ void AppWindow::setAgentModelOverride(const std::string& agent_id,
         profile.args.clear();
         profile.reasoning_effort = defaultReasoningEffortForPresetPortable(target_preset);
     }
+    applyProfileToAgent(agent_id, profile, false);
+}
+
+void AppWindow::setAgentReasoningEffortOverride(const std::string& agent_id,
+                                                const std::string& effort) {
+    LaunchProfile profile = profileForAgent(agent_id);
+    profile.reasoning_effort = effort;
     applyProfileToAgent(agent_id, profile, false);
 }
 
@@ -12431,12 +12536,16 @@ std::string AppWindow::buildLightweightSnapshotJson() {
             }
             return fallback;
         };
-        try {
-            if (!trimCopy(console_last_snapshot_payload_).empty()) {
-                snapshot = nlohmann::json::parse(console_last_snapshot_payload_);
+        if (console_pending_snapshot_dirty_ && console_pending_snapshot_.is_object()) {
+            snapshot = console_pending_snapshot_;
+        } else {
+            try {
+                if (!trimCopy(console_last_snapshot_payload_).empty()) {
+                    snapshot = nlohmann::json::parse(console_last_snapshot_payload_);
+                }
+            } catch (...) {
+                snapshot = nlohmann::json::object();
             }
-        } catch (...) {
-            snapshot = nlohmann::json::object();
         }
         if (!snapshot.is_object()) {
             snapshot = nlohmann::json::object();
@@ -12861,7 +12970,7 @@ void AppWindow::selectAgentForAutomation(const std::string& agent_id,
     deferred_automation_select_switch_to_terminal_ = switch_to_terminal;
     if (!deferred_automation_select_posted_) {
         deferred_automation_select_posted_ = true;
-        PostMessageW(hwnd_, WM_DEFERRED_AUTOMATION_SELECT, 0, 0);
+        PostMessageW(hwnd_, kDeferredAutomationSelectMessage, 0, 0);
     }
 }
 
