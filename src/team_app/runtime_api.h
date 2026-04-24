@@ -185,6 +185,7 @@ struct SessionSnapshot {
     SessionTransport transport = SessionTransport::LegacyPipe;
     SessionStatus status = SessionStatus::Starting;
     std::uint32_t exit_code = 0;
+    std::uint32_t process_pid = 0;
     std::string working_directory;
     std::string session_thread_id;
     std::string stream_json_session_id;

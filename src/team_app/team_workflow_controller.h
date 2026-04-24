@@ -165,6 +165,9 @@ private:
                                                      const std::string& reason,
                                                      const std::string& schedule_reason,
                                                      unsigned long long server_wait_ms = 0);
+    bool promoteSerialSharedFileAcceptanceIfReady(const std::string& subject_id,
+                                                  const std::string& reason,
+                                                  const std::string& schedule_reason);
     void acceptCompletedResultWithoutReview(const std::string& subject_id,
                                             const std::string& reason,
                                             const std::string& schedule_reason);

@@ -189,6 +189,7 @@ private:
     [[nodiscard]] std::string summaryTextUtf8() const override;
     [[nodiscard]] nlohmann::json buildSessionPreviewSnapshot() const override;
     [[nodiscard]] nlohmann::json buildTerminalSnapshots() const override;
+    [[nodiscard]] nlohmann::json buildManagedTerminalSnapshot() const override;
     [[nodiscard]] CommandResult runCommand(const std::vector<std::string>& command_args,
                                            const std::string& cwd,
                                            int timeout_ms) override;

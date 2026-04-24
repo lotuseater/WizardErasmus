@@ -133,6 +133,7 @@ if(BUILD_TESTS AND NOT WIZARD_BUILD_TEAM_APP_ONLY)
             src/team_app/launch_profile_utils.cpp
             src/team_app/environment_service.cpp
             src/team_app/local_environment_note.cpp
+            src/team_app/managed_terminal_registry.cpp
             src/team_app/platform_utils.cpp
             src/team_app/session_restore_service.cpp
             src/team_app/task_project_path.cpp
@@ -147,6 +148,7 @@ if(BUILD_TESTS AND NOT WIZARD_BUILD_TEAM_APP_ONLY)
             tests/unit/console_wrapper_cleanup_test.cpp
             tests/unit/console_snapshot_merge_test.cpp
             tests/unit/team_app_process_contract_test.cpp
+            tests/unit/team_app_managed_terminal_registry_test.cpp
             tests/unit/environment_service_test.cpp
             tests/unit/launch_profile_utils_test.cpp
             tests/unit/local_environment_note_test.cpp

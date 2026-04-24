@@ -2739,6 +2739,7 @@ nlohmann::json AgentProcess::snapshotState() const {
         {"backend", sessionBackendName(backend)},
         {"status", agentStatusName(status)},
         {"exit_code", exitCode},
+        {"process_pid", hProcess ? static_cast<std::uint32_t>(GetProcessId(hProcess)) : 0u},
         {"working_directory", team_app::sanitizeUtf8(workingDirectory_)},
         {"session_thread_id", team_app::sanitizeUtf8(sessionThreadId_)},
         {"raw_output_buffer", team_app::sanitizeUtf8(tailBuffer(rawOutputBuffer, 25000))},

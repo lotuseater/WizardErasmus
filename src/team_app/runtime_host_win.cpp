@@ -241,6 +241,7 @@ public:
         snap.transport = detectTransport(*process_);
         snap.status = toRuntimeStatus(process_->status);
         snap.exit_code = process_->exitCode;
+        snap.process_pid = payload.value("process_pid", 0u);
         snap.working_directory = payload.value("working_directory", std::string{});
         snap.session_thread_id = payload.value("session_thread_id", std::string{});
         snap.stream_json_session_id = payload.value("stream_json_session_id", std::string{});

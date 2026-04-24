@@ -4,6 +4,7 @@
 #include "console_wrapper_cleanup.h"
 #include "launch_profile_utils.h"
 #include "local_environment_note.h"
+#include "managed_terminal_registry.h"
 #include "platform_utils.h"
 #include "task_project_path.h"
 #include "team_prompt_builder.h"
@@ -1525,176 +1526,240 @@ void ConsoleShell::startBackgroundPoller() {
     poll_stop_ = false;
     poll_thread_ = std::thread([this] {
         while (!poll_stop_.load(std::memory_order_relaxed)) {
-            if (host_) {
-                host_->pollOutput([this](runtime::Session& session, const std::string& output) {
-                    if (!terminal_mode_active_ || output.empty()) {
-                        return;
-                    }
-                    const std::string agent_id =
-                        ctrl_.resolveAgentIdForProcess(std::string(session.id()));
-                    if (agent_id == selected_terminal_agent_id_) {
-                        syncPrint(output);
-                    }
-                });
+            try {
+                if (host_) {
+                    struct PendingCompletedPrompt {
+                        std::string agent_id;
+                        std::string tag;
+                        std::string response;
+                    };
+                    std::vector<PendingCompletedPrompt> completed_prompts;
 
-                for (auto* session : host_->allSessions()) {
-                    if (!session) continue;
-                    const std::string session_id(session->id());
-                    while (auto completed = session->drainCompletedPrompt()) {
-                        std::string agent_id = ctrl_.resolveAgentIdForProcess(session_id);
-                        // A completion we cannot route is data loss: the turn
-                        // ran, the response exists, but the orchestrator never
-                        // sees it — phase stays stuck. Log and fall back to the
-                        // session id itself so the controller can still record
-                        // the response instead of silently dropping it.
-                        if (agent_id.empty()) {
-                            onRunLogEvent(
-                                "completed_prompt_unresolved",
-                                "session_id=" + session_id +
-                                    " tag=" + completed->tag +
-                                    " resp_chars=" + std::to_string(completed->response.size()));
-                            agent_id = session_id;
-                        } else {
-                            onRunLogEvent(
-                                "completed_prompt_drained",
-                                "agent=" + agent_id +
-                                    " session=" + session_id +
-                                    " tag=" + completed->tag +
-                                    " resp_chars=" + std::to_string(completed->response.size()));
+                    host_->pollOutput([this](runtime::Session& session, const std::string& output) {
+                        if (!terminal_mode_active_ || output.empty()) {
+                            return;
                         }
-                        ctrl_.handleCompletedPrompt(agent_id, completed->tag, completed->response);
-                    }
-                    if (session->hasFinishedRun() && !session->completionHandled()) {
-                        (void)session->finalizeFinishedRun();
-                        bool drained_after_finalize = false;
-                        while (auto completed = session->drainCompletedPrompt()) {
-                            std::string agent_id = ctrl_.resolveAgentIdForProcess(session_id);
-                            if (agent_id.empty()) {
-                                onRunLogEvent(
-                                    "completed_prompt_unresolved",
-                                    "session_id=" + session_id +
-                                        " tag=" + completed->tag +
-                                        " resp_chars=" + std::to_string(completed->response.size()));
-                                agent_id = session_id;
-                            } else {
-                                onRunLogEvent(
-                                    "completed_prompt_drained",
-                                    "agent=" + agent_id +
-                                        " session=" + session_id +
-                                        " tag=" + completed->tag +
-                                        " resp_chars=" + std::to_string(completed->response.size()));
-                            }
-                            ctrl_.handleCompletedPrompt(agent_id, completed->tag, completed->response);
-                            drained_after_finalize = true;
+                        const std::string agent_id =
+                            ctrl_.resolveAgentIdForProcess(std::string(session.id()));
+                        if (agent_id == selected_terminal_agent_id_) {
+                            syncPrint(output);
                         }
-                        session->markCompletionHandled(true);
-                        std::string agent_id = ctrl_.resolveAgentIdForProcess(session_id);
-                        onRunLogEvent(
-                            "session_finished_run",
-                                "session=" + session_id +
-                                    " agent=" + (agent_id.empty() ? "<unresolved>" : agent_id));
-                        if (drained_after_finalize) {
-                            continue;
-                        }
-                        if (!agent_id.empty()) {
-                            auto failed = session->failureState();
-                            if (failed) {
-                                const unsigned long long now_tick = steadyTickMs();
-                                if (!failed->prompt.empty() && !failed->tag.empty()) {
-                                    if (isNonBlockingLeaderSupervisionTag(agent_id, failed->tag)) {
-                                        ctrl_.updateAgentStatus(agent_id, ctrl_.leaderBaselineStatus(agent_id));
-                                        syncPrint("[resume] " + agent_id +
-                                                  " supervision turn was interrupted but non-blocking; it can be rerun if still needed.");
-                                    } else {
-                                        const bool provider_capacity =
-                                            looksLikeProviderCapacityFailure(failed->detail);
-                                        bool automatic_retry =
-                                            !provider_capacity &&
-                                            (!trimCopy(failed->detail).empty() ||
-                                             failed->likely_transient ||
-                                             !wf_.network_available);
-                                        PendingResume pending{
-                                            .prompt = failed->prompt,
-                                            .tag = failed->tag,
-                                            .detail = failed->detail,
-                                            .wait_for_network = !wf_.network_available,
-                                            .automatic_retry = automatic_retry,
-                                            .resume_attempts = 0,
-                                            .queued_tick = now_tick,
-                                            .next_retry_tick =
-                                                (automatic_retry && wf_.network_available)
-                                                    ? (now_tick + automaticResumeRetryDelayMs(0))
-                                                    : 0,
-                                        };
-                                        autoFailoverPendingResumeToCodex(agent_id, pending, now_tick);
-                                        wf_.pending_agent_resumes[agent_id] = pending;
-                                        ctrl_.updateAgentStatus(agent_id, "paused");
-                                        syncPrint("[error] " + agent_id + " failed: " + failed->detail);
-                                    }
+                    });
+
+                    for (auto* session : host_->allSessions()) {
+                        if (!session) continue;
+                        const std::string session_id(session->id());
+                        try {
+                            while (auto completed = session->drainCompletedPrompt()) {
+                                std::string agent_id = ctrl_.resolveAgentIdForProcess(session_id);
+                                // A completion we cannot route is data loss: the turn
+                                // ran, the response exists, but the orchestrator never
+                                // sees it — phase stays stuck. Log and fall back to the
+                                // session id itself so the controller can still record
+                                // the response instead of silently dropping it.
+                                if (agent_id.empty()) {
+                                    onRunLogEvent(
+                                        "completed_prompt_unresolved",
+                                        "session_id=" + session_id +
+                                            " tag=" + completed->tag +
+                                            " resp_chars=" + std::to_string(completed->response.size()));
+                                    agent_id = session_id;
                                 } else {
-                                    syncPrint("[error] " + agent_id + " failed: " + failed->detail);
-                                    ctrl_.updateAgentStatus(agent_id, "error");
+                                    onRunLogEvent(
+                                        "completed_prompt_drained",
+                                        "agent=" + agent_id +
+                                            " session=" + session_id +
+                                            " tag=" + completed->tag +
+                                            " resp_chars=" + std::to_string(completed->response.size()));
                                 }
-                                session->clearFailureState();
+                                completed_prompts.push_back(
+                                    PendingCompletedPrompt{
+                                        .agent_id = std::move(agent_id),
+                                        .tag = completed->tag,
+                                        .response = completed->response,
+                                    });
                             }
+                            if (session->hasFinishedRun() && !session->completionHandled()) {
+                                (void)session->finalizeFinishedRun();
+                                bool drained_after_finalize = false;
+                                while (auto completed = session->drainCompletedPrompt()) {
+                                    std::string agent_id = ctrl_.resolveAgentIdForProcess(session_id);
+                                    if (agent_id.empty()) {
+                                        onRunLogEvent(
+                                            "completed_prompt_unresolved",
+                                            "session_id=" + session_id +
+                                                " tag=" + completed->tag +
+                                                " resp_chars=" + std::to_string(completed->response.size()));
+                                        agent_id = session_id;
+                                    } else {
+                                        onRunLogEvent(
+                                            "completed_prompt_drained",
+                                            "agent=" + agent_id +
+                                                " session=" + session_id +
+                                                " tag=" + completed->tag +
+                                                " resp_chars=" + std::to_string(completed->response.size()));
+                                    }
+                                    completed_prompts.push_back(
+                                        PendingCompletedPrompt{
+                                            .agent_id = std::move(agent_id),
+                                            .tag = completed->tag,
+                                            .response = completed->response,
+                                        });
+                                    drained_after_finalize = true;
+                                }
+                                session->markCompletionHandled(true);
+                                std::string agent_id = ctrl_.resolveAgentIdForProcess(session_id);
+                                onRunLogEvent(
+                                    "session_finished_run",
+                                        "session=" + session_id +
+                                            " agent=" + (agent_id.empty() ? "<unresolved>" : agent_id));
+                                if (drained_after_finalize) {
+                                    continue;
+                                }
+                                if (!agent_id.empty()) {
+                                    auto failed = session->failureState();
+                                    if (failed) {
+                                        const unsigned long long now_tick = steadyTickMs();
+                                        if (!failed->prompt.empty() && !failed->tag.empty()) {
+                                            if (isNonBlockingLeaderSupervisionTag(agent_id, failed->tag)) {
+                                                ctrl_.updateAgentStatus(agent_id, ctrl_.leaderBaselineStatus(agent_id));
+                                                syncPrint("[resume] " + agent_id +
+                                                          " supervision turn was interrupted but non-blocking; it can be rerun if still needed.");
+                                            } else {
+                                                const bool provider_capacity =
+                                                    looksLikeProviderCapacityFailure(failed->detail);
+                                                bool automatic_retry =
+                                                    !provider_capacity &&
+                                                    (!trimCopy(failed->detail).empty() ||
+                                                     failed->likely_transient ||
+                                                     !wf_.network_available);
+                                                PendingResume pending{
+                                                    .prompt = failed->prompt,
+                                                    .tag = failed->tag,
+                                                    .detail = failed->detail,
+                                                    .wait_for_network = !wf_.network_available,
+                                                    .automatic_retry = automatic_retry,
+                                                    .resume_attempts = 0,
+                                                    .queued_tick = now_tick,
+                                                    .next_retry_tick =
+                                                        (automatic_retry && wf_.network_available)
+                                                            ? (now_tick + automaticResumeRetryDelayMs(0))
+                                                            : 0,
+                                                };
+                                                autoFailoverPendingResumeToCodex(agent_id, pending, now_tick);
+                                                wf_.pending_agent_resumes[agent_id] = pending;
+                                                ctrl_.updateAgentStatus(agent_id, "paused");
+                                                syncPrint("[error] " + agent_id + " failed: " + failed->detail);
+                                            }
+                                        } else {
+                                            syncPrint("[error] " + agent_id + " failed: " + failed->detail);
+                                            ctrl_.updateAgentStatus(agent_id, "error");
+                                        }
+                                        session->clearFailureState();
+                                    }
+                                }
+                            }
+                        } catch (const std::exception& ex) {
+                            onRunLogEvent(
+                                "poller_session_exception",
+                                "session=" + session_id + " detail=" + ex.what());
+                            syncPrint("[error] background poller recovered from a session exception for " +
+                                      session_id + ": " + ex.what());
+                        } catch (...) {
+                            onRunLogEvent(
+                                "poller_session_exception",
+                                "session=" + session_id + " detail=<unknown>");
+                            syncPrint("[error] background poller recovered from an unknown session exception for " +
+                                      session_id + ".");
+                        }
+                    }
+
+                    for (const auto& completed : completed_prompts) {
+                        try {
+                            ctrl_.handleCompletedPrompt(
+                                completed.agent_id,
+                                completed.tag,
+                                completed.response);
+                        } catch (const std::exception& ex) {
+                            onRunLogEvent(
+                                "poller_completion_exception",
+                                "agent=" + completed.agent_id +
+                                    " tag=" + completed.tag +
+                                    " detail=" + ex.what());
+                            syncPrint("[error] background poller recovered while applying a completed prompt for " +
+                                      completed.agent_id + ": " + ex.what());
+                        } catch (...) {
+                            onRunLogEvent(
+                                "poller_completion_exception",
+                                "agent=" + completed.agent_id +
+                                    " tag=" + completed.tag +
+                                    " detail=<unknown>");
+                            syncPrint("[error] background poller recovered while applying an unknown completed prompt failure for " +
+                                      completed.agent_id + ".");
                         }
                     }
                 }
-            }
-            const unsigned long long now_tick = steadyTickMs();
-            if ((!trimCopy(wf_.current_task_utf8).empty() || !wf_.tree_agents.empty() ||
-                 !wf_.chat_lines.empty()) &&
-                (wf_.last_restore_state_persist_tick == 0 ||
-                 now_tick <= wf_.last_restore_state_persist_tick ||
-                 now_tick - wf_.last_restore_state_persist_tick >=
-                     envUnsignedLongLongOrDefault(
-                         "WIZARD_TEAM_APP_PERSIST_INTERVAL_MS",
-                         kConsoleRestoreStatePersistIntervalMs))) {
-                persistRestorableSessionState(false);
-            }
-            automation_controller_.poll(automationState(), wf_);
-            if (wf_.network_available && !wf_.pending_agent_resumes.empty()) {
-                requestResumePendingAgentPrompts("System", true);
-            }
-            if (wrapper_parent_pid_ != 0 &&
-                !isProcessRunningPortable(wrapper_parent_pid_)) {
-                onRunLogEvent(
-                    "wrapper_parent_exited",
-                    "parent_pid=" + std::to_string(wrapper_parent_pid_) +
-                        " instance=" + (wrapper_instance_id_.empty()
-                                            ? std::string("<unknown>")
-                                            : wrapper_instance_id_));
-                running_ = false;
-                poll_stop_.store(true, std::memory_order_relaxed);
-                continue;
-            }
-
-            // Periodic stall recovery — without this the child orchestrator
-            // only runs recoverStalledAgents when the user (or automation)
-            // explicitly fires the `health_check` action, which means a
-            // hung `codex exec` subprocess stays hung until manual kill.
-            // Observed in prod 2026-04-21: Fenrus's codex had CLOSE_WAIT
-            // sockets + 0% CPU for 25+ minutes; only manual `taskkill`
-            // unstuck it. 10-second cadence matches the stall-threshold
-            // granularity (idle 120s / runtime 480s) with room for
-            // cooldowns to fire between checks.
-            const unsigned long long stall_interval_ms =
-                envUnsignedLongLongOrDefault(
-                    "WIZARD_TEAM_APP_STALL_RECOVERY_INTERVAL_MS", 10000ULL);
-            if (stall_interval_ms > 0 &&
-                (last_stall_recovery_tick_ == 0 ||
-                 now_tick - last_stall_recovery_tick_ >= stall_interval_ms)) {
-                last_stall_recovery_tick_ = now_tick;
-                try {
-                    ctrl_.recoverStalledAgents();
-                    ctrl_.runStateConsistencyAudit(StateAuditTrigger::Periodic);
-                } catch (...) {
-                    // Never let a stall-recovery exception kill the poller
-                    // thread — the run_log will still have the pre-throw
-                    // events; manual fallback remains available.
+                const unsigned long long now_tick = steadyTickMs();
+                if ((!trimCopy(wf_.current_task_utf8).empty() || !wf_.tree_agents.empty() ||
+                     !wf_.chat_lines.empty()) &&
+                    (wf_.last_restore_state_persist_tick == 0 ||
+                     now_tick <= wf_.last_restore_state_persist_tick ||
+                     now_tick - wf_.last_restore_state_persist_tick >=
+                         envUnsignedLongLongOrDefault(
+                             "WIZARD_TEAM_APP_PERSIST_INTERVAL_MS",
+                             kConsoleRestoreStatePersistIntervalMs))) {
+                    persistRestorableSessionState(false);
                 }
+                automation_controller_.poll(automationState(), wf_);
+                if (wf_.network_available && !wf_.pending_agent_resumes.empty()) {
+                    requestResumePendingAgentPrompts("System", true);
+                }
+                if (wrapper_parent_pid_ != 0 &&
+                    !isProcessRunningPortable(wrapper_parent_pid_)) {
+                    onRunLogEvent(
+                        "wrapper_parent_exited",
+                        "parent_pid=" + std::to_string(wrapper_parent_pid_) +
+                            " instance=" + (wrapper_instance_id_.empty()
+                                                ? std::string("<unknown>")
+                                                : wrapper_instance_id_));
+                    running_ = false;
+                    poll_stop_.store(true, std::memory_order_relaxed);
+                    continue;
+                }
+
+                // Periodic stall recovery — without this the child orchestrator
+                // only runs recoverStalledAgents when the user (or automation)
+                // explicitly fires the `health_check` action, which means a
+                // hung `codex exec` subprocess stays hung until manual kill.
+                // Observed in prod 2026-04-21: Fenrus's codex had CLOSE_WAIT
+                // sockets + 0% CPU for 25+ minutes; only manual `taskkill`
+                // unstuck it. 10-second cadence matches the stall-threshold
+                // granularity (idle 120s / runtime 480s) with room for
+                // cooldowns to fire between checks.
+                const unsigned long long stall_interval_ms =
+                    envUnsignedLongLongOrDefault(
+                        "WIZARD_TEAM_APP_STALL_RECOVERY_INTERVAL_MS", 10000ULL);
+                if (stall_interval_ms > 0 &&
+                    (last_stall_recovery_tick_ == 0 ||
+                     now_tick - last_stall_recovery_tick_ >= stall_interval_ms)) {
+                    last_stall_recovery_tick_ = now_tick;
+                    try {
+                        ctrl_.recoverStalledAgents();
+                        ctrl_.runStateConsistencyAudit(StateAuditTrigger::Periodic);
+                    } catch (...) {
+                        // Never let a stall-recovery exception kill the poller
+                        // thread — the run_log will still have the pre-throw
+                        // events; manual fallback remains available.
+                    }
+                }
+                runPeriodicOversightIfDue(now_tick);
+            } catch (const std::exception& ex) {
+                onRunLogEvent("poller_loop_exception", ex.what());
+                syncPrint("[error] background poller recovered from exception: " + std::string(ex.what()));
+            } catch (...) {
+                onRunLogEvent("poller_loop_exception", "<unknown>");
+                syncPrint("[error] background poller recovered from an unknown exception.");
             }
-            runPeriodicOversightIfDue(now_tick);
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     });
@@ -2452,6 +2517,20 @@ nlohmann::json ConsoleShell::buildTerminalSnapshots() const {
     };
     append(wf_.tree_agents);
     return terminals;
+}
+
+nlohmann::json ConsoleShell::buildManagedTerminalSnapshot() const {
+    if (!host_) {
+        return nlohmann::json::array();
+    }
+    std::vector<runtime::SessionSnapshot> sessions;
+    for (auto* session : host_->allSessions()) {
+        if (!session) {
+            continue;
+        }
+        sessions.push_back(session->snapshot());
+    }
+    return team_app::buildManagedTerminalSnapshot(sessions);
 }
 
 void ConsoleShell::queueTeamCreation(const std::string& task) {

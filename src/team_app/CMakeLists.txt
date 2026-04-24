@@ -18,6 +18,7 @@ set(team_app_shared_sources
     console_snapshot_merge.cpp
     launch_profile_utils.cpp
     local_environment_note.cpp
+    managed_terminal_registry.cpp
     platform_utils.cpp
     task_project_path.cpp
     team_shell_presentation.cpp
@@ -72,6 +73,7 @@ set(team_app_macos_support_files
 set(team_app_console_sources
     ${team_app_shared_sources}
     automation_controller.cpp
+    environment_service.cpp
     session_restore_service.cpp
     terminal_buffer.cpp
     validation_helpers.cpp

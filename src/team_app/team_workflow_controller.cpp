@@ -91,6 +91,25 @@ std::string pathToUtf8(const std::filesystem::path& path) {
     return std::string(value.begin(), value.end());
 }
 
+std::optional<int> parseLeadingInteger(std::string_view text) {
+    std::size_t i = 0;
+    while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i])) != 0) {
+        ++i;
+    }
+    std::size_t start = i;
+    while (i < text.size() && std::isdigit(static_cast<unsigned char>(text[i])) != 0) {
+        ++i;
+    }
+    if (i == start) {
+        return std::nullopt;
+    }
+    try {
+        return std::stoi(std::string(text.substr(start, i - start)));
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
 std::string stripCommandTokenDecorationsLocal(std::string value) {
     value = trimCopy(std::move(value));
     while (!value.empty() &&
@@ -355,6 +374,18 @@ std::optional<std::string> buildRecoveredSharedFileContributionResultFromArtifac
         trimCopy(snapshot->last_non_empty_line).empty()) {
         return std::nullopt;
     }
+    auto assignment_it = state.worker_subplan_states.find(worker_id);
+    std::string assignment = assignment_it == state.worker_subplan_states.end()
+        ? std::string{}
+        : assignment_it->second.assignment;
+    auto quote_start = assignment.find('"');
+    auto quote_end = quote_start == std::string::npos ? std::string::npos : assignment.find('"', quote_start + 1);
+    if (quote_start != std::string::npos && quote_end != std::string::npos && quote_end > quote_start + 1) {
+        const std::string expected_line = assignment.substr(quote_start + 1, quote_end - quote_start - 1);
+        if (trimCopy(snapshot->last_non_empty_line) != trimCopy(expected_line)) {
+            return std::nullopt;
+        }
+    }
 
     std::ostringstream summary;
     summary << "Recovered completed serial shared-file contribution from the owned artifact.\n\n"
@@ -364,6 +395,93 @@ std::optional<std::string> buildRecoveredSharedFileContributionResultFromArtifac
             << "- Expected line count after this lane: " << *expected_lines << "\n"
             << "- Last line: `" << snapshot->last_non_empty_line << "`\n\n"
             << "The shared file reflects the exact progress this lane owns, so Team App accepted the contribution without adding another blocking per-line review turn.";
+    return summary.str();
+}
+
+struct StructuredSharedFileWorkerReply {
+    std::string file_name;
+    int non_empty_line_count = 0;
+    std::string line_added;
+};
+
+std::optional<StructuredSharedFileWorkerReply> parseStructuredSharedFileWorkerReply(
+    const std::string& response) {
+    StructuredSharedFileWorkerReply parsed;
+    bool saw_file = false;
+    bool saw_count = false;
+    bool saw_line = false;
+
+    std::istringstream input(response);
+    std::string raw_line;
+    while (std::getline(input, raw_line)) {
+        std::string line = raw_line;
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (startsWith(line, "FILE:")) {
+            parsed.file_name = trimCopy(line.substr(5));
+            saw_file = !parsed.file_name.empty();
+            continue;
+        }
+        if (startsWith(line, "COUNT:")) {
+            const std::string value = trimCopy(line.substr(6));
+            try {
+                parsed.non_empty_line_count = std::stoi(value);
+                saw_count = true;
+            } catch (...) {
+                parsed.non_empty_line_count = 0;
+            }
+            continue;
+        }
+        if (startsWith(line, "LINE:")) {
+            parsed.line_added = trimCopy(line.substr(5));
+            saw_line = !parsed.line_added.empty();
+            continue;
+        }
+    }
+
+    if (!saw_file || !saw_count || !saw_line) {
+        return std::nullopt;
+    }
+    return parsed;
+}
+
+std::optional<std::string> buildVerifiedSharedFileContributionResultFromStructuredReply(
+    const TeamWorkflowState& state,
+    const std::string& worker_id,
+    const std::string& response) {
+    if (!isExplicitSerialSharedFileContributionTask(state)) {
+        return std::nullopt;
+    }
+    const auto expected_lines = expectedSerialSharedFileLineCountForWorker(worker_id);
+    if (!expected_lines) {
+        return std::nullopt;
+    }
+    const auto parsed = parseStructuredSharedFileWorkerReply(response);
+    if (!parsed || parsed->non_empty_line_count != *expected_lines) {
+        return std::nullopt;
+    }
+    const auto snapshot = readSerialSharedFileProgressSnapshot(state);
+    if (!snapshot || snapshot->non_empty_line_count != *expected_lines) {
+        return std::nullopt;
+    }
+    if (!trimCopy(parsed->file_name).empty() &&
+        toLowerCopy(pathToUtf8(snapshot->file_path.filename())) !=
+            toLowerCopy(trimCopy(parsed->file_name))) {
+        return std::nullopt;
+    }
+    if (trimCopy(snapshot->last_non_empty_line) != trimCopy(parsed->line_added)) {
+        return std::nullopt;
+    }
+
+    std::ostringstream summary;
+    summary << "Verified completed serial shared-file contribution from the worker reply and owned artifact.\n\n"
+            << "`" << pathToUtf8(snapshot->file_path.filename()) << "`\n"
+            << "- Worker: " << worker_id << "\n"
+            << "- Non-empty line count: " << snapshot->non_empty_line_count << "\n"
+            << "- Expected line count after this lane: " << *expected_lines << "\n"
+            << "- Last line: `" << snapshot->last_non_empty_line << "`\n\n"
+            << "The worker reply matched the shared file exactly, so Team App accepted the contribution without a redundant per-line review turn.";
     return summary.str();
 }
 
@@ -396,7 +514,10 @@ std::string buildSerialSharedFileNoProgressRetryPrompt(
         prompt << "Current observed file state: the shared file does not exist yet.\n";
     }
     prompt << "\nDo the append/create step now, then verify the file state yourself.\n"
-           << "Return only concrete completion evidence: the exact line you added, the current non-empty line count, and the shared file name.\n"
+           << "Return exactly this format and nothing else:\n"
+           << "FILE: " << file_name << "\n"
+           << "COUNT: <current non-empty line count>\n"
+           << "LINE: <exact line you added>\n"
            << "Do not describe an intention, do not summarize the team plan, and do not hand work back for review before the file advances.\n\n"
            << "Previous incomplete reply:\n" << response;
     return prompt.str();
@@ -2435,16 +2556,20 @@ void TeamWorkflowController::launchWorkerExecution(const std::string& worker_id)
         const std::string project_path = !trimCopy(s_.target_project_path).empty()
             ? s_.target_project_path
             : pathToUtf8(extractWorkOnlyInPathLocal(s_.current_task_utf8).value_or(std::filesystem::path{}));
+        const auto expected_lines = expectedSerialSharedFileLineCountForWorker(worker_id);
+        const std::string file_name = extractCreatedBacktickFilenameLocal(s_.current_task_utf8);
         prompt =
             "You are " + promptIdentityForAgent(worker_id) + " inside Wizard Team App.\n"
             "Work only in: " + project_path + "\n\n"
             "This is a serial shared-file micro-lane. Do only your assigned create/append step now.\n"
             "Do not plan, do not summarize the team task, do not coordinate other workers, and do not return `WORKER_COUNT`.\n"
             "The assigned line text is authoritative. Write exactly that line, then verify the shared file state.\n"
-            "Return only concrete completion evidence: shared file name, current non-empty line count, and the exact line you added.\n\n"
+            "Return exactly this format and nothing else:\n"
+            "FILE: " + file_name + "\n"
+            "COUNT: " + (expected_lines ? std::to_string(*expected_lines) : "<current non-empty line count>") + "\n"
+            "LINE: <exact line you added>\n\n"
             "Assignment:\n" + it->second.assignment + "\n\n"
-            "Approved execution structure:\n" + it->second.plan +
-            buildOptionalEranaAdvisory(s_, { "task", worker_id });
+            "Approved execution structure:\n" + it->second.plan;
     } else {
         prompt =
             "You are " + promptIdentityForAgent(worker_id) + " inside Wizard Team App. "
@@ -2957,6 +3082,29 @@ bool TeamWorkflowController::promoteExactCommandArtifactAcceptanceIfReady(
             promptIdentityForAgent(subject_id) + " artifact result accepted",
             *recovered,
             "This exact-command worker result was verified from the owned output artifact. Offer only optional risk notes.");
+    }
+    acceptCompletedResultWithoutReview(subject_id, reason, schedule_reason);
+    return true;
+}
+
+bool TeamWorkflowController::promoteSerialSharedFileAcceptanceIfReady(
+    const std::string& subject_id,
+    const std::string& reason,
+    const std::string& schedule_reason) {
+    if (!isExplicitSerialSharedFileContributionTask(s_) || !isPrimaryWorkerId(subject_id)) {
+        return false;
+    }
+    auto recovered = buildRecoveredSharedFileContributionResultFromArtifact(s_, subject_id);
+    if (!recovered) {
+        return false;
+    }
+    s_.last_completed_response[subject_id] = *recovered;
+    if (delegate_) {
+        delegate_->onChatLine(
+            ChatLineRole::Dim,
+            "System",
+            displayNameForAgentIdUtf8(subject_id) +
+                " owned shared-file artifact still satisfies the lane. Team App marked it accepted and cleared the stale state.");
     }
     acceptCompletedResultWithoutReview(subject_id, reason, schedule_reason);
     return true;
@@ -3477,6 +3625,35 @@ void TeamWorkflowController::handleCompletedPrompt(
         (startsWith(tag, base_id + "-task") || startsWith(tag, base_id + "-synthesis") ||
          startsWith(tag, base_id + "-rework") || startsWith(tag, base_id + "-redirect") ||
         startsWith(tag, base_id + "-permission-retry")) &&
+        isExplicitSerialSharedFileContributionTask(s_) &&
+        s_.worker_finished[base_id]) {
+        if (delegate_) {
+            delegate_->onChatLine(
+                ChatLineRole::Dim,
+                "System",
+                displayNameForAgentIdUtf8(base_id) +
+                    " returned after its shared-file contribution had already been accepted from the verified artifact. Team App kept the verified artifact result.");
+        }
+        rebuildInspectionState();
+        if ((s_.phase == Phase::Execution || s_.phase == Phase::Synthesis ||
+             s_.phase == Phase::Validation) &&
+            !hasActiveWorkerTurn(s_, delegate_)) {
+            if (s_.phase == Phase::Execution &&
+                s_.workers_done >= s_.active_worker_count &&
+                s_.completion_review_states.empty() &&
+                s_.synthesis_result.empty()) {
+                onWorkersDone();
+            } else {
+                (void)ensurePhaseCriticalTurnActive();
+            }
+        }
+        return;
+    }
+
+    if (isPrimaryWorkerId(base_id) &&
+        (startsWith(tag, base_id + "-task") || startsWith(tag, base_id + "-synthesis") ||
+         startsWith(tag, base_id + "-rework") || startsWith(tag, base_id + "-redirect") ||
+        startsWith(tag, base_id + "-permission-retry")) &&
         isExactCommandOperationalTask(s_) &&
         s_.worker_finished[base_id] &&
         (!hasConcreteOperationalEvidence(response) ||
@@ -3895,6 +4072,25 @@ void TeamWorkflowController::handleCompletedPrompt(
                 base_id,
                 "Team App verified the exact-command output artifact and accepted the lane without a redundant review turn",
                 "artifact_recovery_accepted");
+            return;
+        }
+        if (auto verified = buildVerifiedSharedFileContributionResultFromStructuredReply(
+                s_, base_id, completion_response)) {
+            s_.last_completed_response[base_id] = *verified;
+            delegate_->onChatLine(
+                ChatLineRole::Dim,
+                "System",
+                displayNameForAgentIdUtf8(base_id) +
+                    " returned a shared-file reply that matches the owned artifact exactly, so Team App accepted it without a redundant per-line review turn.");
+            delegate_->requestEranaCommentary(
+                base_id + "-artifact-accepted",
+                promptIdentityForAgent(base_id) + " structured shared-file result accepted",
+                *verified,
+                "This serial shared-file worker result was verified from the worker reply plus the owned artifact. Offer only optional risk notes.");
+            acceptCompletedResultWithoutReview(
+                base_id,
+                "Team App verified the shared-file worker reply against the owned artifact and accepted the lane without a redundant per-line review turn",
+                "serial_shared_file_accepted");
             return;
         }
         if (auto recovered = buildRecoveredSharedFileContributionResultFromArtifact(s_, base_id)) {
@@ -4728,6 +4924,24 @@ bool TeamWorkflowController::ensureCriticalReviewTurnsActive() {
                     "Recovered Accepted Artifact With Stale Review State",
                     "Promoted `" + worker_id +
                         "` to approved because the workstream already recorded artifact acceptance and the owned artifact still satisfies the exact-command lane.");
+                changed = true;
+            }
+        }
+    }
+
+    if (s_.run_mode == TeamRunMode::Full && isExplicitSerialSharedFileContributionTask(s_)) {
+        for (const auto& worker_id : activeWorkerIds(s_)) {
+            if (s_.worker_finished[worker_id]) {
+                continue;
+            }
+            if (promoteSerialSharedFileAcceptanceIfReady(
+                    worker_id,
+                    "Team App repaired a serial shared-file lane because the owned artifact already showed the accepted progress",
+                    "serial_shared_file_accepted")) {
+                delegate_->onStateAuditIssue(
+                    "Recovered Serial Shared-File Artifact Progress",
+                    "Promoted `" + worker_id +
+                        "` to approved because the owned shared file already showed this lane's accepted progress.");
                 changed = true;
             }
         }
@@ -6161,6 +6375,9 @@ void TeamWorkflowController::recoverStalledAgents() {
         "WIZARD_TEAM_APP_LEADER_SERVER_WAIT_RECOVERY_MS", kLeaderServerWaitRecoveryMs);
     const unsigned long long artifact_recovery_server_wait_ms = envUnsignedLongLongOrDefault(
         "WIZARD_TEAM_APP_ARTIFACT_RECOVERY_SERVER_WAIT_MS", kArtifactRecoveryServerWaitMs);
+    const unsigned long long shared_file_artifact_recovery_server_wait_ms = envUnsignedLongLongOrDefault(
+        "WIZARD_TEAM_APP_SHARED_FILE_ARTIFACT_RECOVERY_SERVER_WAIT_MS",
+        std::min<unsigned long long>(artifact_recovery_server_wait_ms, 15000ULL));
     const unsigned long long cooldown_ms = envUnsignedLongLongOrDefault(
         "WIZARD_TEAM_APP_STALLED_COOLDOWN_MS", kStalledRunRecoveryCooldownMs);
     const unsigned long long soft_nudge_cooldown_ms = envUnsignedLongLongOrDefault(
@@ -6358,6 +6575,26 @@ void TeamWorkflowController::recoverStalledAgents() {
                     recovered_any = true;
                     continue;
                 }
+            }
+        }
+        if (server_waiting &&
+            server_wait_ms >= shared_file_artifact_recovery_server_wait_ms &&
+            isPrimaryWorkerId(agent_id) &&
+            isExplicitSerialSharedFileContributionTask(s_) &&
+            !s_.worker_finished[agent_id] &&
+            !s_.last_completed_response.contains(agent_id) &&
+            !s_.completion_review_states.contains(agent_id)) {
+            if (auto recovered = buildRecoveredSharedFileContributionResultFromArtifact(s_, agent_id)) {
+                (void)delegate_->abortStalledAgent(
+                    agent_id,
+                    "completed shared-file contribution recovered while Codex reply was stalled");
+                handleCompletedPrompt(
+                    agent_id,
+                    agent_id + "-task-artifact-recovery",
+                    *recovered);
+                delegate_->onRunLogEvent("shared_file_artifact_worker_recovered", agent_id);
+                recovered_any = true;
+                continue;
             }
         }
         const std::size_t output_size = snap.meaningful_output_size;
