@@ -130,6 +130,9 @@ public:
     [[nodiscard]] bool hasFinishedRun() const override { return process_->hasFinishedRun(); }
     [[nodiscard]] bool completionHandled() const override { return process_->completionHandled; }
     [[nodiscard]] bool hasLiveProcess() const override { return process_->hProcess != nullptr; }
+    [[nodiscard]] bool hasActiveOrQueuedTurn() const override {
+        return process_->hasActiveOrQueuedTurn();
+    }
     [[nodiscard]] bool serverTurnStarted() const override { return process_->serverTurnStarted(); }
     [[nodiscard]] std::string providerName() const override { return process_->providerName(); }
     [[nodiscard]] std::uint64_t runDurationMs() const override { return process_->runDurationMs(); }

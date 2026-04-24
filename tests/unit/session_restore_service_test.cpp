@@ -140,12 +140,18 @@ public:
         return snapshot_.status == team_app::runtime::SessionStatus::Done ||
                snapshot_.status == team_app::runtime::SessionStatus::Error;
     }
-    [[nodiscard]] bool awaitingResponse() const override { return snapshot_.awaiting_response; }
-    [[nodiscard]] bool hasFinishedRun() const override { return snapshot_.has_finished_run; }
-    [[nodiscard]] bool completionHandled() const override { return snapshot_.completion_handled; }
-    [[nodiscard]] bool hasLiveProcess() const override { return snapshot_.has_live_process; }
-    [[nodiscard]] bool serverTurnStarted() const override { return snapshot_.server_turn_started; }
-    [[nodiscard]] std::string providerName() const override { return "test"; }
+      [[nodiscard]] bool awaitingResponse() const override { return snapshot_.awaiting_response; }
+      [[nodiscard]] bool hasFinishedRun() const override { return snapshot_.has_finished_run; }
+      [[nodiscard]] bool completionHandled() const override { return snapshot_.completion_handled; }
+      [[nodiscard]] bool hasLiveProcess() const override { return snapshot_.has_live_process; }
+      [[nodiscard]] bool hasActiveOrQueuedTurn() const override {
+          return snapshot_.awaiting_response
+              || snapshot_.server_turn_started
+              || !snapshot_.queued_turns.empty()
+              || snapshot_.current_run_turn.has_value();
+      }
+      [[nodiscard]] bool serverTurnStarted() const override { return snapshot_.server_turn_started; }
+      [[nodiscard]] std::string providerName() const override { return "test"; }
     [[nodiscard]] std::uint64_t runDurationMs() const override { return 0; }
     [[nodiscard]] std::uint64_t idleDurationMs() const override { return 0; }
     [[nodiscard]] std::uint64_t serverWaitDurationMs() const override { return 0; }
@@ -1141,6 +1147,8 @@ TEST(SessionRestoreServiceTest, PersistAndRestoreStructuredWorkflowState) {
     gate.meta.owner = "fenrus";
     gate.meta.status = "approved";
     wf.review_gates[gate.id] = gate;
+    wf.plan_review_pending = true;
+    wf.plan_revision_prompt_pending = true;
 
     team_app::Intervention intervention;
     intervention.id = "intervention-1";
@@ -1228,6 +1236,8 @@ TEST(SessionRestoreServiceTest, PersistAndRestoreStructuredWorkflowState) {
     EXPECT_EQ(restored->wf.task_nodes.at("task-1").execution_mode, "direct");
     ASSERT_TRUE(restored->wf.review_gates.contains("review-gate-1"));
     EXPECT_EQ(restored->wf.review_gates.at("review-gate-1").blocking_reviewer, "fenrus");
+    EXPECT_TRUE(restored->wf.plan_review_pending);
+    EXPECT_TRUE(restored->wf.plan_revision_prompt_pending);
     ASSERT_TRUE(restored->wf.interventions.contains("intervention-1"));
     ASSERT_TRUE(restored->wf.follow_up_items.contains("follow-up-1"));
     ASSERT_TRUE(restored->wf.worker_redirects_without_progress.contains("worker-1"));

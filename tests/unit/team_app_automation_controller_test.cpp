@@ -181,7 +181,14 @@ class TestAutomationDelegate final : public team_app::AutomationController::Dele
 public:
     [[nodiscard]] unsigned long long currentTickMs() const override { return tick_ms++; }
     [[nodiscard]] std::string currentPhaseLabel() const override { return phase; }
-    [[nodiscard]] std::string buildSnapshotJson() override { return snapshot_json.dump(); }
+    [[nodiscard]] std::string buildSnapshotJson() override {
+        ++full_snapshot_calls;
+        return snapshot_json.dump();
+    }
+    [[nodiscard]] std::string buildLightweightSnapshotJson() override {
+        ++lightweight_snapshot_calls;
+        return lightweight_snapshot_json.dump();
+    }
     [[nodiscard]] json buildChatSnapshot() const override { return chat_snapshot; }
     [[nodiscard]] std::string summaryTextUtf8() const override { return summary_text; }
     [[nodiscard]] json buildSessionPreviewSnapshot() const override { return session_preview_snapshot; }
@@ -321,6 +328,11 @@ public:
     mutable unsigned long long tick_ms = 1000;
     std::string phase = "idle";
     json snapshot_json = json{{"status", "ok"}, {"snapshot", "value"}};
+    json lightweight_snapshot_json = json{
+        {"status", "ok"},
+        {"phase", "execution"},
+        {"agent_status_by_agent", json{{"worker-1", "working"}}},
+    };
     json chat_snapshot = json::array();
     std::string summary_text = "summary";
     json session_preview_snapshot = json::object();
@@ -339,6 +351,8 @@ public:
     bool restore_ok = true;
     bool startup_profile_ok = true;
     int refresh_calls = 0;
+    int full_snapshot_calls = 0;
+    int lightweight_snapshot_calls = 0;
     json startup_profile_response = json::object();
     std::string startup_profile_error_code;
     std::string startup_profile_error_message;
@@ -582,6 +596,39 @@ TEST(TeamAppAutomationControllerTest, DifferentPrefixesUseIsolatedCommandAndResp
     EXPECT_EQ(resp_b.back().value("seq", -1), 1);
 }
 
+TEST(TeamAppAutomationControllerTest, ResponseLogIsCompactedToRecentTail) {
+    ScopedTempDir sandbox("wizard_team_app_auto_resp_compact");
+    const std::filesystem::path tmp_root = sandbox.path() / "tmp";
+    std::filesystem::create_directories(tmp_root);
+
+    const ScopedEnvVar tmpdir("TMPDIR", tmp_root.string());
+    const ScopedEnvVar temp("TEMP", tmp_root.string());
+    const ScopedEnvVar tmp("TMP", tmp_root.string());
+
+    TestAutomationDelegate delegate;
+    delegate.snapshot_json = json{
+        {"status", "ok"},
+        {"phase", "execution"},
+        {"payload", std::string(4096, 'x')},
+    };
+    team_app::AutomationController controller(delegate);
+    team_app::TeamWorkflowState wf;
+    ControllerStateStorage storage;
+
+    controller.init(storage.asState(), wf, static_cast<uintptr_t>(0x455));
+
+    for (int seq = 1; seq <= 180; ++seq) {
+        writeFile(storage.automation_cmd_path, json{{"seq", seq}, {"cmd", "snapshot"}}.dump());
+        controller.poll(storage.asState(), wf);
+    }
+
+    const auto responses = loadJsonLines(storage.automation_resp_path);
+    ASSERT_FALSE(responses.empty());
+    EXPECT_LE(responses.size(), 128u);
+    EXPECT_EQ(responses.back().value("seq", -1), 180);
+    EXPECT_EQ(responses.front().value("seq", -1), 180 - static_cast<int>(responses.size()) + 1);
+}
+
 TEST(TeamAppAutomationControllerTest, SetAgentModelOverrideUsesSelectedAgentWhenPayloadOmitsId) {
     ScopedTempDir sandbox("wizard_team_app_auto_model_override");
     const std::filesystem::path tmp_root = sandbox.path() / "tmp";
@@ -654,6 +701,246 @@ TEST(TeamAppAutomationControllerTest, SnapshotIncludesStructuredWorkflowHealthCo
     EXPECT_EQ(response["health"].value("control_plane_heartbeat_ts", 0ULL), 4242ULL);
     EXPECT_EQ(response["health"].value("control_plane_wait_reason", std::string{}),
               "waiting for worker-1 to finish");
+}
+
+TEST(TeamAppAutomationControllerTest, SnapshotLightReturnsCompactStatusWithWorkflowCounters) {
+    ScopedTempDir sandbox("wizard_team_app_auto_snapshot_light");
+    const std::filesystem::path tmp_root = sandbox.path() / "tmp";
+    std::filesystem::create_directories(tmp_root);
+
+    const ScopedEnvVar tmpdir("TMPDIR", tmp_root.string());
+    const ScopedEnvVar temp("TEMP", tmp_root.string());
+    const ScopedEnvVar tmp("TMP", tmp_root.string());
+
+    TestAutomationDelegate delegate;
+    delegate.lightweight_snapshot_json = json{
+        {"status", "ok"},
+        {"phase", "execution"},
+        {"agent_status_by_agent", json{{"worker-1", "working"}, {"fenrus", "reviewing"}}},
+        {"selected_terminal_id", "worker-1"},
+    };
+    team_app::AutomationController controller(delegate);
+    team_app::TeamWorkflowState wf;
+    wf.phase = team_app::Phase::Execution;
+    wf.run_mode = team_app::TeamRunMode::Full;
+    wf.current_task_utf8 = "Keep the control plane responsive.";
+    wf.active_worker_count = 2;
+    wf.workers_done = 1;
+    wf.workers_errored = 0;
+    wf.pending_agent_resumes["worker-3"] = team_app::PendingResume{};
+    wf.inspection_state.last_control_plane_heartbeat_tick = 9876;
+    wf.inspection_state.last_wait_reason = "waiting for fenrus review";
+    ControllerStateStorage storage;
+
+    controller.init(storage.asState(), wf, static_cast<uintptr_t>(0x401));
+    writeFile(storage.automation_cmd_path, json{{"seq", 1}, {"cmd", "snapshot_light"}}.dump());
+
+    controller.poll(storage.asState(), wf);
+
+    const auto responses = loadJsonLines(storage.automation_resp_path);
+    ASSERT_FALSE(responses.empty());
+    const json response = responses.back();
+    EXPECT_EQ(response.value("status", std::string{}), "ok");
+    EXPECT_EQ(response.value("phase", std::string{}), "execution");
+    EXPECT_EQ(response.value("team_mode", std::string{}), "full");
+    ASSERT_TRUE(response.contains("agent_status_by_agent"));
+    EXPECT_EQ(response["agent_status_by_agent"].value("worker-1", std::string{}), "working");
+    ASSERT_TRUE(response.contains("task_state"));
+    EXPECT_EQ(response["task_state"].value("active_worker_count", 0), 2);
+    EXPECT_EQ(response["task_state"].value("pending_resumes", 0), 1);
+    ASSERT_TRUE(response.contains("health"));
+    EXPECT_EQ(response["health"].value("control_plane_heartbeat_ts", 0ULL), 9876ULL);
+    EXPECT_EQ(response["health"].value("control_plane_wait_reason", std::string{}),
+              "waiting for fenrus review");
+    EXPECT_EQ(response.value("pending_resumes", 0), 1);
+}
+
+TEST(TeamAppAutomationControllerTest,
+     SnapshotLightRepairsWorkerCountsFromVisibleTreeAndStatuses) {
+    ScopedTempDir sandbox("wizard_team_app_auto_snapshot_light_visible_counts");
+    const std::filesystem::path tmp_root = sandbox.path() / "tmp";
+    std::filesystem::create_directories(tmp_root);
+
+    const ScopedEnvVar tmpdir("TMPDIR", tmp_root.string());
+    const ScopedEnvVar temp("TEMP", tmp_root.string());
+    const ScopedEnvVar tmp("TMP", tmp_root.string());
+
+    TestAutomationDelegate delegate;
+    delegate.lightweight_snapshot_json = json{
+        {"status", "ok"},
+        {"phase", "execution"},
+        {"tree_agents",
+         json::array(
+             {json{{"id", "erasmus"},
+                   {"children",
+                    json::array({json{{"id", "fenrus"}},
+                                 json{{"id", "worker-1"}},
+                                 json{{"id", "worker-2"}},
+                                 json{{"id", "worker-3"}},
+                                 json{{"id", "worker-4"}},
+                                 json{{"id", "worker-5"}}})}}})},
+        {"agent_status_by_agent",
+         json{{"worker-1", "done"},
+              {"worker-2", "working"},
+              {"worker-3", "done"},
+              {"worker-4", "working"},
+              {"worker-5", "working"},
+              {"fenrus", "reviewing"}}},
+        {"task_state", json{{"active_worker_count", 7}, {"workers_done", 0}}},
+    };
+    team_app::AutomationController controller(delegate);
+    team_app::TeamWorkflowState wf;
+    wf.phase = team_app::Phase::Execution;
+    wf.run_mode = team_app::TeamRunMode::Full;
+    wf.current_task_utf8 = "Keep the visible workflow state honest.";
+    wf.active_worker_count = 7;
+    wf.workers_done = 0;
+    ControllerStateStorage storage;
+
+    controller.init(storage.asState(), wf, static_cast<uintptr_t>(0x402));
+    writeFile(storage.automation_cmd_path, json{{"seq", 1}, {"cmd", "snapshot_light"}}.dump());
+
+    controller.poll(storage.asState(), wf);
+
+    const auto responses = loadJsonLines(storage.automation_resp_path);
+    ASSERT_FALSE(responses.empty());
+    const json response = responses.back();
+    ASSERT_TRUE(response.contains("task_state"));
+    EXPECT_EQ(response["task_state"].value("active_worker_count", 0), 5);
+    EXPECT_EQ(response["task_state"].value("workers_done", 0), 2);
+}
+
+TEST(TeamAppAutomationControllerTest, StaleSeqWithoutRecordedResponseReturnsExplicitError) {
+    ScopedTempDir sandbox("wizard_team_app_auto_stale_seq");
+    const std::filesystem::path tmp_root = sandbox.path() / "tmp";
+    std::filesystem::create_directories(tmp_root);
+
+    const ScopedEnvVar tmpdir("TMPDIR", tmp_root.string());
+    const ScopedEnvVar temp("TEMP", tmp_root.string());
+    const ScopedEnvVar tmp("TMP", tmp_root.string());
+
+    TestAutomationDelegate delegate;
+    team_app::AutomationController controller(delegate);
+    team_app::TeamWorkflowState wf;
+    ControllerStateStorage storage;
+    storage.auto_last_seq = 5;
+
+    controller.init(storage.asState(), wf, static_cast<uintptr_t>(0x405));
+    writeFile(storage.automation_cmd_path, json{{"seq", 5}, {"cmd", "snapshot_light"}}.dump());
+
+    controller.poll(storage.asState(), wf);
+
+    const auto responses = loadJsonLines(storage.automation_resp_path);
+    ASSERT_FALSE(responses.empty());
+    const json response = responses.back();
+    EXPECT_EQ(response.value("seq", -1), 5);
+    EXPECT_EQ(response.value("status", std::string{}), "error");
+    ASSERT_TRUE(response.contains("error"));
+    EXPECT_EQ(response["error"].value("code", std::string{}), "stale_seq_without_response");
+
+    const auto events = loadJsonLines(storage.automation_events_path);
+    ASSERT_FALSE(events.empty());
+    const auto it = std::find_if(events.begin(), events.end(), [](const json& entry) {
+        return entry.value("type", std::string{}) == "automation_command_skip" &&
+               entry.value("reason", std::string{}) == "stale_seq";
+    });
+    ASSERT_NE(it, events.end());
+    EXPECT_EQ(it->value("seq", -1), 5);
+}
+
+TEST(TeamAppAutomationControllerTest, InspectUsesLightweightSnapshotWhenHeavyViewsAreDisabled) {
+    ScopedTempDir sandbox("wizard_team_app_auto_inspect_light");
+    const std::filesystem::path tmp_root = sandbox.path() / "tmp";
+    std::filesystem::create_directories(tmp_root);
+
+    const ScopedEnvVar tmpdir("TMPDIR", tmp_root.string());
+    const ScopedEnvVar temp("TEMP", tmp_root.string());
+    const ScopedEnvVar tmp("TMP", tmp_root.string());
+
+    TestAutomationDelegate delegate;
+    delegate.snapshot_json = json{{"status", "ok"}, {"phase", "execution"}, {"full", true}};
+    delegate.lightweight_snapshot_json = json{
+        {"status", "ok"},
+        {"phase", "execution"},
+        {"run_log_path", "light.jsonl"},
+        {"recent_restore_sessions", json::array()},
+    };
+    delegate.chat_snapshot = json::array({json{{"sender", "System"}, {"text", "chat"}}});
+
+    team_app::AutomationController controller(delegate);
+    team_app::TeamWorkflowState wf;
+    wf.phase = team_app::Phase::Execution;
+    ControllerStateStorage storage;
+
+    controller.init(storage.asState(), wf, static_cast<uintptr_t>(0x402));
+    writeFile(storage.automation_cmd_path,
+              json{
+                  {"seq", 1},
+                  {"cmd", "inspect"},
+                  {"include_chat", true},
+                  {"include_summary", false},
+                  {"include_session_preview", false},
+                  {"include_terminals", false},
+              }.dump());
+
+    controller.poll(storage.asState(), wf);
+
+    const auto responses = loadJsonLines(storage.automation_resp_path);
+    ASSERT_FALSE(responses.empty());
+    const json response = responses.back();
+    EXPECT_EQ(response.value("status", std::string{}), "ok");
+    ASSERT_TRUE(response.contains("snapshot"));
+    EXPECT_EQ(response["snapshot"].value("run_log_path", std::string{}), "light.jsonl");
+    ASSERT_TRUE(response.contains("chat"));
+    EXPECT_EQ(delegate.full_snapshot_calls, 0);
+    EXPECT_EQ(delegate.lightweight_snapshot_calls, 1);
+}
+
+TEST(TeamAppAutomationControllerTest, InspectRepairsMissingTerminalSelectionWhenTabsExist) {
+    ScopedTempDir sandbox("wizard_team_app_auto_inspect_selection_repair");
+    const std::filesystem::path tmp_root = sandbox.path() / "tmp";
+    std::filesystem::create_directories(tmp_root);
+
+    const ScopedEnvVar tmpdir("TMPDIR", tmp_root.string());
+    const ScopedEnvVar temp("TEMP", tmp_root.string());
+    const ScopedEnvVar tmp("TMP", tmp_root.string());
+
+    TestAutomationDelegate delegate;
+    delegate.lightweight_snapshot_json = json{
+        {"status", "ok"},
+        {"phase", "execution"},
+        {"terminal_tab_count", 3},
+        {"selected_agent", ""},
+        {"selected_terminal_id", ""},
+        {"tree_agents", json::array({json{{"id", "erasmus"}}, json{{"id", "worker-1"}}})},
+        {"agent_status_by_agent", json{{"erasmus", "working"}, {"worker-1", "working"}}},
+    };
+
+    team_app::AutomationController controller(delegate);
+    team_app::TeamWorkflowState wf;
+    wf.phase = team_app::Phase::Execution;
+    ControllerStateStorage storage;
+
+    controller.init(storage.asState(), wf, static_cast<uintptr_t>(0x403));
+    writeFile(storage.automation_cmd_path,
+              json{
+                  {"seq", 1},
+                  {"cmd", "inspect"},
+                  {"include_chat", false},
+                  {"include_summary", false},
+                  {"include_session_preview", false},
+                  {"include_terminals", false},
+                  {"snapshot_rev", "unchanged"},
+              }.dump());
+
+    controller.poll(storage.asState(), wf);
+
+    const auto responses = loadJsonLines(storage.automation_resp_path);
+    ASSERT_FALSE(responses.empty());
+    const json response = responses.back();
+    ASSERT_TRUE(response.contains("snapshot"));
+    EXPECT_EQ(response["snapshot"].value("selected_agent", std::string{}), "erasmus");
+    EXPECT_EQ(response["snapshot"].value("selected_terminal_id", std::string{}), "erasmus");
 }
 
 TEST(TeamAppAutomationControllerTest, SetTerminalLowSignalUsesCheckboxAutomation) {

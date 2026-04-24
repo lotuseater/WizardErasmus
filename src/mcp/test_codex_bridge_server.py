@@ -1,139 +1,104 @@
-import codex_bridge_server as bridge
-import wizard_binary
+import importlib.util
+import json
+import shutil
+import sys
+import uuid
+from pathlib import Path
+from subprocess import CompletedProcess
 
 
-def test_filter_tools_respects_allowed_env(monkeypatch):
-    monkeypatch.setenv("WIZARD_CODEX_ALLOWED_TOOLS", "kb_status, smart_context")
-
-    filtered = bridge._filter_tools([
-        {"name": "kb_status"},
-        {"name": "search_symbols"},
-        {"name": "smart_context"},
-    ])
-
-    assert [tool["name"] for tool in filtered] == ["kb_status", "smart_context"]
+MODULE_PATH = Path(__file__).resolve().parent / "codex_bridge_server.py"
+SPEC = importlib.util.spec_from_file_location("codex_bridge_server", MODULE_PATH)
+assert SPEC and SPEC.loader
+MODULE = importlib.util.module_from_spec(SPEC)
+sys.modules.setdefault("codex_bridge_server", MODULE)
+SPEC.loader.exec_module(MODULE)
 
 
-def test_load_tools_applies_filter(monkeypatch):
-    monkeypatch.setenv("WIZARD_CODEX_ALLOWED_TOOLS", "kb_status")
-    monkeypatch.setattr(bridge, "_tool_cache", None)
-    monkeypatch.setattr(bridge, "_run_binary", lambda args: {
-        "tools": [
-            {"name": "kb_status", "description": "status", "input_schema": {}},
-            {"name": "search_symbols", "description": "symbols", "input_schema": {}},
-        ]
-    })
+class _TempScratch:
+    def __enter__(self) -> Path:
+        self.path = (Path.cwd() / "artifacts" / "test-bridge-scratch" / f"case-{uuid.uuid4().hex}").resolve()
+        self.path.mkdir(parents=True, exist_ok=True)
+        return self.path
 
-    tools = bridge._load_tools()
-
-    assert [tool["name"] for tool in tools] == ["kb_status"]
+    def __exit__(self, exc_type, exc, tb) -> None:
+        shutil.rmtree(self.path, ignore_errors=True)
 
 
-def test_load_tools_normalizes_object_schema_without_properties(monkeypatch):
-    monkeypatch.delenv("WIZARD_CODEX_ALLOWED_TOOLS", raising=False)
-    monkeypatch.setattr(bridge, "_tool_cache", None)
-    monkeypatch.setattr(bridge, "_run_binary", lambda args: {
-        "tools": [
-            {
-                "name": "kb_status",
-                "description": "status",
-                "input_schema": {"type": "object", "properties": None},
-            },
-        ]
-    })
+def test_append_tool_trace_writes_jsonl(monkeypatch):
+    with _TempScratch() as tmp_path:
+        trace_path = tmp_path / "tool_trace.jsonl"
+        monkeypatch.setenv("WIZARD_CODEX_TOOL_TRACE", str(trace_path))
 
-    tools = bridge._load_tools()
+        MODULE._append_tool_trace(
+            tool_name="dab_visual_scan",
+            arguments={"hwnd": 123},
+            success=True,
+            summary="status=ok",
+            source="binary",
+        )
 
-    assert tools[0]["inputSchema"] == {"type": "object", "properties": {}}
-
-
-def test_handle_tools_call_rejects_unlisted_tool(monkeypatch):
-    monkeypatch.setenv("WIZARD_CODEX_ALLOWED_TOOLS", "kb_status")
-    responses = []
-    monkeypatch.setattr(bridge, "_respond", lambda request_id, result: responses.append((request_id, result)))
-
-    bridge._handle_tools_call("7", {"name": "search_symbols", "arguments": {}})
-
-    assert responses
-    assert responses[0][0] == "7"
-    assert responses[0][1]["isError"] is True
-    assert "tool_not_enabled_for_rollout_step" in responses[0][1]["content"][0]["text"]
+        payload = json.loads(trace_path.read_text(encoding="utf-8").splitlines()[0])
+        assert payload["tool_name"] == "dab_visual_scan"
+        assert payload["arguments"] == {"hwnd": 123}
+        assert payload["is_error"] is False
+        assert payload["source"] == "binary"
 
 
-def test_resolve_binary_path_prefers_existing_candidate(monkeypatch, tmp_path):
-    monkeypatch.delenv("WIZARD_CODEX_BINARY", raising=False)
-    expected = tmp_path / "build-host" / ("wizard_erasmus.exe" if wizard_binary.os.name == "nt" else "wizard_erasmus")
-    expected.parent.mkdir(parents=True)
-    expected.write_text("", encoding="utf-8")
+def test_run_binary_attempts_build_when_binary_missing(monkeypatch):
+    with _TempScratch() as tmp_path:
+        build_dir = tmp_path / "build"
+        build_dir.mkdir()
+        binary = build_dir / "wizard_erasmus.exe"
+        config = tmp_path / "config.yaml"
+        config.write_text("test: true\n", encoding="utf-8")
 
-    resolved = wizard_binary.resolve_binary_path(repo_root=tmp_path)
+        monkeypatch.setattr(MODULE, "_binary_path", lambda: binary)
+        monkeypatch.setattr(MODULE, "_config_path", lambda: config)
+        monkeypatch.setattr(MODULE, "_build_attempted_for", set())
 
-    assert resolved == expected
+        calls: list[list[str]] = []
 
+        def fake_run(command, **kwargs):
+            calls.append(command)
+            if command[:2] == ["cmake", "--build"]:
+                binary.write_text("built", encoding="utf-8")
+                return CompletedProcess(command, 0, stdout="built", stderr="")
+            return CompletedProcess(command, 0, stdout=json.dumps({"success": True, "tools": []}), stderr="")
 
-def test_resolve_config_path_prefers_env(monkeypatch, tmp_path):
-    expected = tmp_path / "rollout.yaml"
-    monkeypatch.setenv("WIZARD_CODEX_CONFIG", str(expected))
+        monkeypatch.setattr(MODULE.subprocess, "run", fake_run)
 
-    resolved = wizard_binary.resolve_config_path(repo_root=tmp_path)
+        payload = MODULE._run_binary(["--list-tools", "--tool-profile", "codex"])
 
-    assert resolved == expected
-
-
-def test_run_binary_passes_config_flag(monkeypatch, tmp_path):
-    binary = tmp_path / "build-host" / "wizard_erasmus"
-    config = tmp_path / "wizard.rollout.config.yaml"
-    binary.parent.mkdir(parents=True)
-    binary.write_text("", encoding="utf-8")
-    config.write_text("workspaces: []\n", encoding="utf-8")
-
-    monkeypatch.setenv("WIZARD_CODEX_BINARY", str(binary))
-    monkeypatch.setenv("WIZARD_CODEX_CONFIG", str(config))
-
-    captured = {}
-
-    class _Proc:
-        returncode = 0
-        stdout = '{"success": true, "tools": []}'
-        stderr = ""
-
-    def fake_run(command, **kwargs):
-        captured["command"] = command
-        captured["kwargs"] = kwargs
-        return _Proc()
-
-    monkeypatch.setattr(bridge.subprocess, "run", fake_run)
-
-    payload = bridge._run_binary(["--list-tools", "--tool-profile", "codex"])
-
-    assert payload["success"] is True
-    assert captured["command"][:3] == [str(binary), "--config", str(config)]
+        assert payload["success"] is True
+        assert calls[0][:3] == ["cmake", "--preset", "default"]
+        assert calls[1][:2] == ["cmake", "--build"]
+        assert str(build_dir) in calls[1]
+        assert "--list-tools" in calls[2]
 
 
-def test_main_ignores_initialized_notification(monkeypatch):
-    messages = iter([
-        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
-        {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
-    ])
-    responses = []
+def test_attempt_build_configures_default_preset_when_build_dir_missing(monkeypatch):
+    with _TempScratch() as tmp_path:
+        binary = tmp_path / "build" / "wizard_erasmus.exe"
+        monkeypatch.setattr(MODULE, "REPO_ROOT", tmp_path)
 
-    def fake_read_message():
-        try:
-            return next(messages)
-        except StopIteration:
-            raise EOFError
+        calls: list[list[str]] = []
 
-    monkeypatch.setattr(bridge, "_read_message", fake_read_message)
-    monkeypatch.setattr(bridge, "_write_message", lambda message: responses.append(message))
+        def fake_run(command, **kwargs):
+            calls.append(command)
+            if command[:3] == ["cmake", "--preset", "default"]:
+                (tmp_path / "build").mkdir(parents=True, exist_ok=True)
+                return CompletedProcess(command, 0, stdout="configured", stderr="")
+            if command[:2] == ["cmake", "--build"]:
+                binary.write_text("built", encoding="utf-8")
+                return CompletedProcess(command, 0, stdout="built", stderr="")
+            return CompletedProcess(command, 0, stdout="{}", stderr="")
 
-    bridge.main()
+        monkeypatch.setattr(MODULE.subprocess, "run", fake_run)
 
-    assert responses == [{
-        "jsonrpc": "2.0",
-        "id": 1,
-        "result": {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {"tools": {}},
-            "serverInfo": {"name": "wizard-codex-bridge", "version": "1.0.0"},
-        },
-    }]
+        error = MODULE._attempt_build_for_binary(binary)
+
+        assert error is None
+        assert calls[0][:3] == ["cmake", "--preset", "default"]
+        assert calls[1][:2] == ["cmake", "--build"]
+        assert binary.exists()

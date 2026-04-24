@@ -91,6 +91,7 @@ struct AgentProcess {
     bool serverTurnStarted() const { return serverTurnStarted_.load(); }
     unsigned long long serverWaitDurationMs() const;
     std::string activeTaskTag() const;
+    bool hasActiveOrQueuedTurn() const;
     bool hasTagActiveOrQueued(const std::string& tag_prefix) const;
     std::string startupFailureDetail() const;
 

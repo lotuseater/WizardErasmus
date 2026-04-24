@@ -30,6 +30,11 @@ constexpr unsigned long long kConsoleRestoreStatePersistIntervalMs = 60000ULL;
 constexpr std::string_view kActiveAwaitingResponseReason =
     "executing current turn; waiting on agent response";
 
+std::string utf8PathString(const std::filesystem::path& path) {
+    const std::u8string value = path.u8string();
+    return std::string(value.begin(), value.end());
+}
+
 unsigned long long steadyTickMs() {
     return static_cast<unsigned long long>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -87,6 +92,48 @@ std::string presetName(LaunchPreset preset) {
     case LaunchPreset::Gemini: return "gemini";
     }
     return "unknown";
+}
+
+std::size_t visiblePrimaryWorkerCountFromTree(const nlohmann::json& tree_agents) {
+    if (!tree_agents.is_array()) {
+        return 0;
+    }
+    for (const auto& root : tree_agents) {
+        if (!root.is_object() || root.value("id", std::string{}) != "erasmus") {
+            continue;
+        }
+        const auto children_it = root.find("children");
+        if (children_it == root.end() || !children_it->is_array()) {
+            continue;
+        }
+        std::size_t count = 0;
+        for (const auto& child : *children_it) {
+            if (child.is_object() && isPrimaryWorkerId(child.value("id", std::string{}))) {
+                ++count;
+            }
+        }
+        if (count > 0) {
+            return count;
+        }
+    }
+    return 0;
+}
+
+std::size_t visibleCompletedWorkerCountFromStatuses(const nlohmann::json& statuses) {
+    if (!statuses.is_object()) {
+        return 0;
+    }
+    std::size_t count = 0;
+    for (auto it = statuses.begin(); it != statuses.end(); ++it) {
+        if (!isPrimaryWorkerId(it.key()) || !it.value().is_string()) {
+            continue;
+        }
+        const std::string status = trimCopy(it.value().get<std::string>());
+        if (status == "done" || status == "complete") {
+            ++count;
+        }
+    }
+    return count;
 }
 
 bool parsePresetField(const std::string& value,
@@ -1177,8 +1224,10 @@ bool ConsoleShell::restoreSessionFromPath(const std::filesystem::path& path,
         }
         if (should_repair_restored_workflow) {
             stage = "repair";
-            ctrl_.ensureCriticalReviewTurnsActive();
-            ctrl_.ensurePhaseCriticalTurnActive();
+            // Restored runs need the full audit path here, not just the narrow
+            // turn-ensurer helpers. The audit reconstructs missing pending
+            // resumes and immediately kicks recovered planning/review turns.
+            ctrl_.runStateConsistencyAudit(StateAuditTrigger::Transition);
         }
         if (!replay.restored_follow_up_task.empty()) {
             stage = "follow_up";
@@ -1777,23 +1826,29 @@ std::string ConsoleShell::rawAgentTranscript(const std::string& agent_id) const 
                 continue;
             }
             latest_session = session;
+            const runtime::SessionSnapshot session_snapshot = session->snapshot();
             const auto* buf = session->terminalBuffer();
-            if (!buf) {
-                continue;
-            }
             std::string session_text;
-            auto snap = buf->snapshot();
-            for (const auto& line : snap.lines) {
-                for (const auto& cell : line) {
-                    session_text.push_back(cell.ch < 128 ? static_cast<char>(cell.ch) : '?');
+            if (buf) {
+                auto terminal_snapshot = buf->snapshot();
+                for (const auto& line : terminal_snapshot.lines) {
+                    for (const auto& cell : line) {
+                        session_text.push_back(cell.ch < 128 ? static_cast<char>(cell.ch) : '?');
+                    }
+                    while (!session_text.empty() && session_text.back() == ' ') {
+                        session_text.pop_back();
+                    }
+                    session_text.push_back('\n');
                 }
-                while (!session_text.empty() && session_text.back() == ' ') {
+                while (!session_text.empty() && session_text.back() == '\n') {
                     session_text.pop_back();
                 }
-                session_text.push_back('\n');
             }
-            while (!session_text.empty() && session_text.back() == '\n') {
-                session_text.pop_back();
+            if (trimCopy(session_text).empty()) {
+                session_text = session_snapshot.output_buffer;
+            }
+            if (trimCopy(session_text).empty()) {
+                session_text = session_snapshot.raw_output_buffer;
             }
             if (trimCopy(session_text).empty()) {
                 continue;
@@ -2076,8 +2131,8 @@ std::string ConsoleShell::buildSnapshotJson() {
 
     for (const auto& entry : wf_.recent_restore_entries) {
         recent_restore_sessions.push_back({
-            {"state_path", entry.state_path.u8string()},
-            {"run_dir", entry.run_dir.u8string()},
+            {"state_path", utf8PathString(entry.state_path)},
+            {"run_dir", utf8PathString(entry.run_dir)},
             {"session_id", entry.session_id},
             {"session_title", entry.session_title},
             {"task_excerpt", entry.task_excerpt},
@@ -2130,12 +2185,12 @@ std::string ConsoleShell::buildSnapshotJson() {
     snapshot["terminal_tab_count"] = countTreeAgents(wf_.tree_agents);
     snapshot["terminal_show_low_signal"] = terminal_show_low_signal_;
     snapshot["automation_prefix"] = automation_prefix_;
-    snapshot["artifact_dir"] = artifact_dir_.u8string();
-    snapshot["cmd_path"] = automation_cmd_path_.u8string();
-    snapshot["resp_path"] = automation_resp_path_.u8string();
-    snapshot["run_artifact_dir"] = run_artifact_dir_.u8string();
-    snapshot["run_log_path"] = run_log_path_.u8string();
-    snapshot["restore_state_path"] = restore_state_path_.u8string();
+    snapshot["artifact_dir"] = utf8PathString(artifact_dir_);
+    snapshot["cmd_path"] = utf8PathString(automation_cmd_path_);
+    snapshot["resp_path"] = utf8PathString(automation_resp_path_);
+    snapshot["run_artifact_dir"] = utf8PathString(run_artifact_dir_);
+    snapshot["run_log_path"] = utf8PathString(run_log_path_);
+    snapshot["restore_state_path"] = utf8PathString(restore_state_path_);
     snapshot["session_title"] = wf_.session_title;
     snapshot["task"] = wf_.current_task_utf8;
     snapshot["phase"] = currentPhaseLabel();
@@ -2167,12 +2222,14 @@ std::string ConsoleShell::buildSnapshotJson() {
     snapshot["recent_restore_sessions"] = std::move(recent_restore_sessions);
     snapshot["pending_resume_agents"] = std::move(pending_resume_agents);
     snapshot["pending_resumes"] = wf_.pending_agent_resumes.size();
+    const std::size_t visible_worker_count = visiblePrimaryWorkerCountFromTree(tree_agents);
+    const std::size_t visible_workers_done = visibleCompletedWorkerCountFromStatuses(statuses);
     snapshot["task_state"] = {
         {"phase", currentPhaseLabel()},
         {"run_mode", teamRunModeWireValue(wf_.run_mode)},
         {"task", wf_.current_task_utf8},
-        {"active_worker_count", wf_.active_worker_count},
-        {"workers_done", wf_.workers_done},
+        {"active_worker_count", visible_worker_count > 0 ? visible_worker_count : static_cast<std::size_t>(wf_.active_worker_count)},
+        {"workers_done", visible_workers_done > 0 ? visible_workers_done : static_cast<std::size_t>(wf_.workers_done)},
         {"workers_errored", wf_.workers_errored},
         {"pending_resumes", wf_.pending_agent_resumes.size()},
         {"review_round", wf_.review_round},
@@ -2206,6 +2263,113 @@ std::string ConsoleShell::buildSnapshotJson() {
         {"short_text", summary_excerpt},
         {"source", summary_source},
         {"truncated", summary_truncated},
+    };
+    return snapshot.dump();
+}
+
+std::string ConsoleShell::buildLightweightSnapshotJson() {
+    if (!host_) {
+        return R"({"status":"error","msg":"runtime host unavailable"})";
+    }
+
+    nlohmann::json statuses = nlohmann::json::object();
+    nlohmann::json reasons = nlohmann::json::object();
+    nlohmann::json pending_resume_agents = nlohmann::json::array();
+    nlohmann::json recent_restore_sessions = nlohmann::json::array();
+    nlohmann::json tree_agents = nlohmann::json::array();
+    nlohmann::json tree_children_by_agent = nlohmann::json::object();
+
+    std::vector<const TreeAgent*> flat_agents;
+    flattenTreeAgents(wf_.tree_agents, flat_agents);
+    for (const TreeAgent* agent : flat_agents) {
+        if (!agent) {
+            continue;
+        }
+        statuses[agent->id] = agentDerivedVisibleStatus(agent->id);
+        reasons[agent->id] = agentVisibleStatusReason(agent->id);
+    }
+    std::function<void(const TreeAgent&)> append_tree_children =
+        [&](const TreeAgent& agent) {
+        nlohmann::json child_ids = nlohmann::json::array();
+        for (const auto& child : agent.children) {
+            child_ids.push_back(child.id);
+            append_tree_children(child);
+        }
+        tree_children_by_agent[agent.id] = std::move(child_ids);
+    };
+    std::function<nlohmann::json(const TreeAgent&)> snapshot_tree_json =
+        [&](const TreeAgent& agent) -> nlohmann::json {
+        nlohmann::json payload = {
+            {"id", agent.id},
+            {"label", toUtf8(agent.label)},
+            {"role", agent.role},
+            {"status", agentDerivedVisibleStatus(agent.id)},
+            {"children", nlohmann::json::array()},
+        };
+        for (const auto& child : agent.children) {
+            payload["children"].push_back(snapshot_tree_json(child));
+        }
+        return payload;
+    };
+    for (const auto& root : wf_.tree_agents) {
+        tree_agents.push_back(snapshot_tree_json(root));
+        append_tree_children(root);
+    }
+    for (const auto& [agent_id, _] : wf_.pending_agent_resumes) {
+        pending_resume_agents.push_back(agent_id);
+    }
+    for (const auto& entry : wf_.recent_restore_entries) {
+        recent_restore_sessions.push_back({
+            {"session_title", entry.session_title},
+            {"path", utf8PathString(entry.state_path)},
+            {"saved_at", entry.saved_at},
+        });
+    }
+
+    nlohmann::json snapshot = nlohmann::json::object();
+    snapshot["status"] = "ok";
+    snapshot["tab"] = 1;
+    snapshot["selected_agent"] = selected_agent_id_;
+    snapshot["selected_terminal_id"] = selected_terminal_agent_id_;
+    snapshot["terminal_tab_count"] = countTreeAgents(wf_.tree_agents);
+    snapshot["automation_prefix"] = automation_prefix_;
+    snapshot["artifact_dir"] = utf8PathString(artifact_dir_);
+    snapshot["run_artifact_dir"] = utf8PathString(run_artifact_dir_);
+    snapshot["run_log_path"] = utf8PathString(run_log_path_);
+    snapshot["restore_state_path"] = utf8PathString(restore_state_path_);
+    snapshot["session_title"] = wf_.session_title;
+    snapshot["task"] = wf_.current_task_utf8;
+    snapshot["phase"] = currentPhaseLabel();
+    snapshot["team_mode"] = teamRunModeWireValue(wf_.run_mode);
+    snapshot["agents"] = countTreeAgents(wf_.tree_agents);
+    snapshot["session_id"] = wf_.session_id;
+    snapshot["project_path"] = wf_.target_project_path;
+    snapshot["recent_restore_sessions"] = std::move(recent_restore_sessions);
+    snapshot["pending_resume_agents"] = std::move(pending_resume_agents);
+    snapshot["agent_status_by_agent"] = std::move(statuses);
+    snapshot["agent_status_reason_by_agent"] = std::move(reasons);
+    snapshot["tree_agents"] = std::move(tree_agents);
+    snapshot["tree_children_by_agent"] = std::move(tree_children_by_agent);
+    snapshot["pending_resumes"] = wf_.pending_agent_resumes.size();
+    const std::size_t visible_worker_count = visiblePrimaryWorkerCountFromTree(snapshot["tree_agents"]);
+    const std::size_t visible_workers_done =
+        visibleCompletedWorkerCountFromStatuses(snapshot["agent_status_by_agent"]);
+    snapshot["task_state"] = {
+        {"phase", currentPhaseLabel()},
+        {"run_mode", teamRunModeWireValue(wf_.run_mode)},
+        {"task", wf_.current_task_utf8},
+        {"active_worker_count", visible_worker_count > 0 ? visible_worker_count : static_cast<std::size_t>(wf_.active_worker_count)},
+        {"workers_done", visible_workers_done > 0 ? visible_workers_done : static_cast<std::size_t>(wf_.workers_done)},
+        {"workers_errored", wf_.workers_errored},
+        {"pending_resumes", wf_.pending_agent_resumes.size()},
+    };
+    snapshot["health"] = {
+        {"network_available", wf_.network_available},
+        {"network_probe_failures", wf_.network_probe_failures},
+        {"had_agent_errors", wf_.had_agent_errors},
+        {"pending_resumes", wf_.pending_agent_resumes.size()},
+        {"control_plane_heartbeat_ts", wf_.inspection_state.last_control_plane_heartbeat_tick},
+        {"control_plane_wait_reason", wf_.inspection_state.last_wait_reason},
     };
     return snapshot.dump();
 }
@@ -2902,12 +3066,10 @@ bool ConsoleShell::agentHasActiveOrPendingTurn(const std::string& agent_id) cons
     if (wf_.pending_agent_resumes.contains(agent_id)) {
         return true;
     }
-    if (session->usesExecTransport()) {
-        return session->awaitingResponse() ||
-               (session->hasFinishedRun() && !session->completionHandled());
+    if (session->hasFinishedRun() && !session->completionHandled()) {
+        return true;
     }
-    return !session->isDone() ||
-           (session->hasFinishedRun() && !session->completionHandled());
+    return session->hasActiveOrQueuedTurn();
 }
 
 bool ConsoleShell::agentHasTagActiveOrQueued(const std::string& agent_id,
@@ -3021,11 +3183,35 @@ std::string ConsoleShell::agentDerivedVisibleStatus(const std::string& agent_id)
         return tree_agent && !tree_agent->status.empty() ? tree_agent->status : "unknown";
     }
     runtime::Session* session = host_->findLatestSessionByPrefix(agent_id);
+    const std::string approval_state = ctrl_.buildApprovalState(agent_id);
+    if (approval_state == "awaiting_primary_review" ||
+        approval_state == "awaiting_secondary_review") {
+        return "awaiting_review";
+    }
+    if (approval_state == "approved" &&
+        wf_.worker_finished.contains(agent_id) &&
+        wf_.worker_finished.at(agent_id)) {
+        return "done";
+    }
     if (!session) {
         return tree_agent && !tree_agent->status.empty() ? tree_agent->status : "waiting";
     }
-    if (session->isDone()) return "done";
-    if (session->awaitingResponse()) return "working";
+    if (session->awaitingResponse()) {
+        return "working";
+    }
+    if (tree_agent && !tree_agent->status.empty() &&
+        tree_agent->status != "unknown" &&
+        tree_agent->status != "idle") {
+        return tree_agent->status;
+    }
+    if (approval_state == "revision_requested") {
+        return "working";
+    }
+    if (session->isDone()) {
+        return wf_.worker_finished.contains(agent_id) && wf_.worker_finished.at(agent_id)
+            ? "done"
+            : "awaiting_review";
+    }
     return "idle";
 }
 
@@ -3064,32 +3250,32 @@ std::string ConsoleShell::agentVisibleStatusReason(const std::string& agent_id) 
         return "no active turn";
     }
     runtime::Session* session = host_ ? host_->findLatestSessionByPrefix(agent_id) : nullptr;
+    const std::string approval_state = ctrl_.buildApprovalState(agent_id);
+    if (approval_state == "awaiting_primary_review") {
+        if (auto review_it = wf_.completion_review_states.find(agent_id);
+            review_it != wf_.completion_review_states.end()) {
+            return "waiting for " + review_it->second.primary_reviewer +
+                " to approve the completed result";
+        }
+        return "waiting for blocking review";
+    }
+    if (approval_state == "awaiting_secondary_review") {
+        if (auto review_it = wf_.completion_review_states.find(agent_id);
+            review_it != wf_.completion_review_states.end()) {
+            return "waiting for " + review_it->second.secondary_reviewer +
+                " to approve the completed result";
+        }
+        return "waiting for blocking review";
+    }
+    if (approval_state == "revision_requested") {
+        return "review requested more concrete work before acceptance";
+    }
+    if (approval_state == "approved" &&
+        wf_.worker_finished.contains(agent_id) &&
+        wf_.worker_finished.at(agent_id)) {
+        return "completed work was reviewed and approved";
+    }
     if (!session) {
-        const std::string approval_state = ctrl_.buildApprovalState(agent_id);
-        if (approval_state == "awaiting_primary_review") {
-            if (auto review_it = wf_.completion_review_states.find(agent_id);
-                review_it != wf_.completion_review_states.end()) {
-                return "waiting for " + review_it->second.primary_reviewer +
-                    " to approve the completed result";
-            }
-            return "waiting for blocking review";
-        }
-        if (approval_state == "awaiting_secondary_review") {
-            if (auto review_it = wf_.completion_review_states.find(agent_id);
-                review_it != wf_.completion_review_states.end()) {
-                return "waiting for " + review_it->second.secondary_reviewer +
-                    " to approve the completed result";
-            }
-            return "waiting for blocking review";
-        }
-        if (approval_state == "revision_requested") {
-            return "review requested more concrete work before acceptance";
-        }
-        if (approval_state == "approved" &&
-            wf_.worker_finished.contains(agent_id) &&
-            wf_.worker_finished.at(agent_id)) {
-            return "completed work was reviewed and approved";
-        }
         const std::string fallback = tree_agent ? tree_agent->status : std::string{};
         if (fallback == "planning") {
             return "drafting or revising the worker's three-way sub-plan";
@@ -3111,8 +3297,29 @@ std::string ConsoleShell::agentVisibleStatusReason(const std::string& agent_id) 
         }
         return "no session";
     }
-    if (session->isDone()) return "process exited";
-    if (session->awaitingResponse()) return std::string(kActiveAwaitingResponseReason);
+    if (session->awaitingResponse()) {
+        return std::string(kActiveAwaitingResponseReason);
+    }
+    if (tree_agent) {
+        const std::string fallback = tree_agent->status;
+        if (fallback == "planning") {
+            return "drafting or revising the worker's three-way sub-plan";
+        }
+        if (fallback == "supervising") {
+            return "overseeing active subworkers";
+        }
+        if (fallback == "synthesizing") {
+            return "synthesizing subworker results";
+        }
+        if (fallback == "reviewing_subworkers") {
+            return "reviewing completed subworker output";
+        }
+    }
+    if (session->isDone()) {
+        return wf_.worker_finished.contains(agent_id) && wf_.worker_finished.at(agent_id)
+            ? "completed work was reviewed and approved"
+            : "waiting for blocking review";
+    }
     return "idle";
 }
 

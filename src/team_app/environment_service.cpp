@@ -209,7 +209,8 @@ std::filesystem::path normalizedPortablePathForLocalState(const std::filesystem:
 
 constexpr std::string_view kFallbackSafeFilteredCodexTools =
     "kb_status,search_symbols,smart_context,recall_lessons,get_project_notes,"
-    "recall_procedure,cognitive_pulse,prepare_context,error_diagnosis,tool_usage_stats";
+    "recall_procedure,cognitive_pulse,prepare_context,error_diagnosis,tool_usage_stats,"
+    "project_detect,codex_history_report,memory_hygiene_report,cache_hotspots,cache_stats";
 
 std::string safeFilteredCodexToolsCsv(const std::filesystem::path& repo_root) {
     if (repo_root.empty()) {

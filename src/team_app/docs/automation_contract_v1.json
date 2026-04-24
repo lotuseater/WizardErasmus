@@ -61,6 +61,20 @@
       }
     },
     {
+      "name": "snapshot_light",
+      "request": {
+        "required": [
+          "seq",
+          "cmd"
+        ],
+        "optional": []
+      },
+      "response": {
+        "status": "ok",
+        "payload": "compact snapshot with phase, selected agent/terminal, agent status maps, task_state, and health"
+      }
+    },
+    {
       "name": "inspect",
       "request": {
         "required": [

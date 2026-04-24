@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import json
 import io
-import tempfile
+import shutil
 import unittest
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -19,8 +20,11 @@ import rebuild_team_app  # noqa: E402
 
 class RebuildTeamAppTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp_dir.name)
+        scratch_root = REPO_ROOT / "_pytest_scratch" / "rebuild_team_app_test"
+        scratch_root.mkdir(parents=True, exist_ok=True)
+        self.root = scratch_root / f"{time.time_ns()}"
+        shutil.rmtree(self.root, ignore_errors=True)
+        self.root.mkdir(parents=True, exist_ok=False)
         self.repo_root = self.root / "repo"
         self.build_dir = self.repo_root / "build"
         self.runs_root = self.root / "wizard_team_app" / "runs"
@@ -29,7 +33,7 @@ class RebuildTeamAppTest(unittest.TestCase):
         (self.build_dir / "wizard_team_app.exe").write_text("binary", encoding="utf-8")
 
     def tearDown(self) -> None:
-        self.temp_dir.cleanup()
+        shutil.rmtree(self.root, ignore_errors=True)
 
     def _write_restore_state(self, pid: int, stamp: str) -> Path:
         run_dir = self.runs_root / f"_auto_{pid}_{stamp}"

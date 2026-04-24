@@ -217,6 +217,7 @@ public:
     [[nodiscard]] virtual bool hasFinishedRun() const = 0;
     [[nodiscard]] virtual bool completionHandled() const = 0;
     [[nodiscard]] virtual bool hasLiveProcess() const = 0;
+    [[nodiscard]] virtual bool hasActiveOrQueuedTurn() const = 0;
     [[nodiscard]] virtual bool serverTurnStarted() const = 0;
     [[nodiscard]] virtual std::string providerName() const = 0;
     [[nodiscard]] virtual std::uint64_t runDurationMs() const = 0;

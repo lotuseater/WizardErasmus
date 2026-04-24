@@ -1131,3 +1131,101 @@ def test_handle_diag_skills_replaces_stale_hint_with_generated(monkeypatch, tmp_
     assert payload["reason"] == "generated"
     assert payload["used_generated_hint"] is True
     assert payload["hint"]["skill_candidate"] == "cache-telemetry-audit"
+
+
+def test_write_json_uses_unique_temp_file_names(monkeypatch, tmp_path):
+    target = tmp_path / "sidecar" / "exec.json"
+    opened = []
+    real_open = Path.open
+
+    def tracked_open(self, *args, **kwargs):
+        opened.append(self.name)
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", tracked_open)
+
+    codex_cli_wrapper._write_json(target, {"ok": True})
+    codex_cli_wrapper._write_json(target, {"ok": False})
+
+    tmp_names = [name for name in opened if name.endswith(".tmp")]
+    assert len(tmp_names) == 2
+    assert tmp_names[0] != tmp_names[1]
+
+
+def test_save_summary_tolerates_sidecar_write_failure(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+    warnings = []
+
+    def fake_write_json(path, payload):
+        raise PermissionError(f"blocked: {path}")
+
+    monkeypatch.setattr(codex_cli_wrapper, "_write_json", fake_write_json)
+    monkeypatch.setattr(codex_cli_wrapper, "_log", warnings.append)
+
+    written = codex_cli_wrapper._save_summary(
+        "routing_decision",
+        {"route": "safe-cheap"},
+        thread_id="exec",
+        cwd=r"c:\repo",
+    )
+
+    assert written == {}
+    assert warnings
+    assert "failed to persist routing_decision sidecar" in warnings[0]
+
+
+# ── loop subcommand dispatch ───────────────────────────────────────────
+
+def test_loop_subcommand_dispatches_to_idle_watch_loop(monkeypatch):
+    """`codex loop ...` routes to ai_wrappers.idle_watch_loop.run_cli and does
+    NOT fall through to Codex resolution or forward_cli."""
+    # Ensure the repo root is on sys.path so the lazy import inside main()
+    # resolves the same ai_wrappers package the test can monkey-patch.
+    import os
+    import sys
+    repo_root = os.path.normpath(
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
+    )
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    import ai_wrappers.idle_watch_loop as iwl
+
+    captured = {}
+
+    def fake_run_loop(argv):
+        captured["argv"] = list(argv)
+        return 42
+
+    monkeypatch.setattr(iwl, "run_cli", fake_run_loop)
+
+    def poison_resolve(*a, **kw):  # must not be called for loop argv
+        raise AssertionError("resolve_real_codex_executable should not run for loop")
+
+    monkeypatch.setattr(
+        codex_cli_wrapper, "resolve_real_codex_executable", poison_resolve
+    )
+
+    rc = codex_cli_wrapper.main(["loop", "--mode", "dummy", "--max-ticks", "1"])
+    assert rc == 42
+    assert captured["argv"] == ["--mode", "dummy", "--max-ticks", "1"]
+
+
+def test_non_loop_argv_still_resolves_codex(monkeypatch):
+    """Sanity: adding the loop branch does not divert unrelated argv."""
+    called = {}
+
+    def fake_resolve():
+        called["resolved"] = True
+        return "codex"
+
+    def fake_forward(real, forwarded, env_updates=None):
+        called["forwarded"] = list(forwarded)
+        return 0
+
+    monkeypatch.setattr(codex_cli_wrapper, "resolve_real_codex_executable", fake_resolve)
+    monkeypatch.setattr(codex_cli_wrapper, "forward_cli", fake_forward)
+
+    rc = codex_cli_wrapper.main(["--help"])
+    assert rc == 0
+    assert called.get("resolved") is True
+    assert called.get("forwarded") == ["--help"]

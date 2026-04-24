@@ -176,6 +176,7 @@ private:
     [[nodiscard]] std::string currentPhaseLabel() const override;
     [[nodiscard]] std::string runtimeModeLabel() const override;
     [[nodiscard]] std::string buildSnapshotJson() override;
+    [[nodiscard]] std::string buildLightweightSnapshotJson() override;
     [[nodiscard]] nlohmann::json buildChatSnapshot() const override;
     [[nodiscard]] std::string summaryTextUtf8() const override;
     [[nodiscard]] nlohmann::json buildSessionPreviewSnapshot() const override;

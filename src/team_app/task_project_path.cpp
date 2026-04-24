@@ -8,6 +8,22 @@
 
 namespace {
 
+std::optional<std::filesystem::path> extractWorkOnlyInPath(std::string_view task_text) {
+    constexpr std::string_view marker = "Work only in:";
+    const std::size_t pos = task_text.find(marker);
+    if (pos == std::string_view::npos) {
+        return std::nullopt;
+    }
+    const std::size_t begin = pos + marker.size();
+    const std::size_t end = task_text.find_first_of("\r\n", begin);
+    std::string value = team_app::trimCopy(std::string(
+        task_text.substr(begin, end == std::string_view::npos ? std::string_view::npos : end - begin)));
+    if (value.empty()) {
+        return std::nullopt;
+    }
+    return std::filesystem::u8path(value).lexically_normal();
+}
+
 std::string normalizePath(std::string raw) {
     raw = team_app::trimCopy(raw);
     if (raw.empty()) {
@@ -153,6 +169,10 @@ namespace team_app {
 
 std::string inferTaskProjectPath(const std::string& task_text,
                                  const std::filesystem::path& fallback) {
+    if (auto work_only_in = extractWorkOnlyInPath(task_text)) {
+        return normalizePath(work_only_in->string());
+    }
+
     const std::vector<std::string> candidates = absolutePathCandidates(task_text);
     for (const auto& candidate_str : candidates) {
         const std::filesystem::path candidate(candidate_str);

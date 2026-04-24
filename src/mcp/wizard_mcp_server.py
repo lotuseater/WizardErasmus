@@ -25,6 +25,7 @@ import time
 from typing import Any
 
 import codex_preflight as codex_preflight_module
+import codex_workflow_audit
 import pulse_core
 
 # ── Infrastructure patterns (inspired by OpenClaw) ───────────────────
@@ -9366,6 +9367,73 @@ def tool_tool_usage_stats(args):
         "summary": f"{stats['total_invocations']} total tool invocations tracked, "
                    f"{len(stats['top_tools'])} unique tools, "
                    f"{len(stats['top_transitions'])} transition patterns.",
+    }
+
+
+@tool("codex_history_report",
+      "Report repeated Codex workflow families from local Codex artifacts. "
+      "Use this for repeated-task mining, conversation-forensics work, or when deciding "
+      "what should become a skill, cache hint, or durable memory rule.",
+      {
+          "history_path": {"type": "string", "description": "Optional path to history.jsonl"},
+          "sessions_dir": {"type": "string", "description": "Optional path to ~/.codex/sessions"},
+          "session_sample_limit": {"type": "integer", "description": "Recent session files to sample (default 80)"},
+          "top_n": {"type": "integer", "description": "Rows per section (default 15)"},
+      },
+      [])
+def tool_codex_history_report(args):
+    report = codex_workflow_audit.codex_history_report(
+        history_path=(args.get("history_path") or "").strip() or None,
+        sessions_dir=(args.get("sessions_dir") or "").strip() or None,
+        session_sample_limit=int(args.get("session_sample_limit") or 80),
+        top_n=int(args.get("top_n") or 15),
+    )
+    return {
+        "status": "ok",
+        **report,
+    }
+
+
+@tool("memory_hygiene_report",
+      "Combine memory_audit, sync_memory_index, and memory type/source balance into one "
+      "read-only health report. Use this when auditing memory drift, duplicates, orphan files, "
+      "or episodic imbalance before making memory changes.",
+      {
+          "db_path": {"type": "string", "description": "Optional Wizard DB path override"},
+          "index_path": {"type": "string", "description": "Optional MEMORY.md path override"},
+          "sample_size": {"type": "integer", "description": "Sample size for memory_audit (default 10)"},
+      },
+      [])
+def tool_memory_hygiene_report(args):
+    report = codex_workflow_audit.memory_hygiene_report(
+        db_path=(args.get("db_path") or "").strip() or None,
+        index_path=(args.get("index_path") or "").strip() or None,
+        sample_size=int(args.get("sample_size") or 10),
+    )
+    return {
+        "status": "ok",
+        **report,
+    }
+
+
+@tool("cache_hotspots",
+      "Return cache hit/miss hotspots, dominant miss reasons, and suspicious test-heavy top keys. "
+      "Use this when choosing the next safe cache improvement from telemetry instead of intuition.",
+      {
+          "since_days": {"type": "integer", "description": "Stats window in days (default 7)"},
+          "agent": {"type": "string", "description": "Optional cache agent filter: codex, claude, all"},
+          "include_test": {"type": "boolean", "description": "Include synthetic test cache rows"},
+      },
+      [])
+def tool_cache_hotspots(args):
+    report = codex_workflow_audit.cache_hotspots(
+        since_days=int(args.get("since_days") or 7),
+        agent=(args.get("agent") or "").strip() or None,
+        include_test=bool(args.get("include_test", False)),
+    )
+    return {
+        "status": "ok",
+        **report,
     }
 
 

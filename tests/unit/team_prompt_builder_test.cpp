@@ -148,6 +148,34 @@ TEST(TeamPromptBuilderTest, CompletionReviewAndValidationPromptsAllowTargetedVer
     EXPECT_NE(validation_prompt.find("FOLLOW_UP:"), std::string::npos);
 }
 
+TEST(TeamPromptBuilderTest, OperationalValidationAndSynthesisStayBoundedForExactMappingTasks) {
+    TeamWorkflowState wf;
+    wf.run_mode = TeamRunMode::Full;
+    wf.current_task_utf8 =
+        "Work only in: /repo/fixtures/real_codex_visual_full\n\n"
+        "Full mode. Return only a short plan that starts with `WORKER_COUNT: 5`.\n"
+        "Operational coordination only.\n"
+        "Keep this exact mapping:\n"
+        "1: worker_1_output.txt => python timed_writer.py --worker-id 1 --output worker_1_output.txt --iterations 5 --interval-seconds 10\n";
+    wf.target_project_path = "/repo/fixtures/real_codex_visual_full";
+    wf.active_worker_count = 1;
+    wf.last_completed_response["worker-1"] =
+        "Recovered completed exact-command worker lane from the owned artifact.\n"
+        "`worker_1_output.txt`\n"
+        "- Line count: 5\n"
+        "- Last line: worker=1 tick=5 sha256=abc123\n";
+    wf.synthesis_result = "worker_1_output.txt finished with the expected facts.";
+
+    const std::string synthesis = team_app::buildFinalSynthesisPrompt(wf);
+    const std::string validation =
+        team_app::buildFinalValidationPrompt(wf, wf.synthesis_result);
+
+    EXPECT_NE(synthesis.find("Do not inspect the repo"), std::string::npos);
+    EXPECT_NE(synthesis.find("Keep the answer compact"), std::string::npos);
+    EXPECT_NE(validation.find("Do not inspect the repo or expand the task"), std::string::npos);
+    EXPECT_NE(validation.find("FOLLOW_UP: NONE"), std::string::npos);
+}
+
 TEST(TeamPromptBuilderTest, UnbornHeadEnvironmentNoteAddsGitBootstrapGuidance) {
     TeamWorkflowState wf;
     wf.run_mode = TeamRunMode::Simple;

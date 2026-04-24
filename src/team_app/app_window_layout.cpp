@@ -418,7 +418,15 @@ void AppWindow::showTab(int index) {
     show(summary_text_, summary);
 
     if (summary) {
-        ensureSummaryVisibleContent();
+        if (console_wrapper_mode_ && console_runtime_connected_ &&
+            wf_.phase != Phase::Complete && wf_.phase != Phase::Idle) {
+            if (summaryNeedsRefresh()) {
+                setSummaryPlaceholderText(
+                    L"Summary is live-updating in the console runtime and will render here when the active run settles.");
+            }
+        } else {
+            ensureSummaryVisibleContent();
+        }
     }
 
     if (terminals) {
@@ -591,17 +599,25 @@ void AppWindow::updateTerminalSelection(bool defer_expensive_refresh) {
     terminal_view_.invalidate();
     setWindowTextIfChanged(terminal_meta_label_, buildTerminalMetaText(selected_terminal_agent_id_));
     if (defer_expensive_refresh && current_tab_ == 1) {
-        std::wstring label = utf8ToWideLayout(selected_terminal_agent_id_);
-        if (const TreeAgent* agent = findTreeAgent(wf_.tree_agents, selected_terminal_agent_id_)) {
-            label = agent->label;
+        const bool selected_agent_changed =
+            terminal_last_rendered_agent_id_ != selected_terminal_agent_id_;
+        const bool selected_cache_missing =
+            terminal_readable_cache_.find(selected_terminal_agent_id_) == terminal_readable_cache_.end();
+        const bool readable_mode_changed =
+            terminal_last_rendered_show_low_signal_ != terminal_show_low_signal_;
+        if (selected_agent_changed || selected_cache_missing || readable_mode_changed) {
+            std::wstring label = utf8ToWideLayout(selected_terminal_agent_id_);
+            if (const TreeAgent* agent = findTreeAgent(wf_.tree_agents, selected_terminal_agent_id_)) {
+                label = agent->label;
+            }
+            terminal_placeholder_document_.clear();
+            terminal_placeholder_document_.appendLine(L"READABLE TERMINAL VIEW", kAccent, true);
+            terminal_placeholder_document_.appendLine(
+                L"Loading " + label + L" terminal timeline...",
+                kDimText,
+                false);
+            readable_terminal_view_.setModel(&terminal_placeholder_document_);
         }
-        terminal_placeholder_document_.clear();
-        terminal_placeholder_document_.appendLine(L"READABLE TERMINAL VIEW", kAccent, true);
-        terminal_placeholder_document_.appendLine(
-            L"Loading " + label + L" terminal timeline...",
-            kDimText,
-            false);
-        readable_terminal_view_.setModel(&terminal_placeholder_document_);
         queueTerminalSelectionRefresh(true);
     } else if (current_tab_ == 1) {
         renderSelectedTerminalReadable();

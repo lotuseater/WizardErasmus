@@ -46,6 +46,9 @@ public:
         }
         [[nodiscard]] virtual std::string currentPhaseLabel() const = 0;
         [[nodiscard]] virtual std::string buildSnapshotJson() = 0;
+        [[nodiscard]] virtual std::string buildLightweightSnapshotJson() {
+            return buildSnapshotJson();
+        }
         [[nodiscard]] virtual nlohmann::json buildChatSnapshot() const = 0;
         [[nodiscard]] virtual std::string summaryTextUtf8() const = 0;
         [[nodiscard]] virtual nlohmann::json buildSessionPreviewSnapshot() const = 0;
@@ -151,6 +154,11 @@ public:
                                                                nlohmann::json& response_payload,
                                                                std::string& error_code,
                                                                std::string& error_message) {
+            const auto utf8PathString = [](const std::filesystem::path& value) {
+                const std::u8string utf8 = value.u8string();
+                return std::string(reinterpret_cast<const char*>(utf8.c_str()),
+                                   utf8.size());
+            };
             const std::filesystem::path path =
                 std::filesystem::u8path(request.value("path", std::string{}));
             if (path.empty()) {
@@ -167,7 +175,7 @@ public:
                 return false;
             }
             response_payload = nlohmann::json{
-                {"path", path.u8string()},
+                {"path", utf8PathString(path)},
                 {"interactive_request", interactive_request},
             };
             return true;
@@ -191,6 +199,8 @@ public:
 
 private:
     [[nodiscard]] nlohmann::json buildV1Snapshot(State state, const TeamWorkflowState& wf) const;
+    [[nodiscard]] nlohmann::json buildLightweightV1Snapshot(State state,
+                                                            const TeamWorkflowState& wf) const;
     void attachResponseEnvelope(nlohmann::json& payload, const TeamWorkflowState& wf) const;
     void markActivity() const;
     void initRunLog(State state, const TeamWorkflowState& wf) const;

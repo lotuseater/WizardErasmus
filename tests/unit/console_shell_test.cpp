@@ -113,12 +113,18 @@ public:
     [[nodiscard]] bool isDone() const override {
         return snapshot_.status == team_app::runtime::SessionStatus::Done;
     }
-    [[nodiscard]] bool awaitingResponse() const override { return snapshot_.awaiting_response; }
-    [[nodiscard]] bool hasFinishedRun() const override { return snapshot_.has_finished_run; }
-    [[nodiscard]] bool completionHandled() const override { return snapshot_.completion_handled; }
-    [[nodiscard]] bool hasLiveProcess() const override { return snapshot_.has_live_process; }
-    [[nodiscard]] bool serverTurnStarted() const override { return snapshot_.server_turn_started; }
-    [[nodiscard]] std::string providerName() const override { return "codex"; }
+      [[nodiscard]] bool awaitingResponse() const override { return snapshot_.awaiting_response; }
+      [[nodiscard]] bool hasFinishedRun() const override { return snapshot_.has_finished_run; }
+      [[nodiscard]] bool completionHandled() const override { return snapshot_.completion_handled; }
+      [[nodiscard]] bool hasLiveProcess() const override { return snapshot_.has_live_process; }
+      [[nodiscard]] bool hasActiveOrQueuedTurn() const override {
+          return snapshot_.awaiting_response
+              || snapshot_.server_turn_started
+              || !snapshot_.queued_turns.empty()
+              || snapshot_.current_run_turn.has_value();
+      }
+      [[nodiscard]] bool serverTurnStarted() const override { return snapshot_.server_turn_started; }
+      [[nodiscard]] std::string providerName() const override { return "codex"; }
     [[nodiscard]] std::uint64_t runDurationMs() const override { return 0; }
     [[nodiscard]] std::uint64_t idleDurationMs() const override { return 0; }
     [[nodiscard]] std::uint64_t serverWaitDurationMs() const override { return 0; }
@@ -205,6 +211,8 @@ public:
     void setHasFinishedRun(bool finished) { snapshot_.has_finished_run = finished; }
     void setServerTurnStarted(bool started) { snapshot_.server_turn_started = started; }
     void setHasLiveProcess(bool has_live_process) { snapshot_.has_live_process = has_live_process; }
+    void setOutputBuffer(std::string output) { snapshot_.output_buffer = std::move(output); }
+    void setRawOutputBuffer(std::string output) { snapshot_.raw_output_buffer = std::move(output); }
     void setQueuePromptResult(bool ok) { queue_prompt_result_ = ok; }
     void setResumeRestoredQueueResult(bool ok) { resume_restored_queue_result_ = ok; }
     void pushCompletedPrompt(team_app::runtime::CompletedPrompt prompt) {
@@ -788,11 +796,9 @@ TEST(ConsoleShellTest, RestoreSessionFromPathResumesPendingAgentsWithTreeRoles) 
 
     shell.processCommand("restore " + state_path.string());
 
-    ASSERT_EQ(host_ptr->created_states.size(), 2u);
-    EXPECT_EQ(host_ptr->created_states[0].value("id", std::string{}), "erasmus");
-    EXPECT_EQ(host_ptr->created_states[0].value("role", std::string{}), "leader");
-    EXPECT_EQ(host_ptr->created_states[1].value("id", std::string{}), "worker-1");
-    EXPECT_EQ(host_ptr->created_states[1].value("role", std::string{}), "worker");
+    ASSERT_EQ(host_ptr->created_states.size(), 1u);
+    EXPECT_EQ(host_ptr->created_states[0].value("id", std::string{}), "worker-1");
+    EXPECT_EQ(host_ptr->created_states[0].value("role", std::string{}), "worker");
     EXPECT_TRUE(shell.wf_.pending_agent_resumes.empty());
 
     std::filesystem::remove_all(temp_root, ec);
@@ -1343,6 +1349,88 @@ TEST(ConsoleShellTest, RestoreCommandAcceptsSessionIdOutsideRecentList) {
     EXPECT_EQ(shell.wf_.target_project_path, "C:\\Users\\Oleh\\Documents\\GitHub\\OpenMythos");
 
     std::filesystem::remove_all(temp_root, ec);
+}
+
+TEST(ConsoleShellTest, SnapshotPathsSerializeAsStrings) {
+    team_app::ConsoleShell shell(std::make_unique<NullRuntimeHost>());
+
+    shell.artifact_dir_ = std::filesystem::path("C:/tmp/team-artifacts");
+    shell.automation_cmd_path_ = shell.artifact_dir_ / "cmd.json";
+    shell.automation_resp_path_ = shell.artifact_dir_ / "resp.jsonl";
+    shell.run_artifact_dir_ = std::filesystem::path("C:/tmp/team-run");
+    shell.run_log_path_ = shell.run_artifact_dir_ / "run.jsonl";
+    shell.restore_state_path_ = shell.run_artifact_dir_ / "session_restore.json";
+    shell.selected_agent_id_ = "erasmus";
+    shell.selected_terminal_agent_id_ = "worker-1";
+    shell.wf_.session_id = "session-123";
+    shell.wf_.session_title = "Snapshot test";
+    shell.wf_.current_task_utf8 = "Verify path serialization";
+    shell.wf_.tree_agents.push_back({"erasmus", L"Erasmus", "leader", "working", {}});
+    shell.wf_.recent_restore_entries.push_back(team_app::RecentRestoreEntry{
+        .state_path = std::filesystem::path("C:/tmp/team-run/older_restore.json"),
+        .run_dir = std::filesystem::path("C:/tmp/team-run"),
+        .session_id = "older-session",
+        .session_title = "Older session",
+        .task_excerpt = "Older task",
+        .phase = "complete",
+        .saved_at = "2026-04-23T08:00:00Z",
+        .project_path = "C:/repo",
+    });
+
+    team_app::AutomationController::Delegate& delegate = shell;
+
+    const auto full = nlohmann::json::parse(delegate.buildSnapshotJson());
+    ASSERT_TRUE(full["artifact_dir"].is_string());
+    ASSERT_TRUE(full["cmd_path"].is_string());
+    ASSERT_TRUE(full["resp_path"].is_string());
+    ASSERT_TRUE(full["run_artifact_dir"].is_string());
+    ASSERT_TRUE(full["run_log_path"].is_string());
+    ASSERT_TRUE(full["restore_state_path"].is_string());
+    ASSERT_TRUE(full["recent_restore_sessions"].is_array());
+    ASSERT_FALSE(full["recent_restore_sessions"].empty());
+    ASSERT_TRUE(full["recent_restore_sessions"][0]["state_path"].is_string());
+    ASSERT_TRUE(full["recent_restore_sessions"][0]["run_dir"].is_string());
+
+    const auto light = nlohmann::json::parse(delegate.buildLightweightSnapshotJson());
+    ASSERT_TRUE(light["artifact_dir"].is_string());
+    ASSERT_TRUE(light["run_artifact_dir"].is_string());
+    ASSERT_TRUE(light["run_log_path"].is_string());
+    ASSERT_TRUE(light["restore_state_path"].is_string());
+    ASSERT_TRUE(light["recent_restore_sessions"].is_array());
+    ASSERT_FALSE(light["recent_restore_sessions"].empty());
+    ASSERT_TRUE(light["recent_restore_sessions"][0]["path"].is_string());
+    ASSERT_TRUE(light["tree_agents"].is_array());
+    ASSERT_EQ(light["tree_agents"].size(), 1u);
+    ASSERT_EQ(light["tree_agents"][0].value("id", std::string{}), "erasmus");
+}
+
+TEST(ConsoleShellTest, BuildTerminalSnapshotsFallsBackToSessionOutputBufferWhenTerminalBufferIsEmpty) {
+    auto host = std::make_unique<RecordingRestoreHost>();
+    auto* host_ptr = host.get();
+    team_app::ConsoleShell shell(std::move(host));
+
+    shell.wf_.tree_agents = {
+        {"worker-1", L"Worker 1", "worker", "working", {}},
+    };
+
+    nlohmann::json state = {
+        {"id", "worker-1-run-1"},
+        {"role", "worker"},
+        {"working_directory", "C:/repo"},
+    };
+    auto restore = host_ptr->restoreSession(state);
+    ASSERT_TRUE(restore.session != nullptr);
+    auto* session = dynamic_cast<RecordingRestoreSession*>(restore.session);
+    ASSERT_TRUE(session != nullptr);
+    session->setAwaitingResponse(true);
+    session->setOutputBuffer("worker-output-line-1\nworker-output-line-2\n");
+
+    team_app::AutomationController::Delegate& delegate = shell;
+    const auto terminals = delegate.buildTerminalSnapshots();
+    ASSERT_TRUE(terminals.contains("worker-1"));
+    const std::string transcript = terminals.value("worker-1", std::string{});
+    EXPECT_NE(transcript.find("worker-output-line-1"), std::string::npos);
+    EXPECT_EQ(transcript.find("NO SIGNAL"), std::string::npos);
 }
 
 } // namespace

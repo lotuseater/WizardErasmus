@@ -566,17 +566,37 @@ def _count_saved_summaries(kind: str) -> int:
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(path.suffix + ".tmp")
-    with temp.open("w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2, ensure_ascii=False)
-        handle.write("\n")
-    os.replace(temp, path)
+    last_error: OSError | None = None
+    for attempt in range(6):
+        temp = path.with_name(
+            f"{path.name}.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}.{attempt}.tmp"
+        )
+        try:
+            with temp.open("w", encoding="utf-8") as handle:
+                json.dump(payload, handle, indent=2, ensure_ascii=False)
+                handle.write("\n")
+            os.replace(temp, path)
+            return
+        except OSError as exc:
+            last_error = exc
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if attempt < 5:
+                time.sleep(0.02)
+    if last_error is not None:
+        raise last_error
 
 
 def _save_summary(kind: str, payload: dict[str, Any], *, thread_id: str, cwd: str = "") -> dict[str, str]:
     written: dict[str, str] = {}
     for label, path in _summary_paths(kind, thread_id=thread_id, cwd=cwd).items():
-        _write_json(path, payload)
+        try:
+            _write_json(path, payload)
+        except OSError as exc:
+            _log(f"warning: failed to persist {kind} sidecar at {path}: {exc}")
+            continue
         written[label] = str(path)
     return written
 
@@ -2551,6 +2571,20 @@ def main(argv: list[str] | None = None) -> int:
     session_status = _handle_sessions(argv)
     if session_status >= 0:
         return session_status
+
+    if argv and argv[0] == "loop":
+        # `codex loop ...` -- DAB-driven idle nudger + plan-prompt auto-answer.
+        # Lives in the top-level ai_wrappers/ package; ensure the repo root
+        # is on sys.path before the import (this module may be run directly
+        # via its absolute path, not as part of a package).
+        import sys as _sys
+        _repo_root = os.path.normpath(
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
+        )
+        if _repo_root not in _sys.path:
+            _sys.path.insert(0, _repo_root)
+        from ai_wrappers.idle_watch_loop import run_cli as _run_loop
+        return _run_loop(argv[1:])
 
     real_executable = resolve_real_codex_executable()
 

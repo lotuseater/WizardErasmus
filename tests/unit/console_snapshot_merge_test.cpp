@@ -103,5 +103,39 @@ TEST(ConsoleSnapshotMergeTest, ReplacesSelectionAndInspectionStateInsteadOfKeepi
               "syncing");
 }
 
+TEST(ConsoleSnapshotMergeTest,
+     PreservesActiveSessionIdentityWhenIncomingSnapshotRegressesToIdleMetadata) {
+    const json previous = {
+        {"phase", "execution"},
+        {"task", "Launch five workers and verify file churn"},
+        {"session_title", "Real visual automation run"},
+        {"session_id", "session-123"},
+        {"project_path", "C:/repo/Wizard_Erasmus"},
+        {"agent_status_by_agent",
+         {{"erasmus", "supervising"}, {"worker-1", "working"}, {"worker-2", "working"}}},
+        {"tree_agents",
+         json::array({json{{"id", "erasmus"}}, json{{"id", "worker-1"}}, json{{"id", "worker-2"}}})},
+    };
+    const json incoming = {
+        {"phase", "idle"},
+        {"task", ""},
+        {"session_title", ""},
+        {"agent_status_by_agent",
+         {{"erasmus", "supervising"}, {"worker-1", "working"}, {"worker-2", "working"}}},
+        {"tree_agents",
+         json::array({json{{"id", "erasmus"}}, json{{"id", "worker-1"}}, json{{"id", "worker-2"}}})},
+    };
+
+    const json merged = mergeConsoleSnapshotForUi(incoming, previous);
+    EXPECT_EQ(merged.value("phase", std::string{}), "execution");
+    EXPECT_EQ(merged.value("task", std::string{}),
+              "Launch five workers and verify file churn");
+    EXPECT_EQ(merged.value("session_title", std::string{}), "Real visual automation run");
+    EXPECT_EQ(merged.value("session_id", std::string{}), "session-123");
+    EXPECT_EQ(merged.value("project_path", std::string{}), "C:/repo/Wizard_Erasmus");
+    ASSERT_TRUE(merged["agent_status_by_agent"].is_object());
+    EXPECT_EQ(merged["agent_status_by_agent"].value("worker-1", std::string{}), "working");
+}
+
 }  // namespace
 }  // namespace team_app

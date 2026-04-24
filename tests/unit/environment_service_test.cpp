@@ -230,12 +230,13 @@ std::vector<std::string> splitCsv(const std::string& raw) {
 }
 
 std::string defaultSafeFilteredToolsCsv() {
-    return "kb_status,search_symbols,smart_context,recall_lessons";
+    return "kb_status,search_symbols,smart_context,recall_lessons,get_project_notes,"
+           "recall_procedure,cognitive_pulse,prepare_context,error_diagnosis,tool_usage_stats,"
+           "project_detect,codex_history_report,memory_hygiene_report,cache_hotspots,cache_stats";
 }
 
 std::string promotionCandidateSafeFilteredToolsCsv() {
-    return "kb_status,search_symbols,smart_context,recall_lessons,get_project_notes,"
-           "recall_procedure,cognitive_pulse,prepare_context,error_diagnosis,tool_usage_stats";
+    return defaultSafeFilteredToolsCsv();
 }
 
 void writeWizardRepoSkeleton(const std::filesystem::path& root,
@@ -933,7 +934,7 @@ TEST(EnvironmentServiceTest, SafeFilteredBridgeUsesSharedToolListFromRolloutLadd
     const std::filesystem::path repo_root = temp_home.path() / "wizard_repo";
     const std::filesystem::path project = temp_home.path() / "project";
     std::filesystem::create_directories(project);
-    const std::string custom_tools = "kb_status,tool_usage_stats";
+    const std::string custom_tools = "kb_status,project_detect,cache_stats";
     writeWizardRepoSkeleton(repo_root, custom_tools);
     ScopedCurrentPath scoped_cwd(repo_root);
     ScopedEnvVar codex_cli("WIZARD_CODEX_CLI", "/usr/bin/codex");

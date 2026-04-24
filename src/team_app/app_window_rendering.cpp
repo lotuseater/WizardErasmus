@@ -1174,7 +1174,14 @@ const team_app::DocumentModel* AppWindow::selectedReadableTerminalDocument() con
 }
 
 std::string AppWindow::readableTerminalTextForSelectedAgent() const {
-    const team_app::DocumentModel* document = selectedReadableTerminalDocument();
+    auto* self = const_cast<AppWindow*>(this);
+    if (!selected_terminal_agent_id_.empty()) {
+        self->updateReadableTerminalCache(selected_terminal_agent_id_);
+        if (current_tab_ == 1) {
+            self->refreshSelectedReadableTerminalView();
+        }
+    }
+    const team_app::DocumentModel* document = self->selectedReadableTerminalDocument();
     return document ? toUtf8(document->plainText()) : std::string{};
 }
 
@@ -1228,6 +1235,7 @@ void AppWindow::addChatLine(const std::wstring& sender, const std::wstring& text
     {
         std::lock_guard lock(chat_mutex_);
         wf_.chat_lines.push_back({ sender, text, color, plan_related });
+        ++chat_generation_;
         line = wf_.chat_lines.back();
     }
     renderChatLine(line);

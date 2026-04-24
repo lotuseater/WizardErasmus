@@ -43,8 +43,13 @@ These are the current auto-enabled `SafeFiltered` tools:
 - `prepare_context`
 - `error_diagnosis`
 - `tool_usage_stats`
+- `project_detect`
+- `codex_history_report`
+- `memory_hygiene_report`
+- `cache_hotspots`
+- `cache_stats`
 
-This is the verified read-mostly tier.
+This is the verified read-mostly plus project-aware tier.
 
 ## Broad Mode
 
@@ -63,12 +68,27 @@ These are not auto-enabled by Team App on Windows:
 - `syntax_check_hook.py`
 - `visual_verify_hook.py`
 - `edit_quality_hook.py`
-- DAB/UI automation tools
+- DAB/UI automation tools unless they are being piloted explicitly in the staged
+  visual-inspection lane
 - process-execution tools
 - multi-hook bundles
 - mutation-heavy memory tools such as `save_lesson` and `save_project_note`
 
 That is intentional. The safe default is tools first, hooks later.
+
+If you do need the staged DAB lane, use the explicit rollout commands instead of
+editing `.mcp.json` by hand:
+
+```bash
+python scripts/wizard_tool_rollout.py create-visual-pack --stage visual-inspection-stage1
+python scripts/wizard_tool_rollout.py verify-visual-stage --stage visual-inspection-stage1 --window-title-regex "Visual Studio Code"
+python scripts/wizard_tool_rollout.py install-visual-pack --stage visual-inspection-stage1
+```
+
+Keep stage 2 (`dab_navigate`) and stage 3 (`dab_smart_click`, `dab_click`,
+`dab_bg_click`, `dab_send_keys`) opt-in and sequential. Stage 3 should only be
+verified with a caller-supplied benign target such as a tab or panel label, not
+by guessing a destructive control.
 
 ## What The VS Code Extension Does
 

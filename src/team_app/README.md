@@ -113,6 +113,7 @@ Primary product actions:
 Inspection/discovery:
 
 - `snapshot`
+- `snapshot_light`
 - `inspect`
 
 Legacy-compatible commands retained in v1:
@@ -137,6 +138,13 @@ Notable `ui_invoke` actions:
 - `result_summary`: short recent output summary with truncation metadata
 - `health`: network + watchdog state
 - `beacon`: active beacon path and timing config
+
+`snapshot_light` returns a cheaper polling payload for busy live runs:
+
+- `phase`, `team_mode`, `session_title`, `task`
+- `selected_agent`, `selected_terminal_id`, `terminal_tab_count`
+- `agent_status_by_agent`, `agent_status_reason_by_agent`
+- `task_state`, `health`, `pending_resumes`
 
 `inspect` returns:
 

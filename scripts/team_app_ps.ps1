@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    [string]$Prompt = "",
+    [Alias("Prompt")]
+    [string]$StartupTask = "",
     [string]$FollowUp = "",
     [string]$Restore = "",
     [ValidateSet("agent", "simple", "full")]
@@ -34,6 +35,16 @@ $script:FallbackSettings = @{
     Model = $Model
     ReasoningEffort = $ReasoningEffort
     ProjectPath = $ProjectPath
+}
+
+function Write-TeamPsDebug {
+    param([string]$Message)
+    $debugPath = $env:WIZARD_TEAM_APP_PS_DEBUG_PATH
+    if (!$debugPath) {
+        return
+    }
+    $line = ("[{0}] {1}" -f ([DateTime]::UtcNow.ToString("o")), $Message)
+    Add-Content -LiteralPath $debugPath -Value $line -Encoding UTF8
 }
 
 function Get-RepoRoot {
@@ -139,6 +150,34 @@ function Send-TeamCommand {
         }
     }
     throw "No Team App automation response for '$CommandName' seq=$script:TeamSeq"
+}
+
+function Send-TeamCommandWithRetry {
+    param(
+        [Parameter(Mandatory)][pscustomobject]$Paths,
+        [Parameter(Mandatory)][string]$CommandName,
+        [hashtable]$Payload = @{},
+        [double]$TimeoutSeconds = 10.0,
+        [int]$Attempts = 4,
+        [int]$RetryDelayMs = 1000
+    )
+    $lastError = $null
+    for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
+        try {
+            Write-TeamPsDebug ("send attempt {0}/{1} cmd={2}" -f $attempt, $Attempts, $CommandName)
+            return Send-TeamCommand -Paths $Paths -CommandName $CommandName -Payload $Payload -TimeoutSeconds $TimeoutSeconds
+        } catch {
+            $lastError = $_
+            Write-TeamPsDebug ("send retry needed cmd={0} error={1}" -f $CommandName, $_.Exception.Message)
+            if ($attempt -lt $Attempts) {
+                Start-Sleep -Milliseconds $RetryDelayMs
+            }
+        }
+    }
+    if ($lastError) {
+        throw $lastError
+    }
+    throw "No Team App automation response for '$CommandName'"
 }
 
 function New-StartupProfilePayload {
@@ -287,7 +326,7 @@ function Invoke-TeamConfigCommand {
     $message = Update-TeamFallbackSetting -Key $key -Value $value
     $payload = New-StartupProfilePayload
     if ($Paths) {
-        $response = Send-TeamCommand $Paths "set_startup_profile" $payload 10
+        $response = Send-TeamCommandWithRetry $Paths "set_startup_profile" $payload 10
         return [pscustomobject]@{
             message = $message
             startup_profile = $payload
@@ -403,14 +442,15 @@ function Open-AgentTab {
         [Parameter(Mandatory)][string]$AgentId
     )
     $agentCommand = New-AgentTabCommand -Prefix $Prefix -AgentId $AgentId
+    $windowId = "wizard-team-app-$Prefix"
     if ($DryRun) {
-        return [pscustomobject]@{ agent_id = $AgentId; command = $agentCommand; terminal = "dry-run" }
+        return [pscustomobject]@{ agent_id = $AgentId; command = $agentCommand; terminal = "dry-run"; window = $windowId }
     }
     $wt = Get-Command wt.exe -ErrorAction SilentlyContinue
     if ($wt) {
         $escaped = $agentCommand | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }
-        Start-Process -FilePath $wt.Source -ArgumentList (@("new-tab", "--title", "Team $AgentId") + $escaped) | Out-Null
-        return [pscustomobject]@{ agent_id = $AgentId; terminal = "wt" }
+        Start-Process -FilePath $wt.Source -ArgumentList (@("-w", $windowId, "new-tab", "--title", "Team $AgentId") + $escaped) | Out-Null
+        return [pscustomobject]@{ agent_id = $AgentId; terminal = "wt"; window = $windowId }
     }
     Start-Process -FilePath $agentCommand[0] -ArgumentList $agentCommand[1..($agentCommand.Count - 1)] | Out-Null
     return [pscustomobject]@{ agent_id = $AgentId; terminal = "powershell" }
@@ -430,6 +470,28 @@ function Get-AgentIdsFromSnapshot {
         }
     }
     return @($ids | Select-Object -Unique)
+}
+
+function Get-TerminalExcerpt {
+    param([string]$Transcript)
+    if (!$Transcript) {
+        return ""
+    }
+    $lines = @($Transcript -split "(`r`n|`n|`r)") | Where-Object {
+        $trimmed = $_.Trim()
+        if (!$trimmed) { return $false }
+        if ($trimmed -match '^(PS [^>]+>|input>)') { return $false }
+        if ($trimmed -match '^Commands: /exit, /help, /trace on\|off, /switch <agent_id>$') { return $false }
+        return $true
+    }
+    if (!$lines -or $lines.Count -eq 0) {
+        return ""
+    }
+    $excerpt = [string]$lines[-1]
+    if ($excerpt.Length -gt 220) {
+        return $excerpt.Substring(0, 220) + "..."
+    }
+    return $excerpt
 }
 
 function Write-DashboardDelta {
@@ -456,6 +518,28 @@ function Write-DashboardDelta {
             if ($text -and !$State.ContainsKey("chat:$text")) {
                 Write-Host "[chat] $text"
                 $State["chat:$text"] = $true
+            }
+        }
+    }
+    if ($Inspect.terminals) {
+        $terminalMap = @{}
+        if ($Inspect.terminals -is [System.Collections.IDictionary]) {
+            foreach ($key in $Inspect.terminals.Keys) {
+                $terminalMap[[string]$key] = [string]$Inspect.terminals[$key]
+            }
+        } else {
+            foreach ($prop in $Inspect.terminals.PSObject.Properties) {
+                $terminalMap[[string]$prop.Name] = [string]$prop.Value
+            }
+        }
+        foreach ($agentId in ($terminalMap.Keys | Sort-Object)) {
+            $excerpt = Get-TerminalExcerpt -Transcript $terminalMap[$agentId]
+            if ($excerpt) {
+                $stateKey = "terminal:$agentId"
+                if ($State[$stateKey] -ne $excerpt) {
+                    Write-Host "[$agentId] $excerpt"
+                    $State[$stateKey] = $excerpt
+                }
             }
         }
     }
@@ -635,19 +719,29 @@ Write-Host "prefix: $prefix"
 Write-Host "mode=$($script:FallbackSettings.Mode) launcher=$($script:FallbackSettings.Launcher) fenrus=$($script:FallbackSettings.Fenrus) dangerous=$([bool]$script:FallbackSettings.Dangerous)"
 Write-Host "project=$(Get-TeamWorkingDirectory)"
 
-Send-TeamCommand $paths "set_startup_profile" (New-StartupProfilePayload) 10 | Out-Null
+Write-TeamPsDebug "before set_startup_profile"
+Send-TeamCommandWithRetry $paths "set_startup_profile" (New-StartupProfilePayload) 10 | Out-Null
+Write-TeamPsDebug "after set_startup_profile"
 if ($Restore) {
     if ($Restore -eq "latest") {
-        Send-TeamCommand $paths "ui_invoke" @{ action = "restore_latest_session" } 30 | Out-Null
+        Write-TeamPsDebug "before restore_latest_session"
+        Send-TeamCommandWithRetry $paths "ui_invoke" @{ action = "restore_latest_session" } 30 | Out-Null
+        Write-TeamPsDebug "after restore_latest_session"
     } else {
-        Send-TeamCommand $paths "restore_session" @{ path = $Restore } 30 | Out-Null
+        Write-TeamPsDebug "before restore_session"
+        Send-TeamCommandWithRetry $paths "restore_session" @{ path = $Restore } 30 | Out-Null
+        Write-TeamPsDebug "after restore_session"
     }
 }
-if ($Prompt) {
-    Send-TeamCommand $paths "launch_instance" @{ startup_task = $Prompt } 30 | Out-Null
+if ($StartupTask) {
+    Write-TeamPsDebug ("before launch_instance chars=" + $StartupTask.Length)
+    Send-TeamCommandWithRetry $paths "launch_instance" @{ startup_task = $StartupTask } 30 5 1500 | Out-Null
+    Write-TeamPsDebug "after launch_instance"
 }
 if ($FollowUp) {
-    Send-TeamCommand $paths "submit_follow_up" @{ prompt = $FollowUp } 30 | Out-Null
+    Write-TeamPsDebug ("before submit_follow_up chars=" + $FollowUp.Length)
+    Send-TeamCommandWithRetry $paths "submit_follow_up" @{ prompt = $FollowUp } 30 | Out-Null
+    Write-TeamPsDebug "after submit_follow_up"
 }
 
 $opened = @{}
@@ -663,7 +757,7 @@ while ($true) {
             }
         }
     }
-    if (!$Prompt -and !$FollowUp -and !$Restore) {
+    if (!$StartupTask -and !$FollowUp -and !$Restore) {
         $line = Read-Host "team-app"
         if ($line.Trim().ToLowerInvariant() -eq "help") {
             Show-TeamHelp

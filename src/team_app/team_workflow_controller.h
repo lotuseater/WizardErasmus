@@ -161,6 +161,13 @@ private:
                                     bool active,
                                     const std::string& decision = {},
                                     const std::string& reason = {});
+    bool promoteExactCommandArtifactAcceptanceIfReady(const std::string& subject_id,
+                                                     const std::string& reason,
+                                                     const std::string& schedule_reason,
+                                                     unsigned long long server_wait_ms = 0);
+    void acceptCompletedResultWithoutReview(const std::string& subject_id,
+                                            const std::string& reason,
+                                            const std::string& schedule_reason);
     void appendFollowUpItem(const std::string& source,
                             const std::string& mode,
                             const std::string& scope_kind,

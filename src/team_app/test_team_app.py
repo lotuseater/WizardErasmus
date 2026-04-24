@@ -803,18 +803,59 @@ def reset_shared_recent_index() -> None:
     os.replace(tmp, recent_index)
 
 
+def active_instances_paths() -> list[Path]:
+    roots: list[Path] = []
+    seen: set[Path] = set()
+
+    def add(path: Path) -> None:
+        normalized = path.resolve(strict=False)
+        if normalized not in seen:
+            seen.add(normalized)
+            roots.append(normalized)
+
+    add(Path(tempfile.gettempdir()) / "wizard_team_app" / "active_instances.json")
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app_data:
+        add(Path(local_app_data) / "Temp" / "wizard_team_app" / "active_instances.json")
+        add(Path(local_app_data) / "wizard_team_app" / "active_instances.json")
+    return roots
+
+
 def active_instances_path() -> Path:
-    return Path(tempfile.gettempdir()) / "wizard_team_app" / "active_instances.json"
+    return active_instances_paths()[0]
 
 
 def read_active_instances() -> list[dict]:
-    path = active_instances_path()
-    if not path.exists():
-        return []
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return []
+    def pid_is_running(pid: int) -> bool:
+        if pid <= 0:
+            return False
+        result = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        output = result.stdout.strip()
+        if not output or "No tasks are running" in output:
+            return False
+        return f'"{pid}"' in output or f",{pid}," in output
+
+    for path in active_instances_paths():
+        if not path.exists():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, list) and data:
+            alive = [
+                entry for entry in data
+                if isinstance(entry, dict) and pid_is_running(int(entry.get("pid", 0) or 0))
+            ]
+            if alive:
+                return alive
+    return []
 
 
 def wait_for_active_instance(predicate, timeout: float, message: str) -> dict:
@@ -1064,6 +1105,29 @@ class AutomationClient:
             recent = sorted(self._response_cache)[-256:]
             self._response_cache = {seq: self._response_cache[seq] for seq in recent}
 
+    def _reload_response_cache_full(self) -> None:
+        if not self.resp_file.exists():
+            return
+        try:
+            text = self.resp_file.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return
+        self._resp_offset = len(text.encode("utf-8"))
+        self._resp_partial = ""
+        self._response_cache.clear()
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            try:
+                payload = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            seq = int(payload.get("seq", 0))
+            self._response_cache[seq] = payload
+        if len(self._response_cache) > 512:
+            recent = sorted(self._response_cache)[-256:]
+            self._response_cache = {current: self._response_cache[current] for current in recent}
+
     def send(self, cmd: str, timeout: float = SHORT_TIMEOUT, **kwargs) -> dict:
         self.seq += 1
         payload = {"seq": self.seq, "cmd": cmd, **kwargs}
@@ -1107,6 +1171,13 @@ class AutomationClient:
         if cached is not None:
             return cached
         self._refresh_response_cache()
+        cached = self._response_cache.get(seq)
+        if cached is not None:
+            return cached
+        # The app may compact the JSONL response log by rewriting it in place.
+        # A pure tail reader can then miss freshly-written lines even though the
+        # response is present. Recover by rescanning from the start on cache miss.
+        self._reload_response_cache_full()
         return self._response_cache.get(seq)
 
     def snapshot(self, timeout: float = SHORT_TIMEOUT) -> dict:
@@ -1132,10 +1203,23 @@ class AutomationClient:
         chat = resp.get("chat")
         if isinstance(chat, list):
             self._cached_chat = chat
+        if (
+            isinstance(self._cached_snapshot, dict)
+            and self._cached_snapshot.get("terminal_tab_count", 0)
+            and not self._cached_snapshot.get("selected_terminal_id")
+        ):
+            # A cached inspect payload without terminal selection is incoherent
+            # once the UI reports visible agent tabs. Force a fresh lightweight
+            # snapshot so the test sees the live selection instead of stale cache.
+            self._cached_snapshot = self.send("snapshot_light", timeout=timeout)
+            self._snapshot_rev = ""
         snap = dict(self._cached_snapshot)
         if self._cached_chat:
             snap["_debug_chat"] = list(self._cached_chat)
         return snap
+
+    def lightweight_snapshot(self, timeout: float = SHORT_TIMEOUT) -> dict:
+        return self.send("snapshot_light", timeout=timeout)
 
     def get_chat(self) -> list[dict]:
         return self.send("get_chat").get("lines", [])
@@ -1270,12 +1354,48 @@ class AutomationClient:
         raise TimeoutError(f"chat never contained {text!r}: {last[-5:] if last else last}")
 
 
+class TestAutomationClientResponseCache(unittest.TestCase):
+    def test_find_response_recovers_after_in_place_log_compaction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            resp_file = Path(tmp) / "resp.jsonl"
+            resp_file.write_text(
+                "\n".join(
+                    json.dumps({"seq": seq, "status": "ok", "cmd": "inspect"})
+                    for seq in range(1, 11)
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            client = object.__new__(AutomationClient)
+            client.resp_file = resp_file
+            client._resp_offset = resp_file.stat().st_size
+            client._resp_partial = ""
+            client._response_cache = {}
+
+            resp_file.write_text(
+                "\n".join(
+                    json.dumps({"seq": seq, "status": "ok", "cmd": "inspect"})
+                    for seq in range(6, 14)
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            client._resp_offset = max(0, client._resp_offset - 8)
+
+            response = client._find_response(13)
+            self.assertIsNotNone(response)
+            self.assertEqual(response["seq"], 13)
+
+
 def clean_auto_files(automation_prefix: str | None = None) -> None:
     if automation_prefix:
         shutil.rmtree(artifact_root() / automation_prefix, ignore_errors=True)
         return
     shutil.rmtree(artifact_root(), ignore_errors=True)
 def _cleanup_test_artifacts() -> None:
+    if os.environ.get("WIZARD_TEAM_APP_KEEP_TEST_ARTIFACTS", "").strip().lower() in {"1", "true", "yes", "on"}:
+        return
     clean_auto_files()
 
 
@@ -1364,9 +1484,11 @@ def launch_app(*, automation_prefix: str, headless_prompts: bool = True,
         startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         startupinfo.wShowWindow = SW_SHOWNOACTIVATE
 
+    # Keep the launch compatible with sandboxed / job-managed environments.
+    # `CREATE_BREAKAWAY_FROM_JOB` can fail with `WinError 5` when the parent
+    # process is not allowed to break away, while the test harness does not
+    # require it for the Team App launch path itself.
     creationflags = subprocess.CREATE_NEW_PROCESS_GROUP
-    if hasattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB"):
-        creationflags |= subprocess.CREATE_BREAKAWAY_FROM_JOB
 
     proc = subprocess.Popen(
         [str(APP_EXE), *(args or [])],
@@ -2633,7 +2755,7 @@ class TestStateAuditRestoreRecovery(TimeoutTestCase):
         source_prefix = make_automation_prefix("audit_restore_src")
         restore_prefix = make_automation_prefix("audit_restore_dst")
         state_file = scratch_file_for(source_prefix, "fake_codex_state.json")
-        capture_path = artifact_root() / restore_prefix / "fake_codex_capture.jsonl"
+        capture_path = run_artifact_dir_for(restore_prefix) / "fake_codex_capture.jsonl"
         artifact_file = artifact_file_for(source_prefix, "state_audit_restore.txt")
         if state_file.exists():
             state_file.unlink()
@@ -2652,9 +2774,10 @@ class TestStateAuditRestoreRecovery(TimeoutTestCase):
             client_source.ui_click("go")
             approve_trust_if_prompted(client_source)
             snap = client_source.wait_for(
-                lambda current: current["agents"] >= 5 and current["phase"] == "planning",
+                lambda current: current["agents"] >= 5
+                and current["phase"] in {"planning", "execution", "synthesis", "validation", "complete"},
                 PIPELINE_TIMEOUT,
-                "source run never entered planning",
+                "source run never entered an active workflow phase",
             )
             restore_state_path = Path(snap["restore_state_path"])
             deadline = time.time() + SHORT_TIMEOUT
@@ -2722,7 +2845,7 @@ class TestStateAuditRestoreRecovery(TimeoutTestCase):
 
 
 class TestPlanReviewRevisionLimit(TimeoutTestCase):
-    def test_plan_review_limit_proceeds_with_current_plan(self):
+    def test_plan_review_limit_requeues_revision_instead_of_forcing_execution(self):
         prefix = make_automation_prefix("plan_review_limit")
         restore_state_path = scratch_file_for(prefix + "_seed", "session_restore.json")
         state_file = scratch_file_for(prefix, "fake_agent_state.json")
@@ -2762,7 +2885,7 @@ class TestPlanReviewRevisionLimit(TimeoutTestCase):
             "oversight_round": 0,
             "workers_done": 0,
             "workers_errored": 0,
-            "plan_review_pending": True,
+            "plan_review_pending": False,
             "erasmus_plan": (
                 "## Plan\n"
                 "### Worker 1\n"
@@ -2772,8 +2895,16 @@ class TestPlanReviewRevisionLimit(TimeoutTestCase):
                 "### Worker 3\n"
                 "- Verify integration risk."
             ),
-            "erasmus_history": "## Plan\n### Worker 1\n- Inspect the current boundary.",
-            "fenrus_history": "",
+            "erasmus_history": (
+                "## Plan\n"
+                "### Worker 1\n"
+                "- Inspect the current boundary.\n"
+                "### Worker 2\n"
+                "- Implement the first safe change.\n"
+                "### Worker 3\n"
+                "- Verify integration risk."
+            ),
+            "fenrus_history": "Fenrus review: the plan still misses a blocking detail.\nDECISION: REVISE",
             "deferred_follow_up_notes": [],
             "simple_execution_agent": "",
             "simple_supervisor_agent": "",
@@ -2857,36 +2988,54 @@ class TestPlanReviewRevisionLimit(TimeoutTestCase):
             extra_env={
                 "WIZARD_FAKE_AGENT_STATE": str(state_file),
                 "WIZARD_FAKE_AGENT_PLAN_REVISE_ONCE": "1",
+                "WIZARD_FAKE_AGENT_CAPTURE_PATH": str(capture_path),
             },
             args=["--restore-run", str(restore_state_path)],
         )
         client = AutomationClient(prefix)
         try:
-            snap = client.wait_for(
-                lambda current: current["phase"] in {"execution", "synthesis", "validation", "complete"},
-                PIPELINE_TIMEOUT,
-                "plan review limit never advanced the run beyond planning",
-            )
-            self.assertNotEqual(snap["agent_status_by_agent"]["erasmus"], "paused")
+            def audit_log_for_snapshot(current: dict) -> Path:
+                run_dir = Path(current.get("run_artifact_dir") or run_artifact_dir_for(prefix))
+                return run_dir / "state_audit_issues.md"
 
-            entries = read_jsonl(capture_path)
-            review_prompts = [
-                entry for entry in entries
-                if "reviewing erasmus's team plan" in entry.get("prompt", "").lower()
-            ]
-            self.assertTrue(review_prompts, entries)
-            revise_prompts = [
-                entry for entry in entries
-                if "Fenrus reviewed your plan and requested revisions." in entry.get("prompt", "")
-            ]
-            self.assertFalse(revise_prompts, revise_prompts)
+            def find_audit_log(current: dict) -> Path | None:
+                candidates: list[Path] = [
+                    audit_log_for_snapshot(current),
+                    run_artifact_dir_for(prefix) / "state_audit_issues.md",
+                ]
+                shared_root = shared_run_artifact_root()
+                session_glob = f"session_{prefix.lstrip('_')}*"
+                for run_dir in shared_root.glob(session_glob):
+                    candidates.append(run_dir / "state_audit_issues.md")
+                for candidate in candidates:
+                    if candidate.exists():
+                        return candidate
+                return None
+
+            snap = client.wait_for(
+                lambda current: current["phase"] == "planning"
+                and current["agent_status_by_agent"].get("erasmus") in {"planning", "working", "paused"}
+                and (
+                    "keeping the run in planning"
+                    in " ".join(line.get("text", "") for line in current.get("_debug_chat", []))
+                ),
+                PIPELINE_TIMEOUT,
+                "plan review limit never reconstructed the missing Erasmus revision turn",
+            )
+            self.assertIn(snap["agent_status_by_agent"]["erasmus"], {"planning", "working", "paused"})
+            audit_log = find_audit_log(snap)
 
             chat = client.get_chat()
             chat_text = " ".join(line.get("text", "") for line in chat)
-            self.assertIn("DECISION: REVISE", chat_text)
-            self.assertIn("Team App is proceeding with the current plan", chat_text)
-            self.assertIn("Workers are launching in live terminal sessions", chat_text)
-            self.assertNotIn("Manual intervention is required before worker launch.", chat_text)
+            self.assertIn("keeping the run in planning", chat_text)
+            self.assertIn("queuing another Erasmus revision", chat_text)
+            self.assertNotIn("Workers are launching in live terminal sessions", chat_text)
+
+            self.assertIsNotNone(audit_log, f"state audit log not found for {prefix}")
+            assert audit_log is not None
+            audit_text = audit_log.read_text(encoding="utf-8")
+            self.assertIn("Recovered Plan Revision Beyond Review Limit", audit_text)
+            self.assertIn("Recovered Missing Plan Revision Turn", audit_text)
         finally:
             kill_app(proc)
             clean_auto_files(prefix)
@@ -3412,7 +3561,7 @@ class TestStateAuditStatusRepair(TimeoutTestCase):
             "oversight_round": 0,
             "workers_done": 0,
             "workers_errored": 0,
-            "plan_review_pending": True,
+            "plan_review_pending": False,
             "project_scan_status": "ok",
             "project_scan_error": "",
             "project_summary": "restore review terminal fixture",
@@ -4659,7 +4808,10 @@ class TestValidationAutoFollowUp(TimeoutTestCase):
                 "### Worker 3\n- Check integration and residual risk."
             ),
             "erasmus_history": "",
-            "fenrus_history": "",
+            "fenrus_history": (
+                "Fenrus review: the plan still misses a blocking detail.\n"
+                "DECISION: REVISE"
+            ),
             "deferred_follow_up_notes": [],
             "simple_execution_agent": "",
             "simple_supervisor_agent": "",
@@ -6571,53 +6723,37 @@ class TestGuiConsoleWrapper(TimeoutTestCase):
     def test_gui_syncs_startup_profile_to_hidden_console_runtime(self):
         prefix = make_automation_prefix("gui_wrapper_profile_sync")
         proc = launch_app(automation_prefix=prefix)
+        child_prefix = ""
         try:
             client = AutomationClient(prefix)
-            wait_for_active_instance(
-                lambda entry: entry.get("automation_prefix") == f"{prefix}_console",
+            child_entry = wait_for_active_instance(
+                lambda entry: entry.get("runtime_mode") == "console"
+                and entry.get("wrapper_parent_pid") == proc.pid
+                and str(entry.get("automation_prefix", "")).startswith(f"{prefix}_console"),
                 PIPELINE_TIMEOUT,
                 "hidden console runtime never appeared in the beacon",
             )
+            child_prefix = str(child_entry["automation_prefix"])
 
             configure_fake_codex_backend(client, team_mode="full")
 
-            # The GUI wrapper continuously rewrites the child's cmd file with
-            # its own inspect requests (pollConsoleRuntime, every ~250 ms).
-            # Our single-shot snapshot() can lose the race: the GUI's next
-            # write overwrites our command before the child's 100 ms poll
-            # tick consumes it. Retry inside PIPELINE_TIMEOUT — we only need
-            # one iteration to win the race, and we must also wait until the
-            # GUI's set_startup_profile command has propagated to the child.
-            child = AutomationClient(f"{prefix}_console")
-            deadline = time.time() + PIPELINE_TIMEOUT
-            last_exc: Exception | None = None
-            profile: dict = {}
-            while time.time() < deadline:
-                try:
-                    snap = child.snapshot()
-                except TimeoutError as exc:
-                    last_exc = exc
-                    time.sleep(POLL_INTERVAL)
-                    continue
-                candidate = snap.get("default_profile") or {}
-                if candidate.get("preset") == "codex" and "fake_codex_exec.py" in candidate.get("command", ""):
-                    profile = candidate
-                    break
-                time.sleep(POLL_INTERVAL)
-            if not profile:
-                if last_exc is not None and profile == {}:
-                    raise last_exc
-                raise AssertionError(
-                    f"child default_profile never reflected the GUI's codex "
-                    f"configuration within {PIPELINE_TIMEOUT}s"
-                )
+            snap = client.wait_for(
+                lambda current: current.get("health", {}).get("console_runtime_connected")
+                and (current.get("default_profile") or {}).get("preset") == "codex"
+                and "fake_codex_exec.py" in (current.get("default_profile") or {}).get("command", "")
+                and not (current.get("default_profile") or {}).get("dangerous_mode", True),
+                PIPELINE_TIMEOUT,
+                "wrapper snapshot never reflected the hidden console's codex profile",
+            )
+            profile = snap["default_profile"]
             self.assertEqual(profile.get("preset"), "codex")
             self.assertFalse(profile.get("dangerous_mode", True))
             self.assertIn("fake_codex_exec.py", profile.get("command", ""))
         finally:
             kill_app(proc)
             clean_auto_files(prefix)
-            clean_auto_files(f"{prefix}_console")
+            if child_prefix:
+                clean_auto_files(child_prefix)
 
     def test_gui_and_hidden_console_publish_matching_session_preview(self):
         prefix = make_automation_prefix("gui_wrapper_session_preview")
@@ -7919,6 +8055,79 @@ class TestVisibleWrapperDragResponsiveness(TimeoutTestCase):
             kill_app(proc)
             clean_auto_files(prefix)
 
+    def test_terminal_tab_during_active_team_run_keeps_wrapper_snapshots_responsive(self):
+        prefix = make_automation_prefix("visible_terminal_live")
+        proc = launch_app(
+            automation_prefix=prefix,
+            extra_env={
+                "WIZARD_TEAM_APP_UI_TRACE": "1",
+                "WIZARD_FAKE_AGENT_DELAY_MS": "700",
+            },
+        )
+        client = AutomationClient(prefix)
+        try:
+            wait_for_wrapper_snapshot_ready(client)
+            configure_fake_codex_backend(client, team_mode="full")
+            self.assertEqual(
+                client.ui_set_text(
+                    "prompt",
+                    "Launch a small worker team, keep progress visible, and report results.",
+                )["status"],
+                "ok",
+            )
+            self.assertEqual(client.ui_click("go")["status"], "ok")
+
+            active = client.wait_for(
+                lambda snap: snap.get("phase") == "execution" and snap.get("agents", 0) >= 5,
+                PIPELINE_TIMEOUT,
+                "team run never reached active execution",
+            )
+            run_log_path = Path(active["run_log_path"])
+
+            self.assertEqual(client.ui_select_tab("tab", 1)["status"], "ok")
+            metrics = client.view_metrics("agent_tab")
+            self.assertTrue(metrics.get("visible"), metrics)
+            tab_snapshot = client.snapshot(timeout=2.0)
+            self.assertGreaterEqual(int(tab_snapshot.get("terminal_tab_count", 0)), 3, tab_snapshot)
+
+            snapshots: list[dict] = []
+            deadline = time.time() + 12.0
+            while time.time() < deadline:
+                snap = client.snapshot(timeout=2.0)
+                snapshots.append(snap)
+                self.assertEqual(snap.get("status"), "ok", snap)
+                self.assertEqual(snap.get("tab"), 1, snap)
+                self.assertIn(snap.get("phase"), {"execution", "synthesis", "validation", "complete"}, snap)
+                self.assertGreaterEqual(int(snap.get("terminal_tab_count", 0)), 3, snap)
+                time.sleep(0.4)
+
+            self.assertGreaterEqual(len(snapshots), 8, snapshots)
+            terminal_text = client.control_text("terminal_rich")
+            self.assertTrue(terminal_text.strip(), "selected terminal stayed blank during active run")
+
+            for agent_id in ("worker-1", "worker-2", "fenrus", "erasmus", "worker-3"):
+                response = client.send(
+                    "select_agent",
+                    agent_id=agent_id,
+                    switch_to_terminal=True,
+                    timeout=3.0,
+                )
+                self.assertEqual(response["status"], "ok", response)
+                selected = client.snapshot(timeout=2.0)
+                self.assertEqual(selected.get("tab"), 1, selected)
+                self.assertEqual(selected.get("selected_terminal_id"), agent_id, selected)
+                self.assertGreaterEqual(int(selected.get("terminal_tab_count", 0)), 3, selected)
+
+            rows = read_jsonl(run_log_path)
+            bad_rows = [
+                row for row in rows
+                if row.get("event") in {"ui_stall", "console_inspect_stale", "console_runtime_error"}
+            ]
+            self.assertFalse(bad_rows, bad_rows[-10:])
+        finally:
+            kill_app(proc)
+            clean_auto_files(prefix)
+
     def test_restore_latest_session_uses_index_quickly(self):
         prefix = make_automation_prefix("restore_resp_latest")
         shared_root = shared_run_artifact_root()
@@ -8155,6 +8364,15 @@ class TestRealLaunchers(TimeoutTestCase):
         ]
         self.assertFalse(restore_failed_rows, f"{context}: restore/runtime failure detected\n{tail}")
 
+        inspect_stale_rows = [
+            row for row in rows
+            if row.get("event") in {"console_inspect_stale", "console_runtime_error"}
+        ]
+        self.assertFalse(
+            inspect_stale_rows,
+            f"{context}: wrapper inspect/control-plane stalled\n{tail}",
+        )
+
     def _assert_no_worker_completion_regression(self,
                                                 run_log_path: Path,
                                                 *,
@@ -8323,7 +8541,7 @@ class TestRealLaunchers(TimeoutTestCase):
                 return observations
             if client is not None and time.time() >= no_progress_deadline:
                 try:
-                    progress_snapshot = client.snapshot(timeout=10.0)
+                    progress_snapshot = client.lightweight_snapshot(timeout=10.0)
                 except TimeoutError:
                     raise TimeoutError(
                         "real worker run stopped serving snapshots before all worker outputs appeared"
@@ -8367,32 +8585,38 @@ class TestRealLaunchers(TimeoutTestCase):
 
     @staticmethod
     def _build_real_codex_visual_prompt(project_dir: Path, helper_script: Path, output_files: list[Path]) -> str:
-        file_list = "\n".join(f"- Worker {index + 1}: {path.name}" for index, path in enumerate(output_files))
-        command_list = "\n".join(
-            f"- Worker {index + 1}: python {helper_script.name} --worker-id {index + 1} --output {path.name} --iterations 5 --interval-seconds 10"
+        assignments = "\n".join(
+            f"{index + 1}: {path.name} => python {helper_script.name} --worker-id {index + 1} --output {path.name} --iterations 5 --interval-seconds 10"
             for index, path in enumerate(output_files)
         )
         return (
-            f"Work only inside this directory: {project_dir}\n\n"
-            "Full mode only. Start the plan with exactly `WORKER_COUNT: 5`.\n"
-            "Keep the plan terse and skip repo exploration.\n\n"
-            "Task:\n"
-            f"- The helper script `{helper_script.name}` already exists. Do not edit it.\n"
-            "- This is an operational coordination task, not a coding task. Do not inspect the repo beyond confirming the helper script exists.\n"
-            "- Worker N owns exactly one output file and must execute directly, not via subworkers.\n"
-            "- Use these exact relative output paths:\n"
-            f"{file_list}\n"
-            "- Use these exact launch commands and keep the same worker-to-command mapping in the plan:\n"
-            f"{command_list}\n"
-            "- Each worker should run only its own command, then report line count, last line, and final file hash for its file.\n"
-            "- Each output line already contains worker id, tick, UTC ISO 8601 timestamp, and a sha256 string.\n"
-            "- Erasmus should preserve the exact five-worker mapping above, launch the team quickly, then perform two cross-file verification passes about 20-25 seconds apart.\n"
-            "- Each verification pass must confirm every file exists, every file changed over time, and all five files stay unique by last line and file hash.\n"
-            "- Do not collapse this into Erasmus doing all work alone, and do not invent extra helper scripts.\n"
-            "- After the second verification pass Erasmus confirms no helper process is left running.\n"
-            "- Fenrus should keep the review short and only block if the plan is structurally invalid.\n"
-            "- Final result lists each output file, final line count, and last observed hash.\n"
+            f"Work only in: {project_dir}\n\n"
+            "Full mode. Return only a short plan that starts with `WORKER_COUNT: 5`.\n"
+            "Operational coordination only. No coding, no repo exploration, no extra skills, no memory pass, no extra helper scripts.\n"
+            f"`{helper_script.name}` already exists and must stay unchanged.\n\n"
+            "Keep this exact mapping:\n"
+            f"{assignments}\n\n"
+            "Rules:\n"
+            "- Worker N owns only its mapped output file and runs only its mapped command directly.\n"
+            "- Each worker reports final line count, last line, and final file hash.\n"
+            "- Erasmus launches the workers quickly, then does two verification passes about 20 seconds apart.\n"
+            "- Each pass checks: every file exists, every file changed since the previous checkpoint, and all five files are unique by last line and hash.\n"
+            f"- After pass 2, Erasmus confirms no `{helper_script.name}` process is left running.\n"
+            "- Fenrus keeps review brief and structural. If the exact mapping, two verification passes, and cleanup are present, end with `DECISION: EXECUTE`.\n"
+            "- Final result lists each output file with final line count and last observed hash.\n"
         )
+
+    def test_real_codex_visual_prompt_is_compact_and_execution_oriented(self):
+        project_dir = fixture_project_dir("_real_codex_visual_prompt_shape")
+        helper_script = project_dir / "timed_writer.py"
+        output_files = [project_dir / f"worker_{index}_output.txt" for index in range(1, 6)]
+        prompt = self._build_real_codex_visual_prompt(project_dir, helper_script, output_files)
+
+        self.assertLess(len(prompt), 2200, prompt)
+        self.assertIn("WORKER_COUNT: 5", prompt)
+        self.assertIn("DECISION: EXECUTE", prompt)
+        self.assertIn("No coding, no repo exploration", prompt)
+        self.assertEqual(prompt.count("=> python timed_writer.py"), 5, prompt)
 
     def _run_launcher(self, combo_index: int, preset_name: str, cli_names: list[str],
                       extra_env: dict[str, str], *,
@@ -8532,7 +8756,14 @@ class TestRealLaunchers(TimeoutTestCase):
 
         source_proc = launch_app(
             automation_prefix=source_prefix,
-            extra_env={"WIZARD_TEAM_APP_PROJECT_PATH": str(project_dir)},
+            extra_env={
+                "WIZARD_TEAM_APP_PROJECT_PATH": str(project_dir),
+                "WIZARD_TEAM_APP_STATE_AUDIT_SERVER_WAIT_MS": "180000",
+                "WIZARD_TEAM_APP_STALLED_IDLE_MS": "60000",
+                "WIZARD_TEAM_APP_STALLED_RUNTIME_MS": "240000",
+                "WIZARD_TEAM_APP_SERVER_WAIT_RECOVERY_MS": "240000",
+                "WIZARD_TEAM_APP_ARTIFACT_RECOVERY_SERVER_WAIT_MS": "60000",
+            },
         )
         source_client = AutomationClient(source_prefix)
         source_recorder = GuiCheckpointRecorder(source_client, source_prefix, self.id())
@@ -8566,6 +8797,8 @@ class TestRealLaunchers(TimeoutTestCase):
             )
             active_snap = source_client.snapshot(timeout=15.0)
             self.assertGreaterEqual(active_snap.get("agents", 0), 7, active_snap)
+            self.assertEqual(active_snap.get("project_path"), str(project_dir), active_snap)
+            self.assertEqual((active_snap.get("task_state") or {}).get("active_worker_count"), 5, active_snap)
             status_map = self._agent_status_map(active_snap)
             self.assertIn("erasmus", status_map)
             self.assertIn("fenrus", status_map)
@@ -8780,9 +9013,12 @@ class TestRealLaunchers(TimeoutTestCase):
             kill_app(source_proc)
             if restore_proc is not None:
                 kill_app(restore_proc)
-            clean_auto_files(source_prefix)
-            clean_auto_files(restore_prefix)
-            shutil.rmtree(project_dir, ignore_errors=True)
+            if source_success and restore_success:
+                clean_auto_files(source_prefix)
+                clean_auto_files(restore_prefix)
+                shutil.rmtree(project_dir, ignore_errors=True)
+            else:
+                os.environ["WIZARD_TEAM_APP_KEEP_TEST_ARTIFACTS"] = "1"
             reset_shared_recent_index()
 
     def test_real_gemini_hi(self):

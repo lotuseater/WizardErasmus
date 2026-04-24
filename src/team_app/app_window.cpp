@@ -88,10 +88,17 @@ constexpr size_t kMeaningfulSupervisorProgressBytes = 200;
 constexpr UINT WM_DEFERRED_STARTUP = WM_APP + 0x31;
 constexpr UINT WM_DEFERRED_CONSOLE_UI_APPLY = WM_APP + 0x32;
 constexpr UINT WM_DEFERRED_TERMINAL_REFRESH = WM_APP + 0x33;
+constexpr UINT WM_DEFERRED_AUTOMATION_SELECT = WM_APP + 0x34;
+constexpr UINT WM_DEFERRED_AUTOMATION_TAB_SELECT = WM_APP + 0x35;
 // kEranaId — now in team_types.h
 constexpr unsigned long long kSidebarArtFrameMs = 1400ULL;
 constexpr std::string_view kActiveAwaitingResponseReason =
     "executing current turn; waiting on agent response";
+
+std::string utf8PathString(const std::filesystem::path& path) {
+    const std::u8string value = path.u8string();
+    return std::string(value.begin(), value.end());
+}
 
 enum class StateAuditRuleId {
     VisibleStatusMismatch,
@@ -690,6 +697,111 @@ std::optional<unsigned int> jsonUIntField(const json& payload,
     return std::nullopt;
 }
 
+std::string jsonStringOrCommandArgs(const json& payload, const char* key) {
+    auto it = payload.find(key);
+    if (it == payload.end()) {
+        return {};
+    }
+    if (it->is_string()) {
+        return trimCopy(it->get<std::string>());
+    }
+    if (!it->is_array()) {
+        return {};
+    }
+    std::vector<std::string> parts;
+    parts.reserve(it->size());
+    for (const auto& item : *it) {
+        if (!item.is_string()) {
+            continue;
+        }
+        const std::string value = trimCopy(item.get<std::string>());
+        if (!value.empty()) {
+            parts.push_back(value);
+        }
+    }
+    return team_app::joinWindowsCommandArgsForCreateProcess(parts);
+}
+
+std::string stripCommandTokenDecorations(std::string value) {
+    value = trimCopy(std::move(value));
+    while (!value.empty() &&
+           (value.front() == '`' || value.front() == '\'' || value.front() == '"' ||
+            value.front() == '<')) {
+        value.erase(value.begin());
+        value = trimCopy(std::move(value));
+    }
+    while (!value.empty() &&
+           (value.back() == '`' || value.back() == '\'' || value.back() == '"' ||
+            value.back() == '>' || value.back() == '.' || value.back() == ';' ||
+            value.back() == ',')) {
+        value.pop_back();
+        value = trimCopy(std::move(value));
+    }
+    return value;
+}
+
+std::string extractCommandOptionValue(const std::string& text, std::string_view option) {
+    const std::string opt(option);
+    const std::size_t pos = text.find(opt);
+    if (pos == std::string::npos) {
+        return {};
+    }
+    std::size_t i = pos + opt.size();
+    while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i])) != 0) {
+        ++i;
+    }
+    if (i >= text.size()) {
+        return {};
+    }
+    char quote = 0;
+    if (text[i] == '"' || text[i] == '\'' || text[i] == '`') {
+        quote = text[i++];
+    }
+    std::size_t end = i;
+    while (end < text.size()) {
+        const char ch = text[end];
+        if (quote != 0) {
+            if (ch == quote) {
+                break;
+            }
+        } else if (std::isspace(static_cast<unsigned char>(ch)) != 0 ||
+                   ch == '`' || ch == ';' || ch == ',') {
+            break;
+        }
+        ++end;
+    }
+    return stripCommandTokenDecorations(text.substr(i, end - i));
+}
+
+std::optional<int> extractCommandOptionInt(const std::string& text,
+                                           std::string_view option) {
+    const std::string value = extractCommandOptionValue(text, option);
+    if (value.empty()) {
+        return std::nullopt;
+    }
+    try {
+        return std::stoi(value);
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+std::optional<std::filesystem::path> extractWorkOnlyInPath(const std::string& task) {
+    constexpr std::string_view marker = "Work only in:";
+    const std::size_t pos = task.find(marker);
+    if (pos == std::string::npos) {
+        return std::nullopt;
+    }
+    std::size_t begin = pos + marker.size();
+    std::size_t end = task.find_first_of("\r\n", begin);
+    std::string value = stripCommandTokenDecorations(
+        task.substr(begin, end == std::string::npos ? std::string::npos : end - begin));
+    if (value.empty()) {
+        return std::nullopt;
+    }
+    return std::filesystem::u8path(value);
+}
+
 unsigned long envDelayMs(const char* name) {
     if (!name) {
         return 0;
@@ -959,13 +1071,29 @@ bool writeCommandAtomically(const std::filesystem::path& command_path,
 
     std::filesystem::path tmp = command_path;
     tmp += ".tmp";
-    {
+    for (int attempt = 0; attempt < 20; ++attempt) {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         if (!out) {
+            Sleep(25);
+            continue;
+        }
+        out << payload.dump();
+        if (out.good()) {
+            break;
+        }
+        out.close();
+        std::filesystem::remove(tmp, ec);
+        Sleep(25);
+        if (attempt == 19) {
             error = "failed to write temp command file";
             return false;
         }
-        out << payload.dump();
+    }
+    if (!std::filesystem::exists(tmp, ec)) {
+        if (error.empty()) {
+            error = "failed to write temp command file";
+        }
+        return false;
     }
 
     for (int attempt = 0; attempt < 40; ++attempt) {
@@ -1018,8 +1146,25 @@ bool sendAutomationCommandToInstance(const ActiveTeamAppInstance& instance,
                                      DWORD timeout_ms,
                                      json& response,
                                      std::string& error) {
-    static std::mutex automation_command_mutex;
-    std::lock_guard<std::mutex> lock(automation_command_mutex);
+    static std::mutex automation_command_registry_mutex;
+    static std::map<std::string, std::weak_ptr<std::mutex>> automation_command_mutex_by_instance;
+    const auto pathKey = [](const std::filesystem::path& path) {
+        const std::u8string value = path.u8string();
+        return std::string(value.begin(), value.end());
+    };
+    const std::string cmd_key = pathKey(instance.cmd_path);
+    const std::string resp_key = pathKey(instance.resp_path);
+    const std::string lock_key = cmd_key + "|" + resp_key;
+    std::shared_ptr<std::mutex> instance_mutex;
+    {
+        std::lock_guard<std::mutex> registry_lock(automation_command_registry_mutex);
+        instance_mutex = automation_command_mutex_by_instance[lock_key].lock();
+        if (!instance_mutex) {
+            instance_mutex = std::make_shared<std::mutex>();
+            automation_command_mutex_by_instance[lock_key] = instance_mutex;
+        }
+    }
+    std::lock_guard<std::mutex> lock(*instance_mutex);
     const long long next_seq =
         std::max(maxResponseSeq(instance.resp_path), maxCommandSeq(instance.cmd_path)) + 1LL;
     json command = command_without_seq;
@@ -1146,16 +1291,19 @@ bool launchHiddenTeamAppInstanceProcess(const std::filesystem::path& executable_
     const std::string child_prefix = trimCopy(automation_prefix).empty()
         ? std::string("_auto_gui_wrapper_console")
         : trimCopy(automation_prefix) + "_console";
+    const std::filesystem::path child_dir_name =
+        std::filesystem::u8path("wrapper_console_" +
+                                std::to_string(wrapper_parent_pid));
     env_overrides.emplace(L"WIZARD_TEAM_APP_AUTOMATION_PREFIX", utf8ToWideLocal(child_prefix));
     if (!artifact_dir.empty()) {
         env_overrides.emplace(
             L"WIZARD_TEAM_APP_TEMP_DIR",
-            (artifact_dir.parent_path().parent_path() / child_prefix / "transient").wstring());
+            (artifact_dir.parent_path().parent_path() / child_dir_name / "transient").wstring());
     }
     if (!run_artifact_dir.empty()) {
         env_overrides.emplace(
             L"WIZARD_TEAM_APP_RUN_ARTIFACT_DIR",
-            (run_artifact_dir.parent_path().parent_path() / child_prefix / "runs").wstring());
+            (run_artifact_dir.parent_path().parent_path() / child_dir_name / "runs").wstring());
     }
     if (!run_artifact_root.empty()) {
         env_overrides.emplace(
@@ -2697,11 +2845,11 @@ LaunchProfile launchProfileFromJson(const json& payload) {
     profile.use_default = payload.value("use_default", profile.use_default);
     profile.follow_default_launcher =
         payload.value("follow_default_launcher", profile.follow_default_launcher);
-    profile.command = payload.value("command", std::string{});
-    profile.args = payload.value("args", std::string{});
-    profile.model = payload.value("model", std::string{});
-    profile.reasoning_effort = payload.value("reasoning_effort", std::string{});
-    profile.cwd = payload.value("cwd", std::string{});
+    profile.command = jsonStringOrCommandArgs(payload, "command");
+    profile.args = jsonStringOrCommandArgs(payload, "args");
+    profile.model = jsonStringOrCommandArgs(payload, "model");
+    profile.reasoning_effort = jsonStringOrCommandArgs(payload, "reasoning_effort");
+    profile.cwd = jsonStringOrCommandArgs(payload, "cwd");
     profile.dangerous_mode = payload.value("dangerous_mode", profile.dangerous_mode);
     profile.interactive_backend = sessionBackendFromName(
         payload.value("interactive_backend", sessionBackendName(profile.interactive_backend)));
@@ -3146,6 +3294,21 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         terminal_refresh_posted_ = false;
         flushDeferredTerminalSelectionRefresh();
         return 0;
+    case WM_DEFERRED_AUTOMATION_SELECT: {
+        deferred_automation_select_posted_ = false;
+        const std::string agent_id = deferred_automation_select_agent_id_;
+        const bool switch_to_terminal = deferred_automation_select_switch_to_terminal_;
+        deferred_automation_select_agent_id_.clear();
+        if (!agent_id.empty()) {
+            applyAgentSelection(agent_id, switch_to_terminal, true);
+        }
+        return 0;
+    }
+    case WM_DEFERRED_AUTOMATION_TAB_SELECT: {
+        deferred_automation_tab_select_posted_ = false;
+        showTab(deferred_automation_tab_index_);
+        return 0;
+    }
     case WM_INITIAL_REPAINT:
         RedrawWindow(hwnd_, nullptr, nullptr,
             RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
@@ -3267,7 +3430,13 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_AGENT_OUTPUT:
     case WM_AGENT_DONE:
+        if (automationCommandPending()) {
+            pollAutomation();
+        }
         pumpRuntimeSessions(true);
+        if (automationCommandPending()) {
+            pollAutomation();
+        }
         return 0;
     case WM_TEAM_CREATED:
         if (lp) {
@@ -3338,7 +3507,11 @@ LRESULT AppWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     L"Restore failed for " + completion->state_path.wstring() + L".",
                     kErrorColor);
             } else {
-                processStartupAutomationRequests();
+                // Keep startup automation off the restore-ready path so the
+                // restored UI can repaint before optional startup prompts are
+                // queued or routed.
+                startup_automation_after_paint_pending_ = !startup_requests_completed_;
+                PostMessageW(hwnd_, WM_INITIAL_REPAINT, 0, 0);
             }
         }
         return 0;
@@ -4057,13 +4230,21 @@ void AppWindow::paintSidebarArt(HDC hdc, const RECT& rc) const {
     const int frame4 = static_cast<int>(sidebar_art_frame_ % 4ULL);
     const int frame6 = static_cast<int>(sidebar_art_frame_ % 6ULL);
     const int frame8 = static_cast<int>(sidebar_art_frame_ % 8ULL);
+    const int frame12 = static_cast<int>(sidebar_art_frame_ % 12ULL);
+    const int frame32 = static_cast<int>(sidebar_art_frame_ % 32ULL);
+    static const int sine_table[16] = { 0, 1, 2, 3, 3, 3, 2, 1, 0, -1, -2, -3, -3, -3, -2, -1 };
     RECT stage{ 8, 8, std::max(24, width - 8), std::max(24, height - 8) };
+    const int floor_y = stage.bottom - 24;
 
+    // Tower stone wall (deep purple — Erasmus's QFG VGA tower interior)
     fill_rect(stage.left, stage.top, stage.right, stage.bottom, RGB(26, 18, 42));
     fill_rect(stage.left, stage.top, stage.right, stage.top + 2, RGB(92, 72, 126));
     fill_rect(stage.left, stage.bottom - 2, stage.right, stage.bottom, RGB(44, 30, 56));
     fill_rect(stage.left, stage.top, stage.left + 2, stage.bottom, RGB(60, 40, 86));
     fill_rect(stage.right - 2, stage.top, stage.right, stage.bottom, RGB(60, 40, 86));
+    // Gold cornice under ceiling
+    fill_rect(stage.left + 2, stage.top + 3, stage.right - 2, stage.top + 5, RGB(196, 152, 74));
+    fill_rect(stage.left + 2, stage.top + 5, stage.right - 2, stage.top + 6, RGB(132, 98, 50));
 
     const int arch_top = stage.top + 8;
     const int arch_bottom = stage.bottom - 30;
@@ -4073,54 +4254,255 @@ void AppWindow::paintSidebarArt(HDC hdc, const RECT& rc) const {
         int tone = 56 + ((y - arch_top) * 32 / std::max(1, arch_bottom - arch_top));
         fill_rect(arch_left, y, arch_right, std::min(arch_bottom, y + 4), RGB(tone, 34 + tone / 5, 92 + tone / 4));
     }
+    // Masonry seams on the back wall
+    for (int y = arch_top + 10; y < arch_bottom - 4; y += 10) {
+        fill_rect(arch_left + 4, y, arch_right - 4, y + 1, RGB(30, 18, 54));
+    }
     for (int column = 0; column < 3; ++column) {
         int cx = stage.left + 10 + column * 34;
         fill_rect(cx, arch_top + 6, cx + 5, arch_bottom + 4, RGB(78, 52, 112));
         fill_rect(cx + 5, arch_top + 6, cx + 9, arch_bottom + 4, RGB(112, 82, 150));
+        // Gold pillar capital
+        fill_rect(cx - 1, arch_top + 5, cx + 10, arch_top + 8, RGB(184, 140, 70));
+        fill_rect(cx - 1, arch_top + 8, cx + 10, arch_top + 10, RGB(128, 92, 48));
     }
 
+    // ==== Stained-glass starry window (night sky with moon, stars, shooting star, distant peaks) ====
     RECT window_rc{
         stage.left + width / 2 - 14,
         stage.top + 12,
         std::min(stage.right - 14, stage.left + width / 2 + 32),
         stage.top + 56
     };
-    fill_rect(window_rc.left - 3, window_rc.top - 3, window_rc.right + 3, window_rc.bottom + 3, RGB(74, 56, 106));
-    fill_rect(window_rc.left, window_rc.top, window_rc.right, window_rc.bottom, RGB(98, 188, 236));
+    // Bronze/gold casement
+    fill_rect(window_rc.left - 3, window_rc.top - 3, window_rc.right + 3, window_rc.bottom + 3, RGB(164, 122, 62));
+    fill_rect(window_rc.left - 2, window_rc.top - 2, window_rc.right + 2, window_rc.bottom + 2, RGB(94, 64, 40));
+    // Night sky gradient (indigo → midnight)
     const int window_height = static_cast<int>(window_rc.bottom - window_rc.top);
-    for (int y = window_rc.top; y < window_rc.bottom; y += 3) {
-        int sky = 184 + ((y - window_rc.top) * 36 / std::max(1, window_height));
-        fill_rect(window_rc.left, y, window_rc.right, std::min<int>(static_cast<int>(window_rc.bottom), y + 3), RGB(84, sky, 242));
+    auto sky_color_at = [&](int y) {
+        int depth = (y - window_rc.top) * 255 / std::max(1, window_height);
+        int r = 14 + depth / 12;
+        int g = 10 + depth / 8;
+        int b = std::min(120, 48 + depth / 3);
+        return RGB(r, g, b);
+    };
+    for (int y = window_rc.top; y < window_rc.bottom; y += 2) {
+        fill_rect(window_rc.left, y, window_rc.right, std::min<int>(static_cast<int>(window_rc.bottom), y + 2), sky_color_at(y));
     }
-    fill_rect(window_rc.left, window_rc.bottom - 10, window_rc.right, window_rc.bottom, RGB(84, 152, 108));
-    fill_rect(window_rc.left + 4, window_rc.bottom - 16, window_rc.left + 16, window_rc.bottom - 10, RGB(88, 134, 94));
-    fill_rect(window_rc.left + 18, window_rc.bottom - 18, window_rc.left + 30, window_rc.bottom - 10, RGB(76, 120, 84));
-    fill_rect(window_rc.left + 30, window_rc.bottom - 15, window_rc.right - 4, window_rc.bottom - 10, RGB(92, 146, 102));
+    // Crescent moon (phase advances slowly)
+    {
+        int moon_cx = window_rc.left + 5;
+        int moon_cy = window_rc.top + 8;
+        int phase = static_cast<int>(sidebar_art_frame_ / 48ULL) % 4;
+        for (int dy = -3; dy <= 3; ++dy) {
+            for (int dx = -3; dx <= 3; ++dx) {
+                if (dx * dx + dy * dy <= 9) {
+                    fill_rect(moon_cx + dx, moon_cy + dy, moon_cx + dx + 1, moon_cy + dy + 1, RGB(248, 238, 180));
+                }
+            }
+        }
+        int carve = 1 + phase;
+        for (int dy = -3; dy <= 3; ++dy) {
+            for (int dx = -3; dx <= 3; ++dx) {
+                int cdx = dx - carve;
+                if (cdx * cdx + dy * dy <= 9) {
+                    fill_rect(moon_cx + dx, moon_cy + dy, moon_cx + dx + 1, moon_cy + dy + 1, sky_color_at(moon_cy + dy));
+                }
+            }
+        }
+    }
+    // Twinkling stars (fixed constellation, on/off per frame)
+    {
+        static const int star_dx[] = { 3, 12, 18, 24, 32, 38, 7, 22, 34, 15, 28, 5, 36 };
+        static const int star_dy[] = { 4, 2, 12, 5, 9, 3, 20, 18, 22, 25, 14, 28, 26 };
+        static const int star_period[] = { 3, 4, 5, 3, 4, 5, 6, 3, 4, 5, 6, 4, 3 };
+        for (int i = 0; i < 13; ++i) {
+            int sx = window_rc.left + star_dx[i];
+            int sy = window_rc.top + star_dy[i];
+            if (sx < window_rc.right - 1 && sy < window_rc.bottom - 12) {
+                bool on = ((static_cast<int>(sidebar_art_frame_) + i * 3) % (6 + star_period[i])) < 4;
+                if (on) {
+                    fill_rect(sx, sy, sx + 1, sy + 1, RGB(252, 248, 224));
+                    if ((i % 3) == 0) {
+                        fill_rect(sx - 1, sy, sx, sy + 1, RGB(188, 180, 140));
+                        fill_rect(sx + 1, sy, sx + 2, sy + 1, RGB(188, 180, 140));
+                        fill_rect(sx, sy - 1, sx + 1, sy, RGB(188, 180, 140));
+                        fill_rect(sx, sy + 1, sx + 1, sy + 2, RGB(188, 180, 140));
+                    }
+                }
+            }
+        }
+    }
+    // Shooting star trail (brief window in the 32-frame cycle)
+    if (frame32 >= 10 && frame32 <= 14) {
+        int step = frame32 - 10;
+        int sx = window_rc.left + 6 + step * 4;
+        int sy = window_rc.top + 4 + step * 2;
+        if (sx + 3 < window_rc.right && sy + 1 < window_rc.bottom - 10) {
+            fill_rect(sx, sy, sx + 1, sy + 1, RGB(255, 252, 220));
+            fill_rect(std::max<int>(window_rc.left, sx - 2), sy, sx, sy + 1, RGB(200, 188, 120));
+            fill_rect(std::max<int>(window_rc.left, sx - 4), sy - 1, std::max<int>(window_rc.left, sx - 2), sy, RGB(120, 112, 72));
+        }
+    }
+    // Distant mountain silhouette at the horizon
+    {
+        int horizon = window_rc.bottom - 8;
+        fill_rect(window_rc.left, horizon, window_rc.right, window_rc.bottom, RGB(22, 14, 36));
+        fill_rect(window_rc.left + 2, horizon - 3, window_rc.left + 10, horizon, RGB(30, 20, 46));
+        fill_rect(window_rc.left + 8, horizon - 5, window_rc.left + 20, horizon, RGB(26, 16, 40));
+        fill_rect(window_rc.left + 18, horizon - 4, window_rc.left + 30, horizon, RGB(30, 20, 46));
+        fill_rect(window_rc.left + 26, horizon - 6, window_rc.right - 2, horizon, RGB(22, 12, 34));
+    }
+    // Stained-glass leading (bronze cross mullions)
+    {
+        int mx = window_rc.left + (window_rc.right - window_rc.left) / 2;
+        int my = window_rc.top + (window_rc.bottom - window_rc.top) / 2;
+        fill_rect(mx - 1, window_rc.top, mx + 1, window_rc.bottom, RGB(132, 92, 48));
+        fill_rect(window_rc.left, my - 1, window_rc.right, my + 1, RGB(132, 92, 48));
+    }
 
+    // Velvet curtains with gold tassels (gentle sway)
     int curtain_shift = (frame4 == 1) ? 1 : (frame4 == 3 ? -1 : 0);
     fill_rect(window_rc.left - 9 + curtain_shift, window_rc.top - 2, window_rc.left - 1 + curtain_shift, window_rc.bottom + 6, RGB(108, 40, 120));
     fill_rect(window_rc.left - 6 + curtain_shift, window_rc.top - 2, window_rc.left - 3 + curtain_shift, window_rc.bottom + 6, RGB(154, 82, 166));
     fill_rect(window_rc.right + 1 - curtain_shift, window_rc.top - 2, window_rc.right + 9 - curtain_shift, window_rc.bottom + 6, RGB(108, 40, 120));
     fill_rect(window_rc.right + 3 - curtain_shift, window_rc.top - 2, window_rc.right + 6 - curtain_shift, window_rc.bottom + 6, RGB(154, 82, 166));
+    fill_rect(window_rc.left - 7 + curtain_shift, window_rc.bottom + 3, window_rc.left - 3 + curtain_shift, window_rc.bottom + 6, RGB(228, 176, 84));
+    fill_rect(window_rc.right + 3 - curtain_shift, window_rc.bottom + 3, window_rc.right + 7 - curtain_shift, window_rc.bottom + 6, RGB(228, 176, 84));
 
-    for (int step = 0; step < 5; ++step) {
-        int stair_left = stage.left + 10 + step * 7;
-        int stair_top = stage.bottom - 46 - step * 5;
-        fill_rect(stair_left, stair_top, stair_left + 30, stair_top + 4, RGB(82, 66, 102));
-        fill_rect(stair_left, stair_top + 4, stair_left + 30, stair_top + 7, RGB(56, 42, 72));
+    // ==== Astrolabe medallion above the window ====
+    {
+        int med_cx = window_rc.left + (window_rc.right - window_rc.left) / 2;
+        int med_cy = stage.top + 5;
+        bool glow = (frame12 < 6);
+        COLORREF disc = glow ? RGB(204, 156, 74) : RGB(176, 132, 58);
+        fill_rect(med_cx - 4, med_cy - 1, med_cx + 4, med_cy + 2, disc);
+        fill_rect(med_cx - 3, med_cy - 2, med_cx + 3, med_cy + 3, disc);
+        fill_rect(med_cx - 2, med_cy + 3, med_cx + 2, med_cy + 4, RGB(108, 78, 38));
+        int rot = frame8 / 2;
+        COLORREF star = glow ? RGB(255, 244, 182) : RGB(210, 192, 122);
+        if ((rot & 1) == 0) {
+            fill_rect(med_cx, med_cy - 1, med_cx + 1, med_cy + 2, star);
+            fill_rect(med_cx - 2, med_cy, med_cx + 3, med_cy + 1, star);
+        } else {
+            fill_rect(med_cx - 1, med_cy - 1, med_cx + 2, med_cy + 2, star);
+        }
     }
 
-    fill_rect(stage.left + 18, stage.top + 24, stage.left + 31, stage.top + 44, RGB(62, 38, 84));
-    fill_rect(stage.left + 20, stage.top + 26, stage.left + 29, stage.top + 42, RGB(178, 82, 164));
-    fill_rect(stage.left + 22, stage.top + 28, stage.left + 27, stage.top + 40, RGB(232, 176, 120));
+    // ==== Bookshelves on the back wall (when there's room beside the window) ====
+    auto draw_bookshelf = [&](int left, int right, int top, int bot, int seed) {
+        if (right <= left + 6 || bot <= top + 8) return;
+        fill_rect(left - 1, top - 1, right + 1, bot + 1, RGB(54, 32, 20));
+        fill_rect(left, top, right, bot, RGB(36, 22, 14));
+        static const COLORREF spines[] = {
+            RGB(162, 48, 48), RGB(80, 122, 178), RGB(58, 138, 86),
+            RGB(196, 148, 62), RGB(130, 72, 158), RGB(216, 154, 88),
+            RGB(92, 50, 170)
+        };
+        int shelves = 3;
+        int shelf_h = (bot - top) / shelves;
+        for (int row = 0; row < shelves; ++row) {
+            int row_top = top + row * shelf_h + 1;
+            int row_bot = top + (row + 1) * shelf_h - 1;
+            fill_rect(left, row_bot, right, row_bot + 1, RGB(88, 58, 34));
+            int bx = left + 1;
+            int idx = seed + row;
+            while (bx + 2 < right) {
+                int bw = 2 + ((bx + row) & 1);
+                fill_rect(bx, row_top, std::min(right - 1, bx + bw), row_bot, spines[idx % 7]);
+                if ((idx % 3) == 0) {
+                    fill_rect(bx, row_top, std::min(right - 1, bx + bw), row_top + 1, RGB(220, 176, 82));
+                }
+                bx += bw + 1;
+                ++idx;
+            }
+        }
+    };
+    {
+        int bs_top = arch_top + 14;
+        int bs_bot = arch_top + 40;
+        int left_bs_right = std::min(window_rc.left - 6, stage.left + 42);
+        draw_bookshelf(stage.left + 20, left_bs_right, bs_top, bs_bot, 0);
+        int right_bs_left = std::max(window_rc.right + 6, stage.right - 42);
+        draw_bookshelf(right_bs_left, stage.right - 20, bs_top, bs_bot, 2);
+    }
 
+    // Zodiac banner tapestry with pulsing sigil
+    fill_rect(stage.left + 18, stage.top + 24, stage.left + 31, stage.top + 48, RGB(62, 38, 84));
+    fill_rect(stage.left + 19, stage.top + 25, stage.left + 30, stage.top + 47, RGB(88, 48, 104));
+    fill_rect(stage.left + 20, stage.top + 26, stage.left + 29, stage.top + 46, RGB(178, 82, 164));
+    {
+        COLORREF sigil = (frame6 >= 3) ? RGB(255, 236, 140) : RGB(232, 192, 108);
+        // crescent
+        fill_rect(stage.left + 22, stage.top + 30, stage.left + 27, stage.top + 34, sigil);
+        fill_rect(stage.left + 23, stage.top + 31, stage.left + 26, stage.top + 33, RGB(178, 82, 164));
+        // four-point star
+        fill_rect(stage.left + 24, stage.top + 36, stage.left + 25, stage.top + 42, sigil);
+        fill_rect(stage.left + 22, stage.top + 38, stage.left + 27, stage.top + 39, sigil);
+    }
+    // Tapestry tassels
+    fill_rect(stage.left + 19, stage.top + 47, stage.left + 21, stage.top + 50, RGB(208, 164, 72));
+    fill_rect(stage.left + 28, stage.top + 47, stage.left + 30, stage.top + 50, RGB(208, 164, 72));
+
+    // Crystal orb sconce (right wall) with a swirling inner glyph
     int orb_bright = (frame6 == 2 || frame6 == 3) ? 255 : 220;
     fill_rect(stage.right - 28, stage.top + 31, stage.right - 14, stage.top + 45, RGB(54, 34, 72));
     fill_rect(stage.right - 25, stage.top + 18, stage.right - 17, stage.top + 26, RGB(180, 130, 255));
     fill_rect(stage.right - 23, stage.top + 20, stage.right - 19, stage.top + 24, RGB(orb_bright, 232, 255));
+    {
+        int sc = frame6;
+        int ox = stage.right - 21 + ((sc & 1) == 0 ? 0 : 1);
+        int oy = stage.top + 21 + ((sc / 2) & 1);
+        fill_rect(ox, oy, ox + 1, oy + 1, RGB(255, 196, 246));
+    }
     fill_rect(stage.right - 21, stage.top + 26, stage.right - 20, stage.top + 30, RGB(228, 186, 120));
+    if (frame6 >= 3) {
+        fill_rect(stage.right - 26, stage.top + 17, stage.right - 16, stage.top + 18, RGB(120, 80, 180));
+        fill_rect(stage.right - 26, stage.top + 26, stage.right - 16, stage.top + 27, RGB(120, 80, 180));
+    }
 
-    int floor_y = stage.bottom - 24;
+    // ==== Fireplace on the left wall (animated flames, logs, hearth glow) ====
+    {
+        int fp_cx = stage.left + 14;
+        int fp_top = floor_y - 36;
+        int fp_bot = floor_y + 6;
+        int fp_half = 10;
+        // Stone mantel
+        fill_rect(fp_cx - fp_half - 2, fp_top - 3, fp_cx + fp_half + 2, fp_top, RGB(118, 88, 74));
+        fill_rect(fp_cx - fp_half - 2, fp_top, fp_cx + fp_half + 2, fp_top + 2, RGB(84, 62, 54));
+        // Arched stone surround
+        fill_rect(fp_cx - fp_half, fp_top + 2, fp_cx + fp_half, fp_bot, RGB(70, 52, 52));
+        fill_rect(fp_cx - fp_half + 1, fp_top + 3, fp_cx + fp_half - 1, fp_bot - 1, RGB(42, 28, 28));
+        // Interior (soot)
+        fill_rect(fp_cx - fp_half + 2, fp_top + 5, fp_cx + fp_half - 2, fp_bot - 2, RGB(18, 8, 8));
+        // Flame layers (animated)
+        int flick = frame4;
+        int flame_top = fp_top + 6 + (flick == 2 ? -1 : (flick == 0 ? 1 : 0));
+        int flame_bot = fp_bot - 3;
+        fill_rect(fp_cx - fp_half + 3, flame_top + 2, fp_cx + fp_half - 3, flame_bot, RGB(214, 78, 28));
+        fill_rect(fp_cx - fp_half + 4, flame_top + 4 + (flick == 1 ? -1 : 0), fp_cx + fp_half - 4, flame_bot - 1, RGB(248, 162, 52));
+        fill_rect(fp_cx - 3, flame_top + 3, fp_cx + 3, flame_bot - 2, RGB(252, 216, 110));
+        fill_rect(fp_cx - 1, flame_top, fp_cx + 1, flame_top + 3, RGB(244, 118, 36));
+        int flame_sway = (flick == 1) ? 1 : (flick == 3 ? -1 : 0);
+        fill_rect(fp_cx - 2 + flame_sway, flame_top + 1, fp_cx + 2 + flame_sway, flame_top + 4, RGB(250, 182, 68));
+        // Logs and embers
+        fill_rect(fp_cx - fp_half + 3, flame_bot - 2, fp_cx + fp_half - 3, flame_bot, RGB(86, 48, 22));
+        fill_rect(fp_cx - fp_half + 2, flame_bot - 1, fp_cx - fp_half + 6, flame_bot + 1, RGB(60, 32, 14));
+        fill_rect(fp_cx + fp_half - 6, flame_bot - 1, fp_cx + fp_half - 2, flame_bot + 1, RGB(60, 32, 14));
+        if (flick != 0) {
+            fill_rect(fp_cx - fp_half + 3, flame_bot - 1, fp_cx - fp_half + 4, flame_bot, RGB(252, 162, 58));
+            fill_rect(fp_cx + fp_half - 4, flame_bot - 1, fp_cx + fp_half - 3, flame_bot, RGB(252, 162, 58));
+        }
+        // Hearth stones
+        fill_rect(fp_cx - fp_half - 3, fp_bot - 1, fp_cx + fp_half + 3, fp_bot + 3, RGB(102, 76, 62));
+        fill_rect(fp_cx - fp_half - 3, fp_bot + 3, fp_cx + fp_half + 3, fp_bot + 5, RGB(74, 54, 44));
+        // Warm light spilling onto the floor
+        if (frame6 < 4) {
+            fill_rect(fp_cx - fp_half - 4, fp_bot + 5, fp_cx + fp_half + 10, fp_bot + 8, RGB(120, 66, 38));
+        }
+    }
+
+    // Wooden floor planks with ornate rug runner
     fill_rect(stage.left + 6, floor_y - 4, stage.right - 6, floor_y + 6, RGB(94, 66, 44));
     fill_rect(stage.left + 6, floor_y + 6, stage.right - 6, stage.bottom - 6, RGB(38, 26, 24));
     for (int x = stage.left + 10; x < stage.right - 8; x += 20) {
@@ -4130,16 +4512,66 @@ void AppWindow::paintSidebarArt(HDC hdc, const RECT& rc) const {
         fill_rect(x, floor_y + 10, x + 6, floor_y + 16, RGB(88, 66, 58));
         fill_rect(x + 2, floor_y + 12, x + 4, floor_y + 14, RGB(124, 98, 84));
     }
+    {
+        int rug_l = stage.left + 30;
+        int rug_r = stage.right - 30;
+        int rug_t = floor_y + 5;
+        int rug_b = floor_y + 11;
+        if (rug_r > rug_l + 8) {
+            fill_rect(rug_l, rug_t, rug_r, rug_b, RGB(128, 32, 40));
+            fill_rect(rug_l, rug_t, rug_r, rug_t + 1, RGB(216, 168, 72));
+            fill_rect(rug_l, rug_b - 1, rug_r, rug_b, RGB(216, 168, 72));
+            for (int x = rug_l + 4; x + 4 < rug_r; x += 8) {
+                fill_rect(x, rug_t + 2, x + 2, rug_t + 4, RGB(216, 168, 72));
+                if (x + 6 < rug_r) {
+                    fill_rect(x + 4, rug_t + 2, x + 6, rug_t + 4, RGB(176, 60, 64));
+                }
+            }
+        }
+    }
 
-    const int mote_y = stage.top + 22 + frame8;
-    for (int mote = 0; mote < 4; ++mote) {
-        int mx = stage.left + 16 + ((mote * 23 + frame6 * 3) % std::max(24, width - 30));
-        int my = mote_y + (mote * 17 % 22);
-        COLORREF color = (mote % 2 == 0) ? RGB(255, 220, 110) : RGB(144, 238, 255);
-        fill_rect(mx, my,
-            std::min<int>(static_cast<int>(stage.right - 6), mx + 2),
-            std::min<int>(static_cast<int>(stage.bottom - 12), my + 2),
-            color);
+    // ==== Particles: dust motes, fireflies, fireplace embers ====
+    for (int mote = 0; mote < 5; ++mote) {
+        int stride = std::max(18, width - 28);
+        int base_x = stage.left + 14 + ((mote * 27) % stride);
+        int phase = (static_cast<int>(sidebar_art_frame_) + mote * 4) % 16;
+        int mx = base_x + sine_table[phase] / 2;
+        int vertical_range = std::max(8, height - 60);
+        int my = stage.top + 24 + ((static_cast<int>(sidebar_art_frame_ / 2ULL) + mote * 11) % vertical_range);
+        COLORREF color = ((mote & 1) == 0) ? RGB(255, 224, 120) : RGB(158, 232, 252);
+        if (mx > stage.left + 6 && mx + 2 < stage.right - 6 && my + 2 < stage.bottom - 12) {
+            fill_rect(mx, my, mx + 2, my + 2, color);
+        }
+    }
+    // Fireflies (pulse + organic float above the floor)
+    for (int ff = 0; ff < 3; ++ff) {
+        int base_x = stage.left + width / 4 + ff * (width / 4);
+        int phase_x = (static_cast<int>(sidebar_art_frame_) + ff * 5) % 16;
+        int phase_y = (static_cast<int>(sidebar_art_frame_ / 2ULL) + ff * 7) % 16;
+        int fx = base_x + sine_table[phase_x];
+        int fy = stage.top + 40 + sine_table[phase_y] * 2 + ff * 6;
+        bool bright = (((static_cast<int>(sidebar_art_frame_ / 3ULL)) + ff) & 3) < 2;
+        COLORREF body = bright ? RGB(248, 252, 182) : RGB(160, 176, 96);
+        COLORREF glow = bright ? RGB(212, 220, 128) : RGB(80, 92, 46);
+        if (fx > stage.left + 10 && fx + 2 < stage.right - 10 && fy > stage.top + 14 && fy + 2 < floor_y - 8) {
+            fill_rect(fx, fy, fx + 2, fy + 2, body);
+            fill_rect(fx - 1, fy, fx, fy + 2, glow);
+            fill_rect(fx + 2, fy, fx + 3, fy + 2, glow);
+            fill_rect(fx, fy - 1, fx + 2, fy, glow);
+            fill_rect(fx, fy + 2, fx + 2, fy + 3, glow);
+        }
+    }
+    // Embers drifting up from the hearth
+    for (int eb = 0; eb < 3; ++eb) {
+        int base_x = stage.left + 14;
+        int phase = (static_cast<int>(sidebar_art_frame_ * 2ULL) + eb * 9) % 24;
+        int ex = base_x + (eb - 1) * 3 + sine_table[phase % 16] / 2;
+        int ey = floor_y - 6 - phase;
+        if (ey > stage.top + 6 && ex > stage.left + 4 && ex + 1 < stage.right) {
+            int brightness = std::max(60, 255 - phase * 4);
+            int glow_g = std::min(180, brightness / 2 + 30);
+            fill_rect(ex, ey, ex + 1, ey + 1, RGB(std::min(255, brightness), glow_g, 20));
+        }
     }
 
     RECT erasmus_box{ stage.left + 8, stage.top + 18, stage.left + width / 2 + 12, stage.bottom - 12 };
@@ -4600,6 +5032,22 @@ LaunchProfile AppWindow::buildProfileFromToolbar(bool use_default) const {
     return buildProfileFromToolbarPreset(
         presetFromComboIndex(ComboBox_GetCurSel(launcher_combo_)),
         use_default);
+}
+
+std::string AppWindow::currentToolbarProfilePayload() const {
+    const TeamRunMode run_mode =
+        teamRunModeFromComboIndex(ComboBox_GetCurSel(team_mode_combo_));
+    const LaunchProfile profile = buildProfileFromToolbar(false);
+    const int fenrus_index = fenrus_combo_ ? ComboBox_GetCurSel(fenrus_combo_) : 0;
+    const std::string fenrus_selection = fenrus_index <= 0
+        ? std::string("default")
+        : launchPresetName(presetFromComboIndex(fenrus_index - 1));
+    return nlohmann::json{
+        {"team_mode", team_app::teamRunModeWireValue(run_mode)},
+        {"default_profile", launchProfileToJson(profile)},
+        {"fenrus_launcher_selection", fenrus_selection},
+        {"fenrus_launcher_follows_shared_profile", fenrus_index <= 0},
+    }.dump();
 }
 
 LaunchProfile AppWindow::buildProfileFromToolbarPreset(LaunchPreset preset, bool use_default) const {
@@ -5160,14 +5608,31 @@ void AppWindow::onTimer(UINT_PTR id) {
                 logged_first_wrapper_output_poll = true;
                 appendRunLogEvent("wrapper_output_poll_start");
             }
+            if (automationCommandPending()) {
+                pollAutomation();
+            }
             pollConsoleRuntimeLaunch();
             if (trace_this_poll) {
                 appendRunLogEvent("wrapper_output_poll_after_launch");
             }
+            pollAutomation();
             processStartupAutomationRequests();
+            if (automationCommandPending()) {
+                // Automation can keep the wrapper permanently "busy" while the
+                // hidden console continues planning/executing. Keep polling the
+                // child anyway so snapshot/phase state stays truthful instead
+                // of freezing at the last pre-command view.
+                pollConsoleRuntime();
+                pollAutomation();
+                break;
+            }
             pollConsoleRuntime();
             if (trace_this_poll) {
                 appendRunLogEvent("wrapper_output_poll_after_console");
+            }
+            if (automationCommandPending()) {
+                pollAutomation();
+                break;
             }
             flushPendingConsoleUiState(false);
             if (trace_this_poll) {
@@ -5177,12 +5642,22 @@ void AppWindow::onTimer(UINT_PTR id) {
             if (trace_this_poll) {
                 appendRunLogEvent("wrapper_output_poll_after_refresh");
             }
+            pollAutomation();
             break;
         }
         pollAutomation();
         pumpRuntimeSessions(false);
+        if (automationCommandPending()) {
+            pollAutomation();
+        }
         dispatchInitialErasmusPlanIfReady(false);
+        if (automationCommandPending()) {
+            pollAutomation();
+        }
         processStartupAutomationRequests();
+        if (automationCommandPending()) {
+            pollAutomation();
+        }
         break;
     }
     case IDT_AUTOMATION:
@@ -5192,6 +5667,9 @@ void AppWindow::onTimer(UINT_PTR id) {
             if (trace_this_poll) {
                 logged_first_wrapper_automation_poll = true;
                 appendRunLogEvent("wrapper_automation_poll_start");
+            }
+            if (automationCommandPending()) {
+                pollAutomation();
             }
             pollConsoleRuntimeLaunch();
             if (trace_this_poll) {
@@ -5230,6 +5708,7 @@ void AppWindow::onTimer(UINT_PTR id) {
         std::wstring mcp = L"MCP: " + toWide(wf_.mcp_status) + L"  Trust: " + toWide(wf_.trust_status);
         setStatusText(2, mcp);
         flushDeferredUiRefreshes(current_tab_ == 2);
+        recoverCompletedOperationalWorkersFromArtifacts();
         unsigned long long now_tick = static_cast<unsigned long long>(GetTickCount64());
         if (wf_.last_restore_state_persist_tick == 0 ||
             now_tick <= wf_.last_restore_state_persist_tick ||
@@ -5258,6 +5737,7 @@ void AppWindow::onTimer(UINT_PTR id) {
         if (!wf_.pending_agent_resumes.empty()) {
             resumePendingAgentPrompts(L"Periodic", true);
         }
+        recoverCompletedOperationalWorkersFromArtifacts();
         ctrl_.recoverStalledAgents();
         ctrl_.runStateConsistencyAudit(StateAuditTrigger::Periodic);
         break;
@@ -5617,6 +6097,12 @@ bool AppWindow::pollRuntimeOutput() {
         if (!output.empty()) {
             saw_output = true;
         }
+        if (automationCommandPending()) {
+            if (selected_terminal_agent_id_ == agent_id) {
+                terminal_selection_dirty_ = true;
+            }
+            return;
+        }
         // Keep output polling cheap on the UI thread. Hidden terminals refresh on demand
         // when the user selects them; eagerly rebuilding every cached terminal causes
         // visible tab-switch lag during multi-worker runs.
@@ -5647,6 +6133,12 @@ bool AppWindow::pumpRuntimeSessions(bool flush_ui_on_output) {
     const bool saw_output = pollRuntimeOutput();
     bool state_transition = false;
     bool has_more_work = false;
+    const auto service_automation_if_pending = [this]() {
+        if (!automationCommandPending()) {
+            return;
+        }
+        pollAutomation();
+    };
 
     int transition_budget = 8;
     for (auto* proc : runtimeSessions()) {
@@ -5656,6 +6148,7 @@ bool AppWindow::pumpRuntimeSessions(bool flush_ui_on_output) {
                 break;
             }
             handleCompletedPrompt(proc->id, *completed);
+            service_automation_if_pending();
             state_transition = true;
             --transition_budget;
         }
@@ -5665,6 +6158,7 @@ bool AppWindow::pumpRuntimeSessions(bool flush_ui_on_output) {
         }
         if (proc->hasFinishedRun() && !proc->completionHandled) {
             handleAgentTermination(proc->id);
+            service_automation_if_pending();
             markRuntimeSessionCompletionHandled(proc->id);
             state_transition = true;
             --transition_budget;
@@ -5675,9 +6169,13 @@ bool AppWindow::pumpRuntimeSessions(bool flush_ui_on_output) {
         }
     }
     if (state_transition) {
+        service_automation_if_pending();
         ctrl_.runStateConsistencyAudit(StateAuditTrigger::Transition);
+        service_automation_if_pending();
         ctrl_.runOversight(false);
+        service_automation_if_pending();
         maybeRunEranaAdvisoryPass();
+        service_automation_if_pending();
         markSummaryDirty();
     }
     if (state_transition || has_more_work || (flush_ui_on_output && saw_output)) {
@@ -6647,6 +7145,125 @@ void AppWindow::monitorConnectivityAndResume() {
     }).detach();
 }
 
+void AppWindow::recoverCompletedOperationalWorkersFromArtifacts() {
+    if (wf_.phase != Phase::Execution || wf_.worker_subplan_states.empty()) {
+        return;
+    }
+
+    const unsigned long long now = static_cast<unsigned long long>(GetTickCount64());
+    const unsigned long long interval_ms = envUnsignedLongLongOrDefault(
+        "WIZARD_TEAM_APP_ARTIFACT_RECOVERY_POLL_MS",
+        5000ULL);
+    if (last_artifact_recovery_tick_ != 0 &&
+        now > last_artifact_recovery_tick_ &&
+        now - last_artifact_recovery_tick_ < interval_ms) {
+        return;
+    }
+    last_artifact_recovery_tick_ = now;
+
+    const unsigned long long wait_threshold_ms = envUnsignedLongLongOrDefault(
+        "WIZARD_TEAM_APP_ARTIFACT_RECOVERY_SERVER_WAIT_MS",
+        60000ULL);
+
+    std::vector<std::filesystem::path> candidate_dirs;
+    if (auto work_only_in = extractWorkOnlyInPath(wf_.current_task_utf8)) {
+        candidate_dirs.push_back(*work_only_in);
+    }
+    if (!trimCopy(wf_.target_project_path).empty()) {
+        candidate_dirs.push_back(std::filesystem::u8path(wf_.target_project_path));
+    }
+    std::error_code cwd_ec;
+    candidate_dirs.push_back(std::filesystem::current_path(cwd_ec));
+
+    for (const auto& [worker_id, subplan] : wf_.worker_subplan_states) {
+        if (!isPrimaryWorkerId(worker_id) ||
+            !subplan.execute_directly ||
+            subplan.subworkers_launched ||
+            subplan.synthesis_started ||
+            wf_.worker_finished[worker_id] ||
+            wf_.last_completed_response.contains(worker_id) ||
+            wf_.completion_review_states.contains(worker_id)) {
+            continue;
+        }
+
+        const auto snap = agentProcessSnapshot(worker_id);
+        if (!snap.exists || !snap.awaiting_response || !snap.waiting_for_server_reply ||
+            snap.server_wait_ms < wait_threshold_ms) {
+            continue;
+        }
+
+        const std::string contract = subplan.assignment + "\n" + subplan.plan;
+        const std::string output_value = extractCommandOptionValue(contract, "--output");
+        if (output_value.empty()) {
+            continue;
+        }
+        const int expected_lines = std::max(
+            1,
+            extractCommandOptionInt(contract, "--iterations").value_or(1));
+        std::filesystem::path output_path = std::filesystem::u8path(output_value);
+        if (output_path.is_relative()) {
+            std::filesystem::path resolved;
+            for (const auto& dir : candidate_dirs) {
+                if (dir.empty()) {
+                    continue;
+                }
+                std::error_code exists_ec;
+                const std::filesystem::path candidate = dir / output_path;
+                if (std::filesystem::exists(candidate, exists_ec) && !exists_ec) {
+                    resolved = candidate;
+                    break;
+                }
+            }
+            if (resolved.empty()) {
+                continue;
+            }
+            output_path = resolved;
+        }
+
+        std::ifstream input(output_path, std::ios::binary);
+        if (!input) {
+            continue;
+        }
+        std::string line;
+        std::string last_line;
+        int line_count = 0;
+        while (std::getline(input, line)) {
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            last_line = line;
+            ++line_count;
+        }
+        if (line_count < expected_lines || trimCopy(last_line).empty()) {
+            continue;
+        }
+
+        std::error_code ec;
+        const std::uintmax_t byte_size = std::filesystem::file_size(output_path, ec);
+        const auto write_time = std::filesystem::last_write_time(output_path, ec);
+        std::ostringstream summary;
+        summary << "Recovered completed exact-command worker lane from the owned artifact after "
+                << (snap.server_wait_ms / 1000ULL)
+                << "s waiting for the Codex server reply.\n\n"
+                << "`" << utf8PathString(output_path.filename()) << "`\n"
+                << "- Line count: " << line_count << "\n"
+                << "- Expected line count: " << expected_lines << "\n"
+                << "- Last line: `" << last_line << "`\n";
+        if (!ec) {
+            summary << "- Byte size: " << byte_size << "\n"
+                    << "- Last write tick: " << write_time.time_since_epoch().count() << "\n";
+        }
+        summary << "\nThe assigned command had already produced the required output file, so Team App used the artifact evidence instead of leaving the lane stuck in `working`.";
+
+        (void)abortStalledAgent(worker_id, "completed artifact recovered while Codex reply was stalled");
+        ctrl_.handleCompletedPrompt(
+            worker_id,
+            worker_id + "-task-artifact-recovery",
+            summary.str());
+        appendRunLogEvent("artifact_worker_recovered", worker_id);
+    }
+}
+
 // maybeRecoverStalledAgents — moved to TeamWorkflowController::recoverStalledAgents (Step 5g)
 
 bool AppWindow::agentHasActiveOrPendingTurn(const std::string& agent_id) const {
@@ -6661,12 +7278,10 @@ bool AppWindow::agentHasActiveOrPendingTurn(const std::string& agent_id) const {
     if (!proc) {
         return false;
     }
-    if (proc->usesExecTransport()) {
-        return proc->awaitingResponse() || (proc->hasFinishedRun() && !proc->completionHandled);
+    if (proc->hasFinishedRun() && !proc->completionHandled) {
+        return true;
     }
-    // Legacy processes: also count finished-but-unhandled as active to prevent
-    // the state audit from re-triggering work before the response is processed.
-    return !proc->isDone() || (proc->hasFinishedRun() && !proc->completionHandled);
+    return proc->hasActiveOrQueuedTurn();
 }
 
 // buildLeaderSupervisionProgressMarker — moved to TeamWorkflowController (Step 5g)
@@ -7804,10 +8419,16 @@ void AppWindow::initializeConsoleWrapperMode() {
     console_last_terminals_payload_.clear();
     console_last_summary_text_.clear();
     console_last_applied_profile_payload_.clear();
+    console_profile_sync_payload_.clear();
+    console_profile_sync_pending_ = false;
+    console_last_profile_sync_retry_tick_ = 0;
     console_last_applied_tree_payload_.clear();
     console_last_applied_selection_payload_.clear();
     console_last_successful_sync_tick_ = 0;
     console_snapshot_stale_ = true;
+    console_last_inspect_error_.clear();
+    console_last_inspect_status_.clear();
+    console_last_inspect_result_tick_ = 0;
     console_pending_snapshot_ = nlohmann::json::object();
     console_pending_chat_ = nlohmann::json::array();
     console_pending_terminals_ = nlohmann::json::object();
@@ -7893,9 +8514,9 @@ void AppWindow::initializeConsoleWrapperMode() {
         if (result.ok) {
             payload["instance_id"] = effectiveInstanceId(result.instance);
             payload["session_id"] = result.instance.session_id;
-            payload["cmd_path"] = result.instance.cmd_path.u8string();
-            payload["resp_path"] = result.instance.resp_path.u8string();
-            payload["events_path"] = result.instance.events_path.u8string();
+            payload["cmd_path"] = utf8PathString(result.instance.cmd_path);
+            payload["resp_path"] = utf8PathString(result.instance.resp_path);
+            payload["events_path"] = utf8PathString(result.instance.events_path);
             payload["pid"] = result.instance.pid;
         }
         promise->set_value(std::move(payload));
@@ -7946,8 +8567,7 @@ void AppWindow::pollConsoleRuntimeLaunch() {
     console_runtime_resp_path_ = std::filesystem::u8path(result.value("resp_path", std::string{}));
     console_runtime_events_path_ = std::filesystem::u8path(result.value("events_path", std::string{}));
     owns_console_runtime_ = true;
-    console_runtime_connected_ = !console_runtime_cmd_path_.empty() &&
-                                 !console_runtime_resp_path_.empty();
+    console_runtime_connected_ = false;
     startup_initial_prompt_.clear();
     startup_follow_up_prompt_.clear();
     startup_follow_up_agent_id_.clear();
@@ -7957,8 +8577,13 @@ void AppWindow::pollConsoleRuntimeLaunch() {
                 kDimText);
     appendRunLogEvent("console_wrapper_launch_connected",
                       "pid=" + std::to_string(console_runtime_pid_));
+    if (console_profile_sync_needed_on_connect_) {
+        syncConsoleStartupProfileFromUi();
+    }
     startup_requests_completed_ = trimCopy(pending_console_runtime_task_).empty();
     console_force_ui_apply_ = true;
+    startConsoleInspectRequest();
+    PostMessageW(hwnd_, WM_TIMER, IDT_OUTPUT_POLL, 0);
 }
 
 void AppWindow::reconnectConsoleRuntime(const std::string& reason) {
@@ -8000,7 +8625,7 @@ bool AppWindow::launchOwnedConsoleRuntime(std::string& error) {
     }
 
     owns_console_runtime_ = true;
-    console_runtime_connected_ = true;
+    console_runtime_connected_ = false;
     console_runtime_pid_ = launched_pid;
     console_runtime_process_handle_ = handles.process;
     console_runtime_job_handle_ = handles.job;
@@ -8026,9 +8651,9 @@ bool AppWindow::attachConsoleRuntimeByPid(unsigned int pid,
             console_runtime_cmd_path_ = instance.cmd_path;
             console_runtime_resp_path_ = instance.resp_path;
             console_runtime_events_path_ = instance.events_path;
-            console_runtime_connected_ = !console_runtime_cmd_path_.empty() &&
-                                         !console_runtime_resp_path_.empty();
-            return console_runtime_connected_;
+            console_runtime_connected_ = false;
+            return !console_runtime_cmd_path_.empty() &&
+                   !console_runtime_resp_path_.empty();
         }
         Sleep(50);
     }
@@ -8175,7 +8800,7 @@ void AppWindow::pollConsoleSelectionSync() {
 }
 
 void AppWindow::startConsoleInspectRequest() {
-    if (!console_wrapper_mode_ || !console_runtime_connected_ || console_inspect_inflight_) {
+    if (!console_wrapper_mode_ || console_inspect_inflight_) {
         return;
     }
 
@@ -8189,12 +8814,34 @@ void AppWindow::startConsoleInspectRequest() {
     if (instance.cmd_path.empty() || instance.resp_path.empty()) {
         return;
     }
+    if (instance.pid != 0 && !isProcessRunningPortable(instance.pid)) {
+        return;
+    }
 
+    const unsigned long long now =
+        static_cast<unsigned long long>(GetTickCount64());
     const bool include_chat = current_tab_ == 0 || console_last_chat_payload_.empty();
     const bool include_summary =
         current_tab_ == 2 || trimCopy(console_last_summary_text_).empty();
-    const bool include_terminals =
-        current_tab_ == 1 || remote_terminal_snapshots_.empty();
+    const std::string selected_terminal_id = trimCopy(selected_terminal_agent_id_);
+    const bool terminal_tab_active = current_tab_ == 1;
+    const bool terminal_cache_empty = remote_terminal_snapshots_.empty();
+    const bool terminal_selection_changed =
+        selected_terminal_id != console_last_terminal_sync_agent_id_;
+    const unsigned long long terminal_sync_interval_ms =
+        envUnsignedLongLongOrDefault("WIZARD_TEAM_APP_CONSOLE_TERMINAL_SYNC_MS",
+                                     750ULL);
+    bool include_terminals = terminal_cache_empty;
+    if (terminal_tab_active && !selected_terminal_id.empty()) {
+        include_terminals =
+            terminal_cache_empty ||
+            terminal_selection_changed ||
+            console_last_terminal_sync_request_tick_ == 0 ||
+            now <= console_last_terminal_sync_request_tick_ ||
+            now - console_last_terminal_sync_request_tick_ >= terminal_sync_interval_ms;
+    } else if (terminal_tab_active) {
+        include_terminals = terminal_cache_empty;
+    }
 
     nlohmann::json inspect_request{
         {"cmd", "inspect"},
@@ -8207,11 +8854,16 @@ void AppWindow::startConsoleInspectRequest() {
         {"summary_rev", console_summary_rev_},
         {"terminals_rev", console_terminals_rev_},
     };
-    if (include_terminals && !trimCopy(selected_terminal_agent_id_).empty()) {
-        inspect_request["terminal_agent_id"] = selected_terminal_agent_id_;
+    if (include_terminals && !selected_terminal_id.empty()) {
+        inspect_request["terminal_agent_id"] = selected_terminal_id;
     }
 
     console_inspect_inflight_ = true;
+    console_last_inspect_start_tick_ = now;
+    if (include_terminals) {
+        console_last_terminal_sync_request_tick_ = now;
+        console_last_terminal_sync_agent_id_ = selected_terminal_id;
+    }
     auto promise = std::make_shared<std::promise<nlohmann::json>>();
     console_inspect_future_ = promise->get_future();
     std::thread([promise,
@@ -8248,7 +8900,9 @@ void AppWindow::startConsoleInspectRequest() {
 }
 
 void AppWindow::pollConsoleRuntime() {
-    if (!console_wrapper_mode_ || !console_runtime_connected_) {
+    if (!console_wrapper_mode_ ||
+        console_runtime_cmd_path_.empty() ||
+        console_runtime_resp_path_.empty()) {
         return;
     }
 
@@ -8258,18 +8912,47 @@ void AppWindow::pollConsoleRuntime() {
         if (!console_inspect_future_.valid() ||
             console_inspect_future_.wait_for(std::chrono::milliseconds(0)) !=
                 std::future_status::ready) {
+            const unsigned long long now =
+                static_cast<unsigned long long>(GetTickCount64());
+            const unsigned long long stale_ms =
+                envUnsignedLongLongOrDefault(
+                    "WIZARD_TEAM_APP_CONSOLE_INSPECT_STALE_MS",
+                    5000ULL);
+            if (console_last_inspect_start_tick_ != 0 &&
+                now >= console_last_inspect_start_tick_ &&
+                now - console_last_inspect_start_tick_ >= stale_ms) {
+                console_inspect_inflight_ = false;
+                console_last_inspect_result_tick_ = now;
+                console_last_inspect_status_ = "stale";
+                console_last_inspect_error_ =
+                    "console inspect request exceeded stale watchdog";
+                console_snapshot_stale_ = true;
+                console_runtime_connected_ = false;
+                setStatusText(0, L"Console runtime syncing...");
+                appendRunLogEvent(
+                    "console_inspect_stale",
+                    "ms=" + std::to_string(now - console_last_inspect_start_tick_) +
+                        " selected_terminal=" + selected_terminal_agent_id_);
+                console_last_inspect_start_tick_ = 0;
+            }
             return;
         }
 
         console_inspect_inflight_ = false;
+        console_last_inspect_start_tick_ = 0;
         const nlohmann::json result = console_inspect_future_.get();
+        console_last_inspect_result_tick_ =
+            static_cast<unsigned long long>(GetTickCount64());
         if (!result.value("ok", false)) {
+            console_last_inspect_status_ = "transport_error";
+            console_last_inspect_error_ = result.value("error", std::string{});
             if (!result.value("target_running", true) ||
                 (console_runtime_pid_ != 0 && !isProcessRunningPortable(console_runtime_pid_))) {
                 setStatusText(0, L"Console runtime disconnected");
                 console_runtime_connected_ = false;
             } else {
                 setStatusText(0, L"Console runtime syncing...");
+                console_runtime_connected_ = false;
             }
             console_snapshot_stale_ = true;
             return;
@@ -8278,10 +8961,16 @@ void AppWindow::pollConsoleRuntime() {
         const nlohmann::json response =
             result.value("response", nlohmann::json::object());
         if (response.value("status", std::string{}) != "ok") {
+            console_last_inspect_status_ = response.value("status", std::string{});
+            console_last_inspect_error_ =
+                response.value("msg", std::string{});
             setStatusText(0, L"Console runtime error");
+            console_runtime_connected_ = false;
             console_snapshot_stale_ = true;
             return;
         }
+        console_last_inspect_status_ = "ok";
+        console_last_inspect_error_.clear();
         applyConsoleInspectPayload(response);
     } else {
         startConsoleInspectRequest();
@@ -8372,6 +9061,7 @@ void AppWindow::flushPendingConsoleUiState(bool force) {
         console_ui_apply_deferred_for_move_size_ = true;
         return;
     }
+    const bool automation_pending = !force && automationCommandPending();
 
     const bool has_pending =
         console_pending_snapshot_dirty_ ||
@@ -8379,6 +9069,9 @@ void AppWindow::flushPendingConsoleUiState(bool force) {
         console_pending_terminals_dirty_ ||
         console_pending_summary_dirty_;
     if (!has_pending) {
+        return;
+    }
+    if (automation_pending) {
         return;
     }
 
@@ -8395,21 +9088,35 @@ void AppWindow::flushPendingConsoleUiState(bool force) {
         return;
     }
 
+    const bool slice_console_updates =
+        console_wrapper_mode_ && console_runtime_connected_ && !force;
     if (console_pending_snapshot_dirty_) {
         applyConsoleSnapshot(console_pending_snapshot_);
         console_pending_snapshot_dirty_ = false;
+        if (slice_console_updates || automationCommandPending()) {
+            return;
+        }
     }
     if (console_pending_chat_dirty_) {
         applyConsoleChatSnapshot(console_pending_chat_);
         console_pending_chat_dirty_ = false;
+        if (slice_console_updates || automationCommandPending()) {
+            return;
+        }
     }
     if (console_pending_terminals_dirty_) {
         applyConsoleTerminalSnapshots(console_pending_terminals_);
         console_pending_terminals_dirty_ = false;
+        if (slice_console_updates || automationCommandPending()) {
+            return;
+        }
     }
-    if (force || console_pending_summary_dirty_) {
+    if (console_pending_summary_dirty_) {
         applyConsoleSummaryText(console_pending_summary_text_);
         console_pending_summary_dirty_ = false;
+        if (slice_console_updates || automationCommandPending()) {
+            return;
+        }
     }
 
     console_force_ui_apply_ = false;
@@ -8480,9 +9187,9 @@ void AppWindow::applyConsoleSnapshot(const nlohmann::json& snapshot) {
             }
         }
     }
-    wf_.last_completed_response.clear();
     if (const auto it = snapshot.find("last_completed_response_by_agent");
         it != snapshot.end() && it->is_object()) {
+        wf_.last_completed_response.clear();
         for (auto iter = it->begin(); iter != it->end(); ++iter) {
             if (iter.value().is_string()) {
                 wf_.last_completed_response[iter.key()] = iter.value().get<std::string>();
@@ -8583,13 +9290,64 @@ void AppWindow::applyConsoleSnapshot(const nlohmann::json& snapshot) {
          jsonBoolValueOr(snapshot, "fenrus_launcher_follows_shared_profile", false)},
     };
     const std::string profile_payload = profile_state.dump();
-    if (profile_payload != console_last_applied_profile_payload_) {
+    const bool profile_sync_satisfied =
+        console_profile_sync_pending_ &&
+        profile_payload == console_profile_sync_payload_;
+    if (profile_sync_satisfied) {
+        console_profile_sync_pending_ = false;
+        console_profile_sync_payload_.clear();
+        console_last_profile_sync_retry_tick_ = 0;
+    } else if (console_profile_sync_pending_ &&
+               !console_profile_sync_payload_.empty() &&
+               currentToolbarProfilePayload() == console_profile_sync_payload_) {
+        const unsigned long long now = static_cast<unsigned long long>(GetTickCount64());
+        if (console_last_profile_sync_retry_tick_ == 0 ||
+            now <= console_last_profile_sync_retry_tick_ ||
+            now - console_last_profile_sync_retry_tick_ >= 500ULL) {
+            console_last_profile_sync_retry_tick_ = now;
+            syncConsoleStartupProfileFromUi();
+        }
+    }
+    if (!console_profile_sync_pending_ &&
+        profile_payload != console_last_applied_profile_payload_) {
         console_last_applied_profile_payload_ = profile_payload;
         refreshDefaultLauncherUi();
     }
     refreshSessionTitleUi();
 
     suppress_console_selection_sync_ = true;
+    const auto first_tree_agent_id = [&](const nlohmann::json& tree_agents) -> std::string {
+        if (!tree_agents.is_array()) {
+            return {};
+        }
+        std::function<std::string(const nlohmann::json&)> walk =
+            [&](const nlohmann::json& node) -> std::string {
+            if (!node.is_object()) {
+                return {};
+            }
+            const std::string id = jsonStringValueOr(node, "id");
+            if (!trimCopy(id).empty()) {
+                return id;
+            }
+            const auto it = node.find("children");
+            if (it != node.end() && it->is_array()) {
+                for (const auto& child : *it) {
+                    const std::string child_id = walk(child);
+                    if (!trimCopy(child_id).empty()) {
+                        return child_id;
+                    }
+                }
+            }
+            return {};
+        };
+        for (const auto& node : tree_agents) {
+            const std::string id = walk(node);
+            if (!trimCopy(id).empty()) {
+                return id;
+            }
+        }
+        return {};
+    };
     std::string next_selected_agent =
         jsonStringValueOr(snapshot, "selected_agent", selected_agent_id_);
     std::string next_selected_terminal =
@@ -8637,6 +9395,17 @@ void AppWindow::applyConsoleSnapshot(const nlohmann::json& snapshot) {
             next_selected_terminal = selected_terminal_agent_id_;
         }
     }
+    if (trimCopy(next_selected_terminal).empty()) {
+        if (!trimCopy(next_selected_agent).empty()) {
+            next_selected_terminal = next_selected_agent;
+        } else {
+            next_selected_terminal =
+                first_tree_agent_id(jsonArrayValueOr(snapshot, "tree_agents"));
+        }
+    }
+    if (trimCopy(next_selected_agent).empty()) {
+        next_selected_agent = next_selected_terminal;
+    }
     const std::string selection_payload = nlohmann::json{
         {"selected_agent", next_selected_agent},
         {"selected_terminal_id", next_selected_terminal},
@@ -8655,17 +9424,17 @@ void AppWindow::applyConsoleSnapshot(const nlohmann::json& snapshot) {
     Button_SetCheck(terminal_trace_check_, terminal_show_low_signal_ ? BST_CHECKED : BST_UNCHECKED);
     if (tree_payload != console_last_applied_tree_payload_) {
         console_last_applied_tree_payload_ = tree_payload;
-        refreshTree();
-        syncTerminalTabs();
+        tree_refresh_dirty_ = true;
+        terminal_tabs_dirty_ = true;
         if (current_tab_ == 1) {
-            // Tree/status updates arrive frequently while workers are active. Refresh the
-            // selected terminal in place instead of dropping back to a loading placeholder.
-            updateTerminalSelection(false);
+            // Apply terminal updates incrementally so wrapper automation stays responsive
+            // while the live run is still publishing tree/status changes.
+            queueTerminalSelectionRefresh(false);
         }
     }
     if (selection_payload != console_last_applied_selection_payload_) {
         console_last_applied_selection_payload_ = selection_payload;
-        updateTerminalSelection(current_tab_ == 1);
+        queueTerminalSelectionRefresh(current_tab_ == 1);
     }
     suppress_console_selection_sync_ = false;
     syncSingleAgentTerminalMirror();
@@ -8683,6 +9452,7 @@ void AppWindow::applyConsoleChatSnapshot(const nlohmann::json& chat) {
     {
         std::lock_guard lock(chat_mutex_);
         wf_.chat_lines = std::move(lines);
+        ++chat_generation_;
     }
     if (current_tab_ == 0) {
         reloadChatDisplay();
@@ -8692,7 +9462,6 @@ void AppWindow::applyConsoleChatSnapshot(const nlohmann::json& chat) {
 }
 
 void AppWindow::applyConsoleTerminalSnapshots(const nlohmann::json& terminals) {
-    remote_terminal_snapshots_.clear();
     for (auto it = terminals.begin(); it != terminals.end(); ++it) {
         if (it.value().is_string()) {
             remote_terminal_snapshots_[it.key()] = it.value().get<std::string>();
@@ -8816,7 +9585,7 @@ void AppWindow::syncSingleAgentTerminalMirror() {
                 capture << nlohmann::json{
                     {"title", title},
                     {"agent_id", agent_id},
-                    {"log_path", single_agent_terminal_mirror_log_path_.u8string()},
+                    {"log_path", utf8PathString(single_agent_terminal_mirror_log_path_)},
                     {"mode", "capture"},
                 }.dump(2);
             }
@@ -8900,18 +9669,29 @@ void AppWindow::stopSingleAgentTerminalMirror() {
 void AppWindow::applyConsoleSummaryText(const std::string& summary_text) {
     console_summary_text_ = summary_text;
     markSummaryDirty();
-    if (current_tab_ == 2) {
+    if (current_tab_ == 2 &&
+        (!console_wrapper_mode_ ||
+         wf_.phase == Phase::Complete ||
+         wf_.phase == Phase::Idle)) {
         ensureSummaryVisibleContent();
     }
 }
 
 void AppWindow::syncConsoleStartupProfileFromUi() {
-    if (!console_wrapper_mode_ || !console_runtime_connected_) {
+    if (!console_wrapper_mode_) {
+        return;
+    }
+
+    if (!console_runtime_connected_) {
+        console_profile_sync_payload_ = currentToolbarProfilePayload();
+        console_profile_sync_pending_ = true;
+        console_profile_sync_needed_on_connect_ = true;
         return;
     }
 
     TeamRunMode run_mode = teamRunModeFromComboIndex(ComboBox_GetCurSel(team_mode_combo_));
     LaunchProfile profile = buildProfileFromToolbar(false);
+    const std::string desired_profile_payload = currentToolbarProfilePayload();
     nlohmann::json command{
         {"cmd", "set_startup_profile"},
         {"team_mode", team_app::teamRunModeWireValue(run_mode)},
@@ -8937,13 +9717,28 @@ void AppWindow::syncConsoleStartupProfileFromUi() {
 
     nlohmann::json response;
     std::string error;
+    console_profile_sync_payload_ = desired_profile_payload;
+    console_profile_sync_pending_ = true;
+    console_profile_sync_needed_on_connect_ = false;
+    console_last_profile_sync_retry_tick_ = static_cast<unsigned long long>(GetTickCount64());
     if (!sendCommandToConsoleRuntime(command, 5000, response, error) ||
         response.value("status", std::string{}) != "ok") {
+        const bool transient_write_failure =
+            error == "failed to write temp command file" ||
+            error == "console runtime is not connected";
+        if (transient_write_failure) {
+            console_profile_sync_needed_on_connect_ = true;
+            return;
+        }
+        console_profile_sync_pending_ = false;
+        console_profile_sync_payload_.clear();
+        console_last_profile_sync_retry_tick_ = 0;
         addChatLine(L"System",
                     L"Failed to update console runtime startup profile.\n" +
                         toWide(error.empty() ? response.value("msg", std::string("unknown error")) : error),
                     kErrorColor);
     } else {
+        console_last_profile_sync_retry_tick_ = 0;
         console_force_ui_apply_ = true;
     }
 }
@@ -9055,7 +9850,7 @@ void AppWindow::processStartupAutomationRequests() {
             "agent=" + target_agent + " | prompt=" + tailExcerpt(prompt, 220));
     }
 
-    if (console_wrapper_mode_ && console_runtime_connected_ &&
+    if (console_wrapper_mode_ &&
         !trimCopy(pending_console_runtime_task_).empty()) {
         const std::string task = trimCopy(pending_console_runtime_task_);
         pending_console_runtime_task_.clear();
@@ -9519,6 +10314,7 @@ bool AppWindow::automationInvoke(const std::string& action, std::string& error) 
     }
     else if (key == "health_check" || key == "trigger_health_check") {
         monitorConnectivityAndResume();
+        recoverCompletedOperationalWorkersFromArtifacts();
         ctrl_.recoverStalledAgents();
         ctrl_.runStateConsistencyAudit(StateAuditTrigger::Periodic);
         return true;
@@ -9601,6 +10397,31 @@ std::string AppWindow::automationControlText(const std::string& control, std::st
         return toUtf8(summary_document_.plainText());
     }
     if (hwnd == terminal_view_.hwnd()) {
+        if (console_wrapper_mode_) {
+            const std::string agent_id = trimCopy(selected_terminal_agent_id_);
+            if (const auto it = remote_terminal_snapshots_.find(agent_id);
+                it != remote_terminal_snapshots_.end() &&
+                !trimCopy(it->second).empty()) {
+                return it->second;
+            }
+            std::ostringstream out;
+            out << "Agent " << agent_id << " is ";
+            if (const auto status = remote_status_by_agent_.find(agent_id);
+                status != remote_status_by_agent_.end() &&
+                !trimCopy(status->second).empty()) {
+                out << status->second;
+            } else {
+                out << "working";
+            }
+            out << ".\n";
+            if (const auto reason = remote_status_reason_by_agent_.find(agent_id);
+                reason != remote_status_reason_by_agent_.end() &&
+                !trimCopy(reason->second).empty()) {
+                out << "Reason: " << reason->second << "\n";
+            }
+            out << "Waiting for first terminal output from the live worker.";
+            return out.str();
+        }
         return buildAgentTranscript(selected_terminal_agent_id_);
     }
     return toUtf8(controlText(hwnd));
@@ -9744,6 +10565,55 @@ std::string AppWindow::buildAgentTranscript(const std::string& agent_id) const {
             }
             return remote_it->second;
         }
+        std::string snapshot_status;
+        std::string snapshot_reason;
+        if (trimCopy(persisted).empty() && !console_last_snapshot_payload_.empty()) {
+            const auto remote_snapshot =
+                nlohmann::json::parse(console_last_snapshot_payload_, nullptr, false);
+            if (remote_snapshot.is_object()) {
+                if (const auto it = remote_snapshot.find("last_completed_response_by_agent");
+                    it != remote_snapshot.end() && it->is_object()) {
+                    if (const auto completed_it = it->find(agent_id);
+                        completed_it != it->end() && completed_it->is_string()) {
+                        const std::string completed = completed_it->get<std::string>();
+                        if (!trimCopy(completed).empty()) {
+                            return completed;
+                        }
+                    }
+                }
+                if (const auto it = remote_snapshot.find("agent_status_by_agent");
+                    it != remote_snapshot.end() && it->is_object()) {
+                    if (const auto status = it->find(agent_id);
+                        status != it->end() && status->is_string()) {
+                        snapshot_status = status->get<std::string>();
+                    }
+                }
+                if (const auto it = remote_snapshot.find("agent_status_reason_by_agent");
+                    it != remote_snapshot.end() && it->is_object()) {
+                    if (const auto reason = it->find(agent_id);
+                        reason != it->end() && reason->is_string()) {
+                        snapshot_reason = reason->get<std::string>();
+                    }
+                }
+            }
+        }
+        const auto status_it = remote_status_by_agent_.find(agent_id);
+        if (trimCopy(persisted).empty() &&
+            (status_it != remote_status_by_agent_.end() || !trimCopy(snapshot_status).empty())) {
+            const std::string status =
+                status_it != remote_status_by_agent_.end() ? status_it->second : snapshot_status;
+            std::ostringstream out;
+            out << "Agent " << agent_id << " is " << status << ".\n";
+            if (const auto reason_it = remote_status_reason_by_agent_.find(agent_id);
+                reason_it != remote_status_reason_by_agent_.end() &&
+                !trimCopy(reason_it->second).empty()) {
+                out << "Reason: " << reason_it->second << "\n";
+            } else if (!trimCopy(snapshot_reason).empty()) {
+                out << "Reason: " << snapshot_reason << "\n";
+            }
+            out << "Waiting for first terminal output from the live worker.";
+            return out.str();
+        }
         return persisted;
     }
     // Concatenate output from ALL processes for this agent (not just the latest).
@@ -9799,6 +10669,18 @@ void AppWindow::pollAutomation() {
     appendUiTraceTiming("automation_poll", GetTickCount64() - start_tick);
 }
 
+bool AppWindow::automationCommandPending() const {
+    if (automation_cmd_path_.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    if (!std::filesystem::exists(automation_cmd_path_, ec) || ec) {
+        return false;
+    }
+    const auto size = std::filesystem::file_size(automation_cmd_path_, ec);
+    return !ec && size > 0;
+}
+
 std::string AppWindow::buildWrapperShellSnapshot() const {
     nlohmann::json snapshot = nlohmann::json::object();
     try {
@@ -9824,23 +10706,135 @@ std::string AppWindow::buildWrapperShellSnapshot() const {
         }
         return fallback;
     };
+    const auto first_tree_agent_id = [&](const nlohmann::json& tree_agents) -> std::string {
+        if (!tree_agents.is_array()) {
+            return {};
+        }
+        std::function<std::string(const nlohmann::json&)> walk =
+            [&](const nlohmann::json& node) -> std::string {
+            if (!node.is_object()) {
+                return {};
+            }
+            const std::string id = jsonStringValueOr(node, "id");
+            if (!trimCopy(id).empty()) {
+                return id;
+            }
+            const auto child_it = node.find("children");
+            if (child_it != node.end() && child_it->is_array()) {
+                for (const auto& child : *child_it) {
+                    const std::string child_id = walk(child);
+                    if (!trimCopy(child_id).empty()) {
+                        return child_id;
+                    }
+                }
+            }
+            return {};
+        };
+        for (const auto& node : tree_agents) {
+            const std::string id = walk(node);
+            if (!trimCopy(id).empty()) {
+                return id;
+            }
+        }
+        return {};
+    };
+    const auto remote_string = [&](std::string_view key,
+                                   const std::string& fallback = std::string()) {
+        const auto it = snapshot.find(std::string(key));
+        if (it != snapshot.end() && it->is_string()) {
+            const std::string value = trimCopy(it->get<std::string>());
+            if (!value.empty()) {
+                return value;
+            }
+        }
+        return fallback;
+    };
+    const auto number_or = [&](std::string_view key, std::size_t fallback) {
+        const auto it = snapshot.find(std::string(key));
+        if (it == snapshot.end()) {
+            return fallback;
+        }
+        if (it->is_number_unsigned()) {
+            return static_cast<std::size_t>(it->get<std::uint64_t>());
+        }
+        if (it->is_number_integer()) {
+            const auto value = it->get<std::int64_t>();
+            return value >= 0 ? static_cast<std::size_t>(value) : fallback;
+        }
+        return fallback;
+    };
 
-    nlohmann::json statuses = nlohmann::json::object();
-    nlohmann::json reasons = nlohmann::json::object();
-    nlohmann::json approvals = nlohmann::json::object();
-    nlohmann::json desired_profiles = nlohmann::json::object();
-    nlohmann::json tree_agents = nlohmann::json::array();
-    nlohmann::json tree_children_by_agent = nlohmann::json::object();
+    nlohmann::json statuses = jsonObjectValueOr(snapshot, "agent_status_by_agent");
+    nlohmann::json reasons = jsonObjectValueOr(snapshot, "agent_status_reason_by_agent");
+    nlohmann::json approvals = jsonObjectValueOr(snapshot, "agent_approval_state_by_agent");
+    nlohmann::json desired_profiles =
+        jsonObjectValueOr(snapshot, "desired_launch_profile_by_agent");
+    nlohmann::json tree_agents = jsonArrayValueOr(snapshot, "tree_agents");
+    nlohmann::json tree_children_by_agent =
+        jsonObjectValueOr(snapshot, "tree_children_by_agent");
+    const bool remote_has_live_tree = tree_agents.is_array() && !tree_agents.empty();
+    const bool remote_has_live_statuses = statuses.is_object() && !statuses.empty();
+    const bool prefer_remote_runtime_state = remote_has_live_tree || remote_has_live_statuses;
+    const auto visible_primary_worker_count = [&](const nlohmann::json& status_map,
+                                                  const nlohmann::json& children_by_agent) {
+        std::size_t count = 0;
+        if (children_by_agent.is_object()) {
+            const auto erasmus_it = children_by_agent.find("erasmus");
+            if (erasmus_it != children_by_agent.end() && erasmus_it->is_array()) {
+                for (const auto& child : *erasmus_it) {
+                    if (child.is_string() && isPrimaryWorkerId(child.get<std::string>())) {
+                        ++count;
+                    }
+                }
+            }
+        }
+        if (count > 0) {
+            return count;
+        }
+        if (status_map.is_object()) {
+            for (auto it = status_map.begin(); it != status_map.end(); ++it) {
+                if (isPrimaryWorkerId(it.key())) {
+                    ++count;
+                }
+            }
+        }
+        return count;
+    };
+    const auto visible_workers_done = [&](const nlohmann::json& status_map) {
+        std::size_t done = 0;
+        if (!status_map.is_object()) {
+            return done;
+        }
+        for (auto it = status_map.begin(); it != status_map.end(); ++it) {
+            if (!isPrimaryWorkerId(it.key()) || !it.value().is_string()) {
+                continue;
+            }
+            const std::string status = trimCopy(it.value().get<std::string>());
+            if (status == "done" || status == "complete") {
+                ++done;
+            }
+        }
+        return done;
+    };
+
     std::vector<const TreeAgent*> flat_agents;
     flattenTreeAgents(wf_.tree_agents, flat_agents);
     for (const TreeAgent* agent : flat_agents) {
         if (!agent) {
             continue;
         }
-        statuses[agent->id] = derivedVisibleStatus(agent->id);
-        reasons[agent->id] = buildAgentStatusReason(agent->id);
-        approvals[agent->id] = buildApprovalState(agent->id);
-        desired_profiles[agent->id] = launchProfileToJson(profileForAgent(agent->id));
+        if (!prefer_remote_runtime_state || !statuses.contains(agent->id)) {
+            statuses[agent->id] = derivedVisibleStatus(agent->id);
+        }
+        if (!prefer_remote_runtime_state || !reasons.contains(agent->id)) {
+            reasons[agent->id] = buildAgentStatusReason(agent->id);
+        }
+        if (!prefer_remote_runtime_state || !approvals.contains(agent->id)) {
+            approvals[agent->id] = buildApprovalState(agent->id);
+        }
+        if (!prefer_remote_runtime_state || !desired_profiles.contains(agent->id)) {
+            desired_profiles[agent->id] = launchProfileToJson(profileForAgent(agent->id));
+        }
     }
     std::function<json(const TreeAgent&)> snapshot_tree_json =
         [&](const TreeAgent& agent) -> json {
@@ -9861,9 +10855,11 @@ std::string AppWindow::buildWrapperShellSnapshot() const {
         }
         return payload;
     };
-    for (const auto& root : wf_.tree_agents) {
-        tree_agents.push_back(snapshot_tree_json(root));
-        appendTreeChildrenByAgent(root, tree_children_by_agent);
+    if (!prefer_remote_runtime_state) {
+        for (const auto& root : wf_.tree_agents) {
+            tree_agents.push_back(snapshot_tree_json(root));
+            appendTreeChildrenByAgent(root, tree_children_by_agent);
+        }
     }
 
     snapshot["status"] = "ok";
@@ -9871,34 +10867,58 @@ std::string AppWindow::buildWrapperShellSnapshot() const {
     snapshot["prompt"] = toUtf8(controlText(chat_input_));
     snapshot["window_title"] = toUtf8(controlText(hwnd_));
     snapshot["background_launch_mode"] = background_launch_mode_;
-    snapshot["selected_agent"] = selected_agent_id_;
-    snapshot["selected_terminal_id"] = selected_terminal_agent_id_;
-    snapshot["terminal_tab_count"] = terminal_tab_order_.size();
+    const std::string first_terminal_candidate =
+        !terminal_tab_order_.empty()
+            ? terminal_tab_order_.front()
+            : (!trimCopy(first_tree_agent_id(tree_agents)).empty()
+                   ? first_tree_agent_id(tree_agents)
+                   : (!statuses.empty() && statuses.begin().value().is_string()
+                          ? statuses.begin().key()
+                          : std::string{}));
+    const std::string effective_selected_agent =
+        !trimCopy(selected_agent_id_).empty()
+            ? selected_agent_id_
+            : first_terminal_candidate;
+    const std::string effective_selected_terminal =
+        !trimCopy(selected_terminal_agent_id_).empty()
+            ? selected_terminal_agent_id_
+            : (!effective_selected_agent.empty()
+                   ? effective_selected_agent
+                   : first_terminal_candidate);
+    snapshot["selected_agent"] = effective_selected_agent;
+    snapshot["selected_terminal_id"] = effective_selected_terminal;
+    snapshot["terminal_tab_count"] = number_or(
+        "terminal_tab_count",
+        terminal_tab_order_.empty() ? statuses.size() : terminal_tab_order_.size());
     snapshot["terminal_show_low_signal"] = terminal_show_low_signal_;
     snapshot["automation_prefix"] = automation_prefix_;
-    snapshot["artifact_dir"] = artifact_dir_.u8string();
-    snapshot["cmd_path"] = automation_cmd_path_.u8string();
-    snapshot["resp_path"] = automation_resp_path_.u8string();
-    const std::u8string run_artifact_u8 = run_artifact_dir_.u8string();
+    snapshot["artifact_dir"] = utf8PathString(artifact_dir_);
+    snapshot["cmd_path"] = utf8PathString(automation_cmd_path_);
+    snapshot["resp_path"] = utf8PathString(automation_resp_path_);
+    const std::string run_artifact_u8 = utf8PathString(run_artifact_dir_);
     snapshot["run_artifact_dir"] = nested_string(
         "restore_refs",
         "run_artifact_dir",
-        std::string(run_artifact_u8.begin(), run_artifact_u8.end()));
-    const std::u8string run_log_u8 = run_log_path_.u8string();
+        run_artifact_u8);
+    const std::string run_log_u8 = utf8PathString(run_log_path_);
     snapshot["run_log_path"] = nested_string(
         "restore_refs",
         "run_log_path",
-        std::string(run_log_u8.begin(), run_log_u8.end()));
-    const std::u8string restore_state_u8 = restore_state_path_.u8string();
+        run_log_u8);
+    const std::string restore_state_u8 = utf8PathString(restore_state_path_);
     snapshot["restore_state_path"] = nested_string(
         "restore_refs",
         "restore_state_path",
-        std::string(restore_state_u8.begin(), restore_state_u8.end()));
-    snapshot["session_title"] = wf_.session_title;
-    snapshot["task"] = wf_.current_task_utf8;
-    snapshot["phase"] = currentPhaseLabel();
-    snapshot["team_mode"] = teamRunModeWireValue(wf_.run_mode);
-    snapshot["agents"] = countTreeAgents(wf_.tree_agents);
+        restore_state_u8);
+    snapshot["session_title"] = remote_string("session_title", wf_.session_title);
+    snapshot["task"] = remote_string("task", wf_.current_task_utf8);
+    snapshot["phase"] = remote_string("phase", currentPhaseLabel());
+    snapshot["team_mode"] = remote_string("team_mode", teamRunModeWireValue(wf_.run_mode));
+    snapshot["session_id"] = remote_string("session_id", wf_.session_id);
+    snapshot["project_path"] = remote_string("project_path", wf_.target_project_path);
+    snapshot["agents"] = number_or(
+        "agents",
+        countTreeAgents(wf_.tree_agents) == 0 ? statuses.size() : countTreeAgents(wf_.tree_agents));
     snapshot["sidebar_art_enabled"] = sidebar_art_ != nullptr;
     snapshot["sidebar_art_frame"] = sidebar_art_frame_;
     snapshot["pending_resume_agents"] = nlohmann::json::array();
@@ -9924,9 +10944,33 @@ std::string AppWindow::buildWrapperShellSnapshot() const {
     health["console_runtime_connected"] = console_runtime_connected_;
     health["console_snapshot_stale"] =
         console_snapshot_stale_ || !console_runtime_connected_;
+    health["console_transport_paths_ready"] =
+        !console_runtime_cmd_path_.empty() && !console_runtime_resp_path_.empty();
+    health["console_inspect_inflight"] = console_inspect_inflight_;
+    health["console_last_inspect_status"] = console_last_inspect_status_;
+    health["console_last_inspect_error"] = console_last_inspect_error_;
+    health["console_last_inspect_result_tick"] = console_last_inspect_result_tick_;
+    health["console_runtime_pid"] = console_runtime_pid_;
     snapshot["health"] = health;
 
     nlohmann::json task_state = jsonObjectValueOr(snapshot, "task_state");
+    task_state["phase"] = remote_string("phase", currentPhaseLabel());
+    task_state["run_mode"] = remote_string("team_mode", teamRunModeWireValue(wf_.run_mode));
+    task_state["task"] = remote_string("task", wf_.current_task_utf8);
+    const std::size_t visible_worker_count =
+        visible_primary_worker_count(snapshot["agent_status_by_agent"], snapshot["tree_children_by_agent"]);
+    const std::size_t visible_done_count = visible_workers_done(snapshot["agent_status_by_agent"]);
+    if (!task_state.contains("active_worker_count") || !task_state["active_worker_count"].is_number_integer() ||
+        (visible_worker_count > 0 && static_cast<std::size_t>(task_state.value("active_worker_count", 0)) != visible_worker_count)) {
+        task_state["active_worker_count"] = visible_worker_count > 0 ? visible_worker_count : wf_.active_worker_count;
+    }
+    if (!task_state.contains("workers_done") || !task_state["workers_done"].is_number_integer() ||
+        (visible_done_count > 0 && static_cast<std::size_t>(task_state.value("workers_done", 0)) < visible_done_count)) {
+        task_state["workers_done"] = visible_done_count > 0 ? visible_done_count : wf_.workers_done;
+    }
+    if (!task_state.contains("workers_errored") || !task_state["workers_errored"].is_number_integer()) {
+        task_state["workers_errored"] = wf_.workers_errored;
+    }
     task_state["pending_resumes"] = pending_resumes;
     snapshot["task_state"] = task_state;
     snapshot["pending_resumes"] = pending_resumes;
@@ -10206,21 +11250,39 @@ void AppWindow::markSummaryDirty() {
 }
 
 void AppWindow::flushDeferredUiRefreshes(bool force_summary) {
+    const bool automation_pending = automationCommandPending();
+    const bool slice_refreshes =
+        automation_pending || (console_wrapper_mode_ && console_runtime_connected_);
+    if (automation_pending) {
+        return;
+    }
     if (console_wrapper_mode_ && console_runtime_connected_) {
         pollConsoleSelectionSync();
     }
     if (tree_refresh_dirty_) {
         refreshTree();
         tree_refresh_dirty_ = false;
+        if (slice_refreshes || automationCommandPending()) {
+            return;
+        }
     }
     if (terminal_tabs_dirty_) {
         syncTerminalTabs();
         terminal_tabs_dirty_ = false;
+        if (slice_refreshes || automationCommandPending()) {
+            return;
+        }
     }
     if (terminal_selection_dirty_) {
         flushDeferredTerminalSelectionRefresh();
+        if ((slice_refreshes && !terminal_selection_dirty_) || automationCommandPending()) {
+            return;
+        }
     }
-    if (force_summary || summary_dirty_) {
+    if ((summary_dirty_ || (force_summary && summaryNeedsRefresh())) &&
+        (!console_wrapper_mode_ ||
+         wf_.phase == Phase::Complete ||
+         wf_.phase == Phase::Idle)) {
         ensureSummaryVisibleContent();
         summary_dirty_ = false;
     }
@@ -10230,17 +11292,31 @@ void AppWindow::flushDeferredTerminalSelectionRefresh() {
     if (!terminal_selection_dirty_) {
         return;
     }
+    if (automationCommandPending()) {
+        return;
+    }
     if (current_tab_ != 1 && !terminal_runtime_resize_dirty_) {
         return;
     }
 
     const std::string target_agent = selected_terminal_agent_id_;
     const bool should_resize = terminal_runtime_resize_dirty_;
+    const unsigned long long now = static_cast<unsigned long long>(GetTickCount64());
+    if (console_wrapper_mode_ && current_tab_ == 1 && !should_resize) {
+        const unsigned long long refresh_interval_ms =
+            envUnsignedLongLongOrDefault("WIZARD_TEAM_APP_TERMINAL_REFRESH_MS", 250ULL);
+        if (terminal_last_refresh_tick_ != 0 &&
+            now >= terminal_last_refresh_tick_ &&
+            now - terminal_last_refresh_tick_ < refresh_interval_ms) {
+            return;
+        }
+    }
     terminal_selection_dirty_ = false;
     terminal_runtime_resize_dirty_ = false;
 
     if (current_tab_ == 1) {
         renderSelectedTerminalReadable();
+        terminal_last_refresh_tick_ = now;
     }
 
     if (!should_resize || target_agent.empty()) {
@@ -10279,7 +11355,7 @@ bool AppWindow::restoreSessionFromPath(const std::filesystem::path& requested_pa
         std::string error;
         if (!sendCommandToConsoleRuntime(
                 nlohmann::json{{"cmd", "restore_session"},
-                               {"path", resolved_state_path.u8string()},
+                               {"path", utf8PathString(resolved_state_path)},
                                {"interactive_request", interactive_request}},
                 15000,
                 response,
@@ -11282,9 +12358,333 @@ std::string AppWindow::buildSnapshotJson() {
     return buildSnapshot();
 }
 
+std::string AppWindow::buildLightweightSnapshotJson() {
+    nlohmann::json snapshot = nlohmann::json::object();
+
+    if (console_wrapper_mode_) {
+        const auto nested_string = [&](std::string_view object_key,
+                                       std::string_view field_key,
+                                       const std::string& fallback = std::string()) {
+            const auto outer_it = snapshot.find(std::string(object_key));
+            if (outer_it != snapshot.end() && outer_it->is_object()) {
+                const auto inner_it = outer_it->find(std::string(field_key));
+                if (inner_it != outer_it->end() && inner_it->is_string()) {
+                    return inner_it->get<std::string>();
+                }
+            }
+            return fallback;
+        };
+        const auto first_tree_agent_id = [&](const nlohmann::json& tree_agents) -> std::string {
+            if (!tree_agents.is_array()) {
+                return {};
+            }
+            std::function<std::string(const nlohmann::json&)> walk =
+                [&](const nlohmann::json& node) -> std::string {
+                if (!node.is_object()) {
+                    return {};
+                }
+                const std::string id = jsonStringValueOr(node, "id");
+                if (!trimCopy(id).empty()) {
+                    return id;
+                }
+                const auto child_it = node.find("children");
+                if (child_it != node.end() && child_it->is_array()) {
+                    for (const auto& child : *child_it) {
+                        const std::string child_id = walk(child);
+                        if (!trimCopy(child_id).empty()) {
+                            return child_id;
+                        }
+                    }
+                }
+                return {};
+            };
+            for (const auto& node : tree_agents) {
+                const std::string id = walk(node);
+                if (!trimCopy(id).empty()) {
+                    return id;
+                }
+            }
+            return {};
+        };
+        const auto remote_string = [&](std::string_view key,
+                                       const std::string& fallback = std::string()) {
+            const auto it = snapshot.find(std::string(key));
+            if (it != snapshot.end() && it->is_string()) {
+                const std::string value = trimCopy(it->get<std::string>());
+                if (!value.empty()) {
+                    return value;
+                }
+            }
+            return fallback;
+        };
+        const auto number_or = [&](std::string_view key, std::size_t fallback) {
+            const auto it = snapshot.find(std::string(key));
+            if (it == snapshot.end()) {
+                return fallback;
+            }
+            if (it->is_number_unsigned()) {
+                return static_cast<std::size_t>(it->get<std::uint64_t>());
+            }
+            if (it->is_number_integer()) {
+                const auto value = it->get<std::int64_t>();
+                return value >= 0 ? static_cast<std::size_t>(value) : fallback;
+            }
+            return fallback;
+        };
+        try {
+            if (!trimCopy(console_last_snapshot_payload_).empty()) {
+                snapshot = nlohmann::json::parse(console_last_snapshot_payload_);
+            }
+        } catch (...) {
+            snapshot = nlohmann::json::object();
+        }
+        if (!snapshot.is_object()) {
+            snapshot = nlohmann::json::object();
+        }
+        snapshot = normalizeConsoleSnapshotForUi(snapshot);
+        const nlohmann::json remote_statuses =
+            jsonObjectValueOr(snapshot, "agent_status_by_agent");
+        const auto visible_primary_worker_count = [&](const nlohmann::json& status_map,
+                                                      const nlohmann::json& tree_agents_payload) {
+            std::size_t count = 0;
+            if (tree_agents_payload.is_array()) {
+                for (const auto& root : tree_agents_payload) {
+                    if (!root.is_object() || root.value("id", std::string{}) != "erasmus") {
+                        continue;
+                    }
+                    const auto children_it = root.find("children");
+                    if (children_it == root.end() || !children_it->is_array()) {
+                        continue;
+                    }
+                    for (const auto& child : *children_it) {
+                        if (child.is_object() && isPrimaryWorkerId(child.value("id", std::string{}))) {
+                            ++count;
+                        }
+                    }
+                }
+            }
+            if (count > 0) {
+                return count;
+            }
+            if (status_map.is_object()) {
+                for (auto it = status_map.begin(); it != status_map.end(); ++it) {
+                    if (isPrimaryWorkerId(it.key())) {
+                        ++count;
+                    }
+                }
+            }
+            return count;
+        };
+        const auto visible_workers_done = [&](const nlohmann::json& status_map) {
+            std::size_t done = 0;
+            if (!status_map.is_object()) {
+                return done;
+            }
+            for (auto it = status_map.begin(); it != status_map.end(); ++it) {
+                if (!isPrimaryWorkerId(it.key()) || !it.value().is_string()) {
+                    continue;
+                }
+                const std::string status = trimCopy(it.value().get<std::string>());
+                if (status == "done" || status == "complete") {
+                    ++done;
+                }
+            }
+            return done;
+        };
+        snapshot["status"] = "ok";
+        snapshot["tab"] = current_tab_;
+        const nlohmann::json remote_tree_agents = jsonArrayValueOr(snapshot, "tree_agents");
+        const std::string first_terminal_candidate =
+            !terminal_tab_order_.empty()
+                ? terminal_tab_order_.front()
+                : (!trimCopy(first_tree_agent_id(remote_tree_agents)).empty()
+                       ? first_tree_agent_id(remote_tree_agents)
+                       : (!remote_statuses.empty() && remote_statuses.begin().value().is_string()
+                              ? remote_statuses.begin().key()
+                              : std::string{}));
+        const std::string effective_selected_agent =
+            !trimCopy(selected_agent_id_).empty()
+                ? selected_agent_id_
+                : first_terminal_candidate;
+        const std::string effective_selected_terminal =
+            !trimCopy(selected_terminal_agent_id_).empty()
+                ? selected_terminal_agent_id_
+                : (!effective_selected_agent.empty()
+                       ? effective_selected_agent
+                       : first_terminal_candidate);
+        snapshot["selected_agent"] = effective_selected_agent;
+        snapshot["selected_terminal_id"] = effective_selected_terminal;
+        snapshot["terminal_tab_count"] = number_or(
+            "terminal_tab_count",
+            terminal_tab_order_.empty() ? remote_statuses.size() : terminal_tab_order_.size());
+        snapshot["automation_prefix"] = automation_prefix_;
+        snapshot["artifact_dir"] = utf8PathString(artifact_dir_);
+        snapshot["cmd_path"] = utf8PathString(automation_cmd_path_);
+        snapshot["resp_path"] = utf8PathString(automation_resp_path_);
+        const std::string run_artifact_u8 = utf8PathString(run_artifact_dir_);
+        snapshot["run_artifact_dir"] = nested_string(
+            "restore_refs",
+            "run_artifact_dir",
+            run_artifact_u8);
+        const std::string run_log_u8 = utf8PathString(run_log_path_);
+        snapshot["run_log_path"] = nested_string(
+            "restore_refs",
+            "run_log_path",
+            run_log_u8);
+        const std::string restore_state_u8 = utf8PathString(restore_state_path_);
+        snapshot["restore_state_path"] = nested_string(
+            "restore_refs",
+            "restore_state_path",
+            restore_state_u8);
+        snapshot["phase"] = remote_string("phase", currentPhaseLabel());
+        snapshot["team_mode"] = remote_string("team_mode", teamRunModeWireValue(wf_.run_mode));
+        snapshot["agents"] = number_or(
+            "agents",
+            countTreeAgents(wf_.tree_agents) == 0
+                ? remote_statuses.size()
+                : countTreeAgents(wf_.tree_agents));
+        snapshot["session_title"] = remote_string("session_title", wf_.session_title);
+        snapshot["task"] = remote_string("task", wf_.current_task_utf8);
+        snapshot["session_id"] = remote_string("session_id", wf_.session_id);
+        snapshot["project_path"] = remote_string("project_path", wf_.target_project_path);
+        snapshot["pending_resume_agents"] = nlohmann::json::array();
+        for (const auto& [agent_id, _] : wf_.pending_agent_resumes) {
+            snapshot["pending_resume_agents"].push_back(agent_id);
+        }
+        nlohmann::json health = jsonObjectValueOr(snapshot, "health");
+        health["pending_resumes"] = wf_.pending_agent_resumes.size();
+        health["console_runtime_connected"] = console_runtime_connected_;
+        health["console_snapshot_stale"] =
+            console_snapshot_stale_ || !console_runtime_connected_;
+        health["console_inspect_inflight"] = console_inspect_inflight_;
+        health["console_last_inspect_status"] = console_last_inspect_status_;
+        health["console_last_inspect_error"] = console_last_inspect_error_;
+        health["console_last_inspect_result_tick"] = console_last_inspect_result_tick_;
+        snapshot["health"] = std::move(health);
+        nlohmann::json task_state = jsonObjectValueOr(snapshot, "task_state");
+        task_state["phase"] = remote_string("phase", currentPhaseLabel());
+        task_state["run_mode"] = remote_string("team_mode", teamRunModeWireValue(wf_.run_mode));
+        task_state["task"] = remote_string("task", wf_.current_task_utf8);
+        const std::size_t visible_worker_count =
+            visible_primary_worker_count(remote_statuses, remote_tree_agents);
+        const std::size_t visible_done_count = visible_workers_done(remote_statuses);
+        if (!task_state.contains("active_worker_count") || !task_state["active_worker_count"].is_number_integer() ||
+            (visible_worker_count > 0 && static_cast<std::size_t>(task_state.value("active_worker_count", 0)) != visible_worker_count)) {
+            task_state["active_worker_count"] = visible_worker_count > 0 ? visible_worker_count : wf_.active_worker_count;
+        }
+        if (!task_state.contains("workers_done") || !task_state["workers_done"].is_number_integer() ||
+            (visible_done_count > 0 && static_cast<std::size_t>(task_state.value("workers_done", 0)) < visible_done_count)) {
+            task_state["workers_done"] = visible_done_count > 0 ? visible_done_count : wf_.workers_done;
+        }
+        if (!task_state.contains("workers_errored") || !task_state["workers_errored"].is_number_integer()) {
+            task_state["workers_errored"] = wf_.workers_errored;
+        }
+        task_state["pending_resumes"] = wf_.pending_agent_resumes.size();
+        snapshot["task_state"] = std::move(task_state);
+        snapshot["pending_resumes"] = wf_.pending_agent_resumes.size();
+        return snapshot.dump();
+    }
+
+    nlohmann::json statuses = nlohmann::json::object();
+    nlohmann::json reasons = nlohmann::json::object();
+    nlohmann::json pending_resume_agents = nlohmann::json::array();
+    nlohmann::json recent_restore_sessions = nlohmann::json::array();
+    nlohmann::json tree_agents = nlohmann::json::array();
+    nlohmann::json tree_children_by_agent = nlohmann::json::object();
+    std::vector<const TreeAgent*> flat_agents;
+    flattenTreeAgents(wf_.tree_agents, flat_agents);
+    for (const TreeAgent* agent : flat_agents) {
+        if (!agent) {
+            continue;
+        }
+        statuses[agent->id] = derivedVisibleStatus(agent->id);
+        reasons[agent->id] = buildAgentStatusReason(agent->id);
+    }
+    std::function<json(const TreeAgent&)> snapshot_tree_json =
+        [&](const TreeAgent& agent) -> json {
+        json payload = {
+            {"id", agent.id},
+            {"label", wideToUtf8Local(agent.label)},
+            {"role", agent.role},
+            {"status", derivedVisibleStatus(agent.id)},
+            {"children", json::array()},
+        };
+        for (const auto& child : agent.children) {
+            payload["children"].push_back(snapshot_tree_json(child));
+        }
+        return payload;
+    };
+    for (const auto& root : wf_.tree_agents) {
+        tree_agents.push_back(snapshot_tree_json(root));
+        appendTreeChildrenByAgent(root, tree_children_by_agent);
+    }
+    for (const auto& [agent_id, _] : wf_.pending_agent_resumes) {
+        pending_resume_agents.push_back(agent_id);
+    }
+    for (const auto& entry : wf_.recent_restore_entries) {
+        recent_restore_sessions.push_back({
+            {"session_title", entry.session_title},
+            {"path", utf8PathString(entry.state_path)},
+            {"saved_at", entry.saved_at},
+        });
+    }
+
+    snapshot["status"] = "ok";
+    snapshot["tab"] = current_tab_;
+    snapshot["selected_agent"] = selected_agent_id_;
+    snapshot["selected_terminal_id"] = selected_terminal_agent_id_;
+    snapshot["terminal_tab_count"] = terminal_tab_order_.size();
+    snapshot["automation_prefix"] = automation_prefix_;
+    snapshot["artifact_dir"] = utf8PathString(artifact_dir_);
+    snapshot["cmd_path"] = utf8PathString(automation_cmd_path_);
+    snapshot["resp_path"] = utf8PathString(automation_resp_path_);
+    snapshot["run_artifact_dir"] = utf8PathString(run_artifact_dir_);
+    snapshot["run_log_path"] = utf8PathString(run_log_path_);
+    snapshot["restore_state_path"] = utf8PathString(restore_state_path_);
+    snapshot["phase"] = currentPhaseLabel();
+    snapshot["team_mode"] = teamRunModeWireValue(wf_.run_mode);
+    snapshot["agents"] = countTreeAgents(wf_.tree_agents);
+    snapshot["session_title"] = wf_.session_title;
+    snapshot["task"] = wf_.current_task_utf8;
+    snapshot["session_id"] = wf_.session_id;
+    snapshot["project_path"] = wf_.target_project_path;
+    snapshot["recent_restore_sessions"] = std::move(recent_restore_sessions);
+    snapshot["pending_resume_agents"] = std::move(pending_resume_agents);
+    snapshot["agent_status_by_agent"] = std::move(statuses);
+    snapshot["agent_status_reason_by_agent"] = std::move(reasons);
+    snapshot["tree_agents"] = std::move(tree_agents);
+    snapshot["tree_children_by_agent"] = std::move(tree_children_by_agent);
+    snapshot["pending_resumes"] = wf_.pending_agent_resumes.size();
+    snapshot["task_state"] = {
+        {"phase", currentPhaseLabel()},
+        {"run_mode", teamRunModeWireValue(wf_.run_mode)},
+        {"task", wf_.current_task_utf8},
+        {"active_worker_count", wf_.active_worker_count},
+        {"workers_done", wf_.workers_done},
+        {"workers_errored", wf_.workers_errored},
+        {"pending_resumes", wf_.pending_agent_resumes.size()},
+    };
+    snapshot["health"] = {
+        {"network_available", wf_.network_available},
+        {"network_probe_failures", wf_.network_probe_failures},
+        {"had_agent_errors", wf_.had_agent_errors},
+        {"pending_resumes", wf_.pending_agent_resumes.size()},
+        {"control_plane_heartbeat_ts", wf_.inspection_state.last_control_plane_heartbeat_tick},
+        {"control_plane_wait_reason", wf_.inspection_state.last_wait_reason},
+    };
+    return snapshot.dump();
+}
+
 nlohmann::json AppWindow::buildChatSnapshot() const {
     nlohmann::json chat = nlohmann::json::array();
-    std::lock_guard lock(chat_mutex_);
+    std::unique_lock lock(chat_mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        return chat_snapshot_cache_.is_array() ? chat_snapshot_cache_ : chat;
+    }
+    if (chat_snapshot_generation_seen_ == chat_generation_ &&
+        chat_snapshot_cache_.is_array()) {
+        return chat_snapshot_cache_;
+    }
     for (const auto& line : wf_.chat_lines) {
         chat.push_back({
             {"sender", toUtf8(line.sender)},
@@ -11292,6 +12692,8 @@ nlohmann::json AppWindow::buildChatSnapshot() const {
             {"plan_related", line.plan_related},
         });
     }
+    chat_snapshot_cache_ = chat;
+    chat_snapshot_generation_seen_ = chat_generation_;
     return chat;
 }
 
@@ -11366,8 +12768,18 @@ nlohmann::json AppWindow::buildSessionPreviewSnapshot() const {
 nlohmann::json AppWindow::buildTerminalSnapshots() const {
     if (console_wrapper_mode_) {
         nlohmann::json terminals = nlohmann::json::object();
+        std::function<void(const std::vector<TreeAgent>&)> append =
+            [&](const std::vector<TreeAgent>& agents) {
+                for (const auto& agent : agents) {
+                    terminals[agent.id] = buildAgentTranscript(agent.id);
+                    append(agent.children);
+                }
+            };
+        append(wf_.tree_agents);
         for (const auto& [agent_id, transcript] : remote_terminal_snapshots_) {
-            terminals[agent_id] = transcript;
+            if (!terminals.contains(agent_id)) {
+                terminals[agent_id] = transcript;
+            }
         }
         return terminals;
     }
@@ -11431,13 +12843,26 @@ void AppWindow::queueTeamCreation(const std::string& task) {
         }
         return;
     }
-    SetWindowTextW(chat_input_, toWide(trimmed_task).c_str());
-    PostMessageW(chat_send_, BM_CLICK, 0, 0);
+    onGoClicked(toWide(trimmed_task));
 }
 
 void AppWindow::selectAgentForAutomation(const std::string& agent_id,
                                          bool switch_to_terminal) {
-    selectAgent(agent_id, switch_to_terminal);
+    if (agent_id.empty()) {
+        return;
+    }
+    // Keep the automation command handler cheap. When the terminal tab is busy,
+    // a full synchronous selection refresh can stall automation polling long
+    // enough for subsequent commands to time out.
+    markTerminalSelectionManual();
+    selected_agent_id_ = agent_id;
+    selected_terminal_agent_id_ = agent_id;
+    deferred_automation_select_agent_id_ = agent_id;
+    deferred_automation_select_switch_to_terminal_ = switch_to_terminal;
+    if (!deferred_automation_select_posted_) {
+        deferred_automation_select_posted_ = true;
+        PostMessageW(hwnd_, WM_DEFERRED_AUTOMATION_SELECT, 0, 0);
+    }
 }
 
 void AppWindow::sendTerminalForAutomation(const std::string& agent_id,

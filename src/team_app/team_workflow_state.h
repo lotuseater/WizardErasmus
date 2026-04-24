@@ -64,6 +64,7 @@ struct TeamWorkflowState {
 
     // ── Plan & review state ───────────────────────────────────────
     bool plan_review_pending = false;
+    bool plan_revision_prompt_pending = false;
     std::map<std::string, WorkerSubplanState> worker_subplan_states;
     std::map<std::string, CompletionReviewState> completion_review_states;
 

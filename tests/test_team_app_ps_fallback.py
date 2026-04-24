@@ -79,6 +79,14 @@ def test_team_app_ps_dry_run_generates_visible_agent_terminal_command():
     assert "erasmus" in command
 
 
+def test_team_app_ps_dry_run_uses_stable_windows_terminal_window_name():
+    payload = _selftest("-AttachPrefix", "_ps_team_app_test")
+    tab = payload["sample_tab"]
+
+    assert tab["agent_id"] == "erasmus"
+    assert tab["window"] == "wizard-team-app-_ps_team_app_test"
+
+
 def test_team_app_ps_supports_launcher_fenrus_model_and_custom_command():
     payload = _selftest(
         "-Mode",

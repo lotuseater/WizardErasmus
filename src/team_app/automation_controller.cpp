@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <fstream>
 #include <set>
 #include <string_view>
@@ -22,6 +23,11 @@ constexpr unsigned long long kDefaultBeaconHeartbeatMs = 2000ULL;
 constexpr unsigned long long kDefaultBeaconStaleMs = 15000ULL;
 constexpr unsigned long long kDefaultBeaconWriteThrottleMs = 750ULL;
 constexpr std::size_t kSummaryExcerptMaxChars = 280U;
+
+std::string utf8PathString(const std::filesystem::path& path) {
+    const std::u8string value = path.u8string();
+    return std::string(value.begin(), value.end());
+}
 
 json sanitizeJsonForDump(const json& value);
 
@@ -43,6 +49,177 @@ std::string revisionForJsonPayload(const json& payload) {
 
 std::string revisionForTextPayload(std::string_view text) {
     return fnv1a64Hex(text);
+}
+
+std::size_t snapshotTerminalTabCount(const json& snapshot) {
+    if (!snapshot.is_object()) {
+        return 0;
+    }
+    const auto it = snapshot.find("terminal_tab_count");
+    if (it == snapshot.end()) {
+        return 0;
+    }
+    if (it->is_number_unsigned()) {
+        return static_cast<std::size_t>(it->get<std::uint64_t>());
+    }
+    if (it->is_number_integer()) {
+        const auto value = it->get<std::int64_t>();
+        return value > 0 ? static_cast<std::size_t>(value) : 0;
+    }
+    return 0;
+}
+
+bool isPrimaryWorkerIdForSnapshot(const std::string& agent_id) {
+    return agent_id.rfind("worker-", 0) == 0;
+}
+
+std::size_t visiblePrimaryWorkerCountFromTree(const json& tree_agents) {
+    if (!tree_agents.is_array()) {
+        return 0;
+    }
+    for (const auto& root : tree_agents) {
+        if (!root.is_object() || trimCopy(root.value("id", std::string{})) != "erasmus") {
+            continue;
+        }
+        const auto children_it = root.find("children");
+        if (children_it == root.end() || !children_it->is_array()) {
+            continue;
+        }
+        std::size_t count = 0;
+        for (const auto& child : *children_it) {
+            if (!child.is_object()) {
+                continue;
+            }
+            if (isPrimaryWorkerIdForSnapshot(trimCopy(child.value("id", std::string{})))) {
+                ++count;
+            }
+        }
+        if (count > 0) {
+            return count;
+        }
+    }
+    return 0;
+}
+
+std::size_t visibleCompletedWorkerCountFromStatuses(const json& statuses) {
+    if (!statuses.is_object()) {
+        return 0;
+    }
+    std::size_t count = 0;
+    for (auto it = statuses.begin(); it != statuses.end(); ++it) {
+        if (!isPrimaryWorkerIdForSnapshot(trimCopy(it.key())) || !it.value().is_string()) {
+            continue;
+        }
+        const std::string status = trimCopy(it.value().get<std::string>());
+        if (status == "done" || status == "complete") {
+            ++count;
+        }
+    }
+    return count;
+}
+
+void repairTaskStateWorkerCounts(json& snapshot, json& task_state, const TeamWorkflowState& wf) {
+    if (!task_state.is_object()) {
+        task_state = json::object();
+    }
+    const std::size_t visible_worker_count =
+        visiblePrimaryWorkerCountFromTree(snapshot.value("tree_agents", json::array()));
+    const std::size_t visible_workers_done =
+        visibleCompletedWorkerCountFromStatuses(snapshot.value("agent_status_by_agent", json::object()));
+    if (!task_state.contains("active_worker_count") ||
+        !task_state["active_worker_count"].is_number_integer() ||
+        (visible_worker_count > 0 &&
+         static_cast<std::size_t>(task_state.value("active_worker_count", 0)) != visible_worker_count)) {
+        task_state["active_worker_count"] =
+            visible_worker_count > 0 ? visible_worker_count : wf.active_worker_count;
+    }
+    if (!task_state.contains("workers_done") ||
+        !task_state["workers_done"].is_number_integer() ||
+        (visible_workers_done > 0 &&
+         static_cast<std::size_t>(task_state.value("workers_done", 0)) < visible_workers_done)) {
+        task_state["workers_done"] =
+            visible_workers_done > 0 ? visible_workers_done : wf.workers_done;
+    }
+}
+
+std::string firstSnapshotAgentCandidate(const json& snapshot) {
+    if (!snapshot.is_object()) {
+        return {};
+    }
+    if (const auto tree_it = snapshot.find("tree_agents");
+        tree_it != snapshot.end() && tree_it->is_array()) {
+        std::function<std::string(const json&)> walk = [&](const json& node) -> std::string {
+            if (!node.is_object()) {
+                return {};
+            }
+            const std::string id = trimCopy(node.value("id", std::string{}));
+            if (!id.empty()) {
+                return id;
+            }
+            if (const auto child_it = node.find("children");
+                child_it != node.end() && child_it->is_array()) {
+                for (const auto& child : *child_it) {
+                    const std::string child_id = walk(child);
+                    if (!child_id.empty()) {
+                        return child_id;
+                    }
+                }
+            }
+            return {};
+        };
+        for (const auto& node : *tree_it) {
+            const std::string id = walk(node);
+            if (!id.empty()) {
+                return id;
+            }
+        }
+    }
+    if (const auto status_it = snapshot.find("agent_status_by_agent");
+        status_it != snapshot.end() && status_it->is_object()) {
+        for (auto it = status_it->begin(); it != status_it->end(); ++it) {
+            if (it.value().is_string()) {
+                const std::string id = trimCopy(it.key());
+                if (!id.empty()) {
+                    return id;
+                }
+            }
+        }
+    }
+    return {};
+}
+
+json repairSnapshotSelection(json snapshot) {
+    if (!snapshot.is_object()) {
+        return snapshot;
+    }
+    if (snapshotTerminalTabCount(snapshot) == 0) {
+        return snapshot;
+    }
+    std::string selected_agent = trimCopy(snapshot.value("selected_agent", std::string{}));
+    std::string selected_terminal =
+        trimCopy(snapshot.value("selected_terminal_id", std::string{}));
+    const std::string fallback = firstSnapshotAgentCandidate(snapshot);
+    if (selected_agent.empty()) {
+        selected_agent = !selected_terminal.empty() ? selected_terminal : fallback;
+    }
+    if (selected_terminal.empty()) {
+        selected_terminal = !selected_agent.empty() ? selected_agent : fallback;
+    }
+    if (!selected_agent.empty()) {
+        snapshot["selected_agent"] = selected_agent;
+    }
+    if (!selected_terminal.empty()) {
+        snapshot["selected_terminal_id"] = selected_terminal;
+    }
+    return snapshot;
+}
+
+bool snapshotSelectionIncoherent(const json& snapshot) {
+    if (!snapshot.is_object()) {
+        return false;
+    }
+    return snapshotTerminalTabCount(snapshot) > 0 &&
+           trimCopy(snapshot.value("selected_terminal_id", std::string{})).empty();
 }
 
 json normalizeSnapshotForInspectRevision(json snapshot) {
@@ -194,6 +371,95 @@ void touchFile(const std::filesystem::path& path) {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
 }
 
+void compactJsonLinesTail(const std::filesystem::path& path) {
+    if (path.empty()) {
+        return;
+    }
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(path, ec);
+    constexpr std::uintmax_t kMaxResponseLogBytes = 256 * 1024;
+    constexpr std::size_t kMaxResponseLogLines = 128;
+    if (ec || size <= kMaxResponseLogBytes) {
+        return;
+    }
+
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        return;
+    }
+
+    std::deque<std::string> tail_lines;
+    std::size_t tail_bytes = 0;
+    std::string line;
+    while (std::getline(input, line)) {
+        if (line.empty()) {
+            continue;
+        }
+        tail_bytes += line.size() + 1;
+        tail_lines.push_back(std::move(line));
+        while (!tail_lines.empty() &&
+               (tail_lines.size() > kMaxResponseLogLines ||
+                tail_bytes > static_cast<std::size_t>(kMaxResponseLogBytes))) {
+            tail_bytes -= tail_lines.front().size() + 1;
+            tail_lines.pop_front();
+        }
+    }
+    input.close();
+
+    if (tail_lines.empty()) {
+        touchFile(path);
+        return;
+    }
+
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    if (!output) {
+        return;
+    }
+    for (const auto& tail_line : tail_lines) {
+        output << tail_line << '\n';
+    }
+}
+
+bool responseFileHasSeq(const std::filesystem::path& response_path, long long seq) {
+    if (seq < 0) {
+        return false;
+    }
+    std::ifstream input(response_path, std::ios::binary);
+    if (!input) {
+        return false;
+    }
+    std::string line;
+    while (std::getline(input, line)) {
+        if (line.empty()) {
+            continue;
+        }
+        try {
+            const json payload = json::parse(line);
+            if (payload.value("seq", -1LL) == seq) {
+                return true;
+            }
+        } catch (...) {
+        }
+    }
+    return false;
+}
+
+void appendAutomationSkipEvent(const std::filesystem::path& events_path,
+                               unsigned long long now_ms,
+                               const std::string& reason,
+                               long long seq,
+                               const std::string& detail = {}) {
+    appendFile(events_path,
+               sanitizeJsonForDump(
+                   json{{"ts", now_ms},
+                        {"type", "automation_command_skip"},
+                        {"reason", reason},
+                        {"seq", seq},
+                        {"detail", detail},
+                        {"pid", currentProcessIdPortable()}})
+                   .dump());
+}
+
 } // namespace
 
 void AutomationController::init(State state,
@@ -270,7 +536,7 @@ void AutomationController::init(State state,
                     {"instance_id", instance_id_},
                     {"contract_version", contractVersion()},
                    {"automation_prefix", state.automation_prefix},
-                   {"run_log_path", state.run_log_path.u8string()}}
+                   {"run_log_path", utf8PathString(state.run_log_path)}}
                    .dump());
     appendRunLogEvent(state, wf, "session_start");
     // Avoid blocking the GUI's WM_CREATE path on beacon file maintenance.
@@ -350,6 +616,7 @@ json AutomationController::buildV1Snapshot(State state, const TeamWorkflowState&
     if (!snapshot.is_object()) {
         snapshot = json::object();
     }
+    snapshot = repairSnapshotSelection(std::move(snapshot));
     if (!snapshot.contains("status")) {
         snapshot["status"] = "ok";
     }
@@ -428,8 +695,7 @@ json AutomationController::buildV1Snapshot(State state, const TeamWorkflowState&
     task_state["phase"] = phase_label;
     task_state["run_mode"] = team_mode;
     task_state["task"] = wf.current_task_utf8;
-    task_state["active_worker_count"] = wf.active_worker_count;
-    task_state["workers_done"] = wf.workers_done;
+    repairTaskStateWorkerCounts(snapshot, task_state, wf);
     task_state["workers_errored"] = wf.workers_errored;
     task_state["pending_resumes"] = wf.pending_agent_resumes.size();
     task_state["review_round"] = wf.review_round;
@@ -439,9 +705,9 @@ json AutomationController::buildV1Snapshot(State state, const TeamWorkflowState&
     task_state["blocked_workstreams"] = wf.inspection_state.blocked_workstream_ids.size();
     snapshot["task_state"] = std::move(task_state);
     snapshot["restore_refs"] = json{
-        {"restore_state_path", state.restore_state_path.u8string()},
-        {"run_artifact_dir", state.run_artifact_dir.u8string()},
-        {"run_log_path", state.run_log_path.u8string()},
+        {"restore_state_path", utf8PathString(state.restore_state_path)},
+        {"run_artifact_dir", utf8PathString(state.run_artifact_dir)},
+        {"run_log_path", utf8PathString(state.run_log_path)},
         {"recent_restore_count", wf.recent_restore_entries.size()},
         {"latest_recent_restore_state_path", latest_recent_restore_path},
     };
@@ -468,7 +734,7 @@ json AutomationController::buildV1Snapshot(State state, const TeamWorkflowState&
     };
     snapshot["health"] = std::move(health);
     snapshot["beacon"] = json{
-        {"path", beaconPath().u8string()},
+        {"path", utf8PathString(beaconPath())},
         {"schema_version", beaconSchemaVersion()},
         {"heartbeat_interval_ms",
          envUnsignedLongLongOrDefault("WIZARD_TEAM_APP_BEACON_HEARTBEAT_MS",
@@ -480,6 +746,95 @@ json AutomationController::buildV1Snapshot(State state, const TeamWorkflowState&
     const json startup_snapshot = delegate_.startupProfileSnapshotForAutomation();
     if (startup_snapshot.is_object() && !startup_snapshot.empty()) {
         snapshot.update(startup_snapshot);
+    }
+    return snapshot;
+}
+
+json AutomationController::buildLightweightV1Snapshot(State state,
+                                                      const TeamWorkflowState& wf) const {
+    json snapshot = json::object();
+    try {
+        snapshot = json::parse(delegate_.buildLightweightSnapshotJson());
+    } catch (...) {
+        snapshot = json::object();
+    }
+    if (!snapshot.is_object()) {
+        snapshot = json::object();
+    }
+    snapshot = repairSnapshotSelection(std::move(snapshot));
+    if (!snapshot.contains("status")) {
+        snapshot["status"] = "ok";
+    }
+
+    const unsigned long long now_ms = delegate_.currentTickMs();
+    if (started_at_ms_ == 0) {
+        started_at_ms_ = now_ms;
+    }
+    if (last_activity_ms_ == 0) {
+        last_activity_ms_ = now_ms;
+    }
+    if (instance_id_.empty()) {
+        instance_id_ = state.automation_prefix + "_" +
+                       std::to_string(currentProcessIdPortable()) + "_" +
+                       std::to_string(started_at_ms_);
+    }
+
+    const std::string phase_label = snapshot.value("phase", delegate_.currentPhaseLabel());
+    const std::string team_mode = teamRunModeWireValue(wf.run_mode);
+    const auto pid_value = currentProcessIdPortable();
+    const auto hwnd_snapshot_value = static_cast<unsigned long long>(hwnd_value_);
+
+    snapshot["contract_version"] = contractVersion();
+    snapshot["contract_schema"] = kContractSchemaName;
+    snapshot["instance_id"] = instance_id_;
+    snapshot["pid"] = pid_value;
+    snapshot["hwnd"] = hwnd_snapshot_value;
+    snapshot["phase"] = phase_label;
+    snapshot["team_mode"] = team_mode;
+    snapshot["instance"] = json{
+        {"instance_id", instance_id_},
+        {"session_id", wf.session_id},
+        {"automation_prefix", state.automation_prefix},
+        {"runtime_mode", delegate_.runtimeModeLabel()},
+        {"pid", pid_value},
+        {"hwnd", hwnd_snapshot_value},
+        {"started_at", started_at_ms_},
+        {"heartbeat_ts", last_beacon_write_ms_},
+        {"last_activity_ts", last_activity_ms_},
+    };
+    snapshot["window_process"] = json{
+        {"pid", pid_value},
+        {"hwnd", hwnd_snapshot_value},
+    };
+
+    json task_state = snapshot.value("task_state", json::object());
+    if (!task_state.is_object()) {
+        task_state = json::object();
+    }
+    task_state["phase"] = phase_label;
+    task_state["run_mode"] = team_mode;
+    task_state["task"] = wf.current_task_utf8;
+    repairTaskStateWorkerCounts(snapshot, task_state, wf);
+    task_state["workers_errored"] = wf.workers_errored;
+    task_state["pending_resumes"] = wf.pending_agent_resumes.size();
+    snapshot["task_state"] = std::move(task_state);
+
+    json health = snapshot.value("health", json::object());
+    if (!health.is_object()) {
+        health = json::object();
+    }
+    health["network_available"] = wf.network_available;
+    health["network_probe_failures"] = wf.network_probe_failures;
+    health["had_agent_errors"] = wf.had_agent_errors;
+    health["pending_resumes"] = wf.pending_agent_resumes.size();
+    health["control_plane_heartbeat_ts"] =
+        wf.inspection_state.last_control_plane_heartbeat_tick;
+    health["control_plane_wait_reason"] = wf.inspection_state.last_wait_reason;
+    snapshot["health"] = std::move(health);
+
+    snapshot["pending_resumes"] = wf.pending_agent_resumes.size();
+    if (!snapshot.contains("session_id")) {
+        snapshot["session_id"] = wf.session_id;
     }
     return snapshot;
 }
@@ -497,7 +852,7 @@ void AutomationController::attachResponseEnvelope(json& payload,
     payload["pid"] = currentProcessIdPortable();
     payload["hwnd"] = static_cast<unsigned long long>(hwnd_value_);
     if (!payload.contains("beacon_path")) {
-        payload["beacon_path"] = beaconPath().u8string();
+        payload["beacon_path"] = utf8PathString(beaconPath());
     }
 
     if (payload.value("status", std::string{}) == "error" &&
@@ -696,13 +1051,13 @@ json AutomationController::buildBeaconEntry(State state,
              {"active_worker_count", wf.active_worker_count},
              {"pending_resumes", wf.pending_agent_resumes.size()},
          }},
-        {"artifact_dir", state.artifact_dir.u8string()},
-        {"cmd_path", state.automation_cmd_path.u8string()},
-        {"resp_path", state.automation_resp_path.u8string()},
-        {"events_path", state.automation_events_path.u8string()},
-        {"run_artifact_dir", state.run_artifact_dir.u8string()},
-        {"run_log_path", state.run_log_path.u8string()},
-        {"restore_state_path", state.restore_state_path.u8string()},
+        {"artifact_dir", utf8PathString(state.artifact_dir)},
+        {"cmd_path", utf8PathString(state.automation_cmd_path)},
+        {"resp_path", utf8PathString(state.automation_resp_path)},
+        {"events_path", utf8PathString(state.automation_events_path)},
+        {"run_artifact_dir", utf8PathString(state.run_artifact_dir)},
+        {"run_log_path", utf8PathString(state.run_log_path)},
+        {"restore_state_path", utf8PathString(state.restore_state_path)},
         {"latest_recent_restore_state_path", latest_recent_restore_path},
         {"started_at", started_at_ms_},
         {"heartbeat_ts", now_ms},
@@ -787,8 +1142,22 @@ void AutomationController::pruneStaleArtifactDirectories() const {
 void AutomationController::poll(State state, TeamWorkflowState& wf) const {
     refreshBeaconLifecycle(state, wf, hwnd_value_, false);
 
+    std::error_code cmd_ec;
+    const bool cmd_exists = std::filesystem::exists(state.automation_cmd_path, cmd_ec);
+    const auto cmd_size = cmd_exists && !cmd_ec
+        ? std::filesystem::file_size(state.automation_cmd_path, cmd_ec)
+        : 0;
+    if (cmd_ec || !cmd_exists || cmd_size == 0) {
+        return;
+    }
+
     std::ifstream input(state.automation_cmd_path, std::ios::binary);
     if (!input) {
+        appendAutomationSkipEvent(state.automation_events_path,
+                                  delegate_.currentTickMs(),
+                                  "open_failed",
+                                  -1,
+                                  utf8PathString(state.automation_cmd_path));
         return;
     }
 
@@ -796,6 +1165,10 @@ void AutomationController::poll(State state, TeamWorkflowState& wf) const {
                            std::istreambuf_iterator<char>());
     input.close();
     if (data.empty()) {
+        appendAutomationSkipEvent(state.automation_events_path,
+                                  delegate_.currentTickMs(),
+                                  "empty_payload",
+                                  -1);
         return;
     }
 
@@ -803,11 +1176,49 @@ void AutomationController::poll(State state, TeamWorkflowState& wf) const {
     try {
         cmd = json::parse(data);
     } catch (...) {
+        bool truncated = false;
+        appendAutomationSkipEvent(state.automation_events_path,
+                                  delegate_.currentTickMs(),
+                                  "parse_failed",
+                                  -1,
+                                  headExcerpt(data, 160, truncated));
+        return;
+    }
+
+    if (!cmd.is_object()) {
+        appendAutomationSkipEvent(state.automation_events_path,
+                                  delegate_.currentTickMs(),
+                                  "invalid_shape",
+                                  -1,
+                                  "json command payload must be an object");
         return;
     }
 
     const long long seq = cmd.value("seq", -1LL);
     if (seq <= state.auto_last_seq) {
+        const bool response_already_recorded =
+            responseFileHasSeq(state.automation_resp_path, seq);
+        if (!response_already_recorded && seq >= 0) {
+            appendAutomationSkipEvent(state.automation_events_path,
+                                      delegate_.currentTickMs(),
+                                      "stale_seq",
+                                      seq,
+                                      "last_seq=" + std::to_string(state.auto_last_seq) +
+                                          " responded=false");
+            json resp = json::object();
+            resp["seq"] = seq;
+            resp["ts"] = delegate_.currentTickMs();
+            resp["cmd"] = cmd.value("cmd", std::string{});
+            resp["status"] = "error";
+            resp["msg"] = "command sequence was already observed without a matching response";
+            resp["error"] = json{
+                {"code", "stale_seq_without_response"},
+                {"message", "command sequence was already observed without a matching response"},
+            };
+            attachResponseEnvelope(resp, wf);
+            appendFile(state.automation_resp_path, sanitizeJsonForDump(resp).dump());
+            compactJsonLinesTail(state.automation_resp_path);
+        }
         return;
     }
     state.auto_last_seq = seq;
@@ -820,6 +1231,27 @@ void AutomationController::poll(State state, TeamWorkflowState& wf) const {
     try {
         const std::string name = cmd.value("cmd", "");
         resp["cmd"] = name;
+        appendFile(state.automation_events_path,
+                   sanitizeJsonForDump(
+                       json{{"ts", delegate_.currentTickMs()},
+                            {"type", "automation_command_start"},
+                            {"seq", seq},
+                            {"cmd", name},
+                            {"pid", currentProcessIdPortable()}})
+                       .dump());
+        const auto trace_step = [&](const std::string& step) {
+            if (name != "inspect") {
+                return;
+            }
+            appendFile(state.automation_events_path,
+                       sanitizeJsonForDump(
+                           json{{"ts", delegate_.currentTickMs()},
+                                {"type", "automation_inspect_step"},
+                                {"seq", seq},
+                                {"step", step},
+                                {"pid", currentProcessIdPortable()}})
+                           .dump());
+        };
         const auto handle_delegate_action =
             [&](const auto& action,
                 const char* fallback_code,
@@ -848,50 +1280,84 @@ void AutomationController::poll(State state, TeamWorkflowState& wf) const {
 
         if (name == "snapshot") {
             resp.update(buildV1Snapshot(state, wf));
+        } else if (name == "snapshot_light") {
+            resp.update(buildLightweightV1Snapshot(state, wf));
         } else if (name == "inspect") {
             const bool include_chat = cmd.value("include_chat", true);
             const bool include_summary = cmd.value("include_summary", true);
             const bool include_session_preview = cmd.value("include_session_preview", true);
             const bool include_terminals = cmd.value("include_terminals", true);
+            const std::string terminal_agent_id = cmd.value("terminal_agent_id", std::string{});
             resp["status"] = "ok";
-            const json snapshot = buildV1Snapshot(state, wf);
+            const bool needs_full_snapshot =
+                include_summary || include_session_preview || include_terminals ||
+                cmd.value("force_full_snapshot", false);
+            trace_step(needs_full_snapshot ? "snapshot_full_start" : "snapshot_light_start");
+            const json snapshot = needs_full_snapshot
+                ? buildV1Snapshot(state, wf)
+                : buildLightweightV1Snapshot(state, wf);
+            trace_step("snapshot_done");
             const std::string snapshot_rev =
                 revisionForJsonPayload(normalizeSnapshotForInspectRevision(snapshot));
+            trace_step("snapshot_rev_done");
             resp["snapshot_rev"] = snapshot_rev;
-            if (cmd.value("snapshot_rev", std::string{}) != snapshot_rev) {
+            if (snapshotSelectionIncoherent(snapshot) ||
+                cmd.value("snapshot_rev", std::string{}) != snapshot_rev) {
                 resp["snapshot"] = snapshot;
             }
             if (include_chat) {
+                trace_step("chat_start");
                 const json chat = delegate_.buildChatSnapshot();
                 const std::string chat_rev = revisionForJsonPayload(chat);
                 resp["chat_rev"] = chat_rev;
                 if (cmd.value("chat_rev", std::string{}) != chat_rev) {
                     resp["chat"] = chat;
                 }
+                trace_step("chat_done");
             }
             if (include_summary) {
+                trace_step("summary_start");
                 const std::string summary_text = delegate_.summaryTextUtf8();
                 const std::string summary_rev = revisionForTextPayload(summary_text);
                 resp["summary_rev"] = summary_rev;
                 if (cmd.value("summary_rev", std::string{}) != summary_rev) {
                     resp["summary_text"] = summary_text;
                 }
+                trace_step("summary_done");
             }
             if (include_session_preview) {
+                trace_step("session_preview_start");
                 const json session_preview = delegate_.buildSessionPreviewSnapshot();
                 const std::string session_preview_rev = revisionForJsonPayload(session_preview);
                 resp["session_preview_rev"] = session_preview_rev;
                 if (cmd.value("session_preview_rev", std::string{}) != session_preview_rev) {
                     resp["session_preview"] = session_preview;
                 }
+                trace_step("session_preview_done");
             }
             if (include_terminals) {
-                const json terminals = delegate_.buildTerminalSnapshots();
+                trace_step("terminals_start");
+                json terminals = json::object();
+                if (!terminal_agent_id.empty() &&
+                    terminal_agent_id == delegate_.selectedTerminalAgentId()) {
+                    std::string terminal_error;
+                    const std::string selected_terminal_text =
+                        delegate_.controlTextForAutomation("terminal_view", terminal_error);
+                    if (!terminal_error.empty() ||
+                        trimCopy(selected_terminal_text).empty()) {
+                        terminals = delegate_.buildTerminalSnapshots();
+                    } else {
+                        terminals[terminal_agent_id] = selected_terminal_text;
+                    }
+                } else {
+                    terminals = delegate_.buildTerminalSnapshots();
+                }
                 const std::string terminals_rev = revisionForJsonPayload(terminals);
                 resp["terminals_rev"] = terminals_rev;
                 if (cmd.value("terminals_rev", std::string{}) != terminals_rev) {
                     resp["terminals_by_agent"] = terminals;
                 }
+                trace_step("terminals_done");
             }
         } else if (name == "launch_instance") {
             handle_delegate_action(
@@ -1098,7 +1564,7 @@ void AutomationController::poll(State state, TeamWorkflowState& wf) const {
                 resp["status"] = "error";
             } else {
                 resp["status"] = delegate_.captureWindowForAutomation(path, error) ? "ok" : "error";
-                resp["path"] = path.u8string();
+                resp["path"] = utf8PathString(path);
             }
             if (!error.empty()) {
                 resp["msg"] = error;
@@ -1143,12 +1609,12 @@ void AutomationController::poll(State state, TeamWorkflowState& wf) const {
                 "restore failed");
         } else if (name == "get_automation_paths") {
             resp["status"] = "ok";
-            resp["cmd_path"] = state.automation_cmd_path.u8string();
-            resp["resp_path"] = state.automation_resp_path.u8string();
-            resp["events_path"] = state.automation_events_path.u8string();
-            resp["artifact_dir"] = state.artifact_dir.u8string();
-            resp["run_artifact_dir"] = state.run_artifact_dir.u8string();
-            resp["beacon_path"] = beaconPath().u8string();
+            resp["cmd_path"] = utf8PathString(state.automation_cmd_path);
+            resp["resp_path"] = utf8PathString(state.automation_resp_path);
+            resp["events_path"] = utf8PathString(state.automation_events_path);
+            resp["artifact_dir"] = utf8PathString(state.artifact_dir);
+            resp["run_artifact_dir"] = utf8PathString(state.run_artifact_dir);
+            resp["beacon_path"] = utf8PathString(beaconPath());
         } else {
             resp["status"] = "error";
             resp["msg"] = "unknown cmd";
@@ -1164,6 +1630,16 @@ void AutomationController::poll(State state, TeamWorkflowState& wf) const {
 
     attachResponseEnvelope(resp, wf);
     appendFile(state.automation_resp_path, sanitizeJsonForDump(resp).dump());
+    compactJsonLinesTail(state.automation_resp_path);
+    appendFile(state.automation_events_path,
+               sanitizeJsonForDump(
+                   json{{"ts", delegate_.currentTickMs()},
+                        {"type", "automation_command_end"},
+                        {"seq", seq},
+                        {"cmd", resp.value("cmd", std::string{})},
+                        {"status", resp.value("status", std::string{})},
+                        {"pid", currentProcessIdPortable()}})
+                   .dump());
     refreshBeaconLifecycle(state, wf, hwnd_value_, true);
 }
 
@@ -1178,7 +1654,7 @@ void AutomationController::shutdown(State state, const TeamWorkflowState& wf) co
                         {"contract_version", contractVersion()},
                         {"automation_prefix", state.automation_prefix},
                         {"shutdown_reason", wf.shutdown_reason},
-                        {"run_log_path", state.run_log_path.u8string()}})
+                        {"run_log_path", utf8PathString(state.run_log_path)}})
                    .dump());
     removeBeaconEntry();
 }

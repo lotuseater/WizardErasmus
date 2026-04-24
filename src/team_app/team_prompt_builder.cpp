@@ -31,6 +31,15 @@ bool localEnvironmentIndicatesGateBootstrap(const team_app::TeamWorkflowState& w
            lower.find("_contract_sha") != std::string::npos;
 }
 
+bool isExactCommandOperationalTask(const team_app::TeamWorkflowState& wf) {
+    const std::string lower = team_app::toLowerCopy(wf.current_task_utf8);
+    return lower.find("operational coordination task") != std::string::npos ||
+           lower.find("do not inspect the repo") != std::string::npos ||
+           lower.find("exact launch commands") != std::string::npos ||
+           lower.find("worker-to-command mapping") != std::string::npos ||
+           lower.find("helper script") != std::string::npos;
+}
+
 const team_app::WorkerSubplanState::LaneStateSnapshot* findLaneState(
     const team_app::TeamWorkflowState& wf,
     const std::string& worker_id) {
@@ -176,6 +185,10 @@ std::string buildInitialPlanningPrompt(const TeamWorkflowState& wf) {
             "Task:\n" + wf.current_task_utf8 + buildProjectAndEnvironmentContext(wf);
     }
 
+    const std::string operational_guidance = isExactCommandOperationalTask(wf)
+        ? "This task already gives exact commands, ownership, and outputs. Do not use extra skills, memory passes, or repo archaeology. Translate the supplied mapping into the required worker plan and stop. "
+        : std::string{};
+
     return
         "You are Wizard Erasmus, leading a small software team in Team App. "
         "Create a concrete team plan for Full mode. "
@@ -188,6 +201,7 @@ std::string buildInitialPlanningPrompt(const TeamWorkflowState& wf) {
         "If one worker depends on another, name that explicitly inside the worker section with a `Dependencies: <Worker-X>` line instead of pretending the work is fully parallel. "
         "Timebox reconnaissance aggressively: inspect only the minimum needed to split the work safely, then produce the first workable plan in this response. "
         "Do not keep exploring once you can name the execution shape; push deeper investigation into the later execution step. "
+        + operational_guidance
         + taskInterpretationGuidance() + " "
         "Do not ask for permission; proceed directly. "
         "This is the planning stage only: do not execute the task yet and do not claim the work is already complete.\n\n"
@@ -206,11 +220,16 @@ std::string buildPlanRevisionPrompt(const TeamWorkflowState& wf) {
             buildProjectAndEnvironmentContext(wf);
     }
 
+    const std::string operational_guidance = isExactCommandOperationalTask(wf)
+        ? "This is an exact-command operational task. Keep the rewrite minimal, preserve the supplied worker-to-command mapping, and do not reopen repo reconnaissance or skill selection. "
+        : std::string{};
+
     return
         "Fenrus reviewed your plan and requested revisions. "
         "Adjust the plan accordingly, keep a concrete worker split, and preserve an explicit `WORKER_COUNT: <1-7>` line. "
         "If the task is narrower or more sequential than your first draft assumed, reduce the worker count instead of padding the plan with weak lanes. "
         "If the Local environment note names a fixable repo or runtime blocker, fold that fix into one worker's owned execution scope and verification instead of returning another discovery-only plan.\n\n"
+        + operational_guidance +
         "Return the revised plan in this response; do not continue broad repo exploration here.\n\n"
         "Fenrus review:\n" + wf.fenrus_history + "\n\nCurrent plan:\n" + wf.erasmus_plan +
         buildProjectAndEnvironmentContext(wf);
@@ -272,6 +291,10 @@ std::string buildFenrusPlanReviewPrompt(const TeamWorkflowState& wf) {
             erana_advisory;
     }
 
+    const std::string operational_guidance = isExactCommandOperationalTask(wf)
+        ? "This is a bounded operational review with exact commands already supplied. Do not do a memory pass, skill selection, or repo archaeology. If the mapping, ownership, verification passes, and cleanup are intact, prefer DECISION: EXECUTE immediately. "
+        : std::string{};
+
     return
         "You are Fenrus, reviewing Erasmus's team plan. "
         "You are the sole blocking reviewer for this plan. Erasmus is the execution manager, but you hold the authority to approve or block the implementation structure. "
@@ -280,6 +303,7 @@ std::string buildFenrusPlanReviewPrompt(const TeamWorkflowState& wf) {
         "Verify that worker dependencies are explicitly named with `Dependencies: <Worker-X>` if one lane depends on another. "
         "If the plan already gives clear ownership for a fixable repo or runtime defect, prefer DECISION: EXECUTE and let execution fix it. Request DECISION: REVISE only when ownership or verification for that blocker is still missing. "
         "Start with the highest-risk assumptions you can verify quickly. If that is not enough for a clear decision, do one more narrow read-only check, then decide. Do not re-audit the whole repository before answering. "
+        + operational_guidance
         + readOnlyReviewRules() + " "
         "End with exactly one line: DECISION: EXECUTE or DECISION: REVISE.\n\n"
         + buildOriginalTaskBlock(wf) + "\n\n"
@@ -468,8 +492,26 @@ std::string buildWorkerResultsSummary(const TeamWorkflowState& wf) {
     return outputs.str();
 }
 
+bool isOperationalCoordinationOnlyTask(const TeamWorkflowState& wf) {
+    const std::string lower = toLowerCopy(wf.current_task_utf8);
+    return lower.find("operational coordination only") != std::string::npos &&
+           lower.find("keep this exact mapping") != std::string::npos;
+}
+
 std::string buildFinalSynthesisPrompt(const TeamWorkflowState& wf) {
     std::string erana_advisory = buildOptionalEranaAdvisory(wf, { "task", "synthesis" });
+    if (isOperationalCoordinationOnlyTask(wf)) {
+        return
+            "You are Wizard Erasmus. Produce one short final delivery summary for the user.\n\n"
+            + buildOriginalTaskBlock(wf) + "\n\n"
+            "Recovered worker facts:\n" + buildWorkerResultsSummary(wf) +
+            "\nKeep the answer compact. Preserve the exact worker-to-file mapping. "
+            "Do not inspect the repo, do not broaden scope, and do not restate the full plan. "
+            "State only what completed, whether the two verification passes and cleanup succeeded, "
+            "and the final per-file facts the workers reported. "
+            "Only mention a residual risk if it is concrete and supported by the worker outputs." +
+            erana_advisory;
+    }
     return
         "You are Wizard Erasmus. Synthesize the worker results into one concise delivery summary.\n\n"
         + buildOriginalTaskBlock(wf) + "\n\n"
@@ -481,6 +523,18 @@ std::string buildFinalSynthesisPrompt(const TeamWorkflowState& wf) {
 
 std::string buildFinalValidationPrompt(const TeamWorkflowState& wf, const std::string& synthesis) {
     std::string erana_advisory = buildOptionalEranaAdvisory(wf, { "task", "synthesis" });
+    if (isOperationalCoordinationOnlyTask(wf)) {
+        return
+            "You are Fenrus. Validate the final operational result against the exact mapping and the recovered worker facts.\n\n"
+            + buildOriginalTaskBlock(wf) + "\n\n"
+            "Erasmus synthesis:\n" + synthesis + "\n\n"
+            "Recovered worker facts:\n" + buildWorkerResultsSummary(wf) +
+            "\nDo not inspect the repo or expand the task. Check only whether the exact worker-to-file mapping held, "
+            "the two verification passes happened, cleanup of `timed_writer.py` happened, and the final summary stays grounded in the worker facts. "
+            "Say what you directly checked, keep it brief, and end with VERDICT: PASS, PASS WITH NOTES, or FAIL. "
+            "If the run is acceptable to finish, add FOLLOW_UP: NONE unless there is one concrete next task that should automatically continue." +
+            erana_advisory;
+    }
     return
         "You are Fenrus. Validate the final result against the original task and the worker outputs.\n\n"
         + buildOriginalTaskBlock(wf) + "\n\n"

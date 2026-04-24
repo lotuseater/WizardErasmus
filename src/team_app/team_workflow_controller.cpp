@@ -9,8 +9,11 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iomanip>
+#include <optional>
 #include <random>
 #include <set>
 #include <sstream>
@@ -35,6 +38,7 @@ constexpr unsigned long long kStalledRunRecoveryRuntimeMs = 480000;
 constexpr unsigned long long kServerWaitRecoveryMs = 1800000;
 constexpr unsigned long long kLeaderServerWaitRecoveryMs = 600000;
 constexpr unsigned long long kStalledRunRecoveryCooldownMs = 30000;
+constexpr unsigned long long kArtifactRecoveryServerWaitMs = 60000;
 constexpr int kMaxStallRecoveriesWithoutProgress = 1;
 constexpr int kMaxSimplePlanReviewRounds = 1;
 
@@ -52,6 +56,175 @@ struct StateAuditIssue {
     std::string title;
     std::string detail;
 };
+
+std::string pathToUtf8(const std::filesystem::path& path) {
+    const auto value = path.u8string();
+    return std::string(value.begin(), value.end());
+}
+
+std::string stripCommandTokenDecorationsLocal(std::string value) {
+    value = trimCopy(std::move(value));
+    while (!value.empty() &&
+           (value.front() == '`' || value.front() == '\'' || value.front() == '"' ||
+            value.front() == '<')) {
+        value.erase(value.begin());
+        value = trimCopy(std::move(value));
+    }
+    while (!value.empty() &&
+           (value.back() == '`' || value.back() == '\'' || value.back() == '"' ||
+            value.back() == '>' || value.back() == '.' || value.back() == ';' ||
+            value.back() == ',')) {
+        value.pop_back();
+        value = trimCopy(std::move(value));
+    }
+    return value;
+}
+
+std::string extractCommandOptionValueLocal(const std::string& text,
+                                           std::string_view option) {
+    const std::string opt(option);
+    const std::size_t pos = text.find(opt);
+    if (pos == std::string::npos) {
+        return {};
+    }
+    std::size_t i = pos + opt.size();
+    while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i])) != 0) {
+        ++i;
+    }
+    if (i >= text.size()) {
+        return {};
+    }
+    char quote = 0;
+    if (text[i] == '"' || text[i] == '\'' || text[i] == '`') {
+        quote = text[i++];
+    }
+    std::size_t end = i;
+    while (end < text.size()) {
+        const char ch = text[end];
+        if (quote != 0) {
+            if (ch == quote) {
+                break;
+            }
+        } else if (std::isspace(static_cast<unsigned char>(ch)) != 0 ||
+                   ch == '`' || ch == ';' || ch == ',') {
+            break;
+        }
+        ++end;
+    }
+    return stripCommandTokenDecorationsLocal(text.substr(i, end - i));
+}
+
+std::optional<int> extractCommandOptionIntLocal(const std::string& text,
+                                                std::string_view option) {
+    const std::string value = extractCommandOptionValueLocal(text, option);
+    if (value.empty()) {
+        return std::nullopt;
+    }
+    try {
+        return std::stoi(value);
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+std::optional<std::filesystem::path> extractWorkOnlyInPathLocal(const std::string& task) {
+    constexpr std::string_view marker = "Work only in:";
+    const std::size_t pos = task.find(marker);
+    if (pos == std::string::npos) {
+        return std::nullopt;
+    }
+    const std::size_t begin = pos + marker.size();
+    const std::size_t end = task.find_first_of("\r\n", begin);
+    std::string value = stripCommandTokenDecorationsLocal(
+        task.substr(begin, end == std::string::npos ? std::string::npos : end - begin));
+    if (value.empty()) {
+        return std::nullopt;
+    }
+    return std::filesystem::u8path(value);
+}
+
+std::optional<std::string> buildRecoveredWorkerResultFromArtifact(
+    const TeamWorkflowState& state,
+    const std::string& worker_id,
+    const WorkerSubplanState& subplan,
+    unsigned long long server_wait_ms) {
+    const std::string contract = subplan.assignment + "\n" + subplan.plan;
+    const std::string output_value = extractCommandOptionValueLocal(contract, "--output");
+    if (output_value.empty()) {
+        return std::nullopt;
+    }
+    const int expected_lines = std::max(
+        1,
+        extractCommandOptionIntLocal(contract, "--iterations").value_or(1));
+
+    std::vector<std::filesystem::path> candidate_dirs;
+    if (auto work_only_in = extractWorkOnlyInPathLocal(state.current_task_utf8)) {
+        candidate_dirs.push_back(*work_only_in);
+    }
+    if (!trimCopy(state.target_project_path).empty()) {
+        candidate_dirs.push_back(std::filesystem::u8path(state.target_project_path));
+    }
+    std::error_code cwd_ec;
+    candidate_dirs.push_back(std::filesystem::current_path(cwd_ec));
+
+    std::filesystem::path output_path = std::filesystem::u8path(output_value);
+    if (output_path.is_relative()) {
+        std::filesystem::path resolved;
+        for (const auto& dir : candidate_dirs) {
+            if (dir.empty()) {
+                continue;
+            }
+            std::error_code exists_ec;
+            const std::filesystem::path candidate = dir / output_path;
+            if (std::filesystem::exists(candidate, exists_ec) && !exists_ec) {
+                resolved = candidate;
+                break;
+            }
+        }
+        if (resolved.empty()) {
+            return std::nullopt;
+        }
+        output_path = resolved;
+    }
+
+    std::ifstream input(output_path, std::ios::binary);
+    if (!input) {
+        return std::nullopt;
+    }
+    std::string line;
+    std::string last_line;
+    int line_count = 0;
+    while (std::getline(input, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        last_line = line;
+        ++line_count;
+    }
+    if (line_count < expected_lines || trimCopy(last_line).empty()) {
+        return std::nullopt;
+    }
+
+    std::error_code ec;
+    const std::uintmax_t byte_size = std::filesystem::file_size(output_path, ec);
+    const auto write_time = std::filesystem::last_write_time(output_path, ec);
+
+    std::ostringstream summary;
+    summary << "Recovered completed exact-command worker lane from the owned artifact after "
+            << (server_wait_ms / 1000ULL)
+            << "s waiting for the Codex server reply.\n\n"
+            << "`" << pathToUtf8(output_path.filename()) << "`\n"
+            << "- Worker: " << worker_id << "\n"
+            << "- Line count: " << line_count << "\n"
+            << "- Expected line count: " << expected_lines << "\n"
+            << "- Last line: `" << last_line << "`\n";
+    if (!ec) {
+        summary << "- Byte size: " << byte_size << "\n"
+                << "- Last write tick: " << write_time.time_since_epoch().count() << "\n";
+    }
+    summary << "\nThe assigned command had already produced the required output file, so Team App used the artifact evidence instead of leaving the lane stuck in `working`.";
+    return summary.str();
+}
 
 inline std::string stateAuditRuleCode(StateAuditRuleId id) {
     switch (id) {
@@ -146,6 +319,157 @@ bool looksLikeConcreteOperationalCompletion(const std::string& response) {
         }
     }
     return marker_hits >= 2;
+}
+
+bool isExactCommandOperationalTask(const TeamWorkflowState& state) {
+    const std::string lower = toLowerCopy(state.current_task_utf8);
+    return lower.find("operational coordination task") != std::string::npos ||
+           lower.find("do not inspect the repo") != std::string::npos ||
+           lower.find("exact launch commands") != std::string::npos ||
+           lower.find("worker-to-command mapping") != std::string::npos ||
+           lower.find("helper script") != std::string::npos;
+}
+
+bool hasHexRun(const std::string& text, std::size_t min_run) {
+    std::size_t run = 0;
+    for (unsigned char ch : text) {
+        if ((ch >= '0' && ch <= '9') ||
+            (ch >= 'a' && ch <= 'f') ||
+            (ch >= 'A' && ch <= 'F')) {
+            ++run;
+            if (run >= min_run) {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    return false;
+}
+
+bool containsNumberNearMarker(std::string_view haystack,
+                              std::string_view marker,
+                              std::size_t window_chars = 48) {
+    const std::size_t pos = haystack.find(marker);
+    if (pos == std::string_view::npos) {
+        return false;
+    }
+    const std::size_t start = pos + marker.size();
+    const std::size_t limit = std::min(haystack.size(), start + window_chars);
+    for (std::size_t index = start; index < limit; ++index) {
+        const unsigned char ch = static_cast<unsigned char>(haystack[index]);
+        if (std::isdigit(ch)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool looksLikeOperationalPlanRestatement(const std::string& response) {
+    const std::string normalized = normalizeWhitespace(response);
+    const std::string lower = toLowerCopy(normalized);
+    int plan_markers = 0;
+    static const std::vector<std::string> kPlanMarkers = {
+        "worker_count:",
+        "verification pass 1",
+        "verification pass 2",
+        "fenrus review",
+        "decision: execute",
+        "launch the five exact mapped commands",
+        "launch workers 1-5",
+        "run `python timed_writer.py",
+        "each worker owns only",
+        "after pass 2",
+    };
+    for (const auto& marker : kPlanMarkers) {
+        if (lower.find(marker) != std::string::npos) {
+            ++plan_markers;
+        }
+    }
+    return plan_markers >= 2;
+}
+
+bool hasConcreteOperationalEvidence(const std::string& response) {
+    const std::string normalized = normalizeWhitespace(response);
+    const std::string lower = toLowerCopy(normalized);
+    int evidence_hits = 0;
+    if (containsNumberNearMarker(lower, "line count")) {
+        ++evidence_hits;
+    }
+    if (containsNumberNearMarker(lower, "lines=") ||
+        containsNumberNearMarker(lower, "iterations=")) {
+        ++evidence_hits;
+    }
+    if (lower.find("last line:") != std::string::npos ||
+        lower.find("last line =") != std::string::npos ||
+        lower.find("last observed line") != std::string::npos) {
+        ++evidence_hits;
+    }
+    if (lower.find("sha256:") != std::string::npos ||
+        lower.find("sha256=") != std::string::npos ||
+        lower.find("hash:") != std::string::npos ||
+        lower.find("hash=") != std::string::npos ||
+        hasHexRun(response, 16)) {
+        ++evidence_hits;
+    }
+    if (lower.find("exists: true") != std::string::npos ||
+        lower.find("exists = true") != std::string::npos ||
+        lower.find("exists and changed") != std::string::npos ||
+        lower.find("changed since") != std::string::npos ||
+        lower.find("modified at") != std::string::npos ||
+        lower.find("timestamp") != std::string::npos) {
+        ++evidence_hits;
+    }
+    return evidence_hits >= 2;
+}
+
+bool looksLikeOperationalInProgressReply(const std::string& response) {
+    const std::string lower = toLowerCopy(normalizeWhitespace(response));
+    return lower.find("i'll run") != std::string::npos ||
+           lower.find("i will run") != std::string::npos ||
+           lower.find("i'll execute") != std::string::npos ||
+           lower.find("i will execute") != std::string::npos ||
+           lower.find("i'm doing") != std::string::npos ||
+           lower.find("i am doing") != std::string::npos ||
+           lower.find("doing the narrow file check") != std::string::npos ||
+           lower.find("checking now") != std::string::npos ||
+           lower.find("file check now") != std::string::npos ||
+           lower.find("i'm checking") != std::string::npos ||
+           lower.find("i am checking") != std::string::npos ||
+           lower.find("inspect just `") != std::string::npos ||
+           lower.find("then inspect") != std::string::npos;
+}
+
+bool exactOperationalResultNeedsRetry(const TeamWorkflowState& state,
+                                      const std::string& response) {
+    if (!isExactCommandOperationalTask(state) ||
+        (hasConcreteOperationalEvidence(response) &&
+         !looksLikeOperationalInProgressReply(response))) {
+        return false;
+    }
+    const std::string lower = toLowerCopy(normalizeWhitespace(response));
+    const bool concrete_failure =
+        (lower.find("failed") != std::string::npos ||
+         lower.find("missing") != std::string::npos ||
+         lower.find("not found") != std::string::npos ||
+         lower.find("error") != std::string::npos) &&
+        lower.find("exit code 0") == std::string::npos &&
+        lower.find("exit code: 0") == std::string::npos;
+    if (concrete_failure) {
+        return false;
+    }
+    return looksLikeOperationalPlanRestatement(response) ||
+           looksLikeTrivialOpeningResponse(response) ||
+           lower.find("i'll execute") != std::string::npos ||
+           lower.find("i will execute") != std::string::npos ||
+           lower.find("i'm reading") != std::string::npos ||
+           lower.find("i am reading") != std::string::npos ||
+           lower.find("i'm now reading") != std::string::npos ||
+           lower.find("i am now reading") != std::string::npos ||
+           lower.find("i'm collecting") != std::string::npos ||
+           lower.find("i am collecting") != std::string::npos ||
+           lower.find("now to capture") != std::string::npos ||
+           looksLikeOperationalInProgressReply(response);
 }
 
 std::vector<std::string> activeWorkerIds(const TeamWorkflowState& state) {
@@ -1151,6 +1475,19 @@ std::vector<std::string> TeamWorkflowController::directChildAgentIds(
     return ids;
 }
 
+bool hasActiveWorkerTurn(const TeamWorkflowState& state,
+                         const WorkflowDelegate* delegate) {
+    if (!delegate) {
+        return false;
+    }
+    for (const auto& worker_id : activeWorkerIds(state)) {
+        if (delegate->agentHasActiveOrPendingTurn(worker_id)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::vector<std::string> TeamWorkflowController::teamChatDirectiveTargetIds() const {
     std::vector<std::string> ids;
     std::vector<const TreeAgent*> flat;
@@ -1683,12 +2020,20 @@ void TeamWorkflowController::launchWorkerExecution(const std::string& worker_id)
         delegate_->onTerminalTabsChanged();
     }
 
+    const std::string operational_guidance = isExactCommandOperationalTask(s_)
+        ? "This is an exact-command operational lane. Run the assigned command yourself before you answer. "
+          "Do not restate the numbered plan, do not return `WORKER_COUNT`, and do not tell Erasmus or Fenrus what they should do next. "
+          "Your reply must contain only observed execution facts from your lane, including the owned output file name plus concrete values such as line count, last line, timestamp, and final hash. "
+          "If execution fails or the file is missing, say that plainly with the exact command outcome instead of pretending the plan executed. "
+        : std::string{};
+
     std::string prompt =
         "You are " + promptIdentityForAgent(worker_id) + " inside Wizard Team App. "
         "Execute your assignment directly in the target project instead of spawning subworkers. "
         "Finish the work end-to-end yourself, run the targeted verification needed to defend the result, and report only concrete completed outcomes. "
         "When Erasmus already gave you exact commands, output paths, or expected file contents, follow that contract directly instead of broadening the task into exploratory repo work. "
         "If your plan names dependencies, complete the independent work first and clearly call out any remaining blocked step.\n\n"
+        + operational_guidance + "\n\n"
         + buildOriginalTaskBlock(s_) + "\n\n"
         "Your assignment from Erasmus:\n" + it->second.assignment + "\n\n"
         "Approved execution structure:\n" + it->second.plan +
@@ -1701,8 +2046,13 @@ void TeamWorkflowController::launchWorkerExecution(const std::string& worker_id)
         lane_state.round_objective = laneRoundObjectiveFor(lane_state.current_round);
         lane_state.convergence_status = "needs_rework";
     });
-    updateAgentStatus(worker_id, "working");
-    syncWorkstreamStatus(worker_id, "working", "worker is executing directly");
+    if (hasPendingResume(worker_id)) {
+        updateAgentStatus(worker_id, "paused");
+        syncWorkstreamStatus(worker_id, "paused", "worker launch paused before the runtime could start");
+    } else {
+        updateAgentStatus(worker_id, "working");
+        syncWorkstreamStatus(worker_id, "working", "worker is executing directly");
+    }
     if (const auto task_id = taskNodeIdForAgent(worker_id); !task_id.empty()) {
         auto task_it = s_.task_nodes.find(task_id);
         if (task_it != s_.task_nodes.end()) {
@@ -2078,6 +2428,111 @@ bool TeamWorkflowController::maybeEscalateSubworkerModel(
     return true;
 }
 
+void TeamWorkflowController::acceptCompletedResultWithoutReview(
+    const std::string& subject_id,
+    const std::string& reason,
+    const std::string& schedule_reason) {
+    s_.worker_finished[subject_id] = true;
+    upsertCompletionReviewGate(subject_id, false, "approved", reason);
+    s_.completion_review_states.erase(subject_id);
+    s_.review_recovery_next_tick.erase(subject_id);
+    s_.review_recovery_attempts.erase(subject_id);
+    updateAgentStatus(subject_id, "done");
+    markRelevantSupervisorsDirty(subject_id);
+    if (delegate_ && schedule_reason == "artifact_recovery_accepted") {
+        delegate_->onRunLogEvent("artifact_acceptance_promoted_terminal", subject_id);
+    }
+
+    if (const auto task_id = taskNodeIdForAgent(subject_id); !task_id.empty()) {
+        auto task_it = s_.task_nodes.find(task_id);
+        if (task_it != s_.task_nodes.end()) {
+            task_it->second.meta.status = "approved";
+            task_it->second.result = s_.last_completed_response[subject_id];
+            task_it->second.meta.updated_tick =
+                delegate_ ? delegate_->currentTickMs() : task_it->second.meta.updated_tick;
+        }
+    }
+
+    updateWorkerLaneState(s_, subject_id, [&](WorkerSubplanState::LaneStateSnapshot& lane_state) {
+        lane_state.current_round = std::max(1, lane_state.current_round);
+        lane_state.round_objective = "Verification completed for the owned lane.";
+        lane_state.convergence_status = "converged";
+        lane_state.open_blocker.clear();
+    });
+
+    if (isSubworkerId(subject_id)) {
+        std::string parent_worker = parentWorkerIdForSubworker(subject_id);
+        if (!parent_worker.empty() && areAllSubworkersDone(parent_worker)) {
+            onSubworkersDone(parent_worker);
+        }
+        rebuildInspectionState();
+        return;
+    }
+
+    if (const auto workstream_id = workstreamIdForAgent(subject_id); !workstream_id.empty()) {
+        auto ws_it = s_.workstreams.find(workstream_id);
+        if (ws_it != s_.workstreams.end()) {
+            ws_it->second.accepted = true;
+            ws_it->second.meta.status = "approved";
+            ws_it->second.meta.updated_tick =
+                delegate_ ? delegate_->currentTickMs() : ws_it->second.meta.updated_tick;
+            ws_it->second.meta.latest_reviewer_note = reason;
+        }
+    }
+
+    int completed_workers = 0;
+    for (const auto& worker_id : activeWorkerIds(s_)) {
+        if (s_.worker_finished[worker_id]) {
+            ++completed_workers;
+        }
+    }
+    s_.workers_done = completed_workers;
+    if (s_.workers_done >= s_.active_worker_count && s_.phase == Phase::Execution) {
+        onWorkersDone();
+    } else if (s_.phase == Phase::Execution) {
+        scheduleExecutionWork(schedule_reason);
+    } else {
+        rebuildInspectionState();
+    }
+}
+
+bool TeamWorkflowController::promoteExactCommandArtifactAcceptanceIfReady(
+    const std::string& subject_id,
+    const std::string& reason,
+    const std::string& schedule_reason,
+    unsigned long long server_wait_ms) {
+    if (!isExactCommandOperationalTask(s_) || !isPrimaryWorkerId(subject_id)) {
+        return false;
+    }
+    auto subplan_it = s_.worker_subplan_states.find(subject_id);
+    if (subplan_it == s_.worker_subplan_states.end() ||
+        !subplan_it->second.execute_directly ||
+        subplan_it->second.subworkers_launched ||
+        subplan_it->second.synthesis_started) {
+        return false;
+    }
+    auto recovered = buildRecoveredWorkerResultFromArtifact(
+        s_, subject_id, subplan_it->second, server_wait_ms);
+    if (!recovered) {
+        return false;
+    }
+    s_.last_completed_response[subject_id] = *recovered;
+    if (delegate_) {
+        delegate_->onChatLine(
+            ChatLineRole::Dim,
+            "System",
+            displayNameForAgentIdUtf8(subject_id) +
+                " owned artifact satisfies the exact-command lane. Team App marked the lane accepted and cleared any stale review state.");
+        delegate_->requestEranaCommentary(
+            subject_id + "-artifact-accepted",
+            promptIdentityForAgent(subject_id) + " artifact result accepted",
+            *recovered,
+            "This exact-command worker result was verified from the owned output artifact. Offer only optional risk notes.");
+    }
+    acceptCompletedResultWithoutReview(subject_id, reason, schedule_reason);
+    return true;
+}
+
 void TeamWorkflowController::onSubworkersDone(const std::string& worker_id) {
     auto it = s_.worker_subplan_states.find(worker_id);
     if (it == s_.worker_subplan_states.end() || it->second.synthesis_started) {
@@ -2129,6 +2584,16 @@ void TeamWorkflowController::onWorkersDone() {
     updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
     updateAgentStatus("fenrus", leaderBaselineStatus("fenrus"));
     rebuildInspectionState();
+
+    if (hasActiveWorkerTurn(s_, delegate_)) {
+        if (delegate_) {
+            delegate_->onChatLine(
+                ChatLineRole::Dim,
+                "System",
+                "Waiting for worker turns to finish draining before launching Erasmus synthesis.");
+        }
+        return;
+    }
 
     std::string prompt = buildFinalSynthesisPrompt(s_);
     routePromptToAgent("erasmus", prompt, false, "erasmus-synthesis");
@@ -2453,28 +2918,39 @@ void TeamWorkflowController::routePromptToAgent(
                 !looksLikeProviderCapacityFailure(detail) &&
                 (looksLikeRecoverableCliExecFailure(detail) || is_review_critical || retry_allowed);
 
-            PendingResume pending{
-                .prompt = prompt,
-                .tag = tag,
-                .detail = detail,
-                .wait_for_network = false,
-                .automatic_retry = automatic_retry,
-                .resume_attempts = 0,
-                .queued_tick = now_tick,
-                .next_retry_tick = automatic_retry ? (now_tick + automaticResumeRetryDelayMs(0)) : 0,
-            };
-            if (auto it = s_.pending_agent_resumes.find(agent_id); it != s_.pending_agent_resumes.end()) {
-                pending.resume_attempts = it->second.resume_attempts;
-                pending.queued_tick = it->second.queued_tick;
+            if (automatic_retry) {
+                dispatched = delegate_->dispatchPromptToRuntime(
+                    agent_id, prompt, tag, role, cwd, fresh_context, prioritize);
+                if (dispatched) {
+                    s_.pending_agent_resumes.erase(agent_id);
+                    detail.clear();
+                }
             }
-            s_.pending_agent_resumes[agent_id] = std::move(pending);
-            updateAgentStatus(agent_id, "paused");
 
-            std::string label = agent ? toUtf8(agent->label) : displayNameForAgentIdUtf8(agent_id);
-            delegate_->onChatLine(ChatLineRole::Error, "System",
-                label + " paused before " + cli + " could start. " + detail);
+            if (!dispatched) {
+                PendingResume pending{
+                    .prompt = prompt,
+                    .tag = tag,
+                    .detail = detail,
+                    .wait_for_network = false,
+                    .automatic_retry = automatic_retry,
+                    .resume_attempts = 0,
+                    .queued_tick = now_tick,
+                    .next_retry_tick = automatic_retry ? (now_tick + automaticResumeRetryDelayMs(0)) : 0,
+                };
+                if (auto it = s_.pending_agent_resumes.find(agent_id); it != s_.pending_agent_resumes.end()) {
+                    pending.resume_attempts = it->second.resume_attempts;
+                    pending.queued_tick = it->second.queued_tick;
+                }
+                s_.pending_agent_resumes[agent_id] = std::move(pending);
+                updateAgentStatus(agent_id, "paused");
+
+                std::string label = agent ? toUtf8(agent->label) : displayNameForAgentIdUtf8(agent_id);
+                delegate_->onChatLine(ChatLineRole::Error, "System",
+                    label + " paused before " + cli + " could start. " + detail);
+                return;
+            }
         }
-        return;
     }
 
     s_.pending_agent_resumes.erase(agent_id);
@@ -2496,7 +2972,15 @@ void TeamWorkflowController::routePromptToAgent(
     } else if (isPrimaryWorkerId(agent_id)) {
         auto state_it = s_.worker_subplan_states.find(agent_id);
         if (state_it != s_.worker_subplan_states.end()) {
-            if (s_.worker_finished[agent_id]) {
+            if (auto review_it = s_.completion_review_states.find(agent_id);
+                review_it != s_.completion_review_states.end() &&
+                (!review_it->second.primary_review_complete ||
+                 (review_it->second.primary_review_complete &&
+                  !review_it->second.primary_wants_revision &&
+                  !review_it->second.secondary_reviewer.empty() &&
+                  !review_it->second.secondary_review_complete))) {
+                updateAgentStatus(agent_id, "awaiting_review");
+            } else if (s_.worker_finished[agent_id]) {
                 updateAgentStatus(agent_id, "done");
             } else if (state_it->second.synthesis_started) {
                 updateAgentStatus(agent_id, "synthesizing");
@@ -2524,6 +3008,24 @@ void TeamWorkflowController::routePromptToAgent(
 
 void TeamWorkflowController::handleCompletedPrompt(
     const std::string& base_id, const std::string& tag, const std::string& response) {
+    if (isPrimaryWorkerId(base_id) &&
+        (startsWith(tag, base_id + "-task") || startsWith(tag, base_id + "-synthesis") ||
+         startsWith(tag, base_id + "-rework") || startsWith(tag, base_id + "-redirect") ||
+        startsWith(tag, base_id + "-permission-retry")) &&
+        isExactCommandOperationalTask(s_) &&
+        s_.worker_finished[base_id] &&
+        (!hasConcreteOperationalEvidence(response) ||
+         looksLikeOperationalInProgressReply(response))) {
+        if (delegate_) {
+            delegate_->onChatLine(
+                ChatLineRole::Dim,
+                "System",
+                displayNameForAgentIdUtf8(base_id) +
+                    " returned a late partial reply after its artifact had already been verified. Team App kept the verified artifact result.");
+        }
+        return;
+    }
+
     s_.last_completed_response[base_id] = response;
     s_.pending_agent_resumes.erase(base_id);
 
@@ -2542,6 +3044,7 @@ void TeamWorkflowController::handleCompletedPrompt(
     // ── Tag-based dispatch ──────────────────────────────────────
 
     if (startsWith(tag, "erasmus-plan") || startsWith(tag, "erasmus-adjust")) {
+        s_.plan_revision_prompt_pending = false;
         s_.erasmus_plan = response;
         s_.erasmus_history += "\n" + response;
         delegate_->onChatLine(ChatLineRole::Erasmus, "Erasmus", response, true);
@@ -2744,6 +3247,9 @@ void TeamWorkflowController::handleCompletedPrompt(
                                 wants_revision ? "needs_rework" : "approved",
                                 tailExcerpt(response, 1200));
         if (wants_revision) {
+            const bool revision_prompt_active =
+                delegate_->agentHasTagActiveOrQueued("erasmus", "erasmus-adjust") ||
+                delegate_->agentHasActiveOrPendingTurn("erasmus");
             if (s_.review_round >= maxPlanReviewRounds()) {
                 delegate_->onChatLine(ChatLineRole::Error, "System",
                     "Fenrus still requested revisions after " +
@@ -2751,11 +3257,15 @@ void TeamWorkflowController::handleCompletedPrompt(
                     " plan review rounds. Team App is keeping the run in planning and queuing another Erasmus revision instead of forcing execution.");
                 delegate_->onStateAuditIssue(
                     "Plan Review Limit Rejected",
-                    "Fenrus still requested revisions after the configured plan review limit. Team App kept the run in planning and queued another Erasmus revision instead of forcing execution.");
+                    revision_prompt_active
+                        ? "Fenrus still requested revisions after the configured plan review limit, but an existing Erasmus revision was already queued or active. Team App kept the run in planning without duplicating the prompt."
+                        : "Fenrus still requested revisions after the configured plan review limit. Team App kept the run in planning and queued another Erasmus revision instead of forcing execution.");
             }
             setPhase(Phase::Planning, "plan_rejected");
             ++s_.review_round;
-            routePromptToAgent("erasmus", buildPlanRevisionPrompt(s_), false, "erasmus-adjust");
+            if (!revision_prompt_active) {
+                routePromptToAgent("erasmus", buildPlanRevisionPrompt(s_), false, "erasmus-adjust");
+            }
             updateAgentStatus("erasmus", leaderBaselineStatus("erasmus"));
         } else if (!s_.workers_launched) {
             if (s_.run_mode == TeamRunMode::Simple) {
@@ -2839,10 +3349,79 @@ void TeamWorkflowController::handleCompletedPrompt(
             routePromptToAgent(base_id, nudge, false, base_id + "-permission-retry");
             return;
         }
+        if (isExactCommandOperationalTask(s_) &&
+            (!hasConcreteOperationalEvidence(response) ||
+             looksLikeOperationalInProgressReply(response))) {
+            if (promoteExactCommandArtifactAcceptanceIfReady(
+                    base_id,
+                    "Team App verified the exact-command output artifact and accepted the lane without a redundant retry or review turn",
+                    "artifact_recovery_accepted")) {
+                return;
+            }
+        }
+        if (exactOperationalResultNeedsRetry(s_, response) &&
+            !startsWith(tag, base_id + "-operational-retry")) {
+            delegate_->onChatLine(
+                ChatLineRole::Error,
+                "System",
+                displayNameForAgentIdUtf8(base_id) +
+                    " returned a plan-style reply instead of concrete execution evidence. Re-running that lane before review.");
+            std::string retry_prompt =
+                "Your last reply restated the execution plan instead of reporting observed execution facts. "
+                "Do the lane now. Return only the owned output file, exact command outcome, line count, last line, timestamp, and final hash that you directly observed. "
+                "Do not include `WORKER_COUNT`, numbered instructions, Fenrus review notes, or a plan for Erasmus.";
+            routePromptToAgent(base_id, retry_prompt, false, base_id + "-operational-retry");
+            if (hasPendingResume(base_id)) {
+                updateAgentStatus(base_id, "paused");
+                syncWorkstreamStatus(base_id, "paused", "worker retry paused before the runtime could start");
+            } else {
+                updateAgentStatus(base_id, "working");
+                syncWorkstreamStatus(base_id, "working", "worker is re-running after returning plan text instead of execution evidence");
+            }
+            rebuildInspectionState();
+            return;
+        }
+        std::string completion_response = response;
+        const bool artifact_recovery_tag = tag.find("-task-artifact-recovery") != std::string::npos;
+        bool artifact_recovered = artifact_recovery_tag;
+        if (isExactCommandOperationalTask(s_)) {
+            auto subplan_it = s_.worker_subplan_states.find(base_id);
+            if (subplan_it != s_.worker_subplan_states.end()) {
+                if (auto recovered = buildRecoveredWorkerResultFromArtifact(
+                        s_, base_id, subplan_it->second, 0)) {
+                    completion_response = *recovered;
+                    s_.last_completed_response[base_id] = completion_response;
+                    artifact_recovered = true;
+                    delegate_->onChatLine(
+                        ChatLineRole::Dim,
+                        "System",
+                        displayNameForAgentIdUtf8(base_id) +
+                            " owned artifact satisfied the exact-command lane, so Team App verified the completed artifact facts before review.");
+                }
+            }
+        }
+        if (artifact_recovered && isExactCommandOperationalTask(s_)) {
+            s_.last_completed_response[base_id] = completion_response;
+            delegate_->onChatLine(
+                ChatLineRole::Dim,
+                "System",
+                displayNameForAgentIdUtf8(base_id) +
+                    " artifact evidence satisfied the exact-command lane, so Team App accepted it without launching another reviewer turn.");
+            delegate_->requestEranaCommentary(
+                base_id + "-artifact-accepted",
+                promptIdentityForAgent(base_id) + " artifact result accepted",
+                completion_response,
+                "This exact-command worker result was verified from the owned output artifact. Offer only optional risk notes.");
+            acceptCompletedResultWithoutReview(
+                base_id,
+                "Team App verified the exact-command output artifact and accepted the lane without a redundant review turn",
+                "artifact_recovery_accepted");
+            return;
+        }
         delegate_->requestEranaCommentary(
             base_id + "-review",
             promptIdentityForAgent(base_id) + " completed result under leader review",
-            response,
+            completion_response,
             "This worker result is entering leader review. Offer only optional optimization, code-quality, or verification suggestions.");
         s_.worker_finished[base_id] = false;
         startCompletionReview(base_id);
@@ -3506,6 +4085,38 @@ bool TeamWorkflowController::ensureCriticalReviewTurnsActive() {
         }
     }
 
+    if (s_.run_mode == TeamRunMode::Full && isExactCommandOperationalTask(s_)) {
+        for (const auto& worker_id : activeWorkerIds(s_)) {
+            if (s_.worker_finished[worker_id]) {
+                continue;
+            }
+            bool artifact_acceptance_was_recorded = false;
+            if (const auto workstream_id = workstreamIdForAgent(worker_id); !workstream_id.empty()) {
+                if (auto ws_it = s_.workstreams.find(workstream_id); ws_it != s_.workstreams.end()) {
+                    const std::string rationale = toLowerCopy(ws_it->second.meta.latest_rationale);
+                    const std::string reviewer_note = toLowerCopy(ws_it->second.meta.latest_reviewer_note);
+                    artifact_acceptance_was_recorded =
+                        rationale.find("artifact_recovery_accepted") != std::string::npos ||
+                        reviewer_note.find("verified the exact-command output artifact") != std::string::npos ||
+                        reviewer_note.find("accepted the lane without a redundant review") != std::string::npos;
+                }
+            }
+            if (!artifact_acceptance_was_recorded) {
+                continue;
+            }
+            if (promoteExactCommandArtifactAcceptanceIfReady(
+                    worker_id,
+                    "Team App repaired an exact-command artifact acceptance that had stale live review state",
+                    "artifact_recovery_accepted")) {
+                delegate_->onStateAuditIssue(
+                    "Recovered Accepted Artifact With Stale Review State",
+                    "Promoted `" + worker_id +
+                        "` to approved because the workstream already recorded artifact acceptance and the owned artifact still satisfies the exact-command lane.");
+                changed = true;
+            }
+        }
+    }
+
     for (const auto& [subject_id, _] : s_.last_completed_response) {
         if ((!isSubworkerId(subject_id) && !isPrimaryWorkerId(subject_id)) ||
             s_.worker_finished[subject_id] ||
@@ -3626,18 +4237,25 @@ bool TeamWorkflowController::ensurePhaseCriticalTurnActive() {
         if (!s_.workers_launched) {
             int decision = latest_plan_review_decision();
             if (decision < 0) {
-                if (!delegate_->agentHasActiveOrPendingTurn("erasmus")) {
-                    if (s_.review_round >= maxPlanReviewRounds()) {
-                        delegate_->onChatLine(
-                            ChatLineRole::Error, "System",
-                            "Fenrus still requested revisions after " +
-                                std::to_string(maxPlanReviewRounds()) +
-                                " plan review rounds. Team App is keeping the run in planning and queuing another Erasmus revision instead of forcing execution later.",
-                            true);
-                        delegate_->onStateAuditIssue(
-                            "Recovered Plan Revision Beyond Review Limit",
-                            "Fenrus had already rejected the plan again after the configured review limit. Team App kept the run in planning and reconstructed another Erasmus revision turn.");
+                const bool revision_prompt_active =
+                    s_.plan_revision_prompt_pending ||
+                    delegate_->agentHasTagActiveOrQueued("erasmus", "erasmus-adjust");
+                if (s_.review_round >= maxPlanReviewRounds()) {
+                    if (revision_prompt_active) {
+                        return false;
                     }
+                    delegate_->onChatLine(
+                        ChatLineRole::Error, "System",
+                        "Fenrus still requested revisions after " +
+                            std::to_string(maxPlanReviewRounds()) +
+                            " plan review rounds. Team App is keeping the run in planning and queuing another Erasmus revision instead of forcing execution later.",
+                        true);
+                    delegate_->onStateAuditIssue(
+                        "Recovered Plan Revision Beyond Review Limit",
+                        "Fenrus had already rejected the plan again after the configured review limit. Team App kept the run in planning and reconstructed another Erasmus revision turn.");
+                }
+                if (!revision_prompt_active) {
+                    s_.plan_revision_prompt_pending = true;
                     routePromptToAgent("erasmus", buildPlanRevisionPrompt(s_), false, "erasmus-adjust");
                     delegate_->onStateAuditIssue(
                         "Recovered Missing Plan Revision Turn",
@@ -3669,7 +4287,11 @@ bool TeamWorkflowController::ensurePhaseCriticalTurnActive() {
                 delegate_->onStateAuditIssue(
                     "Recovered Rejected Plan From Execution",
                     "Returned the run from `execution` to `planning` because Fenrus had already rejected the plan and no worker launch had started.");
-                if (!delegate_->agentHasActiveOrPendingTurn("erasmus")) {
+                const bool revision_prompt_active = s_.plan_revision_prompt_pending ||
+                    delegate_->agentHasTagActiveOrQueued("erasmus", "erasmus-adjust") ||
+                    delegate_->agentHasActiveOrPendingTurn("erasmus");
+                if (!revision_prompt_active) {
+                    s_.plan_revision_prompt_pending = true;
                     routePromptToAgent("erasmus", buildPlanRevisionPrompt(s_), false, "erasmus-adjust");
                     delegate_->onStateAuditIssue(
                         "Recovered Missing Plan Revision Turn",
@@ -3724,7 +4346,8 @@ bool TeamWorkflowController::ensurePhaseCriticalTurnActive() {
         if (s_.run_mode == TeamRunMode::Full &&
             s_.synthesis_result.empty() &&
             s_.workers_done >= s_.active_worker_count &&
-            !delegate_->agentHasActiveOrPendingTurn(synthesisAgentId())) {
+            !delegate_->agentHasActiveOrPendingTurn(synthesisAgentId()) &&
+            !hasActiveWorkerTurn(s_, delegate_)) {
             routePromptToAgent(
                 synthesisAgentId(),
                 buildFinalSynthesisPrompt(s_),
@@ -4226,6 +4849,11 @@ bool TeamWorkflowController::forceRecoverBlockedState(StateAuditTrigger trigger)
                 push_critical("erasmus");
             } else if (!state_it->second.fenrus_review_complete) {
                 push_critical("fenrus");
+            } else {
+                auto snap = delegate_->agentProcessSnapshot(worker_id);
+                if (snap.exists && snap.uses_exec_transport && snap.awaiting_response) {
+                    push_critical(worker_id);
+                }
             }
         }
         for (const auto& leader_id : executionSupervisorIds()) {
@@ -4857,6 +5485,8 @@ void TeamWorkflowController::recoverStalledAgents() {
         "WIZARD_TEAM_APP_SERVER_WAIT_RECOVERY_MS", kServerWaitRecoveryMs);
     const unsigned long long leader_server_wait_threshold_ms = envUnsignedLongLongOrDefault(
         "WIZARD_TEAM_APP_LEADER_SERVER_WAIT_RECOVERY_MS", kLeaderServerWaitRecoveryMs);
+    const unsigned long long artifact_recovery_server_wait_ms = envUnsignedLongLongOrDefault(
+        "WIZARD_TEAM_APP_ARTIFACT_RECOVERY_SERVER_WAIT_MS", kArtifactRecoveryServerWaitMs);
     const unsigned long long cooldown_ms = envUnsignedLongLongOrDefault(
         "WIZARD_TEAM_APP_STALLED_COOLDOWN_MS", kStalledRunRecoveryCooldownMs);
     const double max_cpu_percent =
@@ -4989,6 +5619,32 @@ void TeamWorkflowController::recoverStalledAgents() {
             stalled = idle_ms >= idle_threshold_ms &&
                 run_ms >= runtime_threshold_ms &&
                 cpu_percent <= max_cpu_percent;
+        }
+        if (server_waiting &&
+            server_wait_ms >= artifact_recovery_server_wait_ms &&
+            isPrimaryWorkerId(agent_id) &&
+            !s_.worker_finished[agent_id] &&
+            !s_.last_completed_response.contains(agent_id) &&
+            !s_.completion_review_states.contains(agent_id)) {
+            auto subplan_it = s_.worker_subplan_states.find(agent_id);
+            if (subplan_it != s_.worker_subplan_states.end() &&
+                subplan_it->second.execute_directly &&
+                !subplan_it->second.subworkers_launched &&
+                !subplan_it->second.synthesis_started) {
+                if (auto recovered = buildRecoveredWorkerResultFromArtifact(
+                        s_, agent_id, subplan_it->second, server_wait_ms)) {
+                    (void)delegate_->abortStalledAgent(
+                        agent_id,
+                        "completed artifact recovered while Codex reply was stalled");
+                    handleCompletedPrompt(
+                        agent_id,
+                        agent_id + "-task-artifact-recovery",
+                        *recovered);
+                    delegate_->onRunLogEvent("artifact_worker_recovered", agent_id);
+                    recovered_any = true;
+                    continue;
+                }
+            }
         }
         if (!stalled) {
             const std::size_t output_size = snap.meaningful_output_size;

@@ -45,4 +45,21 @@ TEST(TaskProjectPathTest, FallsBackToSavedParentAndUpgradesToChildIfPresent) {
     std::filesystem::remove_all(root, ec);
 }
 
+TEST(TaskProjectPathTest, PreservesExactWorkOnlyInDirectoryInsideRepo) {
+    const std::filesystem::path root = makeTempRoot("work_only_in");
+    const std::filesystem::path repo = root / "Wizard_Erasmus";
+    const std::filesystem::path project = repo / "fixtures" / "bounded_task";
+    std::filesystem::create_directories(project);
+    std::filesystem::create_directories(repo / ".git");
+
+    const std::string task =
+        "Work only in: " + project.string() + "\n\n"
+        "Operational coordination only.";
+
+    EXPECT_EQ(team_app::inferTaskProjectPath(task), project.lexically_normal().string());
+
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+}
+
 } // namespace

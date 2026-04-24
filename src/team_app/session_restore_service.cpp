@@ -33,6 +33,11 @@ constexpr std::string_view kRepairableSidecarKeys[] = {
     "processes",
 };
 
+std::string utf8PathString(const std::filesystem::path& path) {
+    const std::u8string value = path.u8string();
+    return std::string(value.begin(), value.end());
+}
+
 json sanitizeJsonForDump(const json& value);
 std::optional<json> readJsonFile(const std::filesystem::path& path);
 bool isNonIdlePhaseLabel(std::string_view value);
@@ -569,7 +574,7 @@ void attachSidecarRef(json& sidecars,
                       const std::filesystem::path& path,
                       const json& payload) {
     sidecars[std::string(key)] = json{
-        {"path", path.u8string()},
+        {"path", utf8PathString(path)},
         {"items", payload.is_array() ? payload.size() : 0},
         {"bytes", sanitizeJsonForDump(payload).dump().size()},
     };
@@ -608,7 +613,7 @@ bool repairMissingRestoreMainFile(const std::filesystem::path& state_path,
             }
         } else {
             payload_sidecars[std::string(key)] = json{
-                {"path", sidecar_path.u8string()},
+                {"path", utf8PathString(sidecar_path)},
                 {"items", 0},
                 {"bytes", 0},
             };
@@ -629,8 +634,8 @@ bool repairMissingRestoreMainFile(const std::filesystem::path& state_path,
     repaired["shutdown_state"] =
         fallback_entry ? fallback_entry->shutdown_state : std::string{};
     repaired["run_artifact_dir"] = fallback_entry && !fallback_entry->run_dir.empty()
-        ? fallback_entry->run_dir.u8string()
-        : state_path.parent_path().u8string();
+        ? utf8PathString(fallback_entry->run_dir)
+        : utf8PathString(state_path.parent_path());
     if (fallback_entry && !fallback_entry->phase.empty() &&
         !isNonIdlePhaseLabel(repaired.value("phase", std::string{}))) {
         repaired["phase"] = fallback_entry->phase;
@@ -1227,7 +1232,7 @@ std::string SessionRestoreService::buildSnapshot(const SnapshotContext& context)
     snap["session_id"] = context.wf.session_id;
     snap["session_title"] = context.wf.session_title;
     snap["window_title"] = context.window_title;
-    snap["team_plan_path"] = context.team_plan_path.u8string();
+    snap["team_plan_path"] = utf8PathString(context.team_plan_path);
     snap["selected_agent"] = context.selected_agent_id;
     snap["selected_terminal_id"] = context.selected_terminal_id;
     snap["terminal_tab_count"] = context.terminal_tab_count;
@@ -1257,18 +1262,18 @@ std::string SessionRestoreService::buildSnapshot(const SnapshotContext& context)
     }
     snap["pending_resume_agents"] = pending_resume_agents;
     snap["automation_prefix"] = context.automation_prefix;
-    snap["artifact_dir"] = context.artifact_dir.u8string();
-    snap["cmd_path"] = context.automation_cmd_path.u8string();
-    snap["resp_path"] = context.automation_resp_path.u8string();
+    snap["artifact_dir"] = utf8PathString(context.artifact_dir);
+    snap["cmd_path"] = utf8PathString(context.automation_cmd_path);
+    snap["resp_path"] = utf8PathString(context.automation_resp_path);
     {
         std::error_code bec;
         snap["beacon_path"] =
-            (std::filesystem::temp_directory_path(bec) / "wizard_team_app" / "active_instances.json")
-                .u8string();
+            utf8PathString(std::filesystem::temp_directory_path(bec) /
+                           "wizard_team_app" / "active_instances.json");
     }
-    snap["run_artifact_dir"] = context.run_artifact_dir.u8string();
-    snap["run_log_path"] = context.run_log_path.u8string();
-    snap["restore_state_path"] = context.restore_state_path.u8string();
+    snap["run_artifact_dir"] = utf8PathString(context.run_artifact_dir);
+    snap["run_log_path"] = utf8PathString(context.run_log_path);
+    snap["restore_state_path"] = utf8PathString(context.restore_state_path);
     snap["session_id"] = context.wf.session_id;
     snap["session_id_display"] = compactSessionIdDisplay(context.wf.session_id);
     snap["shutdown_reason"] = context.wf.shutdown_reason;
@@ -1377,8 +1382,8 @@ std::string SessionRestoreService::buildSnapshot(const SnapshotContext& context)
     json recent = json::array();
     for (const auto& entry : context.wf.recent_restore_entries) {
         recent.push_back({
-            {"state_path", entry.state_path.u8string()},
-            {"run_dir", entry.run_dir.u8string()},
+            {"state_path", utf8PathString(entry.state_path)},
+            {"run_dir", utf8PathString(entry.run_dir)},
             {"session_id", entry.session_id},
             {"session_id_display", compactSessionIdDisplay(entry.session_id)},
             {"session_title", entry.session_title},
@@ -1667,6 +1672,7 @@ std::optional<SessionRestoreService::RestoreData> SessionRestoreService::loadRes
     wf.workers_done = payload.value("workers_done", 0);
     wf.workers_errored = payload.value("workers_errored", 0);
     wf.plan_review_pending = payload.value("plan_review_pending", false);
+    wf.plan_revision_prompt_pending = payload.value("plan_revision_prompt_pending", false);
     wf.mcp_status = payload.value("mcp_status", std::string{"not_checked"});
     wf.mcp_detail = payload.value("mcp_detail", std::string{});
     wf.trust_status = payload.value("trust_status", std::string{"not_checked"});
@@ -2752,6 +2758,7 @@ json SessionRestoreService::buildRestorableSessionState(const PersistContext& co
                {"workers_done", context.wf.workers_done},
                {"workers_errored", context.wf.workers_errored},
                {"plan_review_pending", context.wf.plan_review_pending},
+               {"plan_revision_prompt_pending", context.wf.plan_revision_prompt_pending},
                {"erasmus_plan", sanitizeUtf8(context.wf.erasmus_plan)},
                {"erasmus_history", sanitizeUtf8(context.wf.erasmus_history)},
                {"fenrus_history", sanitizeUtf8(context.wf.fenrus_history)},
@@ -2780,8 +2787,8 @@ json SessionRestoreService::buildRestorableSessionState(const PersistContext& co
                     : std::string("default")},
                {"fenrus_launcher_follows_shared_profile",
                 context.fenrus_launcher_follows_shared_profile},
-               {"run_artifact_dir", context.run_artifact_dir.u8string()},
-               {"restore_state_path", context.restore_state_path.u8string()},
+               {"run_artifact_dir", utf8PathString(context.run_artifact_dir)},
+               {"restore_state_path", utf8PathString(context.restore_state_path)},
                {"token_metrics",
                 json{{"total_agent_calls", context.wf.token_metrics.total_agent_calls},
                      {"preprocessed_calls", context.wf.token_metrics.preprocessed_calls},
@@ -3080,6 +3087,11 @@ void SessionRestoreService::writeRestorableSessionState(const PersistWriteContex
         json main_state = state;
         json sidecars = json::object();
 
+        // Keep the hot liveness flags anchored to the live workflow snapshot even if
+        // an upstream state transform omitted them from the serialized object.
+        main_state["plan_review_pending"] = context.wf.plan_review_pending;
+        main_state["plan_revision_prompt_pending"] = context.wf.plan_revision_prompt_pending;
+
         const auto move_sidecar_payload = [&](std::string_view key) -> json {
             json payload = json();
             auto it = main_state.find(std::string(key));
@@ -3140,7 +3152,8 @@ void SessionRestoreService::writeRestorableSessionState(const PersistWriteContex
                                 "oversight_round",
                                 "workers_done",
                                 "workers_errored",
-                                "plan_review_pending"}) {
+                                "plan_review_pending",
+                                "plan_revision_prompt_pending"}) {
             auto it = main_state.find(key);
             if (it == main_state.end()) {
                 continue;
@@ -3236,8 +3249,8 @@ void SessionRestoreService::writeRestorableSessionState(const PersistWriteContex
     }
 
     kept.push_back(json{{"session_id", context.wf.session_id},
-                        {"state_path", archived_state_path.u8string()},
-                        {"run_dir", archived_run_dir.u8string()},
+                        {"state_path", utf8PathString(archived_state_path)},
+                        {"run_dir", utf8PathString(archived_run_dir)},
                         {"session_title", context.wf.session_title},
                         {"task_excerpt", tailExcerpt(context.wf.current_task_utf8, 180)},
                         {"phase",

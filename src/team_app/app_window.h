@@ -98,6 +98,7 @@ public:
                              const std::wstring& title) override;
     std::wstring toWideText(const std::string& text) const override;
     std::string buildSnapshotJson() override;
+    std::string buildLightweightSnapshotJson() override;
     nlohmann::json buildChatSnapshot() const override;
     std::string summaryTextUtf8() const override;
     nlohmann::json buildSessionPreviewSnapshot() const override;
@@ -275,6 +276,7 @@ private:
     void refreshFenrusLauncherUi();
     LaunchProfile buildProfileFromToolbar(bool use_default) const;
     LaunchProfile buildProfileFromToolbarPreset(LaunchPreset preset, bool use_default) const;
+    std::string currentToolbarProfilePayload() const;
     LaunchProfile profileForAgent(const std::string& agent_id) const;
     void syncOverridesWithDefaultLauncher(const LaunchProfile& previous_default);
     void handleSharedLauncherChange(const LaunchProfile& previous_default);
@@ -386,6 +388,7 @@ private:
                                      const std::string& prompt, const std::string& tag);
     bool probeNetworkAvailability() const;
     void monitorConnectivityAndResume();
+    void recoverCompletedOperationalWorkersFromArtifacts();
     int resumePendingAgentPrompts(const std::wstring& trigger_source, bool automatic_only);
     void showRecentRestoreMenu();
     bool restoreSessionFromPath(const std::filesystem::path& path, bool interactive_request);
@@ -457,6 +460,7 @@ private:
 
     void initAutomation();
     void pollAutomation();
+    bool automationCommandPending() const;
     void shutdownAutomation();
     void writeBeaconFile();
     void cleanupAutomationArtifactsOnExit();
@@ -574,6 +578,7 @@ private:
     std::wstring terminal_last_rendered_meta_text_;
     bool terminal_last_rendered_truncated_ = false;
     bool terminal_last_rendered_show_low_signal_ = false;
+    unsigned long long terminal_last_refresh_tick_ = 0;
     bool chat_display_dirty_ = false;         // deferred rebuild after restore
     bool terminal_show_low_signal_ = false;
     bool ui_trace_enabled_ = false;
@@ -582,9 +587,15 @@ private:
     int user_message_history_index_ = -1;
     std::wstring user_message_history_draft_;
     mutable std::mutex chat_mutex_;
+    unsigned long long chat_generation_ = 0;
     size_t current_session_chat_start_index_ = 0;
     std::string selected_agent_id_;
     std::string selected_terminal_agent_id_;
+    std::string deferred_automation_select_agent_id_;
+    bool deferred_automation_select_switch_to_terminal_ = true;
+    bool deferred_automation_select_posted_ = false;
+    int deferred_automation_tab_index_ = 0;
+    bool deferred_automation_tab_select_posted_ = false;
     std::string restored_terminal_selection_lock_;
     TerminalSelectionSource terminal_selection_source_ = TerminalSelectionSource::Auto;
     bool terminal_execution_autofocus_done_ = false;
@@ -662,6 +673,9 @@ private:
     bool console_runtime_launch_inflight_ = false;
     bool console_inspect_inflight_ = false;
     bool console_selection_sync_inflight_ = false;
+    bool console_profile_sync_pending_ = false;
+    bool console_profile_sync_needed_on_connect_ = false;
+    unsigned long long console_last_profile_sync_retry_tick_ = 0;
     bool console_ui_apply_deferred_for_move_size_ = false;
     bool deferred_startup_complete_ = false;
     std::optional<bool> automation_trust_decision_;
@@ -676,6 +690,7 @@ private:
     bool workflow_state_follow_up_pending_ = false;
     unsigned long long persist_generation_ = 0;
     unsigned long long team_plan_write_generation_ = 0;
+    unsigned long long last_artifact_recovery_tick_ = 0;
 
     struct PendingPersistWrite {
         unsigned long long generation = 0;
@@ -701,6 +716,7 @@ private:
     std::future<nlohmann::json> console_runtime_launch_future_;
     std::future<nlohmann::json> console_selection_sync_future_;
     std::future<nlohmann::json> console_inspect_future_;
+    std::string console_profile_sync_payload_;
     std::string console_selection_sync_agent_id_;
     std::string console_last_selected_agent_id_;
     bool console_selection_sync_switch_to_terminal_ = true;
@@ -741,9 +757,17 @@ private:
     std::string console_chat_rev_;
     std::string console_terminals_rev_;
     std::string console_summary_rev_;
+    std::string console_last_inspect_error_;
+    std::string console_last_inspect_status_;
+    unsigned long long console_last_inspect_result_tick_ = 0;
+    unsigned long long console_last_inspect_start_tick_ = 0;
+    unsigned long long console_last_terminal_sync_request_tick_ = 0;
+    std::string console_last_terminal_sync_agent_id_;
     std::string console_last_applied_profile_payload_;
     std::string console_last_applied_tree_payload_;
     std::string console_last_applied_selection_payload_;
+    mutable unsigned long long chat_snapshot_generation_seen_ = 0;
+    mutable nlohmann::json chat_snapshot_cache_ = nlohmann::json::array();
     mutable std::string shared_session_preview_cache_key_;
     mutable SessionPreview shared_session_preview_cache_;
     mutable nlohmann::json shared_session_preview_json_cache_ = nlohmann::json::object();

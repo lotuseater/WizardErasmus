@@ -268,6 +268,18 @@ std::optional<std::filesystem::path> executableOverridePath(const char* env_name
     return std::nullopt;
 }
 
+bool isKnownCodexSystemWrapperPath(const std::filesystem::path& path) {
+#ifdef _WIN32
+    const std::string normalized =
+        team_app::toLowerCopy(path.lexically_normal().string());
+    return normalized.find("\\.codex\\system-wrapper\\codex.cmd") != std::string::npos ||
+           normalized.find("/.codex/system-wrapper/codex.cmd") != std::string::npos;
+#else
+    (void)path;
+    return false;
+#endif
+}
+
 std::optional<std::filesystem::path> discoverVsCodeCodexExecutable() {
     std::vector<std::filesystem::path> roots;
     if (const char* user_profile = std::getenv("USERPROFILE")) {
@@ -339,14 +351,18 @@ std::optional<std::filesystem::path> discoverCodexCliPathImpl() {
     if (auto direct = searchPathForExecutable(L"codex.exe")) {
         return direct;
     }
+    const auto path_wrapper = searchPathForExecutable(L"codex.cmd");
     if (auto vscode = discoverVsCodeCodexExecutable()) {
         return vscode;
     }
-    if (auto wrapper = searchPathForExecutable(L"codex.cmd")) {
-        return wrapper;
+    if (path_wrapper && !isKnownCodexSystemWrapperPath(*path_wrapper)) {
+        return path_wrapper;
     }
     if (auto dotnet = discoverDotnetCodexWrapper()) {
         return dotnet;
+    }
+    if (path_wrapper) {
+        return path_wrapper;
     }
     return std::nullopt;
 }
@@ -442,6 +458,31 @@ bool needsCmdWrapper(const std::string& command) {
 
 std::string quoteCmdArg(const std::string& arg) {
     return team_app::quoteWindowsArgForCreateProcess(arg);
+}
+
+std::string jsonStringOrCommandArgs(const json& payload, const char* key) {
+    auto it = payload.find(key);
+    if (it == payload.end()) {
+        return {};
+    }
+    if (it->is_string()) {
+        return team_app::trimCopy(it->get<std::string>());
+    }
+    if (!it->is_array()) {
+        return {};
+    }
+    std::vector<std::string> parts;
+    parts.reserve(it->size());
+    for (const auto& item : *it) {
+        if (!item.is_string()) {
+            continue;
+        }
+        const std::string value = team_app::trimCopy(item.get<std::string>());
+        if (!value.empty()) {
+            parts.push_back(value);
+        }
+    }
+    return team_app::joinWindowsCommandArgsForCreateProcess(parts);
 }
 
 std::string readTextFile(const std::filesystem::path& path) {
@@ -720,11 +761,11 @@ LaunchProfile launchProfileFromJson(const json& payload) {
     profile.use_default = payload.value("use_default", profile.use_default);
     profile.follow_default_launcher =
         payload.value("follow_default_launcher", profile.follow_default_launcher);
-    profile.command = payload.value("command", std::string{});
-    profile.args = payload.value("args", std::string{});
-    profile.model = payload.value("model", std::string{});
-    profile.reasoning_effort = payload.value("reasoning_effort", std::string{});
-    profile.cwd = payload.value("cwd", std::string{});
+    profile.command = jsonStringOrCommandArgs(payload, "command");
+    profile.args = jsonStringOrCommandArgs(payload, "args");
+    profile.model = jsonStringOrCommandArgs(payload, "model");
+    profile.reasoning_effort = jsonStringOrCommandArgs(payload, "reasoning_effort");
+    profile.cwd = jsonStringOrCommandArgs(payload, "cwd");
     profile.dangerous_mode = payload.value("dangerous_mode", profile.dangerous_mode);
     profile.interactive_backend = sessionBackendFromName(
         payload.value("interactive_backend", sessionBackendName(profile.interactive_backend)));
@@ -2582,6 +2623,11 @@ std::string AgentProcess::activeTaskTag() const {
         return currentRunTask_->tag;
     }
     return {};
+}
+
+bool AgentProcess::hasActiveOrQueuedTurn() const {
+    std::lock_guard lock(outputMutex);
+    return activeTask_.has_value() || currentRunTask_.has_value() || !queuedTasks_.empty();
 }
 
 bool AgentProcess::hasTagActiveOrQueued(const std::string& tag_prefix) const {

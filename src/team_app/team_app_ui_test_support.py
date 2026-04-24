@@ -238,6 +238,9 @@ class GuiCheckpointRecorder:
             shutil.rmtree(self.root, ignore_errors=True)
             return
 
+        if not success:
+            os.environ["WIZARD_TEAM_APP_KEEP_TEST_ARTIFACTS"] = "1"
+
         if self.root.exists():
             retained = retained_checkpoint_root() / self.prefix / self.test_name
             retained.parent.mkdir(parents=True, exist_ok=True)
@@ -422,6 +425,9 @@ class AutomationClient:
 
     def snapshot(self, timeout: float = SHORT_TIMEOUT) -> dict:
         return self.send("snapshot", timeout=timeout)
+
+    def lightweight_snapshot(self, timeout: float = SHORT_TIMEOUT) -> dict:
+        return self.send("snapshot_light", timeout=timeout)
 
     def inspect(self, *, include_chat: bool = True, include_summary: bool = True,
                 include_terminals: bool = True, timeout: float = SHORT_TIMEOUT) -> dict:

@@ -2,6 +2,7 @@
 
 #include "platform_utils.h"
 #include "team_types.h"
+#include "win_cmdline.h"
 
 #include <algorithm>
 #include <array>
@@ -37,6 +38,43 @@ bool isCodexModelPortable(std::string_view value) {
         value.starts_with("o1") ||
         value.starts_with("o3") ||
         value.starts_with("o4");
+}
+
+bool isKnownCodexSystemWrapperPathPortable(const std::string& path) {
+#ifdef _WIN32
+    const std::string normalized =
+        toLowerCopy(std::filesystem::path(path).lexically_normal().string());
+    return normalized.find("\\.codex\\system-wrapper\\codex.cmd") != std::string::npos ||
+           normalized.find("/.codex/system-wrapper/codex.cmd") != std::string::npos;
+#else
+    (void)path;
+    return false;
+#endif
+}
+
+std::string jsonStringOrCommandArgs(const nlohmann::json& payload, const char* key) {
+    auto it = payload.find(key);
+    if (it == payload.end()) {
+        return {};
+    }
+    if (it->is_string()) {
+        return trimCopy(it->get<std::string>());
+    }
+    if (!it->is_array()) {
+        return {};
+    }
+    std::vector<std::string> parts;
+    parts.reserve(it->size());
+    for (const auto& item : *it) {
+        if (!item.is_string()) {
+            continue;
+        }
+        const std::string value = trimCopy(item.get<std::string>());
+        if (!value.empty()) {
+            parts.push_back(value);
+        }
+    }
+    return joinWindowsCommandArgsForCreateProcess(parts);
 }
 
 std::string normalizeModelForPresetPortable(std::string model, LaunchPreset preset) {
@@ -188,11 +226,11 @@ LaunchProfile deserializeLaunchProfile(const nlohmann::json& payload) {
     profile.follow_default_launcher =
         payload.value("follow_default_launcher", profile.follow_default_launcher);
     profile.user_explicit = payload.value("user_explicit", profile.user_explicit);
-    profile.command = payload.value("command", std::string{});
-    profile.args = payload.value("args", std::string{});
-    profile.model = payload.value("model", std::string{});
-    profile.reasoning_effort = payload.value("reasoning_effort", std::string{});
-    profile.cwd = payload.value("cwd", std::string{});
+    profile.command = jsonStringOrCommandArgs(payload, "command");
+    profile.args = jsonStringOrCommandArgs(payload, "args");
+    profile.model = jsonStringOrCommandArgs(payload, "model");
+    profile.reasoning_effort = jsonStringOrCommandArgs(payload, "reasoning_effort");
+    profile.cwd = jsonStringOrCommandArgs(payload, "cwd");
     profile.dangerous_mode = payload.value("dangerous_mode", profile.dangerous_mode);
     profile.interactive_backend = sessionBackendFromNamePortable(
         payload.value("interactive_backend", sessionBackendNamePortable(profile.interactive_backend)));
@@ -370,26 +408,39 @@ std::string resolveCodexCliPathImpl() {
 #else
     constexpr std::array<const char*, 1> kNames = {"codex"};
 #endif
-    const std::vector<std::string> path_candidates(kNames.begin(), kNames.end());
-    if (std::string path = searchPathForExecutablePortable(path_candidates);
+    if (std::string path = searchPathForExecutablePortable(std::vector<std::string>{"codex.exe"});
         !path.empty()) {
         return path;
     }
 #ifdef _WIN32
+    const std::string path_wrapper =
+        searchPathForExecutablePortable(std::vector<std::string>{"codex.cmd"});
     if (std::filesystem::path home = homeDirectoryPortable(); !home.empty()) {
         const std::filesystem::path dotnet = home / ".dotnet" / "tools" / "codex.cmd";
         const std::string vscode = searchEditorExtensionBinary("openai.chatgpt-", kNames);
         if (!vscode.empty()) {
             return vscode;
         }
+        if (!path_wrapper.empty() &&
+            !isKnownCodexSystemWrapperPathPortable(path_wrapper)) {
+            return path_wrapper;
+        }
         if (std::filesystem::exists(dotnet)) {
             return dotnet.string();
         }
+    }
+    if (!path_wrapper.empty()) {
+        return path_wrapper;
     }
 #else
     if (std::string vscode = searchEditorExtensionBinary("openai.chatgpt-", kNames);
         !vscode.empty()) {
         return vscode;
+    }
+    const std::vector<std::string> path_candidates(kNames.begin(), kNames.end());
+    if (std::string path = searchPathForExecutablePortable(path_candidates);
+        !path.empty()) {
+        return path;
     }
 #endif
     return {};

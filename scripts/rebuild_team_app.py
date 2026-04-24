@@ -66,6 +66,50 @@ def build_log_path(repo_root: Path) -> Path:
     return repo_root / "build" / "rebuild_team_app.log"
 
 
+def build_dir_path(repo_root: Path) -> Path:
+    return repo_root / "build"
+
+
+def build_tree_has_generator_outputs(build_dir: Path) -> bool:
+    if not build_dir.exists():
+        return False
+    markers = [build_dir / "build.ninja", build_dir / "Makefile"]
+    if any(marker.exists() for marker in markers):
+        return True
+    return any(build_dir.glob("*.sln"))
+
+
+def is_broken_build_tree(build_dir: Path, log_path: Path | None = None) -> bool:
+    if not build_dir.exists():
+        return False
+    has_cache = (build_dir / "CMakeCache.txt").is_file()
+    has_cmakefiles = (build_dir / "CMakeFiles").is_dir()
+    if (has_cache or has_cmakefiles) and not build_tree_has_generator_outputs(build_dir):
+        return True
+    if log_path and log_path.is_file():
+        try:
+            lower = log_path.read_text(encoding="utf-8", errors="replace").lower()
+        except OSError:
+            return False
+        broken_markers = (
+            "not a cmake build directory",
+            "generator: build tool execution failed",
+            "cmake_make_program is not set",
+            "could not load cache",
+        )
+        if any(marker in lower for marker in broken_markers):
+            return True
+    return False
+
+
+def clean_broken_build_tree(repo_root: Path) -> bool:
+    build_dir = build_dir_path(repo_root)
+    if not build_dir.exists():
+        return False
+    shutil.rmtree(build_dir, ignore_errors=True)
+    return not build_dir.exists()
+
+
 def summarize_build_failure(log_path: Path) -> list[str]:
     if not log_path.is_file():
         return []
@@ -255,29 +299,41 @@ def backup_existing_exe(repo_root: Path) -> Path | None:
 
 
 def run_build(repo_root: Path, log_path: Path) -> int:
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    with log_path.open("w", encoding="utf-8", errors="replace") as handle:
-        if (repo_root / "CMakePresets.json").is_file():
-            configure = subprocess.run(
-                ["cmake", "--preset", "default"],
-                cwd=str(repo_root),
-                stdout=handle,
-                stderr=subprocess.STDOUT,
-                check=False,
-            )
-            if configure.returncode != 0:
-                return configure.returncode
-        for target in ("wizard_team_app_console", "wizard_team_app"):
-            build = subprocess.run(
-                ["cmake", "--build", "build", "--target", target],
-                cwd=str(repo_root),
-                stdout=handle,
-                stderr=subprocess.STDOUT,
-                check=False,
-            )
-            if build.returncode != 0:
-                return build.returncode
-    return 0
+    def _build_once() -> int:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("w", encoding="utf-8", errors="replace") as handle:
+            if (repo_root / "CMakePresets.json").is_file():
+                configure = subprocess.run(
+                    ["cmake", "--preset", "default"],
+                    cwd=str(repo_root),
+                    stdout=handle,
+                    stderr=subprocess.STDOUT,
+                    check=False,
+                )
+                if configure.returncode != 0:
+                    return configure.returncode
+            for target in ("wizard_team_app_console", "wizard_team_app"):
+                build = subprocess.run(
+                    ["cmake", "--build", "build", "--target", target],
+                    cwd=str(repo_root),
+                    stdout=handle,
+                    stderr=subprocess.STDOUT,
+                    check=False,
+                )
+                if build.returncode != 0:
+                    return build.returncode
+        return 0
+
+    build_dir = build_dir_path(repo_root)
+    exit_code = _build_once()
+    if exit_code == 0:
+        return 0
+    if is_broken_build_tree(build_dir, log_path):
+        print("Detected broken build tree. Cleaning build/ and retrying once...")
+        clean_broken_build_tree(repo_root)
+        return _build_once()
+
+    return exit_code
 
 
 def launch_instance(exe_path: Path,
