@@ -25,7 +25,7 @@ sys.path.insert(0, str(_HERE.parent))
 sys.path.insert(0, str(_HERE))
 try:
     import tool_cache  # type: ignore
-except Exception:
+except ImportError:
     tool_cache = None  # fail-open
 from cache_config import (  # type: ignore
     _MCP_CACHEABLE, _classify_bash, _describe_input, _extract_tool_event_fields, _log,

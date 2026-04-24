@@ -23,12 +23,12 @@ sys.path.insert(0, str(_HERE.parent))
 sys.path.insert(0, str(_HERE))
 try:
     import tool_cache  # type: ignore
-except Exception:
+except ImportError:
     tool_cache = None
 
 try:
     from hook_utils import runtime_artifact_path  # type: ignore
-except Exception:
+except ImportError:
     def runtime_artifact_path(filename: str) -> str:
         data_dir = _HERE.parent.parent.parent / "data" / "runtime"
         return str(data_dir / Path(filename).name)

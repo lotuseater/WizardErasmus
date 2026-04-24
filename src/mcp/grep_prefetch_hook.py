@@ -32,7 +32,7 @@ sys.path.insert(0, str(_HERE))
 sys.path.insert(0, str(_HERE / "hooks"))
 try:
     import tool_cache  # type: ignore
-except Exception:
+except ImportError:
     tool_cache = None
 
 

@@ -49,7 +49,7 @@ def _drain(proc_input: bytes, cmd: list[str], cwd: str | None, timeout: float) -
         if len(text) > MAX_CHAIN_OUTPUT:
             text = text[:MAX_CHAIN_OUTPUT] + f"\n[... truncated {len(text) - MAX_CHAIN_OUTPUT} chars]"
         return text.rstrip()
-    except Exception:
+    except (subprocess.SubprocessError, OSError, UnicodeDecodeError, ValueError):
         return ""
 
 

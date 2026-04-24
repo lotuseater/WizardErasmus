@@ -158,8 +158,9 @@ function Send-TeamCommandWithRetry {
         [Parameter(Mandatory)][string]$CommandName,
         [hashtable]$Payload = @{},
         [double]$TimeoutSeconds = 10.0,
-        [int]$Attempts = 4,
-        [int]$RetryDelayMs = 1000
+        [int]$Attempts = 6,
+        [int]$RetryDelayMs = 1000,
+        [int]$MaxDelayMs = 30000
     )
     $lastError = $null
     for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
@@ -170,7 +171,10 @@ function Send-TeamCommandWithRetry {
             $lastError = $_
             Write-TeamPsDebug ("send retry needed cmd={0} error={1}" -f $CommandName, $_.Exception.Message)
             if ($attempt -lt $Attempts) {
-                Start-Sleep -Milliseconds $RetryDelayMs
+                $scale = [Math]::Pow(2, $attempt - 1)
+                $delay = [int]([Math]::Min($RetryDelayMs * $scale, $MaxDelayMs))
+                Write-TeamPsDebug ("send backoff cmd={0} attempt={1} delayMs={2}" -f $CommandName, $attempt, $delay)
+                Start-Sleep -Milliseconds $delay
             }
         }
     }

@@ -145,8 +145,10 @@ def _gemini_health() -> dict[str, Any]:
     if circuit_path.is_file():
         try:
             circuit = json.loads(circuit_path.read_text(encoding="utf-8"))
-        except Exception:
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError, ValueError) as exc:
             circuit = {}
+            if os.environ.get("WIZARD_CLAUDE_DEBUG"):
+                print(f"[claude_cli_wrapper] circuit parse failed: {exc!r}", file=sys.stderr)
         if isinstance(circuit, dict) and circuit.get("open"):
             payload["circuit_open"] = True
             payload["circuit_reason"] = str(circuit.get("reason") or "")
@@ -350,8 +352,9 @@ def diagnose_cache() -> dict[str, Any]:
         }
         result["miss_reasons_7d"] = miss_reasons.get("by_reason", {})
         result["miss_tags_7d"] = miss_reasons.get("by_tag", {})
-    except Exception:
-        pass
+    except (ImportError, AttributeError, sqlite3.Error, OSError) as exc:
+        if os.environ.get("WIZARD_CLAUDE_DEBUG"):
+            print(f"[claude_cli_wrapper] tool_cache stats unavailable: {exc!r}", file=sys.stderr)
     return result
 
 
@@ -378,7 +381,9 @@ def diagnose_sessions() -> dict[str, Any]:
         for path in sorted(root.rglob("latest.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:10]:
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
-            except Exception:
+            except (json.JSONDecodeError, OSError, UnicodeDecodeError, ValueError) as exc:
+                if os.environ.get("WIZARD_CLAUDE_DEBUG"):
+                    print(f"[claude_cli_wrapper] sidecar parse failed {path}: {exc!r}", file=sys.stderr)
                 continue
             summaries.append({
                 "path": str(path),
