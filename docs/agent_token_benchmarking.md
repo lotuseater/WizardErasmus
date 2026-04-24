@@ -1,0 +1,68 @@
+# Agent Token Benchmarking
+
+This repo now has two measurement lanes for token-efficiency work.
+
+## 1. Deterministic Context-Cost Report
+
+Use this to compare repo structure before and after refactors:
+
+```bash
+python scripts/context_cost_report.py run --mode tracked --format json --output artifacts/token_benchmarks/context_cost_before_tracked.json
+python scripts/context_cost_report.py run --mode effective --format json --output artifacts/token_benchmarks/context_cost_before_effective.json
+python scripts/context_cost_report.py run --mode effective --format markdown --output artifacts/token_benchmarks/context_cost_before_effective.md
+```
+
+What it reports:
+
+- largest tracked or effective-discovery text/code files
+- highest line-count files
+- likely search-noise surfaces
+- counts of files above line thresholds
+
+Modes:
+
+- `tracked`: based on `git ls-files`
+- `effective`: based on default `rg --files`, so `.rgignore` affects the result
+
+Interpretation:
+
+- `effective` is the primary metric for default agent discovery cost.
+- `tracked` is the inventory metric for total repo burden, even if `.rgignore` hides some paths from day-to-day discovery.
+
+To compare saved reports:
+
+```bash
+python scripts/context_cost_report.py compare ^
+  --before artifacts/token_benchmarks/context_cost_before_effective.json ^
+  --after artifacts/token_benchmarks/context_cost_after_effective.json ^
+  --output artifacts/token_benchmarks/context_cost_compare_effective.md
+```
+
+## 2. Live Codex Token Benchmark
+
+Use this to measure a real Codex run on a fixed read-only benchmark task:
+
+```bash
+python scripts/benchmark_codex_token_usage.py run --label before_refactor --scenario prompts/token_benchmark_repo_triage.md
+```
+
+The script saves JSON results under `artifacts/token_benchmarks/`.
+Each result also records whether wrapper or policy interference was detected in stderr so noisy runs can be identified before comparing them.
+
+To compare runs:
+
+```bash
+python scripts/benchmark_codex_token_usage.py compare ^
+  --before artifacts/token_benchmarks/live_codex_before_refactor.json ^
+  --after artifacts/token_benchmarks/live_codex_after_refactor.json ^
+  --output artifacts/token_benchmarks/live_codex_compare.md
+```
+
+Interpretation:
+
+- Prefer a valid run with `policy_interference_detected=false`.
+- If all available runs are policy-interfered, treat the live benchmark as directional and rely on the deterministic effective-mode report for the cleaner structural comparison.
+
+## Search Surface
+
+Default `rg` discovery is now narrowed by `.rgignore` so bulky inactive material and local scratch surfaces do not dominate routine code navigation.
